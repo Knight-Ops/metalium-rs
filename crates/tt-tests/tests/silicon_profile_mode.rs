@@ -58,22 +58,15 @@
 // Firmware that can stamp: `--features tt-tests/profile` (`cargo xtask silicon --profile`).
 #![cfg(all(feature = "silicon", feature = "profile"))]
 
-use burn::tensor::{Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{Tensor, TensorData};
 use burn_tt::profile::{profile_mode, profile_report, Profile, ProfileOptions};
-use burn_tt::{TracedInference, TtBackend, TtDevice, TtTensor};
-use tt_tests::burn_device::{with_device, Config};
+use burn_tt::{TracedInference, TtBackend, TtDevice};
+use tt_tests::burn_device::{float_primitive, with_device, Config};
 
 fn every_tile() -> Config {
     Config {
         tiles: Some(burn_tt::TileChoice::All),
         ..Config::default()
-    }
-}
-
-fn float(t: Tensor<TtBackend, 2>) -> TtTensor {
-    match t.into_primitive() {
-        TensorPrimitive::Float(t) => t,
-        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -104,9 +97,10 @@ fn keep_barriers() {
 /// A captured chain of `2 n` ops over `x`.
 fn traced_chain(d: &TtDevice, n: usize) -> TracedInference {
     let x = input(d);
-    let xp = float(x.clone());
+    let xp = float_primitive(x.clone());
     xp.ensure_resident();
-    let (trace, _) = TracedInference::capture(&[&xp], || vec![float(chain(x.clone(), n))]).unwrap();
+    let (trace, _) =
+        TracedInference::capture(&[&xp], || vec![float_primitive(chain(x.clone(), n))]).unwrap();
     trace.set_name(format!("chain of {}", 2 * n));
     trace
 }

@@ -37,19 +37,7 @@ use std::time::Instant;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{BlockMove, DramTensor, Elem};
 use tt_tests::backend::with_session;
-
-/// `n` datums of raw bits, NaN payloads and all: a copy must not touch any of them.
-fn raw_bits(seed: u64, n: usize) -> Vec<u32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (s >> 32) as u32
-        })
-        .collect()
-}
+use tt_tests::data::any_words;
 
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 {
@@ -162,7 +150,7 @@ fn case<T: tt_device::Transport>(s: &mut Session<T>, rows: usize, cols: usize, p
             (0..rows).map(|i| (i * a + 7) % rows).collect()
         }
     };
-    let table_bits = raw_bits((rows * 131 + cols) as u64, rows * cols);
+    let table_bits = any_words((rows * 131 + cols) as u64, rows * cols);
     let table = s.upload_bits(&table_bits, rows, cols, Elem::F32).unwrap();
     let ids: Vec<u32> = src.iter().map(|&r| r as u32).collect();
     let idx = s.upload_bits(&ids, 1, rows, Elem::I32).unwrap();

@@ -29,6 +29,7 @@ use tt_isa::eth::mover;
 use tt_kernels::link::Mover;
 use tt_kernels::mesh::{probe_link_proof, Mesh, MeshError, ProofFault, BELL, LINK_PROOF_BYTES};
 use tt_kernels::session::TileChoice;
+use tt_tests::data::hashed_floats;
 use tt_tests::two_chips::{links, pair, sessions};
 use tt_ttsim::{fork_scope, LibTtsim};
 
@@ -57,12 +58,6 @@ fn with_new(fault: Option<ProofFault>, f: impl FnOnce(New<'_>, std::time::Durati
     }) {
         panic!("{e}");
     }
-}
-
-fn values(seed: u32, n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i as u32).wrapping_mul(2654435761) ^ seed) as f32 / 4096.0)
-        .collect()
 }
 
 #[test]
@@ -125,7 +120,7 @@ fn the_proof_runs_before_the_first_exchange() {
         let (m, n) = (32, 64);
         let mut own = Vec::new();
         for c in 0..2 {
-            let v = values(c as u32 + 1, m * n);
+            let v = hashed_floats(c as u32 + 1, m * n);
             let t = mesh.card(c).upload(&v, m, n).unwrap();
             own.push((v, t));
         }

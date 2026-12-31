@@ -29,8 +29,8 @@
 //! indices are one a row; it once relied on the pick refusing more).
 
 use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
-use burn_tt::{device_time, TtBackend};
-use tt_tests::burn_device::{with_device, Config};
+use burn_tt::TtBackend;
+use tt_tests::burn_device::{jobs_run, with_device, Config};
 use tt_tests::compare::{bits, values_of};
 
 fn floats(seed: u64, n: usize, specials: bool) -> Vec<f32> {
@@ -67,13 +67,6 @@ fn first_diff(got: &[f32], want: &[f32]) -> Option<(usize, u32, u32)> {
         .zip(want)
         .position(|(a, b)| a.to_bits() != b.to_bits())
         .map(|i| (i, got[i].to_bits(), want[i].to_bits()))
-}
-
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
 }
 
 fn host_gather(x: &[f32], cols: usize, idx: &[i32]) -> Vec<f32> {
@@ -123,7 +116,7 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
             let x = floats((rows * 100 + cols) as u64, rows * cols, true);
             let v = floats((rows + cols) as u64, rows, true);
             let idx = picks(rows, cols);
-            let (gathers, picks_before) = (ran("gather_indexed"), ran("pick_columns"));
+            let (gathers, picks_before) = (jobs_run("gather_indexed"), jobs_run("pick_columns"));
             let got = values_of(
                 tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, 1], &d)),
             );
@@ -132,8 +125,16 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
                 bits(&host_gather(&x, cols, &idx)),
                 "{what}: gather"
             );
-            assert_eq!(ran("pick_columns"), picks_before + 1, "{what}: one pick");
-            assert_eq!(ran("gather_indexed"), gathers, "{what}: no staged gather");
+            assert_eq!(
+                jobs_run("pick_columns"),
+                picks_before + 1,
+                "{what}: one pick"
+            );
+            assert_eq!(
+                jobs_run("gather_indexed"),
+                gathers,
+                "{what}: no staged gather"
+            );
             let got = values_of(tensor(x.clone(), [rows, cols], &d).scatter(
                 1,
                 ints(idx.clone(), [rows, 1], &d),
@@ -151,7 +152,11 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
                     idx[r]
                 );
             }
-            assert_eq!(ran("gather_indexed"), gathers, "{what}: no staged gather");
+            assert_eq!(
+                jobs_run("gather_indexed"),
+                gathers,
+                "{what}: no staged gather"
+            );
         }
         // Rank 3: the rows are the leading dimensions.
         let (b, t, c) = (2, 17, 12);
@@ -225,7 +230,7 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
             assert!(picks_fit(rows, cols, k), "{what}: one pick takes it");
             let x = floats((rows * 100 + cols + k) as u64, rows * cols, true);
             let idx = picks_k(rows, cols, k);
-            let (gathers, picks_before) = (ran("gather_indexed"), ran("pick_columns"));
+            let (gathers, picks_before) = (jobs_run("gather_indexed"), jobs_run("pick_columns"));
             let got = values_of(
                 tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)),
             );
@@ -237,8 +242,16 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
                     idx[i]
                 );
             }
-            assert_eq!(ran("pick_columns"), picks_before + 1, "{what}: one pick");
-            assert_eq!(ran("gather_indexed"), gathers, "{what}: no staged gather");
+            assert_eq!(
+                jobs_run("pick_columns"),
+                picks_before + 1,
+                "{what}: one pick"
+            );
+            assert_eq!(
+                jobs_run("gather_indexed"),
+                gathers,
+                "{what}: no staged gather"
+            );
         }
         // Rank 3: the rows are the leading dimensions.
         let (b, t, c, k) = (2, 9, 40, 6);
@@ -270,13 +283,17 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
         assert!(!picks_fit(rows, cols, k));
         let x = floats(12, rows * cols, false);
         let idx = picks_k(rows, cols, k);
-        let (gathers, lookups) = (ran("gather_indexed"), ran("select_rows"));
+        let (gathers, lookups) = (jobs_run("gather_indexed"), jobs_run("select_rows"));
         let got = values_of(
             tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)),
         );
         assert_eq!(bits(&got), bits(&host_gather_k(&x, cols, &idx, k)), "wide");
-        assert_eq!(ran("gather_indexed"), gathers, "wide: no staged gather");
-        assert!(ran("select_rows") > lookups, "wide: row lookups");
+        assert_eq!(
+            jobs_run("gather_indexed"),
+            gathers,
+            "wide: no staged gather"
+        );
+        assert!(jobs_run("select_rows") > lookups, "wide: row lookups");
     });
 }
 

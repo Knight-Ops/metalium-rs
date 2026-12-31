@@ -48,6 +48,7 @@ use tt_kernels::mesh::{probe_stream, Mesh, MeshError};
 use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::DramTensor;
 use tt_tests::compare::bits;
+use tt_tests::data::hashed_floats;
 use tt_tests::two_chips::{link, links, pair, read, sessions, tensix};
 use tt_ttsim::{fork_scope, LibTtsim};
 
@@ -440,12 +441,6 @@ fn with_mesh(starts: Option<[u32; 2]>, f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) 
     }
 }
 
-fn fractions(seed: u32, n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i as u32).wrapping_mul(2654435761) ^ seed) as f32 / 4096.0)
-        .collect()
-}
-
 /// Every end of the mesh: running, no anomaly; each sender's `SENT` and each receiver's
 /// `RECEIVED` the same number, both counts acknowledged the last transfer's (before the first,
 /// the session's start: a proof's send is none). Returns that number. A sequence anomaly stops its E1 (`error`); a receiver's
@@ -495,7 +490,7 @@ fn a_traced_chain_replays_twice_metered_and_streamed_across_the_wrap() {
     with_mesh(Some(STARTS), |mesh| {
         let after_proof = all_ends_clean(mesh);
         assert_eq!(after_proof, STARTS, "the proof is no transfer of a window");
-        let x = [fractions(60, COLS), fractions(61, COLS)];
+        let x = [hashed_floats(60, COLS), hashed_floats(61, COLS)];
         let start: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, COLS).unwrap())
             .collect();
@@ -554,7 +549,7 @@ fn a_traced_chain_replays_twice_metered_and_streamed_across_the_wrap() {
 #[test]
 fn an_anomaly_ends_the_exchange_with_its_code() {
     with_mesh(None, |mesh| {
-        let x = [fractions(70, 1024), fractions(71, 1024)];
+        let x = [hashed_floats(70, 1024), hashed_floats(71, 1024)];
         let t: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 1024).unwrap())
             .collect();
@@ -806,7 +801,7 @@ fn inject_at(mesh: &mut Mesh<LibTtsim<'_>>, l: usize, card: usize, to: u64, word
 /// One exchange of a row a card, synced and checked bit for bit: the mesh works.
 fn exchange_ok(mesh: &mut Mesh<LibTtsim<'_>>) {
     // Rows of its own: a later exchange may land where these did, over what they left.
-    let x = [fractions(70, 1024), fractions(71, 1024)];
+    let x = [hashed_floats(70, 1024), hashed_floats(71, 1024)];
     let t: Vec<DramTensor> = (0..2)
         .map(|c| mesh.card(c).upload(&x[c], 1, 1024).unwrap())
         .collect();
@@ -826,7 +821,7 @@ fn exchange_ok(mesh: &mut Mesh<LibTtsim<'_>>) {
 #[test]
 fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
     with_mesh(None, |mesh| {
-        let x = [fractions(80, 1024), fractions(81, 1024)];
+        let x = [hashed_floats(80, 1024), hashed_floats(81, 1024)];
         let t: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 1024).unwrap())
             .collect();
@@ -842,8 +837,8 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
         // A paired packet on card 1's unit 0 clears the abort word as it starts.
         let (m, k, n) = (64, 64, 64);
         let s = mesh.card(1);
-        let a = s.upload(&fractions(82, m * k), m, k).unwrap();
-        let b = s.upload(&fractions(83, k * n), k, n).unwrap();
+        let a = s.upload(&hashed_floats(82, m * k), m, k).unwrap();
+        let b = s.upload(&hashed_floats(83, k * n), k, n).unwrap();
         let p = s
             .matmul_dram(
                 &a,
@@ -894,7 +889,7 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
 #[test]
 fn an_ack_anomaly_the_partner_is_not_told_of_still_ends_its_exchange_named() {
     with_mesh(None, |mesh| {
-        let x = [fractions(90, 1024), fractions(91, 1024)];
+        let x = [hashed_floats(90, 1024), hashed_floats(91, 1024)];
         let t: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 1024).unwrap())
             .collect();

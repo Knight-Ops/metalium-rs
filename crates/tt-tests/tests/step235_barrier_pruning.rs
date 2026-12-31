@@ -20,37 +20,17 @@
 //!    classifier's own controls are `tt_kernels::barriers`' unit tests.
 
 use tt_kernels::kind;
-use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::Sess;
-use tt_tests::data::zeros_and_ones;
-use tt_tests::harness::BUDGET;
+use tt_tests::data::{host_matmul, zeros_and_ones};
+use tt_tests::ops::matmul;
 
 const UNITS: usize = 8;
 
 fn with_tiles(test: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(UNITS, test);
-}
-
-fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = 0.0f64;
-            for kk in 0..k {
-                acc += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
-            }
-            c[i * n + j] = acc as f32;
-        }
-    }
-    c
-}
-
-fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-        .unwrap()
 }
 
 fn ew<T: tt_device::Transport>(
@@ -87,7 +67,7 @@ fn ops<T: tt_device::Transport>(
     let t2 = ew(s, kind::MUL, &t1, y);
     let t3 = ew(s, kind::ADD, &t2, x);
     // `[M, K] @ [K, N]`: each unit reads whole rows of `t3`, written by other units.
-    let p = mm(s, &t3, w);
+    let p = matmul(s, &t3, w);
     (t3, p, vec![t1, t2])
 }
 
@@ -181,7 +161,7 @@ fn a_same_deal_chain_is_pruned_and_replays_bit_for_bit() {
             }
             s.replay(id).unwrap();
             // An eager op after the replay, on every unit, reading what other units wrote.
-            let after = mm(s, &t3, &w);
+            let after = matmul(s, &t3, &w);
             let (got3, gotp, got_after) = (
                 s.download(&t3).unwrap(),
                 s.download(&p).unwrap(),
@@ -230,8 +210,8 @@ fn pruning_a_needed_barrier_gives_other_bits() {
         let run = |s: &mut Session<_>, every: bool| {
             tt_kernels::barriers::probe_prune_every_barrier(every);
             s.begin_trace().unwrap();
-            let slow = mm(s, &x, &wt);
-            let out = mm(s, &z, &slow);
+            let slow = matmul(s, &x, &wt);
+            let out = matmul(s, &z, &slow);
             let id = s.end_trace().unwrap();
             tt_kernels::barriers::probe_prune_every_barrier(false);
             let pruned = s.last_barrier_prune();

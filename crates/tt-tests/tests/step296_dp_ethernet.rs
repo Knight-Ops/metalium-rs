@@ -21,12 +21,10 @@
 //! Negative controls: the two cards' parts differ, so a received tensor that was the card's own
 //! would fail the copy check; rank 0 trained alone ends with other weights than the pair.
 
-use burn::backend::Autodiff;
-use burn::module::{Module, Param};
-use burn::nn::loss::CrossEntropyLossConfig;
+use burn::module::Param;
 use burn::nn::Linear;
 use burn::optim::{GradientsParams, Optimizer, SgdConfig};
-use burn::tensor::backend::{Backend, TensorMetadata};
+use burn::tensor::backend::TensorMetadata;
 use burn::tensor::DType;
 use burn::tensor::{ElementConversion, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::distributed::{all_reduce, all_reduce_many_with, all_reduce_with, ReduceOp};
@@ -35,26 +33,12 @@ use burn_tt::{InputPayload, TtBackend, TtDevice, TtTensor};
 use tt_mnist::dp::{self, EthReducer, Exchange, TracedDpMesh, TtReducer};
 use tt_tests::burn_device::{with_mesh_pair, Config};
 use tt_tests::compare::bits;
+use tt_tests::data::normals;
 
-type Ad = Autodiff<TtBackend>;
-
-fn normals(n: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let u = (s >> 40) as f32 / (1u64 << 24) as f32;
-            let mag = 1e-3 * 30_000f32.powf(u);
-            if (s >> 20) & 1 == 1 {
-                -mag
-            } else {
-                mag
-            }
-        })
-        .collect()
-}
+mod dp_support;
+use dp_support::{
+    batch, host_fold, loss_of, model, tensors, unit, weights, Ad, Lin, LR, ROWS, STEPS,
+};
 
 fn part(values: &[f32], shape: [usize; 2], device: &TtDevice) -> TtTensor {
     Tensor::<TtBackend, 2>::from_data(TensorData::new(values.to_vec(), shape), device)
@@ -68,19 +52,6 @@ fn read(t: TtTensor) -> Vec<f32> {
         .into_data()
         .to_vec::<f32>()
         .unwrap()
-}
-
-fn host_fold(parts: &[Vec<f32>], op: ReduceOp) -> Vec<f32> {
-    let scale = 1.0f32 / parts.len() as f32;
-    (0..parts[0].len())
-        .map(|i| {
-            let s = parts[1..].iter().fold(parts[0][i], |acc, p| acc + p[i]);
-            match op {
-                ReduceOp::Sum => s,
-                ReduceOp::Mean => s * scale,
-            }
-        })
-        .collect()
 }
 
 const SHAPES: &[[usize; 2]] = &[[1, 10], [33, 70], [64, 128], [784, 128]];
@@ -274,78 +245,6 @@ fn the_ethernet_all_reduce_is_the_host_fold() {
             assert_eq!(bits(&read(t)), bits(&want_t), "transposed parts");
         }
     });
-}
-
-const ROWS: usize = 32;
-const D_IN: usize = 64;
-const D_OUT: usize = 16;
-const STEPS: usize = 3;
-const LR: f64 = 0.25;
-
-#[derive(Module, Debug)]
-struct Lin<B: Backend> {
-    l: Linear<B>,
-}
-
-fn unit(s: &mut u64) -> f32 {
-    *s = s
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    ((*s >> 33) as f64 / (1u64 << 30) as f64 - 1.0) as f32
-}
-
-fn model(device: &TtDevice) -> Lin<Ad> {
-    let mut s = 0x5eed;
-    let w: Vec<f32> = (0..D_IN * D_OUT).map(|_| unit(&mut s) * 0.125).collect();
-    let b: Vec<f32> = (0..D_OUT).map(|_| unit(&mut s) * 0.125).collect();
-    Lin {
-        l: Linear {
-            weight: Param::from_tensor(Tensor::from_data(
-                TensorData::new(w, [D_IN, D_OUT]),
-                device,
-            )),
-            bias: Some(Param::from_tensor(Tensor::from_data(
-                TensorData::new(b, [D_OUT]),
-                device,
-            ))),
-        },
-    }
-}
-
-fn batch(step: usize, r: usize) -> (Vec<f32>, Vec<i32>) {
-    let mut s = (step * 7 + r * 13 + 1) as u64;
-    let x = (0..ROWS * D_IN).map(|_| unit(&mut s)).collect();
-    let y = (0..ROWS)
-        .map(|i| ((i * 5 + step * 3 + r) % D_OUT) as i32)
-        .collect();
-    (x, y)
-}
-
-fn loss_of(m: &Lin<Ad>, x: Tensor<Ad, 2>, y: Tensor<Ad, 1, Int>) -> Tensor<Ad, 1> {
-    CrossEntropyLossConfig::new()
-        .init(&x.device())
-        .forward(m.l.forward(x), y)
-}
-
-fn tensors(step: usize, r: usize, device: &TtDevice) -> (Tensor<Ad, 2>, Tensor<Ad, 1, Int>) {
-    let (x, y) = batch(step, r);
-    (
-        Tensor::from_data(TensorData::new(x, [ROWS, D_IN]), device),
-        Tensor::from_data(TensorData::new(y, [ROWS]), device),
-    )
-}
-
-/// From the card: a parameter a trace writes in place keeps its stale initial host copy.
-fn weights(m: &Lin<Ad>) -> Vec<u32> {
-    let read = |t: Tensor<Ad, 1>| t.inner().into_primitive().tensor().download_device();
-    let mut v: Vec<u32> = Vec::new();
-    for t in [
-        read(m.l.weight.val().flatten(0, 1)),
-        read(m.l.bias.as_ref().unwrap().val()),
-    ] {
-        v.extend(t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits));
-    }
-    v
 }
 
 /// Eager data-parallel training with `reducer`: each step's losses (rank order) and the

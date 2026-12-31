@@ -37,10 +37,12 @@ use tt_kernels::session::{self as session, RowStatProbe, Session};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{self, DramTensor, Elem, Eltwise, Pad};
+use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::first_differing;
+use tt_tests::data::{row_of_class, scales_of_every_class};
+use tt_tests::ops::{download_words, leave_nan, op};
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, f);
@@ -50,86 +52,11 @@ const EPS: f32 = 1e-6;
 /// Inkling's `qk_clip` and `rel_clip`, and a bound no row reaches.
 const CLIPS: [f32; 3] = [22.627417, 8.0, 0.03];
 
-/// A row of `cols` values of one of eight patterns: ordinary values (0, 6, 7 at three scales),
-/// an all-zero row of both signs (1), a NaN among ordinary values (2), both infinities (3),
-/// subnormals and signed zeros (4), and values whose squares overflow (5).
-fn row(pattern: usize, cols: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..cols)
-        .map(|c| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u = (s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
-            match pattern % 8 {
-                1 => {
-                    if c % 2 == 0 {
-                        0.0
-                    } else {
-                        -0.0
-                    }
-                }
-                2 if c == cols / 3 => f32::from_bits(0x7fc1_2345),
-                3 if c == 1 => f32::INFINITY,
-                3 if c == cols - 1 => f32::NEG_INFINITY,
-                4 => match c % 4 {
-                    0 => f32::from_bits(0x0000_0042),
-                    1 => -f32::from_bits(0x0070_0000),
-                    2 => -0.0,
-                    _ => u * 1e-3,
-                },
-                5 => u.signum() * 3.0e38,
-                6 => u * 1.0e-30,
-                7 => u * 4.0e3,
-                _ => u * 2.0,
-            }
-        })
-        .collect()
-}
-
 /// `[rows, cols]` of [`row`]s, row `r` of pattern `first + r`.
 fn matrix(rows: usize, cols: usize, first: usize, seed: u64) -> Vec<f32> {
     (0..rows)
-        .flat_map(|r| row(first + r, cols, seed + r as u64))
+        .flat_map(|r| row_of_class(first + r, cols, seed + r as u64))
         .collect()
-}
-
-/// A scale of every class: ordinary values near one, signed zeros, a subnormal, both
-/// infinities and a NaN.
-fn gamma_values(cols: usize, seed: u64) -> Vec<f32> {
-    let mut g = row(0, cols, seed);
-    for (i, v) in g.iter_mut().enumerate() {
-        *v = match i % 23 {
-            3 => -0.0,
-            5 => 0.0,
-            7 => f32::from_bits(0x0000_0101),
-            11 => f32::INFINITY,
-            13 => f32::NAN,
-            17 => f32::NEG_INFINITY,
-            _ => 1.0 + *v * 0.25,
-        };
-    }
-    g
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
-
-/// Ops over `[32, cols]` of NaN on the units the next op runs on: their slots and `Dst` rows
-/// hold NaN when it starts.
-fn prime<T: tt_device::Transport>(s: &mut Session<T>, cols: usize) {
-    let nan = s.upload(&vec![f32::NAN; 32 * cols], 32, cols).unwrap();
-    let col = s.upload(&[f32::NAN; 32], 32, 1).unwrap();
-    let a = s.eltwise(op(kind::ADD), &nan, Some(&nan)).unwrap();
-    let b = s.eltwise(op(kind_sfpu::DIV), &nan, Some(&col)).unwrap();
-    for t in [nan, col, a, b] {
-        s.free(t).unwrap();
-    }
 }
 
 /// What a norm or clip is asked for.
@@ -203,33 +130,6 @@ fn bf16_out() -> Out {
     }
 }
 
-/// A result's datums as 32-bit patterns: FP32 slots as they are; a BF16 result packed in BF16
-/// slots (silicon's `Out::Bf16`, which `download_bits` refuses) by its own transfer, each
-/// pattern widened exactly (`<< 16`), so the comparison stays bit for bit.
-fn bits<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<u32> {
-    match s.download_bits(t) {
-        Ok(v) => v,
-        Err(_) => {
-            let packed = t.as_bf16().expect("a result in BF16 slots");
-            let v = s.download_bf16(&packed).unwrap();
-            v.into_iter().map(|h| u32::from(h) << 16).collect()
-        }
-    }
-}
-
-fn first_differing(got: &[u32], want: &[u32], cols: usize) -> Option<String> {
-    let i = got.iter().zip(want).position(|(a, b)| a != b)?;
-    let n = got.iter().zip(want).filter(|(a, b)| a != b).count();
-    Some(format!(
-        "{n} of {} differ; first ({}, {}): {:#010x} for {:#010x}",
-        got.len(),
-        i / cols,
-        i % cols,
-        got[i],
-        want[i]
-    ))
-}
-
 /// `case` on `[rows, cols]`: the one op against the composition and against the knob off.
 fn check<T: tt_device::Transport>(
     s: &mut Session<T>,
@@ -244,9 +144,10 @@ fn check<T: tt_device::Transport>(
         .upload(&matrix(rows, cols, first, seed), rows, cols)
         .unwrap();
     let gamma = match case {
-        Case::Rms { gamma: true, .. } => {
-            Some(s.upload(&gamma_values(cols, seed), 1, cols).unwrap())
-        }
+        Case::Rms { gamma: true, .. } => Some(
+            s.upload(&scales_of_every_class(cols, seed), 1, cols)
+                .unwrap(),
+        ),
         _ => None,
     };
     let bf16 = matches!(
@@ -259,16 +160,16 @@ fn check<T: tt_device::Transport>(
     if bf16 {
         tensor::probe_bf16_result(bf16_out());
     }
-    prime(s, cols);
+    leave_nan(s, cols);
     let want = composed(s, &x, gamma.as_ref(), case);
-    prime(s, cols);
+    leave_nan(s, cols);
     let (one, one_regions) = called(s, &x, gamma.as_ref(), case, true);
-    prime(s, cols);
+    leave_nan(s, cols);
     let (off, off_regions) = called(s, &x, gamma.as_ref(), case, false);
     if bf16 {
         tensor::probe_bf16_result(Out::Bf16);
     }
-    let [w, o, f] = [&want, &one, &off].map(|t| bits(s, t));
+    let [w, o, f] = [&want, &one, &off].map(|t| download_words(s, t));
     if let Some(d) = first_differing(&o, &w, cols) {
         panic!("{what}: the one op against the composition: {d}");
     }
@@ -356,13 +257,13 @@ fn a_ragged_norm_feeds_its_reductions_as_the_composition() {
         let (rows, cols) = (17usize, 70usize);
         let a = s.upload(&matrix(rows, cols, 0, 3), rows, cols).unwrap();
         let b = s.upload(&matrix(rows, cols, 7, 4), rows, cols).unwrap();
-        let g = s.upload(&gamma_values(cols, 5), 1, cols).unwrap();
+        let g = s.upload(&scales_of_every_class(cols, 5), 1, cols).unwrap();
         let mut results = Vec::new();
         for one_op in [true, false] {
-            prime(s, cols);
+            leave_nan(s, cols);
             let x = s.eltwise(op(kind::ADD), &a, Some(&b)).unwrap();
             assert_eq!(x.pad(), Pad::Undefined, "the producer's claim");
-            prime(s, cols);
+            leave_nan(s, cols);
             let case = Case::Rms {
                 gamma: true,
                 out: Elem::F32,
@@ -403,14 +304,14 @@ fn a_wrong_statistic_or_a_missing_scale_differs() {
         for (rows, cols) in [(8usize, 128usize), (24, 64), (32, 256)] {
             for probe in [RowStatProbe::FirstRows, RowStatProbe::SkipGamma] {
                 let x = s.upload(&matrix(rows, cols, 0, 9), rows, cols).unwrap();
-                let g = s.upload(&gamma_values(cols, 10), 1, cols).unwrap();
+                let g = s.upload(&scales_of_every_class(cols, 10), 1, cols).unwrap();
                 let case = Case::Rms {
                     gamma: true,
                     out: Elem::F32,
                 };
-                prime(s, cols);
+                leave_nan(s, cols);
                 let want = composed(s, &x, Some(&g), case);
-                prime(s, cols);
+                leave_nan(s, cols);
                 session::probe_row_stat_apply(probe);
                 let (got, _) = called(s, &x, Some(&g), case, true);
                 session::probe_row_stat_apply(RowStatProbe::Off);
@@ -430,9 +331,9 @@ fn a_wrong_statistic_or_a_missing_scale_differs() {
         // The L2 clip's control: the factor of the first row group alone.
         let (rows, cols) = (24, 128);
         let x = s.upload(&matrix(rows, cols, 0, 11), rows, cols).unwrap();
-        prime(s, cols);
+        leave_nan(s, cols);
         let want = composed(s, &x, None, Case::Clip(8.0));
-        prime(s, cols);
+        leave_nan(s, cols);
         session::probe_row_stat_apply(RowStatProbe::FirstRows);
         let (got, _) = called(s, &x, None, Case::Clip(8.0), true);
         session::probe_row_stat_apply(RowStatProbe::Off);

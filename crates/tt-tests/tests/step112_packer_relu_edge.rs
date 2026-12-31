@@ -15,12 +15,11 @@
 //! `silicon_edge_then_relu_order`.
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::packer::{EdgeFill, EdgeMasking, PackerRelu, PlaneRows, ThresholdFormat};
-use tt_isa::tile::{L1Format, TileImage};
 use tt_kernels::datapath::{
-    config_program, pack_tile_from_dst_staged, state_id, thread_config, tile_descriptor,
-    tile_unpack_config, unpack_tile_to_dst, PackStages, OUT, STAGE, TILE_DATUMS,
+    config_program, pack_tile_from_dst_staged, state_id, thread_config, tile_unpack_config,
+    unpack_tile_to_dst, PackStages, OUT, STAGE, TILE_DATUMS,
 };
-use tt_tests::harness::{self, Roles, Run};
+use tt_tests::harness::{self, fp32_image, Roles, Run};
 
 /// Raw FP32 patterns the stages must treat exactly: both zeros, subnormals,
 /// infinities, NaN payloads of both signs, extremes, and values around the
@@ -76,16 +75,6 @@ fn tile_bits() -> Vec<u32> {
         .collect()
 }
 
-fn image(bits: &[u32]) -> Vec<u8> {
-    let img = TileImage::new(tile_descriptor(), L1Format::Fp32).unwrap();
-    let mut b = vec![0u8; img.total_bytes()];
-    for (i, d) in bits.iter().enumerate() {
-        let at = img.datum_bit_offset(i) / 8;
-        b[at..at + 4].copy_from_slice(&d.to_le_bytes());
-    }
-    b
-}
-
 /// Bytes of sentinel around the packed tiles: the packer writes exactly the
 /// tiles it is given, so the guards must come back untouched.
 const GUARD: usize = 64;
@@ -125,7 +114,7 @@ fn pack_roles(
 /// after) untouched; those are asserted here.
 fn run_pack(bits: &[u32], stages: &PackStages, check: impl FnOnce(&[u32])) {
     let (unpack, pack) = pack_roles(stages);
-    let input = image(bits);
+    let input = fp32_image(bits);
     let sentinel = vec![0xA5u8; 2 * 4096 + 2 * GUARD];
     harness::in_device(|dev| {
         let out = harness::run(
@@ -163,7 +152,7 @@ fn run_pack(bits: &[u32], stages: &PackStages, check: impl FnOnce(&[u32])) {
 /// Whether the same program survives the simulator (a refusal `_Exit`s the child).
 fn pack_survives(bits: &[u32], stages: &PackStages) -> bool {
     let (unpack, pack) = pack_roles(stages);
-    let input = image(bits);
+    let input = fp32_image(bits);
     harness::survives(|dev| {
         harness::run(
             dev,

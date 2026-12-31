@@ -7,12 +7,10 @@
 //! Flex's own error, under one ulp (`2^-23` relative). Special values exactly;
 //! denormal results flush to zero.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::sfpu::ops::{kind_sfpu, reference, EXP_BOUND, LOG_BOUND};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::values_of;
+use tt_tests::compare::{flex, values_of};
 
 fn operands(seed: u64, n: usize) -> Vec<f32> {
     let specials = [
@@ -44,10 +42,6 @@ fn operands(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 /// `got` within `rel` of `want`, relative; a NaN by class; an infinity, a zero

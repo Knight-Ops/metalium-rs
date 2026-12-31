@@ -42,13 +42,8 @@ use tt_kernels::session::{Session, TileChoice};
 #[cfg(feature = "silicon")]
 use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::with_session;
+use tt_tests::data::coarse_floats;
 use tt_tests::harness::BUDGET;
-
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0)
-        .collect()
-}
 
 /// `[64, k] @ [k, 96]`, each unit reading its own strips.
 fn product<T: tt_device::Transport>(s: &mut Session<T>, k: usize) {
@@ -56,8 +51,8 @@ fn product<T: tt_device::Transport>(s: &mut Session<T>, k: usize) {
 }
 
 fn product_at<T: tt_device::Transport>(s: &mut Session<T>, k: usize, fidelity: Fidelity) {
-    let a = s.upload(&values(64 * k, 3), 64, k).unwrap();
-    let b = s.upload(&values(k * 96, 4), k, 96).unwrap();
+    let a = s.upload(&coarse_floats(64 * k, 3), 64, k).unwrap();
+    let b = s.upload(&coarse_floats(k * 96, 4), k, 96).unwrap();
     let out = s
         .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 40)
         .unwrap();
@@ -293,7 +288,7 @@ fn known_answers_on_a_card() {
         // Started units first: the log is armed through each unit's mover, and only a started
         // unit has one. A copy of 128 tiles starts every unit the copies below spread over.
         product(s, 64);
-        let warm = s.upload(&values(256 * 512, 5), 256, 512).unwrap();
+        let warm = s.upload(&coarse_floats(256 * 512, 5), 256, 512).unwrap();
         let out = s.copy(&warm).unwrap();
         s.sync().unwrap();
         s.free(warm).unwrap();
@@ -316,7 +311,7 @@ fn known_answers_on_a_card() {
             }
         };
         let uploaded = |s: &mut Session<_>, cols: usize| {
-            let t = s.upload(&values(256 * cols, 5), 256, cols).unwrap();
+            let t = s.upload(&coarse_floats(256 * cols, 5), 256, cols).unwrap();
             s.sync().unwrap();
             t
         };
@@ -330,7 +325,7 @@ fn known_answers_on_a_card() {
         for cols in [256, 512] {
             let tiles = 8 * cols as u64 / 32;
             let c = counted(s, &noc, |s| {
-                let t = s.upload(&values(256 * cols, 5), 256, cols).unwrap();
+                let t = s.upload(&coarse_floats(256 * cols, 5), 256, cols).unwrap();
                 s.sync().unwrap();
                 s.free(t).unwrap();
             });
@@ -428,7 +423,7 @@ fn counted_copy<T: tt_device::Transport>(
         ..ProfileOptions::default()
     };
     s.profile_mode(Some(options)).unwrap();
-    let t = s.upload(&values(256 * 512, 5), 256, 512).unwrap();
+    let t = s.upload(&coarse_floats(256 * 512, 5), 256, 512).unwrap();
     s.sync().unwrap();
     s.begin_trace().unwrap();
     let out = s.copy(&t).unwrap();
@@ -499,7 +494,7 @@ fn every_unit_started_during_a_profile_is_sampled() {
         s.profile_mode(Some(options)).unwrap();
         let cols = 512;
         let tiles = 8 * cols / 32;
-        let t = s.upload(&values(256 * cols, 5), 256, cols).unwrap();
+        let t = s.upload(&coarse_floats(256 * cols, 5), 256, cols).unwrap();
         s.sync().unwrap();
         s.begin_trace().unwrap();
         let out = s.copy(&t).unwrap();

@@ -35,7 +35,7 @@
 #![cfg(not(feature = "silicon"))]
 
 use burn::tensor::module::attention;
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::Tensor;
 use burn_tensor::ops::AttentionModuleOptions;
 use burn_tt::storage::{StorageBackend, StorageFormat, TensorStorageExt};
 use tt_kernels::kind;
@@ -46,7 +46,8 @@ use tt_kernels::tensor::{self, DramTensor, Eltwise};
 use tt_kernels::trace::OpRecord;
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
-use tt_tests::data::unit_floats;
+use tt_tests::data::fractions;
+use tt_tests::handover::Handover;
 
 const K: usize = 2304;
 
@@ -474,53 +475,6 @@ fn device_config() -> tt_tests::burn_device::Config {
     }
 }
 
-/// A file the forked children write and the test reads, named by the test's own process.
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step313_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, rows: &[Vec<u32>]) {
-    let bytes: Vec<u8> = rows
-        .iter()
-        .flat_map(|r| {
-            (r.len() as u32)
-                .to_le_bytes()
-                .into_iter()
-                .chain(r.iter().flat_map(|w| w.to_le_bytes()))
-        })
-        .collect();
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<Vec<u32>> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    let words: Vec<u32> = b
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let mut rows = Vec::new();
-    let mut at = 0;
-    while at < words.len() {
-        let n = words[at] as usize;
-        rows.push(words[at + 1..at + 1 + n].to_vec());
-        at += 1 + n;
-    }
-    rows
-}
-
-fn param<B: burn::tensor::backend::Backend, const D: usize>(
-    seed: u64,
-    shape: [usize; D],
-    d: &B::Device,
-) -> Tensor<B, D> {
-    let n = shape.iter().product();
-    Tensor::from_data(TensorData::new(unit_floats(seed, n), shape), d)
-}
-
 const H: usize = 1024;
 
 /// A toy of Inkling's residual mix, messages and gate at `H`: the parameters, the projections
@@ -543,15 +497,17 @@ impl<B: StorageBackend> Block<B> {
     fn new(d: &B::Device) -> Self {
         let stored = |t: Tensor<B, 2>| t.with_storage(StorageFormat::Bfp8);
         Block {
-            scales: (0..2).map(|j| param(100 + j, [H], d)).collect(),
-            bias: param(102, [H], d),
+            scales: (0..2).map(|j| fractions(100 + j, [H], d)).collect(),
+            bias: fractions(102, [H], d),
             ones: Tensor::ones([H], d),
-            query: param(110, [1, H], d),
-            queries: param(111, [3, H], d),
-            msg: (0..3).map(|j| stored(param(120 + j, [H, H], d))).collect(),
-            down: stored(param(130, [2 * H, 32], d)),
-            forget: stored(param(131, [32, H], d)),
-            gain: stored(param(132, [32, H], d)),
+            query: fractions(110, [1, H], d),
+            queries: fractions(111, [3, H], d),
+            msg: (0..3)
+                .map(|j| stored(fractions(120 + j, [H, H], d)))
+                .collect(),
+            down: stored(fractions(130, [2 * H, 32], d)),
+            forget: stored(fractions(131, [32, H], d)),
+            gain: stored(fractions(132, [32, H], d)),
         }
     }
 
@@ -605,11 +561,11 @@ impl<B: StorageBackend> Attn<B> {
     fn new(d: &B::Device) -> Self {
         let stored = |t: Tensor<B, 2>| t.with_storage(StorageFormat::Bfp8);
         Attn {
-            bias: param(144, [H], d),
-            wq: stored(param(140, [H, HEADS * HD], d)),
-            keys: param(141, [1, HEADS, LEN, HD], d),
-            values: param(142, [1, HEADS, LEN, HD], d),
-            o_proj: stored(param(143, [HEADS * HD, H], d)),
+            bias: fractions(144, [H], d),
+            wq: stored(fractions(140, [H, HEADS * HD], d)),
+            keys: fractions(141, [1, HEADS, LEN, HD], d),
+            values: fractions(142, [1, HEADS, LEN, HD], d),
+            o_proj: stored(fractions(143, [HEADS * HD, H], d)),
         }
     }
 
@@ -676,7 +632,7 @@ fn count(entries: &[(String, String)], what: &str) -> usize {
 
 fn model_traced(model: &str, d: &burn_tt::TtDevice) -> (Vec<u32>, Vec<(String, String)>) {
     type B = burn_tt::Tt;
-    let x = param::<B, 3>(150, [1, 1, H], d);
+    let x = fractions::<B, 3>(150, [1, 1, H], d);
     // Each run eagerly first: the parameters resident before the capture, as a loaded model's.
     match model {
         "inkling" => {
@@ -694,7 +650,7 @@ fn model_traced(model: &str, d: &burn_tt::TtDevice) -> (Vec<u32>, Vec<(String, S
 
 fn model_eager(model: &str, d: &burn_tt::TtDevice) -> Vec<u32> {
     type B = burn_tt::TtBackend;
-    let x = param::<B, 3>(150, [1, 1, H], d);
+    let x = fractions::<B, 3>(150, [1, 1, H], d);
     match model {
         "inkling" => eager_bits(Block::<B>::new(d).forward(x)),
         _ => eager_bits(Attn::<B>::new(d).forward(x)),
@@ -704,7 +660,7 @@ fn model_eager(model: &str, d: &burn_tt::TtDevice) -> Vec<u32> {
 /// The models' claim: bit for bit, fewer entries and packed rows, the counts printed.
 #[test]
 fn toy_inkling_and_attention_output_trace_fewer_packs() {
-    let _ = saved("");
+    let old_file = Handover::new();
     for model in ["inkling", "1.7B attention output"] {
         // The old path, in a process of its own.
         tt_tests::burn_device::with_device(device_config(), |d| {
@@ -713,19 +669,16 @@ fn toy_inkling_and_attention_output_trace_fewer_packs() {
             for (l, w) in &entries {
                 println!("  old {l:48} {w}");
             }
-            save(
-                "old",
-                &[
-                    got,
-                    vec![
-                        entries.len() as u32,
-                        count(&entries, "[pack_row]") as u32,
-                        count(&entries, "native repack") as u32,
-                    ],
+            old_file.save(&[
+                got,
+                vec![
+                    entries.len() as u32,
+                    count(&entries, "[pack_row]") as u32,
+                    count(&entries, "native repack") as u32,
                 ],
-            );
+            ]);
         });
-        let old = load("old");
+        let old = old_file.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             let want = model_eager(model, &d);
             assert!(want.iter().any(|&w| w != 0), "{model}: a result");

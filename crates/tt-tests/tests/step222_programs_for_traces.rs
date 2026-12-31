@@ -28,12 +28,12 @@ use tt_isa::l1::PROGRAMS;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::with_session;
 use tt_tests::compare::bits;
 use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
+use tt_tests::ops::op;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     floats_in(seed, n, -2.0..2.0)
@@ -44,14 +44,6 @@ const N: usize = 512;
 const EPS: f32 = 1e-5;
 const POISON: u8 = 0xC3;
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
 
 fn fill<T: tt_device::Transport>(s: &mut Session<T>, tiles: &[NocCoord<Noc0>], bytes: &[u8]) {
     let d = s.device();

@@ -25,25 +25,10 @@ use burn_tt::distributed::{all_reduce, all_reduce_with, HostStaged, ReduceOp, Tr
 use burn_tt::{TtBackend, TtDevice, TtError, TtTensor};
 use tt_tests::burn_device::{with_devices, Config};
 use tt_tests::compare::bits;
+use tt_tests::data::normals;
 
-/// `n` ordinary normals, both signs, magnitudes 1e-3 to ~30, from a fixed generator.
-fn normals(n: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let u = (s >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
-            let mag = 1e-3 * 30_000f32.powf(u);
-            if (s >> 20) & 1 == 1 {
-                -mag
-            } else {
-                mag
-            }
-        })
-        .collect()
-}
+mod dp_support;
+use dp_support::host_fold;
 
 /// `values` of `shape`, resident on `device`.
 fn part(values: &[f32], shape: &[usize], device: &TtDevice) -> TtTensor {
@@ -72,19 +57,6 @@ fn read(t: TtTensor) -> Vec<f32> {
 }
 
 /// The oracle: the host's IEEE fold, left to right in rank order.
-fn host_fold(parts: &[Vec<f32>], op: ReduceOp) -> Vec<f32> {
-    let scale = 1.0f32 / parts.len() as f32;
-    (0..parts[0].len())
-        .map(|i| {
-            let s = parts[1..].iter().fold(parts[0][i], |acc, p| acc + p[i]);
-            match op {
-                ReduceOp::Sum => s,
-                ReduceOp::Mean => s * scale,
-            }
-        })
-        .collect()
-}
-
 /// `got` equals `want` bit for bit, but any NaN equals any NaN (payloads are not part of the
 /// contract).
 fn same(got: &[f32], want: &[f32]) -> bool {

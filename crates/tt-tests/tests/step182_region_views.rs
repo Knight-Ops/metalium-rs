@@ -26,54 +26,10 @@
 use burn::tensor::{Bool, Slice};
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
-use burn_tt::{device_time, tensor_traffic, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use burn_tt::{tensor_traffic, TtBackend};
+use tt_tests::burn_device::{assert_native_model, jobs_run, on_card, with_device, Config};
 use tt_tests::compare::bits;
-use tt_tests::data::small_integers;
-
-/// `n` datums of raw F32 bits: every fifth one a value a copy must not touch.
-fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
-    const SPECIAL: [u32; 8] = [
-        0x8000_0000, // -0.0
-        0x0000_0001, // the least subnormal
-        0x7fc1_2345, // a quiet NaN with a payload
-        0xff81_0000, // a negative signalling NaN
-        0x7f80_0000, // +inf
-        0xff80_0000, // -inf
-        0x7f7f_ffff, // f32::MAX
-        0x007f_ffff, // the greatest subnormal
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            f32::from_bits(if i % 5 == 0 {
-                SPECIAL[(i / 5) % SPECIAL.len()]
-            } else {
-                (s >> 32) as u32
-            })
-        })
-        .collect()
-}
-
-/// `x` made resident on the card as it is: no arithmetic.
-fn on_card<const D: usize>(x: Tensor<TtBackend, D>) -> Tensor<TtBackend, D> {
-    let TensorPrimitive::Float(p) = x.clone().into_primitive() else {
-        unreachable!()
-    };
-    p.ensure_resident();
-    x
-}
-
-/// How many times the server ran a kind of job in this process so far.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
-}
+use tt_tests::data::{raw_floats, small_integers};
 
 /// The attachment's first op asks its engine once whether it keeps tensors on the device (a server
 /// round trip): ask before counting jobs.
@@ -96,7 +52,7 @@ fn check_slice<const D: usize>(
     region: &[(usize, usize, isize)],
     seed: u64,
 ) {
-    let data = TensorData::new(raw_bits(seed, shape.iter().product()), shape);
+    let data = TensorData::new(raw_floats(seed, shape.iter().product()), shape);
     let s = slices(region);
     let want: Vec<f32> = Tensor::<Flex, D>::from_data(data.clone(), &FlexDevice)
         .slice(&s)
@@ -217,7 +173,7 @@ fn every_consumer_reads_a_view_correctly() {
 #[test]
 fn a_ragged_column_block_is_copied_by_tiles() {
     with_device(Config::default(), |d| {
-        let data = raw_bits(21, 197 * 576);
+        let data = raw_floats(21, 197 * 576);
         let f =
             Tensor::<Flex, 2>::from_data(TensorData::new(data.clone(), [197, 576]), &FlexDevice);
         let t = on_card(Tensor::<TtBackend, 2>::from_data(
@@ -227,20 +183,27 @@ fn a_ragged_column_block_is_copied_by_tiles() {
         let region = slices(&[(0, 197, 1), (192, 384, 1)]);
         let want: Vec<f32> = f.slice(&region).into_data().to_vec().unwrap();
         let view = t.slice(&region);
-        let (blocks, repacks) = (ran("copy_blocks"), ran("repack") + ran("repack_many"));
+        let (blocks, repacks) = (
+            jobs_run("copy_blocks"),
+            jobs_run("repack") + jobs_run("repack_many"),
+        );
         let TensorPrimitive::Float(p) = view.clone().into_primitive() else {
             unreachable!()
         };
         p.ensure_resident();
-        assert_eq!(ran("copy_blocks") - blocks, 1, "one tile copy");
-        assert_eq!(ran("repack") + ran("repack_many") - repacks, 0, "no repack");
+        assert_eq!(jobs_run("copy_blocks") - blocks, 1, "one tile copy");
+        assert_eq!(
+            jobs_run("repack") + jobs_run("repack_many") - repacks,
+            0,
+            "no repack"
+        );
         let got: Vec<f32> = view.into_data().to_vec().unwrap();
         assert_eq!(bits(&got), bits(&want));
 
         // Rows 0..197 of a 300-row buffer (rank 3, so a slice view, not a row view of tile rows):
         // the last tile row is ragged where the source is not, so no tile copy can take it; it is
         // repacked, and still exact.
-        let data = raw_bits(22, 300 * 64);
+        let data = raw_floats(22, 300 * 64);
         let f =
             Tensor::<Flex, 3>::from_data(TensorData::new(data.clone(), [1, 300, 64]), &FlexDevice);
         let t = on_card(Tensor::<TtBackend, 3>::from_data(
@@ -250,17 +213,17 @@ fn a_ragged_column_block_is_copied_by_tiles() {
         let region = slices(&[(0, 1, 1), (0, 197, 1), (0, 64, 1)]);
         let want: Vec<f32> = f.slice(&region).into_data().to_vec().unwrap();
         let view = t.slice(&region);
-        let (blocks, repacks) = (ran("copy_blocks"), ran("repack"));
+        let (blocks, repacks) = (jobs_run("copy_blocks"), jobs_run("repack"));
         let TensorPrimitive::Float(p) = view.clone().into_primitive() else {
             unreachable!()
         };
         p.ensure_resident();
         assert_eq!(
-            ran("copy_blocks") - blocks,
+            jobs_run("copy_blocks") - blocks,
             0,
             "no tile copy inside the source"
         );
-        assert_eq!(ran("repack") - repacks, 1, "a repack instead");
+        assert_eq!(jobs_run("repack") - repacks, 1, "a repack instead");
         let got: Vec<f32> = view.into_data().to_vec().unwrap();
         assert_eq!(bits(&got), bits(&want));
     });
@@ -353,7 +316,7 @@ fn int_bool_and_half_precision_slices_are_views() {
                 .unwrap();
         assert_eq!(got, want, "Bool");
         for dtype in [DType::BF16, DType::F16] {
-            let bits16: Vec<u16> = raw_bits(31, 3 * 9 * 70)
+            let bits16: Vec<u16> = raw_floats(31, 3 * 9 * 70)
                 .iter()
                 .map(|x| (x.to_bits() >> 16) as u16)
                 .collect();

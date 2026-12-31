@@ -35,10 +35,12 @@ use tt_kernels::session::{self as session, RowStatProbe, Session};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{self, DramTensor, Elem, Eltwise, Pad};
+use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::first_differing;
+use tt_tests::data::{row_of_class, scales_of_every_class};
+use tt_tests::ops::{download_words, leave_nan, op};
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, f);
@@ -46,91 +48,16 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
 
 const EPS: f32 = 1e-6;
 
-/// A row of `cols` values of one of eight patterns: ordinary values (0, 6, 7 at three scales),
-/// an all-zero row of both signs (1), a NaN among ordinary values (2), both infinities (3),
-/// subnormals and signed zeros (4), and values whose squares overflow (5).
-fn row(pattern: usize, cols: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..cols)
-        .map(|c| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u = (s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
-            match pattern % 8 {
-                1 => {
-                    if c % 2 == 0 {
-                        0.0
-                    } else {
-                        -0.0
-                    }
-                }
-                2 if c == cols / 3 => f32::from_bits(0x7fc1_2345),
-                3 if c == 1 => f32::INFINITY,
-                3 if c == cols - 1 => f32::NEG_INFINITY,
-                4 => match c % 4 {
-                    0 => f32::from_bits(0x0000_0042),
-                    1 => -f32::from_bits(0x0070_0000),
-                    2 => -0.0,
-                    _ => u * 1e-3,
-                },
-                5 => u.signum() * 3.0e38,
-                6 => u * 1.0e-30,
-                7 => u * 4.0e3,
-                _ => u * 2.0,
-            }
-        })
-        .collect()
-}
-
 /// `[rows, cols]` of [`row`]s, row `r` of pattern `first + r`, and row 0's second group (from
 /// `group` columns) all zeros: a zero group beside groups that are not.
 fn matrix(rows: usize, cols: usize, group: usize, first: usize, seed: u64) -> Vec<f32> {
     let mut v: Vec<f32> = (0..rows)
-        .flat_map(|r| row(first + r, cols, seed + r as u64))
+        .flat_map(|r| row_of_class(first + r, cols, seed + r as u64))
         .collect();
     if cols >= 2 * group {
         v[group..2 * group].iter_mut().for_each(|x| *x = 0.0);
     }
     v
-}
-
-/// A scale of every class: ordinary values near one, signed zeros, a subnormal, both
-/// infinities and a NaN.
-fn gamma_values(cols: usize, seed: u64) -> Vec<f32> {
-    let mut g = row(0, cols, seed);
-    for (i, v) in g.iter_mut().enumerate() {
-        *v = match i % 23 {
-            3 => -0.0,
-            5 => 0.0,
-            7 => f32::from_bits(0x0000_0101),
-            11 => f32::INFINITY,
-            13 => f32::NAN,
-            17 => f32::NEG_INFINITY,
-            _ => 1.0 + *v * 0.25,
-        };
-    }
-    g
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
-
-/// Ops over `[32, cols]` of NaN on the units the next op runs on: their slots and `Dst` rows
-/// hold NaN when it starts.
-fn prime<T: tt_device::Transport>(s: &mut Session<T>, cols: usize) {
-    let nan = s.upload(&vec![f32::NAN; 32 * cols], 32, cols).unwrap();
-    let col = s.upload(&[f32::NAN; 32], 32, 1).unwrap();
-    let a = s.eltwise(op(kind::ADD), &nan, Some(&nan)).unwrap();
-    let b = s.eltwise(op(kind_sfpu::DIV), &nan, Some(&col)).unwrap();
-    for t in [nan, col, a, b] {
-        s.free(t).unwrap();
-    }
 }
 
 /// Columns `[first, first + n)` of a row-major `[rows, cols]`.
@@ -151,7 +78,7 @@ fn group_composed<T: tt_device::Transport>(
     out: Elem,
 ) -> Vec<u32> {
     let xg = s.upload(x, rows, group).unwrap();
-    prime(s, group);
+    leave_nan(s, group);
     let stat = s.rms(&xg, EPS).unwrap();
     let last = if gamma.is_some() { None } else { Some(out) };
     let q = s
@@ -170,7 +97,7 @@ fn group_composed<T: tt_device::Transport>(
         }
         None => q,
     };
-    let b = bits(s, &y);
+    let b = download_words(s, &y);
     for t in [xg, y] {
         s.free(t).unwrap();
     }
@@ -209,32 +136,6 @@ fn bf16_out() -> Out {
     }
 }
 
-/// A result's datums as 32-bit patterns: FP32 slots as they are; a BF16 result in BF16 slots
-/// (silicon's `Out::Bf16`) by its own transfer, each pattern widened exactly (`<< 16`).
-fn bits<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<u32> {
-    match s.download_bits(t) {
-        Ok(v) => v,
-        Err(_) => {
-            let packed = t.as_bf16().expect("a result in BF16 slots");
-            let v = s.download_bf16(&packed).unwrap();
-            v.into_iter().map(|h| u32::from(h) << 16).collect()
-        }
-    }
-}
-
-fn first_differing(got: &[u32], want: &[u32], cols: usize) -> Option<String> {
-    let i = got.iter().zip(want).position(|(a, b)| a != b)?;
-    let n = got.iter().zip(want).filter(|(a, b)| a != b).count();
-    Some(format!(
-        "{n} of {} differ; first ({}, {}): {:#010x} for {:#010x}",
-        got.len(),
-        i / cols,
-        i % cols,
-        got[i],
-        want[i]
-    ))
-}
-
 /// The grouped op on `x`: its result, and the ownership regions it took.
 fn grouped<T: tt_device::Transport>(
     s: &mut Session<T>,
@@ -260,7 +161,7 @@ fn check<T: tt_device::Transport>(
     let what = format!("[{rows}, {cols}] in groups of {group}, gamma {scaled}, {out:?}");
     let seed = (rows * 1000 + cols + group) as u64;
     let xv = matrix(rows, cols, group, rows % 8, seed);
-    let gv = gamma_values(cols, seed);
+    let gv = scales_of_every_class(cols, seed);
     let x = s.upload(&xv, rows, cols).unwrap();
     let gamma = scaled.then(|| s.upload(&gv, 1, cols).unwrap());
     let bf16 = out == Elem::BF16;
@@ -272,12 +173,12 @@ fn check<T: tt_device::Transport>(
     // The composition's regions, its primes' ops left out (two ops a group, each a region a job
     // at most of one tile row of NaN).
     let apart = s.dataflow_stats().regions - before;
-    prime(s, cols);
+    leave_nan(s, cols);
     let (y, regions) = grouped(s, &x, gamma.as_ref(), group, out);
     if bf16 {
         tensor::probe_bf16_result(Out::Bf16);
     }
-    let got = bits(s, &y);
+    let got = download_words(s, &y);
     if let Some(d) = first_differing(&got, &want, cols) {
         panic!("{what}: the grouped op against the composition: {d}");
     }
@@ -387,10 +288,10 @@ fn the_grouped_norm_is_within_its_derived_bound_of_the_host() {
     with_session(|s| {
         for (rows, cols, group) in [(17usize, 256usize, 64usize), (33, 8192, 2048)] {
             let xv = matrix(rows, cols, group, 0, 77);
-            let gv = gamma_values(cols, 78);
+            let gv = scales_of_every_class(cols, 78);
             let x = s.upload(&xv, rows, cols).unwrap();
             let g = s.upload(&gv, 1, cols).unwrap();
-            prime(s, cols);
+            leave_nan(s, cols);
             let (y, _) = grouped(s, &x, Some(&g), group, Elem::F32);
             let got: Vec<f32> = s
                 .download_bits(&y)
@@ -479,9 +380,9 @@ fn a_ragged_grouped_norm_feeds_its_reductions_as_the_composition() {
         let b = s
             .upload(&matrix(rows, cols, group, 7, 4), rows, cols)
             .unwrap();
-        let gv = gamma_values(cols, 5);
+        let gv = scales_of_every_class(cols, 5);
         let g = s.upload(&gv, 1, cols).unwrap();
-        prime(s, cols);
+        leave_nan(s, cols);
         let x = s.eltwise(op(kind::ADD), &a, Some(&b)).unwrap();
         assert_eq!(x.pad(), Pad::Undefined, "the producer's claim");
         let xv: Vec<f32> = s
@@ -490,7 +391,7 @@ fn a_ragged_grouped_norm_feeds_its_reductions_as_the_composition() {
             .into_iter()
             .map(f32::from_bits)
             .collect();
-        prime(s, cols);
+        leave_nan(s, cols);
         let (y, _) = grouped(s, &x, Some(&g), group, Elem::F32);
         assert_eq!(y.pad(), Pad::Undefined, "the grouped norm's claim");
         let want = composed(s, &xv, Some(&gv), rows, cols, group, Elem::F32);
@@ -529,7 +430,7 @@ fn a_wrong_group_statistic_or_a_missing_scale_differs() {
     with_session(|s| {
         for (rows, cols, group) in [(8usize, 256usize, 64usize), (40, 384, 128)] {
             let xv = matrix(rows, cols, group, 0, 9);
-            let gv = gamma_values(cols, 10);
+            let gv = scales_of_every_class(cols, 10);
             let x = s.upload(&xv, rows, cols).unwrap();
             let g = s.upload(&gv, 1, cols).unwrap();
             let want = composed(s, &xv, Some(&gv), rows, cols, group, Elem::F32);
@@ -538,7 +439,7 @@ fn a_wrong_group_statistic_or_a_missing_scale_differs() {
                 RowStatProbe::FirstRows,
                 RowStatProbe::SkipGamma,
             ] {
-                prime(s, cols);
+                leave_nan(s, cols);
                 session::probe_row_stat_apply(probe);
                 let (y, _) = grouped(s, &x, Some(&g), group, Elem::F32);
                 session::probe_row_stat_apply(RowStatProbe::Off);
@@ -558,7 +459,7 @@ fn a_wrong_group_statistic_or_a_missing_scale_differs() {
                 }
                 s.free(y).unwrap();
             }
-            prime(s, cols);
+            leave_nan(s, cols);
             let whole = s.rms_norm_as(&x, Some(&g), EPS, Elem::F32).unwrap();
             let got = s.download_bits(&whole).unwrap();
             assert!(

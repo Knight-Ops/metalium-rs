@@ -299,18 +299,9 @@ fn shapes_the_select_does_not_take_are_refused_by_name() {
 // Burn: `select` and `embedding` on the card.
 
 use burn::tensor::{module, Bool, Int, Tensor, TensorData, TensorPrimitive};
-use burn_tt::{device_time, tensor_traffic, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use burn_tt::{tensor_traffic, TtBackend};
+use tt_tests::burn_device::{assert_native_model, jobs_run, with_device, Config};
 use tt_tests::data::raw_words;
-
-/// How many times the server ran a kind of op in this process so far
-/// (`burn_tt::device_time`): each gate's fork is its own process.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
-}
 
 fn floats_of(bits: &[u32]) -> Vec<f32> {
     bits.iter().copied().map(f32::from_bits).collect()
@@ -337,9 +328,9 @@ fn select_takes_the_row_select_and_is_the_host_s_indexing() {
             )
             .add_scalar(0);
             let (selected, rows_before, gathers_before) = (
-                ran("select_rows"),
-                ran("select_rows"),
-                ran("gather_indexed"),
+                jobs_run("select_rows"),
+                jobs_run("select_rows"),
+                jobs_run("gather_indexed"),
             );
             let _ = selected;
             let before = tensor_traffic();
@@ -347,12 +338,12 @@ fn select_takes_the_row_select_and_is_the_host_s_indexing() {
             assert_native_model(&report);
             assert_eq!(tensor_traffic().downloads, before.downloads);
             assert_eq!(
-                ran("select_rows"),
+                jobs_run("select_rows"),
                 rows_before + 1,
                 "the row select ran once"
             );
             assert_eq!(
-                ran("gather_indexed"),
+                jobs_run("gather_indexed"),
                 gathers_before,
                 "and the staged gather did not"
             );
@@ -381,10 +372,10 @@ fn select_takes_the_row_select_and_is_the_host_s_indexing() {
         let ids2: Vec<i32> = (0..6).map(|i| [49, 0, 7, 7, 31, 32][i]).collect();
         let ids = Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(ids2.clone(), [2, 3]), &d)
             .add_scalar(0);
-        let rows_before = ran("select_rows");
+        let rows_before = jobs_run("select_rows");
         let out = module::embedding(table, ids);
         assert_eq!(out.dims(), [2, 3, 12]);
-        assert_eq!(ran("select_rows"), rows_before + 1);
+        assert_eq!(jobs_run("select_rows"), rows_before + 1);
         let want = expected(
             &bits,
             12,
@@ -431,15 +422,15 @@ fn a_bf16_embedding_moves_its_rows_without_a_cast() {
         let casts = || {
             ["cast_float", "cast_f16", "cast_bfp", "cast_bf16_storage"]
                 .iter()
-                .map(|k| ran(k))
+                .map(|k| jobs_run(k))
                 .sum::<u64>()
         };
-        let (rows_before, casts_before) = (ran("select_rows"), casts());
+        let (rows_before, casts_before) = (jobs_run("select_rows"), casts());
         let out = module::embedding(table, ids);
         assert_eq!(out.dims(), [2, 4, cols]);
         assert_eq!(out.dtype(), burn::tensor::DType::BF16);
         assert_eq!(
-            ran("select_rows"),
+            jobs_run("select_rows"),
             rows_before + 1,
             "the row select ran once"
         );
@@ -524,7 +515,7 @@ fn integer_and_boolean_tables_select_through_burn() {
             &d,
         )
         .add_scalar(0);
-        let rows_before = ran("select_rows");
+        let rows_before = jobs_run("select_rows");
         let got = table
             .select(0, ids.clone())
             .into_data()
@@ -541,7 +532,7 @@ fn integer_and_boolean_tables_select_through_burn() {
             .flat_map(|&r| flags[r as usize * cols..(r as usize + 1) * cols].to_vec())
             .collect();
         assert_eq!(got, want);
-        assert_eq!(ran("select_rows"), rows_before + 2);
+        assert_eq!(jobs_run("select_rows"), rows_before + 2);
     });
 }
 
@@ -564,7 +555,7 @@ fn a_trace_replays_a_row_select_with_the_indices_it_finds() {
             let TensorPrimitive::Float(input) = x.clone().into_primitive() else {
                 unreachable!()
             };
-            let rows_before = ran("select_rows");
+            let rows_before = jobs_run("select_rows");
             let (trace, first) = burn_tt::Trace::capture(&input, || {
                 let row = x.clone().argmax(1).reshape([1]);
                 let out = w.clone().select(0, row);
@@ -575,7 +566,7 @@ fn a_trace_replays_a_row_select_with_the_indices_it_finds() {
             })
             .unwrap();
             assert_eq!(
-                ran("select_rows"),
+                jobs_run("select_rows"),
                 rows_before + 1,
                 "the capture ran the row select"
             );
@@ -631,7 +622,7 @@ fn a_row_select_behind_leading_ones_takes_the_row_select() {
         };
         let bits_of = |t: Vec<f32>| t.into_iter().map(f32::to_bits).collect::<Vec<_>>();
         let selects = |shape: &[usize], dim: usize, bits: &[u32]| {
-            let before = (ran("select_rows"), ran("gather_indexed"));
+            let before = (jobs_run("select_rows"), jobs_run("gather_indexed"));
             let got = match shape.len() {
                 3 => {
                     let t = Tensor::<TtBackend, 3>::from_data(
@@ -651,8 +642,8 @@ fn a_row_select_behind_leading_ones_takes_the_row_select() {
                 }
             };
             let ran_now = (
-                ran("select_rows") - before.0,
-                ran("gather_indexed") - before.1,
+                jobs_run("select_rows") - before.0,
+                jobs_run("gather_indexed") - before.1,
             );
             (bits_of(got), ran_now)
         };

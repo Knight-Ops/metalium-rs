@@ -17,31 +17,9 @@
 //! capture counted. Held to the host's products on fresh operands at every replay, with ops
 //! after the replay that read its results on other units.
 
-use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::Session;
-use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::with_tiles;
-use tt_tests::data::zeros_and_ones;
-use tt_tests::harness::BUDGET;
-
-fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = 0.0f64;
-            for kk in 0..k {
-                acc += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
-            }
-            c[i * n + j] = acc as f32;
-        }
-    }
-    c
-}
-
-fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-        .unwrap()
-}
+use tt_tests::data::{host_matmul, zeros_and_ones};
+use tt_tests::ops::matmul;
 
 #[test]
 fn a_unit_that_sat_an_op_out_waits_for_it_before_reading_its_output() {
@@ -64,9 +42,9 @@ fn a_unit_that_sat_an_op_out_waits_for_it_before_reading_its_output() {
             s.sync().unwrap();
 
             let before = s.lists_per_tile();
-            let slow = mm(s, &x, &w);
+            let slow = matmul(s, &x, &w);
             let after_slow = s.lists_per_tile();
-            let out = mm(s, &z, &slow);
+            let out = matmul(s, &z, &slow);
             let after_both = s.lists_per_tile();
 
             // The case is only a test if the slow op ran on one unit and the reader on all.
@@ -131,10 +109,10 @@ fn a_captured_op_s_barrier_counts_the_units_it_ran_on() {
         s.begin_trace().unwrap();
         // Unit 0 alone, then all four reading it, then unit 0 alone again reading what all four
         // wrote (one output tile), then all four again reading that: units 1-3 sit out two ops.
-        let slow = mm(s, &x, &w);
-        let out = mm(s, &z, &slow);
-        let again = mm(s, &q, &out);
-        let wide = mm(s, &z, &again);
+        let slow = matmul(s, &x, &w);
+        let out = matmul(s, &z, &slow);
+        let again = matmul(s, &q, &out);
+        let wide = matmul(s, &z, &again);
         let trace = s.end_trace().unwrap();
         let ops = s.trace_ops(trace).unwrap().to_vec();
         let ran: Vec<usize> = ops
@@ -174,7 +152,7 @@ fn a_captured_op_s_barrier_counts_the_units_it_ran_on() {
             }
             s.replay(trace).unwrap();
             // Read the replay's result on units 1-3's side, eagerly.
-            let after = mm(s, &z, &again);
+            let after = matmul(s, &z, &again);
             let want_slow = host_matmul(&a1, &b1, m1, k1, n1);
             let want_out = host_matmul(&a2, &want_slow, m2, k2, n1);
             let want_again = host_matmul(&zeros_and_ones(m1 * m2, 4), &want_out, m1, m2, n1);
@@ -214,13 +192,13 @@ fn a_capture_that_syncs_between_its_ops_keeps_its_waits() {
         let z = s.upload(&zeros_and_ones(m2 * k2, 3), m2, k2).unwrap();
         let q = s.upload(&zeros_and_ones(m1 * m2, 4), m1, m2).unwrap();
         s.begin_trace().unwrap();
-        let slow = mm(s, &x, &w);
+        let slow = matmul(s, &x, &w);
         s.sync().unwrap();
-        let out = mm(s, &z, &slow);
+        let out = matmul(s, &z, &slow);
         s.sync().unwrap();
-        let again = mm(s, &q, &out);
+        let again = matmul(s, &q, &out);
         s.sync().unwrap();
-        let wide = mm(s, &z, &again);
+        let wide = matmul(s, &z, &again);
         let trace = s.end_trace().unwrap();
         let entries = s.trace_barrier_entries(trace).unwrap();
         assert_eq!(entries[0], Some([4, 0, 4]), "unit 0's stream");
@@ -268,15 +246,15 @@ fn a_trace_replays_with_every_unit_in_its_barriers_after_partial_ops() {
         let z = s.upload(&a2, m2, k2).unwrap();
         // A partial op before the capture leaves units 1-3 behind the counter; the capture's
         // own sync catches them up.
-        let warm = mm(s, &x, &w);
+        let warm = matmul(s, &x, &w);
         s.begin_trace().unwrap();
-        let slow = mm(s, &x, &w);
-        let out = mm(s, &z, &slow);
+        let slow = matmul(s, &x, &w);
+        let out = matmul(s, &z, &slow);
         let trace = s.end_trace().unwrap();
         // A partial op between replays leaves them behind again; the replay catches up.
         let mut extra = Vec::new();
         for _ in 0..3 {
-            extra.push(mm(s, &x, &w));
+            extra.push(matmul(s, &x, &w));
             s.replay(trace).unwrap();
         }
         let want = host_matmul(&a2, &host_matmul(&a1, &b1, m1, k1, n1), m2, k2, n1);

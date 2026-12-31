@@ -20,11 +20,11 @@
 //!   records of a capture taken before the probe (its products prefetching on units 4-7).
 
 use tt_kernels::kind;
-use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{probe_background_stream, ProbeBackground, Session, Spread};
 use tt_kernels::tensor::{probe_skip_weight_reads, DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::data::unit_floats;
+use tt_tests::ops::scaled_layers;
 
 const K: usize = 1024;
 
@@ -41,39 +41,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         s.set_batching(true).unwrap();
         f(s);
     });
-}
-
-/// `x @ w0`, a scale, `@ w1`, a relu, `@ w2`, every op on four units.
-fn forward<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    w: &[DramTensor; 3],
-    x: &DramTensor,
-) -> DramTensor {
-    let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
-            .unwrap()
-    };
-    let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
-        s.eltwise(
-            Eltwise {
-                kind,
-                scalar,
-                scalar2: 0.0,
-            },
-            a,
-            None,
-        )
-        .unwrap()
-    };
-    let h = mm(s, x, &w[0]);
-    let hs = ew(s, kind::MUL_SCALAR, 0.5, &h);
-    let g = mm(s, &hs, &w[1]);
-    let gr = ew(s, kind::RELU, 0.0, &g);
-    let y = mm(s, &gr, &w[2]);
-    for t in [h, hs, g, gr] {
-        s.free(t).unwrap();
-    }
-    y
 }
 
 /// Each unit's `(GATHER, READ_RUN)` records in trace `id` (`None` for a unit it does not use).
@@ -102,7 +69,7 @@ fn capture_and_replay<T: tt_device::Transport>(
     x: &DramTensor,
 ) -> (Vec<Option<(u32, u32)>>, Vec<f32>) {
     s.begin_trace().unwrap();
-    let y = forward(s, w, x);
+    let y = scaled_layers(s, w, x);
     let id = s.end_trace().unwrap();
     s.replay(id).unwrap();
     s.sync().unwrap();
@@ -126,7 +93,7 @@ fn the_probe_switches_skip_weights_and_stream_on_idle_units() {
         probe_skip_weight_reads(true);
         let (recs, got) = capture_and_replay(s, &w, &x);
         probe_skip_weight_reads(false);
-        let fresh = forward(s, &w, &x);
+        let fresh = scaled_layers(s, &w, &x);
         let want = s.download(&fresh).unwrap();
         s.free(fresh).unwrap();
         assert!(
@@ -183,7 +150,7 @@ fn the_probe_switches_skip_weights_and_stream_on_idle_units() {
             )
             .unwrap();
         s.set_spread(Spread::Fixed(4));
-        let y = forward(s, &w, &lead);
+        let y = scaled_layers(s, &w, &lead);
         let id = s.end_trace().unwrap();
         probe_background_stream(None);
         s.replay(id).unwrap();

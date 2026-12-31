@@ -53,11 +53,11 @@ use tt_device::Window;
 use tt_isa::dm::words::Corners;
 use tt_isa::dm::{self, op, Mover};
 use tt_isa::noc::niu::Niu;
-use tt_isa::noc::Noc0;
-use tt_kernels::dm::{DataMover, DmError, L1Writes};
+use tt_kernels::dm::{DmError, L1Writes};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
+use tt_tests::mover::start;
 
 const POISON: u8 = 0xA5;
 /// The source, in the gate tile's arena.
@@ -79,16 +79,6 @@ const LINKED: u32 = 2 * 16384 + 1040;
 
 fn window() -> std::ops::Range<u64> {
     tt_isa::l1::DATA.end - WINDOW_LEN..tt_isa::l1::DATA.end
-}
-
-fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
-    let dram = d.dram_grid(w).unwrap();
-    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    let image = match mover {
-        Mover::B => tt_firmware_images::DM_B.1,
-        _ => tt_firmware_images::DM_NC.1,
-    };
-    DataMover::start_on(d, w, t, &dram, mover, image).unwrap()
 }
 
 /// Every peer's window and the guard below it poisoned.
@@ -142,7 +132,7 @@ fn first_difference(got: &[u8], want: &[u8]) -> Option<usize> {
 fn writes_land_in_each_peers_window_on_both_nocs() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         nc.set_l1_writes(L1Writes {
             tiles: PEERS.to_vec(),
             window: window(),
@@ -194,7 +184,7 @@ fn writes_land_in_each_peers_window_on_both_nocs() {
 fn the_host_refuses_what_its_session_does_not_own() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         let to = window().start as u32;
         let e = |x: u8, y: u8, to: u32| {
             [
@@ -258,7 +248,7 @@ fn the_host_refuses_what_its_session_does_not_own() {
             .unwrap();
         nc.stop(d, &w).unwrap();
         // RISCV B writes no L1 of another tile.
-        let mut b = start(d, &w, Mover::B);
+        let mut b = start(d, &w, GATE_TILE, Mover::B);
         let r = b.run_list(d, &w, &[e(PEERS[0].0, PEERS[0].1, to)]);
         assert_eq!(refused(r, "WRITE_L1 on B"), dm::error::DIRECTION);
         b.stop(d, &w).unwrap();
@@ -332,7 +322,7 @@ fn the_tile_refuses_a_malformed_write_by_itself() {
         ];
         for (what, entry, code, mover) in bad {
             // A fresh mover each time: a refused list stops the one it was sent to.
-            let mut m = start(d, &w, mover);
+            let mut m = start(d, &w, GATE_TILE, mover);
             poison(d, &w, &PEERS);
             let n = m.enqueue_raw(d, &w, &[entry]).unwrap();
             let got = m.wait_for(d, &w, n);
@@ -366,7 +356,7 @@ fn the_tile_takes_a_write_into_the_trace_arena() {
     use tt_isa::l1::{CAPTURE_ONLY, PROGRAMS};
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         let src = pattern(4096, 0x2218);
         let gate = nc.tile();
         d.l1_write(&w, gate, u64::from(SRC), &src).unwrap();
@@ -405,7 +395,7 @@ fn rect_tiles() -> Vec<(u8, u8)> {
 fn a_multicast_lands_in_every_tile_of_its_rectangle() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         let mut ours = rect_tiles();
         ours.extend(BESIDE);
         nc.set_l1_writes(L1Writes {
@@ -539,7 +529,7 @@ fn a_multicasts_acknowledgement_wait_is_cancelled_by_the_abort_word_and_named() 
     use tt_isa::dataflow::{ABORT, ACK_WAIT, WAIT_REASON};
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         nc.set_l1_writes(L1Writes {
             tiles: rect_tiles(),
             window: window(),
@@ -662,7 +652,7 @@ fn the_tile_refuses_a_multicast_it_cannot_count_or_should_not_send() {
             ),
         ];
         for (what, entry, code, niu) in bad {
-            let mut m = start(d, &w, Mover::NC);
+            let mut m = start(d, &w, GATE_TILE, Mover::NC);
             m.set_write_noc(d, &w, niu).unwrap();
             poison(d, &w, &rect_tiles());
             let n = m.enqueue_raw(d, &w, &[entry]).unwrap();
@@ -708,7 +698,7 @@ fn poison_dst(d: &mut Dev<'_>, w: &Window) {
 fn a_read_pulls_a_peers_window() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut b = start(d, &w, Mover::B);
+        let mut b = start(d, &w, GATE_TILE, Mover::B);
         b.set_l1_writes(L1Writes {
             tiles: sources().to_vec(),
             window: window(),
@@ -760,7 +750,7 @@ fn a_read_pulls_a_peers_window() {
 fn the_host_refuses_a_read_its_session_does_not_own() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut b = start(d, &w, Mover::B);
+        let mut b = start(d, &w, GATE_TILE, Mover::B);
         let from = window().start as u32;
         let e = |x: u8, y: u8, from: u32| {
             [
@@ -810,7 +800,7 @@ fn the_host_refuses_a_read_its_session_does_not_own() {
             .unwrap();
         b.stop(d, &w).unwrap();
         // RISCV NC reads no L1 of another tile.
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         let r = nc.run_list(d, &w, &[e(PEERS[0].0, PEERS[0].1, from)]);
         assert_eq!(refused(r, "READ_L1 on NC"), dm::error::DIRECTION);
         nc.stop(d, &w).unwrap();
@@ -862,7 +852,7 @@ fn the_tile_refuses_a_malformed_read_by_itself() {
             ),
         ];
         for (what, entry, code, mover) in bad {
-            let mut m = start(d, &w, mover);
+            let mut m = start(d, &w, GATE_TILE, mover);
             poison_dst(d, &w);
             let n = m.enqueue_raw(d, &w, &[entry]).unwrap();
             let got = m.wait_for(d, &w, n);
@@ -883,7 +873,7 @@ fn the_tile_refuses_a_malformed_read_by_itself() {
 fn a_run_of_multicasts_lands_before_the_next_entry() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         let mut ours = rect_tiles();
         ours.extend(BESIDE);
         nc.set_l1_writes(L1Writes {

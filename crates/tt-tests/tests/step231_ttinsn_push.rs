@@ -15,9 +15,10 @@
 use tt_kernels::session::{fused_placements, probe_fuse_mutation, Session};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
+use tt_tests::ops::op;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -49,14 +50,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
 
 const ROWS: usize = 64;
 const COLS: usize = 96;
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
 
 /// The second operand's shape for a form: same-shape, a row (`[1, COLS]`) or a column
 /// (`[ROWS, 1]`).

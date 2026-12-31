@@ -37,21 +37,14 @@ use tt_kernels::kind;
 use tt_kernels::session::{Session, Spread, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
+use tt_kernels::tensor::{DramTensor, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_tests::backend::{try_session, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::floats_off_zero;
+use tt_tests::ops::op;
 
 const N: usize = 2048;
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
 
 fn open<R>(f: impl FnOnce(&mut Sess<'_>) -> R) -> Result<(), String> {
     open_on(TileChoice::First, f)

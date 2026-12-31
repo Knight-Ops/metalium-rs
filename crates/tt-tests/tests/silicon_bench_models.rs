@@ -32,6 +32,7 @@ use tt_models::resnet::ResNet18;
 use tt_models::vit::{VitTiny, FULL_DEPTH};
 use tt_tests::bench::{git_sha, report, Stats};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::data::argmax;
 
 const WARMUPS: usize = 2;
 const SAMPLES: usize = 9;
@@ -267,10 +268,6 @@ fn baseline(key: &str, mut forward: impl FnMut() -> Vec<f32>) -> Vec<f32> {
         Stats::of(ms),
     );
     last
-}
-
-fn argmax(v: &[f32]) -> usize {
-    (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
 }
 
 #[test]

@@ -30,19 +30,12 @@ use burn_tt::{InputPayload, OutputPayload, SharedStateTraces, TtBackend, TtDevic
 use tt_models::generate::{FixedShapeDecoder, Shapes, TracedGenerator};
 use tt_models::kv_cache::CacheLayout;
 use tt_models::llama::{Llama, LlamaCache, LlamaConfig};
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{float_primitive, with_device, Config};
 use tt_tests::compare::bits;
 
 const HEADS: usize = 4;
 const LEN: usize = 64;
 const DIM: usize = 32;
-
-fn float2(t: Tensor<TtBackend, 2>) -> TtTensor {
-    match t.into_primitive() {
-        TensorPrimitive::Float(t) => t,
-        TensorPrimitive::QFloat(_) => unreachable!(),
-    }
-}
 
 fn tensor2(t: &TtTensor) -> Tensor<TtBackend, 2> {
     Tensor::from_primitive(TensorPrimitive::Float(t.clone()))
@@ -63,7 +56,7 @@ fn payload(out: &[OutputPayload], i: usize) -> Vec<f32> {
 
 /// `[HEADS * LEN, DIM]` on the card, resident.
 fn cache(d: &TtDevice) -> TtTensor {
-    let t = float2(
+    let t = float_primitive(
         Tensor::<TtBackend, 2>::from_data(
             TensorData::new(values(1, HEADS * LEN * DIM), [HEADS * LEN, DIM]),
             d,
@@ -133,8 +126,11 @@ fn run_step(d: &TtDevice) -> (Vec<Vec<f32>>, Vec<&'static str>) {
             );
             let sum = new.clone().sum_dim(1);
             (
-                vec![float2(sum), float2(new.clone().mul_scalar(1.0))],
-                vec![float2(new)],
+                vec![
+                    float_primitive(sum),
+                    float_primitive(new.clone().mul_scalar(1.0)),
+                ],
+                vec![float_primitive(new)],
             )
         })
         .unwrap();
@@ -210,8 +206,8 @@ fn two_writes_to_one_state_chain_in_place() {
                     IndexingUpdateOp::Assign,
                 );
                 (
-                    vec![float2(twice.clone().mul_scalar(1.0))],
-                    vec![float2(twice)],
+                    vec![float_primitive(twice.clone().mul_scalar(1.0))],
+                    vec![float_primitive(twice)],
                 )
             })
             .unwrap();
@@ -264,7 +260,7 @@ fn refused(
                 IndexingUpdateOp::Assign,
             );
             let y = read(old, view, new.clone());
-            (vec![float2(y)], vec![float2(new)])
+            (vec![float_primitive(y)], vec![float_primitive(new)])
         })
     }));
     let message = match caught {
@@ -335,7 +331,7 @@ fn a_transpose_kept_from_before_the_capture_is_not_read() {
                     IndexingUpdateOp::Assign,
                 );
                 let y = xc.clone().matmul(new.clone().transpose());
-                (vec![float2(y)], vec![float2(new)])
+                (vec![float_primitive(y)], vec![float_primitive(new)])
             })
             .unwrap();
         // The same product on the card over the host's written cache, uploaded afresh.

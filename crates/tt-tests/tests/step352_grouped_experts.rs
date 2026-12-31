@@ -35,6 +35,7 @@ use tt_models::moe::probe::{
 use tt_models::moe::{routed_experts, DenseExperts, ExpertLayout, Routing};
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
+use tt_tests::handover::Handover;
 use tt_ttsim::fork_scope;
 
 const EXPERTS: usize = 8;
@@ -222,28 +223,6 @@ fn device_config() -> tt_tests::burn_device::Config {
     }
 }
 
-/// A file the forked children hand results back through, named by the parent's process (the
-/// first call, made in the parent, fixes it).
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step352_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, v: &[u32]) {
-    let bytes: Vec<u8> = v.iter().flat_map(|w| w.to_le_bytes()).collect();
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<u32> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    b.chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
-
 #[test]
 fn on_one_card_the_grouped_layer_is_each_picks_routed_layer_added_in_order() {
     tt_tests::burn_device::with_device(device_config(), |d| {
@@ -341,17 +320,17 @@ fn one_zero_block_past_the_experts_changes_no_bit() {
 
 #[test]
 fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
-    let _ = saved("");
+    let one_card = Handover::new();
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
         // Every page read: the two cards skip their unused pages (`docs/guide/mixture-of-experts.md`),
         // and must give these bits.
         set_unused_pages(UnusedPages::Read);
-        save("one_card", &bits(&grouped::<B>(&e, true, &d)));
+        one_card.save_row(&bits(&grouped::<B>(&e, true, &d)));
         set_unused_pages(UnusedPages::Skipped);
     });
-    let oracle = load("one_card");
+    let oracle = one_card.load_row();
     if let Err(err) = fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
         let _guard = tt_tests::two_chips::attach_tp(12);
@@ -429,18 +408,18 @@ fn traced_the_grouped_layer_is_its_eager_layer() {
 
 #[test]
 fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
-    let _ = saved("");
+    let halves = [Handover::new(), Handover::new()];
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
         set_unused_pages(UnusedPages::Read);
-        for seed in [35, 36] {
+        for (seed, halves) in [35, 36].into_iter().zip(&halves) {
             let y = grouped_on::<B>(&e, true, x_seeded::<B>(seed, &d), &d);
-            save(&format!("halves_{seed}"), &bits(&y));
+            halves.save_row(&bits(&y));
         }
         set_unused_pages(UnusedPages::Skipped);
     });
-    let want = [load("halves_35"), load("halves_36")];
+    let want = halves.map(|h| h.load_row());
     if let Err(err) = fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
         let _guard = tt_tests::two_chips::attach_tp(12);
@@ -464,13 +443,13 @@ fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
 /// the earlier failure, and burn-fusion's stream after it, "Should have handle for tensor".)
 #[test]
 fn a_capture_refused_by_its_exchange_is_an_error_and_the_device_goes_on() {
-    let _ = saved("");
+    let refused_file = Handover::new();
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
-        save("refused", &bits(&grouped::<B>(&e, true, &d)));
+        refused_file.save_row(&bits(&grouped::<B>(&e, true, &d)));
     });
-    let want = load("refused");
+    let want = refused_file.load_row();
     if let Err(err) = fork_scope(|| {
         type B = burn_tt::Tt;
         let d = burn_tt::TtDevice::new(0);

@@ -15,7 +15,7 @@
 use burn::tensor::{Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend};
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{computed_on_device, with_device, Config};
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -53,13 +53,6 @@ fn same(got: &[f32], want: &[f32], zero_sign: bool) -> bool {
         })
 }
 
-fn on_device<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
-    match t.clone().into_primitive() {
-        burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        burn::tensor::TensorPrimitive::QFloat(_) => false,
-    }
-}
-
 fn check<const D: usize>(d: &burn_tt::TtDevice, shape: [usize; D]) {
     let n: usize = shape.iter().product();
     let c = shape[D - 1];
@@ -83,7 +76,7 @@ fn check<const D: usize>(d: &burn_tt::TtDevice, shape: [usize; D]) {
     let moved = tensor_traffic() - before;
     assert_eq!(moved.downloads, 0, "{shape:?}: {moved:?}");
     assert!(
-        on_device(&g) && on_device(&s),
+        computed_on_device(&g) && computed_on_device(&s),
         "{shape:?}: not on the device"
     );
 
@@ -156,7 +149,10 @@ fn an_embedding_s_lookup_and_gradient_run_on_the_card() {
             let add = tw.select_assign(0, ti, tg, burn::tensor::IndexingUpdateOp::Add);
             let moved = tensor_traffic() - before;
             assert_eq!(moved.downloads, 0, "[{vocab}, {dm}]: {moved:?}");
-            assert!(on_device(&sel) && on_device(&add), "[{vocab}, {dm}]");
+            assert!(
+                computed_on_device(&sel) && computed_on_device(&add),
+                "[{vocab}, {dm}]"
+            );
             let want = fw
                 .clone()
                 .select(0, fi.clone())

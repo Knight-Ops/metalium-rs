@@ -278,9 +278,9 @@ fn judge(what: &str, got: &[Vec<Vec<f32>>], emulated: &[Vec<Vec<f32>>]) {
             .iter()
             .zip(want)
             .enumerate()
-            .filter(|(_, (g, w))| ladder_support::argmax(g) != ladder_support::argmax(w))
+            .filter(|(_, (g, w))| tt_tests::data::argmax(g) != tt_tests::data::argmax(w))
             .map(|(i, (g, w))| {
-                let (gi, wi) = (ladder_support::argmax(g), ladder_support::argmax(w));
+                let (gi, wi) = (tt_tests::data::argmax(g), tt_tests::data::argmax(w));
                 format!("{i} ({:.3}, {:.3})", w[wi] - w[gi], g[gi] - g[wi])
             })
             .collect();

@@ -24,24 +24,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
 use tt_tests::compare::bits_of;
-
-/// `n` floats in `[-scale, scale)`, integers if `whole`.
-fn floats(seed: u64, n: usize, scale: f32, whole: bool) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale;
-            if whole {
-                x.round()
-            } else {
-                x
-            }
-        })
-        .collect()
-}
+use tt_tests::data::floats_within;
 
 fn tt<const D: usize>(v: &[f32], shape: [usize; D], d: &TtDevice) -> Tensor<TtBackend, D> {
     Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
@@ -90,8 +73,8 @@ fn case(d: &TtDevice, op: Op, full: [usize; 3], small: [usize; 3], left: bool, s
     let m = small.iter().product();
     let mut gathered_any = false;
     for whole in [true, false] {
-        let x = floats(seed, n, 29.0, whole);
-        let y = floats(seed + 1, m, 29.0, whole);
+        let x = floats_within(seed, n, 29.0, whole);
+        let y = floats_within(seed + 1, m, 29.0, whole);
         let run = |view: bool| {
             let e = tt(&y, small, d).expand(full);
             let e = if view { e } else { copied(e) };
@@ -159,8 +142,8 @@ fn a_column_view_expanded_is_read_as_a_column() {
     with_device(Config::default(), |d| {
         let (t, nq, h) = (128, 8, 64);
         for whole in [true, false] {
-            let p = floats(3, t * nq, 11.0, whole);
-            let s = floats(4, t * h, 11.0, whole);
+            let p = floats_within(3, t * nq, 11.0, whole);
+            let s = floats_within(4, t * h, 11.0, whole);
             for q in [0, 3, 7] {
                 let run = |view: bool| {
                     let col = tt(&p, [t, nq], &d).narrow(1, q, 1).expand([t, h]);
@@ -196,8 +179,8 @@ fn a_broadcast_the_op_cannot_read_is_copied_as_before() {
         );
         // A product's operand.
         let (k, n) = (64, 32);
-        let a = floats(31, 64 * k, 5.0, true);
-        let b = floats(32, 2 * k * n, 5.0, true);
+        let a = floats_within(31, 64 * k, 5.0, true);
+        let b = floats_within(32, 2 * k * n, 5.0, true);
         let got = bits_of(
             tt(&a, [1, 64, k], &d)
                 .expand([2, 64, k])
@@ -220,9 +203,9 @@ fn a_flash_combines_weights_are_read_as_columns() {
     with_device(Config::default(), |d| {
         let (bh, nb, t, dv) = (3, 3, 64, 64);
         for whole in [true, false] {
-            let o = floats(41, bh * nb * t * dv, 7.0, whole);
-            let w = floats(42, nb * bh * t, 7.0, whole);
-            let den: Vec<f32> = floats(43, bh * t, 7.0, whole)
+            let o = floats_within(41, bh * nb * t * dv, 7.0, whole);
+            let w = floats_within(42, nb * bh * t, 7.0, whole);
+            let den: Vec<f32> = floats_within(43, bh * t, 7.0, whole)
                 .into_iter()
                 .map(|v| v.abs() + 1.0)
                 .collect();
@@ -264,7 +247,7 @@ fn gathers<T>(f: impl FnOnce() -> T) -> (T, u64) {
 }
 
 fn ints(seed: u64, n: usize, scale: f32) -> Vec<i32> {
-    floats(seed, n, scale, true)
+    floats_within(seed, n, scale, true)
         .into_iter()
         .map(|v| v as i32)
         .collect()
@@ -297,7 +280,7 @@ fn an_integer_compares_mask_expanded_is_read_as_a_block() {
     with_device(Config::default(), |d| {
         let (h, c) = (6, 32);
         for whole in [true, false] {
-            let x = floats(51, h * c * c, 9.0, whole);
+            let x = floats_within(51, h * c * c, 9.0, whole);
             for offset in [0i64, 1] {
                 let run = |view: bool| {
                     let index = Tensor::<TtBackend, 1, burn::tensor::Int>::arange(0..c as i64, &d);

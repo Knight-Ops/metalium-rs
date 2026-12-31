@@ -15,16 +15,14 @@
 //!   padding claim allows, and the claim is unchanged.
 
 use tt_device::tlb::WindowKind;
-use tt_device::Window;
-use tt_isa::dm::{face_index, TILE_DATA, TILE_SLOT};
 use tt_kernels::matmul::{set_trim_rows, Fidelity, LiveRows, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
-use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::{with_gate_tile, Sess};
 use tt_tests::compare::assert_same_bits;
 use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
+use tt_tests::padding::{poison_rows, rows_from};
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 
@@ -35,50 +33,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         f(s);
     });
-}
-
-/// The datums of rows `from..32` of `t`'s last tile row, as stored in GDDR.
-fn rows_from<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    w: &Window,
-    t: &DramTensor,
-    from: usize,
-) -> Vec<f32> {
-    s.sync().unwrap();
-    let [rt, ct] = t.grid();
-    let mut out = Vec::new();
-    for j in 0..ct {
-        let mut image = vec![0u8; TILE_SLOT as usize];
-        s.device()
-            .dram_read(w, t.tile(rt - 1, j), &mut image)
-            .unwrap();
-        for r in from..32 {
-            for c in 0..32 {
-                let at = TILE_DATA as usize + 4 * face_index(r, c);
-                out.push(f32::from_le_bytes(image[at..at + 4].try_into().unwrap()));
-            }
-        }
-    }
-    out
-}
-
-/// NaN in `t`'s padding rows in GDDR, and the claim saying so.
-fn poison_padding_rows<T: tt_device::Transport>(s: &mut Session<T>, w: &Window, t: &DramTensor) {
-    s.sync().unwrap();
-    let [rt, ct] = t.grid();
-    for j in 0..ct {
-        let slot = t.tile(rt - 1, j);
-        let mut image = vec![0u8; TILE_SLOT as usize];
-        s.device().dram_read(w, slot, &mut image).unwrap();
-        for r in (t.rows - (rt - 1) * 32)..32 {
-            for c in 0..32 {
-                let at = TILE_DATA as usize + 4 * face_index(r, c);
-                image[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-            }
-        }
-        s.device().dram_write(w, slot, &image).unwrap();
-    }
-    t.set_pad(Pad::Undefined);
 }
 
 /// The first row of the last tile row a trimmed kernel leaves out, if it leaves any: only a job
@@ -160,7 +114,7 @@ fn a_last_tile_row_computes_only_its_rows() {
             let b = s
                 .upload(&unit_floats(20 + i as u64, rows * cols), rows, cols)
                 .unwrap();
-            poison_padding_rows(s, &w, &a);
+            poison_rows(s, &w, &a);
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, trim: bool| {
                 set_trim_rows(trim);

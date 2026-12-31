@@ -22,14 +22,12 @@
 //! No new entry: split barriers are a mailbox word read at each list's start, so there is no
 //! hand-made entry to refuse.
 
-use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::Sess;
 use tt_tests::compare::bits;
-use tt_tests::data::{floats_in, zeros_and_ones};
-use tt_tests::harness::BUDGET;
+use tt_tests::data::{floats_in, host_matmul, zeros_and_ones};
+use tt_tests::ops::{matmul, op};
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     floats_in(seed, n, -2.0..2.0)
@@ -39,25 +37,6 @@ const UNITS: usize = 8;
 
 fn with_tiles(test: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(UNITS, test);
-}
-
-fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = 0.0f64;
-            for kk in 0..k {
-                acc += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
-            }
-            c[i * n + j] = acc as f32;
-        }
-    }
-    c
-}
-
-fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-        .unwrap()
 }
 
 /// The slow op (one output tile: one job, on unit 0) then the reader (eight output tiles, a job on
@@ -86,8 +65,8 @@ fn round<T: tt_device::Transport>(s: &mut Session<T>, seed: usize, k1: usize) ->
     let w = s.upload(&b1, k1, n1).unwrap();
     let z = s.upload(&a2, m2, k2).unwrap();
     s.sync().unwrap();
-    let slow = mm(s, &x, &w);
-    let out = mm(s, &z, &slow);
+    let slow = matmul(s, &x, &w);
+    let out = matmul(s, &z, &slow);
     let want = host_matmul(&a2, &host_matmul(&a1, &b1, m1, k1, n1), m2, k2, n1);
     let got = s.download(&out).unwrap();
     for t in [x, w, z, slow, out] {
@@ -132,8 +111,8 @@ fn a_replayed_trace_s_split_barriers_order_the_units() {
         let z = s.upload(&zeros_and_ones(m2 * k2, 30), m2, k2).unwrap();
         s.sync().unwrap();
         s.begin_trace().unwrap();
-        let slow = mm(s, &x, &w);
-        let out = mm(s, &z, &slow);
+        let slow = matmul(s, &x, &w);
+        let out = matmul(s, &z, &slow);
         let id = s.end_trace().unwrap();
         for split in [false, true] {
             s.set_split_barriers(split).unwrap();
@@ -172,14 +151,6 @@ fn a_replayed_trace_s_split_barriers_order_the_units() {
 const K: usize = 2048;
 const EPS: f32 = 1e-5;
 
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
-
 /// A toy decode step on one row: two layers of `y = x + a`, its RMS norm times `gamma`, the
 /// product with `w`, plus `y` (a residual stream, a product and the residual add after it).
 /// Frees what it made but the result.
@@ -195,7 +166,7 @@ fn toy_step<T: tt_device::Transport>(
     for _ in 0..2 {
         let n = s.rms_norm(&h, None, EPS).unwrap();
         let g = s.eltwise(op(kind::MUL), &n, Some(gamma)).unwrap();
-        let p = mm(s, &g, w);
+        let p = matmul(s, &g, w);
         let next = s.eltwise(op(kind::ADD), &p, Some(&h)).unwrap();
         for t in [n, g, p, std::mem::replace(&mut h, next)] {
             s.free(t).unwrap();

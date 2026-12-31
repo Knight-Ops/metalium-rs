@@ -16,14 +16,13 @@
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::isa::Instruction;
-use tt_isa::tile::{L1Format, TileImage};
 use tt_kernels::datapath::{
-    config_program, pack_tile_from_dst, state_id, thread_config, tile_descriptor,
-    tile_unpack_config, unpack_tile_to_dst, OUT, STAGE,
+    config_program, pack_tile_from_dst, state_id, thread_config, tile_unpack_config,
+    unpack_tile_to_dst, OUT, STAGE,
 };
 use tt_kernels::sfpu::interp::Vector;
 use tt_kernels::sfpu::{Cond, Format, LReg, LoopForm, LoopPolicy, Program};
-use tt_tests::harness::{self, Roles, Run};
+use tt_tests::harness::{self, fp32_image, Roles, Run};
 
 const STAGE_B: u64 = STAGE + tt_isa::dm::TILE_SLOT;
 
@@ -56,16 +55,6 @@ fn operands(seed: u32) -> Vec<u32> {
         .collect()
 }
 
-fn image(datums: &[u32]) -> Vec<u8> {
-    let img = TileImage::new(tile_descriptor(), L1Format::Fp32).unwrap();
-    let mut b = vec![0u8; img.total_bytes()];
-    for (i, d) in datums.iter().enumerate() {
-        let at = img.datum_bit_offset(i) / 8;
-        b[at..at + 4].copy_from_slice(&d.to_le_bytes());
-    }
-    b
-}
-
 /// Run `math` between unpacking `a` and `b` to rows 0 and 64 and packing
 /// rows 128..192, and return the packed tile.
 fn on_device(dev: &mut harness::Dev<'_>, math: &[Instruction], a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -82,7 +71,7 @@ fn on_device(dev: &mut harness::Dev<'_>, math: &[Instruction], a: &[u32], b: &[u
     let mut pack = vec![state_id()];
     pack.extend(pack_tile_from_dst(OUT, 128));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let (ia, ib) = (image(a), image(b));
+    let (ia, ib) = (fp32_image(a), fp32_image(b));
     let sentinel = vec![0xA5u8; 4096];
     let out = harness::run(
         dev,

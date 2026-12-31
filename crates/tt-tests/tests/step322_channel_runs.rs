@@ -36,50 +36,15 @@ use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, DramTensor};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
+use tt_tests::data::fractions;
+use tt_tests::handover::Handover;
+use tt_tests::ops::programs_placed;
 use tt_ttsim::LibTtsim;
 
 const UNITS: usize = 8;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);
-}
-
-/// A file the forked children write and the test reads, named by the test's own process.
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step322_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, rows: &[Vec<u32>]) {
-    let bytes: Vec<u8> = rows
-        .iter()
-        .flat_map(|r| {
-            (r.len() as u32)
-                .to_le_bytes()
-                .into_iter()
-                .chain(r.iter().flat_map(|w| w.to_le_bytes()))
-        })
-        .collect();
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<Vec<u32>> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    let words: Vec<u32> = b
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let mut rows = Vec::new();
-    let mut at = 0;
-    while at < words.len() {
-        let n = words[at] as usize;
-        rows.push(words[at + 1..at + 1 + n].to_vec());
-        at += 1 + n;
-    }
-    rows
 }
 
 /// `n` values from `seed`: ordinary fractions of both signs, with every `special`th datum (0:
@@ -166,7 +131,7 @@ fn case_bits(s: &mut Session<LibTtsim<'_>>) -> Vec<(Vec<u32>, u64)> {
 
 #[test]
 fn the_runs_are_the_tile_reads_bit_for_bit() {
-    let _ = saved("");
+    let cases_off = Handover::new();
     with_session(|s| {
         tensor::set_channel_runs(false);
         let off = case_bits(s);
@@ -174,12 +139,9 @@ fn the_runs_are_the_tile_reads_bit_for_bit() {
             off.iter().all(|(_, r)| *r == 0),
             "the knob off reads no runs"
         );
-        save(
-            "cases_off",
-            &off.into_iter().map(|(b, _)| b).collect::<Vec<_>>(),
-        );
+        cases_off.save(&off.into_iter().map(|(b, _)| b).collect::<Vec<_>>());
     });
-    let off = load("cases_off");
+    let off = cases_off.load();
     with_session(|s| {
         tensor::set_channel_runs(true);
         let on = case_bits(s);
@@ -234,7 +196,6 @@ fn runs_of_bf16_states_are_the_tile_reads_bit_for_bit() {
 
 #[test]
 fn negative_control_pairs_in_k_order_over_runs_are_wrong() {
-    let _ = saved("");
     let (k, rows) = (2304, 31);
     with_session(|s| {
         let q = s.upload(&values(k, 1, 0), 1, k).unwrap();
@@ -274,27 +235,15 @@ fn device_config() -> tt_tests::burn_device::Config {
 
 const H: usize = 1024;
 
-fn param<B: burn::tensor::backend::Backend, const D: usize>(
-    seed: u64,
-    shape: [usize; D],
-    d: &B::Device,
-) -> Tensor<B, D> {
-    let n = shape.iter().product();
-    Tensor::from_data(
-        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
-        d,
-    )
-}
-
 /// The residual mix over `n` states made in the step (`x` scaled), with a constant query.
 fn mix<B: burn::tensor::backend::Backend>(
     n: usize,
     x: Tensor<B, 3>,
     d: &B::Device,
 ) -> Tensor<B, 3> {
-    let query = param::<B, 2>(110, [1, H], d);
+    let query = fractions::<B, 2>(110, [1, H], d);
     let mut states: Vec<_> = (0..n - 1)
-        .map(|j| x.clone() * param::<B, 1>(100 + j as u64, [H], d).unsqueeze())
+        .map(|j| x.clone() * fractions::<B, 1>(100 + j as u64, [H], d).unsqueeze())
         .collect();
     states.push(x);
     tt_models::inkling::attention_residual(query, &states).remove(0)
@@ -310,7 +259,7 @@ fn traced(
     f: impl Fn(Tensor<burn_tt::Tt, 3>) -> Tensor<burn_tt::Tt, 3>,
 ) -> (Vec<u32>, usize) {
     type B = burn_tt::Tt;
-    let x = param::<B, 3>(150, [1, 1, H], d);
+    let x = fractions::<B, 3>(150, [1, 1, H], d);
     // Run eagerly first: the parameters resident before the capture, as a loaded model's.
     let _ = eager_bits(f(x.clone()));
     let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
@@ -326,19 +275,19 @@ fn traced(
 
 #[test]
 fn traced_mixes_read_by_runs_bit_for_bit() {
-    let _ = saved("");
+    let traced_off = Handover::new();
     for n in [3usize, 5] {
         tt_tests::burn_device::with_device(device_config(), |d| {
             tensor::set_channel_runs(false);
             let (got, entries) = traced(&d, |x| mix(n, x, &d));
-            save("traced_off", &[got, vec![entries as u32]]);
+            traced_off.save(&[got, vec![entries as u32]]);
         });
-        let off = load("traced_off");
+        let off = traced_off.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             tensor::set_channel_runs(true);
             let want = {
                 type B = burn_tt::TtBackend;
-                eager_bits(mix(n, param::<B, 3>(150, [1, 1, H], &d), &d))
+                eager_bits(mix(n, fractions::<B, 3>(150, [1, 1, H], &d), &d))
             };
             assert!(want.iter().any(|&w| w != 0), "n = {n}: a result");
             let before = tensor::channel_run_gathers();
@@ -370,7 +319,7 @@ fn eager_scores<B: burn::tensor::backend::Backend>(
 
 #[test]
 fn eager_scores_are_the_knob_off_and_within_flex() {
-    let _ = saved("");
+    let eager_off = Handover::new();
     const K: usize = 2304;
     const ROWS: [usize; 3] = [3, 17, 31];
     tt_tests::burn_device::with_device(device_config(), |d| {
@@ -379,9 +328,9 @@ fn eager_scores_are_the_knob_off_and_within_flex() {
             .iter()
             .map(|&r| eager_bits(eager_scores::<burn_tt::TtBackend>(r, K, &d)))
             .collect();
-        save("eager_off", &off);
+        eager_off.save(&off);
     });
-    let off = load("eager_off");
+    let off = eager_off.load();
     tt_tests::burn_device::with_device(device_config(), |d| {
         tensor::set_channel_runs(true);
         for (&rows, want) in ROWS.iter().zip(&off) {
@@ -426,34 +375,6 @@ fn eager_scores_are_the_knob_off_and_within_flex() {
 
 // Program footprint: what the knob leaves resident in each unit's program cache.
 
-/// The distinct programs (by content hash) each unit's cache placed while `f` ran, and their
-/// bytes (a cache slot is 16-byte aligned).
-fn programs_placed(
-    s: &mut Session<LibTtsim<'_>>,
-    f: impl FnOnce(&mut Session<LibTtsim<'_>>),
-) -> Vec<std::collections::BTreeMap<u64, u64>> {
-    use tt_kernels::program_cache::Event;
-    let _ = s.take_program_log();
-    s.set_program_log(true);
-    f(s);
-    // Taken before logging stops: stopping drops what was recorded.
-    let log = s.take_program_log();
-    s.set_program_log(false);
-    log.into_iter()
-        .map(|events| {
-            events
-                .into_iter()
-                .filter_map(|e| match e {
-                    Event::Place { hash, words, .. } => {
-                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect()
-}
-
 /// What one program may grow by with the knob on: the scores' unpack steps a packed `A` and `B` by
 /// GPR arithmetic in runs of evenly spaced pairs, setting both bases once a run
 /// (`matmul::even_runs`). A packed `A`'s runs are a face's 16 rows; read by runs, `B`'s slots wrap
@@ -465,6 +386,7 @@ const GROWTH: u32 = 256;
 /// session (each configuration its own: a program the other left resident is not placed again).
 fn footprint(on: bool) -> Vec<u32> {
     const K: usize = 2304;
+    let footprint = Handover::new();
     with_session(|s| {
         tensor::set_channel_runs(on);
         let q = s.upload(&values(K, 40, 0), 1, K).unwrap();
@@ -480,14 +402,13 @@ fn footprint(on: bool) -> Vec<u32> {
             .iter()
             .flat_map(|u| [u.len() as u32, u.values().sum::<u64>() as u32])
             .collect();
-        save(if on { "footprint_on" } else { "footprint_off" }, &[words]);
+        footprint.save_row(&words);
     });
-    load(if on { "footprint_on" } else { "footprint_off" }).remove(0)
+    footprint.load_row()
 }
 
 #[test]
 fn the_runs_keep_no_more_programs_than_the_tile_reads() {
-    let _ = saved("");
     let (off, on) = (footprint(false), footprint(true));
     assert_eq!(off.len(), on.len());
     for (u, (o, n)) in off.chunks(2).zip(on.chunks(2)).enumerate() {

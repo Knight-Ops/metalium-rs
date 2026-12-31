@@ -11,43 +11,11 @@
 //! the SFPU's arithmetic does (numerics row D), and is the one documented
 //! difference.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::values_of;
-
-fn operands(seed: u64, n: usize) -> Vec<f32> {
-    let specials = [
-        0.0,
-        -0.0,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        1.0,
-        -1.0,
-        3.0,
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            if i % 13 == 0 {
-                return specials[(i / 13) % specials.len()];
-            }
-            // Normal operands whose reciprocals and quotients stay normal.
-            let e = ((s >> 33) % 80) as u32 + 87;
-            f32::from_bits(((s >> 63) as u32) << 31 | e << 23 | (s >> 40) as u32 & 0x7f_ffff)
-        })
-        .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
+use tt_tests::compare::{flex, values_of};
+use tt_tests::data::divisible_floats;
 
 /// `got` within `ulps` of `want` (a zero of either sign for a flushed
 /// denormal), NaN by class, infinities and zeros exactly.
@@ -74,7 +42,10 @@ fn close(got: f32, want: f32, ulps: u32, what: &str) {
 fn reciprocal_and_division_are_the_program_and_within_one_ulp_of_flex() {
     with_gate_tile(|s| {
         for [r, c] in [[37, 70], [96, 128]] {
-            let (av, bv) = (operands(r as u64, r * c), operands(c as u64 + 5, r * c));
+            let (av, bv) = (
+                divisible_floats(r as u64, r * c),
+                divisible_floats(c as u64 + 5, r * c),
+            );
             let a = s.upload(&av, r, c).unwrap();
             let b = s.upload(&bv, r, c).unwrap();
             let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));

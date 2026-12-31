@@ -19,35 +19,12 @@
 //!   clamped to the bound) gives other bits on the rows with a NaN: the gate tells the two
 //!   clamps apart.
 
-use std::collections::HashMap;
-
 use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use burn_tt::{Tt, TtBackend, TtDevice};
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{reported, with_device, Config};
 use tt_tests::compare::{assert_same_words, bits_of};
-
-fn values(n: usize, seed: u32, specials: bool) -> Vec<f32> {
-    const SPECIAL: [u32; 6] = [
-        0x8000_0000, // -0
-        0x0000_0001, // a subnormal
-        0x807f_ffff, // a negative subnormal
-        0x7f80_0000, // +inf
-        0x7fc1_2345, // a NaN
-        0x0000_0000, // +0
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            if specials && i % 97 == 13 {
-                return f32::from_bits(SPECIAL[(i / 97) % SPECIAL.len()]);
-            }
-            let scale = [1.0e-3f32, 1.0, 37.0][(s >> 3) as usize % 3];
-            ((s >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * scale
-        })
-        .collect()
-}
+use tt_tests::data::floats_of_three_scales;
 
 fn tensor<B: Backend<Device = TtDevice>>(
     v: &[f32],
@@ -75,18 +52,6 @@ fn lowered<B: Backend, const D: usize>(x: Tensor<B, D>, t: f64) -> Tensor<B, D> 
     x * factor.mask_fill(over, 1.0)
 }
 
-/// `(calls, jobs)` of each Burn op `f` ran, on every thread.
-fn reported<R>(f: impl FnOnce() -> R) -> (R, HashMap<&'static str, (u64, u64)>) {
-    burn_tt::report_reset();
-    let r = f();
-    let ops = burn_tt::report()
-        .0
-        .iter()
-        .map(|s| (s.op, (s.calls, s.jobs)))
-        .collect();
-    (r, ops)
-}
-
 const SHAPES: [([usize; 4], bool); 6] = [
     ([1, 1, 16, 64], false),
     ([1, 1, 16, 64], true),
@@ -101,7 +66,7 @@ fn an_l2_clip_is_tt_backends_ops_bit_for_bit() {
     with_device(Config::default(), |d| {
         for (shape, specials) in SHAPES {
             let n: usize = shape.iter().product();
-            let v = values(n, n as u32 + u32::from(specials), specials);
+            let v = floats_of_three_scales(n, n as u32 + u32::from(specials), specials);
             for t in [22.627416997969522, 8.0, 4.0, 2.0, 0.03, 150.0] {
                 let what = format!("{shape:?}, t {t}, specials {specials}");
                 let want = bits_of(lowered(tensor::<TtBackend>(&v, shape, &d), t));
@@ -132,7 +97,7 @@ fn an_l2_clip_is_tt_backends_ops_bit_for_bit() {
 fn near_misses_run_as_their_ops_and_the_clamps_differ() {
     with_device(Config::default(), |d| {
         let shape = [1, 2, 33, 96];
-        let v = values(shape.iter().product(), 5, true);
+        let v = floats_of_three_scales(shape.iter().product(), 5, true);
         let t = 8.0;
 
         let across = |x: Tensor<Tt, 4>| {

@@ -26,8 +26,6 @@
 //! a sender that does not wait for its readers' frees, a sender's B that gathers into a half its
 //! NC may still be multicasting from, and a reader that does not wait for its strip; silicon runs
 //! the same products with real concurrency.
-use tt_device::tlb::WindowKind;
-use tt_isa::dm::{credit_word, CREDIT_WORDS};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
@@ -37,6 +35,7 @@ use tt_tests::backend::with_session;
 use tt_tests::compare::assert_same_bits;
 use tt_tests::data::special_floats;
 use tt_tests::harness::BUDGET;
+use tt_tests::ops::credit_words;
 
 /// A `rows x cols` grid of units.
 fn rect(rows: usize, cols: usize) -> TileChoice {
@@ -67,22 +66,6 @@ fn product<T: tt_device::Transport>(
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();
     (v, multicast::strips() - before)
-}
-
-/// Every unit's op-level credit words.
-fn credit_words<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<[u32; CREDIT_WORDS as usize]> {
-    s.sync().unwrap();
-    let tiles = s.tiles();
-    let d = s.device();
-    let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-    let words = tiles
-        .iter()
-        .map(|&t| {
-            std::array::from_fn(|i| d.read32(&w, t, u64::from(credit_word(i as u32))).unwrap())
-        })
-        .collect();
-    d.free_window(w);
-    words
 }
 
 fn zeroed<T: tt_device::Transport>(s: &mut Session<T>, what: &str) {

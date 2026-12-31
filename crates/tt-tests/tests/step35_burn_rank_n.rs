@@ -16,7 +16,7 @@
 use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend};
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{computed_on_device, with_device, Config};
 use tt_tests::compare::bits_of;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -44,13 +44,6 @@ fn same(got: Vec<u32>, want: Vec<u32>) -> bool {
             .iter()
             .zip(&want)
             .all(|(&g, &w)| g == w || (nan(g) && nan(w)))
-}
-
-fn computed_on_device<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
-    match t.clone().into_primitive() {
-        burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        burn::tensor::TensorPrimitive::QFloat(_) => false,
-    }
 }
 
 /// `f` on the device's tensors and `g` on Flex's: the same bits, and -- if

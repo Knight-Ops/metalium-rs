@@ -42,6 +42,7 @@ use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::backend::with_tiles;
 use tt_tests::burn_device::{with_device, Config};
 use tt_tests::compare::bits;
+use tt_tests::data::bf16_floats;
 use tt_tests::kept::runs_again;
 
 const D: usize = 64;
@@ -56,20 +57,6 @@ const HEADS: usize = 3;
 const APART: [usize; 2] = [1, 32 + 21];
 const TOGETHER: [usize; 2] = [1, 21];
 const BUDGET: u64 = 200_000_000;
-
-fn values(seed: u64, n: usize, amplitude: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 * amplitude;
-            // Every datum a BF16 one, so both dtypes of a case hold the same numbers.
-            f32::from_bits(x.to_bits() & 0xffff_0000)
-        })
-        .collect()
-}
 
 /// Rows of `parts` side by side, each `(values, columns)`.
 fn beside(parts: &[(&[f32], usize)], rows: usize) -> Vec<f32> {
@@ -106,9 +93,9 @@ fn operands() -> Operands {
         }
     }
     Operands {
-        q: values(1, HEADS * T * D, 1.5),
-        k: values(2, keys * D, 1.0),
-        v: values(3, keys * DV, 2.0),
+        q: bf16_floats(1, HEADS * T * D, 1.5),
+        k: bf16_floats(2, keys * D, 1.0),
+        v: bf16_floats(3, keys * DV, 2.0),
         seen,
         one: APART,
     }
@@ -773,9 +760,9 @@ fn step_masks<const ROWS: usize>(
                 let data = TensorData::new(v, dims).convert_dtype(dtype);
                 Tensor::<Tt, 4>::from_data(data, (&device, dtype))
             };
-            let q = values(11, SEQUENCES * ROWS * D, 1.5);
-            let k = values(12, SEQUENCES * CACHE * D, 1.0);
-            let v = values(13, SEQUENCES * CACHE * DV, 2.0);
+            let q = bf16_floats(11, SEQUENCES * ROWS * D, 1.5);
+            let k = bf16_floats(12, SEQUENCES * CACHE * D, 1.0);
+            let v = bf16_floats(13, SEQUENCES * CACHE * DV, 2.0);
             let want = |masked_as: usize| -> Vec<f64> {
                 let row = |s: usize, r: usize| {
                     let (mut o, mut l) = ([0f64; DV], 0f64);

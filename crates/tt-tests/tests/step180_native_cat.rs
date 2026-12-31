@@ -28,60 +28,16 @@
 use burn::tensor::{Bool, Shape};
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
-use burn_tt::{device_time, tensor_traffic, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use burn_tt::{tensor_traffic, TtBackend};
+use tt_tests::burn_device::{assert_native_model, jobs_run, on_card, with_device, Config};
 use tt_tests::compare::bits;
-
-/// `n` datums of raw F32 bits: every fifth one a value a copy must not touch.
-fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
-    const SPECIAL: [u32; 8] = [
-        0x8000_0000, // -0.0
-        0x0000_0001, // the least subnormal
-        0x7fc1_2345, // a quiet NaN with a payload
-        0xff81_0000, // a negative signalling NaN
-        0x7f80_0000, // +inf
-        0xff80_0000, // -inf
-        0x7f7f_ffff, // f32::MAX
-        0x007f_ffff, // the greatest subnormal
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            f32::from_bits(if i % 5 == 0 {
-                SPECIAL[(i / 5) % SPECIAL.len()]
-            } else {
-                (s >> 32) as u32
-            })
-        })
-        .collect()
-}
+use tt_tests::data::raw_floats;
 
 fn resident<const D: usize>(x: &Tensor<TtBackend, D>) -> bool {
     let TensorPrimitive::Float(x) = x.clone().into_primitive() else {
         unreachable!()
     };
     x.computed_on_device()
-}
-
-/// `x` made resident on the card as it is: no arithmetic, which could quiet a NaN or flush a
-/// subnormal.
-fn on_card<const D: usize>(x: Tensor<TtBackend, D>) -> Tensor<TtBackend, D> {
-    let TensorPrimitive::Float(p) = x.clone().into_primitive() else {
-        unreachable!()
-    };
-    p.ensure_resident();
-    x
-}
-
-/// How many times the server ran a kind of job in this process so far.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
 }
 
 /// The jobs `op` queued in a report.
@@ -97,7 +53,7 @@ fn check_cat<const D: usize>(d: &burn_tt::TtDevice, shapes: &[[usize; D]], dim: 
         .enumerate()
         .map(|(i, s)| {
             TensorData::new(
-                raw_bits(seed * 31 + i as u64, s.iter().product()),
+                raw_floats(seed * 31 + i as u64, s.iter().product()),
                 Shape::from(s.to_vec()),
             )
         })
@@ -117,12 +73,15 @@ fn check_cat<const D: usize>(d: &burn_tt::TtDevice, shapes: &[[usize; D]], dim: 
         .map(|t| on_card(Tensor::<TtBackend, D>::from_data(t.clone(), d)))
         .collect();
     let before = tensor_traffic();
-    let (gathers, repacks) = (ran("gather_rows"), ran("repack_many"));
+    let (gathers, repacks) = (jobs_run("gather_rows"), jobs_run("repack_many"));
     let (y, report) = burn_tt::with_report(|| Tensor::cat(pieces, dim));
     // Off the last dimension, whole rows: one row gather; along it, one element repack.
     let by_rows = dim + 1 < D;
     assert_eq!(
-        (ran("gather_rows") - gathers, ran("repack_many") - repacks),
+        (
+            jobs_run("gather_rows") - gathers,
+            jobs_run("repack_many") - repacks
+        ),
         if by_rows { (1, 0) } else { (0, 1) },
         "{shapes:?} along {dim}: the lowering"
     );
@@ -171,9 +130,9 @@ fn cats_are_burn_flex_bit_for_bit_in_one_job() {
 #[test]
 fn view_pieces_are_read_where_they_lie() {
     with_device(Config::default(), |d| {
-        let a = raw_bits(21, 2 * 4 * 6);
-        let b = raw_bits(22, 5 * 7);
-        let c = raw_bits(23, 64 * 6);
+        let a = raw_floats(21, 2 * 4 * 6);
+        let b = raw_floats(22, 5 * 7);
+        let c = raw_floats(23, 64 * 6);
         // Three `[4, 2, 6]` pieces: a swap of leading dimensions (whole rows of its buffer), a
         // slice of a reshape, and a reshape of a row slice of a resident `[64, 6]` (a row view).
         fn pieces<B: burn::tensor::backend::Backend>(
@@ -247,11 +206,11 @@ fn int_bool_and_repeat_dim_are_burn_flex_exactly() {
         );
         let tbool = Tensor::<TtBackend, 3, Bool>::from_data(TensorData::new(bools, [2, 3, 33]), &d);
         let ff = Tensor::<Flex, 3>::from_data(
-            TensorData::new(raw_bits(31, 2 * 3 * 33), [2, 3, 33]),
+            TensorData::new(raw_floats(31, 2 * 3 * 33), [2, 3, 33]),
             &FlexDevice,
         );
         let tf = Tensor::<TtBackend, 3>::from_data(
-            TensorData::new(raw_bits(31, 2 * 3 * 33), [2, 3, 33]),
+            TensorData::new(raw_floats(31, 2 * 3 * 33), [2, 3, 33]),
             &d,
         );
         for dim in 0..3 {
@@ -326,7 +285,7 @@ fn half_precision_cats_keep_every_bit() {
     with_device(Config::default(), |d| {
         for dtype in [DType::BF16, DType::F16] {
             let half = |seed: u64, n: usize| -> Vec<u16> {
-                raw_bits(seed, n)
+                raw_floats(seed, n)
                     .iter()
                     .map(|v| (v.to_bits() >> 16) as u16)
                     .collect()

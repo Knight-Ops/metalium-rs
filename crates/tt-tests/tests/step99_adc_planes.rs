@@ -2,22 +2,7 @@
 use tt_isa::isa::Bits;
 use tt_kernels::matmul::Fidelity;
 use tt_tests::backend::with_tiles;
-
-fn values(rows: usize, cols: usize) -> Vec<f32> {
-    let specials = [
-        0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x807fffff, 0x7f800000, 0xff800000, 0x7fc12345,
-        0xffc54321, 0x7f812345, 0xff812345, 0x7f7fffff, 0xff7fffff,
-    ];
-    (0..rows * cols)
-        .map(|i| {
-            f32::from_bits(if i % 11 == 0 {
-                specials[i / 11 % specials.len()]
-            } else {
-                0x3f000000 + i as u32
-            })
-        })
-        .collect()
-}
+use tt_tests::data::numbered_floats;
 
 fn oracle(a: &[f32], shape: [usize; 4], origin: [usize; 2], dims: [usize; 2]) -> Vec<u32> {
     let [_, z, y, x] = shape;
@@ -37,7 +22,7 @@ fn planes_preserve_raw_bits_and_ragged_boundaries() {
             for y in [1, 17, 33] {
                 for x in [1, 17, 33] {
                     let shape = [3, 9, y, x];
-                    let a = values(27 * y, x);
+                    let a = numbered_floats(27 * y, x);
                     let source = s.upload(&a, 27 * y, x).unwrap();
                     source.set_pad(tt_kernels::tensor::Pad::Undefined);
                     for (origin, dims) in [([0, 0], [1, 1]), ([1, 2], [2, 7]), ([0, 0], [3, 9])] {
@@ -61,7 +46,7 @@ fn planes_preserve_raw_bits_and_ragged_boundaries() {
             // Both selected global plane counts exceed the slab's local 8x8
             // coordinates; selection also skips planes between W groups.
             let shape = [11, 17, 1, 17];
-            let a = values(187, 17);
+            let a = numbered_floats(187, 17);
             let source = s.upload(&a, 187, 17).unwrap();
             let out = s.copy_planes_adc(&source, shape, [1, 2], [9, 9]).unwrap();
             assert_eq!(
@@ -74,7 +59,7 @@ fn planes_preserve_raw_bits_and_ragged_boundaries() {
             );
             s.free(out).unwrap();
             s.free(source).unwrap();
-            let a = values(128, 33);
+            let a = numbered_floats(128, 33);
             let source = s.upload(&a, 128, 33).unwrap();
             let view = source.rows_view(32, 96).unwrap();
             let out = s

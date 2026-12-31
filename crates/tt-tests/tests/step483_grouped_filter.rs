@@ -19,6 +19,7 @@ use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::bfp8::round_trip;
 use tt_tests::compare::bits;
 use tt_tests::kept::runs_again;
+use tt_tests::ops::download_as_f32;
 
 fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut s = seed | 1;
@@ -57,18 +58,6 @@ fn upload<T: tt_device::Transport>(
             DramTensor::from_bf16(s.upload_bf16(&short, rows, cols).unwrap(), Pad::Undefined)
         }
         _ => s.upload(v, rows, cols).unwrap(),
-    }
-}
-
-/// The values of an F32 result, or of a BF16 one each widened.
-fn download<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<f32> {
-    match t.as_bf16() {
-        Some(t) => {
-            let v = s.download_bf16(&t).unwrap();
-            let wide = |h: u16| f32::from_bits(u32::from(h) << 16);
-            v.into_iter().map(wide).collect()
-        }
-        None => s.download(t).unwrap(),
     }
 }
 
@@ -160,7 +149,7 @@ impl Case {
             stack: None,
         });
         let out = made.map(|y| {
-            let out = download(s, &y);
+            let out = download_as_f32(s, &y);
             s.free(y).unwrap();
             out
         });

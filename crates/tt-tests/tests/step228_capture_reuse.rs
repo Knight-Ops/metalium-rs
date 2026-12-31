@@ -31,23 +31,15 @@
 
 use tt_kernels::kind;
 use tt_kernels::sfpu::ops::kind_sfpu;
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::floats_off_zero;
+use tt_tests::ops::op;
 
 /// A `[32, N]` tensor: a few tiles a unit.
 const N: usize = 1024;
 const UNITS: usize = 4;
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
 
 fn open(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);

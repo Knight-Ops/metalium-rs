@@ -7,14 +7,13 @@
 //! only where an operand or result is denormal, which the operands here avoid --
 //! and one test records that difference rather than pretending it away.
 
-use burn::tensor::{activation, Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
+use burn::tensor::activation;
 use tt_kernels::kind;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::bits_of;
+use tt_tests::compare::{bits_of, flex};
 use tt_tests::data::unit_floats;
 
 /// Values that exercise every branch the kernels have, and no denormals.
@@ -42,10 +41,6 @@ fn edgy(seed: u64, n: usize) -> Vec<f32> {
         }
     }
     v
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 /// NaNs compare by class: the hardware's NaN payload is its own.

@@ -24,42 +24,10 @@ use burn_tt::{Tt, TtBackend, TtDevice};
 use std::collections::HashMap;
 use tt_tests::burn_device::{with_device, Config};
 use tt_tests::compare::{assert_same_words, bits_of};
+use tt_tests::data::floats_with_specials;
 
 /// Two rows past one tile and a ragged width (`step194`'s).
 const SHAPE: [usize; 2] = [33, 37];
-
-/// Every special value, then a spread of ordinary ones (`step194_fused_sigmoid_silu::values`).
-fn values(seed: u32) -> Vec<f32> {
-    const SPECIAL: [u32; 16] = [
-        0x0000_0000,
-        0x8000_0000,
-        0x0000_0001,
-        0x807f_ffff,
-        0x0080_0000,
-        0x7f80_0000,
-        0xff80_0000,
-        0x7fc0_0000,
-        0x7fc1_2345,
-        0xffc0_0001,
-        0x7f7f_ffff,
-        0xff7f_ffff,
-        0x42b0_0000,
-        0xc2b0_0000,
-        0x41a0_0000,
-        0xc1a0_0000,
-    ];
-    let n = SHAPE[0] * SHAPE[1];
-    (0..n as u32)
-        .map(|i| {
-            let k = i.wrapping_mul(2_654_435_761).wrapping_add(seed);
-            if i % 5 == 0 {
-                f32::from_bits(SPECIAL[(k >> 7) as usize % SPECIAL.len()])
-            } else {
-                ((k >> 8) as f32 / (1u32 << 24) as f32) * 24.0 - 12.0
-            }
-        })
-        .collect()
-}
 
 /// The calls of each Burn op `f` ran, on every thread (as `step194`'s).
 fn reported<R>(f: impl FnOnce() -> R) -> (R, HashMap<&'static str, u64>) {
@@ -82,7 +50,7 @@ fn stranded<B: Backend<Device = TtDevice>>(
     let [r, c] = SHAPE;
     let w = c + 27;
     let wide = |seed| {
-        let v = values(seed);
+        let v = floats_with_specials(seed, SHAPE[0] * SHAPE[1]);
         let mut big = vec![0.5f32; r * w];
         for i in 0..r {
             big[i * w..i * w + c].copy_from_slice(&v[i * c..(i + 1) * c]);

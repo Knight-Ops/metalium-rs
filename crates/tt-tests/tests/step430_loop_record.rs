@@ -15,27 +15,17 @@ use tt_device::Window;
 use tt_isa::dm::words::Loop;
 use tt_isa::dm::{self, loop_delta_pos, op, Mover};
 use tt_isa::mailbox::role::Mailbox;
-use tt_isa::noc::Noc0;
-use tt_kernels::dm::{DataMover, DmError};
+use tt_kernels::dm::DmError;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
+use tt_tests::mover::start;
 
 const POISON: u8 = 0xA5;
 const SRC: u32 = tt_isa::l1::DATA.base as u32 + 0x1_0000;
 const SRC_LEN: usize = 16 << 10;
 const DST: u32 = SRC + SRC_LEN as u32;
 const DST_LEN: usize = 16 << 10;
-
-fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
-    let dram = d.dram_grid(w).unwrap();
-    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    let image = match mover {
-        Mover::B => tt_firmware_images::DM_B.1,
-        _ => tt_firmware_images::DM_NC.1,
-    };
-    DataMover::start_on(d, w, t, &dram, mover, image).unwrap()
-}
 
 fn prepare(d: &mut Dev<'_>, w: &Window, source: &[u8]) {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
@@ -98,7 +88,7 @@ fn looped_copy_matches_flat_on_enqueue_and_call_replay() {
             flat.push([op::COPY_WORDS, SRC + r * 64, DST + r * 32, 4, 4, 4, 0, 0]);
         }
 
-        let mut b = start(d, &w, Mover::B);
+        let mut b = start(d, &w, GATE_TILE, Mover::B);
         prepare(d, &w, &source);
         b.run_list(d, &w, &flat).unwrap();
         let want = destination(d, &w);
@@ -153,7 +143,7 @@ fn looped_poke_advances_value_and_generation_step() {
             [op::POKE, target_addr, 10, 0, 0, 0, 0, 0],
             [op::POKE, gen_addr, 100, 0, 0, 0, 0, 0],
         ];
-        let mut b = start(d, &w, Mover::B);
+        let mut b = start(d, &w, GATE_TILE, Mover::B);
         d.write32(&w, t, u64::from(target_addr), 0).unwrap();
         d.write32(&w, t, u64::from(gen_addr), 0).unwrap();
         d.write32(&w, t, u64::from(ack_addr), 0).unwrap();
@@ -266,7 +256,7 @@ fn the_tile_refuses_malformed_loops_by_itself() {
         }
 
         for (what, list, code, mover) in bad {
-            let mut m = start(d, &w, mover);
+            let mut m = start(d, &w, GATE_TILE, mover);
             prepare(d, &w, &source);
             assert!(
                 matches!(m.run_list(d, &w, &list), Err(DmError::Invalid(_))),

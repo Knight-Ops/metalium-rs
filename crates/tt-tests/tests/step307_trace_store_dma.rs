@@ -15,44 +15,13 @@
 //! that byte of every region, so the bytes compared are the ones the DMA wrote, not what the
 //! BAR-stored trace left at the same place.
 
-use tt_kernels::kind;
-use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_kernels::trace::TraceId;
 use tt_tests::backend::with_tiles;
 use tt_tests::compare::bits;
 use tt_tests::data::floats_in;
-use tt_tests::harness::BUDGET;
-
-/// A layer's forward pass: matmul, add a row, relu, matmul.
-fn forward<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> DramTensor {
-    let [x, w1, b1, w2] = w;
-    let mm = |s: &mut Session<T>, a, b| {
-        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-            .unwrap()
-    };
-    let ew = |s: &mut Session<T>, kind, a, b| {
-        s.eltwise(
-            Eltwise {
-                scalar2: 0.0,
-                kind,
-                scalar: 0.0,
-            },
-            a,
-            b,
-        )
-        .unwrap()
-    };
-    let h = mm(s, x, w1);
-    let hb = ew(s, kind::ADD_ROW, &h, Some(b1));
-    let r = ew(s, kind::RELU, &hb, None);
-    let y = mm(s, &r, w2);
-    for t in [h, hb, r] {
-        s.free(t).unwrap();
-    }
-    y
-}
+use tt_tests::ops::relu_layer;
 
 type Regions = Vec<Option<tt_kernels::session::StoredRegion>>;
 
@@ -65,7 +34,7 @@ fn stored<T: tt_device::Transport>(
 ) -> (TraceId, DramTensor, Vec<u32>, Regions) {
     s.set_host_dma(dma);
     s.begin_trace().unwrap();
-    let y = forward(s, w);
+    let y = relu_layer(s, w);
     let id = s.end_trace().unwrap();
     s.set_host_dma(true);
     // Queued right behind the store, nothing between.
@@ -95,7 +64,7 @@ fn a_trace_stored_by_the_dma_is_the_bar_stored_trace_byte_for_byte() {
                 .unwrap(),
         ];
         let eager = {
-            let y = forward(s, &w);
+            let y = relu_layer(s, &w);
             let v = bits(&s.download(&y).unwrap());
             s.free(y).unwrap();
             v
@@ -155,7 +124,7 @@ fn a_trace_stored_by_the_dma_is_the_bar_stored_trace_byte_for_byte() {
         {
             tt_kernels::session::probe_flip_staged_store(true);
             s.begin_trace().unwrap();
-            let y = forward(s, &w);
+            let y = relu_layer(s, &w);
             let flipped = s.end_trace().unwrap();
             tt_kernels::session::probe_flip_staged_store(false);
             let regions = s.probe_trace_regions(flipped).unwrap();

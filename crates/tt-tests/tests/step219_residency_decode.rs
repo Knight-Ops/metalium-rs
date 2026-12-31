@@ -43,11 +43,11 @@
 //! query, attention's context twin, the step's mask, RoPE's tables -- and its unread rows dropped.
 
 use tt_kernels::session::Session;
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::floats_in;
+use tt_tests::ops::op;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     floats_in(seed, n, -2.0..2.0)
@@ -58,14 +58,6 @@ const EPS: f32 = 1e-5;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, f);
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
 }
 
 /// `x + a`, its norm times `gamma`, plus `x + a` again: what a layer's residual stream does

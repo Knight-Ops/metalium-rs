@@ -23,6 +23,7 @@ use tt_kernels::index::Repeats;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{BlockOperand, DramTensor, Elem};
 use tt_tests::backend::{with_session, Sess};
+use tt_tests::data::any_words;
 
 const UNITS: usize = 16;
 
@@ -41,18 +42,6 @@ fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Sess<'_>)) {
 #[cfg(feature = "silicon")]
 fn with_units(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
     with_tiles(TileChoice::Count(UNITS), f);
-}
-
-fn words(seed: u64, n: usize) -> Vec<u32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (s >> 32) as u32
-        })
-        .collect()
 }
 
 /// The host's scatter, in index order.
@@ -92,8 +81,8 @@ fn neighbouring_rows_from_different_units_all_land() {
             let n = 32 * b;
             let index = neighbours_apart(b);
             for round in 0..4 {
-                let bits = words(round, n * cols);
-                let values = words(100 + round, n * cols);
+                let bits = any_words(round, n * cols);
+                let values = any_words(100 + round, n * cols);
                 let t = s.upload_bits(&bits, n, cols, Elem::I32).unwrap();
                 let di = s.upload_bits(&index, 1, n, Elem::I32).unwrap();
                 let dv = s.upload_bits(&values, n, cols, Elem::I32).unwrap();
@@ -113,7 +102,7 @@ fn neighbouring_rows_from_different_units_all_land() {
 fn slots(seed: u64, n: usize, rows: usize, off: usize) -> Vec<u32> {
     let spare = rows as u32 - 1;
     let mut free: Vec<u32> = (0..spare).collect();
-    words(seed, n)
+    any_words(seed, n)
         .into_iter()
         .enumerate()
         .map(|(i, w)| match i % off == off - 1 {
@@ -135,8 +124,8 @@ fn picks_land_in_their_slots_and_the_spare_row_is_restored() {
             (4096, 6144),
         ] {
             let spare = rows - 1;
-            let bits = words(3, rows * 2);
-            let values = words(5, n * 2);
+            let bits = any_words(3, rows * 2);
+            let values = any_words(5, n * 2);
             let dv = s.upload_bits(&values, n, 2, Elem::I32).unwrap();
             let empty = s.upload_bits(&bits[spare * 2..], 1, 2, Elem::I32).unwrap();
             let di = s.upload_bits(&vec![0; n], 1, n, Elem::I32).unwrap();
@@ -199,7 +188,7 @@ fn two_units_writing_one_real_slot_is_reported() {
         let mut bad = good.clone();
         // Picks 0 and 1,022 are in the first and the last batch, neither on the spare row.
         bad[1022] = bad[0];
-        let (bits, values) = (words(3, rows * 2), words(5, n * 2));
+        let (bits, values) = (any_words(3, rows * 2), any_words(5, n * 2));
         let t = s.upload_bits(&bits, rows, 2, Elem::I32).unwrap();
         let di = s.upload_bits(&bad, 1, n, Elem::I32).unwrap();
         let dv = s.upload_bits(&values, n, 2, Elem::I32).unwrap();
@@ -230,7 +219,7 @@ fn what_the_scatter_costs() {
             let n = 8 * tokens;
             let rows = 32 * (n / 32 + 64);
             let spare = rows - 1;
-            let (bits, values) = (words(3, rows * 2), words(5, n * 2));
+            let (bits, values) = (any_words(3, rows * 2), any_words(5, n * 2));
             let index = slots(7, n, rows, 2);
             let t = s.upload_bits(&bits, rows, 2, Elem::I32).unwrap();
             let dv = s.upload_bits(&values, n, 2, Elem::I32).unwrap();

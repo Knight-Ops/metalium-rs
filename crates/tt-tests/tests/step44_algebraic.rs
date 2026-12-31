@@ -22,7 +22,7 @@ use tt_kernels::sfpu::ops::{
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::{assert_same_bits, values_of};
+use tt_tests::compare::{assert_same_bits, flex, values_of};
 
 /// Positive values of every magnitude, values around 1 and 0, negatives, and
 /// the specials.
@@ -54,10 +54,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 fn up<T: tt_device::Transport>(s: &mut Session<T>, v: &[f32], r: usize, c: usize) -> DramTensor {

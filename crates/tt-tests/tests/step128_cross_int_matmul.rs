@@ -27,6 +27,7 @@ use tt_isa::numerics;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 use tt_tests::compare::bits_of;
 use tt_tests::data::{float_data, lcg, panic_message};
+use tt_tests::nd_index::{normal, tt_float, tt_int};
 
 fn assert_resident(report: &burn_tt::Report, name: &str) {
     assert_native_model(report);
@@ -70,11 +71,6 @@ const SPECIALS: [u32; 14] = [
     0x3f80_0000,
 ];
 
-fn normal(w: u64) -> u32 {
-    let exponent = 120 + (w >> 24) as u32 % 16;
-    (((w >> 9) as u32 & 1) << 31) | (exponent << 23) | (w as u32 & 0x7f_ffff)
-}
-
 fn words(n: usize, seed: u64, specials: bool) -> Vec<u32> {
     let mut s = seed | 1;
     (0..n)
@@ -87,10 +83,6 @@ fn words(n: usize, seed: u64, specials: bool) -> Vec<u32> {
             }
         })
         .collect()
-}
-
-fn tt_float<const D: usize>(d: &TtDevice, bits: &[u32], shape: [usize; D]) -> Tensor<TtBackend, D> {
-    Tensor::<TtBackend, D>::from_data(TensorData::new(float_data(bits), shape), d).to_device(d)
 }
 
 /// `data` of shape `from` as the broadcast `to`.
@@ -456,14 +448,6 @@ fn host_matmul(a: &[i32], ash: &[usize], b: &[i32], bsh: &[usize], f32_path: boo
         }
     }
     out
-}
-
-fn tt_int<const D: usize>(
-    d: &TtDevice,
-    values: &[i32],
-    shape: [usize; D],
-) -> Tensor<TtBackend, D, Int> {
-    Tensor::<TtBackend, D, Int>::from_data(TensorData::new(values.to_vec(), shape), d).to_device(d)
 }
 
 fn matmul_case<const D: usize>(d: &TtDevice, ash: [usize; D], bsh: [usize; D], seed: u64) {

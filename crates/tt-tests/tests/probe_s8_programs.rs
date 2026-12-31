@@ -4,38 +4,12 @@
 
 use tt_kernels::attention::{fits_with, BlockItem, Operands, Partials, Softmax};
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
 use tt_tests::backend::{with_tiles, Sess};
-use tt_ttsim::LibTtsim;
+use tt_tests::ops::programs_placed;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, f);
-}
-
-fn programs_placed(
-    s: &mut Session<LibTtsim<'_>>,
-    f: impl FnOnce(&mut Session<LibTtsim<'_>>),
-) -> Vec<std::collections::BTreeMap<u64, u64>> {
-    use tt_kernels::program_cache::Event;
-    let _ = s.take_program_log();
-    s.set_program_log(true);
-    f(s);
-    let log = s.take_program_log();
-    s.set_program_log(false);
-    log.into_iter()
-        .map(|events| {
-            events
-                .into_iter()
-                .filter_map(|e| match e {
-                    Event::Place { hash, words, .. } => {
-                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect()
 }
 
 #[test]

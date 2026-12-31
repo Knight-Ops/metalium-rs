@@ -21,22 +21,17 @@
 //! (and in TF32 for the matmul's operands), and the summation order cannot
 //! matter: Flex is the answer, not an approximation of it.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::{with_gate_tile, Sess};
-use tt_tests::compare::values_of;
+use tt_tests::compare::{flex, values_of};
+use tt_tests::padding::{datums, is_honest};
 
 fn ints(seed: usize, n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i * 7 + seed) % 9) as f32 - 4.0).collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 /// NaNs compare by class: the hardware's NaN payload is its own.
@@ -58,38 +53,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         s.set_thin_matmul_reads(false);
         f(s);
     });
-}
-
-/// What `t`'s raw tiles hold past its last row or column, as `(row, col,
-/// value)`.
-fn padding<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    t: &DramTensor,
-) -> Vec<(usize, usize, f32)> {
-    let [rt, ct] = t.grid();
-    let raw = s.download_padded(t).unwrap();
-    let mut out = Vec::new();
-    for r in 0..32 * rt {
-        for c in 0..32 * ct {
-            if r >= t.rows || c >= t.cols {
-                out.push((r, c, raw[r * 32 * ct + c]));
-            }
-        }
-    }
-    out
-}
-
-/// `t`'s `pad()` is what its tiles hold: a claim of zero is checked datum by
-/// datum (either sign).
-fn pad_is_honest<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor, what: &str) {
-    if t.pad() == Pad::Zero {
-        for (r, c, v) in padding(s, t) {
-            assert!(
-                v == 0.0,
-                "{what}: claims zero padding, holds {v} at ({r}, {c})"
-            );
-        }
-    }
 }
 
 fn mm<T: tt_device::Transport>(
@@ -156,7 +119,7 @@ fn dirty_padding_never_reaches_an_accumulation() {
             let fyd = fy.clone() + flex(&dv, 1, 24);
             for (t, what) in [(&xb, "x + b"), (&xi, "x * inf"), (&rxb, "relu(x + b)")] {
                 assert_eq!(t.pad(), Pad::Undefined, "{what} [{r}, {c}]: dirty padding");
-                pad_is_honest(s, t, what);
+                is_honest(s, t, what);
             }
 
             // The column sum, over each producer: it reads only valid rows.
@@ -171,7 +134,7 @@ fn dirty_padding_never_reaches_an_accumulation() {
                     &values_of(ft.clone().sum_dim(0)),
                     &format!("[{r}, {c}]: ({what}).sum_dim(0)"),
                 );
-                pad_is_honest(s, &sum, "the sum");
+                is_honest(s, &sum, "the sum");
                 s.free(sum).unwrap();
             }
 
@@ -229,13 +192,13 @@ fn dirty_padding_never_reaches_an_accumulation() {
                     &format!("[{r}, {c}]: {what}"),
                 );
                 assert_eq!(p.pad(), Pad::Zero);
-                pad_is_honest(s, &p, what);
+                is_honest(s, &p, what);
                 s.free(p).unwrap();
             }
             // The fills were in place, on tensors that own their slots.
             assert_eq!(xb.pad(), Pad::Zero, "refilled by the first matmul over it");
-            pad_is_honest(s, &xb, "x + b after a matmul");
-            pad_is_honest(s, &rxb, "relu(x + b) after a matmul");
+            is_honest(s, &xb, "x + b after a matmul");
+            is_honest(s, &rxb, "relu(x + b) after a matmul");
             for t in [x, b, y, w, d, xb, xi, rxb, yd] {
                 s.free(t).unwrap();
             }
@@ -262,7 +225,7 @@ fn a_view_is_filled_through_a_copy() {
         let xb = s.eltwise(add_row, &x, Some(&b)).unwrap();
         // Dirty padding rows on the other side of `K` as well.
         let y = s.eltwise(add_row, &y0, Some(&d)).unwrap();
-        let before = padding(s, &xb);
+        let before = datums(s, &xb);
         assert!(
             before.iter().any(|&(_, _, v)| v != 0.0),
             "the bias is in the padding rows"
@@ -280,7 +243,7 @@ fn a_view_is_filled_through_a_copy() {
             "view^T @ (y + d)",
         );
         assert_eq!(xb.pad(), Pad::Undefined, "the parent's claim is unchanged");
-        assert_eq!(padding(s, &xb), before, "and so are its tiles");
+        assert_eq!(datums(s, &xb), before, "and so are its tiles");
         for t in [x, b, y0, d, y, p, xb] {
             s.free(t).unwrap();
         }
@@ -329,7 +292,7 @@ fn padding_off_k_is_used_as_it_is() {
         for (t, what) in [(&xb, "x + b"), (&ve, "v + e")] {
             assert_eq!(t.pad(), Pad::Undefined, "{what}: dirty padding");
             assert!(
-                padding(s, t).iter().any(|&(_, _, p)| p != 0.0),
+                datums(s, t).iter().any(|&(_, _, p)| p != 0.0),
                 "{what}: the bias is in the padding rows"
             );
         }
@@ -384,7 +347,7 @@ fn padding_off_k_is_used_as_it_is() {
                 &values_of(want.transpose().matmul(fy.clone())),
                 &format!("({what})^T @ y"),
             );
-            pad_is_honest(s, &pt, what);
+            is_honest(s, &pt, what);
             for t in [p, pt] {
                 s.free(t).unwrap();
             }
@@ -452,7 +415,7 @@ fn padding_written_in_place_by_a_replay_reaches_no_product() {
                 let of = flex(of, rows, cols);
                 let want = values_of(of.clone().matmul(of.transpose()));
                 assert_same(&got.unwrap(), &want, &what);
-                pad_is_honest(s, &state, &what);
+                is_honest(s, &state, &what);
             }
             let kept = if traced { Pad::Zero } else { Pad::Undefined };
             assert_eq!(state.pad(), kept, "{way}, traced {traced}");

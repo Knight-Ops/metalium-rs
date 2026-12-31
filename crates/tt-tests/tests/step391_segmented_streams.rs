@@ -18,52 +18,21 @@
 //!
 //! `cargo test --release -p tt-tests --test step391_segmented_streams`
 
-use tt_kernels::kind;
-use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::with_tiles;
 use tt_tests::compare::bits;
 use tt_tests::data::floats_in;
-use tt_tests::harness::BUDGET;
-
-/// A layer's forward pass: matmul, add a row, relu, matmul.
-fn forward<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> DramTensor {
-    let [x, w1, b1, w2] = w;
-    let mm = |s: &mut Session<T>, a, b| {
-        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-            .unwrap()
-    };
-    let ew = |s: &mut Session<T>, kind, a, b| {
-        s.eltwise(
-            Eltwise {
-                scalar2: 0.0,
-                kind,
-                scalar: 0.0,
-            },
-            a,
-            b,
-        )
-        .unwrap()
-    };
-    let h = mm(s, x, w1);
-    let hb = ew(s, kind::ADD_ROW, &h, Some(b1));
-    let r = ew(s, kind::RELU, &hb, None);
-    let y = mm(s, &r, w2);
-    for t in [h, hb, r] {
-        s.free(t).unwrap();
-    }
-    y
-}
+use tt_tests::ops::relu_layer;
 
 /// The pass `REPS` times over (each on the same inputs, so the last output is the pass's): a stream
 /// of several 64-entry chunks a unit, which a piece boundary can fall between.
 const REPS: usize = 40;
 
 fn passes<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> DramTensor {
-    let mut y = forward(s, w);
+    let mut y = relu_layer(s, w);
     for _ in 1..REPS {
-        let next = forward(s, w);
+        let next = relu_layer(s, w);
         s.free(y).unwrap();
         y = next;
     }

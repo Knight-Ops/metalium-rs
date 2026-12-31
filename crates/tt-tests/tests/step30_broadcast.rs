@@ -8,52 +8,20 @@
 //! claim to its raw tiles: a broadcast lands in the padding along the
 //! dimension it is broadcast in.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Pad;
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::values_of;
-
-fn operands(seed: u64, n: usize) -> Vec<f32> {
-    let specials = [
-        0.0,
-        -0.0,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        1.0,
-        -1.0,
-        3.0,
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            if i % 13 == 0 {
-                return specials[(i / 13) % specials.len()];
-            }
-            // Normal operands whose reciprocals and quotients stay normal.
-            let e = ((s >> 33) % 80) as u32 + 87;
-            f32::from_bits(((s >> 63) as u32) << 31 | e << 23 | (s >> 40) as u32 & 0x7f_ffff)
-        })
-        .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
+use tt_tests::compare::{flex, values_of};
+use tt_tests::data::divisible_floats;
 
 #[test]
 fn row_and_column_broadcasts_match_flex() {
     with_gate_tile(|s| {
         for [r, c] in [[37, 70], [64, 96]] {
-            let av = operands(r as u64, r * c);
-            let (rowv, colv) = (operands(7, c), operands(9, r));
+            let av = divisible_floats(r as u64, r * c);
+            let (rowv, colv) = (divisible_floats(7, c), divisible_floats(9, r));
             let a = s.upload(&av, r, c).unwrap();
             let row = s.upload(&rowv, 1, c).unwrap();
             let col = s.upload(&colv, r, 1).unwrap();

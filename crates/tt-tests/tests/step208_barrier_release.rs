@@ -17,36 +17,15 @@
 //!   and every word far past any target, the reader reads the slow op's output before it is
 //!   written, in some round.
 
-use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
-use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::Sess;
-use tt_tests::data::zeros_and_ones;
-use tt_tests::harness::BUDGET;
+use tt_tests::data::{host_matmul, zeros_and_ones};
+use tt_tests::ops::matmul;
 
 const UNITS: usize = 8;
 
 fn with_tiles(test: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(UNITS, test);
-}
-
-fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = 0.0f64;
-            for kk in 0..k {
-                acc += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
-            }
-            c[i * n + j] = acc as f32;
-        }
-    }
-    c
-}
-
-fn mm<T: tt_device::Transport>(s: &mut Session<T>, a: &DramTensor, b: &DramTensor) -> DramTensor {
-    s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-        .unwrap()
 }
 
 /// The slow op (one output tile, `K` 1024: one job, on unit 0) then the reader (eight output
@@ -73,8 +52,8 @@ fn round_k<T: tt_device::Transport>(s: &mut Session<T>, seed: usize, k1: usize) 
     let w = s.upload(&b1, k1, n1).unwrap();
     let z = s.upload(&a2, m2, k2).unwrap();
     s.sync().unwrap();
-    let slow = mm(s, &x, &w);
-    let out = mm(s, &z, &slow);
+    let slow = matmul(s, &x, &w);
+    let out = matmul(s, &z, &slow);
     let want = host_matmul(&a2, &host_matmul(&a1, &b1, m1, k1, n1), m2, k2, n1);
     let got = s.download(&out).unwrap();
     for t in [x, w, z, slow, out] {
@@ -143,8 +122,8 @@ fn a_replayed_trace_s_barriers_are_released() {
         let z = s.upload(&zeros_and_ones(m2 * k2, 30), m2, k2).unwrap();
         s.sync().unwrap();
         s.begin_trace().unwrap();
-        let slow = mm(s, &x, &w);
-        let out = mm(s, &z, &slow);
+        let slow = matmul(s, &x, &w);
+        let out = matmul(s, &z, &slow);
         let id = s.end_trace().unwrap();
         for seed in 1..4 {
             let (a1, b1, a2) = (

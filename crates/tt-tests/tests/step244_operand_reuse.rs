@@ -29,7 +29,9 @@
 //! 72), so a copy cannot race its holder's next read there. The pass's own model test
 //! (`tile_op::reuse::tests`) interleaves the units at random and catches a holder that does not
 //! wait for its copies; silicon runs the same products with real concurrency.
+#[cfg(feature = "silicon")]
 use tt_device::tlb::WindowKind;
+#[cfg(feature = "silicon")]
 use tt_isa::dm::{credit_word, CREDIT_WORDS};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
@@ -42,6 +44,7 @@ use tt_tests::backend::with_tiles;
 use tt_tests::compare::assert_same_bits;
 use tt_tests::data::special_floats;
 use tt_tests::harness::BUDGET;
+use tt_tests::ops::credit_words;
 
 /// `op(A) @ op(B)` under `reuse`, and how many strips it copied.
 #[allow(clippy::too_many_arguments)]
@@ -67,22 +70,6 @@ fn product<T: tt_device::Transport>(
     let v = s.download(&out).unwrap();
     s.free(out).unwrap();
     (v, reuse::copies() - before)
-}
-
-/// Every unit's op-level credit words.
-fn credit_words<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<[u32; CREDIT_WORDS as usize]> {
-    s.sync().unwrap();
-    let tiles = s.tiles();
-    let d = s.device();
-    let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-    let words = tiles
-        .iter()
-        .map(|&t| {
-            std::array::from_fn(|i| d.read32(&w, t, u64::from(credit_word(i as u32))).unwrap())
-        })
-        .collect();
-    d.free_window(w);
-    words
 }
 
 /// `[m, k, n]` on `units` in `[mb, kq, nb]` blocks with at most `holders` holders a group (and

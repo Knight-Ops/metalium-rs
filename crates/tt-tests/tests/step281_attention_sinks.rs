@@ -21,44 +21,12 @@
 use burn::tensor::{Bool, DType, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
 use tt_models::attention_sinks::{attention_sinks, SinkAttention};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::burn_device::{assert_native_model, made_resident, with_device, Config};
 use tt_tests::compare::bits_of;
 use tt_tests::data::attention_floats;
 
-fn resident<const D: usize>(
-    d: &burn_tt::TtDevice,
-    shape: [usize; D],
-    data: Vec<f32>,
-) -> Tensor<TtBackend, D> {
-    let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
-    let _ = (x.clone() * 1.0).sum().into_data();
-    x
-}
-
-struct Case {
-    what: String,
-    q: Tensor<TtBackend, 4>,
-    k: Tensor<TtBackend, 4>,
-    v: Tensor<TtBackend, 4>,
-    mask: Tensor<TtBackend, 4, Bool>,
-    bias: Tensor<TtBackend, 4>,
-    sink: Tensor<TtBackend, 4>,
-    scale: f64,
-}
-
-impl Case {
-    fn reads(&self) -> SinkAttention<TtBackend> {
-        SinkAttention {
-            q: self.q.clone(),
-            k: self.k.clone(),
-            v: self.v.clone(),
-            mask: self.mask.clone(),
-            bias: self.bias.clone(),
-            sink: self.sink.clone(),
-            scale: self.scale,
-        }
-    }
-}
+mod sink_support;
+use sink_support::Case;
 
 /// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which the first
 /// `live` are attended (none: every position masked), one query row a head.
@@ -75,7 +43,7 @@ fn case(
     sink_row: bool,
     extreme_bias: bool,
 ) -> Case {
-    let q = resident(
+    let q = made_resident(
         d,
         [1, heads, 1, dim],
         attention_floats(seed, heads * dim, false),
@@ -92,7 +60,7 @@ fn case(
                 };
             }
         }
-        let t = resident(d, [1, len, kv * dim], data)
+        let t = made_resident(d, [1, len, kv * dim], data)
             .reshape([1, len, kv, dim])
             .swap_dims(1, 2);
         if bf16 {
@@ -104,7 +72,7 @@ fn case(
     let (k, v) = (cache(seed + 1, false), cache(seed + 2, true));
     let later: Vec<bool> = (0..len).map(|p| p >= live).collect();
     let mask = Tensor::<TtBackend, 4, Bool>::from_data(TensorData::new(later, [1, 1, 1, len]), d);
-    let bias = resident(
+    let bias = made_resident(
         d,
         [1, heads, 1, len],
         attention_floats(seed + 3, heads * len, extreme_bias),
@@ -119,9 +87,9 @@ fn case(
         .collect();
     let sink = if sink_row {
         // A projection's output row, viewed `[1, heads, 1, 1]`.
-        resident(d, [1, 1, heads], sinks).reshape([1, heads, 1, 1])
+        made_resident(d, [1, 1, heads], sinks).reshape([1, heads, 1, 1])
     } else {
-        resident(d, [1, heads, 1, 1], sinks)
+        made_resident(d, [1, heads, 1, 1], sinks)
     };
     Case {
         what: format!(

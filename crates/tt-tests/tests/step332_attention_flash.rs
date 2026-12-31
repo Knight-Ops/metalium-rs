@@ -24,120 +24,15 @@
 //! **Negative control:** today's attention (one softmax over every key) gives other bits: equal bits
 //! above say the blocks' partials and combine ran, not merely an attention.
 
-use burn::tensor::{Bool, DType, Tensor, TensorData};
+use burn::tensor::{Bool, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
-use tt_models::attention_sinks::{attention_sinks_flash, SinkAttention};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_models::attention_sinks::attention_sinks_flash;
+use tt_tests::burn_device::{assert_native_model, made_resident, with_device, Config};
 use tt_tests::compare::bits_of;
 use tt_tests::data::attention_floats;
 
-fn resident<const D: usize>(
-    d: &burn_tt::TtDevice,
-    shape: [usize; D],
-    data: Vec<f32>,
-) -> Tensor<TtBackend, D> {
-    let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
-    let _ = (x.clone() * 1.0).sum().into_data();
-    x
-}
-
-struct Case {
-    what: String,
-    q: Tensor<TtBackend, 4>,
-    k: Tensor<TtBackend, 4>,
-    v: Tensor<TtBackend, 4>,
-    mask: Tensor<TtBackend, 4, Bool>,
-    bias: Tensor<TtBackend, 4>,
-    sink: Tensor<TtBackend, 4>,
-    scale: f64,
-}
-
-impl Case {
-    fn reads(&self) -> SinkAttention<TtBackend> {
-        SinkAttention {
-            q: self.q.clone(),
-            k: self.k.clone(),
-            v: self.v.clone(),
-            mask: self.mask.clone(),
-            bias: self.bias.clone(),
-            sink: self.sink.clone(),
-            scale: self.scale,
-        }
-    }
-}
-
-/// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which `lo..hi` are
-/// attended, `t` query rows a head: row `r` sees `lo..hi - (t - 1 - r)`, a chunk's causal ends
-/// (one row: a decode step).
-#[allow(clippy::too_many_arguments)]
-fn case(
-    d: &burn_tt::TtDevice,
-    heads: usize,
-    kv: usize,
-    dim: usize,
-    len: usize,
-    t: usize,
-    [lo, hi]: [usize; 2],
-    seed: u64,
-    bf16: bool,
-) -> Case {
-    let q = resident(
-        d,
-        [1, heads, t, dim],
-        attention_floats(seed, heads * t * dim, false),
-    );
-    let seen = |p: usize| p >= lo && p < hi;
-    let cache = |s: u64, extremes: bool| {
-        let mut data = attention_floats(s, len * kv * dim, extremes);
-        for (i, x) in data.iter_mut().enumerate() {
-            if !seen(i / (kv * dim)) {
-                *x = if i % 2 == 0 { 3.0e38 } else { -2.5e38 };
-            }
-        }
-        let t = resident(d, [1, len, kv * dim], data)
-            .reshape([1, len, kv, dim])
-            .swap_dims(1, 2);
-        if bf16 {
-            t.cast(DType::BF16)
-        } else {
-            t
-        }
-    };
-    let (k, v) = (cache(seed + 1, false), cache(seed + 2, true));
-    let masked: Vec<bool> = (0..t * len)
-        .map(|i| {
-            let (r, p) = (i / len, i % len);
-            !(seen(p) && p + (t - 1 - r) < hi)
-        })
-        .collect();
-    let mask = Tensor::<TtBackend, 4, Bool>::from_data(TensorData::new(masked, [1, 1, t, len]), d);
-    let bias = resident(
-        d,
-        [1, heads, t, len],
-        attention_floats(seed + 3, heads * t * len, true),
-    );
-    let sinks: Vec<f32> = (0..heads * t)
-        .map(|i| match (i / t) % 4 {
-            1 => 120.0,
-            3 if hi > lo => f32::NEG_INFINITY,
-            _ => attention_floats(seed + 4 + i as u64, 1, false)[0],
-        })
-        .collect();
-    let sink = resident(d, [1, heads, t, 1], sinks);
-    Case {
-        what: format!(
-            "{heads} heads over {kv}, d {dim}, {len} positions, {t} rows, {lo}..{hi} seen, {} KV",
-            if bf16 { "BF16" } else { "F32" }
-        ),
-        q,
-        k,
-        v,
-        mask,
-        bias,
-        sink,
-        scale: (dim as f64).powf(-0.5),
-    }
-}
+mod sink_support;
+use sink_support::{case, Case};
 
 /// The attention's bits and the jobs charged to `attention/partials`.
 fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
@@ -245,22 +140,22 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
             let groups = heads / kv;
             let m = groups * t;
             let seed = 90 + t as u64;
-            let q = resident(
+            let q = made_resident(
                 &d,
                 [1, kv, m, dim],
                 attention_floats(seed, kv * m * dim, false),
             );
-            let k = resident(
+            let k = made_resident(
                 &d,
                 [1, kv, len, dim],
                 attention_floats(seed + 1, kv * len * dim, false),
             );
-            let v = resident(
+            let v = made_resident(
                 &d,
                 [1, kv, len, dim],
                 attention_floats(seed + 2, kv * len * dim, true),
             );
-            let bias = resident(
+            let bias = made_resident(
                 &d,
                 [1, kv, m, len],
                 attention_floats(seed + 3, kv * m * len, true),
@@ -324,7 +219,7 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             let seed = 120 + t as u64;
             let pick = [3i32, 1, 2];
             let w = pick.len() * lb;
-            let q = resident(
+            let q = made_resident(
                 &d,
                 [1, kv, m, dim],
                 attention_floats(seed, kv * m * dim, false),
@@ -337,12 +232,12 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
                     .flatten()
                     .copied()
                     .collect();
-                let picked = resident(&d, [1, kv, w, dim], rows);
-                (resident(&d, [1, kv, len, dim], data), picked)
+                let picked = made_resident(&d, [1, kv, w, dim], rows);
+                (made_resident(&d, [1, kv, len, dim], data), picked)
             };
             let (k, k_picked) = cache(attention_floats(seed + 1, kv * len * dim, false));
             let (v, v_picked) = cache(attention_floats(seed + 2, kv * len * dim, true));
-            let bias = resident(
+            let bias = made_resident(
                 &d,
                 [1, kv, m, w],
                 attention_floats(seed + 3, kv * m * w, true),

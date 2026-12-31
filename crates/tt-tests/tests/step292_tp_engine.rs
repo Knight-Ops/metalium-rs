@@ -94,8 +94,7 @@ use tt_kernels::index::Repeats;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::TileChoice;
 use tt_tests::compare::bits;
-use tt_tests::data::unit_floats;
-use tt_tests::tp::{host_matmul, integers};
+use tt_tests::data::{cols, host_matmul, integers, unit_floats};
 use tt_tests::two_chips::{attach_tp, with_engine, Engine};
 use tt_ttsim::fork_scope;
 
@@ -1538,7 +1537,7 @@ fn rope_by_heads_stays_split() {
                     assert_eq!(gathered, 0, "{what}: RoPE by heads gathered");
                     let (want, _) = run(e, rep, a.hd);
                     assert_eq!(bits(&got), bits(&want), "{what}: against one card");
-                    let ys = tt_tests::tp::cols(&y_host, n, at, w);
+                    let ys = cols(&y_host, n, at, w);
                     assert_eq!(
                         bits(&got),
                         bits(&host_rope(&ys, &cos, &sin, w, a.hd)),

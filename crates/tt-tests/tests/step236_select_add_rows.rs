@@ -223,21 +223,14 @@ fn a_captured_select_add_replays_with_the_indices_it_finds() {
 // Burn: `select_assign(.., Add)` on the card.
 
 use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData};
-use burn_tt::{device_time, tensor_traffic, TtBackend};
+use burn_tt::{tensor_traffic, TtBackend};
 use tt_tests::backend::{with_tiles, Sess};
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{jobs_run, with_device, Config};
 use tt_tests::compare::assert_same_bits;
 use tt_tests::data::floats_in;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     floats_in(seed, n, -2.0..2.0)
-}
-
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
 }
 
 #[test]
@@ -257,10 +250,10 @@ fn select_add_through_burn_is_one_op_and_the_host_s_loop() {
             &d,
         )
         .add_scalar(0);
-        let before = (ran("select_add_rows"), tensor_traffic().downloads);
+        let before = (jobs_run("select_add_rows"), tensor_traffic().downloads);
         let out = table.select_assign(0, ids, values, IndexingUpdateOp::Add);
         let got = out.into_data().to_vec::<f32>().unwrap();
-        assert_eq!(ran("select_add_rows"), before.0 + 1, "the op ran once");
+        assert_eq!(jobs_run("select_add_rows"), before.0 + 1, "the op ran once");
         assert_eq!(
             tensor_traffic().downloads,
             before.1 + 1,

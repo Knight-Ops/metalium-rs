@@ -1,7 +1,8 @@
 //! Values against values, bit for bit.
 
 use burn::tensor::backend::Backend;
-use burn::tensor::Tensor;
+use burn::tensor::{Tensor, TensorData};
+use burn_flex::{Flex, FlexDevice};
 
 /// The bits of each value.
 pub fn bits(v: &[f32]) -> Vec<u32> {
@@ -52,6 +53,47 @@ pub fn assert_same_words(got: &[u32], want: &[u32], what: &str) {
             want[i]
         );
     }
+}
+
+/// `v` as a `[r, c]` matrix on burn-flex, the host's oracle.
+pub fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
+    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
+}
+
+/// `got` within `rel` (relative) plus `abs` of Flex's `want`, plus Flex's ulp;
+/// a NaN by class; an infinity exactly; a denormal or zero answer as a zero,
+/// either side of the range's end within the bound.
+pub fn assert_close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
+    if want.is_nan() {
+        assert!(got.is_nan(), "{what}: {got:e} vs NaN");
+        return;
+    }
+    assert!(!got.is_nan(), "{what}: NaN vs {want:e}");
+    if want.is_infinite() {
+        assert_eq!(got, want, "{what}");
+        return;
+    }
+    let (g, w) = (f64::from(got), f64::from(want));
+    let tol = (rel + 1.2e-7) * w.abs() + abs + f64::from(f32::MIN_POSITIVE);
+    assert!(
+        (g - w).abs() <= tol,
+        "{what}: {got:e} vs Flex {want:e}: {:e} > {tol:e}",
+        (g - w).abs()
+    );
+}
+
+/// How many words of two results of `cols` columns differ, and where the first does; `None` if none do.
+pub fn first_differing(got: &[u32], want: &[u32], cols: usize) -> Option<String> {
+    let i = got.iter().zip(want).position(|(a, b)| a != b)?;
+    let n = got.iter().zip(want).filter(|(a, b)| a != b).count();
+    Some(format!(
+        "{n} of {} differ; first ({}, {}): {:#010x} for {:#010x}",
+        got.len(),
+        i / cols,
+        i % cols,
+        got[i],
+        want[i]
+    ))
 }
 
 #[cfg(test)]

@@ -25,27 +25,10 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
 use tt_tests::compare::bits_of;
-
-/// `n` floats in `[-scale, scale)`, integers if `whole`.
-fn floats(seed: u64, n: usize, scale: f32, whole: bool) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale;
-            if whole {
-                x.round()
-            } else {
-                x
-            }
-        })
-        .collect()
-}
+use tt_tests::data::floats_within;
 
 fn bools(seed: u64, n: usize) -> Vec<bool> {
-    floats(seed, n, 1.0, false)
+    floats_within(seed, n, 1.0, false)
         .into_iter()
         .map(|x| x > 0.2)
         .collect()
@@ -85,8 +68,8 @@ fn a_grouped_query_mask_is_read_as_a_block_with_the_same_bits() {
             let full = [1, kv, r, c];
             let block = [1, 1, r, c];
             for whole in [true, false] {
-                let x = floats(seed, kv * r * c, 37.0, whole);
-                let y = floats(seed + 1, r * c, 37.0, whole);
+                let x = floats_within(seed, kv * r * c, 37.0, whole);
+                let y = floats_within(seed + 1, r * c, 37.0, whole);
                 let m = bools(seed + 2, r * c);
                 let fill = -1.0e9;
 
@@ -121,9 +104,9 @@ fn a_grouped_query_mask_is_read_as_a_block_with_the_same_bits() {
             // Burn's attention over each key/value head, the group's query rows folded in: its
             // composition's scale and mask reads the mask as a block.
             let d_head = 64;
-            let q = floats(seed + 3, kv * r * d_head, 1.0, false);
-            let k = floats(seed + 4, kv * c * d_head, 1.0, false);
-            let v = floats(seed + 5, kv * c * d_head, 1.0, false);
+            let q = floats_within(seed + 3, kv * r * d_head, 1.0, false);
+            let k = floats_within(seed + 4, kv * c * d_head, 1.0, false);
+            let v = floats_within(seed + 5, kv * c * d_head, 1.0, false);
             let m = bools(seed + 6, r * c);
             let options = AttentionModuleOptions {
                 scale: None,
@@ -182,7 +165,7 @@ fn operands_that_are_not_blocks_are_still_expanded() {
         let (kv, r, c) = (4, 32, 48);
         let full = [1, kv, r, c];
         let fill = -7.0;
-        let x = floats(5, kv * r * c, 37.0, true);
+        let x = floats_within(5, kv * r * c, 37.0, true);
         for (what, shape) in [
             ("a row of each head", [1, kv, 1, c]),
             ("a block of 16 rows", [1, 1, 16, c]),
@@ -216,8 +199,8 @@ fn a_mask_made_on_the_device_fills_a_view_of_columns() {
             let seed = 91 * i as u64;
             let table = [1, t, len, heads];
             let one = [1, 1, t, len];
-            let x = floats(seed, heads * t * len, 37.0, true);
-            let y = floats(seed + 1, t * len, 37.0, true);
+            let x = floats_within(seed, heads * t * len, 37.0, true);
+            let y = floats_within(seed + 1, t * len, 37.0, true);
             fn view<B: burn::tensor::backend::Backend>(t: Tensor<B, 4>) -> Tensor<B, 4> {
                 // Computed, so its rows lie on the device, then seen a column a head.
                 (t + 1.0).permute([0, 3, 1, 2])

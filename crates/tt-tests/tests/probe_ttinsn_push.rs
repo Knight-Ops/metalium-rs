@@ -1116,7 +1116,7 @@ mod experiment {
                             "{name}: modes differ"
                         );
                         push[k].push(r.push);
-                        translate[k].push(r.translate_cycles as u64);
+                        translate[k].push(u64::from(r.translate_cycles));
                     }
                 }
                 let med: Vec<u64> = push.into_iter().map(median).collect();

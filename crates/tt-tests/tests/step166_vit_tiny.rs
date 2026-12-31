@@ -23,6 +23,7 @@ use burn_tt::TtBackend;
 use tt_models::image_input::{load_chw, HALF_MEAN, HALF_STD};
 use tt_models::vit::{VitTiny, FULL_DEPTH, IMAGE};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::argmax;
 
 /// Blocks the simulator lane runs.
 const SMALL_DEPTH: usize = 1;
@@ -37,10 +38,6 @@ fn depth() -> usize {
 
 fn chw(image: &str) -> Vec<f32> {
     load_chw(image, IMAGE as u32, HALF_MEAN, HALF_STD).unwrap()
-}
-
-fn argmax(v: &[f32]) -> usize {
-    (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
 }
 
 fn top(v: &[f32], k: usize) -> Vec<usize> {

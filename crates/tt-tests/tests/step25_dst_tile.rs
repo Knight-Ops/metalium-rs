@@ -17,13 +17,11 @@
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::sfpu::{self, mod0_fmt, DST_ODD_COLUMNS};
-use tt_isa::tile::L1Format;
-use tt_isa::tile::TileImage;
 use tt_kernels::datapath::{
-    config_program, pack_tile_from_dst, state_id, thread_config, tile_descriptor,
-    tile_unpack_config, unpack_tile_to_dst, OUT, STAGE, TILE_DATUMS,
+    config_program, pack_tile_from_dst, state_id, thread_config, tile_unpack_config,
+    unpack_tile_to_dst, OUT, STAGE, TILE_DATUMS,
 };
-use tt_tests::harness::{self, Roles, Run};
+use tt_tests::harness::{self, fp32_image, Roles, Run};
 
 /// Where the second input tile is staged: one tile slot on, as in GDDR.
 const STAGE_B: u64 = STAGE + tt_isa::dm::TILE_SLOT;
@@ -52,16 +50,6 @@ fn tile(seed: u32) -> Vec<u32> {
         .collect()
 }
 
-fn image(datums: &[u32]) -> Vec<u8> {
-    let img = TileImage::new(tile_descriptor(), L1Format::Fp32).unwrap();
-    let mut b = vec![0u8; img.total_bytes()];
-    for (i, d) in datums.iter().enumerate() {
-        let at = img.datum_bit_offset(i) / 8;
-        b[at..at + 4].copy_from_slice(&d.to_le_bytes());
-    }
-    b
-}
-
 /// Copy `Dst` rows `from..from + 64` to `to..to + 64` through `LReg` 0, one
 /// row group and column half at a time.
 fn sfpu_copy(from: u32, to: u32) -> Vec<tt_isa::isa::Instruction> {
@@ -78,7 +66,7 @@ fn sfpu_copy(from: u32, to: u32) -> Vec<tt_isa::isa::Instruction> {
 #[test]
 fn whole_tiles_round_trip_through_dst_and_the_sfpu_walks_every_datum() {
     let (a, b) = (tile(1), tile(2));
-    let (ia, ib) = (image(&a), image(&b));
+    let (ia, ib) = (fp32_image(&a), fp32_image(&b));
 
     let mut unpack = thread_config();
     let mut words = ConfigWords::new();

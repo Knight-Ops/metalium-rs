@@ -16,16 +16,15 @@
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::isa::Instruction;
-use tt_isa::tile::{L1Format, TileImage};
 use tt_kernels::datapath::{
-    config_program, pack_tile_from_dst, state_id, thread_config, tile_descriptor,
-    tile_unpack_config, unpack_tile_to_dst, OUT, STAGE,
+    config_program, pack_tile_from_dst, state_id, thread_config, tile_unpack_config,
+    unpack_tile_to_dst, OUT, STAGE,
 };
 use tt_kernels::sfpu::interp::Vector;
 use tt_kernels::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
 use tt_kernels::sfpu::solve;
 use tt_models::delta_bound::{unit_lower_solve, wy_operands, Bounded, WyUnits};
-use tt_tests::harness::{self, Roles, Run};
+use tt_tests::harness::{self, fp32_image, Roles, Run};
 use tt_tests::matrix_unit::{dot, MEASURED};
 
 const STAGE_B: u64 = STAGE + tt_isa::dm::TILE_SLOT;
@@ -54,16 +53,6 @@ fn rows(t: &[u32]) -> Vec<f64> {
         .collect()
 }
 
-fn image(datums: &[u32]) -> Vec<u8> {
-    let img = TileImage::new(tile_descriptor(), L1Format::Fp32).unwrap();
-    let mut b = vec![0u8; img.total_bytes()];
-    for (i, d) in datums.iter().enumerate() {
-        let at = img.datum_bit_offset(i) / 8;
-        b[at..at + 4].copy_from_slice(&d.to_le_bytes());
-    }
-    b
-}
-
 /// `math` between unpacking `x` and `a` to `Dst` rows 0 and 64 and packing rows 128..192.
 fn on_device(dev: &mut harness::Dev<'_>, math: &[Instruction], x: &[u32], a: &[u32]) -> Vec<u32> {
     let mut unpack = thread_config();
@@ -79,7 +68,7 @@ fn on_device(dev: &mut harness::Dev<'_>, math: &[Instruction], x: &[u32], a: &[u
     let mut pack = vec![state_id()];
     pack.extend(pack_tile_from_dst(OUT, OUT_ROW as _));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let (ix, ia) = (image(x), image(a));
+    let (ix, ia) = (fp32_image(x), fp32_image(a));
     let sentinel = vec![0xA5u8; 4096];
     let out = harness::run(
         dev,

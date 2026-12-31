@@ -31,16 +31,8 @@
 
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{module, Tensor, TensorData, TensorPrimitive};
-use burn_tt::{device_time, tensor_traffic, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-/// How many times the server ran a kind of op in this process so far.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
-}
+use burn_tt::{tensor_traffic, TtBackend};
+use tt_tests::burn_device::{assert_native_model, jobs_run, with_device, Config};
 
 fn resident<const D: usize>(x: &Tensor<TtBackend, D>) {
     let TensorPrimitive::Float(x) = x.clone().into_primitive() else {
@@ -159,12 +151,12 @@ fn convolutions_are_the_scalar_oracle_in_one_select_and_one_product() {
             let b = with_bias.then(|| {
                 Tensor::<TtBackend, 1>::from_data(TensorData::new(bv.clone(), [ws[0]]), &d)
             });
-            let (selects, before) = (ran("select_taps"), tensor_traffic());
+            let (selects, before) = (jobs_run("select_taps"), tensor_traffic());
             let (y, report) = burn_tt::with_report(|| module::conv2d(x, w, b, options.clone()));
             assert_native_model(&report);
             resident(&y);
             assert_eq!(tensor_traffic().downloads, before.downloads, "{what}");
-            assert_eq!(ran("select_taps"), selects + 1, "{what}: one select");
+            assert_eq!(jobs_run("select_taps"), selects + 1, "{what}: one select");
             let (want, ys) = oracle(&xv, xs, &wv, ws, with_bias.then_some(&bv[..]), &options);
             assert_eq!(y.dims(), ys, "{what}");
             assert_eq!(y.into_data().to_vec::<f32>().unwrap(), want, "{what}");
@@ -266,12 +258,12 @@ fn max_pooling_is_the_host_s_window_scan_bit_for_bit() {
                 TensorData::new(bits.iter().map(|&b| f32::from_bits(b)).collect(), xs),
                 &d,
             );
-            let (selects, before) = (ran("select_taps"), tensor_traffic());
+            let (selects, before) = (jobs_run("select_taps"), tensor_traffic());
             let (y, report) = burn_tt::with_report(|| module::max_pool2d(x, k, s, p, dl, ceil));
             assert_native_model(&report);
             resident(&y);
             assert_eq!(tensor_traffic().downloads, before.downloads, "{what}");
-            assert_eq!(ran("select_taps"), selects + 1, "{what}: one select");
+            assert_eq!(jobs_run("select_taps"), selects + 1, "{what}: one select");
             let [_, _, oh, ow] = y.dims();
             let got: Vec<u32> = y
                 .into_data()
@@ -338,16 +330,20 @@ fn a_resnet_block_runs_on_views_with_no_repack_once_warm() {
         let first = block(x()).into_data().to_vec::<f32>().unwrap();
         let input = x().to_device(&d);
         let (repacks, many, downloads) = (
-            ran("repack"),
-            ran("repack_many"),
+            jobs_run("repack"),
+            jobs_run("repack_many"),
             tensor_traffic().downloads,
         );
         let (y, report) = burn_tt::with_report(|| block(input));
         assert_native_model(&report);
         resident(&y);
         assert_eq!(tensor_traffic().downloads, downloads);
-        assert_eq!(ran("repack"), repacks, "nothing repacked");
-        assert_eq!(ran("repack_many"), many + 1, "but the input's relayout");
+        assert_eq!(jobs_run("repack"), repacks, "nothing repacked");
+        assert_eq!(
+            jobs_run("repack_many"),
+            many + 1,
+            "but the input's relayout"
+        );
         assert_eq!(y.into_data().to_vec::<f32>().unwrap(), first);
     });
 }
@@ -376,7 +372,7 @@ fn a_trace_of_conv_and_max_pool_replays_changed_inputs() {
         // An eager forward first makes the relaid weights, which the capture then reads: it
         // repacks only its input (a 1-channel NCHW tensor relaid into its table).
         let eager = forward().into_data().to_vec::<f32>().unwrap();
-        let (before, repacks) = (tensor_traffic(), ran("repack_many"));
+        let (before, repacks) = (tensor_traffic(), jobs_run("repack_many"));
         let ((trace, first), report) = burn_tt::with_report(|| {
             burn_tt::Trace::capture(&input, || {
                 let TensorPrimitive::Float(y) = forward().into_primitive() else {
@@ -387,7 +383,7 @@ fn a_trace_of_conv_and_max_pool_replays_changed_inputs() {
             .unwrap()
         });
         assert_eq!(
-            ran("repack_many"),
+            jobs_run("repack_many"),
             repacks + 1,
             "the capture relays its input, not the weights"
         );

@@ -27,8 +27,8 @@
 
 use burn::tensor::{module::attention, Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData};
 use burn_tensor::ops::AttentionModuleOptions;
-use burn_tt::{device_time, TileChoice, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use burn_tt::{TileChoice, TtBackend};
+use tt_tests::burn_device::{assert_native_model, jobs_run, with_device, Config};
 use tt_tests::compare::bits_of;
 use tt_tests::data::attention_floats;
 
@@ -53,14 +53,6 @@ fn bf16_bits(data: TensorData) -> Vec<u16> {
     let mut data = data;
     data.dtype = DType::U16;
     data.to_vec().unwrap()
-}
-
-/// How many times the server ran a kind of op in this process so far.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
 }
 
 /// One step's attention operands: the query, and the keys and values three ways -- BF16, their
@@ -284,7 +276,7 @@ fn a_bf16_cache_write_moves_each_head_s_row_whole() {
                 + at.expand([heads]))
             .reshape([heads, 1]);
             let _ = rows.clone().into_data();
-            let scatters = ran("scatter_rows");
+            let scatters = jobs_run("scatter_rows");
             let (written, report) = burn_tt::with_report(|| {
                 cache
                     .clone()
@@ -293,7 +285,11 @@ fn a_bf16_cache_write_moves_each_head_s_row_whole() {
             assert_native_model(&report);
             let queued: u64 = report.0.iter().map(|s| s.jobs).sum();
             assert_eq!(queued, 1, "one row scatter, no cast: {report:?}");
-            assert_eq!(ran("scatter_rows"), scatters + 1, "the row scatter ran");
+            assert_eq!(
+                jobs_run("scatter_rows"),
+                scatters + 1,
+                "the row scatter ran"
+            );
             assert_eq!(written.dtype(), DType::BF16);
             let mut want = bits.clone();
             for h in 0..heads {

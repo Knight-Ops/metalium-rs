@@ -30,7 +30,7 @@ use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
 use tt_tests::compare::bits;
-use tt_tests::data::unit_floats;
+use tt_tests::data::{cols, host_matmul, integers, unit_floats};
 use tt_tests::harness::BUDGET;
 use tt_tests::two_chips;
 use tt_ttsim::{fork_scope, LibTtsim};
@@ -43,36 +43,6 @@ type S<'a> = Session<LibTtsim<'a>>;
 
 fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
     two_chips::with_mesh(TileChoice::Count(TILES), f);
-}
-
-/// Integers in -2..=2: every product here (`K` <= 256), and a product of a
-/// product's output (`K` 64, outputs within TF32's 11 bits), is exact.
-fn integers(seed: u64, n: usize) -> Vec<f32> {
-    unit_floats(seed, n)
-        .into_iter()
-        .map(|v| (v * 2.0).round())
-        .collect()
-}
-
-/// Columns `c0..c0 + w` of a row-major `[rows, cols]` matrix.
-fn cols(v: &[f32], cols: usize, c0: usize, w: usize) -> Vec<f32> {
-    v.chunks(cols)
-        .flat_map(|r| r[c0..c0 + w].iter().copied())
-        .collect()
-}
-
-fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut s = 0.0f64;
-            for kk in 0..k {
-                s += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
-            }
-            c[i * n + j] = s as f32;
-        }
-    }
-    c
 }
 
 fn product(s: &mut S<'_>, a: &DramTensor, b: &DramTensor) -> DramTensor {

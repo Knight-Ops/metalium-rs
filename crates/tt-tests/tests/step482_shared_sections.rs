@@ -13,15 +13,12 @@
 //! Watched failing (the simulator only): with a released trace's regions given back whoever reads them,
 //! the second's replay finds a tensor where a list was, which the mover refuses.
 
-use tt_kernels::kind;
-use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::Session;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_kernels::trace::TraceId;
 use tt_tests::backend::Sess;
 use tt_tests::compare::bits;
 use tt_tests::data::floats_in;
-use tt_tests::harness::BUDGET;
+use tt_tests::ops::relu_layer;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     floats_in(seed, n, -0.5..0.5)
@@ -36,35 +33,6 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
     });
 }
 
-/// A layer's forward pass: matmul, add a row, relu, matmul.
-fn forward<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> DramTensor {
-    let [x, w1, b1, w2] = w;
-    let mm = |s: &mut Session<T>, a, b| {
-        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-            .unwrap()
-    };
-    let ew = |s: &mut Session<T>, kind, a, b| {
-        s.eltwise(
-            Eltwise {
-                scalar2: 0.0,
-                kind,
-                scalar: 0.0,
-            },
-            a,
-            b,
-        )
-        .unwrap()
-    };
-    let h = mm(s, x, w1);
-    let hb = ew(s, kind::ADD_ROW, &h, Some(b1));
-    let r = ew(s, kind::RELU, &hb, None);
-    let y = mm(s, &r, w2);
-    for t in [h, hb, r] {
-        s.free(t).unwrap();
-    }
-    y
-}
-
 type S<'a> = Sess<'a>;
 
 const BATCH: usize = 64;
@@ -77,10 +45,10 @@ const PASSES: usize = 3;
 fn captured(s: &mut S<'_>, w: &[DramTensor; 4]) -> (TraceId, DramTensor) {
     s.begin_trace().unwrap();
     for _ in 1..PASSES {
-        let y = forward(s, w);
+        let y = relu_layer(s, w);
         s.free(y).unwrap();
     }
-    let y = forward(s, w);
+    let y = relu_layer(s, w);
     (s.end_trace().unwrap(), y)
 }
 
@@ -94,7 +62,7 @@ fn held(s: &S<'_>, id: TraceId) -> Vec<u64> {
 /// by op.
 fn hold(s: &mut S<'_>, w: &[DramTensor; 4], traces: &[&(TraceId, DramTensor)], seed: u64) {
     s.write(&w[0], &values(seed, BATCH * INPUT)).unwrap();
-    let y = forward(s, w);
+    let y = relu_layer(s, w);
     let want = bits(&s.download(&y).unwrap());
     s.free(y).unwrap();
     for (id, _) in traces {

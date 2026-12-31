@@ -25,11 +25,11 @@ use tt_isa::l1::{CAPTURE_ONLY, FIXED, MAILBOXES};
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::compare::bits;
 use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
+use tt_tests::ops::op;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     floats_in(seed, n, -2.0..2.0)
@@ -39,14 +39,6 @@ const K: usize = 512;
 const N: usize = 256;
 const EPS: f32 = 1e-5;
 const POISON: u32 = 0x5A17_C0DE;
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
 
 /// The capture-only arena, then the ranges of `MAILBOXES` no block of `FIXED` holds.
 fn gaps() -> Vec<std::ops::Range<u64>> {

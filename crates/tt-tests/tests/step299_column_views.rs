@@ -34,7 +34,7 @@ use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
 use tt_tests::backend::{Sess as S, ON_SILICON};
 use tt_tests::compare::bits;
-use tt_tests::data::unit_floats;
+use tt_tests::data::{cols, host_matmul, integers, unit_floats};
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const BUDGET: u64 = 1 << 40;
@@ -46,36 +46,6 @@ fn with_session(f: impl FnOnce(&mut S<'_>)) {
         TileChoice::Count(4)
     };
     tt_tests::backend::with_session(tiles, f);
-}
-
-/// Integers in -2..=2: every product here (`K` <= 1,024, sums under 2^12) is exact in FP32 and
-/// TF32's operands.
-fn integers(seed: u64, n: usize) -> Vec<f32> {
-    unit_floats(seed, n)
-        .into_iter()
-        .map(|v| (v * 2.0).round())
-        .collect()
-}
-
-/// Columns `c0..c0 + w` of a row-major `[rows, cols]` matrix.
-fn cols(v: &[f32], cols: usize, c0: usize, w: usize) -> Vec<f32> {
-    v.chunks(cols)
-        .flat_map(|r| r[c0..c0 + w].iter().copied())
-        .collect()
-}
-
-fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut s = 0.0f64;
-            for kk in 0..k {
-                s += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
-            }
-            c[i * n + j] = s as f32;
-        }
-    }
-    c
 }
 
 /// BF16 of `v`, ties-even (the values here are exact in BF16 or rounded once on the host).

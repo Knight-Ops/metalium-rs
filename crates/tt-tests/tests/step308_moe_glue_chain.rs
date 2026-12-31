@@ -40,12 +40,12 @@ use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::session::TileChoice;
 use tt_kernels::sfpu::ops::{self, kind_sfpu, Broadcast};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::Eltwise;
 use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
+use tt_tests::handover::Handover;
+use tt_tests::ops::op;
 use tt_ttsim::fork_scope;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -73,14 +73,6 @@ fn floats(seed: u64, n: usize) -> Vec<f32> {
             ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
         })
         .collect()
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
 }
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -288,42 +280,6 @@ fn traced(
     (bits(out[0].as_f32().unwrap()), entries)
 }
 
-/// A file the forked children write and the test reads, named by the test's own process (a
-/// child's id is its own).
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step308_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, rows: &[Vec<u32>]) {
-    let len = rows.iter().map(Vec::len).collect::<Vec<_>>();
-    let mut bytes: Vec<u8> = (len.len() as u32).to_le_bytes().to_vec();
-    for (n, r) in len.iter().zip(rows) {
-        bytes.extend((*n as u32).to_le_bytes());
-        bytes.extend(r.iter().flat_map(|w| w.to_le_bytes()));
-    }
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<Vec<u32>> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    let words: Vec<u32> = b
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let mut at = 1;
-    (0..words[0])
-        .map(|_| {
-            let n = words[at] as usize;
-            at += 1 + n;
-            words[at - n..at].to_vec()
-        })
-        .collect()
-}
-
 fn device_config() -> tt_tests::burn_device::Config {
     tt_tests::burn_device::Config {
         tiles: Some(TileChoice::Count(12)),
@@ -419,7 +375,7 @@ fn split_graphs(t: usize, d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, Vec<(String,
 
 #[test]
 fn other_graphs_fuse_as_without_column_blocks() {
-    let _ = saved("");
+    let split_off = Handover::new();
     for t in [1usize, 5] {
         // Column blocks off, in a process of its own.
         tt_tests::burn_device::with_device(device_config(), |d| {
@@ -427,9 +383,9 @@ fn other_graphs_fuse_as_without_column_blocks() {
             let (outs, entries) = split_graphs(t, &d);
             let mut rows = outs;
             rows.push(entries_words(&entries));
-            save("split_off", &rows);
+            split_off.save(&rows);
         });
-        let off = load("split_off");
+        let off = split_off.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             let (outs, entries) = split_graphs(t, &d);
             assert!(
@@ -466,7 +422,7 @@ fn entries_words(entries: &[(String, String)]) -> Vec<u32> {
 
 #[test]
 fn the_moe_glue_is_one_op_bit_for_bit() {
-    let _ = saved("");
+    let old_file = Handover::new();
     for ff in [64usize, 512] {
         let cfg = config(ff, false);
         let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
@@ -487,9 +443,9 @@ fn the_moe_glue_is_one_op_bit_for_bit() {
                     "ff {ff}, {t} tokens: the old path's repacks"
                 );
             }
-            save("old", &rows);
+            old_file.save(&rows);
         });
-        let old = load("old");
+        let old = old_file.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             let plain = host.copied_to::<burn_tt::TtBackend>(&d);
             let fused = host.copied_to::<burn_tt::Tt>(&d);
@@ -553,18 +509,16 @@ fn the_moe_glue_is_one_op_bit_for_bit() {
 
 #[test]
 fn on_two_cards_the_moe_glue_is_one_op_bit_for_bit() {
-    let _ = saved("");
+    let one_card = Handover::new();
+    let two_cards_old = Handover::new();
     let cfg = config(64, true);
     let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
     // One card's layer, each op as itself: the oracle.
     tt_tests::burn_device::with_device(device_config(), |d| {
         let plain = host.copied_to::<burn_tt::TtBackend>(&d);
-        save(
-            "one_card",
-            &[eager(&cfg, &plain, 1, &d), eager(&cfg, &plain, 5, &d)],
-        );
+        one_card.save(&[eager(&cfg, &plain, 1, &d), eager(&cfg, &plain, 5, &d)]);
     });
-    let oracle = load("one_card");
+    let oracle = one_card.load();
     // The old path on two cards (column blocks off): its entries.
     if let Err(e) = fork_scope(|| {
         tt_kernels::tensor::set_column_blocks(false);
@@ -580,11 +534,11 @@ fn on_two_cards_the_moe_glue_is_one_op_bit_for_bit() {
             assert_eq!(got, oracle[n], "two cards, {t} tokens, the old path");
             rows.push(vec![entries.len() as u32]);
         }
-        save("two_cards_old", &rows);
+        two_cards_old.save(&rows);
     }) {
         panic!("{e}");
     }
-    let old = load("two_cards_old");
+    let old = two_cards_old.load();
     if let Err(e) = fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
         let _guard = tt_tests::two_chips::attach_tp(12);

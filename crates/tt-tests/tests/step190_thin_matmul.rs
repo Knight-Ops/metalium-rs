@@ -24,7 +24,7 @@
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
-use tt_isa::dm::{face_index, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, TILE_DATA};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
@@ -34,6 +34,7 @@ use tt_tests::backend::{Sess, GATE_TILE};
 use tt_tests::compare::assert_same_bits;
 use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
+use tt_tests::padding::{poison_rows, rows_from};
 use tt_ttsim::outside_fork;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
@@ -60,53 +61,6 @@ fn padding_rows<T: tt_device::Transport>(
 ) -> Vec<f32> {
     let from = t.rows - (t.grid()[0] - 1) * 32;
     rows_from(s, w, t, from)
-}
-
-/// The datums of rows `from..32` of `t`'s last tile row, as stored in GDDR.
-fn rows_from<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    w: &Window,
-    t: &DramTensor,
-    from: usize,
-) -> Vec<f32> {
-    // Uploads and products are queued: read what they wrote, not what was there.
-    s.sync().unwrap();
-    let [rt, ct] = t.grid();
-    let mut out = Vec::new();
-    for j in 0..ct {
-        let mut image = vec![0u8; TILE_SLOT as usize];
-        s.device()
-            .dram_read(w, t.tile(rt - 1, j), &mut image)
-            .unwrap();
-        for r in from..32 {
-            for c in 0..32 {
-                let at = TILE_DATA as usize + 4 * face_index(r, c);
-                out.push(f32::from_le_bytes(image[at..at + 4].try_into().unwrap()));
-            }
-        }
-    }
-    out
-}
-
-/// Write NaN into `t`'s padding rows in GDDR (its last tile row, past
-/// `t.rows`), and say so in its claim.
-fn poison_padding_rows<T: tt_device::Transport>(s: &mut Session<T>, w: &Window, t: &DramTensor) {
-    // After the queued upload, or it writes over the poison.
-    s.sync().unwrap();
-    let [rt, ct] = t.grid();
-    for j in 0..ct {
-        let slot = t.tile(rt - 1, j);
-        let mut image = vec![0u8; TILE_SLOT as usize];
-        s.device().dram_read(w, slot, &mut image).unwrap();
-        for r in (t.rows - (rt - 1) * 32)..32 {
-            for c in 0..32 {
-                let at = TILE_DATA as usize + 4 * face_index(r, c);
-                image[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-            }
-        }
-        s.device().dram_write(w, slot, &image).unwrap();
-    }
-    t.set_pad(Pad::Undefined);
 }
 
 /// `[m, k] @ op(B)` for `B` stored `[n, k]` when `b_t`, else `[k, n]`.
@@ -207,8 +161,8 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
                     bshape.1,
                 )
                 .unwrap();
-            poison_padding_rows(s, &w, &a);
-            poison_padding_rows(s, &w, &other);
+            poison_rows(s, &w, &a);
+            poison_rows(s, &w, &other);
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, x: &DramTensor, thin: bool| {
                 s.set_thin_matmul_reads(thin);
@@ -372,7 +326,7 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
         let other = s.upload(&unit_floats(2, m * k), m, k).unwrap();
         let b = s.upload(&unit_floats(3, k * n), k, n).unwrap();
         let wt = s.upload(&unit_floats(5, n * 48), n, 48).unwrap();
-        poison_padding_rows(s, &w, &other);
+        poison_rows(s, &w, &other);
         let c = |s: &mut Session<_>, thin: bool| {
             s.set_thin_matmul_reads(false);
             let primed = s.matmul_dram(&other, &b, (ROUTE, FIDELITY), BUDGET);

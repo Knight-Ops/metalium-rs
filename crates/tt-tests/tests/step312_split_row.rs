@@ -40,6 +40,7 @@ use tt_kernels::tensor::{
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
+use tt_tests::handover::Handover;
 
 /// Raw F32 patterns: specials every few datums, the rest varied.
 fn words(seed: u64, n: usize) -> Vec<u32> {
@@ -254,40 +255,6 @@ fn device_config() -> tt_tests::burn_device::Config {
     }
 }
 
-/// A file the forked children write and the test reads, named by the test's own process.
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step312_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, rows: &[Vec<u32>]) {
-    let mut bytes: Vec<u8> = (rows.len() as u32).to_le_bytes().to_vec();
-    for r in rows {
-        bytes.extend((r.len() as u32).to_le_bytes());
-        bytes.extend(r.iter().flat_map(|w| w.to_le_bytes()));
-    }
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<Vec<u32>> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    let words: Vec<u32> = b
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let mut at = 1;
-    (0..words[0])
-        .map(|_| {
-            let n = words[at] as usize;
-            at += 1 + n;
-            words[at - n..at].to_vec()
-        })
-        .collect()
-}
-
 fn floats<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
     bits(&t.into_data().to_vec::<f32>().unwrap())
 }
@@ -420,7 +387,7 @@ fn count(entries: &[(String, String)], what: &str) -> usize {
 
 #[test]
 fn the_attention_block_traces_the_same_ops_with_split_rows() {
-    let _ = saved("");
+    let block_off = Handover::new();
     for shape in SHAPES {
         // The old path (`set_split_row(false)`), in a process of its own.
         tt_tests::burn_device::with_device(device_config(), |d| {
@@ -428,9 +395,9 @@ fn the_attention_block_traces_the_same_ops_with_split_rows() {
             let (outs, entries) = block(shape, &d);
             let mut rows = outs;
             rows.push(entries_words(&entries));
-            save("block_off", &rows);
+            block_off.save(&rows);
         });
-        let off = load("block_off");
+        let off = block_off.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             let (outs, entries) = block(shape, &d);
             let what = format!("{shape:?}");
@@ -506,12 +473,12 @@ fn prefix_uses(d: &burn_tt::TtDevice) -> Vec<Vec<u32>> {
 
 #[test]
 fn a_prefix_is_a_view_repaired_on_a_copy() {
-    let _ = saved("");
+    let prefix_off = Handover::new();
     tt_tests::burn_device::with_device(device_config(), |d| {
         burn_tt::set_split_row(false);
-        save("prefix_off", &prefix_uses(&d));
+        prefix_off.save(&prefix_uses(&d));
     });
-    let off = load("prefix_off");
+    let off = prefix_off.load();
     tt_tests::burn_device::with_device(device_config(), |d| {
         let before = burn_tt::tensor_traffic();
         let on = prefix_uses(&d);
@@ -589,7 +556,7 @@ fn mix_rows((nq, h): (usize, usize), d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, V
 /// path, in a process of its own), word for word.
 #[test]
 fn a_row_of_a_mix_is_a_moved_row() {
-    let _ = saved("");
+    let mix_off = Handover::new();
     for mix in MIXES {
         let (nq, _) = mix;
         tt_tests::burn_device::with_device(device_config(), |d| {
@@ -597,9 +564,9 @@ fn a_row_of_a_mix_is_a_moved_row() {
             let (outs, entries) = mix_rows(mix, &d);
             let mut rows = outs;
             rows.push(entries_words(&entries));
-            save("mix_off", &rows);
+            mix_off.save(&rows);
         });
-        let off = load("mix_off");
+        let off = mix_off.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             let (outs, entries) = mix_rows(mix, &d);
             let what = format!("{mix:?}");

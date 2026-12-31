@@ -25,7 +25,7 @@ use burn::tensor::{Bool, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend, TtDevice};
 use tt_kernels::sfpu::ops::pow_bound;
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{computed_on_device, with_device, Config};
 use tt_tests::compare::bits_of;
 
 /// Reproducible values, with the special ones first.
@@ -60,13 +60,6 @@ fn count<const D: usize>(shape: [usize; D]) -> usize {
     shape.iter().product()
 }
 
-fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
-    match t.clone().into_primitive() {
-        burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        burn::tensor::TensorPrimitive::QFloat(_) => false,
-    }
-}
-
 /// `tensor.mask_where(mask, value)` over shapes that broadcast to one, on the device, equal to Flex's
 /// in every bit.
 fn mask_where_case<const D: usize>(d: &TtDevice, t: [usize; D], m: [usize; D], v: [usize; D]) {
@@ -87,7 +80,10 @@ fn mask_where_case<const D: usize>(d: &TtDevice, t: [usize; D], m: [usize; D], v
         (0, 0),
         "{t:?} {m:?} {v:?}: {during:?}"
     );
-    assert!(resident(&out), "{t:?} {m:?} {v:?}: ran on the host");
+    assert!(
+        computed_on_device(&out),
+        "{t:?} {m:?} {v:?}: ran on the host"
+    );
     let want = fx_t.mask_where(fx_m, fx_v);
     assert_eq!(out.dims(), want.dims(), "{t:?} {m:?} {v:?}");
     assert_eq!(bits_of(out), bits_of(want), "{t:?} {m:?} {v:?}");
@@ -144,7 +140,7 @@ fn powf_case<const D: usize>(d: &TtDevice, xs: [usize; D], ys: [usize; D]) {
         (0, 0),
         "{xs:?} {ys:?}: {during:?}"
     );
-    assert!(resident(&out), "{xs:?} {ys:?}: ran on the host");
+    assert!(computed_on_device(&out), "{xs:?} {ys:?}: ran on the host");
 
     // The bound is a function of the operand pair, so take the pair at every output element from
     // Flex's own broadcast.

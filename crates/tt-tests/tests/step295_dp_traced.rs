@@ -11,92 +11,15 @@
 //! the replicas stay identical. Negative control: rank 0 trained alone on its own shard ends with
 //! other weights, so the comparison sees whether the peers' gradients were folded in.
 
-use burn::backend::Autodiff;
-use burn::module::{Module, Param};
-use burn::nn::loss::CrossEntropyLossConfig;
-use burn::nn::Linear;
 use burn::optim::{GradientsParams, Optimizer, SgdConfig};
-use burn::tensor::backend::Backend;
-use burn::tensor::{ElementConversion, Int, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{ElementConversion, Int, Tensor, TensorPrimitive};
 use burn_tt::distributed::ReduceOp;
-use burn_tt::{InputPayload, TtBackend, TtDevice, TtTensor};
+use burn_tt::{InputPayload, TtTensor};
 use tt_mnist::dp::{self, TracedDp, TtReducer};
 use tt_tests::burn_device::{with_devices, Config};
 
-type Ad = Autodiff<TtBackend>;
-
-const ROWS: usize = 32;
-const D_IN: usize = 64;
-const D_OUT: usize = 16;
-const STEPS: usize = 3;
-const LR: f64 = 0.25;
-
-#[derive(Module, Debug)]
-struct Lin<B: Backend> {
-    l: Linear<B>,
-}
-
-fn unit(s: &mut u64) -> f32 {
-    *s = s
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    ((*s >> 33) as f64 / (1u64 << 30) as f64 - 1.0) as f32
-}
-
-fn model(device: &TtDevice) -> Lin<Ad> {
-    let mut s = 0x5eed;
-    let w: Vec<f32> = (0..D_IN * D_OUT).map(|_| unit(&mut s) * 0.125).collect();
-    let b: Vec<f32> = (0..D_OUT).map(|_| unit(&mut s) * 0.125).collect();
-    Lin {
-        l: Linear {
-            weight: Param::from_tensor(Tensor::from_data(
-                TensorData::new(w, [D_IN, D_OUT]),
-                device,
-            )),
-            bias: Some(Param::from_tensor(Tensor::from_data(
-                TensorData::new(b, [D_OUT]),
-                device,
-            ))),
-        },
-    }
-}
-
-/// Rank `r`'s batch at `step`: inputs and labels.
-fn batch(step: usize, r: usize) -> (Vec<f32>, Vec<i32>) {
-    let mut s = (step * 7 + r * 13 + 1) as u64;
-    let x = (0..ROWS * D_IN).map(|_| unit(&mut s)).collect();
-    let y = (0..ROWS)
-        .map(|i| ((i * 5 + step * 3 + r) % D_OUT) as i32)
-        .collect();
-    (x, y)
-}
-
-fn loss_of(m: &Lin<Ad>, x: Tensor<Ad, 2>, y: Tensor<Ad, 1, Int>) -> Tensor<Ad, 1> {
-    CrossEntropyLossConfig::new()
-        .init(&x.device())
-        .forward(m.l.forward(x), y)
-}
-
-fn tensors(step: usize, r: usize, device: &TtDevice) -> (Tensor<Ad, 2>, Tensor<Ad, 1, Int>) {
-    let (x, y) = batch(step, r);
-    (
-        Tensor::from_data(TensorData::new(x, [ROWS, D_IN]), device),
-        Tensor::from_data(TensorData::new(y, [ROWS]), device),
-    )
-}
-
-fn weights(m: &Lin<Ad>) -> Vec<u32> {
-    // From the card: a parameter the traces update in place keeps its stale initial host copy.
-    let read = |t: Tensor<Ad, 1>| t.inner().into_primitive().tensor().download_device();
-    let mut v: Vec<u32> = Vec::new();
-    for t in [
-        read(m.l.weight.val().flatten(0, 1)),
-        read(m.l.bias.as_ref().unwrap().val()),
-    ] {
-        v.extend(t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits));
-    }
-    v
-}
+mod dp_support;
+use dp_support::{batch, loss_of, model, tensors, weights, Ad, LR, STEPS};
 
 #[test]
 fn traced_data_parallel_steps_are_the_eager_ones() {

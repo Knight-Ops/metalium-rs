@@ -38,6 +38,7 @@ use tt_kernels::dm::{DataMover, DmError, L1Writes};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev, ON_SILICON};
+use tt_tests::mover::start;
 
 const POISON: u8 = 0xA5;
 const PRODUCER: (u8, u8) = GATE_TILE;
@@ -87,16 +88,6 @@ const _: () = assert!(OUT as u64 + 24 * (20 << 10) <= tt_isa::l1::DATA.end - WIN
 fn page(source: &[u8], k: u32, page_bytes: u32) -> &[u8] {
     let at = ((k % SOURCES) * page_bytes) as usize;
     &source[at..at + page_bytes as usize]
-}
-
-fn start(d: &mut Dev<'_>, w: &Window, at: (u8, u8), mover: Mover) -> DataMover<Noc0> {
-    let dram = d.dram_grid(w).unwrap();
-    let t = tile(d, at.0, at.1);
-    let image = match mover {
-        Mover::B => tt_firmware_images::DM_B.1,
-        _ => tt_firmware_images::DM_NC.1,
-    };
-    DataMover::start_on(d, w, t, &dram, mover, image).unwrap()
 }
 
 fn poison(d: &mut Dev<'_>, w: &Window, at: (u8, u8), from: u64, len: usize) {

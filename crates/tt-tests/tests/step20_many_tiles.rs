@@ -16,8 +16,6 @@
 //! The shapes go past MNIST's on purpose: MNIST is the example workload, not
 //! the target, and its tensors are too small to give eight tiles a block each.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_device::Transport;
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -26,7 +24,7 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::Sess;
-use tt_tests::compare::{assert_same_bits, values_of};
+use tt_tests::compare::{assert_same_bits, flex, values_of};
 use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -45,10 +43,6 @@ fn transpose(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
         }
     }
     t
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 fn with_tiles(n: usize, f: impl FnOnce(&mut Sess<'_>)) {

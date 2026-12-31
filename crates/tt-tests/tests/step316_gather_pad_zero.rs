@@ -34,14 +34,16 @@
 
 #![cfg(not(feature = "silicon"))]
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
+use burn::tensor::Tensor;
+use burn_flex::Flex;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, DramTensor, Pad};
 use tt_tests::backend::{with_tiles, Sess};
-use tt_tests::compare::bits;
+use tt_tests::compare::{bits, flex};
+use tt_tests::data::fractions;
+use tt_tests::handover::Handover;
 use tt_ttsim::LibTtsim;
 
 /// Small nonzero integers: every product and sum below is exact in FP32 (and TF32), whatever the
@@ -54,10 +56,6 @@ fn ints(seed: usize, n: usize) -> Vec<f32> {
             v => v as f32,
         })
         .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 fn flex_values<const D: usize>(t: Tensor<Flex, D>) -> Vec<f32> {
@@ -390,65 +388,15 @@ fn device_config() -> tt_tests::burn_device::Config {
     }
 }
 
-/// A file the forked children write and the test reads, named by the test's own process.
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step316_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, rows: &[Vec<u32>]) {
-    let bytes: Vec<u8> = rows
-        .iter()
-        .flat_map(|r| {
-            (r.len() as u32)
-                .to_le_bytes()
-                .into_iter()
-                .chain(r.iter().flat_map(|w| w.to_le_bytes()))
-        })
-        .collect();
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<Vec<u32>> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    let words: Vec<u32> = b
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let mut rows = Vec::new();
-    let mut at = 0;
-    while at < words.len() {
-        let n = words[at] as usize;
-        rows.push(words[at + 1..at + 1 + n].to_vec());
-        at += 1 + n;
-    }
-    rows
-}
-
-fn param<B: burn::tensor::backend::Backend, const D: usize>(
-    seed: u64,
-    shape: [usize; D],
-    d: &B::Device,
-) -> Tensor<B, D> {
-    let n = shape.iter().product();
-    Tensor::from_data(
-        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
-        d,
-    )
-}
-
 /// The residual mix over `n` states made in the step (`x` scaled), with a constant query.
 fn mix<B: burn::tensor::backend::Backend>(
     n: usize,
     x: Tensor<B, 3>,
     d: &B::Device,
 ) -> Tensor<B, 3> {
-    let query = param::<B, 2>(110, [1, H], d);
+    let query = fractions::<B, 2>(110, [1, H], d);
     let mut states: Vec<_> = (0..n - 1)
-        .map(|j| x.clone() * param::<B, 1>(100 + j as u64, [H], d).unsqueeze())
+        .map(|j| x.clone() * fractions::<B, 1>(100 + j as u64, [H], d).unsqueeze())
         .collect();
     states.push(x);
     tt_models::inkling::attention_residual(query, &states).remove(0)
@@ -461,7 +409,7 @@ fn eager_bits<B: burn::tensor::backend::Backend>(y: Tensor<B, 3>) -> Vec<u32> {
 /// The mix over `n` states captured on `Tt`: its bits, and each entry's description.
 fn traced(n: usize, d: &burn_tt::TtDevice) -> (Vec<u32>, Vec<String>) {
     type B = burn_tt::Tt;
-    let x = param::<B, 3>(150, [1, 1, H], d);
+    let x = fractions::<B, 3>(150, [1, 1, H], d);
     // Run eagerly first: the parameters resident before the capture, as a loaded model's.
     let _ = eager_bits(mix(n, x.clone(), d));
     let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
@@ -504,7 +452,7 @@ fn last_product(entries: &[String]) -> &str {
 
 #[test]
 fn toy_residual_mix_traces_no_refill() {
-    let _ = saved("");
+    let old_file = Handover::new();
     for n in [3, 5] {
         tt_tests::burn_device::with_device(device_config(), |d| {
             tensor::set_gather_pad_zero(false);
@@ -516,17 +464,14 @@ fn toy_residual_mix_traces_no_refill() {
                 last_product(&entries).contains("fill-pad"),
                 "n = {n}: the old path refills S before P S: {entries:?}"
             );
-            save(
-                "old",
-                &[got, vec![entries.len() as u32, refills(&entries) as u32]],
-            );
+            old_file.save(&[got, vec![entries.len() as u32, refills(&entries) as u32]]);
         });
-        let old = load("old");
+        let old = old_file.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             tensor::set_gather_pad_zero(true);
             let want = {
                 type B = burn_tt::TtBackend;
-                eager_bits(mix(n, param::<B, 3>(150, [1, 1, H], &d), &d))
+                eager_bits(mix(n, fractions::<B, 3>(150, [1, 1, H], &d), &d))
             };
             assert!(want.iter().any(|&w| w != 0), "n = {n}: a result");
             let (got, entries) = traced(n, &d);

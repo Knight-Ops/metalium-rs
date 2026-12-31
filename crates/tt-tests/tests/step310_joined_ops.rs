@@ -27,7 +27,6 @@
 //! - with both off (`barriers::probe_unchecked_parts`), the trace is kept and its result is wrong.
 
 use tt_isa::format::TileFormat;
-use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes, TensorError};
@@ -35,39 +34,13 @@ use tt_kernels::trace::TraceError;
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
+use tt_tests::ops::weight;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
         s.set_batching(true).unwrap();
         f(s);
     });
-}
-
-/// `[rows, cols]` from `seed` stored in `format`, laid as `layout`.
-fn weight<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    seed: u64,
-    [rows, cols]: [usize; 2],
-    format: TileFormat,
-    layout: Layout,
-) -> DramTensor {
-    s.set_column_weights(layout == Layout::ByColumn).unwrap();
-    let v = unit_floats(seed, rows * cols);
-    let w = if format == TileFormat::FP32 {
-        s.upload(&v, rows, cols).unwrap()
-    } else if format == TileFormat::BF16 {
-        let half: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
-        s.upload_bf16_weight(&half, rows, cols).unwrap()
-    } else {
-        let f = s.upload(&v, rows, cols).unwrap();
-        let w = s
-            .store_bfp(&f, BfpFormat::of(format).expect("a BFP format"))
-            .unwrap();
-        s.free(f).unwrap();
-        w
-    };
-    s.set_column_weights(false).unwrap();
-    w
 }
 
 /// Each row's three chosen experts of eight (rows repeat, share experts, and differ).

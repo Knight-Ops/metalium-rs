@@ -5,8 +5,6 @@
 //! model (`sfpu::ops::reference_op`), which the per-kind gates hold to burn-flex.
 //! Serialized against overlapped execution is an extra check, not the oracle.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
@@ -15,7 +13,7 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::Sess;
-use tt_tests::compare::{bits, values_of};
+use tt_tests::compare::{bits, flex, values_of};
 use tt_tests::harness::BUDGET;
 
 fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
@@ -40,10 +38,6 @@ fn ints(count: usize, seed: usize) -> Vec<f32> {
     (0..count)
         .map(|index| ((index * 17 + seed * 31 + index / 5) % 15) as f32 - 7.0)
         .collect()
-}
-
-fn flex(values: &[f32], rows: usize, cols: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(values.to_vec(), [rows, cols]), &FlexDevice)
 }
 
 /// burn-flex's `input^T @ input`, then its column sums (`Axis::Rows`).

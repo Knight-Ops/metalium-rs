@@ -6,9 +6,12 @@
 //! gate runs in a fork: the simulator is a once-per-process singleton, and on
 //! silicon the child's closing file descriptor fires the driver's cleanup write.
 
+use std::collections::HashMap;
+
+use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 #[cfg(not(feature = "silicon"))]
 use burn_tt::attach;
-use burn_tt::{Fidelity, SrcRoute, TtDevice};
+use burn_tt::{Fidelity, SrcRoute, TtBackend, TtDevice, TtTensor};
 
 /// Core models may stage creation data and layouts, but all arithmetic stays resident.
 pub fn assert_native_model(report: &burn_tt::Report) {
@@ -554,6 +557,65 @@ fn attach_engine(
         None => tt,
     };
     burn_tt::attach_with(device, tt)
+}
+
+/// How many times this process's server ran a kind of op so far (`burn_tt::device_time`). A gate's fork is a
+/// process of its own.
+pub fn jobs_run(kind: &str) -> u64 {
+    burn_tt::device_time()
+        .iter()
+        .find(|(k, _, _)| *k == kind)
+        .map_or(0, |(_, n, _)| *n)
+}
+
+/// `(calls, jobs)` of each Burn op `f` ran, on every thread: burn-fusion runs its stream on the
+/// thread that drains it. The table is the gate's alone when it runs in a fork.
+pub fn reported<R>(f: impl FnOnce() -> R) -> (R, HashMap<&'static str, (u64, u64)>) {
+    burn_tt::report_reset();
+    let r = f();
+    let ops = burn_tt::report()
+        .0
+        .iter()
+        .map(|s| (s.op, (s.calls, s.jobs)))
+        .collect();
+    (r, ops)
+}
+
+/// `x` made resident on the card as it is: no arithmetic, which could quiet a NaN or flush a
+/// subnormal.
+pub fn on_card<const D: usize>(x: Tensor<TtBackend, D>) -> Tensor<TtBackend, D> {
+    let TensorPrimitive::Float(p) = x.clone().into_primitive() else {
+        unreachable!()
+    };
+    p.ensure_resident();
+    x
+}
+
+/// `data` as a tensor that is on the card: an op has read it, so it was uploaded.
+pub fn made_resident<const D: usize>(
+    d: &burn_tt::TtDevice,
+    shape: [usize; D],
+    data: Vec<f32>,
+) -> Tensor<TtBackend, D> {
+    let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
+    let _ = (x.clone() * 1.0).sum().into_data();
+    x
+}
+
+/// The float tensor under `t`.
+pub fn float_primitive(t: Tensor<TtBackend, 2>) -> TtTensor {
+    match t.into_primitive() {
+        TensorPrimitive::Float(t) => t,
+        TensorPrimitive::QFloat(_) => unreachable!(),
+    }
+}
+
+/// Whether `t`'s data came from an op on the device.
+pub fn computed_on_device<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
+    match t.clone().into_primitive() {
+        TensorPrimitive::Float(p) => p.computed_on_device(),
+        TensorPrimitive::QFloat(_) => false,
+    }
 }
 
 #[cfg(test)]

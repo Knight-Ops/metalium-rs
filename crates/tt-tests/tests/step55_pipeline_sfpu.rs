@@ -20,10 +20,10 @@ use tt_kernels::kind;
 use tt_kernels::session::Session;
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
+use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::backend::with_tiles;
 use tt_tests::data::unit_floats;
+use tt_tests::ops::op;
 
 /// `op` run plain and then pipelined: the same bits, and how many runs
 /// overlapped.
@@ -51,14 +51,6 @@ fn both<T: tt_device::Transport>(
     overlapped
 }
 
-fn ew(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
-
 #[test]
 fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
     for units in [1usize, 2] {
@@ -84,16 +76,16 @@ fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
             let tiles = (r / 32) * (c / 32);
             let mut overlapped = 0;
             overlapped += both(s, &format!("{units} tiles, add"), |s| {
-                s.eltwise(ew(kind::ADD), &a, Some(&b)).unwrap()
+                s.eltwise(op(kind::ADD), &a, Some(&b)).unwrap()
             });
             overlapped += both(s, &format!("{units} tiles, exp"), |s| {
-                s.eltwise(ew(kind_sfpu::EXP), &a, None).unwrap()
+                s.eltwise(op(kind_sfpu::EXP), &a, None).unwrap()
             });
             overlapped += both(s, &format!("{units} tiles, add a row"), |s| {
-                s.eltwise(ew(kind::ADD), &a, Some(&bias)).unwrap()
+                s.eltwise(op(kind::ADD), &a, Some(&bias)).unwrap()
             });
             overlapped += both(s, &format!("{units} tiles, where"), |s| {
-                s.eltwise3(ew(kind_sfpu::MASK_WHERE), &a, Some(&mask), Some(&b))
+                s.eltwise3(op(kind_sfpu::MASK_WHERE), &a, Some(&mask), Some(&b))
                     .unwrap()
             });
             // Every element-wise op above is split into at least two runs a
@@ -129,7 +121,7 @@ fn a_short_op_runs_plain() {
     with_tiles(3, |s| {
         let a = s.upload(&unit_floats(1, 64 * 64), 64, 64).unwrap();
         let n = both(s, "add, 4 tiles on 3", |s| {
-            s.eltwise(ew(kind::ADD), &a, Some(&a)).unwrap()
+            s.eltwise(op(kind::ADD), &a, Some(&a)).unwrap()
         });
         assert_eq!(n, 0);
         s.free(a).unwrap();
@@ -144,7 +136,7 @@ fn a_captured_op_overlaps_where_a_fresh_one_does_not() {
     with_tiles(2, |s| {
         let a = s.upload(&unit_floats(1, 512 * 512), 512, 512).unwrap();
         let b = s.upload(&unit_floats(2, 512 * 512), 512, 512).unwrap();
-        let add = |s: &mut Session<_>| s.eltwise(ew(kind::ADD), &a, Some(&b)).unwrap();
+        let add = |s: &mut Session<_>| s.eltwise(op(kind::ADD), &a, Some(&b)).unwrap();
         s.set_pipeline(false);
         let plain = add(s);
         let expected = s.download(&plain).unwrap();

@@ -16,7 +16,7 @@ use tt_kernels::sfpu::ops::{kind_sfpu::*, reference_op, Broadcast};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::bits_of;
+use tt_tests::compare::{bits_of, flex};
 
 /// Every special of either sign often, so each pair of them meets in some
 /// lane: both zeros, infinities, NaNs with payloads, denormals, extremes, and
@@ -55,10 +55,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 fn flex_mask(v: &[u32], r: usize, c: usize) -> Tensor<Flex, 2, Bool> {

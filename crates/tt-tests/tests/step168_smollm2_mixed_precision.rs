@@ -35,6 +35,7 @@ use burn_tt::TtBackend;
 use tt_models::llama::{ActFn, Generation, Llama, Precision};
 use tt_models::quant::{apply, Emulated, Format, Native, Plan, Quantizer};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::argmax;
 
 /// "The capital of France is", then HuggingFace's greedy continuation of it.
 const PROMPT: [i32; 5] = [504, 3575, 282, 4649, 314];
@@ -60,10 +61,6 @@ fn gap(v: &[f32]) -> f32 {
     let mut s = v.to_vec();
     s.sort_by(|a, b| b.total_cmp(a));
     s[0] - s[1]
-}
-
-fn argmax(v: &[f32]) -> usize {
-    (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
 }
 
 fn max_diff(a: &Generation, b: &Generation) -> f32 {

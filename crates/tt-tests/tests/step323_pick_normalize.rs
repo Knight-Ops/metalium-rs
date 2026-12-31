@@ -29,7 +29,7 @@
 
 #![cfg(not(feature = "silicon"))]
 
-use burn::tensor::{activation, Int, Tensor, TensorData};
+use burn::tensor::{activation, Int, Tensor};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
@@ -37,7 +37,9 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Elem, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
-use tt_tests::data::lcg;
+use tt_tests::data::{fractions, lcg};
+use tt_tests::handover::Handover;
+use tt_tests::ops::programs_placed;
 use tt_tests::two_chips::with_engine;
 use tt_ttsim::LibTtsim;
 
@@ -285,34 +287,6 @@ fn refusals_name_the_shape() {
 
 // Program footprint: what the one op leaves resident in each unit's program cache.
 
-/// The distinct programs (by content hash) each unit's cache placed while `f` ran, and their
-/// bytes (a cache slot is 16-byte aligned).
-fn programs_placed(
-    s: &mut Session<LibTtsim<'_>>,
-    f: impl FnOnce(&mut Session<LibTtsim<'_>>),
-) -> Vec<std::collections::BTreeMap<u64, u64>> {
-    use tt_kernels::program_cache::Event;
-    let _ = s.take_program_log();
-    s.set_program_log(true);
-    f(s);
-    // Taken before logging stops: stopping drops what was recorded.
-    let log = s.take_program_log();
-    s.set_program_log(false);
-    log.into_iter()
-        .map(|events| {
-            events
-                .into_iter()
-                .filter_map(|e| match e {
-                    Event::Place { hash, words, .. } => {
-                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect()
-}
-
 #[test]
 fn the_one_op_keeps_no_more_programs_than_the_composition() {
     with_session(|s| {
@@ -393,18 +367,6 @@ fn device_config() -> tt_tests::burn_device::Config {
     }
 }
 
-fn param<B: burn::tensor::backend::Backend, const D: usize>(
-    seed: u64,
-    shape: [usize; D],
-    d: &B::Device,
-) -> Tensor<B, D> {
-    let n = shape.iter().product();
-    Tensor::from_data(
-        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
-        d,
-    )
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Toy {
     /// Inkling's `route`: `sigmoid(x W)`, chosen by `+ bias`, weights the unbiased scores
@@ -420,11 +382,11 @@ fn route<B: burn::tensor::backend::Backend>(
     x: Tensor<B, 2>,
     d: &B::Device,
 ) -> Tensor<B, 2> {
-    let logits = x.matmul(param::<B, 2>(120, [H, EXPERTS], d));
+    let logits = x.matmul(fractions::<B, 2>(120, [H, EXPERTS], d));
     match toy {
         Toy::Sigmoid => {
             let scores = activation::sigmoid(logits);
-            let chosen = scores.clone() + param::<B, 2>(130, [1, EXPERTS], d);
+            let chosen = scores.clone() + fractions::<B, 2>(130, [1, EXPERTS], d);
             let ids: Tensor<B, 2, Int> = burn_tt::top_k_ids(&chosen, K).expect("a device top-k");
             let picked = scores.gather(1, ids);
             let sum = picked.clone().sum_dim(1).add_scalar(1e-20);
@@ -446,7 +408,7 @@ fn eager_bits<B: burn::tensor::backend::Backend>(y: Tensor<B, 2>) -> Vec<u32> {
 /// The toy captured on `Tt` over `t` tokens: its weights' bits, and each entry's description.
 fn traced(d: &burn_tt::TtDevice, toy: Toy, t: usize) -> (Vec<u32>, Vec<String>) {
     type B = burn_tt::Tt;
-    let x = param::<B, 2>(150, [t, H], d);
+    let x = fractions::<B, 2>(150, [t, H], d);
     // Run eagerly first: the parameters resident before the capture, as a loaded model's.
     let _ = eager_bits(route(toy, x.clone(), d));
     let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
@@ -478,30 +440,9 @@ fn parts(entries: &[String]) -> usize {
     entries.iter().map(|w| w.matches(" + ").count() + 1).sum()
 }
 
-/// A file the forked children write and the test reads, named by the test's own process.
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step323_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, words: &[u32]) {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<u32> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    b.chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
-
 #[test]
 fn traced_routers_fuse_bit_for_bit() {
-    let _ = saved("");
+    let traced_off = Handover::new();
     for (toy, t) in [
         (Toy::Sigmoid, 1),
         (Toy::Sigmoid, 5),
@@ -516,16 +457,16 @@ fn traced_routers_fuse_bit_for_bit() {
             }
             let mut words = vec![entries.len() as u32, parts(&entries) as u32];
             words.extend(got);
-            save("traced_off", &words);
+            traced_off.save_row(&words);
         });
-        let off = load("traced_off");
+        let off = traced_off.load_row();
         let (old_entries, old_parts, off_bits) = (off[0] as usize, off[1] as usize, &off[2..]);
         tt_tests::burn_device::with_device(device_config(), |d| {
             burn_tt::set_pick_normalize(true);
             burn_tt::reset_fusion_counters();
             let want = {
                 type B = burn_tt::TtBackend;
-                eager_bits(route(toy, param::<B, 2>(150, [t, H], &d), &d))
+                eager_bits(route(toy, fractions::<B, 2>(150, [t, H], &d), &d))
             };
             assert!(want.iter().any(|&w| w != 0), "{toy:?}: a result");
             let (got, entries) = traced(&d, toy, t);

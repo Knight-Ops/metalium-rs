@@ -19,6 +19,7 @@ use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::bfp8::round_trip;
 use tt_tests::compare::bits;
+use tt_tests::ops::download_as_f32;
 
 const EPS: [f32; 2] = [1e-5, 1e-6];
 
@@ -64,18 +65,6 @@ fn upload<T: tt_device::Transport>(
     }
     let short: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
     DramTensor::from_bf16(s.upload_bf16(&short, rows, cols).unwrap(), Pad::Undefined)
-}
-
-/// The values of an F32 result, or of a BF16 one each widened.
-fn download<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<f32> {
-    match t.as_bf16() {
-        Some(t) => {
-            let v = s.download_bf16(&t).unwrap();
-            let wide = |h: u16| f32::from_bits(u32::from(h) << 16);
-            v.into_iter().map(wide).collect()
-        }
-        None => s.download(t).unwrap(),
-    }
 }
 
 struct Case {
@@ -125,7 +114,10 @@ impl Case {
         let [g, h] = [0, 1].map(|i| s.upload(&tiled(&self.scales[i]), 32, cols).unwrap());
         let then = then.then_some((&h, EPS[1], Elem::BF16));
         let (y, n) = s.sum_norm_add([&a, &b], (&g, EPS[0]), &x, then).unwrap();
-        let out = (download(s, &y), n.as_ref().map(|n| download(s, n)));
+        let out = (
+            download_as_f32(s, &y),
+            n.as_ref().map(|n| download_as_f32(s, n)),
+        );
         for t in [a, b, x, g, h, y].into_iter().chain(n) {
             s.free(t).unwrap();
         }

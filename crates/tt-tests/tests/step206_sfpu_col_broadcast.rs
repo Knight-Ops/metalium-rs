@@ -21,9 +21,9 @@
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{self, kind_sfpu};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
+use tt_tests::ops::op;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -48,14 +48,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
     };
     tt_tests::backend::with_session(tiles, f);
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
 }
 
 /// `[rows, 1]` whose column 0 holds `values / 1` and whose padding columns hold NaN in GDDR.

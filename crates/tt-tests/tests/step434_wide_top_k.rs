@@ -15,8 +15,9 @@
 
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::choose_ids::{reference, SEGMENT};
-use tt_kernels::tensor::{DramTensor, Elem};
+use tt_kernels::tensor::Elem;
 use tt_tests::backend::with_session;
+use tt_tests::ops::fastest_replay_us;
 
 const FILL: u32 = 9;
 
@@ -169,32 +170,6 @@ fn burn_s_op_is_the_same_ids_eagerly_and_fused() {
     });
 }
 
-/// `copies` calls' traced replays: the fastest of nine synced ones, us. Not the median: some replays
-/// of any short trace, plain sums' too, take 2 to 3 ms more, often every other one (`1798042740`).
-fn traced_us<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    copies: usize,
-    call: &mut dyn FnMut(&mut Session<T>) -> DramTensor,
-) -> f64 {
-    s.begin_trace().unwrap();
-    let outs: Vec<_> = (0..copies).map(|_| call(s)).collect();
-    let id = s.end_trace().unwrap();
-    let us: Vec<f64> = (0..12)
-        .map(|_| {
-            let start = std::time::Instant::now();
-            s.replay(id).unwrap();
-            s.sync().unwrap();
-            start.elapsed().as_secs_f64() * 1e6
-        })
-        .skip(3)
-        .collect();
-    s.release_trace(id).unwrap();
-    for t in outs {
-        s.free(t).unwrap();
-    }
-    us.into_iter().fold(f64::INFINITY, f64::min)
-}
-
 /// One row's choice of 512, us, by its length: eight calls in a trace against four, over four. The
 /// last is a million positions in groups of four.
 #[test]
@@ -212,7 +187,10 @@ fn how_long_a_choice_takes() {
             assert_eq!(s.download_bits(&ids).unwrap(), reference(&row, n, 512));
             s.free(ids).unwrap();
             let mut call = |s: &mut Session<_>| s.wide_top_k_ids(&x, &l, 512, 0).unwrap();
-            let (four, eight) = (traced_us(s, 4, &mut call), traced_us(s, 8, &mut call));
+            let (four, eight) = (
+                fastest_replay_us(s, 4, &mut call),
+                fastest_replay_us(s, 8, &mut call),
+            );
             println!(
                 "MEASURE [host] the 512 best of {n}: {:.1} us (4 in {four:.1}, 8 in {eight:.1})",
                 (eight - four) / 4.0
@@ -239,7 +217,7 @@ fn how_long_a_chunk_s_choice_takes() {
             let x = s.upload(&x, rows, n).unwrap();
             let l = s.upload_bits(&limits, rows, 1, Elem::I32).unwrap();
             let mut call = |s: &mut Session<_>| s.wide_top_k_ids(&x, &l, 512, 0).unwrap();
-            let us = traced_us(s, 1, &mut call);
+            let us = fastest_replay_us(s, 1, &mut call);
             println!("MEASURE [host] the 512 best of {n} in each of {rows} rows: {us:.1} us");
             for t in [x, l] {
                 s.free(t).unwrap();

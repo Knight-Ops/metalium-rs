@@ -9,11 +9,9 @@
 //! share, `2 (n - 1) u sum |x|` with `u = 2^-24` (each order is within `(n -
 //! 1) u sum |x|` of the exact sum).
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::sfpu::reduce::{reference, Axis, ReduceOp};
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::values_of;
+use tt_tests::compare::{flex, values_of};
 
 fn operands(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -33,10 +31,6 @@ fn operands(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
 #[test]

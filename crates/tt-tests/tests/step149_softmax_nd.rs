@@ -17,11 +17,11 @@
 //! * negative control: the same tensors softmaxed over the *wrong* axis, compared with the same bound,
 //!   must break it, so the bound can tell a moved axis from a correct one.
 
-use burn::tensor::{activation, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{activation, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend, TtDevice};
 use tt_kernels::sfpu::ops::{EXP_BOUND, LOG_BOUND};
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{computed_on_device, with_device, Config};
 use tt_tests::compare::values_of;
 
 const U: f64 = 1.0 / 16_777_216.0;
@@ -36,13 +36,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 20.0
         })
         .collect()
-}
-
-fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
-    match t.clone().into_primitive() {
-        TensorPrimitive::Float(p) => p.computed_on_device(),
-        TensorPrimitive::QFloat(_) => false,
-    }
 }
 
 /// The softmax's relative bound, for an axis of length `n` (`step32`'s).
@@ -97,7 +90,10 @@ fn check<const D: usize>(device: &TtDevice, shape: [usize; D], dim: usize) {
         ("log_softmax", &logsoft),
         ("softmin", &softmin),
     ] {
-        assert!(resident(x), "{shape:?} dim {dim}: {name} ran on the host");
+        assert!(
+            computed_on_device(x),
+            "{shape:?} dim {dim}: {name} ran on the host"
+        );
         assert_eq!(x.dims(), shape, "{name} changed the shape");
     }
 
@@ -163,7 +159,10 @@ fn a_transposed_matrix_softmaxes_like_its_values() {
                 (0, 0),
                 "dim {dim}: {during:?}"
             );
-            assert!(resident(&soft), "dim {dim}: softmax ran on the host");
+            assert!(
+                computed_on_device(&soft),
+                "dim {dim}: softmax ran on the host"
+            );
             assert!(
                 within_softmax(
                     &values_of(soft),

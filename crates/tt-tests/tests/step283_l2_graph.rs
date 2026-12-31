@@ -28,11 +28,11 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{BlockOperand, DramTensor, Elem, Eltwise};
+use tt_kernels::tensor::{BlockOperand, DramTensor, Elem};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
+use tt_tests::ops::op;
 
 /// Away from zero: `LOG`, `DIV` and `RECIP` are taken of them.
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -41,14 +41,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
 
 const UNITS: usize = 4;
 const K: usize = 256;
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
 
 fn open(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);

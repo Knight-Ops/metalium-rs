@@ -20,12 +20,12 @@
 use tt_kernels::kind;
 use tt_kernels::session::probe_share_outputs;
 use tt_kernels::sfpu::ops::kind_sfpu;
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
+use tt_kernels::tensor::{DramTensor, TensorError};
 use tt_kernels::trace::{TraceError, TraceId};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::floats_off_zero;
+use tt_tests::ops::op;
 
 const UNITS: usize = 4;
 /// Each trace's input: its chain is too large for L1 residency, so its replays write their scratch, of three
@@ -33,14 +33,6 @@ const UNITS: usize = 4;
 const SHAPES: [[usize; 2]; 3] = [[64, 1024], [96, 1536], [64, 1280]];
 /// A second input, whose chain a plan keeps in L1: a graph with nothing resident has no plan.
 const SMALL: [usize; 2] = [32, 512];
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
 
 fn open(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);

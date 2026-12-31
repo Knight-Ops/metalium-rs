@@ -3,16 +3,12 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::data::coarse_floats;
 use tt_tests::harness::BUDGET;
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(2, f);
 }
 
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0)
-        .collect()
-}
 fn same(a: &[f32], b: &[f32]) {
     assert_eq!(a.len(), b.len());
     for (i, (a, b)) in a.iter().zip(b).enumerate() {
@@ -30,8 +26,8 @@ fn forced_k_blocks_match_unsplit_for_ragged_products_and_fidelities() {
             Fidelity::HiFi4,
         ] {
             let (m, k, n) = (37, 97, 35);
-            let a = s.upload(&values(m * k, 1), m, k).unwrap();
-            let b = s.upload(&values(k * n, 11), k, n).unwrap();
+            let a = s.upload(&coarse_floats(m * k, 1), m, k).unwrap();
+            let b = s.upload(&coarse_floats(k * n, 11), k, n).unwrap();
             let baseline = s
                 .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 20)
                 .unwrap();
@@ -113,8 +109,8 @@ fn transposed_k_blocks_and_special_values_match_unsplit() {
                 let (m, k, n) = (5, 65, 7);
                 let [ar, ac] = if flags[0] { [k, m] } else { [m, k] };
                 let [br, bc] = if flags[1] { [n, k] } else { [k, n] };
-                let mut av = values(ar * ac, 7);
-                let mut bv = values(br * bc, 17);
+                let mut av = coarse_floats(ar * ac, 7);
+                let mut bv = coarse_floats(br * bc, 17);
                 for (i, v) in [
                     0.,
                     -0.,
@@ -167,8 +163,8 @@ fn transposed_k_blocks_and_special_values_match_unsplit() {
 fn continuation_traces_replay_changed_inputs_and_hold_freed_operands() {
     with_session(|s| {
         let (m, k, n) = (37, 97, 35);
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 3), k, n).unwrap();
+        let a = s.upload(&coarse_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&coarse_floats(k * n, 3), k, n).unwrap();
         s.set_matmul_k_block_limit(std::num::NonZeroUsize::new(1));
         s.begin_trace().unwrap();
         let out = s
@@ -181,7 +177,7 @@ fn continuation_traces_replay_changed_inputs_and_hold_freed_operands() {
             .unwrap();
         let trace = s.end_trace().unwrap();
         for seed in [7, 13, 19] {
-            s.write(&a, &values(m * k, seed)).unwrap();
+            s.write(&a, &coarse_floats(m * k, seed)).unwrap();
             s.replay(trace).unwrap();
             s.sync().unwrap();
             let got = s.download(&out).unwrap();
@@ -219,8 +215,8 @@ fn burn_large_k_stays_resident_within_the_derived_bound() {
         },
         |d| {
             let (m, k, n) = (3, 8193, 5);
-            let av = values(m * k, 37);
-            let bv = values(k * n, 59);
+            let av = coarse_floats(m * k, 37);
+            let bv = coarse_floats(k * n, 59);
             let a = Tensor::<TtBackend, 2>::from_data(TensorData::new(av.clone(), [m, k]), &d);
             let b = Tensor::<TtBackend, 2>::from_data(TensorData::new(bv.clone(), [k, n]), &d);
             let before = tensor_traffic();

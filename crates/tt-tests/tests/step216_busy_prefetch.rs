@@ -31,6 +31,7 @@ use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::assert_same_bits;
 use tt_tests::data::unit_floats;
+use tt_tests::ops::scaled_layers;
 
 const K: usize = 1024;
 
@@ -39,39 +40,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         s.set_batching(true).unwrap();
         f(s);
     });
-}
-
-/// `x @ w0`, a scale, `@ w1`, a relu, `@ w2`: every op on four units.
-fn forward<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    w: &[DramTensor; 3],
-    x: &DramTensor,
-) -> DramTensor {
-    let mm = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor| {
-        s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
-            .unwrap()
-    };
-    let ew = |s: &mut Session<T>, kind, scalar, a: &DramTensor| {
-        s.eltwise(
-            Eltwise {
-                kind,
-                scalar,
-                scalar2: 0.0,
-            },
-            a,
-            None,
-        )
-        .unwrap()
-    };
-    let h = mm(s, x, &w[0]);
-    let hs = ew(s, kind::MUL_SCALAR, 0.5, &h);
-    let g = mm(s, &hs, &w[1]);
-    let gr = ew(s, kind::RELU, 0.0, &g);
-    let y = mm(s, &gr, &w[2]);
-    for t in [h, hs, g, gr] {
-        s.free(t).unwrap();
-    }
-    y
 }
 
 /// Each captured op's ranges on units 0-3.
@@ -92,7 +60,7 @@ fn captured<T: tt_device::Transport>(
     s.set_busy_prefetch(on);
     s.set_read_ahead_early(early);
     s.begin_trace().unwrap();
-    let y = forward(s, w, x);
+    let y = scaled_layers(s, w, x);
     let id = s.end_trace().unwrap();
     s.set_busy_prefetch(true);
     s.set_read_ahead_early(true);
@@ -122,7 +90,7 @@ fn a_products_units_read_their_b_under_the_ops_before_it() {
         let w = [(1, K), (2, K), (3, 256)]
             .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
         let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
-        let warm = forward(s, &w, &x);
+        let warm = scaled_layers(s, &w, &x);
         s.free(warm).unwrap();
         let inputs = [10, 20, 21];
         let (off, off_ranges) = captured(s, &w, &x, (false, false), &inputs);
@@ -130,7 +98,7 @@ fn a_products_units_read_their_b_under_the_ops_before_it() {
         // The ops run fresh on each input: no capture, so no prefetch.
         for (i, &seed) in inputs.iter().enumerate() {
             s.write(&x, &unit_floats(seed, K)).unwrap();
-            let y = forward(s, &w, &x);
+            let y = scaled_layers(s, &w, &x);
             let want = s.download(&y).unwrap();
             s.free(y).unwrap();
             assert_same_bits(&off[i], &want, &format!("busy prefetch off, run {i}"));
@@ -195,7 +163,7 @@ fn a_few_rows_products_read_two_chunks_of_their_b_under_the_ops_before_it() {
             let (on, on_ranges) = captured(s, &w, &x, (true, false), &inputs);
             for (i, &seed) in inputs.iter().enumerate() {
                 s.write(&x, &unit_floats(seed, 4 * K)).unwrap();
-                let y = forward(s, &w, &x);
+                let y = scaled_layers(s, &w, &x);
                 let want = s.download(&y).unwrap();
                 s.free(y).unwrap();
                 assert_same_bits(&off[i], &want, &format!("busy prefetch off, run {i}"));
@@ -242,14 +210,14 @@ fn a_products_units_read_their_b_before_the_product_befores_barrier() {
         let w = [(1, K), (2, K), (3, 256)]
             .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
         let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
-        let warm = forward(s, &w, &x);
+        let warm = scaled_layers(s, &w, &x);
         s.free(warm).unwrap();
         let inputs = [10, 20, 21];
         let (after, after_ranges) = captured(s, &w, &x, (true, false), &inputs);
         let (early, early_ranges) = captured(s, &w, &x, (true, true), &inputs);
         for (i, &seed) in inputs.iter().enumerate() {
             s.write(&x, &unit_floats(seed, K)).unwrap();
-            let y = forward(s, &w, &x);
+            let y = scaled_layers(s, &w, &x);
             let want = s.download(&y).unwrap();
             s.free(y).unwrap();
             assert_same_bits(&after[i], &want, &format!("after the arrival, run {i}"));
@@ -398,7 +366,7 @@ fn counted<T: tt_device::Transport>(
 ) -> Vec<tt_kernels::profile_mode::OpBytes> {
     s.set_busy_prefetch(on);
     s.begin_trace().unwrap();
-    let y = forward(s, w, x);
+    let y = scaled_layers(s, w, x);
     let id = s.end_trace().unwrap();
     s.set_busy_prefetch(true);
     let ops = s.trace_ops(id).unwrap();
@@ -431,7 +399,7 @@ fn what_a_product_reads_ahead_is_counted_as_its_own() {
         let w = [(1, ns[0]), (2, ns[1]), (3, ns[2])]
             .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
         let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
-        let warm = forward(s, &w, &x);
+        let warm = scaled_layers(s, &w, &x);
         s.free(warm).unwrap();
         let weights = ns.map(|n| ((K / 32) * n.div_ceil(32)) as u64 * tt_isa::dm::TILE_SLOT);
         for idle in [false, true] {

@@ -104,7 +104,7 @@ mod simulator {
             Tensix::FULL.contains(x, y),
             "({x},{y}) is not a Tensix coordinate"
         );
-        NocCoord::new(x, y).unwrap()
+        NocCoord::new(x, y).expect("a tile of the grid")
     }
 
     /// Run `f` against a fresh simulator, inside a fork.
@@ -131,8 +131,8 @@ mod simulator {
     /// *and* that a control of the same shape survives.
     pub fn survives(f: impl FnOnce(&mut Dev<'_>)) -> bool {
         fork_scope(|| {
-            let mut sim = Simulator::open().unwrap();
-            let mut dev = Device::open(sim.transport()).unwrap();
+            let mut sim = Simulator::open().expect("the simulator opens");
+            let mut dev = Device::open(sim.transport()).expect("a device on the simulator");
             f(&mut dev);
         })
         .is_ok()
@@ -149,10 +149,10 @@ mod simulator {
             let mut sim =
                 Simulator::open().unwrap_or_else(|e| panic!("could not open simulator: {e}"));
             let dev = Device::open(sim.transport()).unwrap_or_else(|e| panic!("{e}"));
-            let mut s =
-                Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
+            let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None))
+                .expect("a session on the simulator");
             s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
+                .expect("GDDR streaming on the session");
             f(&mut s);
         })
     }
@@ -220,7 +220,7 @@ mod silicon {
             grid.enabled_column_count(),
             grid.columns().collect::<Vec<_>>()
         );
-        let coord = NocCoord::new(x, y).unwrap();
+        let coord = NocCoord::new(x, y).expect("a tile of the grid");
         let claimed = CLAIMED.with(|c| {
             c.borrow()
                 .iter()
@@ -380,7 +380,7 @@ mod silicon {
     /// does not remove it.
     pub fn scrub(dev: &mut Dev<'_>) {
         let (x, y) = GATE_TILE;
-        let mut tiles: Vec<NocCoord<Noc0>> = vec![NocCoord::new(x, y).unwrap()];
+        let mut tiles: Vec<NocCoord<Noc0>> = vec![NocCoord::new(x, y).expect("a tile of the grid")];
         let index = dev.chip().0;
         tiles.extend(CLAIMED.with(|c| {
             c.borrow()
@@ -458,7 +458,7 @@ mod silicon {
             let mut s = Session::open_card(device_index(), tt_firmware_images::ROLES, tiles)
                 .unwrap_or_else(|e| panic!("{e}"));
             s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
+                .expect("GDDR streaming on the session");
             f(&mut s);
         })
     }

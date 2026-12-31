@@ -2,22 +2,8 @@
 use tt_isa::isa::Bits;
 use tt_kernels::matmul::Fidelity;
 use tt_tests::backend::with_tiles;
+use tt_tests::data::numbered_floats;
 
-fn values(rows: usize, cols: usize) -> Vec<f32> {
-    let specials = [
-        0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x807fffff, 0x7f800000, 0xff800000, 0x7fc12345,
-        0xffc54321, 0x7f812345, 0xff812345, 0x7f7fffff, 0xff7fffff,
-    ];
-    (0..rows * cols)
-        .map(|i| {
-            f32::from_bits(if i % 11 == 0 {
-                specials[i / 11 % specials.len()]
-            } else {
-                0x3f000000 + i as u32
-            })
-        })
-        .collect()
-}
 fn expected(a: &[f32], cols: usize, origin: [usize; 2], dims: [usize; 2]) -> Vec<u32> {
     (origin[0]..origin[0] + dims[0])
         .flat_map(|r| (origin[1]..origin[1] + dims[1]).map(move |c| a[r * cols + c].to_bits()))
@@ -27,7 +13,7 @@ fn expected(a: &[f32], cols: usize, origin: [usize; 2], dims: [usize; 2]) -> Vec
 fn rectangles_preserve_all_f32_bits_across_faces_and_tiles() {
     for tiles in [1, 2] {
         with_tiles(tiles, |s| {
-            let a = values(97, 99);
+            let a = numbered_floats(97, 99);
             let ta = s.upload(&a, 97, 99).unwrap();
             ta.set_pad(tt_kernels::tensor::Pad::Undefined);
             let parent_pad = ta.pad();
@@ -462,7 +448,7 @@ fn burn_slices_keep_native_repack_and_preserve_bits() {
     use burn_tt::TtBackend;
     use tt_tests::burn_device::{assert_native_model, with_device, Config};
     with_device(Config::default(), |d| {
-        let a = values(97, 99);
+        let a = numbered_floats(97, 99);
         let input = Tensor::<TtBackend, 2>::from_data(TensorData::new(a.clone(), [97, 99]), &d)
             .to_device(&d);
         let (rect, report) = burn_tt::with_report(|| input.clone().slice([15..80, 16..96]));

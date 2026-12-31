@@ -4,11 +4,15 @@
 //! Qwen4's) captured on `Tt` at its real shape on ttsim, its trace's entries counted.
 
 #[cfg(not(feature = "silicon"))]
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::Tensor;
 #[cfg(not(feature = "silicon"))]
 use tt_kernels::session::TileChoice;
 #[cfg(not(feature = "silicon"))]
 use tt_tests::compare::bits;
+#[cfg(not(feature = "silicon"))]
+use tt_tests::data::fractions;
+#[cfg(not(feature = "silicon"))]
+use tt_tests::handover::Handover;
 
 /// Inkling's router: hidden 2,304, 128 experts, `k` 8, `route_scale` 8.
 const H: usize = 2304;
@@ -25,19 +29,6 @@ fn device_config() -> tt_tests::burn_device::Config {
         budget: 1 << 40,
         ..Default::default()
     }
-}
-
-#[cfg(not(feature = "silicon"))]
-fn param<B: burn::tensor::backend::Backend, const D: usize>(
-    seed: u64,
-    shape: [usize; D],
-    d: &B::Device,
-) -> Tensor<B, D> {
-    let n = shape.iter().product();
-    Tensor::from_data(
-        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
-        d,
-    )
 }
 
 /// Which router: Inkling's (sigmoid scores from `x`, a selection bias) or the second workload's,
@@ -59,8 +50,8 @@ fn route_as<B: burn::tensor::backend::Backend>(
     let r = match router {
         Router::Sigmoid => tt_models::moe::sigmoid_routing(
             x,
-            param::<B, 2>(120, [H, EXPERTS], d),
-            param::<B, 1>(130, [EXPERTS], d),
+            fractions::<B, 2>(120, [H, EXPERTS], d),
+            fractions::<B, 1>(130, [EXPERTS], d),
             K,
             SCALE,
         ),
@@ -79,7 +70,7 @@ fn route<B: burn::tensor::backend::Backend>(x: Tensor<B, 2>, d: &B::Device) -> V
 #[cfg(not(feature = "silicon"))]
 fn traced(d: &burn_tt::TtDevice, t: usize) -> Vec<String> {
     type B = burn_tt::Tt;
-    let x = param::<B, 2>(150, [t, H], d);
+    let x = fractions::<B, 2>(150, [t, H], d);
     for y in route(x.clone(), d) {
         let _ = y.into_data();
     }
@@ -425,7 +416,7 @@ mod products {
 /// `t` rows in one op, `burn_tt::row_products`).
 fn traced_bits(d: &burn_tt::TtDevice, router: Router, t: usize) -> (Vec<u32>, usize, usize) {
     type B = burn_tt::Tt;
-    let x = param::<B, 2>(150, [t, width(router)], d);
+    let x = fractions::<B, 2>(150, [t, width(router)], d);
     for y in route_as(router, x.clone(), d) {
         let _ = y.into_data();
     }
@@ -457,30 +448,6 @@ fn width(router: Router) -> usize {
     }
 }
 
-/// A file the forked children write and the test reads, named by the test's own process.
-#[cfg(not(feature = "silicon"))]
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step324_{name}_{parent}.bin"))
-}
-
-#[cfg(not(feature = "silicon"))]
-fn save(name: &str, words: &[u32]) {
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-#[cfg(not(feature = "silicon"))]
-fn load(name: &str) -> Vec<u32> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    b.chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
-
 /// The router traced joined (its scores one op, its top-k and normalised pick one op) is the
 /// router traced as the separate ops (`burn_tt::set_route_joined(false)`) and the eager
 /// composition on `TtBackend` (no fusion stream), bit for bit, its weights and ids, at a decode
@@ -490,7 +457,7 @@ fn load(name: &str) -> Vec<u32> {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn the_traced_router_is_joined_bit_for_bit() {
-    let _ = saved("");
+    let off_file = Handover::new();
     for (router, t) in [
         (Router::Sigmoid, 1),
         (Router::Sigmoid, 3),
@@ -503,15 +470,15 @@ fn the_traced_router_is_joined_bit_for_bit() {
             assert_eq!(products, 0, "{router:?} t {t}: row products apart");
             let mut words = vec![parts as u32];
             words.extend(got);
-            save("off", &words);
+            off_file.save_row(&words);
         });
-        let off = load("off");
+        let off = off_file.load_row();
         let (old_parts, off_bits) = (off[0] as usize, off[1..].to_vec());
         tt_tests::burn_device::with_device(device_config(), |d| {
             burn_tt::set_route_joined(true);
             let want: Vec<u32> = {
                 type B = burn_tt::TtBackend;
-                route_as(router, param::<B, 2>(150, [t, width(router)], &d), &d)
+                route_as(router, fractions::<B, 2>(150, [t, width(router)], &d), &d)
                     .into_iter()
                     .flat_map(|y| bits(&y.into_data().to_vec::<f32>().unwrap()))
                     .collect()
@@ -811,8 +778,8 @@ fn a_router_s_rows_are_one_op_bit_for_bit() {
     for t in [16, 1] {
         tt_tests::burn_device::with_device(device_config(), |d| {
             type B = burn_tt::TtBackend;
-            let x = param::<B, 2>(160 + t as u64, [t, QH], &d);
-            let w = param::<B, 2>(170, [QH, QE], &d);
+            let x = fractions::<B, 2>(160 + t as u64, [t, QH], &d);
+            let w = fractions::<B, 2>(170, [QH, QE], &d);
             let want = composed(x.clone(), w.clone());
             let (got, report) = burn_tt::with_report(|| joined(x.clone(), w.clone()));
             for s in &report.0 {
@@ -820,8 +787,8 @@ fn a_router_s_rows_are_one_op_bit_for_bit() {
             }
             assert_eq!(got, want, "TtBackend, {t} rows");
             type T = burn_tt::Tt;
-            let xt: Tensor<T, 2> = param::<T, 2>(160 + t as u64, [t, QH], &d);
-            let wt: Tensor<T, 2> = param::<T, 2>(170, [QH, QE], &d);
+            let xt: Tensor<T, 2> = fractions::<T, 2>(160 + t as u64, [t, QH], &d);
+            let wt: Tensor<T, 2> = fractions::<T, 2>(170, [QH, QE], &d);
             assert_eq!(joined(xt, wt), want, "Tt, {t} rows");
             println!("MEASURE row_products: {t} rows bit for bit on TtBackend and Tt");
         });

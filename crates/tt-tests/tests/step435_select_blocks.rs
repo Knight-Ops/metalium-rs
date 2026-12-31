@@ -11,6 +11,7 @@
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
 use tt_tests::backend::with_session;
+use tt_tests::ops::fastest_replay_us;
 
 /// Row `r`, column `c`'s datum: distinct bits in every place, none a NaN.
 fn datum(elem: Elem, r: usize, c: usize) -> u32 {
@@ -128,32 +129,6 @@ fn burn_s_op_is_the_select_of_the_blocks_rows() {
     });
 }
 
-/// `copies` calls' traced replays: the fastest of nine synced ones, us. Not the median: some replays
-/// of any short trace, plain sums' too, take 2 to 3 ms more, often every other one (`1798042740`).
-fn traced_us<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    copies: usize,
-    call: &mut dyn FnMut(&mut Session<T>) -> DramTensor,
-) -> f64 {
-    s.begin_trace().unwrap();
-    let outs: Vec<_> = (0..copies).map(|_| call(s)).collect();
-    let id = s.end_trace().unwrap();
-    let us: Vec<f64> = (0..12)
-        .map(|_| {
-            let start = std::time::Instant::now();
-            s.replay(id).unwrap();
-            s.sync().unwrap();
-            start.elapsed().as_secs_f64() * 1e6
-        })
-        .skip(3)
-        .collect();
-    s.release_trace(id).unwrap();
-    for t in outs {
-        s.free(t).unwrap();
-    }
-    us.into_iter().fold(f64::INFINITY, f64::min)
-}
-
 /// 520 blocks of four rows out of a BF16 table 512 wide, us, by the table's length (a key/value
 /// cache's layer), and the same rows chosen one by one: eight calls in a trace against four.
 #[test]
@@ -173,7 +148,10 @@ fn how_long_a_gather_takes() {
                 let at = s.upload_bits(&ids, 1, ids.len(), Elem::I32).unwrap();
                 let mut call =
                     |s: &mut Session<_>| s.select_row_blocks(&table, &at, block).unwrap();
-                let (four, eight) = (traced_us(s, 4, &mut call), traced_us(s, 8, &mut call));
+                let (four, eight) = (
+                    fastest_replay_us(s, 4, &mut call),
+                    fastest_replay_us(s, 8, &mut call),
+                );
                 println!(
                     "MEASURE [host] 2,080 rows of {rows} in blocks of {block}: {:.1} us",
                     (eight - four) / 4.0

@@ -47,10 +47,12 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{kind_sfpu, EXP_BOUND};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
-use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Eltwise, Pad};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
+use tt_tests::data::fractions;
+use tt_tests::handover::Handover;
+use tt_tests::ops::{op, programs_placed};
 use tt_tests::two_chips::with_engine;
 use tt_ttsim::LibTtsim;
 
@@ -58,14 +60,6 @@ const UNITS: usize = 8;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
 }
 
 /// A row of `cols` values of one of eight patterns: ordinary values (0, 6, 7), one NaN (1), both
@@ -475,44 +469,6 @@ fn device_config() -> tt_tests::burn_device::Config {
     }
 }
 
-/// A file the forked children write and the test reads, named by the test's own process.
-fn saved(name: &str) -> std::path::PathBuf {
-    static PARENT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let parent = *PARENT.get_or_init(std::process::id);
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("step321_{name}_{parent}.bin"))
-}
-
-fn save(name: &str, rows: &[Vec<u32>]) {
-    let bytes: Vec<u8> = rows
-        .iter()
-        .flat_map(|r| {
-            (r.len() as u32)
-                .to_le_bytes()
-                .into_iter()
-                .chain(r.iter().flat_map(|w| w.to_le_bytes()))
-        })
-        .collect();
-    std::fs::write(saved(name), bytes).unwrap();
-}
-
-fn load(name: &str) -> Vec<Vec<u32>> {
-    let b = std::fs::read(saved(name)).unwrap();
-    let _ = std::fs::remove_file(saved(name));
-    let words: Vec<u32> = b
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let mut rows = Vec::new();
-    let mut at = 0;
-    while at < words.len() {
-        let n = words[at] as usize;
-        rows.push(words[at + 1..at + 1 + n].to_vec());
-        at += 1 + n;
-    }
-    rows
-}
-
 /// The eager softmaxes: a residual mix's `[1, 1, 1, n]` scores (the last dimension, rank 4),
 /// a `[5, 200]` matrix, and a router's `[4, 256]` logits.
 fn eager_cases<B: burn::tensor::backend::Backend>(d: &B::Device) -> Vec<Vec<u32>> {
@@ -550,14 +506,14 @@ fn short_jobs() -> u64 {
 
 #[test]
 fn eager_softmax_is_the_knob_off_and_within_flex() {
-    let _ = saved("");
+    let eager_off = Handover::new();
     tt_tests::burn_device::with_device(device_config(), |d| {
         burn_tt::set_softmax_short(false);
         burn_tt::server_report_reset();
-        save("eager_off", &eager_cases::<burn_tt::TtBackend>(&d));
+        eager_off.save(&eager_cases::<burn_tt::TtBackend>(&d));
         assert_eq!(short_jobs(), 0, "the knob off runs no short-row softmax");
     });
-    let off = load("eager_off");
+    let off = eager_off.load();
     tt_tests::burn_device::with_device(device_config(), |d| {
         burn_tt::set_softmax_short(true);
         burn_tt::server_report_reset();
@@ -605,27 +561,15 @@ fn eager_softmax_is_the_knob_off_and_within_flex() {
 
 const H: usize = 1024;
 
-fn param<B: burn::tensor::backend::Backend, const D: usize>(
-    seed: u64,
-    shape: [usize; D],
-    d: &B::Device,
-) -> Tensor<B, D> {
-    let n = shape.iter().product();
-    Tensor::from_data(
-        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
-        d,
-    )
-}
-
 /// The residual mix over `n` states made in the step (`x` scaled), with a constant query.
 fn mix<B: burn::tensor::backend::Backend>(
     n: usize,
     x: Tensor<B, 3>,
     d: &B::Device,
 ) -> Tensor<B, 3> {
-    let query = param::<B, 2>(110, [1, H], d);
+    let query = fractions::<B, 2>(110, [1, H], d);
     let mut states: Vec<_> = (0..n - 1)
-        .map(|j| x.clone() * param::<B, 1>(100 + j as u64, [H], d).unsqueeze())
+        .map(|j| x.clone() * fractions::<B, 1>(100 + j as u64, [H], d).unsqueeze())
         .collect();
     states.push(x);
     tt_models::inkling::attention_residual(query, &states).remove(0)
@@ -638,7 +582,7 @@ fn router<B: burn::tensor::backend::Backend>(
     x: Tensor<B, 3>,
     d: &B::Device,
 ) -> Tensor<B, 3> {
-    let w = param::<B, 2>(120, [H, experts], d);
+    let w = fractions::<B, 2>(120, [H, experts], d);
     let logits = x.reshape([1, H]).matmul(w);
     activation::softmax(logits, 1).reshape([1, 1, experts])
 }
@@ -653,7 +597,7 @@ fn traced(
     f: impl Fn(Tensor<burn_tt::Tt, 3>) -> Tensor<burn_tt::Tt, 3>,
 ) -> (Vec<u32>, Vec<String>) {
     type B = burn_tt::Tt;
-    let x = param::<B, 3>(150, [1, 1, H], d);
+    let x = fractions::<B, 3>(150, [1, 1, H], d);
     // Run eagerly first: the parameters resident before the capture, as a loaded model's.
     let _ = eager_bits(f(x.clone()));
     let input = burn_tt::resolve_float_tensor(&x.clone().into_primitive().tensor());
@@ -712,7 +656,7 @@ impl Toy {
 
 #[test]
 fn traced_softmaxes_fuse_bit_for_bit() {
-    let _ = saved("");
+    let traced_off = Handover::new();
     for toy in [
         Toy::Mix(2),
         Toy::Mix(3),
@@ -726,25 +670,22 @@ fn traced_softmaxes_fuse_bit_for_bit() {
             for w in &entries {
                 println!("  off {w}");
             }
-            save(
-                "traced_off",
-                &[
-                    got,
-                    vec![
-                        entries.len() as u32,
-                        refills(&entries) as u32,
-                        parts(&entries) as u32,
-                    ],
+            traced_off.save(&[
+                got,
+                vec![
+                    entries.len() as u32,
+                    refills(&entries) as u32,
+                    parts(&entries) as u32,
                 ],
-            );
+            ]);
         });
-        let off = load("traced_off");
+        let off = traced_off.load();
         tt_tests::burn_device::with_device(device_config(), |d| {
             burn_tt::set_softmax_short(true);
             burn_tt::reset_fusion_counters();
             let want = {
                 type B = burn_tt::TtBackend;
-                eager_bits(toy.run(param::<B, 3>(150, [1, 1, H], &d), &d))
+                eager_bits(toy.run(fractions::<B, 3>(150, [1, 1, H], &d), &d))
             };
             assert!(want.iter().any(|&w| w != 0), "{toy:?}: a result");
             let (got, entries) = traced(&d, |x| toy.run(x, &d));
@@ -874,34 +815,6 @@ fn two_cards_run_it_as_the_composition() {
 }
 
 // Program footprint: what the one op leaves resident in each unit's program cache.
-
-/// The distinct programs (by content hash) each unit's cache placed while `f` ran, and their
-/// bytes (a cache slot is 16-byte aligned).
-fn programs_placed(
-    s: &mut Session<LibTtsim<'_>>,
-    f: impl FnOnce(&mut Session<LibTtsim<'_>>),
-) -> Vec<std::collections::BTreeMap<u64, u64>> {
-    use tt_kernels::program_cache::Event;
-    let _ = s.take_program_log();
-    s.set_program_log(true);
-    f(s);
-    // Taken before logging stops: stopping drops what was recorded.
-    let log = s.take_program_log();
-    s.set_program_log(false);
-    log.into_iter()
-        .map(|events| {
-            events
-                .into_iter()
-                .filter_map(|e| match e {
-                    Event::Place { hash, words, .. } => {
-                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect()
-}
 
 /// The residual mixes' softmax shapes in a step and a chunk: `[t q, n]`, `t` 1 or 8 positions,
 /// `q` 1 or 2 queries, over 2 to 12 states; and a router's `[t, 256]`. A program built for each

@@ -10,17 +10,16 @@
 //! operand as a zero of its sign (numerics row D), so those lanes are held to
 //! `f32::atan2` of the flushed pair.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::session::Session;
 use tt_kernels::sfpu::ops::{
     kind_sfpu::*, reference_op, Broadcast, ACOS_BOUND, ASIN_BOUND, ATAN2_BOUND, ATAN_BOUND,
     COS_BOUND, SIN_BOUND, TAN_BOUND,
 };
 use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
+use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::values_of;
+use tt_tests::compare::{assert_close, flex, values_of};
+use tt_tests::ops::op;
 
 /// The floats nearest a multiple of `pi/2` (every float scanned:
 /// `ops::tests::transcendental::no_float_reduces_closer_than_the_hardest`).
@@ -74,39 +73,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-/// `got` within `rel` (relative) plus `abs` of Flex's `want`, plus Flex's ulp;
-/// a NaN by class; an infinity exactly; a denormal or zero answer as a zero.
-fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
-    if want.is_nan() {
-        assert!(got.is_nan(), "{what}: {got:e} vs NaN");
-        return;
-    }
-    assert!(!got.is_nan(), "{what}: NaN vs {want:e}");
-    if want.is_infinite() {
-        assert_eq!(got, want, "{what}");
-        return;
-    }
-    let (g, w) = (f64::from(got), f64::from(want));
-    let tol = (rel + 1.2e-7) * w.abs() + abs + f64::from(f32::MIN_POSITIVE);
-    assert!(
-        (g - w).abs() <= tol,
-        "{what}: {got:e} vs Flex {want:e}: {:e} > {tol:e}",
-        (g - w).abs()
-    );
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
 }
 
 /// Run `kind` on the device and hold it to its program and its padding
@@ -165,7 +131,7 @@ fn sin_cos_and_tan_are_their_programs_within_their_bounds() {
                 for i in 0..r * c {
                     // A denormal `sin x` is `x` itself on the device and in
                     // Flex; `close` takes it as a zero either way.
-                    close(
+                    assert_close(
                         model[i],
                         want[i],
                         rel,
@@ -196,7 +162,7 @@ fn atan_and_atan2_are_their_programs_within_their_bounds() {
             let want = values_of(fy.clone().atan());
             let model = run(s, ATAN, &[&y], &[&yv], Broadcast::None, (r, c), "atan");
             for i in 0..r * c {
-                close(
+                assert_close(
                     model[i],
                     want[i],
                     ATAN_BOUND,
@@ -225,7 +191,7 @@ fn atan_and_atan2_are_their_programs_within_their_bounds() {
                 if w == 0.0 {
                     assert_eq!(model[i].to_bits(), w.to_bits(), "{what}");
                 }
-                close(model[i], w, ATAN2_BOUND, 0.0, &what);
+                assert_close(model[i], w, ATAN2_BOUND, 0.0, &what);
             }
             s.free(y).unwrap();
             s.free(x).unwrap();
@@ -258,7 +224,7 @@ fn asin_and_acos_are_their_programs_within_their_bounds() {
             ] {
                 let model = run(s, kind, &[&a], &[&av], Broadcast::None, (r, c), what);
                 for i in 0..r * c {
-                    close(
+                    assert_close(
                         model[i],
                         want[i],
                         rel,

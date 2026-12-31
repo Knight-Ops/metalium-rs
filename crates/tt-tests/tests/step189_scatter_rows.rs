@@ -298,19 +298,10 @@ fn shapes_the_scatter_does_not_take_are_refused_by_name() {
 // Burn: `scatter_nd` with `Assign` on the card.
 
 use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
-use burn_tt::{device_time, tensor_traffic, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use burn_tt::{tensor_traffic, TtBackend};
+use tt_tests::burn_device::{assert_native_model, jobs_run, with_device, Config};
 use tt_tests::compare::{assert_same_words, bits_of};
 use tt_tests::data::raw_words;
-
-/// How many times the server ran a kind of op in this process so far
-/// (`burn_tt::device_time`): each gate's fork is its own process.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
-}
 
 fn floats_of(bits: &[u32]) -> Vec<f32> {
     bits.iter().copied().map(f32::from_bits).collect()
@@ -349,8 +340,11 @@ fn scatter_nd_assign_is_one_row_scatter_and_the_host_s_writes() {
                         &d,
                     )
                     .to_device(&d);
-                    let (scatters, eltwise, checks) =
-                        (ran("scatter_rows"), ran("eltwise"), ran("gather_indexed"));
+                    let (scatters, eltwise, checks) = (
+                        jobs_run("scatter_rows"),
+                        jobs_run("eltwise"),
+                        jobs_run("gather_indexed"),
+                    );
                     let before = tensor_traffic();
                     let (out, report) = burn_tt::with_report(|| {
                         data.clone().scatter_nd(ids, v, IndexingUpdateOp::Assign)
@@ -358,12 +352,12 @@ fn scatter_nd_assign_is_one_row_scatter_and_the_host_s_writes() {
                     assert_native_model(&report);
                     assert_eq!(tensor_traffic().downloads, before.downloads);
                     assert_eq!(
-                        ran("scatter_rows"),
+                        jobs_run("scatter_rows"),
                         scatters + 1,
                         "the row scatter ran once"
                     );
-                    assert_eq!(ran("eltwise"), eltwise, "and no mask select");
-                    assert_eq!(ran("gather_indexed"), checks, "nor a coordinate check");
+                    assert_eq!(jobs_run("eltwise"), eltwise, "and no mask select");
+                    assert_eq!(jobs_run("gather_indexed"), checks, "nor a coordinate check");
                     let TensorPrimitive::Float(p) = out.clone().into_primitive() else {
                         unreachable!()
                     };
@@ -451,7 +445,7 @@ fn a_trace_replays_a_row_scatter_at_the_indices_it_finds() {
             let TensorPrimitive::Float(input) = x.clone().into_primitive() else {
                 unreachable!()
             };
-            let scatters = ran("scatter_rows");
+            let scatters = jobs_run("scatter_rows");
             let (trace, first) = burn_tt::Trace::capture(&input, || {
                 let at = x.clone().argmax(1).reshape([1, 1]);
                 let out = cache
@@ -464,7 +458,7 @@ fn a_trace_replays_a_row_scatter_at_the_indices_it_finds() {
             })
             .unwrap();
             assert_eq!(
-                ran("scatter_rows"),
+                jobs_run("scatter_rows"),
                 scatters + 1,
                 "the capture ran the scatter"
             );

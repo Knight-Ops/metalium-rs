@@ -14,8 +14,8 @@
 //! `sigmoid_backward` is exact, Flex's order of roundings.
 
 use burn::tensor::backend::ops::ActivationOps;
-use burn::tensor::{activation, Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
+use burn::tensor::{activation, Tensor};
+use burn_flex::Flex;
 use tt_kernels::session::Session;
 use tt_kernels::sfpu::ops::{
     gelu_backward_bound, gelu_reference, kind_sfpu::*, reference_op, Broadcast, ACOSH_BOUND,
@@ -23,9 +23,10 @@ use tt_kernels::sfpu::ops::{
     SIGMOID_BOUND, SINH_BOUND, TANH_BOUND,
 };
 use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::with_gate_tile;
-use tt_tests::compare::{assert_same_bits, values_of};
+use tt_tests::compare::{assert_close, assert_same_bits, flex, values_of};
+use tt_tests::ops::op;
 
 /// Values across the activations' whole ranges, both tails, near zero, and
 /// the specials (NaNs of both signs, both zeros, infinities).
@@ -72,32 +73,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-/// `got` within `rel` (relative) plus `abs` of Flex's `want`, plus Flex's ulp;
-/// a NaN by class; an infinity exactly; a denormal or zero answer as a zero,
-/// either side of the range's end within the bound.
-fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
-    if want.is_nan() {
-        assert!(got.is_nan(), "{what}: {got:e} vs NaN");
-        return;
-    }
-    assert!(!got.is_nan(), "{what}: NaN vs {want:e}");
-    if want.is_infinite() {
-        assert_eq!(got, want, "{what}");
-        return;
-    }
-    let (g, w) = (f64::from(got), f64::from(want));
-    let tol = (rel + 1.2e-7) * w.abs() + abs + f64::from(f32::MIN_POSITIVE);
-    assert!(
-        (g - w).abs() <= tol,
-        "{what}: {got:e} vs Flex {want:e}: {:e} > {tol:e}",
-        (g - w).abs()
-    );
-}
-
 /// Flex's own error in `atanh x`, relative: std's `0.5 * log1p(2x/(1 - x))`
 /// on the *signed* `x`, so for `x < 0` the argument nears `-1`, where `log1p`
 /// amplifies its two roundings (`1 - x`, the quotient) by `k = |w/((1 + w)
@@ -109,14 +84,6 @@ fn flex_atanh_error(x: f32) -> f64 {
     let k = (w / ((1.0 + w) * w.ln_1p())).abs();
     let k = if k.is_finite() { k } else { 1.0 };
     (2.0 * k + 2.0) / 16_777_216.0
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
 }
 
 fn run<T: tt_device::Transport>(s: &mut Session<T>, kind: SfpuOp, t: &[&DramTensor]) -> DramTensor {
@@ -172,7 +139,7 @@ fn the_unary_kinds_are_their_programs_within_their_bounds() {
                         ATANH => flex_atanh_error(av[i]) * f64::from(want[i]).abs(),
                         _ => 0.0,
                     };
-                    close(
+                    assert_close(
                         model[i],
                         want[i],
                         rel,
@@ -209,7 +176,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
             let want = values_of(activation::gelu(fx.clone()));
             for i in 0..r * c {
                 let abs = f64::from(xv[i]).abs() / 16_777_216.0;
-                close(
+                assert_close(
                     got[i],
                     want[i],
                     GELU_BOUND,
@@ -229,7 +196,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
             ));
             for i in 0..r * c {
                 let abs = gelu_backward_bound(xv[i], gv[i]) + f64::from(gv[i]).abs() / 8_388_608.0;
-                close(
+                assert_close(
                     got[i],
                     want[i],
                     0.0,
@@ -264,7 +231,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 ),
             ));
             for i in 0..r * c {
-                close(
+                assert_close(
                     got[i],
                     want[i],
                     SIGMOID_BOUND + 2.0 / 16_777_216.0,

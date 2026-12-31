@@ -16,11 +16,11 @@
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_isa::dm::{self, op, Mover};
-use tt_isa::noc::Noc0;
-use tt_kernels::dm::{DataMover, DmError};
+use tt_kernels::dm::DmError;
 use tt_tests::backend::GATE_TILE;
 use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
+use tt_tests::mover::start;
 
 const POISON: u8 = 0xA5;
 /// The source, in the gate tile's arena.
@@ -29,16 +29,6 @@ const SRC_LEN: usize = 32 << 10;
 /// The destination, poisoned before each list.
 const DST: u32 = SRC + SRC_LEN as u32;
 const DST_LEN: usize = 32 << 10;
-
-fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
-    let dram = d.dram_grid(w).unwrap();
-    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    let image = match mover {
-        Mover::B => tt_firmware_images::DM_B.1,
-        _ => tt_firmware_images::DM_NC.1,
-    };
-    DataMover::start_on(d, w, t, &dram, mover, image).unwrap()
-}
 
 /// The source written and the destination poisoned.
 fn prepare(d: &mut Dev<'_>, w: &Window, source: &[u8]) {
@@ -100,7 +90,7 @@ fn a_strided_copy_lands_as_its_expansion() {
             expand(&source, &entries, true),
             "the negative control: contiguous, the copies would leave another destination"
         );
-        let mut b = start(d, &w, Mover::B);
+        let mut b = start(d, &w, GATE_TILE, Mover::B);
         prepare(d, &w, &source);
         b.run_list(d, &w, &entries).unwrap();
         let got = destination(d, &w);
@@ -170,7 +160,7 @@ fn the_tile_refuses_a_malformed_copy_by_itself() {
         ];
         for (what, entry, code, mover) in bad {
             // A fresh mover each time: a refused list stops the one it was sent to.
-            let mut m = start(d, &w, mover);
+            let mut m = start(d, &w, GATE_TILE, mover);
             prepare(d, &w, &source);
             assert!(
                 matches!(m.run_list(d, &w, &[entry]), Err(DmError::Invalid(_))),

@@ -28,54 +28,10 @@
 use burn::tensor::{Bool, Shape};
 use burn::tensor::{DType, Int, Slice, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
-use burn_tt::{device_time, tensor_traffic, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use burn_tt::{tensor_traffic, TtBackend};
+use tt_tests::burn_device::{assert_native_model, jobs_run, on_card, with_device, Config};
 use tt_tests::compare::bits;
-
-/// `n` datums of raw F32 bits: every fifth one a value a copy must not touch.
-fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
-    const SPECIAL: [u32; 8] = [
-        0x8000_0000, // -0.0
-        0x0000_0001, // the least subnormal
-        0x7fc1_2345, // a quiet NaN with a payload
-        0xff81_0000, // a negative signalling NaN
-        0x7f80_0000, // +inf
-        0xff80_0000, // -inf
-        0x7f7f_ffff, // f32::MAX
-        0x007f_ffff, // the greatest subnormal
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            f32::from_bits(if i % 5 == 0 {
-                SPECIAL[(i / 5) % SPECIAL.len()]
-            } else {
-                (s >> 32) as u32
-            })
-        })
-        .collect()
-}
-
-/// `x` made resident on the card as it is: no arithmetic, which could quiet a NaN or flush a
-/// subnormal.
-fn on_card<const D: usize>(x: Tensor<TtBackend, D>) -> Tensor<TtBackend, D> {
-    let TensorPrimitive::Float(p) = x.clone().into_primitive() else {
-        unreachable!()
-    };
-    p.ensure_resident();
-    x
-}
-
-/// How many times the server ran a kind of job in this process so far.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
-}
+use tt_tests::data::raw_floats;
 
 fn slices(r: &[(usize, usize, isize)]) -> Vec<Slice> {
     r.iter()
@@ -102,9 +58,9 @@ fn check_assign<const D: usize>(
     seed: u64,
 ) {
     let vs = region_shape(region);
-    let dest = TensorData::new(raw_bits(seed, shape.iter().product()), shape);
+    let dest = TensorData::new(raw_floats(seed, shape.iter().product()), shape);
     let value = TensorData::new(
-        raw_bits(seed + 1000, vs.iter().product()),
+        raw_floats(seed + 1000, vs.iter().product()),
         Shape::from(vs.clone()),
     );
     let s = slices(region);
@@ -116,13 +72,17 @@ fn check_assign<const D: usize>(
     let t = on_card(Tensor::<TtBackend, D>::from_data(dest, d));
     let v = on_card(Tensor::<TtBackend, D>::from_data(value, d));
     let before = tensor_traffic();
-    let (writes, gathers, repacks) = (ran("assign_rows"), ran("gather_rows"), ran("repack_many"));
+    let (writes, gathers, repacks) = (
+        jobs_run("assign_rows"),
+        jobs_run("gather_rows"),
+        jobs_run("repack_many"),
+    );
     let (y, report) = burn_tt::with_report(|| t.slice_assign(&s, v));
     assert_eq!(
         (
-            ran("assign_rows") - writes,
-            ran("gather_rows") - gathers,
-            ran("repack_many") - repacks
+            jobs_run("assign_rows") - writes,
+            jobs_run("gather_rows") - gathers,
+            jobs_run("repack_many") - repacks
         ),
         if by_rows { (1, 0, 0) } else { (0, 0, 1) },
         "{shape:?} <- {region:?}: the lowering"
@@ -190,7 +150,7 @@ fn slice_assign_is_burn_flex_bit_for_bit_in_one_job() {
 #[test]
 fn a_value_split_into_heads_is_made_plain_then_written_by_rows() {
     with_device(Config::default(), |d| {
-        let (cache, k) = (raw_bits(61, 3 * 64 * 64), raw_bits(62, 192));
+        let (cache, k) = (raw_floats(61, 3 * 64 * 64), raw_floats(62, 192));
         let want: Vec<f32> = Tensor::<Flex, 4>::from_data(
             TensorData::new(cache.clone(), [1, 3, 64, 64]),
             &FlexDevice,
@@ -214,16 +174,19 @@ fn a_value_split_into_heads_is_made_plain_then_written_by_rows() {
         ))
         .reshape([1, 1, 3, 64])
         .swap_dims(1, 2);
-        let (writes, repacks) = (ran("assign_rows"), ran("repack_many") + ran("repack"));
+        let (writes, repacks) = (
+            jobs_run("assign_rows"),
+            jobs_run("repack_many") + jobs_run("repack"),
+        );
         let got: Vec<f32> = c
             .slice_assign([0..1, 0..3, 9..10, 0..64], heads)
             .into_data()
             .to_vec()
             .unwrap();
         assert_eq!(bits(&got), bits(&want));
-        assert_eq!(ran("assign_rows") - writes, 1, "written by rows");
+        assert_eq!(jobs_run("assign_rows") - writes, 1, "written by rows");
         assert!(
-            ran("repack_many") + ran("repack") - repacks <= 1,
+            jobs_run("repack_many") + jobs_run("repack") - repacks <= 1,
             "at most the value's own repack"
         );
     });
@@ -236,7 +199,7 @@ fn a_value_split_into_heads_is_made_plain_then_written_by_rows() {
 fn the_destination_keeps_its_contents() {
     with_device(Config::default(), |d| {
         let shape = [1, 3, 16, 64];
-        let start = raw_bits(11, shape.iter().product());
+        let start = raw_floats(11, shape.iter().product());
         let mut flex =
             Tensor::<Flex, 4>::from_data(TensorData::new(start.clone(), shape), &FlexDevice);
         let mut card = on_card(Tensor::<TtBackend, 4>::from_data(
@@ -245,7 +208,7 @@ fn the_destination_keeps_its_contents() {
         ));
         let (mut flex_versions, mut card_versions) = (vec![flex.clone()], vec![card.clone()]);
         for p in 0..16 {
-            let k = raw_bits(100 + p as u64, 3 * 64);
+            let k = raw_floats(100 + p as u64, 3 * 64);
             let region = [0..1, 0..3, p..p + 1, 0..64];
             flex = flex.clone().slice_assign(
                 region.clone(),
@@ -271,8 +234,8 @@ fn views_int_bool_and_half_precision() {
     with_device(Config::default(), |d| {
         // A destination that is a swap of leading dimensions (whole rows) and a value that is one
         // too; then a transposed value (not whole rows).
-        let a = raw_bits(21, 2 * 4 * 6);
-        let b = raw_bits(22, 2 * 2 * 6);
+        let a = raw_floats(21, 2 * 4 * 6);
+        let b = raw_floats(22, 2 * 2 * 6);
         let fa = Tensor::<Flex, 3>::from_data(TensorData::new(a.clone(), [2, 4, 6]), &FlexDevice);
         let fb = Tensor::<Flex, 3>::from_data(TensorData::new(b.clone(), [2, 2, 6]), &FlexDevice);
         let ta = on_card(Tensor::<TtBackend, 3>::from_data(
@@ -291,7 +254,7 @@ fn views_int_bool_and_half_precision() {
             .to_vec()
             .unwrap();
         // A destination that is a view is one row gather over it and the value.
-        let gathers = ran("gather_rows");
+        let gathers = jobs_run("gather_rows");
         let got: Vec<f32> = ta
             .clone()
             .swap_dims(0, 1)
@@ -301,11 +264,11 @@ fn views_int_bool_and_half_precision() {
             .unwrap();
         assert_eq!(bits(&got), bits(&want), "views");
         assert_eq!(
-            ran("gather_rows") - gathers,
+            jobs_run("gather_rows") - gathers,
             1,
             "a view destination by rows"
         );
-        let m = raw_bits(23, 6 * 5);
+        let m = raw_floats(23, 6 * 5);
         let fm = Tensor::<Flex, 2>::from_data(TensorData::new(m.clone(), [6, 5]), &FlexDevice);
         let tm = on_card(Tensor::<TtBackend, 2>::from_data(
             TensorData::new(m, [6, 5]),
@@ -382,7 +345,7 @@ fn views_int_bool_and_half_precision() {
         // BF16 and F16: the element path over the packed buffers.
         for dtype in [DType::BF16, DType::F16] {
             let half = |seed: u64, n: usize| -> Vec<u16> {
-                raw_bits(seed, n)
+                raw_floats(seed, n)
                     .iter()
                     .map(|v| (v.to_bits() >> 16) as u16)
                     .collect()

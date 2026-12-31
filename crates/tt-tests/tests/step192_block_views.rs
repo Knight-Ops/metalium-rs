@@ -18,10 +18,10 @@
 //! - a block that starts inside a tile is still materialised first (the negative control), and is
 //!   still exact.
 
-use burn::tensor::{Slice, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{Slice, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use burn_tt::{device_time, TtBackend};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use burn_tt::TtBackend;
+use tt_tests::burn_device::{assert_native_model, jobs_run, on_card, with_device, Config};
 use tt_tests::compare::bits;
 use tt_tests::data::small_integers;
 
@@ -53,25 +53,9 @@ fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-fn on_card<const D: usize>(x: Tensor<TtBackend, D>) -> Tensor<TtBackend, D> {
-    let TensorPrimitive::Float(p) = x.clone().into_primitive() else {
-        unreachable!()
-    };
-    p.ensure_resident();
-    x
-}
-
-/// How many times the server ran a kind of job in this process so far.
-fn ran(kind: &str) -> u64 {
-    device_time()
-        .iter()
-        .find(|(k, _, _)| *k == kind)
-        .map_or(0, |(_, n, _)| *n)
-}
-
 /// Jobs that materialise a view.
 fn copies() -> u64 {
-    ran("copy_blocks") + ran("repack") + ran("repack_many") + ran("split_row")
+    jobs_run("copy_blocks") + jobs_run("repack") + jobs_run("repack_many") + jobs_run("split_row")
 }
 
 fn slices(r: &[(usize, usize)]) -> Vec<Slice> {
@@ -307,7 +291,7 @@ fn qk<B: burn::tensor::backend::Backend>(
 
 /// Jobs that move elements into a new matrix: per-element repacks and split rows.
 fn repacks() -> u64 {
-    ran("repack") + ran("repack_many") + ran("split_row")
+    jobs_run("repack") + jobs_run("repack_many") + jobs_run("split_row")
 }
 
 /// RoPE on the heads of a fused projection, in decode (`t = 1`, the heads along one row) and
@@ -400,10 +384,10 @@ fn the_laid_out_table_is_kept_for_the_next_layer() {
                 &d,
             ));
             let [q, _] = qk(&p, [1, h, h, dh]);
-            let before = ran("copy_blocks");
+            let before = jobs_run("copy_blocks");
             let y = rope(q, cos.clone(), sin.clone());
             let _ = y.into_data();
-            ran("copy_blocks") - before
+            jobs_run("copy_blocks") - before
         };
         assert_eq!(layer(7), 3, "the first layer: the halves and both tables");
         assert_eq!(layer(11), 1, "the next: the halves alone");

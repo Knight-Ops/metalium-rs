@@ -29,18 +29,13 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{BlockStream, Reuse};
 use tt_kernels::tile_op::multicast;
 use tt_tests::backend::with_session;
+use tt_tests::data::coarse_floats;
 use tt_tests::harness::BUDGET;
-
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0)
-        .collect()
-}
 
 /// `[128, k] @ [k, 288]` multicasting both operands; returns the strips it multicast.
 fn product<T: tt_device::Transport>(s: &mut Session<T>, k: usize) -> u64 {
-    let a = s.upload(&values(128 * k, 3), 128, k).unwrap();
-    let b = s.upload(&values(k * 288, 4), k, 288).unwrap();
+    let a = s.upload(&coarse_floats(128 * k, 3), 128, k).unwrap();
+    let b = s.upload(&coarse_floats(k * 288, 4), k, 288).unwrap();
     s.set_operand_reuse(Reuse::Multicast { a: true, b: true })
         .unwrap();
     let before = multicast::strips();
@@ -192,8 +187,8 @@ fn the_pipeline_detail_tells_the_senders() {
             .unwrap();
         // An op of more stamps than a window holds is timed whole, and its batches are not told.
         let k = 384;
-        let a = s.upload(&values(128 * k, 3), 128, k).unwrap();
-        let b = s.upload(&values(k * 288, 4), k, 288).unwrap();
+        let a = s.upload(&coarse_floats(128 * k, 3), 128, k).unwrap();
+        let b = s.upload(&coarse_floats(k * 288, 4), k, 288).unwrap();
         let options = ProfileOptions {
             detail: Detail::Pipeline,
             ..ProfileOptions::default()

@@ -175,36 +175,40 @@ fn probe_the_model_on_a_full_mantissa_product() {
     });
 }
 
+/// The exponent of a finite nonzero `x`.
+fn exp2(x: f32) -> i32 {
+    f64::from(x.abs()).log2().floor() as i32
+}
+
+/// `x` rounded to FP32, a tie to the greater value.
+fn ties_up(x: f64) -> f32 {
+    let near = x as f32;
+    let up = |v: f32| {
+        f32::from_bits(if v >= 0.0 {
+            v.to_bits() + 1
+        } else {
+            v.to_bits() - 1
+        })
+    };
+    let dn = |v: f32| -up(-v);
+    let (lo, hi) = if f64::from(near) <= x {
+        (near, up(near))
+    } else {
+        (dn(near), near)
+    };
+    if x - f64::from(lo) == f64::from(hi) - x {
+        hi
+    } else {
+        near
+    }
+}
+
 /// Diagnosis: the same product against variants of the group rule (quantum's fraction bits,
 /// rounding of each product).
 #[test]
 #[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_group_rule_variants() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
-    fn exp2(x: f32) -> i32 {
-        f64::from(x.abs()).log2().floor() as i32
-    }
-    fn ties_up(x: f64) -> f32 {
-        let near = x as f32;
-        let up = |v: f32| {
-            f32::from_bits(if v >= 0.0 {
-                v.to_bits() + 1
-            } else {
-                v.to_bits() - 1
-            })
-        };
-        let dn = |v: f32| -up(-v);
-        let (lo, hi) = if f64::from(near) <= x {
-            (near, up(near))
-        } else {
-            (dn(near), near)
-        };
-        if x - f64::from(lo) == f64::from(hi) - x {
-            hi
-        } else {
-            near
-        }
-    }
     #[derive(Clone, Copy, Debug)]
     enum Mode {
         HalfUp,
@@ -282,9 +286,6 @@ fn probe_group_rule_variants() {
 #[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_accumulation_variants() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
-    fn exp2(x: f32) -> i32 {
-        f64::from(x.abs()).log2().floor() as i32
-    }
     fn round(x: f64, mode: u8) -> f32 {
         let near = x as f32; // ties to even
         let up = |v: f32| {
@@ -399,30 +400,6 @@ fn probe_accumulation_variants() {
 #[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_phase_orders() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
-    fn exp2(x: f32) -> i32 {
-        f64::from(x.abs()).log2().floor() as i32
-    }
-    fn ties_up(x: f64) -> f32 {
-        let near = x as f32;
-        let up = |v: f32| {
-            f32::from_bits(if v >= 0.0 {
-                v.to_bits() + 1
-            } else {
-                v.to_bits() - 1
-            })
-        };
-        let dn = |v: f32| -up(-v);
-        let (lo, hi) = if f64::from(near) <= x {
-            (near, up(near))
-        } else {
-            (dn(near), near)
-        };
-        if x - f64::from(lo) == f64::from(hi) - x {
-            hi
-        } else {
-            near
-        }
-    }
     let dotv = |a: &[f32], b: &[f32], order: [u32; 4], groups_outer: bool| -> f32 {
         let mut dst = 0f32;
         for face in 0..a.len() / 16 {
@@ -512,30 +489,6 @@ fn probe_phase_orders() {
 #[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_product_rounding() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
-    fn exp2(x: f32) -> i32 {
-        f64::from(x.abs()).log2().floor() as i32
-    }
-    fn ties_up(x: f64) -> f32 {
-        let near = x as f32;
-        let up = |v: f32| {
-            f32::from_bits(if v >= 0.0 {
-                v.to_bits() + 1
-            } else {
-                v.to_bits() - 1
-            })
-        };
-        let dn = |v: f32| -up(-v);
-        let (lo, hi) = if f64::from(near) <= x {
-            (near, up(near))
-        } else {
-            (dn(near), near)
-        };
-        if x - f64::from(lo) == f64::from(hi) - x {
-            hi
-        } else {
-            near
-        }
-    }
     // style 0: magnitude half-up (measured); 1: signed half toward +inf; 2: products truncated
     // (magnitude) to q 2^-g, the sum rounded half-up to q; 3: products floored (signed) to q 2^-g,
     // the sum floored to q; 4: as 3, the sum rounded half toward +inf.
@@ -628,30 +581,6 @@ fn probe_product_rounding() {
 #[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_per_phase_rounding() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
-    fn exp2(x: f32) -> i32 {
-        f64::from(x.abs()).log2().floor() as i32
-    }
-    fn ties_up(x: f64) -> f32 {
-        let near = x as f32;
-        let up = |v: f32| {
-            f32::from_bits(if v >= 0.0 {
-                v.to_bits() + 1
-            } else {
-                v.to_bits() - 1
-            })
-        };
-        let dn = |v: f32| -up(-v);
-        let (lo, hi) = if f64::from(near) <= x {
-            (near, up(near))
-        } else {
-            (dn(near), near)
-        };
-        if x - f64::from(lo) == f64::from(hi) - x {
-            hi
-        } else {
-            near
-        }
-    }
     fn rnd(p: f64, q: f64, mode: u8) -> f64 {
         match mode {
             0 => p.signum() * (p.abs() / q + 0.5).floor() * q, // half away from zero
@@ -728,30 +657,6 @@ fn probe_per_phase_rounding() {
 #[ignore = "parked (`docs/learnings/failed-approaches.md`): the Matrix Unit model is not bit for bit on full-mantissa operands"]
 fn probe_dst_alignment() {
     use tt_isa::numerics::{src_a_fidelity_bits, src_b_fidelity_bits};
-    fn exp2(x: f32) -> i32 {
-        f64::from(x.abs()).log2().floor() as i32
-    }
-    fn ties_up(x: f64) -> f32 {
-        let near = x as f32;
-        let up = |v: f32| {
-            f32::from_bits(if v >= 0.0 {
-                v.to_bits() + 1
-            } else {
-                v.to_bits() - 1
-            })
-        };
-        let dn = |v: f32| -up(-v);
-        let (lo, hi) = if f64::from(near) <= x {
-            (near, up(near))
-        } else {
-            (dn(near), near)
-        };
-        if x - f64::from(lo) == f64::from(hi) - x {
-            hi
-        } else {
-            near
-        }
-    }
     fn floor32(x: f64) -> f32 {
         let near = x as f32;
         if f64::from(near) <= x {

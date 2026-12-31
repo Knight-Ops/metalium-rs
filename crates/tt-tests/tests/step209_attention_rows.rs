@@ -35,19 +35,9 @@ use burn::tensor::{module::attention, Bool, Tensor, TensorData};
 use burn_tensor::ops::AttentionModuleOptions;
 use burn_tt::{TileChoice, TtBackend};
 use tt_tests::backend::with_session;
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::burn_device::{assert_native_model, made_resident, with_device, Config};
 use tt_tests::compare::bits_of;
 use tt_tests::data::attention_floats;
-
-fn resident<const D: usize>(
-    d: &burn_tt::TtDevice,
-    shape: [usize; D],
-    data: Vec<f32>,
-) -> Tensor<TtBackend, D> {
-    let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
-    let _ = (x.clone() * 1.0).sum().into_data();
-    x
-}
 
 /// One decode step's attention operands, laid out as `Llama`'s are.
 struct Case {
@@ -75,13 +65,13 @@ fn case(
     let groups = heads / kv;
     let q = if stacked {
         // Each head a row of one stored `[heads, d]` matrix: head `h` at row `h` of its tile.
-        resident(
+        made_resident(
             d,
             [1, heads, 1, dim],
             attention_floats(seed, heads * dim, false),
         )
     } else {
-        let row = resident(
+        let row = made_resident(
             d,
             [1, 1, heads * dim],
             attention_floats(seed, heads * dim, false),
@@ -107,7 +97,7 @@ fn case(
                 };
             }
         }
-        resident(d, [1, len, kv * dim], data)
+        made_resident(d, [1, len, kv * dim], data)
             .reshape([1, len, kv, dim])
             .swap_dims(1, 2)
     };
@@ -495,7 +485,7 @@ fn batch_case(d: &burn_tt::TtDevice, b: &Batch, range: std::ops::Range<usize>) -
     let (n, groups) = (range.len(), b.heads / b.kv);
     let q_row = b.heads * b.dim;
     let kv_seq = b.len * b.kv * b.dim;
-    let q = resident(
+    let q = made_resident(
         d,
         [n, 1, q_row],
         b.q[range.start * q_row..range.end * q_row].to_vec(),
@@ -508,7 +498,7 @@ fn batch_case(d: &burn_tt::TtDevice, b: &Batch, range: std::ops::Range<usize>) -
         q
     };
     let cache = |data: &[f32]| {
-        resident(
+        made_resident(
             d,
             [n, b.len, b.kv * b.dim],
             data[range.start * kv_seq..range.end * kv_seq].to_vec(),
@@ -601,7 +591,7 @@ fn a_batch_s_queries_and_context_stay_in_their_rows() {
             }
             // From a query no op has read yet (a repack's copy is kept with the tensor it was
             // made from): attention is one job, and the projection of its context one more.
-            let w = resident(&d, [row, 64], attention_floats(59, row * 64, false));
+            let w = made_resident(&d, [row, 64], attention_floats(59, row * 64, false));
             let fresh = Case {
                 what: c.what.clone(),
                 q: batch_case(&d, &b, 0..batch).q,

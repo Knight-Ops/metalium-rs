@@ -29,11 +29,11 @@ use tt_device::Window;
 use tt_isa::dm::{self, op, Mover};
 use tt_isa::eth::{mover::ring, EthTile, Ethernet};
 use tt_isa::noc::niu;
-use tt_isa::noc::Noc0;
-use tt_kernels::dm::{DataMover, DmError, EthWrites, WriteNoc};
+use tt_kernels::dm::{DmError, EthWrites, WriteNoc};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::data::pattern;
-use tt_tests::harness::{in_device, tile, Dev, ON_SILICON};
+use tt_tests::harness::{in_device, Dev, ON_SILICON};
+use tt_tests::mover::start;
 
 const POISON: u8 = 0x5A;
 /// The source, in the gate tile's arena.
@@ -61,16 +61,6 @@ fn targets(g: &Ethernet) -> [EthTile; 3] {
         .take(3)
         .collect();
     [t[0], t[1], t[2]]
-}
-
-fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
-    let dram = d.dram_grid(w).unwrap();
-    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    let image = match mover {
-        Mover::B => tt_firmware_images::DM_B.1,
-        _ => tt_firmware_images::DM_NC.1,
-    };
-    DataMover::start_on(d, w, t, &dram, mover, image).unwrap()
 }
 
 /// Park each target's E1 (quiesced, if one runs), then poison its TX slots and
@@ -155,7 +145,7 @@ fn nc_writes_and_credits_an_ethernet_tiles_ring_on_noc1() {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let g = ethernet(d, &w);
         let [a, b, bystander] = targets(&g);
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         nc.set_write_noc(d, &w, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[a, b]).unwrap()).unwrap();
         let src = pattern(64 << 10, 0x292);
@@ -211,7 +201,7 @@ fn the_host_refuses_what_no_ring_names() {
             Err(DmError::Invalid(e)) => e.word(),
             other => panic!("the host took {what}: {other:?}"),
         };
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         nc.set_write_noc(d, &w, WriteNoc::Noc1).unwrap();
         for e in [write, credit] {
             assert_eq!(
@@ -238,7 +228,7 @@ fn the_host_refuses_what_no_ring_names() {
             }
         }
         nc.stop(d, &w).unwrap();
-        let mut b_mover = start(d, &w, Mover::B);
+        let mut b_mover = start(d, &w, GATE_TILE, Mover::B);
         assert!(matches!(
             b_mover.set_eth_writes(EthWrites::of(&[a]).unwrap()),
             Err(DmError::Invalid(e)) if e.word() == dm::error::DIRECTION
@@ -367,7 +357,7 @@ fn the_tile_refuses_an_ethernet_entry_by_itself() {
         ];
         for (what, entry, code, mover, noc) in bad {
             // A fresh mover each time: a refused list stops the one it was sent to.
-            let mut m = start(d, &w, mover);
+            let mut m = start(d, &w, GATE_TILE, mover);
             if mover == Mover::NC {
                 m.set_write_noc(d, &w, noc).unwrap();
             }
@@ -399,7 +389,7 @@ fn a_long_list_of_writes_and_credits_into_a_parked_e1_finishes() {
         let g = ethernet(d, &w);
         let [a, _, _] = targets(&g);
         prepare(d, &w, &[a]);
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         nc.set_write_noc(d, &w, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[a]).unwrap()).unwrap();
         let gate = nc.tile();
@@ -428,7 +418,7 @@ fn a_long_list_of_writes_and_credits_into_a_parked_e1_finishes() {
 fn a_list_behind_a_held_list_that_does_not_fit_is_refused_by_name() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let mut nc = start(d, &w, Mover::NC);
+        let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         let gate = nc.tile();
         let word = dm::credit_word(6);
         d.write_fenced(&w, gate, u64::from(word), &[0; 16]).unwrap();

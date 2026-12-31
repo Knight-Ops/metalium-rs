@@ -12,6 +12,7 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::{self, BlockStream, DramTensor, Elem, Pad};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::harness::BUDGET;
+use tt_tests::ops::download_as_f32;
 
 const UNITS: usize = 3;
 
@@ -49,17 +50,6 @@ fn activation<T: tt_device::Transport>(
     DramTensor::from_bf16(t, Pad::Zero)
 }
 
-fn download<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<f32> {
-    match t.as_bf16() {
-        Some(t) => {
-            let v = s.download_bf16(&t).unwrap();
-            let wide = |h: u16| f32::from_bits(u32::from(h) << 16);
-            v.into_iter().map(wide).collect()
-        }
-        None => s.download(t).unwrap(),
-    }
-}
-
 #[test]
 fn a_stack_holds_each_tile_s_rows_where_the_unpacker_reads_them() {
     with_session(|s| {
@@ -68,7 +58,7 @@ fn a_stack_holds_each_tile_s_rows_where_the_unpacker_reads_them() {
             let bits = bf16(rows * 32 * kt, rows);
             let t = activation(s, &bits, rows);
             let stack = s.stack_rows(&t).unwrap();
-            let got = download(s, &stack);
+            let got = download_as_f32(s, &stack);
             let height = rows.next_power_of_two();
             let cols = stack.cols;
             assert_eq!([stack.rows, cols], [32, 32 * (kt * height).div_ceil(32)]);
@@ -123,7 +113,7 @@ fn a_product_of_stacked_rows_is_the_product_bit_for_bit() {
                 let y = s
                     .matmul_dram_as(&a, &b, (route, Fidelity::HiFi2), BUDGET * 40, out)
                     .unwrap();
-                let v = download(s, &y);
+                let v = download_as_f32(s, &y);
                 s.free(y).unwrap();
                 assert_eq!(tensor::stacks_read() - read, u64::from(stacked));
                 // The same product captured, then replayed.
@@ -138,7 +128,10 @@ fn a_product_of_stacked_rows_is_the_product_bit_for_bit() {
                 assert!(v != zeros, "a product of nothing");
                 for _ in 0..2 {
                     s.replay(id).unwrap();
-                    assert!(bits(download(s, &y)) == v, "stacked {stacked}: replayed");
+                    assert!(
+                        bits(download_as_f32(s, &y)) == v,
+                        "stacked {stacked}: replayed"
+                    );
                 }
                 tensor::probe_stack_shift(false);
                 s.release_trace(id).unwrap();
@@ -203,7 +196,7 @@ fn a_result_s_own_stack_is_what_its_product_reads() {
             tensor::probe_stack_shift(false);
             assert_eq!(tensor::stacks_read() - read, u64::from(stacked));
             assert_eq!(tensor::stacks_made() - made, 0, "an op to stack it");
-            let v = download(s, &out);
+            let v = download_as_f32(s, &out);
             for t in [a, out] {
                 s.free(t).unwrap();
             }

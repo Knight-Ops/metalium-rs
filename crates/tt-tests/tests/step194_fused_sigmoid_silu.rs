@@ -27,46 +27,12 @@ use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, FloatDType, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{Tt, TtBackend, TtDevice};
-use std::collections::HashMap;
-use tt_tests::burn_device::{with_device, Config};
+use tt_tests::burn_device::{reported, with_device, Config};
 use tt_tests::compare::assert_same_words;
+use tt_tests::data::floats_with_specials;
 
 /// Two rows past one tile and a ragged width.
 const SHAPE: [usize; 2] = [33, 37];
-
-/// Every special value, then a spread of ordinary ones, in a varying order.
-fn values(seed: u32) -> Vec<f32> {
-    const SPECIAL: [u32; 16] = [
-        0x0000_0000, // +0
-        0x8000_0000, // -0
-        0x0000_0001, // smallest subnormal
-        0x807f_ffff, // largest negative subnormal
-        0x0080_0000, // smallest normal
-        0x7f80_0000, // +inf
-        0xff80_0000, // -inf
-        0x7fc0_0000, // quiet NaN
-        0x7fc1_2345, // NaN with a payload
-        0xffc0_0001, // negative NaN with a payload
-        0x7f7f_ffff, // f32::MAX
-        0xff7f_ffff, // -f32::MAX
-        0x42b0_0000, // 88: exp's overflow edge
-        0xc2b0_0000, // -88
-        0x41a0_0000, // 20
-        0xc1a0_0000, // -20
-    ];
-    let n = SHAPE[0] * SHAPE[1];
-    (0..n as u32)
-        .map(|i| {
-            let k = i.wrapping_mul(2_654_435_761).wrapping_add(seed);
-            if i % 5 == 0 {
-                f32::from_bits(SPECIAL[(k >> 7) as usize % SPECIAL.len()])
-            } else {
-                // Uniform in [-12, 12): sigmoid's interesting range.
-                ((k >> 8) as f32 / (1u32 << 24) as f32) * 24.0 - 12.0
-            }
-        })
-        .collect()
-}
 
 fn tensor<B: Backend<Device = TtDevice>>(v: &[f32], dtype: DType, d: &TtDevice) -> Tensor<B, 2> {
     Tensor::<B, 2>::from_data(TensorData::new(v.to_vec(), SHAPE), d).cast(dtype)
@@ -124,7 +90,10 @@ fn bf16_compositions_run_as_tt_backends_own_ops() {
 }
 
 fn parity(dtype: DType, d: &TtDevice) {
-    let (x, y) = (values(1), values(7));
+    let (x, y) = (
+        floats_with_specials(1, SHAPE[0] * SHAPE[1]),
+        floats_with_specials(7, SHAPE[0] * SHAPE[1]),
+    );
     burn_tt::reset_fusion_counters();
 
     let want = bits(sigmoid(tensor::<TtBackend>(&x, dtype, d)));
@@ -181,19 +150,6 @@ fn parity(dtype: DType, d: &TtDevice) {
     }
 }
 
-/// `(calls, jobs)` of each Burn op `f` ran, on every thread (burn-fusion runs its stream on the
-/// thread that drains it; the table is this gate's alone, as it runs in a fork).
-fn reported<R>(f: impl FnOnce() -> R) -> (R, HashMap<&'static str, (u64, u64)>) {
-    burn_tt::report_reset();
-    let r = f();
-    let ops = burn_tt::report()
-        .0
-        .iter()
-        .map(|s| (s.op, (s.calls, s.jobs)))
-        .collect();
-    (r, ops)
-}
-
 /// Llama's MLP on a fused `gate|up` product: `gate` and `up` are column blocks of one buffer
 /// (`Llama::fused`), which the fused pass reads where they lie, as `TtBackend`'s ops do.
 #[test]
@@ -201,7 +157,11 @@ fn silu_mul_reads_a_fused_projections_halves_in_place() {
     with_device(Config::default(), |d| {
         const ROWS: usize = 33;
         const FF: usize = 64;
-        let v: Vec<f32> = values(5).into_iter().cycle().take(ROWS * 2 * FF).collect();
+        let v: Vec<f32> = floats_with_specials(5, SHAPE[0] * SHAPE[1])
+            .into_iter()
+            .cycle()
+            .take(ROWS * 2 * FF)
+            .collect();
         fn halves<B: Backend>(h: Tensor<B, 2>) -> (Tensor<B, 2>, Tensor<B, 2>) {
             let gate = h.clone().slice([0..ROWS, 0..FF]);
             let up = h.slice([0..ROWS, FF..2 * FF]);
@@ -231,8 +191,8 @@ fn silu_mul_reads_a_fused_projections_halves_in_place() {
 #[test]
 fn near_misses_run_as_their_operations() {
     with_device(Config::default(), |d| {
-        let x = values(3);
-        let y = values(11);
+        let x = floats_with_specials(3, SHAPE[0] * SHAPE[1]);
+        let y = floats_with_specials(11, SHAPE[0] * SHAPE[1]);
         let native = bits(sigmoid(tensor::<TtBackend>(&x, DType::F32, &d)));
         let composition = bits(composed(tensor::<TtBackend>(&x, DType::F32, &d), 1.0, false).0);
         assert_ne!(
