@@ -316,7 +316,7 @@ use tt_tests::harness::{self, Dev};
 const DATA: u64 = probe::DATA;
 
 /// One neighbour atomic increment under `txn`, with the given probe flags.
-fn atomic_request(dev: &mut Dev<'_>, txn: u32, flags: u32) -> noc_support::Req {
+fn atomic_request(dev: &mut Dev<'_>, txn: u32, flags: probe::Flags) -> noc_support::Req {
     let me = harness::tensix_tile();
     let target = harness::tile(dev, 4, 4);
     write_bytes(dev, target, DATA, &[0u8; 16]);
@@ -341,7 +341,7 @@ fn atomic_request(dev: &mut Dev<'_>, txn: u32, flags: u32) -> noc_support::Req {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn simulator_refuses_the_rtz_registers() {
-    let run = |flags: u32| {
+    let run = |flags: probe::Flags| {
         harness::survives(|dev| {
             let me = harness::tensix_tile();
             let req = atomic_request(dev, 2, flags);
@@ -352,13 +352,16 @@ fn simulator_refuses_the_rtz_registers() {
             assert_eq!(after, 1u32.to_le_bytes());
         })
     };
-    assert!(run(0), "the control (no RTZ register access) must survive");
     assert!(
-        !run(probe::flag::RTZ),
+        run(probe::Flags::empty()),
+        "the control (no RTZ register access) must survive"
+    );
+    assert!(
+        !run(probe::Flags::RTZ),
         "ttsim now decodes a read of NIU_TRANS_COUNT_RTZ_SOURCE"
     );
     assert!(
-        !run(probe::flag::RTZ | probe::flag::RTZ_CLEAR),
+        !run(probe::Flags::RTZ | probe::Flags::RTZ_CLEAR),
         "ttsim now decodes a write of NIU_TRANS_COUNT_RTZ_CLR"
     );
 }
@@ -418,7 +421,7 @@ mod silicon {
         harness::assert_on_silicon();
         assert!(harness::survives(|dev| {
             let me = harness::tensix_tile();
-            let req = atomic_request(dev, 2, probe::flag::RTZ | probe::flag::RTZ_CLEAR);
+            let req = atomic_request(dev, 2, probe::Flags::RTZ | probe::Flags::RTZ_CLEAR);
             let r = run_probe(dev, me, &[req], &[]).unwrap();
             assert_eq!(r[0].status, probe::status::OK, "{:?}", r[0]);
         }));
@@ -430,7 +433,7 @@ mod silicon {
         harness::assert_on_silicon();
         harness::in_device(|dev| {
             let me = harness::tensix_tile();
-            let req = atomic_request(dev, 2, probe::flag::RTZ | probe::flag::RTZ_CLEAR);
+            let req = atomic_request(dev, 2, probe::Flags::RTZ | probe::Flags::RTZ_CLEAR);
             let r = run_probe(dev, me, &[req], &[]).unwrap();
             assert_eq!(r[0].status, probe::status::OK, "{:?}", r[0]);
             assert_eq!(r[0].outstanding_after, 0);
@@ -449,10 +452,10 @@ mod silicon {
         harness::assert_on_silicon();
         harness::in_device(|dev| {
             let me = harness::tensix_tile();
-            let both = probe::flag::RTZ | probe::flag::RTZ_CLEAR;
+            let both = probe::Flags::RTZ | probe::Flags::RTZ_CLEAR;
             let reqs = [
                 atomic_request(dev, 2, both),
-                atomic_request(dev, 2, probe::flag::RTZ),
+                atomic_request(dev, 2, probe::Flags::RTZ),
                 atomic_request(dev, 2, both),
             ];
             let r = run_probe(dev, me, &reqs, &[]).unwrap();
@@ -500,7 +503,7 @@ mod silicon {
             let req = noc_support::multicast(
                 &regs,
                 2,
-                probe::flag::RTZ | probe::flag::RTZ_CLEAR,
+                probe::Flags::RTZ | probe::Flags::RTZ_CLEAR,
                 w.acks(),
             );
             let r = run_probe(dev, me, &[req], &[]).unwrap()[0];

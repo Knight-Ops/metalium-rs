@@ -16,7 +16,7 @@
 //!   is the host's model of the expansion: every recipient's payload arrives and
 //!   every non-recipient's guard words are unchanged. ttsim refuses the write
 //!   that clears the ID's counter (`NIU_BASE + 0x60`), so its runs skip it
-//!   (`probe::flag::NO_CLEAR`; divergence row 89, proposed).
+//!   (`probe::Flags::NO_CLEAR`; divergence row 89, proposed).
 //! * **Silicon (`--features silicon`, written, NOT run).** The 1x2 probe first,
 //!   inside `survives`, then the rectangle and full-grid gates. Risk class:
 //!   documented, UNVERIFIED on silicon, **NoC-hang class** (a broadcast tree).
@@ -200,10 +200,10 @@ const GUARD: u8 = 0x77;
 
 /// Whether the probe clears the ID's counter after a multicast. ttsim refuses
 /// that write, so on the simulator it does not.
-const CLEAR_FLAG: u32 = if cfg!(feature = "silicon") {
-    0
+const CLEAR_FLAG: probe::Flags = if cfg!(feature = "silicon") {
+    probe::Flags::empty()
 } else {
-    probe::flag::NO_CLEAR
+    probe::Flags::NO_CLEAR
 };
 
 /// A wrong request the control and the refusal arms send.
@@ -304,12 +304,8 @@ fn run_case_in(
             .registers((me.x(), me.y()), TxnId::new(txn as u8).unwrap(), niu)
             .map_err(|e| format!("{e:?}"))?;
         tamper_regs(&mut regs, tamper);
-        let flags = CLEAR_FLAG
-            | if niu == Niu::Noc1 {
-                probe::flag::NOC1
-            } else {
-                0
-            };
+        let mut flags = CLEAR_FLAG;
+        flags.set(probe::Flags::NOC1, niu == Niu::Noc1);
         reqs.push(multicast(&regs, txn, flags, w.acks()));
     }
     let res: Vec<Res> = run_probe(dev, me, &reqs, &[])?;
@@ -330,7 +326,7 @@ fn run_case_in(
         }
         // A broadcast increments the ID's counter once and decrements it once
         // per recipient (`Counters.md`); the probe has not cleared it on ttsim.
-        if CLEAR_FLAG != 0 && r.outstanding_after != (1u32.wrapping_sub(n)) & 0xFF {
+        if !CLEAR_FLAG.is_empty() && r.outstanding_after != (1u32.wrapping_sub(n)) & 0xFF {
             return Err(format!("request {k}: outstanding {r:?} for {n} recipients"));
         }
     }
@@ -440,9 +436,9 @@ mod simulator {
                     .unwrap();
                 tamper_regs(&mut regs, t);
                 let flags = if flags_clear {
-                    0
+                    probe::Flags::empty()
                 } else {
-                    probe::flag::NO_CLEAR
+                    probe::Flags::NO_CLEAR
                 };
                 let _ = run_probe(dev, me, &[multicast(&regs, 1, flags, w.acks())], &[]);
             })
