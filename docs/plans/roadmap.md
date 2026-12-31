@@ -33,6 +33,8 @@ In execution order:
    reads under the work before them, bounded before anything is built.
 5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
+6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
+   harness, and (if gated by profiles) verified single-dispatch megakernels.
 
 ## Prefill
 

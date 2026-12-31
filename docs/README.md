@@ -73,5 +73,6 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
 - [glimmer-read-overlap.md](plans/glimmer-read-overlap.md): Muse Glimmer's weight reads under its other work, and how near its round is to the memory floor.
 - [training.md](plans/training.md): training parity with traced/fused inference, stateful optimizers, LLM `Autodiff` ops, and LoRA fine-tuning.
+- [compiled-programs.md](plans/compiled-programs.md): direct L2/L3 compiled programs, specialized fast-path synthesis, and verified single-dispatch megakernels.
 - [inkling-attention-tp.md](proposals/inkling-attention-tp.md): Inkling's attention split by head over two cards.
 - [x280-on-card-dispatch.md](proposals/x280-on-card-dispatch.md): dispatch from the card's own Linux-capable cores.
