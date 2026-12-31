@@ -439,7 +439,7 @@ impl<T: Transport> Session<T> {
 
     /// Under [`tensor::BlockStream::Measured`], time the candidates of `op(A) @ op(B)`'s question
     /// on `units` units the first time it is planned ([`tensor::block_stream_candidates`], `A`
-    /// pulled from [`tile_op::reuse::AUTO_HOLDERS`] under [`tensor::Reuse::Auto`]), climb from
+    /// pulled from [`crate::tile_op::reuse::AUTO_HOLDERS`] under [`tensor::Reuse::Auto`]), climb from
     /// each of the [`MEASURE_STARTS`] fastest one step at a time while a step gains
     /// [`MEASURE_GAIN`] ([`tensor::block_stream_neighbours`]), at most [`MEASURE_MOST`] timed,
     /// time the near ties again ([`MEASURE_TIE`], [`MEASURE_FINALISTS`], [`MEASURE_ROUNDS`]), and
