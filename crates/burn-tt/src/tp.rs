@@ -1,5 +1,5 @@
 //! Tensor parallelism: one Burn device computing on two cards
-//! (`docs/guide/multi-card.md`), an [`Engine`] over a [`Mesh`] of two sessions.
+//! (`docs/guide/multi-card.md`), an [`Engine`](crate::server::Engine) over a [`Mesh`] of two sessions.
 //!
 //! **What a buffer is.** Every buffer the engine names is either *replicated* -- the same bits on
 //! both cards, each card's copy in its own [`DramBuffers`] -- or a weight's *parts*: the columns of

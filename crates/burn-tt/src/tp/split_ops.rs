@@ -174,7 +174,7 @@ where
         self.split_eltwise(op, ba, rest[0], rest[1], round)
     }
 
-    /// Refuses an element-wise chain with a row sum ([`reduces`]) over a [`Rows`] operand by
+    /// Refuses an element-wise chain with a row sum ([`reduces`]) over a [`Rows`](super::Rows) operand by
     /// name: each card holds different rows of attention by head, so a sum down them is not
     /// row-local ([`TpEngine::row_op`]).
     pub(super) fn rows_sum_refused(
@@ -325,7 +325,7 @@ where
     /// A block copy of a tensor whose cards hold different parts of it into a tensor of at most
     /// 32 rows, each card the moves whose source it holds, into its columns of one destination,
     /// held split (`Session::copy_blocks_partial`), no exchange: the context's copy out of a
-    /// prompt chunk's rows a card ([`Rows`]), which makes it a column split again, and a block
+    /// prompt chunk's rows a card ([`Rows`](super::Rows)), which makes it a column split again, and a block
     /// of a split result (a value head's columns, a decode step's cache write). `None` where a
     /// split result's move is not wholly one card's columns, the result is more than 32 rows, or
     /// the two cards would write the same columns: it is then gathered first. For rows a card,
@@ -429,7 +429,7 @@ where
         Ok(Some((id, dims)))
     }
 
-    /// `a + b` where one of them is a row-parallel product's sum not yet made ([`HalvesSum`]) and
+    /// `a + b` where one of them is a row-parallel product's sum not yet made ([`HalvesSum`](super::HalvesSum)) and
     /// the other a replicated F32 tensor of its shape (the residual): one SFPU pass a card,
     /// `kind_sfpu::ADD_ADD` (`x + (p0 + p1)`, the partials' blocks read where they lie), bit for
     /// bit the sum then the add (two F32 roundings; IEEE addition commutes, so `x + s` and `s + x`

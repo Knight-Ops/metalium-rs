@@ -61,8 +61,8 @@ impl TracedInference {
 
     /// [`TracedInference::capture_with_state`] of part of a training step whose replays write
     /// the parameters in place, here or in another trace (a data-parallel step's backward pass
-    /// and, after the all-reduce, its update): captured as [`TracedTrainingStep`] captures, so no
-    /// copy derived from a parameter (a kept transpose, a convolution's relaid weights) is kept
+    /// and, after the all-reduce, its update): captured as [`TracedTrainingStep`](super::TracedTrainingStep) captures,
+    /// so no copy derived from a parameter (a kept transpose, a convolution's relaid weights) is kept
     /// and read stale by a later replay.
     pub fn capture_training(
         inputs: &[&TtTensor],

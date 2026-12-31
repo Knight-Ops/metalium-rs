@@ -9,7 +9,7 @@
 //! Every result read after the block (not read for the last time inside it, nor dropped) is an
 //! output.
 //!
-//! At execution ([`execute`]) the graph is cut into runs ([`tt_kernels::sfpu::chain::plan`]:
+//! At execution ([`execute`](super::execute)) the graph is cut into runs ([`tt_kernels::sfpu::chain::plan`]:
 //! at most three operands, a result read outside ends a run, a run's program fits its slot at the
 //! rows it runs), each run one op: its link's own kind for a run of one, a chain kind for more.
 //! Only on plain F32 storage in `ElementwiseMode::Sfpu`, where the separate ops are SFPU ops on

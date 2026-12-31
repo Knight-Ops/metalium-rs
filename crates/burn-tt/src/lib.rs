@@ -5,7 +5,7 @@
 //! panic with context. Host buffers serve construction and explicit readback.
 //! Burn's default operations compose this backend's primitives. The pinned
 //! traits generate native dispatch and unsupported implementations
-//! (`cargo xtask gen-burn-ops`). [`report`] records execution and transfers.
+//! (`cargo xtask gen-burn-ops`). [`report()`] records execution and transfers.
 //!
 //! **Devices.** A [`TtDevice`] names a chip, and needs no set-up: the first op
 //! that needs it opens `/dev/tenstorrent/{chip}` (see [`registry`](crate::TtConfig):

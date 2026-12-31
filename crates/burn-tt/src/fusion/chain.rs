@@ -1,7 +1,7 @@
 //! A fuser for linear chains of operations: Burn compositions that reach the stream as a run of
 //! small ops, each reading the one before (Burn's default `sigmoid`, `silu(gate) * up`).
 //!
-//! A [`Pattern`] is a list of [`Step`]s and the step counts at which it is complete. The
+//! A [`Pattern`] is a list of [`Step`](patterns::Step)s and the step counts at which it is complete. The
 //! [`ChainFuser`] follows the stream while it matches and keeps the longest complete match, so
 //! `sigmoid`, `silu` and `silu(gate) * up` are one pattern with three ends. A match is only
 //! complete when every tensor it made, other than its result, dies inside it: read for the last

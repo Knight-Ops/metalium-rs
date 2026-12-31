@@ -418,7 +418,7 @@ pub fn interpolate(x: TtTensor, output_size: [usize; 2], options: InterpolateOpt
     cast_native(out, dtype)
 }
 
-/// The gradient of [`interpolate`] with respect to `x`, of which only the shape is read.
+/// The gradient of [`interpolate()`] with respect to `x`, of which only the shape is read.
 ///
 /// Every mode, including Lanczos3 (burn-flex has none; this is the adjoint of the forward map).
 pub fn interpolate_backward(

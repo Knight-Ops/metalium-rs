@@ -106,12 +106,12 @@ pub(crate) struct Pattern {
     /// `(steps matched, what the match is)`, shortest first.
     pub ends: &'static [(usize, ChainKind)],
     /// Steps whose results may be read after the match: registered with its result
-    /// ([`ChainMatch::kept`]). Every other tensor it makes must die inside it.
+    /// ([`ChainMatch::kept`](super::ChainMatch::kept)). Every other tensor it makes must die inside it.
     pub keep: &'static [usize],
     /// Whether the pattern is looked for at all (a temporary knob's): `None`, always. Off, its
     /// fuser closes on a block's first operation, so the stream is fused as without it.
     pub gate: Option<fn() -> bool>,
-    /// A block's first operation the chain may also pass over ([`MAX_LEAD`]), besides those that
+    /// A block's first operation the chain may also pass over ([`MAX_LEAD`](super::MAX_LEAD)), besides those that
     /// open another fuser: one that no fuser takes alone, whose block would otherwise run as its
     /// operations with the chain inside it.
     pub passes: Option<fn(&OperationIr) -> bool>,

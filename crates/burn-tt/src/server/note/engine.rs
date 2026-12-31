@@ -23,7 +23,7 @@ use crate::server::{
 /// A buffer an op made, with its `[rows, cols]`.
 type Made = (BufferId, [usize; 2]);
 
-/// See the module. An op of [`Engine`](crate::server::Engine) that is not here has its default, which refuses it:
+/// See the module. An op of [`Engine`] that is not here has its default, which refuses it:
 /// a step that needs it is refused by name.
 pub(super) struct NoteEngine {
     text: String,
