@@ -36,6 +36,8 @@ In execution order:
 6. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
    decomposition of god files (`tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
    consolidation, typed configuration, and `tt-tests` binary consolidation.
+7. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
+   harness, and (if gated by profiles) verified single-dispatch megakernels.
 
 ## Prefill
 
