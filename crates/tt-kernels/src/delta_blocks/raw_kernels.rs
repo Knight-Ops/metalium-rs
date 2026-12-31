@@ -1,12 +1,14 @@
 //! The kernels of a raw job: a block's wide tensors, computed in L1, then its recurrence.
 
 use std::sync::Arc;
+use tt_isa::backend::Gpr;
 
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed, RawSlots};
 use super::{kernels, shape_error};
+use crate::emit;
 use crate::job::slot;
 use crate::laid;
 use crate::matmul::{self, Arithmetic, KernelForm, OutputTile, SrcRoute};
@@ -22,20 +24,17 @@ use crate::tensor::{Result, Step};
 pub(super) const G_SCAN_ROW: u32 = 320;
 
 /// GPRs for multi-tile unpack/pack helpers in `delta_blocks_raw`.
-pub(super) const RAW_A_GPR: u32 = 32;
-pub(super) const RAW_B_GPR: u32 = 33;
-pub(super) const RAW_OUT_GPR: u32 = 34;
+pub(super) const RAW_A_GPR: Gpr = Gpr::R32;
+pub(super) const RAW_B_GPR: Gpr = Gpr::R33;
+pub(super) const RAW_OUT_GPR: Gpr = Gpr::R34;
 
 /// Pack one `Dst` tile base (`row`) to L1 slot `dst` using `RAW_OUT_GPR`.
 fn pack_one_tile(pack: &mut Vec<tt_isa::isa::Instruction>, dst: u64, row: u32) {
     use tt_isa::backend::set_gpr;
-    pack.extend(
-        set_gpr(
-            RAW_OUT_GPR,
-            crate::datapath::pack_dest_units(dst + TILE_DATA),
-        )
-        .unwrap(),
-    );
+    pack.extend(set_gpr(
+        RAW_OUT_GPR,
+        crate::datapath::pack_dest_units(dst + TILE_DATA),
+    ));
     pack.extend(crate::datapath::pack_tile_from_dst_gpr_as(
         RAW_OUT_GPR,
         None,
@@ -291,7 +290,8 @@ fn transpose_kdt_step(
 ) -> Result<Step> {
     use tt_isa::backend::{self, Before};
     use tt_isa::cfg::generated::alu;
-    use tt_isa::isa::generated::encode;
+    use tt_isa::isa::generated::typed;
+    use tt_isa::isa::Bits;
     use tt_isa::matrix::Banks;
     use tt_isa::sync::{self, Unit};
     let mut unpack = crate::datapath::src_thread_config();
@@ -314,43 +314,36 @@ fn transpose_kdt_step(
                 route.formats().1,
             )
             .map_err(|e| shape_error(format!("transpose_kdt config: {e:?}")))?;
-            words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-            words
-                .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-                .unwrap();
+            emit::built(words.set_all(&[
+                (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+                (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1),
+            ]));
             unpack.extend(crate::datapath::config_program(&words));
             unpack.push(crate::datapath::set_adc_x(
                 crate::datapath::Unpacker::SrcA,
                 0,
                 255,
             ));
-            let (u, next) = banks
-                .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                .unwrap();
+            let (u, next) = banks.unpack_a(crate::datapath::UNPACK);
             unpack.push(u);
             unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
 
             math.extend(sync::take(sems.unpacked, Before::MATRIX));
-            let (m0, next) = next
-                .mova2d(
-                    encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .src_row(0)
-                        .dst_row(out_f as u32 * 16),
-                )
-                .unwrap();
+            let (m0, next) = next.mova2d(typed::Mova2D {
+                move8_rows: Bits::ONE,
+                dst_row: emit::dst_row(out_f as u32 * 16),
+                ..typed::Mova2D::ZERO
+            });
             math.push(m0);
-            let (m1, next) = next
-                .mova2d(
-                    encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .src_row(8)
-                        .dst_row(out_f as u32 * 16 + 8),
-                )
-                .unwrap();
+            let (m1, next) = next.mova2d(typed::Mova2D {
+                move8_rows: Bits::ONE,
+                src_row: Bits::of::<8>(),
+                dst_row: emit::dst_row(out_f as u32 * 16 + 8),
+                ..typed::Mova2D::ZERO
+            });
             math.push(m1);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            let (rel, next) = next.release_a().unwrap();
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
+            let (rel, next) = next.release_a();
             math.push(rel);
             banks = next;
             math.extend(sync::post_after(
@@ -362,8 +355,8 @@ fn transpose_kdt_step(
         pack_one_tile(&mut pack, dst, 0);
         pack.extend(sync::post_after(Unit::Packer, sems.free));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let roles = [unpack, math, pack];
     let loops = [Vec::new(), Vec::new(), Vec::new()];

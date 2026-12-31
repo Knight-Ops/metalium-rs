@@ -19,6 +19,7 @@ use tt_isa::cfg::generated::{alu, thcon};
 use tt_isa::isa::generated::encode;
 use tt_isa::matrix::Banks;
 use tt_isa::tile::{L1Format, TileImage};
+use tt_kernels::datapath::UNPACK;
 use tt_kernels::datapath::{self, Unpacker};
 use tt_models::fp8::e4m3;
 use tt_tests::harness::{self, Roles, Run};
@@ -71,15 +72,13 @@ fn through_srca(
     }
     up.extend(datapath::config_program(&words));
     up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 127));
-    let (instruction, banks) = Banks::after_reset()
-        .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (instruction, banks) = Banks::after_reset().unpack_a(UNPACK);
     up.push(instruction);
     let mut math = tt_kernels::matmul::math_prelude();
-    let (instruction, banks) = banks.mova2d(encode::Mova2D::ZERO.move8_rows(1)).unwrap();
+    let (instruction, banks) = banks.mova2d(encode::Mova2D::ZERO.move8_rows(1).checked().unwrap());
     math.push(instruction);
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    math.push(banks.release_a().unwrap().0);
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
+    math.push(banks.release_a().0);
     let roles = Roles {
         unpack: &up,
         math: &math,

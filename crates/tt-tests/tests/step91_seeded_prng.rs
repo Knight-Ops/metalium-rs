@@ -1,4 +1,5 @@
 //! Seed-register characterization. This does not route Burn random to hardware.
+use tt_isa::backend::Gpr;
 use tt_isa::{backend, numerics::stochastic};
 use tt_kernels::{
     datapath,
@@ -22,7 +23,7 @@ fn riscv_seed_store_characterization() {
         p.read_prng(LReg::L0);
         p.store(LReg::L0, Format::Int32, 4);
         code.extend(p.finish());
-        code.push(backend::wait_for_sfpu(backend::Before::EVERYTHING).unwrap());
+        code.push(backend::wait_for_sfpu(backend::Before::EVERYTHING));
         for seed in [
             0,
             1,
@@ -96,7 +97,7 @@ fn seed_register_advance_and_predication() {
     harness::in_device(|dev| {
         for seed in [0, 1, 0x12345678, u32::MAX] {
             let mut code = datapath::thread_config();
-            code.extend(backend::write_prng_seed(8, seed).unwrap());
+            code.extend(backend::write_prng_seed(Gpr::R8, seed));
             let mut p = Program::new();
             p.read_prng(LReg::L0);
             p.store(LReg::L0, Format::Int32, 0);
@@ -112,8 +113,8 @@ fn seed_register_advance_and_predication() {
             p.read_prng(LReg::L2);
             p.store(LReg::L2, Format::Int32, 12);
             code.extend(p.finish());
-            code.push(backend::wait_for_sfpu(backend::Before::EVERYTHING).unwrap());
-            code.extend(backend::write_prng_seed(8, seed).unwrap());
+            code.push(backend::wait_for_sfpu(backend::Before::EVERYTHING));
+            code.extend(backend::write_prng_seed(Gpr::R8, seed));
             let mut p = Program::new();
             p.read_prng(LReg::L0);
             p.store(LReg::L0, Format::Int32, 2);

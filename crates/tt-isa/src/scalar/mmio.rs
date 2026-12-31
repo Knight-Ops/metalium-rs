@@ -208,9 +208,9 @@ pub fn store_then_read_back(
     }
     Ok([
         store(data, target)?,
-        backend::wait_for_scalar(Before::EVERYTHING)?,
+        backend::wait_for_scalar(Before::EVERYTHING),
         load(scratch, target)?,
-        backend::wait_for_scalar(Before::EVERYTHING)?,
+        backend::wait_for_scalar(Before::EVERYTHING),
     ])
 }
 

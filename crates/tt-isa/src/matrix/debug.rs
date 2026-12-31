@@ -53,7 +53,8 @@
 
 use crate::backend::{self, Before, ConfigWords, ThreadConfigEntry};
 use crate::cfg::generated::{alu, thread};
-use crate::isa::generated::encode;
+use crate::isa::generated::{encode, typed};
+use crate::isa::Bits;
 use crate::isa::{EncodeError, Instruction};
 use crate::matrix::{Banks, Filling, Loaded};
 
@@ -460,27 +461,27 @@ impl<A: DebugReadable, B> Banks<A, B> {
     /// The format must already be in effect ([`DebugFormat::setup`]); it is
     /// part of `mv` so the `UseDst32bLo` operand cannot disagree with it.
     pub fn debug_move_a(self, mv: DebugMove) -> Result<([Instruction; 2], Self), DebugError> {
-        let wait = backend::wait_for_unpacker0(Before::EVERYTHING)?;
+        let wait = backend::wait_for_unpacker0(Before::EVERYTHING);
         Ok(([wait, mv.encode()?], self))
     }
 }
 
 /// `GATESRCRST` with `InvalidateSrcBCache` set. No effect was observed on Blackhole (step111).
 pub fn invalidate_src_b_cache() -> Instruction {
-    encode::gatesrcrst(1).expect("InvalidateSrcBCache is one bit")
+    typed::gatesrcrst(Bits::ONE)
 }
 
 /// `GATESRCRST` with `InvalidateSrcBCache` clear: the page gives the operand no
 /// other meaning, so this is the experiment's control, not a feature.
 pub fn clear_src_b_cache_operand() -> Instruction {
-    encode::gatesrcrst(0).expect("InvalidateSrcBCache is one bit")
+    typed::gatesrcrst(Bits::ZERO)
 }
 
 impl<A> Banks<A, Loaded> {
     /// [`invalidate_src_b_cache`], only while the Matrix Unit owns `SrcB`, so
     /// what is invalidated is a cache of data the caller holds.
-    pub fn gatesrcrst(self) -> Result<(Instruction, Self), EncodeError> {
-        Ok((encode::gatesrcrst(1)?, self))
+    pub fn gatesrcrst(self) -> (Instruction, Self) {
+        (invalidate_src_b_cache(), self)
     }
 }
 
@@ -546,41 +547,45 @@ pub fn src_b_cache_probe(
     arm: CacheArm,
 ) -> Result<CacheProgram, DebugError> {
     let mut p = CacheProgram::new();
-    let (i, banks) = banks.mvmul(encode::Mvmul::ZERO.dst_row(0))?;
+    let (i, banks) = banks.mvmul(typed::Mvmul::ZERO);
     p.push(i);
-    p.push(backend::wait_for_matrix(Before::EVERYTHING)?);
-    let (i, mut banks) = banks.mova2d(
-        encode::Mova2D::ZERO
-            .move8_rows(1)
-            .src_row(8)
-            .dst_row(PROBE_STAGE_ROWS),
-    )?;
+    p.push(backend::wait_for_matrix(Before::EVERYTHING));
+    let (i, mut banks) = banks.mova2d(typed::Mova2D {
+        move8_rows: Bits::ONE,
+        src_row: Bits::of::<8>(),
+        dst_row: Bits::of::<PROBE_STAGE_ROWS>(),
+        ..typed::Mova2D::ZERO
+    });
     p.push(i);
-    p.push(backend::wait_for_matrix(Before::EVERYTHING)?);
+    p.push(backend::wait_for_matrix(Before::EVERYTHING));
     if arm != CacheArm::NoRewrite {
-        for half in [0, 4] {
-            let (i, next) = banks.movd2b(
-                encode::Movd2B::ZERO
-                    .move4_rows(1)
-                    .src_row(half)
-                    .dst_row(PROBE_STAGE_ROWS + half),
-            )?;
+        const HALVES: [(Bits<6>, Bits<10>); 2] = [
+            (Bits::ZERO, Bits::of::<PROBE_STAGE_ROWS>()),
+            (Bits::of::<4>(), Bits::of::<{ PROBE_STAGE_ROWS + 4 }>()),
+        ];
+        for (src_row, dst_row) in HALVES {
+            let (i, next) = banks.movd2b(typed::Movd2B {
+                move4_rows: Bits::ONE,
+                src_row,
+                dst_row,
+                ..typed::Movd2B::ZERO
+            });
             p.push(i);
             banks = next;
         }
-        p.push(backend::wait_for_matrix(Before::EVERYTHING)?);
+        p.push(backend::wait_for_matrix(Before::EVERYTHING));
     }
     match arm {
         CacheArm::GateOperandClear => p.push(clear_src_b_cache_operand()),
         CacheArm::GateInvalidate => {
-            let (i, next) = banks.gatesrcrst()?;
+            let (i, next) = banks.gatesrcrst();
             p.push(i);
             banks = next;
         }
         CacheArm::NoGate | CacheArm::NoRewrite => {}
     }
-    p.push(backend::wait_for_matrix(Before::EVERYTHING)?);
-    let (i, _) = banks.mvmul_release_both(encode::Mvmul::ZERO.dst_row(0))?;
+    p.push(backend::wait_for_matrix(Before::EVERYTHING));
+    let (i, _) = banks.mvmul_release_both(typed::Mvmul::ZERO);
     p.push(i);
     Ok(p)
 }
@@ -971,9 +976,7 @@ mod tests {
     #[test]
     fn a_debug_move_waits_for_the_unpacker_and_keeps_the_state() {
         use crate::matrix::Banks;
-        let (_, b) = Banks::after_reset()
-            .unpack_a_partial(encode::UnpacrRegular::ZERO)
-            .unwrap();
+        let (_, b) = Banks::after_reset().unpack_a_partial(typed::UnpacrRegular::ZERO);
         let mv = DebugMove::new(
             Rows::Eight {
                 src_row: 0,
@@ -987,7 +990,7 @@ mod tests {
         assert_eq!(wait.def().mnemonic(), "STALLWAIT");
         assert_eq!(mov.def().key(), "MOVDBGA2D_BH");
         // Still Filling: the unpacker can continue.
-        let _ = b.unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
+        let _ = b.unpack_a_partial(typed::UnpacrRegular::ZERO);
     }
 
     #[test]
@@ -1000,10 +1003,8 @@ mod tests {
     #[test]
     fn probe_arms_differ_exactly_where_they_claim() {
         let loaded = || {
-            let (_, b) = Banks::after_reset()
-                .unpack_a(encode::UnpacrRegular::ZERO)
-                .unwrap();
-            let (_, b) = b.unpack_b(encode::UnpacrRegular::ZERO).unwrap();
+            let (_, b) = Banks::after_reset().unpack_a(typed::UnpacrRegular::ZERO);
+            let (_, b) = b.unpack_b(typed::UnpacrRegular::ZERO);
             b
         };
         let keys = |arm| -> Vec<&'static str> {

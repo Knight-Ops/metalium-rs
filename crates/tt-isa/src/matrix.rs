@@ -75,14 +75,15 @@ pub mod debug;
 
 use core::marker::PhantomData;
 
-use crate::isa::generated::encode;
-use crate::isa::{EncodeError, Instruction};
+use crate::backend::{cond, Before};
+use crate::isa::generated::typed;
+use crate::isa::{Bits, Instruction};
 
 /// Reset all four packer exponent histograms and their maximum-exponent state.
 /// This is unrelated to selecting a block's shared BFP exponent. Drain pack
 /// work before issuing it, then wait for the Matrix Unit before reading state.
-pub fn clear_exponent_history() -> Instruction {
-    encode::clrexphist().expect("CLREXPHIST has no operands")
+pub const fn clear_exponent_history() -> Instruction {
+    typed::clrexphist()
 }
 
 /// The unpacker owns the operand's current bank, and nothing is staged in it.
@@ -117,37 +118,45 @@ impl Banks<Empty, Empty> {
     }
 }
 
-fn unpacr(which: u32, flip: bool, base: encode::UnpacrRegular) -> Result<Instruction, EncodeError> {
-    base.which_unpacker(which)
-        .flip_src(u32::from(flip))
-        .encode()
+/// The operand that selects an unpacker.
+const UNPACKER0: Bits<1> = Bits::ZERO;
+const UNPACKER1: Bits<1> = Bits::ONE;
+
+const fn unpacr(which: Bits<1>, flip: bool, base: typed::UnpacrRegular) -> Instruction {
+    typed::UnpacrRegular {
+        which_unpacker: which,
+        flip_src: Bits::flag(flip),
+        ..base
+    }
+    .encode()
 }
 
-fn mvmul(flip_a: bool, flip_b: bool, base: encode::Mvmul) -> Result<Instruction, EncodeError> {
-    base.flip_src_a(u32::from(flip_a))
-        .flip_src_b(u32::from(flip_b))
-        .encode()
+const fn mvmul(flip_a: bool, flip_b: bool, base: typed::Mvmul) -> Instruction {
+    typed::Mvmul {
+        flip_src_a: Bits::flag(flip_a),
+        flip_src_b: Bits::flag(flip_b),
+        ..base
+    }
+    .encode()
 }
 
-fn release(flip_a: bool, flip_b: bool) -> Result<Instruction, EncodeError> {
-    encode::Setrwc::ZERO
-        .flip_src_a(u32::from(flip_a))
-        .flip_src_b(u32::from(flip_b))
-        .encode()
+const fn release(flip_a: bool, flip_b: bool) -> Instruction {
+    typed::Setrwc {
+        flip_src_a: Bits::flag(flip_a),
+        flip_src_b: Bits::flag(flip_b),
+        ..typed::Setrwc::ZERO
+    }
+    .encode()
 }
 
-fn handover(which: u32) -> Result<[Instruction; 3], EncodeError> {
-    use crate::backend::{self, cond, Before};
-    let (busy, owner) = if which == 0 {
-        (cond::UNPACKER0_BUSY, cond::SRCA_NOT_UNPACKER)
-    } else {
-        (cond::UNPACKER1_BUSY, cond::SRCB_NOT_UNPACKER)
-    };
-    Ok([
-        backend::stallwait(Before::EVERYTHING.mask(), busy).expect("fixed Blackhole wait masks"),
-        backend::stallwait(Before::EVERYTHING.mask(), owner).expect("fixed Blackhole wait masks"),
-        encode::unpacr_nop_setdvalid(which)?,
-    ])
+/// Drain the unpacker, wait until its current bank is its own, then hand it over.
+const fn handover_after(busy: Bits<13>, owner: Bits<13>, which: Bits<1>) -> [Instruction; 3] {
+    let every = Before::EVERYTHING.operand();
+    [
+        typed::stallwait(every, busy),
+        typed::stallwait(every, owner),
+        typed::unpacr_nop_setdvalid(which),
+    ]
 }
 
 /// A bank owned by an unpacker. Only `Empty` and `Filling` implement this
@@ -168,12 +177,14 @@ pub enum ShiftBMode {
     ZeroFill,
 }
 
-fn zero_src(matrix: bool, a: bool, b: bool) -> Result<Instruction, EncodeError> {
-    encode::Zerosrc::ZERO
-        .single_bank_matrix_unit(u32::from(matrix))
-        .clear_src_a(u32::from(a))
-        .clear_src_b(u32::from(b))
-        .encode()
+const fn zero_src(matrix: bool, a: bool, b: bool) -> Instruction {
+    typed::Zerosrc {
+        single_bank_matrix_unit: Bits::flag(matrix),
+        clear_src_a: Bits::flag(a),
+        clear_src_b: Bits::flag(b),
+        ..typed::Zerosrc::ZERO
+    }
+    .encode()
 }
 
 impl<A: UnpackerOwned, B> Banks<A, B> {
@@ -182,53 +193,59 @@ impl<A: UnpackerOwned, B> Banks<A, B> {
     /// issuing roles through semaphores. Neither bank pointer moves.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO).unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a(typed::UnpacrRegular::ZERO);
     /// let _ = b.zerosrc_unpacker_a();
     /// ```
-    pub fn zerosrc_unpacker_a(self) -> Result<(Instruction, Banks<Empty, B>), EncodeError> {
-        Ok((zero_src(false, true, false)?, banks()))
+    pub const fn zerosrc_unpacker_a(self) -> (Instruction, Banks<Empty, B>) {
+        (zero_src(false, true, false), banks())
     }
 
     /// Sequenced clear on unpacker 0's current bank. WaitLikeUnpacr=1,
     /// BothBanks=0, clear value=0. Subsequent handover uses regular UNPACR.
-    pub fn unpacr_nop_zerosrc_a(self) -> Result<(Instruction, Banks<Empty, B>), EncodeError> {
-        Ok((encode::unpacr_nop_zerosrc(0, 1, 0, 0)?, banks()))
+    pub const fn unpacr_nop_zerosrc_a(self) -> (Instruction, Banks<Empty, B>) {
+        (
+            typed::unpacr_nop_zerosrc(UNPACKER0, Bits::ONE, Bits::ZERO, Bits::ZERO),
+            banks(),
+        )
     }
 }
 impl<A, B: UnpackerOwned> Banks<A, B> {
     /// Zero unpacker 1's current bank. Same scheduling contract as the A form.
-    pub fn zerosrc_unpacker_b(self) -> Result<(Instruction, Banks<A, Empty>), EncodeError> {
-        Ok((zero_src(false, false, true)?, banks()))
+    pub const fn zerosrc_unpacker_b(self) -> (Instruction, Banks<A, Empty>) {
+        (zero_src(false, false, true), banks())
     }
 
     /// Sequenced current-bank zero on unpacker 1; staged rows are discarded.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_b(encode::UnpacrRegular::ZERO).unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_b(typed::UnpacrRegular::ZERO);
     /// let _ = b.unpacr_nop_zerosrc_b();
     /// ```
-    pub fn unpacr_nop_zerosrc_b(self) -> Result<(Instruction, Banks<A, Empty>), EncodeError> {
-        Ok((encode::unpacr_nop_zerosrc(1, 1, 0, 0)?, banks()))
+    pub const fn unpacr_nop_zerosrc_b(self) -> (Instruction, Banks<A, Empty>) {
+        (
+            typed::unpacr_nop_zerosrc(UNPACKER1, Bits::ONE, Bits::ZERO, Bits::ZERO),
+            banks(),
+        )
     }
 }
 impl<A: UnpackerOwned, B: UnpackerOwned> Banks<A, B> {
     /// Clear both operands' current unpacker banks, not both physical banks.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_b(encode::UnpacrRegular::ZERO).unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_b(typed::UnpacrRegular::ZERO);
     /// let _ = b.zerosrc_unpacker_both();
     /// ```
-    pub fn zerosrc_unpacker_both(self) -> Result<(Instruction, Banks<Empty, Empty>), EncodeError> {
-        Ok((zero_src(false, true, true)?, banks()))
+    pub const fn zerosrc_unpacker_both(self) -> (Instruction, Banks<Empty, Empty>) {
+        (zero_src(false, true, true), banks())
     }
 }
 impl<B> Banks<Loaded, B> {
     /// Clear the current matrix-owned A bank without releasing it.
-    pub fn zerosrc_matrix_a(self) -> Result<(Instruction, Self), EncodeError> {
-        Ok((zero_src(true, true, false)?, banks()))
+    pub const fn zerosrc_matrix_a(self) -> (Instruction, Self) {
+        (zero_src(true, true, false), banks())
     }
     /// Release A and advance the matrix pointer. Reset and KeepReadingSameSrc
     /// are fixed to zero; this does not replace the SETRWC release helper.
@@ -237,72 +254,86 @@ impl<B> Banks<Loaded, B> {
     /// use tt_isa::matrix::Banks;
     /// let _ = Banks::after_reset().cleardvalid_a();
     /// ```
-    pub fn cleardvalid_a(self) -> Result<(Instruction, Banks<Empty, B>), EncodeError> {
-        Ok((encode::cleardvalid(0, 1, 0, 0)?, banks()))
+    pub const fn cleardvalid_a(self) -> (Instruction, Banks<Empty, B>) {
+        (
+            typed::cleardvalid(Bits::ZERO, Bits::ONE, Bits::ZERO, Bits::ZERO),
+            banks(),
+        )
     }
 }
 impl<A> Banks<A, Loaded> {
     /// Clear the current matrix-owned B bank without releasing it.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_b_partial(typed::UnpacrRegular::ZERO);
     /// let _ = b.zerosrc_matrix_b();
     /// ```
-    pub fn zerosrc_matrix_b(self) -> Result<(Instruction, Self), EncodeError> {
-        Ok((zero_src(true, false, true)?, banks()))
+    pub const fn zerosrc_matrix_b(self) -> (Instruction, Self) {
+        (zero_src(true, false, true), banks())
     }
     /// Release B and advance the matrix pointer, without reset or retained-bank reading.
-    pub fn cleardvalid_b(self) -> Result<(Instruction, Banks<A, Empty>), EncodeError> {
-        Ok((encode::cleardvalid(1, 0, 0, 0)?, banks()))
+    pub const fn cleardvalid_b(self) -> (Instruction, Banks<A, Empty>) {
+        (
+            typed::cleardvalid(Bits::ONE, Bits::ZERO, Bits::ZERO, Bits::ZERO),
+            banks(),
+        )
     }
     /// Shift one physical SrcB row without flipping. Hardware addresses
     /// `(src_row + RWC.SrcB) & 63`, then applies address modifier 0..7.
     ///
     /// ```compile_fail
+    /// use tt_isa::isa::Bits;
     /// use tt_isa::matrix::{Banks, ShiftBMode};
-    /// let _ = Banks::after_reset().shiftxb(0, 0, ShiftBMode::Rotate);
+    /// let _ = Banks::after_reset().shiftxb(Bits::ZERO, Bits::ZERO, ShiftBMode::Rotate);
     /// ```
-    pub fn shiftxb(
+    pub const fn shiftxb(
         self,
-        src_row: u32,
-        addr_mod: u32,
+        src_row: Bits<6>,
+        addr_mod: Bits<3>,
         mode: ShiftBMode,
-    ) -> Result<(Instruction, Self), EncodeError> {
-        Ok((
-            encode::shiftxb(addr_mod, u32::from(mode == ShiftBMode::ZeroFill), src_row)?,
+    ) -> (Instruction, Self) {
+        (
+            typed::shiftxb(
+                addr_mod,
+                Bits::flag(matches!(mode, ShiftBMode::ZeroFill)),
+                src_row,
+            ),
             banks(),
-        ))
+        )
     }
 }
 impl Banks<Loaded, Loaded> {
     /// Clear both current matrix banks, preserving both ownership claims.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let (_, b) = b.unpack_b(encode::UnpacrRegular::ZERO).unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a_partial(typed::UnpacrRegular::ZERO);
+    /// let (_, b) = b.unpack_b(typed::UnpacrRegular::ZERO);
     /// let _ = b.zerosrc_matrix_both();
     /// ```
-    pub fn zerosrc_matrix_both(self) -> Result<(Instruction, Self), EncodeError> {
-        Ok((zero_src(true, true, true)?, banks()))
+    pub const fn zerosrc_matrix_both(self) -> (Instruction, Self) {
+        (zero_src(true, true, true), banks())
     }
     /// Release and advance both matrix bank pointers.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO).unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a(typed::UnpacrRegular::ZERO);
     /// let _ = b.cleardvalid_both();
     /// ```
-    pub fn cleardvalid_both(self) -> Result<(Instruction, Banks<Empty, Empty>), EncodeError> {
-        Ok((encode::cleardvalid(1, 1, 0, 0)?, banks()))
+    pub const fn cleardvalid_both(self) -> (Instruction, Banks<Empty, Empty>) {
+        (
+            typed::cleardvalid(Bits::ONE, Bits::ONE, Bits::ZERO, Bits::ZERO),
+            banks(),
+        )
     }
 
     /// `SETRWC` with both flips: hand both back without consuming them again. For operands
     /// that stay loaded across many consumers whose words must not differ (a whole tile in each
     /// `Src`, read by a repeated block of `MVMUL`s): the release follows the block.
-    pub fn release_both(self) -> Result<(Instruction, Banks<Empty, Empty>), EncodeError> {
-        Ok((release(true, true)?, banks()))
+    pub const fn release_both(self) -> (Instruction, Banks<Empty, Empty>) {
+        (release(true, true), banks())
     }
 }
 
@@ -313,19 +344,16 @@ impl<B> Banks<Empty, B> {
     ///
     /// `base` carries the ADC increments and context fields; `WhichUnpacker`,
     /// `FlipSrc` is set here.
-    pub fn unpack_a(
-        self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<Loaded, B>), EncodeError> {
-        Ok((unpacr(0, true, base)?, banks()))
+    pub const fn unpack_a(self, base: typed::UnpacrRegular) -> (Instruction, Banks<Loaded, B>) {
+        (unpacr(UNPACKER0, true, base), banks())
     }
 
     /// Unpack part of a `SrcA` operand, keeping the bank.
-    pub fn unpack_a_partial(
+    pub const fn unpack_a_partial(
         self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<Filling, B>), EncodeError> {
-        Ok((unpacr(0, false, base)?, banks()))
+        base: typed::UnpacrRegular,
+    ) -> (Instruction, Banks<Filling, B>) {
+        (unpacr(UNPACKER0, false, base), banks())
     }
 
     /// `UnpackToDst` through unpacker 0. Leaves `SrcA`'s current bank
@@ -334,11 +362,8 @@ impl<B> Banks<Empty, B> {
     /// The instruction is the same `UNPACR` as a `SrcA` unpack; what makes it a
     /// `Dst` unpack is configuration (`Unpack_if_sel_cntx`), which this cannot see.
     /// The type records the caller's intent.
-    pub fn unpack_to_dst(
-        self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<Empty, B>), EncodeError> {
-        Ok((unpacr(0, false, base)?, banks()))
+    pub const fn unpack_to_dst(self, base: typed::UnpacrRegular) -> (Instruction, Banks<Empty, B>) {
+        (unpacr(UNPACKER0, false, base), banks())
     }
 }
 
@@ -362,35 +387,39 @@ impl<B> Banks<Filling, B> {
     /// let _ = Banks::after_reset().handover_a();
     /// ```
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let (_, b) = b.handover_a().unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a_partial(typed::UnpacrRegular::ZERO);
+    /// let (_, b) = b.handover_a();
     /// let _ = b.handover_a();
     /// ```
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let (_, b) = b.zerosrc_unpacker_a().unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a_partial(typed::UnpacrRegular::ZERO);
+    /// let (_, b) = b.zerosrc_unpacker_a();
     /// let _ = b.handover_a();
     /// ```
-    pub fn handover_a(self) -> Result<([Instruction; 3], Banks<Loaded, B>), EncodeError> {
-        Ok((handover(0)?, banks()))
+    pub const fn handover_a(self) -> ([Instruction; 3], Banks<Loaded, B>) {
+        (
+            handover_after(
+                Bits::of::<{ cond::UNPACKER0_BUSY }>(),
+                Bits::of::<{ cond::SRCA_NOT_UNPACKER }>(),
+                UNPACKER0,
+            ),
+            banks(),
+        )
     }
 
     /// More of the `SrcA` operand, still keeping the bank.
-    pub fn unpack_a_partial(
+    pub const fn unpack_a_partial(
         self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<Filling, B>), EncodeError> {
-        Ok((unpacr(0, false, base)?, banks()))
+        base: typed::UnpacrRegular,
+    ) -> (Instruction, Banks<Filling, B>) {
+        (unpacr(UNPACKER0, false, base), banks())
     }
 
     /// The last of the `SrcA` operand, handing the bank to the Matrix Unit.
-    pub fn unpack_a(
-        self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<Loaded, B>), EncodeError> {
-        Ok((unpacr(0, true, base)?, banks()))
+    pub const fn unpack_a(self, base: typed::UnpacrRegular) -> (Instruction, Banks<Loaded, B>) {
+        (unpacr(UNPACKER0, true, base), banks())
     }
 }
 
@@ -398,19 +427,16 @@ impl<B> Banks<Filling, B> {
 
 impl<A> Banks<A, Empty> {
     /// Unpack a whole `SrcB` operand and hand it to the Matrix Unit.
-    pub fn unpack_b(
-        self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<A, Loaded>), EncodeError> {
-        Ok((unpacr(1, true, base)?, banks()))
+    pub const fn unpack_b(self, base: typed::UnpacrRegular) -> (Instruction, Banks<A, Loaded>) {
+        (unpacr(UNPACKER1, true, base), banks())
     }
 
     /// Unpack part of a `SrcB` operand, keeping the bank.
-    pub fn unpack_b_partial(
+    pub const fn unpack_b_partial(
         self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<A, Filling>), EncodeError> {
-        Ok((unpacr(1, false, base)?, banks()))
+        base: typed::UnpacrRegular,
+    ) -> (Instruction, Banks<A, Filling>) {
+        (unpacr(UNPACKER1, false, base), banks())
     }
 }
 
@@ -424,33 +450,37 @@ impl<A> Banks<A, Filling> {
     /// let _ = Banks::after_reset().handover_b();
     /// ```
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let (_, b) = b.handover_b().unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_b_partial(typed::UnpacrRegular::ZERO);
+    /// let (_, b) = b.handover_b();
     /// let _ = b.handover_b();
     /// ```
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let (_, b) = b.unpacr_nop_zerosrc_b().unwrap();
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_b_partial(typed::UnpacrRegular::ZERO);
+    /// let (_, b) = b.unpacr_nop_zerosrc_b();
     /// let _ = b.handover_b();
     /// ```
-    pub fn handover_b(self) -> Result<([Instruction; 3], Banks<A, Loaded>), EncodeError> {
-        Ok((handover(1)?, banks()))
+    pub const fn handover_b(self) -> ([Instruction; 3], Banks<A, Loaded>) {
+        (
+            handover_after(
+                Bits::of::<{ cond::UNPACKER1_BUSY }>(),
+                Bits::of::<{ cond::SRCB_NOT_UNPACKER }>(),
+                UNPACKER1,
+            ),
+            banks(),
+        )
     }
 
-    pub fn unpack_b_partial(
+    pub const fn unpack_b_partial(
         self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<A, Filling>), EncodeError> {
-        Ok((unpacr(1, false, base)?, banks()))
+        base: typed::UnpacrRegular,
+    ) -> (Instruction, Banks<A, Filling>) {
+        (unpacr(UNPACKER1, false, base), banks())
     }
 
-    pub fn unpack_b(
-        self,
-        base: encode::UnpacrRegular,
-    ) -> Result<(Instruction, Banks<A, Loaded>), EncodeError> {
-        Ok((unpacr(1, true, base)?, banks()))
+    pub const fn unpack_b(self, base: typed::UnpacrRegular) -> (Instruction, Banks<A, Loaded>) {
+        (unpacr(UNPACKER1, true, base), banks())
     }
 }
 
@@ -458,7 +488,7 @@ impl<A> Banks<A, Filling> {
 /// ELW consumers require both loaded banks and release ownership in their types.
 ///
 /// ```compile_fail
-/// use tt_isa::{matrix::{Banks,SrcBroadcast},isa::generated::encode::Elwadd};
+/// use tt_isa::{matrix::{Banks,SrcBroadcast},isa::generated::typed::Elwadd};
 /// let _ = Banks::after_reset().elwadd(Elwadd::ZERO,SrcBroadcast::None);
 /// ```
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -470,16 +500,18 @@ pub enum SrcBroadcast {
 }
 
 impl SrcBroadcast {
-    pub const fn row(self) -> u32 {
-        matches!(self, Self::Row | Self::Scalar) as u32
+    /// Whether every row of the block reads `SrcB`'s first.
+    pub const fn row(self) -> bool {
+        matches!(self, Self::Row | Self::Scalar)
     }
-    pub const fn column(self) -> u32 {
-        matches!(self, Self::Column | Self::Scalar) as u32
+    /// Whether every column of the block reads `SrcB`'s first.
+    pub const fn column(self) -> bool {
+        matches!(self, Self::Column | Self::Scalar)
     }
     pub const fn coordinate(self, row: usize, col: usize) -> (usize, usize) {
         (
-            if self.row() != 0 { 0 } else { row },
-            if self.column() != 0 { 0 } else { col },
+            if self.row() { 0 } else { row },
+            if self.column() { 0 } else { col },
         )
     }
 }
@@ -487,87 +519,78 @@ impl SrcBroadcast {
 // The caller supplies addressing/accumulation fields; ownership and broadcast
 // fields are always overwritten by the typed consumer.
 macro_rules! elw_consumer {
-    ($keep:ident, $a:ident, $b:ident, $both:ident, $encoder:ty) => {
+    ($operands:ident, $word:ident, $keep:ident, $a:ident, $b:ident, $both:ident) => {
+        const fn $word(
+            flip_a: bool,
+            flip_b: bool,
+            base: typed::$operands,
+            broadcast: SrcBroadcast,
+        ) -> Instruction {
+            typed::$operands {
+                flip_src_a: Bits::flag(flip_a),
+                flip_src_b: Bits::flag(flip_b),
+                broadcast_src_b_row: Bits::flag(broadcast.row()),
+                broadcast_src_b_col0: Bits::flag(broadcast.column()),
+                ..base
+            }
+            .encode()
+        }
+
         impl Banks<Loaded, Loaded> {
-            pub fn $keep(
+            pub const fn $keep(
                 self,
-                base: $encoder,
+                base: typed::$operands,
                 broadcast: SrcBroadcast,
-            ) -> Result<(Instruction, Self), EncodeError> {
-                Ok((
-                    base.flip_src_a(0)
-                        .flip_src_b(0)
-                        .broadcast_src_b_row(broadcast.row())
-                        .broadcast_src_b_col0(broadcast.column())
-                        .encode()?,
-                    banks(),
-                ))
+            ) -> (Instruction, Self) {
+                ($word(false, false, base, broadcast), banks())
             }
-            pub fn $a(
+            pub const fn $a(
                 self,
-                base: $encoder,
+                base: typed::$operands,
                 broadcast: SrcBroadcast,
-            ) -> Result<(Instruction, Banks<Empty, Loaded>), EncodeError> {
-                Ok((
-                    base.flip_src_a(1)
-                        .flip_src_b(0)
-                        .broadcast_src_b_row(broadcast.row())
-                        .broadcast_src_b_col0(broadcast.column())
-                        .encode()?,
-                    banks(),
-                ))
+            ) -> (Instruction, Banks<Empty, Loaded>) {
+                ($word(true, false, base, broadcast), banks())
             }
-            pub fn $b(
+            pub const fn $b(
                 self,
-                base: $encoder,
+                base: typed::$operands,
                 broadcast: SrcBroadcast,
-            ) -> Result<(Instruction, Banks<Loaded, Empty>), EncodeError> {
-                Ok((
-                    base.flip_src_a(0)
-                        .flip_src_b(1)
-                        .broadcast_src_b_row(broadcast.row())
-                        .broadcast_src_b_col0(broadcast.column())
-                        .encode()?,
-                    banks(),
-                ))
+            ) -> (Instruction, Banks<Loaded, Empty>) {
+                ($word(false, true, base, broadcast), banks())
             }
-            pub fn $both(
+            pub const fn $both(
                 self,
-                base: $encoder,
+                base: typed::$operands,
                 broadcast: SrcBroadcast,
-            ) -> Result<(Instruction, Banks<Empty, Empty>), EncodeError> {
-                Ok((
-                    base.flip_src_a(1)
-                        .flip_src_b(1)
-                        .broadcast_src_b_row(broadcast.row())
-                        .broadcast_src_b_col0(broadcast.column())
-                        .encode()?,
-                    banks(),
-                ))
+            ) -> (Instruction, Banks<Empty, Empty>) {
+                ($word(true, true, base, broadcast), banks())
             }
         }
     };
 }
 elw_consumer!(
+    Elwadd,
+    elwadd_word,
     elwadd,
     elwadd_release_a,
     elwadd_release_b,
-    elwadd_release_both,
-    encode::Elwadd
+    elwadd_release_both
 );
 elw_consumer!(
+    Elwsub,
+    elwsub_word,
     elwsub,
     elwsub_release_a,
     elwsub_release_b,
-    elwsub_release_both,
-    encode::Elwsub
+    elwsub_release_both
 );
 elw_consumer!(
+    Elwmul,
+    elwmul_word,
     elwmul,
     elwmul_release_a,
     elwmul_release_b,
-    elwmul_release_both,
-    encode::Elwmul
+    elwmul_release_both
 );
 
 // --- Matrix Unit consumers -----------------------------------------------------
@@ -576,77 +599,85 @@ impl Banks<Loaded, Loaded> {
     /// Copy one or four aligned SrcB rows to SrcA, retaining both banks.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO).unwrap();
-    /// let (_, b) = b.unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let _ = b.movb2a(0, 0, true, 0);
+    /// use tt_isa::isa::Bits;
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a(typed::UnpacrRegular::ZERO);
+    /// let (_, b) = b.unpack_b_partial(typed::UnpacrRegular::ZERO);
+    /// let _ = b.movb2a(Bits::ZERO, Bits::ZERO, true, Bits::ZERO);
     /// ```
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let (_, b) = b.unpack_b(encode::UnpacrRegular::ZERO).unwrap();
-    /// let _ = b.movb2a(0, 0, true, 0);
+    /// use tt_isa::isa::Bits;
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a_partial(typed::UnpacrRegular::ZERO);
+    /// let (_, b) = b.unpack_b(typed::UnpacrRegular::ZERO);
+    /// let _ = b.movb2a(Bits::ZERO, Bits::ZERO, true, Bits::ZERO);
     /// ```
     ///
     /// ```compile_fail
+    /// use tt_isa::isa::Bits;
     /// use tt_isa::matrix::Banks;
-    /// let _ = Banks::after_reset().movb2a(0, 0, false, 0);
+    /// let _ = Banks::after_reset().movb2a(Bits::ZERO, Bits::ZERO, false, Bits::ZERO);
     /// ```
-    pub fn movb2a(
+    pub const fn movb2a(
         self,
-        src_a_row: u32,
-        addr_mod: u32,
+        src_a_row: Bits<6>,
+        addr_mod: Bits<3>,
         four_rows: bool,
-        src_b_row: u32,
-    ) -> Result<(Instruction, Self), EncodeError> {
-        Ok((
-            encode::movb2_a(src_a_row, addr_mod, u32::from(four_rows), src_b_row)?,
+        src_b_row: Bits<6>,
+    ) -> (Instruction, Self) {
+        (
+            typed::movb2_a(src_a_row, addr_mod, Bits::flag(four_rows), src_b_row),
             banks(),
-        ))
+        )
     }
 
     /// `GMPOOL`, keeping both sources for accumulation. Scaling, NaNs and
     /// partial argmax follow the matrix-unit contract, not IEEE max.
-    pub fn gmpool(self, base: encode::Gmpool) -> Result<(Instruction, Self), EncodeError> {
-        Ok((base.flip_src_a(0).flip_src_b(0).encode()?, banks()))
+    pub const fn gmpool(self, base: typed::Gmpool) -> (Instruction, Self) {
+        (
+            typed::Gmpool {
+                flip_src_a: Bits::ZERO,
+                flip_src_b: Bits::ZERO,
+                ..base
+            }
+            .encode(),
+            banks(),
+        )
     }
 
     /// `GAPOOL`'s four-row matrix product, keeping both sources. A mean
     /// requires an explicit SrcB matrix of averaging weights.
-    pub fn gapool(self, addr_mod: u32, dst_row: u32) -> Result<(Instruction, Self), EncodeError> {
-        Ok((encode::gapool(0, 0, addr_mod, dst_row)?, banks()))
+    pub const fn gapool(self, addr_mod: Bits<3>, dst_row: Bits<10>) -> (Instruction, Self) {
+        (
+            typed::gapool(Bits::ZERO, Bits::ZERO, addr_mod, dst_row),
+            banks(),
+        )
     }
 
     /// `MVMUL`, keeping both operands. `base` carries `DstRow`, `AddrMod` and
     /// `BroadcastSrcBRow`; the flip bits are set here.
-    pub fn mvmul(self, base: encode::Mvmul) -> Result<(Instruction, Self), EncodeError> {
-        Ok((mvmul(false, false, base)?, banks()))
+    pub const fn mvmul(self, base: typed::Mvmul) -> (Instruction, Self) {
+        (mvmul(false, false, base), banks())
     }
 
     /// `MVMUL`, then hand `SrcA` back.
-    pub fn mvmul_release_a(
-        self,
-        base: encode::Mvmul,
-    ) -> Result<(Instruction, Banks<Empty, Loaded>), EncodeError> {
-        Ok((mvmul(true, false, base)?, banks()))
+    pub const fn mvmul_release_a(self, base: typed::Mvmul) -> (Instruction, Banks<Empty, Loaded>) {
+        (mvmul(true, false, base), banks())
     }
 
     /// `MVMUL`, then hand `SrcB` back -- the usual step through `SrcB` blocks
     /// against one `SrcA`.
-    pub fn mvmul_release_b(
-        self,
-        base: encode::Mvmul,
-    ) -> Result<(Instruction, Banks<Loaded, Empty>), EncodeError> {
-        Ok((mvmul(false, true, base)?, banks()))
+    pub const fn mvmul_release_b(self, base: typed::Mvmul) -> (Instruction, Banks<Loaded, Empty>) {
+        (mvmul(false, true, base), banks())
     }
 
     /// `MVMUL`, then hand both back.
-    pub fn mvmul_release_both(
+    pub const fn mvmul_release_both(
         self,
-        base: encode::Mvmul,
-    ) -> Result<(Instruction, Banks<Empty, Empty>), EncodeError> {
-        Ok((mvmul(true, true, base)?, banks()))
+        base: typed::Mvmul,
+    ) -> (Instruction, Banks<Empty, Empty>) {
+        (mvmul(true, true, base), banks())
     }
 }
 
@@ -654,29 +685,29 @@ impl<B> Banks<Loaded, B> {
     /// Copy one or four aligned Dst rows to SrcA, retaining ownership.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_a_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let _ = b.movd2a(encode::Movd2A::ZERO);
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_a_partial(typed::UnpacrRegular::ZERO);
+    /// let _ = b.movd2a(typed::Movd2A::ZERO);
     /// ```
     /// The measured encoder checks row and modifier field widths.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let _ = Banks::after_reset().movd2a(encode::Movd2A::ZERO);
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let _ = Banks::after_reset().movd2a(typed::Movd2A::ZERO);
     /// ```
-    pub fn movd2a(self, base: encode::Movd2A) -> Result<(Instruction, Self), EncodeError> {
-        Ok((base.encode()?, banks()))
+    pub const fn movd2a(self, base: typed::Movd2A) -> (Instruction, Self) {
+        (base.encode(), banks())
     }
 
     /// `MOVA2D`: copy `SrcA` rows into `Dst`. Does not flip, so the operand stays
     /// [`Loaded`] -- the step the accidental bank mix-up was missing.
-    pub fn mova2d(self, base: encode::Mova2D) -> Result<(Instruction, Self), EncodeError> {
-        Ok((base.encode()?, banks()))
+    pub const fn mova2d(self, base: typed::Mova2D) -> (Instruction, Self) {
+        (base.encode(), banks())
     }
 
     /// `SETRWC` with only `FlipSrcA`: hand `SrcA` back without consuming it again.
-    pub fn release_a(self) -> Result<(Instruction, Banks<Empty, B>), EncodeError> {
-        Ok((release(true, false)?, banks()))
+    pub const fn release_a(self) -> (Instruction, Banks<Empty, B>) {
+        (release(true, false), banks())
     }
 }
 
@@ -684,17 +715,17 @@ impl<A> Banks<A, Loaded> {
     /// Copy one or four aligned Dst rows to SrcB, retaining ownership.
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let (_, b) = Banks::after_reset().unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
-    /// let _ = b.movd2b(encode::Movd2B::ZERO);
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let (_, b) = Banks::after_reset().unpack_b_partial(typed::UnpacrRegular::ZERO);
+    /// let _ = b.movd2b(typed::Movd2B::ZERO);
     /// ```
     ///
     /// ```compile_fail
-    /// use tt_isa::{matrix::Banks, isa::generated::encode};
-    /// let _ = Banks::after_reset().movd2b(encode::Movd2B::ZERO);
+    /// use tt_isa::{matrix::Banks, isa::generated::typed};
+    /// let _ = Banks::after_reset().movd2b(typed::Movd2B::ZERO);
     /// ```
-    pub fn movd2b(self, base: encode::Movd2B) -> Result<(Instruction, Self), EncodeError> {
-        Ok((base.encode()?, banks()))
+    pub const fn movd2b(self, base: typed::Movd2B) -> (Instruction, Self) {
+        (base.encode(), banks())
     }
 
     /// Transpose the aligned 16x16 block in SrcB rows 16..32, keeping
@@ -705,18 +736,18 @@ impl<A> Banks<A, Loaded> {
     /// use tt_isa::matrix::Banks;
     /// let _ = Banks::after_reset().transpose_b();
     /// ```
-    pub fn transpose_b(self) -> Result<(Instruction, Self), EncodeError> {
-        Ok((encode::trnspsrcb()?, banks()))
+    pub const fn transpose_b(self) -> (Instruction, Self) {
+        (typed::trnspsrcb(), banks())
     }
 
     /// `MOVB2D`: copy `SrcB` rows into `Dst`. Does not flip.
-    pub fn movb2d(self, base: encode::Movb2D) -> Result<(Instruction, Self), EncodeError> {
-        Ok((base.encode()?, banks()))
+    pub const fn movb2d(self, base: typed::Movb2D) -> (Instruction, Self) {
+        (base.encode(), banks())
     }
 
     /// `SETRWC` with only `FlipSrcB`.
-    pub fn release_b(self) -> Result<(Instruction, Banks<A, Empty>), EncodeError> {
-        Ok((release(false, true)?, banks()))
+    pub const fn release_b(self) -> (Instruction, Banks<A, Empty>) {
+        (release(false, true), banks())
     }
 }
 
@@ -737,18 +768,18 @@ pub fn transpose_b_reference(src: &mut [[u32; 16]; 32]) {
 /// A `SrcA` operand cannot be unpacked twice without being consumed:
 ///
 /// ```compile_fail
-/// use tt_isa::isa::generated::encode::UnpacrRegular;
+/// use tt_isa::isa::generated::typed::UnpacrRegular;
 /// use tt_isa::matrix::Banks;
-/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO).unwrap();
+/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO);
 /// let _ = b.unpack_a(UnpacrRegular::ZERO);
 /// ```
 ///
 /// `MVMUL` needs both operands:
 ///
 /// ```compile_fail
-/// use tt_isa::isa::generated::encode::{Mvmul, UnpacrRegular};
+/// use tt_isa::isa::generated::typed::{Mvmul, UnpacrRegular};
 /// use tt_isa::matrix::Banks;
-/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO).unwrap();
+/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO);
 /// let _ = b.mvmul(Mvmul::ZERO);
 /// ```
 ///
@@ -756,40 +787,43 @@ pub fn transpose_b_reference(src: &mut [[u32; 16]; 32]) {
 /// must wait for a release -- the accidental bank mix-up, now a type error:
 ///
 /// ```compile_fail
-/// use tt_isa::isa::generated::encode::{Mova2D, UnpacrRegular};
+/// use tt_isa::isa::Bits;
+/// use tt_isa::isa::generated::typed::{Mova2D, UnpacrRegular};
 /// use tt_isa::matrix::Banks;
-/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO).unwrap();
-/// let (_, b) = b.mova2d(Mova2D::ZERO.move8_rows(1)).unwrap();
+/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO);
+/// let (_, b) = b.mova2d(Mova2D { move8_rows: Bits::ONE, ..Mova2D::ZERO });
 /// let _ = b.unpack_a(UnpacrRegular::ZERO);
 /// ```
 ///
 /// `UnpackToDst` cannot run while a `SrcA` operand is half-staged:
 ///
 /// ```compile_fail
-/// use tt_isa::isa::generated::encode::UnpacrRegular;
+/// use tt_isa::isa::generated::typed::UnpacrRegular;
 /// use tt_isa::matrix::Banks;
-/// let (_, b) = Banks::after_reset().unpack_a_partial(UnpacrRegular::ZERO).unwrap();
+/// let (_, b) = Banks::after_reset().unpack_a_partial(UnpacrRegular::ZERO);
 /// let _ = b.unpack_to_dst(UnpacrRegular::ZERO);
 /// ```
 ///
 /// And the legal sequence the gates use compiles:
 ///
 /// ```
-/// use tt_isa::isa::generated::encode::{Mova2D, Mvmul, UnpacrRegular};
+/// use tt_isa::isa::Bits;
+/// use tt_isa::isa::generated::typed::{Mova2D, Mvmul, UnpacrRegular};
 /// use tt_isa::matrix::Banks;
-/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO).unwrap();
-/// let (_, b) = b.unpack_b(UnpacrRegular::ZERO).unwrap();
-/// let (_, b) = b.mvmul(Mvmul::ZERO).unwrap();
-/// let (_, b) = b.mvmul_release_both(Mvmul::ZERO).unwrap();
-/// let (_, b) = b.unpack_a(UnpacrRegular::ZERO).unwrap();
-/// let (_, b) = b.mova2d(Mova2D::ZERO.move8_rows(1)).unwrap();
-/// let (_, _b) = b.release_a().unwrap();
+/// let (_, b) = Banks::after_reset().unpack_a(UnpacrRegular::ZERO);
+/// let (_, b) = b.unpack_b(UnpacrRegular::ZERO);
+/// let (_, b) = b.mvmul(Mvmul::ZERO);
+/// let (_, b) = b.mvmul_release_both(Mvmul::ZERO);
+/// let (_, b) = b.unpack_a(UnpacrRegular::ZERO);
+/// let (_, b) = b.mova2d(Mova2D { move8_rows: Bits::ONE, ..Mova2D::ZERO });
+/// let (_, _b) = b.release_a();
 /// ```
 pub mod rules {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::isa::generated::encode;
 
     #[test]
     fn histogram_reset_is_the_measured_operand_free_word() {
@@ -798,12 +832,10 @@ mod tests {
 
     #[test]
     fn unpack_sets_the_unpacker_the_flip_and_the_last_bit() {
-        let (i, b) = Banks::after_reset()
-            .unpack_a(encode::UnpacrRegular::ZERO)
-            .unwrap();
+        let (i, b) = Banks::after_reset().unpack_a(typed::UnpacrRegular::ZERO);
         let flip = encode::UnpacrRegular::ZERO.flip_src(1).encode().unwrap();
         assert_eq!(i.word(), flip.word());
-        let (i, _) = b.unpack_b_partial(encode::UnpacrRegular::ZERO).unwrap();
+        let (i, _) = b.unpack_b_partial(typed::UnpacrRegular::ZERO);
         let one = encode::UnpacrRegular::ZERO
             .which_unpacker(1)
             .encode()
@@ -822,44 +854,37 @@ mod tests {
                 .unwrap()
                 .word()
         };
+        assert_eq!(loaded().mvmul(typed::Mvmul::ZERO).0.word(), word(0, 0));
         assert_eq!(
-            loaded().mvmul(encode::Mvmul::ZERO).unwrap().0.word(),
-            word(0, 0)
-        );
-        assert_eq!(
-            loaded()
-                .mvmul_release_a(encode::Mvmul::ZERO)
-                .unwrap()
-                .0
-                .word(),
+            loaded().mvmul_release_a(typed::Mvmul::ZERO).0.word(),
             word(1, 0)
         );
         assert_eq!(
-            loaded()
-                .mvmul_release_b(encode::Mvmul::ZERO)
-                .unwrap()
-                .0
-                .word(),
+            loaded().mvmul_release_b(typed::Mvmul::ZERO).0.word(),
             word(0, 1)
         );
         assert_eq!(
-            loaded()
-                .mvmul_release_both(encode::Mvmul::ZERO)
-                .unwrap()
-                .0
-                .word(),
+            loaded().mvmul_release_both(typed::Mvmul::ZERO).0.word(),
             word(1, 1)
         );
     }
 
     #[test]
     fn a_caller_cannot_set_the_flip_bits_through_the_base() {
-        let base = encode::Mvmul::ZERO.flip_src_a(1).flip_src_b(1);
+        let base = typed::Mvmul {
+            flip_src_a: Bits::ONE,
+            flip_src_b: Bits::ONE,
+            ..typed::Mvmul::ZERO
+        };
         let loaded: Banks<Loaded, Loaded> = banks();
-        let (i, _) = loaded.mvmul(base).unwrap();
+        let (i, _) = loaded.mvmul(base);
         assert_eq!(i.word(), encode::Mvmul::ZERO.encode().unwrap().word());
-        let base = encode::UnpacrRegular::ZERO.flip_src(1).which_unpacker(1);
-        let (i, _) = Banks::after_reset().unpack_a_partial(base).unwrap();
+        let base = typed::UnpacrRegular {
+            flip_src: Bits::ONE,
+            which_unpacker: Bits::ONE,
+            ..typed::UnpacrRegular::ZERO
+        };
+        let (i, _) = Banks::after_reset().unpack_a_partial(base);
         assert_eq!(
             i.word(),
             encode::UnpacrRegular::ZERO.encode().unwrap().word()
@@ -976,20 +1001,20 @@ pub mod moves {
 #[cfg(test)]
 mod register_move_tests {
     use super::*;
+    use crate::isa::generated::encode;
+
     #[test]
     fn checked_moves_keep_banks_and_measured_fields() {
         for four in [false, true] {
             for modifier in 0..8 {
-                let (_, b) = Banks::after_reset()
-                    .unpack_a(encode::UnpacrRegular::ZERO)
-                    .unwrap();
-                let (_, b) = b.unpack_b(encode::UnpacrRegular::ZERO).unwrap();
+                let (_, b) = Banks::after_reset().unpack_a(typed::UnpacrRegular::ZERO);
+                let (_, b) = b.unpack_b(typed::UnpacrRegular::ZERO);
                 let base = encode::Movd2A::ZERO
                     .move4_rows(u32::from(four))
                     .src_row(63)
                     .dst_row(1023)
                     .addr_mod(modifier);
-                let (a, b) = b.movd2a(base).unwrap();
+                let (a, b) = b.movd2a(base.checked().unwrap());
                 assert_eq!(a.word(), base.encode().unwrap().word());
                 assert_eq!(a.word() & (7 << 14), modifier << 14);
                 let base = encode::Movd2B::ZERO
@@ -997,26 +1022,20 @@ mod register_move_tests {
                     .src_row(63)
                     .dst_row(1023)
                     .addr_mod(modifier);
-                let (i, b) = b.movd2b(base).unwrap();
+                let (i, b) = b.movd2b(base.checked().unwrap());
                 assert_eq!(i.word(), base.encode().unwrap().word());
-                let (i, b) = b.movb2a(63, modifier, four, 63).unwrap();
+                let (i, b) = b.movb2a(Bits::MAX, Bits::new(modifier).unwrap(), four, Bits::MAX);
                 assert_eq!(
                     i.word(),
                     encode::movb2_a(63, modifier, u32::from(four), 63)
                         .unwrap()
                         .word()
                 );
-                let (_, b) = b.release_a().unwrap();
-                let _ = b.release_b().unwrap();
+                let (_, b) = b.release_a();
+                let _ = b.release_b();
             }
         }
-        let (_, b) = Banks::after_reset()
-            .unpack_a(encode::UnpacrRegular::ZERO)
-            .unwrap();
-        assert!(b.movd2a(encode::Movd2A::ZERO.src_row(64)).is_err());
-        let (_, b) = Banks::after_reset()
-            .unpack_b(encode::UnpacrRegular::ZERO)
-            .unwrap();
-        assert!(b.movd2b(encode::Movd2B::ZERO.dst_row(1024)).is_err());
+        assert!(encode::Movd2A::ZERO.src_row(64).checked().is_err());
+        assert!(encode::Movd2B::ZERO.dst_row(1024).checked().is_err());
     }
 }

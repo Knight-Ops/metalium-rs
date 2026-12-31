@@ -19,6 +19,7 @@
 //! [`tail_strips`]: stream_norm::tail_strips
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use tt_isa::backend::Gpr;
 
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
@@ -47,13 +48,13 @@ pub use stream_norm::{
 const ACC_ROW: u32 = 320;
 
 /// GPRs for fused hyper-connection SFPU roles (disjoint from `datapath::SCRATCH_GPR` and matmul).
-const A_GPR: u32 = 32;
-const B_GPR: u32 = 33;
-const B_FACE1_GPR: u32 = 34;
-const C_GPR: u32 = 35;
-const UNPACK_STRIDE_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const PACK_STRIDE_GPR: u32 = 38;
+const A_GPR: Gpr = Gpr::R32;
+const B_GPR: Gpr = Gpr::R33;
+const B_FACE1_GPR: Gpr = Gpr::R34;
+const C_GPR: Gpr = Gpr::R35;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const PACK_STRIDE_GPR: Gpr = Gpr::R38;
 
 /// What a gate leaves out of [`hyper_write_norm`], which must show in its **results**
 /// ([`probe_hyper_write_norm`]).

@@ -30,6 +30,7 @@ use tt_isa::backend::{self, ConfigWords};
 use tt_isa::cfg::generated::{alu, thcon, unpack0, unpack1};
 use tt_isa::cfg::ConfigField;
 use tt_isa::isa::generated::encode;
+use tt_isa::isa::Bits;
 use tt_isa::sfpu;
 use tt_isa::tensix;
 use tt_isa::tile::{L1Format, TileImage};
@@ -128,7 +129,7 @@ fn m01_unpack_to_dst_landing() {
     p.extend_from_slice(&buf[..n]);
     p.push(set_adc_x_unpack(0, N as u32 - 1));
     p.push(unpack_instruction());
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     in_device(|dev| {
         let out = harness::run(dev, &Run::new(&p).stage(&[(STAGE, &staged)]).dump_rows(4));
         report_landing("dst.fp32", &out.dst, &bits);
@@ -158,7 +159,7 @@ fn src_probe(
     p.push(unpack_src_instruction(unpacker, true));
     match unpacker {
         Unpacker::SrcA => {
-            p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
             if single_row_mova2d {
                 for r in 0..2 {
                     p.push(encode::Mova2D::ZERO.src_row(r).dst_row(r).encode().unwrap());
@@ -175,13 +176,13 @@ fn src_probe(
             }
         }
         Unpacker::SrcB => {
-            p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
             for r in 0..8 {
                 p.push(encode::Movb2D::ZERO.src_row(r).dst_row(r).encode().unwrap());
             }
         }
     }
-    p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
     let want: Vec<u32> = datums.iter().map(|&d| expected(d)).collect();
     in_device(|dev| {
         let out = harness::run(dev, &Run::new(&p).stage(&[(STAGE, &staged)]).dump_rows(8));
@@ -281,16 +282,16 @@ fn m05_fp16_into_srca_and_srcb() {
         p.push(unpack_src_instruction(u, true));
         match u {
             Unpacker::SrcA => {
-                p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
                 p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
             }
             Unpacker::SrcB => {
-                p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
                 p.push(encode::Movb2D::ZERO.encode().unwrap());
                 p.push(encode::Movb2D::ZERO.src_row(1).dst_row(1).encode().unwrap());
             }
         }
-        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
         in_device(|dev| {
             let out = harness::run(dev, &Run::new(&p).stage(&[(STAGE, &staged)]).dump_rows(2));
             let distinct: std::collections::BTreeSet<u32> =
@@ -324,10 +325,10 @@ fn m06_packer_output_offset() {
     p.extend_from_slice(&buf[..n]);
     p.push(set_adc_x_unpack(0, N as u32 - 1));
     p.push(unpack_instruction());
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     p.push(set_adc_x_pack(0, 15));
-    p.push(pack_instruction(0b1111, true));
-    p.push(backend::wait_for_packer(backend::Before::EVERYTHING).unwrap());
+    p.push(pack_instruction(Bits::MAX, true));
+    p.push(backend::wait_for_packer(backend::Before::EVERYTHING));
 
     let window = OUT - MARGIN as u64;
     let span = 2 * MARGIN + PACKED * 4;
@@ -430,7 +431,7 @@ fn m08_bf16_unpack_to_dst() {
     p.extend_from_slice(&buf[..n]);
     p.push(set_adc_x_unpack(0, N as u32 - 1));
     p.push(unpack_instruction());
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     let want: Vec<u32> = halves
         .iter()
         .map(|&h| tt_isa::tile::bf16_to_fp32(h as u16))
@@ -519,7 +520,7 @@ fn m10_where_unpack_to_dst_writes() {
                 p.push(sfpu::store(0, sfpu::store_format::FP32, 0, (group * 4) | cols).unwrap());
             }
         }
-        p.push(backend::wait_for_sfpu(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_sfpu(backend::Before::EVERYTHING));
         p.extend(thread_config());
         let mut words = ConfigWords::new();
         unpack_config(&mut words, descriptor, STAGE);
@@ -531,7 +532,7 @@ fn m10_where_unpack_to_dst_writes() {
         p.extend_from_slice(&buf[..n]);
         p.push(set_adc_x_unpack(0, N as u32 - 1));
         p.push(unpack_instruction());
-        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
         in_device(|dev| {
             let out = harness::run(
                 dev,
@@ -583,7 +584,7 @@ fn m11_what_the_first_four_positions_hold() {
     p.extend_from_slice(&buf[..n]);
     p.push(set_adc_x_unpack(0, N as u32 - 1));
     p.push(unpack_instruction());
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     in_device(|dev| {
         let out = harness::run(
             dev,
@@ -632,9 +633,9 @@ fn m12_srca_corruption_versus_burst_size() {
         p.extend_from_slice(&buf[..k]);
         p.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
         p.push(unpack_src_instruction(Unpacker::SrcA, true));
-        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
         p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
-        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
         let path = std::env::temp_dir().join(format!("m12-{}-{n}-{force_x1}", std::process::id()));
         in_device(|dev| {
             let out = harness::run(dev, &Run::new(&p).stage(&[(STAGE, &staged)]).dump_rows(2));
@@ -687,10 +688,10 @@ fn m13_srca_corruption_race_or_cells() {
         p.extend_from_slice(&buf[..k]);
         p.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
         p.push(unpack_src_instruction(Unpacker::SrcA, true));
-        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
         p.extend(std::iter::repeat_n(backend::nop(), pad));
         p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
-        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
         let path = std::env::temp_dir().join(format!("m13-{}-{plain}-{pad}", std::process::id()));
         in_device(|dev| {
             let out = harness::run(dev, &Run::new(&p).stage(&[(STAGE, &staged)]).dump_rows(2));
@@ -754,7 +755,7 @@ fn m14_which_positions_the_src_path_leaves_unwritten() {
                 p.push(sfpu::store(0, sfpu::store_format::FP32, 0, (group * 4) | cols).unwrap());
             }
         }
-        p.push(backend::wait_for_sfpu(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_sfpu(backend::Before::EVERYTHING));
         p.extend(src_thread_config());
         let mut words = ConfigWords::new();
         let descriptor = flat_descriptor(n as u32).with_in_data_format_raw(0);
@@ -767,17 +768,17 @@ fn m14_which_positions_the_src_path_leaves_unwritten() {
         p.push(unpack_src_instruction(unpacker, true));
         match unpacker {
             Unpacker::SrcA => {
-                p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
                 p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
             }
             Unpacker::SrcB => {
-                p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
                 for r in 0..2 {
                     p.push(encode::Movb2D::ZERO.src_row(r).dst_row(r).encode().unwrap());
                 }
             }
         }
-        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
         in_device(|dev| {
             let out = harness::run(dev, &Run::new(&p).stage(&[(STAGE, &staged)]).dump_rows(2));
             let marked: Vec<usize> = (0..2 * ROW).filter(|&f| out.dst[f] == MARK).collect();
@@ -825,17 +826,17 @@ fn m15_dst_read_after_matrix_write() {
             p.push(unpack_src_instruction(unpacker, true));
             match unpacker {
                 Unpacker::SrcA => {
-                    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+                    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
                     p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
                 }
                 Unpacker::SrcB => {
-                    p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+                    p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
                     for r in 0..2 {
                         p.push(encode::Movb2D::ZERO.src_row(r).dst_row(r).encode().unwrap());
                     }
                 }
             }
-            p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
             p.extend(std::iter::repeat_n(backend::nop(), pad));
             in_device(|dev| {
                 let out = harness::run(dev, &Run::new(&p).stage(&[(STAGE, &staged)]).dump_rows(2));
@@ -886,7 +887,7 @@ fn m16_srca_move_versus_wait_mask() {
         p.push(unpack_src_instruction(Unpacker::SrcA, true));
         p.push(backend::stallwait(mask, backend::cond::UNPACKER0_BUSY).unwrap());
         p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
-        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
         in_device(|dev| {
             let stage = [(STAGE, staged.as_slice())];
             let mut run = Run::new(&p)
@@ -928,9 +929,9 @@ fn m17_srca_truncation_across_tiles() {
     p.extend_from_slice(&buf[..k]);
     p.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
     p.push(unpack_src_instruction(Unpacker::SrcA, true));
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
-    p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
     for (x, y) in [(3u8, 4u8), (1, 2), (5, 6), (7, 9), (11, 3), (2, 10)] {
         in_device(|dev| {
             let mut r = Run::new(&reset).dump_rows(0);
@@ -969,8 +970,8 @@ fn m18_srca_filled_by_movd2a() {
     let datums: Vec<u32> = (0..n).map(|i| (1.0f32 + i as f32).to_bits()).collect();
     let staged = stage(L1Format::Fp32, 0, &datums);
     let barrier = |p: &mut Vec<tt_isa::isa::Instruction>| {
-        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
-        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
+        p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
     };
 
     // 1. Datums into Dst rows 0..2, through the clean path.
@@ -1119,17 +1120,17 @@ fn m20_src_formats_declared_to_the_matrix_unit() {
                 p.push(unpack_src_instruction(unpacker, true));
                 match unpacker {
                     Unpacker::SrcA => {
-                        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+                        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
                         p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
                     }
                     Unpacker::SrcB => {
-                        p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+                        p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
                         for r in 0..2 {
                             p.push(encode::Movb2D::ZERO.src_row(r).dst_row(r).encode().unwrap());
                         }
                     }
                 }
-                p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
                 in_device(|dev| {
                     let stage = [(STAGE, staged.as_slice())];
                     let out = harness::run(dev, &Run::new(&p).stage(&stage).dump_rows(2));
@@ -1165,7 +1166,7 @@ fn m21_lane_config_zeroed_before_the_move() {
                 let mut p = Vec::new();
                 if zero_lane_config {
                     p.push(tt_isa::isa::generated::encode::sfpconfig(0, 15, 1).unwrap());
-                    p.push(backend::wait_for_sfpu(backend::Before::EVERYTHING).unwrap());
+                    p.push(backend::wait_for_sfpu(backend::Before::EVERYTHING));
                 }
                 p.extend(src_thread_config());
                 let mut words = ConfigWords::new();
@@ -1179,17 +1180,17 @@ fn m21_lane_config_zeroed_before_the_move() {
                 p.push(unpack_src_instruction(unpacker, true));
                 match unpacker {
                     Unpacker::SrcA => {
-                        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+                        p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
                         p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
                     }
                     Unpacker::SrcB => {
-                        p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+                        p.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
                         for r in 0..2 {
                             p.push(encode::Movb2D::ZERO.src_row(r).dst_row(r).encode().unwrap());
                         }
                     }
                 }
-                p.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
                 in_device(|dev| {
                     let stage = [(STAGE, staged.as_slice())];
                     let out = harness::run(dev, &Run::new(&p).stage(&stage).dump_rows(2));
@@ -1244,17 +1245,13 @@ fn m22_zero_flags_cleared_before_the_move() {
                 unpack.push(set_adc_x(unpacker, 0, n as u32 - 1));
                 unpack.push(unpack_src_instruction(unpacker, true));
                 unpack.push(match unpacker {
-                    Unpacker::SrcA => {
-                        backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap()
-                    }
-                    Unpacker::SrcB => {
-                        backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap()
-                    }
+                    Unpacker::SrcA => backend::wait_for_unpacker0(backend::Before::EVERYTHING),
+                    Unpacker::SrcB => backend::wait_for_unpacker1(backend::Before::EVERYTHING),
                 });
                 let mut math = vec![tt_tests::datapath::state_id()];
                 if clear {
                     math.push(clear_face0);
-                    math.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+                    math.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
                 }
                 match unpacker {
                     Unpacker::SrcA => {
@@ -1266,7 +1263,7 @@ fn m22_zero_flags_cleared_before_the_move() {
                         }
                     }
                 }
-                math.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+                math.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
                 in_device(|dev| {
                     let stage = [(STAGE, staged.as_slice())];
                     let roles = harness::Roles {
@@ -1314,11 +1311,11 @@ fn m23_untouched_tiles() {
     unpack.extend_from_slice(&buf[..k]);
     unpack.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
     unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
-    unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     let math = vec![
         tt_tests::datapath::state_id(),
         encode::Mova2D::ZERO.move8_rows(1).encode().unwrap(),
-        backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap(),
+        backend::wait_for_matrix(backend::Before::EVERYTHING),
     ];
     for (x, y) in [(12u8, 7u8), (10, 9), (13, 5), (6, 10), (3, 4)] {
         in_device(|dev| {
@@ -1446,11 +1443,11 @@ fn m25_state_left_by_our_src_program() {
     unpack.extend_from_slice(&buf[..k]);
     unpack.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
     unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
-    unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     let math = vec![
         tt_tests::datapath::state_id(),
         encode::Mova2D::ZERO.move8_rows(1).encode().unwrap(),
-        backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap(),
+        backend::wait_for_matrix(backend::Before::EVERYTHING),
     ];
     in_device(|dev| {
         let stage = [(STAGE, staged.as_slice())];
@@ -1497,7 +1494,7 @@ fn m26_whole_face_versus_partial_run() {
         unpack.extend_from_slice(&buf[..k]);
         unpack.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
         unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
-        unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+        unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
         let math = vec![
             tt_tests::datapath::state_id(),
             encode::Mova2D::ZERO
@@ -1512,7 +1509,7 @@ fn m26_whole_face_versus_partial_run() {
                 .dst_row(8)
                 .encode()
                 .unwrap(),
-            backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap(),
+            backend::wait_for_matrix(backend::Before::EVERYTHING),
         ];
         for attempt in 0..2 {
             in_device(|dev| {
@@ -1593,7 +1590,7 @@ fn m27_llk_unpacker_settings() {
         unpack.extend_from_slice(&buf[..k]);
         unpack.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
         unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
-        unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+        unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
         let math = vec![
             tt_tests::datapath::state_id(),
             encode::Mova2D::ZERO
@@ -1608,7 +1605,7 @@ fn m27_llk_unpacker_settings() {
                 .dst_row(8)
                 .encode()
                 .unwrap(),
-            backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap(),
+            backend::wait_for_matrix(backend::Before::EVERYTHING),
         ];
         in_device(|dev| {
             let stage = [(STAGE, staged.as_slice())];
@@ -1661,7 +1658,7 @@ fn m28_packer_reads_the_matrix_result() {
     unpack.extend_from_slice(&buf[..k]);
     unpack.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
     unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
-    unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     let math = vec![
         tt_tests::datapath::state_id(),
         encode::Mova2D::ZERO
@@ -1670,7 +1667,7 @@ fn m28_packer_reads_the_matrix_result() {
             .dst_row(0)
             .encode()
             .unwrap(),
-        backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap(),
+        backend::wait_for_matrix(backend::Before::EVERYTHING),
     ];
     let mut pack = vec![tt_tests::datapath::state_id()];
     let mut pw = ConfigWords::new();
@@ -1679,8 +1676,8 @@ fn m28_packer_reads_the_matrix_result() {
     let k = pw.program(SCRATCH_GPR, &mut pbuf).unwrap();
     pack.extend_from_slice(&pbuf[..k]);
     pack.push(set_adc_x_pack(0, 15));
-    pack.push(pack_instruction(0b1111, true));
-    pack.push(backend::wait_for_packer(backend::Before::EVERYTHING).unwrap());
+    pack.push(pack_instruction(Bits::MAX, true));
+    pack.push(backend::wait_for_packer(backend::Before::EVERYTHING));
 
     const PACKED: usize = 64;
     let sentinel: Vec<u8> = 0xA5A5_5A5Au32
@@ -1764,15 +1761,15 @@ fn m29_elwadd_reads_srca_in_fp32_mode() {
         unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
         unpack.push(set_adc_x(Unpacker::SrcB, 0, n as u32 - 1));
         unpack.push(unpack_src_instruction(Unpacker::SrcB, true));
-        unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
-        unpack.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+        unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
+        unpack.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
         let mut math = vec![tt_tests::datapath::state_id()];
         math.push(if use_elwadd {
             elwadd
         } else {
             encode::Mova2D::ZERO.move8_rows(1).encode().unwrap()
         });
-        math.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+        math.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
         in_device(|dev| {
             let stage = [(STAGE, staged_a.as_slice()), (STAGE_B, staged_b.as_slice())];
             let out = harness::run(
@@ -1852,7 +1849,7 @@ fn m31_zerosrc_first() {
             let mut unpack = src_thread_config();
             if zero {
                 unpack.push(zerosrc);
-                unpack.push(backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap());
+                unpack.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
             }
             let mut words = ConfigWords::new();
             let d = flat_descriptor(n as u32).with_in_data_format_raw(0);
@@ -1870,8 +1867,8 @@ fn m31_zerosrc_first() {
             unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
             unpack.push(set_adc_x(Unpacker::SrcB, 0, n as u32 - 1));
             unpack.push(unpack_src_instruction(Unpacker::SrcB, true));
-            unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
-            unpack.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
+            unpack.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
             let math = vec![
                 tt_tests::datapath::state_id(),
                 if use_elwadd {
@@ -1879,7 +1876,7 @@ fn m31_zerosrc_first() {
                 } else {
                     encode::Mova2D::ZERO.move8_rows(1).encode().unwrap()
                 },
-                backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap(),
+                backend::wait_for_matrix(backend::Before::EVERYTHING),
             ];
             in_device(|dev| {
                 let stage = [(STAGE, staged_a.as_slice()), (STAGE_B, staged_b.as_slice())];
@@ -1947,8 +1944,8 @@ fn m32_srca_address_swizzle() {
             unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
             unpack.push(set_adc_x(Unpacker::SrcB, 0, n as u32 - 1));
             unpack.push(unpack_src_instruction(Unpacker::SrcB, true));
-            unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
-            unpack.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
+            unpack.push(backend::wait_for_unpacker1(backend::Before::EVERYTHING));
             let math = vec![
                 tt_tests::datapath::state_id(),
                 if use_elwadd {
@@ -1956,7 +1953,7 @@ fn m32_srca_address_swizzle() {
                 } else {
                     encode::Mova2D::ZERO.move8_rows(1).encode().unwrap()
                 },
-                backend::wait_for_matrix(backend::Before::EVERYTHING).unwrap(),
+                backend::wait_for_matrix(backend::Before::EVERYTHING),
             ];
             in_device(|dev| {
                 let stage = [(STAGE, staged_a.as_slice()), (STAGE_B, staged_b.as_slice())];

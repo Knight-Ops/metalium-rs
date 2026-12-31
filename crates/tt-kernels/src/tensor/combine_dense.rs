@@ -237,7 +237,7 @@ fn combine_roles(
             unpack.extend(sync::post_after(Unit::Unpacker0, unpacked));
         }
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     // Unpacker 0 left as a plain tile unpack configures it: no later program inherits the
     // tileize (every unpack configuration writes the word whole as well).
     let mut plain = ConfigWords::new();
@@ -303,7 +303,7 @@ fn combine_roles(
         }
         pack.extend(sync::post_after(Unit::Packer, free));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let loops = [Vec::new(), math.loops, Vec::new()];
     let code = [unpack, math.ins, pack];
     for (t, (c, l)) in code.iter().zip(&loops).enumerate() {

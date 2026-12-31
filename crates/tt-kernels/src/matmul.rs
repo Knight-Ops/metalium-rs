@@ -111,8 +111,8 @@ pub struct MatmulSemaphores {
 impl MatmulSemaphores {
     /// A pair of no plan's: for a block that is only sized ([`ResidentBlock::admitted`]).
     pub(crate) const UNPLANNED: Self = MatmulSemaphores {
-        ready: Semaphore::new(0).unwrap(),
-        free: Semaphore::new(1).unwrap(),
+        ready: Semaphore::ALL[0],
+        free: Semaphore::ALL[1],
     };
 
     /// Declare the pair in `req`, live in `live`: `ready` starting at zero

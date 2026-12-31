@@ -290,7 +290,7 @@ fn tileize_unpack(pitch: u32, starts: &[usize]) -> Vec<Instruction> {
     for (k, &s) in starts.iter().enumerate() {
         p.extend(unpack_tileize_block_to_dst(FIRST + 4 * s as u64, 64 * k as u32).unwrap());
     }
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p
 }
 
@@ -307,7 +307,7 @@ fn tiles_unpack(tiles: usize, dst_row: u32) -> Vec<Instruction> {
             dst_row + 64 * k as u32,
         ));
     }
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p
 }
 
@@ -316,7 +316,7 @@ fn tiles_unpack(tiles: usize, dst_row: u32) -> Vec<Instruction> {
 fn face_order_pack(dst_row: u32, tiles: u32) -> Vec<Instruction> {
     let mut p = vec![state_id()];
     p.extend(pack_face_order_from_row_major(OUT_AT, dst_row, tiles, TILE_BYTES).unwrap());
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 
@@ -327,7 +327,7 @@ fn plain_pack(blocks: usize) -> Vec<Instruction> {
     for k in 0..blocks {
         p.extend(pack_tile_from_dst(OUT_AT + 4096 * k as u64, 64 * k as u32));
     }
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 
@@ -350,7 +350,7 @@ fn untilize_pack(pitch: u32, tiles: usize, dst_row: u32, ystride: Option<u32>) -
             ));
         }
     }
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 
@@ -488,7 +488,7 @@ fn probe_pack(mask: u32, mode: u32, access: DestAccess, starts: &[u32]) -> Vec<I
         ];
         p.extend(pack_with_config(&words, &body));
     }
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 
@@ -501,7 +501,7 @@ fn probe_unpack(access: DestAccess) -> Vec<Instruction> {
     access.apply(&mut words);
     p.extend(config_program(&words));
     p.extend(unpack_tile_to_dst(MATRIX_AT, 0));
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p
 }
 
@@ -900,7 +900,7 @@ fn ttsim_refuses_a_nonzero_output_z() {
         ];
         let mut p = vec![state_id()];
         p.extend(pack_with_config(&words, &body));
-        p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_packer(Before::EVERYTHING));
         p
     };
     assert!(probe_survives(PLAIN, &pack(0)), "output Z 0 is the control");
@@ -1135,7 +1135,7 @@ fn rate_program(path: RatePath, n: u32) -> Vec<Instruction> {
             }
         }
     }
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 

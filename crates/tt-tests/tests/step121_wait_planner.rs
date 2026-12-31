@@ -598,16 +598,8 @@ fn an_unpacker_write_read_by_sfpload_in_one_thread_needs_its_wait() {
     use tt_isa::isa::generated::encode;
     let unpacr = tt_kernels::datapath::unpack_instruction();
     let load = tt_isa::sfpu::load(0, 0, 0, 0).unwrap();
-    let weak = [
-        unpacr,
-        backend::wait_for_unpacker0(Before::UNPACKER).unwrap(),
-        load,
-    ];
-    let strong = [
-        unpacr,
-        backend::wait_for_unpacker0(Before::SFPU).unwrap(),
-        load,
-    ];
+    let weak = [unpacr, backend::wait_for_unpacker0(Before::UNPACKER), load];
+    let strong = [unpacr, backend::wait_for_unpacker0(Before::SFPU), load];
     let _ = encode::nop;
     let f = |s: &[Instruction]| {
         let mut v = Vec::new();

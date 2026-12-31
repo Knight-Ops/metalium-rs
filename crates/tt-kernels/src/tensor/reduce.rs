@@ -9,7 +9,7 @@ use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, MemoCache};
-use crate::sfpu::reduce::{ChunkLayout, LayoutKey};
+use crate::sfpu::reduce::{Chunk, ChunkLayout, LayoutKey};
 use crate::sfpu::SfpuOp;
 use crate::tile_op::distribute::Overlap;
 
@@ -162,39 +162,13 @@ pub fn reduce_split_partials(
     Ok(Work { out, jobs, desc })
 }
 
-/// What one chunk of a chunked reduction does ([`continuation_roles`]).
-///
-/// [`continuation_roles`]: crate::sfpu::reduce::continuation_roles
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Chunk {
-    pub op: crate::sfpu::reduce::ReduceOp,
-    pub axis: crate::sfpu::reduce::Axis,
-    /// It reloads the partial before it.
-    pub prior: bool,
-    pub tiles: usize,
-    /// Rows (or columns) of the last tile.
-    pub valid: u32,
-    /// It folds.
-    pub last: bool,
-}
-
 /// `chunk`'s programs over `c`.
 pub(crate) fn chunk_programs(c: &ChunkLayout, chunk: Chunk) -> Programs {
     static KEPT: KeptPrograms<(LayoutKey, u64, Chunk), Programs> =
         KeptPrograms::new("chunked reduction programs");
     let key = (c.layout.key(), c.prior_at, chunk);
     KEPT.get_or_build(key, c, |keep, &(_, _, chunk), c| {
-        let Chunk {
-            op,
-            axis,
-            prior,
-            tiles,
-            valid,
-            last,
-        } = chunk;
-        keep.programs(crate::sfpu::reduce::continuation_roles(
-            c, op, axis, prior, tiles, valid, last,
-        ))
+        keep.programs(crate::sfpu::reduce::continuation_roles(c, chunk))
     })
 }
 

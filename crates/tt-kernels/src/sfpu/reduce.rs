@@ -42,7 +42,7 @@ mod math;
 mod products;
 mod reference;
 
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{self, add_gprs, Before, ConfigWords, Gpr};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
@@ -61,7 +61,8 @@ use math::accumulate_with;
 use products::middle_counts;
 
 pub use chunks::{
-    chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, ChunkLayout, ROW_CHUNK,
+    chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, Chunk, ChunkLayout,
+    ROW_CHUNK,
 };
 pub(crate) use math::combine;
 pub(super) use math::probes;
@@ -73,7 +74,7 @@ pub use math::{
 };
 pub use products::{
     lane_runs, products_lanes_requirements, products_prior, products_requirements, roles_products,
-    roles_products_lanes, LaneRun, ProductsLayout,
+    roles_products_lanes, LaneRun, LanesChunk, ProductsLayout,
 };
 pub use reference::{reference, reference_split, split_depth};
 
@@ -370,8 +371,8 @@ pub fn roles_at(
         ));
         pack.extend(sync::post_after(Unit::Packer, s.packed));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -408,13 +409,13 @@ pub fn roles_code_at(
 
 /// GPRs [`roles_looped`] keeps its addresses in: clear of the ones
 /// `sfpu::kernel`'s notes name, as its own are.
-const FIRST_GPR: u32 = 32;
-const FIRST_STRIDE_GPR: u32 = 33;
-const MID_GPR: u32 = 34;
-const GAP_GPR: u32 = 35;
-const SLOT_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const PACK_SLOT_GPR: u32 = 39;
+const FIRST_GPR: Gpr = Gpr::R32;
+const FIRST_STRIDE_GPR: Gpr = Gpr::R33;
+const MID_GPR: Gpr = Gpr::R34;
+const GAP_GPR: Gpr = Gpr::R35;
+const SLOT_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const PACK_SLOT_GPR: Gpr = Gpr::R39;
 
 fn roles_looped(
     layout: &Layout,
@@ -428,7 +429,6 @@ fn roles_looped(
         TILE_DATUMS,
     };
     use tt_isa::backend::set_gpr;
-    use tt_isa::isa::generated::encode;
     let (outputs, per) = (layout.outputs, inputs.len());
     // A first input, then a middle (any number, one program) and a last when there are more:
     // with one or two inputs, only the outputs repeat (a reduction one or two tiles wide, a
@@ -467,8 +467,7 @@ fn roles_looped(
     }
     let units = |a: u64| tile_base_units(a);
     let slot = units(TILE_SLOT);
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
-    let add = |gpr: u32, by: u32| encode::adddmareg(gpr, by, gpr).unwrap();
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
     let s = layout.sems;
 
     let mut unpack = thread_config();
@@ -486,7 +485,7 @@ fn roles_looped(
     }
     let mut unpack_loops = Vec::new();
     let output_block = unpack.len() as u32;
-    let read = |p: &mut Vec<Instruction>, gpr: u32, step: Option<u32>| {
+    let read = |p: &mut Vec<Instruction>, gpr: Gpr, step: Option<Gpr>| {
         p.extend(sync::take(s.consumed, Before::UNPACKER));
         p.extend(unpack_datums_to_dst_gpr(gpr, step, TILE_DATUMS, A_ROW));
         p.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
@@ -505,9 +504,9 @@ fn roles_looped(
         read(&mut unpack, MID_GPR, Some(SLOT_GPR));
     }
     // On to the next output: written, so stepped after.
-    unpack.push(add(FIRST_GPR, FIRST_STRIDE_GPR));
+    unpack.push(add_gprs(FIRST_GPR, FIRST_STRIDE_GPR, FIRST_GPR));
     if per > 1 {
-        unpack.push(add(MID_GPR, GAP_GPR));
+        unpack.push(add_gprs(MID_GPR, GAP_GPR, MID_GPR));
     }
     if outputs > 1 {
         unpack_loops.insert(
@@ -519,7 +518,7 @@ fn roles_looped(
             },
         );
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut math = vec![state_id()];
     let mut math_loops = Vec::new();
@@ -582,7 +581,7 @@ fn roles_looped(
     } else {
         Vec::new()
     };
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let code = [unpack, math, pack];
     let loops = [unpack_loops, math_loops, pack_loops];

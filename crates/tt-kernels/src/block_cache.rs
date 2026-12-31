@@ -19,12 +19,13 @@
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
-use tt_isa::isa::generated::encode;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::generated::typed;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::sync::{self, Unit};
 use tt_isa::tile::L1Format;
 
 use crate::datapath as dp;
+use crate::emit;
 use crate::matmul;
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel as sk;
@@ -135,11 +136,9 @@ fn tile_roles(
     let mut words = ConfigWords::new();
     dp::unpack_tileize_block_config(&mut words, format, into, blocks[0], pitch).map_err(refused)?;
     use tt_isa::cfg::generated::alu;
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+    emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     if bf16 {
-        words
-            .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-            .unwrap();
+        emit::built(words.set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1));
     }
     unpack.extend(dp::config_program(&words));
     let mut math = if bf16 {
@@ -163,22 +162,18 @@ fn tile_roles(
             let to = row + i as u32 * dp::TILE_DST_ROWS;
             if bf16 {
                 unpack.extend(dp::unpack_tileize_block_to_srca(first, true).map_err(refused)?);
-                let (_, mut loaded) = banks
-                    .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                    .unwrap();
+                let (_, mut loaded) = banks.unpack_a(dp::UNPACK);
                 for r in 0..8 {
-                    let (i, next) = loaded
-                        .mova2d(
-                            encode::Mova2D::ZERO
-                                .move8_rows(1)
-                                .src_row(8 * r)
-                                .dst_row(to + 8 * r),
-                        )
-                        .unwrap();
+                    let (i, next) = loaded.mova2d(typed::Mova2D {
+                        move8_rows: Bits::ONE,
+                        src_row: emit::src_row(8 * r),
+                        dst_row: emit::dst_row(to + 8 * r),
+                        ..typed::Mova2D::ZERO
+                    });
                     math.push(i);
                     loaded = next;
                 }
-                let (i, next) = loaded.release_a().unwrap();
+                let (i, next) = loaded.release_a();
                 math.push(i);
                 banks = next;
             } else {
@@ -208,15 +203,15 @@ fn tile_roles(
         pack.extend(sync::post_after(Unit::Packer, sems.free));
     }
     debug_assert!(groups > 0);
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     // Left as a plain tile unpack configures it: no later program inherits the tileize.
     let mut plain = ConfigWords::new();
     dp::tile_unpack_config(&mut plain, blocks[0]);
     unpack.extend(dp::config_program(&plain));
     if bf16 {
-        math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+        math.push(backend::wait_for_matrix(Before::EVERYTHING));
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     // The place added, taken back: every semaphore as it was found.
     pack.extend(sync::take(sems.free, Before::PACKER));
     Ok(([unpack, math, pack], layout.init))

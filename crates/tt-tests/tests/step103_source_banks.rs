@@ -1,9 +1,10 @@
 //! Physical two-bank oracle, clear/release consumers and isolated refusals.
 use tt_isa::{
-    isa::generated::encode,
+    isa::{generated::encode, Bits},
     matrix::{Banks, ShiftBMode},
     tile::{L1Format, TileImage},
 };
+use tt_kernels::datapath::UNPACK;
 use tt_kernels::source_banks::{self, Clear, Selection};
 use tt_tests::harness::{self, Roles, Run};
 
@@ -263,16 +264,11 @@ fn equal_bits(got: &[u32], want: &[u32], context: &str) {
 }
 #[test]
 fn encodings_ranges_and_physical_ownership_model() {
-    let (_, b) = Banks::after_reset()
-        .unpack_b(encode::UnpacrRegular::ZERO)
-        .unwrap();
     for row in [0, 63] {
         for modifier in 0..8 {
             for mode in [ShiftBMode::Rotate, ShiftBMode::ZeroFill] {
-                let (_, b) = Banks::after_reset()
-                    .unpack_b(encode::UnpacrRegular::ZERO)
-                    .unwrap();
-                let (i, _) = b.shiftxb(row, modifier, mode).unwrap();
+                let (_, b) = Banks::after_reset().unpack_b(UNPACK);
+                let (i, _) = b.shiftxb(Bits::new(row).unwrap(), Bits::new(modifier).unwrap(), mode);
                 assert_eq!(
                     i.word() & 0xffffff,
                     (modifier << 14) | ((mode == ShiftBMode::ZeroFill) as u32 * (1 << 10)) | row
@@ -280,18 +276,15 @@ fn encodings_ranges_and_physical_ownership_model() {
             }
         }
     }
-    assert!(b.shiftxb(64, 0, ShiftBMode::Rotate).is_err());
-    let (_, b) = Banks::after_reset()
-        .unpack_b(encode::UnpacrRegular::ZERO)
-        .unwrap();
-    assert!(b.shiftxb(0, 8, ShiftBMode::Rotate).is_err());
-    let (i, b) = Banks::after_reset().zerosrc_unpacker_both().unwrap();
+    assert!(encode::shiftxb(0, 0, 64).is_err());
+    assert!(encode::shiftxb(8, 0, 0).is_err());
+    let (i, b) = Banks::after_reset().zerosrc_unpacker_both();
     assert_eq!(i.word(), 0x11000003);
-    let (i, b) = b.unpacr_nop_zerosrc_a().unwrap();
+    let (i, b) = b.unpacr_nop_zerosrc_a();
     assert_eq!(i.operand("WaitLikeUnpacr"), Some(1));
     assert_eq!(i.operand("BothBanks"), Some(0));
-    let (_, b) = b.unpack_a(encode::UnpacrRegular::ZERO).unwrap();
-    let (i, _) = b.cleardvalid_a().unwrap();
+    let (_, b) = b.unpack_a(UNPACK);
+    let (i, _) = b.cleardvalid_a();
     assert_eq!(i.operand("Reset"), Some(0));
     assert_eq!(i.operand("KeepReadingSameSrc"), Some(0));
     // Opposite-bank sentinel survives a current-unpacker clear while matrix
@@ -505,17 +498,12 @@ fn released_sources_feed_existing_matmul_and_pooling_sequences() {
                 );
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcA, 0, na - 1));
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcB, 0, nb - 1));
-                let (i, banks) = p
-                    .banks
-                    .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                    .unwrap();
+                let (i, banks) = p.banks.unpack_a(UNPACK);
                 p.unpack.push(i);
-                let (i, mut banks) = banks
-                    .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                    .unwrap();
+                let (i, mut banks) = banks.unpack_b(UNPACK);
                 p.unpack.push(i);
                 p.unpack
-                    .push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                    .push(backend::wait_for_unpacker0(Before::EVERYTHING));
                 p.unpack.extend(sync::post_after(Unit::Unpacker1, ready));
                 p.math.extend(sync::take(ready, Before::EVERYTHING));
                 p.math.extend(matmul::math_prelude());
@@ -523,23 +511,24 @@ fn released_sources_feed_existing_matmul_and_pooling_sequences() {
                 // Use the same existing consumer builders after regular UNPACR.
                 for _ in 0..4 {
                     let (i, next) = if pool {
-                        banks.gapool(matmul::MATH_AM_PHASE, 0).unwrap()
+                        banks.gapool(matmul::MATH_AM_PHASE, Bits::ZERO)
                     } else {
-                        banks
-                            .mvmul(encode::Mvmul::ZERO.addr_mod(matmul::MATH_AM_PHASE))
-                            .unwrap()
+                        banks.mvmul(
+                            encode::Mvmul::ZERO
+                                .addr_mod(matmul::MATH_AM_PHASE.get())
+                                .checked()
+                                .unwrap(),
+                        )
                     };
                     p.math.push(i);
                     banks = next;
                 }
-                p.math
-                    .push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-                let (i, banks) = banks.release_a().unwrap();
+                p.math.push(backend::wait_for_matrix(Before::EVERYTHING));
+                let (i, banks) = banks.release_a();
                 p.math.push(i);
-                let (i, _) = banks.release_b().unwrap();
+                let (i, _) = banks.release_b();
                 p.math.push(i);
-                p.math
-                    .push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+                p.math.push(backend::wait_for_matrix(Before::EVERYTHING));
                 let image = TileImage::new(d::flat_descriptor(512), L1Format::Fp32).unwrap();
                 let mut stage = vec![0; image.total_bytes()];
                 for (i, bits) in data().into_iter().enumerate() {
@@ -637,9 +626,9 @@ fn unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held() {
             up.push(d::set_adc_x(u, 0, 511));
             up.push(d::unpack_src_instruction(u, true));
             up.push(if u == d::Unpacker::SrcA {
-                backend::wait_for_unpacker0(Before::EVERYTHING).unwrap()
+                backend::wait_for_unpacker0(Before::EVERYTHING)
             } else {
-                backend::wait_for_unpacker1(Before::EVERYTHING).unwrap()
+                backend::wait_for_unpacker1(Before::EVERYTHING)
             });
             // Matrix owns bank 0; unpacker owns bank 1. Stage then clear bank 1
             // while T1 waits for publication, so matrix bank 0 stays owned.

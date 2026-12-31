@@ -175,7 +175,7 @@ impl Reduce {
         let valid = if last { self.valid } else { 32 };
         let programs = tensor::chunk_programs(
             c,
-            tensor::Chunk {
+            crate::sfpu::reduce::Chunk {
                 op: self.op,
                 axis: self.axis,
                 prior,

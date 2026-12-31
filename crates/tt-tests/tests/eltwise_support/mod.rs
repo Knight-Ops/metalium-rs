@@ -51,7 +51,7 @@ pub fn kernel_roles(
     datums: u32,
     kernel: &[Instruction],
 ) -> [Vec<Instruction>; 3] {
-    dst_round_trip_roles(descriptor, datums, kernel, 0b1111)
+    dst_round_trip_roles(descriptor, datums, kernel, tt_isa::isa::Bits::MAX)
 }
 
 /// Run `kernel` over `staged` and return the packed L1 words.

@@ -24,7 +24,6 @@
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::compact::Compact;
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
 
@@ -152,7 +151,7 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     flags.for_each_row_group(32 * places.div_ceil(512) as u32, |p, o| {
         p.load(LReg::L0, Format::Int32, o);
         // -1 at or past the cut, else 0.
-        p.raw(encode::sfpgt(LReg::L5.index(), 0, 8).unwrap());
+        p.mark_above(LReg::L5, LReg::L0);
         p.iadd_imm(LReg::L0, 1, LReg::L0);
         p.store(LReg::L0, Format::Int32, o);
     });
@@ -289,7 +288,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
         }
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, layout.unpacked));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let (hand, taken) = match node.last {
         true => (Vec::new(), Vec::new()),
@@ -320,7 +319,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
     }
     pack.extend(sync::take(layout.computed, Before::PACKER));
     tiles_to(&mut pack, layout.flags_at);
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     (
         [unpack, math.ins, pack],
         [Vec::new(), math.loops, Vec::new()],
@@ -334,7 +333,7 @@ pub fn reference(row: &[f32], limit: usize, k: usize) -> Vec<u32> {
     at.sort_by(|&a, &b| {
         let (a, b) = (row[a as usize], row[b as usize]);
         match (a.is_nan(), b.is_nan()) {
-            (false, false) => b.partial_cmp(&a).unwrap(),
+            (false, false) => b.partial_cmp(&a).expect("neither is a NaN"),
             (a, b) => b.cmp(&a),
         }
     });

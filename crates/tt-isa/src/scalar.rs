@@ -158,7 +158,7 @@ impl OffsetIncrement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OffsetHalf(u32);
 impl OffsetHalf {
-    pub fn new(index: u32) -> Result<Self, EncodeError> {
+    pub const fn new(index: u32) -> Result<Self, EncodeError> {
         if index > 127 {
             return Err(EncodeError::ValueTooLarge {
                 value: index,

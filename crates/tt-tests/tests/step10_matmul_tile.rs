@@ -86,23 +86,25 @@ fn roles(na: u32, nb: u32, rounds: usize, handoff: Handoff) -> [Vec<Instruction>
     // One typestate threads through both programs, so the lockstep rule --
     // every bank handed over is handed back before it is written again -- is
     // checked across the split exactly as it is within one program.
-    let base = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+    let base = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
     let mut banks = Banks::after_reset();
     for _ in 0..rounds {
         unpack.push(set_adc_x(Unpacker::SrcA, 0, na - 1));
-        let (i, loaded_a) = banks.unpack_a(base).unwrap();
+        let (i, loaded_a) = banks.unpack_a(base);
         unpack.push(i);
         unpack.push(set_adc_x(Unpacker::SrcB, 0, nb - 1));
-        let (i, loaded) = loaded_a.unpack_b(base).unwrap();
+        let (i, loaded) = loaded_a.unpack_b(base);
         unpack.push(i);
-        let (i, empty) = loaded
-            .mvmul_release_both(encode::Mvmul::ZERO.dst_row(0))
-            .unwrap();
+        let (i, empty) =
+            loaded.mvmul_release_both(encode::Mvmul::ZERO.dst_row(0).checked().unwrap());
         math.push(i);
         banks = empty;
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING));
 
     let mut pack = Vec::new();
     let mut words = ConfigWords::new();
@@ -114,11 +116,11 @@ fn roles(na: u32, nb: u32, rounds: usize, handoff: Handoff) -> [Vec<Instruction>
             pack.extend(sync::take(DST_READY, Before::PACKER));
         }
         Handoff::Unsynchronised => {
-            math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+            math.push(backend::wait_for_matrix(Before::EVERYTHING));
         }
     }
     pack.extend(datapath::pack_rows(8));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 

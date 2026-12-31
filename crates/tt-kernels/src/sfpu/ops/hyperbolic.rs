@@ -64,7 +64,7 @@ pub fn tanh_program(p: &mut Program, spill: u32) {
     p.loadi_bits(R::L6, f32::MAX.to_bits());
     p.recip(den, y, R::L1, R::L5, R::L6);
     p.loadi_bits(R::L6, 0x7f80_0000);
-    divide(p, t, den, y, q, R::L5, R::L1, R::L6);
+    divide(p, [t, den], y, q, [R::L5, R::L1], R::L6);
     p.copy_sign(q, x, R::L7);
     // Small: `x`. Large: `±1`. NaN: NaN (the quotient `inf/inf` is one too,
     // but its sign is not the input's).
@@ -142,7 +142,7 @@ pub fn sinh_cosh_program(p: &mut Program, spill: u32, f: Hyperbolic) {
         p.add(e, y, q);
     } else {
         p.loadi_bits(R::L6, 0x7f80_0000);
-        divide(p, t, e, y, q, R::L5, R::L1, R::L6);
+        divide(p, [t, e], y, q, [R::L5, R::L1], R::L6);
         p.add(t, q, q);
     }
     p.loadi(R::L5, 0.5);
@@ -220,7 +220,7 @@ pub fn asinh_acosh_program(p: &mut Program, spill: u32, f: AreaHyperbolic) {
         p.loadi_bits(R::L6, f32::MAX.to_bits());
         p.recip(den, y, R::L0, R::L5, R::L6);
         p.loadi_bits(R::L6, 0x7f80_0000);
-        divide(p, m, den, y, q, R::L5, R::L0, R::L6);
+        divide(p, [m, den], y, q, [R::L5, R::L0], R::L6);
         p.load(x, Format::Int32, sx);
         p.loadi_bits(R::L5, 0x7fff_ffff);
         p.and(x, R::L5, a);
@@ -280,7 +280,7 @@ pub fn atanh_program(p: &mut Program, spill: u32) {
     p.loadi_bits(R::L6, f32::MAX.to_bits());
     p.recip(den, y, R::L0, R::L5, R::L6);
     p.loadi_bits(R::L6, 0x7f80_0000);
-    divide(p, a, den, y, q, R::L5, R::L0, R::L6);
+    divide(p, [a, den], y, q, [R::L5, R::L0], R::L6);
     p.mov(q, R::L0);
     log1p_program(p, R::L0, R::L7, spill);
     p.loadi(R::L5, 0.5);

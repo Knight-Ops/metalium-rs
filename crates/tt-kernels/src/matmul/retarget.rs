@@ -4,18 +4,19 @@
 use super::src_route::SrcFormats;
 use crate::datapath::config_program;
 use crate::emit;
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::thcon;
+use tt_isa::constant;
 use tt_isa::isa::Instruction;
 use tt_isa::tile::TileImage;
 
 /// GPRs the matmul's unpack role steps its tiles with: each operand's base
 /// address (in `tile_base_units`) and its stride from one pair to the next.
 /// Clear of `datapath::SCRATCH_GPR`, the only other GPR a kernel uses.
-pub(crate) const A_BASE_GPR: u32 = 24;
-pub(crate) const B_BASE_GPR: u32 = 25;
-pub(crate) const A_STRIDE_GPR: u32 = 26;
-pub(crate) const B_STRIDE_GPR: u32 = 27;
+pub(crate) const A_BASE_GPR: Gpr = Gpr::R24;
+pub(crate) const B_BASE_GPR: Gpr = Gpr::R25;
+pub(crate) const A_STRIDE_GPR: Gpr = Gpr::R26;
+pub(crate) const B_STRIDE_GPR: Gpr = Gpr::R27;
 
 /// The constant step from each tile pair to the next, in bytes, if there is
 /// one: `(da, db)`, both non-negative multiples of the tile alignment. One
@@ -96,10 +97,16 @@ pub(super) fn gpr_retarget(
 /// goes to `SrcB` (unpacker 1, `THCON_SEC1`); `B` to `SrcA` (`THCON_SEC0`).
 pub(crate) fn write_bases() -> [Instruction; 4] {
     [
-        emit::config_from_gpr(thcon::THCON_SEC1_REG3_Base_address, A_BASE_GPR),
-        emit::config_from_gpr(thcon::THCON_SEC0_REG3_Base_address, B_BASE_GPR),
+        emit::write_word(
+            A_BASE_GPR,
+            constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address)),
+        ),
+        emit::write_word(
+            B_BASE_GPR,
+            constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+        ),
         tt_isa::sfpu::nop(),
-        emit::config_landed(backend::block::UNPACKER),
+        emit::wait_for_config(Before::UNPACKER),
     ]
 }
 
@@ -136,6 +143,6 @@ pub(super) fn retarget(fmts: SrcFormats, a_tile: u64, b_tile: u64) -> Vec<Instru
         (thcon::THCON_SEC0_REG3_Base_address, fmts.b_base(b_tile)),
     ]));
     p.extend(config_program(&words));
-    p.push(emit::config_landed(backend::block::UNPACKER));
+    p.push(emit::wait_for_config(Before::UNPACKER));
     p
 }

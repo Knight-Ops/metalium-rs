@@ -1,6 +1,6 @@
 //! Independent byte/GPR models and isolated L1 instruction acceptance.
 use tt_isa::{
-    backend::{self, Before, ConfigWords},
+    backend::{self, Before, ConfigWords, Gpr},
     cfg::generated::{thcon, thread},
     isa::{generated::encode, Instruction},
     scalar::{self, OffsetHalf, OffsetIncrement as Inc, TransferWidth as Width},
@@ -130,12 +130,12 @@ fn checked_helpers_and_independent_async_alias_model() {
     assert_eq!(g[8], 9, "asynchronous load can overwrite increment");
     for (wait, cond, block) in [
         (
-            backend::wait_for_scalar(Before::CONFIG).unwrap(),
+            backend::wait_for_scalar(Before::CONFIG),
             backend::cond::SCALAR_OUTSTANDING,
             backend::block::SCALAR,
         ),
         (
-            backend::wait_for_mover(Before::CONFIG).unwrap(),
+            backend::wait_for_mover(Before::CONFIG),
             backend::cond::MOVER_OUTSTANDING,
             backend::block::MOVER,
         ),
@@ -152,26 +152,23 @@ fn scalar_program(width: Width, inc: Inc, high: bool, wrong_offset: bool) -> Vec
     let half = OffsetHalf::new(if high { 29 } else { 28 }).unwrap();
     let mut p = vec![bank(0)];
     for r in 8..12 {
-        p.extend(backend::set_gpr(r, 0xaabbccdd + r).unwrap());
+        p.extend(backend::set_gpr(Gpr::new(r).unwrap(), 0xaabbccdd + r));
     }
-    p.extend(backend::set_gpr(12, (SRC / 16) as u32).unwrap());
-    p.extend(backend::set_gpr(13, (DST / 16) as u32).unwrap());
-    p.extend(
-        backend::set_gpr(
-            14,
-            if high {
-                32 << 16 | 0xbeef
-            } else {
-                0xbeef0000 | 32
-            },
-        )
-        .unwrap(),
-    );
-    p.extend(backend::set_gpr(15, 64).unwrap());
+    p.extend(backend::set_gpr(Gpr::R12, (SRC / 16) as u32));
+    p.extend(backend::set_gpr(Gpr::R13, (DST / 16) as u32));
+    p.extend(backend::set_gpr(
+        Gpr::R14,
+        if high {
+            32 << 16 | 0xbeef
+        } else {
+            0xbeef0000 | 32
+        },
+    ));
+    p.extend(backend::set_gpr(Gpr::R15, 64));
     p.push(scalar::load_indirect(width, half, inc, 8, 12).unwrap());
-    p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_scalar(Before::EVERYTHING));
     if wrong_offset {
-        p.extend(backend::set_gpr(15, 80).unwrap());
+        p.extend(backend::set_gpr(Gpr::R15, 80));
     }
     // Store the complete result group to observe partial-load preservation.
     p.push(
@@ -184,14 +181,14 @@ fn scalar_program(width: Width, inc: Inc, high: bool, wrong_offset: bool) -> Vec
         )
         .unwrap(),
     );
-    p.extend(backend::set_gpr(15, 96).unwrap());
+    p.extend(backend::set_gpr(Gpr::R15, 96));
     p.push(
         scalar::store_indirect_l1(Width::Word, OffsetHalf::new(30).unwrap(), Inc::None, 14, 13)
             .unwrap(),
     );
-    p.extend(backend::set_gpr(15, 112).unwrap());
+    p.extend(backend::set_gpr(Gpr::R15, 112));
     p.push(scalar::store_indirect_l1(width, OffsetHalf::new(30).unwrap(), inc, 8, 13).unwrap());
-    p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_scalar(Before::EVERYTHING));
     p
 }
 #[cfg(feature = "silicon")]
@@ -262,22 +259,22 @@ fn mover_program(bytes: usize, zero: bool, id: u16, dependent: bool) -> Vec<Inst
     p.extend(tt_kernels::datapath::config_program(&cfg));
     p.push(backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap());
     p.push(encode::xmov().unwrap());
-    p.push(backend::wait_for_mover(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_mover(Before::EVERYTHING));
     if dependent {
-        p.extend(backend::set_gpr(12, ((DST + 32) / 16) as u32).unwrap());
-        p.extend(backend::set_gpr(13, (DST / 16) as u32).unwrap());
-        p.extend(backend::set_gpr(14, 0).unwrap());
-        p.extend(backend::set_gpr(15, 16).unwrap());
+        p.extend(backend::set_gpr(Gpr::R12, ((DST + 32) / 16) as u32));
+        p.extend(backend::set_gpr(Gpr::R13, (DST / 16) as u32));
+        p.extend(backend::set_gpr(Gpr::R14, 0));
+        p.extend(backend::set_gpr(Gpr::R15, 16));
         p.push(
             scalar::load_indirect(Width::Word, OffsetHalf::new(28).unwrap(), Inc::None, 8, 12)
                 .unwrap(),
         );
-        p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_scalar(Before::EVERYTHING));
         p.push(
             scalar::store_indirect_l1(Width::Word, OffsetHalf::new(30).unwrap(), Inc::None, 8, 13)
                 .unwrap(),
         );
-        p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_scalar(Before::EVERYTHING));
     }
     p
 }
@@ -339,9 +336,9 @@ fn simulator_opcode_probes_with_surviving_control() {
     for width in WIDTHS {
         for load in [false, true] {
             let mut p = vec![bank(0)];
-            p.extend(backend::set_gpr(12, (SRC / 16) as u32).unwrap());
-            p.extend(backend::set_gpr(14, 0).unwrap());
-            p.extend(backend::set_gpr(8, 0).unwrap());
+            p.extend(backend::set_gpr(Gpr::R12, (SRC / 16) as u32));
+            p.extend(backend::set_gpr(Gpr::R14, 0));
+            p.extend(backend::set_gpr(Gpr::R8, 0));
             p.push(
                 if load {
                     scalar::load_indirect(width, OffsetHalf::new(28).unwrap(), Inc::None, 8, 12)
@@ -350,7 +347,7 @@ fn simulator_opcode_probes_with_surviving_control() {
                 }
                 .unwrap(),
             );
-            p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_scalar(Before::EVERYTHING));
             let survives = harness::survives(|dev| {
                 harness::run(
                     dev,
@@ -386,10 +383,10 @@ fn measure_indirect_widths() {
         for size in 0..4 {
             let mut p = vec![bank(0)];
             for r in 8..12 {
-                p.extend(backend::set_gpr(r, 0x11223344 + r).unwrap());
+                p.extend(backend::set_gpr(Gpr::new(r).unwrap(), 0x11223344 + r));
             }
-            p.extend(backend::set_gpr(13, (DST / 16) as u32).unwrap());
-            p.extend(backend::set_gpr(15, 0).unwrap());
+            p.extend(backend::set_gpr(Gpr::R13, (DST / 16) as u32));
+            p.extend(backend::set_gpr(Gpr::R15, 0));
             p.push(
                 encode::StoreindL1::ZERO
                     .size(size)
@@ -399,7 +396,7 @@ fn measure_indirect_widths() {
                     .encode()
                     .unwrap(),
             );
-            p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_scalar(Before::EVERYTHING));
             let got = run(dev, &p, 0, &[0x19; 256], &[0xa5; 256]);
             let bytes = [16, 2, 4, 1][size as usize];
             let mut expected = vec![0xa5; 256];
@@ -472,10 +469,13 @@ fn register_boundaries_and_dmanop_configuration_state() {
             for (data, base, half) in [(0, 12, 127), (60, 0, 29)] {
                 let mut p = vec![bank(0)];
                 for r in data..data + 4 {
-                    p.extend(backend::set_gpr(r, 0xaabbccdd).unwrap());
+                    p.extend(backend::set_gpr(Gpr::new(r).unwrap(), 0xaabbccdd));
                 }
-                p.extend(backend::set_gpr(base, (SRC / 16) as u32).unwrap());
-                p.extend(backend::set_gpr(half / 2, 32 << 16 | 0xbeef).unwrap());
+                p.extend(backend::set_gpr(Gpr::new(base).unwrap(), (SRC / 16) as u32));
+                p.extend(backend::set_gpr(
+                    Gpr::new(half / 2).unwrap(),
+                    32 << 16 | 0xbeef,
+                ));
                 p.push(
                     scalar::load_indirect(
                         Width::Quadword,
@@ -486,10 +486,10 @@ fn register_boundaries_and_dmanop_configuration_state() {
                     )
                     .unwrap(),
                 );
-                p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_scalar(Before::EVERYTHING));
                 // Publish data through a full, nonaliasing four-register store.
-                p.extend(backend::set_gpr(12, (DST / 16) as u32).unwrap());
-                p.extend(backend::set_gpr(14, 0).unwrap());
+                p.extend(backend::set_gpr(Gpr::R12, (DST / 16) as u32));
+                p.extend(backend::set_gpr(Gpr::R14, 0));
                 p.push(
                     scalar::store_indirect_l1(
                         Width::Quadword,
@@ -500,21 +500,23 @@ fn register_boundaries_and_dmanop_configuration_state() {
                     )
                     .unwrap(),
                 );
-                p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_scalar(Before::EVERYTHING));
                 // Establish config state before DMANOP and read it back after.
-                p.extend(backend::set_gpr(24, 0x12345678).unwrap());
-                p.push(
-                    backend::write_word(24, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
-                );
+                p.extend(backend::set_gpr(Gpr::R24, 0x12345678));
+                p.push(backend::write_word(
+                    Gpr::R24,
+                    backend::ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address).unwrap(),
+                ));
                 p.push(
                     backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY)
                         .unwrap(),
                 );
                 p.extend(std::iter::repeat_n(scalar::dma_nop(), 17));
                 p.extend(
-                    backend::read_word(24, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap(),
+                    backend::read_word(Gpr::R24, thcon::THCON_SEC0_REG3_Base_address.addr32())
+                        .unwrap(),
                 );
-                p.extend(backend::set_gpr(14, 64).unwrap());
+                p.extend(backend::set_gpr(Gpr::R14, 64));
                 p.push(
                     scalar::store_indirect_l1(
                         Width::Word,
@@ -525,7 +527,7 @@ fn register_boundaries_and_dmanop_configuration_state() {
                     )
                     .unwrap(),
                 );
-                p.push(backend::wait_for_scalar(Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_scalar(Before::EVERYTHING));
                 let source: Vec<_> = (0..256).map(|i| (i * 31 + 17) as u8).collect();
                 let guard = vec![0xa5; 256];
                 let got = run(dev, &p, t, &source, &guard);

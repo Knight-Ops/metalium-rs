@@ -21,10 +21,10 @@ use crate::emit;
 use crate::loops::Item;
 use crate::tile_op::dst::{DstPlan, RowPlan, Subblock};
 use std::ops::Range;
-use tt_isa::backend::{block, Before, ConfigWords};
+use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::{global, thcon, thread};
+use tt_isa::constant;
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Unit};
 
@@ -32,19 +32,19 @@ use tt_isa::sync::{self, Unit};
 /// and for each of a row plan's (at most two) subblock widths `w`, `w` slots of `B` (one subblock
 /// to the next) and the step from a subblock's last `B` tile of one `K` step to its first of the
 /// next. The pack role's `Dst` rows, one a tile of a section.
-const B_COL0_GPR: u32 = 44;
-const B_WIDTH_GPR: [u32; 2] = [45, 46];
-const B_KSTEP_GPR: [u32; 2] = [47, 48];
+const B_COL0_GPR: Gpr = Gpr::R44;
+const B_WIDTH_GPR: [Gpr; 2] = [Gpr::R45, Gpr::R46];
+const B_KSTEP_GPR: [Gpr; 2] = [Gpr::R47, Gpr::R48];
 /// A `B` by column ([`BlockStreamLayout::b_by_column`]): the subblock's first column at the
 /// current `K` tile, which the next `K` tile's base is a slot past. Its other columns are a column
 /// further each, so no step from the last back to the first is negative.
-const B_KROW_GPR: u32 = 49;
-const PACK_ROW_GPR: u32 = 50;
+const B_KROW_GPR: Gpr = Gpr::R49;
+const PACK_ROW_GPR: Gpr = Gpr::R50;
 /// The unpack role's steps over a stacked `A` ([`BlockStreamLayout::a_offset`]) beside
 /// [`A_STRIDE_GPR`], one tile to the next in a face: to the tile's other pair of faces, and to the
 /// next tile of the stack.
-const A_FACES_GPR: u32 = 51;
-const A_TILE_GPR: u32 = 52;
+const A_FACES_GPR: Gpr = Gpr::R51;
+const A_TILE_GPR: Gpr = Gpr::R52;
 
 /// A negative control of the subblocked kernel (`step246_dst_subblocks`), process-wide and set
 /// before any product's programs are built: the program caches key on it. Each makes the products
@@ -207,7 +207,7 @@ fn lowered(items: Vec<Item>) -> Vec<Instruction> {
     crate::loops::lower_with(&items, false).words
 }
 
-fn set(p: &mut Vec<Instruction>, gpr: u32, value: u32) {
+fn set(p: &mut Vec<Instruction>, gpr: Gpr, value: u32) {
     p.extend(emit::set_gpr(gpr, value));
 }
 
@@ -246,7 +246,7 @@ impl Subblocked<'_> {
     }
 
     /// The GPR that takes `A` past the chunk's tile `q`.
-    fn a_step(&self, q: usize) -> u32 {
+    fn a_step(&self, q: usize) -> Gpr {
         match self.layout.a_stacked {
             Some([rows, before]) if (before + q + 1) * rows % 32 == 0 => A_TILE_GPR,
             Some([rows, before]) if (before + q + 1) * rows % 16 == 0 => A_FACES_GPR,
@@ -258,7 +258,7 @@ impl Subblocked<'_> {
     fn set_unpack_gprs(&self, p: &mut Vec<Instruction>) {
         let layout = self.layout;
         let slot = units(TILE_SLOT);
-        let a_steps: std::collections::BTreeMap<u32, u64> = (0..self.count)
+        let a_steps: std::collections::BTreeMap<Gpr, u64> = (0..self.count)
             .map(|q| {
                 let bytes = layout.a_offset(q + 1) - layout.a_offset(q);
                 (self.a_step(q), bytes)
@@ -321,7 +321,7 @@ impl Subblocked<'_> {
 
     /// Both bases at a subblock's first pair, `A`'s row and `B`'s next column, which goes on by the
     /// subblock's `width`.
-    fn first_pair(&self, width: u32) -> Vec<Instruction> {
+    fn first_pair(&self, width: Gpr) -> Vec<Instruction> {
         let mut p = vec![
             emit::wait_for_unpacker0(Before::CONFIG),
             emit::wait_for_unpacker1(Before::CONFIG),
@@ -339,7 +339,7 @@ impl Subblocked<'_> {
 
     /// A subblock's `K` steps, each `A`'s tile, then `B`'s `w`, `B`'s base a slot on between them;
     /// then both bases on to the next step, `B`'s by `kstep`.
-    fn k_steps(&self, w: usize, kstep: u32) -> Vec<Item> {
+    fn k_steps(&self, w: usize, kstep: Gpr) -> Vec<Item> {
         let mut tiles = vec![self.tiles.unpack_b];
         for _ in 1..w {
             if !one_b_column() {
@@ -349,9 +349,12 @@ impl Subblocked<'_> {
                     // The `WRCFG` reads the sum, not the GPR's old value (card 0,
                     // `step246`, 1793338787: the next tile unpacked from this one's base).
                     crate::datapath::gpr_settled(),
-                    emit::config_from_gpr(thcon::THCON_SEC0_REG3_Base_address, B_BASE_GPR),
+                    emit::write_word(
+                        B_BASE_GPR,
+                        constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+                    ),
                     tt_isa::sfpu::nop(),
-                    emit::config_landed(block::UNPACKER),
+                    emit::wait_for_config(Before::UNPACKER),
                 ]);
             }
             tiles.push(self.tiles.unpack_b);
@@ -415,13 +418,13 @@ impl Subblocked<'_> {
         let sems = self.layout.sems;
         let mut head = sync::take(sems.free, Before::MATRIX).to_vec();
         if self.mutation == DstMutation::ClearBoth {
-            head.push(emit::built(encode::zeroacc(3, 0, 0, 0)));
+            head.push(crate::datapath::CLEAR_DST);
         } else if !self.continuing {
             // Each tile's 64 FP32 rows, eight at a time: sixteen 16-bit rows a `ZEROACC`.
             // A continuing chunk's reload writes every row of its tiles instead.
             for first in self.rows_of(section, w) {
                 for q in 0..dst_tile_blocks() {
-                    head.push(emit::built(encode::zeroacc(1, 0, 0, first / 8 + q)));
+                    head.push(crate::datapath::clear_dst_block(first / 8 + q));
                 }
             }
         }
@@ -483,7 +486,9 @@ impl Subblocked<'_> {
         rows.sort_unstable();
         rows.dedup();
         assert!(rows.len() <= 8);
-        let gprs: Vec<(u32, u32)> = rows.into_iter().zip(PACK_ROW_GPR..).collect();
+        let gpr = |i| Gpr::new(i).expect("`PACK_ROW_GPR` and the seven after it exist");
+        let gprs = (PACK_ROW_GPR.index()..).map(gpr);
+        let gprs: Vec<(u32, Gpr)> = rows.into_iter().zip(gprs).collect();
         for &(row, gpr) in &gprs {
             set(p, gpr, pack_row_word(&words, row));
         }
@@ -495,13 +500,16 @@ impl Subblocked<'_> {
         p.push(emit::wait_for_packer(Before::CONFIG));
         set(p, PACK_ROW_GPR, pack_row_word(&words, 0));
         p.push(crate::datapath::gpr_settled());
-        p.push(emit::config_from_gpr(PACK_ROW, PACK_ROW_GPR));
+        p.push(emit::write_word(
+            PACK_ROW_GPR,
+            constant!(ConfigWord::of(PACK_ROW)),
+        ));
         p.push(emit::wait_for_packer(Before::EVERYTHING));
         code
     }
 
     /// A block row's outputs packed, `gprs` the GPR of each `Dst` row a tile starts at.
-    fn pack_row(&self, r: usize, gprs: &[(u32, u32)]) -> Vec<Instruction> {
+    fn pack_row(&self, r: usize, gprs: &[(u32, Gpr)]) -> Vec<Instruction> {
         let mut p = Vec::new();
         for (_, Subblock { w, .. }, section) in self.plan.row(r) {
             p.extend(sync::take(self.layout.sems.ready, Before::PACKER));
@@ -511,10 +519,13 @@ impl Subblocked<'_> {
                     emit::wait_for_packer(Before::CONFIG),
                     emit::add_gprs(OUT_GPR, SLOT_GPR, OUT_GPR),
                     crate::datapath::gpr_settled(),
-                    emit::config_from_gpr(thcon::THCON_SEC0_REG1_L1_Dest_addr, OUT_GPR),
-                    emit::config_from_gpr(PACK_ROW, gpr),
+                    emit::write_word(
+                        OUT_GPR,
+                        constant!(ConfigWord::of(thcon::THCON_SEC0_REG1_L1_Dest_addr)),
+                    ),
+                    emit::write_word(gpr, constant!(ConfigWord::of(PACK_ROW))),
                     tt_isa::sfpu::nop(),
-                    emit::config_landed(block::PACKER),
+                    emit::wait_for_config(Before::PACKER),
                 ]);
                 p.extend(lowered(crate::datapath::pack_rows_items(TILE_DST_ROWS)));
             }

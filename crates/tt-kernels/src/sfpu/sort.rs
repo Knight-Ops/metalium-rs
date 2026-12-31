@@ -114,43 +114,18 @@ pub struct Spec {
 }
 
 /// Why a sort cannot run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SortError {
+    #[error("sort of {0:?} elements (F32 and I32 only)")]
     Elem(Elem),
+    #[error("sort of an empty axis")]
     Empty,
-    TooLong {
-        n: usize,
-        max: usize,
-    },
+    #[error("axis length {n} exceeds the device sort's limit of {max}")]
+    TooLong { n: usize, max: usize },
     /// A kernel's program does not fit its slot: a bug in a bound.
-    Program {
-        kernel: Kernel,
-        words: usize,
-    },
+    #[error("the {kernel:?} sort program is {words} words, past its slot")]
+    Program { kernel: Kernel, words: usize },
 }
-
-impl std::fmt::Display for SortError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SortError::Elem(e) => write!(f, "sort of {e:?} elements (F32 and I32 only)"),
-            SortError::Empty => write!(f, "sort of an empty axis"),
-            SortError::TooLong { n, max } => {
-                write!(
-                    f,
-                    "axis length {n} exceeds the device sort's limit of {max}"
-                )
-            }
-            SortError::Program { kernel, words } => {
-                write!(
-                    f,
-                    "the {kernel:?} sort program is {words} words, past its slot"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for SortError {}
 
 impl From<SortError> for TensorError {
     fn from(e: SortError) -> Self {
@@ -298,8 +273,8 @@ pub fn roles(
         ));
     }
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, m, pack]
 }
 

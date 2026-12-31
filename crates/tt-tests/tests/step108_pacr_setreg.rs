@@ -33,7 +33,7 @@ fn survives_on(role: usize, p: &[Instruction]) -> bool {
     })
 }
 fn drain() -> Instruction {
-    backend::wait_for_scalar(Before::EVERYTHING).unwrap()
+    backend::wait_for_scalar(Before::EVERYTHING)
 }
 
 #[test]

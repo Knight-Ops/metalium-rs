@@ -13,25 +13,25 @@ use crate::matmul::{
     SrcFormats, SrcRoute, TILE_DST_ROWS,
 };
 use crate::memo::KeptPrograms;
-use tt_isa::backend::{block, Before, ConfigWords};
+use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::{alu, thcon};
+use tt_isa::constant;
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::format::TileFormat;
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Unit};
 
 /// Unpack role: each strip row's `A` tile, each column's `B` tile (bases), and their `K` steps.
-const A_GPR: [u32; ROWS] = [28, 29];
-const B_GPR: [u32; WIDTH] = [30, 31, 32, 33];
-const A_STEP: u32 = 34;
-const B_STEP: u32 = 35;
-const PARTIAL: u32 = 36;
-const SLOT: u32 = 37;
+const A_GPR: [Gpr; ROWS] = [Gpr::R28, Gpr::R29];
+const B_GPR: [Gpr; WIDTH] = [Gpr::R30, Gpr::R31, Gpr::R32, Gpr::R33];
+const A_STEP: Gpr = Gpr::R34;
+const B_STEP: Gpr = Gpr::R35;
+const PARTIAL: Gpr = Gpr::R36;
+const SLOT: Gpr = Gpr::R37;
 /// Pack role.
-const OUT: u32 = 28;
-const OUT_STEP: u32 = 29;
-const DST: u32 = 30;
+const OUT: Gpr = Gpr::R28;
+const OUT_STEP: Gpr = Gpr::R29;
+const DST: Gpr = Gpr::R30;
 
 /// One chunk of a subblock, as its programs need it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,13 +137,13 @@ struct Chunk<'a> {
     tiles: TilesPair,
 }
 
-fn set(p: &mut Vec<Instruction>, gpr: u32, value: u32) {
+fn set(p: &mut Vec<Instruction>, gpr: Gpr, value: u32) {
     p.extend(emit::set_gpr(gpr, value));
 }
 
 /// Unpacks held until a base just written is in place.
 fn base_landed() -> [Instruction; 2] {
-    [tt_isa::sfpu::nop(), emit::config_landed(block::UNPACKER)]
+    [tt_isa::sfpu::nop(), emit::wait_for_config(Before::UNPACKER)]
 }
 
 impl Chunk<'_> {
@@ -202,20 +202,20 @@ impl Chunk<'_> {
     /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back.
     fn unpack_step(&self) -> Vec<Instruction> {
         let c = self.c;
-        let sec_a = thcon::THCON_SEC1_REG3_Base_address;
-        let sec_b = thcon::THCON_SEC0_REG3_Base_address;
+        const SEC_A: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address));
+        const SEC_B: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address));
         let mut step = vec![
             emit::wait_for_unpacker0(Before::CONFIG),
             emit::wait_for_unpacker1(Before::CONFIG),
             crate::datapath::gpr_settled(),
-            emit::config_from_gpr(sec_a, A_GPR[0]),
-            emit::config_from_gpr(sec_b, B_GPR[0]),
+            emit::write_word(A_GPR[0], SEC_A),
+            emit::write_word(B_GPR[0], SEC_B),
         ];
         step.extend(base_landed());
         for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
             if r > 0 {
                 step.push(emit::wait_for_unpacker1(Before::CONFIG));
-                step.push(emit::config_from_gpr(sec_a, gpr));
+                step.push(emit::write_word(gpr, SEC_A));
                 step.extend(base_landed());
             }
             step.push(self.tiles.unpack_a);
@@ -226,7 +226,7 @@ impl Chunk<'_> {
                 }
                 if n > 0 {
                     step.push(emit::wait_for_unpacker0(Before::CONFIG));
-                    step.push(emit::config_from_gpr(sec_b, B_GPR[t]));
+                    step.push(emit::write_word(B_GPR[t], SEC_B));
                     step.extend(base_landed());
                 }
                 step.push(self.tiles.unpack_b);
@@ -247,7 +247,7 @@ impl Chunk<'_> {
         // The prelude's last word clears `Dst`, which here holds the subblock from its first chunk to
         // its last.
         let clear = setup.pop().expect("the clear");
-        assert_eq!(clear, emit::built(encode::zeroacc(3, 0, 0, 0)));
+        assert_eq!(clear, crate::datapath::CLEAR_DST);
         setup.extend(&self.pair.math_mods);
         let mut code = Code::plain(self.setup(setup));
         if let Some(partial) = c.first {
@@ -327,10 +327,13 @@ impl Chunk<'_> {
             set(&mut head, DST, pack_row_word(&words, row));
             head.extend([
                 crate::datapath::gpr_settled(),
-                emit::config_from_gpr(thcon::THCON_SEC0_REG1_L1_Dest_addr, OUT),
-                emit::config_from_gpr(PACK_ROW, DST),
+                emit::write_word(
+                    OUT,
+                    constant!(ConfigWord::of(thcon::THCON_SEC0_REG1_L1_Dest_addr)),
+                ),
+                emit::write_word(DST, constant!(ConfigWord::of(PACK_ROW))),
                 tt_isa::sfpu::nop(),
-                emit::config_landed(block::PACKER),
+                emit::wait_for_config(Before::PACKER),
                 emit::add_gprs(OUT, OUT_STEP, OUT),
             ]);
             tiles.extend(head.into_iter().map(Item::I));
@@ -342,7 +345,7 @@ impl Chunk<'_> {
         p.push(emit::wait_for_packer(Before::CONFIG));
         set(&mut p, DST, pack_row_word(&words, 0));
         p.push(crate::datapath::gpr_settled());
-        p.push(emit::config_from_gpr(PACK_ROW, DST));
+        p.push(emit::write_word(DST, constant!(ConfigWord::of(PACK_ROW))));
         p
     }
 }

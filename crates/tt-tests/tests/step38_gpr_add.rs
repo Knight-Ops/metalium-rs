@@ -13,6 +13,7 @@
 
 use tt_device::{core_control::WaitError, tlb::WindowKind};
 use tt_isa::backend;
+use tt_isa::backend::{ConfigWord, Gpr};
 use tt_isa::cfg::generated::thcon;
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
@@ -68,7 +69,7 @@ fn run_and_read(dev: &mut Dev<'_>, program: &[Instruction]) -> u32 {
 }
 
 fn set(gpr: u32, v: u32) -> [Instruction; 2] {
-    backend::set_gpr(gpr, v).unwrap()
+    backend::set_gpr(Gpr::new(gpr).unwrap(), v)
 }
 
 fn add(result: u32, right: u32, left: u32) -> Instruction {
@@ -82,7 +83,10 @@ fn add_imm(result: u32, imm: u32, left: u32) -> Instruction {
 
 /// `program`, then `gpr` written to `WORD` and the `NOP` `WRCFG.md` asks for.
 fn then_write(mut program: Vec<Instruction>, gpr: u32) -> Vec<Instruction> {
-    program.push(backend::write_word(gpr, WORD).unwrap());
+    program.push(backend::write_word(
+        Gpr::new(gpr).unwrap(),
+        ConfigWord::new(WORD).unwrap(),
+    ));
     program.push(tt_isa::sfpu::nop());
     program
 }

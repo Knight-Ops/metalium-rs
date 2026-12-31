@@ -61,7 +61,7 @@ fn unpack_program(datums: u32) -> Vec<tt_isa::isa::Instruction> {
     p.extend(config_program(&words));
     p.push(set_adc_x_unpack(0, datums - 1));
     p.push(unpack_instruction());
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p
 }
 
@@ -90,7 +90,7 @@ fn ttsim_refuses_bf16_unpack_to_dst_and_takes_the_fp32_control() {
     p.extend(config_program(&words));
     p.push(set_adc_x_unpack(0, 127));
     p.push(unpack_instruction());
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     harness::in_device(|dev| {
         let out = harness::run(
             dev,
@@ -206,12 +206,12 @@ fn silicon_bf16_dst16_pack_round_trip() {
                 64 * k,
             ));
         }
-        unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
         let mut pack = vec![state_id()];
         for k in 0..TILES as u32 {
             pack.extend(pack_bf16_tile_from_dst16(OUT + u64::from(k) * 2048, 64 * k));
         }
-        pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+        pack.push(backend::wait_for_packer(Before::EVERYTHING));
         let sentinel = vec![0xA5u8; TILES * 2048];
         harness::in_device(|dev| {
             let out = harness::run(

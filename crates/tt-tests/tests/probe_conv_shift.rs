@@ -239,7 +239,7 @@ fn run_words(path: Path, run: RunSpec, slot: u32) -> Vec<Instruction> {
             }
             p.push(unpack_instruction());
             if path == Path::AdcRetired {
-                p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+                p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             }
             p
         }
@@ -255,7 +255,7 @@ fn unpack_program(path: Path, slots: &[(u32, Vec<RunSpec>)]) -> Vec<Instruction>
             p.extend(run_words(path, r, slot * SLOT_ROWS));
         }
     }
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p.extend(clear_unpacker0_adcs());
     p
 }
@@ -269,7 +269,7 @@ fn pack_program(n: u32) -> Vec<Instruction> {
             i * SLOT_ROWS,
         ));
     }
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 
@@ -502,7 +502,7 @@ fn silicon_shift_cost() {
                 }
                 pushed += body.len() * N as usize;
             }
-            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             unpack.extend(clear_unpacker0_adcs());
             let pack = pack_program(taps.len() as u32);
             let bytes = taps.len() * TILE_BYTES as usize;

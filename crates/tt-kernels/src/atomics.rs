@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use tt_device::core_control::{WaitError, CYCLES_PER_POLL};
 use tt_device::tlb::WindowKind;
 use tt_device::{Device, Transport, TransportError};
-use tt_isa::backend::{self, Before};
+use tt_isa::backend::{self, Before, Gpr};
 use tt_isa::isa::Instruction;
 use tt_isa::mailbox::guard::{self, Guard, PollMode};
 use tt_isa::mailbox::role::Mailbox;
@@ -232,9 +232,13 @@ impl GuardedProgram {
                 )));
             }
             let word = Guard::of(Mailbox::of(thread as u32)).complete_word();
-            words.extend(backend::set_gpr(reg_addr, (word / 16) as u32).expect("reserved GPR"));
-            words.extend(backend::set_gpr(reg_off, 0).expect("reserved GPR"));
-            words.extend(backend::set_gpr(reg_data, guard::COMPLETE_TOKEN).expect("reserved GPR"));
+            for (reg, value) in [
+                (reg_addr, (word / 16) as u32),
+                (reg_off, 0),
+                (reg_data, guard::COMPLETE_TOKEN),
+            ] {
+                words.extend(backend::set_gpr(gpr(reg), value));
+            }
             words.push(
                 scalar::store_indirect_l1(
                     TransferWidth::Word,
@@ -767,15 +771,20 @@ pub fn region(plan: &Plan, buf: Buf) -> Result<Region16, AtomicError> {
     Region16::new(plan.addr(buf))
 }
 
+/// The GPR an atomic names as `reg`.
+fn gpr(reg: u32) -> Gpr {
+    Gpr::new(reg).expect("a thread has 64 GPRs")
+}
+
 /// The prologue that points `addr_reg` at `region`: a whole-GPR write, so no
 /// earlier value survives.
 pub fn point_at(addr_reg: u32, region: Region16) -> [Instruction; 2] {
-    backend::set_gpr(addr_reg, region.gpr_value()).expect("GPR checked by the caller's operand")
+    backend::set_gpr(gpr(addr_reg), region.gpr_value())
 }
 
 /// A `Before::EVERYTHING` wait on the Scalar Unit: C0.
 pub fn drain() -> Instruction {
-    backend::wait_for_scalar(Before::EVERYTHING).expect("named bits")
+    backend::wait_for_scalar(Before::EVERYTHING)
 }
 
 #[cfg(test)]
@@ -845,7 +854,7 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(mode, PollMode::L1Word as u32);
-        let reserved = backend::set_gpr(guard::RESERVED_GPRS[1], 1).unwrap();
+        let reserved = backend::set_gpr(gpr(guard::RESERVED_GPRS[1]), 1);
         assert!(GuardedProgram::new(2, &reserved, l1, done()).is_err());
         // The semaphore designs have no such reservation.
         assert!(GuardedProgram::new(2, &reserved, spec(), done()).is_ok());

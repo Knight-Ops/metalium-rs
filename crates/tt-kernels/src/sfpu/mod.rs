@@ -53,9 +53,9 @@ pub mod sort;
 pub mod topk;
 
 use tt_isa::frontend;
-use tt_isa::isa::generated::{defs, encode};
-use tt_isa::isa::Instruction;
-use tt_isa::sfpu::{self as enc, mad_mod1, mod0_fmt};
+use tt_isa::isa::generated::{defs, typed};
+use tt_isa::isa::{Bits, Instruction};
+use tt_isa::sfpu::{self as enc, mad_mod1, mod0_fmt, Destination};
 pub use tt_isa::sfpu::{ConfigLReg, LReg};
 
 /// Which probes of the shared SFPU programs are on, on this thread, as one number of 2 bits: the key of
@@ -64,7 +64,8 @@ pub(crate) fn program_probes() -> u32 {
     reduce::probes()
 }
 
-use crate::datapath::thread_entry;
+use crate::datapath::{thread_entry, CLEAR_DST_RWC};
+use crate::emit;
 
 pub use op_kind::SfpuOp;
 pub use scope::Scope;
@@ -93,10 +94,10 @@ pub enum Format {
 }
 
 impl Format {
-    fn mod0(self) -> u32 {
+    fn mod0(self) -> Bits<4> {
         match self {
-            Format::Fp32 => mod0_fmt::FP32,
-            Format::Int32 => mod0_fmt::INT32,
+            Format::Fp32 => Bits::of::<{ mod0_fmt::FP32 }>(),
+            Format::Int32 => Bits::of::<{ mod0_fmt::INT32 }>(),
         }
     }
 }
@@ -123,11 +124,11 @@ impl Cond {
     fn setcc(self) -> Instruction {
         // `SFPSETCC_MOD1_LREG_*`.
         let (vc, mod1) = match self {
-            Cond::Lt0(r) => (r, 0),
-            Cond::Ne0(r) => (r, 2),
-            Cond::Gte0(r) => (r, 4),
-            Cond::Eq0(r) => (r, 6),
-            Cond::Less(a, b) => return encode::sfpgt(a.index(), b.index(), 1).unwrap(),
+            Cond::Lt0(r) => (r, Bits::ZERO),
+            Cond::Ne0(r) => (r, Bits::of::<2>()),
+            Cond::Gte0(r) => (r, Bits::of::<4>()),
+            Cond::Eq0(r) => (r, Bits::of::<6>()),
+            Cond::Less(a, b) => return typed::sfpgt(a.operand(), b.operand(), Bits::ONE),
             // `SFPLE` holds where `VD <= VC`: `a` is `VD`, and a `VD` of 12 or
             // more is a template load (the interpreter refuses it).
             Cond::LessEq(a, b) => {
@@ -137,10 +138,10 @@ impl Cond {
                      is an SFPLOADMACRO template load; put a config LReg second (or compare \
                      with Less)"
                 );
-                return encode::sfple(b.index(), a.index(), 1).unwrap();
+                return typed::sfple(b.operand(), a.operand(), Bits::ONE);
             }
         };
-        encode::sfpsetcc(0, vc.index(), 0, mod1).unwrap()
+        typed::sfpsetcc(Bits::ZERO, vc.operand(), Bits::ZERO, mod1)
     }
 }
 
@@ -226,13 +227,17 @@ impl Program {
             scope,
         };
         // `SFPENCC_MOD1_EI | SFPENCC_MOD1_RI`, both immediate bits set.
-        p.push(encode::sfpencc(3, 0, 2 | 8).unwrap());
+        p.push(typed::sfpencc(
+            Bits::of::<3>(),
+            Bits::ZERO,
+            Bits::of::<{ 2 | 8 }>(),
+        ));
         // The thread's address modifier 0 steps nothing and its `Dst` row
         // counter is zero, so an `SFPLOAD`/`SFPSTORE` address is absolute --
         // whatever the kernel before left (a matmul steps the counter).
         p.ins
             .push(thread_entry(crate::datapath::addr_mod_entry(0).dst_incr, 0));
-        p.ins.push(clear_dst_rwc());
+        p.ins.push(CLEAR_DST_RWC);
         p
     }
 
@@ -285,7 +290,11 @@ impl Program {
     /// `x = max(x, floor)` in [`Program::min_max`]'s order, the constant kept (`SFPSWAP` writes no
     /// register past seven).
     pub fn at_least(&mut self, x: LReg, floor: ConfigLReg) {
-        self.push(encode::sfpswap(floor.lreg().index(), Self::dst(x), 9).unwrap());
+        self.push(typed::sfpswap(
+            floor.lreg().operand(),
+            Self::vd(x),
+            Bits::of::<9>(),
+        ));
     }
 
     /// An instruction the builder has no method for -- a measurement of a
@@ -295,25 +304,41 @@ impl Program {
         self.push(i);
     }
 
-    fn dst(d: LReg) -> u32 {
-        assert!(
-            d.writable(),
-            "LReg[{}] cannot be written: the hardware would drop it",
-            d.index()
-        );
-        d.index()
+    /// `d` as what an instruction writes.
+    fn dst(d: LReg) -> Destination {
+        d.destination().unwrap_or_else(|| {
+            panic!(
+                "LReg[{}] cannot be written: the hardware would drop it",
+                d.index()
+            )
+        })
+    }
+
+    /// The operand that names `d` as what an instruction writes.
+    fn vd(d: LReg) -> Bits<4> {
+        Self::dst(d).operand()
     }
 
     /// `d = Dst[at]` for this lane's datum: `at` is a `Dst` address, its high
     /// eight bits a four-row group and bit 1 the odd columns
     /// (`SFPLOAD.md`).
     pub fn load(&mut self, d: LReg, fmt: Format, at: u32) {
-        self.push(enc::load(Self::dst(d), fmt.mod0(), 0, at).unwrap());
+        self.load_stepping(d, fmt, at, Bits::ZERO);
     }
 
     /// `Dst[at] = s`, as [`Program::load`] addresses it.
     pub fn store(&mut self, s: LReg, fmt: Format, at: u32) {
-        self.push(enc::store(s.index(), fmt.mod0(), 0, at).unwrap());
+        self.store_stepping(s, fmt, at, Bits::ZERO);
+    }
+
+    /// [`Program::load`] that then steps the `Dst` row counter as address modifier `addr_mod` says.
+    pub(crate) fn load_stepping(&mut self, d: LReg, fmt: Format, at: u32, addr_mod: Bits<3>) {
+        self.push(Self::dst(d).load(fmt.mod0(), addr_mod, emit::dst_row(at)));
+    }
+
+    /// [`Program::store`] that then steps the `Dst` row counter as address modifier `addr_mod` says.
+    pub(crate) fn store_stepping(&mut self, s: LReg, fmt: Format, at: u32, addr_mod: Bits<3>) {
+        self.push(s.store(fmt.mod0(), addr_mod, emit::dst_row(at)));
     }
 
     /// `d = v` in every enabled lane: one `SFPLOADI` when `v`'s low 16 bits
@@ -324,11 +349,12 @@ impl Program {
 
     /// `d = bits` in every enabled lane.
     pub fn loadi_bits(&mut self, d: LReg, bits: u32) {
-        let vd = Self::dst(d);
+        let d = Self::dst(d);
         if bits & 0xffff == 0 {
-            self.push(enc::loadi(vd, enc::loadi_mode::FLOATB, bits >> 16).unwrap());
+            let floatb = Bits::of::<{ enc::loadi_mode::FLOATB }>();
+            self.push(d.loadi(floatb, Bits::low(bits >> 16)));
         } else {
-            for i in enc::load_f32(vd, bits).unwrap() {
+            for i in d.load_bits(bits) {
                 self.push(i);
             }
         }
@@ -336,48 +362,39 @@ impl Program {
 
     /// `d = a * b + c`, `fma_bh`'s rounding (`SFPMAD.md`).
     pub fn mad(&mut self, a: LReg, b: LReg, c: LReg, d: LReg) {
-        self.push(enc::mad(a.index(), b.index(), c.index(), Self::dst(d), 0).unwrap());
+        self.push(Self::dst(d).mad(a, b, c, Bits::ZERO));
     }
 
     /// `d = a * b`, keeping the sign of a zero product (`-0` addend, numerics
     /// row C).
     pub fn mul(&mut self, a: LReg, b: LReg, d: LReg) {
-        self.push(enc::mul(a.index(), b.index(), Self::dst(d)).unwrap());
+        self.push(Self::dst(d).mul(a, b));
     }
 
     /// `d = a + b`.
     pub fn add(&mut self, a: LReg, b: LReg, d: LReg) {
-        self.push(enc::add(a.index(), b.index(), Self::dst(d)).unwrap());
+        self.push(Self::dst(d).add(a, b));
     }
 
     /// `d = a - b`.
     pub fn sub(&mut self, a: LReg, b: LReg, d: LReg) {
-        self.push(enc::sub(a.index(), b.index(), Self::dst(d)).unwrap());
+        self.push(Self::dst(d).sub(a, b));
     }
 
     /// `d = -(a * b) + c`.
     pub fn nmad(&mut self, a: LReg, b: LReg, c: LReg, d: LReg) {
-        self.push(
-            enc::mad(
-                a.index(),
-                b.index(),
-                c.index(),
-                Self::dst(d),
-                mad_mod1::NEGATE_VA,
-            )
-            .unwrap(),
-        );
+        self.push(Self::dst(d).mad(a, b, c, Bits::of::<{ mad_mod1::NEGATE_VA }>()));
     }
 
     /// `d = s`.
     pub fn mov(&mut self, s: LReg, d: LReg) {
-        self.push(encode::sfpmov(s.index(), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpmov(s.operand(), Self::vd(d), Bits::ZERO));
     }
 
     /// Read and advance the hardware's per-lane PRNG. Its state is inherited
     /// from prior programs; this does not provide seedable application RNG.
     pub fn read_prng(&mut self, d: LReg) {
-        self.push(encode::sfpmov(9, Self::dst(d), 8).unwrap());
+        self.push(typed::sfpmov(Bits::of::<9>(), Self::vd(d), Bits::of::<8>()));
     }
 
     /// Explicit hardware precision reduction, including the documented NaN,
@@ -390,31 +407,37 @@ impl Program {
         rounding: tt_isa::numerics::stochastic::Rounding,
     ) {
         self.push(
-            encode::Sfpstochrnd::ZERO
-                .rounding_mode(rounding as u32)
-                .vc(s.index())
-                .vd(Self::dst(d))
-                .mod1(precision as u32)
-                .encode()
-                .unwrap(),
+            typed::Sfpstochrnd {
+                rounding_mode: Bits::low(rounding as u32),
+                vc: s.operand(),
+                vd: Self::vd(d),
+                mod1: Bits::low(precision as u32),
+                ..typed::Sfpstochrnd::ZERO
+            }
+            .encode(),
         );
     }
 
     /// `d = s` with its sign bit flipped: FP32 negation, NaNs included.
     pub fn neg(&mut self, s: LReg, d: LReg) {
         // `SFPMOV_MOD1_NEGATE`.
-        self.push(encode::sfpmov(s.index(), Self::dst(d), 1).unwrap());
+        self.push(typed::sfpmov(s.operand(), Self::vd(d), Bits::ONE));
     }
 
     /// `d = |s|` as FP32: the sign cleared, except that a negative NaN stays
     /// one (`SFPABS.md`, `SFPABS_MOD1_FLOAT`).
     pub fn abs(&mut self, s: LReg, d: LReg) {
-        self.push(encode::sfpabs(s.index(), Self::dst(d), 1).unwrap());
+        self.push(typed::sfpabs(s.operand(), Self::vd(d), Bits::ONE));
     }
 
     /// `d = s` with sign bit `negative` (`SFPSETSGN_MOD1_ARG_IMM`).
     pub fn set_sign(&mut self, s: LReg, negative: bool, d: LReg) {
-        self.push(encode::sfpsetsgn(u32::from(negative), s.index(), Self::dst(d), 1).unwrap());
+        self.push(typed::sfpsetsgn(
+            Bits::flag(negative),
+            s.operand(),
+            Self::vd(d),
+            Bits::ONE,
+        ));
     }
 
     /// `d = s` with the sign bit of `sign` (`SFPSETSGN` taking it from `VD`,
@@ -425,19 +448,34 @@ impl Program {
         if sign != d {
             self.mov(sign, d);
         }
-        self.push(encode::sfpsetsgn(0, s.index(), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpsetsgn(
+            Bits::ZERO,
+            s.operand(),
+            Self::vd(d),
+            Bits::ZERO,
+        ));
     }
 
     /// `d = c + d` as 32-bit two's-complement integers (`SFPIADD`), the lane
     /// flags left alone.
     pub fn iadd(&mut self, c: LReg, d: LReg) {
         // `SFPIADD_MOD1_ARG_LREG_DST | SFPIADD_MOD1_CC_NONE`.
-        self.push(encode::sfpiadd(0, c.index(), Self::dst(d), 4).unwrap());
+        self.push(typed::sfpiadd(
+            Bits::ZERO,
+            c.operand(),
+            Self::vd(d),
+            Bits::of::<4>(),
+        ));
     }
 
     /// `d = c - d` as two's-complement integers (`SFPIADD_MOD1_ARG_2SCOMP_LREG_DST`).
     pub fn isub_from(&mut self, c: LReg, d: LReg) {
-        self.push(encode::sfpiadd(0, c.index(), Self::dst(d), 2 | 4).unwrap());
+        self.push(typed::sfpiadd(
+            Bits::ZERO,
+            c.operand(),
+            Self::vd(d),
+            Bits::of::<{ 2 | 4 }>(),
+        ));
     }
 
     /// `d = c + imm`, `imm` a signed twelve-bit integer (`SFPIADD_MOD1_ARG_IMM`).
@@ -446,44 +484,71 @@ impl Program {
             (-2048..2048).contains(&imm),
             "{imm} is not a twelve-bit immediate"
         );
-        self.push(encode::sfpiadd(imm as u32 & 0xfff, c.index(), Self::dst(d), 1 | 4).unwrap());
+        self.push(typed::sfpiadd(
+            Bits::low(imm as u32),
+            c.operand(),
+            Self::vd(d),
+            Bits::of::<{ 1 | 4 }>(),
+        ));
     }
 
     /// `d = s << amount` (`SFPSHFT` with an immediate, the value from `VC`).
     pub fn shl(&mut self, s: LReg, amount: u32, d: LReg) {
         assert!(amount < 32);
         // `SFPSHFT_MOD1_ARG_IMM | SFPSHFT_MOD1_ARG_IMM_USE_VC`.
-        self.push(encode::sfpshft(amount, s.index(), Self::dst(d), 1 | 4).unwrap());
+        self.push(typed::sfpshft(
+            Bits::low(amount),
+            s.operand(),
+            Self::vd(d),
+            Bits::of::<{ 1 | 4 }>(),
+        ));
     }
 
     /// `d = d >> amount`, logical (`SFPSHFT` by `-amount`), `neg_amount` a
     /// register holding `-amount`.
     pub fn shr_by(&mut self, neg_amount: LReg, d: LReg) {
-        self.push(encode::sfpshft(0, neg_amount.index(), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpshft(
+            Bits::ZERO,
+            neg_amount.operand(),
+            Self::vd(d),
+            Bits::ZERO,
+        ));
     }
 
     /// `d = d << amount`, `amount` a register holding `0..32` (the same
     /// `SFPSHFT` as [`Program::shr_by`]: the register's sign picks the
     /// direction).
     pub fn shl_by(&mut self, amount: LReg, d: LReg) {
-        self.push(encode::sfpshft(0, amount.index(), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpshft(
+            Bits::ZERO,
+            amount.operand(),
+            Self::vd(d),
+            Bits::ZERO,
+        ));
     }
 
     /// `d` = the exponent field of `s` as a two's-complement integer, minus
     /// 127 if `debias` (`SFPEXEXP`).
     pub fn exponent(&mut self, s: LReg, debias: bool, d: LReg) {
-        self.push(encode::sfpexexp(s.index(), Self::dst(d), u32::from(!debias)).unwrap());
+        // `SFPEXEXP_MOD1_NODEBIAS`.
+        let mod1 = if debias { Bits::ZERO } else { Bits::ONE };
+        self.push(typed::sfpexexp(s.operand(), Self::vd(d), mod1));
     }
 
     /// `d` = `s`'s mantissa bits with the hidden bit, `1 << 23` (`SFPEXMAN`).
     pub fn mantissa(&mut self, s: LReg, d: LReg) {
-        self.push(encode::sfpexman(s.index(), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpexman(s.operand(), Self::vd(d), Bits::ZERO));
     }
 
     /// `d = s` with its exponent field set to `exp` (`SFPSETEXP`, immediate).
     pub fn set_exponent(&mut self, s: LReg, exp: u32, d: LReg) {
         assert!(exp < 256);
-        self.push(encode::sfpsetexp(exp, s.index(), Self::dst(d), 1).unwrap());
+        self.push(typed::sfpsetexp(
+            Bits::low(exp),
+            s.operand(),
+            Self::vd(d),
+            Bits::ONE,
+        ));
     }
 
     /// `d = s * 2^k` by adding `k` to the exponent field, an infinity or NaN
@@ -496,17 +561,32 @@ impl Program {
             k < 128,
             "SFPDIVP2 by {k}: ttsim refuses an immediate from 128 (row 66)"
         );
-        self.push(encode::sfpdivp2(k, s.index(), Self::dst(d), 1).unwrap());
+        self.push(typed::sfpdivp2(
+            Bits::low(k),
+            s.operand(),
+            Self::vd(d),
+            Bits::ONE,
+        ));
     }
 
     /// `d = a & b`, bitwise (`SFPAND` with `SFPAND_MOD1_USE_VB`).
     pub fn and(&mut self, a: LReg, b: LReg, d: LReg) {
-        self.push(encode::sfpand(b.index(), a.index(), Self::dst(d), 1).unwrap());
+        self.push(typed::sfpand(
+            b.operand(),
+            a.operand(),
+            Self::vd(d),
+            Bits::ONE,
+        ));
     }
 
     /// `d = a | b`, bitwise (`SFPOR` with `SFPOR_MOD1_USE_VB`).
     pub fn or(&mut self, a: LReg, b: LReg, d: LReg) {
-        self.push(encode::sfpor(b.index(), a.index(), Self::dst(d), 1).unwrap());
+        self.push(typed::sfpor(
+            b.operand(),
+            a.operand(),
+            Self::vd(d),
+            Bits::ONE,
+        ));
     }
 
     /// `d[lane] = s[lane - 1]` within each group of eight lanes -- one row of
@@ -514,7 +594,12 @@ impl Program {
     /// (`SFPSHFT2_MOD1_SUBVEC_SHFLROR1`). Eight of them are the identity, so
     /// combining after each of seven reduces a row of eight into every lane.
     pub fn rotate_row(&mut self, s: LReg, d: LReg) {
-        self.push(encode::sfpshft2(0, s.index(), Self::dst(d), 3).unwrap());
+        self.push(typed::sfpshft2(
+            Bits::ZERO,
+            s.operand(),
+            Self::vd(d),
+            Bits::of::<3>(),
+        ));
     }
 
     /// `Dst`'s tile at `at` with its column `col` (`0..32`) in every column, as raw bits, in the row groups this
@@ -561,7 +646,7 @@ impl Program {
     /// lane row `j` of `L[i]` swaps with lane row `i` of `L[j]` (`SFPTRANSP`).
     /// So row `i` of a four-row group held in `L0` ends in row 0 of `L[i]`.
     pub fn transpose4(&mut self) {
-        self.push(encode::sfptransp(0).unwrap());
+        self.push(typed::sfptransp(Bits::ZERO));
     }
 
     /// `lo, hi = min(lo, hi), max(lo, hi)` lanewise, in the sign-magnitude
@@ -570,59 +655,74 @@ impl Program {
     /// are swapped where negative, which leaves the same bits.
     pub fn min_max(&mut self, lo: LReg, hi: LReg) {
         assert!(lo != hi);
-        self.push(encode::sfpswap(hi.index(), Self::dst(lo), 1).unwrap());
+        self.push(typed::sfpswap(hi.operand(), Self::vd(lo), Bits::ONE));
+    }
+
+    /// `d = -1` in the lanes where `d > c` in the order of [`Cond::Less`], zero in the others
+    /// (`SFPGT_MOD1_SET_VD`).
+    pub(crate) fn mark_above(&mut self, c: LReg, d: LReg) {
+        self.push(typed::sfpgt(c.operand(), Self::vd(d), Bits::of::<8>()));
+    }
+
+    /// The lanes of `a` and `b` exchanged, whatever they hold (`SFPSWAP_MOD1_SWAP`).
+    pub(crate) fn swap(&mut self, a: LReg, b: LReg) {
+        self.push(typed::sfpswap(b.operand(), Self::vd(a), Bits::ZERO));
     }
 
     /// `d = d * imm`, `imm` a BF16 constant, by `SFPMAD`'s arithmetic with a
     /// `+0` addend (`SFPMULI`) -- so a `-0` product comes out `+0`; use
     /// [`Program::mul`] where that sign matters.
     pub fn muli(&mut self, imm: f32, d: LReg) {
-        self.push(encode::sfpmuli(bf16(imm), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpmuli(bf16(imm), Self::vd(d), Bits::ZERO));
     }
 
     /// `d = d + imm`, `imm` a BF16 constant (`SFPADDI`).
     pub fn addi(&mut self, imm: f32, d: LReg) {
-        self.push(encode::sfpaddi(bf16(imm), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpaddi(bf16(imm), Self::vd(d), Bits::ZERO));
     }
 
     /// `d = d ^ c`, bitwise (`SFPXOR`, which takes `VD` as its other operand).
     pub fn xor(&mut self, c: LReg, d: LReg) {
-        self.push(encode::sfpxor(c.index(), Self::dst(d)).unwrap());
+        self.push(typed::sfpxor(c.operand(), Self::vd(d)));
     }
 
     /// `d = !s`, bitwise (`SFPNOT`).
     pub fn not(&mut self, s: LReg, d: LReg) {
-        self.push(encode::sfpnot(s.index(), Self::dst(d)).unwrap());
+        self.push(typed::sfpnot(s.operand(), Self::vd(d)));
     }
 
     /// `d` = the leading zeros of `s`'s 32 bits, 32 for zero; of its low 31
     /// if `ignore_sign` (`SFPLZ`, flags untouched).
     pub fn leading_zeros(&mut self, s: LReg, ignore_sign: bool, d: LReg) {
-        let mod1 = if ignore_sign { 4 } else { 0 };
-        self.push(encode::sfplz(s.index(), Self::dst(d), mod1).unwrap());
+        let mod1 = if ignore_sign {
+            Bits::of::<4>()
+        } else {
+            Bits::ZERO
+        };
+        self.push(typed::sfplz(s.operand(), Self::vd(d), mod1));
     }
 
     /// `d` = the low 23 bits of the product of `a`'s and `b`'s low 23 bits (`SFPMUL24`, Blackhole only).
     pub fn mul24_low(&mut self, a: LReg, b: LReg, d: LReg) {
-        self.mul24(a, b, 0, d);
+        self.mul24(a, b, Bits::ZERO, d);
     }
 
     /// `d` = the 23 bits above [`Program::mul24_low`]'s.
     pub fn mul24_high(&mut self, a: LReg, b: LReg, d: LReg) {
-        self.mul24(a, b, 1, d);
+        self.mul24(a, b, Bits::ONE, d);
     }
 
     /// `VC` is always the zero constant: any other value adds the page's
     /// `NonContractualBehavior` shift-add, so it is not offered.
-    fn mul24(&mut self, a: LReg, b: LReg, mod1: u32, d: LReg) {
-        let i = encode::Sfpmul24::ZERO
-            .va(a.index())
-            .vb(b.index())
-            .vc(LReg::ZERO.index())
-            .vd(Self::dst(d))
-            .mod1(mod1)
-            .encode()
-            .unwrap();
+    fn mul24(&mut self, a: LReg, b: LReg, mod1: Bits<4>, d: LReg) {
+        let i = typed::Sfpmul24 {
+            va: a.operand(),
+            vb: b.operand(),
+            vc: LReg::ZERO.operand(),
+            vd: Self::vd(d),
+            mod1,
+        }
+        .encode();
         self.push(i);
     }
 
@@ -630,7 +730,7 @@ impl Program {
     /// even (`SFPCAST_MOD1_SM32_TO_FP32_RNE`). A two's-complement integer
     /// needs its magnitude and sign separated first.
     pub fn sm32_to_float(&mut self, s: LReg, d: LReg) {
-        self.push(encode::sfpcast(s.index(), Self::dst(d), 0).unwrap());
+        self.push(typed::sfpcast(s.operand(), Self::vd(d), Bits::ZERO));
     }
 
     /// `c = bits` in every lane, for the rest of the program: the F2 prologue
@@ -647,7 +747,7 @@ impl Program {
             "SFPCONFIG inside a scope sees lanes 0..8's flags only"
         );
         self.loadi_bits(LReg::L0, bits);
-        self.push(encode::sfpconfig(0, c.lreg().index(), 0).unwrap());
+        self.push(typed::sfpconfig(Bits::ZERO, c.lreg().operand(), Bits::ZERO));
     }
 
     /// `d = Lut8(c >> 8) * |L3| + Lut8(c)`, `c` being `L0` where `|L3| < 1`,
@@ -655,8 +755,12 @@ impl Program {
     /// [`tt_isa::numerics::sfpu::lut8_to_fp32`] codes; `L3`'s sign kept if
     /// `retain_sign` (`SFPLUT`). The four registers are implied operands.
     pub fn lut(&mut self, retain_sign: bool, d: LReg) {
-        let mod0 = if retain_sign { 4 } else { 0 };
-        self.push(encode::sfplut(Self::dst(d), mod0).unwrap());
+        let mod0 = if retain_sign {
+            Bits::of::<4>()
+        } else {
+            Bits::ZERO
+        };
+        self.push(typed::sfplut(Self::vd(d), mod0));
     }
 
     /// `d = a * |L3| + c` with `(a, c)` from the table for `|L3|`'s range
@@ -673,7 +777,7 @@ impl Program {
     /// written.
     pub fn lut_fp32(&mut self, table: LutTable, retain_sign: bool, d: LReg) {
         use tt_isa::numerics::sfpu::lutfp32_mod1 as m;
-        let vd = Self::dst(d);
+        let vd = Self::vd(d);
         let mut mod1 = match table {
             LutTable::Fp32 => m::FP32_3ENTRY_TABLE,
             LutTable::Fp16Six { to_four } => {
@@ -684,22 +788,27 @@ impl Program {
                 }
             }
             LutTable::Fp16Three => {
-                self.push(enc::loadi(7, enc::loadi_mode::USHORT, vd).unwrap());
+                let ushort = Bits::of::<{ enc::loadi_mode::USHORT }>();
+                self.push(Self::dst(LReg::L7).loadi(ushort, Bits::low(d.index())));
                 m::FP16_3ENTRY_TABLE
             }
         };
         if retain_sign {
             mod1 |= m::SGN_RETAIN;
         }
-        self.push(encode::sfplutfp32(mod1 & m::INDIRECT_VD, vd, mod1).unwrap());
+        self.push(typed::sfplutfp32(
+            Bits::low(mod1 & m::INDIRECT_VD),
+            vd,
+            Bits::low(mod1),
+        ));
     }
 
     /// `d = ApproxRecip(|x|)` with `x`'s sign (`SFPARECIP`, Blackhole only):
     /// within 0.56% of `1/x` for `2^-126 <= |x| < 2^126`, infinite below and
     /// zero above.
     pub fn approx_recip(&mut self, x: LReg, d: LReg) {
-        let mod1 = tt_isa::numerics::sfpu::arecip_mod1::RECIP;
-        self.push(encode::sfparecip(0, x.index(), Self::dst(d), mod1).unwrap());
+        let mod1 = Bits::of::<{ tt_isa::numerics::sfpu::arecip_mod1::RECIP }>();
+        self.push(typed::sfparecip(Bits::ZERO, x.operand(), Self::vd(d), mod1));
     }
 
     /// `d = 1/x`, within one ulp of the correctly rounded reciprocal for
@@ -788,13 +897,13 @@ impl Program {
             self.depth < FLAG_STACK,
             "conditional execution nested deeper than the {FLAG_STACK}-entry flag stack"
         );
-        self.push(encode::sfppushc(0, 0).unwrap());
+        self.push(typed::sfppushc(Bits::ZERO, Bits::ZERO));
         self.depth += 1;
     }
 
     fn pop_flags(&mut self) {
         assert!(self.depth > 0, "a flag-stack pop with nothing pushed");
-        self.push(encode::sfppopc(0, 0).unwrap());
+        self.push(typed::sfppopc(Bits::ZERO, Bits::ZERO));
         self.depth -= 1;
     }
 
@@ -820,7 +929,7 @@ impl Program {
         self.push_flags();
         self.push(cond.setcc());
         then(self);
-        self.push(encode::sfpcompc(0).unwrap());
+        self.push(typed::sfpcompc(Bits::ZERO));
         otherwise(self);
         self.pop_flags();
     }
@@ -916,10 +1025,10 @@ impl Program {
         let stepping = crate::datapath::addr_mod_entry(ROW_LOOP_ADDR_MOD as usize);
         self.ins.push(thread_entry(row.dst_incr, 0));
         self.ins.push(thread_entry(stepping.dst_incr, step));
-        self.ins.push(clear_dst_rwc());
+        self.ins.push(CLEAR_DST_RWC);
         if fits {
             frontend::record(0, &ins, true, &mut self.ins).expect("fits, and a body has no REPLAY");
-            let r = frontend::replay(0, ins.len()).unwrap();
+            let r = frontend::replay(0, ins.len()).expect("a body that fits can be replayed");
             for _ in 1..iterations {
                 self.ins.push(r);
             }
@@ -936,7 +1045,7 @@ impl Program {
             self.ins.extend_from_slice(&ins);
             self.loops.push(LoopForm::Repeated { body: ins.len() });
         }
-        self.ins.push(clear_dst_rwc());
+        self.ins.push(CLEAR_DST_RWC);
         self.after_mad = ins.last().is_some_and(is_mad_unit);
     }
 
@@ -977,10 +1086,10 @@ pub enum LutTable {
 }
 
 /// The BF16 immediate of an `f32` that is one, or a panic while building.
-fn bf16(v: f32) -> u32 {
+fn bf16(v: f32) -> Bits<16> {
     let b = v.to_bits();
     assert_eq!(b & 0xffff, 0, "{v} is not a BF16 value");
-    b >> 16
+    Bits::low(b >> 16)
 }
 
 fn is_mad_unit(i: &Instruction) -> bool {
@@ -997,14 +1106,10 @@ fn is_mad_unit(i: &Instruction) -> bool {
     )
 }
 
-/// `SETRWC` clearing the issuing thread's `Dst` row counter and nothing else.
-fn clear_dst_rwc() -> Instruction {
-    encode::Setrwc::ZERO.dst(1).encode().unwrap()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tt_isa::isa::generated::encode;
 
     fn mnemonics(p: &[Instruction]) -> Vec<&'static str> {
         p.iter().map(|i| i.def().mnemonic()).collect()

@@ -317,7 +317,7 @@ pub fn increment_and_get(
 /// The C0 wait that must separate an asynchronous Scalar Unit atomic from
 /// whatever reads its GPR result or hands its memory write to another agent.
 pub fn consume() -> Instruction {
-    backend::wait_for_scalar(Before::EVERYTHING).expect("named bits")
+    backend::wait_for_scalar(Before::EVERYTHING)
 }
 
 /// A pointer FIFO's geometry, for `ATINCGETPTR`.

@@ -1,6 +1,5 @@
 //! The sorting network: its schedule of passes, and each kernel's program.
 
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 
 use crate::tensor::Elem;
@@ -126,11 +125,6 @@ pub(super) fn row(tile: usize, s: usize) -> u32 {
     TILE_ROWS * tile as u32 + 2 * s as u32
 }
 
-/// Unconditionally exchange two registers' lanes (`SFPSWAP_MOD1_SWAP`).
-fn swap(p: &mut Program, a: LReg, b: LReg) {
-    p.raw(encode::sfpswap(b.index(), a.index(), 0).unwrap());
-}
-
 /// Where a compare-exchange's four vectors are in `Dst`.
 struct Wires {
     ka: u32,
@@ -165,14 +159,14 @@ fn exchange(p: &mut Program, spec: &Spec, w: &Wires, ascending: bool, tie_break:
         // Equal keys: order by index, indices only.
         p.if_(Cond::LessEq(KA, KB), |p| {
             p.if_(Cond::LessEq(KB, KA), |p| {
-                p.if_(Cond::Less(fi, si), |p| swap(p, IA, IB));
+                p.if_(Cond::Less(fi, si), |p| p.swap(IA, IB));
             });
         });
     }
     p.if_(before(fk, sk), |p| {
-        swap(p, KA, KB);
+        p.swap(KA, KB);
         if spec.indices {
-            swap(p, IA, IB);
+            p.swap(IA, IB);
         }
     });
     p.store(KA, Format::Int32, w.ka);

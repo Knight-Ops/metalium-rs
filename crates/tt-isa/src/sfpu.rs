@@ -12,11 +12,15 @@
 //! does not offer the parameter. Every refusal here can cite a page; nothing here
 //! is a guess about the encoding, and nothing in the generated layer is a guess
 //! about the hardware.
+//!
+//! Where a program has its registers as [`LReg`]s, [`LReg::destination`] settles once what may be
+//! written, and [`Destination`]'s methods have nothing left to refuse.
 
 pub mod load_macro;
 
 use crate::isa;
-use crate::isa::generated::encode;
+use crate::isa::generated::{encode, typed};
+use crate::isa::Bits;
 use crate::tensix;
 
 pub use crate::isa::Instruction;
@@ -121,59 +125,166 @@ pub const LREG_ONE: u32 = 10;
 /// `LReg[0..8]` is silently dropped by the hardware, which is why the type
 /// keeps the two apart rather than leaving it to a comment.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct LReg(u8);
+pub struct LReg(Bits<4>);
 
 impl LReg {
-    pub const L0: LReg = LReg(0);
-    pub const L1: LReg = LReg(1);
-    pub const L2: LReg = LReg(2);
-    pub const L3: LReg = LReg(3);
-    pub const L4: LReg = LReg(4);
-    pub const L5: LReg = LReg(5);
-    pub const L6: LReg = LReg(6);
-    pub const L7: LReg = LReg(7);
+    pub const L0: LReg = LReg(Bits::of::<0>());
+    pub const L1: LReg = LReg(Bits::of::<1>());
+    pub const L2: LReg = LReg(Bits::of::<2>());
+    pub const L3: LReg = LReg(Bits::of::<3>());
+    pub const L4: LReg = LReg(Bits::of::<4>());
+    pub const L5: LReg = LReg(Bits::of::<5>());
+    pub const L6: LReg = LReg(Bits::of::<6>());
+    pub const L7: LReg = LReg(Bits::of::<7>());
     /// Read-only: `0.8373` in every lane.
-    pub const C0_8373: LReg = LReg(8);
+    pub const C0_8373: LReg = LReg(Bits::of::<8>());
     /// Read-only: zero in every lane, the same bits for every type.
-    pub const ZERO: LReg = LReg(LREG_ZERO as u8);
+    pub const ZERO: LReg = LReg(Bits::of::<LREG_ZERO>());
     /// Read-only: `1.0` in every lane.
-    pub const ONE: LReg = LReg(LREG_ONE as u8);
+    pub const ONE: LReg = LReg(Bits::of::<LREG_ONE>());
     /// Read-only: lane `i` holds the integer `2 * i`.
-    pub const LANE_X2: LReg = LReg(15);
+    pub const LANE_X2: LReg = LReg(Bits::of::<15>());
 
     /// General-purpose register `i`, if `i < 8`.
     pub const fn general(i: u32) -> Option<LReg> {
-        if i <= MAX_WRITABLE_LREG {
-            Some(LReg(i as u8))
+        match Bits::new(i) {
+            Some(index) if i <= MAX_WRITABLE_LREG => Some(LReg(index)),
+            _ => None,
+        }
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0.get()
+    }
+
+    /// The operand that names it.
+    pub const fn operand(self) -> Bits<4> {
+        self.0
+    }
+
+    /// Can an instruction write it? Only `LReg[0..8]`.
+    pub const fn writable(self) -> bool {
+        self.index() <= MAX_WRITABLE_LREG
+    }
+
+    /// It as what an instruction writes, if one can.
+    pub const fn destination(self) -> Option<Destination> {
+        if self.writable() {
+            Some(Destination(self))
         } else {
             None
         }
     }
 
-    pub const fn index(self) -> u32 {
-        self.0 as u32
+    /// `SFPSTORE` of it, as [`store`] says.
+    pub const fn store(self, format: Bits<4>, addr_mod: Bits<3>, addr: Bits<10>) -> Instruction {
+        typed::sfpstore(self.0, format, addr_mod, addr)
+    }
+}
+
+/// An `LReg` that an instruction may write, one of `LReg[0..8]` ([`LReg::destination`]): what
+/// [`loadi`], [`load`], [`mad`] and the forms of it encode, of operands that all fit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Destination(LReg);
+
+impl Destination {
+    /// `LReg[0]` to `LReg[7]`.
+    pub const ALL: [Destination; 8] = [
+        Destination(LReg::L0),
+        Destination(LReg::L1),
+        Destination(LReg::L2),
+        Destination(LReg::L3),
+        Destination(LReg::L4),
+        Destination(LReg::L5),
+        Destination(LReg::L6),
+        Destination(LReg::L7),
+    ];
+
+    /// The operand that names it.
+    pub const fn operand(self) -> Bits<4> {
+        self.0.operand()
     }
 
-    /// Can an instruction write it? Only `LReg[0..8]`.
-    pub const fn writable(self) -> bool {
-        self.0 as u32 <= MAX_WRITABLE_LREG
+    /// `SFPLOADI`: `imm16` as `mode` ([`loadi_mode`]) says, in every lane.
+    pub const fn loadi(self, mode: Bits<4>, imm16: Bits<16>) -> Instruction {
+        typed::sfploadi(self.operand(), mode, imm16)
+    }
+
+    /// The 32 bits `bits` in every lane, as [`load_f32`] says.
+    pub const fn load_bits(self, bits: u32) -> [Instruction; 2] {
+        [
+            self.loadi(Bits::of::<{ loadi_mode::UPPER }>(), Bits::low(bits >> 16)),
+            self.loadi(Bits::of::<{ loadi_mode::LOWER }>(), Bits::low(bits)),
+        ]
+    }
+
+    /// `SFPLOAD` into it, as [`load`] says.
+    pub const fn load(self, format: Bits<4>, addr_mod: Bits<3>, addr: Bits<10>) -> Instruction {
+        typed::sfpload(self.operand(), format, addr_mod, addr)
+    }
+
+    /// `±(va * vb) ± vc`, `mod1` of [`mad_mod1`].
+    pub const fn mad(self, va: LReg, vb: LReg, vc: LReg, mod1: Bits<4>) -> Instruction {
+        let vd = self.operand();
+        let (va, vb) = (va.operand(), vb.operand());
+        // `SFPMUL.md` calls opcode 0x86 the preferred spelling when VC is the
+        // constant-zero register, and the two are documented as the same instruction
+        // to the hardware -- so the choice is presentational, with one practical
+        // constraint: ttsim implements 0x86 only for `Mod1 <= 1`, while its 0x84
+        // handler accepts `Mod1 <= 3`. Since the recommended negative-zero form needs
+        // NEGATE_VC, a modified multiply has to be spelled SFPMAD to run on the
+        // simulator at all. See docs/learnings/ttsim-divergence.md entry 17.
+        if vc.index() == LREG_ZERO && mod1.get() == 0 {
+            typed::Sfpmul {
+                va,
+                vb,
+                vc: vc.operand(),
+                vd,
+                mod1,
+            }
+            .encode()
+        } else {
+            typed::Sfpmad {
+                va,
+                vb,
+                vc: vc.operand(),
+                vd,
+                mod1,
+            }
+            .encode()
+        }
+    }
+
+    /// `va * vb`, a zero product's sign kept ([`mul`]).
+    pub const fn mul(self, va: LReg, vb: LReg) -> Instruction {
+        self.mad(va, vb, LReg::ZERO, Bits::of::<{ mad_mod1::NEGATE_VC }>())
+    }
+
+    /// `vb + vc` ([`add`]).
+    pub const fn add(self, vb: LReg, vc: LReg) -> Instruction {
+        self.mad(LReg::ONE, vb, vc, Bits::ZERO)
+    }
+
+    /// `vb - vc` ([`sub`]).
+    pub const fn sub(self, vb: LReg, vc: LReg) -> Instruction {
+        self.mad(LReg::ONE, vb, vc, Bits::of::<{ mad_mod1::NEGATE_VC }>())
     }
 }
 
 /// `LReg[11..15]`: readable like any other, written only by `SFPCONFIG` from
 /// `LReg[0]` (`SFPCONFIG.md`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ConfigLReg(u8);
+pub struct ConfigLReg(LReg);
 
 impl ConfigLReg {
-    pub const L11: ConfigLReg = ConfigLReg(11);
-    pub const L12: ConfigLReg = ConfigLReg(12);
-    pub const L13: ConfigLReg = ConfigLReg(13);
-    pub const L14: ConfigLReg = ConfigLReg(14);
+    pub const L11: ConfigLReg = ConfigLReg(LReg(Bits::of::<11>()));
+    pub const L12: ConfigLReg = ConfigLReg(LReg(Bits::of::<12>()));
+    pub const L13: ConfigLReg = ConfigLReg(LReg(Bits::of::<13>()));
+    pub const L14: ConfigLReg = ConfigLReg(LReg(Bits::of::<14>()));
 
     /// The register, to read.
     pub const fn lreg(self) -> LReg {
-        LReg(self.0)
+        self.0
     }
 }
 
@@ -213,6 +324,32 @@ impl core::fmt::Display for EncodeError {
 }
 
 impl core::error::Error for EncodeError {}
+
+/// The operand, or what refused it as the caller's error.
+macro_rules! accepted {
+    ($operand:expr) => {
+        match $operand {
+            Ok(operand) => operand,
+            Err(e) => return Err(e),
+        }
+    };
+}
+
+/// Register `index`, to read.
+const fn readable(index: u32) -> Result<LReg, EncodeError> {
+    match Bits::new(index) {
+        Some(register) => Ok(LReg(register)),
+        None => Err(EncodeError::BadRegister { index }),
+    }
+}
+
+/// Register `vd`, to write.
+const fn destination(vd: u32) -> Result<Destination, EncodeError> {
+    match LReg::general(vd) {
+        Some(register) => Ok(Destination(register)),
+        None => Err(EncodeError::UnwritableDestination { vd }),
+    }
+}
 
 const fn check_reg(index: u32) -> Result<(), EncodeError> {
     if index < 16 {
@@ -310,55 +447,18 @@ pub const fn mad(
     vd: u32,
     mod1: u32,
 ) -> Result<Instruction, EncodeError> {
-    if let Err(e) = check_reg(va) {
-        return Err(e);
-    }
-    if let Err(e) = check_reg(vb) {
-        return Err(e);
-    }
-    if let Err(e) = check_reg(vc) {
-        return Err(e);
-    }
-    if vd > MAX_WRITABLE_LREG {
-        return Err(EncodeError::UnwritableDestination { vd });
-    }
-    // `SFPMUL.md` calls opcode 0x86 the preferred spelling when VC is the
-    // constant-zero register, and the two are documented as the same instruction
-    // to the hardware -- so the choice is presentational, with one practical
-    // constraint: ttsim implements 0x86 only for `Mod1 <= 1`, while its 0x84
-    // handler accepts `Mod1 <= 3`. Since the recommended negative-zero form needs
-    // NEGATE_VC, a modified multiply has to be spelled SFPMAD to run on the
-    // simulator at all. See docs/learnings/ttsim-divergence.md entry 17.
-    let encoded = if vc == LREG_ZERO && mod1 == 0 {
-        encode::Sfpmul::ZERO
-            .va(va)
-            .vb(vb)
-            .vc(vc)
-            .vd(vd)
-            .mod1(mod1)
-            .encode()
-    } else {
-        encode::Sfpmad::ZERO
-            .va(va)
-            .vb(vb)
-            .vc(vc)
-            .vd(vd)
-            .mod1(mod1)
-            .encode()
-    };
-    match encoded {
-        Ok(i) => Ok(i),
+    let (va, vb) = (accepted!(readable(va)), accepted!(readable(vb)));
+    let vc = accepted!(readable(vc));
+    let vd = accepted!(destination(vd));
+    match encode::Sfpmad::ZERO.mod1(mod1).checked() {
+        Ok(typed::Sfpmad { mod1, .. }) => Ok(vd.mad(va, vb, vc, mod1)),
         Err(e) => Err(EncodeError::Field(e)),
     }
 }
 
 /// `SFPNOP`: occupy a Vector Unit sub-unit for one cycle.
 pub const fn nop() -> Instruction {
-    match encode::sfpnop() {
-        Ok(i) => i,
-        // No operands, so nothing can fail to fit.
-        Err(_) => unreachable!(),
-    }
+    typed::sfpnop()
 }
 
 /// `SFPSTORE`: move 32 datums from `LReg[vd]` into four consecutive rows of `Dst`.
@@ -467,15 +567,7 @@ pub const fn sub(vb: u32, vc: u32, vd: u32) -> Result<Instruction, EncodeError> 
 /// unconditionally because it is correct for every value, and the saving is one
 /// cycle of a program that is not cycle-bound.
 pub const fn load_f32(vd: u32, bits: u32) -> Result<[Instruction; 2], EncodeError> {
-    let hi = match loadi(vd, loadi_mode::UPPER, bits >> 16) {
-        Ok(i) => i,
-        Err(e) => return Err(e),
-    };
-    let lo = match loadi(vd, loadi_mode::LOWER, bits & 0xFFFF) {
-        Ok(i) => i,
-        Err(e) => return Err(e),
-    };
-    Ok([hi, lo])
+    Ok(accepted!(destination(vd)).load_bits(bits))
 }
 
 /// Address of `Dst` element `[row][column]` in RISCV T0/T1/T2's address space,
