@@ -52,7 +52,7 @@ use stamps::{
 };
 use totals::{nc_waited, publish_stalls};
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::dm::{self, op, Descriptor, MoverError};
 use tt_isa::mailbox::offset;
 use tt_isa::noc::niu::{Niu, TxnId};
 use writes::{run, Writes, WRITES};
@@ -100,9 +100,9 @@ const IS_NC: bool = matches!(M.core, tt_isa::tensix::Core::NC);
 /// (`Mover::permits`, which the host checks lists against too): NC runs
 /// writes, waits and credits only, B everything but GDDR writes. Const, so
 /// each image drops the other's arms.
-const fn reader_only() -> Result<(), u32> {
+const fn reader_only() -> Result<(), MoverError> {
     if IS_NC {
-        Err(dm::error::DIRECTION)
+        Err(MoverError::DIRECTION)
     } else {
         Ok(())
     }
@@ -209,7 +209,7 @@ pub extern "Rust" fn firmware_main() -> ! {
                 Ok(()) => wr(M.at(dm::QUEUE_DONE), done.wrapping_add(1)),
                 Err(code) => {
                     wr(M.at(dm::QUEUE_ERROR_AT), done.wrapping_add(1));
-                    wr(M.at(dm::QUEUE_ERROR), code);
+                    wr(M.at(dm::QUEUE_ERROR), code.word());
                 }
             }
             publish();
@@ -230,7 +230,7 @@ pub extern "Rust" fn firmware_main() -> ! {
                 || address + u64::from(count) * dm::ENTRY_BYTES
                     > dm::LIST + u64::from(dm::LIST_MAX) * dm::ENTRY_BYTES
             {
-                Err(dm::error::RANGE)
+                Err(MoverError::RANGE)
             } else {
                 run_entries(me, usable, address, count)
             }
@@ -270,7 +270,10 @@ pub extern "Rust" fn firmware_main() -> ! {
                 tt_firmware::dataflow::abort_with(code);
             }
         }
-        wr(M.at(dm::ERROR), result.err().unwrap_or(dm::error::NONE));
+        wr(
+            M.at(dm::ERROR),
+            result.err().map_or(dm::error::NONE, MoverError::word),
+        );
         // The data is in L1 (a read) or acknowledged by the DRAM tile (a write,
         // response-marked) before DONE is published.
         nc_pair_done();

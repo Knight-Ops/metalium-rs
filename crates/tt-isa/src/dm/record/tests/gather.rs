@@ -45,7 +45,7 @@ fn a_gather_with_both_operands_resident_reads_nothing() {
     for flags in [both | GatherFlags::PREFETCH, both | GatherFlags::STREAM] {
         assert_eq!(
             expand_reads(&[head(flags), a0, a1, b0, b1], |_| 0, |_| Ok(())),
-            Err(super::super::error::RANGE),
+            Err(MoverError::RANGE),
             "{flags:?}"
         );
     }
@@ -53,7 +53,7 @@ fn a_gather_with_both_operands_resident_reads_nothing() {
     x0[0] = 9;
     assert_eq!(
         expand_reads(&[head(both), x0, x1, b0, b1], |_| 0, |_| Ok(())),
-        Err(super::super::error::RANGE),
+        Err(MoverError::RANGE),
         "a reference past eight channels is refused, read or not"
     );
 }
@@ -268,7 +268,7 @@ fn a_thin_gather_reads_the_first_rows_of_a_last_tile_row() {
         PLAIN.with_rows(31),
         flagged(GatherFlags::A_TRANSPOSED).with_rows(1),
     ] {
-        assert_eq!(gather(bad), Err(super::super::error::RANGE), "{bad:?}");
+        assert_eq!(gather(bad), Err(MoverError::RANGE), "{bad:?}");
     }
 }
 
@@ -328,7 +328,7 @@ fn a_prefetch_cursor_reads_what_the_expansion_does() {
                             Some(Err(code)) => break Err(code),
                         }
                     },
-                    Err(e) => Err(e.word()),
+                    Err(e) => Err(*e),
                 };
                 assert_eq!(walked, expanded, "{word:?} kt {kt} cols {cols}");
                 if expanded.is_ok() {
@@ -378,7 +378,7 @@ fn a_prefetch_cursor_reads_what_the_expansion_does() {
         ];
         let expanded = expand_reads(&rec, |_| 0, |_| Ok(()));
         assert!(expanded.is_err(), "{word:?}");
-        let walked = PrefetchCursor::new(&rec).map_err(u32::from).and_then(|c| {
+        let walked = PrefetchCursor::new(&rec).and_then(|c| {
             let mut c = c.expect("its");
             c.next().transpose().map(|_| ())
         });
@@ -463,7 +463,7 @@ fn a_resident_gather_reads_only_b() {
     ] {
         assert_eq!(
             gather(flagged(flags | ahead), a0, b0),
-            Err(super::super::error::RANGE),
+            Err(MoverError::RANGE),
             "{flags:?}"
         );
     }
@@ -476,7 +476,7 @@ fn a_resident_gather_reads_only_b() {
         );
         assert_eq!(
             gather(flagged(flags | stream | ahead), a0, b0),
-            Err(super::super::error::RANGE),
+            Err(MoverError::RANGE),
             "{flags:?}"
         );
     }
@@ -485,7 +485,7 @@ fn a_resident_gather_reads_only_b() {
     for code in GATHER_FORMATS.len() as u32..8 {
         assert_eq!(
             gather(GatherWord::from_bits(code << 29), a0, b0),
-            Err(super::super::error::RANGE),
+            Err(MoverError::RANGE),
             "code {code}"
         );
     }
@@ -507,7 +507,7 @@ fn a_resident_gather_reads_only_b() {
     for code in GATHER_FORMATS.len() as u32..8 {
         assert_eq!(
             gather(GatherWord::from_bits(code << 22), a0, b0),
-            Err(super::super::error::RANGE),
+            Err(MoverError::RANGE),
             "code {code}"
         );
     }
@@ -526,7 +526,7 @@ fn a_resident_gather_reads_only_b() {
             "{format:?}: resident"
         );
         if format != crate::tile::L1Format::Fp32 {
-            let refused = Err(super::super::error::RANGE);
+            let refused = Err(MoverError::RANGE);
             let transposed = word.with(GatherFlags::A_TRANSPOSED);
             assert_eq!(
                 gather(transposed, a0, b0),
@@ -685,7 +685,7 @@ fn a_bf16_b_reads_its_own_slots_whole() {
         bfp8.with(GatherFlags::B_TRANSPOSED),
         bfp8.with(UNPACKED),
     ] {
-        assert_eq!(gather(bad), Err(super::super::error::RANGE), "{bad:?}");
+        assert_eq!(gather(bad), Err(MoverError::RANGE), "{bad:?}");
     }
 }
 
@@ -736,6 +736,6 @@ fn an_unpacker_transposed_b_is_read_as_it_lies() {
     }
     assert_eq!(
         gather(flagged(GatherFlags::B_UNPACK_TRANSPOSE)),
-        Err(super::super::error::RANGE)
+        Err(MoverError::RANGE)
     );
 }

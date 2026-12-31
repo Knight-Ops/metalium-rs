@@ -7,7 +7,7 @@ use super::totals::{land, since_now, spent_at};
 use super::{rd, wr, CREDIT_TXN, IS_NC, TXN};
 use crate::M;
 use tt_firmware::{noc, publish, LocalCell};
-use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::dm::{self, op, Descriptor, MoverError};
 use tt_isa::noc::niu::{Command, DramMove, Niu, TxnId};
 
 /// Where writes go out, and this tile's coordinate as NoC #1 names it: set
@@ -42,7 +42,7 @@ pub(super) static MCAST_RUN: LocalCell<McastRun> = LocalCell::new(McastRun { bef
 /// Count a run's acknowledgements, if one is under way: before any entry not of it, and at a
 /// list's end, so its writes have landed where a lone multicast's would have ([`wait_acks`]).
 #[inline(always)]
-pub(super) fn settle_multicasts() -> Result<(), u32> {
+pub(super) fn settle_multicasts() -> Result<(), MoverError> {
     let McastRun { before, acks } = MCAST_RUN.get();
     if IS_NC && acks != 0 {
         MCAST_RUN.set(McastRun { before, acks: 0 });
@@ -60,11 +60,11 @@ pub(super) fn settle_multicasts() -> Result<(), u32> {
 /// `tt_kernels::channel`); a role's panic cannot hold an acknowledgement back, so unlike a credit
 /// wait it does not look for one. The mover's wait reason is `dataflow::ACK_WAIT` and
 /// `dm::ACK_WAIT` holds `[before, expected]` while it waits, and a cancelled wait is
-/// `error::ACKS`. Called once the counter is found short, so a run whose acknowledgements are in
+/// `MoverError::ACKS`. Called once the counter is found short, so a run whose acknowledgements are in
 /// pays only the one read.
 #[cold]
 #[inline(never)]
-pub(super) fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32> {
+pub(super) fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), MoverError> {
     let reason = tt_isa::dataflow::WAIT_REASON + if IS_NC { 16 } else { 0 };
     wr(M.at(dm::ACK_WAIT), before);
     wr(M.at(dm::ACK_WAIT) + 4, expected);
@@ -74,7 +74,7 @@ pub(super) fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32>
         // The host's cancel lands in L1 over the NoC: fenced, as every L1 poll.
         publish();
         if rd(tt_isa::dataflow::ABORT) != 0 {
-            return Err(dm::error::ACKS);
+            return Err(MoverError::ACKS);
         }
     }
     wr(reason, 0);
@@ -89,7 +89,7 @@ pub(super) fn wait_acks(niu: Niu, before: u32, expected: u32) -> Result<(), u32>
 /// its channel that NIU owns nearest the one asked for
 /// (`DramChannel::port_for`).
 #[link_section = ".text.hot"]
-pub(super) fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
+pub(super) fn issue(me: (u8, u8), d: Descriptor) -> Result<(), MoverError> {
     if !IS_NC && d.op == op::READ {
         return read_move(me, d, READ_TXN.get());
     }
@@ -98,7 +98,7 @@ pub(super) fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
     if IS_NC && d.op != op::READ {
         issue_write(me, d)
     } else {
-        Err(dm::error::DIRECTION)
+        Err(MoverError::DIRECTION)
     }
 }
 
@@ -106,7 +106,7 @@ pub(super) fn issue(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
 /// path (`.text.warm`: after the hot code and both NIUs' issue, `sections.x`).
 #[link_section = ".text.warm"]
 #[inline(never)]
-fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
+fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), MoverError> {
     let w = WRITES.get();
     if w.alternate {
         // SAFETY: the closure touches nothing but its argument.
@@ -138,7 +138,7 @@ pub(super) fn issue_l1_write(
     to: u32,
     from: u32,
     len: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     use tt_isa::noc::niu::Endpoint;
     ethernet_on_noc1(at)?;
     let w = WRITES.get();
@@ -155,20 +155,20 @@ pub(super) fn issue_l1_write(
         },
         len,
     };
-    noc::issue(niu, &cmd, me, TXN).map_err(|_| dm::error::ALIGNMENT)
+    noc::issue(niu, &cmd, me, TXN).map_err(|_| MoverError::ALIGNMENT)
 }
 
 /// An Ethernet tile (its translated coordinate, which the decode admits only
 /// into its ring) is written and credited by NC alone, on NoC #1 alone, with
 /// its writes not alternating: E1 issues on NoC #1, and base firmware on E0
 /// uses NoC #0 (`docs/guide/multi-card.md`). Anything else is
-/// [`dm::error::DIRECTION`], before any request.
+/// [`dm::MoverError::DIRECTION`], before any request.
 #[inline(always)]
-fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
+fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), MoverError> {
     if tt_isa::noc::grid::is_ethernet_translated(at.0, at.1) {
         let w = WRITES.get();
         if !IS_NC || w.niu != Niu::Noc1 || w.alternate {
-            return Err(dm::error::DIRECTION);
+            return Err(MoverError::DIRECTION);
         }
     }
     Ok(())
@@ -182,7 +182,7 @@ fn ethernet_on_noc1(at: (u8, u8)) -> Result<(), u32> {
 /// do, as [`issue_l1_write`]'s.
 #[link_section = ".text.warm"]
 #[inline(never)]
-pub(super) fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), u32> {
+pub(super) fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Result<(), MoverError> {
     use tt_isa::noc::niu::Endpoint;
     ethernet_on_noc1(at)?;
     land();
@@ -201,7 +201,7 @@ pub(super) fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Resul
         value,
         ret_local: M.at(dm::CREDIT_RET) as u32,
     };
-    noc::issue(niu, &cmd, me, CREDIT_TXN).map_err(|_| dm::error::ALIGNMENT)?;
+    noc::issue(niu, &cmd, me, CREDIT_TXN).map_err(|_| MoverError::ALIGNMENT)?;
     noc::wait(CREDIT_TXN);
     spent_at(dm::b_totals::What::Credits as usize, since);
     Ok(())
@@ -227,19 +227,19 @@ pub(super) fn multicast_l1(
     end: (u8, u8),
     [to, from, len]: [u32; 3],
     run: bool,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     use tt_isa::noc::multicast::{corners_hi, registers_to};
     const MCAST_TXN: TxnId = noc::txn(dm::TXN_NC_MCAST);
     let w = WRITES.get();
     if w.niu != Niu::Noc1 {
-        return Err(dm::error::DIRECTION);
+        return Err(MoverError::DIRECTION);
     }
     // The NIU leaves its own tile out of its broadcast (`NOC_CMD_BRCST_SRC_INCLUDE` clear), so a
     // rectangle holding it acknowledges once fewer; one of nothing else is refused.
     let inside = (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1);
     let acks = u32::from(end.0 - start.0 + 1) * u32::from(end.1 - start.1 + 1) - u32::from(inside);
     if acks == 0 {
-        return Err(dm::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     let hi = corners_hi(start, end, Niu::Noc1);
     let max = tt_isa::noc::niu::MAX_REQUEST_BYTES;
@@ -249,7 +249,7 @@ pub(super) fn multicast_l1(
     while off < len {
         let piece = (len - off).min(max);
         registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, false)
-            .map_err(|_| dm::error::ALIGNMENT)?;
+            .map_err(|_| MoverError::ALIGNMENT)?;
         off += piece;
     }
     settle_multicasts()?;
@@ -283,13 +283,13 @@ pub(super) fn issue_via<const NOC1: bool>(
     me: (u8, u8),
     d: Descriptor,
     port: u8,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     let niu = if NOC1 { Niu::Noc1 } else { Niu::Noc0 };
     // The whole descriptor checked once; each request then only encoded.
     let write = d.op != op::READ;
     let txn = if IS_NC || write { TXN } else { READ_TXN.get() };
     let mv = DramMove::new(d.range, port, d.l1, write, me, txn, niu)
-        .map_err(|_| dm::error::ALIGNMENT)?;
+        .map_err(|_| MoverError::ALIGNMENT)?;
     for r in mv.words() {
         noc::issue_dram_on::<NOC1>(
             r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
@@ -300,7 +300,7 @@ pub(super) fn issue_via<const NOC1: bool>(
 
 /// Run one descriptor to completion.
 #[link_section = ".text.hot"]
-pub(super) fn run(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
+pub(super) fn run(me: (u8, u8), d: Descriptor) -> Result<(), MoverError> {
     issue(me, d)?;
     noc::wait(TXN);
     Ok(())

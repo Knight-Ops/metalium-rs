@@ -8,7 +8,7 @@ use super::{rd, wr, IS_NC};
 use crate::M;
 use tt_firmware::{noc, LocalCell};
 use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
-use tt_isa::dm::{self, op};
+use tt_isa::dm::{self, op, MoverError};
 
 /// Record `event` through the tile's timestamper, if this list is traced
 /// (`M.at(dm::TRACE)`). One 128-bit event per store, so the mover's events and the
@@ -223,8 +223,8 @@ pub(super) fn begin_trace_scope(count: u32) {
 pub(super) fn end_trace_scope(
     me: (u8, u8),
     count: u32,
-    result: Result<(), u32>,
-) -> Result<(), u32> {
+    result: Result<(), MoverError>,
+) -> Result<(), MoverError> {
     let result = settle_end(me, result);
     if result.is_ok() {
         trace(true, tt_isa::mailbox::trace::LIST_END, count);
@@ -263,8 +263,8 @@ pub(super) fn list_end(
     me: (u8, u8),
     outer: bool,
     count: u32,
-    result: Result<(), u32>,
-) -> Result<(), u32> {
+    result: Result<(), MoverError>,
+) -> Result<(), MoverError> {
     TRACE_DEPTH.set(TRACE_DEPTH.get() - 1);
     if outer {
         end_trace_scope(me, count, result)

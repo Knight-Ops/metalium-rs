@@ -17,7 +17,7 @@ use bitflags::bitflags;
 /// `j0..j0 + cols` of `X`, into the slot `j - j0` from `stage_at` -- two
 /// 64-byte face-row reads a tile column, as `tensor::gather_rows` makes them,
 /// except that the source tile is found here, from the index the card holds.
-/// The mover refuses an index at or past `bound` ([`super::error::DOMAIN`])
+/// The mover refuses an index at or past `bound` ([`MoverError::DOMAIN`])
 /// before it issues a read, the contract of [`op::INDEX_PICK`] (which reads
 /// the index as `u32`, so a negative one is refused too). Rows `count..32` of
 /// each output tile are left as the slot held them.
@@ -216,7 +216,7 @@ impl SelectRowsWord {
 /// holds. Every other datum of `X` is left as it was.
 ///
 /// An index at or past `bound`, or a negative one (read as `u32`), is
-/// [`super::error::DOMAIN`] before any write is issued. When two of the
+/// [`MoverError::DOMAIN`] before any write is issued. When two of the
 /// record's indices name one row, **the later one's row is written** and the
 /// earlier one's is not: writes to one address through different ports are not
 /// ordered, so the record, not the NoC, decides. Between records the writer's
@@ -401,8 +401,8 @@ pub(super) fn select_bf16_rows(
     table: &TensorRef,
     index: &mut dyn FnMut(u32) -> u32,
     [idx_at, count, j0, cols, stage_at, word]: [u32; 6],
-    emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: &mut dyn FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     let aside = SelectRowsWord(word).aside();
     let slot = table.slot_bytes();
     let word = |r: u32| idx_at + SLOT_DATA + (r / 16 * 256 + r % 16) * 4;

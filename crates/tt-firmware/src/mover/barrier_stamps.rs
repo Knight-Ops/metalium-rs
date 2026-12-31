@@ -8,8 +8,8 @@ use super::stamps::{
 use super::totals::{totals_begin, totals_row, TOTALS_BUILT};
 use super::{wall_clock, IS_NC};
 use tt_firmware::LocalCell;
-use tt_isa::dm;
 use tt_isa::dm::trace_mode::TraceFlags;
+use tt_isa::dm::{self, MoverError};
 
 /// A `BARRIER` entry's `READ_BYTES` mark, at its arrival and at its release ([`read_mark`]),
 /// stamped when the barrier meets the window. Here rather than in the list loop, which every entry
@@ -146,7 +146,7 @@ fn split_wait_mark(begin: bool, refused: bool) {
 /// [`settle`]'s wait done ([`split_wait_mark`]), its result passed on. The sums go on: what of the
 /// next op B ran under the barrier stays in its row.
 #[inline(always)]
-pub(super) fn split_wait_end(result: Result<(), u32>) -> Result<(), u32> {
+pub(super) fn split_wait_end(result: Result<(), MoverError>) -> Result<(), MoverError> {
     if STAMPS && SPLIT_BUILT {
         split_wait_mark(false, result.is_err());
     }

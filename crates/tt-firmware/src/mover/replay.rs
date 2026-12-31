@@ -16,20 +16,20 @@ use super::writes::issue_via;
 use super::{rd, wr, IS_NC, TXN};
 use crate::M;
 use tt_firmware::{noc, publish, LocalCell};
-use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::dm::{self, op, Descriptor, MoverError};
 use tt_isa::mailbox::{offset, status};
 use tt_isa::noc::niu::Niu;
 
 pub(super) static CALL_BASE: LocalCell<u32> = LocalCell::new(0);
 static PAIR_ACTIVE: LocalCell<bool> = LocalCell::new(false);
 
-fn begin_pair() -> Result<u32, u32> {
+fn begin_pair() -> Result<u32, MoverError> {
     if PAIR_ACTIVE.get()
         || rd(dm::Mover::NC.mailbox + offset::STATUS) != status::RUNNING
         || rd(dm::Mover::NC.at(dm::SEQ)) != rd(dm::Mover::NC.at(dm::DONE))
         || rd(dm::Mover::NC.at(dm::QUEUE_HEAD)) != rd(dm::Mover::NC.at(dm::QUEUE_DONE))
     {
-        return Err(dm::error::PEER);
+        return Err(MoverError::PEER);
     }
     PAIR_ACTIVE.set(true);
     DEAD.set(false);
@@ -44,7 +44,7 @@ fn begin_pair() -> Result<u32, u32> {
 /// aborted, and nothing of NC's is waited for.
 #[cold]
 #[inline(never)]
-fn never_told(result: Result<(), u32>) -> Result<(), u32> {
+fn never_told(result: Result<(), MoverError>) -> Result<(), MoverError> {
     if let Err(code) = result {
         tt_firmware::dataflow::abort_with(code);
     }
@@ -55,7 +55,11 @@ fn never_told(result: Result<(), u32>) -> Result<(), u32> {
 }
 
 #[inline(never)]
-fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(), u32> {
+fn finish_pair(
+    me: (u8, u8),
+    sequence: u32,
+    result: Result<(), MoverError>,
+) -> Result<(), MoverError> {
     // A pair started under a barrier still pending: B waits for it now, which tells NC. One that
     // failed before NC was told has nothing of NC's to wait for.
     let result = if SPLIT_BUILT {
@@ -73,7 +77,11 @@ fn finish_pair(me: (u8, u8), sequence: u32, result: Result<(), u32>) -> Result<(
         pump(PUMP_TURN);
         if rd(dm::Mover::NC.at(dm::DONE)) == sequence {
             let error = rd(dm::Mover::NC.at(dm::ERROR));
-            return if error == 0 { Ok(()) } else { Err(error) };
+            return if error == dm::error::NONE {
+                Ok(())
+            } else {
+                Err(MoverError::from_word(error))
+            };
         }
     });
     if result.is_ok() {
@@ -103,7 +111,7 @@ pub(super) fn pair_shared(
     reader: u64,
     reader_count: u32,
     writer_count: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     let sequence = begin_pair()?;
     let peer = dm::Mover::NC;
     wr(peer.at(dm::OP), op::SHARED);
@@ -127,7 +135,7 @@ pub(super) fn pair_call(
     writer: [u32; 3],
     _capacity: u16,
     generation_base: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     // The pair's start, stamped as `PAIR_START`; a start that fails leaves its stamp open, which
     // the host drops with the op. Without `STAMPS` nothing is read for it.
     let stamped = wait_begin(dm::trace_mode::PAIR_START);
@@ -179,7 +187,7 @@ pub(super) fn call(
     count: u32,
     generation_base: u32,
     barrier_base: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     // The outermost call is one stamped scope, its own list begin and end around all its chunks
     // (a `PAIR_CALL`'s reader section runs as a call inside it).
     let scope = trace_mode() != 0 && !IN_CALL.get() && TRACE_DEPTH.get() == 0;
@@ -214,7 +222,7 @@ fn call_chunks(
     count: u32,
     generation_base: u32,
     barrier_base: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     let mut done = 0u32;
     let chunk = if M == dm::Mover::B && !PAIR_ACTIVE.get() {
         tt_isa::dataflow::OUTER_CHUNK

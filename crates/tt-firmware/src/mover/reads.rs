@@ -5,7 +5,7 @@ use super::prefetch::READ_TXN;
 use super::records::record_entry;
 use super::TXN;
 use tt_firmware::{noc, LocalCell};
-use tt_isa::dm::{self, op, record, Descriptor, Entry};
+use tt_isa::dm::{self, op, record, Descriptor, Entry, MoverError};
 use tt_isa::noc::niu::{DramMove, Niu, TxnId};
 
 /// RISCV B's record expansion ([`record::expand_reads_into`]): a plain read of one request (each of
@@ -38,7 +38,7 @@ impl PlannedReads {
         offset: u32,
         to: u32,
         len: u32,
-    ) -> Result<(), u32> {
+    ) -> Result<(), MoverError> {
         use dm::probe_gather::Skip;
         if self.probe.contains(Skip::REQUEST) {
             return Ok(());
@@ -51,7 +51,7 @@ impl PlannedReads {
         match r {
             Some(r) if !self.probe.contains(Skip::ISSUE) => noc::issue_dram_read(r, self.txn),
             Some(_) => {}
-            None => return Err(dm::error::RANGE),
+            None => return Err(MoverError::RANGE),
         }
         Ok(())
     }
@@ -95,7 +95,7 @@ fn planned_row(
     port0: u32,
     to: u32,
     len: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     const PORTS: u32 = tt_isa::dram::PORTS as u32;
     let mut port = port0 % PORTS;
     for k in 0..count {
@@ -116,7 +116,7 @@ impl record::Sink for PlannedReads {
     /// the per-chunk code after it, which cost a product with no reads at all 14% (B's
     /// instruction cache is ~4 KiB, `sections.x`).
     #[inline(never)]
-    fn entry(&mut self, e: [u32; 8]) -> Result<(), u32> {
+    fn entry(&mut self, e: [u32; 8]) -> Result<(), MoverError> {
         match self.plan.request(&e)? {
             Some(r) => {
                 noc::issue_dram_read(r, self.txn);
@@ -127,7 +127,14 @@ impl record::Sink for PlannedReads {
     }
 
     #[inline(always)]
-    fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
+    fn read(
+        &mut self,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        to: u32,
+        len: u32,
+    ) -> Result<(), MoverError> {
         #[cfg(feature = "profile")]
         if crate::GATHER_PROBE && self.probe != dm::probe_gather::Skip::empty() {
             return self.probed(channel, port, offset, to, len);
@@ -152,7 +159,7 @@ impl record::Sink for PlannedReads {
         port0: u32,
         to: u32,
         len: u32,
-    ) -> Result<(), u32> {
+    ) -> Result<(), MoverError> {
         // The gather probe takes the tiles one at a time, as before the row's own path.
         #[cfg(feature = "profile")]
         if crate::GATHER_PROBE && self.probe != dm::probe_gather::Skip::empty() {
@@ -173,7 +180,7 @@ impl record::Sink for PlannedReads {
 /// `Entry::decode` (`Entry::decode_l1`, so the two refuse alike), then [`read_l1_at`].
 #[link_section = ".text.hot"]
 #[inline(never)]
-pub(super) fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
+pub(super) fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), MoverError> {
     match Entry::decode_l1(*w)? {
         Entry::L1Read {
             x,
@@ -182,7 +189,7 @@ pub(super) fn read_l1(me: (u8, u8), w: &[u32; 8]) -> Result<(), u32> {
             to,
             len,
         } => read_l1_at(me, (x, y), from, to, len),
-        _ => Err(dm::error::OP),
+        _ => Err(MoverError::OP),
     }
 }
 
@@ -196,7 +203,7 @@ pub(super) fn read_l1_at(
     from: u32,
     to: u32,
     len: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     use tt_isa::noc::niu::{DramRequest, Endpoint};
     let txn = READ_TXN.get();
     let from = Endpoint {
@@ -204,7 +211,7 @@ pub(super) fn read_l1_at(
         y: at.1,
         addr: from,
     };
-    let r = DramRequest::l1_read(from, to, len, me, txn).map_err(|_| dm::error::ALIGNMENT)?;
+    let r = DramRequest::l1_read(from, to, len, me, txn).map_err(|_| MoverError::ALIGNMENT)?;
     noc::issue_l1_read(r, txn);
     Ok(())
 }
@@ -214,7 +221,7 @@ pub(super) fn read_l1_at(
 /// bytes or of more than one request goes to [`read_general`], which refuses or splits it.
 /// Every refusal is `Entry::decode`'s, code for code (`tt_isa::dm`'s tests hold the two equal).
 #[inline(always)]
-pub(super) fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u32> {
+pub(super) fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), MoverError> {
     let txn = READ_TXN.get();
     let plan = dm::ReadPlan::new(usable, me, txn);
     match plan.read_from(read_table(usable), w[1], w[2], w[3], w[4], w[5])? {
@@ -228,7 +235,12 @@ pub(super) fn read_one(me: (u8, u8), usable: u32, w: &[u32; 8]) -> Result<(), u3
 /// prefetch's reads, and what a record's or a list's plan leaves.
 #[cold]
 #[inline(never)]
-pub(super) fn read_general(me: (u8, u8), usable: u32, w: &[u32; 8], txn: TxnId) -> Result<(), u32> {
+pub(super) fn read_general(
+    me: (u8, u8),
+    usable: u32,
+    w: &[u32; 8],
+    txn: TxnId,
+) -> Result<(), MoverError> {
     let d = Descriptor::decode(usable, op::READ, w[1], w[2], w[3], w[4], w[5])?;
     read_move(me, d, txn)
 }
@@ -236,10 +248,10 @@ pub(super) fn read_general(me: (u8, u8), usable: u32, w: &[u32; 8], txn: TxnId) 
 /// A checked descriptor's read on RISCV B, of any length: through the port of its channel that
 /// NoC #0 owns, in requests of at most 16 KiB.
 #[inline(never)]
-pub(super) fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId) -> Result<(), u32> {
+pub(super) fn read_move(me: (u8, u8), d: Descriptor, txn: TxnId) -> Result<(), MoverError> {
     let port = d.range.channel().port_for(Niu::Noc0, d.port);
     let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
-        .map_err(|_| dm::error::ALIGNMENT)?;
+        .map_err(|_| MoverError::ALIGNMENT)?;
     for r in mv.words() {
         noc::issue_dram_read(r, txn);
     }
