@@ -56,10 +56,18 @@ fn a_product_time_that_does_not_resolve_is_none() {
 /// a pair that never resolves or does not capture is a reason to skip the candidate, not a time.
 #[test]
 fn a_product_is_timed_again_until_its_time_resolves() {
-    use super::measure::resolved_time;
+    use super::measure::{resolved_time, Untimed};
+    use crate::tensor::TensorError;
     let timed = |pairs: &[Result<(f64, f64), String>]| {
         let mut left = pairs.iter().cloned();
-        let time = resolved_time(2, || left.next().ok_or("a fourth pair"));
+        let time = resolved_time(2, || {
+            let pair = left.next().expect("no fourth pair is asked for");
+            pair.map_err(Untimed::Skipped)
+        });
+        let time = time.map_err(|e| match e {
+            Untimed::Skipped(cause) => cause,
+            Untimed::Failed(e) => panic!("no pair failed: {e}"),
+        });
         (time, left.len())
     };
     let (good, held_up, noise) = (
@@ -68,14 +76,14 @@ fn a_product_is_timed_again_until_its_time_resolves() {
         Ok((100.0, 90.0)),
     );
     let all = [good.clone(), held_up.clone(), noise.clone()];
-    assert_eq!(timed(&all), (Ok(Ok(1150.0)), 2));
+    assert_eq!(timed(&all), (Ok(1150.0), 2));
     // Doubted, then unresolved, then believed.
     let all = [held_up.clone(), noise.clone(), good.clone()];
-    assert_eq!(timed(&all), (Ok(Ok(1150.0)), 0));
+    assert_eq!(timed(&all), (Ok(1150.0), 0));
     let all = [held_up.clone(), Ok((4000.0, 5000.0)), noise.clone(), good];
-    assert_eq!(timed(&all), (Ok(Ok(500.0)), 1));
+    assert_eq!(timed(&all), (Ok(500.0), 1));
     let (skipped, left) = timed(&[noise.clone(), noise.clone(), noise.clone(), noise]);
-    let cause = skipped.unwrap().unwrap_err();
+    let cause = skipped.unwrap_err();
     assert_eq!(
         cause,
         "its time did not resolve: 2 copies 100.0 us, 4 copies 90.0 us"
@@ -83,9 +91,10 @@ fn a_product_is_timed_again_until_its_time_resolves() {
     assert_eq!(left, 1);
     let refused = Err("no room".to_string());
     let all = [held_up, refused.clone(), Ok((2500.0, 4800.0))];
-    assert_eq!(timed(&all), (Ok(refused.map(|_: (f64, f64)| 0.0)), 1));
+    assert_eq!(timed(&all), (refused.map(|_: (f64, f64)| 0.0), 1));
     // A failure of the card is not a skip.
-    assert_eq!(resolved_time(2, || Err("lost")), Err("lost"));
+    let lost = resolved_time(2, || Err(TensorError::Shape("lost".into()).into()));
+    assert!(matches!(lost, Err(Untimed::Failed(_))));
 }
 
 /// A region starts on a 64-byte boundary or the ring wraps: one that fits only unaligned (the last

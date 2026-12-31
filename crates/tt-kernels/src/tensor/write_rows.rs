@@ -6,6 +6,7 @@ use super::error::{Result, TensorError};
 use super::padding::{OpPadding, Pad, PadNeed};
 use super::work::{runs, staging, Job, Step, TransferBatch, TRANSFER_SIDE_MAX};
 use super::{DramTensor, Elem};
+use crate::job::{face_row, read_face_row, read_part, write_bytes};
 
 /// Rows of `src` written over rows of `dst` in place: `dst` row `d` becomes
 /// `src` row `s` for each `(d, s)` of `rows` (each `d` at most once), every
@@ -21,7 +22,6 @@ pub fn write_rows(
     rows: &[(usize, usize)],
     units: usize,
 ) -> Result<Vec<Job>> {
-    use tt_isa::dm::{op, TILE_DATA};
     const GROUP: usize = 64;
     if !dst.placement.owned {
         return Err(TensorError::Shape(
@@ -44,8 +44,6 @@ pub fn write_rows(
     }
     let stage = staging("row write slots", GROUP)?;
     let ct = dst.grid()[1];
-    let face_row =
-        |r: usize, h: usize| TILE_DATA + (((r / 16) * 2 + h) * 1024 + (r % 16) * 64) as u64;
     // One staging slot per (row, tile column) pair, its face-rows at the
     // offsets they have in the destination tile: `GROUP` slots hold `32
     // GROUP` such rows, one per slot row.
@@ -78,26 +76,10 @@ pub fn write_rows(
                     let from = src.tile(s / 32, j);
                     let to = dst.tile(d / 32, j);
                     for h in 0..2 {
-                        read.push([
-                            op::READ,
-                            from.channel().index() as u32,
-                            (2 * k + h) as u32 % tt_isa::dram::PORTS as u32,
-                            (from.offset() + face_row(s % 32, h)) as u32,
-                            (slot + face_row(r, h)) as u32,
-                            64,
-                            0,
-                            0,
-                        ]);
-                        write.push([
-                            op::WRITE,
-                            to.channel().index() as u32,
-                            (2 * k + h) as u32 % tt_isa::dram::PORTS as u32,
-                            (to.offset() + face_row(d % 32, h)) as u32,
-                            (slot + face_row(r, h)) as u32,
-                            64,
-                            0,
-                            0,
-                        ]);
+                        let (turn, staged) = (2 * k + h, slot + face_row(r, h));
+                        let dest = face_row(d % 32, h);
+                        read.push(read_face_row(from, [s % 32, h], turn, staged));
+                        write.push(write_bytes(staged, to, dest..dest + 64, turn));
                     }
                 }
                 TransferBatch { read, write }
@@ -148,7 +130,6 @@ pub fn write_row_runs(
     runs: &[(usize, usize, usize)],
     units: usize,
 ) -> Result<Vec<Job>> {
-    use tt_isa::dm::{op, TILE_DATA};
     const GROUP: usize = 64;
     if !dst.placement.owned {
         return Err(TensorError::Shape(
@@ -202,8 +183,6 @@ pub fn write_row_runs(
         return Ok(Vec::new());
     }
     let stage = staging("row run slots", GROUP)?;
-    let face_row =
-        |r: usize, h: usize| TILE_DATA + (((r / 16) * 2 + h) * 1024 + (r % 16) * 64) as u64;
     // Items a batch: half the staging, and two entries a piece a face column either side.
     let per_batch = (GROUP / 2).min((TRANSFER_SIDE_MAX - 2) / (2 * most)).max(1);
     let mut jobs = Vec::new();
@@ -223,27 +202,10 @@ pub fn write_row_runs(
                         // Both offsets are `TILE_DATA` mod 64, where the read's and the
                         // write's congruences hold.
                         for h in 0..2 {
-                            let port = (read.len() as u32) % tt_isa::dram::PORTS as u32;
-                            read.push([
-                                op::READ,
-                                from.channel().index() as u32,
-                                port,
-                                (from.offset() + face_row(s % 32, h)) as u32,
-                                (slot + face_row(s % 32, h)) as u32,
-                                (64 * n) as u32,
-                                0,
-                                0,
-                            ]);
-                            write.push([
-                                op::WRITE,
-                                to.channel().index() as u32,
-                                port,
-                                (to.offset() + face_row(d % 32, h)) as u32,
-                                (slot + face_row(s % 32, h)) as u32,
-                                (64 * n) as u32,
-                                0,
-                                0,
-                            ]);
+                            let (turn, len) = (read.len(), 64 * n as u64);
+                            let [source, dest] = [s, d].map(|r| face_row(r % 32, h));
+                            read.push(read_part(from, source..source + len, turn, slot));
+                            write.push(write_bytes(slot + source, to, dest..dest + len, turn));
                         }
                     }
                 }

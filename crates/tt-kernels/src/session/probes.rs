@@ -368,7 +368,7 @@ impl<T: Transport> Session<T> {
         let total = rt * ct;
         let x = t.tensor_ref();
         let at = (tt_isa::l1::DATA.end - PROBE_BACKGROUND_WINDOW as u64 * TILE_SLOT) as u32;
-        let c = self.capture.as_mut().expect("capturing");
+        let c = self.capture_mut()?;
         for (k, u) in units.enumerate() {
             let stream = &mut c.units[u].stream;
             let (mut first, mut left) =

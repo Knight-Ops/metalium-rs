@@ -8,11 +8,11 @@ use tt_isa::format::TileFormat;
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::tensor::matmul_dram::block_stream::{block_stream_choice, product_question};
 use crate::tensor::matmul_dram::choices_file::{
-    decode_choice, decode_reuse, decode_thin, decode_times, encode_choice, encode_reuse,
-    encode_thin, encode_times,
+    block_line, decode_choice, decode_reuse, decode_thin, decode_times, encode_choice,
+    encode_reuse, encode_thin, encode_times, thin_line, ChoicesFile,
 };
 use crate::tensor::matmul_dram::measured::{
-    ask, block_source, from_file, measured_choice, note_measured, note_measurement, BlockChoice,
+    ask, block_source, choices, measured_choice, note_measured, note_measurement, BlockChoice,
     BlockSource, Question,
 };
 use crate::tensor::matmul_dram::reads::{BlockStream, Reuse};
@@ -48,7 +48,7 @@ fn a_choice_nothing_timed_is_the_planners() {
     note_measured(timed, choice, Some([2.0, 1.0]));
     assert_eq!(block_source(&timed), BlockSource::Measured);
     note_measured(filed, choice, Some([2.0, 1.0]));
-    from_file().insert(format!("{filed:?}"));
+    choices().from_file.insert(Question::Block(filed));
     assert_eq!(block_source(&filed), BlockSource::File);
 }
 
@@ -153,6 +153,55 @@ fn every_choice_and_time_reads_back_as_written() {
     ] {
         assert_eq!(decode_thin(&encode_thin(c)), Some(c));
     }
+}
+
+/// The file's text is what other builds and other processes read: these lines are its form, and a
+/// file of them opens to the choices they say. **Control:** a damaged line is skipped, not counted.
+#[test]
+fn a_choices_file_reads_back_the_lines_it_is_made_of() {
+    let (route, fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+    let thin = ThinQuestion {
+        m: 32,
+        tiles: [1, 64, 208],
+        transposed: [false, true],
+        route,
+        fidelity,
+        units: 96,
+    };
+    let asked = format!("{thin:?}");
+    assert_eq!(
+        asked,
+        "ThinQuestion { m: 32, tiles: [1, 64, 208], transposed: [false, true], \
+         route: Tf32FromFp32, fidelity: HiFi4, units: 96 }"
+    );
+    let pulled = Some(ThinChoice::PulledBlock([1, 52, 7], 16));
+    let block = BlockChoice {
+        block: [2, 8, 4],
+        reuse: Reuse::Pull {
+            holders: 1,
+            b_holders: None,
+        },
+    };
+    let answer = (Some(block), Some([12.5, 9.0]));
+    let lines = [thin_line(&asked, pulled), block_line("a block's", answer)];
+    assert_eq!(lines[0], format!("T\t{asked}\tpulled-block:16:1,52,7"));
+    assert_eq!(lines[1], "B\ta block's\t2,8,4;pull:1\t12.5,9.0");
+
+    let name = format!("tt-choices-{}", std::process::id());
+    let path = std::env::temp_dir().join(name).join("choices.tsv");
+    let mut file = ChoicesFile::open(path.clone());
+    for line in [&lines[0], "T\tanother\tpull:", &lines[1]] {
+        file.append(line).unwrap();
+    }
+    let text = std::fs::read_to_string(&path).unwrap();
+    let read = ChoicesFile::open(path.clone());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    assert_eq!(
+        text,
+        format!("{}\nT\tanother\tpull:\n{}\n", lines[0], lines[1])
+    );
+    assert_eq!(read.thin, [(asked, pulled)].into());
+    assert_eq!(read.blocks, [("a block's".to_string(), answer)].into());
 }
 
 #[test]

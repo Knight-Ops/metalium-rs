@@ -1,16 +1,32 @@
 //! Jobs that move tiles between host memory and GDDR by the card's own reads and writes.
 
 use tt_isa::dm::record::TensorRef;
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, op, TILE_DATA, TILE_SLOT};
 use tt_isa::dram::DramRange;
 
 use super::work::{Job, Step, TransferBatch};
+use crate::job::{read_bytes, read_run, slot, write_bytes, write_part, write_run, Entry};
 use crate::lease::Placement;
 
 /// Tile slots a unit stages a [`host_dma_jobs`] batch in: two halves of
 /// this many, a batch moving in or out of one while the other's moves go on.
 pub const HOST_DMA_BATCH: usize = 64;
 const _: () = assert!(2 * HOST_DMA_BATCH as u64 * TILE_SLOT <= tt_isa::l1::DATA.len());
+
+/// The entry after which every move before it is done.
+const WAIT: Entry = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+
+/// `len` bytes of host memory at the NoC address `host` brought to `l1`, or sent from there where not
+/// `upload`.
+fn host_move(upload: bool, host: u64, l1: u64, len: u64) -> Entry {
+    let kind = if upload {
+        op::HOST_READ
+    } else {
+        op::HOST_WRITE
+    };
+    let (low, high) = (host as u32, (host >> 32) as u32);
+    [kind, low, high, 0, l1 as u32, len as u32, 0, 0]
+}
 
 /// Moves between host memory and tiles `tiles` of the tensor `x`, by the
 /// card (`tt_isa::dm::op::HOST_READ` / `HOST_WRITE`), one job a unit, each
@@ -37,120 +53,59 @@ pub fn host_dma_jobs(
     host: u64,
     units: usize,
 ) -> Vec<Job> {
-    use tt_isa::dm::op;
     let len = tiles.len();
     let units = units.max(1).min(len.max(1));
     let base = tt_isa::l1::DATA.base;
-    let at = |b: usize| base + ((b % 2) * HOST_DMA_BATCH) as u64 * TILE_SLOT;
-    let host_move = |first: usize, n: usize, l1: u64| {
-        let h = host + (first - tiles.start) as u64 * TILE_SLOT;
-        let kind = if upload {
-            op::HOST_READ
-        } else {
-            op::HOST_WRITE
-        };
-        [
-            kind,
-            h as u32,
-            (h >> 32) as u32,
-            0,
-            l1 as u32,
-            (n as u64 * TILE_SLOT) as u32,
-            0,
-            0,
-        ]
+    // Batch `b`, tiles `f..f + n`: its slots in L1 and its place in host memory.
+    let at = |b: usize| slot(base, b % 2 * HOST_DMA_BATCH);
+    let in_host = |b: usize, f: usize, n: usize| {
+        let h = slot(host, f - tiles.start);
+        host_move(upload, h, at(b), n as u64 * TILE_SLOT)
     };
-    let dram_run = |first: usize, n: usize, l1: u64| -> [[u32; 8]; 3] {
-        let head = if upload {
-            [
-                record::WRITE_RUN,
-                first as u32,
-                n as u32,
-                l1 as u32,
-                0,
-                0,
-                0,
-                0,
-            ]
-        } else {
-            [
-                record::READ_RUN,
-                first as u32,
-                n as u32,
-                l1 as u32,
-                0,
-                0,
-                0,
-                0,
-            ]
-        };
-        [head, x.encode()[0], x.encode()[1]]
-    };
-    let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
     (0..units)
         .map(|u| {
             let run = tiles.start + u * len / units..tiles.start + (u + 1) * len / units;
-            let batches: Vec<(usize, usize)> = run
+            let batches = run
                 .clone()
                 .step_by(HOST_DMA_BATCH)
                 .map(|f| (f, HOST_DMA_BATCH.min(run.end - f)))
-                .collect();
-            // An upload is a transfer: B brings a batch in from the host, NC
-            // writes it to GDDR, the halves taking turns.
+                .enumerate();
             if upload {
+                let batches = batches.map(|(b, (f, n))| TransferBatch {
+                    read: vec![in_host(b, f, n)],
+                    write: write_run(at(b), &x, f..f + n).to_vec(),
+                });
                 return vec![Step::Transfer {
                     what: "host dma upload",
                     depth: 2,
-                    batches: batches
-                        .iter()
-                        .enumerate()
-                        .map(|(b, &(f, n))| TransferBatch {
-                            read: vec![host_move(f, n, at(b))],
-                            write: dram_run(f, n, at(b)).to_vec(),
-                        })
-                        .collect(),
+                    batches: batches.collect(),
                 }];
             }
-            // An upload brings a batch in from the host and writes it to
-            // GDDR; a download reads it from GDDR and sends it to the host.
-            let bring = |b: usize, entries: &mut Vec<[u32; 8]>| {
-                let (f, n) = batches[b];
-                if upload {
-                    entries.push(host_move(f, n, at(b)));
-                } else {
-                    entries.extend(dram_run(f, n, at(b)));
-                }
-            };
-            let send = |b: usize, entries: &mut Vec<[u32; 8]>| {
-                let (f, n) = batches[b];
-                if upload {
-                    entries.extend(dram_run(f, n, at(b)));
-                } else {
-                    entries.push(host_move(f, n, at(b)));
-                }
-            };
-            let mut entries = Vec::new();
-            for b in 0..batches.len() {
-                if b == 0 {
-                    bring(b, &mut entries);
-                }
-                entries.push(wait);
-                send(b, &mut entries);
-                if b + 1 < batches.len() {
-                    bring(b + 1, &mut entries);
-                }
-            }
-            entries.push(wait);
+            let batches = batches.map(|(b, (f, n))| {
+                let read = read_run(&x, f..f + n, 0, at(b));
+                (read.to_vec(), in_host(b, f, n))
+            });
             vec![Step::List {
-                what: if upload {
-                    "host dma upload"
-                } else {
-                    "host dma download"
-                },
-                entries,
+                what: "host dma download",
+                entries: taking_turns(batches),
             }]
         })
         .collect()
+}
+
+/// A download's list: each batch's reads from GDDR and the move that sends what they brought to the
+/// host. Batch `b + 1` comes in while batch `b` goes out.
+fn taking_turns(batches: impl Iterator<Item = (Vec<Entry>, Entry)>) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut out = None;
+    for (read, send) in batches {
+        entries.extend(out.replace(send));
+        entries.extend(read);
+        entries.push(WAIT);
+    }
+    entries.extend(out);
+    entries.push(WAIT);
+    entries
 }
 
 /// Packed tiles (`slot` bytes a tile, its values from `values` in, `data` bytes long) moved
@@ -169,7 +124,6 @@ pub fn host_packed_upload_jobs(
     host: u64,
     units: usize,
 ) -> Vec<Job> {
-    use tt_isa::dm::op;
     assert!(
         slot % 64 == 0 && values + data <= slot,
         "a packed tile fits its slot"
@@ -189,32 +143,14 @@ pub fn host_packed_upload_jobs(
                     let n = HOST_DMA_BATCH.min(run.end - f);
                     let h = host + (f - tiles.start) as u64 * slot;
                     let l1 = at(b);
+                    let part = values..values + data;
+                    let tile = |k: usize| {
+                        let from = l1 + k as u64 * slot;
+                        write_part(from, placement.slot(f + k), part.clone(), 0)
+                    };
                     TransferBatch {
-                        read: vec![[
-                            op::HOST_READ,
-                            h as u32,
-                            (h >> 32) as u32,
-                            0,
-                            l1 as u32,
-                            (n as u64 * slot) as u32,
-                            0,
-                            0,
-                        ]],
-                        write: (0..n)
-                            .map(|k| {
-                                let to = placement.slot(f + k);
-                                [
-                                    op::WRITE,
-                                    to.channel().index() as u32,
-                                    0,
-                                    (to.offset() + values) as u32,
-                                    (l1 + k as u64 * slot + values) as u32,
-                                    data as u32,
-                                    0,
-                                    0,
-                                ]
-                            })
-                            .collect(),
+                        read: vec![host_move(true, h, l1, n as u64 * slot)],
+                        write: (0..n).map(tile).collect(),
                     }
                 });
             vec![Step::Transfer {
@@ -233,7 +169,6 @@ pub fn host_packed_upload_jobs(
 /// a download brought, an upload puts back in slots of the same sizes, wherever they are. The data
 /// arena must be free of other work, as for [`host_dma_jobs`].
 pub fn host_slot_jobs(slots: &[DramRange], upload: bool, host: u64, units: usize) -> Vec<Job> {
-    use tt_isa::dm::op;
     let mut starts = Vec::with_capacity(slots.len() + 1);
     let mut end = 0u64;
     for s in slots {
@@ -247,38 +182,29 @@ pub fn host_slot_jobs(slots: &[DramRange], upload: bool, host: u64, units: usize
     starts.push(end);
     let len = slots.len();
     let units = units.max(1).min(len.max(1));
-    let half = |b: usize| tt_isa::l1::DATA.base + ((b % 2) * HOST_DMA_BATCH) as u64 * TILE_SLOT;
+    let half = |b: usize| slot(tt_isa::l1::DATA.base, b % 2 * HOST_DMA_BATCH);
     (0..units)
         .map(|u| {
             let run = u * len / units..(u + 1) * len / units;
-            let batches: Vec<([u32; 8], Vec<[u32; 8]>)> = run
+            let batches = run
                 .clone()
                 .step_by(HOST_DMA_BATCH)
                 .enumerate()
                 .map(|(b, first)| {
                     let last = (first + HOST_DMA_BATCH).min(run.end);
                     let (h, l1) = (host + starts[first], half(b));
-                    let bytes = (starts[last] - starts[first]) as u32;
-                    let kind = [op::HOST_WRITE, op::HOST_READ][usize::from(upload)];
-                    let whole = [kind, h as u32, (h >> 32) as u32, 0, l1 as u32, bytes, 0, 0];
+                    let whole = host_move(upload, h, l1, starts[last] - starts[first]);
                     let each = (first..last).map(|k| {
-                        let s = &slots[k];
-                        [
-                            [op::READ, op::WRITE][usize::from(upload)],
-                            s.channel().index() as u32,
-                            0,
-                            s.offset() as u32,
-                            (l1 + starts[k] - starts[first]) as u32,
-                            s.len() as u32,
-                            0,
-                            0,
-                        ]
+                        let (s, at) = (slots[k], l1 + starts[k] - starts[first]);
+                        match upload {
+                            true => write_bytes(at, s, 0..s.len(), 0),
+                            false => read_bytes(s, 0..s.len(), 0, at),
+                        }
                     });
-                    (whole, each.collect())
-                })
-                .collect();
+                    (each.collect::<Vec<_>>(), whole)
+                });
             if upload {
-                let batches = batches.into_iter().map(|(whole, each)| TransferBatch {
+                let batches = batches.map(|(each, whole)| TransferBatch {
                     read: vec![whole],
                     write: each,
                 });
@@ -288,21 +214,9 @@ pub fn host_slot_jobs(slots: &[DramRange], upload: bool, host: u64, units: usize
                     batches: batches.collect(),
                 }];
             }
-            // Batch `b + 1` comes in while batch `b` goes out.
-            let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
-            let mut entries = Vec::new();
-            let mut out = None;
-            for (whole, each) in batches {
-                entries.extend(out.take());
-                entries.extend(each);
-                entries.push(wait);
-                out = Some(whole);
-            }
-            entries.extend(out);
-            entries.push(wait);
             vec![Step::List {
                 what: "host slots download",
-                entries,
+                entries: taking_turns(batches),
             }]
         })
         .collect()
@@ -330,7 +244,6 @@ pub const HOST_BYTES_PIECE: u64 = (HOST_DMA_BATCH as u64 * TILE_SLOT) / 64 * 64;
 /// port its writes own), the halves taking turns. The data arena must be free of other work, as
 /// for [`host_dma_jobs`].
 pub fn host_bytes_upload_jobs(runs: &[HostBytes], units: usize) -> Vec<Job> {
-    use tt_isa::dm::op;
     let mut pieces: Vec<HostBytes> = Vec::new();
     for r in runs {
         assert!(
@@ -365,16 +278,7 @@ pub fn host_bytes_upload_jobs(runs: &[HostBytes], units: usize) -> Vec<Job> {
                 .map(|(b, p)| {
                     let l1 = at(b);
                     TransferBatch {
-                        read: vec![[
-                            op::HOST_READ,
-                            p.host as u32,
-                            (p.host >> 32) as u32,
-                            0,
-                            l1 as u32,
-                            p.len as u32,
-                            0,
-                            0,
-                        ]],
+                        read: vec![host_move(true, p.host, l1, p.len)],
                         write: vec![[
                             op::WRITE,
                             p.channel,
@@ -422,126 +326,142 @@ pub fn row_major_dma_jobs(
     host: u64,
     units: usize,
 ) -> Vec<Job> {
-    use tt_isa::dm::{fill, op};
     let (rt, ct) = (rows.div_ceil(32).max(1), cols.div_ceil(32).max(1));
-    let stride = row_major_stride(cols) as u64;
-    let row_bytes = (cols * 4) as u64;
     // Chunks small enough to spread over the units, and to fit the arena.
     let per_unit = (rt * ct).div_ceil(units.max(1));
     let width = TILIZE_CHUNK.min(ct).min(per_unit.max(1));
-    let chunks: Vec<(usize, usize, usize)> = (0..rt)
+    let chunks: Vec<TilizeChunk> = (0..rt)
         .flat_map(|i| {
-            (0..ct)
-                .step_by(width)
-                .map(move |j0| (i, j0, width.min(ct - j0)))
+            (0..ct).step_by(width).map(move |j0| TilizeChunk {
+                dims: [rows, cols],
+                i,
+                j0,
+                n: width.min(ct - j0),
+            })
         })
         .collect();
     let units = units.max(1).min(chunks.len());
     let slots = tt_isa::l1::DATA.base;
-    let band = slots + (TILIZE_CHUNK as u64) * TILE_SLOT;
-    let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+    // Each `TILIZE` / `UNTILIZE` waits for every move before it, so the next chunk's moves into the
+    // band and the slots never overtake this one's out of them. An upload's chunk is one transfer
+    // batch at depth one: B brings the rows in and tilizes them into the slots, NC writes the slots
+    // out, and only then does B bring the next chunk's rows.
+    let up = |chunk: &TilizeChunk| {
+        let mut read = chunk.host_moves(true, host);
+        read.extend(chunk.tiles_laid(op::TILIZE));
+        TransferBatch {
+            read,
+            write: write_run(slots, &x, chunk.tiles()).to_vec(),
+        }
+    };
+    let down = |chunk: &TilizeChunk| {
+        let mut entries = read_run(&x, chunk.tiles(), 0, slots).to_vec();
+        entries.extend(chunk.tiles_laid(op::UNTILIZE));
+        entries.extend(chunk.host_moves(false, host));
+        entries
+    };
     (0..units)
         .map(|u| {
-            let mut entries = Vec::new();
-            let mut batches = Vec::new();
-            for &(i, j0, n) in chunks.iter().skip(u).step_by(units) {
-                let valid_rows = (rows - 32 * i).min(32);
-                // A whole band is one host move, its L1 rows `stride` apart;
-                // part of one is a move a row, its L1 rows the chunk's width.
-                let whole = j0 == 0 && n == ct;
-                let l1_stride = if whole { stride } else { n as u64 * 128 };
-                let seg = if whole {
-                    stride
-                } else {
-                    // The last chunk ends at the row's end (past it, the next
-                    // row's columns, which a download must not overwrite).
-                    (n as u64 * 128).min((row_bytes - j0 as u64 * 128).next_multiple_of(64))
-                };
-                let host_at = |r: usize| host + (32 * i + r) as u64 * stride + j0 as u64 * 128;
-                let host_moves = |entries: &mut Vec<[u32; 8]>| {
-                    let kind = if upload {
-                        op::HOST_READ
-                    } else {
-                        op::HOST_WRITE
-                    };
-                    let mv = |h: u64, l1: u64, len: u64| {
-                        [
-                            kind,
-                            h as u32,
-                            (h >> 32) as u32,
-                            0,
-                            l1 as u32,
-                            len as u32,
-                            0,
-                            0,
-                        ]
-                    };
-                    if whole {
-                        entries.push(mv(host_at(0), band, valid_rows as u64 * stride));
-                    } else {
-                        for r in 0..valid_rows {
-                            entries.push(mv(host_at(r), band + r as u64 * l1_stride, seg));
-                        }
-                    }
-                };
-                let first = (i * ct + j0) as u32;
-                let run = |kind: u32| {
-                    [
-                        [kind, first, n as u32, slots as u32, 0, 0, 0, 0],
-                        x.encode()[0],
-                        x.encode()[1],
-                    ]
-                };
-                let layout = |kind: u32, entries: &mut Vec<[u32; 8]>| {
-                    for k in 0..n {
-                        let j = j0 + k;
-                        let valid_cols = (cols - 32 * j).min(32);
-                        entries.push([
-                            kind,
-                            (band + k as u64 * 128) as u32,
-                            l1_stride as u32,
-                            (slots + k as u64 * TILE_SLOT + TILE_DATA) as u32,
-                            fill::param(valid_rows as u32, valid_cols as u32),
-                            0,
-                            0,
-                            0,
-                        ]);
-                    }
-                };
-                // Each `TILIZE` / `UNTILIZE` waits for every move before it,
-                // so the next chunk's moves into the band and the slots
-                // never overtake this one's out of them. An upload's chunk is
-                // one transfer batch at depth one: B brings the rows in and
-                // tilizes them into the slots, NC writes the slots out, and
-                // only then does B bring the next chunk's rows.
-                if upload {
-                    let mut read = Vec::new();
-                    host_moves(&mut read);
-                    layout(op::TILIZE, &mut read);
-                    batches.push(TransferBatch {
-                        read,
-                        write: run(record::WRITE_RUN).to_vec(),
-                    });
-                } else {
-                    entries.extend(run(record::READ_RUN));
-                    layout(op::UNTILIZE, &mut entries);
-                    host_moves(&mut entries);
-                }
-            }
-            if upload {
-                return vec![Step::Transfer {
+            let chunks = chunks.iter().skip(u).step_by(units);
+            vec![if upload {
+                Step::Transfer {
                     what: "host dma upload, tilized on the card",
                     depth: 1,
-                    batches,
-                }];
-            }
-            entries.push(wait);
-            vec![Step::List {
-                what: "host dma download, untilized on the card",
-                entries,
+                    batches: chunks.map(up).collect(),
+                }
+            } else {
+                Step::List {
+                    what: "host dma download, untilized on the card",
+                    entries: chunks.flat_map(down).chain([WAIT]).collect(),
+                }
             }]
         })
         .collect()
+}
+
+/// A tile row's `n` tile columns from `j0` of a row-major `dims` matrix: what
+/// [`row_major_dma_jobs`] moves at a time, its rows in a band of L1 and its tiles in the slots before it.
+#[derive(Clone, Copy)]
+struct TilizeChunk {
+    dims: [usize; 2],
+    i: usize,
+    j0: usize,
+    n: usize,
+}
+
+impl TilizeChunk {
+    /// Where the rows lie in L1.
+    const BAND: u64 = tt_isa::l1::DATA.base + TILIZE_CHUNK as u64 * TILE_SLOT;
+
+    fn grid_cols(&self) -> usize {
+        self.dims[1].div_ceil(32).max(1)
+    }
+
+    /// Its tiles' numbers in the tensor.
+    fn tiles(&self) -> std::ops::Range<usize> {
+        let first = self.i * self.grid_cols() + self.j0;
+        first..first + self.n
+    }
+
+    /// Whether it is its tile row's whole band of rows.
+    fn whole(&self) -> bool {
+        self.n == self.grid_cols()
+    }
+
+    /// The matrix's rows it holds: padding rows are neither brought nor sent.
+    fn valid_rows(&self) -> usize {
+        (self.dims[0] - 32 * self.i).min(32)
+    }
+
+    /// Bytes from a row of the band to the next: the host's for a whole one, else the chunk's width.
+    fn l1_stride(&self) -> u64 {
+        match self.whole() {
+            true => row_major_stride(self.dims[1]) as u64,
+            false => self.n as u64 * 128,
+        }
+    }
+
+    /// Its rows between `host` and the band: one move for a whole band, else a move a row.
+    fn host_moves(&self, upload: bool, host: u64) -> Vec<Entry> {
+        let stride = row_major_stride(self.dims[1]) as u64;
+        let (rows, left) = (self.valid_rows() as u64, self.j0 as u64 * 128);
+        let first = host + 32 * self.i as u64 * stride + left;
+        if self.whole() {
+            return vec![host_move(upload, first, Self::BAND, rows * stride)];
+        }
+        // The last chunk ends at the row's end (past it, the next row's columns, which a download
+        // must not overwrite).
+        let row_bytes = self.dims[1] as u64 * 4;
+        let len = self
+            .l1_stride()
+            .min((row_bytes - left).next_multiple_of(64));
+        (0..rows)
+            .map(|r| {
+                let l1 = Self::BAND + r * self.l1_stride();
+                host_move(upload, first + r * stride, l1, len)
+            })
+            .collect()
+    }
+
+    /// `kind` (`TILIZE` or `UNTILIZE`) for each tile, between the band and its slot.
+    fn tiles_laid(&self, kind: u32) -> impl Iterator<Item = Entry> + '_ {
+        (0..self.n).map(move |k| {
+            let columns = (self.dims[1] - 32 * (self.j0 + k)).min(32) as u32;
+            let row = Self::BAND + k as u64 * 128;
+            let tile = slot(tt_isa::l1::DATA.base, k) + TILE_DATA;
+            let valid = fill::param(self.valid_rows() as u32, columns);
+            [
+                kind,
+                row as u32,
+                self.l1_stride() as u32,
+                tile as u32,
+                valid,
+                0,
+                0,
+                0,
+            ]
+        })
+    }
 }
 
 /// Most tile columns a [`row_major_dma_jobs`] chunk spans: its slots and its

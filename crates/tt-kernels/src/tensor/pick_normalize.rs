@@ -1,14 +1,18 @@
 //! The scores an index picks from each row, normalised as one op.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::{fill, op, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::programs::{placed_reduction, placed_run, RowsOp, RunSlots};
-use super::work::{share_semaphore_init, Job, Step, Work};
+use super::work::{scratch, Chain, Job, Step, Work};
 use super::{DramTensor, Elem};
+use crate::job::{read_part, slot, write_run, Entry};
+use crate::sfpu::kernel::Formats;
+use crate::sfpu::ops::{kind_sfpu, Broadcast};
+use crate::sfpu::reduce::ReduceOp;
 
 /// Most source tiles a row [`pick_normalize_rows`] takes: a router's scores over its experts
 /// (Inkling's 128, four tiles), its list a few entries a tile and an index.
@@ -25,13 +29,12 @@ pub fn pick_normalize_fits(rows: usize, cols: usize, k: usize) -> bool {
 /// For the gate's negative control: the scale applied to the picks before the division
 /// (`(p s) / sum`, a reordering a contract lever might make), not to the quotient.
 #[doc(hidden)]
-static PROBE_PICK_NORMALIZE_SCALE_FIRST: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_PICK_NORMALIZE_SCALE_FIRST: AtomicBool = AtomicBool::new(false);
 
 /// For `step323`'s negative control only: [`PROBE_PICK_NORMALIZE_SCALE_FIRST`].
 #[doc(hidden)]
 pub fn probe_pick_normalize_scale_first(on: bool) {
-    PROBE_PICK_NORMALIZE_SCALE_FIRST.store(on, std::sync::atomic::Ordering::Relaxed);
+    PROBE_PICK_NORMALIZE_SCALE_FIRST.store(on, Ordering::Relaxed);
 }
 
 /// A router's weights from its picks (`docs/guide/mixture-of-experts.md`): `p = x[r, ids[r, j]]`,
@@ -95,198 +98,158 @@ pub(super) fn pick_normalize_jobs(
     from: Option<[u64; 2]>,
     arena: tt_isa::l1::Region,
 ) -> Result<Vec<Job>> {
-    use crate::sfpu::kernel::Formats;
-    use crate::sfpu::ops::{kind_sfpu, Broadcast};
-    use crate::sfpu::reduce::ReduceOp;
-    use tt_isa::dm::{fill, op};
     pick_normalize_check(x, ids)?;
-    let k = ids.cols;
-    let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(std::sync::atomic::Ordering::Relaxed);
-    let [rt, tiles] = x.grid();
-    let program = |kind: u32, scalar: f32, bcast: Broadcast| RowsOp {
-        kind,
-        scalar,
-        bcast,
-        rows: 32,
-    };
-    let div = program(kind_sfpu::DIV, 0.0, Broadcast::Col);
-    let add = eps.map(|s| program(crate::kind::ADD_SCALAR, s, Broadcast::None));
-    let mul = scale.map(|s| program(crate::kind::MUL_SCALAR, s, Broadcast::None));
-    let req = {
-        let mut req = crate::l1::Requirements::new(1);
-        let align = tt_isa::dram::ALIGN;
-        req.scratch("pick indices", TILE_SLOT, align, 0..1);
-        req.scratch(
-            "pick source",
-            PICK_SOURCE_TILES as u64 * TILE_SLOT,
-            align,
-            0..1,
-        );
-        for name in [
-            "picks",
-            "pick sum",
-            "pick denominator",
-            "pick quotient",
-            "pick out",
-        ] {
-            req.scratch(name, TILE_SLOT, align, 0..1);
-        }
-        Arc::new(req)
-    };
-    let plan = req
-        .plan(arena)
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let l1 = crate::l1::Placed::new(req, plan, 0);
-    let [idx_at, src_at, picks_at, sum_at, den_at, quo_at, out_at] = [
-        "pick indices",
-        "pick source",
-        "picks",
-        "pick sum",
-        "pick denominator",
-        "pick quotient",
-        "pick out",
-    ]
-    .map(|n| l1.addr(n));
-    let reduction = |from: u64, to: u64| -> Result<Step> {
-        let (layout, programs) = placed_reduction(ReduceOp::Sum, 1, k as u32, [from, to])?;
-        Ok(Step::kernel(programs, layout.init, None))
-    };
-    // An element-wise kernel over one tile: `b` a column held once, for a binary one.
-    let kernel = |op: RowsOp, b: Option<u64>, a_at, to| -> Result<Step> {
-        let slots = RunSlots {
-            tiles: 1,
-            a_at,
-            b_at: b,
-            b_once: b.is_some(),
-            c_at: None,
-            out_at: to,
-        };
-        let (layout, programs) = placed_run(op, slots, Formats::FP32)?;
-        Ok(Step::kernel(programs, layout.init, None))
-    };
-    let empty = |what: &'static str| Step::List {
-        what,
-        entries: Vec::new(),
-    };
-    let read = |range: tt_isa::dram::DramRange, at: u64| {
-        [
-            op::READ,
-            range.channel().index() as u32,
-            0,
-            range.offset() as u32,
-            at as u32,
-            range.len() as u32,
-            0,
-            0,
-        ]
-    };
+    let at = Slots::plan(arena)?;
+    let rt = x.grid()[0];
     if from.is_some() && rt != 1 {
         return Err(TensorError::Shape(format!(
             "a pick from L1 of [{}, {}]: one tile row",
             x.rows, x.cols
         )));
     }
-    let idx_at = from.map_or(idx_at, |[i, _]| i);
-    let ro = out.tensor_ref();
-    let mut jobs = Vec::with_capacity(rt);
-    for r in 0..rt {
-        let rows = match (r + 1 == rt, x.rows % 32) {
-            (true, v) if v != 0 => v,
-            _ => 32,
-        };
-        let mut gather = Vec::new();
-        if from.is_none() {
-            gather.push(read(ids.tile(r, 0), idx_at));
-        }
-        gather.extend([
-            // Every datum but the picks' `[rows, k]`, which the picks write.
-            [
-                op::FILL,
-                0,
-                fill::param(rows as u32, k as u32),
-                picks_at as u32,
-                0,
-                0,
-                0,
-                0,
-            ],
-        ]);
-        // Each group of up to `PICK_SOURCE_TILES` source tiles, consecutive in L1, one pick of
-        // all `k` index columns into the picks' same columns (`op::INDEX_PICK`).
-        for t0 in (0..tiles).step_by(PICK_SOURCE_TILES) {
-            let n = (tiles - t0).min(PICK_SOURCE_TILES);
-            let at = match from {
-                Some([_, source]) => source + t0 as u64 * TILE_SLOT,
-                None => {
-                    for t in 0..n {
-                        gather.push(read(x.tile(r, t0 + t), src_at + t as u64 * TILE_SLOT));
-                    }
-                    src_at
-                }
-            };
-            gather.push([
-                op::INDEX_PICK,
-                idx_at as u32,
-                at as u32,
-                picks_at as u32,
-                x.cols as u32,
-                (t0 * 32) as u32,
-                rows as u32,
-                tt_isa::dm::index_pick_flags(4, k as u32, n as u32),
-            ]);
-        }
-        let mut job = vec![Step::List {
-            what: "pick gather",
-            entries: gather,
-        }];
-        // A block is a list, a kernel and a list (`execution_groups`): two empty lists between
-        // kernels, the one closing a block and the one opening the next.
-        let then = |job: &mut Vec<Step>, step: Step, what: &'static str| {
-            if job.len() > 1 {
-                job.push(empty(what));
-                job.push(empty(what));
-            }
-            job.push(step);
-        };
-        // The probe's reordering scales the picks first (into the quotient's slot).
-        let num_at = match (mul, scale_first) {
-            (Some(op), true) => {
-                then(&mut job, kernel(op, None, picks_at, quo_at)?, "pick scaled");
-                quo_at
-            }
-            _ => picks_at,
-        };
-        then(&mut job, reduction(picks_at, sum_at)?, "pick sum");
-        let den = match add {
-            Some(op) => {
-                then(&mut job, kernel(op, None, sum_at, den_at)?, "pick eps");
-                den_at
-            }
-            None => sum_at,
-        };
-        match (mul, scale_first) {
-            (Some(op), false) => {
-                let divided = kernel(div, Some(den), num_at, quo_at)?;
-                then(&mut job, divided, "pick div");
-                then(&mut job, kernel(op, None, quo_at, out_at)?, "pick scale");
-            }
-            _ => {
-                let divided = kernel(div, Some(den), num_at, out_at)?;
-                then(&mut job, divided, "pick div");
-            }
-        }
-        job.push(Step::List {
-            what: "pick scatter",
-            entries: vec![
-                [record::WRITE_RUN, r as u32, 1, out_at as u32, 0, 0, 0, 0],
-                ro.encode()[0],
-                ro.encode()[1],
-            ],
-        });
-        share_semaphore_init(&mut job);
-        jobs.push(job);
+    let to = out.tensor_ref();
+    (0..rt)
+        .map(|r| {
+            let mut job = Chain::after("pick gather", pick_gather(x, ids, r, from, &at));
+            normalize(&mut job, ids.cols, eps, scale, &at)?;
+            let scatter = write_run(at.out, &to, r..r + 1).to_vec();
+            Ok(job.written_by("pick scatter", scatter))
+        })
+        .collect()
+}
+
+/// Where a job has its tiles.
+struct Slots {
+    indices: u64,
+    /// [`PICK_SOURCE_TILES`] of them.
+    source: u64,
+    picks: u64,
+    sum: u64,
+    denominator: u64,
+    quotient: u64,
+    out: u64,
+}
+
+impl Slots {
+    fn plan(arena: tt_isa::l1::Region) -> Result<Self> {
+        let runs = [
+            ("pick indices", 1),
+            ("pick source", PICK_SOURCE_TILES),
+            ("picks", 1),
+            ("pick sum", 1),
+            ("pick denominator", 1),
+            ("pick quotient", 1),
+            ("pick out", 1),
+        ];
+        let [indices, source, picks, sum, denominator, quotient, out] = scratch(arena, runs)?;
+        Ok(Slots {
+            indices,
+            source,
+            picks,
+            sum,
+            denominator,
+            quotient,
+            out,
+        })
     }
-    Ok(jobs)
+}
+
+/// The list that puts tile row `r`'s picks in [`Slots::picks`], every other datum there zero.
+fn pick_gather(
+    x: &DramTensor,
+    ids: &DramTensor,
+    r: usize,
+    from: Option<[u64; 2]>,
+    at: &Slots,
+) -> Vec<Entry> {
+    let (tiles, k) = (x.grid()[1], ids.cols as u32);
+    let rows = (x.rows - 32 * r).min(32) as u32;
+    let read = |tile, to| read_part(tile, 0..TILE_SLOT, 0, to);
+    let mut gather = Vec::new();
+    let idx_at = match from {
+        Some([indices, _]) => indices,
+        None => {
+            gather.push(read(ids.tile(r, 0), at.indices));
+            at.indices
+        }
+    };
+    // Every datum but the picks' `[rows, k]`, which the picks write.
+    let kept = fill::param(rows, k);
+    gather.push([op::FILL, 0, kept, at.picks as u32, 0, 0, 0, 0]);
+    // Each group of up to `PICK_SOURCE_TILES` source tiles, consecutive in L1, one pick of
+    // all `k` index columns into the picks' same columns (`op::INDEX_PICK`).
+    for t0 in (0..tiles).step_by(PICK_SOURCE_TILES) {
+        let n = (tiles - t0).min(PICK_SOURCE_TILES);
+        let source_at = match from {
+            Some([_, source]) => slot(source, t0),
+            None => {
+                gather.extend((0..n).map(|t| read(x.tile(r, t0 + t), slot(at.source, t))));
+                at.source
+            }
+        };
+        gather.push([
+            op::INDEX_PICK,
+            idx_at as u32,
+            source_at as u32,
+            at.picks as u32,
+            x.cols as u32,
+            (t0 * 32) as u32,
+            rows,
+            tt_isa::dm::index_pick_flags(4, k, n as u32),
+        ]);
+    }
+    gather
+}
+
+/// The kernels that make [`Slots::out`] of `k` picks a row: their sum, `eps` added to it, the
+/// division by it and the product by `scale`.
+fn normalize(
+    job: &mut Chain,
+    k: usize,
+    eps: Option<f32>,
+    scale: Option<f32>,
+    at: &Slots,
+) -> Result<()> {
+    let by_scalar = |kind: u32, scalar: f32| RowsOp {
+        scalar,
+        ..RowsOp::whole(kind)
+    };
+    let div = RowsOp {
+        bcast: Broadcast::Col,
+        ..RowsOp::whole(kind_sfpu::DIV)
+    };
+    let kernel = |op, slots| -> Result<Step> { placed_run(op, slots, Formats::FP32) };
+    let scaled = scale.map(|s| by_scalar(crate::kind::MUL_SCALAR, s));
+    let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(Ordering::Relaxed);
+    // The probe's reordering scales the picks first (into the quotient's slot).
+    let numerator = match scaled.filter(|_| scale_first) {
+        Some(op) => {
+            let slots = RunSlots::unary(1, at.picks, at.quotient);
+            job.then("pick scaled", kernel(op, slots)?);
+            at.quotient
+        }
+        None => at.picks,
+    };
+    let sum = placed_reduction(ReduceOp::Sum, 1, k as u32, [at.picks, at.sum])?;
+    job.then("pick sum", sum);
+    let denominator = match eps {
+        Some(eps) => {
+            let slots = RunSlots::unary(1, at.sum, at.denominator);
+            let op = by_scalar(crate::kind::ADD_SCALAR, eps);
+            job.then("pick eps", kernel(op, slots)?);
+            at.denominator
+        }
+        None => at.sum,
+    };
+    let last = scaled.filter(|_| !scale_first);
+    let divided_at = if last.is_some() { at.quotient } else { at.out };
+    let slots = RunSlots::unary(1, numerator, divided_at).by_column(denominator);
+    job.then("pick div", kernel(div, slots)?);
+    if let Some(op) = last {
+        let slots = RunSlots::unary(1, divided_at, at.out);
+        job.then("pick scale", kernel(op, slots)?);
+    }
+    Ok(())
 }
 
 /// The source tiles one of [`pick_normalize_rows`]' picks reads (`op::INDEX_PICK`'s `tiles`):

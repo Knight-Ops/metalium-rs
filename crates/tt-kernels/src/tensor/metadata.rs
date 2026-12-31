@@ -1,12 +1,13 @@
 //! Tensors of constants written from descriptor immediates.
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, fill, op, TILE_DATA, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::padding::Pad;
-use super::work::{Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
+use super::work::{scratch, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
 use super::{DramTensor, Elem};
+use crate::job::{read_part, write_part, Entry};
 
 /// Materialize shape/index constants from descriptor immediates. This is
 /// deliberately separate from tensor upload: traces replay the same metadata
@@ -17,114 +18,37 @@ pub(crate) fn metadata(
     dims: [usize; 2],
     elem: Elem,
 ) -> Result<Work> {
-    use tt_isa::dm::{fill, op};
     let [rows, cols] = dims;
     if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(bits.len()) {
         return Err(TensorError::Shape("invalid metadata dimensions".into()));
     }
-    let mut req = crate::l1::Requirements::new(1);
-    let dst = req.scratch("metadata destination", TILE_SLOT, 64, 0..1);
-    let constant = req.scratch("metadata immediate", TILE_SLOT, 64, 0..1);
-    let plan = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (dst, constant) = (plan.addr(dst), plan.addr(constant));
+    let tiles = [("metadata destination", 1), ("metadata immediate", 1)];
+    let [dst, constant] = scratch(crate::l1::arena(), tiles)?;
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
-    let mut jobs = Vec::new();
+    let mut jobs = Vec::with_capacity(out.placement.tiles());
     let mut rereads = false;
     let ct = cols.div_ceil(32);
     for tile in 0..out.placement.tiles() {
-        let mut positions = Vec::new();
-        for r in 0..32.min(rows - tile / ct * 32) {
-            for c in 0..32.min(cols - tile % ct * 32) {
-                positions.push((
-                    bits[(tile / ct * 32 + r) * cols + tile % ct * 32 + c],
-                    tt_isa::dm::face_index(r, c),
-                ));
+        let (i, j) = (tile / ct, tile % ct);
+        let mut words = Vec::with_capacity(1024);
+        for r in 0..32.min(rows - i * 32) {
+            for c in 0..32.min(cols - j * 32) {
+                words.push((bits[(i * 32 + r) * cols + j * 32 + c], face_index(r, c)));
             }
         }
-        positions.sort_unstable();
-        let mut batches = Vec::new();
-        let range = out.tile(tile / ct, tile % ct);
-        let mut next = 0;
-        while next < positions.len() {
-            let mut read = Vec::new();
-            if batches.is_empty() {
-                read.extend([
-                    [op::FILL, 0, fill::param(1, 1), constant as u32, 0, 0, 0, 0],
-                    [
-                        op::COPY_WORDS,
-                        (constant + TILE_DATA + 4) as u32,
-                        (dst + TILE_DATA) as u32,
-                        1024,
-                        0,
-                        4,
-                        0,
-                        0,
-                    ],
-                ]);
-            } else {
-                read.push([
-                    op::READ,
-                    range.channel().index() as u32,
-                    0,
-                    range.offset() as u32,
-                    dst as u32,
-                    TILE_SLOT as u32,
-                    0,
-                    0,
-                ]);
-            }
-            let mut prior = None;
-            let mut taken = 0;
-            // Up to 200 words a batch, fewer when each needs its own fill: a word costs two
-            // entries unless it repeats the one before, and a side must fit a packet
-            // ([`TRANSFER_SIDE_MAX`]); the word count alone cannot bound it.
-            while taken < 200 && next + taken < positions.len() {
-                let (value, index) = positions[next + taken];
-                let fresh = prior != Some(value);
-                if read.len() + 1 + usize::from(fresh) > TRANSFER_SIDE_MAX {
-                    break;
-                }
-                if fresh {
-                    read.push([
-                        op::FILL,
-                        value,
-                        fill::param(1, 1),
-                        constant as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ]);
-                    prior = Some(value);
-                }
-                read.push([
-                    op::COPY_WORDS,
-                    (constant + TILE_DATA + 4) as u32,
-                    (dst + TILE_DATA + index as u64 * 4) as u32,
-                    1,
-                    0,
-                    4,
-                    0,
-                    0,
-                ]);
-                taken += 1;
-            }
-            next += taken;
-            batches.push(TransferBatch {
-                read,
-                write: vec![[
-                    op::WRITE,
-                    range.channel().index() as u32,
-                    0,
-                    (range.offset() + TILE_DATA) as u32,
-                    (dst + TILE_DATA) as u32,
-                    4096,
-                    0,
-                    0,
-                ]],
-            });
+        words.sort_unstable();
+        let range = out.tile(i, j);
+        let mut batches: Vec<TransferBatch> = Vec::new();
+        let mut left = &words[..];
+        while !left.is_empty() {
+            // The first batch clears the tile; a later one reads back what those before it wrote.
+            let mut read = match batches.is_empty() {
+                true => vec![fill_one(0, constant), copy_one(constant, dst, 0, 1024)],
+                false => vec![read_part(range, 0..TILE_SLOT, 0, dst)],
+            };
+            left = &left[place_words(left, [constant, dst], &mut read)..];
+            let write = vec![write_part(dst, range, TILE_DATA..TILE_DATA + 4096, 0)];
+            batches.push(TransferBatch { read, write });
         }
         rereads |= batches.len() > 1;
         jobs.push(vec![Step::Transfer {
@@ -140,4 +64,48 @@ pub(crate) fn metadata(
         false => crate::graph::OpDesc::new("metadata", [], [&out]),
     };
     Ok(Work { out, jobs, desc })
+}
+
+/// The entry that sets the first two datums of the slot at `constant`, of which [`copy_one`] reads the
+/// second.
+fn fill_one(value: u32, constant: u64) -> Entry {
+    [
+        op::FILL,
+        value,
+        fill::param(1, 1),
+        constant as u32,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// The constant copied to `count` datums of the tile at `dst`, from its datum `at` on.
+fn copy_one(constant: u64, dst: u64, at: usize, count: u32) -> Entry {
+    let from = constant + TILE_DATA + 4;
+    let to = dst + TILE_DATA + at as u64 * 4;
+    [op::COPY_WORDS, from as u32, to as u32, count, 0, 4, 0, 0]
+}
+
+/// Put the first of `words` (`(value, datum)`, equal values together) into the tile at `dst`, as many
+/// as one batch takes with what `read` holds already; how many.
+///
+/// Up to 200 words a batch, fewer when each needs its own fill: a word costs two entries unless it
+/// repeats the one before, and a side must fit a packet ([`TRANSFER_SIDE_MAX`]); the word count
+/// alone cannot bound it.
+fn place_words(words: &[(u32, usize)], [constant, dst]: [u64; 2], read: &mut Vec<Entry>) -> usize {
+    let mut prior = None;
+    for (taken, &(value, at)) in words.iter().enumerate().take(200) {
+        let fresh = prior != Some(value);
+        if read.len() + 1 + usize::from(fresh) > TRANSFER_SIDE_MAX {
+            return taken;
+        }
+        if fresh {
+            read.push(fill_one(value, constant));
+            prior = Some(value);
+        }
+        read.push(copy_one(constant, dst, at, 1));
+    }
+    words.len().min(200)
 }

@@ -2,7 +2,7 @@
 //! Inkling's decode (t 1, 3 rows a key/value head) and chunk (t 8, 24 rows) shapes.
 #![cfg(not(feature = "silicon"))]
 
-use tt_kernels::attention::{fits_with, BlockItem, Softmax};
+use tt_kernels::attention::{fits_with, BlockItem, Operands, Partials, Softmax};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Elem;
@@ -108,18 +108,22 @@ fn probe_partials_programs() {
             let placed = programs_placed(s, |s| {
                 let o = s
                     .attention_partials(
-                        &q,
-                        &k,
-                        &v,
-                        &mask,
-                        &bias,
-                        &items,
-                        None,
-                        [per_job, d, lb, d],
-                        [t, nb * t],
-                        rows,
-                        0.088,
-                        Fidelity::HiFi4,
+                        &Partials {
+                            of: Operands {
+                                q: &q,
+                                k: &k,
+                                v: &v,
+                                mask: &mask,
+                            },
+                            bias: &bias,
+                            items: &items,
+                            index: None,
+                            dims: [per_job, d, lb, d],
+                            heads: [t, nb * t],
+                            rows,
+                            scale: 0.088,
+                            fidelity: Fidelity::HiFi4,
+                        },
                         u64::MAX,
                     )
                     .unwrap();

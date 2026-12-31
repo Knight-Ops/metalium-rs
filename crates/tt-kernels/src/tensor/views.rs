@@ -20,13 +20,12 @@ impl DramTensor {
                 wants: Elem::Bool,
             });
         }
-        let v = DramTensor {
-            rows: self.rows,
-            cols: self.cols,
+        let v = DramTensor::over(
+            self.placement.view(),
+            [self.rows, self.cols],
             elem,
-            placement: self.placement.view(),
-            pad: self.pad.clone(),
-        };
+            self.pad.get(),
+        );
         v.set_pad(self.claimed_pad());
         Ok(v)
     }
@@ -48,15 +47,13 @@ impl DramTensor {
                 self.rows
             )));
         }
-        let v = DramTensor {
-            rows,
-            cols: self.cols,
-            elem: self.elem,
-            placement: self
-                .placement
+        let v = DramTensor::over(
+            self.placement
                 .borrowed_tiles(first_row / 32 * ct, rows.div_ceil(32) * ct),
-            pad: self.pad.clone(),
-        };
+            [rows, self.cols],
+            self.elem,
+            self.pad.get(),
+        );
         // A view that stops at a tile row has none of the parent's padding
         // rows, only its padding columns: no better known than the parent's.
         v.set_pad(self.claimed_pad());
@@ -105,15 +102,13 @@ impl DramTensor {
             ));
         }
         let claim = self.claimed_pad();
-        let v = DramTensor {
-            rows: self.rows,
-            cols,
-            elem: self.elem,
-            placement: self
-                .placement
+        let v = DramTensor::over(
+            self.placement
                 .borrowed_tiles(first_col / 32, cols.div_ceil(32)),
-            pad: std::cell::Cell::new(claim),
-        };
+            [self.rows, cols],
+            self.elem,
+            claim,
+        );
         v.set_pad(claim);
         self.set_pad(Pad::Undefined);
         Ok(v)
@@ -127,26 +122,24 @@ impl DramTensor {
     /// tensor's ragged tiles put it.
     pub fn tiles_view(&self, rows: usize, cols: usize) -> Result<Self> {
         self.tiles_shape(rows, cols)?;
-        Ok(DramTensor {
-            rows,
-            cols,
-            elem: self.elem,
-            placement: self.placement.borrowed_tiles(0, self.placement.tiles),
-            pad: std::cell::Cell::new(Pad::Undefined),
-        })
+        Ok(DramTensor::over(
+            self.placement.borrowed_tiles(0, self.placement.tiles),
+            [rows, cols],
+            self.elem,
+            Pad::Undefined,
+        ))
     }
 
     /// [`DramTensor::tiles_view`], this tensor's slots and all: a `[rows, cols]` tensor that owns
     /// what this one did.
     pub fn into_tiles(self, rows: usize, cols: usize) -> Result<Self> {
         self.tiles_shape(rows, cols)?;
-        Ok(DramTensor {
-            rows,
-            cols,
-            elem: self.elem,
-            placement: self.placement,
-            pad: std::cell::Cell::new(Pad::Undefined),
-        })
+        Ok(DramTensor::over(
+            self.placement,
+            [rows, cols],
+            self.elem,
+            Pad::Undefined,
+        ))
     }
 
     fn tiles_shape(&self, rows: usize, cols: usize) -> Result<()> {
@@ -190,16 +183,14 @@ impl DramTensor {
                     .into(),
             ));
         }
-        let v = DramTensor {
-            rows,
-            cols,
-            elem: self.elem,
-            placement: self
-                .placement
+        let v = DramTensor::over(
+            self.placement
                 .borrowed_tiles(first_col / 32, cols.div_ceil(32))
                 .for_another(),
-            pad: std::cell::Cell::new(Pad::Undefined),
-        };
+            [rows, cols],
+            self.elem,
+            Pad::Undefined,
+        );
         v.set_pad(Pad::Undefined);
         self.set_pad(Pad::Undefined);
         Ok(v)
@@ -238,15 +229,13 @@ impl DramTensor {
             true => self.claimed_pad(),
             false => Pad::Undefined,
         };
-        let v = DramTensor {
-            rows,
-            cols,
-            elem: self.elem,
-            placement: self
-                .placement
+        let v = DramTensor::over(
+            self.placement
                 .borrowed_tiles(first_col / 32, cols.div_ceil(32)),
-            pad: std::cell::Cell::new(claim),
-        };
+            [rows, cols],
+            self.elem,
+            claim,
+        );
         v.set_pad(claim);
         Ok(v)
     }
@@ -254,12 +243,11 @@ impl DramTensor {
     /// This tensor's slots under a second name that owns none of them: freeing it frees nothing
     /// (an op's result written into a tensor the caller holds).
     pub(crate) fn alias(&self) -> Self {
-        DramTensor {
-            rows: self.rows,
-            cols: self.cols,
-            elem: self.elem,
-            placement: self.placement.borrowed_tiles(0, self.placement.tiles),
-            pad: self.pad.clone(),
-        }
+        DramTensor::over(
+            self.placement.borrowed_tiles(0, self.placement.tiles),
+            [self.rows, self.cols],
+            self.elem,
+            self.pad.get(),
+        )
     }
 }

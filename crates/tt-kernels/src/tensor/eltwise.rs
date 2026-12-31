@@ -192,6 +192,24 @@ pub(crate) fn eltwise_formats_as(
     }
 }
 
+/// How the last kernel of `op`, which computes on FP32, makes its result where the caller asks for one
+/// of `out`: FP32, or rounded once in `Dst` before a BF16 pack ([`bf16_result`]).
+pub(crate) fn f32_result_formats(op: &str, out: Elem) -> Result<crate::sfpu::kernel::Formats> {
+    use crate::sfpu::kernel::{Formats, Input};
+    match out {
+        Elem::F32 => Ok(Formats::FP32),
+        Elem::BF16 => Ok(Formats {
+            input: Input::Fp32,
+            out: bf16_result(),
+        }),
+        other => Err(TensorError::Elem {
+            op: op.into(),
+            got: other,
+            wants: Elem::F32,
+        }),
+    }
+}
+
 /// How a result asked for as BF16 is made: [`Out::Bf16`](crate::sfpu::kernel::Out::Bf16), or
 /// what [`probe_bf16_result`] names for a gate.
 pub(crate) fn bf16_result() -> crate::sfpu::kernel::Out {
@@ -333,14 +351,9 @@ impl<'a> BlockOperand<'a> {
     /// where the block is ragged (only ever at the parent's edge), and none
     /// where it is whole tiles.
     pub fn shape_only(&self) -> DramTensor {
-        let t = DramTensor {
-            rows: self.dims[0],
-            cols: self.dims[1],
-            elem: self.tensor.elem,
-            placement: self.tensor.placement.view(),
-            pad: std::cell::Cell::new(self.tensor.claimed_pad()),
-        };
-        t.set_pad(self.tensor.claimed_pad());
+        let (view, claim) = (self.tensor.placement.view(), self.tensor.claimed_pad());
+        let t = DramTensor::over(view, self.dims, self.tensor.elem, claim);
+        t.set_pad(claim);
         t
     }
 
