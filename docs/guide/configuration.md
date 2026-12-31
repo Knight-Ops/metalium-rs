@@ -7,8 +7,8 @@ plans, chunk sizes) is in the README beside it, `crates/tt-models/src/<model>/RE
 
 How to read the tables: the default is the first value, "on" means on unless `0`, "off" means off unless `1`. Most
 variables are read when a device is attached or a session opens, some at first use and then kept for the process, so
-set them before the process starts. `crates/tt-kernels/src/config.rs` holds every one that crate reads, by when it is read,
-but `TT_MATH`.
+set them before the process starts. `crates/tt-kernels/src/config.rs` holds every one that crate reads, by when it is read;
+`crates/burn-tt/src/config.rs` and `crates/tt-models/src/config.rs` hold their crates'.
 
 **A typo in a name is silent:** nothing checks that a `TT_*` variable exists. A bad *value* is refused by name for the
 variables marked †; the others may treat it as the default. A retired variable is refused by name

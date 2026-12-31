@@ -45,6 +45,7 @@ rayon.workspace = true
 # The transcripts `glimmer-acceptance` reads.
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
+thiserror.workspace = true
 
 # Decodes the pinned JPEG test inputs (`cargo xtask fetch-weights` also fetches them). Dev-only
 # like the rest of the crate; the workspace's `image` carries no codecs, so this adds one.

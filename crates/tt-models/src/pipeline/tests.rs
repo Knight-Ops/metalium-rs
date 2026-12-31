@@ -193,7 +193,7 @@ mod parallel_build {
     struct MockEngine {
         next_buf: BufferId,
         bufs: HashMap<BufferId, (Vec<u32>, usize, usize)>,
-        next_trace: u64,
+        next_trace: EngineTrace,
         cleared: bool,
         reuse: bool,
         clear_mode: ClearMode,
@@ -203,7 +203,7 @@ mod parallel_build {
 
     impl MockEngine {
         fn insert(&mut self, bits: Vec<u32>, r: usize, c: usize) -> BufferId {
-            self.next_buf += 1;
+            self.next_buf = self.next_buf.next();
             self.bufs.insert(self.next_buf, (bits, r, c));
             self.next_buf
         }
@@ -277,8 +277,8 @@ mod parallel_build {
         }
         fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
             self.cleared = false;
-            self.next_trace += 1;
-            Ok(EngineTrace(self.next_trace))
+            self.next_trace = self.next_trace.next();
+            Ok(self.next_trace)
         }
         fn clear_unprotected_programs(&mut self) -> Result<(), TtError> {
             match self.clear_mode {
@@ -324,9 +324,9 @@ mod parallel_build {
         let log = Arc::clone(&events);
         let guard = attach(device, move |serve| {
             serve.serve(&mut MockEngine {
-                next_buf: 0,
+                next_buf: BufferId::NONE,
                 bufs: HashMap::new(),
-                next_trace: 0,
+                next_trace: EngineTrace::NONE,
                 cleared: false,
                 reuse: false,
                 clear_mode,

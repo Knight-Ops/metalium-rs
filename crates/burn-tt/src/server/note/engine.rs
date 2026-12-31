@@ -120,20 +120,20 @@ trait Results: Sized {
 impl Results for Made {
     fn of(dims: &[[usize; 2]]) -> Result<Self, TtError> {
         let first = dims.first().ok_or_else(unsupported)?;
-        Ok((0, *first))
+        Ok((BufferId::NONE, *first))
     }
 }
 
 impl Results for Vec<Made> {
     fn of(dims: &[[usize; 2]]) -> Result<Self, TtError> {
-        Ok(dims.iter().map(|&d| (0, d)).collect())
+        Ok(dims.iter().map(|&d| (BufferId::NONE, d)).collect())
     }
 }
 
 impl Results for [Made; 2] {
     fn of(dims: &[[usize; 2]]) -> Result<Self, TtError> {
         match dims {
-            [a, b] => Ok([(0, *a), (0, *b)]),
+            [a, b] => Ok([(BufferId::NONE, *a), (BufferId::NONE, *b)]),
             _ => Err(unsupported()),
         }
     }
@@ -143,7 +143,7 @@ impl Results for SortedBuffers {
     fn of(dims: &[[usize; 2]]) -> Result<Self, TtError> {
         Ok(SortedBuffers {
             keys: Made::of(dims)?,
-            indices: dims.get(1).map(|&d| (0, d)),
+            indices: dims.get(1).map(|&d| (BufferId::NONE, d)),
         })
     }
 }
@@ -166,11 +166,11 @@ impl BufferOps for NoteEngine {
     // The values are in the note already (`super::from_host`).
     fn upload(&mut self, _: &[f32], _: usize, _: usize) -> Result<BufferId, TtError> {
         self.call("upload", format_args!(""));
-        Ok(0)
+        Ok(BufferId::NONE)
     }
     fn upload_bf16(&mut self, _: &[u16], _: usize, _: usize) -> Result<BufferId, TtError> {
         self.call("upload_bf16", format_args!(""));
-        Ok(0)
+        Ok(BufferId::NONE)
     }
     fn upload_bits(
         &mut self,
@@ -180,11 +180,11 @@ impl BufferOps for NoteEngine {
         elem: Elem,
     ) -> Result<BufferId, TtError> {
         self.call("upload_bits", format_args!("({elem:?})"));
-        Ok(0)
+        Ok(BufferId::NONE)
     }
     fn metadata(&mut self, _: &[u32], _: [usize; 2], elem: Elem) -> Result<BufferId, TtError> {
         self.call("metadata", format_args!("({elem:?})"));
-        Ok(0)
+        Ok(BufferId::NONE)
     }
     fn random_dram(
         &mut self,

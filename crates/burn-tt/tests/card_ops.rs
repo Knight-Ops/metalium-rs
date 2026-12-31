@@ -35,6 +35,7 @@ type Made = Result<(BufferId, [usize; 2]), TtError>;
 #[derive(Default)]
 struct Recorder {
     calls: Arc<Mutex<Vec<String>>>,
+    last: BufferId,
     dims: HashMap<BufferId, [usize; 2]>,
 }
 
@@ -46,9 +47,9 @@ impl Recorder {
     /// The call `name` that makes a buffer of `dims`.
     fn make(&mut self, name: &str, args: impl Debug, dims: [usize; 2]) -> Made {
         self.note(name, args);
-        let id = self.dims.len() as BufferId + 1;
-        self.dims.insert(id, dims);
-        Ok((id, dims))
+        self.last = self.last.next();
+        self.dims.insert(self.last, dims);
+        Ok((self.last, dims))
     }
 
     fn makes(&mut self, name: &str, args: impl Debug, dims: &[[usize; 2]]) -> Made2 {
@@ -1152,6 +1153,7 @@ fn calls<B: Backend<Device = TtDevice>>(at: u16, op: fn(&TtDevice) -> Kept) -> (
     let _guard = attach(device, move |serve| {
         serve.serve(&mut Recorder {
             calls,
+            last: BufferId::NONE,
             dims: HashMap::new(),
         });
         Ok(())

@@ -100,23 +100,21 @@ pub const TWINS: [(SfpuOp, SfpuOp); 6] = [
     (kind_sfpu::GELU, kind::GELU),
 ];
 
-impl MathMode {
-    /// The mode `TT_MATH` names: `precise` (also unset) or `approx`. Anything
-    /// else is refused, naming the variable, rather than silently running the
-    /// mode the user did not ask for.
-    pub fn parse(value: Option<&str>) -> Result<MathMode, String> {
+impl std::str::FromStr for MathMode {
+    type Err = String;
+
+    /// What `TT_MATH` names: `precise` (also empty) or `approx`. Anything else is refused, rather than
+    /// silently running the mode the user did not ask for.
+    fn from_str(value: &str) -> Result<MathMode, String> {
         match value {
-            None | Some("") | Some("precise") => Ok(MathMode::Precise),
-            Some("approx") => Ok(MathMode::Approx),
-            Some(v) => Err(format!("TT_MATH={v}: expected precise or approx")),
+            "" | "precise" => Ok(MathMode::Precise),
+            "approx" => Ok(MathMode::Approx),
+            _ => Err("expected precise or approx".into()),
         }
     }
+}
 
-    /// [`MathMode::parse`] of the `TT_MATH` environment variable.
-    pub fn from_env() -> Result<MathMode, String> {
-        MathMode::parse(std::env::var("TT_MATH").ok().as_deref())
-    }
-
+impl MathMode {
     /// `kind` as this mode runs it: itself in `Precise`; in `Approx`, its
     /// Approx twin where it has one ([`TWINS`]) -- `exp`, `log`, `recip`,
     /// `sigmoid`, `tanh`, `gelu` -- and itself otherwise (an
@@ -1189,15 +1187,6 @@ mod tests {
         ] {
             assert_eq!(MathMode::Approx.lower(k), k);
         }
-    }
-
-    #[test]
-    fn tt_math_is_parsed_and_refused() {
-        assert_eq!(MathMode::parse(None), Ok(MathMode::Precise));
-        assert_eq!(MathMode::parse(Some("precise")), Ok(MathMode::Precise));
-        assert_eq!(MathMode::parse(Some("approx")), Ok(MathMode::Approx));
-        let e = MathMode::parse(Some("fast")).unwrap_err();
-        assert!(e.contains("TT_MATH=fast"), "{e}");
     }
 
     /// The instruction counts per tile, Precise against Approx.

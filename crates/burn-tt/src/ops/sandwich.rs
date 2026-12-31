@@ -18,6 +18,15 @@ pub struct NormScale<'a, B: Backend> {
     pub eps: f64,
 }
 
+/// A stream after [`sum_norm_add`].
+#[derive(Clone, Debug)]
+pub struct StreamSum<B: Backend> {
+    /// The stream with the norm of the parts' sum added.
+    pub sum: Tensor<B, 3>,
+    /// The next norm of `sum`, where it was asked for.
+    pub normed: Option<Tensor<B, 3>>,
+}
+
 /// Whether `device` has [`sum_norm_add`] over streams of `cols` columns: a `burn-tt` device with GDDR
 /// execution. What a caller asks before it lays its scales as tile rows.
 pub fn sum_norm_add_on<B: Backend>(device: &B::Device, cols: usize) -> bool {
@@ -31,13 +40,12 @@ pub fn sum_norm_add_on<B: Backend>(device: &B::Device, cols: usize) -> bool {
 /// parts stored BFP8 ([`crate::matmul_stored`]) are read as they lie. `None`
 /// under the reference contract, where the device has no such op ([`sum_norm_add_on`]), or a shape
 /// or dtype is another.
-#[allow(clippy::type_complexity)]
 pub fn sum_norm_add<B: Backend>(
     [a, b]: [&Tensor<B, 3>; 2],
     norm: NormScale<'_, B>,
     x: &Tensor<B, 3>,
     then: Option<(NormScale<'_, B>, DType)>,
-) -> Option<(Tensor<B, 3>, Option<Tensor<B, 3>>)> {
+) -> Option<StreamSum<B>> {
     let dims = x.dims();
     let [n, t, cols] = dims;
     let device = x.device();
@@ -69,7 +77,10 @@ pub fn sum_norm_add<B: Backend>(
         let made = card_op_always(ID, inputs, [(&dims, DType::F32)], move |x| {
             exactly(native(x, eps, dims, None))
         });
-        return made.map(|[y]| (y.float(), None));
+        return made.map(|[sum]| StreamSum {
+            sum: sum.float(),
+            normed: None,
+        });
     };
     inputs.push(float(next.scale.clone())?);
     let eps = [norm.eps as f32, next.eps as f32];
@@ -77,7 +88,10 @@ pub fn sum_norm_add<B: Backend>(
     let made = card_op_always(ID, inputs, outputs, move |x| {
         exactly(native(x, eps, dims, Some(dtype)))
     });
-    made.map(|[y, normed]| (y.float(), Some(normed.float())))
+    made.map(|[sum, normed]| StreamSum {
+        sum: sum.float(),
+        normed: Some(normed.float()),
+    })
 }
 
 const ID: &str = "burn-tt:sum_norm_add";

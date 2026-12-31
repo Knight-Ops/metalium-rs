@@ -687,72 +687,6 @@ impl std::fmt::Display for StaleDecision {
     }
 }
 
-/// The planned capture the session's thread is in: its decisions, the op being built and how many
-/// of its tile ops were lowered so far.
-struct Planned {
-    decisions: Arc<Decisions>,
-    op: usize,
-    tile: usize,
-}
-
-thread_local! {
-    static PLANNED: std::cell::RefCell<Option<Planned>> = const { std::cell::RefCell::new(None) };
-}
-
-/// A planned capture applying `decisions` begins on this thread; its first op is op 0.
-pub(crate) fn enter_planned(decisions: Arc<Decisions>) {
-    PLANNED.with(|p| {
-        *p.borrow_mut() = Some(Planned {
-            decisions,
-            op: 0,
-            tile: 0,
-        })
-    });
-}
-
-/// The capture ended (or never was planned).
-pub(crate) fn leave_planned() {
-    PLANNED.with(|p| *p.borrow_mut() = None);
-}
-
-/// Set the planned capture's place aside while it pauses for an op that is not its own
-/// (`Session::paused_as`), for [`resume_planned`]. Nothing outside one.
-pub(crate) fn suspend_planned() -> Suspended {
-    Suspended(PLANNED.with(|p| p.borrow_mut().take()))
-}
-
-/// Take the planned capture up again where [`suspend_planned`] left it.
-pub(crate) fn resume_planned(at: Suspended) {
-    PLANNED.with(|p| *p.borrow_mut() = at.0);
-}
-
-/// What [`suspend_planned`] set aside.
-pub(crate) struct Suspended(Option<Planned>);
-
-/// The planned capture queued its op `next - 1`: the tile ops lowered from now on are op `next`'s.
-pub(crate) fn op_queued(next: usize) {
-    PLANNED.with(|p| {
-        if let Some(p) = p.borrow_mut().as_mut() {
-            p.op = next;
-            p.tile = 0;
-        }
-    });
-}
-
-/// The decision for the tile op being lowered, laid out as `layout`, in a planned capture; `None`
-/// outside one, or where none was made. Counts the tile op.
-pub(crate) fn decision_for(layout: u64) -> Result<Option<Decision>, StaleDecision> {
-    PLANNED.with(|p| {
-        let mut p = p.borrow_mut();
-        let Some(p) = p.as_mut() else {
-            return Ok(None);
-        };
-        let at = (p.op, p.tile);
-        p.tile += 1;
-        p.decisions.get(at, layout).map(|d| d.cloned())
-    })
-}
-
 static PROBE: Mutex<Option<Vec<(Graph, crate::residency::Graph)>>> = Mutex::new(None);
 
 /// A development probe: `TT_PROBE_L2_GRAPH=1` checks every unplanned capture's graph against its
@@ -927,33 +861,5 @@ mod tests {
                 now: 0xCD
             })
         );
-    }
-
-    /// A planned capture's decisions reach the tile op they name, counted by op and by tile op
-    /// within it, and nothing outside a planned capture.
-    #[test]
-    fn a_planned_capture_s_decision_reaches_its_tile_op() {
-        let mut d = Decisions::default();
-        d.insert((1, 1), 7, Decision::Mark);
-        assert_eq!(decision_for(7), Ok(None), "outside a planned capture");
-        enter_planned(Arc::new(d));
-        assert_eq!(decision_for(7), Ok(None), "op 0's first");
-        op_queued(1);
-        assert_eq!(decision_for(7), Ok(None), "op 1's first");
-        let at = suspend_planned();
-        assert_eq!(decision_for(7), Ok(None), "an op while it is paused");
-        op_queued(9);
-        resume_planned(at);
-        assert_eq!(decision_for(7), Ok(Some(Decision::Mark)), "op 1's second");
-        op_queued(2);
-        assert_eq!(decision_for(7), Ok(None));
-        leave_planned();
-        enter_planned(Arc::new({
-            let mut d = Decisions::default();
-            d.insert((0, 0), 7, Decision::Mark);
-            d
-        }));
-        assert!(decision_for(8).is_err(), "a moved layout is refused");
-        leave_planned();
     }
 }

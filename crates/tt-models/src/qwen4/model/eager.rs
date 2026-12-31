@@ -6,6 +6,7 @@ use burn::tensor::{DType, Int, Tensor, TensorData};
 
 use super::super::hyper::write;
 use super::{Qwen4, State};
+use crate::config::ModelsConfig;
 use crate::fp8::bf16;
 use crate::generate::{eager_tokens, EagerDecoder, Generation};
 use crate::llama::Precision;
@@ -122,7 +123,7 @@ impl<B: Backend> Qwen4<B> {
                 )
             }),
         };
-        if matrix && router_compare() {
+        if matrix && ModelsConfig::get().router_compare {
             compare_router(index, &logits, &flat, &weight, cfg.top_k);
         }
         let routing = softmax_routing(logits, cfg.top_k, true);
@@ -327,11 +328,6 @@ pub(super) fn host_ids(ids: &[i32]) -> Vec<u32> {
 /// the reference contract's, both downloaded, and printed: the rows whose top-`k` expert set the
 /// matmul changes, the largest logit difference, and the near ties, rows whose `k`-th and next
 /// logits (the SFPU's) are closer than that row's largest difference.
-fn router_compare() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_ROUTER_COMPARE").as_deref() == Ok("1"))
-}
-
 fn compare_router<B: Backend>(
     layer: usize,
     logits: &Tensor<B, 2>,

@@ -118,7 +118,7 @@ mod tests {
     }
     impl burn_tt::engine::BufferOps for Failing {
         fn upload(&mut self, _: &[f32], _: usize, _: usize) -> Result<burn_tt::BufferId, TtError> {
-            self.next += 1;
+            self.next = self.next.next();
             Ok(self.next)
         }
         fn free(&mut self, _: burn_tt::BufferId) {}
@@ -149,7 +149,7 @@ mod tests {
                     serve.serve(&mut Failing {
                         panics,
                         stopped: false,
-                        next: 0,
+                        next: burn_tt::BufferId::NONE,
                     });
                     Ok(())
                 })
@@ -177,7 +177,7 @@ mod tests {
             serve.serve(&mut Failing {
                 panics: false,
                 stopped: true,
-                next: 0,
+                next: burn_tt::BufferId::NONE,
             });
             Ok(())
         })

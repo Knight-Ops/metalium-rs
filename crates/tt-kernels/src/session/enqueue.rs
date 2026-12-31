@@ -157,7 +157,7 @@ impl<T: Transport> Session<T> {
                 made_by: Vec::new(),
             });
             if c.planned {
-                crate::graph::op_queued(c.ops.len());
+                crate::plan_context::op_queued(c.ops.len());
             }
             let coords: Vec<(u8, u8)> = match self.settings.read_ahead_early {
                 true if self.read_ahead.is_busy() => {

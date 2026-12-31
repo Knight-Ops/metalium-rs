@@ -278,25 +278,11 @@ fn planned_slots(
     top_b: bool,
     slots: Slots,
 ) -> Result<Layout, crate::runtime::RunError> {
-    type Key = ([usize; 3], L1Format, Staging, usize, bool, u64, Slots);
-    // By the end `B`'s ring sits against too (`crate::l1::ring_end`).
+    type Key = ([usize; 3], L1Format, Staging, usize, bool, Slots);
     static CACHE: PlannedMemo<Key, Layout> = PlannedMemo::new("matmul layouts");
-    let key = (
-        tiles,
-        in_fmt,
-        staging,
-        a_slots,
-        top_b,
-        crate::l1::ring_end(),
-        slots,
-    );
+    let key = (tiles, in_fmt, staging, a_slots, top_b, slots);
     let arena = match staging {
         Staging::SlotsHalf => half_arena(),
-        // `B` against the ring's end, `A` and the outputs at the arena's start.
-        _ if top_b => tt_isa::l1::Region {
-            end: crate::l1::ring_end(),
-            ..crate::l1::arena()
-        },
         _ => crate::l1::arena(),
     };
     CACHE.get_or_try_build(key, || {

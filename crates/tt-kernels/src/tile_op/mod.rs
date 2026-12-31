@@ -585,7 +585,7 @@ impl TileOp {
         let tile = self.describe(&deal);
         // In a planned capture, what the L2 graph's passes decided for this tile op, held to its
         // layout in the plan pass (`crate::graph::Decisions`): a moved layout refuses the capture.
-        let decided = crate::graph::decision_for(tile.layout_hash())
+        let decided = crate::plan_context::decision_for(tile.layout_hash())
             .map_err(|e| TensorError::Trace(crate::trace::TraceError::Planned(e.to_string())))?;
         if let Some(d) = decided {
             apply(d);

@@ -142,7 +142,7 @@ pub(super) struct Settings {
 impl Settings {
     /// What a session opens with. `config.reuse` is not among it: turning it on tells the units' movers which
     /// tiles they may read, so it waits for the units ([`Session::set_operand_reuse`]).
-    pub(super) fn new(config: &KernelConfig, math: crate::sfpu::approx::MathMode) -> Self {
+    pub(super) fn new(config: &KernelConfig) -> Self {
         Settings {
             pipeline: true,
             spread: Spread::All,
@@ -206,7 +206,7 @@ impl Settings {
             profile_roles: true,
             count_trace_bytes: false,
             batching: config.batching,
-            math,
+            math: config.math,
         }
     }
 }

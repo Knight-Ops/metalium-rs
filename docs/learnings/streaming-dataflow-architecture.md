@@ -107,7 +107,7 @@ with `PAIR_CALL`.
 
 ## Two cards on one thread, or a card on two
 
-The arena's end (`l1::ARENA_END`) and the residency plan's position belong to the thread. A thread that serves several
+The arena's end and the residency plan's position belong to the thread (`plan_context.rs`). A thread that serves several
 sessions calls `Session::claim_thread` before each one's work. Without it, ending one card's capture widened the arena
 under the other's, and an op ran over tensors resident in L1; the symptom was a `DOMAIN` refusal of a later row
 select. A planned op that reaches into its region is also refused before it is queued. A mesh served as one device

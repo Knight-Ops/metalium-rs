@@ -370,7 +370,7 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         if let Some(Placed::Experts(x)) = self.placed.get(&id).cloned() {
             // Each card's experts (a cast to their stored format), the op once on them.
-            let mut ids = [BufferId::MAX; 2];
+            let mut ids = [BufferId::NONE; 2];
             for c in 0..2 {
                 let (pid, dims) = f(&mut self.bufs[c], self.mesh.card(c), x.ids[c])?;
                 ids[c] = pid;
@@ -393,7 +393,7 @@ where
         }
         if let Some(Placed::RowParts(r)) = self.placed.get(&id).cloned() {
             // Each card's rows, the op once on them.
-            let mut ids = [0; 2];
+            let mut ids = [BufferId::NONE; 2];
             for c in 0..2 {
                 let (pid, dims) = f(&mut self.bufs[c], self.mesh.card(c), r.ids[c])?;
                 ids[c] = pid;

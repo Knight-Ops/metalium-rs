@@ -34,9 +34,6 @@ pub enum SessionError {
         healthy: usize,
         wedged: Vec<(u8, u8)>,
     },
-    /// `TT_MATH` named no math mode (`sfpu::approx::MathMode`).
-    #[error("{0}")]
-    Math(String),
     /// A variable's value is outside its grammar (`crate::config`).
     #[error("{name}={value}: {why}")]
     Setting {

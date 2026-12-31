@@ -62,6 +62,7 @@ pub mod mesh;
 pub mod mesh_trace;
 pub mod moe_fused;
 mod parallel;
+mod plan_context;
 pub mod plan_store;
 pub mod prng;
 pub mod profile;

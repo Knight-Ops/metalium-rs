@@ -243,7 +243,7 @@ where
         [m, n]: [usize; 2],
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let mut ids = [BufferId::MAX; 2];
+        let mut ids = [BufferId::NONE; 2];
         for (c, half) in halves.into_iter().enumerate() {
             ids[c] = self.bufs[c].insert(half).0;
         }

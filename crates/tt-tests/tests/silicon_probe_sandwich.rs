@@ -5,7 +5,9 @@
 
 use burn::tensor::{DType, Tensor, TensorData, TensorPrimitive};
 use burn_tt::storage::{StorageFormat, TensorStorageExt};
-use burn_tt::{InputPayload, NormScale, Numerics, TileChoice, TracedInference, TtBackend};
+use burn_tt::{
+    InputPayload, NormScale, Numerics, StreamSum, TileChoice, TracedInference, TtBackend,
+};
 use tt_tests::burn_device::{with_device, Config};
 
 const COLS: usize = 6656;
@@ -50,8 +52,8 @@ fn a_stream_s_sum_and_norms() {
                 let mut n = None;
                 for _ in 0..OPS {
                     let then = Some((norm(&h, 1e-6), DType::BF16));
-                    (x, n) =
-                        burn_tt::sum_norm_add([&a, &b], norm(&g, 1e-5), &x, then).expect("one op");
+                    let made = burn_tt::sum_norm_add([&a, &b], norm(&g, 1e-5), &x, then);
+                    StreamSum { sum: x, normed: n } = made.expect("one op");
                 }
                 n.expect("the next norm")
             };

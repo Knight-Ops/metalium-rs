@@ -37,7 +37,7 @@ impl DramBuffers {
         let Some(h) = crate::tp::row_split(segments)? else {
             return Ok(());
         };
-        let mut halves = [BufferId::MAX; 2];
+        let mut halves = [BufferId::NONE; 2];
         for (c, (k0, kc)) in [(0, h), (h, rows - h)].into_iter().enumerate() {
             let moves = [BlockMove {
                 from: [k0, 0],
@@ -100,8 +100,8 @@ impl DramBuffers {
                 return Some(Err(e));
             }
         };
-        self.next += 1;
-        self.halves.insert(self.next, [lo.0, hi.0]);
-        Some(Ok((self.next, [lo.1[0] + hi.1[0], lo.1[1]])))
+        self.newest = self.newest.next();
+        self.halves.insert(self.newest, [lo.0, hi.0]);
+        Some(Ok((self.newest, [lo.1[0] + hi.1[0], lo.1[1]])))
     }
 }

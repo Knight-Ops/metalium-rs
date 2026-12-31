@@ -225,7 +225,7 @@ impl<T: Transport> CaptureOps for MeshEngine<T> {
     }
     fn end_trace(&mut self) -> Result<EngineTrace, TtError> {
         let trace = self.fabric.end_mesh_trace().map_err(TtError::from)?;
-        Ok(EngineTrace(trace))
+        Ok(EngineTrace::of_number(trace))
     }
 }
 
@@ -251,7 +251,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
             .map_err(TtError::from)?;
         let t1 = Instant::now();
         self.fabric
-            .replay_mesh_trace(trace.0)
+            .replay_mesh_trace(trace.number())
             .map_err(TtError::from)?;
         let t2 = Instant::now();
         let output = self
@@ -265,7 +265,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
         })
     }
     fn release_trace(&mut self, trace: EngineTrace) {
-        let _ = self.fabric.release_mesh_trace(trace.0);
+        let _ = self.fabric.release_mesh_trace(trace.number());
     }
     fn run_generic_trace(
         &mut self,
@@ -283,7 +283,7 @@ impl<T: Transport> ReplayOps for MeshEngine<T> {
             .write_trace_inputs(self.fabric.chips[0].session(), inputs)?;
         let t1 = Instant::now();
         self.fabric
-            .replay_mesh_trace(trace.0)
+            .replay_mesh_trace(trace.number())
             .map_err(TtError::from)?;
         let t2 = Instant::now();
         let out_data = self

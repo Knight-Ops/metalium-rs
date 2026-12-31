@@ -1,5 +1,6 @@
 //! Work in the middle of a capture that is no part of it: the capture is set aside and goes on after.
 
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 
 use tt_device::Transport;
@@ -126,9 +127,9 @@ impl<T: Transport> Session<T> {
 
     /// Run `f` with the capture in progress, if any, paused: what `f` runs is not captured, and
     /// the capture goes on after it as if `f` had not run. It keeps the capture's tensors
-    /// ([`DramAlloc::suspend`]), what it planned in L1 ([`crate::l1::unnoted`]), the arena it
-    /// plans in and its movers' arena; and moves the capture's relative barrier targets and
-    /// generations past what `f` ran ([`trace::Capture::barriers_base`],
+    /// ([`DramAlloc::suspend`]), what it planned in L1 and the arena it plans in
+    /// (`crate::plan_context::set_aside`), and its movers' arena; and moves the capture's relative
+    /// barrier targets and generations past what `f` ran ([`trace::Capture::barriers_base`],
     /// [`trace::UnitCapture::generation_base`]). What `f` left on the tiles is forgotten, so the
     /// capture's own run sets again every descriptor and tile state its next op needs. Its stream
     /// is as without `f`, which a replay never runs (what the stream set, it still has), but for
@@ -290,12 +291,10 @@ impl<T: Transport> Session<T> {
             self.capture = Some(c);
             return Err(TraceError::Capturing.into());
         }
-        let planned = crate::graph::suspend_planned();
+        let context = crate::plan_context::set_aside();
         let suspended = self.dram.as_mut().map(|d| d.alloc.suspend());
         let made = self.dram.as_ref().map_or(0, |d| d.alloc.next_serial());
         self.paused.dropped.push((made, Vec::new()));
-        let arena_end = crate::l1::arena().end;
-        let ring_end = crate::l1::set_ring_end(None);
         let mover_arena = self.bounds.arena;
         // What `f` captures ends with captures of its own, and begins them with the program
         // meters afresh: the paused capture's are put back after it.
@@ -322,7 +321,9 @@ impl<T: Transport> Session<T> {
             .collect();
         self.paused.protected.push(protected);
         let restored = self.set_mover_arena(tt_isa::l1::DATA);
-        let out = restored.map(|()| crate::l1::unnoted(|| f(self)));
+        // A panic in `f` passes on once the capture is back, to be refused: who catches it finds the
+        // session with the capture it had, not with one `f` began or none.
+        let out = restored.map(|()| catch_unwind(AssertUnwindSafe(|| f(self))));
         // What `f` made and dropped is not the capture's.
         let reclaimed = self.reclaim();
         let (_, meanwhile) = self.paused.dropped.pop().expect("pushed above");
@@ -332,8 +333,7 @@ impl<T: Transport> Session<T> {
         if let (Some(d), Some(s)) = (self.dram.as_mut(), suspended) {
             d.alloc.resume(s);
         }
-        crate::l1::set_arena_end(arena_end);
-        crate::l1::set_ring_end(ring_end);
+        drop(context);
         let restored = self.set_mover_arena(mover_arena);
         let rebase = !PROBE_PAUSE_UNREBASED.load(std::sync::atomic::Ordering::Relaxed);
         if rebase {
@@ -352,13 +352,16 @@ impl<T: Transport> Session<T> {
                 let _ = r.take_setup_run();
             }
         }
-        crate::graph::resume_planned(planned);
-        self.capture = Some(c);
-        for p in meanwhile {
-            self.free_slots(p)?;
+        if let Ok(Err(_)) = &out {
+            let why = || "it panicked while paused; capture again".into();
+            c.failed.get_or_insert_with(why);
         }
+        self.capture = Some(c);
+        let freed = meanwhile.into_iter().try_for_each(|p| self.free_slots(p));
+        let out = out?.unwrap_or_else(|panic| resume_unwind(panic));
+        freed?;
         restored?;
         reclaimed?;
-        out
+        Ok(out)
     }
 }

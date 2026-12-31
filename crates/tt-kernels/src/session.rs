@@ -36,12 +36,12 @@ use tt_device::{Device, Transport};
 use tt_isa::noc::grid::Tensix;
 use tt_isa::noc::{Noc0, NocCoord};
 
+use crate::plan_context::Claim;
 use crate::runtime::RoleImages;
 use crate::tensor::{self, DramAlloc, DramTensor};
 use crate::trace;
 
 use barrier_wait::Barriers;
-use claim::Claim;
 use clears::Clears;
 use counters::Counters;
 use deferred::DeferredSync;

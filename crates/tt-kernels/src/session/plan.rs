@@ -269,11 +269,11 @@ impl<T: Transport> Session<T> {
             reads: self.bounds.writes.reads.clone(),
         };
         self.set_l1_writes(writes)?;
-        crate::graph::enter_planned(applied.decisions.clone());
         let c = self.capture_mut()?;
         c.applied = Some(applied);
         c.planned = true;
         c.plan_key = key;
+        self.plan_here();
         Ok(true)
     }
 

@@ -211,7 +211,7 @@ impl StagedOps for FailingMatmul {
 }
 impl BufferOps for FailingMatmul {
     fn upload(&mut self, v: &[f32], _r: usize, _c: usize) -> Result<burn_tt::BufferId, TtError> {
-        self.next += 1;
+        self.next = self.next.next();
         self.live.insert(self.next, v.to_vec());
         Ok(self.next)
     }

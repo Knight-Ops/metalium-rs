@@ -4,7 +4,6 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, Tt, TtBackend, TtDevice, TtError, TtTensor};
 
-use super::config::{config, ChunkReuse};
 #[cfg(doc)]
 use super::decoder::FixedShapeDecoder;
 use super::sampler::greedy;
@@ -12,6 +11,7 @@ use super::shapes::Chunk;
 #[cfg(doc)]
 use super::traced::TracedGenerator;
 use super::GenerateError;
+use crate::config::{ChunkReuse, ModelsConfig};
 
 pub(crate) fn ids<B: Backend>(tokens: &[i32], device: &B::Device) -> Tensor<B, 2, Int> {
     Tensor::from_data(TensorData::new(tokens.to_vec(), [1, tokens.len()]), device)
@@ -113,7 +113,7 @@ pub(crate) fn with_chunk_reuse<T>(
     device: &TtDevice,
     capture: impl FnOnce() -> Result<T, GenerateError>,
 ) -> Result<T, GenerateError> {
-    let was = match config().chunk_reuse {
+    let was = match ModelsConfig::get().chunk_reuse {
         ChunkReuse::Off => None,
         asked => match burn_tt::set_capture_reuse(*device, true) {
             Ok(was) => Some(was),
