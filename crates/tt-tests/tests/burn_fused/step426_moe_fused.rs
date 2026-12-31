@@ -24,7 +24,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::moe_fused::{probe_moe_fused, MoeFault};
+use tt_kernels::moe_fused::{probe_moe_fused, Experts, MoeFault};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Layout, Routed, TensorError};
@@ -185,28 +185,24 @@ fn check_session_case(
         };
 
         // --- Fused ---
+        let experts = || Experts {
+            page_rows: &page_rows,
+            wp: &wp,
+            pid: &pages.page_ids,
+            gate: &gate,
+            up: &up,
+            down: &down,
+            block,
+            skip,
+        };
         #[cfg(not(feature = "silicon"))]
         if c.h_elem == Elem::BF16 {
             tt_kernels::tensor::probe_bf16_result(tt_kernels::matmul::Out::Bf16AsFp32);
         }
         probe_moe_fused(fault);
         let d_fused = runs_again(s, "the experts", |s| {
-            s.moe_grouped_fused(
-                &x,
-                tt_kernels::moe_fused::Experts {
-                    page_rows: &page_rows,
-                    wp: &wp,
-                    pid: &pages.page_ids,
-                    gate: &gate,
-                    up: &up,
-                    down: &down,
-                    block,
-                    skip,
-                },
-                Fidelity::HiFi4,
-                c.h_elem,
-            )
-            .unwrap()
+            s.moe_grouped_fused(&x, experts(), Fidelity::HiFi4, c.h_elem)
+                .unwrap()
         });
         probe_moe_fused(None);
         #[cfg(not(feature = "silicon"))]
@@ -219,105 +215,7 @@ fn check_session_case(
         let got_out = s.download(&y_fused).unwrap();
 
         // --- Unfused oracle ---
-        let xp = s.select_rows(&x, &pages.page_rows).unwrap();
-        let g = s
-            .matmul_grouped(
-                &Grouped {
-                    a: &xp,
-                    b: &gate,
-                    pid: &pages.page_ids,
-                    block,
-                    mode: Routed::Columns,
-                    skip,
-                },
-                Fidelity::HiFi4,
-                Elem::F32,
-            )
-            .unwrap();
-        let u = s
-            .matmul_grouped(
-                &Grouped {
-                    a: &xp,
-                    b: &up,
-                    pid: &pages.page_ids,
-                    block,
-                    mode: Routed::Columns,
-                    skip,
-                },
-                Fidelity::HiFi4,
-                Elem::F32,
-            )
-            .unwrap();
-        let su = s
-            .eltwise(
-                Eltwise {
-                    kind: kind_sfpu::SILU_MUL,
-                    scalar: 0.0,
-                    scalar2: 0.0,
-                },
-                &g,
-                Some(&u),
-            )
-            .unwrap();
-        let h_f32 = s
-            .eltwise(
-                Eltwise {
-                    kind: tt_kernels::kind::MUL,
-                    scalar: 0.0,
-                    scalar2: 0.0,
-                },
-                &su,
-                Some(&wp),
-            )
-            .unwrap();
-        let h = if c.h_elem == Elem::BF16 {
-            #[cfg(not(feature = "silicon"))]
-            {
-                let h_vals = s.download(&h_f32).unwrap();
-                let rounded: Vec<f32> = h_vals
-                    .into_iter()
-                    .map(|v| {
-                        let bits = v.to_bits();
-                        let exp = (bits >> 23) & 0xff;
-                        let rounded = if exp == 0xff && (bits & 0x007f_ffff) != 0 {
-                            (bits | 0x0040_0000) & 0xffff_0000
-                        } else if exp == 0 {
-                            bits & 0x8000_0000
-                        } else {
-                            let lsb = (bits >> 16) & 1;
-                            bits.wrapping_add(0x7fff + lsb) & 0xffff_0000
-                        };
-                        f32::from_bits(rounded)
-                    })
-                    .collect();
-                let w = s.upload(&rounded, h_f32.rows, h_f32.cols).unwrap();
-                s.free(h_f32).unwrap();
-                w
-            }
-            #[cfg(feature = "silicon")]
-            {
-                let q = s.store_bf16(&h_f32).unwrap();
-                s.free(h_f32).unwrap();
-                q
-            }
-        } else {
-            h_f32
-        };
-        let d_ref = s
-            .matmul_grouped_dense(
-                &Grouped {
-                    a: &h,
-                    b: &down,
-                    pid: &pages.page_ids,
-                    block,
-                    mode: Routed::Rows,
-                    skip,
-                },
-                Fidelity::HiFi4,
-            )
-            .unwrap();
-        let y_ref = s.combine_dense(&d_ref, &pages.slot_of).unwrap();
-        let want_out = s.download(&y_ref).unwrap();
+        let want_out = unfused(s, &x, &pages, &experts(), c.h_elem);
 
         assert_eq!(got_out.len(), c.tokens * c.h, "{label}: output length");
         if expect_equal {
@@ -334,15 +232,129 @@ fn check_session_case(
             );
         }
 
-        for t in [xp, g, u, su, h, y_ref, y_fused, wp, x, gate, up, down, ids] {
+        for t in [y_fused, wp, x, gate, up, down, ids] {
             let _ = s.free(t);
         }
         let _ = s.free(d_fused.into_slots());
-        let _ = s.free(d_ref.into_slots());
         if swap_rows {
             let _ = s.free(page_rows);
         }
     });
+}
+
+/// The routed experts' summed result by the ops the fused one replaces: the rows read, `gate` and `up`, SiLU, the
+/// tokens' weights, `down`, the pages summed.
+fn unfused(
+    s: &mut Sess<'_>,
+    x: &DramTensor,
+    pages: &tt_kernels::route::RoutePages,
+    e: &Experts<'_>,
+    h_elem: Elem,
+) -> Vec<f32> {
+    let xp = s.select_rows(x, &pages.page_rows).unwrap();
+    let g = s
+        .matmul_grouped(
+            &Grouped {
+                a: &xp,
+                b: e.gate,
+                pid: &pages.page_ids,
+                block: e.block,
+                mode: Routed::Columns,
+                skip: e.skip,
+            },
+            Fidelity::HiFi4,
+            Elem::F32,
+        )
+        .unwrap();
+    let u = s
+        .matmul_grouped(
+            &Grouped {
+                a: &xp,
+                b: e.up,
+                pid: &pages.page_ids,
+                block: e.block,
+                mode: Routed::Columns,
+                skip: e.skip,
+            },
+            Fidelity::HiFi4,
+            Elem::F32,
+        )
+        .unwrap();
+    let su = s
+        .eltwise(
+            Eltwise {
+                kind: kind_sfpu::SILU_MUL,
+                scalar: 0.0,
+                scalar2: 0.0,
+            },
+            &g,
+            Some(&u),
+        )
+        .unwrap();
+    let h_f32 = s
+        .eltwise(
+            Eltwise {
+                kind: tt_kernels::kind::MUL,
+                scalar: 0.0,
+                scalar2: 0.0,
+            },
+            &su,
+            Some(e.wp),
+        )
+        .unwrap();
+    let h = if h_elem == Elem::BF16 {
+        #[cfg(not(feature = "silicon"))]
+        {
+            let h_vals = s.download(&h_f32).unwrap();
+            let rounded: Vec<f32> = h_vals
+                .into_iter()
+                .map(|v| {
+                    let bits = v.to_bits();
+                    let exp = (bits >> 23) & 0xff;
+                    let rounded = if exp == 0xff && (bits & 0x007f_ffff) != 0 {
+                        (bits | 0x0040_0000) & 0xffff_0000
+                    } else if exp == 0 {
+                        bits & 0x8000_0000
+                    } else {
+                        let lsb = (bits >> 16) & 1;
+                        bits.wrapping_add(0x7fff + lsb) & 0xffff_0000
+                    };
+                    f32::from_bits(rounded)
+                })
+                .collect();
+            let w = s.upload(&rounded, h_f32.rows, h_f32.cols).unwrap();
+            s.free(h_f32).unwrap();
+            w
+        }
+        #[cfg(feature = "silicon")]
+        {
+            let q = s.store_bf16(&h_f32).unwrap();
+            s.free(h_f32).unwrap();
+            q
+        }
+    } else {
+        h_f32
+    };
+    let d_ref = s
+        .matmul_grouped_dense(
+            &Grouped {
+                a: &h,
+                b: e.down,
+                pid: &pages.page_ids,
+                block: e.block,
+                mode: Routed::Rows,
+                skip: e.skip,
+            },
+            Fidelity::HiFi4,
+        )
+        .unwrap();
+    let y_ref = s.combine_dense(&d_ref, &pages.slot_of).unwrap();
+    let want = s.download(&y_ref).unwrap();
+    for t in [xp, g, u, su, h, y_ref] {
+        let _ = s.free(t);
+    }
+    let _ = s.free(d_ref.into_slots());
+    want
 }
 
 #[test]

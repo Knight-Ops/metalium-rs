@@ -55,6 +55,55 @@ fn max_abs_rel(got: &[f32], want: &[f32]) -> (f32, f32) {
     (abs_w, rel_w)
 }
 
+/// The unfused op's operands but the state, as burn-flex's `delta_wy_wide` makes them from the tokens' `q`, `k`, `v`
+/// and their `g` and `beta`: `rw`, `ru`, `qg`, `p`, `kdt`, `gamma`, `a`.
+fn wy_operands(
+    [t, kh, vh, kd, vd]: [usize; 5],
+    [q, k, v]: [&[f32]; 3],
+    [g, beta]: [&[f32]; 2],
+) -> [Vec<f32>; 7] {
+    type Host<const D: usize> = Tensor<burn_flex::Flex, D>;
+    let d = burn_flex::FlexDevice;
+    let of = |v: &[f32], heads, dim| {
+        Host::<4>::from_data(TensorData::new(v.to_vec(), [1, t, heads, dim]), &d)
+    };
+    let a_head = |v: &[f32]| Host::<3>::from_data(TensorData::new(v.to_vec(), [1, t, vh]), &d);
+    let wy = delta_wy_wide(DeltaTokens {
+        q: of(q, kh, kd),
+        k: of(k, kh, kd),
+        v: of(v, vh, vd),
+        g: a_head(g),
+        beta: a_head(beta),
+    });
+    [wy.rw, wy.ru, wy.qg, wy.p, wy.kdt, wy.gamma, wy.a]
+        .map(|x| x.into_data().to_vec::<f32>().unwrap())
+}
+
+/// Where each head's state and its blocks of 32 tokens lie in the unfused op's operands.
+fn head_items([t, vh, kd]: [usize; 3]) -> Vec<tt_kernels::delta_blocks::Item> {
+    let nb = t / 32;
+    (0..vh)
+        .map(|h| tt_kernels::delta_blocks::Item {
+            s: [h * kd, 0],
+            blocks: (0..nb)
+                .map(|b| {
+                    let r = h * t + b * 32;
+                    tt_kernels::delta_blocks::Block {
+                        a: [r, 0],
+                        w: [r, 0],
+                        u: [r, 0],
+                        qg: [r, 0],
+                        p: [r, 0],
+                        kdt: [(h * nb + b) * kd, 0],
+                        gamma: [r, 0],
+                        o: [r, 0],
+                    }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_raw_vs_unfused(
     t: usize,
@@ -104,67 +153,10 @@ fn check_raw_vs_unfused(
         }
     }
 
-    // Host Flex builds the exact unfused `delta_wy_wide` inputs for the unfused card oracle.
-    let fdev = burn_flex::FlexDevice;
-    let fs = Tensor::<burn_flex::Flex, 4>::from_data(
-        TensorData::new(s_d.clone(), [1, vh, kd, vd]),
-        &fdev,
-    );
-    let fq = Tensor::<burn_flex::Flex, 4>::from_data(
-        TensorData::new(q_d.clone(), [1, t, kh, kd]),
-        &fdev,
-    );
-    let fk = Tensor::<burn_flex::Flex, 4>::from_data(
-        TensorData::new(k_d.clone(), [1, t, kh, kd]),
-        &fdev,
-    );
-    let fv = Tensor::<burn_flex::Flex, 4>::from_data(
-        TensorData::new(v_d.clone(), [1, t, vh, vd]),
-        &fdev,
-    );
-    let fg =
-        Tensor::<burn_flex::Flex, 3>::from_data(TensorData::new(g_d.clone(), [1, t, vh]), &fdev);
-    let fb =
-        Tensor::<burn_flex::Flex, 3>::from_data(TensorData::new(b_d.clone(), [1, t, vh]), &fdev);
-    let wy = delta_wy_wide(DeltaTokens {
-        q: fq,
-        k: fk,
-        v: fv,
-        g: fg,
-        beta: fb,
-    });
-    let _ = fs;
+    let [rw_v, ru_v, qg_v, p_v, kdt_v, gam_v, a_v] =
+        wy_operands([t, kh, vh, kd, vd], [&q_d, &k_d, &v_d], [&g_d, &b_d]);
     let nb = t / 32;
-    let items: Vec<tt_kernels::delta_blocks::Item> = (0..vh)
-        .map(|h| tt_kernels::delta_blocks::Item {
-            s: [h * kd, 0],
-            blocks: (0..nb)
-                .map(|b| {
-                    let r = h * t + b * 32;
-                    tt_kernels::delta_blocks::Block {
-                        a: [r, 0],
-                        w: [r, 0],
-                        u: [r, 0],
-                        qg: [r, 0],
-                        p: [r, 0],
-                        kdt: [(h * nb + b) * kd, 0],
-                        gamma: [r, 0],
-                        o: [r, 0],
-                    }
-                })
-                .collect(),
-        })
-        .collect();
-    let v_of = |x: Tensor<burn_flex::Flex, 4>| x.into_data().to_vec::<f32>().unwrap();
-    let (a_v, rw_v, ru_v, qg_v, p_v, kdt_v, gam_v) = (
-        v_of(wy.a),
-        v_of(wy.rw),
-        v_of(wy.ru),
-        v_of(wy.qg),
-        v_of(wy.p),
-        v_of(wy.kdt),
-        v_of(wy.gamma),
-    );
+    let items = head_items([t, vh, kd]);
 
     with_session(units, |sess| {
         let up = |s: &mut Session<_>, v: &[f32], r: usize, c: usize| s.upload(v, r, c).unwrap();

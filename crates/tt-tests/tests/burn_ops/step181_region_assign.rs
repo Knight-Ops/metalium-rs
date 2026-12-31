@@ -232,147 +232,156 @@ fn the_destination_keeps_its_contents() {
 #[test]
 fn views_int_bool_and_half_precision() {
     with_device(Config::default(), |d| {
-        // A destination that is a swap of leading dimensions (whole rows) and a value that is one
-        // too; then a transposed value (not whole rows).
-        let a = raw_floats(21, 2 * 4 * 6);
-        let b = raw_floats(22, 2 * 2 * 6);
-        let fa = Tensor::<Flex, 3>::from_data(TensorData::new(a.clone(), [2, 4, 6]), &FlexDevice);
-        let fb = Tensor::<Flex, 3>::from_data(TensorData::new(b.clone(), [2, 2, 6]), &FlexDevice);
-        let ta = on_card(Tensor::<TtBackend, 3>::from_data(
-            TensorData::new(a, [2, 4, 6]),
-            &d,
-        ));
-        let tb = on_card(Tensor::<TtBackend, 3>::from_data(
-            TensorData::new(b, [2, 2, 6]),
-            &d,
-        ));
-        let want: Vec<f32> = fa
-            .clone()
-            .swap_dims(0, 1)
-            .slice_assign([1..3, 0..2, 0..6], fb.swap_dims(0, 1))
-            .into_data()
-            .to_vec()
-            .unwrap();
-        // A destination that is a view is one row gather over it and the value.
-        let gathers = jobs_run("gather_rows");
-        let got: Vec<f32> = ta
-            .clone()
-            .swap_dims(0, 1)
-            .slice_assign([1..3, 0..2, 0..6], tb.swap_dims(0, 1))
-            .into_data()
-            .to_vec()
-            .unwrap();
-        assert_eq!(bits(&got), bits(&want), "views");
-        assert_eq!(
-            jobs_run("gather_rows") - gathers,
-            1,
-            "a view destination by rows"
-        );
-        let m = raw_floats(23, 6 * 5);
-        let fm = Tensor::<Flex, 2>::from_data(TensorData::new(m.clone(), [6, 5]), &FlexDevice);
-        let tm = on_card(Tensor::<TtBackend, 2>::from_data(
-            TensorData::new(m, [6, 5]),
-            &d,
-        ));
-        let want: Vec<f32> = fa
-            .reshape([8, 6])
-            .slice_assign([1..6, 0..6], fm.transpose())
-            .into_data()
-            .to_vec()
-            .unwrap();
-        let got: Vec<f32> = ta
-            .reshape([8, 6])
-            .slice_assign([1..6, 0..6], tm.transpose())
-            .into_data()
-            .to_vec()
-            .unwrap();
-        assert_eq!(bits(&got), bits(&want), "a transposed value");
+        views(&d);
 
-        // I32 and Bool, by rows.
-        let ints: Vec<i32> = (0..5 * 33usize)
-            .map(|i| match i % 5 {
-                0 => i32::MIN,
-                1 => i32::MAX,
-                _ => (i as i32).wrapping_mul(-7919),
-            })
-            .collect();
-        let vals: Vec<i32> = (0..2 * 33).map(|i| -i - 1).collect();
-        let want: Vec<i32> =
-            Tensor::<Flex, 2, Int>::from_data(TensorData::new(ints.clone(), [5, 33]), &FlexDevice)
-                .slice_assign(
-                    [3..5, 0..33],
-                    Tensor::from_data(TensorData::new(vals.clone(), [2, 33]), &FlexDevice),
-                )
-                .into_data()
-                .convert::<i32>()
-                .to_vec()
-                .unwrap();
-        let got: Vec<i32> =
-            Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(ints, [5, 33]), &d)
-                .slice_assign(
-                    [3..5, 0..33],
-                    Tensor::from_data(TensorData::new(vals, [2, 33]), &d),
-                )
-                .into_data()
-                .convert::<i32>()
-                .to_vec()
-                .unwrap();
-        assert_eq!(got, want, "I32");
-        let bools: Vec<bool> = (0..5 * 33).map(|i| i % 3 == 0).collect();
-        let bv: Vec<bool> = (0..2 * 33).map(|i| i % 2 == 0).collect();
-        let want: Vec<bool> = Tensor::<Flex, 2, Bool>::from_data(
-            TensorData::new(bools.clone(), [5, 33]),
-            &FlexDevice,
-        )
-        .slice_assign(
-            [0..2, 0..33],
-            Tensor::from_data(TensorData::new(bv.clone(), [2, 33]), &FlexDevice),
-        )
+        int_and_bool(&d);
+
+        half_precision(&d);
+    });
+}
+
+/// A destination and a value that are views: of whole rows, then a transposed one.
+fn views(d: &burn_tt::TtDevice) {
+    // A destination that is a swap of leading dimensions (whole rows) and a value that is one
+    // too; then a transposed value (not whole rows).
+    let a = raw_floats(21, 2 * 4 * 6);
+    let b = raw_floats(22, 2 * 2 * 6);
+    let fa = Tensor::<Flex, 3>::from_data(TensorData::new(a.clone(), [2, 4, 6]), &FlexDevice);
+    let fb = Tensor::<Flex, 3>::from_data(TensorData::new(b.clone(), [2, 2, 6]), &FlexDevice);
+    let ta = on_card(Tensor::<TtBackend, 3>::from_data(
+        TensorData::new(a, [2, 4, 6]),
+        d,
+    ));
+    let tb = on_card(Tensor::<TtBackend, 3>::from_data(
+        TensorData::new(b, [2, 2, 6]),
+        d,
+    ));
+    let want: Vec<f32> = fa
+        .clone()
+        .swap_dims(0, 1)
+        .slice_assign([1..3, 0..2, 0..6], fb.swap_dims(0, 1))
         .into_data()
         .to_vec()
         .unwrap();
-        let got: Vec<bool> =
-            Tensor::<TtBackend, 2, Bool>::from_data(TensorData::new(bools, [5, 33]), &d)
-                .slice_assign(
-                    [0..2, 0..33],
-                    Tensor::from_data(TensorData::new(bv, [2, 33]), &d),
-                )
-                .into_data()
-                .to_vec()
-                .unwrap();
-        assert_eq!(got, want, "Bool");
+    // A destination that is a view is one row gather over it and the value.
+    let gathers = jobs_run("gather_rows");
+    let got: Vec<f32> = ta
+        .clone()
+        .swap_dims(0, 1)
+        .slice_assign([1..3, 0..2, 0..6], tb.swap_dims(0, 1))
+        .into_data()
+        .to_vec()
+        .unwrap();
+    assert_eq!(bits(&got), bits(&want), "views");
+    assert_eq!(
+        jobs_run("gather_rows") - gathers,
+        1,
+        "a view destination by rows"
+    );
+    let m = raw_floats(23, 6 * 5);
+    let fm = Tensor::<Flex, 2>::from_data(TensorData::new(m.clone(), [6, 5]), &FlexDevice);
+    let tm = on_card(Tensor::<TtBackend, 2>::from_data(
+        TensorData::new(m, [6, 5]),
+        d,
+    ));
+    let want: Vec<f32> = fa
+        .reshape([8, 6])
+        .slice_assign([1..6, 0..6], fm.transpose())
+        .into_data()
+        .to_vec()
+        .unwrap();
+    let got: Vec<f32> = ta
+        .reshape([8, 6])
+        .slice_assign([1..6, 0..6], tm.transpose())
+        .into_data()
+        .to_vec()
+        .unwrap();
+    assert_eq!(bits(&got), bits(&want), "a transposed value");
+}
 
-        // BF16 and F16: the element path over the packed buffers.
-        for dtype in [DType::BF16, DType::F16] {
-            let half = |seed: u64, n: usize| -> Vec<u16> {
-                raw_floats(seed, n)
-                    .iter()
-                    .map(|v| (v.to_bits() >> 16) as u16)
-                    .collect()
-            };
-            let data = |bits: Vec<u16>, shape: [usize; 3]| {
-                let mut t = TensorData::new(bits, shape);
-                t.dtype = dtype;
-                t
-            };
-            let (x, v) = (half(41, 2 * 8 * 40), half(42, 2 * 3 * 40));
-            let want =
-                Tensor::<Flex, 3>::from_data(data(x.clone(), [2, 8, 40]), (&FlexDevice, dtype))
-                    .slice_assign(
-                        [0..2, 4..7, 0..40],
-                        Tensor::from_data(data(v.clone(), [2, 3, 40]), (&FlexDevice, dtype)),
-                    )
-                    .into_data();
-            let got = Tensor::<TtBackend, 3>::from_data(data(x, [2, 8, 40]), (&d, dtype))
-                .slice_assign(
-                    [0..2, 4..7, 0..40],
-                    Tensor::from_data(data(v, [2, 3, 40]), (&d, dtype)),
-                )
-                .into_data();
-            assert_eq!(got.dtype, dtype);
-            assert_eq!(got.as_bytes(), want.as_bytes(), "{dtype:?}");
-        }
-    });
+/// I32 and Bool, by rows.
+fn int_and_bool(d: &burn_tt::TtDevice) {
+    let ints: Vec<i32> = (0..5 * 33usize)
+        .map(|i| match i % 5 {
+            0 => i32::MIN,
+            1 => i32::MAX,
+            _ => (i as i32).wrapping_mul(-7919),
+        })
+        .collect();
+    let vals: Vec<i32> = (0..2 * 33).map(|i| -i - 1).collect();
+    let want: Vec<i32> =
+        Tensor::<Flex, 2, Int>::from_data(TensorData::new(ints.clone(), [5, 33]), &FlexDevice)
+            .slice_assign(
+                [3..5, 0..33],
+                Tensor::from_data(TensorData::new(vals.clone(), [2, 33]), &FlexDevice),
+            )
+            .into_data()
+            .convert::<i32>()
+            .to_vec()
+            .unwrap();
+    let got: Vec<i32> = Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(ints, [5, 33]), d)
+        .slice_assign(
+            [3..5, 0..33],
+            Tensor::from_data(TensorData::new(vals, [2, 33]), d),
+        )
+        .into_data()
+        .convert::<i32>()
+        .to_vec()
+        .unwrap();
+    assert_eq!(got, want, "I32");
+    let bools: Vec<bool> = (0..5 * 33).map(|i| i % 3 == 0).collect();
+    let bv: Vec<bool> = (0..2 * 33).map(|i| i % 2 == 0).collect();
+    let want: Vec<bool> =
+        Tensor::<Flex, 2, Bool>::from_data(TensorData::new(bools.clone(), [5, 33]), &FlexDevice)
+            .slice_assign(
+                [0..2, 0..33],
+                Tensor::from_data(TensorData::new(bv.clone(), [2, 33]), &FlexDevice),
+            )
+            .into_data()
+            .to_vec()
+            .unwrap();
+    let got: Vec<bool> =
+        Tensor::<TtBackend, 2, Bool>::from_data(TensorData::new(bools, [5, 33]), d)
+            .slice_assign(
+                [0..2, 0..33],
+                Tensor::from_data(TensorData::new(bv, [2, 33]), d),
+            )
+            .into_data()
+            .to_vec()
+            .unwrap();
+    assert_eq!(got, want, "Bool");
+}
+
+/// BF16 and F16: the element path over the packed buffers.
+fn half_precision(d: &burn_tt::TtDevice) {
+    for dtype in [DType::BF16, DType::F16] {
+        let half = |seed: u64, n: usize| -> Vec<u16> {
+            raw_floats(seed, n)
+                .iter()
+                .map(|v| (v.to_bits() >> 16) as u16)
+                .collect()
+        };
+        let data = |bits: Vec<u16>, shape: [usize; 3]| {
+            let mut t = TensorData::new(bits, shape);
+            t.dtype = dtype;
+            t
+        };
+        let (x, v) = (half(41, 2 * 8 * 40), half(42, 2 * 3 * 40));
+        let want = Tensor::<Flex, 3>::from_data(data(x.clone(), [2, 8, 40]), (&FlexDevice, dtype))
+            .slice_assign(
+                [0..2, 4..7, 0..40],
+                Tensor::from_data(data(v.clone(), [2, 3, 40]), (&FlexDevice, dtype)),
+            )
+            .into_data();
+        let got = Tensor::<TtBackend, 3>::from_data(data(x, [2, 8, 40]), (d, dtype))
+            .slice_assign(
+                [0..2, 4..7, 0..40],
+                Tensor::from_data(data(v, [2, 3, 40]), (d, dtype)),
+            )
+            .into_data();
+        assert_eq!(got.dtype, dtype);
+        assert_eq!(got.as_bytes(), want.as_bytes(), "{dtype:?}");
+    }
 }
 
 /// A ragged device result, a `slice_assign` of whole rows, then a row sum and a matmul (small

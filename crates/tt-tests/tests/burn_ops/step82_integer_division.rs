@@ -92,6 +92,33 @@ fn packed_domain_flags_match_each_physical_face() {
     });
 }
 
+fn div(a: i32, b: i32) -> i32 {
+    (i64::from(a) / i64::from(b)) as i32
+}
+
+/// Python's remainder: of the divisor's sign.
+fn rem(a: i32, b: i32) -> i32 {
+    let (a, b) = (i64::from(a), i64::from(b));
+    (((a % b) + b) % b) as i32
+}
+
+/// `x`, which holds `a`, by a divisor of fewer elements: `divisor(i)` is the one element `i` meets.
+fn broadcast(
+    x: &Tensor<TtBackend, 2, Int>,
+    a: &[i32],
+    rhs: Tensor<TtBackend, 2, Int>,
+    divisor: impl Fn(usize) -> i32,
+) {
+    let want = |f: fn(i32, i32) -> i32| -> Vec<i32> {
+        let each = a.iter().enumerate();
+        each.map(|(i, &a)| f(a, divisor(i))).collect()
+    };
+    let quotient = (x.clone() / rhs.clone()).into_data();
+    assert_eq!(quotient.to_vec::<i32>().unwrap(), want(div));
+    let remainder = x.clone().remainder(rhs).into_data();
+    assert_eq!(remainder.to_vec::<i32>().unwrap(), want(rem));
+}
+
 #[test]
 fn integer_division_and_python_remainder_are_native_and_full_width() {
     with_device(Config::default(), |d| {
@@ -141,11 +168,6 @@ fn integer_division_and_python_remainder_are_native_and_full_width() {
         assert_native_model(&report);
         assert_eq!(tensor_traffic().downloads, before.downloads);
         assert!(q.clone().into_primitive().computed_on_device());
-        let div = |a: i32, b: i32| (i64::from(a) / i64::from(b)) as i32;
-        let rem = |a: i32, b: i32| {
-            let (a, b) = (i64::from(a), i64::from(b));
-            (((a % b) + b) % b) as i32
-        };
         assert_eq!(
             q.into_data().to_vec::<i32>().unwrap(),
             a.iter()
@@ -177,46 +199,10 @@ fn integer_division_and_python_remainder_are_native_and_full_width() {
             .map(|i| if i == 0 { 1 } else { i })
             .collect();
         let rhs = Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(row.clone(), [1, 37]), &d);
-        assert_eq!(
-            (x.clone() / rhs.clone())
-                .into_data()
-                .to_vec::<i32>()
-                .unwrap(),
-            a.iter()
-                .enumerate()
-                .map(|(i, &a)| div(a, row[i % 37]))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            x.clone()
-                .remainder(rhs)
-                .into_data()
-                .to_vec::<i32>()
-                .unwrap(),
-            a.iter()
-                .enumerate()
-                .map(|(i, &a)| rem(a, row[i % 37]))
-                .collect::<Vec<_>>()
-        );
+        broadcast(&x, &a, rhs, |i| row[i % 37]);
         let col: Vec<_> = (0..35).map(|i| if i % 2 == 0 { -7 } else { 3 }).collect();
         let rhs = Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(col.clone(), [35, 1]), &d);
-        assert_eq!(
-            (x.clone() / rhs.clone())
-                .into_data()
-                .to_vec::<i32>()
-                .unwrap(),
-            a.iter()
-                .enumerate()
-                .map(|(i, &a)| div(a, col[i / 37]))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            x.remainder(rhs).into_data().to_vec::<i32>().unwrap(),
-            a.iter()
-                .enumerate()
-                .map(|(i, &a)| rem(a, col[i / 37]))
-                .collect::<Vec<_>>()
-        );
+        broadcast(&x, &a, rhs, |i| col[i / 37]);
     });
 }
 

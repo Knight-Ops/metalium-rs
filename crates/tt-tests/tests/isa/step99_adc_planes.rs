@@ -354,14 +354,8 @@ fn check_zw_masks(masks: std::ops::Range<u32>) {
 }
 #[test]
 fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
-    use tt_isa::{
-        adc::{self, Targets, Zw, ZwCoordinates},
-        backend::{self, Before, ConfigWords},
-        isa::generated::encode,
-        matrix::Banks,
-    };
-    use tt_kernels::datapath as dp;
-    use tt_tests::harness::{self, Roles, Run};
+    use tt_isa::adc::Targets;
+    use tt_tests::harness;
     let input: Vec<_> = (0..1024).map(|i| (i + 1) as f32).collect();
     let mut image = vec![0u8; 16];
     for v in &input {
@@ -377,196 +371,229 @@ fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
             Targets::UNPACKER1.union(Targets::PACKERS),
             Targets::ALL,
         ] {
-            let mut unpack = dp::src_thread_config();
-            let mut words = ConfigWords::new();
-            dp::unpack_src_config(
-                &mut words,
-                dp::Unpacker::SrcB,
-                dp::flat_descriptor(16).with_z_dim(8),
-                dp::STAGE,
-                4,
-            );
-            words
-                .set(tt_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
-                .unwrap();
-            unpack.extend(dp::config_program(&words));
-            unpack.push(
-                encode::Setadcxy::ZERO
-                    .u1(1)
-                    .x0(1)
-                    .x1(1)
-                    .y0(1)
-                    .y1(1)
-                    .encode()
-                    .unwrap(),
-            );
-            unpack.push(
-                encode::Setadczw::ZERO
-                    .u1(1)
-                    .z0(1)
-                    .z1(1)
-                    .w0(1)
-                    .w1(1)
-                    .encode()
-                    .unwrap(),
-            );
-            unpack.push(dp::set_adc_x(dp::Unpacker::SrcB, 0, 15));
-            unpack.push(adc::increment_zw(
-                target,
-                Zw {
-                    z0: Bits::of::<7>(),
-                    ..Zw::default()
-                },
-            ));
-            unpack.push(adc::advance_cursor_zw(
-                target,
-                ZwCoordinates {
-                    z0: true,
-                    ..ZwCoordinates::default()
-                },
-                Zw {
-                    z0: Bits::of::<2>(),
-                    ..Zw::default()
-                },
-            ));
-            let (i, banks) = Banks::after_reset().unpack_b(dp::UNPACK);
-            unpack.push(i);
-            unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING));
-            let mut math = tt_kernels::matmul::math_prelude();
-            let (i, banks) = banks.movb2d(
-                encode::Movb2D::ZERO
-                    .src_row(0)
-                    .dst_row(0)
-                    .checked()
-                    .unwrap(),
-            );
-            math.push(i);
-            math.push(backend::wait_for_matrix(Before::EVERYTHING));
-            let (i, _) = banks.release_b();
-            math.push(i);
-            let pack = dp::pack_tile_from_dst(dp::OUT, 0);
-            let out = harness::run(
-                dev,
-                &Run::roles(Roles {
-                    unpack: &unpack,
-                    math: &math,
-                    pack: &pack,
-                })
-                .stage(&[(dp::STAGE, &image)])
-                .dump_rows(0)
-                .read_back(&[(dp::OUT, 64)]),
-            );
-            let got: Vec<_> = out.l1[0]
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
-            let first = if [
-                Targets::UNPACKER1,
-                Targets::UNPACKER0.union(Targets::UNPACKER1),
-                Targets::UNPACKER1.union(Targets::PACKERS),
-                Targets::ALL,
-            ]
-            .contains(&target)
-            {
-                32
-            } else {
-                0
-            };
-            assert_eq!(
-                got,
-                input[first..first + 16]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            );
-
-            // On thread 2 the same helper can select the packer's input row.
-            let mut unpack = dp::thread_config();
-            let mut words = ConfigWords::new();
-            dp::tile_unpack_config(&mut words, dp::STAGE);
-            unpack.extend(dp::config_program(&words));
-            unpack.extend(dp::clear_unpacker0_adcs());
-            unpack.extend(dp::unpack_tile_to_dst(dp::STAGE, 0));
-            unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
-            let mut pack = vec![
-                dp::state_id(),
-                encode::Setadczw::ZERO
-                    .pk(1)
-                    .z0(1)
-                    .z1(1)
-                    .w0(1)
-                    .w1(1)
-                    .encode()
-                    .unwrap(),
-            ];
-            let mut words = ConfigWords::new();
-            dp::pack_config(&mut words, dp::OUT);
-            pack.extend(dp::config_program(&words));
-            words
-                .set(
-                    tt_isa::cfg::generated::pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride,
-                    64,
-                )
-                .unwrap();
-            pack.extend(dp::config_program(&words));
-            pack.extend(dp::pack_rows(4));
-            let last = pack.pop().unwrap();
-            pack.push(adc::increment_zw(
-                target,
-                Zw {
-                    z0: Bits::of::<7>(),
-                    ..Zw::default()
-                },
-            ));
-            pack.push(adc::advance_cursor_zw(
-                target,
-                ZwCoordinates {
-                    z0: true,
-                    ..ZwCoordinates::default()
-                },
-                Zw {
-                    z0: Bits::of::<4>(),
-                    ..Zw::default()
-                },
-            ));
-            pack.push(last);
-            pack.push(backend::wait_for_packer(Before::EVERYTHING));
-            let out = harness::run(
-                dev,
-                &Run::roles(Roles {
-                    unpack: &unpack,
-                    math: &[],
-                    pack: &pack,
-                })
-                .stage(&[(dp::STAGE, &image)])
-                .dump_rows(0)
-                .read_back(&[(dp::OUT, 256)]),
-            );
-            let got: Vec<_> = out.l1[0]
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                .collect();
-            let first = if [
-                Targets::PACKERS,
-                Targets::UNPACKER0.union(Targets::PACKERS),
-                Targets::UNPACKER1.union(Targets::PACKERS),
-                Targets::ALL,
-            ]
-            .contains(&target)
-            {
-                64
-            } else {
-                0
-            };
-            assert_eq!(
-                got,
-                input[first..first + 64]
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            );
+            unpacker1_row(dev, target, &input, &image);
+            packer_row(dev, target, &input, &image);
         }
     });
+}
+
+/// Thread 0's counter for unpacker 1 moves the row it reads when `target` names it.
+fn unpacker1_row(
+    dev: &mut tt_tests::backend::Dev<'_>,
+    target: tt_isa::adc::Targets,
+    input: &[f32],
+    image: &[u8],
+) {
+    use tt_isa::{
+        adc::{self, Targets, Zw, ZwCoordinates},
+        backend::{self, Before, ConfigWords},
+        isa::generated::encode,
+        matrix::Banks,
+    };
+    use tt_kernels::datapath as dp;
+    use tt_tests::harness::{self, Roles, Run};
+    let mut unpack = dp::src_thread_config();
+    let mut words = ConfigWords::new();
+    dp::unpack_src_config(
+        &mut words,
+        dp::Unpacker::SrcB,
+        dp::flat_descriptor(16).with_z_dim(8),
+        dp::STAGE,
+        4,
+    );
+    words
+        .set(tt_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
+        .unwrap();
+    unpack.extend(dp::config_program(&words));
+    unpack.push(
+        encode::Setadcxy::ZERO
+            .u1(1)
+            .x0(1)
+            .x1(1)
+            .y0(1)
+            .y1(1)
+            .encode()
+            .unwrap(),
+    );
+    unpack.push(
+        encode::Setadczw::ZERO
+            .u1(1)
+            .z0(1)
+            .z1(1)
+            .w0(1)
+            .w1(1)
+            .encode()
+            .unwrap(),
+    );
+    unpack.push(dp::set_adc_x(dp::Unpacker::SrcB, 0, 15));
+    unpack.push(adc::increment_zw(
+        target,
+        Zw {
+            z0: Bits::of::<7>(),
+            ..Zw::default()
+        },
+    ));
+    unpack.push(adc::advance_cursor_zw(
+        target,
+        ZwCoordinates {
+            z0: true,
+            ..ZwCoordinates::default()
+        },
+        Zw {
+            z0: Bits::of::<2>(),
+            ..Zw::default()
+        },
+    ));
+    let (i, banks) = Banks::after_reset().unpack_b(dp::UNPACK);
+    unpack.push(i);
+    unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING));
+    let mut math = tt_kernels::matmul::math_prelude();
+    let (i, banks) = banks.movb2d(
+        encode::Movb2D::ZERO
+            .src_row(0)
+            .dst_row(0)
+            .checked()
+            .unwrap(),
+    );
+    math.push(i);
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
+    let (i, _) = banks.release_b();
+    math.push(i);
+    let pack = dp::pack_tile_from_dst(dp::OUT, 0);
+    let out = harness::run(
+        dev,
+        &Run::roles(Roles {
+            unpack: &unpack,
+            math: &math,
+            pack: &pack,
+        })
+        .stage(&[(dp::STAGE, image)])
+        .dump_rows(0)
+        .read_back(&[(dp::OUT, 64)]),
+    );
+    let got: Vec<_> = out.l1[0]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let first = if [
+        Targets::UNPACKER1,
+        Targets::UNPACKER0.union(Targets::UNPACKER1),
+        Targets::UNPACKER1.union(Targets::PACKERS),
+        Targets::ALL,
+    ]
+    .contains(&target)
+    {
+        32
+    } else {
+        0
+    };
+    assert_eq!(
+        got,
+        input[first..first + 16]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// On thread 2 the same helper selects the packer's input row.
+fn packer_row(
+    dev: &mut tt_tests::backend::Dev<'_>,
+    target: tt_isa::adc::Targets,
+    input: &[f32],
+    image: &[u8],
+) {
+    use tt_isa::{
+        adc::{self, Targets, Zw, ZwCoordinates},
+        backend::{self, Before, ConfigWords},
+        isa::generated::encode,
+    };
+    use tt_kernels::datapath as dp;
+    use tt_tests::harness::{self, Roles, Run};
+    let mut unpack = dp::thread_config();
+    let mut words = ConfigWords::new();
+    dp::tile_unpack_config(&mut words, dp::STAGE);
+    unpack.extend(dp::config_program(&words));
+    unpack.extend(dp::clear_unpacker0_adcs());
+    unpack.extend(dp::unpack_tile_to_dst(dp::STAGE, 0));
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    let mut pack = vec![
+        dp::state_id(),
+        encode::Setadczw::ZERO
+            .pk(1)
+            .z0(1)
+            .z1(1)
+            .w0(1)
+            .w1(1)
+            .encode()
+            .unwrap(),
+    ];
+    let mut words = ConfigWords::new();
+    dp::pack_config(&mut words, dp::OUT);
+    pack.extend(dp::config_program(&words));
+    words
+        .set(
+            tt_isa::cfg::generated::pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride,
+            64,
+        )
+        .unwrap();
+    pack.extend(dp::config_program(&words));
+    pack.extend(dp::pack_rows(4));
+    let last = pack.pop().unwrap();
+    pack.push(adc::increment_zw(
+        target,
+        Zw {
+            z0: Bits::of::<7>(),
+            ..Zw::default()
+        },
+    ));
+    pack.push(adc::advance_cursor_zw(
+        target,
+        ZwCoordinates {
+            z0: true,
+            ..ZwCoordinates::default()
+        },
+        Zw {
+            z0: Bits::of::<4>(),
+            ..Zw::default()
+        },
+    ));
+    pack.push(last);
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
+    let out = harness::run(
+        dev,
+        &Run::roles(Roles {
+            unpack: &unpack,
+            math: &[],
+            pack: &pack,
+        })
+        .stage(&[(dp::STAGE, image)])
+        .dump_rows(0)
+        .read_back(&[(dp::OUT, 256)]),
+    );
+    let got: Vec<_> = out.l1[0]
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let first = if [
+        Targets::PACKERS,
+        Targets::UNPACKER0.union(Targets::PACKERS),
+        Targets::UNPACKER1.union(Targets::PACKERS),
+        Targets::ALL,
+    ]
+    .contains(&target)
+    {
+        64
+    } else {
+        0
+    };
+    assert_eq!(
+        got,
+        input[first..first + 64]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

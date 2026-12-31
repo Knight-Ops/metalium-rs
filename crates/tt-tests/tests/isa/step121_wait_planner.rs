@@ -79,11 +79,19 @@ fn sfpu_roles(layout: &kernel::Layout, operands: Operands, math: &Code) -> [Vec<
 
 /// Every public builder's role programs.
 fn corpus() -> Vec<Checked> {
-    let mut out = Vec::new();
-    let role = ["unpack", "math", "pack"];
+    let mut all = matmuls();
+    all.extend(elementwise());
+    all.extend(reductions());
+    all.extend(scans());
+    all
+}
 
-    // Matmul: every route and fidelity, with and without a MOP on the math role,
-    // evenly spaced pairs, uneven pairs, and several output tiles.
+const ROLE: [&str; 3] = ["unpack", "math", "pack"];
+
+/// Every route and fidelity, with and without a MOP on the math role, evenly spaced pairs, uneven pairs, and several
+/// output tiles.
+fn matmuls() -> Vec<Checked> {
+    let mut out = Vec::new();
     for route in [
         SrcRoute::Tf32FromFp32,
         SrcRoute::Bf16FromFp32,
@@ -157,7 +165,7 @@ fn corpus() -> Vec<Checked> {
                             format!(
                                 "matmul {route:?} {fidelity:?} {tag} mop={allow_mop} b_t={b_t} \
                                  {live:?} {}",
-                                role[t]
+                                ROLE[t]
                             ),
                             &stream,
                         ));
@@ -167,7 +175,12 @@ fn corpus() -> Vec<Checked> {
         }
     }
 
-    // SFPU element-wise: every kind that has a program, each broadcast form.
+    out
+}
+
+/// Every SFPU kind that has a program, each broadcast form.
+fn elementwise() -> Vec<Checked> {
+    let mut out = Vec::new();
     for &kind in SfpuOp::ALL {
         for (bcast, name) in [
             (Broadcast::None, ""),
@@ -182,7 +195,7 @@ fn corpus() -> Vec<Checked> {
                 let roles = sfpu_roles(&layout, operands, &code);
                 for t in 0..3 {
                     out.push(check(
-                        format!("sfpu kind {kind:#x}{name} tiles={tiles} {}", role[t]),
+                        format!("sfpu kind {kind:#x}{name} tiles={tiles} {}", ROLE[t]),
                         &roles[t],
                     ));
                 }
@@ -190,7 +203,11 @@ fn corpus() -> Vec<Checked> {
         }
     }
 
-    // Reductions.
+    out
+}
+
+fn reductions() -> Vec<Checked> {
+    let mut out = Vec::new();
     for op in [
         ReduceOp::Sum,
         ReduceOp::Max,
@@ -214,14 +231,19 @@ fn corpus() -> Vec<Checked> {
             for t in 0..3 {
                 let stream = frontend_stream(&roles[t], None).expect("frontend accepts");
                 out.push(check(
-                    format!("reduce {op:?} {axis:?} {}", role[t]),
+                    format!("reduce {op:?} {axis:?} {}", ROLE[t]),
                     &stream,
                 ));
             }
         }
     }
 
-    // Scans, through the shared SFPU tile kernel.
+    out
+}
+
+/// Through the shared SFPU tile kernel.
+fn scans() -> Vec<Checked> {
+    let mut out = Vec::new();
     for op in [
         ScanOp::Sum,
         ScanOp::Prod,
@@ -240,7 +262,7 @@ fn corpus() -> Vec<Checked> {
             let roles = sfpu_roles(&layout, Operands::Unary, &Code::plain(program));
             for t in 0..3 {
                 out.push(check(
-                    format!("scan {op:?} first={first} {}", role[t]),
+                    format!("scan {op:?} first={first} {}", ROLE[t]),
                     &roles[t],
                 ));
             }
