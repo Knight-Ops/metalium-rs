@@ -3,11 +3,12 @@
 
 use tt_device::Transport;
 
+use crate::matmul::weight_stream::Streamed;
 use crate::matmul::{Fidelity, SrcRoute};
-use crate::session::probes::probing_stale_b;
-use crate::session::read_ahead::BusyAnchors;
-use crate::session::{HostStage, PrefetchAnchor, Session, PACKED_A_K_TILES, THIN_STREAM_K_TILES};
+use crate::session::Session;
 use crate::tensor::{self, Arithmetic, DramTensor, Operand, Product, TensorError};
+
+mod product;
 
 /// Where a product's result goes ([`Session::product`]).
 #[derive(Clone, Copy)]
@@ -65,7 +66,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::matmul_dram`] with a result of `out`: F32, or BF16 (roadmap W1, native BF16
     /// arithmetic) -- each output tile rounded once its `K` chain is done, by the compress's
     /// quantize, and packed as BF16, bit for bit `bf16_from_f32` of the F32 product
-    /// (`tile_op::matmul()`). A BF16 result has no K-blocked schedule and no packed twin.
+    /// (`tile_op::matmul::TileProduct`). A BF16 result has no K-blocked schedule and no packed twin.
     pub fn matmul_dram_as<'a>(
         &mut self,
         a: impl Into<Operand<'a>>,
@@ -82,48 +83,16 @@ impl<T: Transport> Session<T> {
     }
 
     /// A product whose partials stay in `Dst`, its weight streamed past resident strips of `A`
-    /// ([`crate::matmul::weight_stream`]), cut as `shape`: the bits of
-    /// [`Session::matmul_dram_as`].
-    #[allow(clippy::too_many_arguments)]
+    /// ([`crate::matmul::weight_stream`]): the bits of [`Session::matmul_dram_as`].
     pub fn matmul_weight_stream(
         &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        shape: crate::matmul::weight_stream::Shape,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-        feed: crate::matmul::weight_stream::Feed,
+        product: Streamed<'_>,
         budget: u64,
     ) -> Result<DramTensor, TensorError> {
-        let out = match out_elem {
-            tensor::Elem::F32 => crate::matmul::Out::Fp32,
-            tensor::Elem::BF16 => tensor::bf16_result(),
-            tensor::Elem::BFP8 => crate::matmul::Out::Bfp8,
-            got => {
-                return Err(TensorError::Elem {
-                    op: "a weight-stream product".into(),
-                    got,
-                    wants: tensor::Elem::F32,
-                })
-            }
-        };
-        let tiles: Vec<(u8, u8)> = self
-            .units
-            .iter()
-            .map(|u| (u.tile.x(), u.tile.y()))
-            .collect();
-        let work = self.dram_state().and_then(|d| {
-            let product = crate::matmul::weight_stream::Streamed {
-                a,
-                b,
-                shape,
-                feed,
-                fidelity,
-                out,
-            };
-            product.work(&mut d.alloc, &tiles, None)
-        })?;
+        let tiles = self.unit_tiles(self.units.len());
+        let work = (self.dram_state()).and_then(|d| product.work(&mut d.alloc, &tiles, None))?;
         let units = work.jobs.len();
+        let Streamed { a, b, fidelity, .. } = product;
         self.note_flops(
             2 * a.rows as u64 * a.cols as u64 * b.cols as u64,
             Some(fidelity),
@@ -131,6 +100,14 @@ impl<T: Transport> Session<T> {
         let c = self.writing_arena(|s| s.execute_on(work, units, budget))?;
         c.set_pad(tensor::Pad::Zero);
         Ok(c)
+    }
+
+    /// The tiles of units `0..units`.
+    fn unit_tiles(&self, units: usize) -> Vec<(u8, u8)> {
+        self.units[..units]
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect()
     }
 
     /// [`Session::matmul_dram_as`] with the result written into `into`, a tensor the caller
@@ -398,490 +375,5 @@ impl<T: Transport> Session<T> {
         })();
         self.free(partials)?;
         made
-    }
-
-    /// `product`, its result where `to` says: what every product of GDDR tensors runs.
-    fn product(
-        &mut self,
-        product: Product<'_>,
-        budget: u64,
-        to: Destination<'_>,
-    ) -> Result<DramTensor, TensorError> {
-        use tensor::OpPadding;
-        use tt_isa::format::TileFormat;
-        let Product {
-            a:
-                Operand {
-                    tensor: a,
-                    transposed: a_transposed,
-                },
-            b:
-                Operand {
-                    tensor: b,
-                    transposed: b_transposed,
-                },
-            how,
-        } = product;
-        let Destination {
-            elem: out_elem,
-            into,
-            runs,
-            dense,
-        } = to;
-        let out = match out_elem {
-            tensor::Elem::F32 => crate::matmul::Out::Fp32,
-            tensor::Elem::BF16 => tensor::bf16_result(),
-            tensor::Elem::BFP8 => crate::matmul::Out::Bfp8,
-            other => {
-                return Err(TensorError::Elem {
-                    op: "a matmul's result".into(),
-                    got: other,
-                    wants: tensor::Elem::F32,
-                })
-            }
-        };
-        // Before any padding fill: an integer tensor is refused untouched.
-        for t in [a, b] {
-            if matches!(t.elem, tensor::Elem::I32 | tensor::Elem::Bool) {
-                t.expect("a matmul", tensor::Elem::F32)?;
-            }
-        }
-        // Each operand is read as it is, in its own edge format: a packed one (BF16, BFP8/4/2)
-        // unpacked in that format, the product of the values it decodes to in FP32, bit for bit
-        // (`SrcRoute::Edges`, gates `step232`, `step239`, `step241`).
-        let packed = a.format() != TileFormat::FP32 || b.format() != TileFormat::FP32;
-        let route = match how.route {
-            SrcRoute::Tf32FromFp32 | SrcRoute::Edges { .. } => {
-                SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
-                    TensorError::Shape(format!(
-                        "a product of {:?} and {:?} operands: no gather reads them",
-                        a.format(),
-                        b.format()
-                    ))
-                })?
-            }
-            other if packed => {
-                return Err(TensorError::Shape(format!(
-                    "packed operands ({:?}, {:?}) multiply through TF32 only, not {other:?}",
-                    a.format(),
-                    b.format()
-                )))
-            }
-            other => other,
-        };
-        if route.packed_a().is_some() && a_transposed {
-            return Err(TensorError::Shape(
-                "a packed `A` is read untransposed: store its transpose".into(),
-            ));
-        }
-        // Every mantissa bit in the phases the edge formats need ([`Session::set_derived_fidelity`]).
-        let how = self.arithmetic(route, how.fidelity);
-        let product = Product { how, ..product };
-        let fidelity = how.fidelity;
-        // A single-face TF32 operand has a validated Src transpose route.
-        // Conversion is already required by this product; arbitrary storage
-        // transpose and physically packed BF16 remain raw-copy operations.
-        if b_transposed && [b.rows, b.cols] == [16, 16] && route == SrcRoute::Tf32FromFp32 {
-            let prepared = self.transpose_src_block(b, route)?;
-            let straight = Product {
-                b: (&prepared).into(),
-                ..product
-            };
-            let result = self.product(straight, budget, to);
-            let _ = self.free(prepared);
-            return result;
-        }
-        let need = tensor::MatmulPadding;
-        // Only padding along `K` reaches a real datum: an output row reads its row
-        // of `op(A)` alone, an output column its column of `op(B)`. An operand
-        // whose `K` is whole tiles has no padding there, so it is used as it is
-        // (no refill: SmolLM2's projections refilled a `[1, 576]` input's 31
-        // padding rows every time), and what it holds past `M` or `N` lands in
-        // the output's padding ([`tensor::matmul_padding_off_k`]).
-        let off_k = tensor::matmul_padding_off_k(product.a, product.b);
-        let needs = |i: usize| match off_k[i] {
-            true => tensor::PadNeed::Any,
-            false => need.requires(i),
-        };
-        let ca = self.meet(a, needs(0))?;
-        let cb = self.meet(b, needs(1))?;
-        let [ar, ac] = a.grid();
-        let [br, bc] = b.grid();
-        let (mt, kt) = if a_transposed { (ac, ar) } else { (ar, ac) };
-        let nt = if b_transposed { br } else { bc };
-        let units = self.spread_for_product(mt * nt * kt);
-        // A one-tile-row product over a long `K` streams its weights: GDDR is saturated by
-        // `THIN_STREAM_UNITS` units, and more only share it while each pays its own `A` reads and
-        // the deal's last round (`silicon_probe_decode_stream`).
-        let units = if self.settings.thin_stream_units && mt == 1 && kt >= THIN_STREAM_K_TILES {
-            units.min(if route.packed_b().is_some() {
-                self.settings.thin_stream_count_bf16
-            } else {
-                self.settings.thin_stream_count
-            })
-        } else {
-            units
-        };
-        let pipeline = self.settings.pipeline;
-        let max_k_tiles = self.settings.matmul_k_block_limit;
-        // A measured choice is a trace's: what is timed is a product inside a trace, which pays
-        // its planning once. An eager product pays it every call, which nothing timed counts
-        // (eager training ran 1.5-2.9x slower on measured blocks, F4b.2), so it runs `Auto`'s.
-        let measuring =
-            self.settings.block_stream == tensor::BlockStream::Measured && self.capture.is_some();
-        let plain = !a_transposed && !b_transposed && runs.is_none() && dense.is_none();
-        let streamed = if self.settings.weight_stream && measuring && plain && max_k_tiles.is_none()
-        {
-            crate::matmul::weight_stream::choose(a, b, fidelity, units)
-        } else {
-            None
-        };
-        // Only a stream of whole tile rows packs BFP8 itself. Any other product is made in F32 and
-        // converted, the packer's work either way and so the same bits.
-        if out == crate::matmul::Out::Bfp8 && (streamed.is_none() || a.rows % 32 != 0) {
-            if into.is_some() || runs.is_some() || dense.is_some() {
-                return Err(TensorError::Shape(
-                    "a BFP8 result into a tensor, or of picked rows, is not made".into(),
-                ));
-            }
-            let f32 = tensor::Elem::F32;
-            let wide = self.product(product, budget, Destination::fresh(f32))?;
-            let narrow = self.bfp_from_f32(&wide, crate::bfp::BfpFormat::Bfp8);
-            self.free(wide)?;
-            return narrow.map(DramTensor::from_bfp);
-        }
-        if measuring && max_k_tiles.is_none() && streamed.is_none() {
-            self.measure_product(product, budget, units);
-            self.measure_thin(product, budget, units);
-        }
-        let [m, k, n] = product.mkn();
-        self.note_flops(2 * m as u64 * k as u64 * n as u64, Some(fidelity));
-        // A block-float `A` is read as whole tiles: a face row of one is not read alone.
-        let thin = self.settings.thin_matmul_reads
-            && matches!(route.packed_a(), None | Some(TileFormat::BF16))
-            && tensor::thin_rows(m, a_transposed) != 0;
-        let resident_a = self.settings.resident_matmul_a;
-        let unpack_b = self.settings.unpack_transposed_b;
-        // One row over a long `K`: every unit would read `A`'s `K / 32` tiles, an entry each,
-        // so it is packed `[K / 32, 32]` once, spread over the product's units, and each unit
-        // reads `K / 1024`. An FP32 or a BF16 `A` (a BF16 activation, roadmap W1): the packed row
-        // keeps its format ([`tensor::pack_row`]).
-        let packs = self.settings.packed_thin_a
-            && m == 1
-            && !a_transposed
-            && a.cols % 32 == 0
-            && kt >= PACKED_A_K_TILES
-            && matches!(route.packed_a(), None | Some(TileFormat::BF16))
-            && matches!(route, SrcRoute::Tf32FromFp32 | SrcRoute::Edges { .. });
-        // The op that made `A` may have packed it already (`Session::set_packed_twins`): an F32
-        // row only, which is what a twin is.
-        // A BF16 row's twin is BF16 too (roadmap W1).
-        let twin = packs
-            .then(|| self.packed_twin(a).cloned())
-            .flatten()
-            .filter(|t| t.elem == a.elem);
-        // A constant's (an operand the capture neither made nor wrote): packed once, outside the
-        // capture, and kept as its twin, so no replay packs it again (`tensor::row_twins`).
-        let twin = match twin {
-            None if packs && ca.is_none() => self.constant_twin(a, units, budget)?,
-            t => t,
-        };
-        if let Some(t) = twin.as_ref().filter(|_| self.capture.is_some()) {
-            self.twins.note_read(t);
-        }
-        let mut packed = None;
-        if packs && twin.is_none() {
-            // On the product's own units: the rest stay out of the op (a unit that sits out ops
-            // is free for other work, `docs/guide/matmul.md`).
-            let work = tensor::pack_row(
-                &mut self.dram_state()?.alloc,
-                ca.as_ref().unwrap_or(a),
-                units,
-            )?;
-            packed = Some(self.execute_on(work, units, budget)?);
-        }
-        let stacks = self.stack_for(product, units);
-        let stack = self.stacked_twin(a).filter(|_| stacks).cloned();
-        let mut stacked = None;
-        if stacks && stack.is_none() {
-            let work = tensor::stack_rows(
-                &mut self.dram_state()?.alloc,
-                ca.as_ref().unwrap_or(a),
-                units,
-            )?;
-            stacked = Some(self.execute_on(work, units, budget)?);
-        }
-        let packed_a = packed.as_ref().or(twin.as_ref());
-        let packed_row = packed_a.is_some();
-        // A product of few rows over a long `K`, a batched step's: its units read their first
-        // blocks' `B` ahead as a one-row product's do (`tile_op::lower`), under the ops since the last.
-        let streams = packed_row || (mt == 1 && kt >= THIN_STREAM_K_TILES);
-        let stream_k = self.settings.streamed_k;
-        let stream_prefetch = self.settings.stream_prefetch;
-        let prefetch_units = [
-            self.settings.prefetch_units,
-            self.settings.stream_prefetch_units,
-        ];
-        // `B` as the capture found it: a `B` it allocated or wrote in place may be written
-        // after the point a prefetch would read it from, so it is read in the product only.
-        let b_read = cb.as_ref().unwrap_or(b);
-        let b_fresh = self.capture.as_ref().is_none_or(|c| {
-            !c.written
-                .iter()
-                .chain(self.dram.as_ref().map_or(&[][..], |d| d.alloc.logged()))
-                .any(|p| p.same_allocation(&b_read.placement))
-        }) || probing_stale_b();
-        // In a capture, the units past the product's own that ran nothing since their anchor --
-        // the last weight-streaming product, or the last they took part in ([`PrefetchAnchor`])
-        // -- each with the barrier it waits for: each can read a job's `B` while the ops between
-        // run.
-        let spread = self.units.len();
-        let mode = self.settings.prefetch_anchor;
-        let (prefetch, anchors): (Vec<usize>, Vec<Option<u32>>) = match &self.capture {
-            Some(c)
-                if self.settings.weight_prefetch
-                    && packed_a.is_some()
-                    && b_fresh
-                    && !tensor::probing_skip_weights() =>
-            {
-                match &c.weight_anchor {
-                    Some((rel, lens)) => {
-                        let anchor = |u: usize| match mode {
-                            PrefetchAnchor::Last => Some((*rel, lens[u])),
-                            _ => c.unit_anchors.get(u).copied().flatten(),
-                        };
-                        let mut idle: Vec<(usize, u32)> = (units..spread)
-                            .filter(|&u| {
-                                mode == PrefetchAnchor::Last || c.units[u].probe_entries == 0
-                            })
-                            .filter_map(|u| {
-                                let (rel, len) = anchor(u)?;
-                                (c.units[u].stream.len() == len).then_some((u, rel))
-                            })
-                            .collect();
-                        if mode == PrefetchAnchor::OwnOldest {
-                            // Relative targets grow through a capture: the oldest anchor first.
-                            idle.sort_by_key(|&(u, rel)| (rel, u));
-                        }
-                        idle.truncate(
-                            self.settings
-                                .prefetch_units
-                                .max(self.settings.stream_prefetch_units),
-                        );
-                        let mut anchors = vec![None; spread];
-                        for &(u, rel) in &idle {
-                            anchors[u] = Some(rel);
-                        }
-                        (idle.into_iter().map(|(u, _)| u).collect(), anchors)
-                    }
-                    None => (Vec::new(), Vec::new()),
-                }
-            }
-            _ => (Vec::new(), Vec::new()),
-        };
-        // In a capture, each of the product's units' bound for reading its first job's `B` ahead:
-        // the highest `DATA` address the ops it ran since the last weight-streaming product
-        // planned, if every one of them is known; and each unit's stream length after that
-        // product and after its own anchor, between which its list moves ([`busy_start`]).
-        let (busy, busy_anchor): (Vec<Option<u64>>, Option<BusyAnchors>) = match &self.capture {
-            Some(c)
-                if self.settings.busy_prefetch
-                    && streams
-                    && b_fresh
-                    && !tensor::probing_skip_weights() =>
-            {
-                match &c.weight_anchor {
-                    Some((_, lens)) => (
-                        (0..units)
-                            .map(|u| {
-                                c.ops
-                                    .iter()
-                                    .map(|op| &op.entries[u])
-                                    .zip(&c.ops)
-                                    .filter(|(r, _)| r.start < r.end && r.start >= lens[u])
-                                    .try_fold(tt_isa::l1::DATA.base, |top, (_, op)| {
-                                        (op.l1_top != 0).then(|| top.max(op.l1_top))
-                                    })
-                            })
-                            .collect(),
-                        Some(BusyAnchors {
-                            last: lens.clone(),
-                            own: (0..spread)
-                                .map(|u| match mode {
-                                    PrefetchAnchor::Last => lens[u],
-                                    _ => c
-                                        .unit_anchors
-                                        .get(u)
-                                        .copied()
-                                        .flatten()
-                                        .map_or(lens[u], |(_, len)| len.min(lens[u])),
-                                })
-                                .collect(),
-                        }),
-                    ),
-                    None => (Vec::new(), None),
-                }
-            }
-            _ => (Vec::new(), None),
-        };
-        // Each unit's stream length before the product, to tell the units that take part in it.
-        let before: Vec<usize> = self.capture.as_ref().map_or(Vec::new(), |c| {
-            c.units.iter().map(|u| u.stream.len()).collect()
-        });
-        let block_stream = match self.settings.block_stream {
-            tensor::BlockStream::Measured if !measuring => tensor::BlockStream::Auto,
-            mode => mode,
-        };
-        let (reuse, tiles) = (self.settings.reuse, self.reuse_tiles(units));
-        // A one-row output over a long `n` also writes its row packed, as an element-wise op's
-        // does ([`Session::set_packed_twins`]): the norm after a residual sum reads it.
-        let mut twin = None;
-        if m == 1 && n % 32 == 0 && into.is_none() {
-            twin = self.new_twin(1, n, crate::tile_op::matmul::result_elem(out))?;
-        }
-        let mut twinned = false;
-        // X10: the in-span columns over the prefetching units too, evenly ([`Session::set_even_deal`])
-        // or by a development probe's weights.
-        let deal = tensor::probing_deal().or_else(|| self.settings.even_deal.then(Vec::new));
-        let built = self.mark();
-        let unit_tiles: Vec<(u8, u8)> = self.units[..units]
-            .iter()
-            .map(|u| (u.tile.x(), u.tile.y()))
-            .collect();
-        let out = match streamed {
-            Some(shape) => self
-                .dram_state()
-                .and_then(|d| {
-                    let product = crate::matmul::weight_stream::Streamed {
-                        a: ca.as_ref().unwrap_or(a),
-                        b: cb.as_ref().unwrap_or(b),
-                        shape,
-                        feed: crate::matmul::weight_stream::Feed::Stream,
-                        fidelity,
-                        out,
-                    };
-                    product.work(&mut d.alloc, &unit_tiles, into)
-                })
-                .and_then(|work| {
-                    self.stage(HostStage::Build, built);
-                    self.writing_arena(|s| s.execute_on(work, units, budget))
-                }),
-            None => self
-                .dram_state()
-                .and_then(|d| {
-                    let product = Product {
-                        a: Operand::new(ca.as_ref().unwrap_or(a), a_transposed),
-                        b: Operand::new(cb.as_ref().unwrap_or(b), b_transposed),
-                        how,
-                    };
-                    let on = tensor::ProductJobs {
-                        units,
-                        pipeline,
-                        max_k_tiles,
-                        reads: tensor::Reads {
-                            thin,
-                            resident_a,
-                            unpack_b,
-                            packed_a,
-                            stacked_a: stack.as_ref().or(stacked.as_ref()),
-                            stream_k,
-                            stream_prefetch,
-                            prefetch_units,
-                            block_stream,
-                            reuse,
-                            out,
-                        },
-                        prefetch: &prefetch,
-                        spread,
-                        busy: &busy,
-                        tiles: &tiles,
-                        deal: deal.as_deref(),
-                        into,
-                    };
-                    tensor::matmul_dram(&mut d.alloc, product, on)
-                })
-                .and_then(|(mut work, dealt)| {
-                    self.stage(HostStage::Build, built);
-                    if let Some((whole, runs)) = runs {
-                        let sent = tensor::scatter_one_row_into_runs(
-                            &mut work.jobs,
-                            &work.out,
-                            whole,
-                            runs,
-                        );
-                        if let Err(e) = sent {
-                            let _ = self.free(work.out);
-                            return Err(e);
-                        }
-                    }
-                    if let Some(twin) = &twin {
-                        twinned = tensor::twin_one_row_scatters(&mut work.jobs, &work.out, twin);
-                        if twinned {
-                            work.desc = work.desc.writing(twin);
-                        }
-                    }
-                    self.read_ahead
-                        .begin(dealt.map_or(Vec::new(), |_| anchors), busy_anchor);
-                    // A dense form of the result asked for ([`Session::matmul_dram_half_dense`]):
-                    // each tile's rows packed by the job that wrote the tile, so on its unit.
-                    let dense = dense.map(|d| {
-                        let target = into.cloned().unwrap_or_else(|| work.out.alias());
-                        let writers = tensor::tile_writers(&work.jobs, &target);
-                        (d.alias(), target, writers, work.jobs.len())
-                    });
-                    let spread = dealt.unwrap_or(units);
-                    let r = self.execute_on(work, spread, budget);
-                    self.read_ahead.end();
-                    let (out, (d, target, writers, jobs)) = match (r, dense) {
-                        (Ok(out), Some(dense)) => (out, dense),
-                        (r, _) => return r,
-                    };
-                    match self.rows_to_dense_dealt(&target, &d, writers.as_deref(), jobs, spread) {
-                        Ok(dealt) => {
-                            self.last_dense_dealt = Some(dealt);
-                            Ok(out)
-                        }
-                        Err(e) => {
-                            let _ = self.free(out);
-                            Err(e)
-                        }
-                    }
-                }),
-        };
-        // This product is the next one's anchor: a unit idle after it can prefetch for that one.
-        // It is also the own anchor of each unit whose stream grew in it (a job, a list read
-        // ahead), and of each unit that has none yet.
-        if out.is_ok() && streams {
-            let rel = self.barriers.arrivals;
-            if let Some(c) = self.capture.as_mut() {
-                let rel = rel.wrapping_sub(c.barriers_base);
-                let lens: Vec<usize> = c.units.iter().map(|u| u.stream.len()).collect();
-                let lens_all = lens.len();
-                c.unit_anchors.resize(lens.len(), None);
-                for (u, (&len, own)) in lens.iter().zip(&mut c.unit_anchors).enumerate() {
-                    if own.is_none() || before.get(u).is_some_and(|&b| len > b) {
-                        *own = Some((rel, len));
-                    }
-                }
-                c.weight_anchor = Some((rel, lens));
-                // Only a one-row product's weights stream on the units past its own, which the ops
-                // after it then leave alone (`Session::spread_for`).
-                c.weight_units = if packed_row { units } else { lens_all };
-            }
-        }
-        let out = out?;
-        self.keep_twin(&out, twin.filter(|_| twinned));
-        // An operand used with its padding off `K` as it was leaves that padding's
-        // image in the output's; a thin read of `A` leaves whatever its L1 slots
-        // held past the rows it read.
-        let dirty = (off_k[0] && a.pad() != tensor::Pad::Zero)
-            || (off_k[1] && b.pad() != tensor::Pad::Zero)
-            || thin
-            || packed_row;
-        out.set_pad(match dirty {
-            true => tensor::Pad::Undefined,
-            false => need.produces(&[a, b]),
-        });
-        Ok(out)
     }
 }

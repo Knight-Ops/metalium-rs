@@ -383,7 +383,7 @@ fn padding_rows_stay_out_of_a_later_accumulation() {
 /// Runs as long as the SFPU kernel allows: on one tile, a tensor of hundreds
 /// of tiles is dealt in the longest runs that fit, and `ADD_ROW`'s unrolled
 /// program makes its runs shorter than the rest's
-/// (`tt_kernels::tensor::sfpu_eltwise`). Found by MNIST's evaluation batch,
+/// (`tt_kernels::tensor::SfpuEltwise`). Found by MNIST's evaluation batch,
 /// which the gates' shapes were too small to reach.
 #[test]
 fn the_longest_runs_fit_and_match_flex() {

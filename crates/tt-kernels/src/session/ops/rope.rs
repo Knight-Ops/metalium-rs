@@ -6,7 +6,7 @@ use crate::session::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
-    /// Rotary position embedding as one op ([`tensor::rope_blocks`]): `x cos + rotate(x) sin` over
+    /// Rotary position embedding as one op ([`tensor::Rope`]): `x cos + rotate(x) sin` over
     /// blocks of resident tensors whose columns are heads of `head` columns, bit for bit the two
     /// products and the sum.
     pub fn rope(
@@ -29,13 +29,14 @@ impl<T: Transport> Session<T> {
         head: usize,
         out: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
-        let tiles = x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
-        let units = self.spread_for(tiles);
-        let work =
-            tensor::rope_blocks(&mut self.dram_state()?.alloc, x, cos, sin, head, units, out)?;
-        let out = self.execute_on(work, units, RESET_BUDGET)?;
-        out.set_pad(tensor::Pad::Undefined);
-        Ok(out)
+        self.run_rope(tensor::Rope {
+            x,
+            cos,
+            sin,
+            head,
+            out,
+            into: None,
+        })
     }
 
     /// [`Session::rope_as`] written into `into` (a column view of a tensor the caller holds,
@@ -53,21 +54,25 @@ impl<T: Transport> Session<T> {
         into: &DramTensor,
     ) -> Result<(), TensorError> {
         self.drop_twin(into)?;
-        let tiles = x.dims[0].div_ceil(32) * x.dims[1].div_ceil(32);
-        let units = self.spread_for(tiles);
-        let work = tensor::rope_blocks_into(
-            &mut self.dram_state()?.alloc,
+        // An alias of `into`: freeing it on an error frees nothing.
+        self.run_rope(tensor::Rope {
             x,
             cos,
             sin,
             head,
-            units,
-            into.elem,
-            Some(into),
-        )?;
-        // The work's `out` is an alias of `into`: freeing it on an error frees nothing.
-        self.execute_on(work, units, RESET_BUDGET)?;
+            out: into.elem,
+            into: Some(into),
+        })?;
         into.set_pad(tensor::Pad::Undefined);
         Ok(())
+    }
+
+    /// `rope`'s result, its padding undefined.
+    fn run_rope(&mut self, rope: tensor::Rope<'_>) -> Result<DramTensor, TensorError> {
+        let units = self.spread_for(rope.x.dims.map(|n| n.div_ceil(32)).iter().product());
+        let work = rope.work(&mut self.dram_state()?.alloc, units)?;
+        let out = self.execute_on(work, units, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
     }
 }

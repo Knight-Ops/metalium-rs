@@ -775,11 +775,12 @@ fn role_push_rate() {
             let mut words = [0usize; 3];
             let mut trace = Vec::new();
             tt_kernels::matmul::matmul_with(
-                &a,
-                &b,
-                [m, k, n],
-                SrcRoute::Tf32FromFp32,
-                fidelity,
+                tt_kernels::matmul::HostProduct {
+                    a: &a,
+                    b: &b,
+                    mkn: [m, k, n],
+                    how: (SrcRoute::Tf32FromFp32, fidelity).into(),
+                },
                 |kern| {
                     for (t, r) in kern.roles.iter().enumerate() {
                         words[t] = r.len();

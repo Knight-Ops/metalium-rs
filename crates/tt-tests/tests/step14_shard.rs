@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use tt_device::Device;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{Link, Mover};
-use tt_kernels::matmul::{Fidelity, SrcRoute};
+use tt_kernels::matmul::{Fidelity, HostProduct, SrcRoute};
 use tt_kernels::session::matmul_on;
 use tt_kernels::shard::{Chip, Fabric};
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
@@ -88,11 +88,12 @@ fn sharded_equals_single(
             fab.chips[0].device(),
             at(1, 2),
             &tt_firmware_images::ROLES,
-            &a,
-            &b,
-            mkn,
-            route,
-            fidelity,
+            HostProduct {
+                a: &a,
+                b: &b,
+                mkn,
+                how: (route, fidelity).into(),
+            },
             BUDGET,
         )
         .unwrap();

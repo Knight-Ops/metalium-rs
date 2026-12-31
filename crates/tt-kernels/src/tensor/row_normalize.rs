@@ -87,113 +87,131 @@ impl Applied {
     }
 }
 
-/// `a / sqrt(mean(a a) + eps)` for a decode row `a` (`[1, K]`) whose packed row (`[K / 32, 32]`,
-/// [`pack_row`]) is `packed`: RMSNorm up to its scale, as one op. Each job takes a run of `a`'s
-/// tiles and computes the statistic itself from `packed` ([`sfpu_rms_packed`]'s kernel), then
-/// divides its tiles by it (`kind_sfpu::DIV`, the column broadcast, one row): bit for bit the
-/// statistic op and the `DIV` after it, with no barrier between them and no unit waiting on one
-/// that computed the statistic alone. With `gamma` (`[1, K]`), each job then multiplies its tiles
-/// by `gamma`'s (`kind::MUL`, the element-wise op's program): bit for bit the norm, then the
-/// product by its scale. `twin`, if given, receives the result's packed row. `out` is the result's
-/// type: `Elem::BF16` rounds the last kernel's result once in `Dst` and packs it BF16 (its twin
-/// too), bit for bit the F32 norm narrowed (`Session::bf16_from_f32`); every value before it stays
-/// FP32.
-#[allow(clippy::too_many_arguments)]
-pub fn rms_divide(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    packed: &DramTensor,
-    gamma: Option<&DramTensor>,
-    eps: f32,
-    units: usize,
-    twin: Option<&DramTensor>,
-    out: Elem,
-) -> Result<Work> {
-    a.expect("an RMS division", Elem::F32)?;
-    let last = f32_result_formats("an RMS norm's result", out)?;
-    let elem = result_elem(kind_sfpu::DIV, last);
-    if let Some(t) = twin {
-        t.expect("an RMS norm's packed twin", elem)?;
-    }
-    packed.expect("a packed RMS statistic", Elem::F32)?;
-    let cols = a.cols;
-    if a.rows != 1 || cols % 32 != 0 || (packed.rows, packed.cols) != (cols / 32, 32) {
-        return Err(TensorError::Shape(format!(
-            "an RMS division of [{}, {cols}] by the packed row [{}, {}]",
-            a.rows, packed.rows, packed.cols
-        )));
-    }
-    if let Some(g) = gamma {
-        g.expect("an RMS norm's scale", Elem::F32)?;
-        if (g.rows, g.cols) != (1, cols) {
+/// `a / sqrt(mean(a a) + eps)` for a decode row `a`: RMSNorm up to its scale, as one op, and with
+/// `gamma` the product by it.
+#[derive(Clone, Copy)]
+pub struct RmsDivide<'a> {
+    /// The row, `[1, K]`.
+    pub a: &'a DramTensor,
+    /// `a` packed, `[K / 32, 32]` ([`pack_row`]).
+    ///
+    /// [`pack_row`]: super::packed_rows::pack_row
+    pub packed: &'a DramTensor,
+    /// The norm's scale, `[1, K]`.
+    pub gamma: Option<&'a DramTensor>,
+    pub eps: f32,
+    /// The result's type: `Elem::BF16` rounds the last kernel's result once in `Dst` and packs it
+    /// BF16 (its twin too), bit for bit the F32 norm narrowed (`Session::bf16_from_f32`); every value
+    /// before it stays FP32.
+    pub out: Elem,
+    /// Receives the result's packed row.
+    pub twin: Option<&'a DramTensor>,
+}
+
+impl RmsDivide<'_> {
+    /// Each job takes a run of `a`'s tiles and computes the statistic itself from `packed`
+    /// ([`sfpu_rms_packed`]'s kernel), then divides its tiles by it (`kind_sfpu::DIV`, the column
+    /// broadcast, one row): bit for bit the statistic op and the `DIV` after it, with no barrier
+    /// between them and no unit waiting on one that computed the statistic alone. With `gamma`, each
+    /// job then multiplies its tiles by `gamma`'s (`kind::MUL`, the element-wise op's program): bit
+    /// for bit the norm, then the product by its scale.
+    ///
+    /// [`sfpu_rms_packed`]: super::row_statistic::sfpu_rms_packed
+    pub fn work(self, alloc: &mut DramAlloc, units: usize) -> Result<Work> {
+        let RmsDivide {
+            a,
+            packed,
+            gamma,
+            eps,
+            out,
+            twin,
+        } = self;
+        a.expect("an RMS division", Elem::F32)?;
+        let last = f32_result_formats("an RMS norm's result", out)?;
+        let elem = result_elem(kind_sfpu::DIV, last);
+        if let Some(t) = twin {
+            t.expect("an RMS norm's packed twin", elem)?;
+        }
+        packed.expect("a packed RMS statistic", Elem::F32)?;
+        let cols = a.cols;
+        if a.rows != 1 || cols % 32 != 0 || (packed.rows, packed.cols) != (cols / 32, 32) {
             return Err(TensorError::Shape(format!(
-                "an RMS norm of [1, {cols}] scaled by [{}, {}]",
-                g.rows, g.cols
+                "an RMS division of [{}, {cols}] by the packed row [{}, {}]",
+                a.rows, packed.rows, packed.cols
             )));
         }
-    }
-    let [pt, _] = packed.grid();
-    let ct = a.grid()[1];
-    let applied = Applied::new(kind_sfpu::DIV, 1, gamma.map(|_| Broadcast::None), last);
-    // A run's slots: the packed row, the statistic, its tiles of `a` and of the quotient, and
-    // with a scale its tiles of `gamma` and of the product.
-    let per_tile = if gamma.is_some() { 4 } else { 2 };
-    let by_slots =
-        ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(pt + 1) / per_tile;
-    let group = (applied.by_statistic)
-        .most_tiles(Operands::ColBroadcast, Formats::FP32)
-        .min(by_slots);
-    if group == 0 {
-        return Err(TensorError::Shape(format!(
-            "an RMS division's packed row of {pt} tiles leaves no slots"
-        )));
-    }
-    let packed_at = tt_isa::l1::DATA.base;
-    let stat_layout = reduce::Layout {
-        in_at: packed_at,
-        out_at: slot(packed_at, pt),
-        ..reduce::plan_layout(1, pt).map_err(|e| TensorError::Shape(e.to_string()))?
-    };
-    let statistic = packed_statistic_programs(cols, eps, &stat_layout);
-    let out = DramTensor::alloc_elem(alloc, 1, cols, elem)?;
-    let mut jobs = Vec::new();
-    for run in runs(ct, units, group) {
-        let len = run.len();
-        // One after another: `a`'s tiles, the quotient's, `gamma`'s, the product's.
-        let [a_at, quotient, scale, products] =
-            [0, 1, 2, 3].map(|n| slot(stat_layout.out_at, 1 + n * len));
-        let at = AppliedAt {
-            a: a_at,
-            statistic: stat_layout.out_at,
-            applied: quotient,
-            scale: gamma.map(|_| [scale, products]),
-        };
-        crate::l1::note_planned_top(slot(at.result(), len));
-        let (divided, scaled) = applied.kernels(len, &at)?;
-        let mut gather = read_run(&packed.tensor_ref(), 0..pt, 1, packed_at).to_vec();
-        gather.extend(read_run(&a.tensor_ref(), run.clone(), ct, at.a));
         if let Some(g) = gamma {
-            gather.extend(read_run(&g.tensor_ref(), run.clone(), ct, scale));
+            g.expect("an RMS norm's scale", Elem::F32)?;
+            if (g.rows, g.cols) != (1, cols) {
+                return Err(TensorError::Shape(format!(
+                    "an RMS norm of [1, {cols}] scaled by [{}, {}]",
+                    g.rows, g.cols
+                )));
+            }
         }
-        let mut scatter = write_run(at.result(), &out.tensor_ref(), run.clone()).to_vec();
-        if let Some(twin) = twin {
-            scatter.extend(packed_twin_writes(twin, run.start, len, at.result()));
+        let [pt, _] = packed.grid();
+        let ct = a.grid()[1];
+        let applied = Applied::new(kind_sfpu::DIV, 1, gamma.map(|_| Broadcast::None), last);
+        // A run's slots: the packed row, the statistic, its tiles of `a` and of the quotient, and
+        // with a scale its tiles of `gamma` and of the product.
+        let per_tile = if gamma.is_some() { 4 } else { 2 };
+        let by_slots =
+            ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(pt + 1) / per_tile;
+        let group = (applied.by_statistic)
+            .most_tiles(Operands::ColBroadcast, Formats::FP32)
+            .min(by_slots);
+        if group == 0 {
+            return Err(TensorError::Shape(format!(
+                "an RMS division's packed row of {pt} tiles leaves no slots"
+            )));
         }
-        let mut job = Chain::after("rms divide gather", gather);
-        let statistic = Step::kernel(statistic.clone(), stat_layout.init.clone(), None);
-        job.then("rms divide statistic", statistic);
-        job.then_between(["rms divide statistic", "rms divide"], divided);
-        if let Some(scaled) = scaled {
-            job.then_between(["rms divide quotient", "rms divide scale"], scaled);
+        let packed_at = tt_isa::l1::DATA.base;
+        let stat_layout = reduce::Layout {
+            in_at: packed_at,
+            out_at: slot(packed_at, pt),
+            ..reduce::plan_layout(1, pt).map_err(|e| TensorError::Shape(e.to_string()))?
+        };
+        let statistic = packed_statistic_programs(cols, eps, &stat_layout);
+        let out = DramTensor::alloc_elem(alloc, 1, cols, elem)?;
+        let mut jobs = Vec::new();
+        for run in runs(ct, units, group) {
+            let len = run.len();
+            // One after another: `a`'s tiles, the quotient's, `gamma`'s, the product's.
+            let [a_at, quotient, scale, products] =
+                [0, 1, 2, 3].map(|n| slot(stat_layout.out_at, 1 + n * len));
+            let at = AppliedAt {
+                a: a_at,
+                statistic: stat_layout.out_at,
+                applied: quotient,
+                scale: gamma.map(|_| [scale, products]),
+            };
+            crate::l1::note_planned_top(slot(at.result(), len));
+            let (divided, scaled) = applied.kernels(len, &at)?;
+            let mut gather = read_run(&packed.tensor_ref(), 0..pt, 1, packed_at).to_vec();
+            gather.extend(read_run(&a.tensor_ref(), run.clone(), ct, at.a));
+            if let Some(g) = gamma {
+                gather.extend(read_run(&g.tensor_ref(), run.clone(), ct, scale));
+            }
+            let mut scatter = write_run(at.result(), &out.tensor_ref(), run.clone()).to_vec();
+            if let Some(twin) = twin {
+                scatter.extend(packed_twin_writes(twin, run.start, len, at.result()));
+            }
+            let mut job = Chain::after("rms divide gather", gather);
+            let statistic = Step::kernel(statistic.clone(), stat_layout.init.clone(), None);
+            job.then("rms divide statistic", statistic);
+            job.then_between(["rms divide statistic", "rms divide"], divided);
+            if let Some(scaled) = scaled {
+                job.then_between(["rms divide quotient", "rms divide scale"], scaled);
+            }
+            jobs.push(job.written_by("rms divide scatter", scatter));
         }
-        jobs.push(job.written_by("rms divide scatter", scatter));
+        let desc = crate::graph::OpDesc::new(
+            "rms_divide",
+            [packed, a].into_iter().chain(gamma),
+            [&out].into_iter().chain(twin),
+        );
+        Ok(Work { out, jobs, desc })
     }
-    let desc = crate::graph::OpDesc::new(
-        "rms_divide",
-        [packed, a].into_iter().chain(gamma),
-        [&out].into_iter().chain(twin),
-    );
-    Ok(Work { out, jobs, desc })
 }
 
 /// `a` (F32 `[rows, cols]`) with each row's statistic of its sum of squares applied to it, as one

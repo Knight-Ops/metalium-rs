@@ -1,7 +1,30 @@
-//! What a product is asked for: its operands, and how its arithmetic runs.
+//! What a product is asked for: its operands, how its arithmetic runs, and what its result is made of.
 
-use super::DramTensor;
-use crate::matmul::Arithmetic;
+use super::eltwise::bf16_result;
+use super::error::{Result, TensorError};
+use super::{DramTensor, Elem};
+use crate::matmul::{Arithmetic, Out};
+
+/// How a product packs a result of `elem`, F32 or BF16; `what` is refused another.
+pub(crate) fn product_out(elem: Elem, what: &str) -> Result<Out> {
+    match elem {
+        Elem::F32 => Ok(Out::Fp32),
+        Elem::BF16 => Ok(bf16_result()),
+        got => Err(TensorError::Elem {
+            op: what.into(),
+            got,
+            wants: Elem::F32,
+        }),
+    }
+}
+
+/// [`product_out`] of a product whose result may be BFP8 too.
+pub(crate) fn dense_product_out(elem: Elem, what: &str) -> Result<Out> {
+    match elem {
+        Elem::BFP8 => Ok(Out::Bfp8),
+        elem => product_out(elem, what),
+    }
+}
 
 /// `op(T)`: a product's operand, a tensor read as it lies or transposed.
 #[derive(Copy, Clone, Debug)]

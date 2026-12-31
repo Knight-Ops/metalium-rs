@@ -17,7 +17,7 @@
 //! The mode is **carried in the op's kind**: every Approx program has a kind of
 //! its own ([`kind`]), and [`MathMode::lower`] turns a Precise kind
 //! into its Approx twin. `tensor::Eltwise::kind` is part of every program memo
-//! and cache key (`sfpu_programs`, `sfpu_group`, the resident program cache
+//! and cache key (`SfpuRun`, `sfpu_group`, the resident program cache
 //! hashes the words), so a session that alternates modes can never be handed
 //! the other mode's program -- there is no key that omits the mode, because the
 //! mode *is* part of the key's kind. (An extra `Eltwise` field would have

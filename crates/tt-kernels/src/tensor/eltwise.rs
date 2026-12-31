@@ -14,7 +14,7 @@ use crate::memo::{KeptPrograms, Scalar};
 use crate::sfpu::op_kind::SfpuOp;
 use crate::tile_op::distribute::Overlap;
 
-/// What an element-wise op ([`sfpu_eltwise`]) computes: the operation (its constants are `crate::kind`'s,
+/// What an element-wise op ([`SfpuEltwise`]) computes: the operation (its constants are `crate::kind`'s,
 /// `sfpu::ops::kind_sfpu`'s and `sfpu::approx::kind`'s), and its scalar where it takes one.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Eltwise {
@@ -259,65 +259,72 @@ pub fn probe_bf16_result(out: crate::sfpu::kernel::Out) {
     PROBE_BF16_RESULT.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Element-wise `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` --
-/// with everything in GDDR, on the SFPU: each run of tiles a job of three steps -- the
-/// mover gathers the run's operands into L1 (`record::READ_RUN`), the
-/// resident roles run the SFPU kernel over them (`crate::sfpu::kernel`), the
-/// mover scatters the outputs (`record::WRITE_RUN`). `None` when the op has no
-/// SFPU program.
-///
-/// The programs are kept by op, scalar and run length, so a
-/// model's repeated ops reuse them, and so does the program cache.
-#[allow(clippy::too_many_arguments)]
-pub fn sfpu_eltwise(
-    alloc: &mut DramAlloc,
-    op: Eltwise,
-    a: &DramTensor,
-    b: Option<&DramTensor>,
-    c: Option<&DramTensor>,
-    units: usize,
-    overlap: Overlap,
-    twin: Option<&DramTensor>,
-) -> Result<Option<Work>> {
-    sfpu_eltwise_as(alloc, op, a, b, c, units, overlap, twin, None)
+/// Element-wise `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` -- over whole tensors in GDDR,
+/// on the SFPU.
+#[derive(Clone, Copy)]
+pub struct SfpuEltwise<'a> {
+    pub op: Eltwise,
+    pub a: &'a DramTensor,
+    pub b: Option<&'a DramTensor>,
+    pub c: Option<&'a DramTensor>,
+    /// A one-row result is written here too, packed `[cols / 32, 32]` (`tensor::row_twins`).
+    pub twin: Option<&'a DramTensor>,
+    /// The result's element type where one is asked for ([`eltwise_formats_as`]).
+    pub out: Option<Elem>,
 }
 
-/// [`sfpu_eltwise`] with its result's element type asked for ([`eltwise_formats_as`]).
-#[allow(clippy::too_many_arguments)]
-pub fn sfpu_eltwise_as(
-    alloc: &mut DramAlloc,
-    op: Eltwise,
-    a: &DramTensor,
-    b: Option<&DramTensor>,
-    c: Option<&DramTensor>,
-    units: usize,
-    overlap: Overlap,
-    twin: Option<&DramTensor>,
-    out: Option<Elem>,
-) -> Result<Option<Work>> {
-    let (kind, bcast) = broadcast_of(op, a, b)?;
-    if kind.divides() {
-        if out.is_some_and(|e| e != output_elem(kind)) {
-            return Err(TensorError::Shape(
-                "integer division makes its own type alone".into(),
-            ));
+impl<'a> SfpuEltwise<'a> {
+    /// `op` of `a` alone, its result of the op's own type.
+    pub fn new(op: Eltwise, a: &'a DramTensor) -> Self {
+        SfpuEltwise {
+            op,
+            a,
+            b: None,
+            c: None,
+            twin: None,
+            out: None,
         }
-        return sfpu_divide(alloc, Eltwise { kind, ..op }, a, b, bcast).map(Some);
     }
-    match crate::tile_op::eltwise_as(
-        op,
-        BlockOperand::whole(a),
-        b.map(BlockOperand::whole),
-        c.map(BlockOperand::whole),
-        twin,
-        out,
-    )? {
-        Some(mut tile_op) => tile_op.build(alloc, units, overlap).map(Some),
-        None => Ok(None),
+
+    /// Each run of tiles a job of three steps: the mover gathers the run's operands into L1
+    /// (`record::READ_RUN`), the resident roles run the SFPU kernel over them
+    /// (`crate::sfpu::kernel`), the mover scatters the outputs (`record::WRITE_RUN`). `None` when the
+    /// op has no SFPU program.
+    ///
+    /// The programs are kept by op, scalar and run length, so a model's repeated ops reuse them, and
+    /// so does the program cache.
+    pub fn work(
+        self,
+        alloc: &mut DramAlloc,
+        units: usize,
+        overlap: Overlap,
+    ) -> Result<Option<Work>> {
+        let SfpuEltwise {
+            op,
+            a,
+            b,
+            c,
+            twin,
+            out,
+        } = self;
+        let (kind, bcast) = broadcast_of(op, a, b)?;
+        if kind.divides() {
+            if out.is_some_and(|e| e != output_elem(kind)) {
+                return Err(TensorError::Shape(
+                    "integer division makes its own type alone".into(),
+                ));
+            }
+            return sfpu_divide(alloc, Eltwise { kind, ..op }, a, b, bcast).map(Some);
+        }
+        let whole = BlockOperand::whole;
+        match crate::tile_op::eltwise_as(op, whole(a), b.map(whole), c.map(whole), twin, out)? {
+            Some(mut tile_op) => tile_op.build(alloc, units, overlap).map(Some),
+            None => Ok(None),
+        }
     }
 }
 
-/// One operand of [`sfpu_eltwise_blocks`]: the `dims` block of `tensor` whose
+/// One operand of an element-wise op over blocks (`Session::eltwise_blocks`): the `dims` block of `tensor` whose
 /// top-left element is `at`, read where it lies ([`block_fits`]: on tile
 /// boundaries, ragged only at the tensor's own edge) -- a gate's columns of a
 /// fused projection, a head's columns of `q`.

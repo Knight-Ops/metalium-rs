@@ -6,7 +6,7 @@ use tt_isa::noc::{Noc0, NocCoord};
 use super::deferred::Deferred;
 use super::{reset_thread_state, reset_tile, Session, RESET_BUDGET};
 use crate::dm::Throttle;
-use crate::matmul::{self, Fidelity, SrcRoute};
+use crate::matmul::{self, Fidelity, HostProduct, SrcRoute};
 use crate::runtime::{self, Kernel, RoleImages, RunError};
 use crate::tensor::{self, DramTensor, Step, TensorError};
 
@@ -18,25 +18,20 @@ pub(super) fn tiles_of(t: &DramTensor) -> usize {
     r * c
 }
 
-/// `A[m,k] @ B[k,n]`, row-major, on `tile`, in as many runs as it takes
+/// `product`, row-major, on `tile`, in as many runs as it takes
 /// ([`matmul::matmul_chunked`]), each preceded by the tile reset
 /// ([`reset_tile`], [`reset_thread_state`]) so no run inherits another's state.
-#[allow(clippy::too_many_arguments)]
 pub fn matmul_on<T: Transport>(
     dev: &mut Device<T>,
     tile: NocCoord<Noc0>,
     images: &RoleImages<'_>,
-    a: &[f32],
-    b: &[f32],
-    mkn: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
+    product: HostProduct<'_>,
     budget: u64,
 ) -> Result<Vec<f32>, RunError> {
-    matmul::matmul_chunked(a, b, mkn, route, fidelity, |a, b, mkn| {
+    matmul::matmul_chunked(product, |chunk| {
         reset_tile(dev, tile)?;
         reset_thread_state(dev, tile, images)?;
-        matmul::matmul(dev, tile, images, a, b, mkn, route, fidelity, budget)
+        matmul::matmul(dev, tile, images, chunk, budget)
     })
 }
 
@@ -263,8 +258,9 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         budget: u64,
     ) -> Result<Vec<f32>, RunError> {
-        matmul::matmul_chunked(a, b, mkn, route, fidelity, |a, b, mkn| {
-            matmul::matmul_with(a, b, mkn, route, fidelity, |k| self.run(k, budget))
+        let how = (route, fidelity).into();
+        matmul::matmul_chunked(HostProduct { a, b, mkn, how }, |chunk| {
+            matmul::matmul_with(chunk, |k| self.run(k, budget))
         })
     }
 

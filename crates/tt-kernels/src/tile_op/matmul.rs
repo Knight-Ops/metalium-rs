@@ -20,7 +20,7 @@ use super::{
 };
 use crate::l1::{Placed, Requirements};
 use crate::matmul::{
-    self, BlockStreamLayout, Fidelity, LiveRows, Slots, SrcRoute, Staging, StreamLayout,
+    self, Arithmetic, BlockStreamLayout, Fidelity, LiveRows, Slots, SrcRoute, Staging, StreamLayout,
 };
 use crate::tensor::{
     self, stream_chunks, thin_runs, Elem, Job, Overlap, Result, Step, TensorError, PREFETCH,
@@ -71,148 +71,178 @@ pub enum Schedule {
     },
 }
 
-/// `op(A) @ op(B)` of `[m, k] @ [k, n]` (after the transposes) as a [`TileOp`] under `schedule`;
-/// `unpack_b`: a transposed `B` is transposed by the unpacker, read as it lies; `packed`, a
-/// one-row `A` also packed `[K / 32, 32]` (`tensor::pack_row`), read from there. The result is
-/// packed as `out` says ([`matmul::Out`]): FP32, or -- roadmap W1, native BF16 arithmetic -- each
-/// output rounded to BF16 once its `K` chain is done, in the run of its last `K` chunk, and packed
-/// as BF16 into a BF16 result. Every partial before stays FP32, in `Dst` or an L1 half; the
-/// schedule whose partials go through the result in GDDR (`KBlocks`) is refused a BF16 one.
-/// `pack` lays each run's outputs in L1 ([`matmul::PackLayout`]): as tiles, or as the rows of
-/// one tile row's block (an FP32 result, `K` whole in `Dst`, one tile row a run), which the
-/// caller's writer then writes as rows (`tensor::GroupedProduct`'s dense rows).
-#[allow(clippy::too_many_arguments)]
-pub fn matmul(
-    a: Side,
-    b: Side,
-    [m, k, n]: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    unpack_b: bool,
-    packed: Option<TensorRef>,
-    schedule: Schedule,
-    out: matmul::Out,
-    pack: matmul::PackLayout,
-) -> Result<TileOp> {
-    if out != matmul::Out::Fp32 && matches!(schedule, Schedule::KBlocks { .. }) {
-        return Err(TensorError::Shape(format!(
-            "a product with a {out:?} result has no K-blocked schedule: its partials would \
-             pass through the result ([{m}, {k}] @ [{k}, {n}])"
-        )));
-    }
-    if pack == matmul::PackLayout::Rows
-        && (out != matmul::Out::Fp32 || !matches!(schedule, Schedule::Blocks { .. }))
-    {
-        return Err(TensorError::Shape(format!(
-            "a product packed as rows: an FP32 result with `K` whole in `Dst`, not {out:?} \
-             ([{m}, {k}] @ [{k}, {n}])"
-        )));
-    }
-    let out_elem = result_elem(out);
-    let combine = match &schedule {
-        Schedule::BlockStream { tiles, .. } => Combine::L1Halves { chunk: tiles[1] },
-        Schedule::Blocks { .. } => Combine::InDst,
-        Schedule::KBlocks { k_block } => Combine::GddrPartials { chunk: *k_block },
-        Schedule::Stream { kq, .. } => Combine::L1Halves { chunk: *kq },
-    };
-    let contract = ReductionContract { combine };
-    let map = |transposed: bool, rows: usize, cols: usize| match transposed {
-        false => TileMap {
-            rows: Dim::of(rows),
-            cols: Dim::of(cols),
-        },
-        true => TileMap {
-            rows: Dim::of(cols),
-            cols: Dim::of(rows),
-        },
-    };
-    let access = |s: Side, map: TileMap, layout: Layout| Access {
-        layout,
-        map,
-        elem: s.elem,
-        live_rows: s.live_rows,
-    };
-    if matches!(
-        schedule,
-        Schedule::Blocks {
-            staging: Staging::Host,
-            ..
+/// `op(A) @ op(B)`: its operands where they lie, its arithmetic, and how its operands are read and its
+/// result packed. All of a product but how it is cut ([`Schedule`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TileProduct {
+    pub a: Side,
+    pub b: Side,
+    /// `[m, k, n]`, after the transposes.
+    pub mkn: [usize; 3],
+    pub how: Arithmetic,
+    /// A transposed `B` is transposed by the unpacker, read as it lies.
+    pub unpack_b: bool,
+    /// A one-row `A` also packed `[K / 32, 32]` (`tensor::pack_row`), read from there.
+    pub packed_a: Option<TensorRef>,
+    /// FP32, or -- roadmap W1, native BF16 arithmetic -- each output rounded to BF16 once its `K`
+    /// chain is done, in the run of its last `K` chunk, and packed as BF16 into a BF16 result. Every
+    /// partial before stays FP32, in `Dst` or an L1 half.
+    pub out: matmul::Out,
+    /// How each run's outputs lie in L1: as tiles, or as the rows of one tile row's block (an FP32
+    /// result, `K` whole in `Dst`, one tile row a run), which the caller's writer then writes as rows
+    /// (`tensor::GroupedProduct`'s dense rows).
+    pub pack: matmul::PackLayout,
+}
+
+impl TileProduct {
+    /// Each operand read as the tiles it is, by the mover, into an FP32 result of tiles.
+    pub fn new(a: Side, b: Side, mkn: [usize; 3], how: Arithmetic) -> Self {
+        TileProduct {
+            a,
+            b,
+            mkn,
+            how,
+            unpack_b: false,
+            packed_a: None,
+            out: matmul::Out::Fp32,
+            pack: matmul::PackLayout::Tiles,
         }
-    ) {
-        return Err(TensorError::Shape(
-            "a product on TileOp reads its tiles into slots, not as the host stages them".into(),
-        ));
     }
-    let a_layout = match (packed, &schedule) {
-        (Some(row), _) => Layout::Packed { tiles: a.at, row },
-        (
-            None,
-            &Schedule::BlockStream {
-                tiles,
-                stacked: Some((stack, rows)),
-            },
-        ) => {
-            if m > rows || a.transposed || !tensor::stacks(tiles[1]) {
-                return Err(TensorError::Shape(format!(
-                    "[{m}, {k}] @ [{k}, {n}] of an `A` stacked {rows} rows a tile"
-                )));
-            }
-            Layout::Stacked {
-                tiles: a.at,
-                stack,
-                rows,
-            }
-        }
-        _ => Layout::Tiles(a.at),
-    };
-    Ok(TileOp {
-        domain: vec![
-            Iter::parallel(m),
-            Iter::parallel(n),
-            Iter::reduction(k, contract),
-        ],
-        operands: vec![
-            access(a, map(a.transposed, 0, 2), a_layout),
-            access(b, map(b.transposed, 2, 1), Layout::Tiles(b.at)),
-        ],
-        results: vec![Access {
-            // Placed when the op is built (`TileOp::build`), or by the caller of `TileOp::jobs`.
-            layout: Layout::Tiles(Default::default()),
-            map: map(false, 0, 1),
-            elem: out_elem,
-            live_rows: false,
-        }],
-        body: Box::new(Mma {
-            route,
-            fidelity,
-            unpack_b: unpack_b && b.transposed,
-            packed: packed.is_some(),
-            b_by_column: !b.transposed
-                && b.at.col_tiles != 0
-                && (packed.is_some()
-                    || matches!(
-                        schedule,
-                        Schedule::BlockStream { .. }
-                            | Schedule::Blocks {
-                                b_by_column: true,
-                                ..
-                            }
-                    )),
-            b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
-            one_row: m.div_ceil(32) == 1,
-            kt: k.div_ceil(32),
-            schedule,
+
+    /// The product cut as `schedule` says. [`Schedule::KBlocks`], whose partials go through the result
+    /// in GDDR, is refused a result that is not FP32.
+    pub fn cut(self, schedule: Schedule) -> Result<TileOp> {
+        let TileProduct {
+            a,
+            b,
+            mkn: [m, k, n],
+            how: Arithmetic { route, fidelity },
+            unpack_b,
+            packed_a: packed,
             out,
             pack,
-        }),
-        contract: NumericContract::Program,
-        out: ([m, n], out_elem),
-        ahead: Vec::new(),
-        share: None,
-        // The caller declares the product's tensors (`matmul::Plan::push_jobs`'s callers).
-        reads: Vec::new(),
-        writes: Vec::new(),
-    })
+        } = self;
+        if out != matmul::Out::Fp32 && matches!(schedule, Schedule::KBlocks { .. }) {
+            return Err(TensorError::Shape(format!(
+                "a product with a {out:?} result has no K-blocked schedule: its partials would \
+                 pass through the result ([{m}, {k}] @ [{k}, {n}])"
+            )));
+        }
+        if pack == matmul::PackLayout::Rows
+            && (out != matmul::Out::Fp32 || !matches!(schedule, Schedule::Blocks { .. }))
+        {
+            return Err(TensorError::Shape(format!(
+                "a product packed as rows: an FP32 result with `K` whole in `Dst`, not {out:?} \
+                 ([{m}, {k}] @ [{k}, {n}])"
+            )));
+        }
+        let out_elem = result_elem(out);
+        let combine = match &schedule {
+            Schedule::BlockStream { tiles, .. } => Combine::L1Halves { chunk: tiles[1] },
+            Schedule::Blocks { .. } => Combine::InDst,
+            Schedule::KBlocks { k_block } => Combine::GddrPartials { chunk: *k_block },
+            Schedule::Stream { kq, .. } => Combine::L1Halves { chunk: *kq },
+        };
+        let contract = ReductionContract { combine };
+        let map = |transposed: bool, rows: usize, cols: usize| match transposed {
+            false => TileMap {
+                rows: Dim::of(rows),
+                cols: Dim::of(cols),
+            },
+            true => TileMap {
+                rows: Dim::of(cols),
+                cols: Dim::of(rows),
+            },
+        };
+        let access = |s: Side, map: TileMap, layout: Layout| Access {
+            layout,
+            map,
+            elem: s.elem,
+            live_rows: s.live_rows,
+        };
+        if matches!(
+            schedule,
+            Schedule::Blocks {
+                staging: Staging::Host,
+                ..
+            }
+        ) {
+            return Err(TensorError::Shape(
+                "a product on TileOp reads its tiles into slots, not as the host stages them"
+                    .into(),
+            ));
+        }
+        let a_layout = match (packed, &schedule) {
+            (Some(row), _) => Layout::Packed { tiles: a.at, row },
+            (
+                None,
+                &Schedule::BlockStream {
+                    tiles,
+                    stacked: Some((stack, rows)),
+                },
+            ) => {
+                if m > rows || a.transposed || !tensor::stacks(tiles[1]) {
+                    return Err(TensorError::Shape(format!(
+                        "[{m}, {k}] @ [{k}, {n}] of an `A` stacked {rows} rows a tile"
+                    )));
+                }
+                Layout::Stacked {
+                    tiles: a.at,
+                    stack,
+                    rows,
+                }
+            }
+            _ => Layout::Tiles(a.at),
+        };
+        Ok(TileOp {
+            domain: vec![
+                Iter::parallel(m),
+                Iter::parallel(n),
+                Iter::reduction(k, contract),
+            ],
+            operands: vec![
+                access(a, map(a.transposed, 0, 2), a_layout),
+                access(b, map(b.transposed, 2, 1), Layout::Tiles(b.at)),
+            ],
+            results: vec![Access {
+                // Placed when the op is built (`TileOp::build`), or by the caller of `TileOp::jobs`.
+                layout: Layout::Tiles(Default::default()),
+                map: map(false, 0, 1),
+                elem: out_elem,
+                live_rows: false,
+            }],
+            body: Box::new(Mma {
+                route,
+                fidelity,
+                unpack_b: unpack_b && b.transposed,
+                packed: packed.is_some(),
+                b_by_column: !b.transposed
+                    && b.at.col_tiles != 0
+                    && (packed.is_some()
+                        || matches!(
+                            schedule,
+                            Schedule::BlockStream { .. }
+                                | Schedule::Blocks {
+                                    b_by_column: true,
+                                    ..
+                                }
+                        )),
+                b_runs: b_runs(&b, unpack_b, packed.is_some(), &schedule, [k, n]),
+                one_row: m.div_ceil(32) == 1,
+                kt: k.div_ceil(32),
+                schedule,
+                out,
+                pack,
+            }),
+            contract: NumericContract::Program,
+            out: ([m, n], out_elem),
+            ahead: Vec::new(),
+            share: None,
+            // The caller declares the product's tensors (`matmul::Plan::push_jobs`'s callers).
+            reads: Vec::new(),
+            writes: Vec::new(),
+        })
+    }
 }
 
 /// Whether a product reads its `B` a channel's run a request ([`Mma::b_runs`]), and over how many
@@ -277,7 +307,7 @@ struct Mma {
     one_row: bool,
     kt: usize,
     schedule: Schedule,
-    /// How the result is packed, in the run of each output's last `K` chunk ([`matmul()`]).
+    /// How the result is packed, in the run of each output's last `K` chunk ([`TileProduct::out`]).
     out: matmul::Out,
     /// How a run's outputs lie in L1 ([`matmul::PackLayout`]).
     pack: matmul::PackLayout,
@@ -682,7 +712,7 @@ pub(crate) struct Plan {
     /// prefetching ones alike, each unit's share by its weight (indexed by unit; empty: even)
     /// ([`crate::tensor::dealt_runs`], X10's probe). `None`: [`thin_runs`] over the own units.
     pub(crate) deal: Option<Vec<u32>>,
-    /// How the result is packed ([`matmul()`]): FP32, or BF16 into a BF16 result.
+    /// How the result is packed ([`TileProduct::out`]): FP32, or BF16 into a BF16 result.
     pub(crate) out: matmul::Out,
     /// How a run's outputs lie in L1 ([`matmul::PackLayout`]): rows only for a caller that
     /// rewrites the scatters to write them (`tensor::GroupedProduct`'s dense rows).
@@ -695,7 +725,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// The jobs of `op(A) @ op(B)` as this plan cuts it ([`crate::tile_op::matmul`]), the
+    /// The jobs of `op(A) @ op(B)` as this plan cuts it ([`TileProduct::cut`]), the
     /// operands and the output named by `refs` (`[A, B, C]`, each a tensor or a tile-aligned
     /// block of one: the records read `K` and the output from the ref's first tile on, at the
     /// ref's row stride), appended to `jobs`: job `j` runs on unit `j % units`, so a unit's
@@ -706,7 +736,6 @@ impl Plan {
         [ra, rb, rc]: [TensorRef; 3],
         [a_transposed, b_transposed]: [bool; 2],
     ) -> Result<crate::graph::TileDesc> {
-        use crate::tile_op::matmul::{Schedule, Side};
         let [mt, kt, nt] = self.tiles;
         let schedule = if self.stream_k {
             debug_assert_eq!(mt, 1);
@@ -734,28 +763,27 @@ impl Plan {
             }
         };
         let elem = |f: Option<TileFormat>| f.map_or(Elem::F32, Elem::Packed);
-        let mut op = crate::tile_op::matmul(
-            Side {
+        let product = TileProduct {
+            a: Side {
                 at: ra,
                 transposed: a_transposed,
                 elem: elem(self.route.packed_a()),
                 live_rows: self.thin != 0,
             },
-            Side {
+            b: Side {
                 at: rb,
                 transposed: b_transposed,
                 elem: elem(self.route.packed_b()),
                 live_rows: false,
             },
-            [self.m, kt * 32, nt * 32],
-            self.route,
-            self.fidelity,
-            self.unpack_b,
-            self.packed_a,
-            schedule,
-            self.out,
-            self.pack,
-        )?;
+            mkn: [self.m, kt * 32, nt * 32],
+            how: (self.route, self.fidelity).into(),
+            unpack_b: self.unpack_b,
+            packed_a: self.packed_a,
+            out: self.out,
+            pack: self.pack,
+        };
+        let mut op = product.cut(schedule)?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
         op.ahead = self.busy.clone();
         if self.share.is_some() {

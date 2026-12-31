@@ -10,7 +10,7 @@
 //! comparison sees every rounding.
 
 use tt_device::Transport;
-use tt_kernels::matmul::{Fidelity, SrcRoute};
+use tt_kernels::matmul::{Fidelity, HostProduct, SrcRoute};
 use tt_kernels::runtime::{Kernel, Schedule};
 use tt_kernels::session::{matmul_on, Session, TileChoice};
 use tt_tests::backend::GATE_TILE;
@@ -74,8 +74,9 @@ fn reference<T: tt_device::Transport>(
 ) -> Vec<f32> {
     let tile = s.tile();
     let images = *s.images();
-    let c = matmul_on(s.device(), tile, &images, a, b, mkn, ROUTE, fid, BUDGET)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let how = (ROUTE, fid).into();
+    let product = HostProduct { a, b, mkn, how };
+    let c = matmul_on(s.device(), tile, &images, product, BUDGET).unwrap_or_else(|e| panic!("{e}"));
     // `matmul_on` leaves every core held; bring the resident roles back.
     s.prepare().unwrap_or_else(|e| panic!("{e}"));
     c

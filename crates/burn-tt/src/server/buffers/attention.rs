@@ -35,10 +35,15 @@ impl DramBuffers {
             .map(|&id| self.get(id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         let refs: [&_; 6] = std::array::from_fn(|i| &t[i]);
-        let state = update.over(&t[0]);
-        let (o, fresh) = s
-            .delta_rule_with(refs, state, items, *out, *dims, how, budget)
-            .map_err(TtError::from)?;
+        let rule = tt_kernels::delta_rule::DeltaRule {
+            operands: refs,
+            s_out: update.over(&t[0]),
+            items,
+            out_dims: *out,
+            dims: *dims,
+            how,
+        };
+        let (o, fresh) = s.delta_rule_with(rule, budget).map_err(TtError::from)?;
         let mut made = vec![self.insert(o)];
         made.extend(fresh.map(|f| self.insert(f)));
         Ok(made)
@@ -59,10 +64,15 @@ impl DramBuffers {
             .map(|&id| self.get(id).cloned())
             .collect::<Result<Vec<_>, _>>()?;
         let refs: [&_; 8] = std::array::from_fn(|i| &t[i]);
-        let state = update.over(&t[0]);
-        let (o, fresh) = s
-            .delta_blocks_with(refs, state, items, *out, *dims, how, budget)
-            .map_err(TtError::from)?;
+        let rule = tt_kernels::delta_blocks::DeltaBlocks {
+            operands: refs,
+            s_out: update.over(&t[0]),
+            items,
+            out_dims: *out,
+            dims: *dims,
+            how,
+        };
+        let (o, fresh) = s.delta_blocks_with(rule, budget).map_err(TtError::from)?;
         let mut made = vec![self.insert(o)];
         made.extend(fresh.map(|f| self.insert(f)));
         Ok(made)

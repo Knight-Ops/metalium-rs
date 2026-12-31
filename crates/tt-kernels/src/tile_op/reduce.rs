@@ -148,9 +148,16 @@ impl Microkernel for Reduce {
 
 impl Reduce {
     fn run(&self, len: usize, half: Option<u8>, l1: &Placed) -> Result<RunCode> {
-        let (layout, programs) = tensor::reduce_programs(
-            self.op, self.axis, len, self.per, self.valid, half, self.then, l1,
-        )?;
+        let run = tensor::ReduceRun {
+            op: self.op,
+            axis: self.axis,
+            len,
+            per: self.per,
+            valid: self.valid,
+            half,
+            then: (self.then).map(|(kind, by)| (kind, f32::from_bits(by).into())),
+        };
+        let (layout, programs) = run.programs(l1)?;
         Ok(RunCode {
             operands: [Some(layout.in_at), None, None],
             prior: None,
