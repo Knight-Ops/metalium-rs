@@ -294,12 +294,12 @@ impl<B: Backend> Glimmer<B> {
         taps: &[usize],
         dtype: DType,
     ) -> Tapped<B> {
-        self.check_taps(taps, self.depth());
+        Self::check_taps(taps, self.depth());
         let (x, tapped) = self.run(tokens, cache, taps, dtype);
         (x, stack(tapped))
     }
 
-    fn check_taps(&self, taps: &[usize], depth: usize) {
+    fn check_taps(taps: &[usize], depth: usize) {
         assert!(
             taps.windows(2).all(|w| w[0] < w[1]) && taps.last().is_some_and(|&l| l < depth),
             "taps {taps:?} of {depth} layers"
@@ -404,7 +404,7 @@ impl<B: Backend> Glimmer<B> {
         device: &B::Device,
         layer: impl FnMut(usize) -> Result<Layer<B>, LoadError>,
     ) -> Result<Vec<Tapped<B>>, LoadError> {
-        self.check_taps(read.taps, read.depth);
+        Self::check_taps(read.taps, read.depth);
         let runs = self.stream(sequences, read, dtype, device, layer)?;
         Ok(runs.into_iter().map(|(x, t)| (x, stack(t))).collect())
     }

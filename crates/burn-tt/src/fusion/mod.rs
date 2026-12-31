@@ -143,8 +143,9 @@ pub enum TtOptimization {
 impl NumOperations for TtOptimization {
     fn len(&self) -> usize {
         match self {
-            TtOptimization::AddRelu { num_ops, .. } => *num_ops,
-            TtOptimization::Relu { num_ops, .. } => *num_ops,
+            TtOptimization::AddRelu { num_ops, .. } | TtOptimization::Relu { num_ops, .. } => {
+                *num_ops
+            }
             TtOptimization::Chain(m) => m.num_ops,
             TtOptimization::Dag(m) => m.num_ops,
         }

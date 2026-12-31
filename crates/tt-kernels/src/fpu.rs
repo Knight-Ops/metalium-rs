@@ -101,8 +101,8 @@ pub(crate) fn windows<T: tt_device::Transport>(
             }
             let counts: Vec<_> = (0..16)
                 .map(|i| divisors.get(group_index * 16 + i).copied().unwrap_or(1) as f32)
+                .map(f32::to_bits)
                 .collect();
-            let counts: Vec<_> = counts.into_iter().map(f32::to_bits).collect();
             let counts = s.metadata(&counts, [1, 16], Elem::F32)?;
             temps.push(counts.clone());
             let out = s.eltwise(
