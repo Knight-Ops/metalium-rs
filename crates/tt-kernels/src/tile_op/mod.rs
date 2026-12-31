@@ -11,9 +11,8 @@
 //!   channels as a dataflow graph; [`allocate`] places each run's L1; [`lower`] turns each run
 //!   into a job, reading every operand's tiles as its map says ([`TileMap`]).
 //!
-//! The first commit of the stage pins every job the hand-written builders it replaces emit
-//! (`tile_op::golden`): each client is ported word for word against those jobs, then its builder is
-//! deleted.
+//! `tile_op::golden` pins every job of every client, word for word: a port of another builder is checked against the
+//! jobs that builder made.
 
 use std::sync::Arc;
 

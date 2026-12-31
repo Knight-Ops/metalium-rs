@@ -37,7 +37,7 @@ fn rows_parse(s: &str) -> Option<Rows> {
 
 impl Graph {
     /// `self`, and what it is planned with (`budget`, `rows`), as text: a line a op, a tensor and a
-    /// use, tab-separated. [`Graph::read_text`] reads it back. Development only.
+    /// use, tab-separated. `Graph::read_text` reads it back. Development only.
     #[doc(hidden)]
     pub fn write_text(
         &self,

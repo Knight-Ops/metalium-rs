@@ -152,12 +152,12 @@ pub use trace::{
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub use trace::{probe_captures, probe_nc_waits, probe_program_log, probe_restored_bytes};
-/// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
 pub use tt_kernels::cache::available_memory;
 pub use tt_kernels::sfpu::candidates::{
     first_largest as first_of_candidates, largest as largest_of_candidates,
 };
 pub use tt_kernels::sfpu::SfpuOp;
+/// Where a model's startup goes, stage by stage.
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 
