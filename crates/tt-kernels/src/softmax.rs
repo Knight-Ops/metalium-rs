@@ -21,7 +21,7 @@
 //! B starts it only once NC has written the last pass's output, which pass 2 and 3 read back.
 
 use tt_isa::backend::{self, Before, ConfigWords, Gpr};
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
 
@@ -31,6 +31,7 @@ use crate::datapath::{
     pack_tile_from_dst_gpr, state_id, thread_config, tile_base_units, tile_unpack_config,
     unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
 };
+use crate::job::{read_run, write_run};
 use crate::l1::{PlanError, Requirements};
 use crate::memo::{KeptPrograms, Scalar};
 use crate::runtime::SemaphoreInit;
@@ -429,20 +430,7 @@ pub fn softmax_rows(
     let out = DramTensor::alloc_elem(alloc, x.rows, x.cols, Elem::F32)?;
     let (xr, mr, or) = (x.tensor_ref(), mask.tensor_ref(), out.tensor_ref());
     let read = |first: usize, count: usize, at: u64, t: &tt_isa::dm::record::TensorRef| {
-        [
-            [
-                record::READ_RUN,
-                first as u32,
-                count as u32,
-                at as u32,
-                0,
-                ct as u32,
-                0,
-                0,
-            ],
-            t.encode()[0],
-            t.encode()[1],
-        ]
+        read_run(t, first..first + count, ct, at)
     };
     let chunks = ct.div_ceil(l.kq);
     let mut jobs = Vec::with_capacity(rt);
@@ -466,20 +454,7 @@ pub fn softmax_rows(
                     _ => gather.extend(read(i * ct + j0, n, l.x[h], &or)),
                 }
                 let scatter = if pass.writes_tiles() {
-                    vec![
-                        [
-                            record::WRITE_RUN,
-                            (i * ct + j0) as u32,
-                            n as u32,
-                            l.out[h] as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                        or.encode()[0],
-                        or.encode()[1],
-                    ]
+                    write_run(l.out[h], &or, i * ct + j0..i * ct + j0 + n).to_vec()
                 } else {
                     Vec::new()
                 };

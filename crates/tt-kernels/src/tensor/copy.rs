@@ -35,21 +35,26 @@ pub fn copy(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work>
                 depth: 1,
                 batches: vec![TransferBatch {
                     read: vec![
-                        [
-                            record::READ_RUN,
+                        record::ReadRun {
                             first,
                             count,
-                            stage as u32,
-                            0,
-                            ct as u32,
-                            0,
-                            0,
-                        ],
+                            at: stage as u32,
+                            flags: record::ReadRunFlags::empty(),
+                            ct: ct as u32,
+                            rt: 0,
+                        }
+                        .encode(),
                         rs.encode()[0],
                         rs.encode()[1],
                     ],
                     write: vec![
-                        [record::WRITE_RUN, first, count, stage as u32, 0, 0, 0, 0],
+                        record::WriteRun {
+                            first,
+                            count,
+                            at: stage as u32,
+                            ct: 0,
+                        }
+                        .encode(),
                         ro.encode()[0],
                         ro.encode()[1],
                     ],
@@ -165,20 +170,25 @@ pub fn copy_all_into(
             let count = at.len() as u32;
             let slot = (stage + (at.start - first) as u64 * TILE_SLOT) as u32;
             let [from, to] = match stretch.edge {
-                true => [record::FILL_PAD, record::PAD_WRITE]
+                true => [record::PadOp::Fill, record::PadOp::Write]
                     .map(|op| edge_tiles(op, src, 0.0, tile, count, slot)),
                 false => [
-                    [
-                        record::READ_RUN,
-                        tile,
+                    record::ReadRun {
+                        first: tile,
                         count,
-                        slot,
-                        0,
-                        src.grid()[1] as u32,
-                        0,
-                        0,
-                    ],
-                    [record::WRITE_RUN, tile, count, slot, 0, 0, 0, 0],
+                        at: slot,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: src.grid()[1] as u32,
+                        rt: 0,
+                    }
+                    .encode(),
+                    record::WriteRun {
+                        first: tile,
+                        count,
+                        at: slot,
+                        ct: 0,
+                    }
+                    .encode(),
                 ],
             };
             let (rs, ro) = (src.tensor_ref().encode(), dst.tensor_ref().encode());
@@ -325,30 +335,26 @@ pub fn copy_blocks_with(
                 depth: 1,
                 batches: vec![TransferBatch {
                     read: vec![
-                        [
-                            record::READ_RUN,
+                        record::ReadRun {
                             first,
                             count,
-                            stage as u32,
-                            flags.bits(),
-                            ct as u32,
-                            0,
-                            0,
-                        ],
+                            at: stage as u32,
+                            flags,
+                            ct: ct as u32,
+                            rt: 0,
+                        }
+                        .encode(),
                         rs.encode()[0],
                         rs.encode()[1],
                     ],
                     write: vec![
-                        [
-                            record::WRITE_RUN,
+                        record::WriteRun {
                             first,
                             count,
-                            stage as u32,
-                            0,
-                            ct as u32,
-                            0,
-                            0,
-                        ],
+                            at: stage as u32,
+                            ct: ct as u32,
+                        }
+                        .encode(),
                         ro.encode()[0],
                         ro.encode()[1],
                     ],

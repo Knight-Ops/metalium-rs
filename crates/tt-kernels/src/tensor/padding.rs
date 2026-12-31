@@ -266,10 +266,10 @@ impl Eltwise {
     }
 }
 
-/// The head of a [`record::FILL_PAD`] or [`record::PAD_WRITE`] (`op`) over `count` edge tiles of `t`
+/// The head of a [`record::FILL_PAD`] or [`record::PAD_WRITE`], as `op` says, over `count` edge tiles of `t`
 /// from tile `first`, as those records number them, staged from `stage` on.
 pub(super) fn edge_tiles(
-    op: u32,
+    op: record::PadOp,
     t: &DramTensor,
     value: f32,
     first: u32,
@@ -277,8 +277,17 @@ pub(super) fn edge_tiles(
     stage: u32,
 ) -> [u32; 8] {
     let (rows, cols) = (t.rows as u32 % 32, t.cols as u32 % 32);
-    let rt = t.grid()[0] as u32;
-    [op, value.to_bits(), first, count, rows, cols, stage, rt]
+    record::Pad {
+        op,
+        value: value.to_bits(),
+        first,
+        count,
+        rows,
+        cols,
+        stage,
+        rt: t.grid()[0] as u32,
+    }
+    .encode()
 }
 
 /// Set `t`'s padding to `value` in place: a [`record::FILL_PAD`] over its edge
@@ -311,13 +320,13 @@ pub fn fill_pad(t: &DramTensor, value: f32, units: usize) -> Result<Vec<Job>> {
                 .map(|(b, first)| {
                     let count = per_batch.min(run.end - first);
                     let at = stage + (b % 2 * per_batch) as u64 * TILE_SLOT;
-                    let side = |op: u32| {
+                    let side = |op| {
                         let head = edge_tiles(op, t, value, first as u32, count as u32, at as u32);
                         vec![head, r.encode()[0], r.encode()[1]]
                     };
                     TransferBatch {
-                        read: side(record::FILL_PAD),
-                        write: side(record::PAD_WRITE),
+                        read: side(record::PadOp::Fill),
+                        write: side(record::PadOp::Write),
                     }
                 })
                 .collect();

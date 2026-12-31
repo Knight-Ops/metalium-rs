@@ -865,15 +865,15 @@ fn m16_srca_move_versus_wait_mask() {
     let datums: Vec<u32> = (0..n).map(|i| (1.0f32 + i as f32).to_bits()).collect();
     let staged = stage(L1Format::Fp32, 0, &datums);
     for (label, mask, clear) in [
-        ("b3", backend::block::UNPACKER, true),
+        ("b3", backend::Before::UNPACKER, true),
         (
             "b3_b6",
-            backend::block::UNPACKER | backend::block::MATRIX,
+            backend::Before::UNPACKER | backend::Before::MATRIX,
             true,
         ),
-        ("all", backend::Before::EVERYTHING.mask(), true),
-        ("b3.no_prelude", backend::block::UNPACKER, false),
-        ("all.no_prelude", backend::Before::EVERYTHING.mask(), false),
+        ("all", backend::Before::EVERYTHING, true),
+        ("b3.no_prelude", backend::Before::UNPACKER, false),
+        ("all.no_prelude", backend::Before::EVERYTHING, false),
     ] {
         let mut p = src_thread_config();
         let mut words = ConfigWords::new();
@@ -885,7 +885,7 @@ fn m16_srca_move_versus_wait_mask() {
         p.extend_from_slice(&buf[..k]);
         p.push(set_adc_x(Unpacker::SrcA, 0, n as u32 - 1));
         p.push(unpack_src_instruction(Unpacker::SrcA, true));
-        p.push(backend::stallwait(mask, backend::cond::UNPACKER0_BUSY).unwrap());
+        p.push(backend::stallwait(mask, backend::Until::UNPACKER0_BUSY));
         p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
         p.push(backend::wait_for_matrix(backend::Before::EVERYTHING));
         in_device(|dev| {
@@ -1046,13 +1046,7 @@ fn m19_config_words_land_as_written() {
     let k = words.program(SCRATCH_GPR, &mut buf).unwrap();
     let mut p = src_thread_config();
     p.extend_from_slice(&buf[..k]);
-    p.push(
-        backend::stallwait(
-            backend::Before::EVERYTHING.mask(),
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(backend::wait_for_config(backend::Before::EVERYTHING));
     let intended: Vec<(u16, u32)> = words.words().to_vec();
     for attempt in 0..4 {
         in_device(|dev| {

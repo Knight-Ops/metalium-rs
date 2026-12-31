@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{op, record, words};
 
 use crate::trace::Capture;
 
@@ -104,13 +104,17 @@ pub(crate) fn read_before_written(
 /// expanded.
 pub(crate) fn landing(entries: &[[u32; 8]]) -> Option<std::ops::Range<u64>> {
     fn see(w: [u32; 8], lo: &mut u64, hi: &mut u64, ok: &mut bool) {
-        match w[0] {
-            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::READ_L1 => {
-                *lo = (*lo).min(u64::from(w[4]));
-                *hi = (*hi).max(u64::from(w[4]) + u64::from(w[5]));
+        let moved = words::Move::of(&w).filter(|m| !m.op.writes());
+        let read = match moved {
+            Some(m) => Some((m.l1, m.len)),
+            None => words::L1Read::of(&w).map(|r| (r.to, r.len)),
+        };
+        match read {
+            Some((to, len)) => {
+                *lo = (*lo).min(u64::from(to));
+                *hi = (*hi).max(u64::from(to) + u64::from(len));
             }
-            h if local(h) => {}
-            _ => *ok = false,
+            None => *ok &= local(w[0]),
         }
     }
     let (mut lo, mut hi) = (u64::MAX, 0u64);

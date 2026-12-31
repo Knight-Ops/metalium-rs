@@ -87,9 +87,14 @@ impl Op {
     /// device reads the word by Blackhole's.
     #[allow(non_snake_case)] // The operands keep the specification's names.
     pub(super) fn decode(site: Site, ins: Instruction) -> Result<Op, InterpError> {
-        // The two drawings of `SFPSHFT2` are one word to a device: only `Mod1` says which is meant.
+        site.no_template_load(ins)?;
+        // The two drawings of `SFPSHFT2`, and of `SFP_STOCH_RND`, are one word to a device: only
+        // `Mod1` says which is meant. The one read here has every operand of the other.
         if core::ptr::eq(ins.def(), &defs::SFPSHFT2b) {
             return Op::decode(site, Instruction::new(ins.word(), &defs::SFPSHFT2));
+        }
+        if core::ptr::eq(ins.def(), &defs::SFPSTOCHRND) {
+            return Op::decode(site, Instruction::new(ins.word(), &defs::SFPSTOCHRNDi));
         }
         decode! { ins;
             NOP {} => Op::Pass;
@@ -121,7 +126,8 @@ impl Op {
                 }));
             SFPLOADI { VD Mod0 Imm16 } =>
                 Op::Move(Move::Immediate { vd: VD, mod0: Mod0, imm16: Imm16 });
-            SFPMOV { VC VD Mod1 } => Op::Move(Move::Register { vc: VC, vd: VD, mod1: Mod1 });
+            SFPMOV { VC VD Mod1 } =>
+                Op::Move(Move::Register { vc: VC, vd: VD, mod1: site.modifier(Mod1, 0b1011)? });
             SFPSHFT2 { VC VD Mod1 } => Op::Move(Move::Lanes { vc: VC, vd: VD, mod1: Mod1 });
             SFPTRANSP {} => Op::Move(Move::Transpose);
 
@@ -132,47 +138,80 @@ impl Op {
             SFPADD { VA VB VC VD Mod1 } =>
                 Op::Float(Float::Mad { va: VA, vb: VB, vc: VC, vd: VD, mod1: Mod1 });
             SFPMULI { Imm16 VD Mod1 } =>
-                Op::Float(Float::MulI { imm16: Imm16, vd: VD, mod1: Mod1 });
+                Op::Float(Float::MulI { imm16: Imm16, vd: VD, mod1: site.modifier(Mod1, 0b1010)? });
             SFPADDI { Imm16 VD Mod1 } =>
-                Op::Float(Float::AddI { imm16: Imm16, vd: VD, mod1: Mod1 });
+                Op::Float(Float::AddI { imm16: Imm16, vd: VD, mod1: site.modifier(Mod1, 0b1010)? });
             SFPLUT { VD Mod0 } => Op::Float(Float::Lut { vd: VD, mod0: Mod0 });
             SFPLUTFP32 { VD Mod1 } => Op::Float(Float::LutFp32 { vd: VD, mod1: Mod1 });
             SFPARECIP { VB VC VD Mod1 } =>
                 Op::Float(Float::Arecip { vb: VB, vc: VC, vd: VD, mod1: Mod1 });
-            SFPSTOCHRND { RoundingMode VC VD Mod1 } =>
-                Op::Float(Float::Round { rounding: RoundingMode, vc: VC, vd: VD, mod1: Mod1 });
-            SFPSTOCHRNDi { RoundingMode VC VD Mod1 } =>
-                Op::Float(Float::Round { rounding: RoundingMode, vc: VC, vd: VD, mod1: Mod1 });
+            SFPSTOCHRNDi { RoundingMode Imm5 VC VD UseImm5 Mod1 } =>
+                Op::Float(Float::Round {
+                    rounding: RoundingMode,
+                    shifts: Imm5 != 0 || UseImm5 != 0,
+                    vc: VC,
+                    vd: VD,
+                    mod1: Mod1,
+                });
             SFPCAST { VC VD Mod1 } => Op::Float(Float::Cast { vc: VC, vd: VD, mod1: Mod1 });
-            SFPABS { VC VD Mod1 } => Op::Float(Float::Abs { vc: VC, vd: VD, mod1: Mod1 });
+            SFPABS { VC VD Mod1 } =>
+                Op::Float(Float::Abs { vc: VC, vd: VD, mod1: site.modifier(Mod1, 0b0001)? });
             SFPSETSGN { Imm1 VC VD Mod1 } =>
-                Op::Float(Float::SetSign { imm1: Imm1, vc: VC, vd: VD, mod1: Mod1 });
-            SFPEXEXP { VC VD Mod1 } => Op::Float(Float::Exponent { vc: VC, vd: VD, mod1: Mod1 });
+                Op::Float(Float::SetSign {
+                    imm1: Imm1,
+                    vc: VC,
+                    vd: VD,
+                    mod1: site.modifier(Mod1, 0b0001)?,
+                });
+            SFPEXEXP { VC VD Mod1 } =>
+                Op::Float(Float::Exponent { vc: VC, vd: VD, mod1: site.modifier(Mod1, 0b1011)? });
             SFPSETEXP { Imm8 VC VD Mod1 } =>
-                Op::Float(Float::SetExponent { imm8: Imm8, vc: VC, vd: VD, mod1: Mod1 });
+                Op::Float(Float::SetExponent {
+                    imm8: Imm8,
+                    vc: VC,
+                    vd: VD,
+                    mod1: site.modifier(Mod1, 0b0011)?,
+                });
             SFPDIVP2 { Imm8 VC VD Mod1 } =>
-                Op::Float(Float::ScaleExponent { imm8: Imm8, vc: VC, vd: VD, mod1: Mod1 });
-            SFPEXMAN { VC VD Mod1 } => Op::Float(Float::Mantissa { vc: VC, vd: VD, mod1: Mod1 });
+                Op::Float(Float::ScaleExponent {
+                    imm8: Imm8,
+                    vc: VC,
+                    vd: VD,
+                    mod1: site.modifier(Mod1, 0b0001)?,
+                });
+            SFPEXMAN { VC VD Mod1 } =>
+                Op::Float(Float::Mantissa { vc: VC, vd: VD, mod1: site.modifier(Mod1, 0b0001)? });
             SFPSETMAN { Imm12 VC VD Mod1 } =>
-                Op::Float(Float::SetMantissa { imm12: Imm12, vc: VC, vd: VD, mod1: Mod1 });
+                Op::Float(Float::SetMantissa {
+                    imm12: Imm12,
+                    vc: VC,
+                    vd: VD,
+                    mod1: site.modifier(Mod1, 0b0001)?,
+                });
 
             SFPIADD { Imm12 VC VD Mod1 } =>
                 Op::Integer(Integer::Add { imm12: Imm12, vc: VC, vd: VD, mod1: Mod1 });
             SFPMUL24 { VA VB VC VD Mod1 } =>
-                Op::Integer(Integer::Mul24 { va: VA, vb: VB, vc: VC, vd: VD, mod1: Mod1 });
+                Op::Integer(Integer::Mul24 {
+                    va: VA,
+                    vb: VB,
+                    vc: VC,
+                    vd: VD,
+                    mod1: site.modifier(Mod1, 0b1101)?,
+                });
             SFPSHFT { Imm12 VC VD Mod1 } =>
                 Op::Integer(Integer::Shift { imm12: Imm12, vc: VC, vd: VD, mod1: Mod1 });
             SFPAND { VB VC VD Mod1 } =>
                 Op::Integer(Integer::Logic {
                     of: Logic::And,
-                    a: if Mod1 & 1 != 0 { VB } else { VD },
+                    a: if site.modifier(Mod1, 0b0001)? & 1 != 0 { VB } else { VD },
                     b: VC,
                     vd: VD,
                 });
             SFPOR { VB VC VD Mod1 } =>
                 Op::Integer(Integer::Logic {
                     of: Logic::Or,
-                    a: if Mod1 & 1 != 0 { VB } else { VD },
+                    a: if site.modifier(Mod1, 0b0001)? & 1 != 0 { VB } else { VD },
                     b: VC,
                     vd: VD,
                 });
@@ -180,7 +219,11 @@ impl Op {
                 Op::Integer(Integer::Logic { of: Logic::Xor, a: VC, b: VD, vd: VD });
             SFPNOT { VC VD } => Op::Integer(Integer::Not { vc: VC, vd: VD });
             SFPLZ { VC VD Mod1 } =>
-                Op::Integer(Integer::LeadingZeros { vc: VC, vd: VD, mod1: Mod1 });
+                Op::Integer(Integer::LeadingZeros {
+                    vc: VC,
+                    vd: VD,
+                    mod1: site.modifier(Mod1, 0b1110)?,
+                });
 
             SFPSETCC { Imm1 VC Mod1 } => Op::Flags(Flags::Set { imm1: Imm1, vc: VC, mod1: Mod1 });
             SFPGT { VC VD Mod1 } =>
@@ -188,7 +231,8 @@ impl Op {
             SFPLE { VC VD Mod1 } =>
                 Op::Flags(Flags::Compare { greater: false, vc: VC, vd: VD, mod1: Mod1 });
             SFPSWAP { VC VD Mod1 } => Op::Flags(Flags::Swap { vc: VC, vd: VD, mod1: Mod1 });
-            SFPENCC { Imm2 Mod1 } => Op::Flags(Flags::Enable { imm2: Imm2, mod1: Mod1 });
+            SFPENCC { Imm2 Mod1 } =>
+                Op::Flags(Flags::Enable { imm2: Imm2, mod1: site.modifier(Mod1, 0b1011)? });
             SFPPUSHC { Mod1 } => Op::Flags(Flags::Push { mod1: Mod1 });
             SFPPOPC { Mod1 } => Op::Flags(Flags::Pop { mod1: Mod1 });
             SFPCOMPC {} => Op::Flags(Flags::Complement);

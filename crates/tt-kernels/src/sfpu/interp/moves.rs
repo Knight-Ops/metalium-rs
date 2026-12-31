@@ -35,7 +35,7 @@ impl Vector {
             Move::Load(access) => self.load(site, access),
             Move::Store(access) => self.store(site, access),
             Move::Immediate { vd, mod0, imm16 } => self.load_immediate(site, vd, mod0, imm16),
-            Move::Register { vc, vd, mod1 } => self.move_register(site, vc, vd, mod1 & !4),
+            Move::Register { vc, vd, mod1 } => self.move_register(site, vc, vd, mod1),
             Move::Lanes { vc, vd, mod1 } => {
                 // `SFPSHFT2_MOD1_SUBVEC_SHFLROR1`, and its zero-filling twin.
                 if mod1 != 3 && mod1 != 4 {
@@ -85,11 +85,7 @@ impl Vector {
 
     fn store(&mut self, site: Site, access: DstAccess) -> Result<(), InterpError> {
         site.modelled_format(access.mod0)?;
-        let vd = access.vd;
-        if vd >= 12 {
-            return Err(site.unmodelled(format!("SFPSTORE from LReg[{vd}]")));
-        }
-        let v = self.read(site, vd)?;
+        let v = self.read(site, access.vd)?;
         for (l, &x) in v.iter().enumerate() {
             if self.lane_enabled(l) {
                 let (r, c) = self.dst_at(access.imm10, l);
@@ -128,15 +124,15 @@ impl Vector {
         Ok(())
     }
 
-    /// `SFPMOV`, `mode` its `Mod1` without the bit the page ignores.
+    /// `SFPMOV`.
     fn move_register(
         &mut self,
         site: Site,
         vc: u32,
         vd: u32,
-        mode: u32,
+        mod1: u32,
     ) -> Result<(), InterpError> {
-        if mode & 8 != 0 && vc == 9 {
+        if mod1 & 8 != 0 && vc == 9 {
             let old = self
                 .prng
                 .ok_or_else(|| site.unmodelled("unknown PRNG state"))?;
@@ -144,12 +140,12 @@ impl Vector {
             self.write(vd, old, false);
             return Ok(());
         }
-        if mode & 8 != 0 {
+        if mod1 & 8 != 0 {
             return Err(site.unmodelled("SFPMOV from a special register"));
         }
         let x = self.read(site, vc)?;
-        let v = x.map(|x| if mode & 1 != 0 { x ^ 0x8000_0000 } else { x });
-        self.write(vd, v, mode == 2);
+        let v = x.map(|x| if mod1 & 1 != 0 { x ^ 0x8000_0000 } else { x });
+        self.write(vd, v, mod1 == 2);
         Ok(())
     }
 

@@ -43,7 +43,7 @@ one; copy its layout. A new measurement replaces the old one, whose history is i
 | `generate` | `FixedShapeDecoder`, `Shapes`, `TracedGenerator`, `Sampler`; `TracedDecoder`, by which a server drives every traced decoder; `EagerDecoder` for the growing-cache reference; `generate_fixed`, the traced schedule run eagerly |
 | `kv_cache`, `rope`, `short_conv` | A cache whose passes have the same shapes at every position; rotary tables; causal convolutions and their state |
 | `chosen_keys`, `attention_sinks` | Attention over chosen keys ([sparse attention](../../docs/guide/attention.md#sparse-attention-over-chosen-keys)); attention with a bias and sinks |
-| `moe` | Routing and experts ([guide](../../docs/guide/mixture-of-experts.md)) |
+| `moe` | Routing and experts ([guide](../../docs/guide/mixture-of-experts.md)); `moe::probe`, the switches its gates turn |
 | `pipeline` | `StagedDecoder`, `TracedPipeline`: a model's layers in stages, one a card ([guide](../../docs/guide/multi-card.md)) |
 | `batched` | `TracedBatch`: one step for up to 32 sequences |
 | `parallel` | A model dealt over cards: `Link` between shards, `ShardSpec`, `StageSpec`, `partition_layers`, and `StateTraces` over one card or several |

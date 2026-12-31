@@ -1,7 +1,7 @@
 //! Jobs that move tiles between host memory and GDDR by the card's own reads and writes.
 
 use tt_isa::dm::record::TensorRef;
-use tt_isa::dm::{fill, op, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, words, TILE_DATA, TILE_SLOT};
 use tt_isa::dram::DramRange;
 
 use super::work::{Job, Step, TransferBatch};
@@ -14,18 +14,23 @@ pub const HOST_DMA_BATCH: usize = 64;
 const _: () = assert!(2 * HOST_DMA_BATCH as u64 * TILE_SLOT <= tt_isa::l1::DATA.len());
 
 /// The entry after which every move before it is done.
-const WAIT: Entry = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+const WAIT: Entry = words::Wait::MOVES.encode();
 
 /// `len` bytes of host memory at the NoC address `host` brought to `l1`, or sent from there where not
 /// `upload`.
 fn host_move(upload: bool, host: u64, l1: u64, len: u64) -> Entry {
-    let kind = if upload {
-        op::HOST_READ
-    } else {
-        op::HOST_WRITE
-    };
-    let (low, high) = (host as u32, (host >> 32) as u32);
-    [kind, low, high, 0, l1 as u32, len as u32, 0, 0]
+    words::HostMove {
+        op: if upload {
+            words::HostOp::Read
+        } else {
+            words::HostOp::Write
+        },
+        host_lo: host as u32,
+        host_hi: (host >> 32) as u32,
+        l1: l1 as u32,
+        len: len as u32,
+    }
+    .encode()
 }
 
 /// Moves between host memory and tiles `tiles` of the tensor `x`, by the
@@ -279,16 +284,15 @@ pub fn host_bytes_upload_jobs(runs: &[HostBytes], units: usize) -> Vec<Job> {
                     let l1 = at(b);
                     TransferBatch {
                         read: vec![host_move(true, p.host, l1, p.len)],
-                        write: vec![[
-                            op::WRITE,
-                            p.channel,
-                            0,
-                            p.offset as u32,
-                            l1 as u32,
-                            p.len as u32,
-                            0,
-                            0,
-                        ]],
+                        write: vec![words::Move {
+                            op: words::MoveOp::Write,
+                            channel: p.channel,
+                            port: 0,
+                            offset: p.offset as u32,
+                            l1: l1 as u32,
+                            len: p.len as u32,
+                        }
+                        .encode()],
                     }
                 })
                 .collect();
@@ -348,7 +352,7 @@ pub fn row_major_dma_jobs(
     // out, and only then does B bring the next chunk's rows.
     let up = |chunk: &TilizeChunk| {
         let mut read = chunk.host_moves(true, host);
-        read.extend(chunk.tiles_laid(op::TILIZE));
+        read.extend(chunk.tiles_laid(words::TilizeOp::Tilize));
         TransferBatch {
             read,
             write: write_run(slots, &x, chunk.tiles()).to_vec(),
@@ -356,7 +360,7 @@ pub fn row_major_dma_jobs(
     };
     let down = |chunk: &TilizeChunk| {
         let mut entries = read_run(&x, chunk.tiles(), 0, slots).to_vec();
-        entries.extend(chunk.tiles_laid(op::UNTILIZE));
+        entries.extend(chunk.tiles_laid(words::TilizeOp::Untilize));
         entries.extend(chunk.host_moves(false, host));
         entries
     };
@@ -443,23 +447,21 @@ impl TilizeChunk {
             .collect()
     }
 
-    /// `kind` (`TILIZE` or `UNTILIZE`) for each tile, between the band and its slot.
-    fn tiles_laid(&self, kind: u32) -> impl Iterator<Item = Entry> + '_ {
+    /// `op` for each tile, between the band and its slot.
+    fn tiles_laid(&self, op: words::TilizeOp) -> impl Iterator<Item = Entry> + '_ {
         (0..self.n).map(move |k| {
             let columns = (self.dims[1] - 32 * (self.j0 + k)).min(32) as u32;
             let row = Self::BAND + k as u64 * 128;
             let tile = slot(tt_isa::l1::DATA.base, k) + TILE_DATA;
             let valid = fill::param(self.valid_rows() as u32, columns);
-            [
-                kind,
-                row as u32,
-                self.l1_stride() as u32,
-                tile as u32,
+            words::Tilize {
+                op,
+                block: row as u32,
+                stride: self.l1_stride() as u32,
+                slot: tile as u32,
                 valid,
-                0,
-                0,
-                0,
-            ]
+            }
+            .encode()
         })
     }
 }

@@ -4,7 +4,7 @@ use super::*;
 
 use std::collections::BTreeSet;
 
-use tt_isa::dm::op;
+use tt_isa::dm::words;
 
 #[test]
 fn pruning_merges_a_run_and_renumbers_its_barriers() {
@@ -70,10 +70,12 @@ fn a_wait_that_stands_for_nothing_is_no_arrival() {
     let mut bare = capture(2, &ops);
     let mut waits = 0;
     for e in bare.units.iter_mut().flat_map(|u| &mut u.stream) {
-        if e[0] == op::BARRIER && e[4] == 1 {
-            e[tt_isa::dm::BARRIER_STANDS_FOR] = 0;
-            waits += 1;
-        }
+        words::Barrier::edit(e, |b| {
+            if !b.arrives() {
+                b.stands_for = 0;
+                waits += 1;
+            }
+        });
     }
     assert!(waits > 0);
     let pruned = prune(&mut counted, &keep).unwrap();
@@ -95,9 +97,18 @@ fn a_wait_for_a_run_its_unit_arrives_at_later_is_refused() {
             vec![Some(vec![local()]), Some(vec![local()])],
         ],
     );
-    c.units[1]
-        .stream
-        .insert(1, [op::BARRIER, 4, 1, 2, 1, 1, 1, 0]);
+    c.units[1].stream.insert(
+        1,
+        words::Barrier {
+            target: 4,
+            x: 1,
+            y: 2,
+            wait_only: 1,
+            stands_for: 1,
+            release: 1,
+        }
+        .encode(),
+    );
     for o in &mut c.ops {
         let r = &mut o.entries[1];
         *r = if r.start == 0 {

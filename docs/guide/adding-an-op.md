@@ -50,6 +50,7 @@ If ttsim refuses an instruction the operation needs, the simulator line is waive
 | Encoding, register, numeric port | `crates/tt-isa/src/` |
 | An element-wise SFPU operation | its `SfpuOp` and its number in `crates/tt-kernels/src/sfpu/op_kind.rs`, its constant in `sfpu/ops/kind_sfpu.rs`, its element types, accuracy, broadcast and row limit in `sfpu/ops/facts.rs`, its program in the module of `sfpu/ops/` for its family (`exact.rs`, `trig.rs`, ...) and its arm in `sfpu/ops/dispatch.rs`; it then runs through the shared element-wise builder |
 | Another kernel | a module of `crates/tt-kernels/src/`: the role programs, the jobs (B's reads, T0/T1/T2, NC's writes), and a `Session` method |
+| A list's entries | the structs of `tt_isa::dm::words` and, for a record's header, `tt_isa::dm::record`, never words by number; a new entry gets its struct beside its op and an arm in `Entry::decode` |
 | L1 buffers and semaphores | declared through `tt_kernels::l1::Requirements`; fixed regions are `tt_isa::l1` |
 | Padding rules | `impl OpPadding` beside the kernel; the trait and the common rules are in `crates/tt-kernels/src/tensor/padding.rs` |
 | The engine call | the `Engine` trait in `crates/burn-tt/src/server/engine.rs`, implemented by `CardEngine` in `server/card/engine.rs` over a `DramBuffers` method in `server/buffers/`; the function that queues it in `server/client/` |

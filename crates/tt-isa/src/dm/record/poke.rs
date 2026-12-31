@@ -1,5 +1,7 @@
 //! [`POKE_RUN`]: a run of words for a role's mailbox.
 
+use super::*;
+
 /// A run of consecutive words of one role's mailbox: `[POKE_RUN, address,
 /// count, v0, v1, v2, v3, v4]` + `[v5, ..., v12]`, `count` in
 /// `1..=`[`POKE_RUN_MAX`], the values past `count` zero. The same words
@@ -9,6 +11,14 @@
 /// GDDR read nor a write: RISCV B runs it, NC refuses it as a direction it
 /// does not serve.
 pub const POKE_RUN: u32 = 0x19;
+words! {
+    /// What a [`POKE_RUN`]'s header says of it: the values are [`poke_run_word`]'s.
+    pub struct PokeRun: POKE_RUN {
+        1 => address: u32,
+        2 => count: u32,
+    }
+}
+
 /// Words one [`POKE_RUN`] carries: five in its header, eight in the entry after it.
 pub const POKE_RUN_MAX: usize = 13;
 
@@ -24,10 +34,8 @@ pub fn poke_run(address: u32, values: &[u32]) -> [[u32; 8]; 2] {
         "a POKE_RUN carries 1..={POKE_RUN_MAX} words, not {}",
         values.len()
     );
-    let mut rec = [[0u32; 8]; 2];
-    rec[0][0] = POKE_RUN;
-    rec[0][1] = address;
-    rec[0][2] = values.len() as u32;
+    let count = values.len() as u32;
+    let mut rec = [PokeRun { address, count }.encode(), [0; 8]];
     for (k, &v) in values.iter().enumerate() {
         let (entry, slot) = if k < 5 { (0, 3 + k) } else { (1, k - 5) };
         rec[entry][slot] = v;

@@ -139,7 +139,7 @@ pub(super) fn take_nc_log<T: Transport>(
 /// coalesces; a settle before the first entry after a multicast run; and an anchor (two words), a
 /// settle and an end a chunk.
 pub(super) fn nc_log_words(writer: &[[u32; 8]]) -> u32 {
-    use tt_isa::dm::{nc_log, op, MCAST_RUN_ACKS, TRACE_CHUNK_ENTRIES};
+    use tt_isa::dm::{nc_log, words, MCAST_RUN_ACKS, TRACE_CHUNK_ENTRIES};
     let settle = nc_log::tag(nc_log::SETTLE, 0);
     let mut words = 0u32;
     let mut last = None;
@@ -152,7 +152,7 @@ pub(super) fn nc_log_words(writer: &[[u32; 8]]) -> u32 {
         }
         let w = &writer[i];
         let tag = nc_log::tag_for(w);
-        let of_run = w[0] == op::WRITE_L1_MCAST && w[6] == MCAST_RUN_ACKS;
+        let of_run = words::L1Multicast::of(w).is_some_and(|m| m.run == MCAST_RUN_ACKS);
         if run && !of_run {
             words += 1;
             last = Some(settle);

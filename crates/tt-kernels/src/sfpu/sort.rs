@@ -337,24 +337,27 @@ impl<T: Transport> Session<T> {
         };
         let run = |tensor: &DramTensor, tile: usize, at: u64, write: bool| {
             let r = tensor.tensor_ref().encode();
-            [
-                [
-                    if write {
-                        record::WRITE_RUN
-                    } else {
-                        record::READ_RUN
-                    },
-                    tile as u32,
-                    1,
-                    at as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                r[0],
-                r[1],
-            ]
+            let (first, count, at) = (tile as u32, 1, at as u32);
+            let head = if write {
+                record::WriteRun {
+                    first,
+                    count,
+                    at,
+                    ct: 0,
+                }
+                .encode()
+            } else {
+                record::ReadRun {
+                    first,
+                    count,
+                    at,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 0,
+                    rt: 0,
+                }
+                .encode()
+            };
+            [head, r[0], r[1]]
         };
         keys.set_pad(Pad::Undefined);
         if let Some(i) = &indices {
@@ -411,7 +414,7 @@ impl<T: Transport> Session<T> {
                     if n > 0 {
                         // A later stage reads what an earlier one wrote to GDDR:
                         // its own unit's writes drained too, should it be the writer.
-                        gather.insert(0, [tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                        gather.insert(0, crate::job::IDLE);
                     }
                     jobs.push(vec![
                         Step::List {

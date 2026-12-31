@@ -1,6 +1,7 @@
 //! A trace's programs in GDDR, and putting them back in the units' caches before a replay.
 
 use std::sync::Arc;
+use tt_isa::dm::words;
 
 use tt_device::{Device, Transport};
 
@@ -189,16 +190,17 @@ impl<T: Transport> Session<T> {
                         copy_words_le(words, &mut dst[o..o + nbytes]);
                         filled = o + nbytes;
                     }
-                    reads.push([
-                        tt_isa::dm::op::READ,
-                        channel,
-                        ((u + next) % tt_isa::dram::PORTS as usize) as u32,
-                        (base + o as u64) as u32,
-                        *at as u32,
-                        4 * words.len() as u32,
-                        0,
-                        0,
-                    ]);
+                    reads.push(
+                        words::Move {
+                            op: words::MoveOp::Read,
+                            channel,
+                            port: ((u + next) % tt_isa::dram::PORTS as usize) as u32,
+                            offset: (base + o as u64) as u32,
+                            l1: *at as u32,
+                            len: 4 * words.len() as u32,
+                        }
+                        .encode(),
+                    );
                     next += 1;
                 }
                 dst[filled..len].fill(0);
@@ -236,10 +238,9 @@ impl<T: Transport> Session<T> {
         while i < uc.stream.len() {
             let e = &mut uc.stream[i];
             let n = tt_isa::dm::record::len(e[0]).max(1);
-            if trace::is_program_copy(e) {
-                let k = e[3] as usize;
-                *e = copy_reads[k];
-                copies.push(k as u32);
+            if let Some(k) = trace::program_copy(e) {
+                *e = copy_reads[k as usize];
+                copies.push(k);
             }
             i += n;
         }
@@ -588,12 +589,22 @@ fn queue_program_copies<T: Transport>(
     ut: &trace::UnitTrace,
     copies: &[[u32; 8]],
 ) -> Result<(), TensorError> {
-    let bytes = |reads: &[[u32; 8]]| reads.iter().map(|e| e[5] as u64).sum::<u64>();
+    let bytes = |reads: &[[u32; 8]]| -> u64 {
+        let moves = reads.iter().filter_map(words::Move::of);
+        moves.map(|m| u64::from(m.len)).sum()
+    };
     let stored = !ut.restore_calls.is_empty()
         && trace::stored_restores_pay(copies.len(), ut.restore_reads.len());
     if stored {
         for &[channel, offset, count] in &ut.restore_calls {
-            let call = [tt_isa::dm::op::CALL, channel, offset, count, 0, 0, 0, 0];
+            let call = words::Call {
+                channel,
+                offset,
+                count,
+                generation_base: 0,
+                barrier_base: 0,
+            }
+            .encode();
             unit.queue(dev, &[call], "program restore", false)?;
         }
         counters.mover_restored_bytes += bytes(&ut.restore_reads);

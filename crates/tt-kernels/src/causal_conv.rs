@@ -24,6 +24,7 @@
 use std::sync::Arc;
 use tt_isa::constant;
 
+use tt_isa::dm::words;
 use tt_isa::{
     backend::{self, set_gpr, Before, ConfigWord, ConfigWords, Gpr},
     cfg::generated::{thcon, unpack1},
@@ -661,16 +662,15 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                     true => (xct, rt),
                 };
                 [
-                    [
-                        record::READ_RUN,
-                        first as u32,
-                        count as u32,
-                        at as u32,
-                        flags.bits(),
-                        grid_ct as u32,
-                        grid_rt as u32,
-                        0,
-                    ],
+                    record::ReadRun {
+                        first: first as u32,
+                        count: count as u32,
+                        at: at as u32,
+                        flags,
+                        ct: grid_ct as u32,
+                        rt: grid_rt as u32,
+                    }
+                    .encode(),
                     r[0],
                     r[1],
                 ]
@@ -711,16 +711,15 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
             }
             let mut scatter = Vec::new();
             for n in 0..len {
-                scatter.push([
-                    record::WRITE_RUN,
-                    ((a + n) * ct + j) as u32,
-                    1,
-                    (layout.out_at + n as u64 * TILE_SLOT) as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
+                scatter.push(
+                    record::WriteRun {
+                        first: ((a + n) * ct + j) as u32,
+                        count: 1,
+                        at: (layout.out_at + n as u64 * TILE_SLOT) as u32,
+                        ct: 0,
+                    }
+                    .encode(),
+                );
                 scatter.extend(ro);
             }
             jobs.push(vec![
@@ -788,7 +787,6 @@ pub fn build_carry(
     index: &DramTensor,
     units: usize,
 ) -> Result<Work> {
-    use tt_isa::dm::{index_pick_flags, op};
     let (x0, c) = Cols::of(x_cols, x)?;
     for (what, t) in [("input", x), ("state", state)] {
         t.expect(&format!("a convolution carry's {what}"), Elem::F32)?;
@@ -848,56 +846,58 @@ pub fn build_carry(
         // This batch's `x` tiles, then the state's, the other half of the staging every batch.
         let xs = staged + (b % 2 * 2 * CARRY_TILES) as u64 * TILE_SLOT;
         let ss = xs + CARRY_TILES as u64 * TILE_SLOT;
-        let mut read = vec![[
-            op::READ,
-            index_tile.channel().index() as u32,
-            0,
-            index_tile.offset() as u32,
-            idx as u32,
-            index_tile.len() as u32,
-            0,
-            0,
-        ]];
+        let mut read = vec![words::Move {
+            op: words::MoveOp::Read,
+            channel: index_tile.channel().index() as u32,
+            port: 0,
+            offset: index_tile.offset() as u32,
+            l1: idx as u32,
+            len: index_tile.len() as u32,
+        }
+        .encode()];
         for (at, bound, first, to, r) in [
             (row(past), x.rows, x0 + j0, xs, rx),
             (row(past + 1), past, j0, ss, rs),
         ] {
-            read.push([
-                record::SELECT_ROWS,
-                at as u32,
-                past as u32,
-                bound as u32,
-                first as u32,
-                w as u32,
-                to as u32,
-                0,
-            ]);
+            read.push(
+                record::SelectRows {
+                    idx_at: at as u32,
+                    count: past as u32,
+                    bound: bound as u32,
+                    j0: first as u32,
+                    cols: w as u32,
+                    stage_at: to as u32,
+                    word: record::SelectRowsWord::default(),
+                }
+                .encode(),
+            );
             read.extend(r);
         }
         let write = (0..w)
             .map(|k| {
                 let (xk, sk) = (xs + k as u64 * TILE_SLOT, ss + k as u64 * TILE_SLOT);
-                read.push([
-                    op::INDEX_PICK,
-                    idx as u32,
-                    sk as u32,
-                    xk as u32,
-                    64,
-                    0,
-                    past as u32,
-                    index_pick_flags(4, 32, 1),
-                ]);
+                read.push(
+                    words::Pick {
+                        indices: idx as u32,
+                        source: sk as u32,
+                        output: xk as u32,
+                        bound: 64,
+                        first: 0,
+                        rows: past as u32,
+                        shape: words::PickShape::new(4).with_columns(32).with_tiles(1),
+                    }
+                    .encode(),
+                );
                 let to = out.tile(0, j0 + k);
-                [
-                    op::WRITE,
-                    to.channel().index() as u32,
-                    k as u32 % tt_isa::dram::PORTS as u32,
-                    (to.offset() + TILE_DATA) as u32,
-                    (xk + TILE_DATA) as u32,
-                    4096,
-                    0,
-                    0,
-                ]
+                words::Move {
+                    op: words::MoveOp::Write,
+                    channel: to.channel().index() as u32,
+                    port: k as u32 % tt_isa::dram::PORTS as u32,
+                    offset: (to.offset() + TILE_DATA) as u32,
+                    l1: (xk + TILE_DATA) as u32,
+                    len: 4096,
+                }
+                .encode()
             })
             .collect::<Vec<_>>();
         crate::tensor::TransferBatch { read, write }

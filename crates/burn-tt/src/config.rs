@@ -338,7 +338,7 @@ pub(crate) fn profile_options(
         counters,
         from: get("TT_PROFILE_FROM").map(|v| match v.parse() {
             Ok(op) => WindowFrom::Op(op),
-            Err(_) => WindowFrom::Named(crate::profile::intern(v)),
+            Err(_) => WindowFrom::Named(tt_kernels::trace::op_name(&v)),
         }),
         ..ProfileOptions::default()
     })

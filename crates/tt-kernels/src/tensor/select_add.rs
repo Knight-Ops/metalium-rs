@@ -84,39 +84,41 @@ pub(crate) fn select_add_rows_jobs(
             let mut gather = vec![
                 read_tile(indices.tile(j / 32, 0), idx_at, 0),
                 read_tile(positions.tile(j / 32, 0), pos_at, 1),
-                [
-                    record::SELECT_ROWS,
-                    (idx_at + row) as u32,
-                    1,
-                    out.rows as u32,
-                    j0 as u32,
-                    cols as u32,
-                    a_at as u32,
-                    0,
-                ],
+                record::SelectRows {
+                    idx_at: (idx_at + row) as u32,
+                    count: 1,
+                    bound: out.rows as u32,
+                    j0: j0 as u32,
+                    cols: cols as u32,
+                    stage_at: a_at as u32,
+                    word: record::SelectRowsWord::default(),
+                }
+                .encode(),
             ];
             gather.extend(out_ref);
-            gather.push([
-                record::SELECT_ROWS,
-                (pos_at + row) as u32,
-                1,
-                n as u32,
-                j0 as u32,
-                cols as u32,
-                b_at as u32,
-                0,
-            ]);
+            gather.push(
+                record::SelectRows {
+                    idx_at: (pos_at + row) as u32,
+                    count: 1,
+                    bound: n as u32,
+                    j0: j0 as u32,
+                    cols: cols as u32,
+                    stage_at: b_at as u32,
+                    word: record::SelectRowsWord::default(),
+                }
+                .encode(),
+            );
             gather.extend(values_ref);
-            let mut scatter = vec![[
-                record::SCATTER_ROWS,
-                (idx_at + row) as u32,
-                1,
-                out.rows as u32,
-                j0 as u32,
-                cols as u32,
-                o_at as u32,
-                0,
-            ]];
+            let mut scatter = vec![record::ScatterRows {
+                idx_at: (idx_at + row) as u32,
+                count: 1,
+                bound: out.rows as u32,
+                j0: j0 as u32,
+                cols: cols as u32,
+                stage_at: o_at as u32,
+                word: record::ScatterRowsWord::default(),
+            }
+            .encode()];
             scatter.extend(out_ref);
             job.extend([
                 Step::list("select-add gather", gather),

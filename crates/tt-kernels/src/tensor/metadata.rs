@@ -1,6 +1,6 @@
 //! Tensors of constants written from descriptor immediates.
 
-use tt_isa::dm::{face_index, fill, op, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, fill, words, TILE_DATA, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -69,23 +69,30 @@ pub(crate) fn metadata(
 /// The entry that sets the first two datums of the slot at `constant`, of which [`copy_one`] reads the
 /// second.
 fn fill_one(value: u32, constant: u64) -> Entry {
-    [
-        op::FILL,
+    words::Fill {
+        op: words::FillOp::Words,
         value,
-        fill::param(1, 1),
-        constant as u32,
-        0,
-        0,
-        0,
-        0,
-    ]
+        valid: fill::param(1, 1),
+        dst: constant as u32,
+    }
+    .encode()
 }
 
 /// The constant copied to `count` datums of the tile at `dst`, from its datum `at` on.
 fn copy_one(constant: u64, dst: u64, at: usize, count: u32) -> Entry {
     let from = constant + TILE_DATA + 4;
     let to = dst + TILE_DATA + at as u64 * 4;
-    [op::COPY_WORDS, from as u32, to as u32, count, 0, 4, 0, 0]
+    words::L1Copy {
+        op: words::CopyOp::Words,
+        src: from as u32,
+        dst: to as u32,
+        count,
+        src_stride: 0,
+        dst_stride: 4,
+        reps: 0,
+        steps: words::RepSteps::NONE,
+    }
+    .encode()
 }
 
 /// Put the first of `words` (`(value, datum)`, equal values together) into the tile at `dst`, as many

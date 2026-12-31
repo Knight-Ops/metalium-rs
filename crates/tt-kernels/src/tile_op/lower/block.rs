@@ -408,20 +408,17 @@ impl<'a> Contracted<'a> {
             gather.push(WAIT_FOR_PARTIAL);
         }
         // The tiles that hold the link's terms, `each` a tile.
-        let mut read_run = |tiles: Range<usize>, of: TensorRef, ct: u32| {
-            let (first, count) = (tiles.start as u32, tiles.len() as u32);
-            let to = link.terms_at as u32;
-            gather.push([record::READ_RUN, first, count, to, 0, ct, 0, 0]);
-            gather.extend(of.encode());
+        let mut read = |tiles: Range<usize>, of: TensorRef, ct: u32| {
+            gather.extend(crate::job::read_run(&of, tiles, ct as usize, link.terms_at));
         };
         match self.a_from {
             FirstOperand::Packed(row) if !link.resident => {
                 let (lo, hi) = (link.terms.start / 32, (link.terms.end - 1) / 32);
-                read_run(lo..hi + 1, row, 1);
+                read(lo..hi + 1, row, 1);
             }
             FirstOperand::Stacked { stack, terms } => {
                 let (lo, end) = (link.k0 / terms, (link.k0 + link.count).div_ceil(terms));
-                read_run(lo..end, stack, stack.ct);
+                read(lo..end, stack, stack.ct);
             }
             FirstOperand::Packed(_) | FirstOperand::Tiles => {}
         }
@@ -484,16 +481,17 @@ impl<'a> Contracted<'a> {
         };
         let a = a.encode();
         Ok([
-            [
-                record::GATHER,
-                word.bits(),
-                link.a_at as u32,
-                link.b_at as u32,
-                block.rows.start as u32,
-                block.rows.len() as u32,
-                cols[0],
-                cols[1],
-            ],
+            record::Gather {
+                op: record::GatherOp::Gather,
+                word,
+                a_at: link.a_at as u32,
+                b_at: link.b_at as u32,
+                i0: block.rows.start as u32,
+                rows: block.rows.len() as u32,
+                j0: cols[0],
+                cols: cols[1],
+            }
+            .encode(),
             a[0],
             a[1],
             b[0],
@@ -507,16 +505,15 @@ impl<'a> Contracted<'a> {
             return Vec::new();
         }
         vec![
-            [
-                record::SCATTER,
-                link.code.out as u32,
-                link.code.stride as u32,
-                block.rows.start as u32,
-                block.rows.len() as u32,
-                block.cols.start as u32,
-                block.cols.len() as u32,
-                0,
-            ],
+            record::Scatter {
+                out_at: link.code.out as u32,
+                stride: link.code.stride as u32,
+                i0: block.rows.start as u32,
+                rows: block.rows.len() as u32,
+                j0: block.cols.start as u32,
+                cols: block.cols.len() as u32,
+            }
+            .encode(),
             self.result[0],
             self.result[1],
         ]

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{op, record, words};
 
 use crate::job::records;
 use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
@@ -172,8 +172,7 @@ pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, Kind
     for rec in records(entries) {
         let head = rec[0];
         if !record::is_record(head[0]) {
-            let whole = matches!(head[0], op::READ | op::WRITE);
-            f(head, whole, Kinds::of(None, head));
+            f(head, plain(None, head), Kinds::of(None, head));
             continue;
         }
         let whole = plain(Some(head), head);
@@ -208,11 +207,11 @@ pub(super) fn op_alloc_prefixes(c: &Capture, allocs_len: usize) -> Vec<usize> {
 /// [`Applied::rewrite`]: super::Applied::rewrite
 pub(super) fn plain(head: Option<[u32; 8]>, w: [u32; 8]) -> bool {
     match head {
-        None => matches!(w[0], op::READ | op::WRITE),
-        Some(h) => {
-            (h[0] == record::READ_RUN && h[4] == 0)
-                || matches!(h[0], record::WRITE_RUN | record::SCATTER)
-        }
+        None => words::MoveOp::of(w[0]).is_some_and(words::MoveOp::plain),
+        Some(h) => match record::ReadRun::of(&h) {
+            Some(run) => run.flags.is_empty(),
+            None => matches!(h[0], record::WRITE_RUN | record::SCATTER),
+        },
     }
 }
 
@@ -304,13 +303,11 @@ impl Graph {
                     // What unit `u` ran for op `k`: its entries, less what other ops' lists moved
                     // among them, and its own lists moved elsewhere (by owner); or its entries.
                     let mut access = |w: [u32; 8], whole: bool, kind: Kinds| {
-                        let write = match w[0] {
-                            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
-                            op::WRITE => true,
-                            _ => return,
+                        let Some(m) = words::Move::of(&w) else {
+                            return;
                         };
-                        let (channel, offset, len) = (w[1], w[3], u64::from(w[5]));
-                        match index.find_cached(channel, offset, &mut cache) {
+                        let (write, len) = (m.op.writes(), u64::from(m.len));
+                        match index.find_cached(m.channel, m.offset, &mut cache) {
                             Some((t, tile)) => unit_uses.record(t, tile, write, len, whole, kind),
                             None => external[usize::from(write)] += len,
                         }
@@ -335,18 +332,8 @@ impl Graph {
                                     walk(&stream[i..(i + n).min(stream.len())], &mut access);
                                 i += n;
                             } else {
-                                if matches!(
-                                    head,
-                                    op::READ
-                                        | op::READ_TRANSPOSED
-                                        | op::READ_BROADCAST_COL
-                                        | op::WRITE
-                                ) {
-                                    access(
-                                        stream[i],
-                                        matches!(head, op::READ | op::WRITE),
-                                        Kinds::of(None, stream[i]),
-                                    );
+                                if let Some(op) = words::MoveOp::of(head) {
+                                    access(stream[i], op.plain(), Kinds::of(None, stream[i]));
                                 }
                                 i += 1;
                             }

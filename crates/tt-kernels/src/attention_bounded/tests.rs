@@ -2,8 +2,7 @@ use super::exp::{exp_code, exp_on, score_floor, ExpOn, EXP_ERROR, EXP_FLOOR};
 use super::shape::{fits, leaves_room, shape, shape_of_rows, with_room};
 use super::share::{parts, restore, shared_reads, Counts, Part, Reads};
 use super::*;
-use tt_isa::dm::op;
-use tt_isa::dm::record;
+use tt_isa::dm::{op, record, words};
 
 /// The exponential's relative error over its whole domain, for a few scales: the cubic's
 /// ([`EXP_ERROR`]), and the reduction's rounding of `x scale log2 e` (half an ulp of the
@@ -148,9 +147,27 @@ fn units_of_the_same_reads_share_them_in_groups() {
     let mut most = std::collections::HashMap::<(u32, u32), i64>::new();
     for (u, part) in parts.iter().enumerate() {
         let mut counts = Counts::default();
-        let gather = vec![[record::GATHER, 0, 0, 0, 0, 0, 0, 0]];
+        let gather = vec![record::Gather {
+            op: record::GatherOp::Gather,
+            word: record::GatherWord::default(),
+            a_at: 0,
+            b_at: 0,
+            i0: 0,
+            rows: 0,
+            j0: 0,
+            cols: 0,
+        }
+        .encode()];
         let slots = [(0x2_0000, 40_000u64), (0x4_0000, 100)];
-        let own = [record::READ_RUN, 0, 0, 0, 0, 0, 0, 0];
+        let own = record::ReadRun {
+            first: 0,
+            count: 0,
+            at: 0,
+            flags: record::ReadRunFlags::empty(),
+            ct: 0,
+            rt: 0,
+        }
+        .encode();
         let mut list: Vec<[u32; 8]> = Vec::new();
         for &(_, half) in &reads[u] {
             list.extend(shared_reads(
@@ -174,23 +191,20 @@ fn units_of_the_same_reads_share_them_in_groups() {
         let read = list.iter().filter(|e| e[0] == record::GATHER).count();
         let copied: u32 = list
             .iter()
-            .filter(|e| e[0] == op::READ_L1)
-            .map(|e| e[5])
+            .filter_map(words::L1Read::of)
+            .map(|r| r.len)
             .sum();
         match part {
             Part::Reader { .. } => assert_eq!((read, copied), (0, 5 * 40_100)),
             _ => assert_eq!((read, copied), (5, 0)),
         }
         list.extend(restore(tiles[u], counts));
-        for e in list {
-            match e[0] {
-                op::CREDIT if (e[4] as i32) > 0 => {
-                    *sent.entry((e[1], e[3])).or_default() += i64::from(e[4]);
-                }
-                op::CREDIT => {
-                    *most.entry((e[1], e[3])).or_default() = -i64::from(e[4] as i32);
-                }
-                _ => {}
+        for c in list.iter().filter_map(words::Credit::of) {
+            let (of, value) = ((c.x, c.addr), i64::from(c.value as i32));
+            if value > 0 {
+                *sent.entry(of).or_default() += value;
+            } else {
+                *most.entry(of).or_default() = -value;
             }
         }
     }

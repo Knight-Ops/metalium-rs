@@ -1,10 +1,18 @@
 //! [`op::LOOP`]: what a block expands to, and what is refused.
 
+use crate::dm::words::Loop;
+
 #[test]
 fn loop_record_validates_expands_and_refuses_malformed() {
     use super::*;
     let at = crate::l1::LISTED.base as u32 + 0x100;
-    let header = loop_header(3, 1, 1, 1);
+    let header = Loop {
+        reps: 3,
+        body: 1,
+        deltas: 1,
+        gen_step: 1,
+    }
+    .encode();
     let deltas = [
         loop_delta_pos(0, 1),
         64,
@@ -66,14 +74,38 @@ fn loop_record_validates_expands_and_refuses_malformed() {
         op::BARRIER,
         op::SKIP_IF,
     ] {
-        let b = [loop_header(2, 1, 0, 0), [forbidden, 0, 0, 0, 0, 0, 0, 0]];
+        let b = [
+            Loop {
+                reps: 2,
+                body: 1,
+                deltas: 0,
+                gen_step: 0,
+            }
+            .encode(),
+            [forbidden, 0, 0, 0, 0, 0, 0, 0],
+        ];
         assert_eq!(LoopBlock::decode(&b), Err(MoverError::OP));
     }
-    let nc_write = [loop_header(2, 1, 0, 0), [op::WRITE, 0, 0, 0, 0, 0, 0, 0]];
+    let nc_write = [
+        Loop {
+            reps: 2,
+            body: 1,
+            deltas: 0,
+            gen_step: 0,
+        }
+        .encode(),
+        [op::WRITE, 0, 0, 0, 0, 0, 0, 0],
+    ];
     assert_eq!(LoopBlock::decode(&nc_write), Err(MoverError::DIRECTION));
     assert_eq!(LoopBlock::decode(&block[..2]), Err(MoverError::LENGTH));
     let trunc_rec = [
-        loop_header(2, 1, 0, 0),
+        Loop {
+            reps: 2,
+            body: 1,
+            deltas: 0,
+            gen_step: 0,
+        }
+        .encode(),
         [record::GATHER, 0, 0, 0, 0, 0, 0, 0],
     ];
     assert_eq!(LoopBlock::decode(&trunc_rec), Err(MoverError::LENGTH));
@@ -85,11 +117,43 @@ fn loop_record_validates_expands_and_refuses_malformed() {
 fn a_loop_too_long_for_a_list_has_no_span() {
     use super::*;
     for body in [TRACE_CHUNK_ENTRIES, u32::MAX - 1, u32::MAX] {
-        assert_eq!(loop_span(loop_header(2, body, 0, 0)), None, "{body}");
-        assert_eq!(entry_span(loop_header(2, body, 1, 0)), 1, "{body}");
+        assert_eq!(
+            loop_span(
+                Loop {
+                    reps: 2,
+                    body,
+                    deltas: 0,
+                    gen_step: 0
+                }
+                .encode()
+            ),
+            None,
+            "{body}"
+        );
+        assert_eq!(
+            entry_span(
+                Loop {
+                    reps: 2,
+                    body,
+                    deltas: 1,
+                    gen_step: 0
+                }
+                .encode()
+            ),
+            1,
+            "{body}"
+        );
     }
     assert_eq!(
-        loop_span(loop_header(2, TRACE_CHUNK_ENTRIES - 1, 0, 0)),
+        loop_span(
+            Loop {
+                reps: 2,
+                body: TRACE_CHUNK_ENTRIES - 1,
+                deltas: 0,
+                gen_step: 0
+            }
+            .encode()
+        ),
         Some(TRACE_CHUNK_ENTRIES as usize)
     );
 }

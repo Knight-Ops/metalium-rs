@@ -521,35 +521,12 @@ struct Unit<'a> {
 
 /// `n` tiles of `t` from tile `at`, read to consecutive slots from `to`.
 fn read_run(t: &DramTensor, at: usize, n: usize, to: u64) -> [Entry; 3] {
-    let r = t.tensor_ref().encode();
-    let ct = t.grid()[1] as u32;
-    let head = [
-        record::READ_RUN,
-        at as u32,
-        n as u32,
-        to as u32,
-        0,
-        ct,
-        0,
-        0,
-    ];
-    [head, r[0], r[1]]
+    crate::job::read_run(&t.tensor_ref(), at..at + n, t.grid()[1], to)
 }
 
 /// `n` consecutive slots from `from` written to the tiles of `t` from tile `at`.
 fn write_run(t: &DramTensor, at: usize, n: usize, from: u64) -> [Entry; 3] {
-    let r = t.tensor_ref().encode();
-    let head = [
-        record::WRITE_RUN,
-        at as u32,
-        n as u32,
-        from as u32,
-        0,
-        0,
-        0,
-        0,
-    ];
-    [head, r[0], r[1]]
+    crate::job::write_run(from, &t.tensor_ref(), at..at + n)
 }
 
 impl Unit<'_> {
@@ -874,8 +851,9 @@ fn one_list(job: &Job) -> bool {
         };
         for rec in records(entries) {
             let e = rec[0];
-            let moves = if record::is_record(e[0]) { e[2] } else { 1 };
-            most += rec.len().max(moves as usize);
+            let run = record::ReadRun::of(&e).map(|r| r.count);
+            let run = run.or_else(|| record::WriteRun::of(&e).map(|w| w.count));
+            most += rec.len().max(run.unwrap_or(1) as usize);
         }
     }
     most <= dm::LIST_MAX as usize && job.len() / 3 <= crate::session::GROUP_MAX

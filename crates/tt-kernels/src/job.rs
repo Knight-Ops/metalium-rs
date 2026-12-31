@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use tt_isa::dm::record::{GatherFlags, GatherWord, TensorRef};
-use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 use tt_isa::tile::L1Format;
@@ -20,7 +20,7 @@ pub(crate) type Entry = [u32; 8];
 
 /// An entry that only waits for what its list moved before it: alone, a list that does nothing. No list
 /// is empty.
-pub(crate) const IDLE: Entry = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const IDLE: Entry = words::Wait::MOVES.encode();
 
 /// What an op's lists are called ([`Step::List`]).
 #[derive(Clone, Copy, Debug)]
@@ -98,16 +98,15 @@ pub(crate) fn slot(base: u64, n: usize) -> u64 {
 pub(crate) fn read_run(t: &TensorRef, run: Range<usize>, ct: usize, to: u64) -> [Entry; 3] {
     let (first, count) = (run.start as u32, run.len() as u32);
     let [t0, t1] = t.encode();
-    let head = [
-        record::READ_RUN,
+    let head = record::ReadRun {
         first,
         count,
-        to as u32,
-        0,
-        ct as u32,
-        0,
-        0,
-    ];
+        at: to as u32,
+        flags: record::ReadRunFlags::empty(),
+        ct: ct as u32,
+        rt: 0,
+    }
+    .encode();
     [head, t0, t1]
 }
 
@@ -115,7 +114,13 @@ pub(crate) fn read_run(t: &TensorRef, run: Range<usize>, ct: usize, to: u64) -> 
 pub(crate) fn write_run(from: u64, t: &TensorRef, run: Range<usize>) -> [Entry; 3] {
     let (first, count) = (run.start as u32, run.len() as u32);
     let [t0, t1] = t.encode();
-    let head = [record::WRITE_RUN, first, count, from as u32, 0, 0, 0, 0];
+    let head = record::WriteRun {
+        first,
+        count,
+        at: from as u32,
+        ct: 0,
+    }
+    .encode();
     [head, t0, t1]
 }
 
@@ -150,22 +155,26 @@ pub(crate) fn write_tiles(
 /// Bytes `part` of the tile slot at `tile` read to `to`. `turn` counts such reads: they take the
 /// channel's ports in turn.
 pub(crate) fn read_bytes(tile: DramRange, part: Range<u64>, turn: usize, to: u64) -> Entry {
-    [
-        op::READ,
-        tile.channel().index() as u32,
-        (turn % tt_isa::dram::PORTS as usize) as u32,
-        (tile.offset() + part.start) as u32,
-        to as u32,
-        (part.end - part.start) as u32,
-        0,
-        0,
-    ]
+    move_bytes(words::MoveOp::Read, tile, part, turn, to)
 }
 
 /// The bytes at `from` written to bytes `part` of the tile slot at `tile`, `turn` as in [`read_bytes`].
 pub(crate) fn write_bytes(from: u64, tile: DramRange, part: Range<u64>, turn: usize) -> Entry {
-    let [_, channel, port, offset, at, len, ..] = read_bytes(tile, part, turn, from);
-    [op::WRITE, channel, port, offset, at, len, 0, 0]
+    move_bytes(words::MoveOp::Write, tile, part, turn, from)
+}
+
+/// Bytes `part` of the tile slot at `tile` moved as `op` says, from or to the L1 at `l1`, `turn` as in
+/// [`read_bytes`].
+fn move_bytes(op: words::MoveOp, tile: DramRange, part: Range<u64>, turn: usize, l1: u64) -> Entry {
+    words::Move {
+        op,
+        channel: tile.channel().index() as u32,
+        port: (turn % tt_isa::dram::PORTS as usize) as u32,
+        offset: (tile.offset() + part.start) as u32,
+        l1: l1 as u32,
+        len: (part.end - part.start) as u32,
+    }
+    .encode()
 }
 
 /// [`read_bytes`] to the same bytes of the L1 slot at `slot`.
@@ -216,16 +225,7 @@ pub(crate) fn rewrite_lists(
 /// The whole of `tile` read to the slot at `to`. `turn` counts such reads: they take the channel's ports
 /// in turn.
 pub(crate) fn read_tile(tile: DramRange, to: u64, turn: usize) -> Entry {
-    [
-        op::READ,
-        tile.channel().index() as u32,
-        (turn % tt_isa::dram::PORTS as usize) as u32,
-        tile.offset() as u32,
-        to as u32,
-        tile.len() as u32,
-        0,
-        0,
-    ]
+    read_bytes(tile, 0..tile.len(), turn, to)
 }
 
 /// A `GATHER` that reads a product's `B` alone: its `A` lies in L1 already.
@@ -250,19 +250,20 @@ impl GatherB {
 
     /// [`Self::record`] of `B`'s columns of tiles from `first`.
     pub(crate) fn record_from(self, first: usize, unread: [Entry; 2], b: [Entry; 2]) -> [Entry; 5] {
-        let head = [
-            record::GATHER,
-            self.word
+        let head = record::Gather {
+            op: record::GatherOp::Gather,
+            word: self
+                .word
                 .with(GatherFlags::A_RESIDENT)
-                .with_kt(self.inner as u32)
-                .bits(),
-            self.a as u32,
-            self.b as u32,
-            0,
-            1,
-            first as u32,
-            self.cols as u32,
-        ];
+                .with_kt(self.inner as u32),
+            a_at: self.a as u32,
+            b_at: self.b as u32,
+            i0: 0,
+            rows: 1,
+            j0: first as u32,
+            cols: self.cols as u32,
+        }
+        .encode();
         [head, unread[0], unread[1], b[0], b[1]]
     }
 }
@@ -278,7 +279,7 @@ pub(crate) fn gather_formats(route: SrcRoute) -> GatherWord {
 
 /// Set `flags` too in the `GATHER` whose header is `head`.
 pub(crate) fn flag_gather(head: &mut Entry, flags: GatherFlags) {
-    head[1] = GatherWord::from_bits(head[1]).with(flags).bits();
+    record::Gather::edit(head, |g| g.word = g.word.with(flags));
 }
 
 /// The gather of the `B` of `block` from its columns of tiles from `first`, `A` never named: a

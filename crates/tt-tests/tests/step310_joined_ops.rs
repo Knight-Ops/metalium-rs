@@ -633,7 +633,7 @@ struct Visit {
 }
 
 /// The model's MoE layer (`tt_models::inkling::moe_experts`: the routed form, the halves' layout)
-/// on `t` tokens, with `gate` and `up` joined or not (`tt_models::moe::probe_moe_joined`): run
+/// on `t` tokens, with `gate` and `up` joined or not (`tt_models::moe::probe::set_joined`): run
 /// eagerly, and captured as a decoder's step is (`burn_tt::SharedStateTraces`, planned for L1
 /// residency where the device plans).
 #[cfg(not(feature = "silicon"))]
@@ -647,7 +647,7 @@ fn moe_visit(
     use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
     use tt_models::inkling::{moe_experts, Routing};
     type B = burn_tt::TtBackend;
-    tt_models::moe::probe_moe_joined(Some(joined));
+    tt_models::moe::probe::set_joined(joined);
     let x_host = tt_tests::tp::fractions(23, t * cfg.hidden);
     let w_host = tt_tests::tp::fractions(24, t * 2);
     let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
@@ -687,7 +687,7 @@ fn moe_visit(
     let traced = bits(out[0].as_f32().unwrap());
     let ops = set.get(t).unwrap().ops().unwrap();
     let entries = ops.iter().flat_map(|o| &o.entries).map(|r| r.len()).sum();
-    tt_models::moe::probe_moe_joined(None);
+    tt_models::moe::probe::set_joined(true);
     Visit {
         eager,
         traced,
@@ -879,7 +879,7 @@ fn in_the_fusion_stream_the_joined_layer_is_the_unjoined_layer_bit_for_bit() {
         t: usize,
         joined: bool,
     ) -> Vec<u32> {
-        tt_models::moe::probe_moe_joined(Some(joined));
+        tt_models::moe::probe::set_joined(joined);
         let x = Tensor::<B, 2>::from_data(
             TensorData::new(tt_tests::tp::fractions(23, t * cfg.hidden), [t, cfg.hidden]),
             d,
@@ -895,7 +895,7 @@ fn in_the_fusion_stream_the_joined_layer_is_the_unjoined_layer_bit_for_bit() {
         };
         let y = moe_experts(cfg, model.moe(0), None, x, &routing);
         let out = bits(&y.into_data().to_vec::<f32>().unwrap());
-        tt_models::moe::probe_moe_joined(None);
+        tt_models::moe::probe::set_joined(true);
         out
     }
     let cfg = InklingConfig {

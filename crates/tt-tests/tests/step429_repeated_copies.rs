@@ -13,6 +13,7 @@
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
+use tt_isa::dm::words::RepSteps;
 use tt_isa::dm::{self, op, Mover};
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError};
@@ -85,7 +86,11 @@ fn expand(source: &[u8], entries: &[[u32; 8]], once: bool) -> Vec<u8> {
 }
 
 fn steps(src_rep: u16, dst_rep: u16) -> u32 {
-    op::copy_rep_strides(src_rep, dst_rep)
+    RepSteps {
+        src: src_rep,
+        dst: dst_rep,
+    }
+    .bits()
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! One unit's command queues: starting its movers, placing a segment's lists and programs, and sending them.
 
 use tt_device::Transport;
+use tt_isa::dataflow::Release;
+use tt_isa::dm::words;
 
 use super::barrier_wait::write_barrier_words;
 use super::dataflow::{clear_nc_log, write_counter_table};
@@ -324,10 +326,7 @@ impl<T: Transport> Session<T> {
         if seg.resident && !seg.kernels.is_empty() {
             let placed = self.place_segment(u, seg)?;
             for (&at, p) in seg.kernels.iter().zip(placed) {
-                for (t, (addr, len)) in p.into_iter().enumerate() {
-                    entries[at][2 + 2 * t] = addr;
-                    entries[at][3 + 2 * t] = len;
-                }
+                words::Kernel::edit(&mut entries[at], |k| k.programs = p);
             }
         }
         self.stage(HostStage::Place, start);
@@ -403,15 +402,10 @@ impl<T: Transport> Session<T> {
         } else if seg.streaming {
             self.dataflow.regions += 1;
             self.dataflow.batches += seg.programs.len() as u64;
-            for entry in seg
-                .entries
-                .iter()
-                .filter(|e| e[0] == tt_isa::dm::op::RELEASED)
-            {
-                if entry[2] != 0 {
-                    self.dataflow.pack_waits += 1;
-                } else {
-                    self.dataflow.release_waits += 1;
+            for wait in seg.entries.iter().filter_map(words::Released::of) {
+                match wait.which {
+                    Release::Written => self.dataflow.release_waits += 1,
+                    _ => self.dataflow.pack_waits += 1,
                 }
             }
         }

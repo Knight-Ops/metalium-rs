@@ -746,7 +746,7 @@ fn a_trace_reads_the_weight_written_over_its_own() {
         };
         let weight = |seed: usize, format| {
             let rows = Rows::new(values(seed, 64 * 96), [64, 96]);
-            from_source::<TtBackend>(std::sync::Arc::new(rows), format, &d)
+            from_source::<TtBackend>(std::sync::Arc::new(rows), format, &d).unwrap()
         };
         let x =
             Tensor::<TtBackend, 2>::from_data(TensorData::new(values(5, 32 * 64), [32, 64]), &d);

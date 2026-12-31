@@ -8,11 +8,12 @@ use crate::{
     sfpu::kernel,
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
+use tt_isa::dm::words;
 use tt_isa::{
     backend::{thread_entry, Before, ConfigWords},
     cfg::generated::{alu, thread},
     constant,
-    dm::{op, record},
+    dm::record,
     isa::{
         generated::typed::{Elwadd, Elwmul, Elwsub, Movd2A, Movd2B, Setrwc},
         Bits, Instruction,
@@ -425,28 +426,24 @@ pub(crate) fn build(
         let gather = [(a, tile, l.a_at), (b, rhs_tile, b_at)]
             .map(|(p, tile, at)| {
                 let slot = p.slot(tile);
-                [
-                    op::READ,
-                    slot.channel().index() as u32,
-                    0,
-                    slot.offset() as u32,
-                    at as u32,
-                    slot.len() as u32,
-                    0,
-                    0,
-                ]
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: slot.channel().index() as u32,
+                    port: 0,
+                    offset: slot.offset() as u32,
+                    l1: at as u32,
+                    len: slot.len() as u32,
+                }
+                .encode()
             })
             .to_vec();
-        let mut scatter = vec![[
-            record::WRITE_RUN,
-            tile as u32,
-            1,
-            l.out_at as u32,
-            0,
-            0,
-            0,
-            0,
-        ]];
+        let mut scatter = vec![record::WriteRun {
+            first: tile as u32,
+            count: 1,
+            at: l.out_at as u32,
+            ct: 0,
+        }
+        .encode()];
         scatter.extend(out.tensor_ref().encode());
         jobs[tile % units].extend([
             Step::List {
@@ -467,6 +464,7 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tt_isa::dm::op;
     #[test]
     fn chain_streams_reuse_registers_and_submit_only_two_reads_one_write() {
         use tt_isa::dram::Dram;

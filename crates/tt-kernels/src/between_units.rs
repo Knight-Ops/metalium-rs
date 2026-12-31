@@ -1,7 +1,7 @@
 //! What a unit's data movers do with the other units of an op: bytes copied between their L1s, and
 //! the counts by which one learns that another's are there, or that its slots are free again.
 
-use tt_isa::dm::{credit_word, mcast_corners, op, CREDIT_WORDS, MCAST_RUN_ACKS};
+use tt_isa::dm::{credit_word, words, CREDIT_WORDS, MCAST_RUN_ACKS};
 use tt_isa::noc::niu::MAX_REQUEST_BYTES;
 
 use crate::job::Entry;
@@ -36,7 +36,13 @@ impl CreditSlot {
 
     /// `n` more in `unit`'s word, once everything this list wrote or read before has landed.
     pub(crate) fn add(self, (x, y): At, n: u32) -> Entry {
-        [op::CREDIT, x as u32, y as u32, self.address(), n, 0, 0, 0]
+        words::Credit {
+            x: x as u32,
+            y: y as u32,
+            addr: self.address(),
+            value: n,
+        }
+        .encode()
     }
 
     /// `n` less in `unit`'s word: its return to zero, after the last wait on it.
@@ -46,7 +52,11 @@ impl CreditSlot {
 
     /// Waits until this unit's word has reached `n`.
     pub(crate) fn wait(self, n: u32) -> Entry {
-        [op::WAIT_CREDIT, self.address(), n, 0, 0, 0, 0, 0]
+        words::WaitCredit {
+            addr: self.address(),
+            target: n,
+        }
+        .encode()
     }
 
     /// This unit's word set on every tile of `rect`: a count a unit keeps for others that all wait for
@@ -57,23 +67,39 @@ impl CreditSlot {
 }
 
 /// `bytes` at `from` in this unit's L1 written to `to` on every tile of `rect`.
-pub(crate) fn multicast((start, end): Rect, from: u32, to: u32, bytes: u32) -> Entry {
-    let corners = mcast_corners(start, end);
-    [op::WRITE_L1_MCAST, corners, 0, to, from, bytes, 0, 0]
+pub(crate) fn multicast(rect: Rect, from: u32, to: u32, bytes: u32) -> Entry {
+    send(rect, from, to, bytes, 0)
 }
 
 /// [`multicast`] whose acknowledgements the entry after it waits for: one of a run.
 pub(crate) fn multicast_in_run(rect: Rect, from: u32, to: u32, bytes: u32) -> Entry {
-    let mut entry = multicast(rect, from, to, bytes);
-    entry[6] = MCAST_RUN_ACKS;
-    entry
+    send(rect, from, to, bytes, MCAST_RUN_ACKS)
+}
+
+fn send((start, end): Rect, from: u32, to: u32, len: u32, run: u32) -> Entry {
+    let corners = words::Corners { start, end };
+    words::L1Multicast {
+        corners,
+        to,
+        from,
+        len,
+        run,
+    }
+    .encode()
 }
 
 /// `bytes` at `from` in `unit`'s L1 copied to `to` in this unit's, a request an entry.
 pub(crate) fn copy_from((x, y): At, from: u32, to: u32, bytes: u32) -> impl Iterator<Item = Entry> {
     requests(bytes).map(move |(off, len)| {
         let (from, to) = (from + off, to + off);
-        [op::READ_L1, x as u32, y as u32, from, to, len, 0, 0]
+        words::L1Read {
+            x: x as u32,
+            y: y as u32,
+            from,
+            to,
+            len,
+        }
+        .encode()
     })
 }
 
@@ -81,7 +107,14 @@ pub(crate) fn copy_from((x, y): At, from: u32, to: u32, bytes: u32) -> impl Iter
 pub(crate) fn copy_to((x, y): At, from: u32, to: u32, bytes: u32) -> impl Iterator<Item = Entry> {
     requests(bytes).map(move |(off, len)| {
         let (from, to) = (from + off, to + off);
-        [op::WRITE_L1, x as u32, y as u32, to, from, len, 0, 0]
+        words::L1Write {
+            x: x as u32,
+            y: y as u32,
+            to,
+            from,
+            len,
+        }
+        .encode()
     })
 }
 

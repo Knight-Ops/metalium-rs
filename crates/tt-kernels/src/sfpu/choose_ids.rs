@@ -23,6 +23,7 @@
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::compact::Compact;
+use tt_isa::dm::words::{Fill, FillOp};
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
@@ -187,19 +188,14 @@ pub struct Layout {
 impl Layout {
     /// The fill that writes `first`, the segment's first place, where the kernel reads it.
     pub fn base_entry(&self, first: usize) -> [u32; 8] {
-        use tt_isa::dm::{fill, op};
-        // All but the tile's first 31 rows.
-        let param = fill::param(31, 32);
-        [
-            op::FILL,
-            first as u32,
-            param,
-            self.limit_at as u32,
-            0,
-            0,
-            0,
-            0,
-        ]
+        Fill {
+            op: FillOp::Words,
+            value: first as u32,
+            // All but the tile's first 31 rows.
+            valid: tt_isa::dm::fill::param(31, 32),
+            dst: self.limit_at as u32,
+        }
+        .encode()
     }
 
     /// The entry that slides the job's kept places together, places past the kept `fill`.

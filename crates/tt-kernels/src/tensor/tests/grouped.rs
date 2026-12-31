@@ -337,8 +337,9 @@ fn by_column_pages_take_the_same_l1_and_programs() {
                     }
                     Step::List { entries, .. } => {
                         let heads = records(entries).map(|rec| rec[0]);
-                        let gathers = heads.filter(|e| e[0] == record::GATHER_INDEXED);
-                        at.extend(gathers.map(|e| [e[2], e[3]]));
+                        let gathers = heads.filter_map(|e| record::Gather::of(&e));
+                        let indexed = gathers.filter(|g| g.op == record::GatherOp::Indexed);
+                        at.extend(indexed.map(|g| [g.a_at, g.b_at]));
                     }
                     Step::Transfer { .. } => {}
                 }

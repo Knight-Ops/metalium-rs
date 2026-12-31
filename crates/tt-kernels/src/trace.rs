@@ -56,7 +56,7 @@ mod sections;
 mod tests;
 
 pub(crate) use capture::{
-    is_program_copy, placed_by_index, CallIndex, Capture, UnitCapture, PROGRAM_STORE,
+    placed_by_index, program_copy, CallIndex, Capture, UnitCapture, PROGRAM_STORE,
 };
 #[cfg(test)]
 pub(crate) use compress::compress_loops;
@@ -64,8 +64,7 @@ pub(crate) use compress::compress_unit_capture;
 pub(crate) use encode::{chunked, chunked_len, encode_region};
 pub(crate) use error::refusal;
 pub use error::TraceError;
-pub(crate) use op_record::op_name;
-pub use op_record::{Composition, OpCost, OpRecord, UnitFootprint};
+pub use op_record::{op_name, Composition, OpCost, OpRecord, UnitFootprint};
 pub(crate) use sections::{lay_sections, KeptSection, SectionAt, SectionKey};
 
 /// A trace, by number.

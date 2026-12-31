@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tt_isa::dm::{fill, op, TILE_SLOT};
+use tt_isa::dm::{fill, words, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -176,7 +176,15 @@ fn pick_gather(
     };
     // Every datum but the picks' `[rows, k]`, which the picks write.
     let kept = fill::param(rows, k);
-    gather.push([op::FILL, 0, kept, at.picks as u32, 0, 0, 0, 0]);
+    gather.push(
+        words::Fill {
+            op: words::FillOp::Words,
+            value: 0,
+            valid: kept,
+            dst: at.picks as u32,
+        }
+        .encode(),
+    );
     // Each group of up to `PICK_SOURCE_TILES` source tiles, consecutive in L1, one pick of
     // all `k` index columns into the picks' same columns (`op::INDEX_PICK`).
     for t0 in (0..tiles).step_by(PICK_SOURCE_TILES) {
@@ -188,16 +196,20 @@ fn pick_gather(
                 at.source
             }
         };
-        gather.push([
-            op::INDEX_PICK,
-            idx_at as u32,
-            source_at as u32,
-            at.picks as u32,
-            x.cols as u32,
-            (t0 * 32) as u32,
-            rows,
-            tt_isa::dm::index_pick_flags(4, k, n as u32),
-        ]);
+        gather.push(
+            words::Pick {
+                indices: idx_at as u32,
+                source: source_at as u32,
+                output: at.picks as u32,
+                bound: x.cols as u32,
+                first: (t0 * 32) as u32,
+                rows,
+                shape: words::PickShape::new(4)
+                    .with_columns(k)
+                    .with_tiles(n as u32),
+            }
+            .encode(),
+        );
     }
     gather
 }

@@ -1,6 +1,6 @@
 //! Healthy-bank explicit publication; no recovery or opcode sweeps.
 use tt_isa::{
-    backend::{self, Before},
+    backend::{self, Before, Until},
     isa::generated::encode,
     matrix::{Banks, ShiftBMode},
     tile::{L1Format, TileImage},
@@ -254,11 +254,17 @@ fn handover_encoding_wait_order_and_independent_state_model() {
         };
         assert_eq!(
             seq[0],
-            backend::stallwait(Before::EVERYTHING.mask(), 1 << (operand + 1)).unwrap()
+            backend::stallwait(
+                Before::EVERYTHING,
+                Until::from_bits_retain(1 << (operand + 1))
+            )
         );
         assert_eq!(
             seq[1],
-            backend::stallwait(Before::EVERYTHING.mask(), 1 << (operand + 5)).unwrap()
+            backend::stallwait(
+                Before::EVERYTHING,
+                Until::from_bits_retain(1 << (operand + 5))
+            )
         );
         assert_eq!(seq[2], encode::unpacr_nop_setdvalid(operand).unwrap());
         assert_eq!(seq[2].operand("WhichUnpacker"), Some(operand));
@@ -440,7 +446,7 @@ fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, 
     }
     cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
     up.extend(datapath::config_program(&cfg));
-    up.push(backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap());
+    up.push(backend::wait_for_config(Before::EVERYTHING));
     let regular = encode::UnpacrRegular::ZERO
         .multi_context_mode(1)
         .checked()
@@ -454,18 +460,12 @@ fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, 
     // This separates C1/C5 and C2/C6 from the unverified NOP word.
     if let Some(selected) = wait_only {
         let (busy, owner) = match selected {
-            Selection::A => (
-                backend::cond::UNPACKER0_BUSY,
-                backend::cond::SRCA_NOT_UNPACKER,
-            ),
-            Selection::B => (
-                backend::cond::UNPACKER1_BUSY,
-                backend::cond::SRCB_NOT_UNPACKER,
-            ),
+            Selection::A => (Until::UNPACKER0_BUSY, Until::SRCA_NOT_UNPACKER),
+            Selection::B => (Until::UNPACKER1_BUSY, Until::SRCB_NOT_UNPACKER),
             Selection::Both => unreachable!("one operand per bisect boundary"),
         };
-        up.push(backend::stallwait(Before::EVERYTHING.mask(), busy).unwrap());
-        up.push(backend::stallwait(Before::EVERYTHING.mask(), owner).unwrap());
+        up.push(backend::stallwait(Before::EVERYTHING, busy));
+        up.push(backend::stallwait(Before::EVERYTHING, owner));
     }
     let b = if matches!(handover, Handover::Explicit(Selection::A | Selection::Both)) {
         let (seq, b) = b.handover_a();
@@ -672,10 +672,7 @@ fn handover_release_feeds_matmul_pooling_and_changed_input_replay() {
                     nb,
                     out: if pool { 5 } else { 4 },
                 }));
-                p.unpack.push(
-                    backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY)
-                        .unwrap(),
-                );
+                p.unpack.push(backend::wait_for_config(Before::EVERYTHING));
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcA, 0, na - 1));
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcB, 0, nb - 1));
                 let unpack = encode::UnpacrRegular::ZERO
@@ -857,7 +854,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
         )
         .unwrap();
         up.extend(d::config_program(&cfg));
-        up.push(backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap());
+        up.push(backend::wait_for_config(Before::EVERYTHING));
         up.push(d::set_adc_x(d::Unpacker::SrcB, 0, 15));
         let (i, b) = banks.unpacr_nop_zerosrc_b();
         up.push(i);

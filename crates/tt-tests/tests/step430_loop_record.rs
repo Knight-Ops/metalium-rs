@@ -12,7 +12,8 @@
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
-use tt_isa::dm::{self, loop_delta_pos, loop_header, op, Mover};
+use tt_isa::dm::words::Loop;
+use tt_isa::dm::{self, loop_delta_pos, op, Mover};
 use tt_isa::mailbox::role::Mailbox;
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError};
@@ -58,6 +59,17 @@ fn destination(d: &mut Dev<'_>, w: &Window) -> Vec<u8> {
     let mut back = vec![0u8; DST_LEN];
     d.l1_read(w, t, DST as u64, &mut back).unwrap();
     back
+}
+
+/// The header of a loop of `reps` runs of `body` entries, with `deltas` entries of steps.
+fn loop_header(reps: u32, body: u32, deltas: u32, gen_step: u32) -> [u32; 8] {
+    Loop {
+        reps,
+        body,
+        deltas,
+        gen_step,
+    }
+    .encode()
 }
 
 fn encode_entries(entries: &[[u32; 8]]) -> Vec<u8> {

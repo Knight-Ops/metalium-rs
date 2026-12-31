@@ -70,7 +70,17 @@ pub trait Sink {
     /// `[op::READ, channel, port, offset, to, len, 0, 0]`.
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
-        self.entry([op::READ, channel, port, offset, to, len, 0, 0])
+        self.entry(
+            Move {
+                op: MoveOp::Read,
+                channel,
+                port,
+                offset,
+                l1: to,
+                len,
+            }
+            .encode(),
+        )
     }
 
     /// `count` whole tiles of a tensor's row from `cursor`, `len` bytes each, tile `k` into
@@ -123,8 +133,19 @@ fn expand_for<const READS: bool, const WRITES: bool>(
     }
     match h[0] {
         GATHER => {
-            let [_, word, a_at, b_at, i0, rows, j0, cols] = h;
-            let word = GatherWord::from_bits(word);
+            let Some(Gather {
+                op: _,
+                word,
+                a_at,
+                b_at,
+                i0,
+                rows,
+                j0,
+                cols,
+            }) = Gather::of(&h)
+            else {
+                return Err(super::error::OP);
+            };
             let a_t = word.contains(GatherFlags::A_TRANSPOSED);
             let b_t = word.contains(GatherFlags::B_TRANSPOSED);
             let kt = extent(word.kt())?;
@@ -160,12 +181,20 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // Tile (i, j) of op(X), into L1 at `to`.
             let fetch =
                 |x: &TensorRef, t: bool, i: u32, j: u32, to: u32| -> Result<[u32; 8], u32> {
-                    let ((ch, off), op) = if t {
-                        (x.tile(j, i)?, op::READ_TRANSPOSED)
+                    let ((channel, offset), op) = if t {
+                        (x.tile(j, i)?, MoveOp::ReadTransposed)
                     } else {
-                        (x.tile(i, j)?, op::READ)
+                        (x.tile(i, j)?, MoveOp::Read)
                     };
-                    Ok([op, ch, (i + j) % PORTS, off, to, TILE_SLOT as u32, 0, 0])
+                    Ok(Move {
+                        op,
+                        channel,
+                        port: (i + j) % PORTS,
+                        offset,
+                        l1: to,
+                        len: TILE_SLOT as u32,
+                    }
+                    .encode())
                 };
             // An untransposed operand's row is consecutive tiles: a cursor steps along it, each
             // tile a whole read in its slot, port `(i + j) % PORTS` ([`Sink::read`]). A
@@ -226,16 +255,17 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                             let (ch, off) = c.next_with_slot(a_slot)?;
                             const DATA: u32 = TILE_DATA as u32;
                             let port = (i0 + i + kk) % PORTS;
-                            sink.entry([
-                                op::READ,
-                                ch,
-                                port,
-                                off + DATA,
-                                to + DATA,
-                                thin_bytes(a_slot as u32, r),
-                                0,
-                                0,
-                            ])?;
+                            sink.entry(
+                                Move {
+                                    op: MoveOp::Read,
+                                    channel: ch,
+                                    port,
+                                    offset: off + DATA,
+                                    l1: to + DATA,
+                                    len: thin_bytes(a_slot as u32, r),
+                                }
+                                .encode(),
+                            )?;
                         }
                         None => sink.entry(fetch(&a, a_t, i0 + i, kk, to)?)?,
                     }
@@ -272,7 +302,17 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
         }
         SCATTER => {
-            let [_, out_at, stride, i0, rows, j0, cols, _] = h;
+            let Some(Scatter {
+                out_at,
+                stride,
+                i0,
+                rows,
+                j0,
+                cols,
+            }) = Scatter::of(&h)
+            else {
+                return Err(super::error::OP);
+            };
             let (rows, cols) = (extent(rows)?, extent(cols)?);
             let c = tensor_slotted(rec, 1)?;
             let (whole, data) = (c.slot_bytes(), c.data_bytes());
@@ -281,25 +321,27 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 for j in 0..cols {
                     let (ch, off) = row.next_with_slot(whole)?;
                     let out = out_at + (i * cols + j) * stride;
-                    sink.entry([
-                        op::WRITE,
-                        ch,
-                        (i + j) % PORTS,
-                        off + TILE_DATA as u32,
-                        out,
-                        data,
-                        0,
-                        0,
-                    ])?;
+                    sink.entry(
+                        Move {
+                            op: MoveOp::Write,
+                            channel: ch,
+                            port: (i + j) % PORTS,
+                            offset: off + TILE_DATA as u32,
+                            l1: out,
+                            len: data,
+                        }
+                        .encode(),
+                    )?;
                 }
             }
         }
         READ_RUN | WRITE_RUN => {
-            let [_, first, count, at, flags, grid_ct, grid_rt, _] = h;
-            let count = extent(count)?;
+            // A write's words are a read's first three.
+            let (first, at) = (ReadRun::first(&h), ReadRun::at(&h));
+            let (flags, grid_ct, grid_rt) = (ReadRun::flags(&h), ReadRun::ct(&h), ReadRun::rt(&h));
+            let count = extent(ReadRun::count(&h))?;
             let x = tensor_slotted(rec, 1)?;
             let read = READS && (!WRITES || h[0] == READ_RUN);
-            let flags = ReadRunFlags::from_bits_retain(flags);
             let row = read && flags.contains(ReadRunFlags::BROADCAST_ROW);
             let col = read && flags.contains(ReadRunFlags::BROADCAST_COL);
             // The grid the run counts over: the output's for a broadcast, the
@@ -357,32 +399,49 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     )?,
                 };
                 let op = if col && !flags.contains(ReadRunFlags::AS_IT_LIES) {
-                    op::READ_BROADCAST_COL
+                    MoveOp::ReadBroadcastCol
                 } else if transposed {
-                    op::READ_TRANSPOSED
+                    MoveOp::ReadTransposed
                 } else {
-                    op::READ
+                    MoveOp::Read
                 };
                 sink.entry(if read {
-                    [op, ch, n % PORTS, off, slot, whole, 0, 0]
+                    Move {
+                        op,
+                        channel: ch,
+                        port: n % PORTS,
+                        offset: off,
+                        l1: slot,
+                        len: whole,
+                    }
+                    .encode()
                 } else {
-                    [
-                        op::WRITE,
-                        ch,
-                        n % PORTS,
-                        off + TILE_DATA as u32,
-                        slot + TILE_DATA as u32,
-                        data,
-                        0,
-                        0,
-                    ]
+                    Move {
+                        op: MoveOp::Write,
+                        channel: ch,
+                        port: n % PORTS,
+                        offset: off + TILE_DATA as u32,
+                        l1: slot + TILE_DATA as u32,
+                        len: data,
+                    }
+                    .encode()
                 })?;
             }
         }
         SELECT_ROWS => {
-            let [_, idx_at, count, bound, j0, cols, stage_at, word] = h;
+            let Some(SelectRows {
+                idx_at,
+                count,
+                bound,
+                j0,
+                cols,
+                stage_at,
+                word,
+            }) = SelectRows::of(&h)
+            else {
+                return Err(super::error::OP);
+            };
             // A BF16 table names its slots; an FP32 one none.
-            let word = SelectRowsWord::from_bits(word);
             let half = word.half();
             let dense = word.is_dense();
             let (blocks, block) = word.block();
@@ -445,15 +504,35 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     for half in 0..core::hint::black_box(halves) {
                         let at = half * 16 * row_bytes;
                         let to = stage_at + j * TILE_SLOT as u32 + to + at;
-                        sink.entry([op::READ, ch, port, off + from + at, to, len, 0, 0])?;
+                        sink.entry(
+                            Move {
+                                op: MoveOp::Read,
+                                channel: ch,
+                                port,
+                                offset: off + from + at,
+                                l1: to,
+                                len,
+                            }
+                            .encode(),
+                        )?;
                         port = if port + 1 == PORTS { 0 } else { port + 1 };
                     }
                 }
             }
         }
         SCATTER_ROWS if WRITES => {
-            let [_, idx_at, count, bound, j0, cols, stage_at, word] = h;
-            let word = ScatterRowsWord::from_bits(word);
+            let Some(ScatterRows {
+                idx_at,
+                count,
+                bound,
+                j0,
+                cols,
+                stage_at,
+                word,
+            }) = ScatterRows::of(&h)
+            else {
+                return Err(super::error::OP);
+            };
             // Rows laid dense are `2^log` a slot, each one piece; in face order 32, in two halves.
             // One loop for both, as `SELECT_ROWS`.
             let dense = word.is_dense();
@@ -514,7 +593,17 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     for half in 0..core::hint::black_box(halves) {
                         let at = half * 16 * len;
                         let (to, from) = (off + to + at, stage_at + from + j * step + at);
-                        sink.entry([op::WRITE, ch, port, to, from, len, 0, 0])?;
+                        sink.entry(
+                            Move {
+                                op: MoveOp::Write,
+                                channel: ch,
+                                port,
+                                offset: to,
+                                l1: from,
+                                len,
+                            }
+                            .encode(),
+                        )?;
                         port = if port + 1 == PORTS { 0 } else { port + 1 };
                     }
                 }
@@ -526,7 +615,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             if !READS {
                 return Err(super::error::DIRECTION);
             }
-            let count = h[2] as usize;
+            let count = PokeRun::count(&h) as usize;
             if count == 0 || count > POKE_RUN_MAX {
                 return Err(super::error::RANGE);
             }
@@ -538,9 +627,17 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 }
             }
             for k in 0..count {
-                let at = h[1].checked_add(4 * k as u32).ok_or(super::error::RANGE)?;
+                let at = PokeRun::address(&h)
+                    .checked_add(4 * k as u32)
+                    .ok_or(super::error::RANGE)?;
                 // Every word through `op::POKE`, which bounds it to one role's mailbox.
-                sink.entry([op::POKE, at, poke_run_word(rec, k), 0, 0, 0, 0, 0])?;
+                sink.entry(
+                    Poke {
+                        address: at,
+                        value: poke_run_word(rec, k),
+                    }
+                    .encode(),
+                )?;
             }
         }
         FILL_PAD => pad::<false>(rec, &mut |e| sink.entry(e))?,

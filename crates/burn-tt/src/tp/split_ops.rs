@@ -12,9 +12,9 @@ use super::layout::{meet, merged};
 use super::probes::{FUSED_ADDS, PICK_LOCAL, SUM_ONE_BLOCK};
 use super::{reduces, CardCols, Part, Pending, Placed, TpEngine, PICK};
 use crate::error::TtError;
-use crate::profile::intern;
 use crate::server::engine::BufferOps;
 use crate::server::{BlockArg, BufferId, DramBuffers, Float, Rounding};
+use tt_kernels::trace::op_name;
 
 impl<T: Transport> TpEngine<T>
 where
@@ -126,7 +126,7 @@ where
                         .map_err(TtError::from)?;
                 }
             }
-            self.hold_split(id, cols, intern(format!("element-wise of {}", pa.made)))?;
+            self.hold_split(id, cols, op_name(&format!("element-wise of {}", pa.made)))?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -265,7 +265,7 @@ where
                     f(self.mesh.card(c), &self.bufs[c], c, &tx, (o, w), &view)?;
                 }
             }
-            self.hold_split(id, cols, intern(format!("a block op of {}", px.made)))?;
+            self.hold_split(id, cols, op_name(&format!("a block op of {}", px.made)))?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -419,7 +419,7 @@ where
                     .copy_blocks_partial(&t, &mine[c], dims, Some(&whole[c]))
                     .map_err(TtError::from)?;
             }
-            self.hold_split(id, cols, intern(format!("a block copy of {made}")))?;
+            self.hold_split(id, cols, op_name(&format!("a block copy of {made}")))?;
             Ok(())
         })();
         if let Err(e) = result {

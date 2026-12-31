@@ -2,7 +2,7 @@
 
 use tt_isa::numerics::fma_bh;
 use tt_isa::numerics::sfpu::{
-    arecip, cast_sm32_to_fp32_rne, lut, lut_index, lutfp32, lutfp32_mod1,
+    arecip, arecip_mod1, cast_sm32_to_fp32_rne, lut, lut_index, lutfp32, lutfp32_mod1,
 };
 use tt_isa::numerics::stochastic::{self, Precision, Rounding};
 
@@ -38,6 +38,8 @@ pub(super) enum Float {
     /// `SFP_STOCH_RND`.
     Round {
         rounding: u32,
+        /// Whether `Imm5` or `UseImm5`, the shift of an integer conversion, is set.
+        shifts: bool,
         vc: u32,
         vd: u32,
         mod1: u32,
@@ -120,7 +122,6 @@ impl Vector {
                 if mod0 & 8 != 0 {
                     return Err(site.unmodelled("SFPLUT with an indirect VD"));
                 }
-                site.no_template_load(vd)?;
                 let l3 = self.read(site, 3)?;
                 let t = [
                     self.read(site, 0)?,
@@ -135,22 +136,31 @@ impl Vector {
                 if vd >= 8 {
                     return Err(site.unmodelled(format!("SFPARECIP into LReg[{vd}]")));
                 }
+                if mod1 > arecip_mod1::EXP {
+                    return Err(site.reserved(mod1));
+                }
                 let c = self.read(site, vc)?;
-                let b = if mod1 == 1 {
+                let b = if mod1 == arecip_mod1::COND_RECIP {
                     self.read(site, vb)?
                 } else {
                     [0; 32]
                 };
-                let d = self.read(site, vd)?;
-                let v = std::array::from_fn(|l| arecip(mod1, b[l], c[l], d[l]));
+                let v = std::array::from_fn(|l| arecip(mod1, b[l], c[l]));
                 self.write(vd, v, false);
             }
             Float::Round {
                 rounding,
+                shifts,
                 vc,
                 vd,
                 mod1,
             } => {
+                // Only `Mod1` 4 and 5, which `round` has no model for, read the two.
+                if shifts && !matches!(mod1, 4 | 5) {
+                    return Err(site.unmodelled(format!(
+                        "SFPSTOCHRND with Mod1 {mod1} and Imm5 or UseImm5 (NonContractualBehavior)"
+                    )));
+                }
                 self.round(site, rounding, vc, vd, mod1)?;
             }
             Float::Cast { vc, vd, mod1 } => {
@@ -160,7 +170,6 @@ impl Vector {
                 if mod1 != 0 {
                     return Err(site.unmodelled(format!("SFPCAST with Mod1 {mod1}")));
                 }
-                site.no_template_load(vd)?;
                 let v = self.read(site, vc)?.map(cast_sm32_to_fp32_rne);
                 self.write(vd, v, false);
             }
@@ -262,14 +271,12 @@ impl Vector {
         if mod1 & 8 != 0 {
             return Err(site.unmodelled(format!("{} with an indirect VD", site.mnemonic)));
         }
-        site.no_template_load(vd)?;
         let c = self.read(site, vd)?;
         Ok(c.map(|c| if mod1 & 2 != 0 { c ^ SIGN } else { c }))
     }
 
     fn lut_fp32(&mut self, site: Site, vd: u32, mod1: u32) -> Result<(), InterpError> {
         use lutfp32_mod1 as m;
-        site.no_template_load(vd)?;
         let fp16_3 = mod1 & m::FP16_3ENTRY_TABLE == m::FP16_3ENTRY_TABLE;
         let indirect = mod1 & m::INDIRECT_VD != 0;
         let mut regs = [[0u32; 32]; 8];

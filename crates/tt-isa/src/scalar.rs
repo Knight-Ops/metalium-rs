@@ -7,7 +7,7 @@
 //!
 //! For tight replay streams, establish an explicit Configuration Unit barrier
 //! before publishing a scalar result with WRCFG: use `backend::stallwait` with
-//! `Before::EVERYTHING` and `cond::CONFIG_BUSY`. Step100's descriptor gate
+//! `Before::EVERYTHING` and `Until::CONFIG_BUSY`. Step100's descriptor gate
 //! observes stale publication without this boundary on Blackhole; this does
 //! not change scalar arithmetic or the register aliasing contract.
 pub mod atomic;

@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tt_isa::dataflow::{Action, Stream};
-use tt_isa::dm::{op, record, MCAST_LEN_MAX};
+use tt_isa::dm::{record, words, MCAST_LEN_MAX};
 
 use super::distribute::Shared;
 use super::reuse::{ByOperand, Operand, Place, Rewrite, Seats, Shares, Words};
@@ -111,7 +111,7 @@ pub(crate) fn transfer(action: Action) -> Entry {
 /// Whether `e` is the transfer stream's pop: where a sender's writer prefix ends
 /// (`session::segments::streaming_segments`).
 pub fn is_transfer_pop(e: &Entry) -> bool {
-    e[0] == op::CB && e[1] == Stream::Transfer.word() && e[2] == Action::Pop.word()
+    words::Buffer::of(e).is_some_and(|b| (b.stream, b.action) == (Stream::Transfer, Action::Pop))
 }
 
 /// RISCV NC's list for one ownership region's chunks, from each chunk's writer section: a
@@ -362,8 +362,8 @@ mod tests {
     use crate::matmul::{Fidelity, SrcRoute};
     use crate::tensor::{self, BlockStream, DramAlloc, DramTensor, Elem, Reads, Reuse, Step};
     use tt_isa::dataflow::{Action, Stream};
-    use tt_isa::dm::record::{GatherFlags, GatherWord};
-    use tt_isa::dm::{credit_word, op, record, CREDIT_WORDS};
+    use tt_isa::dm::record::GatherFlags;
+    use tt_isa::dm::{credit_word, op, record, words, CREDIT_WORDS};
     use tt_isa::dram::Dram;
 
     /// Held by every test that builds a product: the negative controls' hooks are process-wide
@@ -426,8 +426,8 @@ mod tests {
     /// operand's tile named by the operand, its tensor reference, and its row (`A`) or column
     /// (`B`) and `K` tile, unless the record leaves that operand resident.
     fn tiles_read(e: &[[u32; 8]], at: usize, all: bool) -> Vec<(u32, Vec<u32>)> {
-        let h = e[at];
-        let word = GatherWord::from_bits(h[1]);
+        let h = record::Gather::of(&e[at]).unwrap();
+        let word = h.word;
         let kt = word.kt();
         let mut out = Vec::new();
         for (x, operand) in [Operand::A, Operand::B].into_iter().enumerate() {
@@ -435,17 +435,17 @@ mod tests {
                 continue;
             }
             let slot = operand.slot(word).unwrap() as u32;
-            let (_, reference) = operand.fields();
+            let reference = operand.reference();
             let mut name = vec![x as u32];
             name.extend(e[at + reference]);
             name.extend(e[at + reference + 1]);
             match operand {
                 Operand::A => {
-                    for i in 0..h[5] {
+                    for i in 0..h.rows {
                         for kk in 0..kt {
                             let mut v = name.clone();
-                            v.extend([h[4] + i, kk]);
-                            out.push((h[2] + (i * kt + kk) * slot, v));
+                            v.extend([h.i0 + i, kk]);
+                            out.push((h.a_at + (i * kt + kk) * slot, v));
                         }
                     }
                 }
@@ -454,15 +454,15 @@ mod tests {
                     let marks = record::RefMarks::of(&e[at + reference]);
                     let by_column = marks.contains(record::RefMarks::L1_BY_COLUMN);
                     for kk in 0..kt {
-                        for j in 0..h[7] {
+                        for j in 0..h.cols {
                             let mut v = name.clone();
-                            v.extend([h[6] + j, kk]);
+                            v.extend([h.j0 + j, kk]);
                             let index = if by_column {
                                 j * kt + kk
                             } else {
-                                kk * h[7] + j
+                                kk * h.cols + j
                             };
-                            out.push((h[3] + index * slot, v));
+                            out.push((h.b_at + index * slot, v));
                         }
                     }
                 }
@@ -577,14 +577,14 @@ mod tests {
                 .position(|i| credit_word(i) == addr)
                 .unwrap()
         };
-        let mut words = vec![[0u32; CREDIT_WORDS as usize]; n];
+        let mut credits = vec![[0u32; CREDIT_WORDS as usize]; n];
         let mut slots: Vec<std::collections::BTreeMap<u32, Vec<u32>>> = vec![Default::default(); n];
         // Per unit, each stream's received and consumed batches: input, output, transfer.
         let mut streams = vec![[[0u32; 2]; 3]; n];
-        let index = |s: u32| match s {
-            0 => 0,
-            1 => 1,
-            _ => 2,
+        let index = |s: Stream| match s {
+            Stream::Input => 0,
+            Stream::Output => 1,
+            Stream::Transfer => 2,
         };
         let mut pc = vec![[0usize; 3]; n];
         let mut rng = seed
@@ -595,19 +595,23 @@ mod tests {
             let mut runnable = Vec::new();
             for (u, unit) in units.iter().enumerate() {
                 let ready = |e: &[u32; 8], st: &[[u32; 2]; 3], w: &[u32]| match e[0] {
-                    op::WAIT_CREDIT => (w[word(e[1])].wrapping_sub(e[2]) as i32) >= 0,
+                    op::WAIT_CREDIT => {
+                        let wait = words::WaitCredit::of(e).unwrap();
+                        (w[word(wait.addr)].wrapping_sub(wait.target) as i32) >= 0
+                    }
                     op::CB => {
-                        let [rcv, cons] = st[index(e[1])];
-                        match e[2] {
-                            a if a == Action::Reserve.word() => rcv - cons < 2,
-                            a if a == Action::Wait.word() => rcv - cons >= 1,
+                        let cb = words::Buffer::of(e).unwrap();
+                        let [rcv, cons] = st[index(cb.stream)];
+                        match cb.action {
+                            Action::Reserve => rcv - cons < 2,
+                            Action::Wait => rcv - cons >= 1,
                             _ => true,
                         }
                     }
                     _ => true,
                 };
                 if let Some(e) = unit.b.get(pc[u][0]) {
-                    if ready(e, &streams[u], &words[u]) {
+                    if ready(e, &streams[u], &credits[u]) {
                         runnable.push((u, 0));
                     }
                 }
@@ -618,7 +622,7 @@ mod tests {
                     }
                 }
                 if let Some(e) = unit.nc.get(pc[u][2]) {
-                    if ready(e, &streams[u], &words[u]) {
+                    if ready(e, &streams[u], &credits[u]) {
                         runnable.push((u, 2));
                     }
                 }
@@ -665,39 +669,45 @@ mod tests {
             let e = list[p];
             match e[0] {
                 op::CREDIT => {
-                    let w = &mut words[unit_of(e[1], e[2])][word(e[3])];
-                    *w = w.wrapping_add(e[4]);
+                    let c = words::Credit::of(&e).unwrap();
+                    let w = &mut credits[unit_of(c.x, c.y)][word(c.addr)];
+                    *w = w.wrapping_add(c.value);
                 }
                 op::CB => {
-                    let s = &mut streams[u][index(e[1])];
-                    match e[2] {
-                        a if a == Action::Push.word() => s[0] += 1,
-                        a if a == Action::Pop.word() => s[1] += 1,
+                    let cb = words::Buffer::of(&e).unwrap();
+                    let s = &mut streams[u][index(cb.stream)];
+                    match cb.action {
+                        Action::Push => s[0] += 1,
+                        Action::Pop => s[1] += 1,
                         _ => {}
                     }
                 }
-                op::WRITE_L1_MCAST if (0..CREDIT_WORDS).any(|i| credit_word(i) == e[3]) => {
-                    let [x0, y0, x1, y1] = e[1].to_le_bytes();
-                    let value = words[u][word(e[4])];
-                    for y in y0..=y1 {
-                        for x in x0..=x1 {
-                            words[unit_of(x as u32, y as u32)][word(e[3])] = value;
-                        }
-                    }
-                }
                 op::WRITE_L1_MCAST => {
-                    let [x0, y0, x1, y1] = e[1].to_le_bytes();
-                    let (to, from, len) = (e[3], e[4], e[5]);
-                    let got: Vec<(u32, Vec<u32>)> = slots[u]
-                        .range(from..from + len)
-                        .map(|(&a, v)| (a, v.clone()))
-                        .collect();
-                    for y in y0..=y1 {
-                        for x in x0..=x1 {
-                            let t = unit_of(x as u32, y as u32);
-                            assert_ne!(t, u, "a sender multicasts into its own rectangle");
-                            for (a, v) in &got {
-                                slots[t].insert(a - from + to, v.clone());
+                    let words::L1Multicast {
+                        corners,
+                        to,
+                        from,
+                        len,
+                        ..
+                    } = words::L1Multicast::of(&e).unwrap();
+                    let ((x0, y0), (x1, y1)) = (corners.start, corners.end);
+                    if (0..CREDIT_WORDS).any(|i| credit_word(i) == to) {
+                        let value = credits[u][word(from)];
+                        for (y, x) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))) {
+                            credits[unit_of(x as u32, y as u32)][word(to)] = value;
+                        }
+                    } else {
+                        let got: Vec<(u32, Vec<u32>)> = slots[u]
+                            .range(from..from + len)
+                            .map(|(&a, v)| (a, v.clone()))
+                            .collect();
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let t = unit_of(x as u32, y as u32);
+                                assert_ne!(t, u, "a sender multicasts into its own rectangle");
+                                for (a, v) in &got {
+                                    slots[t].insert(a - from + to, v.clone());
+                                }
                             }
                         }
                     }
@@ -714,8 +724,8 @@ mod tests {
                 h => record::len(h).max(1),
             };
         }
-        match words.iter().position(|w| w.iter().any(|&x| x != 0)) {
-            Some(u) => Err(format!("unit {u}'s words end at {:?}", words[u])),
+        match credits.iter().position(|w| w.iter().any(|&x| x != 0)) {
+            Some(u) => Err(format!("unit {u}'s words end at {:?}", credits[u])),
             None => Ok(()),
         }
     }
@@ -838,9 +848,8 @@ mod tests {
                         _ => None,
                     })
                     .flatten()
-                    .filter(|e| {
-                        e[0] == record::GATHER && GatherWord::from_bits(e[1]).contains(flag)
-                    })
+                    .filter_map(record::Gather::of)
+                    .filter(|g| g.word.contains(flag))
                     .count()
             };
             assert_eq!(
@@ -912,12 +921,14 @@ mod tests {
             Reuse::Multicast { a: false, b: true },
         );
         let freed_wait = |e: &[u32; 8]| {
-            e[0] == op::WAIT_CREDIT && freed.contains(&e[1]) && e[3] == 0 && e[2] > 0
+            words::WaitCredit::of(e).is_some_and(|w| freed.contains(&w.addr) && w.target > 0)
         };
         let reserve = |e: &[u32; 8]| {
-            e[0] == op::CB && e[1] == Stream::Transfer.word() && e[2] == Action::Reserve.word()
+            words::Buffer::of(e)
+                .is_some_and(|b| (b.stream, b.action) == (Stream::Transfer, Action::Reserve))
         };
-        let ready_wait = |e: &[u32; 8]| e[0] == op::WAIT_CREDIT && ready.contains(&e[1]);
+        let ready_wait =
+            |e: &[u32; 8]| words::WaitCredit::of(e).is_some_and(|w| ready.contains(&w.addr));
         caught_without(a, freed_wait, "A: the senders' freed waits");
         caught_without(b, freed_wait, "B: the senders' freed waits");
         caught_without(b, reserve, "B: the senders' transfer reserves");
@@ -952,7 +963,16 @@ mod tests {
     /// section with no prefix (an unshared chunk) keeps its place.
     #[test]
     fn a_sender_sends_a_chunk_ahead_of_its_results() {
-        let entry = |k: u32| [op::WRITE_L1, k, 0, 0, 0, 0, 0, 0];
+        let entry = |k: u32| {
+            words::L1Write {
+                x: k,
+                y: 0,
+                to: 0,
+                from: 0,
+                len: 0,
+            }
+            .encode()
+        };
         let (wait, pop) = (entry(100), entry(101));
         let tp = super::transfer(Action::Pop);
         let section = |c: u32, sends: bool| {

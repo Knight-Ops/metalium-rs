@@ -1,6 +1,6 @@
 //! The indices of each row's largest `k` values, and the ops that take them.
 
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -264,17 +264,11 @@ pub fn leave_out_rows(
     let placement = alloc.alloc_slots(rows * n, TILE_SLOT)?;
     let dims = [dense.rows, dense.cols];
     let out = DramTensor::over(placement, dims, Elem::Bool, Pad::Undefined);
-    let run = |what: u32, t: &DramTensor, r: usize, at: u64| {
-        let t = t.tensor_ref().encode();
-        [
-            [what, (r * n) as u32, n as u32, at as u32, 0, 1, 0, 0],
-            t[0],
-            t[1],
-        ]
-    };
+    let marks = out.tensor_ref().encode();
     let jobs = (0..rows)
         .map(|r| {
-            let mut gather = run(record::READ_RUN, dense, r, layout.in_at).to_vec();
+            let mut gather =
+                read_run(&dense.tensor_ref(), r * n..(r + 1) * n, 1, layout.in_at).to_vec();
             // The face row that holds row `r`'s limit, to the slot's first.
             let limit = limits.tile(r / 32, 0);
             gather.push(read_face_row(
@@ -291,7 +285,17 @@ pub fn leave_out_rows(
                 Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
                     what: "choice write",
-                    entries: run(record::WRITE_RUN, &out, r, layout.out_at).to_vec(),
+                    entries: vec![
+                        record::WriteRun {
+                            first: (r * n) as u32,
+                            count: n as u32,
+                            at: layout.out_at as u32,
+                            ct: 1,
+                        }
+                        .encode(),
+                        marks[0],
+                        marks[1],
+                    ],
                 },
             ]
         })
@@ -509,7 +513,7 @@ fn candidates_programs(
 /// reading its tiles once. The result's padding is undefined.
 pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
     use crate::sfpu::{candidates, reduce};
-    use tt_isa::dm::{op, TILE_SLOT};
+    use tt_isa::dm::TILE_SLOT;
     // An entry's place in its run is eight bits of a word.
     const { assert!(TOP_K_RUN_MAX * candidates::KEEP <= 256) };
     a.expect("a row's candidates", Elem::F32)?;
@@ -528,29 +532,25 @@ pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
         let programs = candidates_programs(mine.len(), [j, runs], last, &layout);
         let gather = mine.iter().enumerate().map(|(n, &t)| {
             let from = a.tile(tr, t);
-            [
-                op::READ,
-                from.channel().index() as u32,
-                n as u32 % tt_isa::dram::PORTS as u32,
-                from.offset() as u32,
-                (layout.in_at + n as u64 * TILE_SLOT) as u32,
-                TILE_SLOT as u32,
-                0,
-                0,
-            ]
+            words::Move {
+                op: words::MoveOp::Read,
+                channel: from.channel().index() as u32,
+                port: n as u32 % tt_isa::dram::PORTS as u32,
+                offset: from.offset() as u32,
+                l1: (layout.in_at + n as u64 * TILE_SLOT) as u32,
+                len: TILE_SLOT as u32,
+            }
+            .encode()
         });
         let at = tr * out.grid()[1] + 2 * j;
         let to = out.tensor_ref().encode();
-        let write = [
-            record::WRITE_RUN,
-            at as u32,
-            2,
-            layout.out_at as u32,
-            0,
-            0,
-            0,
-            0,
-        ];
+        let write = record::WriteRun {
+            first: at as u32,
+            count: 2,
+            at: layout.out_at as u32,
+            ct: 0,
+        }
+        .encode();
         Ok(vec![
             Step::List {
                 what: "candidates gather",

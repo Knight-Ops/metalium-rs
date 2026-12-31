@@ -1,6 +1,7 @@
 //! A streamed pair's batches, NC's records and the logs spliced into the stamps.
 
 use super::*;
+use tt_isa::dm::words;
 
 use tt_device::trace::TraceEvent;
 use tt_isa::dm::op;
@@ -19,7 +20,12 @@ fn cb(
     t0: u64,
     t1: u64,
 ) -> [TraceEvent; 2] {
-    let w = [op::CB, stream.word(), action.word(), 2, 0, 0, 0, 0];
+    let w = words::Buffer {
+        stream,
+        action,
+        capacity: 2,
+    }
+    .encode();
     let d = tt_isa::dm::entry_detail(&w);
     [e(ev::ENTRY_BEGIN, d, t0), e(ev::ENTRY_END, d, t1)]
 }
@@ -28,9 +34,19 @@ fn cb(
 fn credit_entry(o: u32, word: u32, t0: u64, t1: u64) -> [TraceEvent; 2] {
     let at = tt_isa::dm::credit_word(word);
     let w = if o == op::WAIT_CREDIT {
-        [o, at, 1, 0, 0, 0, 0, 0]
+        words::WaitCredit {
+            addr: at,
+            target: 1,
+        }
+        .encode()
     } else {
-        [o, 1, 2, at, 1, 0, 0, 0]
+        words::Credit {
+            x: 1,
+            y: 2,
+            addr: at,
+            value: 1,
+        }
+        .encode()
     };
     let d = tt_isa::dm::entry_detail(&w);
     [e(ev::ENTRY_BEGIN, d, t0), e(ev::ENTRY_END, d, t1)]

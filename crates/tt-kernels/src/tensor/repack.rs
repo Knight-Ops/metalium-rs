@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tt_isa::dm::{face_index, fill as fill_param, op, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, fill as fill_param, op, words, TILE_DATA, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -127,7 +127,19 @@ pub fn spread_cols(alloc: &mut DramAlloc, t: &DramTensor) -> Result<Work> {
                 let from = input + TILE_DATA + 4 * face_index(r, col % 32) as u64;
                 for half in 0..2 {
                     let to = output + TILE_DATA + 4 * face_index(r, 16 * half) as u64;
-                    read.push([op::COPY_WORDS, from as u32, to as u32, 16, 0, 4, 0, 0]);
+                    read.push(
+                        words::L1Copy {
+                            op: words::CopyOp::Words,
+                            src: from as u32,
+                            dst: to as u32,
+                            count: 16,
+                            src_stride: 0,
+                            dst_stride: 4,
+                            reps: 0,
+                            steps: words::RepSteps::NONE,
+                        }
+                        .encode(),
+                    );
                 }
             }
             let tile = i * k + j;
@@ -206,14 +218,32 @@ fn folded_tile(
     let datum = |r, c| TILE_DATA + 4 * face_index(r, c) as u64;
     let copy = |src: u64, dst: u64, count: usize| {
         let (src, dst) = (src as u32, dst as u32);
-        [op::COPY_WORDS, src, dst, count as u32, 4, 4, 0, 0]
+        words::L1Copy {
+            op: words::CopyOp::Words,
+            src,
+            dst,
+            count: count as u32,
+            src_stride: 4,
+            dst_stride: 4,
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode()
     };
     let (mut read, mut copies) = (Vec::new(), Vec::new());
     // Positions past `n` in this tile's logical rows: filled before the copies land.
     let last = (i * 32 + 31).min(rows - 1);
     if (last * cols + j * 32 + 32) > n {
         let but_one = fill_param::param(1, 1);
-        copies.push([op::FILL, fill, but_one, output as u32, 0, 0, 0, 0]);
+        copies.push(
+            words::Fill {
+                op: words::FillOp::Words,
+                value: fill,
+                valid: but_one,
+                dst: output as u32,
+            }
+            .encode(),
+        );
         copies.push(copy(output + datum(0, 1), output + TILE_DATA, 1));
     }
     for r in 0..32.min(rows - i * 32) {
@@ -274,27 +304,31 @@ impl WordCopy {
     /// Its entry, from the source slot's data at `src` to the output slot's at `dst`.
     pub(crate) fn entry(&self, src: u32, dst: u32) -> Entry {
         let (reps, steps) = if self.reps == 1 {
-            (0, 0)
+            (0, words::RepSteps::NONE)
         } else {
             (
                 self.reps,
-                op::copy_rep_strides(self.src_rep as u16, self.dst_rep as u16),
+                words::RepSteps {
+                    src: self.src_rep as u16,
+                    dst: self.dst_rep as u16,
+                },
             )
         };
-        [
-            if self.width == 2 {
-                op::COPY_HALFWORDS
+        words::L1Copy {
+            op: if self.width == 2 {
+                words::CopyOp::Halfwords
             } else {
-                op::COPY_WORDS
+                words::CopyOp::Words
             },
-            src + self.src,
-            dst + self.dst,
-            self.count,
-            self.src_stride,
-            self.dst_stride,
+            src: src + self.src,
+            dst: dst + self.dst,
+            count: self.count,
+            src_stride: self.src_stride,
+            dst_stride: self.dst_stride,
             reps,
             steps,
-        ]
+        }
+        .encode()
     }
 
     /// The `(source datum, destination datum)` pairs it copies, in order.

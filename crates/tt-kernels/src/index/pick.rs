@@ -1,6 +1,6 @@
 //! Several picked datums a row.
 
-use tt_isa::dm::{op, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
 
 use crate::tensor::{DramTensor, Elem, Job, Placement, Result, Step, TensorError, TransferBatch};
 
@@ -79,16 +79,19 @@ pub(crate) fn pick_many_jobs(
     let column_idx: Vec<u64> = column_idx.into_iter().map(|s| layout.addr(s)).collect();
     let column_out: Vec<u64> = column_out.into_iter().map(|s| layout.addr(s)).collect();
     let transfer = |range: tt_isa::dram::DramRange, at: u64, read| {
-        [
-            if read { op::READ } else { op::WRITE },
-            range.channel().index() as u32,
-            0,
-            range.offset() as u32,
-            at as u32,
-            range.len() as u32,
-            0,
-            0,
-        ]
+        words::Move {
+            op: if read {
+                words::MoveOp::Read
+            } else {
+                words::MoveOp::Write
+            },
+            channel: range.channel().index() as u32,
+            port: 0,
+            offset: range.offset() as u32,
+            l1: at as u32,
+            len: range.len() as u32,
+        }
+        .encode()
     };
     // Column `from` of tile `a`'s rows to column `to` of tile `b`, a face's rows a copy.
     let column = |a: u64, from: usize, b: u64, to: usize| {
@@ -96,31 +99,39 @@ pub(crate) fn pick_many_jobs(
             let at = |t: u64, c: usize| {
                 (t + TILE_DATA + 4 * tt_isa::dm::face_index(16 * half, c) as u64) as u32
             };
-            [
-                op::COPY_WORDS,
-                at(a, from),
-                at(b, to),
-                (rows - 16 * half).min(16) as u32,
-                64,
-                64,
-                0,
-                0,
-            ]
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: at(a, from),
+                dst: at(b, to),
+                count: (rows - 16 * half).min(16) as u32,
+                src_stride: 64,
+                dst_stride: 64,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode()
         })
     };
     let mut read = vec![
         transfer(indices.tile(0, 0), idx, true),
-        [op::FILL, 0, 1 | (1 << 8), zero as u32, 0, 0, 0, 0],
-        [
-            op::COPY_WORDS,
-            (zero + TILE_DATA + 4) as u32,
-            (out + TILE_DATA) as u32,
-            1024,
-            0,
-            4,
-            0,
-            0,
-        ],
+        words::Fill {
+            op: words::FillOp::Words,
+            value: 0,
+            valid: 1 | (1 << 8),
+            dst: zero as u32,
+        }
+        .encode(),
+        words::L1Copy {
+            op: words::CopyOp::Words,
+            src: (zero + TILE_DATA + 4) as u32,
+            dst: (out + TILE_DATA) as u32,
+            count: 1024,
+            src_stride: 0,
+            dst_stride: 4,
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode(),
     ];
     for (j, &c) in column_idx.iter().enumerate() {
         read.extend(column(idx, j, c, 0));
@@ -128,16 +139,18 @@ pub(crate) fn pick_many_jobs(
     for tile in 0..tiles {
         read.push(transfer(input.slot(tile), src, true));
         for (&c, &o) in column_idx.iter().zip(&column_out) {
-            read.push([
-                op::INDEX_PICK,
-                c as u32,
-                src as u32,
-                o as u32,
-                cols as u32,
-                (tile * 32) as u32,
-                rows as u32,
-                4,
-            ]);
+            read.push(
+                words::Pick {
+                    indices: c as u32,
+                    source: src as u32,
+                    output: o as u32,
+                    bound: cols as u32,
+                    first: (tile * 32) as u32,
+                    rows: rows as u32,
+                    shape: words::PickShape::new(4),
+                }
+                .encode(),
+            );
         }
     }
     for (j, &o) in column_out.iter().enumerate() {

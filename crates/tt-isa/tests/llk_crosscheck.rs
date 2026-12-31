@@ -15,7 +15,7 @@
 //! Each case builds the same instruction twice: through our encoder, and from
 //! the LLK macro's shifts, transcribed with the macro named.
 
-use tt_isa::backend;
+use tt_isa::backend::{self, Before, Until};
 use tt_isa::isa::generated::encode;
 use tt_isa::sfpu;
 
@@ -289,7 +289,7 @@ fn the_datapath_encodings_agree_with_llk() {
         // TT_OP_STALLWAIT(stall_res<<15, wait_res)
         (
             "STALLWAIT",
-            backend::stallwait(1 << 3, 1 << 1).unwrap().word(),
+            backend::stallwait(Before::UNPACKER, Until::UNPACKER0_BUSY).word(),
             op(0xa2, (8 << 15) | 2),
         ),
         // TT_OP_SFPLOAD / TT_OP_SFPSTORE(lreg<<20, instr_mod0<<16, sfpu_addr_mode<<13, dest_reg_addr)

@@ -1,6 +1,6 @@
 //! Host tests of the builders: the helpers they share.
 
-use tt_isa::dm::{op, record, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_SLOT};
 use tt_isa::dram::Dram;
 
 use super::alloc::DramAlloc;
@@ -90,18 +90,18 @@ pub(super) fn stream(job: &Job) -> Vec<Result<[u32; 8], Vec<u32>>> {
         match step {
             Step::List { entries, .. } => {
                 if after_list {
-                    out.push(Ok([op::WAIT, 0, 0, 0, 0, 0, 0, 0]));
+                    out.push(Ok(words::Wait::MOVES.encode()));
                 }
                 expanded(entries, &mut out);
                 after_list = true;
             }
             Step::Transfer { batches, .. } => {
                 if after_list {
-                    out.push(Ok([op::WAIT, 0, 0, 0, 0, 0, 0, 0]));
+                    out.push(Ok(words::Wait::MOVES.encode()));
                 }
                 for batch in batches {
                     expanded(&batch.read, &mut out);
-                    out.push(Ok([op::WAIT, 0, 0, 0, 0, 0, 0, 0]));
+                    out.push(Ok(words::Wait::MOVES.encode()));
                     expanded(&batch.write, &mut out);
                 }
                 after_list = true;

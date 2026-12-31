@@ -20,6 +20,7 @@
 //! checked as a [`Graph`] before its jobs are lowered (`tile_op::channels`).
 
 use tt_isa::dataflow::{Action, Endpoint, Stream};
+use tt_isa::dm::words;
 use tt_isa::format::TileFormat;
 
 mod graph;
@@ -113,7 +114,7 @@ impl Channel {
         }
     }
 
-    /// The mover entry that performs `action` on a local channel: `[CB, stream, action, depth]`.
+    /// The mover entry that performs `action` on a local channel: a [`words::Buffer`].
     /// Which role may run it is the stream's ([`tt_isa::dataflow::Channel::permits`]).
     ///
     /// # Panics
@@ -123,16 +124,12 @@ impl Channel {
         let Kind::Local(stream) = self.kind else {
             panic!("a {:?} channel's credits are not CB entries", self.kind)
         };
-        [
-            tt_isa::dm::op::CB,
-            stream.word(),
-            action.word(),
-            self.depth as u32,
-            0,
-            0,
-            0,
-            0,
-        ]
+        words::Buffer {
+            stream,
+            action,
+            capacity: self.depth as u32,
+        }
+        .encode()
     }
 
     /// The local counters' address on the tile: received, then consumed.
@@ -299,27 +296,23 @@ impl Ring {
     }
 
     fn credit_entry(at: (u8, u8), word: u32, value: u32) -> [u32; 8] {
-        [
-            tt_isa::dm::op::CREDIT,
-            at.0 as u32,
-            at.1 as u32,
-            word,
+        words::Credit {
+            x: at.0 as u32,
+            y: at.1 as u32,
+            addr: word,
             value,
-            0,
-            0,
-            0,
-        ]
+        }
+        .encode()
     }
 
     fn wait_entry(word: u32, target: u32) -> [u32; 8] {
-        [tt_isa::dm::op::WAIT_CREDIT, word, target, 0, 0, 0, 0, 0]
+        words::WaitCredit { addr: word, target }.encode()
     }
 
     /// The producer's (NC's) entries that send page `page` from `from` in its own L1: the wait for
     /// its slot to be freed (from the ring's second lap), the page's writes, then a credit to each
     /// consumer.
     pub fn send(&self, page: u32, from: u32) -> Result<Vec<[u32; 8]>, ChannelError> {
-        use tt_isa::dm::op;
         self.validate()?;
         let mut out = Vec::new();
         let consumers = self.consumers.len() as u32;
@@ -335,23 +328,34 @@ impl Ring {
             let len = (self.page_bytes - done).min(MAX_REQUEST);
             let (to, from) = (slot + done, from + done);
             out.push(match (self.slots, self.consumers.as_slice()) {
-                (Slots::Gddr { channel, port, .. }, _) => {
-                    [op::WRITE, channel, port, to, from, len, 0, 0]
+                (Slots::Gddr { channel, port, .. }, _) => words::Move {
+                    op: words::MoveOp::Write,
+                    channel,
+                    port,
+                    offset: to,
+                    l1: from,
+                    len,
                 }
-                (Slots::L1 { .. }, [one]) => [
-                    op::WRITE_L1,
-                    one.0 as u32,
-                    one.1 as u32,
+                .encode(),
+                (Slots::L1 { .. }, [one]) => words::L1Write {
+                    x: one.0 as u32,
+                    y: one.1 as u32,
                     to,
                     from,
                     len,
-                    0,
-                    0,
-                ],
+                }
+                .encode(),
                 (Slots::L1 { .. }, _) => {
                     let (start, end) = self.rectangle();
-                    let corners = tt_isa::dm::mcast_corners(start, end);
-                    [op::WRITE_L1_MCAST, corners, 0, to, from, len, 0, 0]
+                    let corners = words::Corners { start, end };
+                    words::L1Multicast {
+                        corners,
+                        to,
+                        from,
+                        len,
+                        run: 0,
+                    }
+                    .encode()
                 }
             });
             done += len;
@@ -407,16 +411,17 @@ impl Ring {
         let mut done = 0;
         while done < self.page_bytes {
             let len = (self.page_bytes - done).min(MAX_REQUEST);
-            out.push([
-                tt_isa::dm::op::READ,
-                channel,
-                port,
-                slot + done,
-                to + done,
-                len,
-                0,
-                0,
-            ]);
+            out.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel,
+                    port,
+                    offset: slot + done,
+                    l1: to + done,
+                    len,
+                }
+                .encode(),
+            );
             done += len;
         }
         Ok(out)
@@ -432,7 +437,6 @@ impl Ring {
     /// is credited for it, and every byte of a page is written before its first credit. Entries
     /// that neither write the ring nor credit or wait on its words are other work and pass.
     pub fn check_send(&self, entries: &[[u32; 8]]) -> Result<(), ChannelError> {
-        use tt_isa::dm::op;
         self.validate()?;
         let consumers = self.consumers.len() as u32;
         let depth = self.depth as u32;
@@ -452,20 +456,18 @@ impl Ring {
         // ([`Ring::send_batch`]).
         let single = consumers == 1;
         let mut ahead: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+        let ours = |x: u32, y: u32| self.consumers.contains(&(x as u8, y as u8));
         for (entry, e) in entries.iter().enumerate() {
-            let target = match (e[0], self.slots) {
-                (op::WRITE, Slots::Gddr { channel, .. }) if e[1] == channel => {
-                    Some((e[3] as u64, e[5] as u64))
-                }
-                (op::WRITE_L1, Slots::L1 { .. })
-                    if self.consumers.contains(&(e[1] as u8, e[2] as u8)) =>
-                {
-                    Some((e[3] as u64, e[5] as u64))
-                }
-                (op::WRITE_L1_MCAST, Slots::L1 { .. }) => Some((e[3] as u64, e[5] as u64)),
-                _ => None,
+            let target = match self.slots {
+                Slots::Gddr { channel, .. } => words::Move::of(e)
+                    .filter(|m| m.op.writes() && m.channel == channel)
+                    .map(|m| (m.offset, m.len)),
+                Slots::L1 { .. } => match words::L1Write::of(e) {
+                    Some(w) => ours(w.x, w.y).then_some((w.to, w.len)),
+                    None => words::L1Multicast::of(e).map(|m| (m.to, m.len)),
+                },
             };
-            if let Some((at, len)) = target {
+            if let Some((at, len)) = target.map(|(at, len)| (u64::from(at), u64::from(len))) {
                 if at + len <= ring.start || at >= ring.end {
                     continue;
                 }
@@ -507,51 +509,46 @@ impl Ring {
                 written += len;
                 continue;
             }
-            match e[0] {
-                op::WAIT_CREDIT if e[1] == self.freed => {
-                    freed = freed.max(e[2] / consumers);
+            if let Some(wait) = words::WaitCredit::of(e).filter(|w| w.addr == self.freed) {
+                freed = freed.max(wait.target / consumers);
+            }
+            let sent = words::Credit::of(e).filter(|c| c.addr == self.received && ours(c.x, c.y));
+            if let Some(words::Credit { value: pages, .. }) = sent {
+                if written < self.page_bytes as u64 {
+                    return Err(ChannelError::Unwritten {
+                        page,
+                        written,
+                        bytes: self.page_bytes as u64,
+                        entry,
+                    });
                 }
-                op::CREDIT
-                    if e[3] == self.received
-                        && self.consumers.contains(&(e[1] as u8, e[2] as u8)) =>
-                {
-                    if written < self.page_bytes as u64 {
-                        return Err(ChannelError::Unwritten {
-                            page,
-                            written,
-                            bytes: self.page_bytes as u64,
-                            entry,
-                        });
-                    }
-                    if single && e[4] > 1 {
-                        // A credit for several pages: each of the next ones whole too.
-                        for j in 0..(e[4] - 1) as usize {
-                            let bytes = ahead.get(j).copied().unwrap_or(0);
-                            if bytes < self.page_bytes as u64 {
-                                return Err(ChannelError::Unwritten {
-                                    page: page + 1 + j as u32,
-                                    written: bytes,
-                                    bytes: self.page_bytes as u64,
-                                    entry,
-                                });
-                            }
+                if single && pages > 1 {
+                    // A credit for several pages: each of the next ones whole too.
+                    for j in 0..(pages - 1) as usize {
+                        let bytes = ahead.get(j).copied().unwrap_or(0);
+                        if bytes < self.page_bytes as u64 {
+                            return Err(ChannelError::Unwritten {
+                                page: page + 1 + j as u32,
+                                written: bytes,
+                                bytes: self.page_bytes as u64,
+                                entry,
+                            });
                         }
-                        page += e[4];
-                        written = 0;
-                        for _ in 0..e[4] - 1 {
-                            ahead.pop_front();
-                        }
-                        written += ahead.pop_front().unwrap_or(0);
-                        continue;
                     }
-                    credited += e[4];
-                    if credited >= consumers {
-                        page += 1;
-                        credited = 0;
-                        written = ahead.pop_front().unwrap_or(0);
+                    page += pages;
+                    written = 0;
+                    for _ in 0..pages - 1 {
+                        ahead.pop_front();
                     }
+                    written += ahead.pop_front().unwrap_or(0);
+                    continue;
                 }
-                _ => {}
+                credited += pages;
+                if credited >= consumers {
+                    page += 1;
+                    credited = 0;
+                    written = ahead.pop_front().unwrap_or(0);
+                }
             }
         }
         Ok(())
@@ -567,25 +564,25 @@ pub struct Stall {
     pub want: u32,
 }
 
-/// Whether `mover` on `tile` is held at the credit wait `wait` (the entry the host queued), as its
+/// Whether `mover` on `tile` is held at the credit wait `wait`, which the host queued, as its
 /// wait reason ([`tt_isa::dataflow::WAIT_REASON`]) and the word say: `Some` with the count it has.
 pub fn stalled<T: tt_device::Transport, N: tt_isa::noc::NocId>(
     d: &mut tt_device::Device<T>,
     w: &tt_device::Window,
     tile: tt_isa::noc::NocCoord<N>,
     mover: tt_isa::dm::Mover,
-    wait: [u32; 8],
+    wait: words::WaitCredit,
 ) -> Result<Option<Stall>, tt_device::TransportError> {
     use tt_isa::dataflow::{CREDIT_WAIT, WAIT_REASON};
-    assert_eq!(wait[0], tt_isa::dm::op::WAIT_CREDIT, "not a credit wait");
+
     let actor = if mover == tt_isa::dm::Mover::B { 0 } else { 4 };
     let reason = d.read32(w, tile, WAIT_REASON + actor * 4)?;
-    let have = d.read32(w, tile, wait[1] as u64)?;
-    let reached = (have.wrapping_sub(wait[2]) as i32) >= 0;
+    let have = d.read32(w, tile, wait.addr as u64)?;
+    let reached = (have.wrapping_sub(wait.target) as i32) >= 0;
     Ok((reason == CREDIT_WAIT && !reached).then_some(Stall {
-        word: wait[1],
+        word: wait.addr,
         have,
-        want: wait[2],
+        want: wait.target,
     }))
 }
 

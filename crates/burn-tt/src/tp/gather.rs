@@ -13,8 +13,8 @@ use super::probes::{NO_EXCHANGES, PARKED, PARK_AT};
 use super::reserve::Gather;
 use super::{both, CardCols, Pending, Placed, TpEngine, BOTH, PICK};
 use crate::error::TtError;
-use crate::profile::intern;
 use crate::server::BufferId;
+use tt_kernels::trace::op_name;
 
 impl<T: Transport> TpEngine<T>
 where
@@ -78,7 +78,7 @@ where
         }
         // The exchange op labelled by what made the result, on both cards: the profile mode
         // times it apart from the op that read the result, and the meter names it.
-        let label = intern(match reader {
+        let label = op_name(&match reader {
             "" => format!("tp gather: {}", p.made),
             r => format!("tp gather: {}, read by {r}", p.made),
         });

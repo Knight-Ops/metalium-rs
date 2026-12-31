@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tt_device::{Device, Transport};
+use tt_isa::dm::words;
 use tt_isa::isa::Instruction;
 
 use super::host_dma::with_words_le_bytes;
@@ -479,16 +480,17 @@ impl<T: Transport> Session<T> {
             if index == next {
                 out.stream_programs.push((at, words.clone(), hash));
             }
-            copies.push([
-                tt_isa::dm::op::READ,
-                trace::PROGRAM_STORE,
-                0,
-                index,
-                at as u32,
-                4 * words.len() as u32,
-                0,
-                0,
-            ]);
+            copies.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: trace::PROGRAM_STORE,
+                    port: 0,
+                    offset: index,
+                    l1: at as u32,
+                    len: 4 * words.len() as u32,
+                }
+                .encode(),
+            );
         }
         if copies.is_empty() || PROBE_SKIP_STREAM_RESTORE.load(Ordering::Relaxed) {
             return;

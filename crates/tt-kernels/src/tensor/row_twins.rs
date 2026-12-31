@@ -1,6 +1,7 @@
 //! A one-row result also written as its packed twin.
 
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::record::{ReadRun, Scatter};
+use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
 
 use super::error::{Result, TensorError};
 use super::packed_rows::packed_row_bytes;
@@ -20,19 +21,16 @@ pub(crate) fn twin_one_row_scatters(jobs: &mut [Job], c: &DramTensor, twin: &Dra
     // `c`'s one-row scatters in `entries`: (index, slot of the first tile, first column, columns).
     let scatters = |entries: &[[u32; 8]]| -> Vec<(usize, u64, usize, usize)> {
         (0..entries.len())
-            .filter(|&i| {
-                entries[i][0] == record::SCATTER
-                    && entries.get(i + 1) == Some(&enc[0])
-                    && entries.get(i + 2) == Some(&enc[1])
-            })
+            .filter(|&i| entries.get(i + 1..i + 3) == Some(&enc[..]))
             .filter_map(|i| {
-                let [_, at, stride, i0, rows, j0, cols, _] = entries[i].map(|w| w as usize);
-                (i0 == 0
-                    && rows == 1
-                    && stride as u64 == TILE_SLOT
-                    && at as u64 >= TILE_DATA
+                let s = Scatter::of(&entries[i])?;
+                let (at, j0, cols) = (u64::from(s.out_at), s.j0 as usize, s.cols as usize);
+                (s.i0 == 0
+                    && s.rows == 1
+                    && u64::from(s.stride) == TILE_SLOT
+                    && at >= TILE_DATA
                     && j0 + cols <= nt)
-                    .then_some((i, at as u64, j0, cols))
+                    .then_some((i, at, j0, cols))
             })
             .collect()
     };
@@ -110,10 +108,11 @@ pub(crate) fn scatter_one_row_into_runs(
             out.extend(record);
             return Ok(());
         }
-        let h = record[0];
-        match h[0] {
-            record::SCATTER => {
-                let [_, at, stride, i0, rows, j0, cols, _] = h.map(|w| w as usize);
+        let (scatter, reload) = (Scatter::of(&record[0]), ReadRun::of(&record[0]));
+        match (scatter, reload.filter(|r| r.flags.is_empty() && r.rt == 0)) {
+            (Some(s), _) => {
+                let [at, i0, rows] = [s.out_at, s.i0, s.rows].map(|w| w as usize);
+                let [stride, j0, cols] = [s.stride, s.j0, s.cols].map(|w| w as usize);
                 if i0 != 0 || rows != 1 || j0 + cols > nt {
                     return Err(TensorError::Shape(format!(
                         "a product into runs of columns scatters tile rows {i0}..{} \
@@ -125,13 +124,18 @@ pub(crate) fn scatter_one_row_into_runs(
                 covered[j0..j0 + cols].iter_mut().for_each(|c| *c = true);
                 for (o, g, n) in pieces(j0, cols) {
                     let at = (at + o * stride) as u32;
-                    let to_run = [record::SCATTER, at, h[2], 0, 1, g as u32, n as u32, 0];
-                    out.push(to_run);
+                    let to_run = Scatter {
+                        out_at: at,
+                        j0: g as u32,
+                        cols: n as u32,
+                        ..s
+                    };
+                    out.push(to_run.encode());
                     out.extend(to);
                 }
             }
-            record::READ_RUN if h[4] == 0 && h[6] == 0 => {
-                let [_, first, count, at, ..] = h.map(|w| w as usize);
+            (None, Some(r)) => {
+                let (first, count) = (r.first as usize, r.count as usize);
                 if first + count > nt {
                     return Err(TensorError::Shape(format!(
                         "a product into runs of columns reloads tiles {first}..{} of {nt}",
@@ -139,16 +143,22 @@ pub(crate) fn scatter_one_row_into_runs(
                     )));
                 }
                 for (o, g, n) in pieces(first, count) {
-                    let at = slot(at as u64, o) as u32;
-                    out.push([record::READ_RUN, g as u32, n as u32, at, 0, h[5], 0, 0]);
+                    let of_run = ReadRun {
+                        first: g as u32,
+                        count: n as u32,
+                        at: slot(r.at.into(), o) as u32,
+                        ..r
+                    };
+                    out.push(of_run.encode());
                     out.extend(to);
                 }
             }
-            other => {
+            (None, None) => {
+                let other = record[0][0];
                 return Err(TensorError::Shape(format!(
                     "a product into runs of columns: its record {other:#x} names its \
                      result, which only its scatters and reloads may"
-                )))
+                )));
             }
         }
         Ok(())
@@ -167,7 +177,6 @@ pub(crate) fn scatter_one_row_into_runs(
 /// for an FP32 twin, 32 for a BF16 one (a BF16 result's tiles are packed as BF16, their faces
 /// 512 bytes apart; roadmap W1).
 pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u64) -> Vec<[u32; 8]> {
-    use tt_isa::dm::op;
     let row = packed_row_bytes(twin.format());
     let face = 16 * row;
     // The negative control's shift: the face row after the data row.
@@ -180,17 +189,18 @@ pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u64
             let (kk, slot) = (first + n, at + shift + n as u64 * TILE_SLOT);
             let (dst, r) = (twin.tile(kk / 32, 0), (kk % 32) as u64);
             (0..2u64).map(move |half| {
-                [
-                    op::WRITE,
-                    dst.channel().index() as u32,
-                    0,
-                    (dst.offset() + TILE_DATA + (2 * (r / 16) + half) * face + (r % 16) * row)
-                        as u32,
-                    (slot + TILE_DATA + half * face) as u32,
-                    row as u32,
-                    0,
-                    0,
-                ]
+                words::Move {
+                    op: words::MoveOp::Write,
+                    channel: dst.channel().index() as u32,
+                    port: 0,
+                    offset: (dst.offset()
+                        + TILE_DATA
+                        + (2 * (r / 16) + half) * face
+                        + (r % 16) * row) as u32,
+                    l1: (slot + TILE_DATA + half * face) as u32,
+                    len: row as u32,
+                }
+                .encode()
             })
         })
         .collect()

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{op, record, words};
 
 use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
 use crate::tensor::Slots;
@@ -95,13 +95,11 @@ impl Applied {
         let mut unread = 0;
         for (u, steps) in queues.iter().enumerate() {
             let mut access = |w: [u32; 8], whole: bool, kind: Kinds| {
-                let write = match w[0] {
-                    op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => false,
-                    op::WRITE => true,
-                    _ => return,
+                let Some(m) = words::Move::of(&w) else {
+                    return;
                 };
-                if let Some((t, tile)) = index.find_cached(w[1], w[3], &mut cache) {
-                    unit_uses.record(t, tile, write, u64::from(w[5]), whole, kind);
+                if let Some((t, tile)) = index.find_cached(m.channel, m.offset, &mut cache) {
+                    unit_uses.record(t, tile, m.op.writes(), u64::from(m.len), whole, kind);
                 }
             };
             for step in steps {
@@ -375,15 +373,12 @@ impl Applied {
                 }
                 let rec = &c.ops[k];
                 let mut check_move = |w: [u32; 8], _whole: bool, _kind: Kinds| {
-                    if !matches!(
-                        w[0],
-                        op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
-                    ) {
+                    let Some(m) = words::Move::of(&w) else {
                         return;
-                    }
-                    let ci = w[1] as usize;
+                    };
+                    let ci = m.channel as usize;
                     if let Some(&(min_b, max_e)) = bounds.get(ci) {
-                        let at = u64::from(w[3]);
+                        let at = u64::from(m.offset);
                         if at >= min_b && at < max_e {
                             if let Some((_, &(end, t))) = live_channels[ci].range(..=at).next_back()
                             {
@@ -413,12 +408,7 @@ impl Applied {
                             walk(&stream[i..(i + n).min(stream.len())], &mut check_move);
                             i += n;
                         } else {
-                            if matches!(
-                                head,
-                                op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE
-                            ) {
-                                check_move(stream[i], true, Kinds::PLAIN);
-                            }
+                            check_move(stream[i], true, Kinds::PLAIN);
                             i += 1;
                         }
                     }

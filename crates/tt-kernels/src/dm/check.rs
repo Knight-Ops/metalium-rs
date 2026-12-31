@@ -4,7 +4,7 @@
 use crate::config::{self, Containment};
 use crate::job::records;
 use tt_isa::dataflow::{Channel, Endpoint};
-use tt_isa::dm::{self, op, record, Entry, Mover, MoverError, Transform};
+use tt_isa::dm::{self, op, record, words, Entry, Mover, MoverError, Transform};
 use tt_isa::noc::NocId;
 
 use super::error::{DmError, Result};
@@ -21,7 +21,7 @@ pub fn check_program_restore(mover: Mover, usable: u32, reads: &[[u32; 8]]) -> R
         return Err(DmError::Invalid(MoverError::DIRECTION));
     }
     for e in reads {
-        if e[0] != op::READ {
+        if words::MoveOp::of(e[0]) != Some(words::MoveOp::Read) {
             return Err(DmError::Invalid(MoverError::OP));
         }
         match Entry::decode(usable, *e).map_err(DmError::Invalid)? {
@@ -38,7 +38,12 @@ pub fn check_program_restore(mover: Mover, usable: u32, reads: &[[u32; 8]]) -> R
 
 /// `op`'s access of `len` bytes at L1 address `l1` lies in `arena`: the data arena, or the trace
 /// arena while a capture plans into it ([`DataMover::set_arena`]).
-fn contained(arena: tt_isa::l1::Region, op: u32, l1: u32, len: u64) -> Result<()> {
+fn contained(
+    arena: tt_isa::l1::Region,
+    op: u32,
+    l1: u32,
+    len: u64,
+) -> std::result::Result<(), MoverError> {
     let mode = config::process().containment;
     if mode == Containment::Off || arena.contains(l1 as u64, len) {
         return Ok(());
@@ -47,7 +52,7 @@ fn contained(arena: tt_isa::l1::Region, op: u32, l1: u32, len: u64) -> Result<()
         eprintln!("CONTAIN op={op:#x} l1={l1:#x} len={len}");
         return Ok(());
     }
-    Err(DmError::Invalid(MoverError::RANGE))
+    Err(MoverError::RANGE)
 }
 
 /// [`Entry::decode`], and a read or write's L1 range must be in `arena` ([`contained`]).
@@ -55,11 +60,11 @@ fn decode_contained(
     arena: tt_isa::l1::Region,
     usable: u32,
     e: [u32; 8],
-) -> std::result::Result<(), MoverError> {
-    match Entry::decode(usable, e)? {
+) -> std::result::Result<Entry, MoverError> {
+    let entry = Entry::decode(usable, e)?;
+    match entry {
         Entry::Move { descriptor, .. } => {
-            contained(arena, e[0], descriptor.l1, descriptor.range.len())
-                .map_err(|_| MoverError::RANGE)?;
+            contained(arena, descriptor.op, descriptor.l1, descriptor.range.len())?;
         }
         Entry::CopyWords {
             src,
@@ -85,7 +90,7 @@ fn decode_contained(
         }
         _ => {}
     }
-    Ok(())
+    Ok(entry)
 }
 
 /// Expand the record `rec`, each entry it makes checked by `check`.
@@ -111,18 +116,19 @@ impl<N: NocId> DataMover<N> {
             return Err(DmError::Invalid(MoverError::LENGTH));
         }
         let usable = self.usable as u32;
-        if entries[0][0] == op::PAIR {
+        if let Some(pair) = words::Pair::of(&entries[0]) {
             if self.mover != Mover::B
                 || tt_isa::dataflow::packet_length(entries[0]).map_err(DmError::Invalid)?
                     != entries.len()
             {
                 return Err(DmError::Invalid(MoverError::LENGTH));
             }
-            self.check_as(Mover::B, &entries[1..1 + entries[0][1] as usize])?;
-            let writer_end = 1 + entries[0][1] as usize + entries[0][2] as usize;
-            self.check_as(Mover::NC, &entries[1 + entries[0][1] as usize..writer_end])?;
+            let writer = 1 + pair.reader as usize;
+            let writer_end = writer + pair.writer as usize;
+            self.check_as(Mover::B, &entries[1..writer])?;
+            self.check_as(Mover::NC, &entries[writer..writer_end])?;
             check_pair(&entries[..writer_end]).map_err(DmError::Invalid)?;
-            if entries[0][4] != 0 {
+            if pair.barriers != 0 {
                 if entries[writer_end][0] != op::BARRIER {
                     return Err(DmError::Invalid(MoverError::OP));
                 }
@@ -136,30 +142,7 @@ impl<N: NocId> DataMover<N> {
                 if mover != Mover::B {
                     return Err(DmError::Invalid(MoverError::DIRECTION));
                 }
-                let check_one = |e: [u32; 8]| {
-                    decode_contained(self.arena, usable, e)?;
-                    let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
-                        && u8::try_from(e[1])
-                            .ok()
-                            .zip(u8::try_from(e[2]).ok())
-                            .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
-                    if ethernet {
-                        return Err(MoverError::DIRECTION);
-                    }
-                    if matches!(
-                        e[0],
-                        op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
-                    ) && !self.l1_writes.admits(e)
-                    {
-                        return Err(MoverError::RANGE);
-                    }
-                    let credits = tt_isa::dm::CREDITS..tt_isa::dm::CREDITS_END;
-                    if e[0] == op::WAIT_CREDIT && !credits.contains(&(e[1] as u64)) {
-                        contained(self.arena, op::WAIT_CREDIT, e[1], 4)
-                            .map_err(|_| MoverError::RANGE)?;
-                    }
-                    Ok(())
-                };
+                let check_one = |e| self.check_entry(mover, usable, e);
                 let block = dm::LoopBlock::decode(&entries[i..]).map_err(DmError::Invalid)?;
                 block.each(|_, body| {
                     for rec in records(body) {
@@ -178,40 +161,53 @@ impl<N: NocId> DataMover<N> {
                 return Err(DmError::Invalid(MoverError::DIRECTION));
             }
             if n == 1 {
-                decode_contained(self.arena, usable, entries[i]).map_err(DmError::Invalid)?;
-                let e = entries[i];
-                let ethernet = matches!(e[0], op::WRITE_L1 | op::CREDIT)
-                    && u8::try_from(e[1])
-                        .ok()
-                        .zip(u8::try_from(e[2]).ok())
-                        .is_some_and(|(x, y)| tt_isa::noc::grid::is_ethernet_translated(x, y));
-                if ethernet {
-                    if mover != dm::Mover::NC || self.write_noc.get() != WriteNoc::Noc1 {
-                        return Err(DmError::Invalid(MoverError::DIRECTION));
-                    }
-                    if !self.eth_writes.tiles.contains(&(e[1] as u8, e[2] as u8)) {
-                        return Err(DmError::Invalid(MoverError::RANGE));
-                    }
-                } else if matches!(
-                    entries[i][0],
-                    op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 | op::CREDIT
-                ) && !self.l1_writes.admits(entries[i])
-                {
-                    return Err(DmError::Invalid(MoverError::RANGE));
-                }
-                // A credit word waited on is this tile's, in what its lists may name, or one of
-                // its op-level credit words (`tt_isa::dm::CREDITS`), which no arena holds.
-                let credits = tt_isa::dm::CREDITS..tt_isa::dm::CREDITS_END;
-                if entries[i][0] == op::WAIT_CREDIT && !credits.contains(&(entries[i][1] as u64)) {
-                    contained(self.arena, op::WAIT_CREDIT, entries[i][1], 4)?;
-                }
+                self.check_entry(mover, usable, entries[i])
+                    .map_err(DmError::Invalid)?;
             } else {
                 let rec = entries
                     .get(i..i + n)
                     .ok_or(DmError::Invalid(MoverError::LENGTH))?;
-                expand_checked(rec, |e| decode_contained(self.arena, usable, e))?;
+                expand_checked(rec, |e| decode_contained(self.arena, usable, e).map(drop))?;
             }
             i += n;
+        }
+        Ok(())
+    }
+
+    /// The plain entry `e` as `mover` will take it: decoded, its L1 in the arena, and another tile's L1
+    /// or a credit word only where the session's lists may name it.
+    fn check_entry(
+        &self,
+        mover: Mover,
+        usable: u32,
+        e: [u32; 8],
+    ) -> std::result::Result<(), MoverError> {
+        let entry = decode_contained(self.arena, usable, e)?;
+        match entry {
+            Entry::L1Write { x, y, .. } | Entry::Credit { x, y, .. }
+                if tt_isa::noc::grid::is_ethernet_translated(x, y) =>
+            {
+                if mover != Mover::NC || self.write_noc.get() != WriteNoc::Noc1 {
+                    return Err(MoverError::DIRECTION);
+                }
+                if !self.eth_writes.tiles.contains(&(x, y)) {
+                    return Err(MoverError::RANGE);
+                }
+            }
+            Entry::L1Write { .. }
+            | Entry::L1Multicast { .. }
+            | Entry::L1Read { .. }
+            | Entry::Credit { .. }
+                if !self.l1_writes.admits(&entry) =>
+            {
+                return Err(MoverError::RANGE);
+            }
+            // This tile's, in what its lists may name, or one of its op-level credit words
+            // (`tt_isa::dm::CREDITS`), which no arena holds.
+            Entry::WaitCredit { addr, .. } if !within(&CREDIT_WORDS, addr, 4) => {
+                contained(self.arena, op::WAIT_CREDIT, addr, 4)?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -274,34 +270,45 @@ impl L1Writes {
     /// `e` reads inside the window or the read window of one of them, or [`op::CREDIT`] entry
     /// `e` credits a word inside the window of one of them or of its [`tt_isa::dm::CREDITS`] (as
     /// a 16-byte [`op::WRITE_L1_MCAST`] may set one of those).
-    pub fn admits(&self, e: [u32; 8]) -> bool {
-        let (to, len) = if e[0] == op::CREDIT {
-            (e[3] as u64, 4)
-        } else {
-            (e[3] as u64, e[5] as u64)
-        };
+    pub fn admits(&self, e: &Entry) -> bool {
         let ours = |x: u8, y: u8| self.tiles.contains(&(x, y));
-        let tiles = match e[0] {
-            op::WRITE_L1 | op::READ_L1 | op::CREDIT => u8::try_from(e[1])
-                .ok()
-                .zip(u8::try_from(e[2]).ok())
-                .is_some_and(|(x, y)| ours(x, y)),
-            op::WRITE_L1_MCAST => {
-                let [x0, y0, x1, y1] = e[1].to_le_bytes();
-                x0 <= x1 && y0 <= y1 && (y0..=y1).all(|y| (x0..=x1).all(|x| ours(x, y)))
-            }
-            _ => false,
-        };
+        let window = |at, len| within(&self.window, at, len);
         // The op-level credit words are no op's L1 (`tt_isa::dm::CREDITS`): a credit to one of a
         // session tile's is admitted whatever the window, as is a multicast of one word's 16
         // bytes into them (a sender's ready count, `crate::tile_op::multicast`).
-        let in_credits = to >= tt_isa::dm::CREDITS && to + len <= tt_isa::dm::CREDITS_END;
-        let credits = in_credits
-            && (e[0] == op::CREDIT || (e[0] == op::WRITE_L1_MCAST && len == 16 && to % 16 == 0));
-        let inside = |w: &std::ops::Range<u64>| to >= w.start && to + len <= w.end;
-        let read = e[0] == op::READ_L1 && inside(&self.reads);
-        tiles && (credits || read || inside(&self.window))
+        match *e {
+            Entry::L1Write { x, y, to, len, .. } => ours(x, y) && window(to, len),
+            Entry::L1Read {
+                x, y, from, len, ..
+            } => ours(x, y) && (within(&self.reads, from, len) || window(from, len)),
+            Entry::Credit { x, y, addr, .. } => {
+                ours(x, y) && (within(&CREDIT_WORDS, addr, 4) || window(addr, 4))
+            }
+            Entry::L1Multicast {
+                start: (x0, y0),
+                end: (x1, y1),
+                to,
+                len,
+                ..
+            } => {
+                let credit = len == 16 && to % 16 == 0 && within(&CREDIT_WORDS, to, len);
+                let whole = x0 <= x1 && y0 <= y1;
+                whole
+                    && (y0..=y1).all(|y| (x0..=x1).all(|x| ours(x, y)))
+                    && (credit || window(to, len))
+            }
+            _ => false,
+        }
     }
+}
+
+/// The tile's op-level credit words.
+const CREDIT_WORDS: std::ops::Range<u64> = dm::CREDITS..dm::CREDITS_END;
+
+/// Whether the `len` bytes at L1 address `at` lie in `range`.
+fn within(range: &std::ops::Range<u64>, at: u32, len: u32) -> bool {
+    let at = u64::from(at);
+    at >= range.start && at + u64::from(len) <= range.end
 }
 
 /// A shared packet's ownership rules, beyond what each entry's decode checks:
@@ -313,9 +320,9 @@ impl L1Writes {
 /// section.
 pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), MoverError> {
     let header = entries.first().ok_or(MoverError::LENGTH)?;
-    let capacity = header[3];
-    let readers = header[1] as usize;
-    if entries.len() != 1 + readers + header[2] as usize {
+    let header = words::Pair::of(header).ok_or(MoverError::OP)?;
+    let (capacity, readers) = (header.capacity, header.reader as usize);
+    if entries.len() != 1 + readers + header.writer as usize {
         return Err(MoverError::LENGTH);
     }
     let endpoint = |writer: bool| {
@@ -377,72 +384,90 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), MoverError> {
 #[cfg(test)]
 mod l1_writes {
     use super::L1Writes;
-    use tt_isa::dm::op;
+    use tt_isa::dm::{words, Entry};
 
     /// A read window admits reads only: a holder's slots may be copied from, never written,
     /// and a read outside both windows, or of a tile not the session's, is refused.
     #[test]
     fn the_read_window_admits_reads_and_no_writes() {
+        let admits = |w: &L1Writes, e| w.admits(&Entry::decode(0, e).unwrap());
         let w = L1Writes {
             tiles: vec![(1, 2)],
             window: 0x9_0000..0xA_0000,
             reads: 0x2_0000..0x8_0000,
         };
-        let read = |x, from, len| [op::READ_L1, x, 2, from, 0x3_0000, len, 0, 0];
-        let write = |to, len| [op::WRITE_L1, 1, 2, to, 0x3_0000, len, 0, 0];
+        let read = |x, from, len| {
+            words::L1Read {
+                x,
+                y: 2,
+                from,
+                to: 0x3_0000,
+                len,
+            }
+            .encode()
+        };
+        let write = |to, len| {
+            words::L1Write {
+                x: 1,
+                y: 2,
+                to,
+                from: 0x3_0000,
+                len,
+            }
+            .encode()
+        };
         assert!(
-            w.admits(read(1, 0x2_0000, 0x1000)),
+            admits(&w, read(1, 0x2_0000, 0x1000)),
             "a read in the read window"
         );
         assert!(
-            w.admits(read(1, 0x9_0000, 0x1000)),
+            admits(&w, read(1, 0x9_0000, 0x1000)),
             "a read in the write window"
         );
         assert!(
-            !w.admits(read(1, 0x7_F000, 0x2000)),
+            !admits(&w, read(1, 0x7_F000, 0x2000)),
             "a read past the read window"
         );
         assert!(
-            !w.admits(read(1, 0x8_0000, 0x1000)),
+            !admits(&w, read(1, 0x8_0000, 0x1000)),
             "a read between the windows"
         );
         assert!(
-            !w.admits(read(3, 0x2_0000, 0x1000)),
+            !admits(&w, read(3, 0x2_0000, 0x1000)),
             "a read of a tile not ours"
         );
         assert!(
-            !w.admits(write(0x2_0000, 0x1000)),
+            !admits(&w, write(0x2_0000, 0x1000)),
             "a write in the read window"
         );
         assert!(
-            w.admits(write(0x9_0000, 0x1000)),
+            admits(&w, write(0x9_0000, 0x1000)),
             "a write in the write window"
         );
         let none = L1Writes { reads: 0..0, ..w };
-        assert!(!none.admits(read(1, 0x2_0000, 0x1000)), "no read window");
+        assert!(!admits(&none, read(1, 0x2_0000, 0x1000)), "no read window");
     }
 }
 
 #[cfg(test)]
 mod program_restore {
     use super::{check_program_restore, DmError};
-    use tt_isa::dm::{self, op, Mover};
+    use tt_isa::dm::{self, op, words, Mover};
     use tt_isa::l1::{DATA, PROGRAM_CACHE};
 
     const USABLE: u32 = 0xff;
 
     fn read(l1: u64, len: u32) -> [u32; 8] {
         // GDDR offset with the L1 address's 64-byte residue, as the session stores it.
-        [
-            op::READ,
-            0,
-            0,
-            0x10_0000 + (l1 % 64) as u32,
-            l1 as u32,
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: 0,
+            port: 0,
+            offset: 0x10_0000 + (l1 % 64) as u32,
+            l1: l1 as u32,
             len,
-            0,
-            0,
-        ]
+        }
+        .encode()
     }
 
     fn code(r: Result<(), DmError>) -> u32 {

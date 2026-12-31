@@ -34,12 +34,14 @@ const IMAGES: &[&str] = &["dm_b", "dm_nc", "role_t0", "role_t1", "role_t2"];
 /// cold paths the C1 placement lesson keeps out of it. Matched against the
 /// demangled name's last path segment.
 const HOT: &[&str] = &[
-    "run_entries",
+    "run_entries_based",
     "exec",
+    "read_l1",
     "record_entry",
     "issue",
     "run",
     "issue_dram_on",
+    "write_read",
     "issue_on",
     "issue_write",
     "issue_l1_write",

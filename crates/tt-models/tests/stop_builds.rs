@@ -111,7 +111,7 @@ fn held(source: Arc<dyn RowSource>, device: &FlexDevice) -> Tensor<Flex, 2> {
 fn a_sharded_load_ends_at_the_layer_it_is_stopped_in() {
     let _switch = SWITCH.lock().unwrap_or_else(PoisonError::into_inner);
     let storage = Storage {
-        matrix: &|source, _, device| held(source, device),
+        matrix: &|source, _, device| Ok(held(source, device)),
         table: &held,
         operand: DType::F32,
         parts: None,

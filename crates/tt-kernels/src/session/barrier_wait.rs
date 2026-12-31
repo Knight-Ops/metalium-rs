@@ -1,6 +1,7 @@
 //! Barriers between ops: the sync that ends a batch, the arrivals each barrier counts, and the leader's release.
 
 use tt_device::{Device, Transport};
+use tt_isa::dm::words;
 use tt_isa::noc::grid::Tensix;
 use tt_isa::noc::{Noc0, NocCoord};
 
@@ -75,20 +76,13 @@ pub(super) fn release_rects(grid: &Tensix, tiles: &[(u8, u8)]) -> Option<Vec<(u3
         .collect()
 }
 
-/// A captured stream's top-level `BARRIER` entries: `[arrivals, wait-only, the barriers both
-/// stand for]` (`dm::op::BARRIER` words 4 and 5).
+/// A captured stream's top-level barriers: `[arrivals, wait-only, the barriers both stand for]`.
 pub(super) fn barrier_entries(stream: &[[u32; 8]]) -> [u32; 3] {
     let mut out = [0u32; 3];
     for record in records(stream) {
-        let e = record[0];
-        if e[0] == tt_isa::dm::op::BARRIER {
-            let wait = e[4] == 1;
-            out[wait as usize] += 1;
-            out[2] += if wait {
-                e[tt_isa::dm::BARRIER_STANDS_FOR]
-            } else {
-                1
-            };
+        if let Some(b) = words::Barrier::of(&record[0]) {
+            out[usize::from(!b.arrives())] += 1;
+            out[2] += if b.arrives() { 1 } else { b.stands_for };
         }
     }
     out
@@ -112,11 +106,11 @@ pub(super) fn unit_barriers(
     let mut i = 0;
     while i < uc.stream.len() {
         let e = uc.stream[i];
-        if e[0] == tt_isa::dm::op::BARRIER {
-            out.push(if e[4] == 1 {
+        if let Some(b) = words::Barrier::of(&e) {
+            out.push(if !b.arrives() {
                 crate::profile_mode::UnitBarrier {
                     arrival_of: None,
-                    counts: e[tt_isa::dm::BARRIER_STANDS_FOR],
+                    counts: b.stands_for,
                 }
             } else {
                 let at = owners.partition_point(|(r, _)| r.start <= i);
@@ -223,19 +217,17 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// A wait-only `BARRIER` for `target` (`dm::op::BARRIER` word 4 = 1).
-    pub(super) fn barrier_wait(&self, target: u32) -> [u32; 8] {
+    /// A wait for the barrier `target`, without an arrival.
+    pub(super) fn barrier_wait(&self, target: u32) -> words::Barrier {
         let c = self.units[0].tile;
-        [
-            tt_isa::dm::op::BARRIER,
+        words::Barrier {
             target,
-            c.x() as u32,
-            c.y() as u32,
-            1,
-            0,
-            self.releasing() as u32,
-            0,
-        ]
+            x: c.x() as u32,
+            y: c.y() as u32,
+            wait_only: 1,
+            stands_for: 0,
+            release: self.releasing() as u32,
+        }
     }
 
     /// Each unit's `dm::BARRIER_RELEASE` (the last target unit 0 released to it) and the
@@ -425,7 +417,7 @@ impl<T: Transport> Session<T> {
         // Inside a capture this is the capture's own run catching up: the trace's
         // stream holds its own wait (`enqueue_work_inner`).
         self.ensure_unit(u)?;
-        let entry = self.barrier_wait(target);
+        let entry = self.barrier_wait(target).encode();
         let Session { dev, units, .. } = self;
         let unit = &mut units[u];
         unit.queue(dev, &[entry], "barrier catch-up", false)?;

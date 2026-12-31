@@ -414,7 +414,17 @@ mod tests {
                 .to_vec();
         let own: Vec<[u32; 8]> = programs
             .iter()
-            .map(|(at, words, _)| [1, 0, 0, 64, *at as u32, 4 * words.len() as u32, 0, 0])
+            .map(|(at, words, _)| {
+                tt_isa::dm::words::Move {
+                    op: tt_isa::dm::words::MoveOp::Read,
+                    channel: 0,
+                    port: 0,
+                    offset: 64,
+                    l1: *at as u32,
+                    len: 4 * words.len() as u32,
+                }
+                .encode()
+            })
             .collect();
         let listed = put_back(3, &[own[1], own[2]], &own, &programs);
         let of = |hash, bytes| Reload {

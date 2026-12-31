@@ -48,6 +48,18 @@ use bitflags::bitflags;
 /// [`expand`] has no L1, reads every index as `0` and so checks the record's
 /// geometry (alignment, range) and nothing about the indices.
 pub const SELECT_ROWS: u32 = 0x18;
+words! {
+    /// A [`SELECT_ROWS`]' header.
+    pub struct SelectRows: SELECT_ROWS {
+        1 => idx_at: u32,
+        2 => count: u32,
+        3 => bound: u32,
+        4 => j0: u32,
+        5 => cols: u32,
+        6 => stage_at: u32,
+        7 => word: SelectRowsWord,
+    }
+}
 
 bitflags! {
     /// The flags among a [`SelectRowsWord`]'s fields.
@@ -137,6 +149,16 @@ impl SelectRowsWord {
             == SelectRowsFlags::DENSE.bits()
     }
 
+    /// The indices whose rows lie in one tile row of the table: 32 in face order, or as many as a slot
+    /// holds dense. (An index of a [`Self::with_block`] is counted as its rows are.)
+    pub const fn indices_a_tile_row(self) -> u32 {
+        if self.is_dense() {
+            1
+        } else {
+            32
+        }
+    }
+
     /// 1 for a table of BF16 slots, 0 for one of 32-bit datums: how far a length of 32-bit datums is
     /// shifted down.
     #[inline(always)]
@@ -179,19 +201,6 @@ impl SelectRowsWord {
             _ => (1 << Self::ASIDE_SHIFT) - 1,
         };
         block > 4 || (!dense && self.0 & low != half)
-    }
-}
-
-/// The indices whose rows lie in one tile row of the tensor of an indexed record (`head`
-/// [`SELECT_ROWS`] or [`SCATTER_ROWS`]) whose word 7 is `word`: 32 rows in face order, or as many as a
-/// slot holds dense. (An index of a [`SelectRowsWord::with_block`] is counted as its rows are.)
-pub const fn indices_a_tile_row(head: u32, word: u32) -> u32 {
-    if head == SELECT_ROWS && SelectRowsWord(word).is_dense() {
-        1
-    } else if head == SCATTER_ROWS && ScatterRowsWord(word).is_dense() {
-        1 << (word >> ScatterRowsWord::DENSE_SHIFT)
-    } else {
-        32
     }
 }
 
@@ -239,6 +248,18 @@ pub const fn indices_a_tile_row(head: u32, word: u32) -> u32 {
 /// write's L1 range is checked as any write's is. The host's [`expand`] reads
 /// every index as `0`, so it checks the geometry only.
 pub const SCATTER_ROWS: u32 = 0x1A;
+words! {
+    /// A [`SCATTER_ROWS`]' header.
+    pub struct ScatterRows: SCATTER_ROWS {
+        1 => idx_at: u32,
+        2 => count: u32,
+        3 => bound: u32,
+        4 => j0: u32,
+        5 => cols: u32,
+        6 => stage_at: u32,
+        7 => word: ScatterRowsWord,
+    }
+}
 
 bitflags! {
     /// The flags among a [`ScatterRowsWord`]'s fields.
@@ -306,6 +327,16 @@ impl ScatterRowsWord {
 
     pub(super) const fn is_dense(self) -> bool {
         self.0 & ScatterRowsFlags::DENSE.bits() != 0
+    }
+
+    /// The indices whose rows lie in one tile row of the tensor: 32 in face order, or as many as a slot
+    /// holds dense.
+    pub const fn indices_a_tile_row(self) -> u32 {
+        if self.is_dense() {
+            1 << (self.0 >> Self::DENSE_SHIFT)
+        } else {
+            32
+        }
     }
 
     /// Whether the indices are a column ([`ScatterRowsFlags::COLUMN`]).
@@ -399,10 +430,32 @@ pub(super) fn select_bf16_rows(
                     let from = off + face_row(v % 32, h);
                     let (got, to, aside) = at(from, r, j, h);
                     if !copies {
-                        emit([op::READ, ch, port, from, got, 32, 0, 0])?;
+                        emit(
+                            Move {
+                                op: MoveOp::Read,
+                                channel: ch,
+                                port,
+                                offset: from,
+                                l1: got,
+                                len: 32,
+                            }
+                            .encode(),
+                        )?;
                         port = if port + 1 == PORTS { 0 } else { port + 1 };
                     } else if aside {
-                        emit([super::op::COPY_HALFWORDS, got, to, 16, 2, 2, 0, 0])?;
+                        emit(
+                            L1Copy {
+                                op: CopyOp::Halfwords,
+                                src: got,
+                                dst: to,
+                                count: 16,
+                                src_stride: 2,
+                                dst_stride: 2,
+                                reps: 0,
+                                steps: RepSteps::NONE,
+                            }
+                            .encode(),
+                        )?;
                     }
                 }
             }

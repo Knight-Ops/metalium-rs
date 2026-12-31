@@ -32,7 +32,8 @@ use crate::parallel::ShardSpec;
 use crate::rope::Rope;
 
 /// A shard's storage of the matrices named, side by side, of the input rows given.
-type Matrices<'a, B> = &'a dyn Fn(&[(&str, Range<usize>)], Range<usize>) -> Tensor<B, 2>;
+type Matrices<'a, B> =
+    &'a dyn Fn(&[(&str, Range<usize>)], Range<usize>) -> Result<Tensor<B, 2>, LoadError>;
 
 /// The two-tap filters around a sublayer.
 #[derive(Clone, Debug)]
@@ -203,7 +204,7 @@ impl<B: Backend> Conv<B> {
         weights: &dyn Weights,
         matrix: Matrices<'_, B>,
         device: &B::Device,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let h = cfg.hidden;
         let base = weights.vector(&format!("{name}.base_kernel"));
         let rows = match burn_tt::grouped_filter_on::<B>(device, h, cfg.block) {
@@ -216,11 +217,11 @@ impl<B: Backend> Conv<B> {
             Tensor::from_data(row, (device, DType::F32))
         };
         let projection = format!("{name}.kernel_projection");
-        Self {
+        Ok(Self {
             fixed: [0, 1].map(|side| [0, 1].map(|tap| fixed(side, tap))),
-            projection: matrix(&[(&projection, 0..4 * (h / cfg.conv_group))], 0..h),
+            projection: matrix(&[(&projection, 0..4 * (h / cfg.conv_group))], 0..h)?,
             group: cfg.conv_group,
-        }
+        })
     }
 
     /// The filters around a sublayer whose normed stream is `x` (`[1, m, hidden]`), the block's rows.
@@ -307,7 +308,10 @@ impl<B: Backend> DraftShard<B> {
     ) -> Result<Self, LoadError> {
         let (h, d) = (cfg.hidden, cfg.head_dim);
         let matrix = |parts: &[(&str, Range<usize>)], inputs: Range<usize>| {
-            (storage.matrix)(weights.joined(parts, inputs), None, device)
+            let what = parts.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            (storage.matrix)(weights.joined(parts, inputs), None, device).map_err(
+                LoadError::device(format!("the draft's {}", what.join(" + "))),
+            )
         };
         let norm = |name: &str| ScaledNorm::new(weights.vector(name), cfg.eps, device);
         // The scores' `1 / sqrt(d)` lies in the queries' gains: attention then scales by 1, as the
@@ -324,28 +328,28 @@ impl<B: Backend> DraftShard<B> {
             let conv = |name: &str| Conv::new(&at(name), cfg, weights, &matrix, device);
             Ok(DraftLayer {
                 input_norm: norm(&at("input_layernorm")),
-                attention_conv: conv("attention_conv"),
-                q: matrix(&[(&at("self_attn.q_proj"), q.clone())], 0..h),
+                attention_conv: conv("attention_conv")?,
+                q: matrix(&[(&at("self_attn.q_proj"), q.clone())], 0..h)?,
                 kv: matrix(
                     &[
                         (&at("self_attn.k_proj"), kv.clone()),
                         (&at("self_attn.v_proj"), kv.clone()),
                     ],
                     0..h,
-                ),
-                o: matrix(&[(&at("self_attn.o_proj"), 0..h)], q.clone()),
+                )?,
+                o: matrix(&[(&at("self_attn.o_proj"), 0..h)], q.clone())?,
                 q_norm: ScaledNorm::new(scaled(&at("self_attn.q_norm")), cfg.eps, device),
                 k_norm: norm(&at("self_attn.k_norm")),
                 mlp_norm: norm(&at("post_attention_layernorm")),
-                mlp_conv: conv("mlp_conv"),
+                mlp_conv: conv("mlp_conv")?,
                 gate_up: matrix(
                     &[
                         (&at("mlp.gate_proj"), ff.clone()),
                         (&at("mlp.up_proj"), ff.clone()),
                     ],
                     0..h,
-                ),
-                down: matrix(&[(&at("mlp.down_proj"), 0..h)], ff.clone()),
+                )?,
+                down: matrix(&[(&at("mlp.down_proj"), 0..h)], ff.clone())?,
             })
         });
         let groups = h / cfg.conv_group;
@@ -359,15 +363,16 @@ impl<B: Backend> DraftShard<B> {
             )
         };
         Ok(Self {
-            fc: matrix(&[("fc", shard.share(h))], 0..cfg.taps.len() * h),
+            fc: matrix(&[("fc", shard.share(h))], 0..cfg.taps.len() * h)?,
             context_norm: norm("hidden_norm"),
             layers: layers.collect::<Result<_, LoadError>>()?,
             norm: norm("norm"),
-            spread: (storage.matrix)(Arc::new(spread), None, device),
+            spread: (storage.matrix)(Arc::new(spread), None, device)
+                .map_err(LoadError::device("the draft's filter spread"))?,
             selector: matrix(
                 &[("candidate_selector.hidden_projection", 0..cfg.rank)],
                 0..h,
-            ),
+            )?,
             starts: {
                 let first = shard.share(cfg.vocab).start as f32;
                 let row = [0.0, first].map(|x| vec![x; cfg.candidates]).concat();
@@ -816,7 +821,7 @@ mod tests {
         for shards in [1, 2] {
             let plain = sharded(&target, shards);
             let storage = Storage {
-                matrix: &|s, _, d| super::super::f32s::<Flex>(&*s, d),
+                matrix: &|s, _, d| Ok(super::super::f32s::<Flex>(&*s, d)),
                 table: &|s, d| super::super::f32s::<Flex>(&*s, d),
                 operand: DType::F32,
                 parts: None,

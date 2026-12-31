@@ -492,10 +492,7 @@ fn released_sources_feed_existing_matmul_and_pooling_sequences() {
                     nb,
                     out: if pool { 5 } else { 4 },
                 }));
-                p.unpack.push(
-                    backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY)
-                        .unwrap(),
-                );
+                p.unpack.push(backend::wait_for_config(Before::EVERYTHING));
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcA, 0, na - 1));
                 p.unpack.push(d::set_adc_x(d::Unpacker::SrcB, 0, nb - 1));
                 let (i, banks) = p.banks.unpack_a(UNPACK);
@@ -620,9 +617,7 @@ fn unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held() {
             cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
             let mut up = d::src_thread_config();
             up.extend(d::config_program(&cfg));
-            up.push(
-                backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap(),
-            );
+            up.push(backend::wait_for_config(Before::EVERYTHING));
             up.push(d::set_adc_x(u, 0, 511));
             up.push(d::unpack_src_instruction(u, true));
             up.push(if u == d::Unpacker::SrcA {

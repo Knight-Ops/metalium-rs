@@ -23,6 +23,7 @@
 //! The arithmetic is `tt_isa::numerics::fma_bh`, itself held bit for bit to
 //! the specification's `VectorUnitMAD.md` (`fma_oracle`).
 
+use tt_isa::isa::generated::defs;
 use tt_isa::isa::Instruction;
 
 mod config;
@@ -95,16 +96,38 @@ impl Site {
         InterpError::Undefined { at: self.at, what }
     }
 
-    /// Refuse `VD >= 12`, which writes the instruction into an `SFPLOADMACRO` template while
-    /// `LaneConfig.DISABLE_BACKDOOR_LOAD` is clear, as it is here.
-    fn no_template_load(self, vd: u32) -> Result<(), InterpError> {
-        if vd >= 12 {
-            return Err(self.unmodelled(format!(
+    /// `Mod1` as it is, or the refusal of one with a bit outside `defined`: the page reserves those
+    /// (`NonContractualBehavior`), and says only what silicon happens to do with them now.
+    fn modifier(self, mod1: u32, defined: u32) -> Result<u32, InterpError> {
+        if mod1 & !defined != 0 {
+            return Err(self.reserved(mod1));
+        }
+        Ok(mod1)
+    }
+
+    fn reserved(self, mod1: u32) -> InterpError {
+        self.unmodelled(format!(
+            "{} with reserved Mod1 {mod1} (NonContractualBehavior)",
+            self.mnemonic
+        ))
+    }
+
+    /// Refuse an `ins` with `VD >= 12`. While `LaneConfig.DISABLE_BACKDOOR_LOAD` is clear, as it
+    /// is here, a device runs no such instruction but writes its word to
+    /// `LoadMacroConfig.InstructionTemplate[VD - 12]` (`SFPCONFIG.md`, `LaneConfig`), which this
+    /// model does not hold. `SFPCONFIG`, whose `VD` names what it configures, is the exception;
+    /// `SFPLOADMACRO`, the other, has no `VD` of four bits.
+    fn no_template_load(self, ins: Instruction) -> Result<(), InterpError> {
+        if core::ptr::eq(ins.def(), &defs::SFPCONFIG) {
+            return Ok(());
+        }
+        match ins.operand("VD") {
+            Some(vd @ 12..) => Err(self.unmodelled(format!(
                 "{} with VD {vd} (a backdoor template load)",
                 self.mnemonic
-            )));
+            ))),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -171,7 +194,9 @@ impl Vector {
     }
 
     /// Write lane-wise where enabled (`LaneEnabled`), and only to registers an
-    /// instruction can write (`VD < 8`; the rest are dropped, as on the device).
+    /// instruction can write. The pages write `LReg[VD]` only `if (VD < 8)` (or 16,
+    /// which only `SFPLOADMACRO` can name), so a write to `LReg[8..12]` is dropped
+    /// here as there; [`Site::no_template_load`] has refused a higher `VD`.
     fn write(&mut self, vd: u32, v: [u32; 32], all_lanes: bool) {
         if vd >= 8 {
             return;
@@ -274,7 +299,7 @@ impl Vector {
 mod tests {
     use super::super::{Cond, Format, LoopPolicy, Program};
     use super::*;
-    use tt_isa::isa::generated::encode;
+    use tt_isa::isa::generated::{encode, ALL};
     use tt_isa::sfpu::LReg;
 
     fn tiles() -> (Vec<u32>, Vec<u32>) {
@@ -380,6 +405,93 @@ mod tests {
         let store = encode::wormhole::sfpstore(0, 3, 1, 0).unwrap();
         let e = Vector::new().run(&[store]).unwrap_err();
         assert!(e.to_string().contains("SFPSTORE in Wormhole"), "{e}");
+    }
+
+    /// Every instruction with a `VD` but `SFPCONFIG`, at every `VD` that makes it a write to a
+    /// macro's template: refused, whichever test its own page has.
+    #[test]
+    fn an_instruction_that_loads_a_template_is_refused() {
+        let mut refused = 0;
+        for def in ALL.iter().filter(|def| {
+            def.provenance().is_documented_for_blackhole()
+                && !core::ptr::eq(**def, &defs::SFPCONFIG)
+        }) {
+            let Some(field) = def.field("VD") else {
+                continue;
+            };
+            for vd in 12..16 {
+                let ins = Instruction::new(def.skeleton() | field.place(vd), def);
+                let e = Vector::new().run(&[ins]).unwrap_err();
+                assert!(e.to_string().contains("template load"), "{e}");
+            }
+            refused += 1;
+        }
+        assert!(refused > 30, "only {refused} instructions have a VD");
+    }
+
+    /// A `Mod1` with a bit its page reserves is refused, one without is not.
+    #[test]
+    fn a_reserved_modifier_is_refused() {
+        for (def, defined) in [
+            (&defs::SFPMOV, 0b0011),
+            (&defs::SFPMULI, 0b0010),
+            (&defs::SFPADDI, 0b0010),
+            (&defs::SFPABS, 0b0001),
+            (&defs::SFPSETSGN, 0b0001),
+            (&defs::SFPEXEXP, 0b1011),
+            (&defs::SFPSETEXP, 0b0011),
+            (&defs::SFPDIVP2, 0b0001),
+            (&defs::SFPEXMAN, 0b0001),
+            (&defs::SFPSETMAN, 0b0001),
+            (&defs::SFPMUL24, 0b0001),
+            (&defs::SFPAND, 0b0001),
+            (&defs::SFPOR, 0b0001),
+            (&defs::SFPLZ, 0b1110),
+            (&defs::SFPENCC, 0b1011),
+        ] {
+            let field = def.field("Mod1").unwrap();
+            for bit in (0..4).map(|k| 1 << k) {
+                let ins = Instruction::new(def.skeleton() | field.place(bit), def);
+                let ran = Vector::new().run(&[ins]);
+                assert_eq!(ran.is_ok(), defined & bit != 0, "{ins:?}: {ran:?}");
+            }
+        }
+        for mod1 in 0..16 {
+            let ran = Vector::new().run(&[encode::sfparecip(0, 0, 0, mod1).unwrap()]);
+            assert_eq!(ran.is_ok(), mod1 <= 2, "SFPARECIP with Mod1 {mod1}");
+        }
+    }
+
+    /// `LReg[8..12]` are constants: the pages drop a write to them, which is not an error.
+    #[test]
+    fn a_write_to_a_constant_register_is_dropped() {
+        let mut v = Vector::new();
+        v.lreg[1] = Some([7; 32]);
+        let before = v.lreg;
+        for vd in 8..12 {
+            v.run(&[encode::sfpmov(1, vd, 0).unwrap()]).unwrap();
+        }
+        assert_eq!(v.lreg, before);
+    }
+
+    /// A rounding to a narrower float reads neither `Imm5` nor `UseImm5`, and its page promises
+    /// nothing where one is set: refused, by whichever drawing of the word.
+    #[test]
+    fn a_float_rounding_with_a_shift_is_refused() {
+        let round = encode::SfpstochrnDi::ZERO.vc(1).vd(2);
+        for mod1 in [0, 1] {
+            let plain = round.mod1(mod1).encode().unwrap();
+            Vector::new().run(&[plain]).unwrap();
+            for shifted in [round.mod1(mod1).imm5(1), round.mod1(mod1).use_imm5(1)] {
+                let ins = shifted.encode().unwrap();
+                for def in [&defs::SFPSTOCHRND, &defs::SFPSTOCHRNDi] {
+                    let e = Vector::new()
+                        .run(&[Instruction::new(ins.word(), def)])
+                        .unwrap_err();
+                    assert!(e.to_string().contains("UseImm5"), "{e}");
+                }
+            }
+        }
     }
 
     /// `SFPSHFT` shifts right by a negative amount, in a register or in its signed immediate; the

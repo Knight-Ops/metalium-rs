@@ -412,8 +412,17 @@ mod tests {
     /// issued (less a fetch stamped inside them) and their landing, each in its part.
     #[test]
     fn a_batchs_credits_split_the_remainder() {
-        use tt_isa::dm::{entry_detail, op, trace_mode as m};
-        let cb = |a: Action| entry_detail(&[op::CB, Stream::Input.word(), a.word(), 0, 0, 0, 0, 0]);
+        use tt_isa::dm::{entry_detail, op, trace_mode as m, words};
+        let cb = |action| {
+            entry_detail(
+                &words::Buffer {
+                    stream: Stream::Input,
+                    action,
+                    capacity: 0,
+                }
+                .encode(),
+            )
+        };
         let mut v = vec![super::super::tests::e(ev::LIST_BEGIN, 1, 0)];
         for (what, a, b) in [
             (op::LAUNCH, 0, 5),

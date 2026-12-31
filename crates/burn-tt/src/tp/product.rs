@@ -13,9 +13,9 @@ use super::probes::{HALVES_SWAPPED, K_HALF_OFF, ONE_TILE_OFF, WHOLE};
 use super::run::{experts_refused, local_refused, row_parts_refused};
 use super::{HalvesSum, Placed, Ranges, RowParts, TpEngine, TRANSPOSED_SPLIT_MIN};
 use crate::error::TtError;
-use crate::profile::intern;
 use crate::server::engine::BufferOps;
 use crate::server::{BufferId, MatmulArg};
+use tt_kernels::trace::op_name;
 
 /// A product with a row-parallel weight ([`TpEngine::row_product`]): `[m, k] @ [k, n]`.
 struct RowProduct {
@@ -108,7 +108,7 @@ where
         let (route, budget) = (self.route, self.budget);
         let [m, k, n] = p.dims;
         let np = n.div_ceil(32) * 32;
-        let made = intern(format!("row-parallel product {m}x{k}x{n}'s partials"));
+        let made = op_name(&format!("row-parallel product {m}x{k}x{n}'s partials"));
         let (id, whole) = self.destination(m, 2 * np, Elem::F32)?;
         let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
             for c in 0..2 {
@@ -143,7 +143,9 @@ where
     fn row_product_dense(&mut self, p: &RowProduct) -> Result<(BufferId, [usize; 2]), TtError> {
         let (route, budget) = (self.route, self.budget);
         let [m, k, n] = p.dims;
-        let made = intern(format!("row-parallel product {m}x{k}x{n}'s dense partials"));
+        let made = op_name(&format!(
+            "row-parallel product {m}x{k}x{n}'s dense partials"
+        ));
         // The product, then its rows packed by the units that wrote them (in a trace no barrier
         // between, so the product in effect writes them dense).
         let halves = self.cross_dense([m, n], made, |e, c, own, sent| {
@@ -380,7 +382,7 @@ where
             None => return Err(TtError::Device(format!("no device buffer {b}"))),
         }
         let k = if ta { ta0.rows } else { ta0.cols };
-        let made = intern(format!("product {m}x{k}x{n}"));
+        let made = op_name(&format!("product {m}x{k}x{n}"));
         let (id, whole) = self.destination(m, n, out)?;
         let result = (|| -> Result<(), TtError> {
             for c in 0..2 {

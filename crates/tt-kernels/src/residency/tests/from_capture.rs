@@ -2,7 +2,7 @@
 
 use super::*;
 
-use tt_isa::dm::op;
+use tt_isa::dm::words;
 
 use super::super::index::TimedIndex;
 use super::super::repeats::period_hashed;
@@ -11,8 +11,18 @@ use crate::trace::UnitCapture;
 /// A move's kind: a gather's operand by where it lands, a run's by its flags, an index's rows.
 #[test]
 fn a_moves_kind_is_told_by_its_record() {
-    use tt_isa::dm::{op, record};
-    let read = |to: u32| [op::READ, 0, 0, 0, to, 64, 0, 0];
+    use tt_isa::dm::record;
+    let read = |to: u32| {
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: 0,
+            port: 0,
+            offset: 0,
+            l1: to,
+            len: 64,
+        }
+        .encode()
+    };
     // `A` lands at 0x1000 and up, `B` at 0x8000 and up; and the other way round.
     let mut gather = [0u32; 8];
     gather[0] = record::GATHER;
@@ -39,7 +49,18 @@ fn a_moves_kind_is_told_by_its_record() {
     assert_eq!(Kinds::of(Some(rows), read(0)), Kinds::ROWS);
     assert_eq!(Kinds::of(None, read(0)), Kinds::PLAIN);
     assert_eq!(
-        Kinds::of(None, [op::READ_TRANSPOSED, 0, 0, 0, 0, 64, 0, 0]),
+        Kinds::of(
+            None,
+            words::Move {
+                op: words::MoveOp::ReadTransposed,
+                channel: 0,
+                port: 0,
+                offset: 0,
+                l1: 0,
+                len: 64
+            }
+            .encode()
+        ),
         Kinds::TRANSPOSED
     );
 }
@@ -461,9 +482,29 @@ fn parallel_from_capture_matches_sequential_with_reuse_and_by_owner() {
     let (c3, o3) = addr(&t3);
     assert_eq!((c0, o0), (c2, o2), "t2 reuses t0's slots");
 
-    let read = |c: u32, o: u32| [op::READ, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
-    let write = |c: u32, o: u32| [op::WRITE, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
-    let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+    let read = |c: u32, o: u32| {
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: c,
+            port: 0,
+            offset: o,
+            l1: 0x4_0000,
+            len: SLOT as u32,
+        }
+        .encode()
+    };
+    let write = |c: u32, o: u32| {
+        words::Move {
+            op: words::MoveOp::Write,
+            channel: c,
+            port: 0,
+            offset: o,
+            l1: 0x4_0000,
+            len: SLOT as u32,
+        }
+        .encode()
+    };
+    let wait = words::Wait::MOVES.encode();
 
     // Unit 0: op 0 writes t0 (and holds op 2's moved-ahead read of ext inside its range),
     // op 1 reads t0 + writes t1 via PAIR_CALL, op 2 reads t1 + writes t2 (after reuse),
@@ -473,7 +514,16 @@ fn parallel_from_capture_matches_sequential_with_reuse_and_by_owner() {
             write(c0, o0),
             read(ec, eo), // op 2's ahead range sitting inside op 0's entries
             wait,
-            [op::PAIR_CALL, 0, 0, 0, 0, 0, 0, 0],
+            words::PairCall {
+                read_channel: 0,
+                read_offset: 0,
+                read_count: 0,
+                write_channel: 0,
+                write_offset: 0,
+                write_count: 0,
+                capacity: 0,
+            }
+            .encode(),
             read(c1, o1),
             write(c2, o2),
             read(c2, o2),
@@ -563,9 +613,36 @@ fn lean_verify_matches_full_graph_with_reuse_and_dropped() {
     let (c2, o2) = addr(&t2);
     assert_eq!((c0, o0), (c2, o2), "t2 reuses t0's slots");
 
-    let read = |c: u32, o: u32| [op::READ, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
-    let write = |c: u32, o: u32| [op::WRITE, c, 0, o, 0x4_0000, SLOT as u32, 0, 0];
-    let l1_op = [op::WRITE_L1, 1, 2, 0x4_0000, 0x4_0000, SLOT as u32, 0, 0];
+    let read = |c: u32, o: u32| {
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: c,
+            port: 0,
+            offset: o,
+            l1: 0x4_0000,
+            len: SLOT as u32,
+        }
+        .encode()
+    };
+    let write = |c: u32, o: u32| {
+        words::Move {
+            op: words::MoveOp::Write,
+            channel: c,
+            port: 0,
+            offset: o,
+            l1: 0x4_0000,
+            len: SLOT as u32,
+        }
+        .encode()
+    };
+    let l1_op = words::L1Write {
+        x: 1,
+        y: 2,
+        to: 0x4_0000,
+        from: 0x4_0000,
+        len: SLOT as u32,
+    }
+    .encode();
 
     // Plan pass: op 0 writes t0 and t1; op 1 reads t0; op 2 writes t2 (output); op 3 reads t2.
     let plan_cap = make_test_capture(
@@ -688,7 +765,16 @@ fn lean_verify_matches_full_graph_with_reuse_and_dropped() {
         vec![UnitCapture {
             stream: vec![
                 write(c1, o1),
-                [op::PAIR_CALL, 0, 0, 0, 0, 0, 0, 0],
+                words::PairCall {
+                    read_channel: 0,
+                    read_offset: 0,
+                    read_count: 0,
+                    write_channel: 0,
+                    write_offset: 0,
+                    write_count: 0,
+                    capacity: 0,
+                }
+                .encode(),
                 write(c2, o2),
                 read(c2, o2),
             ],
@@ -756,9 +842,33 @@ fn check_op_incremental_allocs_and_reuse_across_captures() {
     };
     let (c0, o0) = addr(&t0);
     let (c1, o1) = addr(&t1);
-    let w0 = [op::WRITE, c0, 0, o0, 0x4_0000, SLOT as u32, 0, 0];
-    let r0 = [op::READ, c0, 0, o0, 0x4_0000, SLOT as u32, 0, 0];
-    let w1 = [op::WRITE, c1, 0, o1, 0x4_0000, SLOT as u32, 0, 0];
+    let w0 = words::Move {
+        op: words::MoveOp::Write,
+        channel: c0,
+        port: 0,
+        offset: o0,
+        l1: 0x4_0000,
+        len: SLOT as u32,
+    }
+    .encode();
+    let r0 = words::Move {
+        op: words::MoveOp::Read,
+        channel: c0,
+        port: 0,
+        offset: o0,
+        l1: 0x4_0000,
+        len: SLOT as u32,
+    }
+    .encode();
+    let w1 = words::Move {
+        op: words::MoveOp::Write,
+        channel: c1,
+        port: 0,
+        offset: o1,
+        l1: 0x4_0000,
+        len: SLOT as u32,
+    }
+    .encode();
 
     let plan_cap = make_test_capture(
         vec![UnitCapture {

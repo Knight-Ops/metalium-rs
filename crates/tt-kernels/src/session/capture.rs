@@ -1,6 +1,7 @@
 //! Capturing a trace: beginning one, and recording what the units are sent.
 
 use tt_device::Transport;
+use tt_isa::dm::words;
 
 use super::probes::{probing_background, probing_space};
 use super::program_bytes::program_meter_reset;
@@ -26,7 +27,6 @@ impl<T: Transport> Session<T> {
         seg: &Segment,
         entries: &[[u32; 8]],
     ) -> Result<(), TensorError> {
-        use tt_isa::dm::op;
         let mut kernel_descriptors = None;
         let mut setup = None;
         if let Some(kernel) = seg.kernel() {
@@ -76,7 +76,14 @@ impl<T: Transport> Session<T> {
                 );
                 let (at, len) = (at as u32, program.len() as u32);
                 let rel = generation.wrapping_sub(base);
-                out.stream.push([op::KERNEL, rel, at, len, at, 0, at, 0]);
+                out.stream.push(
+                    words::Kernel {
+                        op: words::KernelOp::Run,
+                        generation: rel,
+                        programs: [(at, len), (at, 0), (at, 0)],
+                    }
+                    .encode(),
+                );
             }
             if let Some((descriptors, _)) = &kernel_descriptors {
                 for (t, d) in descriptors.iter().enumerate() {
@@ -143,16 +150,18 @@ impl<T: Transport> Session<T> {
                 }
                 out.sections.extend(counts);
                 out.pair_calls.push(out.stream.len());
-                out.stream.push([
-                    op::PAIR_CALL,
-                    0,
-                    0,
-                    counts[0],
-                    0,
-                    0,
-                    counts[1],
-                    relative[0][3],
-                ]);
+                out.stream.push(
+                    words::PairCall {
+                        read_channel: 0,
+                        read_offset: 0,
+                        read_count: counts[0],
+                        write_channel: 0,
+                        write_offset: 0,
+                        write_count: counts[1],
+                        capacity: relative[0][3],
+                    }
+                    .encode(),
+                );
             } else {
                 out.stream.extend(relative);
             }

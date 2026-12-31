@@ -198,13 +198,10 @@ fn setup(path: Path) -> Vec<Instruction> {
             .unwrap();
     }
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(backend::stallwait(
+        backend::Before::UNPACKER | backend::Before::CONFIG,
+        backend::Until::CONFIG_BUSY,
+    ));
     p.extend(clear_unpacker0_adcs());
     p
 }

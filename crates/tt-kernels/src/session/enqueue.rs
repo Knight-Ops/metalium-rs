@@ -1,6 +1,8 @@
 //! Queueing an op: which units its jobs start on, the barrier they wait for, and each unit's segments in turn.
 
 use std::collections::VecDeque;
+use tt_isa::dm::record;
+use tt_isa::dm::words;
 
 use tt_device::Transport;
 
@@ -196,17 +198,17 @@ impl<T: Transport> Session<T> {
                 let mut out = Vec::with_capacity(entries.len());
                 for record in records(entries) {
                     let head = record[0];
-                    let moved = match head[0] == tt_isa::dm::record::GATHER {
-                        true => tensor::contiguous_b_bytes(&head)?,
-                        false => None,
+                    let gather = record::Gather::of(&head);
+                    let moved = match gather.filter(|g| g.op == record::GatherOp::Gather) {
+                        Some(g) => tensor::contiguous_b_bytes(&g)?,
+                        None => None,
                     };
                     let Some((bytes, b_at)) = moved else {
                         out.extend_from_slice(record);
                         continue;
                     };
                     let mut key_head = head;
-                    key_head[2] = 0;
-                    key_head[3] = 0;
+                    record::Gather::edit(&mut key_head, |g| (g.a_at, g.b_at) = (0, 0));
                     let key = (u, key_head, [record[3], record[4]]);
                     let region = match dram.contiguous_b.get(&key) {
                         Some(&r) => r,
@@ -331,9 +333,9 @@ impl<T: Transport> Session<T> {
                         && seg.entries.len() < tt_isa::dm::LIST_MAX as usize
                     {
                         if seg.streaming {
-                            seg.entries[0][4] = 1;
+                            words::Pair::edit(&mut seg.entries[0], |p| p.barriers = 1);
                         }
-                        seg.entries.push(entry);
+                        seg.entries.push(entry.encode());
                         folded[u] = true;
                     }
                 }
@@ -432,22 +434,15 @@ impl<T: Transport> Session<T> {
 
     /// The barrier of the op being queued, at which `arrivals` units arrive; none where one unit is all
     /// there is, or the op takes none.
-    fn next_barrier(&mut self, arrivals: u32) -> Option<[u32; 8]> {
+    fn next_barrier(&mut self, arrivals: u32) -> Option<words::Barrier> {
         if self.units.len() < 2 || self.next_op.unbarriered || arrivals == 0 {
             return None;
         }
         self.barriers.arrivals = self.barriers.arrivals.wrapping_add(arrivals);
-        let c = self.units[0].tile;
-        Some([
-            tt_isa::dm::op::BARRIER,
-            self.barriers.arrivals,
-            c.x() as u32,
-            c.y() as u32,
-            0,
-            0,
-            self.releasing() as u32,
-            0,
-        ])
+        Some(words::Barrier {
+            wait_only: 0,
+            ..self.barrier_wait(self.barriers.arrivals)
+        })
     }
 
     /// Queue a prefetching product's `PREFETCH` lists (`tile_op::matmul::Plan::push_prefetched_jobs`)
@@ -466,7 +461,7 @@ impl<T: Transport> Session<T> {
                 continue;
             };
             let anchor = self.read_ahead.anchor(u);
-            let wait = self.barrier_wait(anchor);
+            let wait = self.barrier_wait(anchor).encode();
             self.capture_mut()?.units[u].stream.push(wait);
             let at = self.captured(u);
             self.enqueue_segment(u, &seg, budget)?;
@@ -484,14 +479,14 @@ impl<T: Transport> Session<T> {
             // arrivals).
             let mut wait = self.barrier_wait(rel);
             let c = self.capture_mut()?;
-            wait[tt_isa::dm::BARRIER_STANDS_FOR] = c.barrier_ops - c.units[u].barriers_accounted;
+            wait.stands_for = c.barrier_ops - c.units[u].barriers_accounted;
             c.units[u].barriers_accounted = c.barrier_ops;
-            c.units[u].stream.push(wait);
+            c.units[u].stream.push(wait.encode());
         }
         let Some(target) = waits.run else {
             return Ok(());
         };
-        if self.capture.is_none() && lead_with(seg, self.barrier_wait(target)) {
+        if self.capture.is_none() && lead_with(seg, self.barrier_wait(target).encode()) {
             self.units[u].barrier_seen = target;
             return Ok(());
         }
@@ -503,11 +498,11 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Queue the op's barrier `entry` on the units `arriving` at it whose last list it is not `folded`
+    /// Queue the op's `barrier` on the units `arriving` at it whose last list it is not `folded`
     /// into, and record it in the capture.
     fn queue_barrier(
         &mut self,
-        entry: [u32; 8],
+        barrier: words::Barrier,
         arriving: &[usize],
         folded: &[bool],
     ) -> Result<(), TensorError> {
@@ -515,14 +510,13 @@ impl<T: Transport> Session<T> {
             // Relative to the capture's first: a replay adds its own. Only the
             // units the op ran on arrive; one that sat it out waits before its
             // next op ([`Session::wait_first`]) and at the trace's end (`end_trace`).
-            let rel = entry[1].wrapping_sub(c.barriers_base);
+            let mut kept = barrier;
+            kept.target = barrier.target.wrapping_sub(c.barriers_base);
             c.barriers += arriving.len() as u32;
             c.barrier_ops += 1;
             for &u in arriving {
                 c.units[u].barriers_accounted = c.barrier_ops;
-                c.units[u]
-                    .stream
-                    .push([entry[0], rel, entry[2], entry[3], 0, 0, entry[6], 0]);
+                c.units[u].stream.push(kept.encode());
             }
         }
         let Session { dev, units, .. } = self;
@@ -530,7 +524,7 @@ impl<T: Transport> Session<T> {
             if !folded.get(u).copied().unwrap_or(false) {
                 let unit = &mut units[u];
                 let (r, m) = unit.started()?;
-                let number = m.enqueue(dev, r.window(), &[entry])?;
+                let number = m.enqueue(dev, r.window(), &[barrier.encode()])?;
                 unit.queued.push_back(QueuedList {
                     roles: false,
                     number,
@@ -540,7 +534,7 @@ impl<T: Transport> Session<T> {
             }
         }
         for &u in arriving {
-            units[u].barrier_seen = entry[1];
+            units[u].barrier_seen = barrier.target;
         }
         Ok(())
     }

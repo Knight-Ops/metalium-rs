@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use tt_isa::backend::Gpr;
 
-use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
 use crate::graph::OpDesc;
@@ -151,21 +151,7 @@ pub fn read_mix_fits(h_cols: usize, r_cols: usize, streams: usize, w_fmt: TileFo
 
 /// Build a `READ_RUN` record reading `count` consecutive tiles from tile `first` of `t` into `at`.
 fn read_run(t: &DramTensor, first: usize, count: usize, at: u64) -> Vec<[u32; 8]> {
-    let enc = t.tensor_ref().encode();
-    vec![
-        [
-            record::READ_RUN,
-            first as u32,
-            count as u32,
-            at as u32,
-            0,
-            t.grid()[1] as u32,
-            0,
-            0,
-        ],
-        enc[0],
-        enc[1],
-    ]
+    crate::job::read_run(&t.tensor_ref(), first..first + count, t.grid()[1], at).to_vec()
 }
 
 /// Build `op::WRITE` entries writing `count` consecutive tiles from `at` into `t` starting at `(tr, col0)`.
@@ -174,16 +160,15 @@ fn write_tiles(t: &DramTensor, tr: usize, col0: usize, count: usize, at: u64) ->
     (0..count)
         .map(|k| {
             let to = t.tile(tr, col0 + k);
-            [
-                op::WRITE,
-                to.channel().index() as u32,
-                k as u32 % ports,
-                (to.offset() + TILE_DATA) as u32,
-                (at + k as u64 * TILE_SLOT + TILE_DATA) as u32,
-                4096,
-                0,
-                0,
-            ]
+            words::Move {
+                op: words::MoveOp::Write,
+                channel: to.channel().index() as u32,
+                port: k as u32 % ports,
+                offset: (to.offset() + TILE_DATA) as u32,
+                l1: (at + k as u64 * TILE_SLOT + TILE_DATA) as u32,
+                len: 4096,
+            }
+            .encode()
         })
         .collect()
 }

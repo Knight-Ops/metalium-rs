@@ -6,7 +6,8 @@
 //! A read ahead is recognised by the mover's record alone (`record::GATHER` and its four
 //! reference words); which reads may go ahead, and where the list goes, is the schedule's.
 
-use tt_isa::dm::record::{self, GatherFlags, GatherWord, RefMarks};
+use tt_isa::dm::record::{self, GatherFlags, RefMarks};
+use tt_isa::dm::words;
 
 use crate::tensor::{Job, Step};
 
@@ -14,10 +15,7 @@ use crate::tensor::{Job, Step};
 pub(super) const GATHER_ENTRIES: usize = 5;
 
 /// Last in a list: its kernel waits for every read that went ahead of it.
-pub(super) const WAIT_FOR_READS_AHEAD: [u32; 8] = {
-    use tt_isa::dm::{op, WAIT_PREFETCH};
-    [op::WAIT, WAIT_PREFETCH, 0, 0, 0, 0, 0, 0]
-};
+pub(super) const WAIT_FOR_READS_AHEAD: [u32; 8] = words::Wait::PREFETCH.encode();
 
 /// The first `n` gathers' contraction records split out of `job`'s lists, in order, each list
 /// keeping what came before its record (a packed operand's reads). With `prefetch`, each record
@@ -74,11 +72,10 @@ pub fn split(entries: &mut Vec<[u32; 8]>, prefetch: bool) -> Option<Vec<[u32; 8]
     let mut reads = entries.split_off(at);
     debug_assert!(reads.len() >= GATHER_ENTRIES);
     if prefetch {
-        let word = GatherWord::from_bits(reads[0][1]);
-        reads[0][1] = word
-            .without(GatherFlags::STREAM)
-            .with(GatherFlags::PREFETCH)
-            .bits();
+        record::Gather::edit(&mut reads[0], |g| {
+            let whole = g.word.without(GatherFlags::STREAM);
+            g.word = whole.with(GatherFlags::PREFETCH);
+        });
     }
     Some(reads)
 }

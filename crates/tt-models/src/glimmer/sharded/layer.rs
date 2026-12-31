@@ -69,19 +69,22 @@ impl<B: Backend> Shard<B> {
             }
         };
         let (q, kv) = (shard.share(cfg.heads * d), shard.share(cfg.kv_heads * d));
-        let held = |l: usize, name: &str| projection(cfg, shard, l, name, weights, storage, device);
+        let held = |l: usize, name: &str| {
+            projection(cfg, shard, l, name, weights, storage, device)
+                .map_err(LoadError::device(format!("layers.{l}.{name}")))
+        };
         let layers = (0..depth)
             .map(|l| {
                 may_load()?;
                 let at = |name: &str| format!("layers.{l}.{name}");
                 Ok(ShardLayer {
                     input_norm: centred(at("input_layernorm"), cfg.eps),
-                    qkvg: held(l, "self_attn.qkvg"),
-                    o: held(l, "self_attn.o_proj"),
+                    qkvg: held(l, "self_attn.qkvg")?,
+                    o: held(l, "self_attn.o_proj")?,
                     attention_norm: centred(at("post_attention_layernorm"), cfg.post_norm_eps),
                     mlp_norm: centred(at("pre_feedforward_layernorm"), cfg.eps),
-                    gate_up: held(l, "mlp.gate_up"),
-                    down: held(l, "mlp.down_proj"),
+                    gate_up: held(l, "mlp.gate_up")?,
+                    down: held(l, "mlp.down_proj")?,
                     output_norm: centred(at("post_feedforward_layernorm"), cfg.post_norm_eps),
                 })
             })
@@ -110,7 +113,8 @@ impl<B: Backend> Shard<B> {
                 weights.joined(&[("lm_head", shard.share(cfg.vocab))], 0..h),
                 weights.format("lm_head"),
                 device,
-            ),
+            )
+            .map_err(LoadError::device("lm_head"))?,
             device: device.clone(),
         })
     }

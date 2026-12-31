@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use tt_isa::dm::record::{ScatterRowsFlags, ScatterRowsWord};
-use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
 
 use crate::job::{read_tile, slot, Entry};
 use crate::tensor::{DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
@@ -239,16 +239,16 @@ impl<'a> RowScatter<'a> {
             let tile = self.values.tensor.tile(row + b, column + j);
             read_tile(tile, slot(first, k), k + 1)
         }));
-        let head = [
-            record::SCATTER_ROWS,
-            at as u32,
-            count as u32,
-            self.dst.rows as u32,
-            columns.start as u32,
-            columns.len() as u32,
-            first as u32,
-            word.bits(),
-        ];
+        let head = record::ScatterRows {
+            idx_at: at as u32,
+            count: count as u32,
+            bound: self.dst.rows as u32,
+            j0: columns.start as u32,
+            cols: columns.len() as u32,
+            stage_at: first as u32,
+            word,
+        }
+        .encode();
         let [r0, r1] = self.dst.tensor_ref().encode();
         TransferBatch {
             read,
@@ -409,19 +409,34 @@ pub(crate) fn scatter_row_segments_jobs(
     let word0 = (idx + TILE_DATA) as u32;
     let mut index_side = vec![index_read];
     if words > 1 {
-        index_side.push([
-            op::COPY_WORDS,
-            word0,
-            word0 + 4,
-            words.min(16) - 1,
-            0,
-            4,
-            0,
-            0,
-        ]);
+        index_side.push(
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: word0,
+                dst: word0 + 4,
+                count: words.min(16) - 1,
+                src_stride: 0,
+                dst_stride: 4,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(),
+        );
     }
     if words > 16 {
-        index_side.push([op::COPY_WORDS, word0, word0 + 1024, words - 16, 0, 4, 0, 0]);
+        index_side.push(
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: word0,
+                dst: word0 + 1024,
+                count: words - 16,
+                src_stride: 0,
+                dst_stride: 4,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(),
+        );
     }
     let jobs = (0..ct)
         .step_by(per_job)
@@ -435,16 +450,18 @@ pub(crate) fn scatter_row_segments_jobs(
             let mut write = Vec::new();
             for k in 0..g {
                 let r = (r0 + k) as u32;
-                write.push([
-                    record::SCATTER_ROWS,
-                    idx as u32,
-                    r + 1,
-                    dst.rows as u32,
-                    (k * ct + j0) as u32,
-                    (j1 - j0) as u32,
-                    stage as u32,
-                    word.with_range(r..r + 1).bits(),
-                ]);
+                write.push(
+                    record::ScatterRows {
+                        idx_at: idx as u32,
+                        count: r + 1,
+                        bound: dst.rows as u32,
+                        j0: (k * ct + j0) as u32,
+                        cols: (j1 - j0) as u32,
+                        stage_at: stage as u32,
+                        word: word.with_range(r..r + 1),
+                    }
+                    .encode(),
+                );
                 write.extend(dst_ref);
             }
             vec![Step::Transfer {
@@ -483,33 +500,39 @@ pub(crate) fn zero_tile_row_jobs(out: &DramTensor, tile_row: usize) -> Result<Ve
         .chunks(128)
         .map(|js| TransferBatch {
             read: vec![
-                [op::FILL, 0, fill::param(1, 1), zero as u32, 0, 0, 0, 0],
-                [
-                    op::COPY_WORDS,
-                    (zero + TILE_DATA + 4) as u32,
-                    (zero + TILE_DATA) as u32,
-                    1024,
-                    0,
-                    4,
-                    0,
-                    0,
-                ],
+                words::Fill {
+                    op: words::FillOp::Words,
+                    value: 0,
+                    valid: fill::param(1, 1),
+                    dst: zero as u32,
+                }
+                .encode(),
+                words::L1Copy {
+                    op: words::CopyOp::Words,
+                    src: (zero + TILE_DATA + 4) as u32,
+                    dst: (zero + TILE_DATA) as u32,
+                    count: 1024,
+                    src_stride: 0,
+                    dst_stride: 4,
+                    reps: 0,
+                    steps: words::RepSteps::NONE,
+                }
+                .encode(),
             ],
             write: js
                 .iter()
                 .enumerate()
                 .map(|(k, &j)| {
                     let to = out.tile(tile_row, j);
-                    [
-                        op::WRITE,
-                        to.channel().index() as u32,
-                        k as u32 % tt_isa::dram::PORTS as u32,
-                        (to.offset() + TILE_DATA) as u32,
-                        (zero + TILE_DATA) as u32,
-                        4096,
-                        0,
-                        0,
-                    ]
+                    words::Move {
+                        op: words::MoveOp::Write,
+                        channel: to.channel().index() as u32,
+                        port: k as u32 % tt_isa::dram::PORTS as u32,
+                        offset: (to.offset() + TILE_DATA) as u32,
+                        l1: (zero + TILE_DATA) as u32,
+                        len: 4096,
+                    }
+                    .encode()
                 })
                 .collect(),
         })

@@ -50,6 +50,7 @@
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
+use tt_isa::dm::words::Corners;
 use tt_isa::dm::{self, op, Mover};
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::Noc0;
@@ -407,7 +408,11 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
         nc.set_write_noc(d, &w, Niu::Noc1).unwrap();
         let src = pattern(64 << 10, 0x2181);
         d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
-        let corners = dm::mcast_corners(RECT.0, RECT.1);
+        let corners = Corners {
+            start: RECT.0,
+            end: RECT.1,
+        }
+        .bits();
         let base = window().start - GUARD;
         for skew in [0u32, 48] {
             let mut all = rect_tiles();
@@ -463,7 +468,7 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
         .unwrap();
         poison(d, &w, &held);
         let (to, len) = (window().start as u32, LENS[LENS.len() - 1]);
-        let corners = dm::mcast_corners(gate, end);
+        let corners = Corners { start: gate, end }.bits();
         let entry = [op::WRITE_L1_MCAST, corners, 0, to, SRC, len, 0, 0];
         nc.run_list(d, &w, &[entry, entry]).unwrap();
         for t in held {
@@ -490,9 +495,20 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
         for (what, c) in [
             (
                 "a tile beside the session's",
-                dm::mcast_corners(RECT.0, (RECT.1 .0 + 1, RECT.1 .1)),
+                Corners {
+                    start: RECT.0,
+                    end: (RECT.1 .0 + 1, RECT.1 .1),
+                }
+                .bits(),
             ),
-            ("a harvested column", dm::mcast_corners((14, 4), (16, 5))),
+            (
+                "a harvested column",
+                Corners {
+                    start: (14, 4),
+                    end: (16, 5),
+                }
+                .bits(),
+            ),
         ] {
             let r = nc.run_list(d, &w, &[[op::WRITE_L1_MCAST, c, 0, to, SRC, 64, 0, 0]]);
             assert!(
@@ -530,7 +546,11 @@ fn a_multicasts_acknowledgement_wait_is_cancelled_by_the_abort_word_and_named() 
         let src = pattern(len as usize, 0x2182);
         d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
         let to = window().start as u32;
-        let corners = dm::mcast_corners(RECT.0, RECT.1);
+        let corners = Corners {
+            start: RECT.0,
+            end: RECT.1,
+        }
+        .bits();
         let list = [[op::WRITE_L1_MCAST, corners, 0, to, SRC, len, 0, 0]];
         let reason = WAIT_REASON + 16;
         let ack_wait = Mover::NC.at(dm::ACK_WAIT);
@@ -589,7 +609,7 @@ fn the_tile_refuses_a_multicast_it_cannot_count_or_should_not_send() {
         let mc = |s: (u8, u8), e: (u8, u8)| {
             [
                 op::WRITE_L1_MCAST,
-                dm::mcast_corners(s, e),
+                Corners { start: s, end: e }.bits(),
                 0,
                 to,
                 SRC,
@@ -855,7 +875,11 @@ fn a_run_of_multicasts_lands_before_the_next_entry() {
         nc.set_write_noc(d, &w, Niu::Noc1).unwrap();
         let src = pattern(64 << 10, 0x2183);
         d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
-        let corners = dm::mcast_corners(RECT.0, RECT.1);
+        let corners = Corners {
+            start: RECT.0,
+            end: RECT.1,
+        }
+        .bits();
         let base = window().start - GUARD;
         // Which of the five multicasts are marked, and whether unicasts frame them.
         let shapes: [(&str, [bool; 5], bool); 3] = [

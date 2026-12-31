@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tt_isa::dm::record::{GatherFlags, GatherWord};
-use tt_isa::dm::{record, TILE_DATA};
+use tt_isa::dm::{record, words, TILE_DATA};
 
 use super::block_model::chunk_plan;
 use super::k_blocks::{packed_k_block, stream_chunk_fits, stream_chunks};
@@ -429,13 +429,16 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
             out.extend(record);
             return Ok(());
         }
-        let [kind, at, stride, i0, rows, j0, cols, _] = record[0].map(u64::from);
-        if kind != u64::from(record::SCATTER) || i0 != 0 || rows != 1 || (j0 + cols) as usize > nt {
+        let row = record::Scatter::of(&record[0])
+            .filter(|s| s.i0 == 0 && s.rows == 1 && (s.j0 + s.cols) as usize <= nt);
+        let Some(row) = row else {
+            let kind = record[0][0];
             return Err(TensorError::Shape(format!(
                 "a routed matmul of rows: its record {kind:#x} names its result other than \
                  as one tile row's scatter"
             )));
-        }
+        };
+        let [at, stride, j0, cols] = [row.out_at, row.stride, row.j0, row.cols].map(u64::from);
         for j in 0..cols {
             let tile = c.tile(0, (j0 + j) as usize);
             for half in 0..2 {
@@ -487,7 +490,7 @@ impl ChosenBlocks<'_> {
                     return Ok(());
                 }
                 if probing_skip_block_gathers() {
-                    out.push([tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                    out.push(words::Wait::MOVES.encode());
                     return Ok(());
                 }
                 let (rank, gather) = self.within_block(gather)?;
@@ -495,8 +498,15 @@ impl ChosenBlocks<'_> {
                     out.extend(read);
                 }
                 out.extend(gather);
-                let (block, bound) = (self.tiles as u32, by.bound as u32);
-                out.push([idx_at, rank, block, bound, along, skip, 0, 0]);
+                let by = record::IndexedBy {
+                    idx_at,
+                    r: rank,
+                    block: self.tiles as u32,
+                    bound: by.bound as u32,
+                    mode: along,
+                    skip,
+                };
+                out.push(by.encode());
                 Ok(())
             })?;
         }
@@ -508,33 +518,41 @@ impl ChosenBlocks<'_> {
     fn within_block(&self, gather: &[Entry]) -> Result<(u32, Vec<Entry>)> {
         let wrong = |why: &str| TensorError::Shape(format!("a routed matmul's gather {why}"));
         let block = self.tiles as u32;
-        let word = GatherWord::from_bits(gather[0][1]);
-        if word
+        let Some(mut head) = record::Gather::of(&gather[0]) else {
+            return Err(wrong("is no gather"));
+        };
+        if head
+            .word
             .intersects(GatherFlags::B_TRANSPOSED | GatherFlags::B_RESIDENT | GatherFlags::PREFETCH)
         {
             return Err(wrong("reads a transposed, resident or prefetched B"));
         }
+        head.op = record::GatherOp::Indexed;
         let mut placed = gather.to_vec();
-        placed[0][0] = record::GATHER_INDEXED;
+
         let rank = match self.mode {
             Routed::Columns => {
-                let (j0, cols) = (gather[0][6], gather[0][7]);
-                if j0 % block + cols > block {
+                let j0 = head.j0;
+                if j0 % block + head.cols > block {
                     return Err(wrong("crosses a block's columns"));
                 }
-                placed[0][6] = j0 % block;
+                head.j0 = j0 % block;
                 j0 / block
             }
             Routed::Rows => {
-                let (at, ct) = (gather[3][2], gather[3][3]);
-                let tile_row = at / ct;
-                if tile_row % block + word.kt() > block {
+                let mut b = record::TensorRef::decode([gather[3], gather[4]])
+                    .map_err(|e| wrong(&format!("names no B ({e})")))?;
+                let tile_row = b.first / b.ct;
+                if tile_row % block + head.word.kt() > block {
                     return Err(wrong("crosses a block's rows"));
                 }
-                placed[3][2] = (tile_row % block) * ct + at % ct;
+                b.first = (tile_row % block) * b.ct + b.first % b.ct;
+                [placed[3], placed[4]] = b.encode();
+                record::RefMarks::of(&gather[3]).add_to(&mut placed[3]);
                 tile_row / block
             }
         };
+        placed[0] = head.encode();
         Ok((rank, placed))
     }
 }

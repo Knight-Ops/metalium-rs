@@ -57,11 +57,11 @@ use std::sync::Arc;
 use tt_device::Transport;
 use tt_isa::backend;
 use tt_isa::dataflow::seed_directive;
-use tt_isa::dm::record;
 use tt_isa::isa::Instruction;
 use tt_isa::numerics::stochastic::advance;
 
 use crate::code::{Code, Programs};
+use crate::job::{read_run, write_run};
 use crate::memo::KeptPrograms;
 use crate::session::Session;
 use crate::sfpu::kernel::{plan_layout, roles_code, Layout, Operands, OUT_ROW};
@@ -375,41 +375,15 @@ impl<T: Transport> Session<T> {
         };
         let out = DramTensor::alloc_elem(self.dram_alloc()?, dims[0], dims[1], elem)?;
         let [rt, ct] = out.grid();
-        let reference = out.tensor_ref().encode();
+        let reference = out.tensor_ref();
         let layout = &kernel.layout;
         let mut jobs = Vec::with_capacity(rt * ct);
         for tile in 0..rt * ct {
             let programs = kernel.seeded(output, tile_seed(base, tile as u64, stream));
             // The kernel unpacks an A tile it does not use: gather the (still
             // unwritten) output tile, so the streaming credits stay balanced.
-            let gather = vec![
-                [
-                    record::READ_RUN,
-                    tile as u32,
-                    1,
-                    layout.a_at as u32,
-                    0,
-                    ct as u32,
-                    0,
-                    0,
-                ],
-                reference[0],
-                reference[1],
-            ];
-            let scatter = vec![
-                [
-                    record::WRITE_RUN,
-                    tile as u32,
-                    1,
-                    layout.out_at as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                reference[0],
-                reference[1],
-            ];
+            let gather = read_run(&reference, tile..tile + 1, ct, layout.a_at).to_vec();
+            let scatter = write_run(layout.out_at, &reference, tile..tile + 1).to_vec();
             jobs.push(vec![
                 Step::List {
                     what: "random gather",

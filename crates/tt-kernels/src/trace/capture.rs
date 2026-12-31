@@ -1,6 +1,6 @@
 //! A capture in progress: each unit's stream, and the calls in it.
 
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{op, record, words};
 use tt_isa::mailbox;
 use tt_isa::mailbox::role::Mailbox;
 use tt_isa::mailbox::DESCRIPTOR_WORDS;
@@ -89,9 +89,12 @@ pub(crate) fn placed_by_index(op: u32) -> bool {
     )
 }
 
-/// Is `e` a program copy's `READ` a segmented capture put in its stream, not yet stored?
-pub(crate) fn is_program_copy(e: &[u32; 8]) -> bool {
-    e[0] == op::READ && e[1] == PROGRAM_STORE
+/// Which of its unit's programs `e` copies, if it is a copy's `READ` that a segmented capture put in its
+/// stream, not yet stored.
+pub(crate) fn program_copy(e: &[u32; 8]) -> Option<u32> {
+    let read =
+        words::Move::of(e).filter(|m| m.op == words::MoveOp::Read && m.channel == PROGRAM_STORE)?;
+    Some(read.offset)
 }
 
 impl UnitCapture {
@@ -134,7 +137,13 @@ impl UnitCapture {
             if have.is_none_or(|h| h[k..end] != values[k..end]) {
                 let at = words[k].0 as u32;
                 if end - k == 1 {
-                    self.stream.push([op::POKE, at, values[k], 0, 0, 0, 0, 0]);
+                    self.stream.push(
+                        words::Poke {
+                            address: at,
+                            value: values[k],
+                        }
+                        .encode(),
+                    );
                 } else {
                     self.stream
                         .extend_from_slice(&record::poke_run(at, &values[k..end]));

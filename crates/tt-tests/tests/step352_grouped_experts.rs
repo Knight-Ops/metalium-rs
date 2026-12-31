@@ -29,10 +29,10 @@
 use burn::tensor::activation::silu;
 use burn::tensor::{Int, Tensor, TensorData};
 use tt_kernels::session::{Session, TileChoice};
-use tt_models::moe::{
-    probe_dense_combine, probe_dense_combines, probe_skip_from, routed_experts, set_grouped_rows,
-    DenseExperts, ExpertLayout, Routing,
+use tt_models::moe::probe::{
+    dense_combines, set_dense_combine, set_grouped_rows, set_unused_pages, UnusedPages,
 };
+use tt_models::moe::{routed_experts, DenseExperts, ExpertLayout, Routing};
 use tt_tests::tp::fractions;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -252,21 +252,17 @@ fn on_one_card_the_grouped_layer_is_each_picks_routed_layer_added_in_order() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(false, &d);
-        let dense_before = probe_dense_combines();
+        let dense_before = dense_combines();
         let got = grouped::<B>(&e, false, &d);
         assert!(got.iter().any(|&v| v != 0.0), "a result");
         // One card's experts combine from a `down` written as dense rows (`step361_rows_combine`),
         // the face-row combine's bits.
-        assert_eq!(
-            probe_dense_combines(),
-            dense_before + 1,
-            "the dense combine ran"
-        );
-        probe_dense_combine(false);
+        assert_eq!(dense_combines(), dense_before + 1, "the dense combine ran");
+        set_dense_combine(false);
         let faces = grouped::<B>(&e, false, &d);
-        probe_dense_combine(true);
+        set_dense_combine(true);
         assert_eq!(
-            probe_dense_combines(),
+            dense_combines(),
             dense_before + 1,
             "the face-row combine ran"
         );
@@ -339,9 +335,9 @@ fn one_zero_block_past_the_experts_changes_no_bit() {
             "a zero block past the experts"
         );
         let chosen = *chosen().iter().max().expect("a pick") as usize;
-        probe_skip_from(Some(chosen));
+        set_unused_pages(UnusedPages::SkippedFrom(chosen));
         let skipped = bits(&grouped_over::<B>(&e, last, x_in::<B>(&d), &d));
-        probe_skip_from(None);
+        set_unused_pages(UnusedPages::Skipped);
         assert_ne!(skipped, want, "expert {chosen}'s pages skipped");
     });
 }
@@ -354,9 +350,9 @@ fn on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
         let e = experts::<B>(true, &d);
         // Every page read: the two cards skip their unused pages (`docs/guide/mixture-of-experts.md`),
         // and must give these bits.
-        probe_skip_from(Some(usize::MAX));
+        set_unused_pages(UnusedPages::Read);
         save("one_card", &bits(&grouped::<B>(&e, true, &d)));
-        probe_skip_from(None);
+        set_unused_pages(UnusedPages::Skipped);
     });
     let oracle = load("one_card");
     if let Err(err) = fork_scope(|| {
@@ -440,12 +436,12 @@ fn traced_on_two_cards_the_grouped_layer_is_one_cards_halves_layer() {
     tt_tests::burn_device::with_device(device_config(), |d| {
         type B = burn_tt::TtBackend;
         let e = experts::<B>(true, &d);
-        probe_skip_from(Some(usize::MAX));
+        set_unused_pages(UnusedPages::Read);
         for seed in [35, 36] {
             let y = grouped_on::<B>(&e, true, x_seeded::<B>(seed, &d), &d);
             save(&format!("halves_{seed}"), &bits(&y));
         }
-        probe_skip_from(None);
+        set_unused_pages(UnusedPages::Skipped);
     });
     let want = [load("halves_35"), load("halves_36")];
     if let Err(err) = fork_scope(|| {

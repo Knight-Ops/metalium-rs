@@ -65,15 +65,15 @@ pub(crate) fn linked_groups(
     jobs: &[tensor::Job],
     units: usize,
 ) -> Result<Option<LinkedGroups>, TensorError> {
-    use tt_isa::dm::{op, CREDITS, CREDITS_END, LIST_MAX};
+    use tt_isa::dm::{op, words, CREDITS, CREDITS_END, LIST_MAX};
     // The mesh's arrival word (`crate::mesh::ARRIVED`) is waited on by one unit's op alone,
     // filled from another card: not a link between this op's units.
     let mesh = tt_isa::dm::credit_word(crate::mesh::ARRIVED);
     let linked = jobs.iter().flatten().any(|step| match step {
         Step::List { entries, .. } => entries.iter().any(|e| {
-            e[0] == op::WAIT_CREDIT
-                && e[1] != mesh
-                && (CREDITS..CREDITS_END).contains(&(e[1] as u64))
+            words::WaitCredit::of(e).is_some_and(|w| {
+                w.addr != mesh && (CREDITS..CREDITS_END).contains(&u64::from(w.addr))
+            })
         }),
         _ => false,
     });

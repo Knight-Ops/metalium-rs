@@ -315,13 +315,14 @@ pub(crate) fn dense_row_writes(
             out.extend(scatter);
             return Ok(());
         }
-        let kind = scatter[0][0];
-        let [_, at, stride, i0, rows, j0, cols, _] = scatter[0].map(u64::from);
-        if kind != record::SCATTER || i0 != 0 || rows != 1 {
+        let row = record::Scatter::of(&scatter[0]).filter(|s| s.i0 == 0 && s.rows == 1);
+        let Some(row) = row else {
+            let kind = scatter[0][0];
             return refuse(format!(
                 "its record {kind:#x} names its result other than as one tile row's scatter"
             ));
-        }
+        };
+        let [at, stride, j0, cols] = [row.out_at, row.stride, row.j0, row.cols].map(u64::from);
         let mut turn = 0;
         // Row `r`'s datums from `32 j + skip` on, `len` bytes from L1 `from`.
         let mut write = |r: u64, j: u64, skip: u64, from: u64, len: u64| {
@@ -384,11 +385,11 @@ pub(crate) fn grouped_bytes(
                 continue;
             };
             for rec in records(entries) {
+                let ids = record::ReadRun::of(&rec[0]).filter(|r| u64::from(r.at) == idx_slot);
+                if let Some(ids) = ids {
+                    held[u] = ids.first as usize;
+                }
                 match rec[0][0] {
-                    record::READ_RUN if u64::from(rec[0][3]) == idx_slot => {
-                        held[u] = rec[0][1] as usize;
-                        per_unit[u].count(rec);
-                    }
                     record::GATHER_INDEXED => {
                         let row0 = held[u] * 32;
                         let mut index = |at: u32| {
