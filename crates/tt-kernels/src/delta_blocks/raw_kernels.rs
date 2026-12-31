@@ -478,7 +478,7 @@ fn raw_shared_kernels(
             kt,
             how.route,
             planned_1.sems,
-            planned_1.init.clone(),
+            planned_1.init,
         )?;
 
         let inner = kernels([kt, vt], how)?;

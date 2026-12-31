@@ -219,7 +219,7 @@ fn heads_along_a_row_are_blocks() {
                     .swap_dims(1, 2)
             }
             let (fq, fk) = (heads(&f, 0, [h, dh]), heads(&f, 1, [h, dh]));
-            let want: Vec<f32> = (fq.clone() * fk.clone() + fq.mul_scalar(2.0))
+            let want: Vec<f32> = (fq.clone() * fk + fq.mul_scalar(2.0))
                 .into_data()
                 .to_vec()
                 .unwrap();

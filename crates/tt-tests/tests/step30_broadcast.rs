@@ -128,7 +128,7 @@ fn row_and_column_broadcasts_match_flex() {
                     kind_sfpu::DIV,
                     &row,
                     &rowv,
-                    values(fa.clone() / frow.clone()),
+                    values(fa.clone() / frow),
                 ),
                 (
                     "add col",
@@ -151,13 +151,7 @@ fn row_and_column_broadcasts_match_flex() {
                     &colv,
                     values(fa.clone() * fcol.clone()),
                 ),
-                (
-                    "div col",
-                    kind_sfpu::DIV,
-                    &col,
-                    &colv,
-                    values(fa.clone() / fcol.clone()),
-                ),
+                ("div col", kind_sfpu::DIV, &col, &colv, values(fa / fcol)),
             ];
             for (name, k, b, bv, want) in cases {
                 let out = s

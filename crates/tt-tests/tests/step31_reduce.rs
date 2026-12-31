@@ -105,7 +105,7 @@ fn reductions_are_the_programs_and_match_flex() {
                     "max over rows",
                     ReduceOp::Max,
                     Axis::Rows,
-                    values(fa.clone().max_dim(0)),
+                    values(fa.max_dim(0)),
                 ),
             ];
             for (name, op, axis, want) in cases {

@@ -438,7 +438,7 @@ fn workflow_ops() {
                     scalar: 0.0,
                     scalar2: 0.0,
                 };
-                let (x, y) = (x.clone(), y.clone());
+                let (x, y) = (x.clone(), y);
                 cases.push((
                     format!("add {tiles} tiles on sfpu"),
                     Box::new(move |s| {

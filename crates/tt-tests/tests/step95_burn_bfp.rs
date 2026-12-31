@@ -73,7 +73,7 @@ fn cast_backward_is_identity_and_master_update_stays_f32() {
             let ((loss, gradient, updated), report) = burn_tt::with_report(|| {
                 let weight = master.clone().with_storage(f);
                 let loss = weight.mul_scalar(2.0).with_storage(S::F32).sum();
-                let grads = loss.clone().backward();
+                let grads = loss.backward();
                 let gradient = master.grad(&grads).unwrap();
                 assert_eq!(gradient.storage_format(), S::F32);
                 let updated = master.clone().inner() - gradient.clone().mul_scalar(0.25);
@@ -146,7 +146,7 @@ fn fusion_and_group_preserving_views_keep_rounding_boundaries() {
             );
             let x =
                 Tensor::<burn_tt::Tt, 2>::from_data([[1.0, 1.0], [-1.0, -1.0]], &d).with_storage(f);
-            let y = relu(x.clone() + x.clone());
+            let y = relu(x.clone() + x);
             assert_eq!(y.storage_format(), f);
             let z = y.clone().with_storage(S::Bfp8).mul_scalar(2.0);
             assert_eq!(z.storage_format(), S::Bfp8);

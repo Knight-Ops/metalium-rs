@@ -106,14 +106,14 @@ pub fn argmax_partials_from(
         };
         let first = first + 32 * run.start;
         let programs = argmax_programs(Stage::Partial { first, last }, rows, &layout);
-        let gather = read_run(&ra, run.clone(), ct, layout.in_at);
+        let gather = read_run(&ra, run, ct, layout.in_at);
         let scatter = write_run(layout.out_at, &ro, j..j + 1);
         jobs.push(vec![
             Step::List {
                 what: "argmax gather",
                 entries: gather.to_vec(),
             },
-            Step::kernel(programs, layout.init.clone(), None),
+            Step::kernel(programs, layout.init, None),
             Step::List {
                 what: "argmax scatter",
                 entries: scatter.to_vec(),
@@ -206,14 +206,14 @@ fn argmax_combine_job(
     let layout = reduce::plan_layout(1, len).map_err(|e| TensorError::Shape(e.to_string()))?;
     let programs = argmax_programs(Stage::Combine { index }, partials.rows, &layout);
     let (rp, ro) = (partials.tensor_ref(), out.tensor_ref());
-    let gather = read_run(&rp, tiles.clone(), pt, layout.in_at);
+    let gather = read_run(&rp, tiles, pt, layout.in_at);
     let scatter = write_run(layout.out_at, &ro, at..at + 1);
     Ok(vec![
         Step::List {
             what: "argmax choice gather",
             entries: gather.to_vec(),
         },
-        Step::kernel(programs, layout.init.clone(), None),
+        Step::kernel(programs, layout.init, None),
         Step::List {
             what: "argmax choice scatter",
             entries: scatter.to_vec(),

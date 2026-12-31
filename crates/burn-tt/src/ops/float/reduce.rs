@@ -219,7 +219,7 @@ fn native_full_sum(tensor: &TtTensor, op: &str) -> TtTensor {
     // logical shape is stored differently: reduce the source directly.
     // Other views must be materialisable on the card.
     let d = match tensor.as_strided() {
-        Some(view) if view.covers_source(&shape) => view.src.clone(),
+        Some(view) if view.covers_source(&shape) => view.src,
         _ => tensor.to_dram().clone(),
     };
     // Preserve the full-sum's established scalar chunk order, even
@@ -454,7 +454,7 @@ fn device_sum_leading(tensor: &TtTensor, dim: usize) -> Option<TtTensor> {
     let c = shape[rank - 1];
     let device = tensor.device;
     let d = Some(tensor.to_dram()).filter(|d| !d.transposed)?.clone();
-    let mut out_shape = shape.clone();
+    let mut out_shape = shape;
     out_shape[dim] = 1;
     let out_shape = burn_backend::Shape::from(out_shape);
     if q == 1 {

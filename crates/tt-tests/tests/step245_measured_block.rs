@@ -1034,7 +1034,7 @@ fn another_build_times_an_earlier_one_s_fastest_alone() {
         );
         // The same build again asks nothing.
         let (again, chosen) = build_measures(&dir, (2, 1), shape, scores);
-        assert_eq!((again.len(), chosen), (0, choice.clone()), "{shape:?}");
+        assert_eq!((again.len(), chosen), (0, choice), "{shape:?}");
 
         let (searched, _) = build_measures(&dir, (3, 1), shape, moved);
         assert!(

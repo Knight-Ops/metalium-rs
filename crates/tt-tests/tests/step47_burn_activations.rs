@@ -61,8 +61,7 @@ fn integers_and_booleans_stay_on_the_card() {
             let ti =
                 Tensor::<TtBackend, 2, Int>::from_data(TensorData::new(iv.clone(), [r, c]), &d)
                     .to_device(&d);
-            let fi =
-                Tensor::<Flex, 2, Int>::from_data(TensorData::new(iv.clone(), [r, c]), &FlexDevice);
+            let fi = Tensor::<Flex, 2, Int>::from_data(TensorData::new(iv, [r, c]), &FlexDevice);
             let int_eq = |t: Tensor<TtBackend, 2, Int>, f: Tensor<Flex, 2, Int>, what: &str| {
                 assert!(
                     on_device(&t.clone().into_primitive()),
@@ -82,7 +81,7 @@ fn integers_and_booleans_stay_on_the_card() {
             int_eq(t, fi.clone(), "an Int reshaped there and back");
             if r >= 64 {
                 let t = resident("int slice", || ti.clone().slice([32..64, 0..c]));
-                int_eq(t, fi.clone().slice([32..64, 0..c]), "an Int's tile rows");
+                int_eq(t, fi.slice([32..64, 0..c]), "an Int's tile rows");
             }
 
             let (av, bv, rowv) = (bools(2, r * c), bools(3, r * c), bools(4, c));
@@ -115,13 +114,13 @@ fn integers_and_booleans_stay_on_the_card() {
             let t = resident("or", || a.clone().bool_or(b.clone()));
             bool_eq(t, fa.clone().bool_or(fbb.clone()), "a || b");
             let t = resident("xor", || a.clone().bool_xor(b.clone()));
-            bool_eq(t, fa.clone().bool_xor(fbb.clone()), "a ^ b");
+            bool_eq(t, fa.clone().bool_xor(fbb), "a ^ b");
             let t = resident("and, a row broadcast", || a.clone().bool_and(row.clone()));
-            bool_eq(t, fa.clone().bool_and(frow.clone()), "a && row");
+            bool_eq(t, fa.clone().bool_and(frow), "a && row");
             // A transpose is a view; element-wise ops do not read one yet (M3),
             // so the claim is the view's, not a logic op's on it.
             let t = resident("bool transpose", || a.clone().transpose());
-            bool_eq(t, fa.clone().transpose(), "a^T");
+            bool_eq(t, fa.transpose(), "a^T");
         }
     });
 }
@@ -262,7 +261,7 @@ fn compare_select_and_sign_stay_on_the_card() {
             );
             boolean(
                 resident("not_equal by a row", || a.clone().not_equal(row.clone())),
-                fa.clone().not_equal(frow.clone()),
+                fa.clone().not_equal(frow),
                 "not_equal by a row",
             );
             boolean(
@@ -299,8 +298,7 @@ fn compare_select_and_sign_stay_on_the_card() {
                     let m = a.clone().lower_elem(0.0);
                     a.clone().mask_where(m, b.clone())
                 }),
-                fa.clone()
-                    .mask_where(fa.clone().lower_elem(0.0), fb.clone()),
+                fa.clone().mask_where(fa.clone().lower_elem(0.0), fb),
                 "mask_where",
             );
             float(
@@ -321,7 +319,7 @@ fn compare_select_and_sign_stay_on_the_card() {
             let fal = Tensor::<Flex, 1>::from_data(TensorData::new(alpha, [c]), &FlexDevice);
             float(
                 resident("prelu", || activation::prelu(a.clone(), ta.clone())),
-                activation::prelu(fa.clone(), fal),
+                activation::prelu(fa, fal),
                 "prelu",
             );
         }
@@ -403,7 +401,7 @@ fn algebraic_ops_stay_on_the_card_within_their_bounds() {
         let g = vals(resident("powf", || x.clone().powf(y.clone())), "powf");
         within(
             &g,
-            &host(fx.clone().powf(fy.clone())),
+            &host(fx.clone().powf(fy)),
             |i| pow_bound(xv[i], yv[i]),
             "powf",
         );
@@ -797,14 +795,14 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
         // Autodiff: Burn's `log_sigmoid` backward is `log_sigmoid_backward`,
         // `g sigmoid(-x)` -- the sigmoid's bound and a product's rounding on
         // each side; a denormal sigmoid flushes (numerics row D).
-        let xa = Tensor::<Ad, 2>::from_inner(x.clone()).require_grad();
+        let xa = Tensor::<Ad, 2>::from_inner(x).require_grad();
         // The `sum` is R1b's (on the host): only the values are held here.
-        let gs = (activation::log_sigmoid(xa.clone()) * Tensor::<Ad, 2>::from_inner(g.clone()))
+        let gs = (activation::log_sigmoid(xa.clone()) * Tensor::<Ad, 2>::from_inner(g))
             .sum()
             .backward();
         let got = xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-        let fa = Tensor::<Fd, 2>::from_inner(fx.clone()).require_grad();
-        let gs = (activation::log_sigmoid(fa.clone()) * Tensor::<Fd, 2>::from_inner(fg.clone()))
+        let fa = Tensor::<Fd, 2>::from_inner(fx).require_grad();
+        let gs = (activation::log_sigmoid(fa.clone()) * Tensor::<Fd, 2>::from_inner(fg))
             .sum()
             .backward();
         let want = fa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
@@ -979,7 +977,7 @@ fn trig_stays_on_the_card_within_their_bounds() {
             xb.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap(),
         );
         let (fya, fxb) = (
-            Tensor::<Fd, 2>::from_inner(fx.clone()).require_grad(),
+            Tensor::<Fd, 2>::from_inner(fx).require_grad(),
             Tensor::<Fd, 2>::from_inner(fg.clone()).require_grad(),
         );
         let gs = fya.clone().atan2(fxb.clone()).sum().backward();

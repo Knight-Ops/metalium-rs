@@ -52,7 +52,7 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
             let v = values((r * c) as u64, r * c);
             let t = Tensor::<TtBackend, 2>::from_data(TensorData::new(v.clone(), [r, c]), &d)
                 .to_device(&d);
-            let f = Tensor::<Flex, 2>::from_data(TensorData::new(v.clone(), [r, c]), &FlexDevice);
+            let f = Tensor::<Flex, 2>::from_data(TensorData::new(v, [r, c]), &FlexDevice);
             for dim in [0usize, 1] {
                 let n = if dim == 1 { c } else { r } as f64;
                 let before = tensor_traffic();

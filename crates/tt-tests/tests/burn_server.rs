@@ -365,7 +365,7 @@ fn a_panicking_engine_is_reported_by_every_later_wait() {
     let _guard = attach_failing(device, true);
     let a = Tensor::<TtBackend, 2>::ones([2, 2], &device).to_device(&device);
     let c = a.clone().matmul(a.clone());
-    for read in [c.clone(), a.clone().mul_scalar(1.0)] {
+    for read in [c, a.mul_scalar(1.0)] {
         let text = read
             .try_into_data()
             .expect_err("the server panicked")

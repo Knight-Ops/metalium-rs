@@ -369,7 +369,6 @@ fn a_bf16_weight_stored_bfp8_meets_a_bf16_activation() {
         // Decoded, the BF16 tensor holds the values the F32 one stored BFP8 decodes to.
         let decoded = bits(stored.clone().with_storage(StorageFormat::F32).into_data());
         let via_f32: Vec<f32> = w
-            .clone()
             .cast(FloatDType::F32)
             .with_storage(StorageFormat::Bfp8)
             .with_storage(StorageFormat::F32)
@@ -788,7 +787,7 @@ fn ops_with_a_named_result_are_their_compositions_bit_for_bit() {
                 .cast(FloatDType::BF16);
             assert_eq!(named.dtype(), DType::BF16);
             assert_eq!(
-                bits(named.clone().into_data()),
+                bits(named.into_data()),
                 bits(composed.into_data()),
                 "rms_norm_as, {rows} rows"
             );

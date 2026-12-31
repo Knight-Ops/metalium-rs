@@ -271,7 +271,7 @@ fn a_ragged_remainder_chains_into_reductions_and_matmuls() {
         let (ta, tb) = (tt(&d, &a, [rows, cols]), tt(&d, &b, [rows, cols]));
         let flex_r = values(fx(&a, [rows, cols]).remainder(fx(&b, [rows, cols])));
         let fresh = tt(&d, &flex_r, [rows, cols]);
-        let r = ta.clone().remainder(tb.clone());
+        let r = ta.clone().remainder(tb);
         for (name, got, want) in [
             ("sum_dim(1)", r.clone().sum_dim(1), fresh.clone().sum_dim(1)),
             ("sum_dim(0)", r.clone().sum_dim(0), fresh.clone().sum_dim(0)),
@@ -285,12 +285,12 @@ fn a_ragged_remainder_chains_into_reductions_and_matmuls() {
             [cols, 5],
         );
         assert_eq!(
-            values(r.clone().matmul(wt.clone())),
+            values(r.matmul(wt.clone())),
             values(fresh.matmul(wt_fresh.clone())),
             "tensor form, matmul"
         );
         // The scalar form's padding is `0 % 3 = 0`, declared zero.
-        let s = ta.clone().remainder_scalar(3.0);
+        let s = ta.remainder_scalar(3.0);
         let flex_s = values(fx(&a, [rows, cols]).remainder_scalar(3.0));
         let fresh_s = tt(&d, &flex_s, [rows, cols]);
         assert_eq!(

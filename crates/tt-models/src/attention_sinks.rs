@@ -267,7 +267,7 @@ fn flash<B: Backend>(x: SinkAttention<B>, blocks: Option<Tensor<B, 2, Int>>) -> 
         .collect();
     let den = (1..nb).fold(w[0].clone() * slice(&lb, 0), |a, j| {
         a + w[j].clone() * slice(&lb, j)
-    }) + (sink - top.clone()).exp();
+    }) + (sink - top).exp();
     let part = |j: usize| slice(&o, j) * w[j].clone();
     let o = (1..nb).fold(part(0), |a, j| a + part(j));
     (o / den).reshape([b, h, t, dv])

@@ -988,7 +988,7 @@ fn qwen4_masked_attention_by_length() {
                 Tensor::<TtBackend, 4>::random(shape, Distribution::Uniform(-0.5, 0.5), &d)
             };
             let q = random([1, kv, m, dd]);
-            let qv = q.clone().into_data().to_vec::<f32>().unwrap();
+            let qv = q.into_data().to_vec::<f32>().unwrap();
             let q =
                 Tensor::<TtBackend, 4>::from_data(TensorData::new(qv.clone(), [1, kv, m, dd]), &d);
             let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {

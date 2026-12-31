@@ -119,10 +119,9 @@ fn a_grouped_query_mask_is_read_as_a_block_with_the_same_bits() {
                 );
 
                 if whole {
-                    let host =
-                        bits(flex(x.clone(), full).mask_fill(flex_mask(m.clone(), block), fill));
+                    let host = bits(flex(x.clone(), full).mask_fill(flex_mask(m, block), fill));
                     assert_eq!(got, host, "{what}: mask_fill against burn-flex");
-                    let host = bits(flex(x.clone(), full) + flex(y.clone(), block));
+                    let host = bits(flex(x, full) + flex(y, block));
                     assert_eq!(sum, host, "{what}: addition against burn-flex");
                 }
             }
@@ -203,7 +202,7 @@ fn operands_that_are_not_blocks_are_still_expanded() {
                 bits(tt(x.clone(), full, &d).mask_fill(tt_mask(m.clone(), shape, &d), fill))
             });
             assert!(gathered, "{what}: read without the gather");
-            let host = bits(flex(x.clone(), full).mask_fill(flex_mask(m.clone(), shape), fill));
+            let host = bits(flex(x, full).mask_fill(flex_mask(m, shape), fill));
             assert_eq!(got, host, "{what}: against burn-flex");
         }
     });

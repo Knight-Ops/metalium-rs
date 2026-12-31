@@ -788,7 +788,7 @@ impl<B: Backend> DraftShard<B> {
         for _ in 1..r {
             let place = best.clone().select(0, at);
             let here = first.clone() + place.clone();
-            chosen.push(here.clone().reshape([n, 1]));
+            chosen.push(here.reshape([n, 1]));
             first = first.add_scalar(k as i64);
             at = first.clone() + place;
         }

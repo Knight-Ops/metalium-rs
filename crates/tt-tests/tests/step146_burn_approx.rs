@@ -251,8 +251,8 @@ fn ragged_approx_results_feed_reductions_and_matmuls() {
                 );
             }
             assert_eq!(
-                bits(&values(y.clone().matmul(w.clone()))),
-                bits(&values(clean.clone().matmul(w.clone()))),
+                bits(&values(y.matmul(w.clone()))),
+                bits(&values(clean.matmul(w.clone()))),
                 "{} matmul: padding reached a real datum",
                 op.name
             );

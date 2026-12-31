@@ -200,7 +200,7 @@ impl<B: Backend> ChosenKeys<B> {
         match layout {
             CacheLayout::Blocks { .. } => unreachable!("taken above"),
             CacheLayout::PositionMajor { .. } => self
-                .select(cache.reshape([max_len, kv * d]), ids.clone())
+                .select(cache.reshape([max_len, kv * d]), ids)
                 .reshape([1, rows, kv, d])
                 .swap_dims(1, 2),
             // Head `h`'s blocks are `h max_len / block` on.
@@ -557,10 +557,7 @@ mod tests {
                 .collect();
             let got = chosen(
                 Tensor::<F, 2>::from_data(TensorData::new(scores.clone(), [t, groups]), &device),
-                Tensor::<F, 2, Bool>::from_data(
-                    TensorData::new(complete.clone(), [t, groups]),
-                    &device,
-                ),
+                Tensor::<F, 2, Bool>::from_data(TensorData::new(complete, [t, groups]), &device),
                 budget,
             )
             .into_data()

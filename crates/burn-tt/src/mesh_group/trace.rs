@@ -281,12 +281,7 @@ impl GroupTrace {
             .dram()
             .ok_or_else(|| TtError::Device("a trace output must be on the device".into()))?
             .clone();
-        Ok(TtTensor::on_device(
-            dram,
-            t.shape().clone(),
-            t.dtype(),
-            t.device,
-        ))
+        Ok(TtTensor::on_device(dram, t.shape(), t.dtype(), t.device))
     }
 
     /// Replay with card `c`'s inputs written from `inputs[c]` (one payload a trace input, in

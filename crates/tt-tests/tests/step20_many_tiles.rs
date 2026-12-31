@@ -248,13 +248,7 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                         false,
                         flex_values(fa.clone() + fb.clone()),
                     ),
-                    (
-                        "mul",
-                        kind::MUL,
-                        0.0,
-                        false,
-                        flex_values(fa.clone() * fb.clone()),
-                    ),
+                    ("mul", kind::MUL, 0.0, false, flex_values(fa.clone() * fb)),
                     (
                         "relu",
                         kind::RELU,
@@ -262,13 +256,7 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                         false,
                         flex_values(burn::tensor::activation::relu(fa.clone())),
                     ),
-                    (
-                        "add row",
-                        kind::ADD_ROW,
-                        0.0,
-                        true,
-                        flex_values(fa.clone() + fbias.clone()),
-                    ),
+                    ("add row", kind::ADD_ROW, 0.0, true, flex_values(fa + fbias)),
                 ];
                 for (label, k, scalar, row_op, want) in cases {
                     let other = match k {

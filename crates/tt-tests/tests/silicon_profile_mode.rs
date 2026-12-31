@@ -127,7 +127,7 @@ fn eager_ops_are_attributed_to_their_burn_ops() {
         profile_mode(d, Some(ProfileOptions::default())).unwrap();
         let x = input(&d);
         let y = x.clone() + x.clone();
-        let z = y.matmul(x.clone().transpose());
+        let z = y.matmul(x.transpose());
         let q = z.reshape([1, 2, 64, 128]);
         let a = burn::tensor::module::attention(
             q.clone(),

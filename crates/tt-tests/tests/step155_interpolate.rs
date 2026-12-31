@@ -407,7 +407,7 @@ fn check_backward(mode: InterpolateMode) {
                 // else within both implementations' errors (Flex's bicubic rounds each f64 tap
                 // product to f32 before its f32 sum: `u` a term and `γ_{n-1}` the sum).
                 if !matches!(mode, InterpolateMode::Lanczos3) {
-                    let want = host(gradient(flex(&x, dims), flex(&g, gdims), size, o.clone()));
+                    let want = host(gradient(flex(&x, dims), flex(&g, gdims), size, o));
                     let both: Vec<f64> = (0..got.len())
                         .map(|i| match mode {
                             InterpolateMode::Bicubic => {
@@ -706,7 +706,7 @@ fn views_of_the_input_interpolate_like_their_contents() {
             let want = host(interpolate(
                 flex(&big, [n, c, h + 2, w + 3]).slice([0..n, 0..c, 1..h + 1, 2..w + 2]),
                 size,
-                o.clone(),
+                o,
             ));
             let mut cropped = Vec::new();
             for plane in 0..n * c {

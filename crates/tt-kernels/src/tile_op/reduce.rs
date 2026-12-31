@@ -165,7 +165,7 @@ impl Reduce {
             stride: 0,
             resident: None,
             mop: [None; 3],
-            init: layout.init.clone(),
+            init: layout.init,
             programs,
         })
     }

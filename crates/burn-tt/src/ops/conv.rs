@@ -361,7 +361,7 @@ fn conv_x_backward_geometry<const D: usize>(
         .map(|i| (i / PATCH_ROWS, i % PATCH_ROWS))
         .collect();
     let refs: Vec<_> = outputs.iter().collect();
-    cast_native(mapped_native(&refs, sources, g.x.clone()), dtype)
+    cast_native(mapped_native(&refs, sources, g.x), dtype)
 }
 
 pub(super) fn conv_bias_backward(bias: TtTensor, output_grad: TtTensor) -> TtTensor {

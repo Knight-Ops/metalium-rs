@@ -200,7 +200,7 @@ fn the_unary_kinds_are_their_programs_within_their_bounds() {
                 (ATANH, host(fa.clone().atanh()), ATANH_BOUND, "atanh"),
                 (
                     LOG_SIGMOID,
-                    host(activation::log_sigmoid(fa.clone())),
+                    host(activation::log_sigmoid(fa)),
                     LOG_SIGMOID_BOUND,
                     "log_sigmoid",
                 ),
@@ -321,7 +321,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 );
             }
             // `sigmoid_backward`, exact: Flex's `g * s * (1 - s)`.
-            let sv = host(activation::sigmoid(fx.clone()));
+            let sv = host(activation::sigmoid(fx));
             let sd = s.upload(&sv, r, c).unwrap();
             let out = run(s, SIGMOID_BACKWARD, &[&sd, &g]);
             let got = s.download(&out).unwrap();
@@ -341,7 +341,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 burn::tensor::TensorPrimitive::Float(
                     <Flex as ActivationOps<Flex>>::sigmoid_backward(
                         flex(&sv, r, c).into_primitive().tensor(),
-                        fg.clone().into_primitive().tensor(),
+                        fg.into_primitive().tensor(),
                     ),
                 ),
             ));

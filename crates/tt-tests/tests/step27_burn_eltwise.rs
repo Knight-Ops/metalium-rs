@@ -88,10 +88,10 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 (
                     "mul",
                     Box::new({
-                        let (a, b) = (a.clone(), b.clone());
+                        let (a, b) = (a.clone(), b);
                         move || a.clone() * b.clone()
                     }),
-                    bits(fa.clone() * fb.clone()),
+                    bits(fa.clone() * fb),
                 ),
                 (
                     "add a row",
@@ -112,10 +112,10 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 (
                     "a row times (on the left)",
                     Box::new({
-                        let (a, row) = (a.clone(), row.clone());
+                        let (a, row) = (a.clone(), row);
                         move || row.clone() * a.clone()
                     }),
-                    bits(frow.clone() * fa.clone()),
+                    bits(frow * fa.clone()),
                 ),
                 (
                     "subtract a column",
@@ -128,10 +128,10 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 (
                     "a column plus (on the left)",
                     Box::new({
-                        let (a, col) = (a.clone(), col.clone());
+                        let (a, col) = (a.clone(), col);
                         move || col.clone() + a.clone()
                     }),
-                    bits(fcol.clone() + fa.clone()),
+                    bits(fcol + fa.clone()),
                 ),
                 (
                     "mul_scalar",
@@ -160,10 +160,10 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 (
                     "relu",
                     Box::new({
-                        let a = a.clone();
+                        let a = a;
                         move || activation::relu(a.clone())
                     }),
-                    bits(activation::relu(fa.clone())),
+                    bits(activation::relu(fa)),
                 ),
             ];
             for (name, op, want) in cases {
@@ -222,10 +222,10 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
             (
                 "div",
                 Box::new({
-                    let (a, b) = (a.clone(), b.clone());
+                    let (a, b) = (a.clone(), b);
                     move || a.clone() / b.clone()
                 }),
-                bits(fa.clone() / fb.clone()),
+                bits(fa.clone() / fb),
             ),
             (
                 "recip",
@@ -246,18 +246,18 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
             (
                 "exp",
                 Box::new({
-                    let a = a.clone();
+                    let a = a;
                     move || a.clone().exp()
                 }),
-                bits(fa.clone().exp()),
+                bits(fa.exp()),
             ),
             (
                 "log",
                 Box::new({
-                    let p = pos.clone();
+                    let p = pos;
                     move || p.clone().log()
                 }),
-                bits(fpos.clone().log()),
+                bits(fpos.log()),
             ),
         ];
         for (name, op, want) in cases {

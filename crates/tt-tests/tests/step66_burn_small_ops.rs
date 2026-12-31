@@ -81,7 +81,7 @@ fn boolean_equality_conversions_and_float_truth_reductions_are_native() {
                     )
                 })
             });
-        let b = Tensor::<Flex, 2, Bool>::from_data(data.clone(), &FlexDevice);
+        let b = Tensor::<Flex, 2, Bool>::from_data(data, &FlexDevice);
         let row = Tensor::<Flex, 2, Bool>::from_data(
             TensorData::new((0..37).map(|i| i % 2 == 0).collect::<Vec<_>>(), [1, 37]),
             &FlexDevice,
@@ -225,7 +225,7 @@ fn boolean_stores_and_column_broadcasts_preserve_logical_values() {
                     )
                 })
             });
-            let expected = data.clone().convert::<bool>().to_vec::<bool>().unwrap();
+            let expected = data.convert::<bool>().to_vec::<bool>().unwrap();
             let col = column.convert::<bool>().to_vec::<bool>().unwrap();
             assert_eq!(eq.dtype, dtype);
             assert_eq!(

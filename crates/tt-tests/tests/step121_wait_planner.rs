@@ -539,7 +539,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     // redundant after the last `post_after` (which already drained), so dropping
     // it alone passes; dropping the last tile's whole announcement and the
     // closing drain leaves its `PACR`s in flight.
-    let mut m = pack.clone();
+    let mut m = pack;
     let last = m.pop().unwrap();
     assert!(is_wait(&last, every, Until::PACKER_BUSY));
     assert!(misses(&m).is_empty(), "closing drain is redundant here");

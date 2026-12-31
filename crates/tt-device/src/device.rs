@@ -480,7 +480,7 @@ impl<T: Transport> Device<T> {
         ys: Range<u8>,
     ) -> Result<Vec<Tile<N>>> {
         let mut found = Vec::new();
-        for y in ys.clone() {
+        for y in ys {
             for x in xs.clone() {
                 let Some(coord) = NocCoord::<N>::new(x, y) else {
                     continue;

@@ -1152,7 +1152,7 @@ fn a_plan_kept_by_name_is_applied_by_a_later_process() {
     });
     assert_eq!(files(), 1, "read, not written again");
     // A process whose graph is another's.
-    let kept = store.clone();
+    let kept = store;
     with_session(move |s| {
         s.set_plan_store(Some(kept.clone()));
         s.set_residency(RESIDENCY_REGION);

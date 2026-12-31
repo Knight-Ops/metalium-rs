@@ -89,7 +89,7 @@ fn check<const D: usize>(device: &TtDevice, shape: [usize; D], dim: usize) {
     let before = tensor_traffic();
     let soft = activation::softmax(t.clone(), dim);
     let logsoft = activation::log_softmax(t.clone(), dim);
-    let softmin = activation::softmin(t.clone(), dim);
+    let softmin = activation::softmin(t, dim);
     let during = tensor_traffic() - before;
     assert_eq!(
         (during.uploads, during.downloads),

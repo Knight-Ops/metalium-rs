@@ -437,7 +437,7 @@ fn the_op_is_the_recurrence_within_its_bound() {
             bad.a[C * C..2 * C * C].fill(0.0);
             fails("head 0's second block's A zero", &bad);
             // Head 0's first two blocks in each other's place.
-            let mut bad = x_parts.clone();
+            let mut bad = x_parts;
             let swap = |v: &mut Vec<f32>, block: usize| {
                 let (a, b) = v.split_at_mut(block);
                 a.swap_with_slice(&mut b[..block]);
@@ -758,7 +758,7 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
                 continue;
             }
             // The model's own rule is this op, bit for bit.
-            let mut st = s.clone();
+            let mut st = s;
             let o = delta_rule_blocks(&mut st, DeltaTokens { q, k, v, g, beta });
             let fed = |o: &[f32]| {
                 (0..vh)
@@ -793,7 +793,7 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
                 beta: rows(&x.beta, vh),
             };
             let (o, _) = whole(one, &second, &d);
-            let mut dropped = card.clone();
+            let mut dropped = card;
             for h in 0..vh {
                 dropped.0[(h * tp + C) * vd..(h * tp + 2 * C) * vd]
                     .copy_from_slice(&o[h * C * vd..(h + 1) * C * vd]);

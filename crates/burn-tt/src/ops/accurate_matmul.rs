@@ -135,7 +135,7 @@ fn classes(t: TtTensor, axis: usize, bool_dtype: burn_backend::BoolDType) -> Cla
     let zero = float::float_equal_elem(t.clone(), scalar(0.0), bool_dtype);
     let infinite = as_float(inf.clone());
     // A NaN is no sign and no infinity: it is counted in `nans`, and overrides its entries.
-    let clean = float::float_mask_fill(t.clone(), nan.clone(), scalar(0.0));
+    let clean = float::float_mask_fill(t, nan.clone(), scalar(0.0));
     let sign = float::float_sign(clean.clone());
     let inf_sign = float::float_mul(sign.clone(), infinite.clone());
     let nonzero = as_float(bool::bool_not(zero.clone()));

@@ -121,7 +121,7 @@ fn exp_and_log_are_the_program_and_within_the_bound_of_flex() {
             let flex_error = 1.0 / 8_388_608.0;
             let cases = [
                 ("exp", kind_sfpu::EXP, values(fa.clone().exp()), EXP_BOUND),
-                ("log", kind_sfpu::LOG, values(fa.clone().log()), LOG_BOUND),
+                ("log", kind_sfpu::LOG, values(fa.log()), LOG_BOUND),
             ];
             for (name, kind, want, bound) in cases {
                 let out = s

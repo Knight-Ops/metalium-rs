@@ -435,7 +435,7 @@ fn special_groups_and_physical_mutants_follow_measured_conversion() {
                 values,
                 "wrong exponent selection must fail"
             );
-            let mut wrong = original.clone();
+            let mut wrong = original;
             let start = format.tile_image().datums_offset();
             match format {
                 BfpFormat::Bfp8 => {

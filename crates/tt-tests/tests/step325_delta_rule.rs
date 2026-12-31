@@ -336,7 +336,7 @@ fn the_op_is_within_an_exact_model_and_the_composition_bit_for_bit() {
             // The exact model's case: no subnormals (the group adder's model leaves them out).
             let init = state(case, 5 + i as u64, false);
             let one = eager::<TtBackend>(case, &d, &init, &xs, true, false);
-            let mut s = init.clone();
+            let mut s = init;
             for (t, x) in xs.iter().enumerate() {
                 let next = exact_state(case, &s, x);
                 assert_eq!(one.states[t], bits(&next), "{case:?} token {t}: the state");
@@ -439,7 +439,7 @@ fn a_chunk_s_tokens_are_the_composition_and_the_exact_model() {
                     let b = upload::<TtBackend, 2>(s1, [case.kd, case.vd], &d);
                     host(a.matmul(b))
                 };
-                let mut s = init.clone();
+                let mut s = init;
                 let (mut t, row) = (0, case.vh * case.vd);
                 for (c, &size) in sizes.iter().enumerate() {
                     for r in 0..size {
@@ -602,7 +602,7 @@ fn traced_the_op_writes_its_state_in_place_bit_for_bit() {
             // The state against the exact model, token after token (no subnormals: its case).
             let clean = state(case, 23 + i as u64, false);
             let (run, _) = traced::<TtBackend>(case, &d, &clean, &xs, true);
-            let mut s = clean.clone();
+            let mut s = clean;
             for (t, x) in xs.iter().enumerate() {
                 s = exact_state(case, &s, x);
                 assert_eq!(

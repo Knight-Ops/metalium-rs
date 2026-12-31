@@ -239,7 +239,7 @@ fn one_card_step0<B: AutodiffBackend>(
     let n = RANKS * SHARD;
     let x = images::<B>(split, 0, n, device).to_device(device);
     let logits = model.forward(x.clone());
-    let hidden = values(model.hidden(x.clone()));
+    let hidden = values(model.hidden(x));
     let loss = CrossEntropyLossConfig::new()
         .init(device)
         .forward(logits.clone(), labels::<B>(split, 0, n, device));

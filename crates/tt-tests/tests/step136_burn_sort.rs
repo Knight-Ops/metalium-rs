@@ -1042,7 +1042,7 @@ mod long_axes {
                         &d,
                     );
                     let flex = Tensor::<Flex, 3>::from_data(
-                        TensorData::new(values.clone(), [shape[0], shape[1], shape[2]]),
+                        TensorData::new(values, [shape[0], shape[1], shape[2]]),
                         &FlexDevice,
                     );
                     assert_eq!(

@@ -125,7 +125,7 @@ fn run_step(d: &TtDevice) -> (Vec<Vec<f32>>, Vec<&'static str>) {
     let state = cache(d);
     let mut set = SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
     let pp = position(5, d);
-    let (s, p) = (state.clone(), pp.clone());
+    let (s, p) = (state, pp.clone());
     let first = set
         .capture(0, &[&pp], || {
             let at = Tensor::<TtBackend, 1, Int>::from_primitive(p.clone());
@@ -197,7 +197,7 @@ fn two_writes_to_one_state_chain_in_place() {
         let state = cache(&d);
         let mut set = SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
         let pp = position(5, &d);
-        let (s, p) = (state.clone(), pp.clone());
+        let (s, p) = (state, pp.clone());
         let first = set
             .capture(0, &[&pp], || {
                 let at = Tensor::<TtBackend, 1, Int>::from_primitive(p.clone());
@@ -328,7 +328,7 @@ fn a_transpose_kept_from_before_the_capture_is_not_read() {
         let mut host = tensor2(&state).into_data().to_vec::<f32>().unwrap();
         let mut set = SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
         let pp = position(5, &d);
-        let (s, p, xc) = (state.clone(), pp.clone(), x.clone());
+        let (s, p, xc) = (state, pp.clone(), x.clone());
         let first = set
             .capture(0, &[&pp], || {
                 let at = Tensor::<TtBackend, 1, Int>::from_primitive(p.clone());
@@ -582,7 +582,7 @@ fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
     // A step that reads both states (outputs each, as F32) and writes the F32 one back
     // unchanged; the BF16 one is handed back as it is.
     let pp = position(0, d);
-    let (fs, bs) = (f.clone(), b.clone());
+    let (fs, bs) = (f, b);
     let out = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
         _ => unreachable!(),
@@ -684,7 +684,7 @@ fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
         "one value for two"
     );
     assert!(
-        set.write_state_block(0, &[vb.clone(), vf.clone()]).is_err(),
+        set.write_state_block(0, &[vb.clone(), vf]).is_err(),
         "swapped"
     );
     let narrow = bf16_state(bf16_bits(19, fb), [1, fd[1], fd[2], fd[3]], d);
@@ -806,7 +806,7 @@ fn a_batch_s_chunks_write_each_sequence_s_block_in_place() {
                 }
             };
             write(&mut host, starts[0], false);
-            let mut swapped = initial.clone();
+            let mut swapped = initial;
             write(&mut swapped, starts[0], true);
             let got = payload(&first, 0);
             assert_eq!(bits(&got), bits(&host), "chunks of {c} at {}", starts[0]);

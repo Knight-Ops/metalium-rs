@@ -312,7 +312,7 @@ fn the_unary_ops_are_flex_s() {
                 );
             }
             let w = bits(activation::hard_sigmoid(fa.clone(), 0.2, 0.5));
-            let z = bits(activation::hard_sigmoid(fz.clone(), 0.2, 0.5));
+            let z = bits(activation::hard_sigmoid(fz, 0.2, 0.5));
             case(
                 op(HARD_SIGMOID, 0.2, 0.5),
                 w,
@@ -471,7 +471,7 @@ fn comparisons_and_masks_are_flex_s_with_broadcasts() {
                 c,
                 &what,
             );
-            let want = bits(fa.clone().mask_where(flex_mask(&mv, r, c), flex(&vv, r, c)));
+            let want = bits(fa.mask_where(flex_mask(&mv, r, c), flex(&vv, r, c)));
             assert_flex(&got, &want, false, &what);
         }
     });

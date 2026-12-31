@@ -173,7 +173,7 @@ fn sqrt_rsqrt_and_log1p_are_their_programs_within_their_bounds() {
                     RSQRT_BOUND + 1.2e-7,
                     "rsqrt",
                 ),
-                (LOG1P, host(fa.clone().log1p()), LOG1P_BOUND, "log1p"),
+                (LOG1P, host(fa.log1p()), LOG1P_BOUND, "log1p"),
             ] {
                 let got = unary(s, kind, &a);
                 let model = reference_op(kind, [0.0; 2], none, &[&av], r, c);

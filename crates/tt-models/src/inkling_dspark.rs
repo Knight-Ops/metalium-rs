@@ -637,7 +637,7 @@ mod tests {
         a.inject(all.clone());
         // The same context but the first row, which every layer but layer 1 no longer sees.
         let mut b = DSparkDrafter::new(TOY_DSPARK, &draft, &target);
-        b.inject(all.clone());
+        b.inject(all);
         let mut full = TOY_DSPARK;
         full.local_layers = &[0, 1, 2];
         a.cfg = full;

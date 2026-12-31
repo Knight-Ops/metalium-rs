@@ -158,7 +158,7 @@ fn rms_norm_bf16(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     let stat = if one_op {
         let d = plain_dram(&wide);
         let (id, dims) = crate::server::rms_stat(wide.device, d.buffer.id, eps);
-        let mut at = shape.clone();
+        let mut at = shape;
         at[rank - 1] = 1;
         device_result_shaped(wide.device, id, dims, at.into(), DType::F32)
     } else {

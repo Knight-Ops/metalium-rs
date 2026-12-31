@@ -365,7 +365,7 @@ impl TracedInference {
             .clone();
         Ok(TtTensor::on_device(
             dram,
-            held.shape().clone(),
+            held.shape(),
             held.dtype(),
             self.device,
         ))

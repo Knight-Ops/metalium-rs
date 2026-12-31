@@ -26,7 +26,7 @@ fn a_slot_holds_a_reply_held_to_rules_and_nothing_else() {
     let (mut other, _other) = ask(6, 8, 200).job();
     other.stops.clear();
     tx.send(other).unwrap();
-    let (tx, asked) = (Cell::new(Some(tx)), first.prompt.clone());
+    let (tx, asked) = (Cell::new(Some(tx)), first.prompt);
     // Its client stays for it.
     let (mut prompt, mut waits) = (asked, Vec::new());
     let goes_on = std::rc::Rc::new(RefCell::new(move || {

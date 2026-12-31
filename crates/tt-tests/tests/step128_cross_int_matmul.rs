@@ -376,7 +376,7 @@ fn ragged_cross_feeds_reductions_and_traces_changed_inputs() {
                         &d,
                     )
                     .to_device(&d)
-                    .cross(b.clone(), 1);
+                    .cross(b, 1);
                     let got = c.matmul(w).into_data().to_vec::<f32>().unwrap();
                     let cc = cross_of(&a0, &b0);
                     let want: Vec<f32> = (0..rows)

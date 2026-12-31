@@ -631,7 +631,7 @@ mod tests {
             .unwrap()
             .covers_source(&[128]));
         assert!(!plain.covers_source(&[32, 96]));
-        let mut invalid = plain.clone();
+        let mut invalid = plain;
         invalid.base = [1, 0];
         assert!(!invalid.covers_source(&[64, 96]));
         invalid.base = [0, 0];
@@ -712,7 +712,7 @@ mod tests {
     fn ragged_edges_are_tile_moves_where_the_source_ends_too() {
         // ViT's fused projection `[197, 576]`: the columns of `k`.
         let qkv = view(197, 576, &[1, 197, 576]);
-        let mut k = qkv.clone();
+        let mut k = qkv;
         k.base = [0, 192];
         let from = [1, 197, 192];
         let moves = k
@@ -736,7 +736,7 @@ mod tests {
         assert_eq!(sources(&moves, 70, want.len()), want);
         // Not at the source's edge: rows 0..197 of a 300-row buffer end inside a tile.
         let tall = view(300, 64, &[300, 64]);
-        let mut first = tall.clone();
+        let mut first = tall;
         first.strides = vec![[1, 0], [0, 1]];
         assert!(first.tile_moves(&[197, 64], &[197, 64]).is_none());
         // A tile row of the output that crosses a row of the view: `[2, 40]` read as `[80]`.
@@ -831,7 +831,7 @@ mod tests {
         let qg = view(1, 4096, &[1, 1, 4096])
             .reshaped(&[1, 1, 4096], &[1, 1, 16, 256])
             .unwrap();
-        let mut q = qg.clone();
+        let mut q = qg;
         q.strides[3] = [0, 1];
         assert_eq!(
             q.row_split(&[1, 1, 16, 128], &[1, 1, 16, 128]),
@@ -865,7 +865,7 @@ mod tests {
             .reshaped(&[2, 256], &[2, 2, 128])
             .unwrap();
         assert!(two.row_split(&[2, 2, 128], &[2, 2, 128]).is_none());
-        let mut late = split.clone();
+        let mut late = split;
         late.base = [0, 32];
         assert!(late.row_split(&shape, &shape).is_none());
     }
@@ -882,10 +882,10 @@ mod tests {
         // Not: the whole source, a start inside a tile, rows from the second, a source taller
         // than a tile row, the columns transposed.
         assert!(logits.row_prefix(&[1, 201_024]).is_none());
-        let mut inside = logits.clone();
+        let mut inside = logits;
         inside.base = [0, 7];
         assert!(inside.row_prefix(&[1, 100]).is_none());
-        let mut second = v.clone();
+        let mut second = v;
         second.base = [1, 0];
         assert!(second.row_prefix(&[2, 100]).is_none());
         assert!(view(40, 64, &[40, 64]).row_prefix(&[40, 50]).is_none());

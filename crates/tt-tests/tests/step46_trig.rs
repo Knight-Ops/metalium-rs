@@ -200,7 +200,7 @@ fn sin_cos_and_tan_are_their_programs_within_their_bounds() {
             for (kind, want, rel, what) in [
                 (SIN, host(fa.clone().sin()), SIN_BOUND, "sin"),
                 (COS, host(fa.clone().cos()), COS_BOUND, "cos"),
-                (TAN, host(fa.clone().tan()), TAN_BOUND, "tan"),
+                (TAN, host(fa.tan()), TAN_BOUND, "tan"),
             ] {
                 let model = run(s, kind, &[&a], &[&av], Broadcast::None, (r, c), what);
                 for i in 0..r * c {
@@ -295,7 +295,7 @@ fn asin_and_acos_are_their_programs_within_their_bounds() {
             let fa = flex(&av, r, c);
             for (kind, want, rel, what) in [
                 (ASIN, host(fa.clone().asin()), ASIN_BOUND, "asin"),
-                (ACOS, host(fa.clone().acos()), ACOS_BOUND, "acos"),
+                (ACOS, host(fa.acos()), ACOS_BOUND, "acos"),
             ] {
                 let model = run(s, kind, &[&a], &[&av], Broadcast::None, (r, c), what);
                 for i in 0..r * c {

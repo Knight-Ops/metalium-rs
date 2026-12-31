@@ -183,9 +183,9 @@ fn dirty_padding_never_reaches_an_accumulation() {
                 scalar: 0.0,
             };
             let xb = s.eltwise(add_row, &x, Some(&b)).unwrap();
-            let fxb = fx.clone() + fb.clone();
+            let fxb = fx.clone() + fb;
             let xi = s.eltwise(inf, &x, None).unwrap();
-            let fxi = fx.clone() * f32::INFINITY;
+            let fxi = fx * f32::INFINITY;
             let rxb = s.eltwise(relu, &xb, None).unwrap();
             let frxb = burn::tensor::activation::relu(fxb.clone());
             // Dirty on the other side of `K` too: a zero there would hide
@@ -230,7 +230,7 @@ fn dirty_padding_never_reaches_an_accumulation() {
                     true,
                     &rxb,
                     false,
-                    fyd.clone().transpose().matmul(frxb.clone()),
+                    fyd.transpose().matmul(frxb.clone()),
                     "(y + d)^T @ relu(x + b)",
                 ),
                 (
@@ -238,7 +238,7 @@ fn dirty_padding_never_reaches_an_accumulation() {
                     true,
                     &y,
                     false,
-                    fxb.clone().transpose().matmul(fy.clone()),
+                    fxb.clone().transpose().matmul(fy),
                     "(x + b)^T @ y",
                 ),
                 // `K` = c, the columns: a forward layer's shape.
@@ -255,7 +255,7 @@ fn dirty_padding_never_reaches_an_accumulation() {
                     false,
                     &w,
                     false,
-                    frxb.clone().matmul(fw.clone()),
+                    frxb.clone().matmul(fw),
                     "relu(x + b) @ w",
                 ),
             ];
@@ -385,25 +385,19 @@ fn padding_off_k_is_used_as_it_is() {
         assert_eq!(clean.pad(), Pad::Zero, "clean operands, clean output");
         s.free(clean).unwrap();
         let cases = [
-            (
-                &xb,
-                &w,
-                false,
-                fxb.clone().matmul(fw.clone()),
-                "(x + b) @ w",
-            ),
+            (&xb, &w, false, fxb.clone().matmul(fw), "(x + b) @ w"),
             (
                 &x,
                 &ve,
                 true,
-                fx.clone().matmul(fve.clone().transpose()),
+                fx.matmul(fve.clone().transpose()),
                 "x @ (v + e)^T",
             ),
             (
                 &xb,
                 &ve,
                 true,
-                fxb.clone().matmul(fve.clone().transpose()),
+                fxb.matmul(fve.transpose()),
                 "(x + b) @ (v + e)^T",
             ),
         ];

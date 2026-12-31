@@ -539,7 +539,7 @@ fn a_single_corrupted_l1_datum_moves_exactly_one_dst_element() {
     const CORRUPT_VALUE: f32 = -12345.5;
 
     let clean = staged_image(descriptor, staged_count);
-    let mut dirty = clean.clone();
+    let mut dirty = clean;
     let off = image.datum_bit_offset(CORRUPT_INDEX) / 8;
     dirty[off..off + 4].copy_from_slice(&CORRUPT_VALUE.to_bits().to_le_bytes());
 

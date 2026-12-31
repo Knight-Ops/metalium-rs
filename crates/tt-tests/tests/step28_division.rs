@@ -133,14 +133,14 @@ fn reciprocal_and_division_are_the_program_and_within_one_ulp_of_flex() {
                     kind_sfpu::DIV,
                     0.0,
                     Some(&b),
-                    values(fa.clone() / fb.clone()),
+                    values(fa.clone() / fb),
                 ),
                 (
                     "div 3.7",
                     kind_sfpu::DIV_SCALAR,
                     3.7,
                     None,
-                    values(fa.clone() / 3.7),
+                    values(fa / 3.7),
                 ),
             ];
             for (name, kind, scalar, other, want) in cases {

@@ -436,7 +436,7 @@ fn wy_wide<B: Backend>(x: DeltaTokens<B>) -> Wide<B> {
     Wide {
         a,
         rw: kbeta * grow,
-        ru: (v * bb.clone().reshape([n, vh, nb, C, 1])).reshape([n, h, C, vd]),
+        ru: (v * bb.reshape([n, vh, nb, C, 1])).reshape([n, h, C, vd]),
         qg: qg.reshape([n, vh, tp, kd]),
         p: p.reshape([n, vh, tp, C]),
         kd: k * tail,

@@ -580,7 +580,7 @@ fn fused_moe_routed_experts_swiglu_and_trace_replay() {
             .unwrap()
             .to_vec::<f32>()
             .unwrap();
-        let eager2 = routed_experts_swiglu(layout, &experts, x2.clone(), &r2)
+        let eager2 = routed_experts_swiglu(layout, &experts, x2, &r2)
             .expect("routed_experts_swiglu")
             .try_into_data()
             .unwrap()

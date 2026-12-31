@@ -427,7 +427,7 @@ fn ragged_scan_feeds_a_following_reduction_and_replays_a_trace_on_new_inputs() {
             let got = [
                 outs.0.clone().into_data().to_vec::<f32>().unwrap(),
                 outs.1.clone().into_data().to_vec::<f32>().unwrap(),
-                outs.2.clone().into_data().to_vec::<f32>().unwrap(),
+                outs.2.into_data().to_vec::<f32>().unwrap(),
             ];
             assert_eq!(got, want(&first), "{rows}x{cols} fresh chain");
 

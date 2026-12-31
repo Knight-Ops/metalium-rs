@@ -57,7 +57,7 @@ fn conversations_taking_turns_go_on_from_the_prompts_kept() {
     };
     let (a, b) = (ask(3, 21, 5), ask(4, 30, 5));
     let (a2, b2) = (more(&a, 9), more(&b, 4));
-    let asks = [a, b, a2.clone(), more(&a2, 2), b2.clone(), more(&a2, 7)];
+    let asks = [a, b, a2.clone(), more(&a2, 2), b2, more(&a2, 7)];
     for fail in [None, Some(())] {
         let mut d = Script::new(1, 8, &[64], 64);
         d.recalls = Some(RefCell::default());

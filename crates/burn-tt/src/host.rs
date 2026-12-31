@@ -54,7 +54,7 @@ impl HostBuffer {
     /// Repack host input bytes without interpreting or computing on values.
     pub(crate) fn swap_dims(self, dim1: usize, dim2: usize) -> Self {
         let from = self.shape().to_vec();
-        let mut to = from.clone();
+        let mut to = from;
         to.swap(dim1, dim2);
         self.repack(to, |mut coords| {
             coords.swap(dim1, dim2);

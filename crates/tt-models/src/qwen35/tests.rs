@@ -186,7 +186,7 @@ fn a_prepared_model_predicts_what_it_did() {
     let model = Qwen35::<Flex>::new(&TINY, &FlexDevice);
     let prompt = [3, 17, 42, 5, 9];
     let want = model.generate(&prompt, 4, Precision::F32, &FlexDevice);
-    let prepared = model.clone().prepared();
+    let prepared = model.prepared();
     assert!(prepared.layers.iter().all(|l| l.mlp.gate_up.is_some()
         && l.self_attn.as_ref().is_none_or(|a| a.qkv.is_some())
         && l.linear_attn.as_ref().is_none_or(|n| n.in_proj.is_some())));

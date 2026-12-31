@@ -31,7 +31,7 @@ fn an_indexed_gather_reads_the_chosen_block_s_columns() {
     for b in [interleaved, laid] {
         for (j0, cols) in [(0, 3), (1, 2), (2, 1), (0, 1)] {
             let gather = b_gather(PLAIN, 2, j0, cols, &b, false);
-            let mut gather_l1 = gather.clone();
+            let mut gather_l1 = gather;
             if b.col_tiles != 0 {
                 RefMarks::L1_BY_COLUMN.add_to(&mut gather_l1[3]);
             }
@@ -187,7 +187,7 @@ fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
 fn the_host_reads_an_indexed_gather_s_index_as_zero() {
     let gather = b_gather(PLAIN, 2, 1, 2, &t(2, 12), false);
     let rec = indexed(&gather, 3, 4, 3, GATHER_INDEXED_COLUMNS);
-    let mut first = gather.clone();
+    let mut first = gather;
     first[0][6] = 1;
     let mut host = Vec::new();
     expand(&rec, |e| {

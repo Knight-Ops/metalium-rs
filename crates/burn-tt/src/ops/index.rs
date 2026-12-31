@@ -432,7 +432,7 @@ fn scatter_row_segments_native(
         crate::server::scatter_row_segments_into(device, t.buffer.id, i.buffer.id, block)
             .unwrap_or_else(|e| crate::unsupported::fail("scatter_nd", e));
     Some(TtTensor::on_device(
-        crate::tensor::DramRef::of(t.buffer.clone(), false, generation),
+        crate::tensor::DramRef::of(t.buffer, false, generation),
         vec![nd.rows, nd.rest].into(),
         data.dtype(),
         device,
@@ -527,7 +527,7 @@ fn scatter_rows_native(
             crate::server::scatter_rows_into(device, table, numbers, values, at, repeats)
                 .unwrap_or_else(|e| crate::unsupported::fail("scatter_nd", e));
         return Some(TtTensor::on_device(
-            crate::tensor::DramRef::of(t.buffer.clone(), false, generation),
+            crate::tensor::DramRef::of(t.buffer, false, generation),
             vec![nd.rows, nd.rest].into(),
             data.dtype(),
             device,
