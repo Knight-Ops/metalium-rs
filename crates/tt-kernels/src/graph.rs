@@ -3,7 +3,7 @@
 //! an opaque op's name), and its edges from tensor identity, the allocation serial a tensor and
 //! its views share (`tensor::Slots`). Built from the enriched [`OpRecord`]s as a capture ends
 //! (`Session`'s plan pass), above the lowered words: the graph later passes (G1's sharded edges,
-//! G2's epilogues) decide over, applied at [`TileOp::jobs_from`] keyed by op index and checked by
+//! G2's epilogues) decide over, applied at [`TileOp::jobs_described`] keyed by op index and checked by
 //! the op's [`OpDesc::layout_hash`] ([`Decisions`]).
 //!
 //! **Every op says what it is.** A captured op's record holds its description, which no op can
@@ -24,7 +24,7 @@
 //! writes anything allocated before the capture ([`check_against`]).
 //!
 //! [`TileOp`]: crate::tile_op::TileOp
-//! [`TileOp::jobs_from`]: crate::tile_op::TileOp::jobs_from
+//! [`TileOp::jobs_described`]: crate::tile_op::TileOp::jobs_described
 //! [`OpRecord`]: crate::trace::OpRecord
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

@@ -3,7 +3,7 @@
 //! numeric contract, so that distribution, blocking, allocation, channels, the role split and
 //! lowering are written once for every op (its H6).
 //!
-//! - [`TileOp`] is the description. Its constructors ([`eltwise`], [`reduce`], [`matmul::TileProduct`]) check what a client accepts
+//! - [`TileOp`] is the description. Its constructors ([`eltwise_as`], [`reduce`], [`matmul::TileProduct`]) check what a client accepts
 //!   and build it; nothing past them names a client.
 //! - [`Microkernel`] is the only op-specific code a pass calls: how many items a run of the body
 //!   holds, what L1 a run needs, and its role programs over the L1 it was given.
@@ -38,7 +38,7 @@ pub mod reuse;
 mod sfpu;
 
 pub use reduce::reduce;
-pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread, eltwise_with_number};
+pub use sfpu::{cast, eltwise_as, eltwise_spread, eltwise_with_number};
 
 /// Apply a decision of the L2 graph's passes ([`crate::graph::Decision`]). G0 has none to apply.
 fn apply(d: crate::graph::Decision) {
@@ -248,15 +248,6 @@ impl Access {
     }
 }
 
-/// What may change an op's bits, stated once (S2): every reduction iterator's
-/// [`ReductionContract`] is in the domain; the rest is the body's.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum NumericContract {
-    /// The body's own semantics, fixed by the SFPU interpreter model (`sfpu::ops::reference_op`,
-    /// `sfpu::reduce::reference`), rounded once at the pack to the result's format.
-    Program,
-}
-
 /// The most operands a body reads: `A`, `B` and a ternary op's `C`.
 pub const MAX_OPERANDS: usize = 3;
 
@@ -399,7 +390,6 @@ pub struct TileOp {
     /// ([`TileOp::build`]).
     pub results: Vec<Access>,
     pub body: Box<dyn Microkernel>,
-    pub contract: NumericContract,
     /// The result tensor's shape and element type.
     pub out: ([usize; 2], Elem),
     /// Per unit, the lowest L1 address a read ahead of its first run may write: a
@@ -566,14 +556,11 @@ impl TileOp {
         }
     }
 
-    /// The jobs of an op whose results are already placed: its items dealt over `units` and each
-    /// run lowered. Several ops' jobs make one [`Work`] this way (a batch of products into one
-    /// result).
-    pub fn jobs(&self, units: usize, overlap: Overlap) -> Result<Vec<crate::tensor::Job>> {
-        self.jobs_from(units, overlap, 0)
-    }
-
-    /// [`TileOp::jobs_from`], and the op as it was dealt ([`TileOp::describe`]).
+    /// The jobs of an op whose results are already placed, its items dealt over `units` and each run
+    /// lowered, and the op as it was dealt ([`TileOp::describe`]). Several ops' jobs make one
+    /// [`Work`] this way (a batch of products into one result): `first` is the first job's place in
+    /// the work's, so a unit's runs and halves continue from the jobs before (job `j` runs on unit
+    /// `j % units`).
     pub fn jobs_described(
         &self,
         units: usize,
@@ -592,18 +579,6 @@ impl TileOp {
         }
         let jobs = self.lower_dealt(&deal, units, first)?;
         Ok((jobs, tile))
-    }
-
-    /// [`TileOp::jobs`], the first job the `first`-th of its work: job `j` runs on unit
-    /// `j % units`, so a unit's runs and halves continue from the jobs before.
-    pub fn jobs_from(
-        &self,
-        units: usize,
-        overlap: Overlap,
-        first: usize,
-    ) -> Result<Vec<crate::tensor::Job>> {
-        self.jobs_described(units, overlap, first)
-            .map(|(jobs, _)| jobs)
     }
 
     /// Lower the op as `deal` dealt it.

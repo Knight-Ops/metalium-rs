@@ -48,7 +48,6 @@
 //! Each unit leaves its words at zero, in its last list (`Rewrite::apply` of [`super::reuse`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tt_isa::dataflow::{Action, Stream};
 use tt_isa::dm::{record, words, MCAST_LEN_MAX};
@@ -58,15 +57,16 @@ use super::reuse::{ByOperand, Operand, Place, Rewrite, Seats, Shares, Words};
 use crate::between_units::multicast_in_run;
 use crate::channel::Channel;
 use crate::job::Entry;
-use crate::probe::Switch;
+use crate::probe::{Meter, Switch};
 use crate::tensor::{Job, Result, Step, TensorError};
 
 /// Strips this process has multicast: what a gate reads to know an op shared.
-static STRIPS: AtomicU64 = AtomicU64::new(0);
+static STRIPS: Meter = Meter::zero();
 
 /// How many strips [`push`] has multicast in this process.
+#[cfg(any(test, feature = "test-probes"))]
 pub fn strips() -> u64 {
-    STRIPS.load(Ordering::Relaxed)
+    STRIPS.count()
 }
 
 /// A gate's negative control: each multicast of the operand writes 16 bytes past where its strip goes.
@@ -151,7 +151,7 @@ pub fn writer_list(sections: Vec<Vec<Entry>>, wait: Entry, pop: Entry) -> Vec<En
 /// in a row, or a sender's chunk does not gather once.
 pub fn push(jobs: &mut [Job], seats: Seats<'_>, shared: &Shared) -> Result<()> {
     #[cfg(test)]
-    if tests::SKIP_PUSH.load(Ordering::Relaxed) {
+    if tests::SKIP_PUSH.on() {
         return Ok(());
     }
     let mut push = Push {
@@ -268,7 +268,7 @@ impl Push<'_> {
             if SKIP_SENDER_READS.of(operand) {
                 self.rewrite.edit(g.at).resident |= operand.resident();
             }
-            STRIPS.fetch_add(1, Ordering::Relaxed);
+            STRIPS.add(1);
         }
         if sends > 0 {
             self.rewrite.count(h, freed[0], granted[0]);
@@ -425,8 +425,7 @@ mod tests {
 
     /// Set while a test builds a product's jobs as the deal lays them out, before [`super::push`]
     /// rewrites them: what each kernel must find in its slots.
-    pub(super) static SKIP_PUSH: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    pub(super) static SKIP_PUSH: crate::probe::Switch = crate::probe::Switch::off();
 
     /// The tiles the `GATHER` at `e[at..]` reads, as `(L1 address, what lands there)`: each
     /// operand's tile named by the operand, its tensor reference, and its row (`A`) or column
@@ -744,9 +743,9 @@ mod tests {
         block: [usize; 3],
         reuse: Reuse,
     ) -> (Vec<tensor::Job>, Vec<(u8, u8)>, Expected) {
-        SKIP_PUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        SKIP_PUSH.set(true);
         let (unpassed, _) = product(shape, units, width, block, reuse);
-        SKIP_PUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        SKIP_PUSH.set(false);
         let (jobs, tiles) = product(shape, units, width, block, reuse);
         let expect = expected(&unpassed, units);
         (jobs, tiles, expect)

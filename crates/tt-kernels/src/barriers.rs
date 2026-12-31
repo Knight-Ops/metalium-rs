@@ -56,7 +56,6 @@ pub(crate) mod reference;
 #[cfg(test)]
 mod tests;
 
-pub use access::{credit_word_owner, CreditWord};
 pub(crate) use analysis::analyse;
 #[cfg(test)]
 use analysis::unread;

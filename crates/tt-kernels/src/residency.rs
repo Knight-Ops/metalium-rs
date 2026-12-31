@@ -50,14 +50,19 @@ mod text;
 mod verify;
 
 pub use applied::Applied;
+#[cfg(any(test, feature = "test-probes"))]
 pub use check::Hazard;
-pub use delivery::{holders, rectangles, RowScheme};
+pub use delivery::rectangles;
+#[cfg(any(test, feature = "test-probes"))]
+pub use delivery::{holders, RowScheme};
 pub(crate) use from_capture::entries_with_sections;
 pub(crate) use index::Index;
 pub use kinds::Kinds;
 pub use planner::cap;
+#[cfg(any(test, feature = "test-probes"))]
+pub use repeats::period;
 pub(crate) use repeats::signatures;
-pub use repeats::{period, Period};
+pub use repeats::Period;
 
 /// Addresses in the region are multiples of this: a GDDR read's congruence unit, which a tile slot
 /// read into L1 keeps.

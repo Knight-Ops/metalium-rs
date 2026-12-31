@@ -34,7 +34,6 @@
 //! keeps its terms, groups and order (S2): the product is bit for bit the unshared one.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
 use tt_isa::dm::record::{Gather as Header, GatherFlags, GatherOp, GatherWord};
 use tt_isa::dm::{record, MoverError};
@@ -43,7 +42,7 @@ use super::distribute::Shared;
 use super::Share;
 use crate::between_units::{copy_from, At, CreditSlot};
 use crate::job::{flag_gather, Entry};
-use crate::probe::Switch;
+use crate::probe::{Meter, Switch};
 use crate::tensor::{Job, Result, Reuse, Step, TensorError};
 
 /// The credit word in which a reader counts the strips of `A` its holder has gathered for it.
@@ -62,11 +61,12 @@ const WORDS: usize = 6;
 pub(super) const GATHER_ENTRIES: usize = 5;
 
 /// Strips the pass has made copies of, in this process: what a gate reads to know an op shared.
-static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static COPIES: Meter = Meter::zero();
 
 /// How many strips [`pull`] has made copies of in this process.
+#[cfg(any(test, feature = "test-probes"))]
 pub fn copies() -> u64 {
-    COPIES.load(std::sync::atomic::Ordering::Relaxed)
+    COPIES.count()
 }
 
 /// A gate's switch for each operand.
@@ -552,7 +552,7 @@ fn pull_operand(
             edit.resident |= operand.resident();
         }
         rewrite.count(r, ready, gathers.len() as u32);
-        COPIES.fetch_add(gathers.len() as u64, Ordering::Relaxed);
+        COPIES.add(gathers.len() as u64);
     }
     Ok(())
 }
