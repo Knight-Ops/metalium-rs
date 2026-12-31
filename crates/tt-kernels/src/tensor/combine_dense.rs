@@ -10,7 +10,7 @@ use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use super::error::{Result, TensorError};
 use super::work::{runs, Job, Step};
 use super::{DramTensor, Elem};
-use crate::code::Programs;
+use crate::code::{Code, Loop, Programs};
 use crate::job::{face_row, read_bytes, read_part, slot, write_part, Entry};
 use crate::memo::KeptPrograms;
 
@@ -247,34 +247,22 @@ fn combine_roles(
 
     // One tile column's adds, repeated a column.
     let add = crate::sfpu::ops::add_code_at(COMBINE_SUM_ROW, COMBINE_PICK_ROW, COMBINE_SUM_ROW);
-    let mut math = crate::code::Code::plain(vec![dp::state_id()]);
-    let block = math.ins.len() as u32;
-    math = math.then(crate::code::Code::plain(
-        sync::take(unpacked, Before::SFPU).to_vec(),
-    ));
+    let mut math = Code::plain(vec![dp::state_id()]);
+    let block = math.ins.len();
+    math.ins.extend(sync::take(unpacked, Before::SFPU));
     for j in 1..k {
         if j > 1 {
-            math = math.then(crate::code::Code::plain(
-                sync::take(unpacked, Before::SFPU).to_vec(),
-            ));
+            math.ins.extend(sync::take(unpacked, Before::SFPU));
         }
-        math = math.then(add.clone());
+        math.append(&add);
         let next = if j + 1 < k { pick_free } else { computed };
-        math = math.then(crate::code::Code::plain(
-            sync::post_after(Unit::Sfpu, next).to_vec(),
-        ));
+        math.ins.extend(sync::post_after(Unit::Sfpu, next));
     }
     if k == 1 {
-        math = math.then(crate::code::Code::plain(
-            sync::post_after(Unit::Sfpu, computed).to_vec(),
-        ));
+        math.ins.extend(sync::post_after(Unit::Sfpu, computed));
     }
     if w > 1 {
-        math.loops.push(crate::code::Loop {
-            start: block,
-            len: math.ins.len() as u32 - block,
-            count: w as u32,
-        });
+        math.loops.push(Loop::since(block, &math.ins, w));
     }
 
     let mut pack = vec![dp::state_id()];
@@ -311,13 +299,8 @@ fn combine_roles(
         pack.extend(sync::post_after(Unit::Packer, free));
     }
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let loops = [Vec::new(), math.loops, Vec::new()];
-    let code = [unpack, math.ins, pack];
-    for (t, (c, l)) in code.iter().zip(&loops).enumerate() {
-        crate::code::check(l, c.len() as u32)
-            .map_err(|e| TensorError::Shape(format!("a dense combine's role {t} program: {e}")))?;
-    }
-    Ok((code, loops))
+    crate::code::looped([Code::plain(unpack), math, Code::plain(pack)])
+        .map_err(|(t, e)| TensorError::Shape(format!("a dense combine's role {t} program: {e}")))
 }
 
 /// One block of [`combine_dense_jobs`]: token tile row `ti`, tile columns `j0..j0 + w` (within

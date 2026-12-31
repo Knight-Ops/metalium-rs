@@ -408,18 +408,11 @@ pub fn roles(
     finish: &Code,
     outs: &[u32],
 ) -> ([Vec<Instruction>; 3], [Vec<Loop>; 3]) {
-    use crate::datapath::{
-        clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
-        tile_unpack_config, unpack_tile_to_dst,
-    };
-    use tt_isa::backend::{self, Before, ConfigWords};
+    use crate::datapath::{pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_tile_to_dst};
+    use tt_isa::backend::{self, Before};
     use tt_isa::sync::{self, Unit};
     let s = layout.sems;
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     for n in 0..tiles {
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
         unpack.extend(unpack_tile_to_dst(slot(layout.in_at, n), A_ROW));

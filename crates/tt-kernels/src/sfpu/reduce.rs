@@ -42,15 +42,16 @@ mod math;
 mod products;
 mod reference;
 
-use tt_isa::backend::{self, add_gprs, Before, ConfigWords, Gpr};
+use tt_isa::backend::{self, add_gprs, set_gpr, Before, Gpr};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
 use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::sync::{self, Semaphore, Unit};
 
+use crate::code::{Code, Loop};
 use crate::datapath::{
-    clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
-    tile_unpack_config, unpack_tile_to_dst,
+    pack_dest_units, pack_tile_from_dst, pack_tile_from_dst_gpr, state_id, tile_base_units,
+    tile_unpack_prelude, unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
 };
 use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
@@ -342,11 +343,7 @@ pub fn roles_at(
     input: impl Fn(usize, usize) -> u32,
 ) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     let mut math = vec![state_id()];
     let mut pack = vec![state_id()];
     for k in 0..layout.outputs {
@@ -383,7 +380,7 @@ pub fn roles_code(
     layout: &Layout,
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+) -> crate::code::LoopedRoles {
     assert_eq!(inputs.len(), layout.per);
     roles_code_at(layout, inputs, finish, |k, n| {
         slot(layout.in_at, k * layout.per + n)
@@ -403,7 +400,7 @@ pub fn roles_code_at(
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
     input: impl Fn(usize, usize) -> u32,
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+) -> crate::code::LoopedRoles {
     roles_looped(layout, inputs, finish, &input)
         .unwrap_or_else(|| (roles_at(layout, inputs, finish, input), Default::default()))
 }
@@ -424,12 +421,6 @@ fn roles_looped(
     finish: &[Instruction],
     input: &impl Fn(usize, usize) -> u32,
 ) -> Option<crate::code::LoopedRoles> {
-    use crate::code::Loop;
-    use crate::datapath::{
-        pack_dest_units, pack_tile_from_dst_gpr, tile_base_units, unpack_datums_to_dst_gpr,
-        TILE_DATUMS,
-    };
-    use tt_isa::backend::set_gpr;
     let (outputs, per) = (layout.outputs, inputs.len());
     // A first input, then a middle (any number, one program) and a last when there are more:
     // with one or two inputs, only the outputs repeat (a reduction one or two tiles wide, a
@@ -437,93 +428,118 @@ fn roles_looped(
     if per == 0 || per > 2 && inputs[1..per - 1].iter().any(|p| *p != inputs[1]) {
         return None;
     }
-    // Each output's inputs after its first are consecutive slots; its first, and its
-    // middle's start, a fixed distance on from the last output's.
+    let strides = output_strides(outputs, per, input)?;
+    let repeats = (outputs > 1).then_some(outputs);
+    crate::code::looped([
+        unpack_outputs(layout, per, strides, repeats, input),
+        math_outputs(layout.sems, inputs, finish, repeats),
+        pack_outputs(layout.sems, layout.out_at, repeats),
+    ])
+    .ok()
+}
+
+/// How far on an output's first input is from the last output's, and its second from the slot before
+/// the one after the last output's last. `None` where an output's inputs after its first are not
+/// consecutive slots, or the outputs not one distance apart.
+fn output_strides(
+    outputs: usize,
+    per: usize,
+    input: &impl Fn(usize, usize) -> u32,
+) -> Option<[u32; 2]> {
     let aligned = |a: u32| a % 16 == 0;
     let consecutive = (0..outputs).all(|k| {
         (1..per - 1).all(|n| input(k, n + 1) == input(k, n) + SLOT_BYTES)
             && (0..per).all(|n| aligned(input(k, n)))
     });
-    let distance = |f: &dyn Fn(usize) -> u32| -> Option<u32> {
-        let d = f(1).checked_sub(f(0))?;
-        (1..outputs.saturating_sub(1))
-            .all(|k| f(k + 1).checked_sub(f(k)) == Some(d))
-            .then_some(d)
-    };
-    let (first_stride, gap) = if outputs > 1 {
-        (
-            distance(&|k| input(k, 0))?,
-            // From the last input read to the next output's first middle one, a slot back.
-            if per > 1 {
-                distance(&|k| input(k, 1))?.checked_sub(per as u32 * SLOT_BYTES - SLOT_BYTES)?
-            } else {
-                0
-            },
-        )
-    } else {
-        (0, 0)
-    };
     if !consecutive {
         return None;
     }
-    let units = |a: u32| tile_base_units(a);
-    let slot = units(SLOT_BYTES);
-    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
-    let s = layout.sems;
+    if outputs <= 1 {
+        return Some([0, 0]);
+    }
+    let distance = |n: usize| -> Option<u32> {
+        let d = input(1, n).checked_sub(input(0, n))?;
+        (1..outputs - 1)
+            .all(|k| input(k + 1, n).checked_sub(input(k, n)) == Some(d))
+            .then_some(d)
+    };
+    let gap = if per > 1 {
+        distance(1)?.checked_sub(per as u32 * SLOT_BYTES - SLOT_BYTES)?
+    } else {
+        0
+    };
+    Some([distance(0)?, gap])
+}
 
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+/// The unpack role of [`roles_looped`]: each output's `per` inputs, the outputs `repeats` times over.
+fn unpack_outputs(
+    layout: &Layout,
+    per: usize,
+    [first_stride, gap]: [u32; 2],
+    repeats: Option<usize>,
+    input: &impl Fn(usize, usize) -> u32,
+) -> Code {
+    let s = layout.sems;
+    let slot = tile_base_units(SLOT_BYTES);
+    let mut unpack = Code::plain(tile_unpack_prelude(layout.in_at));
+    let set = |p: &mut Code, gpr: Gpr, v: u32| p.ins.extend(set_gpr(gpr, v));
     set(&mut unpack, SLOT_GPR, slot);
-    set(&mut unpack, FIRST_GPR, units(input(0, 0)));
-    set(&mut unpack, FIRST_STRIDE_GPR, units(first_stride));
+    set(&mut unpack, FIRST_GPR, tile_base_units(input(0, 0)));
+    set(&mut unpack, FIRST_STRIDE_GPR, tile_base_units(first_stride));
     if per > 1 {
         // The middle steps before it reads: a slot back.
-        set(&mut unpack, MID_GPR, units(input(0, 1)) - slot);
-        set(&mut unpack, GAP_GPR, units(gap));
+        set(&mut unpack, MID_GPR, tile_base_units(input(0, 1)) - slot);
+        set(&mut unpack, GAP_GPR, tile_base_units(gap));
     }
-    let mut unpack_loops = Vec::new();
-    let output_block = unpack.len() as u32;
-    let read = |p: &mut Vec<Instruction>, gpr: Gpr, step: Option<Gpr>| {
-        p.extend(sync::take(s.consumed, Before::UNPACKER));
-        p.extend(unpack_datums_to_dst_gpr(gpr, step, TILE_DATUMS, A_ROW));
-        p.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
+    let output = unpack.ins.len();
+    let read = |p: &mut Code, gpr: Gpr, step: Option<Gpr>| {
+        p.ins.extend(sync::take(s.consumed, Before::UNPACKER));
+        p.ins
+            .extend(unpack_datums_to_dst_gpr(gpr, step, TILE_DATUMS, A_ROW));
+        p.ins.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     };
     read(&mut unpack, FIRST_GPR, None);
     for count in middle_counts(per) {
-        let middle = unpack.len() as u32;
+        let middle = unpack.ins.len();
         read(&mut unpack, MID_GPR, Some(SLOT_GPR));
-        unpack_loops.push(Loop {
-            start: middle,
-            len: unpack.len() as u32 - middle,
-            count,
-        });
+        (unpack.loops).push(Loop::since(middle, &unpack.ins, count));
     }
     if per > 1 {
         read(&mut unpack, MID_GPR, Some(SLOT_GPR));
     }
     // On to the next output: written, so stepped after.
-    unpack.push(add_gprs(FIRST_GPR, FIRST_STRIDE_GPR, FIRST_GPR));
+    (unpack.ins).push(add_gprs(FIRST_GPR, FIRST_STRIDE_GPR, FIRST_GPR));
     if per > 1 {
-        unpack.push(add_gprs(MID_GPR, GAP_GPR, MID_GPR));
+        unpack.ins.push(add_gprs(MID_GPR, GAP_GPR, MID_GPR));
     }
-    if outputs > 1 {
-        unpack_loops.insert(
-            0,
-            Loop {
-                start: output_block,
-                len: unpack.len() as u32 - output_block,
-                count: outputs as u32,
-            },
-        );
+    if let Some(outputs) = repeats {
+        (unpack.loops).insert(0, Loop::since(output, &unpack.ins, outputs));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    (unpack.ins).push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    unpack
+}
 
-    let mut math = vec![state_id()];
-    let mut math_loops = Vec::new();
-    let output_block = math.len() as u32;
+/// The math role of an output made from `inputs`' programs and `finish`, `repeats` times over.
+fn math_outputs(
+    s: ReduceSemaphores,
+    inputs: &[Vec<Instruction>],
+    finish: &[Instruction],
+    repeats: Option<usize>,
+) -> Code {
+    let mut math = Code::plain(vec![state_id()]);
+    let output = math.ins.len();
+    math_inputs(&mut math, s, inputs);
+    math.ins.extend_from_slice(finish);
+    math.ins.extend(sync::post_after(Unit::Sfpu, s.computed));
+    if let Some(outputs) = repeats {
+        (math.loops).insert(0, Loop::since(output, &math.ins, outputs));
+    }
+    math
+}
+
+/// Adds an output's inputs, each one's program run as its tile lands: a first, middle ones which are
+/// one program, stored once, and a last.
+fn math_inputs(math: &mut Code, s: ReduceSemaphores, inputs: &[Vec<Instruction>]) {
     let compute = |m: &mut Vec<Instruction>, n: usize| {
         m.extend(sync::take(s.unpacked, Before::SFPU));
         if n == 0 {
@@ -532,40 +548,24 @@ fn roles_looped(
         m.extend_from_slice(&inputs[n]);
         m.extend(sync::post_after(Unit::Sfpu, s.consumed));
     };
-    compute(&mut math, 0);
-    for count in middle_counts(per) {
-        let middle = math.len() as u32;
-        compute(&mut math, 1);
-        math_loops.push(Loop {
-            start: middle,
-            len: math.len() as u32 - middle,
-            count,
-        });
+    compute(&mut math.ins, 0);
+    for count in middle_counts(inputs.len()) {
+        let middle = math.ins.len();
+        compute(&mut math.ins, 1);
+        math.loops.push(Loop::since(middle, &math.ins, count));
     }
-    if per > 1 {
-        compute(&mut math, per - 1);
+    if inputs.len() > 1 {
+        compute(&mut math.ins, inputs.len() - 1);
     }
-    math.extend_from_slice(finish);
-    math.extend(sync::post_after(Unit::Sfpu, s.computed));
-    if outputs > 1 {
-        math_loops.insert(
-            0,
-            Loop {
-                start: output_block,
-                len: math.len() as u32 - output_block,
-                count: outputs as u32,
-            },
-        );
-    }
+}
 
+/// The pack role: each output to its slot from `at` on, a slot apart, `repeats` times over.
+fn pack_outputs(s: ReduceSemaphores, at: u32, repeats: Option<usize>) -> Code {
+    let slot = tile_base_units(TILE_SLOT);
     let mut pack = vec![state_id()];
-    set(&mut pack, PACK_SLOT_GPR, slot);
-    set(
-        &mut pack,
-        OUT_GPR,
-        pack_dest_units(layout.out_at + SLOT_DATA) - slot,
-    );
-    let output_block = pack.len() as u32;
+    pack.extend(set_gpr(PACK_SLOT_GPR, slot));
+    pack.extend(set_gpr(OUT_GPR, pack_dest_units(at + SLOT_DATA) - slot));
+    let output = pack.len();
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.extend(pack_tile_from_dst_gpr(
         OUT_GPR,
@@ -573,21 +573,9 @@ fn roles_looped(
         OUT_ROW,
     ));
     pack.extend(sync::post_after(Unit::Packer, s.packed));
-    let pack_loops = if outputs > 1 {
-        vec![Loop {
-            start: output_block,
-            len: pack.len() as u32 - output_block,
-            count: outputs as u32,
-        }]
-    } else {
-        Vec::new()
-    };
+    let loops = Vec::from_iter(repeats.map(|outputs| Loop::since(output, &pack, outputs)));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-
-    let code = [unpack, math, pack];
-    let loops = [unpack_loops, math_loops, pack_loops];
-    let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
-    fits.then_some((code, loops))
+    Code { ins: pack, loops }
 }
 
 #[cfg(test)]

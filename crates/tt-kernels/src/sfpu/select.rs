@@ -334,19 +334,13 @@ pub fn roles(
     prologue: &[Instruction],
     body: &[Instruction],
     finish: &[Instruction],
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
-    use crate::datapath::{
-        clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
-        tile_unpack_config, unpack_tile_to_dst,
-    };
-    use tt_isa::backend::{self, Before, ConfigWords};
+) -> crate::code::LoopedRoles {
+    use crate::code::Loop;
+    use crate::datapath::{pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_tile_to_dst};
+    use tt_isa::backend::{self, Before};
     use tt_isa::sync::{self, Unit};
     let s = layout.sems;
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     for n in 0..tiles {
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
         unpack.extend(unpack_tile_to_dst(slot(layout.in_at, n), A_ROW));
@@ -356,11 +350,11 @@ pub fn roles(
     let mut math = vec![state_id()];
     math.extend(sync::take(s.packed, Before::SFPU));
     math.extend_from_slice(prologue);
-    let start = math.len() as u32;
+    let start = math.len();
     math.extend(sync::take(s.unpacked, Before::SFPU));
     math.extend_from_slice(body);
     math.extend(sync::post_after(Unit::Sfpu, s.consumed));
-    let len = math.len() as u32 - start;
+    let loops = Vec::from_iter((tiles > 1).then(|| Loop::since(start, &math, tiles)));
     math.extend_from_slice(finish);
     math.extend(sync::post_after(Unit::Sfpu, s.computed));
     let mut pack = vec![state_id()];
@@ -368,15 +362,6 @@ pub fn roles(
     pack.extend(pack_tile_from_dst(layout.out_at + SLOT_DATA, OUT_ROW));
     pack.extend(sync::post_after(Unit::Packer, s.packed));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let loops = if tiles > 1 {
-        vec![crate::code::Loop {
-            start,
-            len,
-            count: tiles as u32,
-        }]
-    } else {
-        Vec::new()
-    };
     ([unpack, math, pack], [Vec::new(), loops, Vec::new()])
 }
 

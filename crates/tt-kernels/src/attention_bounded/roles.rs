@@ -15,7 +15,7 @@ use tt_isa::sync::{self, Unit};
 use super::exp::{exp_constants, exp_rows, ExpOn};
 use super::shape::Slots;
 use super::{error, Bias};
-use crate::code::{Loop, LoopedRoles, Programs};
+use crate::code::{Code, Loop, LoopedRoles, Programs};
 use crate::datapath::{pack_dest_units, tile_base_units as units, UNPACK};
 use crate::emit;
 use crate::laid::{self, Elementwise, TakesB};
@@ -59,11 +59,7 @@ fn items(
     if g >= period {
         (0..period).for_each(|i| body(code, i * each % 2));
         if g / period > 1 {
-            loops.push(Loop {
-                start: start as u32,
-                len: (code.len() - start) as u32,
-                count: (g / period) as u32,
-            });
+            loops.push(Loop::since(start, code, g / period));
         }
     }
     (0..g % period).for_each(|i| body(code, i * each % 2));
@@ -95,9 +91,6 @@ pub(super) fn block_programs(block: BlockOf, at: &Slots) -> Result<Programs> {
         Ok(keep.programs(roles))
     })
 }
-
-/// A role's words and the loops among them.
-type Role = (Vec<Instruction>, Vec<Loop>);
 
 /// What the roles of one block are made from: see [`super`]'s documentation.
 ///
@@ -138,17 +131,11 @@ impl<'a> BlockRoles<'a> {
     }
 
     fn looped(&self) -> Result<LoopedRoles> {
-        let [unpack, math, pack] = [self.unpack(), self.math(), self.pack()];
-        let code = [unpack.0, math.0, pack.0];
-        let loops = [unpack.1, math.1, pack.1];
-        for t in 0..3 {
-            crate::code::check(&loops[t], code[t].len() as u32)
-                .map_err(|e| error(e.to_string()))?;
-        }
-        Ok((code, loops))
+        crate::code::looped([self.unpack(), self.math(), self.pack()])
+            .map_err(|(_, e)| error(e.to_string()))
     }
 
-    fn unpack(&self) -> Role {
+    fn unpack(&self) -> Code {
         let BlockRoles {
             block,
             at,
@@ -324,10 +311,13 @@ impl<'a> BlockRoles<'a> {
         let w0 = ZwCoordinates { w0: true, ..z0 };
         unpack.extend([adc::zero(unpackers, y0), adc::zero_zw(unpackers, w0)]);
 
-        (unpack, unpack_loops)
+        Code {
+            ins: unpack,
+            loops: unpack_loops,
+        }
     }
 
-    fn math(&self) -> Role {
+    fn math(&self) -> Code {
         let BlockRoles {
             block,
             at,
@@ -445,7 +435,10 @@ impl<'a> BlockRoles<'a> {
         math.push(backend::wait_for_matrix(Before::EVERYTHING));
         math.push(offset(0));
 
-        (math, math_loops)
+        Code {
+            ins: math,
+            loops: math_loops,
+        }
     }
 
     fn exp_constants(&self) -> Vec<Instruction> {
@@ -467,7 +460,7 @@ impl<'a> BlockRoles<'a> {
         }
     }
 
-    fn pack(&self) -> Role {
+    fn pack(&self) -> Code {
         let BlockRoles {
             block,
             at,
@@ -562,7 +555,10 @@ impl<'a> BlockRoles<'a> {
         pack.push(backend::write_word(PACK_ROW, OFFSET_WORD));
         pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
-        (pack, pack_loops)
+        Code {
+            ins: pack,
+            loops: pack_loops,
+        }
     }
 }
 

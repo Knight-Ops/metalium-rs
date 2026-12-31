@@ -23,6 +23,7 @@ use tt_isa::constant;
 use tt_isa::isa::{Bits, Instruction};
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 
+pub(crate) use dst_tile::tile_unpack_prelude;
 pub use dst_tile::{
     clear_dst_block, dst_address, gpr_settled, pack_dest_units, pack_tile_from_dst,
     pack_tile_from_dst_as, pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as,

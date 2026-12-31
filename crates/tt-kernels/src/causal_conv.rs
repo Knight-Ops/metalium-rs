@@ -475,43 +475,30 @@ pub fn roles(
         p.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
         p
     };
-    let mut unpack_loops = Vec::new();
     let rest = if carried {
         unpack.extend(tile_block(true));
         tiles - 1
     } else {
         tiles
     };
+    let mut loops = Vec::new();
     if rest > 0 {
-        let start = unpack.len() as u32;
+        let start = unpack.len();
         unpack.extend(tile_block(false));
-        unpack_loops.push(Loop {
-            start,
-            len: unpack.len() as u32 - start,
-            count: rest as u32,
-        });
+        loops.push(Loop::since(start, &unpack, rest));
     }
     // Other programs reuse this thread's counters: retire the last unpack and leave them zero.
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     unpack.extend(clear_unpacker0_adcs());
+    let unpack = Code { ins: unpack, loops };
 
     // T1: a tile's sums and epilogue, repeated.
-    let math = tile_math(g.kernel, epilogue);
-    let mut m = vec![state_id()];
-    let block = m.len() as u32;
-    m.extend(sync::take(s.unpacked, Before::SFPU));
-    let at = m.len() as u32;
-    m.extend_from_slice(&math.ins);
-    m.extend(sync::post_after(Unit::Sfpu, s.computed));
-    let mut math_loops = vec![Loop {
-        start: block,
-        len: m.len() as u32 - block,
-        count: tiles as u32,
-    }];
-    math_loops.extend(math.loops.iter().map(|l| Loop {
-        start: l.start + at,
-        ..*l
-    }));
+    let mut math = Code::plain(vec![state_id()]);
+    let block = math.ins.len();
+    math.ins.extend(sync::take(s.unpacked, Before::SFPU));
+    math.append(&tile_math(g.kernel, epilogue));
+    math.ins.extend(sync::post_after(Unit::Sfpu, s.computed));
+    (math.loops).insert(0, Loop::since(block, &math.ins, tiles));
 
     // T2: each tile's result to the next output slot.
     let mut pack = vec![state_id()];
@@ -521,7 +508,7 @@ pub fn roles(
         OUT_GPR,
         pack_dest_units(layout.out_at + SLOT_DATA) - stride,
     );
-    let pack_block = pack.len() as u32;
+    let block = pack.len();
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.extend(pack_tile_from_dst_gpr(
         OUT_GPR,
@@ -529,19 +516,11 @@ pub fn roles(
         OUT_ROW,
     ));
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    let pack_loop = Loop {
-        start: pack_block,
-        len: pack.len() as u32 - pack_block,
-        count: tiles as u32,
-    };
+    let loops = vec![Loop::since(block, &pack, tiles)];
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
+    let pack = Code { ins: pack, loops };
 
-    let code = [unpack, m, pack];
-    let loops = [unpack_loops, math_loops, vec![pack_loop]];
-    for (c, l) in code.iter().zip(&loops) {
-        crate::code::check(l, c.len() as u32).expect("a causal convolution's loops fit");
-    }
-    (code, loops)
+    crate::code::looped([unpack, math, pack]).expect("a causal convolution's loops fit")
 }
 
 /// What decides a run's programs ([`roles`]).

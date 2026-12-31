@@ -105,10 +105,7 @@ pub struct Chunk {
 }
 
 /// Continuation of a bounded reduction, preserving the unfolded accumulator.
-pub fn continuation_roles(
-    c: &ChunkLayout,
-    chunk: Chunk,
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+pub fn continuation_roles(c: &ChunkLayout, chunk: Chunk) -> crate::code::LoopedRoles {
     let Chunk {
         op,
         axis,

@@ -67,17 +67,14 @@ mod network;
 
 use std::sync::Arc;
 use tt_device::Transport;
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{self, Before};
 use tt_isa::dm::{record, TILE_SLOT};
 use tt_isa::isa::Instruction;
 use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Unit};
 
 use crate::code::Programs;
-use crate::datapath::{
-    clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
-    tile_unpack_config, unpack_tile_to_dst,
-};
+use crate::datapath::{pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_tile_to_dst};
 use crate::job::slot;
 use crate::l1::Requirements;
 use crate::memo::KeptPrograms;
@@ -248,11 +245,7 @@ pub fn roles(
     math: &[Instruction],
 ) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     let mut m = vec![state_id()];
     let mut pack = vec![state_id()];
     unpack.extend(sync::take(s.free, Before::UNPACKER));
