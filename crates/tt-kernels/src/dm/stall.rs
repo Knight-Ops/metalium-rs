@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use tt_device::core_control::CYCLES_PER_POLL;
 use tt_device::{Device, Transport, Window};
-use tt_isa::dm::{self};
+use tt_isa::dm::words::{Credit, WaitCredit};
+use tt_isa::dm::{self, op};
 use tt_isa::noc::NocId;
 
 use super::error::{DmError, Result};
@@ -114,50 +115,19 @@ impl<N: NocId> DataMover<N> {
     /// a `CALL`, a barrier) where the queue's numbers alone do not. The list after `done` is the
     /// one running: the mover counts a list done only once it has finished.
     fn stuck_list<T: Transport>(&self, d: &mut Device<T>, w: &Window, done: u32) -> String {
-        use tt_isa::dm::op;
         let running = done.wrapping_add(1);
         let Some(&(_, first, n)) = self.in_flight.iter().find(|f| f.0 == running) else {
             return format!("list {running} is not one this host queued");
-        };
-        let name = |code: u32| match code {
-            op::READ => "READ".to_string(),
-            op::WRITE => "WRITE".to_string(),
-            op::WAIT => "WAIT".to_string(),
-            op::BARRIER => "BARRIER".to_string(),
-            op::CALL => "CALL".to_string(),
-            op::PAIR => "PAIR".to_string(),
-            op::PAIR_CALL => "PAIR_CALL".to_string(),
-            op::CREDIT => "CREDIT".to_string(),
-            op::WAIT_CREDIT => "WAIT_CREDIT".to_string(),
-            c => format!("{c:#x}"),
-        };
-        // The credit word an address names, if it is one.
-        let word = |a: u32| {
-            (0..dm::CREDIT_WORDS)
-                .find(|&i| dm::credit_word(i) == a)
-                .map_or_else(|| format!("{a:#x}"), |i| format!("credit {i}"))
         };
         let shown = n.min(6);
         let mut entries = Vec::new();
         for e in 0..shown {
             let at = self.mover.list + (first + e) as u64 * dm::ENTRY_BYTES;
-            let words: Vec<u32> = (0..8)
-                .map(|k| d.read32(w, self.tile, at + 4 * k).unwrap_or(u32::MAX))
-                .collect();
-            entries.push(match words[0] {
-                op::WAIT_CREDIT | op::CREDIT => {
-                    format!("{} {} {:#x}", name(words[0]), word(words[1]), words[2])
-                }
-                c => format!(
-                    "{} {}",
-                    name(c),
-                    words[1..]
-                        .iter()
-                        .map(|v| format!("{v:#x}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ),
+            let words = std::array::from_fn(|k| {
+                let word = d.read32(w, self.tile, at + 4 * k as u64);
+                word.unwrap_or(u32::MAX)
             });
+            entries.push(shown_entry(&words));
         }
         let credits: Vec<String> = (0..dm::CREDIT_WORDS)
             .map(
@@ -277,5 +247,58 @@ impl<N: NocId> DataMover<N> {
     /// reads it ([`DataMover::drain_watching`]).
     pub fn queue_error_at(&self) -> u64 {
         self.mover.at(dm::QUEUE_ERROR)
+    }
+}
+
+/// An entry as a time-out's report shows it: its op by name, and the credit word that it waits for or
+/// adds to by number.
+fn shown_entry(entry: &[u32; 8]) -> String {
+    let word = |a: u32| {
+        (0..dm::CREDIT_WORDS)
+            .find(|&i| dm::credit_word(i) == a)
+            .map_or_else(|| format!("{a:#x}"), |i| format!("credit {i}"))
+    };
+    if let Some(WaitCredit { addr, target }) = WaitCredit::of(entry) {
+        return format!("WAIT_CREDIT {} {target:#x}", word(addr));
+    }
+    if let Some(Credit { x, y, addr, value }) = Credit::of(entry) {
+        return format!("CREDIT ({x}, {y}) {} {value:#x}", word(addr));
+    }
+    let name = match entry[0] {
+        op::READ => "READ".to_string(),
+        op::WRITE => "WRITE".to_string(),
+        op::WAIT => "WAIT".to_string(),
+        op::BARRIER => "BARRIER".to_string(),
+        op::CALL => "CALL".to_string(),
+        op::PAIR => "PAIR".to_string(),
+        op::PAIR_CALL => "PAIR_CALL".to_string(),
+        c => format!("{c:#x}"),
+    };
+    (entry[1..].iter()).fold(name, |shown, v| format!("{shown} {v:#x}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The report names the credit word of a wait and of a credit, whose address is not in the same
+    /// word of the entry.
+    #[test]
+    fn a_stuck_entry_names_its_credit_word() {
+        let addr = dm::credit_word(3);
+        let wait = WaitCredit { addr, target: 7 };
+        assert_eq!(shown_entry(&wait.encode()), "WAIT_CREDIT credit 3 0x7");
+        let (x, y) = (5, 4);
+        let credit = Credit {
+            x,
+            y,
+            addr,
+            value: 1,
+        };
+        assert_eq!(shown_entry(&credit.encode()), "CREDIT (5, 4) credit 3 0x1");
+        assert_eq!(
+            shown_entry(&[op::BARRIER, 1, 2, 3, 0, 0, 0, 0]),
+            "BARRIER 0x1 0x2 0x3 0x0 0x0 0x0 0x0"
+        );
     }
 }
