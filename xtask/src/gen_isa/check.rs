@@ -2,7 +2,7 @@
 //!
 //! These need no second source to be worth running: they catch parser bugs and
 //! upstream changes that are syntactically fine but semantically new. Each one is
-//! exercised by a mutation test in [`super::tests`] — an invariant nobody has
+//! exercised by a mutation test in `tests.rs` — an invariant nobody has
 //! watched reject something is not yet evidence.
 
 use std::collections::{BTreeMap, BTreeSet};

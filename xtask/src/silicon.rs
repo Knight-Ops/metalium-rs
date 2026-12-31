@@ -68,7 +68,7 @@ struct Opts {
     dry_run: bool,
 }
 
-/// What the runner takes, as `silicon` or with [`bench`]'s preset.
+/// What the runner takes, as `silicon` or with [`mod@bench`]'s preset.
 const fn command(name: &'static str, help: &'static str) -> Command {
     Command {
         name,

@@ -34,7 +34,7 @@ pub fn check_no_flex_in_backend() -> Result<(), String> {
 }
 
 /// Crates whose dependency tree must stay free of the simulator binding.
-const SHIPPABLE: &[&str] = &[
+pub const SHIPPABLE: &[&str] = &[
     "tt-isa",
     "tt-device",
     "tt-kmd",
