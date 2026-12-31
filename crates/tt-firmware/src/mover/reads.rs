@@ -21,7 +21,7 @@ pub(super) struct PlannedReads {
     pub(super) table: &'static dm::ReadTable,
     /// What a `profile` image's gather probe skips (`dm::PROBE_GATHER`): only there.
     #[cfg(feature = "profile")]
-    pub(super) probe: u32,
+    pub(super) probe: dm::probe_gather::Skip,
 }
 
 #[cfg(feature = "profile")]
@@ -39,17 +39,17 @@ impl PlannedReads {
         to: u32,
         len: u32,
     ) -> Result<(), u32> {
-        use dm::probe_gather::{SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
-        if self.probe & SKIP_REQUEST != 0 {
+        use dm::probe_gather::Skip;
+        if self.probe.contains(Skip::REQUEST) {
             return Ok(());
         }
-        let r = if self.probe & SKIP_CHECKS != 0 {
+        let r = if self.probe.contains(Skip::CHECKS) {
             self.plan.read_unchecked(channel, port, offset, to, len)
         } else {
             self.plan.read(channel, port, offset, to, len)?
         };
         match r {
-            Some(r) if self.probe & SKIP_ISSUE == 0 => noc::issue_dram_read(r, self.txn),
+            Some(r) if !self.probe.contains(Skip::ISSUE) => noc::issue_dram_read(r, self.txn),
             Some(_) => {}
             None => return Err(dm::error::RANGE),
         }
@@ -129,7 +129,7 @@ impl record::Sink for PlannedReads {
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
         #[cfg(feature = "profile")]
-        if crate::GATHER_PROBE && self.probe != 0 {
+        if crate::GATHER_PROBE && !self.probe.is_empty() {
             return self.probed(channel, port, offset, to, len);
         }
         match self
@@ -155,7 +155,7 @@ impl record::Sink for PlannedReads {
     ) -> Result<(), u32> {
         // The gather probe takes the tiles one at a time, as before the row's own path.
         #[cfg(feature = "profile")]
-        if crate::GATHER_PROBE && self.probe != 0 {
+        if crate::GATHER_PROBE && !self.probe.is_empty() {
             const PORTS: u32 = tt_isa::dram::PORTS as u32;
             let mut port = port0 % PORTS;
             for k in 0..count {

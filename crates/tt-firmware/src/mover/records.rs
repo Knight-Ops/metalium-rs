@@ -116,9 +116,9 @@ pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result
             table: read_table(usable),
             #[cfg(feature = "profile")]
             probe: if crate::GATHER_PROBE {
-                dm::probe_gather::modes(rd(M.at(dm::PROBE_GATHER)))
+                dm::probe_gather::Skip::from_word(rd(M.at(dm::PROBE_GATHER)))
             } else {
-                0
+                dm::probe_gather::Skip::empty()
             },
         };
         let result = record::expand_reads_into(&rec[..n], |at| rd(at.into()), &mut sink);
