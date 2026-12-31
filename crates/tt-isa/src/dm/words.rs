@@ -3,7 +3,7 @@
 //!
 //! An entry is stored, queued and sent as `[u32; 8]`. Here is, for each, which word is what, once:
 //! a struct whose [`encode`](Credit::encode) puts its fields in their words and whose
-//! [`of`](Credit::of) takes them out again. A record's header has its struct beside its op
+//! [`of`](Credit::of) takes them out again; `edit` changes one where it stands. A record's header has its struct beside its op
 //! ([`super::record`]).
 //!
 //! **Nothing is checked here:** `of` says which words an entry has, whatever they hold, and passes
