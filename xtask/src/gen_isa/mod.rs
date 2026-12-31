@@ -236,8 +236,8 @@ fn instructions_agree(diagrams: &[model::Diagram], no_macro: &[String]) -> Resul
         return Err(format!(
             "`has an opcode` and `has a macro` disagree about which diagrams are \
              instructions.\n  opcode but no macro: {:?}\n  macro but no opcode: {:?}",
-            no_opcode.difference(&no_macro).collect::<Vec<_>>(),
             no_macro.difference(&no_opcode).collect::<Vec<_>>(),
+            no_opcode.difference(&no_macro).collect::<Vec<_>>(),
         ));
     }
     Ok(())

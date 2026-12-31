@@ -766,3 +766,15 @@ fn a_layout_in_words_is_read_whole_or_refused() {
         "whose form is not known",
     );
 }
+
+/// An opcode without a macro and a macro without an opcode are each named under their own heading.
+#[test]
+fn a_diagram_with_one_half_of_an_instruction_is_named_as_such() {
+    let diagrams = parse(FIXTURE);
+    let no_macro = |keys: &[&str]| keys.iter().map(|k| (*k).to_string()).collect::<Vec<_>>();
+    super::instructions_agree(&diagrams, &no_macro(&["Dst16_FP16"])).unwrap();
+    // `SFPNOP` has an opcode, `Dst16_FP16` has none.
+    let e = super::instructions_agree(&diagrams, &no_macro(&["SFPNOP"])).unwrap_err();
+    assert!(e.contains("opcode but no macro: [\"SFPNOP\"]"), "{e}");
+    assert!(e.contains("macro but no opcode: [\"Dst16_FP16\"]"), "{e}");
+}
