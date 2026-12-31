@@ -29,8 +29,9 @@ Every line holds, or the change says why it does not apply.
    - Say which numeric contract the operation runs under
      ([ADR 0006](../adr/0006-two-numeric-contracts-reference-and-performance.md),
      [ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md)).
-3. **A simulator gate** in `crates/tt-tests/tests/stepNNN_<what>.rs`, inside `fork_scope`, seen failing at least once
-   for the reason you expect, with a negative control that must fail.
+3. **A simulator gate**, `stepNNN_<what>.rs` in the folder of its subject under `crates/tt-tests/tests/`
+   ([where a gate goes](../../crates/tt-tests/README.md#what-is-in-tests)), inside `fork_scope`, seen failing at least
+   once for the reason you expect, with a negative control that must fail.
 4. **A silicon gate**: the same test through `cargo xtask silicon --release --device 0 --filter stepNNN`. One card is
    enough; both only for multi-card work.
 5. **Native Burn routing** with no host fallback, no unexpected transfer, and an entry in the smoke tier.

@@ -1,0 +1,50 @@
+//! Gates of what a `Session` does around its operations: launches, batches, traces, programs, GDDR and their failures.
+//!
+//! One binary of many gates (`crates/tt-tests/README.md`, "What is in `tests/`").
+
+mod step174_trace_footprint;
+mod step176_barrier_participants;
+mod step177_op_spread;
+mod step198_resident_activation;
+mod step208_barrier_release;
+mod step214_stream_ceiling_probe;
+mod step216_busy_prefetch;
+mod step220_row_delivery;
+mod step221_l1_map;
+mod step222_programs_for_traces;
+mod step226_paged_programs;
+mod step228_capture_reuse;
+mod step22_program_cache;
+mod step235_barrier_pruning;
+mod step23_profile;
+mod step266_batch_tables;
+mod step268_column_weights;
+mod step275_nc_entry_log;
+mod step283_l2_graph;
+mod step299_column_views;
+mod step307_trace_store_dma;
+mod step315_split_barrier;
+mod step340_spread_capture;
+mod step34_batching;
+mod step353_linked_reservation;
+mod step354_program_segments;
+mod step382_page_compute;
+mod step391_segmented_streams;
+mod step39_traces;
+mod step405_nc_counters;
+mod step416_expand_once;
+mod step436_chosen_attention;
+mod step437_block_cache;
+mod step445_weight_stream;
+mod step448_shared_scratch;
+mod step470_host_slots;
+mod step471_copies_in_one_op;
+mod step480_failed_ops_keep_nothing;
+mod step481_leases;
+mod step482_shared_sections;
+mod step485_kept_programs;
+mod step486_numbers_read;
+mod step54_pipeline;
+mod step56_scatter_on_nc;
+mod step58_tile_layout;
+mod step60_batched_blocks;

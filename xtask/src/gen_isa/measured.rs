@@ -84,11 +84,11 @@ pub const MEASURED: &[Measured] = &[
         words: &[("WhichUnpacker", "WhichUnpacker")],
         evidence: &[
             (
-                "crates/tt-tests/tests/step104_unpacker_handover.rs",
+                "crates/tt-tests/tests/isa/step104_unpacker_handover.rs",
                 "llk_nonclearing_dvalid_a",
             ),
             (
-                "crates/tt-tests/tests/step104_unpacker_handover.rs",
+                "crates/tt-tests/tests/isa/step104_unpacker_handover.rs",
                 "llk_nonclearing_dvalid_b",
             ),
         ],
@@ -111,11 +111,11 @@ pub const MEASURED: &[Measured] = &[
         ],
         evidence: &[
             (
-                "crates/tt-tests/tests/step103_source_banks.rs",
+                "crates/tt-tests/tests/isa/step103_source_banks.rs",
                 "unpacr_zero_blackhole_bank_and_clear_value_fields",
             ),
             (
-                "crates/tt-tests/tests/step103_source_banks.rs",
+                "crates/tt-tests/tests/isa/step103_source_banks.rs",
                 "unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held",
             ),
         ],
@@ -141,7 +141,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 15, 2), ("ArgMax", 14, 1), ("", 19, 1)],
         narrower: &[("AddrMod", "its third bit, 17: no gate sets it")],
         evidence: &[(
-            "crates/tt-tests/tests/step75_fpu_pooling.rs",
+            "crates/tt-tests/tests/tensor_ops/step75_fpu_pooling.rs",
             "matrix_pooling_uses_explicit_weights_and_releases_banks",
         )],
     },
@@ -150,7 +150,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 15, 2), ("", 19, 1)],
         narrower: &[("AddrMod", "as `GMPOOL_BH`")],
         evidence: &[(
-            "crates/tt-tests/tests/step75_fpu_pooling.rs",
+            "crates/tt-tests/tests/tensor_ops/step75_fpu_pooling.rs",
             "matrix_pooling_uses_explicit_weights_and_releases_banks",
         )],
     },
@@ -159,7 +159,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "mvmul_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
@@ -192,7 +192,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
@@ -201,7 +201,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
@@ -210,7 +210,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
@@ -220,15 +220,15 @@ pub const CORROBORATED: &[Corroborated] = &[
         narrower: &[],
         evidence: &[
             (
-                "crates/tt-tests/tests/step9_matmul.rs",
+                "crates/tt-tests/tests/matmul/step9_matmul.rs",
                 "matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole",
             ),
             (
-                "crates/tt-tests/tests/step9_matmul.rs",
+                "crates/tt-tests/tests/matmul/step9_matmul.rs",
                 "elw_broadcast_assignment_and_destination_fields",
             ),
             (
-                "crates/tt-tests/tests/step90_matrix_eltwise.rs",
+                "crates/tt-tests/tests/matmul/step90_matrix_eltwise.rs",
                 "resident_matrix_arithmetic_and_rhs_broadcasts",
             ),
         ],
@@ -239,15 +239,15 @@ pub const CORROBORATED: &[Corroborated] = &[
         narrower: &[],
         evidence: &[
             (
-                "crates/tt-tests/tests/step9_matmul.rs",
+                "crates/tt-tests/tests/matmul/step9_matmul.rs",
                 "matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole",
             ),
             (
-                "crates/tt-tests/tests/step9_matmul.rs",
+                "crates/tt-tests/tests/matmul/step9_matmul.rs",
                 "elw_broadcast_assignment_and_destination_fields",
             ),
             (
-                "crates/tt-tests/tests/step90_matrix_eltwise.rs",
+                "crates/tt-tests/tests/matmul/step90_matrix_eltwise.rs",
                 "resident_matrix_arithmetic_and_rhs_broadcasts",
             ),
         ],
@@ -258,15 +258,15 @@ pub const CORROBORATED: &[Corroborated] = &[
         narrower: &[],
         evidence: &[
             (
-                "crates/tt-tests/tests/step9_matmul.rs",
+                "crates/tt-tests/tests/matmul/step9_matmul.rs",
                 "matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole",
             ),
             (
-                "crates/tt-tests/tests/step9_matmul.rs",
+                "crates/tt-tests/tests/matmul/step9_matmul.rs",
                 "elw_broadcast_assignment_and_destination_fields",
             ),
             (
-                "crates/tt-tests/tests/step90_matrix_eltwise.rs",
+                "crates/tt-tests/tests/matmul/step90_matrix_eltwise.rs",
                 "resident_matrix_arithmetic_and_rhs_broadcasts",
             ),
         ],
@@ -276,7 +276,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
@@ -285,7 +285,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
@@ -294,7 +294,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "shiftxb_addr_mod_sits_one_bit_lower_on_blackhole",
         )],
     },
@@ -303,7 +303,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("AddrMod", 14, 3), ("UseDst32b", 18, 1), ("Mode", 19, 2)],
         narrower: &[("Mode", "its third bit, 21: no documented mode reaches it")],
         evidence: &[(
-            "crates/tt-tests/tests/step9_matmul.rs",
+            "crates/tt-tests/tests/matmul/step9_matmul.rs",
             "zeroacc_addr_mod_and_use_dst32b_on_blackhole",
         )],
     },
@@ -312,7 +312,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("ResultReg", 12, 6), ("RightReg", 6, 6), ("LeftReg", 0, 6)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step100_scalar_config.rs",
+            "crates/tt-tests/tests/isa/step100_scalar_config.rs",
             "scalar_register_and_immediate_semantics",
         )],
     },
@@ -321,7 +321,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("ResultReg", 12, 6), ("RightReg", 6, 6), ("LeftReg", 0, 6)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step38_gpr_add.rs",
+            "crates/tt-tests/tests/isa/step38_gpr_add.rs",
             "adddmareg_adds_two_registers",
         )],
     },
@@ -330,7 +330,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("Template", 23, 1), ("Count1", 16, 7), ("MaskLo", 0, 16)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step36_mop.rs",
+            "crates/tt-tests/tests/isa/step36_mop.rs",
             "a_mop_expands_as_the_page_models_it",
         )],
     },
@@ -339,7 +339,7 @@ pub const CORROBORATED: &[Corroborated] = &[
         fields: &[("MaskHi", 0, 16)],
         narrower: &[],
         evidence: &[(
-            "crates/tt-tests/tests/step36_mop.rs",
+            "crates/tt-tests/tests/isa/step36_mop.rs",
             "a_mop_expands_as_the_page_models_it",
         )],
     },

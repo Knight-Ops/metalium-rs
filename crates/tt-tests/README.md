@@ -9,9 +9,9 @@ to is in [test-tiers.md](../../docs/learnings/test-tiers.md).
 ## Run
 
 ```bash
-cargo test -p tt-tests --test step28_division                        # one gate, on ttsim
+cargo xtask sim --filter step28_                                     # one gate, on ttsim
 cargo xtask sim --package tt-tests                                   # every validation gate, on ttsim
-cargo xtask silicon --release --device 0 --filter step28_division    # the same gate, on card 0
+cargo xtask silicon --release --device 0 --filter step28_             # the same gate, on card 0
 cargo xtask silicon --smoke --release --device 0                     # the everyday check on a card
 ```
 
@@ -33,8 +33,33 @@ Environment variables, including `TT_SILICON_DEVICE`, `TT_TOPOLOGY` and `TT_BLES
 
 ## What is in `tests/`
 
-Numbers are names, not an order; `ls tests | grep <word>` finds a gate, and the comment at the top of each file states
-its claim, its oracle and its negative control.
+Numbers are names, not an order; `find tests | grep <word>` finds a gate, and the comment at the top of each file states
+its claim, its oracle and its negative control. The gates lie in `tests/` or in one of its folders, whatever their
+number:
+
+| Folder | Its gates |
+|---|---|
+| `isa/` | Single instructions and their encodings: a program of its own on one tile, or on none. |
+| `noc/` | The NoC, the data movers, the TLB windows and the Ethernet links, below any tensor. |
+| `matmul/` | A `Session`'s matrix products. |
+| `tensor_ops/` | A `Session`'s other tensor operations, and the formats tensors are stored in. |
+| `sessions/` | What a `Session` does around its operations: launches, batches, traces, programs, GDDR, their failures. |
+| `burn_ops/` | Burn operations, each on its own, against burn-flex. |
+| `burn_fused/` | Burn operations that stand for a composition: attention, routers, fused chains, a training step. |
+| `mesh/` | Operations over two cards or more, and data-parallel training. |
+
+A folder is one binary (`main.rs` lists its gates), because each binary is about 120 MB that a build has to link and
+write. A gate keeps its name there: `step28_division::<test>` to both runners, their filters and their lists. With
+Cargo alone it is `cargo test -p tt-tests --test tensor_ops step28_`.
+
+**A new gate goes into the folder of its subject**, with a line in that folder's `main.rs`. It is a file of its own in
+`tests/` when one of these holds:
+
+- It sets something process-wide outside a fork: an environment variable, a `probe_*` or `set_*` switch, a `static`.
+  Under `cargo test` the tests of one binary share their process. The two runners give each test its own.
+- It is a model workload, rebuilt in release for a card again and again: a folder takes several times as long to
+  rebuild as one gate.
+- CI or a document names its binary.
 
 | Files | What they hold |
 |---|---|
@@ -47,7 +72,7 @@ its claim, its oracle and its negative control.
 | `silicon_*` | What only a card can answer: benchmarks (`silicon_bench_*`), probes and two-card gates. |
 | `probe_*`, `scan`, `stress_*` | Measurements and stress runs, mostly `#[ignore]`d. |
 | `plan_models` | Models' traces built on dummy cards, for `cargo xtask plan`. |
-| `<name>_support/` | Modules shared by a few gates. |
+| `<name>_support/` | Modules shared by a few gates; a folder's `main.rs` declares the ones its gates use. |
 
 [`bench/`](bench) holds the scripts that measure tt-metal on the same card.
 
