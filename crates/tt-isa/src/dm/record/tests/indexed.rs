@@ -30,10 +30,10 @@ fn an_indexed_gather_reads_the_chosen_block_s_columns() {
     let laid = by_column(4, block * bound, 2, 0);
     for b in [interleaved, laid] {
         for (j0, cols) in [(0, 3), (1, 2), (2, 1), (0, 1)] {
-            let gather = b_gather(0, 2, j0, cols, &b, false);
+            let gather = b_gather(PLAIN, 2, j0, cols, &b, false);
             let mut gather_l1 = gather.clone();
             if b.col_tiles != 0 {
-                gather_l1[3][4] |= REF_L1_BY_COLUMN;
+                RefMarks::L1_BY_COLUMN.add_to(&mut gather_l1[3]);
             }
             for r in [0u32, 5, 17, 31] {
                 for v in 0..bound {
@@ -62,14 +62,14 @@ fn an_indexed_gather_reads_the_chosen_block_s_rows() {
         for b in [t(2, ct), by_column(3, ct, block * bound, 0)] {
             let mut b = b;
             b.first = k_first * ct;
-            let gather = b_gather(0, kt, 1, 2, &b, false);
+            let gather = b_gather(PLAIN, kt, 1, 2, &b, false);
             for v in 0..bound {
                 let mut ids = vec![0; 32];
                 ids[9] = v;
                 let rec = indexed(&gather, 9, block, bound, GATHER_INDEXED_ROWS);
                 let mut moved_b = b;
                 moved_b.first = (v * block + k_first) * ct;
-                let moved = b_gather(0, kt, 1, 2, &moved_b, false);
+                let moved = b_gather(PLAIN, kt, 1, 2, &moved_b, false);
                 assert_eq!(
                     reads_with(&rec, &ids),
                     expanded_reads(&moved),
@@ -86,17 +86,17 @@ fn an_indexed_gather_reads_the_chosen_block_s_rows() {
 #[test]
 fn an_indexed_gather_reads_the_chosen_block_s_rows_of_a_transposed_b() {
     let (block, bound, ct) = (4u32, 5u32, 2u32);
-    let flags = 2 | GATHER_B_UNPACK_TRANSPOSE;
+    let word = flagged(UNPACKED);
     for (j0, cols) in [(0, 4), (1, 3), (2, 2), (3, 1), (0, 1)] {
         let b = t(2, ct);
-        let gather = b_gather(flags, ct, j0, cols, &b, false);
+        let gather = b_gather(word, ct, j0, cols, &b, false);
         for v in 0..bound {
             let mut ids = vec![0; 32];
             ids[7] = v;
             let rec = indexed(&gather, 7, block, bound, GATHER_INDEXED_ROWS);
             let mut moved_b = b;
             moved_b.first = v * block * ct;
-            let moved = b_gather(flags, ct, j0, cols, &moved_b, false);
+            let moved = b_gather(word, ct, j0, cols, &moved_b, false);
             let got = reads_with(&rec, &ids);
             assert_eq!(
                 got,
@@ -120,16 +120,26 @@ fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
     let cases = [
         (
             GATHER_INDEXED_COLUMNS,
-            b_gather(0, 2, 1, 2, &t(4, block * bound), false),
+            b_gather(PLAIN, 2, 1, 2, &t(4, block * bound), false),
         ),
         (
             GATHER_INDEXED_COLUMNS,
-            b_gather(GATHER_STREAM, 2, 0, 3, &t(4, block * bound), false),
+            b_gather(
+                flagged(GatherFlags::STREAM),
+                2,
+                0,
+                3,
+                &t(4, block * bound),
+                false,
+            ),
         ),
-        (GATHER_INDEXED_ROWS, b_gather(0, 2, 1, 2, &t(2, 3), false)),
         (
             GATHER_INDEXED_ROWS,
-            b_gather(0, 3, 0, 3, &by_column(3, 3, block * bound, 0), false),
+            b_gather(PLAIN, 2, 1, 2, &t(2, 3), false),
+        ),
+        (
+            GATHER_INDEXED_ROWS,
+            b_gather(PLAIN, 3, 0, 3, &by_column(3, 3, block * bound, 0), false),
         ),
     ];
     for (mode, gather) in cases {
@@ -160,7 +170,7 @@ fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
     }
     // The geometry is checked for a skipped block too: columns 1..4 of a 3-column block.
     let mut over = indexed(
-        &b_gather(0, 2, 1, 3, &t(4, block * bound), false),
+        &b_gather(PLAIN, 2, 1, 3, &t(4, block * bound), false),
         7,
         block,
         bound,
@@ -175,7 +185,7 @@ fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
 /// The host's expansion has no L1: it reads the index as 0, so it checks the geometry.
 #[test]
 fn the_host_reads_an_indexed_gather_s_index_as_zero() {
-    let gather = b_gather(0, 2, 1, 2, &t(2, 12), false);
+    let gather = b_gather(PLAIN, 2, 1, 2, &t(2, 12), false);
     let rec = indexed(&gather, 3, 4, 3, GATHER_INDEXED_COLUMNS);
     let mut first = gather.clone();
     first[0][6] = 1;
@@ -196,7 +206,7 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
     use super::super::error::{DOMAIN, LENGTH, RANGE};
     let (block, bound) = (3, 4);
     let b = t(2, block * bound);
-    let gather = b_gather(0, 2, 0, 3, &b, false);
+    let gather = b_gather(PLAIN, 2, 0, 3, &b, false);
     let ok = indexed(&gather, 2, block, bound, GATHER_INDEXED_COLUMNS);
     let with = |v: u32| {
         let mut ids = vec![0; 32];
@@ -217,25 +227,41 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
     assert_eq!(refused(&ok, &with(u32::MAX)), DOMAIN);
     assert_eq!(refused(&ok, &with(-5i32 as u32)), DOMAIN);
     // Past the block: columns 1..4 of a 3-column block; and a block moved past `B`'s columns.
-    let over = indexed(&b_gather(0, 2, 1, 3, &b, false), 2, block, bound, 0);
+    let over = indexed(&b_gather(PLAIN, 2, 1, 3, &b, false), 2, block, bound, 0);
     assert_eq!(refused(&over, &with(0)), RANGE);
-    let short = indexed(&b_gather(0, 2, 0, 3, &t(2, 8), false), 2, block, bound, 0);
+    let short = indexed(
+        &b_gather(PLAIN, 2, 0, 3, &t(2, 8), false),
+        2,
+        block,
+        bound,
+        0,
+    );
     assert!(reads_with(&short, &with(1)).is_ok());
     assert_eq!(refused(&short, &with(2)), RANGE);
     // Rows past the block: `K` of 2 from row 2 of a 3-row block.
     let mut deep = b;
     deep.first = 2 * deep.ct;
-    let rows = indexed(&b_gather(0, 2, 0, 1, &deep, false), 2, block, bound, 1);
+    let rows = indexed(&b_gather(PLAIN, 2, 0, 1, &deep, false), 2, block, bound, 1);
     assert_eq!(refused(&rows, &with(0)), RANGE);
     // `B` transposed, resident or prefetched.
-    for flag in [2, GATHER_B_RESIDENT, GATHER_PREFETCH] {
-        let rec = indexed(&b_gather(flag, 2, 0, 3, &b, false), 2, block, bound, 0);
-        assert_eq!(refused(&rec, &with(0)), RANGE, "flag {flag:#x}");
+    for flag in [
+        GatherFlags::B_TRANSPOSED,
+        GatherFlags::B_RESIDENT,
+        GatherFlags::PREFETCH,
+    ] {
+        let rec = indexed(
+            &b_gather(flagged(flag), 2, 0, 3, &b, false),
+            2,
+            block,
+            bound,
+            0,
+        );
+        assert_eq!(refused(&rec, &with(0)), RANGE, "{flag:?}");
     }
     // Transposed: only with the unpacker's transpose and moved by rows, its columns (`B`'s
     // tile rows) inside one block.
     let keys = t(2, 2);
-    let unpacked = 2 | GATHER_B_UNPACK_TRANSPOSE;
+    let unpacked = flagged(UNPACKED);
     let fine = indexed(
         &b_gather(unpacked, 2, 0, 3, &keys, false),
         2,
@@ -245,7 +271,13 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
     );
     assert!(reads_with(&fine, &with(bound - 1)).is_ok());
     assert_eq!(refused(&fine, &with(bound)), DOMAIN);
-    let moved = indexed(&b_gather(2, 2, 0, 3, &keys, false), 2, block, bound, 1);
+    let moved = indexed(
+        &b_gather(flagged(GatherFlags::B_TRANSPOSED), 2, 0, 3, &keys, false),
+        2,
+        block,
+        bound,
+        1,
+    );
     assert_eq!(refused(&moved, &with(0)), RANGE, "transposed by the mover");
     let by_cols = indexed(
         &b_gather(unpacked, 2, 0, 3, &keys, false),

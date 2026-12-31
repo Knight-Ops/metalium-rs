@@ -7,6 +7,7 @@ use super::totals::{totals_begin, TOTALS_BUILT};
 use super::{rd, wr, IS_NC};
 use crate::M;
 use tt_firmware::{noc, LocalCell};
+use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
 use tt_isa::dm::{self, op};
 
 /// Record `event` through the tile's timestamper, if this list is traced
@@ -35,8 +36,8 @@ pub(super) const UNSTAMPED: u32 = u32::MAX;
 /// Stamp the begin of the list entry `head`, if the list's [`trace_word`], `word`, and the window
 /// say so: its detail, which its end is stamped with, or [`UNSTAMPED`].
 #[inline(always)]
-pub(super) fn entry_stamp(word: u32, head: &[u32; 8]) -> u32 {
-    if STAMPS && word & dm::trace_mode::MODE != 0 {
+pub(super) fn entry_stamp(word: TraceWord, head: &[u32; 8]) -> u32 {
+    if STAMPS && word.mode() != 0 {
         // By value: an entry whose address is taken would be kept in memory for every list.
         entry_stamp_now(word, head[0], head[1], head[2], head[3])
     } else {
@@ -47,7 +48,7 @@ pub(super) fn entry_stamp(word: u32, head: &[u32; 8]) -> u32 {
 /// [`entry_stamp`] in a traced list, once in the image for the list's loop and [`run_loop`]'s.
 #[cold]
 #[inline(never)]
-fn entry_stamp_now(word: u32, op: u32, w1: u32, w2: u32, w3: u32) -> u32 {
+fn entry_stamp_now(word: TraceWord, op: u32, w1: u32, w2: u32, w3: u32) -> u32 {
     if stamps_entry(word, op) {
         entry_begun(entry_detail(op, w1, w2, w3))
     } else {
@@ -66,10 +67,10 @@ pub(super) fn entry_begun(detail: u32) -> u32 {
 /// `trace_mode::LISTS` leaves the reads out, so they keep the untraced paths; `trace_mode::OPS`
 /// stamps only what bounds an op's phases; a window (`dm::TRACE_WINDOW`) only the ops within it.
 #[inline(always)]
-pub(super) fn stamps_entry(word: u32, op: u32) -> bool {
-    let mode = word & dm::trace_mode::MODE;
+pub(super) fn stamps_entry(word: TraceWord, op: u32) -> bool {
+    let mode = word.mode();
     let stamped = if mode == dm::trace_mode::OPS {
-        let credits = word & dm::trace_mode::CREDITS != 0;
+        let credits = word.contains(TraceFlags::CREDITS);
         op_kind(op) & (KIND_STAMPED | if credits { KIND_CREDIT } else { 0 }) != 0
     } else {
         op != op::PAIR_CALL && !(mode == dm::trace_mode::LISTS && op == op::READ)
@@ -113,18 +114,18 @@ fn read_mark_now(stamp: bool) {
 pub(super) const STAMPS: bool = cfg!(feature = "profile");
 
 /// [`dm::TRACE`], its flags included, or 0 in an image that cannot stamp (no read).
-pub(super) fn trace_word() -> u32 {
+pub(super) fn trace_word() -> TraceWord {
     if STAMPS {
-        rd(M.at(dm::TRACE))
+        TraceWord::from_bits(rd(M.at(dm::TRACE)))
     } else {
-        0
+        TraceWord::default()
     }
 }
 
-/// [`dm::TRACE`]'s mode (`dm::trace_mode::MODE`), or 0 in an image that cannot stamp. NC's word
-/// holds at most a flag ([`dm::trace_mode::NC_LOG`]), so its mode is always 0.
+/// [`dm::TRACE`]'s mode (`TraceWord::mode`), or 0 in an image that cannot stamp. NC's word
+/// holds at most a flag ([`TraceFlags::NC_LOG`]), so its mode is always 0.
 pub(super) fn trace_mode() -> u32 {
-    trace_word() & dm::trace_mode::MODE
+    trace_word().mode()
 }
 #[link_section = ".local"]
 pub(super) static TRACE_DEPTH: LocalCell<u32> = LocalCell::new(0);

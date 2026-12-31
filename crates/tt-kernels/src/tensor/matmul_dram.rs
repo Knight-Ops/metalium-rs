@@ -40,7 +40,7 @@ pub const PREFETCH: &str = "weight prefetch";
 
 /// What a list that reads a product's `B` ahead on a unit that runs the ops before the product
 /// is called (`docs/guide/matmul.md`): its `GATHER` carries
-/// [`record::GATHER_PREFETCH`], so the ops' own drains leave its reads in flight, and the job's
+/// [`record::GatherFlags::PREFETCH`], so the ops' own drains leave its reads in flight, and the job's
 /// gather list ends with the `WAIT` that drains them. The capture moves it back in the unit's
 /// stream to just after the last weight-streaming product, or towards the last one the unit took
 /// part in (`Session::set_prefetch_anchor`); the capture's own run, and any run that is not
@@ -417,7 +417,7 @@ fn chunked_work(
         None => vec![plan.push_jobs(&mut jobs, refs, product.transposed())?],
     };
     // A packed `A` is read from its packed row, and `A` itself not at all
-    // (`record::GATHER_A_RESIDENT`).
+    // (`record::GatherFlags::A_RESIDENT`).
     let a_read = reads.packed_a.unwrap_or(product.a.tensor);
     // Under `PROBE_SKIP_WEIGHTS` a product with a packed `A` gathers nothing: it reads no `B`.
     let b_read = reads.packed_a.is_none() || !probing_skip_weights();

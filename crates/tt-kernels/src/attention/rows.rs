@@ -1,6 +1,7 @@
 //! Attention for a few query rows a head, one job a head or several: a decode step's.
 
-use tt_isa::dm::{op, record, TILE_DATA};
+use tt_isa::dm::record::{GatherFlags, GatherWord};
+use tt_isa::dm::{op, TILE_DATA};
 
 use super::kernels::{kernels, JobOf};
 use super::plan::{
@@ -259,7 +260,7 @@ struct JobsOf<'a> {
     softmax: Softmax,
     /// The products' over the keys and values as they lie, and its `GATHER` format flag.
     route: SrcRoute,
-    b_format: u32,
+    b_format: GatherWord,
     unpack_b: bool,
 }
 
@@ -328,18 +329,14 @@ impl JobsOf<'_> {
             }
             // The keys: `B` of the first product, its `A` already in L1. The reference of `A` is the
             // queries' (FP32), which agrees with `A`'s slot where the keys' (BF16) would not.
+            let mut transposed = GatherFlags::B_TRANSPOSED;
+            transposed.set(GatherFlags::B_UNPACK_TRANSPOSE, unpack_b);
             let keys = GatherB {
                 a: q_at,
                 b: at.k + (p * kt * nt) as u64 * route.b_slot(),
                 inner: kt,
                 cols: nt,
-                flags: record::GATHER_B_TRANSPOSED
-                    | b_format
-                    | if unpack_b {
-                        record::GATHER_B_UNPACK_TRANSPOSE
-                    } else {
-                        0
-                    },
+                word: b_format.with(transposed),
             };
             gather.extend(keys.record(rq, rk.encode()));
             // The values: `B` of the last product, its `A` (`P`) already in L1.
@@ -348,7 +345,7 @@ impl JobsOf<'_> {
                 b: at.v + (p * nt * dvt) as u64 * route.b_slot(),
                 inner: nt,
                 cols: dvt,
-                flags: b_format,
+                word: b_format,
             };
             values.extend(its_values.record(rq, rv.encode()));
             self.write_rows(&mut writes, &item, slot(at.o, p * dvt), out, twin);

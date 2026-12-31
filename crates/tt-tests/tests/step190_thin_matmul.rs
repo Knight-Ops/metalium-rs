@@ -1,5 +1,5 @@
 //! `docs/guide/matmul.md`: a GDDR matmul reads only the rows of `op(A)`'s
-//! last tile row it uses (`tt_isa::dm::record::gather_rows`, at most 16), not
+//! last tile row it uses (`tt_isa::dm::record::GatherWord::rows`, at most 16), not
 //! whole tiles. A decode step's products are `m = 1`, so each `A` tile was 32
 //! rows read for one used.
 //!

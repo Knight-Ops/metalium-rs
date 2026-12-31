@@ -34,7 +34,7 @@ impl From<(SrcRoute, Fidelity)> for Arithmetic {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelForm {
     /// Each `B` tile is the transpose of the tile in its slot, the unpacker's
-    /// (`record::GATHER_B_UNPACK_TRANSPOSE`).
+    /// (`record::GatherFlags::B_UNPACK_TRANSPOSE`).
     pub b_transposed: bool,
     /// The rows of each output tile that are computed.
     pub live: LiveRows,

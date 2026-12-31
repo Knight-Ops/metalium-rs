@@ -1,7 +1,7 @@
 //! A weight stored in any packed format multiplies as its own values in FP32, bit for bit, on
 //! every path a product takes (`docs/guide/storage-formats.md`): the generic form of
 //! `step233`, whose BF16 weight is one case of [`Elem::Packed`]. A BFP8/4/2 weight
-//! ([`DramTensor::from_bfp`]) is read whole from its own slots (`record::gather_b_format`) and
+//! ([`DramTensor::from_bfp`]) is read whole from its own slots (`record::GatherWord::b_format`) and
 //! unpacked in its own format into `SrcA` (`SrcRoute::Tf32WithB`), where it converts to BF16
 //! losslessly; so its product is the FP32 product of the values it decodes to
 //! (`Session::bfp_to_f32`), through every blocking, streaming and packing the block-stream path

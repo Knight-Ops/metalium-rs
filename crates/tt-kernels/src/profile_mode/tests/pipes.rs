@@ -4,6 +4,7 @@ use super::*;
 
 use tt_device::trace::TraceEvent;
 use tt_isa::dm::op;
+use tt_isa::dm::trace_mode::TraceFlags;
 use tt_isa::mailbox::trace as ev;
 
 use crate::profile::Event;
@@ -619,10 +620,7 @@ fn the_pipeline_detail_adds_a_base_to_each_wait() {
             ..ProfileOptions::default()
         },
     );
-    assert_eq!(
-        pipeline.trace_mode() & tt_isa::dm::trace_mode::MODE,
-        tt_isa::dm::trace_mode::OPS
-    );
+    assert_eq!(pipeline.trace_word().mode(), tt_isa::dm::trace_mode::OPS);
     for o in [op::KERNEL, op::KERNEL_WAIT] {
         assert_eq!(pipeline.stamps(o), ops.stamps(o) + 1);
     }
@@ -633,9 +631,9 @@ fn the_pipeline_detail_adds_a_base_to_each_wait() {
     for o in [op::WAIT_CREDIT, op::CREDIT] {
         assert_eq!((ops.stamps(o), pipeline.stamps(o)), (0, 3));
     }
-    let m = tt_isa::dm::trace_mode::CREDITS | tt_isa::dm::trace_mode::NC_LOG;
-    assert_eq!(pipeline.trace_mode() & m, m);
-    assert_eq!(ops.trace_mode() & m, 0);
+    let m = TraceFlags::CREDITS | TraceFlags::NC_LOG;
+    assert!(pipeline.trace_word().contains(m));
+    assert!(!ops.trace_word().flags().intersects(m));
 }
 
 #[test]

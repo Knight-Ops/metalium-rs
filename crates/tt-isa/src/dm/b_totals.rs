@@ -30,7 +30,7 @@ pub enum What {
     Packed = 8,
     /// From here to [`What::Singles`], each entry's own time by what it is ([`of_entry`]), less
     /// what the sums above count inside it. A record's always, from its header read to its end;
-    /// the others' only with [`super::trace_mode::ENTRIES`], from reading the entry out of the
+    /// the others' only with [`super::trace_mode::TraceFlags::ENTRIES`], from reading the entry out of the
     /// list to its end. A [`super::record::GATHER`]: expanding it and issuing its moves.
     Gather = 9,
     /// A [`super::record::SELECT_ROWS`].

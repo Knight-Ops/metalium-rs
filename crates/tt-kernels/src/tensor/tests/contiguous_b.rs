@@ -63,32 +63,22 @@ fn a_contiguous_weight_stream_tiles_its_slots_exactly() {
 #[test]
 fn only_a_weight_stream_is_moved_to_contiguous_reads() {
     use super::contiguous_b_bytes;
-    use tt_isa::dm::record;
-    let bf16 = record::gather_b_format(tt_isa::tile::L1Format::Bf16).unwrap();
-    let header = |flags: u32| {
-        [
-            record::GATHER,
-            flags | 64 << 8,
-            0x3_0000,
-            0x2_0000,
-            0,
-            1,
-            4,
-            3,
-        ]
-    };
-    let stream = record::GATHER_STREAM | record::GATHER_A_RESIDENT;
+    use tt_isa::dm::record::{self, GatherFlags, GatherWord};
+    let fp32 = GatherWord::new(64);
+    let bf16 = fp32.with_b_format(tt_isa::tile::L1Format::Bf16).unwrap();
+    let header = |word: GatherWord| [record::GATHER, word.bits(), 0x3_0000, 0x2_0000, 0, 1, 4, 3];
+    let stream = GatherFlags::STREAM | GatherFlags::A_RESIDENT;
     assert_eq!(
-        contiguous_b_bytes(&header(stream | bf16)).unwrap(),
+        contiguous_b_bytes(&header(bf16.with(stream))).unwrap(),
         Some((64 * 3 * 2112, 0x2_0000)),
         "BF16: 64 terms of 3 columns"
     );
     assert_eq!(
-        contiguous_b_bytes(&header(stream)).unwrap(),
+        contiguous_b_bytes(&header(fp32.with(stream))).unwrap(),
         Some((64 * 3 * super::TILE_SLOT, 0x2_0000)),
         "FP32"
     );
-    let ahead = record::GATHER_PREFETCH | record::GATHER_A_RESIDENT | bf16;
+    let ahead = bf16.with(GatherFlags::PREFETCH | GatherFlags::A_RESIDENT);
     assert_eq!(
         contiguous_b_bytes(&header(ahead)).unwrap(),
         None,
@@ -100,11 +90,11 @@ fn only_a_weight_stream_is_moved_to_contiguous_reads() {
         "a plain gather"
     );
     assert!(
-        contiguous_b_bytes(&header(record::GATHER_STREAM | bf16)).is_err(),
+        contiguous_b_bytes(&header(bf16.with(GatherFlags::STREAM))).is_err(),
         "a stream that reads `A` too"
     );
     assert!(
-        contiguous_b_bytes(&header(stream | 2)).is_err(),
+        contiguous_b_bytes(&header(fp32.with(stream | GatherFlags::B_TRANSPOSED))).is_err(),
         "a transposed `B`"
     );
 }

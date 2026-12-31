@@ -1,6 +1,7 @@
 //! What a profile records: its detail, its counters and where a trace's window starts.
 
 use tt_isa::dm::op;
+use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
 
 use super::counters::CounterTable;
 use super::samples::OpInfo;
@@ -21,7 +22,7 @@ pub enum Detail {
     /// keep batch tables (`tt_isa::mailbox::trace_word::BATCHES`) that B stamps after the kernel,
     /// six events a batch, so a window holds fewer ops. The movers stamp as in `Ops`.
     Pipeline = 2,
-    /// [`Detail::Ops`], and each barrier's phases on every unit (`trace_mode::RELEASE`): its
+    /// [`Detail::Ops`], and each barrier's phases on every unit (`trace_mode::TraceFlags::RELEASE`): its
     /// arrival issued and landed, unit 0's sight of the count, its last release's acknowledgements
     /// and its multicast, and each unit's sight of the release ([`ReleaseSample`], `release.tsv`).
     /// Up to five more events a barrier.
@@ -58,7 +59,7 @@ pub struct ProfileOptions {
     /// [`Detail::Ops`] and [`Detail::Release`]. No stamps.
     pub totals: bool,
     /// With [`ProfileOptions::totals`]: B also times every list entry by what it is, not only its
-    /// records (`tt_isa::dm::trace_mode::ENTRIES`): what one request costs it, by kind. It costs
+    /// records (`tt_isa::dm::trace_mode::TraceFlags::ENTRIES`): what one request costs it, by kind. It costs
     /// ~94 cycles an entry, so ops bound by their entries run slower: off by default.
     pub entries: bool,
     /// The tile counters RISCV NC samples at each pair it is logged for ([`CounterTable`],
@@ -108,23 +109,23 @@ impl Default for ProfileOptions {
 
 impl ProfileOptions {
     /// The mover's `tt_isa::dm::TRACE` word for this detail. [`Detail::Pipeline`] adds B's credit
-    /// stamps (`trace_mode::CREDITS`) and NC's entry log (`trace_mode::NC_LOG`); tile counters at
+    /// stamps (`TraceFlags::CREDITS`) and NC's entry log (`TraceFlags::NC_LOG`); tile counters at
     /// [`Detail::Ops`] add the log alone.
-    pub fn trace_mode(&self) -> u32 {
+    pub fn trace_word(&self) -> TraceWord {
         use tt_isa::dm::trace_mode as m;
-        let detail = match self.detail {
-            Detail::Ops if self.counters.is_some() => m::OPS | m::NC_LOG,
-            Detail::Ops => m::OPS,
-            Detail::Pipeline => m::OPS | m::CREDITS | m::NC_LOG,
-            Detail::Full => m::FULL,
-            Detail::Release => m::OPS | m::RELEASE,
+        let (mode, flags) = match self.detail {
+            Detail::Ops if self.counters.is_some() => (m::OPS, TraceFlags::NC_LOG),
+            Detail::Ops => (m::OPS, TraceFlags::empty()),
+            Detail::Pipeline => (m::OPS, TraceFlags::CREDITS | TraceFlags::NC_LOG),
+            Detail::Full => (m::FULL, TraceFlags::empty()),
+            Detail::Release => (m::OPS, TraceFlags::RELEASE),
         };
         let totals = match (self.counts_totals(), self.entries) {
-            (false, _) => 0,
-            (true, false) => m::TOTALS,
-            (true, true) => m::TOTALS | m::ENTRIES,
+            (false, _) => TraceFlags::empty(),
+            (true, false) => TraceFlags::TOTALS,
+            (true, true) => TraceFlags::TOTALS | TraceFlags::ENTRIES,
         };
-        detail | totals
+        TraceWord::new(mode).with(flags | totals)
     }
 
     /// Whether RISCV NC keeps its entry log (`tt_isa::dm::nc_log`), and the tile counters with it:

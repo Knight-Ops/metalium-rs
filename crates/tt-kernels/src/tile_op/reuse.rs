@@ -16,7 +16,7 @@
 //!   waits for the gather's reads first, so the credit follows the data).
 //! - A reader waits for its ready count, copies the strip into the same slots ([`op::READ_L1`]),
 //!   credits its holder's freed word for those slots, and gathers only what it does not copy
-//!   ([`record::GATHER_A_RESIDENT`], [`record::GATHER_B_RESIDENT`]; both: nothing).
+//!   ([`record::GatherFlags::A_RESIDENT`], [`record::GatherFlags::B_RESIDENT`]; both: nothing).
 //! - Before a holder gathers into slots again, it waits for every copy of the strips it gathered
 //!   there before. One count a slot range keeps that sound: a copy of a later strip in the same
 //!   slots needs a credit the holder sends only after that wait.
@@ -36,12 +36,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tt_isa::dm::record::{GatherFlags, GatherWord};
 use tt_isa::dm::{record, MoverError};
 
 use super::distribute::Shared;
 use super::Share;
 use crate::between_units::{copy_from, At, CreditSlot};
-use crate::job::Entry;
+use crate::job::{flag_gather, Entry};
 use crate::tensor::{Job, Result, Reuse, Step, TensorError};
 
 /// The credit word in which a reader counts the strips of `A` its holder has gathered for it.
@@ -131,16 +132,6 @@ pub fn share(reuse: Reuse, tiles: &[(u8, u8)]) -> Option<Share> {
     })
 }
 
-/// The flags that say which tiles of the first operand a `GATHER` reads and how: transposed,
-/// live rows, terms and format.
-const A_FLAGS: u32 =
-    record::GATHER_A_TRANSPOSED | 0x1F << 3 | 0x3FFF << 8 | record::GATHER_A_FORMAT_MASK;
-/// [`A_FLAGS`] for the second operand: transposed, transposed by the unpacker, terms and format.
-const B_FLAGS: u32 = record::GATHER_B_TRANSPOSED
-    | record::GATHER_B_UNPACK_TRANSPOSE
-    | 0x3FFF << 8
-    | record::GATHER_B_FORMAT_MASK;
-
 /// One of a contraction's two operands, as a `GATHER` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operand {
@@ -149,19 +140,19 @@ pub enum Operand {
 }
 
 impl Operand {
-    /// The flags that say which of its tiles a gather reads and how.
-    pub(super) fn flags(self) -> u32 {
+    /// What of a gather's `word` says which of its tiles are read and how.
+    pub(super) fn of(self, word: GatherWord) -> GatherWord {
         match self {
-            Operand::A => A_FLAGS,
-            Operand::B => B_FLAGS,
+            Operand::A => word.of_a(),
+            Operand::B => word.of_b(),
         }
     }
 
     /// The flag that says a gather does not read it.
-    pub(super) fn resident(self) -> u32 {
+    pub(super) fn resident(self) -> GatherFlags {
         match self {
-            Operand::A => record::GATHER_A_RESIDENT,
-            Operand::B => record::GATHER_B_RESIDENT,
+            Operand::A => GatherFlags::A_RESIDENT,
+            Operand::B => GatherFlags::B_RESIDENT,
         }
     }
 
@@ -190,12 +181,13 @@ impl Operand {
         }
     }
 
-    /// Its slot's bytes under `flags`.
-    pub(super) fn slot(self, flags: u32) -> std::result::Result<u64, MoverError> {
-        match self {
-            Operand::A => record::gather_a_tile_format(flags).map(|f| f.slot_bytes()),
-            Operand::B => record::gather_b_tile_format(flags).map(|f| f.slot_bytes()),
-        }
+    /// Its slot's bytes in a gather of `word`.
+    pub(super) fn slot(self, word: GatherWord) -> std::result::Result<u64, MoverError> {
+        let format = match self {
+            Operand::A => word.a_format(),
+            Operand::B => word.b_format(),
+        };
+        format.map(|f| f.slot_bytes())
     }
 }
 
@@ -261,8 +253,8 @@ impl<'a> Seats<'a> {
 /// The strip a gather reads of an operand.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Strip {
-    /// Which tiles and how ([`Operand::flags`]).
-    flags: u32,
+    /// Which tiles and how ([`Operand::of`]).
+    word: GatherWord,
     /// Its first slot.
     pub(super) slots: u32,
     first_tile: u32,
@@ -297,7 +289,8 @@ fn gathers(jobs: &[Job], seats: Seats<'_>, operand: Operand) -> Result<Vec<Vec<G
             while let Some(head) = entries.get(entry) {
                 // One that does not read the operand (`B`'s own read ahead of its chunk, under a
                 // shared `A`) is no gather of it.
-                if head[0] == record::GATHER && head[1] & operand.resident() == 0 {
+                let reads = !GatherWord::from_bits(head[1]).contains(operand.resident());
+                if head[0] == record::GATHER && reads {
                     let at = Place { job, step, entry };
                     let record = &entries[entry..entry + GATHER_ENTRIES];
                     out[seats.unit_of(job)].push(gather(at, record, operand)?);
@@ -313,20 +306,20 @@ fn gathers(jobs: &[Job], seats: Seats<'_>, operand: Operand) -> Result<Vec<Vec<G
 fn gather(at: Place, record: &[Entry], operand: Operand) -> Result<Gather> {
     let ([slots, from, extent], reference) = operand.fields();
     let head = record[0];
-    let flags = head[1];
-    if flags & (record::GATHER_PREFETCH | record::GATHER_STREAM) != 0 {
+    let word = GatherWord::from_bits(head[1]);
+    if word.intersects(GatherFlags::PREFETCH | GatherFlags::STREAM) {
         return Err(TensorError::Shape(
             "operand reuse: a gather read ahead or streamed is not shared".into(),
         ));
     }
     let slot = operand
-        .slot(flags)
+        .slot(word)
         .map_err(|e| TensorError::Shape(format!("operand reuse: a gather's format ({e})")))?;
-    let bytes = head[extent] as u64 * record::gather_kt(flags) as u64 * slot;
+    let bytes = head[extent] as u64 * word.kt() as u64 * slot;
     Ok(Gather {
         at,
         strip: Strip {
-            flags: flags & operand.flags(),
+            word: operand.of(word),
             slots: head[slots],
             first_tile: head[from],
             extent: head[extent],
@@ -400,10 +393,10 @@ impl Shares {
 #[derive(Default)]
 pub(super) struct Edit {
     pub(super) before: Vec<Entry>,
-    lead: Option<u32>,
+    lead: Option<GatherFlags>,
     mid: Vec<Entry>,
     pub(super) after: Vec<Entry>,
-    pub(super) resident: u32,
+    pub(super) resident: GatherFlags,
 }
 
 /// What a pass changes in an op's jobs: the edits around their gathers, and each unit's count in each
@@ -587,10 +580,10 @@ fn splice(jobs: &mut [Job], edits: HashMap<Place, Edit>) {
         let mut record: Vec<Entry> = entries[place.clone()].to_vec();
         let lead = edit.lead.map(|flags| {
             let mut lead = record.clone();
-            lead[0][1] |= flags;
+            flag_gather(&mut lead[0], flags);
             lead
         });
-        record[0][1] |= edit.resident;
+        flag_gather(&mut record[0], edit.resident);
         let replacement = edit
             .before
             .into_iter()
@@ -705,6 +698,7 @@ mod tests {
     use super::{CreditSlot, Operand, GATHER_ENTRIES};
     use crate::matmul::{Fidelity, SrcRoute};
     use crate::tensor::{self, BlockStream, DramAlloc, DramTensor, Elem, Reads, Reuse, Step};
+    use tt_isa::dm::record::{GatherFlags, GatherWord};
     use tt_isa::dm::{credit_word, op, record, CREDIT_WORDS};
     use tt_isa::dram::Dram;
 
@@ -841,7 +835,9 @@ mod tests {
                     for s in job {
                         if let Step::List { entries, .. } = s {
                             if entries.iter().any(|e| {
-                                e[0] == record::GATHER && e[1] & record::GATHER_A_RESIDENT == 0
+                                e[0] == record::GATHER
+                                    && !GatherWord::from_bits(e[1])
+                                        .contains(GatherFlags::A_RESIDENT)
                             }) {
                                 readers.insert(j % units);
                             }
@@ -869,14 +865,15 @@ mod tests {
                 if entries.iter().any(|e| {
                     e[0] == op::CREDIT && e[3] == Operand::A.words().ready.address() && e[4] == 1
                 }) {
-                    let gathers: Vec<u32> = entries
+                    let both = GatherFlags::A_RESIDENT | GatherFlags::B_RESIDENT;
+                    let gathers: Vec<_> = entries
                         .iter()
                         .filter(|e| e[0] == record::GATHER)
-                        .map(|e| e[1] & (record::GATHER_A_RESIDENT | record::GATHER_B_RESIDENT))
+                        .map(|e| GatherWord::from_bits(e[1]).flags() & both)
                         .collect();
                     assert_eq!(
                         gathers,
-                        [record::GATHER_B_RESIDENT, record::GATHER_A_RESIDENT],
+                        [GatherFlags::B_RESIDENT, GatherFlags::A_RESIDENT],
                         "{shape:?}: a holder's split gather"
                     );
                 }
@@ -905,7 +902,12 @@ mod tests {
     fn strip(e: &[[u32; 8]], at: usize, operand: Operand) -> Vec<u32> {
         let h = e[at];
         let ([slots, from, extent], reference) = operand.fields();
-        let mut s = vec![h[1] & operand.flags(), h[slots], h[from], h[extent]];
+        let mut s = vec![
+            operand.of(GatherWord::from_bits(h[1])).bits(),
+            h[slots],
+            h[from],
+            h[extent],
+        ];
         s.extend(e[at + reference]);
         s.extend(e[at + reference + 1]);
         s
@@ -993,16 +995,15 @@ mod tests {
                     slots[u].insert(e[4], got);
                 }
                 record::GATHER => {
-                    let flags = e[1];
+                    let word = GatherWord::from_bits(e[1]);
                     for operand in [Operand::A, Operand::B] {
                         let ([at, _, extent], _) = operand.fields();
                         let (at, s) = (e[at], strip(p, pc[u], operand));
-                        let bytes = (e[extent] as u64
-                            * record::gather_kt(flags) as u64
-                            * operand.slot(flags).unwrap())
-                            as u32;
+                        let bytes =
+                            (e[extent] as u64 * word.kt() as u64 * operand.slot(word).unwrap())
+                                as u32;
                         for off in (0..bytes).step_by(piece as usize) {
-                            if flags & operand.resident() == 0 {
+                            if !word.contains(operand.resident()) {
                                 slots[u].insert(at + off, s.clone());
                             } else {
                                 expected[u].push((at + off, s.clone(), operand));
@@ -1062,7 +1063,7 @@ mod tests {
             let (shared, tiles) = product(shape, units, block, reuse);
             let kernels = super::super::kernels_of;
             assert_eq!(kernels(&plain), kernels(&shared), "{shape:?}");
-            let resident = |flag: u32| {
+            let resident = |flags: GatherFlags| {
                 shared
                     .iter()
                     .flatten()
@@ -1071,15 +1072,17 @@ mod tests {
                         _ => None,
                     })
                     .flatten()
-                    .filter(|e| e[0] == record::GATHER && e[1] & flag != 0)
+                    .filter(|e| {
+                        e[0] == record::GATHER && GatherWord::from_bits(e[1]).intersects(flags)
+                    })
                     .count()
             };
             assert!(
-                resident(record::GATHER_A_RESIDENT | record::GATHER_B_RESIDENT) > 0,
+                resident(GatherFlags::A_RESIDENT | GatherFlags::B_RESIDENT) > 0,
                 "{shape:?}: something is shared"
             );
             assert_eq!(
-                resident(record::GATHER_B_RESIDENT) > 0,
+                resident(GatherFlags::B_RESIDENT) > 0,
                 b_holders.is_some(),
                 "{shape:?}: B shared as asked"
             );

@@ -6,13 +6,13 @@ use super::*;
 mod tests;
 
 /// A [`GATHER`]'s `B` laid by column ([`TensorRef::col_tiles`]) and taken into L1 by column
-/// ([`REF_L1_BY_COLUMN`]; `docs/guide/storage-formats.md`): run `r` is column
+/// ([`RefMarks::L1_BY_COLUMN`]; `docs/guide/storage-formats.md`): run `r` is column
 /// `ch + r` (`ch` the first column), on that column's channel of `B`'s reference, from its base
 /// there plus `(column / n) * stride` (`stride` a column's bytes) and `off` (the record's first
 /// row), into `l1 + r * bytes`. Each run is read in pieces of
 /// [`crate::noc::niu::MAX_REQUEST_BYTES`] ([`BSpan::piece`]; one request each, so the in-flight caps
 /// count what they did), the port rotating as a tile's would: the same bytes into the same slots
-/// as a read a tile, in a few large reads (X10). A read ahead ([`GATHER_PREFETCH`]) too, under its
+/// as a read a tile, in a few large reads (X10). A read ahead ([`GatherFlags::PREFETCH`]) too, under its
 /// own cap. It rides in every read ahead ([`PrefetchCursor`]), so it is kept small.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BSpan {
@@ -30,15 +30,15 @@ pub(super) struct BSpan {
 }
 
 impl BSpan {
-    /// The piece of a record with `flags`: one request, for a stream and a read ahead alike.
+    /// The piece of a record: one request, for a stream and a read ahead alike.
     /// (A read ahead a slot a piece was measured too: its small ops were faster, its products
     /// slower by more.)
-    fn piece(_flags: u32, _slot: u32) -> u32 {
+    fn piece() -> u32 {
         crate::noc::niu::MAX_REQUEST_BYTES
     }
 
     /// The span of a `B` laid by column ([`TensorRef::col_tiles`]) that its reader takes into L1
-    /// by column ([`REF_L1_BY_COLUMN`]): column `j0 + j`'s rows `kt` long, one run each, at
+    /// by column ([`RefMarks::L1_BY_COLUMN`]): column `j0 + j`'s rows `kt` long, one run each, at
     /// `b_at + j * kt * slot`. Refuses a block that leaves its grid's row or its columns' length,
     /// or whose last byte on any channel is past what an offset names.
     #[cold]
@@ -120,7 +120,7 @@ impl BSpan {
 /// A [`GATHER`]'s `B` span, by its reference's marks: by column ([`BSpan::of_columns`]) where its
 /// reader asks for that order, else none (a tile at a time, or resident: a resident `B`'s mark names
 /// the order its slots hold). Refuses an order its `B` cannot take, a mark beside a layout it does
-/// not describe, and a read ahead ([`GATHER_PREFETCH`]) of a `B` laid by column but read a tile
+/// not describe, and a read ahead ([`GatherFlags::PREFETCH`]) of a `B` laid by column but read a tile
 /// at a time: [`PrefetchCursor`] walks only interleaved tiles, so that its per-read code is the
 /// interleaved code alone (the host reads such a record in place, `tile_op::ahead::split`).
 #[allow(clippy::too_many_arguments)]
@@ -128,7 +128,7 @@ impl BSpan {
 pub(super) fn gather_span(
     rec: &[[u32; 8]],
     b: &TensorRef,
-    flags: u32,
+    word: GatherWord,
     b_at: u32,
     kt: u32,
     j0: u32,
@@ -136,8 +136,8 @@ pub(super) fn gather_span(
     slot: u32,
 ) -> Result<Option<BSpan>, MoverError> {
     let (b_t, b_resident) = (
-        flags & GATHER_B_TRANSPOSED != 0,
-        flags & GATHER_B_RESIDENT != 0,
+        word.contains(GatherFlags::B_TRANSPOSED),
+        word.contains(GatherFlags::B_RESIDENT),
     );
     if l1_by_column(rec, 1) || (b.col_tiles != 0 && laid_for_reader(rec, 3)) {
         return Err(MoverError::LAYOUT);
@@ -150,10 +150,10 @@ pub(super) fn gather_span(
         if b_resident {
             return Ok(None);
         }
-        let piece = BSpan::piece(flags, slot);
+        let piece = BSpan::piece();
         return BSpan::of_columns(b, b_at, kt, j0, cols, slot, piece).map(Some);
     }
-    if b.col_tiles != 0 && flags & GATHER_PREFETCH != 0 {
+    if b.col_tiles != 0 && word.contains(GatherFlags::PREFETCH) {
         return Err(MoverError::LAYOUT);
     }
     Ok(None)
@@ -200,7 +200,7 @@ fn walk_by_column(
     }
     let down = w.transposed.is_some();
     // An operand's own slot, read whole: down a column too, where only an FP32 one or a BF16 `B`
-    // the kernel transposes ([`GATHER_B_UNPACK_TRANSPOSE`]) goes.
+    // the kernel transposes ([`GatherFlags::B_UNPACK_TRANSPOSE`]) goes.
     let slot = w.slot;
     // A tile's slot is `(g * per + r) * slot` on channel `c`: by column, `g` its column group,
     // `per` a column's tiles and `r` its row; interleaved, `g` its slot (`per` 1, `r` 0). Each
@@ -282,11 +282,13 @@ pub(super) fn gather_by_column(
     emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
     // The header and the slots as its arm checked them.
-    let [_, f, a_at, b_at, i0, rows, j0, cols] = rec[0];
-    let (a_t, b_t) = (f & GATHER_A_TRANSPOSED != 0, f & GATHER_B_TRANSPOSED != 0);
-    let kt = gather_kt(f);
-    let span = gather_span(rec, b, f, b_at, kt, j0, cols, b_slot)?;
-    if f & GATHER_A_RESIDENT == 0 {
+    let [_, word, a_at, b_at, i0, rows, j0, cols] = rec[0];
+    let word = GatherWord::from_bits(word);
+    let a_t = word.contains(GatherFlags::A_TRANSPOSED);
+    let b_t = word.contains(GatherFlags::B_TRANSPOSED);
+    let kt = word.kt();
+    let span = gather_span(rec, b, word, b_at, kt, j0, cols, b_slot)?;
+    if !word.contains(GatherFlags::A_RESIDENT) {
         let walk = ColumnWalk {
             r0: i0,
             c0: 0,
@@ -295,7 +297,7 @@ pub(super) fn gather_by_column(
             at: a_at,
             slot: a_slot,
             transposed: a_t.then_some(op::READ_TRANSPOSED),
-            thin: (f >> GATHER_ROWS_SHIFT) & 0x1f,
+            thin: word.rows(),
         };
         walk_by_column(a, &walk, emit)?;
     }
@@ -305,11 +307,11 @@ pub(super) fn gather_by_column(
         }
         return Ok(());
     }
-    if f & GATHER_B_RESIDENT != 0 {
+    if word.contains(GatherFlags::B_RESIDENT) {
         return Ok(());
     }
     // Unpacked, the kernel transposes the tile as it lies.
-    let op = match f & GATHER_B_UNPACK_TRANSPOSE != 0 {
+    let op = match word.contains(GatherFlags::B_UNPACK_TRANSPOSE) {
         true => op::READ,
         false => op::READ_TRANSPOSED,
     };

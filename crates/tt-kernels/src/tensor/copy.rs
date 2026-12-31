@@ -1,6 +1,6 @@
 //! Copies of whole tensors and of blocks.
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::{record, record::ReadRunFlags, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -314,9 +314,9 @@ pub fn copy_blocks_with(
     for (rs, ro, [r, c], transposed) in refs {
         let ct = c.div_ceil(32);
         let flags = if transposed {
-            record::READ_RUN_TRANSPOSED
+            ReadRunFlags::TRANSPOSED
         } else {
-            0
+            ReadRunFlags::empty()
         };
         for run in runs(r.div_ceil(32) * ct, per, group) {
             let (first, count) = (run.start as u32, run.len() as u32);
@@ -330,7 +330,7 @@ pub fn copy_blocks_with(
                             first,
                             count,
                             stage as u32,
-                            flags,
+                            flags.bits(),
                             ct as u32,
                             0,
                             0,

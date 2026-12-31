@@ -42,10 +42,18 @@ fn l1_column_of(values: &[u32]) -> impl FnMut(u32) -> u32 {
 
 /// A `SCATTER_ROWS` of `count` indices into `bound` rows, tile columns
 /// `j0..j0 + cols` of `x`.
-fn scatter(x: TensorRef, bound: u32, count: u32, j0: u32, cols: u32, flags: u32) -> [[u32; 8]; 3] {
+fn scatter(
+    x: TensorRef,
+    bound: u32,
+    count: u32,
+    j0: u32,
+    cols: u32,
+    word: ScatterRowsWord,
+) -> [[u32; 8]; 3] {
     let [m0, m1] = x.encode();
+    let word = word.bits();
     [
-        [SCATTER_ROWS, IDX, count, bound, j0, cols, STAGE, flags],
+        [SCATTER_ROWS, IDX, count, bound, j0, cols, STAGE, word],
         m0,
         m1,
     ]
@@ -110,10 +118,38 @@ fn records_have_their_lengths_and_refuse_what_they_should() {
     // `emit`'s error stops the expansion.
     assert_eq!(expand(&rec, |_| Err(42)), Err(42));
 }
-/// A gather of `B` only (`A` resident), `kt` terms of `cols` columns from `j0`, `B` in `b`,
-/// marked [`REF_LAID_FOR_READER`] where `laid`.
+/// A [`GatherWord`] of `flags` alone.
+pub(super) const fn flagged(flags: GatherFlags) -> GatherWord {
+    GatherWord::new(0).with(flags)
+}
+
+/// A [`GatherWord`] of two FP32 operands read as they lie.
+pub(super) const PLAIN: GatherWord = GatherWord::new(0);
+
+/// [`PLAIN`] with a BF16 `B`.
+pub(super) fn bf16_b() -> GatherWord {
+    PLAIN.with_b_format(crate::tile::L1Format::Bf16).unwrap()
+}
+
+/// `B` transposed by the unpacker.
+pub(super) const UNPACKED: GatherFlags =
+    GatherFlags::B_TRANSPOSED.union(GatherFlags::B_UNPACK_TRANSPOSE);
+
+/// The same reads as a weight stream's record `rec` issues, read ahead.
+pub(super) fn read_ahead(rec: &[[u32; 8]]) -> Vec<[u32; 8]> {
+    let mut ahead = Vec::from(rec);
+    let word = GatherWord::from_bits(rec[0][1]);
+    ahead[0][1] = word
+        .without(GatherFlags::STREAM)
+        .with(GatherFlags::PREFETCH)
+        .bits();
+    ahead
+}
+
+/// A gather of `B` only (`A` resident) under `word`, `kt` terms of `cols` columns from `j0`, `B` in `b`,
+/// marked [`RefMarks::LAID_FOR_READER`] where `laid`.
 pub(super) fn b_gather(
-    flags: u32,
+    word: GatherWord,
     kt: u32,
     j0: u32,
     cols: u32,
@@ -127,13 +163,13 @@ pub(super) fn b_gather(
     };
     let (a, mut b) = (a.encode(), b.encode());
     if laid {
-        b[0][4] = REF_LAID_FOR_READER;
+        RefMarks::LAID_FOR_READER.add_to(&mut b[0]);
     }
     let b_at = 0x2_0000;
     Vec::from([
         [
             GATHER,
-            flags | GATHER_A_RESIDENT | kt << 8,
+            word.with(GatherFlags::A_RESIDENT).with_kt(kt).bits(),
             0x8_0000,
             b_at,
             0,

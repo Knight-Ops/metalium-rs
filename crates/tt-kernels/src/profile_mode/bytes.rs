@@ -389,7 +389,7 @@ impl OpBytes {
                     self.batches += 1;
                 }
                 record::GATHER => {
-                    let terms = u64::from(record::gather_kt(head[1]));
+                    let terms = u64::from(record::GatherWord::from_bits(head[1]).kt());
                     self.products += u64::from(head[5]) * terms * u64::from(head[7]);
                 }
                 _ => {}
@@ -414,16 +414,12 @@ impl OpBytes {
                 let by_index = crate::trace::placed_by_index(head[0]);
                 let gathers = matches!(head[0], record::GATHER | record::GATHER_INDEXED);
                 let a_slots = gathers.then(|| {
-                    let (a_at, rows, kt) = (
-                        head[2] as u64,
-                        head[5] as u64,
-                        record::gather_kt(head[1]) as u64,
-                    );
-                    if head[1] & record::GATHER_A_RESIDENT != 0 {
+                    let word = record::GatherWord::from_bits(head[1]);
+                    let (a_at, rows, kt) = (head[2] as u64, head[5] as u64, word.kt() as u64);
+                    if word.contains(record::GatherFlags::A_RESIDENT) {
                         return 0..0;
                     }
-                    let slot =
-                        record::gather_a_tile_format(head[1]).map_or(TILE_SLOT, |f| f.slot_bytes());
+                    let slot = word.a_format().map_or(TILE_SLOT, |f| f.slot_bytes());
                     a_at..a_at + rows * kt * slot
                 });
                 let read = match head[0] {

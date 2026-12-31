@@ -124,7 +124,7 @@ the last one both prompts share.
 | Toy model and first four layers on one card: eager, traced, selecting, a refused round | `step305_qwen4` |
 | Forty layers against `transformers`: tensor parallel, as two stages, in rounds | `silicon_tp_qwen4::` `the_whole_model_on_two_cards_agrees_with_transformers`, `the_whole_model_as_two_stages_agrees_with_transformers`, `the_whole_models_rounds_agree_with_transformers` |
 | The pipeline is one card's bits; rounds do not depend on their guesses; slots do not depend on each other | `silicon_pipeline_qwen4` |
-| The server | `silicon_serve::{qwen4_serves_on_two_cards, qwen4_serves_two_users_on_two_cards, qwen4_makes_the_calls_it_is_asked_for}` |
+| The server | `silicon_serve::{qwen4_serves_on_two_cards, qwen4_serves_two_users_on_two_cards, qwen4_makes_the_calls_it_is_asked_for_on_two_cards}` |
 | Its operations | `step324_route`, `step325_delta_rule`, `step341_chunkwise_delta_rule`, `step426_moe_fused`, `step427_hyper_fused`, `step428_delta_wy_raw`, `step434_wide_top_k`, `step435_select_blocks` |
 
 **Agreement floors** (128 teacher-forced positions, `prompt_sets/qwen4_35b_a3b.rs`): top-1 and top-5 within 2 points

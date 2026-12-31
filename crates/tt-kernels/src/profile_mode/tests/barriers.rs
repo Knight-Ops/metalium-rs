@@ -284,11 +284,9 @@ fn a_release_is_taken_apart_on_the_last_unit_and_unit_0() {
         detail: Detail::Release,
         ..ProfileOptions::default()
     };
-    assert_ne!(release.trace_mode() & tt_isa::dm::trace_mode::RELEASE, 0);
-    assert_eq!(
-        release.trace_mode() & tt_isa::dm::trace_mode::MODE,
-        tt_isa::dm::trace_mode::OPS
-    );
+    let released = tt_isa::dm::trace_mode::TraceFlags::RELEASE;
+    assert!(release.trace_word().contains(released));
+    assert_eq!(release.trace_word().mode(), tt_isa::dm::trace_mode::OPS);
     assert_eq!(
         release.stamps(op::BARRIER),
         ProfileOptions::default().stamps(op::BARRIER) + 5

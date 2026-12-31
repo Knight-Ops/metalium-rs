@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tt_isa::dm::record::{GatherFlags, GatherWord};
 use tt_isa::dm::{record, TILE_DATA};
 
 use super::block_model::chunk_plan;
@@ -350,7 +351,7 @@ fn cut_at_blocks(run: std::ops::Range<usize>, block: usize) -> Vec<std::ops::Ran
 /// `a_of` saying which each of `jobs` reads.
 ///
 /// Job `g` runs on unit `g % units` after job `g - units`. A job holding its `A` in one slot for all
-/// its blocks ([`record::GATHER_A_RESIDENT`]) first reads it there, while the job before on the unit
+/// its blocks ([`record::GatherFlags::A_RESIDENT`]) first reads it there, while the job before on the unit
 /// may still be computing from that slot (the run's slot-reuse waits keep a gather off the two halves'
 /// slots only): harmless when that job's `A` is the same bytes, a race when it is another's (seen on
 /// ttsim: the earlier row's result wrong). The empty list starts another run, whose reader waits for
@@ -376,12 +377,12 @@ pub fn probe_joined_parts_aliased(on: bool) {
     PARTS_ALIASED.store(on, Ordering::Relaxed);
 }
 
-/// Whether any of `job`'s gathers holds its `A` resident ([`record::GATHER_A_RESIDENT`]): read
+/// Whether any of `job`'s gathers holds its `A` resident ([`record::GatherFlags::A_RESIDENT`]): read
 /// into its slot once, before the blocks that use it.
 pub(crate) fn holds_a(job: &Job) -> bool {
     let holds = |r: &[Entry]| {
         matches!(r[0][0], record::GATHER | record::GATHER_INDEXED)
-            && r[0][1] & record::GATHER_A_RESIDENT != 0
+            && GatherWord::from_bits(r[0][1]).contains(GatherFlags::A_RESIDENT)
     };
     job.iter().any(|step| match step {
         Step::List { entries, .. } => records(entries).any(holds),
@@ -507,8 +508,10 @@ impl ChosenBlocks<'_> {
     fn within_block(&self, gather: &[Entry]) -> Result<(u32, Vec<Entry>)> {
         let wrong = |why: &str| TensorError::Shape(format!("a routed matmul's gather {why}"));
         let block = self.tiles as u32;
-        let flags = gather[0][1];
-        if flags & (2 | record::GATHER_B_RESIDENT | record::GATHER_PREFETCH) != 0 {
+        let word = GatherWord::from_bits(gather[0][1]);
+        if word
+            .intersects(GatherFlags::B_TRANSPOSED | GatherFlags::B_RESIDENT | GatherFlags::PREFETCH)
+        {
             return Err(wrong("reads a transposed, resident or prefetched B"));
         }
         let mut placed = gather.to_vec();
@@ -525,7 +528,7 @@ impl ChosenBlocks<'_> {
             Routed::Rows => {
                 let (at, ct) = (gather[3][2], gather[3][3]);
                 let tile_row = at / ct;
-                if tile_row % block + record::gather_kt(flags) > block {
+                if tile_row % block + word.kt() > block {
                     return Err(wrong("crosses a block's rows"));
                 }
                 placed[3][2] = (tile_row % block) * ct + at % ct;

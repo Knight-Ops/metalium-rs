@@ -17,7 +17,7 @@ use crate::profile::Event;
 #[cfg(doc)]
 use super::{attribute_replay, unit_times};
 
-/// The `READ_BYTES` marks a prefetch `GATHER` (`tt_isa::dm::record::GATHER_PREFETCH`) stamps: when
+/// The `READ_BYTES` marks a prefetch `GATHER` (`tt_isa::dm::record::GatherFlags::PREFETCH`) stamps: when
 /// it is queued and when its last read is issued, which may be under a later op.
 pub const PREFETCH_MARKS: u32 = 2;
 

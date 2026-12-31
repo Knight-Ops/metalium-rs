@@ -12,12 +12,12 @@
 //! |---|---|---|
 //! | outer parallel | inner parallel | the run's tiles, row-major |
 //! | none | inner parallel | the row's tile for every item (`flags` 1) |
-//! | outer parallel | none | the column's tile as it lies (`READ_RUN_COL_AS_IT_LIES`), once a run where held |
+//! | outer parallel | none | the column's tile as it lies (`ReadRunFlags::COL_AS_IT_LIES`), once a run where held |
 //! | none | any of `n` alike | one tile, once a run: run `j`'s is tile `j % n` |
 //! | outer parallel, wrapped | inner parallel | the wrapped rows, a `READ_RUN` a wrap (`tensor::block_reads`) |
-//! | column blocks of `by` tiles | none | tile row `t / by` for item `t`, as it lies (`READ_RUN_COL_AS_IT_LIES` over a grid `by` wide) |
+//! | column blocks of `by` tiles | none | tile row `t / by` for item `t`, as it lies (`ReadRunFlags::COL_AS_IT_LIES` over a grid `by` wide) |
 //! | parallel | reduction | each item's tiles in turn, row-major |
-//! | reduction | parallel | each item's tiles in turn, column-major (`READ_RUN_COLUMN_MAJOR`) |
+//! | reduction | parallel | each item's tiles in turn, column-major (`ReadRunFlags::COLUMN_MAJOR`) |
 //!
 //! A domain of two parallel iterators and one reduction iterator, its runs blocks
 //! ([`super::distribute::Deal::blocks`]), reads its **contraction pair** as one `GATHER`: the
@@ -36,7 +36,7 @@
 //! its terms a step, each chunk after the first a link of one form ([`WAIT_FOR_PARTIAL`], its
 //! reads, then [`reload`]) reloading the partial the last wrote to the result.
 
-use tt_isa::dm::record;
+use tt_isa::dm::record::{self, ReadRunFlags};
 
 use super::allocate;
 use super::distribute::Deal;
@@ -199,13 +199,20 @@ pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
 }
 
 /// The `READ_RUN` header of a run of `count` tiles from `first`, into slots from `at`.
-fn run_record(first: usize, count: usize, at: u64, flags: u32, ct: usize, rt: u32) -> [u32; 8] {
+fn run_record(
+    first: usize,
+    count: usize,
+    at: u64,
+    flags: ReadRunFlags,
+    ct: usize,
+    rt: u32,
+) -> [u32; 8] {
     [
         record::READ_RUN,
         first as u32,
         count as u32,
         at as u32,
-        flags,
+        flags.bits(),
         ct as u32,
         rt,
         0,
@@ -283,7 +290,7 @@ impl<'a> Walk<'a> {
                             wrap: None,
                         },
                     ) if iter == *outer && c == *inner => {
-                        push(run_record(first, len, at, 0, ct, 0))
+                        push(run_record(first, len, at, ReadRunFlags::empty(), ct, 0))
                     }
                     (
                         Dim::Fixed,
@@ -295,12 +302,12 @@ impl<'a> Walk<'a> {
                         first,
                         len,
                         at,
-                        record::READ_RUN_BROADCAST_ROW,
+                        ReadRunFlags::BROADCAST_ROW,
                         ct,
                         0,
                     )),
                     (Dim::Fixed, Dim::AnyOf { of }) if held && of > 0 => {
-                        push(run_record(turn % of, 1, at, 0, of, 0))
+                        push(run_record(turn % of, 1, at, ReadRunFlags::empty(), of, 0))
                     }
                     // A column-block operand: item `t` (row-major over the domain) reads tile row
                     // `t / by` of the operand's one tile column, the column broadcast's count over a
@@ -309,7 +316,7 @@ impl<'a> Walk<'a> {
                         first,
                         len,
                         at,
-                        record::READ_RUN_COL_AS_IT_LIES,
+                        ReadRunFlags::COL_AS_IT_LIES,
                         by,
                         0,
                     )),
@@ -319,7 +326,7 @@ impl<'a> Walk<'a> {
                             first,
                             count,
                             at,
-                            record::READ_RUN_COL_AS_IT_LIES,
+                            ReadRunFlags::COL_AS_IT_LIES,
                             ct,
                             0,
                         ))
@@ -349,9 +356,14 @@ impl<'a> Walk<'a> {
                         iter: c,
                         wrap: None,
                     },
-                ) if iter == *p && c == *k => {
-                    push(run_record(span.start, span.len(), at, 0, tiles(*k), 0))
-                }
+                ) if iter == *p && c == *k => push(run_record(
+                    span.start,
+                    span.len(),
+                    at,
+                    ReadRunFlags::empty(),
+                    tiles(*k),
+                    0,
+                )),
                 (
                     Dim::Iter { iter, wrap: None },
                     Dim::Iter {
@@ -362,7 +374,7 @@ impl<'a> Walk<'a> {
                     span.start,
                     span.len(),
                     at,
-                    record::READ_RUN_COLUMN_MAJOR,
+                    ReadRunFlags::COLUMN_MAJOR,
                     tiles(*p),
                     tiles(*k) as u32,
                 )),

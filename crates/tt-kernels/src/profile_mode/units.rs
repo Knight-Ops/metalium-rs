@@ -498,7 +498,16 @@ mod tests {
             }
             .encode();
             let gather = [
-                [record::GATHER, terms << 8, 0x2_0000, 0x4_0000, 0, 1, 0, 1],
+                [
+                    record::GATHER,
+                    record::GatherWord::new(terms).bits(),
+                    0x2_0000,
+                    0x4_0000,
+                    0,
+                    1,
+                    0,
+                    1,
+                ],
                 tensor[0],
                 tensor[1],
                 tensor[0],

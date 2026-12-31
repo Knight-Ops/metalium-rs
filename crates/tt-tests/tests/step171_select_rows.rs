@@ -232,7 +232,7 @@ fn a_select_over_many_units_is_the_host_s_indexing_with_zero_padding() {
 }
 
 /// A table of BF16 slots (roadmap W1, the BF16 lookup: a tied table stored once, BF16, for its
-/// lookup and its head): each row through `SELECT_ROWS_BF16`, whose 32-byte face-rows go straight
+/// lookup and its head): each row through `SelectRowsFlags::BF16`, whose 32-byte face-rows go straight
 /// to their output row where the two rows' face-row parity agrees and through an aside region
 /// where it does not (both occur: the indices cross every parity). Bit for bit the host's indexing
 /// of the BF16 bits -- signed zero, subnormals, NaN payloads, infinities -- with zero padding rows,

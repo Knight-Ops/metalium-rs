@@ -1,5 +1,5 @@
 //! RISCV NC's counter samples, in a `profile` image: for each pair whose writer section B armed
-//! NC's entry log for ([`super::trace_mode::NC_LOG`], within B's stamping window), NC reads the tile's
+//! NC's entry log for ([`super::trace_mode::TraceFlags::NC_LOG`], within B's stamping window), NC reads the tile's
 //! wall clock and the counters a table names ([`crate::perf`]) as it takes the pair (`BEGIN`) and
 //! once the section's writes have landed, before it reports the pair done (`END`), and logs both
 //! in its entry log ([`super::nc_log`]): a record of kind `BEGIN` or `END` whose argument is the reads'

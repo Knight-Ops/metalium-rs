@@ -27,7 +27,7 @@ once, makes the code worse. `cargo xtask check-quality` holds what is mechanical
 ## 2. Type-Driven Design (Make Illegal States Unrepresentable)
 
 - **No primitive obsession.** Replace raw `u32` opcodes, interchangeable `u64` IDs/bytes/slots, 2-valued `usize` axes, raw `(u8, u8)` tile coords, and sentinel values (`u8::MAX`, `u64::MAX`, `usize::MAX`) with `#[repr(u8/u32)]` enums or transparent newtypes (`BufferId(u64)`, `L1Addr(u32)`, `MoverEntry([u32; 8])`, `NocCoord`).
-- **Typed bitflags.** Use `bitflags!` in host crates and `#[repr(transparent)]` newtypes in dep-free `tt-isa`/`tt-firmware`; never pair raw integer bitmask constants with parallel `NAMES` arrays.
+- **Typed bitflags.** Use `bitflags!`, in `tt-isa` too, for a word whose bits are flags. A word that packs flags beside other fields is a `#[repr(transparent)]` type that gives the flags as theirs and is packed and unpacked in one place. A raw word appears only where an entry is encoded or decoded: `from_bits` where an unknown bit is refused, `from_bits_retain` where it is kept, never `from_bits_truncate` on a word from outside. Never pair raw integer bitmask constants with parallel `NAMES` arrays.
 - **No boolean parameter soup.** Replace multi-`bool` signatures (`a_transposed`, `b_transposed`, `bf16`, `inverse`, `store`, `mean`) with 2-variant enums or typed option structs.
 - **Typestate / variant-carrying enums over `Option` bags.** Encode lifecycle, stage, and mode invariants directly (`enum UnitState { Idle, Active(DramRuntime) }`, `enum StageRole { First, Middle, Last }`) instead of flat `Option<T>` fields guarded by `.unwrap()`/`.expect()`.
 - **No stringly-typed control flow.** Never key finite caches/dispatch tables on `String`, or detect error kinds with `.contains(...)` on formatted messages.
@@ -54,14 +54,14 @@ once, makes the code worse. `cargo xtask check-quality` holds what is mechanical
 - **Zero telemetry tax when disabled (ADR 0002).** Guard `Mutex` locks and `Instant::now()` behind a relaxed `AtomicBool` fast path. Never use `Box::leak` string interners. Bound a memo cache only where its keys were seen to grow without end: evicting a compiled program means building it again in the middle of a run.
 - **Direct indexing over scans.** Index fixed tables by enum discriminant instead of `.iter().position(...)` or `HashMap<String, _>`.
 - **Bare-metal / `no_std` (`tt-isa`, `tt-firmware`):**
-  - Strictly zero external dependencies; zero `core::fmt` or panic formatting strings.
+  - No external dependency but `bitflags` in `tt-isa` (ADR 0011); zero `core::fmt` or panic formatting strings.
   - Avoid RV32 `u64` register-pair tax: use `L1Addr(u32)` with `From<L1Addr> for u64` on the host boundary.
   - Outline cold/profile paths (`#[inline(never)]`); avoid vtable dispatch and monomorphization bloat in L1-constrained images.
   - Check `cargo xtask fw-size` (default and `--features profile`) on every firmware change.
 
 ## 6. Errors, Panics & Resource Safety
 
-- **Typed errors where a caller acts on them.** A caller that matches on, maps or retries an error gets an enum with `core::error::Error` (`thiserror` allowed in host crates; manual impls in dep-free `tt-isa`/`tt-firmware`/`tt-layout`), one a subject: never one enum for a whole crate. Text is enough where it is only printed, as in `xtask`. Collapse nested `Result<Result<T, E1>, E2>` into one enum.
+- **Typed errors where a caller acts on them.** A caller that matches on, maps or retries an error gets an enum with `core::error::Error` (`thiserror` allowed in host crates; manual impls in `tt-isa`/`tt-firmware`/`tt-layout`), one a subject: never one enum for a whole crate. Text is enough where it is only printed, as in `xtask`. Collapse nested `Result<Result<T, E1>, E2>` into one enum.
 - **No panic that something outside can cause.** A malformed request, a bad file or environment variable, a failed allocation and a hardware error are returned, never `.expect()`ed. `check-quality` holds this in `tt-serve`, `tt-device`, `tt-kmd` and the loaders. An invariant the code itself keeps is stated with `.expect("why it holds")`: never hide a broken one behind a default or an error nobody can act on. Prefer that to a bare `.unwrap()`.
 - **Checked boundary math.** Use `checked_add`, `checked_mul`, `checked_sub`, and `try_from` at every FFI, MMIO, DMA, stride, and slice-index boundary. Never let wrapping `+` guard raw pointer arithmetic or use unchecked narrowing `as` casts.
 - **RAII for hardware resources.** Release GDDR tensors, DMA buffers, and device handles via `Drop` rather than manual `.free()` on every error path. Never silently discard cleanup errors affecting hardware safety (`let _ = unpin_pages(...)`).

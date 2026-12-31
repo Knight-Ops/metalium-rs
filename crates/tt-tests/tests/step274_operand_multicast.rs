@@ -3,8 +3,8 @@
 //! the row's strips of `A` from GDDR and multicasts them along the row, each column's unit in grid
 //! row 0 reads the column's strips of `B` and multicasts them down the column
 //! (`op::WRITE_L1_MCAST` on RISCV NC, credited both ways through the op-level credit words). The
-//! readers gather only what they do not receive (`record::GATHER_A_RESIDENT`,
-//! `record::GATHER_B_RESIDENT`).
+//! readers gather only what they do not receive (`record::GatherFlags::A_RESIDENT`,
+//! `record::GatherFlags::B_RESIDENT`).
 //!
 //! The claims:
 //! - **A multicast product is the unshared one bit for bit**, ragged in every dimension, either

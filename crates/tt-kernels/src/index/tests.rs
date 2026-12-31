@@ -333,7 +333,8 @@ fn a_segment_scatter_needs_its_counts_and_its_index_copies() {
             for e in batches[0].write.iter_mut() {
                 if e[0] == record::SCATTER_ROWS {
                     e[2] = 8;
-                    e[7] &= record::SCATTER_ROWS_BF16;
+                    // Its flags alone, without the range.
+                    e[7] &= record::ScatterRowsFlags::BF16.bits();
                 }
             }
         }

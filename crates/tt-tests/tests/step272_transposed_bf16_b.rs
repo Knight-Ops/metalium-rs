@@ -1,4 +1,4 @@
-//! A product with a transposed `B` stored BF16 (roadmap W1): `record::GATHER_B_UNPACK_TRANSPOSE`
+//! A product with a transposed `B` stored BF16 (roadmap W1): `record::GatherFlags::B_UNPACK_TRANSPOSE`
 //! with a BF16 `B` has the mover read each of `B`'s tiles whole from its own 2,112-byte slot, as it
 //! lies, and the kernel's unpacker transposes it within each face (`Haloize_mode`) as it moves the
 //! BF16 datums to `SrcA` as they are (`SrcRoute::Edges`). Before it, a transposed BF16 `B` was

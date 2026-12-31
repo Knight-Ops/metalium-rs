@@ -581,7 +581,16 @@ fn a_body_of_two_blocks_folds() {
         ];
         for t in 0..3 {
             let slot = 0x4_0000 + half * 0x1_0000 + t * 0x4000;
-            p.push([record::GATHER, 0x800, 0x2_0000, slot, 0, 1, 0, 4]);
+            p.push([
+                record::GATHER,
+                record::GatherWord::new(8).bits(),
+                0x2_0000,
+                slot,
+                0,
+                1,
+                0,
+                4,
+            ]);
             p.extend([[7, 0, 0, 0, 0, 0, 0, 0]; 2]);
             p.push([9 + t, b * 0x4200, 0, 0, 0, 0, 0, 0]);
             p.push([1, 0, 0, 0, 0, 0, 0, 0]);

@@ -29,7 +29,7 @@ pub(super) const OP_KINDS_LEN: u32 = 0x52;
 pub(super) const KIND_USE: u16 = 0x1f;
 /// `dm::skippable`.
 const KIND_SKIPPABLE: u16 = 1 << 5;
-/// `dm::trace_mode::ops_stamped_with` the `CREDITS` flag only, and `dm::trace_mode::ops_stamped`.
+/// `dm::trace_mode::ops_stamped_with` `TraceFlags::CREDITS` only, and `dm::trace_mode::ops_stamped`.
 pub(super) const KIND_CREDIT: u16 = 1 << 6;
 pub(super) const KIND_STAMPED: u16 = 1 << 7;
 /// `record::len`, from this bit, and its bits there.

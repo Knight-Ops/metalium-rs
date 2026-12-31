@@ -113,8 +113,12 @@ fn funcs(src: &str) -> Vec<Func<'_>> {
     out
 }
 
+/// What a test's `ignore` text says when it needs both cards.
+const SAYS_BOTH: &str = "cards 0 and 1";
+
 /// The tests of a silicon build in `src` that open more than one card, directly or through a
-/// function of the same file.
+/// function of the same file, or whose `ignore` text [says so](SAYS_BOTH): a model's layout can
+/// open the second card where no name in the file shows it.
 fn multi_card_tests(src: &str) -> Vec<String> {
     if src.contains("#![cfg(not(feature = \"silicon\"))]") {
         return Vec::new();
@@ -158,7 +162,8 @@ fn multi_card_tests(src: &str) -> Vec<String> {
     fs.iter()
         .zip(multi)
         .filter(|(f, m)| {
-            *m && f.attrs.contains("#[test]")
+            (*m || f.attrs.contains(SAYS_BOTH))
+                && f.attrs.contains("#[test]")
                 && !f.attrs.contains("#[cfg(not(feature = \"silicon\"))]")
         })
         .map(|(f, _)| f.name.to_string())

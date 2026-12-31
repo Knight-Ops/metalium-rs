@@ -169,7 +169,7 @@ pub enum Dim {
     /// `by`): each of its tiles stands beside `by` consecutive tiles of one of the domain's tile
     /// rows. A per-row value for each block of `by` tile columns (a mixture-of-experts layer's
     /// weight for each expert's block, `tensor::spread_cols`'s layout), read as the mover's
-    /// column broadcast counts it over a grid `by` tiles wide (`record::READ_RUN_COL_AS_IT_LIES`).
+    /// column broadcast counts it over a grid `by` tiles wide (`record::ReadRunFlags::COL_AS_IT_LIES`).
     Blocks {
         by: usize,
     },
@@ -235,7 +235,7 @@ pub struct Access {
     pub map: TileMap,
     pub elem: Elem,
     /// A ragged last tile row is read only to the rows that hold data, where the mover can
-    /// (`tt_isa::dm::record::gather_rows`); otherwise whole tiles.
+    /// (`tt_isa::dm::record::GatherWord::rows`); otherwise whole tiles.
     pub live_rows: bool,
 }
 
@@ -338,7 +338,7 @@ pub trait Microkernel {
     }
     /// Whether the body takes operand `o`, laid by column in GDDR, into its slots by column (each
     /// column's `K` tiles consecutive), so that its gathers read it a column a request
-    /// (`record::REF_L1_BY_COLUMN`). The lowering marks the gathers where this says so, and only
+    /// (`record::RefMarks::L1_BY_COLUMN`). The lowering marks the gathers where this says so, and only
     /// there: the body's kernels and the mover must agree on the order.
     fn by_column(&self, o: usize) -> bool {
         let _ = o;

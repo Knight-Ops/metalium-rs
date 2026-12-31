@@ -5,7 +5,7 @@ use crate::dm::record::tests::*;
 extern crate std;
 use std::vec::Vec;
 
-/// The retired mark of the two-copy layout ([`REF_LAID_FOR_READER`]) costs the hot arm
+/// The retired mark of the two-copy layout ([`RefMarks::LAID_FOR_READER`]) costs the hot arm
 /// nothing and changes nothing: a one-channel `B` carrying it, interleaved, is read a tile at a
 /// time, exactly the bytes to exactly the slots the record defines (the oracle: tile
 /// `(kk, j0 + j)` of a tensor `ct` wide at `base + (first + kk * ct + j0 + j) * slot`, into
@@ -13,11 +13,8 @@ use std::vec::Vec;
 /// give the same reads.
 #[test]
 fn the_retired_laid_for_reader_mark_reads_a_tile_at_a_time() {
-    let bf16 = gather_b_format(crate::tile::L1Format::Bf16).unwrap();
-    for (flags, slot) in [
-        (GATHER_STREAM | bf16, 2112u32),
-        (GATHER_STREAM, TILE_SLOT as u32),
-    ] {
+    for (word, slot) in [(bf16_b(), 2112u32), (PLAIN, TILE_SLOT as u32)] {
+        let word = word.with(GatherFlags::STREAM);
         for (kt, j0, cols, ct, first) in [(13u32, 0u32, 1u32, 1u32, 0u32), (7, 2, 3, 9, 5)] {
             let what =
                 std::format!("slot {slot}, kt {kt}, j0 {j0}, cols {cols}, ct {ct}, first {first}");
@@ -57,13 +54,12 @@ fn the_retired_laid_for_reader_mark_reads_a_tile_at_a_time() {
                 .unwrap();
                 reads
             };
-            let marked = expanded(&b_gather(flags, kt, j0, cols, &b, true));
-            let plain = expanded(&b_gather(flags, kt, j0, cols, &b, false));
+            let marked = expanded(&b_gather(word, kt, j0, cols, &b, true));
+            let plain = expanded(&b_gather(word, kt, j0, cols, &b, false));
             assert_eq!(marked, plain, "{what}: the mark changes nothing");
             assert_eq!(marked.len() as u32, kt * cols, "{what}: a read a tile");
             assert_eq!(units_moved(&marked), units_moved(&oracle), "{what}: bytes");
-            let mut ahead = b_gather(flags, kt, j0, cols, &b, true);
-            ahead[0][1] = ahead[0][1] & !GATHER_STREAM | GATHER_PREFETCH;
+            let ahead = read_ahead(&b_gather(word, kt, j0, cols, &b, true));
             let reads = expanded(&ahead);
             assert_eq!(reads, marked, "{what}: ahead's reads are the stream's");
             let cursor = PrefetchCursor::new(&ahead).unwrap().unwrap();
@@ -120,7 +116,7 @@ fn a_tensor_laid_by_column_puts_each_column_in_one_channel() {
     for (n, ct, col_tiles, first) in [(8u8, 20u32, 6u32, 0u32), (3, 7, 4, 9), (1, 3, 5, 0)] {
         let x = by_column(n, ct, col_tiles, first);
         let w = x.encode();
-        assert_eq!(w[0][4], REF_BY_COLUMN);
+        assert_eq!(RefMarks::of(&w[0]), RefMarks::BY_COLUMN);
         assert_eq!(w[0][5], col_tiles);
         assert_eq!(TensorRef::decode(w), Ok(x));
         let (r_first, c_first) = (first / ct, first % ct);
@@ -173,9 +169,8 @@ fn a_tensor_laid_by_column_puts_each_column_in_one_channel() {
 /// is a read ahead of the record: [`PrefetchCursor`] walks interleaved tiles only.
 #[test]
 fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
-    let bf16 = gather_b_format(crate::tile::L1Format::Bf16).unwrap();
-    for flags in [0, bf16] {
-        let slot = gather_b_slot(flags).unwrap() as u32;
+    for word in [PLAIN, bf16_b()] {
+        let slot = word.b_slot().unwrap() as u32;
         for (n, ct, col_tiles, first, kt, j0, cols) in [
             (8u8, 64u32, 64u32, 0u32, 16u32, 8u32, 12u32),
             (8, 20, 10, 40, 4, 3, 17),
@@ -183,7 +178,7 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
         ] {
             let what = std::format!("slot {slot}, n {n}, ct {ct}, first {first}, j0 {j0}");
             let b = by_column(n, ct, col_tiles, first);
-            let rec = b_gather(flags, kt, j0, cols, &b, false);
+            let rec = b_gather(word, kt, j0, cols, &b, false);
             let reads = expanded_reads(&rec).unwrap();
             let mut oracle = Vec::new();
             for kk in 0..kt {
@@ -195,26 +190,25 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
                 }
             }
             assert_eq!(reads, oracle, "{what}");
-            let mut ahead = rec.clone();
-            ahead[0][1] |= GATHER_PREFETCH;
+            let ahead = read_ahead(&rec);
             let layout = MoverError::LAYOUT;
             assert_eq!(expanded_reads(&ahead), Err(layout.word()), "{what}: ahead");
             let pump = PrefetchCursor::new(&ahead).map(|_| ());
             assert_eq!(pump, Err(layout), "{what}: pump");
             // One column past the row's end.
-            let wide = b_gather(flags, kt, ct - cols, cols + 1, &b, false);
+            let wide = b_gather(word, kt, ct - cols, cols + 1, &b, false);
             let past = Err(super::super::error::RANGE);
             assert_eq!(expanded_reads(&wide), past, "{what}: past the row");
         }
     }
     // Transposed (whole tiles): tile `(kk, j0 + j)` of op(B) is `(j0 + j, kk)` as it lies.
     let b = by_column(8, 12, 40, 0);
-    for (extra, op) in [
-        (2, op::READ_TRANSPOSED),
-        (2 | GATHER_B_UNPACK_TRANSPOSE, op::READ),
+    for (flags, op) in [
+        (GatherFlags::B_TRANSPOSED, op::READ_TRANSPOSED),
+        (UNPACKED, op::READ),
     ] {
         let (kt, j0, cols) = (12u32, 5u32, 9u32);
-        let rec = b_gather(extra, kt, j0, cols, &b, false);
+        let rec = b_gather(flagged(flags), kt, j0, cols, &b, false);
         let mut oracle = Vec::new();
         for kk in 0..kt {
             for j in 0..cols {
@@ -224,16 +218,12 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
                 oracle.push([op, ch, (kk + j0 + j) % PORTS, off, to, slot, 0, 0]);
             }
         }
-        assert_eq!(
-            expanded_reads(&rec).unwrap(),
-            oracle,
-            "transposed {extra:#x}"
-        );
+        assert_eq!(expanded_reads(&rec).unwrap(), oracle, "{flags:?}");
         // Down a column past its length (rows 5..14 of 13): refused, not read from the next.
         let short = by_column(8, 12, 13, 0);
-        let rec = b_gather(extra, kt, j0, cols, &short, false);
+        let rec = b_gather(flagged(flags), kt, j0, cols, &short, false);
         let past = Err(super::super::error::RANGE);
-        assert_eq!(expanded_reads(&rec), past, "transposed {extra:#x}, past");
+        assert_eq!(expanded_reads(&rec), past, "{flags:?}, past");
     }
 }
 
@@ -266,29 +256,38 @@ fn an_a_beside_a_b_laid_by_column_is_read_inline() {
         ..TensorRef::default()
     };
     let (rows, kt) = (3u32, 6u32);
-    let run = |flags: u32, b: &TensorRef, mark: bool| {
+    let run = |flags: GatherFlags, b: &TensorRef, mark: bool| {
         let (ar, mut br) = (a.encode(), b.encode());
         if mark {
-            br[0][4] |= REF_L1_BY_COLUMN;
+            RefMarks::L1_BY_COLUMN.add_to(&mut br[0]);
         }
-        let h = [GATHER, flags | kt << 8, 0x8_0000, 0x2_0000, 1, rows, 0, 2];
+        let h = [
+            GATHER,
+            GatherWord::new(kt).with(flags).bits(),
+            0x8_0000,
+            0x2_0000,
+            1,
+            rows,
+            0,
+            2,
+        ];
         let mut sink = Counted(Vec::new(), 0);
         expand_reads_into(&[h, ar[0], ar[1], br[0], br[1]], |_| 0, &mut sink).map(|_| sink)
     };
-    let want = run(GATHER_B_RESIDENT, &interleaved, false).unwrap();
+    let want = run(GatherFlags::B_RESIDENT, &interleaved, false).unwrap();
     assert_eq!(
         (want.0.len(), want.1),
         ((rows * kt) as usize, (rows * kt) as usize)
     );
     for mark in [false, true] {
-        let got = run(GATHER_B_RESIDENT, &by_column(2, 4, kt, 0), mark).unwrap();
+        let got = run(GatherFlags::B_RESIDENT, &by_column(2, 4, kt, 0), mark).unwrap();
         assert_eq!(got.0, want.0, "marked {mark}");
         assert_eq!(got.1, want.1, "marked {mark}: every `A` read inline");
         // Read a tile at a time, `B` by column goes out of line: no read reaches
         // `Sink::read`. Read by column (marked), `A` stays in line, and the entries are the
         // out-of-line expansion's.
         let b = by_column(2, 4, kt, 0);
-        let read = run(0, &b, mark).unwrap();
+        let read = run(GatherFlags::empty(), &b, mark).unwrap();
         if !mark {
             assert_eq!(read.1, 0, "read a tile at a time");
             continue;
@@ -299,8 +298,17 @@ fn an_a_beside_a_b_laid_by_column_is_read_inline() {
             "read by column: every `A` read inline"
         );
         let (ar, mut br) = (a.encode(), b.encode());
-        br[0][4] |= REF_L1_BY_COLUMN;
-        let h = [GATHER, kt << 8, 0x8_0000, 0x2_0000, 1, rows, 0, 2];
+        RefMarks::L1_BY_COLUMN.add_to(&mut br[0]);
+        let h = [
+            GATHER,
+            GatherWord::new(kt).bits(),
+            0x8_0000,
+            0x2_0000,
+            1,
+            rows,
+            0,
+            2,
+        ];
         let rec = [h, ar[0], ar[1], br[0], br[1]];
         let (mut oracle, slot) = (Vec::new(), TILE_SLOT as u32);
         gather_by_column(&rec, &a, &b, [slot, slot], &mut |e| {
@@ -319,7 +327,7 @@ fn an_a_beside_a_b_laid_by_column_is_read_inline() {
 /// (tile `(kk, i0 + i)` as it lies, moved transposed).
 #[test]
 fn a_block_reads_an_a_laid_by_column_a_tile_at_a_time() {
-    let bf16 = gather_a_format(crate::tile::L1Format::Bf16).unwrap();
+    let bf16 = PLAIN.with_a_format(crate::tile::L1Format::Bf16).unwrap();
     let a = by_column(8, 24, 30, 24 * 2);
     let b = TensorRef {
         n: 1,
@@ -327,18 +335,18 @@ fn a_block_reads_an_a_laid_by_column_a_tile_at_a_time() {
         ..TensorRef::default()
     };
     let (i0, rows, kt, a_at) = (3u32, 5u32, 11u32, 0x8_0000u32);
-    for (flags, t, thin) in [
-        (0, false, 0),
+    for (word, t, thin) in [
+        (PLAIN, false, 0),
         (bf16, false, 0),
-        (gather_rows(5), false, 5),
-        (bf16 | gather_rows(5), false, 5),
-        (1, true, 0),
+        (PLAIN.with_rows(5), false, 5),
+        (bf16.with_rows(5), false, 5),
+        (flagged(GatherFlags::A_TRANSPOSED), true, 0),
     ] {
-        let slot = gather_a_slot(flags).unwrap() as u32;
+        let slot = word.a_slot().unwrap() as u32;
         let (ar, br) = (a.encode(), b.encode());
         let h = [
             GATHER,
-            flags | GATHER_B_RESIDENT | kt << 8,
+            word.with(GatherFlags::B_RESIDENT).with_kt(kt).bits(),
             a_at,
             0x2_0000,
             i0,
@@ -374,11 +382,7 @@ fn a_block_reads_an_a_laid_by_column_a_tile_at_a_time() {
                     ]
                 } else if thin != 0 && i + 1 == rows {
                     let d = TILE_DATA as u32;
-                    let row = if flags & GATHER_A_FORMAT_MASK == 0 {
-                        64
-                    } else {
-                        32
-                    };
+                    let row = if word.a_packed() { 32 } else { 64 };
                     let bytes = (16 + thin) * row;
                     [op::READ, ch, port, off + d, to + d, bytes, 0, 0]
                 } else {
@@ -386,7 +390,7 @@ fn a_block_reads_an_a_laid_by_column_a_tile_at_a_time() {
                 });
             }
         }
-        assert_eq!(expanded_reads(&rec).unwrap(), oracle, "flags {flags:#x}");
+        assert_eq!(expanded_reads(&rec).unwrap(), oracle, "{word:?}");
     }
 }
 
@@ -404,54 +408,62 @@ fn an_interleaved_operand_beside_one_laid_by_column_is_read_as_the_arm_reads_it(
     };
     let (i0, rows, kt, j0, cols) = (3u32, 5u32, 11u32, 2u32, 6u32);
     let (a_at, b_at) = (0x8_0000u32, 0x2_0000u32);
-    let record = |flags: u32, a: &TensorRef, b: &TensorRef| {
+    let record = |word: GatherWord, a: &TensorRef, b: &TensorRef| {
         let (ar, br) = (a.encode(), b.encode());
-        let h = [GATHER, flags | kt << 8, a_at, b_at, i0, rows, j0, cols];
+        let h = [
+            GATHER,
+            word.with_kt(kt).bits(),
+            a_at,
+            b_at,
+            i0,
+            rows,
+            j0,
+            cols,
+        ];
         [h, ar[0], ar[1], br[0], br[1]]
     };
     let a_reads = (rows * kt) as usize;
     // `A` interleaved (`ct` 30, `first` 7) beside `B` laid by column, and its twin.
     let (a, b) = (flat(by_column(8, 30, 40, 7)), by_column(8, 40, 12, 0));
-    let bf16 = gather_a_format(crate::tile::L1Format::Bf16).unwrap();
-    for flags in [0, bf16, gather_rows(5), 1] {
-        let cold = expanded_reads(&record(flags, &a, &b)).unwrap();
-        let arm = expanded_reads(&record(flags, &a, &flat(b))).unwrap();
-        assert_eq!(cold[..a_reads], arm[..a_reads], "A, flags {flags:#x}");
+    let bf16 = PLAIN.with_a_format(crate::tile::L1Format::Bf16).unwrap();
+    let transposed = flagged(GatherFlags::A_TRANSPOSED);
+    for word in [PLAIN, bf16, PLAIN.with_rows(5), transposed] {
+        let cold = expanded_reads(&record(word, &a, &b)).unwrap();
+        let arm = expanded_reads(&record(word, &a, &flat(b))).unwrap();
+        assert_eq!(cold[..a_reads], arm[..a_reads], "A, {word:?}");
         assert_ne!(
             cold[a_reads..],
             arm[a_reads..],
-            "B read by column, flags {flags:#x}"
+            "B read by column, {word:?}"
         );
     }
     // `B` interleaved (`ct` 40, `first` 3) beside `A` laid by column, and its twin.
     let (a, b) = (by_column(8, 16, 10, 0), flat(by_column(8, 40, 40, 3)));
-    let packed = gather_b_format(crate::tile::L1Format::Bf16).unwrap();
-    let unpacked = 2 | GATHER_B_UNPACK_TRANSPOSE;
-    for flags in [0, packed, 2, unpacked] {
-        let cold = expanded_reads(&record(flags, &a, &b)).unwrap();
-        let arm = expanded_reads(&record(flags, &flat(a), &b)).unwrap();
-        assert_eq!(cold[a_reads..], arm[a_reads..], "B, flags {flags:#x}");
-        assert_eq!(cold.len(), arm.len(), "flags {flags:#x}");
+    let transposed = flagged(GatherFlags::B_TRANSPOSED);
+    for word in [PLAIN, bf16_b(), transposed, flagged(UNPACKED)] {
+        let cold = expanded_reads(&record(word, &a, &b)).unwrap();
+        let arm = expanded_reads(&record(word, &flat(a), &b)).unwrap();
+        assert_eq!(cold[a_reads..], arm[a_reads..], "B, {word:?}");
+        assert_eq!(cold.len(), arm.len(), "{word:?}");
         assert_ne!(
             cold[..a_reads],
             arm[..a_reads],
-            "A read by column, flags {flags:#x}"
+            "A read by column, {word:?}"
         );
     }
 }
 
 /// Phase C1's decode read: a `B` laid by column, taken into L1 by column
-/// ([`REF_L1_BY_COLUMN`], tile `(kk, j)` at `b_at + (j * kt + kk) * slot`), is read a run a
+/// ([`RefMarks::L1_BY_COLUMN`], tile `(kk, j)` at `b_at + (j * kt + kk) * slot`), is read a run a
 /// column in pieces of at most one request, each run on its column's channel, and moves
 /// exactly the bytes, to exactly the slots, that a read a tile would (the oracle, from the
 /// layout's definition). A stream's chunk (`first` past row 0) and a view's columns (`j0`)
 /// alike; a read ahead reads the same pieces and the pump's cursor gives them.
 #[test]
 fn a_b_laid_by_column_read_by_column_comes_in_large_pieces() {
-    let bf16 = gather_b_format(crate::tile::L1Format::Bf16).unwrap();
-    let bfp8 = gather_b_format(crate::tile::L1Format::Bfp8).unwrap();
-    for flags in [0, bf16, bfp8] {
-        let slot = gather_b_slot(flags).unwrap() as u32;
+    let bfp8 = PLAIN.with_b_format(crate::tile::L1Format::Bfp8).unwrap();
+    for word in [PLAIN, bf16_b(), bfp8] {
+        let slot = word.b_slot().unwrap() as u32;
         for (n, ct, col_tiles, first, kt, j0, cols) in [
             (8u8, 64u32, 64u32, 0u32, 64u32, 9u32, 2u32),
             (8, 64, 256, 64 * 32, 32, 13, 1),
@@ -464,8 +476,8 @@ fn a_b_laid_by_column_read_by_column_comes_in_large_pieces() {
                  j0 {j0}, cols {cols}"
             );
             let b = by_column(n, ct, col_tiles, first);
-            let mut rec = b_gather(flags | GATHER_STREAM, kt, j0, cols, &b, false);
-            rec[3][4] |= REF_L1_BY_COLUMN;
+            let mut rec = b_gather(word.with(GatherFlags::STREAM), kt, j0, cols, &b, false);
+            RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
             let reads = expanded_reads(&rec).unwrap();
             let mut oracle = Vec::new();
             for kk in 0..kt {
@@ -508,8 +520,7 @@ fn a_b_laid_by_column_read_by_column_comes_in_large_pieces() {
                     "{what}: channel"
                 );
             }
-            let mut ahead = rec.clone();
-            ahead[0][1] = ahead[0][1] & !GATHER_STREAM | GATHER_PREFETCH;
+            let ahead = read_ahead(&rec);
             let expanded = expanded_reads(&ahead).unwrap();
             assert_eq!(expanded, reads, "{what}: ahead's reads are the stream's");
             let cursor = PrefetchCursor::new(&ahead).unwrap().unwrap();
@@ -540,53 +551,51 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
         ..TensorRef::default()
     };
     let read = |rec: &[[u32; 8]]| expanded_reads(rec).map(|_| ());
+    let stream = flagged(GatherFlags::STREAM);
+    let transposed = flagged(GatherFlags::B_TRANSPOSED);
+    let resident = flagged(GatherFlags::B_RESIDENT);
     // The order by column over an interleaved `B`.
-    let mut rec = b_gather(GATHER_STREAM, 4, 0, 2, &interleaved, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    let mut rec = b_gather(stream, 4, 0, 2, &interleaved, false);
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(LAYOUT));
     assert_eq!(
-        PrefetchCursor::new(&{
-            let mut r = rec.clone();
-            r[0][1] = r[0][1] & !GATHER_STREAM | GATHER_PREFETCH;
-            r
-        }),
+        PrefetchCursor::new(&read_ahead(&rec)),
         Err(MoverError::LAYOUT)
     );
     // Transposed, on `A`, or marked laid for its reader too. Resident, the mark names the
     // order the slots hold: nothing is read.
-    let mut rec = b_gather(0, 4, 0, 2, &by_col, false);
-    rec[0][1] |= 2;
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    let mut rec = b_gather(transposed, 4, 0, 2, &by_col, false);
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(LAYOUT));
-    let mut rec = b_gather(0, 4, 0, 2, &by_col, false);
-    rec[0][1] |= GATHER_B_RESIDENT;
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    let mut rec = b_gather(resident, 4, 0, 2, &by_col, false);
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Ok(()), "resident and marked: nothing read");
-    let mut rec = b_gather(0, 4, 0, 2, &interleaved, false);
-    rec[0][1] |= GATHER_B_RESIDENT;
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    let mut rec = b_gather(resident, 4, 0, 2, &interleaved, false);
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     // A `B` the record does not read is not checked: no read can land where the mark says.
     assert_eq!(
         read(&rec),
         Ok(()),
         "resident, marked over an interleaved `B`"
     );
-    let mut rec = b_gather(0, 4, 0, 2, &by_col, false);
-    rec[1][4] |= REF_L1_BY_COLUMN;
+    let mut rec = b_gather(PLAIN, 4, 0, 2, &by_col, false);
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[1]);
     assert_eq!(read(&rec), Err(LAYOUT));
-    let mut rec = b_gather(GATHER_STREAM, 4, 0, 2, &by_col, false);
-    rec[3][4] |= REF_LAID_FOR_READER;
+    let mut rec = b_gather(stream, 4, 0, 2, &by_col, false);
+    RefMarks::LAID_FOR_READER.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(LAYOUT));
     // Past the grid's columns, or the columns' length.
-    let mut rec = b_gather(GATHER_STREAM, 4, 15, 2, &by_col, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    let mut rec = b_gather(stream, 4, 15, 2, &by_col, false);
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(RANGE));
-    let mut rec = b_gather(GATHER_STREAM, 9, 0, 2, &by_col, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    let mut rec = b_gather(stream, 9, 0, 2, &by_col, false);
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(RANGE));
-    let mut rec = b_gather(0, 9, 0, 2, &by_col, false);
+    let mut rec = b_gather(PLAIN, 9, 0, 2, &by_col, false);
     assert_eq!(read(&rec), Err(RANGE), "a tile at a time, past the length");
-    rec[0][1] |= GATHER_B_RESIDENT;
+    rec[0][1] = GatherWord::from_bits(rec[0][1])
+        .with(GatherFlags::B_RESIDENT)
+        .bits();
     assert_eq!(read(&rec), Ok(()), "resident: nothing of `B` read");
     // Every other record.
     for head in [
@@ -615,7 +624,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
             head[0]
         );
         let mut marked = rec_of(&interleaved);
-        marked[1][4] |= REF_L1_BY_COLUMN;
+        RefMarks::L1_BY_COLUMN.add_to(&mut marked[1]);
         assert_eq!(
             expand(&marked, |_| Ok(())),
             Err(LAYOUT),

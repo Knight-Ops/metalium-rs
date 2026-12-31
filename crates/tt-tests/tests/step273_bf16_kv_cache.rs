@@ -17,7 +17,7 @@
 //! **Nothing widens the cache:** the report charges no job to `attention/widen`, and the BF16 run
 //! takes the path the F32 one does (`attention/rows`, or the composition's parts).
 //!
-//! **A cache write moves BF16 rows whole** (`scatter_nd` with `Assign`, `record::SCATTER_ROWS_BF16`):
+//! **A cache write moves BF16 rows whole** (`scatter_nd` with `Assign`, `record::ScatterRowsFlags::BF16`):
 //! one row scatter, no cast, the host's writes bit for bit, at positions of both face-row
 //! parities, every head's row.
 //!

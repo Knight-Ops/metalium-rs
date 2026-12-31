@@ -3117,3 +3117,38 @@ fn an_op_one_card_refuses_keeps_nothing_on_either() {
         }
     });
 }
+
+/// A cast of a weight held in parts runs once a card. One card without room for its part's leaves
+/// the other's nowhere: not of a weight split by columns or by rows, nor of experts dealt out.
+#[test]
+fn a_cast_one_card_refuses_keeps_nothing_on_either() {
+    with_engine(12, 64, |e| {
+        let (k, n) = (256usize, 1024usize);
+        let weight = |e: &mut E<'_>, seed| e.upload(&fractions(seed, k * n), k, n).unwrap();
+        let columns = weight(e, 1);
+        e.place_split(columns, 1, &[(n, 32)]).unwrap();
+        let rows = weight(e, 2);
+        e.place_split(rows, 0, &[(k, 32)]).unwrap();
+        // Six experts of a tile row each, a block of zeros after each three.
+        let mut blocks = fractions(3, k * n);
+        blocks[3 * 32 * n..4 * 32 * n].fill(0.0);
+        blocks[7 * 32 * n..].fill(0.0);
+        let experts = e.upload(&blocks, k, n).unwrap();
+        e.place_experts(experts, 0, 6).unwrap();
+        for (what, id) in [
+            ("a cast of column parts", columns),
+            ("a cast of row parts", rows),
+            ("a cast of experts", experts),
+        ] {
+            for full in [0, 1] {
+                let refused = refused_on_one_card(e, full, what, |e| {
+                    Ok(vec![
+                        e.cast_bfp(id, Some(tt_kernels::bfp::BfpFormat::Bfp8))?.0,
+                    ])
+                });
+                println!("card {full}: {what} refused {refused} times");
+                assert!(refused > 0, "nothing was refused");
+            }
+        }
+    });
+}

@@ -106,9 +106,9 @@ enum Skip {
 /// length shows in the data.
 fn persistence_case(dev: &mut Dev<'_>, skip: Skip, initiator1: bool) -> Result<(), String> {
     let extra = if initiator1 {
-        probe::flag::INITIATOR_1
+        probe::Flags::INITIATOR_1
     } else {
-        0
+        probe::Flags::empty()
     };
     let me = harness::tensix_tile();
     let src = harness::tile(dev, SRC_TILE.0, SRC_TILE.1);
@@ -133,7 +133,7 @@ fn persistence_case(dev: &mut Dev<'_>, skip: Skip, initiator1: bool) -> Result<(
     // Each request has its own transaction ID's counter to quiesce on, so the
     // probe's per-request check of "nothing in flight" holds.
     let reqs = [
-        unicast(&r0, 1, probe::flag::PARTIAL | extra),
+        unicast(&r0, 1, probe::Flags::PARTIAL | extra),
         partial(&r1, second, 1, extra),
         partial(&r2, RET_LO, 1, extra),
         partial(&r3, TARG_LO | RET_LO | LEN_BE, 1, extra),
@@ -251,8 +251,8 @@ mod simulator {
             let r0 = read_regs(m, SRC_A, DEST, LEN);
             let r1 = read_regs(m, SRC_B, DEST + 0x1000, LEN);
             let reqs = [
-                unicast(&r0, 1, probe::flag::PARTIAL),
-                partial(&r1, TARG_LO | RET_LO, 1, probe::flag::INITIATOR_1),
+                unicast(&r0, 1, probe::Flags::PARTIAL),
+                partial(&r1, TARG_LO | RET_LO, 1, probe::Flags::INITIATOR_1),
             ];
             let res = run_probe(dev, me, &reqs, &[]).expect("probe");
             assert!(res.iter().all(|r| r.status == probe::status::OK));

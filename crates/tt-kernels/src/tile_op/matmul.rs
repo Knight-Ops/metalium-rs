@@ -293,7 +293,7 @@ struct Mma {
     packed: bool,
     /// A one-row product's or a grouped one's `B` laid by column (`tensor::Layout::ByColumn`),
     /// taken into L1 by column: tile `(kk, j)` at `b_at + (j * kt + kk) * slot`, each column one
-    /// run read in large pieces (`tt_isa::dm::record::REF_L1_BY_COLUMN`, which the gathers carry
+    /// run read in large pieces (`tt_isa::dm::record::RefMarks::L1_BY_COLUMN`, which the gathers carry
     /// where this does). The pairs name the same tiles in the same order, so the sum is the same.
     b_by_column: bool,
     /// A one-row product's transposed `B`, one tile row of a tensor interleaved over this many
@@ -679,7 +679,7 @@ pub(crate) struct Plan {
     pub(crate) allow_mop: bool,
     /// [`thin_rows`] of `op(A)`, set on the gathers of its last tile row.
     pub(crate) thin: u32,
-    /// Mark a block [`record::GATHER_A_RESIDENT`] when its unit's previous block of the same
+    /// Mark a block [`record::GatherFlags::A_RESIDENT`] when its unit's previous block of the same
     /// `push_jobs` read the same `A` rows to the same slots. Only under [`Staging::Slots`]:
     /// [`Staging::SlotsHalf`] moves `A` between halves.
     pub(crate) resident_a: bool,
@@ -689,13 +689,13 @@ pub(crate) struct Plan {
     /// deals them (instead of `block`'s width).
     pub(crate) col_runs: Option<Vec<std::ops::Range<usize>>>,
     /// A transposed `B`'s tiles are read as they lie and transposed by the kernel's unpacker
-    /// ([`record::GATHER_B_UNPACK_TRANSPOSE`]), not one datum at a time by the mover
+    /// ([`record::GatherFlags::B_UNPACK_TRANSPOSE`]), not one datum at a time by the mover
     /// (`READ_TRANSPOSED`, ~10 us a tile). Only on the TF32 route, where `B`'s unpack to `SrcA`
     /// converts it anyway.
     pub(crate) unpack_b: bool,
     /// A one-row `A` packed `[K / 32, 32]` ([`pack_row`]): a block reads the packed tiles
     /// holding its `K` range ([`record::READ_RUN`]) and its gather reads only `B`
-    /// ([`record::GATHER_A_RESIDENT`]). The kernel unpacks `K` tile `kk`'s faces `(0, k)` from
+    /// ([`record::GatherFlags::A_RESIDENT`]). The kernel unpacks `K` tile `kk`'s faces `(0, k)` from
     /// row `kk % 16` of the packed faces `((kk % 32) / 16, k)` ([`matmul::packed_a_pairs`]):
     /// row 0 of `SrcB` holds the same values, and the other rows only reach output rows past
     /// the product's one.
@@ -890,7 +890,7 @@ impl Plan {
             let mut one = Vec::new();
             tiles.push(plan.push_jobs(&mut one, refs, transposed)?);
             let mut job = one.pop().expect("a job a block");
-            // Pumped (`GATHER_PREFETCH`, the job's first gather waiting for them): B issues them in
+            // Pumped (`GatherFlags::PREFETCH`, the job's first gather waiting for them): B issues them in
             // its wait loops, so the list may run before the unit's arrival at its anchor's
             // barrier without holding it. In line, it held the
             // barrier: 0.6 ms a 1.7B step slower (F4a.2).

@@ -4,14 +4,14 @@
 
 use std::ops::Range;
 
-use tt_isa::dm::record::TensorRef;
+use tt_isa::dm::record::{GatherFlags, GatherWord, TensorRef};
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 use tt_isa::tile::L1Format;
 
 use crate::code::Programs;
-use crate::matmul::ResidentBlock;
+use crate::matmul::{ResidentBlock, SrcRoute};
 use crate::runtime::SemaphoreInit;
 use crate::tensor::{block_ref, DramTensor, Job, Result, Step};
 
@@ -237,8 +237,8 @@ pub(crate) struct GatherB {
     /// The product's inner tiles, and `B`'s columns of tiles.
     pub(crate) inner: usize,
     pub(crate) cols: usize,
-    /// `B`'s format, and how it is read transposed if it is (`record::GATHER_B_*`).
-    pub(crate) flags: u32,
+    /// `B`'s format, and how it is read transposed if it is.
+    pub(crate) word: GatherWord,
 }
 
 impl GatherB {
@@ -252,7 +252,10 @@ impl GatherB {
     pub(crate) fn record_from(self, first: usize, unread: [Entry; 2], b: [Entry; 2]) -> [Entry; 5] {
         let head = [
             record::GATHER,
-            (self.inner as u32) << 8 | record::GATHER_A_RESIDENT | self.flags,
+            self.word
+                .with(GatherFlags::A_RESIDENT)
+                .with_kt(self.inner as u32)
+                .bits(),
             self.a as u32,
             self.b as u32,
             0,
@@ -264,6 +267,20 @@ impl GatherB {
     }
 }
 
+/// The word of a gather of a product's operands as `route` takes them: their formats alone.
+pub(crate) fn gather_formats(route: SrcRoute) -> GatherWord {
+    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, |f| f.l1());
+    GatherWord::default()
+        .with_a_format(l1(route.packed_a()))
+        .and_then(|word| word.with_b_format(l1(route.packed_b())))
+        .expect("a gather reads a route's formats")
+}
+
+/// Set `flags` too in the `GATHER` whose header is `head`.
+pub(crate) fn flag_gather(head: &mut Entry, flags: GatherFlags) {
+    head[1] = GatherWord::from_bits(head[1]).with(flags).bits();
+}
+
 /// The gather of the `B` of `block` from its columns of tiles from `first`, `A` never named: a
 /// [`ResidentBlock`]'s kernel finds it where it lies.
 pub(crate) fn gather_of_block(
@@ -272,20 +289,16 @@ pub(crate) fn gather_of_block(
     a: [Entry; 2],
     b: &DramTensor,
 ) -> [Entry; 5] {
-    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, |f| f.l1());
-    let formats = record::gather_a_format(l1(block.route.packed_a()))
-        .expect("supported gather A format")
-        | record::gather_b_format(l1(block.route.packed_b())).expect("supported gather B format");
     let gather = GatherB {
         a: 0,
         b: block.b_at,
         inner: block.kt,
         cols: block.cols,
-        flags: formats,
+        word: gather_formats(block.route),
     };
     let mut b = b.tensor_ref().encode();
     if block.b_by_column {
-        b[0][4] |= record::REF_L1_BY_COLUMN;
+        record::RefMarks::L1_BY_COLUMN.add_to(&mut b[0]);
     }
     gather.record_from(first, a, b)
 }

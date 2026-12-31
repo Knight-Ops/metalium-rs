@@ -801,9 +801,9 @@ fn qwen4_serves_two_users_on_two_cards() {
     not(feature = "silicon"),
     ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
               qwen4-35b-a3b, then cargo xtask silicon --release --device 0 --timeout-secs 3600 \
-              --filter silicon_serve::qwen4_makes_the_calls_it_is_asked_for"
+              --filter silicon_serve::qwen4_makes_the_calls_it_is_asked_for_on_two_cards"
 )]
-fn qwen4_makes_the_calls_it_is_asked_for() {
+fn qwen4_makes_the_calls_it_is_asked_for_on_two_cards() {
     let m = Model::Qwen4_35bA3b;
     let layout = m.default_layout();
     let chunks = m.default_chunks(&layout, m.default_max_len());
@@ -823,9 +823,9 @@ fn qwen4_makes_the_calls_it_is_asked_for() {
     not(feature = "silicon"),
     ignore = "model workload, silicon tier (cards 0 and 1): cargo xtask fetch-weights --model \
               muse-glimmer-1.5, then cargo xtask silicon --release --device 0 --timeout-secs 7200 \
-              --filter silicon_serve::glimmer_makes_the_calls_it_is_asked_for"
+              --filter silicon_serve::glimmer_makes_the_calls_it_is_asked_for_on_two_cards"
 )]
-fn glimmer_makes_the_calls_it_is_asked_for() {
+fn glimmer_makes_the_calls_it_is_asked_for_on_two_cards() {
     let m = Model::MuseGlimmer1_5;
     let config = EngineConfig {
         slots: m.default_slots(),

@@ -1,5 +1,5 @@
 //! `docs/guide/matmul.md`: RISCV B's prefetch reads on a transaction ID of their own
-//! (`dm::TXN_PREFETCH`). A `GATHER` with `record::GATHER_PREFETCH` issues its reads there, so the
+//! (`dm::TXN_PREFETCH`). A `GATHER` with `record::GatherFlags::PREFETCH` issues its reads there, so the
 //! entries that drain the mover's own ID -- every kernel launch, barrier, `WAIT` and chunk end --
 //! leave them in flight; only a `WAIT` with `dm::WAIT_PREFETCH` drains them, and so does the end of
 //! a list (a list is reported done when everything it read has landed).
@@ -33,6 +33,7 @@
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
+use tt_isa::dm::record::{GatherFlags, GatherWord};
 use tt_isa::dm::{self, op, record, TILE_SLOT};
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError};
@@ -78,7 +79,7 @@ fn b_ref() -> record::TensorRef {
 }
 
 /// The `GATHER` of `B` alone (`A` resident), with `extra` flags.
-fn gather(extra: u32) -> Vec<[u32; 8]> {
+fn gather(extra: GatherFlags) -> Vec<[u32; 8]> {
     columns(&b_ref(), 0..COLS, B_AT, extra)
 }
 
@@ -87,14 +88,14 @@ fn columns(
     b: &record::TensorRef,
     cols: std::ops::Range<u32>,
     b_at: u32,
-    extra: u32,
+    extra: GatherFlags,
 ) -> Vec<[u32; 8]> {
     let b = b.encode();
-    let flags = record::GATHER_A_RESIDENT | KT << 8 | extra;
+    let word = GatherWord::new(KT).with(GatherFlags::A_RESIDENT | extra);
     vec![
         [
             record::GATHER,
-            flags,
+            word.bits(),
             b_at,
             b_at,
             0,
@@ -112,7 +113,7 @@ fn columns(
 /// What the gather leaves in L1 from [`B_AT`] (the slots its reads name), from the host's own
 /// expansion of the record and the DRAM mirror.
 fn expected(mirror: &[Vec<u8>]) -> Vec<u8> {
-    landed(mirror, &gather(0))
+    landed(mirror, &gather(GatherFlags::empty()))
 }
 
 /// What the plain gathers of `list` leave there.
@@ -169,7 +170,7 @@ struct Run {
 }
 
 /// Run the list (the prefetch `WAIT` left out if `wait` is false) from poisoned L1.
-fn run(d: &mut Dev<'_>, w: &Window, m: &mut DataMover<Noc0>, flag: u32, wait: bool) -> Run {
+fn run(d: &mut Dev<'_>, w: &Window, m: &mut DataMover<Noc0>, flag: GatherFlags, wait: bool) -> Run {
     run_gathers(d, w, m, gather(flag), KT * COLS, wait)
 }
 
@@ -274,10 +275,13 @@ fn a_prefetch_stays_in_flight_past_the_movers_drains_until_its_wait() {
             .unwrap();
             v
         };
-        assert_eq!(entries(record::GATHER_PREFETCH), entries(0));
+        assert_eq!(
+            entries(GatherFlags::PREFETCH),
+            entries(GatherFlags::empty())
+        );
 
         // The control: without the flag the plain `WAIT` drains the gather.
-        let plain = run(d, w, &mut m, 0, true);
+        let plain = run(d, w, &mut m, GatherFlags::empty(), true);
         assert!(plain.slots == want, "without the flag: the slots");
         assert!(
             plain.before == want_last,
@@ -286,7 +290,7 @@ fn a_prefetch_stays_in_flight_past_the_movers_drains_until_its_wait() {
 
         let mut in_flight = 0;
         for round in 0..4 {
-            let r = run(d, w, &mut m, record::GATHER_PREFETCH, true);
+            let r = run(d, w, &mut m, GatherFlags::PREFETCH, true);
             assert!(r.slots == want, "round {round}: the slots");
             assert!(
                 r.after == want_last,
@@ -308,7 +312,10 @@ fn a_prefetch_stays_in_flight_past_the_movers_drains_until_its_wait() {
         // The stalls are counted on silicon only (row 72).
         m.set_in_flight_cap(d, w, 1).unwrap();
         let mut stalls = [0u32; 2];
-        for (k, flag) in [0, record::GATHER_PREFETCH].into_iter().enumerate() {
+        for (k, flag) in [GatherFlags::empty(), GatherFlags::PREFETCH]
+            .into_iter()
+            .enumerate()
+        {
             let before = m.throttle(d, w).unwrap();
             let r = run(d, w, &mut m, flag, true);
             assert!(
@@ -334,7 +341,7 @@ fn a_prefetch_stays_in_flight_past_the_movers_drains_until_its_wait() {
         }
 
         // The list's end drains it too.
-        let r = run(d, w, &mut m, record::GATHER_PREFETCH, false);
+        let r = run(d, w, &mut m, GatherFlags::PREFETCH, false);
         assert!(
             r.slots == want,
             "without its WAIT: landed when the list is done"
@@ -343,7 +350,7 @@ fn a_prefetch_stays_in_flight_past_the_movers_drains_until_its_wait() {
 }
 
 /// `B`'s columns in `n` prefetches, one after another in L1, each with `extra` flags.
-fn in_parts(n: u32, extra: u32) -> Vec<[u32; 8]> {
+fn in_parts(n: u32, extra: GatherFlags) -> Vec<[u32; 8]> {
     let b = b_ref();
     let starts: Vec<u32> = (0..=n).map(|i| i * COLS / n).collect();
     starts
@@ -360,9 +367,9 @@ fn a_second_prefetch_waits_behind_the_first() {
     with_b(|d, w, mut m, mirror| {
         // The first prefetch's slots end here in both lists: column 0 of two, or of four.
         for (parts, first_is_read) in [(2, false), (4, true)] {
-            let want = landed(mirror, &in_parts(parts, 0));
+            let want = landed(mirror, &in_parts(parts, GatherFlags::empty()));
             let end = COLS / parts * KT;
-            let list = in_parts(parts, record::GATHER_PREFETCH);
+            let list = in_parts(parts, GatherFlags::PREFETCH);
             for wait in [true, false] {
                 let r = run_gathers(d, w, &mut m, list.clone(), end, wait);
                 assert!(
@@ -391,9 +398,9 @@ fn a_refusal_in_the_second_prefetch_is_reported() {
         // Its first read's address in GDDR is off the NoC's alignment: the mover's own check.
         let mut bad = b_ref();
         bad.base = [DRAM_AT as u32 + 4; 8];
-        let mut list = columns(&b_ref(), 0..2, B_AT, record::GATHER_PREFETCH);
+        let mut list = columns(&b_ref(), 0..2, B_AT, GatherFlags::PREFETCH);
         let at = B_AT + 2 * KT * TILE_SLOT as u32;
-        list.extend(columns(&bad, 2..4, at, record::GATHER_PREFETCH));
+        list.extend(columns(&bad, 2..4, at, GatherFlags::PREFETCH));
         list.push([op::WAIT, dm::WAIT_PREFETCH, 0, 0, 0, 0, 0, 0]);
         let host = match m.run_list(d, w, &list) {
             Err(DmError::Invalid(e)) => e.word(),
@@ -414,12 +421,12 @@ fn a_refusal_in_the_second_prefetch_is_reported() {
             d,
             w,
             &mut m,
-            in_parts(2, record::GATHER_PREFETCH),
+            in_parts(2, GatherFlags::PREFETCH),
             KT * COLS,
             true,
         );
         assert!(
-            r.slots == landed(mirror, &in_parts(2, 0)),
+            r.slots == landed(mirror, &in_parts(2, GatherFlags::empty())),
             "the next list's slots"
         );
     });

@@ -263,7 +263,7 @@ fn scattering_in_place_writes_only_the_named_rows() {
 }
 
 /// One batch of indices (32 or fewer, a decode step's row a head) split between units
-/// (`record::scatter_rows_range`), in place: each named row is written once, from its last index,
+/// (`record::ScatterRowsWord::with_range`), in place: each named row is written once, from its last index,
 /// whichever unit's range holds it, and no other row changes. Repeats inside and across the
 /// ranges; 32, 9 and 3 indices; two and three tile columns; row and column indices; and 33
 /// indices (two batches, not split) beside them. Watched failing with each range deduplicated

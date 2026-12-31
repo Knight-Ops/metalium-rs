@@ -1,13 +1,13 @@
 //! Process-wide switches and probes of how a product is built: timing bounds, negative controls
 //! and A/B switches.
 
-use tt_isa::dm::record;
+use tt_isa::dm::record::{GatherFlags, GatherWord};
 
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::DramTensor;
 
 /// A development probe (`docs/guide/matmul.md`, the bound on reading `A` once a
-/// product): every GDDR matmul block is gathered [`record::GATHER_A_RESIDENT`], reading only `B`.
+/// product): every GDDR matmul block is gathered [`record::GatherFlags::A_RESIDENT`], reading only `B`.
 /// **The products are wrong** (`A`'s slots hold whatever they held); only their time means anything.
 static PROBE_SKIP_A: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -73,7 +73,7 @@ pub(crate) fn probing_skip_a_rereads() -> bool {
 }
 
 /// [`PROBE_SKIP_BATCHED_A`]'s twin for `B`: a batched product's `B` (attention's keys and values)
-/// not read ([`record::GATHER_B_RESIDENT`]), the bound on what a narrower KV cache can save
+/// not read ([`record::GatherFlags::B_RESIDENT`]), the bound on what a narrower KV cache can save
 /// (`roadmap.md`, "A BF16 KV cache"). **The products are wrong**; only their time means anything.
 static PROBE_SKIP_BATCHED_B: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -98,7 +98,7 @@ pub(crate) fn probing_skip_a() -> bool {
 
 /// A development probe (`docs/guide/matmul.md`, the stream fully ahead of the
 /// products): a product with a packed `A` gathers nothing, so it reads no `B` (its `GATHER` reads
-/// only `B`, [`record::GATHER_A_RESIDENT`]), and the session prefetches nothing. What is left of a
+/// only `B`, [`record::GatherFlags::A_RESIDENT`]), and the session prefetches nothing. What is left of a
 /// step is its products' compute, control and barriers and the small ops: the step with its weight
 /// stream made free. **The products are wrong**; only their time means anything.
 static PROBE_SKIP_WEIGHTS: std::sync::atomic::AtomicBool =
@@ -133,10 +133,10 @@ pub(crate) fn probe_gather(
 
 /// A development probe (`docs/guide/matmul.md`, the bound of reading a weight
 /// in larger pieces): each one-row product's weight stream (a `GATHER` with
-/// [`record::GATHER_STREAM`] and `A` resident, so it reads only `B`) reads its bytes from a scratch
+/// [`record::GatherFlags::STREAM`] and `A` resident, so it reads only `B`) reads its bytes from a scratch
 /// region of their size, contiguous in one channel (unit `u`'s in channel `u % 8`, X9's layout),
 /// in plain `READ`s of this many bytes, landing in the same slots. A read ahead
-/// ([`record::GATHER_PREFETCH`]) is left as it is. The scratch holds whatever GDDR held: **the
+/// ([`record::GatherFlags::PREFETCH`]) is left as it is. The scratch holds whatever GDDR held: **the
 /// products are wrong**; only their time means anything. The reads run under B's own cap
 /// (`TT_IN_FLIGHT_CAP`), not the stream's. 0 is off.
 static PROBE_CONTIGUOUS_B: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -183,24 +183,24 @@ pub(crate) fn probing_contiguous_b() -> Option<u32> {
 /// slot in L1))` for a weight stream it moves, `None` for any other gather (it counts a read
 /// ahead's bytes as left).
 pub(crate) fn contiguous_b_bytes(header: &[u32; 8]) -> Result<Option<(u64, u32)>> {
-    let flags = header[1];
-    let refuse = |code| TensorError::Shape(format!("a gather's flags ({flags:#x}): {code}"));
+    let word = GatherWord::from_bits(header[1]);
+    let refuse =
+        |code| TensorError::Shape(format!("a gather's flags ({:#x}): {code}", word.bits()));
     let bytes = || -> Result<u64> {
-        let slot = record::gather_b_tile_format(flags)
-            .map_err(refuse)?
-            .slot_bytes();
-        Ok(record::gather_kt(flags) as u64 * header[7] as u64 * slot)
+        let slot = word.b_format().map_err(refuse)?.slot_bytes();
+        Ok(word.kt() as u64 * header[7] as u64 * slot)
     };
-    if flags & record::GATHER_PREFETCH != 0 {
+    if word.contains(GatherFlags::PREFETCH) {
         PROBE_CONTIGUOUS_BYTES[1].fetch_add(bytes()?, std::sync::atomic::Ordering::Relaxed);
         return Ok(None);
     }
-    if flags & record::GATHER_STREAM == 0 {
+    if !word.contains(GatherFlags::STREAM) {
         return Ok(None);
     }
-    if flags & record::GATHER_A_RESIDENT == 0 || flags & record::GATHER_B_TRANSPOSED != 0 {
+    if !word.contains(GatherFlags::A_RESIDENT) || word.contains(GatherFlags::B_TRANSPOSED) {
         return Err(TensorError::Shape(format!(
-            "a weight stream that reads more than an untransposed `B` ({flags:#x})"
+            "a weight stream that reads more than an untransposed `B` ({:#x})",
+            word.bits()
         )));
     }
     Ok(Some((bytes()?, header[3])))

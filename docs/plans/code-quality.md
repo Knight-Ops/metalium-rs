@@ -25,7 +25,8 @@ Standards enforced by every workstream live in
 - **Full workspace scope:** Cover all runtime/library crates (`tt-isa`, `tt-firmware`, `tt-firmware-images`,
   `tt-device`, `tt-kmd`, `tt-layout`, `tt-kernels`, `burn-tt`, `tt-models`, `tt-serve`, `tt-quant`, `tt-mnist`,
   `tt-dummy`), plus `xtask` and `tt-tests` binary consolidation.
-- **Dependency policy:** Keep `tt-isa` and `tt-firmware` strictly dependency-free (`no_std`). Lightweight standard
+- **Dependency policy:** `tt-isa` takes `bitflags` and `tt-firmware` nothing
+  ([ADR 0011](../adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)). Lightweight standard
   helper crates (`thiserror`, `bitflags`) are permitted in host crates where they cleanly eliminate boilerplate. Keep
   shared versions centralized in `[workspace.dependencies]` and preserve `check-no-sim-in-ship` and
   `check-no-flex-in-backend`.
@@ -40,7 +41,7 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | **God files** | Files that do several jobs: `cargo xtask check-quality --list` names every file over 1,000 lines, and `xtask/quality-ratchet.toml` holds those over 2,500 with a reason each. |
 | **Soundness & safety (P0)** | No known gap. Every `unsafe` has its proof, which Clippy (`undocumented_unsafe_blocks`, denied) and `check-quality` hold. |
 | **Duplication** | `tt-models` has an `Mlp` in four files (`vit.rs`, `llama/layer.rs`, `nn/mlp.rs`, `qwen35/layer.rs`). |
-| **Lints & CI gaps** | One lint of `[workspace.lints]` still at `allow`: `unused_workspace_dependencies` (until a crate uses `bitflags`); the lints that single places allow, by crate, are in `xtask/quality-ratchet.toml` (30 functions of host crates and firmware ask for more than seven arguments, tests not counted); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
+| **Lints & CI gaps** | The lints that single places allow, by crate, are in `xtask/quality-ratchet.toml` (30 functions of host crates and firmware ask for more than seven arguments, tests not counted); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
 | **Panics, config & globals** | Outside tests, 572 `.unwrap()`s (319 in `tt-kernels`, 150 in `tt-tests`, 75 in `xtask`), 16 `.expect()`s and no `panic!()` where outside input is read, and 53 `env::var` reads outside `config.rs` (none in `burn-tt`, 3 in `tt-kernels`); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
 | **Tests & tooling drag** | `tt-tests` builds **459 standalone integration test binaries** (208k LOC; 41–107 GB `target/debug`, forcing CI to delete ~20 GB of runner SDKs) with **169 copy-pasted `with_session` helpers**; `xtask` (19.9k LOC) has 8 manual CLI parsers, 3 JSON parsers (one with a UTF-8 slice panic), 27 `Command::new` sites, and missing card lock in `conformance --silicon`. |
 
@@ -71,7 +72,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
    - Byte-identical `TT_PROBE_TRACE_DIGEST=1` on `tt-kernels` and `burn-tt` moves.
    - Non-regression on `cargo xtask fw-size` (default and `--features profile`).
    - `<= 0.5%` regression on release silicon benches.
-4. Respect all 10 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)) and `AGENTS.md` contracts.
+4. Respect all 11 accepted ADRs ([0001](../adr/0001-llm-support-is-generic-across-architectures-not-model-specific.md)–[0011](../adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)) and `AGENTS.md` contracts.
 5. **Open pull requests:** `#90`–`#94` are drafts from a contributor's fork. Where a split moved the code they change,
    the new places go to that fork as a pull request; do not make their changes here.
 
@@ -84,7 +85,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope**, each once `tt-firmware` takes the type:
   - `Descriptor::decode`, `record::Sink`, `record::expand*` and `PrefetchCursor`'s items refuse with a bare `u32`; give them `MoverError`, which is one word and compiles to the same code. The bare-word constants `dm::error::*` and `eth::mover::error::*` then go.
   - Remove the empty `profile` feature, which `tt-firmware` and `tt-firmware-images` still pass on.
-- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed ones (`LReg::store`, `Destination`): a gate also encodes what they refuse. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path.
+- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed ones (`LReg::store`, `Destination`): a gate also encodes what they refuse. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path. The `KIND_*` bits of the mover's `op_kinds.rs` stay `u16` constants: one file packs and reads them, beside a length, and `tt-firmware` takes no `bitflags`. The flag words of `dm/record/` keep a few raw bit tests (`GatherWord::b_transpose_refused`, the refusals of `SelectRowsWord` and `ScatterRowsWord`): with `contains` there, `run_record` is laid out anew and some read loops grow, so compare each function's instructions with the base before changing one.
 - **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images`: `tt-isa`'s types in the mover

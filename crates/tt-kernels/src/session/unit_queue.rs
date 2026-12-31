@@ -99,7 +99,7 @@ impl<T: Transport> Session<T> {
                     r.window(),
                     unit.tile,
                     tt_isa::dm::TRACE,
-                    profiling.trace_word(),
+                    profiling.trace_word().bits(),
                 )?;
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
             }

@@ -223,7 +223,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// Have every started unit's NC log its writer sections (`tt_isa::dm::nc_log`) with no profile
-    /// running, or stop: B's trace word holds only `trace_mode::NC_LOG`, so B stamps nothing and
+    /// running, or stop: B's trace word holds only `TraceFlags::NC_LOG`, so B stamps nothing and
     /// arms NC's log for every pair. Each log starts empty. Only a `profile` image logs; refused
     /// while a profile runs. Dev-facing: the NC log's ttsim gate.
     #[doc(hidden)]
@@ -238,7 +238,7 @@ impl<T: Transport> Session<T> {
             )));
         }
         let word = if on {
-            tt_isa::dm::trace_mode::NC_LOG
+            tt_isa::dm::trace_mode::TraceFlags::NC_LOG.bits()
         } else {
             0
         };

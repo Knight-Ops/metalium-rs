@@ -1,9 +1,10 @@
 # tt-isa
 
 What host and firmware must agree on about a Blackhole card: instruction encodings, register and memory maps, coordinate
-spaces, and the protocols between them. `no_std`, `#![forbid(unsafe_code)]` and no dependencies, because it is compiled
-twice: for the host, which generates instruction streams, and for `riscv32im-unknown-none-elf`, which pushes them.
-Anything that cannot build for both belongs elsewhere.
+spaces, and the protocols between them. `no_std` and `#![forbid(unsafe_code)]`, because it is compiled twice: for the
+host, which generates instruction streams, and for `riscv32im-unknown-none-elf`, which pushes them. Anything that cannot
+build for both belongs elsewhere. Its one dependency is `bitflags`, for words whose bits are flags
+([ADR 0011](../../docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)).
 
 Which instructions are supported, through which helper and gate, and which are left out:
 [isa-coverage.md](../../docs/learnings/isa-coverage.md).

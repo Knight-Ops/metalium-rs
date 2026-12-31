@@ -36,7 +36,9 @@ fn a_gathers_reads_are_counted_by_channel_and_endpoint() {
     let [b0, b1] = b.encode();
     let head = [
         record::GATHER,
-        record::GATHER_A_RESIDENT | kt << 8,
+        record::GatherWord::new(kt)
+            .with(record::GatherFlags::A_RESIDENT)
+            .bits(),
         0x2_0000,
         0x6_0000,
         0,
