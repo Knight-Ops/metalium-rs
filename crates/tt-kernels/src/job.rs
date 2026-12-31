@@ -7,11 +7,17 @@ use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 use tt_isa::tile::L1Format;
 
+use crate::code::Programs;
 use crate::matmul::ResidentBlock;
+use crate::runtime::SemaphoreInit;
 use crate::tensor::{block_ref, DramTensor, Elem, Job, Pad, Result, Step};
 
 /// One entry of a data-mover list, or one of a record's.
 pub(crate) type Entry = [u32; 8];
+
+/// An entry that only waits for what its list moved before it: alone, a list that does nothing. No list
+/// is empty.
+pub(crate) const IDLE: Entry = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
 
 /// What an op's lists are called ([`Step::List`]).
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +53,20 @@ pub(crate) fn push_block(
     }
 }
 
+/// One chunk at the end of `job`, whose kernels run in halves by turns: `programs`, on the semaphores that
+/// start as `init` says, after `reads` and before `writes`.
+pub(crate) fn push_chunk(
+    job: &mut Job,
+    names: ListNames,
+    reads: Vec<Entry>,
+    (programs, init): (Programs, &[SemaphoreInit]),
+    writes: Vec<Entry>,
+) {
+    let half = Some((job.len() / 3 % 2) as u8);
+    let kernel = Step::kernel(programs, init.to_vec(), half);
+    push_block(job, names, reads, std::iter::once(kernel), writes);
+}
+
 /// `lists[n]`, jobs that run in order on one unit, laid so that they run on unit `n % units`: the session
 /// gives job `j` to unit `j % units`, so each round has a job a unit, empty where a unit has fewer.
 pub(crate) fn in_rounds(lists: Vec<Vec<Job>>, units: usize) -> Vec<Job> {
@@ -65,7 +85,7 @@ pub(crate) fn in_rounds(lists: Vec<Vec<Job>>, units: usize) -> Vec<Job> {
     laid
 }
 
-/// The `n`-th FP32 slot from `base`.
+/// The `n`-th [`TILE_SLOT`] from `base`.
 pub(crate) fn slot(base: u64, n: usize) -> u64 {
     base + n as u64 * TILE_SLOT
 }
@@ -99,6 +119,21 @@ pub(crate) fn write_tiles(
     let count = extent[0].div_ceil(32) * extent[1].div_ceil(32);
     let head = [record::WRITE_RUN, 0, count as u32, from as u32, 0, 0, 0, 0];
     Ok([head, block[0], block[1]])
+}
+
+/// The whole of `tile` read to the slot at `to`. `turn` counts such reads: they take the channel's ports
+/// in turn.
+pub(crate) fn read_tile(tile: DramRange, to: u64, turn: usize) -> Entry {
+    [
+        op::READ,
+        tile.channel().index() as u32,
+        (turn % tt_isa::dram::PORTS as usize) as u32,
+        tile.offset() as u32,
+        to as u32,
+        tile.len() as u32,
+        0,
+        0,
+    ]
 }
 
 /// A `GATHER` that reads a product's `B` alone: its `A` lies in L1 already.

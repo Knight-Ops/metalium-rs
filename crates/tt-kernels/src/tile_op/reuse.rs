@@ -34,11 +34,14 @@
 //! keeps its terms, groups and order (S2): the product is bit for bit the unshared one.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use tt_isa::dm::{credit_word, op, record, MoverError};
+use tt_isa::dm::{record, MoverError};
 
 use super::distribute::Shared;
 use super::Share;
+use crate::between_units::{copy_from, At, CreditSlot};
+use crate::job::Entry;
 use crate::tensor::{Job, Result, Reuse, Step, TensorError};
 
 /// The credit word in which a reader counts the strips of `A` its holder has gathered for it.
@@ -51,7 +54,7 @@ pub const READY_B: u32 = 3;
 /// [`FREED`] for `B`.
 pub const FREED_B: [u32; 2] = [4, 5];
 /// The credit words the pass counts in.
-pub(super) const WORDS: usize = 6;
+const WORDS: usize = 6;
 
 /// A `GATHER` record and its two tensor references, two words each.
 pub(super) const GATHER_ENTRIES: usize = 5;
@@ -64,37 +67,41 @@ pub fn copies() -> u64 {
     COPIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A gate's negative control, by operand (bit 0 `A`, bit 1 `B`): each copy of that operand reads
-/// its holder's strip 16 bytes past where it is.
-static MISROUTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// A gate's switch for each operand.
+pub(super) struct ByOperand([AtomicBool; 2]);
 
-fn set_misroute(bit: u8, on: bool) {
-    if on {
-        MISROUTE.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-    } else {
-        MISROUTE.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+impl ByOperand {
+    pub(super) const fn off() -> Self {
+        ByOperand([AtomicBool::new(false), AtomicBool::new(false)])
+    }
+
+    pub(super) fn set(&self, operand: Operand, on: bool) {
+        self.0[operand as usize].store(on, Ordering::Relaxed);
+    }
+
+    pub(super) fn of(&self, operand: Operand) -> bool {
+        self.0[operand as usize].load(Ordering::Relaxed)
     }
 }
 
-/// Whether [`pull`]'s copies of `A` read 16 bytes past their strip (a gate's negative control:
-/// the product must then differ).
-pub fn probe_misroute(on: bool) {
-    set_misroute(1, on);
-}
+/// A gate's negative control: each copy of the operand reads its holder's strip 16 bytes past where it
+/// is.
+static MISROUTE: ByOperand = ByOperand::off();
 
-/// [`probe_misroute`] for the copies of `B`.
-pub fn probe_misroute_b(on: bool) {
-    set_misroute(2, on);
+/// Whether [`pull`]'s copies of `operand` read 16 bytes past their strip (a gate's negative control:
+/// the product must then differ).
+pub fn probe_misroute(operand: Operand, on: bool) {
+    MISROUTE.set(operand, on);
 }
 
 /// A gate's negative control: each reader's last wait asks for one credit more than its holder
 /// sends, so the op stalls until its deadline.
-static OVERWAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVERWAIT: AtomicBool = AtomicBool::new(false);
 
 /// Whether [`pull`]'s readers wait, at their last copy, for a credit that never comes (a gate's
 /// negative control: the op must fail, and the session must recover from it).
 pub fn probe_overwait(on: bool) {
-    OVERWAIT.store(on, std::sync::atomic::Ordering::Relaxed);
+    OVERWAIT.store(on, Ordering::Relaxed);
 }
 
 /// Holders a group when a measured choice pulls `A` ([`Reuse::Auto`],
@@ -136,7 +143,7 @@ const B_FLAGS: u32 = record::GATHER_B_TRANSPOSED
 
 /// One of a contraction's two operands, as a `GATHER` names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Operand {
+pub enum Operand {
     A,
     B,
 }
@@ -158,11 +165,22 @@ impl Operand {
         }
     }
 
-    /// Its ready word and its freed words.
-    pub(super) fn words(self) -> (u32, [u32; 2]) {
-        match self {
+    /// The words its strips are counted in.
+    pub(super) fn words(self) -> Words {
+        let (ready, freed) = match self {
             Operand::A => (READY, FREED),
             Operand::B => (READY_B, FREED_B),
+        };
+        Words {
+            ready: CreditSlot::new(ready),
+            freed: freed.map(CreditSlot::new),
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Operand::A => Operand::B,
+            Operand::B => Operand::A,
         }
     }
 
@@ -182,101 +200,250 @@ impl Operand {
             Operand::B => record::gather_b_tile_format(flags).map(|f| f.slot_bytes()),
         }
     }
+}
 
-    fn misrouted(self) -> bool {
-        let bit = match self {
-            Operand::A => 1,
-            Operand::B => 2,
-        };
-        MISROUTE.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+/// The credit words of an operand's strips: a reader's count of those that are there for it, and a
+/// holder's or a sender's of those its readers are done with, in two counts.
+#[derive(Clone, Copy)]
+pub(super) struct Words {
+    pub(super) ready: CreditSlot,
+    pub(super) freed: [CreditSlot; 2],
+}
+
+/// Where a lowered op's jobs run: job `j` on unit `(first + j) % units`, unit `u` on the tile
+/// `tiles[u]`.
+#[derive(Clone, Copy)]
+pub struct Seats<'a> {
+    units: usize,
+    first: usize,
+    tiles: &'a [At],
+}
+
+impl<'a> Seats<'a> {
+    /// Refused where `tiles` does not name every unit's.
+    pub(super) fn new(units: usize, first: usize, tiles: &'a [At]) -> Result<Self> {
+        let units = units.max(1);
+        if tiles.len() < units {
+            return Err(TensorError::Shape(format!(
+                "operand reuse: {} tiles for {units} units",
+                tiles.len()
+            )));
+        }
+        Ok(Seats {
+            units,
+            first,
+            tiles,
+        })
+    }
+
+    pub(super) fn units(self) -> usize {
+        self.units
+    }
+
+    pub(super) fn unit_of(self, job: usize) -> usize {
+        (self.first + job) % self.units
+    }
+
+    pub(super) fn tile(self, unit: usize) -> At {
+        self.tiles[unit]
+    }
+
+    /// Refused where `holder_of` does not name every unit's holder, or that it has none.
+    pub(super) fn check_holders(self, holder_of: &[Option<usize>]) -> Result<()> {
+        if holder_of.len() < self.units {
+            return Err(TensorError::Shape(format!(
+                "operand reuse: {} holders for {} units",
+                holder_of.len(),
+                self.units
+            )));
+        }
+        Ok(())
     }
 }
 
-/// The strip a gather reads of an operand: its flags, slots, first tile, extent and tensor
-/// reference.
-pub(super) type Strip = (u32, u32, u32, u32, [[u32; 8]; 2]);
+/// The strip a gather reads of an operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Strip {
+    /// Which tiles and how ([`Operand::flags`]).
+    flags: u32,
+    /// Its first slot.
+    pub(super) slots: u32,
+    first_tile: u32,
+    extent: u32,
+    tensor: [Entry; 2],
+}
 
-/// One `GATHER` of a unit: where it is, and the strip it reads.
-pub(super) struct Gather {
+/// A record's place in an op's jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct Place {
     pub(super) job: usize,
     pub(super) step: usize,
-    pub(super) at: usize,
+    pub(super) entry: usize,
+}
+
+/// One `GATHER` of a unit: where it is, the strip it reads and how many bytes that fills.
+pub(super) struct Gather {
+    pub(super) at: Place,
     pub(super) strip: Strip,
-    /// The operand's slots, and how many bytes the strip fills from there.
-    pub(super) slots: u32,
     pub(super) bytes: u32,
 }
 
-/// Each unit's gathers that read `operand`, in the order it runs them: jobs `j` with
-/// `(first + j) % units == u`.
-pub(super) fn gathers(
-    jobs: &[Job],
-    units: usize,
-    first: usize,
-    operand: Operand,
-) -> Result<Vec<Vec<Gather>>> {
-    let ([slots, from, extent], reference) = operand.fields();
-    let mut out: Vec<Vec<Gather>> = (0..units).map(|_| Vec::new()).collect();
-    for (j, job) in jobs.iter().enumerate() {
-        let unit = (first + j) % units;
-        for (s, step) in job.iter().enumerate() {
-            let Step::List { entries, .. } = step else {
+/// Each unit's gathers that read `operand`, in the order it runs them.
+fn gathers(jobs: &[Job], seats: Seats<'_>, operand: Operand) -> Result<Vec<Vec<Gather>>> {
+    let mut out: Vec<Vec<Gather>> = (0..seats.units).map(|_| Vec::new()).collect();
+    for (job, steps) in jobs.iter().enumerate() {
+        for (step, of) in steps.iter().enumerate() {
+            let Step::List { entries, .. } = of else {
                 continue;
             };
-            let mut at = 0;
-            while at < entries.len() {
-                let head = entries[at];
-                if head[0] == record::GATHER {
-                    let flags = head[1];
-                    // One that does not read the operand (`B`'s own read ahead of its chunk, under a
-                    // shared `A`) is no gather of it.
-                    if flags & operand.resident() == 0 {
-                        if flags & (record::GATHER_PREFETCH | record::GATHER_STREAM) != 0 {
-                            return Err(TensorError::Shape(
-                                "operand reuse: a gather read ahead or streamed is not shared"
-                                    .into(),
-                            ));
-                        }
-                        let slot = operand.slot(flags).map_err(|e| {
-                            TensorError::Shape(format!("operand reuse: a gather's format ({e})"))
-                        })?;
-                        let bytes = head[extent] as u64 * record::gather_kt(flags) as u64 * slot;
-                        out[unit].push(Gather {
-                            job: j,
-                            step: s,
-                            at,
-                            strip: (
-                                flags & operand.flags(),
-                                head[slots],
-                                head[from],
-                                head[extent],
-                                [entries[at + reference], entries[at + reference + 1]],
-                            ),
-                            slots: head[slots],
-                            bytes: u32::try_from(bytes).map_err(|_| {
-                                TensorError::Shape("operand reuse: a strip past L1".into())
-                            })?,
-                        });
-                    }
+            let mut entry = 0;
+            while let Some(head) = entries.get(entry) {
+                // One that does not read the operand (`B`'s own read ahead of its chunk, under a
+                // shared `A`) is no gather of it.
+                if head[0] == record::GATHER && head[1] & operand.resident() == 0 {
+                    let at = Place { job, step, entry };
+                    let record = &entries[entry..entry + GATHER_ENTRIES];
+                    out[seats.unit_of(job)].push(gather(at, record, operand)?);
                 }
-                at += record::len(head[0]).max(1);
+                entry += record::len(head[0]).max(1);
             }
         }
     }
     Ok(out)
 }
 
-/// What the pass adds around one gather: entries before its record and after it, and the
+/// What the `GATHER` `record` at `at` reads of `operand`.
+fn gather(at: Place, record: &[Entry], operand: Operand) -> Result<Gather> {
+    let ([slots, from, extent], reference) = operand.fields();
+    let head = record[0];
+    let flags = head[1];
+    if flags & (record::GATHER_PREFETCH | record::GATHER_STREAM) != 0 {
+        return Err(TensorError::Shape(
+            "operand reuse: a gather read ahead or streamed is not shared".into(),
+        ));
+    }
+    let slot = operand
+        .slot(flags)
+        .map_err(|e| TensorError::Shape(format!("operand reuse: a gather's format ({e})")))?;
+    let bytes = head[extent] as u64 * record::gather_kt(flags) as u64 * slot;
+    Ok(Gather {
+        at,
+        strip: Strip {
+            flags: flags & operand.flags(),
+            slots: head[slots],
+            first_tile: head[from],
+            extent: head[extent],
+            tensor: [record[reference], record[reference + 1]],
+        },
+        bytes: u32::try_from(bytes)
+            .map_err(|_| TensorError::Shape("operand reuse: a strip past L1".into()))?,
+    })
+}
+
+/// Which units read each strip of an operand, by the gathers that read it.
+pub(super) struct Shares {
+    /// Each unit's gathers of the operand.
+    pub(super) gathers: Vec<Vec<Gather>>,
+    /// The units that read what a holder's gather does: `readers[h][i]` for gather `i` of unit `h`.
+    pub(super) readers: Vec<Vec<Vec<usize>>>,
+    /// Which of its holder's gathers has the strip of a reader's: `held[r][n]` for gather `n` of unit
+    /// `r`.
+    pub(super) held: Vec<Vec<usize>>,
+}
+
+impl Shares {
+    /// Each reader's strips of `operand` paired with its holder's (`holder_of`), in order. Refused where
+    /// a reader reads a strip that its holder does not, in order.
+    pub(super) fn of(
+        jobs: &[Job],
+        seats: Seats<'_>,
+        holder_of: &[Option<usize>],
+        operand: Operand,
+    ) -> Result<Self> {
+        let gathers = gathers(jobs, seats, operand)?;
+        let mut readers: Vec<Vec<Vec<usize>>> =
+            gathers.iter().map(|g| vec![Vec::new(); g.len()]).collect();
+        let mut held: Vec<Vec<usize>> = gathers
+            .iter()
+            .map(|g| Vec::with_capacity(g.len()))
+            .collect();
+        for (r, holder) in holder_of.iter().enumerate().take(gathers.len()) {
+            let Some(h) = *holder else {
+                continue;
+            };
+            let mut next = 0;
+            for g in &gathers[r] {
+                let holders = &gathers[h];
+                while next < holders.len() && holders[next].strip != g.strip {
+                    next += 1;
+                }
+                if next == holders.len() {
+                    return Err(TensorError::Shape(format!(
+                        "operand reuse: unit {r} reads a strip of {operand:?} its holder {h} does \
+                         not, in order"
+                    )));
+                }
+                readers[h][next].push(r);
+                held[r].push(next);
+                next += 1;
+            }
+        }
+        Ok(Shares {
+            gathers,
+            readers,
+            held,
+        })
+    }
+}
+
+/// What a pass adds around one gather: entries before its record and after it, and the
 /// operands the record no longer reads (its resident flags). With `lead`, a copy of the record
 /// with those resident flags added comes first, then `mid`, then the record: a holder that
 /// gathers `A` alone and credits its readers before it gathers `B` ([`pull`]'s `early`).
 #[derive(Default)]
 pub(super) struct Edit {
-    pub(super) before: Vec<[u32; 8]>,
-    pub(super) lead: Option<u32>,
-    pub(super) mid: Vec<[u32; 8]>,
-    pub(super) after: Vec<[u32; 8]>,
+    pub(super) before: Vec<Entry>,
+    lead: Option<u32>,
+    mid: Vec<Entry>,
+    pub(super) after: Vec<Entry>,
     pub(super) resident: u32,
+}
+
+/// What a pass changes in an op's jobs: the edits around their gathers, and each unit's count in each
+/// of its credit words, which its last list takes back.
+pub(super) struct Rewrite {
+    edits: HashMap<Place, Edit>,
+    totals: Vec<[u32; WORDS]>,
+}
+
+impl Rewrite {
+    pub(super) fn new(units: usize) -> Self {
+        Rewrite {
+            edits: HashMap::new(),
+            totals: vec![[0; WORDS]; units],
+        }
+    }
+
+    /// The edit around the gather at `at`.
+    pub(super) fn edit(&mut self, at: Place) -> &mut Edit {
+        self.edits.entry(at).or_default()
+    }
+
+    /// `unit` counts to `n` in `word`.
+    pub(super) fn count(&mut self, unit: usize, word: CreditSlot, n: u32) {
+        self.totals[unit][word.index()] = n;
+    }
+
+    /// The changes made in `jobs`.
+    pub(super) fn apply(self, jobs: &mut [Job], seats: Seats<'_>) -> Result<()> {
+        splice(jobs, self.edits);
+        for (unit, total) in self.totals.iter().enumerate() {
+            if total.iter().any(|&t| t != 0) {
+                last_list(jobs, seats, unit)?.extend(back_to_zero(seats.tile(unit), total));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Rewrite `jobs` (job `j` on unit `(first + j) % units`) so that each reader of `shared` copies
@@ -292,69 +459,135 @@ pub(super) struct Edit {
 /// place; a reader's `B` reads overlap its holder's `A`, where otherwise a reader waits for its
 /// holder's whole gather before it reads anything (W3 P1, the pipeline meter: 26 of a reader's
 /// 62 us issuing qkv's reads).
-pub fn pull(
-    jobs: &mut [Job],
-    units: usize,
-    first: usize,
-    shared: &Shared,
-    tiles: &[(u8, u8)],
-    early: bool,
-) -> Result<()> {
-    let units = units.max(1);
+pub fn pull(jobs: &mut [Job], seats: Seats<'_>, shared: &Shared, early: bool) -> Result<()> {
     let b_shared = shared.b_holder_of.iter().any(Option::is_some);
     if early && b_shared {
         return Err(TensorError::Shape(
             "operand reuse: `A` early only where `B` is not shared".into(),
         ));
     }
-    if tiles.len() < units
-        || shared.holder_of.len() < units
-        || (b_shared && shared.b_holder_of.len() < units)
-    {
-        return Err(TensorError::Shape(format!(
-            "operand reuse: {} tiles and {} holders for {units} units",
-            tiles.len(),
-            shared.holder_of.len()
-        )));
-    }
-    let mut edits: HashMap<(usize, usize, usize), Edit> = HashMap::new();
-    // Per unit, its count in each word, for the return to zero.
-    let mut totals = vec![[0u32; WORDS]; units];
-    plan(
+    let mut rewrite = Rewrite::new(seats.units);
+    pull_operand(
+        &mut rewrite,
         jobs,
-        units,
-        first,
+        seats,
         &shared.holder_of,
-        tiles,
         Operand::A,
         early,
-        &mut edits,
-        &mut totals,
     )?;
     if b_shared {
-        plan(
+        pull_operand(
+            &mut rewrite,
             jobs,
-            units,
-            first,
+            seats,
             &shared.b_holder_of,
-            tiles,
             Operand::B,
             false,
-            &mut edits,
-            &mut totals,
         )?;
     }
-    apply(jobs, edits);
-    restore(jobs, units, first, tiles, &totals)
+    rewrite.apply(jobs, seats)
 }
 
-/// Splice each edit around its gather record, the last of a list first.
-pub(super) fn apply(jobs: &mut [Job], edits: HashMap<(usize, usize, usize), Edit>) {
-    for ((j, s, at), edit) in sorted(edits) {
-        let Step::List { entries, .. } = &mut jobs[j][s] else {
+/// The part of [`pull`] that shares `operand`'s strips with the units `holder_of` names a holder for.
+fn pull_operand(
+    rewrite: &mut Rewrite,
+    jobs: &[Job],
+    seats: Seats<'_>,
+    holder_of: &[Option<usize>],
+    operand: Operand,
+    early: bool,
+) -> Result<()> {
+    seats.check_holders(holder_of)?;
+    let Words { ready, freed } = operand.words();
+    let shares = Shares::of(jobs, seats, holder_of, operand)?;
+    // Each holder's slot range by its gathers, a word of its own for each.
+    let mut ranges = vec![Vec::new(); seats.units];
+    for (h, readers) in shares.readers.iter().enumerate() {
+        if readers.iter().all(Vec::is_empty) {
+            continue;
+        }
+        ranges[h] = slot_ranges(&shares.gathers[h], operand)?;
+        let mut copies = [0u32; 2];
+        for ((g, readers), &q) in shares.gathers[h].iter().zip(readers).zip(&ranges[h]) {
+            let edit = rewrite.edit(g.at);
+            if copies[q] > 0 {
+                edit.before.push(freed[q].wait(copies[q]));
+            }
+            if early && !readers.is_empty() {
+                // `A` alone first, its readers credited, then the record reads `B` alone.
+                edit.lead = Some(operand.other().resident());
+                edit.resident |= operand.resident();
+            }
+            let credits = if early {
+                &mut edit.mid
+            } else {
+                &mut edit.after
+            };
+            credits.extend(readers.iter().map(|&r| ready.add(seats.tile(r), 1)));
+            copies[q] += readers.len() as u32;
+        }
+        for (word, n) in freed.into_iter().zip(copies) {
+            rewrite.count(h, word, n);
+        }
+    }
+    let skew = 16 * u32::from(MISROUTE.of(operand));
+    for (r, holder) in holder_of.iter().enumerate().take(seats.units) {
+        let Some(h) = *holder else {
+            continue;
+        };
+        let (gathers, holder) = (&shares.gathers[r], seats.tile(h));
+        for (n, (g, &i)) in gathers.iter().zip(&shares.held[r]).enumerate() {
+            let edit = rewrite.edit(g.at);
+            let over = n + 1 == gathers.len() && OVERWAIT.load(Ordering::Relaxed);
+            let slots = g.strip.slots;
+            let copy = if early {
+                &mut edit.after
+            } else {
+                &mut edit.before
+            };
+            copy.push(ready.wait(n as u32 + 1 + u32::from(over)));
+            copy.extend(copy_from(holder, slots + skew, slots, g.bytes));
+            copy.push(freed[ranges[h][i]].add(holder, 1));
+            edit.resident |= operand.resident();
+        }
+        rewrite.count(r, ready, gathers.len() as u32);
+        COPIES.fetch_add(gathers.len() as u64, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Which slot range each of a holder's `gathers` lands in, numbered as they first come. Refused past
+/// the two that it has words for.
+fn slot_ranges(gathers: &[Gather], operand: Operand) -> Result<Vec<usize>> {
+    let mut seen: Vec<u32> = Vec::new();
+    let range = |g: &Gather| {
+        let known = seen.iter().position(|&s| s == g.strip.slots);
+        known.unwrap_or_else(|| {
+            seen.push(g.strip.slots);
+            seen.len() - 1
+        })
+    };
+    let ranges = gathers.iter().map(range).collect();
+    if seen.len() > operand.words().freed.len() {
+        return Err(TensorError::Shape(format!(
+            "operand reuse: a holder's strips of {operand:?} land in {} slot ranges",
+            seen.len()
+        )));
+    }
+    Ok(ranges)
+}
+
+/// Splice each edit around its gather record, the last of a list first, so that each leaves the earlier
+/// places where they were.
+fn splice(jobs: &mut [Job], edits: HashMap<Place, Edit>) {
+    let mut edits: Vec<_> = edits.into_iter().collect();
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    for (at, edit) in edits {
+        let Step::List { entries, .. } = &mut jobs[at.job][at.step] else {
             unreachable!("a gather is in a list");
         };
-        let mut record: Vec<[u32; 8]> = entries[at..at + GATHER_ENTRIES].to_vec();
+        let place = at.entry..at.entry + GATHER_ENTRIES;
+        let mut record: Vec<Entry> = entries[place.clone()].to_vec();
         let lead = edit.lead.map(|flags| {
             let mut lead = record.clone();
             lead[0][1] |= flags;
@@ -368,259 +601,39 @@ pub(super) fn apply(jobs: &mut [Job], edits: HashMap<(usize, usize, usize), Edit
             .chain(edit.mid)
             .chain(record)
             .chain(edit.after);
-        entries.splice(at..at + GATHER_ENTRIES, replacement);
+        entries.splice(place, replacement);
     }
 }
 
-/// Each unit's credit words back to zero, `totals` its count in each, in its last list: the
-/// writer's, after its last kernel and so after its last wait for a strip. A ready word is
-/// counted up to its total by the time its last wait returns; any other word (a holder's or
-/// sender's frees) is waited for first, since other tiles raise it.
-pub(super) fn restore(
-    jobs: &mut [Job],
-    units: usize,
-    first: usize,
-    tiles: &[(u8, u8)],
-    totals: &[[u32; WORDS]],
-) -> Result<()> {
-    for (u, total) in totals.iter().enumerate() {
-        if total.iter().all(|&t| t == 0) {
-            continue;
-        }
-        let last = (0..jobs.len())
-            .rev()
-            .find(|&j| (first + j) % units == u && !jobs[j].is_empty())
-            .and_then(|j| {
-                let s = jobs[j]
-                    .iter()
-                    .rposition(|step| matches!(step, Step::List { .. }))?;
-                Some((j, s))
-            })
-            .ok_or_else(|| TensorError::Shape(format!("operand reuse: unit {u} has no list")))?;
-        let (x, y) = tiles[u];
-        let mut restore = Vec::new();
-        for (w, &t) in total.iter().enumerate() {
-            if t == 0 {
-                continue;
-            }
-            let word = credit_word(w as u32);
-            // A holder's frees come from other tiles: all of them counted before it returns.
-            if w as u32 != READY && w as u32 != READY_B {
-                restore.push([op::WAIT_CREDIT, word, t, 0, 0, 0, 0, 0]);
-            }
-            restore.push([
-                op::CREDIT,
-                x as u32,
-                y as u32,
-                word,
-                t.wrapping_neg(),
-                0,
-                0,
-                0,
-            ]);
-        }
-        let Step::List { entries, .. } = &mut jobs[last.0][last.1] else {
-            unreachable!("found as a list");
-        };
-        entries.extend(restore);
-    }
-    Ok(())
+/// `unit`'s last list: the writer's, after its last kernel and so after its last wait for a strip.
+fn last_list<'j>(jobs: &'j mut [Job], seats: Seats<'_>, unit: usize) -> Result<&'j mut Vec<Entry>> {
+    let last = jobs
+        .iter_mut()
+        .enumerate()
+        .rfind(|(j, job)| seats.unit_of(*j) == unit && !job.is_empty());
+    let lists = last.into_iter().flat_map(|(_, job)| job.iter_mut().rev());
+    let mut entries = lists.filter_map(|step| match step {
+        Step::List { entries, .. } => Some(entries),
+        _ => None,
+    });
+    entries
+        .next()
+        .ok_or_else(|| TensorError::Shape(format!("operand reuse: unit {unit} has no list")))
 }
 
-/// Pair each reader's strips of `operand` with its holder's (`holder_of`), in order: each
-/// holder gather's readers, and each reader gather's index among its holder's. Refused where a
-/// reader reads a strip its holder does not, in order.
-#[allow(clippy::type_complexity)]
-pub(super) fn pair(
-    gathers: &[Vec<Gather>],
-    holder_of: &[Option<usize>],
-    operand: Operand,
-) -> Result<(Vec<Vec<Vec<usize>>>, Vec<Vec<usize>>)> {
-    let mut readers: Vec<Vec<Vec<usize>>> =
-        gathers.iter().map(|g| vec![Vec::new(); g.len()]).collect();
-    let mut paired: Vec<Vec<usize>> = gathers
-        .iter()
-        .map(|g| Vec::with_capacity(g.len()))
-        .collect();
-    for (r, holder) in holder_of.iter().enumerate().take(gathers.len()) {
-        let Some(h) = *holder else {
-            continue;
-        };
-        let mut next = 0;
-        for g in &gathers[r] {
-            let held = &gathers[h];
-            while next < held.len() && held[next].strip != g.strip {
-                next += 1;
-            }
-            if next == held.len() {
-                return Err(TensorError::Shape(format!(
-                    "operand reuse: unit {r} reads a strip of {operand:?} its holder {h} does \
-                     not, in order"
-                )));
-            }
-            readers[h][next].push(r);
-            paired[r].push(next);
-            next += 1;
+/// The entries that take the credit words of the unit at `at` back to zero from `total`, its count in
+/// each. A ready word is counted up to its total by the time its last wait returns; any other word (a
+/// holder's or sender's frees) is waited for first, since other tiles raise it.
+fn back_to_zero(at: At, total: &[u32; WORDS]) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for (word, &n) in (0..).zip(total).filter(|(_, &n)| n > 0) {
+        let slot = CreditSlot::new(word);
+        if ![READY, READY_B].contains(&word) {
+            entries.push(slot.wait(n));
         }
+        entries.push(slot.take(at, n));
     }
-    Ok((readers, paired))
-}
-
-/// The edits that share `operand`'s strips among the units `holder_of` pairs, added to `edits`,
-/// and each unit's counts in its words to `totals`.
-#[allow(clippy::too_many_arguments)]
-fn plan(
-    jobs: &[Job],
-    units: usize,
-    first: usize,
-    holder_of: &[Option<usize>],
-    tiles: &[(u8, u8)],
-    operand: Operand,
-    early: bool,
-    edits: &mut HashMap<(usize, usize, usize), Edit>,
-    totals: &mut [[u32; WORDS]],
-) -> Result<()> {
-    // The operand a split holder gather leaves to its second record.
-    let other = match operand {
-        Operand::A => Operand::B,
-        Operand::B => Operand::A,
-    };
-    let (ready, freed_words) = operand.words();
-    let gathers = gathers(jobs, units, first, operand)?;
-    let (readers, paired) = pair(&gathers, holder_of, operand)?;
-    let mut copied = vec![false; units];
-    for h in 0..units {
-        if holder_of[h].is_some() || readers[h].iter().all(Vec::is_empty) {
-            continue;
-        }
-        // Each slot range the holder's strips land in, a word of its own.
-        let mut ranges: Vec<u32> = Vec::new();
-        for g in &gathers[h] {
-            if !ranges.contains(&g.slots) {
-                ranges.push(g.slots);
-            }
-        }
-        if ranges.len() > freed_words.len() {
-            return Err(TensorError::Shape(format!(
-                "operand reuse: a holder's strips of {operand:?} land in {} slot ranges",
-                ranges.len()
-            )));
-        }
-        let mut freed = [0u32; 2];
-        for (i, g) in gathers[h].iter().enumerate() {
-            let q = ranges.iter().position(|&s| s == g.slots).unwrap();
-            let edit = edits.entry((g.job, g.step, g.at)).or_default();
-            if freed[q] > 0 {
-                edit.before.push([
-                    op::WAIT_CREDIT,
-                    credit_word(freed_words[q]),
-                    freed[q],
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
-            }
-            if early && !readers[h][i].is_empty() {
-                // `A` alone first, its readers credited, then the record reads `B` alone.
-                edit.lead = Some(other.resident());
-                edit.resident |= operand.resident();
-            }
-            for &r in &readers[h][i] {
-                let (x, y) = tiles[r];
-                let credits = if early {
-                    &mut edit.mid
-                } else {
-                    &mut edit.after
-                };
-                credits.push([
-                    op::CREDIT,
-                    x as u32,
-                    y as u32,
-                    credit_word(ready),
-                    1,
-                    0,
-                    0,
-                    0,
-                ]);
-            }
-            freed[q] += readers[h][i].len() as u32;
-        }
-        totals[h][freed_words[0] as usize] = freed[0];
-        totals[h][freed_words[1] as usize] = freed[1];
-        // Each reader's copies, in its own order.
-        for &r in readers[h].iter().flatten() {
-            if std::mem::replace(&mut copied[r], true) {
-                continue;
-            }
-            let (hx, hy) = tiles[h];
-            for (n, (g, &i)) in gathers[r].iter().zip(&paired[r]).enumerate() {
-                let q = ranges
-                    .iter()
-                    .position(|&s| s == gathers[h][i].slots)
-                    .unwrap();
-                let edit = edits.entry((g.job, g.step, g.at)).or_default();
-                let last = n + 1 == gathers[r].len()
-                    && OVERWAIT.load(std::sync::atomic::Ordering::Relaxed);
-                let copy = if early {
-                    &mut edit.after
-                } else {
-                    &mut edit.before
-                };
-                copy.push([
-                    op::WAIT_CREDIT,
-                    credit_word(ready),
-                    n as u32 + 1 + u32::from(last),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
-                let max = tt_isa::noc::niu::MAX_REQUEST_BYTES;
-                let skew = 16 * u32::from(operand.misrouted());
-                for off in (0..g.bytes).step_by(max as usize) {
-                    let at = g.slots + off;
-                    copy.push([
-                        op::READ_L1,
-                        hx as u32,
-                        hy as u32,
-                        at + skew,
-                        at,
-                        (g.bytes - off).min(max),
-                        0,
-                        0,
-                    ]);
-                }
-                copy.push([
-                    op::CREDIT,
-                    hx as u32,
-                    hy as u32,
-                    credit_word(freed_words[q]),
-                    1,
-                    0,
-                    0,
-                    0,
-                ]);
-                edit.resident |= operand.resident();
-            }
-            totals[r][ready as usize] = gathers[r].len() as u32;
-            COPIES.fetch_add(
-                gathers[r].len() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-    }
-    Ok(())
-}
-
-/// `edits` by position, the last of a list first, so each splice leaves the earlier positions
-/// where they were.
-fn sorted(edits: HashMap<(usize, usize, usize), Edit>) -> Vec<((usize, usize, usize), Edit)> {
-    let mut v: Vec<_> = edits.into_iter().collect();
-    v.sort_by_key(|e| std::cmp::Reverse(e.0));
-    v
+    entries
 }
 
 #[cfg(test)]
@@ -692,7 +705,7 @@ mod tests {
         assert_eq!(shared(120, 57, 120, 1, Some(1)), None);
     }
 
-    use super::{Operand, GATHER_ENTRIES};
+    use super::{CreditSlot, Operand, GATHER_ENTRIES};
     use crate::matmul::{Fidelity, SrcRoute};
     use crate::tensor::{self, BlockStream, DramAlloc, DramTensor, Elem, Reads, Reuse, Step};
     use tt_isa::dm::{credit_word, op, record, CREDIT_WORDS};
@@ -778,11 +791,13 @@ mod tests {
         (work.jobs, tiles)
     }
 
-    /// One-tile-row products (shape, units, `K` block, holders): the 1.7B's at 32 rows
+    /// Shape, units, `K` block and holders.
+    type ThinCase = ([usize; 3], usize, Option<usize>, usize);
+
+    /// One-tile-row products: the 1.7B's at 32 rows
     /// (`down`'s `K` blocked as the plan blocks it), and small ones, ragged, `K` whole (`A` held
     /// across a unit's blocks) and blocked (`A` a strip a chunk).
-    #[allow(clippy::type_complexity)]
-    const THIN_CASES: [([usize; 3], usize, Option<usize>, usize); 9] = [
+    const THIN_CASES: [ThinCase; 9] = [
         ([32, 2048, 6144], 96, None, 16),
         ([32, 2048, 2048], 64, None, 8),
         ([32, 8192, 2048], 64, None, 8),
@@ -854,10 +869,9 @@ mod tests {
                     assert!(at(record::GATHER).is_some_and(|g| g < copy), "{shape:?}");
                 }
                 // A holder's credits are each +1 (the last list's return to zero is not one).
-                if entries
-                    .iter()
-                    .any(|e| e[0] == op::CREDIT && e[3] == credit_word(super::READY) && e[4] == 1)
-                {
+                if entries.iter().any(|e| {
+                    e[0] == op::CREDIT && e[3] == Operand::A.words().ready.address() && e[4] == 1
+                }) {
                     let gathers: Vec<u32> = entries
                         .iter()
                         .filter(|e| e[0] == record::GATHER)
@@ -886,10 +900,7 @@ mod tests {
             holders: 2,
             b_holders: None,
         };
-        caught_without_waits(
-            thin_product([32, 512, 1024], 8, Some(4), reuse),
-            super::FREED,
-        );
+        caught_without_waits(thin_product([32, 512, 1024], 8, Some(4), reuse), Operand::A);
     }
 
     /// The strip of `operand` a `GATHER` at `e[at..]` reads: its flags, slots, first tile,
@@ -1026,8 +1037,9 @@ mod tests {
     }
 
     /// Shape, units, block, and the holders of `A` a group and of `B` a column group.
-    #[allow(clippy::type_complexity)]
-    const CASES: [([usize; 3], usize, [usize; 3], usize, Option<usize>); 9] = [
+    type Case = ([usize; 3], usize, [usize; 3], usize, Option<usize>);
+
+    const CASES: [Case; 9] = [
         ([256, 256, 576], 8, [2, 2, 3], 1, None),
         ([256, 256, 576], 8, [4, 2, 3], 2, None),
         ([200, 256, 600], 6, [2, 2, 3], 1, None),
@@ -1105,7 +1117,7 @@ mod tests {
             holders: 1,
             b_holders: None,
         };
-        caught_without_waits(product([256, 256, 576], 8, [2, 2, 3], reuse), super::FREED);
+        caught_without_waits(product([256, 256, 576], 8, [2, 2, 3], reuse), Operand::A);
     }
 
     /// [`a_holder_that_does_not_wait_for_its_copies_is_caught`] for a holder of `B`.
@@ -1115,15 +1127,15 @@ mod tests {
             holders: 1,
             b_holders: Some(1),
         };
-        caught_without_waits(
-            product([256, 256, 576], 8, [2, 2, 3], reuse),
-            super::FREED_B,
-        );
+        caught_without_waits(product([256, 256, 576], 8, [2, 2, 3], reuse), Operand::B);
     }
 
-    /// Drop every wait on `freed` before a gather; some interleaving must then fail.
-    fn caught_without_waits((mut jobs, tiles): (Vec<tensor::Job>, Vec<(u8, u8)>), freed: [u32; 2]) {
-        let freed = [credit_word(freed[0]), credit_word(freed[1])];
+    /// Drop every wait for copies of `operand` before a gather; some interleaving must then fail.
+    fn caught_without_waits(
+        (mut jobs, tiles): (Vec<tensor::Job>, Vec<(u8, u8)>),
+        operand: Operand,
+    ) {
+        let freed = operand.words().freed.map(CreditSlot::address);
         let mut dropped = 0;
         for step in jobs.iter_mut().flatten() {
             if let Step::List { entries, .. } = step {

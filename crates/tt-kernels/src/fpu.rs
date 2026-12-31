@@ -3,13 +3,14 @@
 use crate::{
     code::Programs,
     datapath::{self, Unpacker},
+    emit,
     matmul::SrcRoute,
     memo::KeptPrograms,
     sfpu::kernel::{self, Layout, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
 use tt_isa::{
-    backend::{self, Before, ConfigWords},
+    backend::{Before, ConfigWords},
     cfg::generated::alu,
     dm::{op, record},
     isa::{generated::encode, Instruction},
@@ -64,7 +65,7 @@ pub(crate) fn windows<T: tt_device::Transport>(
         let mut outputs = Vec::new();
         for (group_index, group) in windows.chunks(16).enumerate() {
             let mut acc: Option<DramTensor> = None;
-            for first in (0..group.iter().map(Vec::len).max().unwrap()).step_by(16) {
+            for first in (0..group.iter().map(Vec::len).max().unwrap_or(0)).step_by(16) {
                 let sources: Vec<_> = (0..256)
                     .map(|i| {
                         group
@@ -88,8 +89,9 @@ pub(crate) fn windows<T: tt_device::Transport>(
                     )?;
                     // Both are consumed. Trace holds and deferred frees retain
                     // their allocations until the scheduled reads finish.
-                    let _ = s.free(temps.pop().unwrap());
-                    let _ = s.free(temps.pop().unwrap());
+                    for spent in temps.drain(temps.len() - 2..).rev() {
+                        let _ = s.free(spent);
+                    }
                     temps.push(out.clone());
                     out
                 } else {
@@ -108,11 +110,12 @@ pub(crate) fn windows<T: tt_device::Transport>(
                     scalar: 0.0,
                     scalar2: 0.0,
                 },
-                &acc.unwrap(),
+                &acc.expect("no window is empty"),
                 Some(&counts),
             )?;
-            let _ = s.free(temps.pop().unwrap());
-            let _ = s.free(temps.pop().unwrap());
+            for spent in temps.drain(temps.len() - 2..).rev() {
+                let _ = s.free(spent);
+            }
             temps.push(out.clone());
             outputs.push(out);
         }
@@ -155,7 +158,7 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
     let mut up = datapath::src_thread_config();
     // Prior matmuls leave face/context counters at their last tile. A flat
     // pooling run must establish both unpackers' complete ADC state.
-    up.push(
+    up.push(emit::built(
         encode::Setadcxy::ZERO
             .u0(1)
             .u1(1)
@@ -163,10 +166,9 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
             .x1(1)
             .y0(1)
             .y1(1)
-            .encode()
-            .unwrap(),
-    );
-    up.push(
+            .encode(),
+    ));
+    up.push(emit::built(
         encode::Setadczw::ZERO
             .u0(1)
             .u1(1)
@@ -174,9 +176,8 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
             .z1(1)
             .w0(1)
             .w1(1)
-            .encode()
-            .unwrap(),
-    );
+            .encode(),
+    ));
     up.extend(sync::take(sems.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
     datapath::unpack_src_config(
@@ -193,46 +194,45 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
         b_at + 16,
         5,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    words
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+        (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0),
+    ]));
     up.extend(datapath::config_program(&words));
     up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 255));
     up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 63));
-    let (i, banks) = Banks::after_reset()
-        .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (i, banks) = emit::built(
+        Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1)),
+    );
     up.push(i);
-    let (i, mut banks) = banks
-        .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (i, mut banks) =
+        emit::built(banks.unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1)));
     up.push(i);
-    up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    up.push(emit::wait_for_unpacker0(Before::EVERYTHING));
     up.extend(sync::post_after(Unit::Unpacker1, sems.unpacked));
 
     let mut math = crate::matmul::math_prelude();
     math.extend(sync::take(sems.unpacked, Before::MATRIX));
     match op {
         PoolOp::Max | PoolOp::MaxIndexProbe => {
-            let (i, next) = banks
-                .gmpool(encode::Gmpool::ZERO.arg_max(u32::from(op == PoolOp::MaxIndexProbe)))
-                .unwrap();
+            let (i, next) = emit::built(
+                banks.gmpool(encode::Gmpool::ZERO.arg_max(u32::from(op == PoolOp::MaxIndexProbe))),
+            );
             math.push(i);
             banks = next;
         }
         PoolOp::Sum | PoolOp::Mean => {
             for _ in 0..4 {
-                let (i, next) = banks.gapool(crate::matmul::MATH_AM_PHASE, 0).unwrap();
+                let (i, next) = emit::built(banks.gapool(crate::matmul::MATH_AM_PHASE, 0));
                 math.push(i);
                 banks = next;
             }
         }
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    let (i, banks) = banks.release_a().unwrap();
+    math.push(emit::wait_for_matrix(Before::EVERYTHING));
+    let (i, banks) = emit::built(banks.release_a());
     math.push(i);
-    let (i, _) = banks.release_b().unwrap();
+    let (i, _) = emit::built(banks.release_b());
     math.push(i);
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
@@ -330,7 +330,7 @@ fn transpose_programs(route: SrcRoute, layout: &Layout) -> Programs {
 fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
     let sems = layout.sems;
     let mut up = datapath::src_thread_config();
-    up.push(
+    up.push(emit::built(
         encode::Setadcxy::ZERO
             .u0(1)
             .u1(1)
@@ -338,10 +338,9 @@ fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
             .x1(1)
             .y0(1)
             .y1(1)
-            .encode()
-            .unwrap(),
-    );
-    up.push(
+            .encode(),
+    ));
+    up.push(emit::built(
         encode::Setadczw::ZERO
             .u0(1)
             .u1(1)
@@ -349,9 +348,8 @@ fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
             .z1(1)
             .w0(1)
             .w1(1)
-            .encode()
-            .unwrap(),
-    );
+            .encode(),
+    ));
     up.extend(sync::take(sems.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
     datapath::unpack_src_config(
@@ -361,27 +359,26 @@ fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
         layout.a_at,
         route.formats().1,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+    emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     up.extend(datapath::config_program(&words));
     up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 511));
-    let (i, banks) = Banks::after_reset()
-        .unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (i, banks) = emit::built(
+        Banks::after_reset().unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1)),
+    );
     up.push(i);
     up.extend(sync::post_after(Unit::Unpacker1, sems.unpacked));
     let mut math = crate::matmul::math_prelude();
     math.extend(sync::take(sems.unpacked, Before::MATRIX));
-    let (i, mut banks) = banks.transpose_b().unwrap();
+    let (i, mut banks) = emit::built(banks.transpose_b());
     math.push(i);
     for row in 0..16 {
-        let (i, next) = banks
-            .movb2d(encode::Movb2D::ZERO.src_row(16 + row).dst_row(row))
-            .unwrap();
+        let (i, next) =
+            emit::built(banks.movb2d(encode::Movb2D::ZERO.src_row(16 + row).dst_row(row)));
         math.push(i);
         banks = next;
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    let (i, _) = banks.release_b().unwrap();
+    math.push(emit::wait_for_matrix(Before::EVERYTHING));
+    let (i, _) = emit::built(banks.release_b());
     math.push(i);
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];

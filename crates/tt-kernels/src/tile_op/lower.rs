@@ -43,17 +43,17 @@ use tt_isa::format::TileFormat;
 use super::allocate;
 use super::distribute::Deal;
 use super::{Access, At, Combine, Dim, IterKind, Layout, RunCode, TileMap, TileOp};
+use crate::job::IDLE;
 use crate::tensor::{self, Job, Result, Step, TensorError};
 
 pub fn jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<Job>> {
-    let parallel: Vec<usize> = op.parallel().collect();
-    let reductions: Vec<usize> = op.reductions().collect();
     if op.body.block().is_some() {
         return block_jobs(op, deal, units, first);
     }
     if let Some(chunk) = partials_chunk(op) {
         return chunked_jobs(op, chunk);
     }
+    let walk = Walk::of(op);
     let [gather_what, scatter_what] = op.body.lists(false);
     let weight = op.weight();
     let mut jobs = Vec::with_capacity(deal.runs.len());
@@ -70,18 +70,12 @@ pub fn jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<
         for (o, a) in op.operands.iter().enumerate() {
             if let Some(at) = code.operands.get(o).copied().flatten() {
                 let span = run.start * weight..run.end * weight;
-                read(
-                    op,
-                    a,
-                    &parallel,
-                    &reductions,
-                    j,
-                    run,
+                let run = Run {
+                    turn: j,
+                    items: run.clone(),
                     span,
-                    at,
-                    deal.held[o],
-                    &mut gather,
-                )?;
+                };
+                walk.read(a, &run, at, deal.held[o], &mut gather)?;
             }
         }
         let mut scatter = Vec::with_capacity(3 * op.results.len());
@@ -138,8 +132,7 @@ pub fn partials_chunk(op: &TileOp) -> Option<usize> {
 /// for the last chunk's write, reads its terms, then reloads the partial
 /// ([`super::RunCode::prior`]).
 pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
-    let parallel: Vec<usize> = op.parallel().collect();
-    let reductions: Vec<usize> = op.reductions().collect();
+    let walk = Walk::of(op);
     let [gather_what, scatter_what] = op.body.lists(true);
     let weight = op.weight();
     let result = op
@@ -171,22 +164,14 @@ pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
             if reloaded.is_some() {
                 gather.push(WAIT_FOR_PARTIAL);
             }
-            let items = item..item + 1;
-            let span = item * weight + first..item * weight + first + count;
+            let run = Run {
+                turn: item,
+                items: item..item + 1,
+                span: item * weight + first..item * weight + first + count,
+            };
             for (o, a) in op.operands.iter().enumerate() {
                 if let Some(at) = code.operands.get(o).copied().flatten() {
-                    read(
-                        op,
-                        a,
-                        &parallel,
-                        &reductions,
-                        item,
-                        &items,
-                        span.clone(),
-                        at,
-                        false,
-                        &mut gather,
-                    )?;
+                    walk.read(a, &run, at, false, &mut gather)?;
                 }
             }
             gather.extend(reloaded.into_iter().flatten());
@@ -201,7 +186,7 @@ pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
                 half: None,
             });
             let mut scatter = Vec::with_capacity(3);
-            write(result, &items, code.out, &mut scatter);
+            write(result, &run.items, code.out, &mut scatter);
             steps.push(Step::List {
                 what: scatter_what,
                 entries: scatter,
@@ -237,132 +222,155 @@ fn tiles_of(a: &Access) -> Result<tt_isa::dm::record::TensorRef> {
     }
 }
 
-/// An operand's tiles for the items `run`, the `turn`-th run dealt, as its map says (the module's table):
-/// `span`, the tiles of the walk they fold (items times [`TileOp::weight`], or a chunk of one item's).
-#[allow(clippy::too_many_arguments)]
-fn read(
-    op: &TileOp,
-    a: &Access,
-    parallel: &[usize],
-    reductions: &[usize],
+/// An op's domain as its reads walk it: the iterators whose items are dealt, and those folded.
+struct Walk<'a> {
+    op: &'a TileOp,
+    parallel: Vec<usize>,
+    reductions: Vec<usize>,
+}
+
+/// One run of a [`Walk`]: the `turn`-th dealt.
+struct Run {
     turn: usize,
-    run: &std::ops::Range<usize>,
+    items: std::ops::Range<usize>,
+    /// The tiles of the walk that the items fold: items times [`TileOp::weight`], or a chunk of one
+    /// item's.
     span: std::ops::Range<usize>,
-    at: u64,
-    held: bool,
-    out: &mut Vec<[u32; 8]>,
-) -> Result<()> {
-    let r = tiles_of(a)?.encode();
-    let tiles = |i: usize| op.domain[i].tiles();
-    let len = run.len();
-    let unsupported = || {
-        TensorError::Shape(format!(
-            "no mover access lowers the map {:?} over parallel {parallel:?} and reductions \
-             {reductions:?}",
-            a.map
-        ))
-    };
-    let mut push = |h: [u32; 8]| out.extend([h, r[0], r[1]]);
-    match (parallel, reductions, a.map) {
-        // Element-wise: the domain's two parallel iterators.
-        ([outer, inner], [], TileMap { rows, cols }) => {
-            let ct = tiles(*inner);
-            match (rows, cols) {
+}
+
+impl<'a> Walk<'a> {
+    fn of(op: &'a TileOp) -> Self {
+        Walk {
+            op,
+            parallel: op.parallel().collect(),
+            reductions: op.reductions().collect(),
+        }
+    }
+
+    /// The tiles of operand `a` that `run` takes, as its map says (the module's table), into slots from
+    /// `at`; one tile for them all where it is `held`.
+    fn read(
+        &self,
+        a: &Access,
+        run: &Run,
+        at: u64,
+        held: bool,
+        out: &mut Vec<[u32; 8]>,
+    ) -> Result<()> {
+        let (parallel, reductions) = (&self.parallel[..], &self.reductions[..]);
+        let r = tiles_of(a)?.encode();
+        let tiles = |i: usize| self.op.domain[i].tiles();
+        let Run { turn, items, span } = run;
+        let (first, len) = (items.start, items.len());
+        let unsupported = || {
+            TensorError::Shape(format!(
+                "no mover access lowers the map {:?} over parallel {parallel:?} and reductions \
+                 {reductions:?}",
+                a.map
+            ))
+        };
+        let mut push = |h: [u32; 8]| out.extend([h, r[0], r[1]]);
+        match (parallel, reductions, a.map) {
+            // Element-wise: the domain's two parallel iterators.
+            ([outer, inner], [], TileMap { rows, cols }) => {
+                let ct = tiles(*inner);
+                match (rows, cols) {
+                    (
+                        Dim::Iter { iter, wrap: None },
+                        Dim::Iter {
+                            iter: c,
+                            wrap: None,
+                        },
+                    ) if iter == *outer && c == *inner => {
+                        push(run_record(first, len, at, 0, ct, 0))
+                    }
+                    (
+                        Dim::Fixed,
+                        Dim::Iter {
+                            iter: c,
+                            wrap: None,
+                        },
+                    ) if c == *inner => push(run_record(
+                        first,
+                        len,
+                        at,
+                        record::READ_RUN_BROADCAST_ROW,
+                        ct,
+                        0,
+                    )),
+                    (Dim::Fixed, Dim::AnyOf { of }) if held && of > 0 => {
+                        push(run_record(turn % of, 1, at, 0, of, 0))
+                    }
+                    // A column-block operand: item `t` (row-major over the domain) reads tile row
+                    // `t / by` of the operand's one tile column, the column broadcast's count over a
+                    // grid `by` tiles wide, its tile read as it lies.
+                    (Dim::Blocks { by }, Dim::Fixed) if by > 0 && ct % by == 0 => push(run_record(
+                        first,
+                        len,
+                        at,
+                        record::READ_RUN_COL_AS_IT_LIES,
+                        by,
+                        0,
+                    )),
+                    (Dim::Iter { iter, wrap: None }, Dim::Fixed) if iter == *outer => {
+                        let count = if held { 1 } else { len };
+                        push(run_record(
+                            first,
+                            count,
+                            at,
+                            record::READ_RUN_COL_AS_IT_LIES,
+                            ct,
+                            0,
+                        ))
+                    }
+                    (
+                        Dim::Iter {
+                            iter,
+                            wrap: Some(w),
+                        },
+                        Dim::Iter {
+                            iter: c,
+                            wrap: None,
+                        },
+                    ) if iter == *outer && c == *inner => {
+                        for h in block_reads(first, len, w * ct, at, ct) {
+                            push(h);
+                        }
+                    }
+                    _ => return Err(unsupported()),
+                }
+            }
+            // A reduction: each item's terms in turn.
+            ([p], [k], TileMap { rows, cols }) => match (rows, cols) {
                 (
                     Dim::Iter { iter, wrap: None },
                     Dim::Iter {
                         iter: c,
                         wrap: None,
                     },
-                ) if iter == *outer && c == *inner => {
-                    push(run_record(run.start, len, at, 0, ct, 0))
+                ) if iter == *p && c == *k => {
+                    push(run_record(span.start, span.len(), at, 0, tiles(*k), 0))
                 }
                 (
-                    Dim::Fixed,
+                    Dim::Iter { iter, wrap: None },
                     Dim::Iter {
                         iter: c,
                         wrap: None,
                     },
-                ) if c == *inner => push(run_record(
-                    run.start,
-                    len,
+                ) if iter == *k && c == *p => push(run_record(
+                    span.start,
+                    span.len(),
                     at,
-                    record::READ_RUN_BROADCAST_ROW,
-                    ct,
-                    0,
+                    record::READ_RUN_COLUMN_MAJOR,
+                    tiles(*p),
+                    tiles(*k) as u32,
                 )),
-                (Dim::Fixed, Dim::AnyOf { of }) if held && of > 0 => {
-                    push(run_record(turn % of, 1, at, 0, of, 0))
-                }
-                // A column-block operand: item `t` (row-major over the domain) reads tile row
-                // `t / by` of the operand's one tile column, the column broadcast's count over a
-                // grid `by` tiles wide, its tile read as it lies.
-                (Dim::Blocks { by }, Dim::Fixed) if by > 0 && ct % by == 0 => push(run_record(
-                    run.start,
-                    len,
-                    at,
-                    record::READ_RUN_COL_AS_IT_LIES,
-                    by,
-                    0,
-                )),
-                (Dim::Iter { iter, wrap: None }, Dim::Fixed) if iter == *outer => {
-                    let count = if held { 1 } else { len };
-                    push(run_record(
-                        run.start,
-                        count,
-                        at,
-                        record::READ_RUN_COL_AS_IT_LIES,
-                        ct,
-                        0,
-                    ))
-                }
-                (
-                    Dim::Iter {
-                        iter,
-                        wrap: Some(w),
-                    },
-                    Dim::Iter {
-                        iter: c,
-                        wrap: None,
-                    },
-                ) if iter == *outer && c == *inner => {
-                    for h in block_reads(run.start, len, w * ct, at, ct) {
-                        push(h);
-                    }
-                }
                 _ => return Err(unsupported()),
-            }
-        }
-        // A reduction: each item's terms in turn.
-        ([p], [k], TileMap { rows, cols }) => match (rows, cols) {
-            (
-                Dim::Iter { iter, wrap: None },
-                Dim::Iter {
-                    iter: c,
-                    wrap: None,
-                },
-            ) if iter == *p && c == *k => {
-                push(run_record(span.start, span.len(), at, 0, tiles(*k), 0))
-            }
-            (
-                Dim::Iter { iter, wrap: None },
-                Dim::Iter {
-                    iter: c,
-                    wrap: None,
-                },
-            ) if iter == *k && c == *p => push(run_record(
-                span.start,
-                span.len(),
-                at,
-                record::READ_RUN_COLUMN_MAJOR,
-                tiles(*p),
-                tiles(*k) as u32,
-            )),
+            },
             _ => return Err(unsupported()),
-        },
-        _ => return Err(unsupported()),
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// `B`'s reads for a [`crate::sfpu::ops::Broadcast::Block`] run over `A`'s tiles `first..first + count` (row-major,
@@ -773,7 +781,7 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
                 && row.is_none()
                 && tensor::probing_skip_block_gathers()
             {
-                gather = vec![[tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]];
+                gather = vec![IDLE];
             }
             if let (true, Some(prior)) = (
                 c > 0 && matches!(combine, Combine::GddrPartials { .. }),

@@ -1,16 +1,12 @@
-//! Configuring the unpacker and the packer for a single flat run of FP32 datums.
+//! Configuring the unpacker and the packer, and the programs that move tiles between L1 and `Dst`.
 //!
-//! Shared by every datapath gate, because the configuration is long, fiddly and
-//! entirely determined by the functional models -- so a second copy would be a
-//! second thing to keep in step with `UNPACR_Regular.md` and the `Packers/` pages.
+//! The configuration is long, fiddly and entirely determined by the functional models, so every
+//! kernel and every gate shares this copy of it: a second one would have to be kept in step with
+//! `UNPACR_Regular.md` and the `Packers/` pages too.
 //!
-//! # What this deliberately does not do
-//!
-//! It configures **one flat run**, not a tiled 32x32 image: `XDim` datums in one
-//! row of one plane. That is enough to exercise the datapath and the numerics, and
-//! it keeps the address arithmetic small enough to check against the specification
-//! by hand. Driving a real `tt_layout::Layout` through it is Phase 6 work, and it
-//! is where the `Z`-plane-to-face convention finally gets settled.
+//! Most of it describes **one flat run**: `XDim` datums in one row of one plane, small enough to check
+//! against the specification by hand. A tile is such a run of 1024 datums ([`tile_descriptor`]), its
+//! faces one after another as `tt_layout` lays them.
 
 mod dst_tile;
 mod pack;
@@ -20,7 +16,8 @@ mod row_pack;
 mod tileize;
 mod unpack;
 
-use tt_isa::backend::{ConfigWords, ThreadConfigEntry};
+use crate::emit;
+use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::thread;
 use tt_isa::isa::Instruction;
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
@@ -82,11 +79,16 @@ pub fn flat_descriptor(datums: u32) -> TileDescriptor {
         .with_z_dim(0)
         .with_w_dim(0)
         .with_is_uncompressed(true)
-        .with_in_data_format_raw(L1Format::Fp32.code().expect("FP32's code is measured"))
+        .with_in_data_format_raw(fp32_code())
+}
+
+/// The `THCON_SEC*_REG*_*_data_format` code of FP32.
+fn fp32_code() -> u32 {
+    L1Format::Fp32.code().expect("FP32's code is measured")
 }
 
 pub fn staged_image(descriptor: TileDescriptor, datums: u32) -> Vec<u8> {
-    let image = TileImage::new(descriptor, L1Format::Fp32).unwrap();
+    let image = emit::built(TileImage::new(descriptor, L1Format::Fp32));
     let mut staged = vec![0u8; image.total_bytes()];
     for i in 0..datums as usize {
         let v = 1.0f32 + i as f32;
@@ -100,11 +102,7 @@ pub fn staged_image(descriptor: TileDescriptor, datums: u32) -> Vec<u8> {
 /// configuration state ID. Every role program starts with it, because each
 /// thread has its own.
 pub fn state_id() -> Instruction {
-    ThreadConfigEntry::zeroed(thread::CFG_STATE_ID_StateID.addr32())
-        .set(thread::CFG_STATE_ID_StateID, 0)
-        .unwrap()
-        .encode()
-        .unwrap()
+    emit::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)])
 }
 
 /// The `ThreadConfig` increments of address modifier `entry` (0..8): what an
@@ -158,17 +156,13 @@ pub fn addr_mod_entry(entry: usize) -> AddrModEntry {
 /// A `SETC16` giving one `ThreadConfig` field `value`, every other field of its
 /// word zero.
 pub fn thread_entry(field: tt_isa::cfg::ThreadConfigField, value: u16) -> Instruction {
-    ThreadConfigEntry::zeroed(field.addr32())
-        .set(field, value)
-        .unwrap()
-        .encode()
-        .unwrap()
+    emit::thread_entry(&[(field, value)])
 }
 
 /// The instructions that write `words` into `Config`, sized to fit.
 pub fn config_program(words: &ConfigWords) -> Vec<Instruction> {
     let mut buf = vec![tt_isa::sfpu::nop(); words.program_len()];
-    let n = words.program(SCRATCH_GPR, &mut buf).unwrap();
+    let n = emit::built(words.program(SCRATCH_GPR, &mut buf));
     buf.truncate(n);
     buf
 }
@@ -188,7 +182,7 @@ pub fn dst_round_trip_roles(
     kernel: &[Instruction],
     read_intf_sel: u32,
 ) -> [Vec<Instruction>; 3] {
-    use tt_isa::backend::{self, Before};
+    use tt_isa::backend::Before;
 
     let mut unpack = thread_config();
     let mut words = ConfigWords::new();
@@ -197,12 +191,12 @@ pub fn dst_round_trip_roles(
     unpack.extend(config_program(&words));
     unpack.push(set_adc_x_unpack(0, datums - 1));
     unpack.push(unpack_instruction());
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(emit::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut math = vec![state_id()];
     if !kernel.is_empty() {
         math.extend_from_slice(kernel);
-        math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+        math.push(emit::wait_for_sfpu(Before::EVERYTHING));
     }
 
     let pack = vec![
@@ -212,7 +206,7 @@ pub fn dst_round_trip_roles(
         // Without this the host can read L1 before the packer has drained: the
         // thread unblocks once the packer has *accepted* the work, not finished
         // it (`Packers/README.md`).
-        backend::wait_for_packer(Before::EVERYTHING).unwrap(),
+        emit::wait_for_packer(Before::EVERYTHING),
     ];
     [unpack, math, pack]
 }
