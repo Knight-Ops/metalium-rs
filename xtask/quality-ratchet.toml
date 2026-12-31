@@ -30,7 +30,7 @@ unwraps = 0
 [crates.tt-device]
 clippy_allows = 0
 env_reads = 0
-expects = 6
+expects = 4
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
@@ -47,21 +47,21 @@ unwraps = 0
 
 [crates.tt-firmware]
 clippy_allows = 0
-env_reads = 4
+env_reads = 3
 expects = 0
-many_arguments = 8
+many_arguments = 6
 panics = 0
 undocumented_unsafe = 0
-unwraps = 2
+unwraps = 0
 
 [crates.tt-firmware-images]
 clippy_allows = 0
-env_reads = 9
+env_reads = 7
 expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 10
+unwraps = 0
 
 [crates.tt-isa]
 clippy_allows = 2
