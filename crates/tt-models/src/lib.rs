@@ -21,6 +21,7 @@ pub mod llama;
 pub mod load;
 pub mod moe;
 pub mod moss_image;
+pub mod nemochonk;
 pub mod nn;
 pub mod parallel;
 pub mod pipeline;

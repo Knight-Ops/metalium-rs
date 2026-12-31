@@ -1,6 +1,6 @@
 [package]
 name = "tt-models"
-description = "Pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5, Gemma 4, MOSS-Image, Inkling, Qwen4, Muse Glimmer) run on burn-tt and checked against burn-flex: the model ladder"
+description = "Pretrained models (ResNet-18, ViT-Tiny, SmolLM2, Qwen3.5, Gemma 4, MOSS-Image, Inkling, Qwen4, Muse Glimmer, NemoChonk) run on burn-tt and checked against burn-flex: the model ladder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -29,10 +29,17 @@ required-features = ["oracle"]
 burn.workspace = true
 burn-store.workspace = true
 burn-tt.workspace = true
+tt-device.workspace = true
 # The BFP decoders the device's unpacker is modelled by, for the host reference of a quantised model.
 tt-isa.workspace = true
 # Only for the `oracle` feature; the tests take it below.
 burn-flex = { workspace = true, optional = true }
+# The host BFP packer (`bfp::pack_tiles`), to pack a NemoChonk expert block on the host into
+# the ring's resident packed tiles (`nemochonk::packed`).
+tt-layout.workspace = true
+# The NVMe block cache (`mflashkv::BlockCache`) behind the paged KV history
+# (`nemochonk::kv_page`), the nvme-kv block discipline.
+mflashkv = { workspace = true, features = ["uring"] }
 
 # Inkling 2 Mini's experts stay packed in the memory-mapped checkpoint (98 GB as F32) and are
 # dequantised when routed to (`inkling::ExpertBank`); rayon dequantises a layer's experts at once.
@@ -42,7 +49,8 @@ libc.workspace = true
 safetensors.workspace = true
 rayon.workspace = true
 # A quantized checkpoint's formats (`quant::QuantManifest`).
-# The transcripts `glimmer-acceptance` reads.
+# `serde`/`serde_json`: the transcripts `glimmer-acceptance` reads, and `nemochonk`'s
+# `params.json` and consolidated index.
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 thiserror.workspace = true

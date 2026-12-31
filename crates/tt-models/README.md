@@ -22,6 +22,7 @@ The library does not depend on `burn-flex`: its tests do, and so does `glimmer-a
 | [Inkling 2 Mini](src/inkling/README.md) | `inkling`, `inkling_dspark` | 2 as one | traced, served | `inkling-2-mini` |
 | [Qwen4-35B-A3B](src/qwen4/README.md) | `qwen4` | 2, half the layers each | traced, slots, guessed tokens, served | `qwen4-35b-a3b` |
 | [Muse Glimmer 1.5](src/glimmer/README.md) | `glimmer` | 2 as one | traced, slots, served | `muse-glimmer-1.5` |
+| [NemoChonk](src/nemochonk/README.md) (Mistral 5 Nano, 95B-A7B) | `nemochonk` | 1 | eager expert pager, packed BFP4 ring, paged KV (traced blocked) | local checkpoint (`NEMOCHONK_CHECKPOINT`) |
 
 `cargo xtask fetch-weights` without `--model` fetches the small ones (ResNet-18, ViT-Tiny, SmolLM2) and the test
 photographs, 3.8 GB. Every other checkpoint comes only by name. Files are pinned in `PINS.toml` by commit, length and
