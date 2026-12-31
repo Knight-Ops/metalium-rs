@@ -111,6 +111,10 @@ elided_lifetimes_in_paths = "warn"
 [workspace.lints.cargo]
 unused_workspace_dependencies = "warn"
 
+[workspace.lints.rustdoc]
+# The documentation is built with the private items (`--document-private-items`), so a link to one leads somewhere.
+private_intra_doc_links = "allow"
+
 [workspace.lints.clippy]
 mut_from_ref = "deny"
 dbg_macro = "deny"

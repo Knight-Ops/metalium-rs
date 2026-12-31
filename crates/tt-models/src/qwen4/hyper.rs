@@ -7,7 +7,7 @@
 //! - the input is `mean over streams of (m * xn)`, `hidden` wide;
 //! - the injection weights are `w = 2 sigmoid(inject(xn) / S)`, one per stream.
 //!
-//! Writing the block's output `y` back: `x_s += w_s y` for every stream `s` ([`write`]). The
+//! Writing the block's output `y` back: `x_s += w_s y` for every stream `s` ([`write()`]). The
 //! model's last read (`hyper_connection_mixer`) has no `inject`; its mean is the head's input. All
 //! of it is computed in F32, as the reference's F32 model does.
 
@@ -165,7 +165,7 @@ impl<B: Backend> HyperConnection<B> {
         (mixed, w)
     }
 
-    /// Fuse the previous block's residual [`write`] with this block's [`Self::read`]: returns
+    /// Fuse the previous block's residual [`write()`] with this block's [`Self::read`]: returns
     /// `(x_next, mixed, w_next)`, keeping `x_next` wholly in L1 between write and norm when
     /// `burn_tt::hyper_write_norm` takes it.
     pub fn write_and_read(

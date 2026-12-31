@@ -1,7 +1,7 @@
 //! The free-op probe: a fusion family's bound, measured end to end
 //! (`docs/guide/kernel-fusion.md`).
 //!
-//! With [`probe_free`] naming Burn op labels (the profile mode's: `float_add`, `tt_silu_mul`, ...),
+//! With `probe_free` naming Burn op labels (the profile mode's: `float_add`, `tt_silu_mul`, ...),
 //! an element-wise op charged to one of them is not run. Its result is one of its own operands of
 //! the result's shape and dtype (the last that fits: `x + y` gives `y`, `silu(g) * u` gives `u`, as
 //! F6.0's model hook did), or else a stand-in of that shape and dtype made once a process and reused.
@@ -75,13 +75,13 @@ pub fn probe_free_count() -> u64 {
     FREED.count() + tt_kernels::session::probe_norm_tail_count()
 }
 
-/// Whether [`probe_free`] names any op.
+/// Whether `probe_free` names any op.
 pub(crate) fn any_free() -> bool {
     FREE.is_set()
 }
 
 /// What a left-out op returns in place of its result of `shape` and `dtype`, or `None` where the
-/// current op is not one [`probe_free`] names (the op then runs).
+/// current op is not one `probe_free` names (the op then runs).
 pub(crate) fn freed(
     operands: &[&TtTensor],
     shape: &burn_backend::Shape,

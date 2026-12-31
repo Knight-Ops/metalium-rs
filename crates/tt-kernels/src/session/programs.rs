@@ -173,7 +173,7 @@ pub fn probe_fuse_mutation(on: bool) {
     PROBE_FUSE_MUTATION.set(on);
 }
 
-/// [`probe_fuse_mutation`]'s change.
+/// `probe_fuse_mutation`'s change.
 fn mutate_fused(words: &mut [u32]) {
     use tt_isa::isa::generated::defs::SFPLOADI;
     for w in words.iter_mut() {

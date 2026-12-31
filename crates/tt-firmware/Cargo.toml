@@ -46,6 +46,9 @@ explicit_outlives_requirements = "warn"
 unused_extern_crates = "warn"
 elided_lifetimes_in_paths = "warn"
 
+[lints.rustdoc]
+private_intra_doc_links = "allow"
+
 [lints.clippy]
 mut_from_ref = "deny"
 dbg_macro = "deny"

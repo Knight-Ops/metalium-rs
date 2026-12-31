@@ -106,8 +106,8 @@ impl<B: Backend> ShardedCache<B> {
     }
 
     /// [`Self::marks`] of a step's rows as biases, a row a key: a column a sequence where each has one
-    /// row, else a column a row of a tile of its queries, which [`ShardLayer::attention_part`] lays
-    /// `r` to a head.
+    /// row, else a column a row of a tile of its queries, which
+    /// [`ShardLayer::attention_part`](super::layer::ShardLayer::attention_part) lays `r` to a head.
     pub(super) fn step_biases(
         &self,
         ix: &Index<B>,

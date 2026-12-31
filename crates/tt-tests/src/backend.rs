@@ -14,7 +14,7 @@ use tt_device::Device;
 
 /// Which Tensix tile the shared gates use.
 ///
-/// Also the tile [`silicon`] scrubs and registers a crash-cleanup write against,
+/// Also the tile `silicon` scrubs and registers a crash-cleanup write against,
 /// so a gate that runs somewhere else is responsible for its own hygiene.
 pub const GATE_TILE: (u8, u8) = (3, 4);
 

@@ -33,8 +33,8 @@
 //!
 //! Nothing but device work and transfers is recorded. A download or a host
 //! write during the capture is refused by the session
-//! ([`crate::trace::TraceError::HostTransfer`]), and the host-staged
-//! [`Fabric::matmul`] is already refused on a resident fabric.
+//! ([`crate::trace::TraceError::HostTransfer`]), and the fabric's one product
+//! ([`Fabric::matmul_resident`]) stages nothing on the host.
 
 use std::collections::HashMap;
 

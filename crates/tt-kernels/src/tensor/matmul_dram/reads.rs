@@ -9,18 +9,18 @@ pub(crate) struct Reads<'a> {
     /// padding rows are then what `A`'s held).
     pub thin: bool,
     /// A unit's later blocks of the same `A` rows do not read it again
-    /// ([`record::GatherFlags::A_RESIDENT`]): with `K` whole under [`Staging::Slots`], `A` is at the
-    /// same slots for every block.
+    /// ([`record::GatherFlags::A_RESIDENT`](tt_isa::dm::record::GatherFlags::A_RESIDENT)): with `K` whole under
+    /// [`Staging::Slots`](crate::matmul::Staging::Slots), `A` is at the same slots for every block.
     pub resident_a: bool,
     /// A transposed `B` is transposed by the kernel's unpacker (`tile_op::matmul::Plan::unpack_b`).
     pub unpack_b: bool,
-    /// `A` (one row) as [`pack_row`] laid it out, `[K / 32, 32]`: each block reads its
+    /// `A` (one row) as [`pack_row`](crate::tensor::pack_row) laid it out, `[K / 32, 32]`: each block reads its
     /// `K / 1024` tiles instead of a thin read a `K` tile (`tile_op::matmul::Plan::packed_a`).
     /// The tensor, not only its reference: the product reads it, and not `A`, from GDDR, which
     /// its description says ([`crate::graph::OpDesc`]).
     pub packed_a: Option<&'a DramTensor>,
-    /// `A`'s few rows stacked ([`stack_rows`]), which a product streamed in one-tile-row blocks
-    /// reads instead.
+    /// `A`'s few rows stacked ([`stack_rows`](crate::tensor::stack_rows)), which a product streamed in one-tile-row
+    /// blocks reads instead.
     pub stacked_a: Option<&'a DramTensor>,
     /// With `packed_a`, each output column's `K` in chunks the mover reads while the kernel
     /// computes the chunk before (`tile_op::matmul::Schedule::Stream`).
@@ -119,7 +119,7 @@ impl std::str::FromStr for Reuse {
 pub enum BlockStream {
     /// Never.
     Off,
-    /// Where [`block_stream_plan`] finds a shape whose modelled time beats the other paths'.
+    /// Where [`block_stream_plan`](super::block_stream_plan) finds a shape whose modelled time beats the other paths'.
     #[default]
     Auto,
     /// Always where the product allows one, with this `[mb, kq, nb]` (each clamped to the
@@ -127,11 +127,11 @@ pub enum BlockStream {
     Fixed([usize; 3]),
     /// In a trace, where [`BlockStream::Auto`] blocks a product: the block and the operand reuse
     /// timed fastest on the card the first time a capture plans the product's question
-    /// ([`BlockQuestion`], `Session::matmul_dram`, the capture paused for it), from
-    /// [`block_stream_candidates`] and a climb ([`block_stream_neighbours`]). An eager product,
-    /// and one nothing was measured for, runs [`BlockStream::Auto`]'s: what is timed is a product
-    /// inside a trace, and an eager one also pays its planning every call. Bit for bit
-    /// [`BlockStream::Auto`]'s product: every candidate is.
+    /// ([`BlockQuestion`](super::BlockQuestion), `Session::matmul_dram`, the capture paused for it), from
+    /// [`block_stream_candidates`](crate::tensor::block_stream_candidates) and a climb
+    /// ([`block_stream_neighbours`](crate::tensor::block_stream_neighbours)). An eager product, and one nothing was
+    /// measured for, runs [`BlockStream::Auto`]'s: what is timed is a product inside a trace, and an eager one also
+    /// pays its planning every call. Bit for bit [`BlockStream::Auto`]'s product: every candidate is.
     Measured,
 }
 
@@ -166,8 +166,8 @@ impl std::str::FromStr for BlockStream {
 }
 
 /// The rows of `op(A)`'s last tile row a matmul reads when it reads only what
-/// it uses ([`record::GatherWord::rows`]): `m % 32` when that is 1..=16 and `A` is
-/// not transposed, otherwise 0 (whole tiles). An `m = 1` decode product reads
+/// it uses ([`record::GatherWord::rows`](tt_isa::dm::record::GatherWord::rows)): `m % 32` when that is 1..=16 and `A`
+/// is not transposed, otherwise 0 (whole tiles). An `m = 1` decode product reads
 /// one row of each `A` tile instead of 32.
 pub fn thin_rows(m: usize, a_transposed: bool) -> u32 {
     match m % 32 {

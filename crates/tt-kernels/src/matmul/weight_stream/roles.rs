@@ -51,11 +51,11 @@ pub(super) struct ChunkCode {
     /// The chunk's `A` tile `(0, 0)`: row-major, `laid` tiles a row.
     pub(super) a_at: u32,
     pub(super) b_at: u32,
-    /// The `K` tiles the chunk's operands are laid with: `count`, unless [`Probe::cut`].
+    /// The `K` tiles the chunk's operands are laid with: `count`, unless [`Probe::cut`](super::Probe::cut).
     pub(super) laid: usize,
     /// `B`'s tiles in the chunk by column (`laid` a column), else by row.
     pub(super) b_by_column: bool,
-    /// The roles' setup written: not where [`Probe::no_setup`] leaves the last kernel's.
+    /// The roles' setup written: not where [`Probe::no_setup`](super::Probe::no_setup) leaves the last kernel's.
     pub(super) setup: bool,
     /// The subblock's first chunk: what `Dst` starts from.
     pub(super) first: Option<Start>,

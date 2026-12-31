@@ -213,7 +213,7 @@ impl<B: Backend> Qwen4<B> {
     }
 
     /// Lay caches of `positions` or more by the blocks the attention chooses, in place of
-    /// [`BLOCKS_FROM`]: for a gate, whose caches are short.
+    /// [`BLOCKS_FROM`](super::BLOCKS_FROM): for a gate, whose caches are short.
     pub fn set_blocks_from(&mut self, positions: usize) {
         self.blocks_from = positions;
     }

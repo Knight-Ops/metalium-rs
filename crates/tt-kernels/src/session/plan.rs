@@ -37,7 +37,7 @@ pub(super) struct Plans {
     /// A plan read from the store turned [`Session::set_spread_capture`] on: off again if its
     /// capture is refused.
     pub(super) spread_by_plan: bool,
-    /// [`Session::probe_planned_region`].
+    /// `Session::probe_planned_region`.
     probe_region: Option<u64>,
 }
 

@@ -12,7 +12,7 @@
 //!
 //! [`gptq`] chooses it against the calibration inputs' second moments. [`calibrate`] collects those
 //! a layer at a time and [`moments`] keeps them. [`bank`] keeps every matrix in every format,
-//! [`bench`] scores any mix of them, [`solve`] picks one, and [`checkpoint`] writes it. [`refine`]
+//! [`bench`](mod@bench) scores any mix of them, [`solve`] picks one, and [`checkpoint`] writes it. [`refine`]
 //! quantizes a chosen mix again, layer after layer, with [`equalize`] and [`tune`] as options.
 
 pub mod bank;

@@ -5,7 +5,7 @@
 //! panic with context. Host buffers serve construction and explicit readback.
 //! Burn's default operations compose this backend's primitives. The pinned
 //! traits generate native dispatch and unsupported implementations
-//! (`cargo xtask gen-burn-ops`). [`report`] records execution and transfers.
+//! (`cargo xtask gen-burn-ops`). [`report()`] records execution and transfers.
 //!
 //! **Devices.** A [`TtDevice`] names a chip, and needs no set-up: the first op
 //! that needs it opens `/dev/tenstorrent/{chip}` (see [`registry`](crate::TtConfig):
@@ -152,12 +152,12 @@ pub use trace::{
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub use trace::{probe_captures, probe_nc_waits, probe_program_log, probe_restored_bytes};
-/// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
 pub use tt_kernels::cache::available_memory;
 pub use tt_kernels::sfpu::candidates::{
     first_largest as first_of_candidates, largest as largest_of_candidates,
 };
 pub use tt_kernels::sfpu::SfpuOp;
+/// Where a model's startup goes, stage by stage.
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 

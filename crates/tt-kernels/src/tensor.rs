@@ -252,8 +252,8 @@ pub(crate) static SWITCHES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 ///
 /// `Packed` is the exception: a weight stored in fewer bytes than FP32, tiles of its
 /// [`TileFormat`] in slots of that format's size (BF16, `docs/guide/storage-formats.md`; or
-/// BFP8/4/2), which only a product reads, as its `B` ([`SrcRoute::Tf32WithB`]); every other op
-/// refuses it by its elem. The format is the edge's (`docs/learnings/dataflow-compiler.md` §4).
+/// BFP8/4/2), which only a product reads, as its `B` ([`SrcRoute::Edges`](crate::matmul::SrcRoute::Edges)); every other
+/// op refuses it by its elem. The format is the edge's (`docs/learnings/dataflow-compiler.md` §4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Elem {
     F32,
@@ -504,7 +504,7 @@ impl DramTensor {
     }
 
     /// A BFP tensor's slots as a stored BFP weight ([`Elem::Packed`]): a product's `B`
-    /// ([`SrcRoute::Tf32WithB`]). A BFP tensor's padding is zero.
+    /// ([`SrcRoute::Edges`](crate::matmul::SrcRoute::Edges)). A BFP tensor's padding is zero.
     pub fn from_bfp(t: crate::bfp::BfpTensor) -> Self {
         let elem = Elem::Packed(TileFormat::new(t.format().l1_format()));
         let dims = [t.rows(), t.cols()];
@@ -514,7 +514,7 @@ impl DramTensor {
     }
 
     /// A BF16 tensor's slots as a stored BF16 weight ([`Elem::BF16`]): a product's `B`
-    /// ([`SrcRoute::Tf32WithB`]), whose padding is `pad`.
+    /// ([`SrcRoute::Edges`](crate::matmul::SrcRoute::Edges)), whose padding is `pad`.
     pub fn from_bf16(t: crate::bf16::Bf16Tensor, pad: Pad) -> Self {
         let d = DramTensor::over(t.placement, [t.rows, t.cols], Elem::BF16, Pad::Undefined);
         d.set_pad(pad);

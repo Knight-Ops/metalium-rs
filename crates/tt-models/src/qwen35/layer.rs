@@ -67,7 +67,7 @@ impl<B: Backend> Layer<B> {
         x + self.mlp.forward(h, silu)
     }
 
-    /// [`Self::forward`] over a [`HybridCache`]: the layer's state tensors in (`state`, its two:
+    /// [`Self::forward`] over a [`HybridCache`](super::HybridCache): the layer's state tensors in (`state`, its two:
     /// keys and values, or convolution inputs `[1, 1, conv_kernel - 1, conv_dim]` and recurrent
     /// state), the output and the new state out.
     pub(super) fn forward_fixed(

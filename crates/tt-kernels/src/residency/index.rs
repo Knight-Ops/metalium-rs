@@ -103,7 +103,7 @@ impl Index {
         self.locate(channel, offset).map(|(t, tile, _)| (t, tile))
     }
 
-    /// Like [`Index::find`], using a caller-owned per-channel 1-entry cache valid while `self` is
+    /// Like `Index::find`, using a caller-owned per-channel 1-entry cache valid while `self` is
     /// not mutated.
     pub(super) fn find_cached(
         &self,
@@ -134,7 +134,7 @@ impl Index {
         Some((e.tensor, (slot * e.n + e.pos) as u32))
     }
 
-    /// [`Index::find`], and the byte of the tile's slot.
+    /// `Index::find`, and the byte of the tile's slot.
     pub(crate) fn locate(&self, channel: u32, offset: u32) -> Option<(usize, u32, u64)> {
         let ch = self.channels.get(channel as usize)?;
         let at = u64::from(offset);

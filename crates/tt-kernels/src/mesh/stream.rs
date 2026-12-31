@@ -28,7 +28,7 @@ where
 
     /// Start streaming lane `s`'s sends through its sender's ring (`link::QueueStream`): the
     /// sender settled, every entry checked, the first window written. `probe`: a ring of that
-    /// many slots ([`probe_stream`]), 0 the list's own ([`RingShape::for_list`]).
+    /// many slots (`probe_stream`), 0 the list's own ([`RingShape::for_list`]).
     pub(super) fn stream_start(
         &mut self,
         s: usize,

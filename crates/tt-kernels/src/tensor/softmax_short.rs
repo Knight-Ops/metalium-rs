@@ -62,10 +62,10 @@ pub fn softmax_short_mask_words(rows: usize, cols: usize) -> Vec<u32> {
 /// `sfpu::reduce::math_programs`, its padding columns masked), `SUB_EXP` by that column, the sum
 /// over columns of `e`, and `DIV` of `e` by the sum (the column broadcast's programs,
 /// `sfpu::ops::code_for_rows_as`, as `Session::eltwise3_as` builds them) -- and the mover writes
-/// the result. Bit for bit [`Session::reduce`], the element-wise ops by their columns, the
-/// second reduction and the division as separate ops, with each statistic's tile and `e`
+/// the result. Bit for bit [`Session::reduce`](crate::session::Session::reduce), the element-wise ops by their columns,
+/// the second reduction and the division as separate ops, with each statistic's tile and `e`
 /// packed and unpacked in L1 where the separate ops pack and read them in GDDR (raw FP32, as
-/// [`row_statistic_apply`] carries its statistic).
+/// [`row_statistic_apply`](super::row_statistic_apply) carries its statistic).
 ///
 /// The only addition: where the tile row has padding (fewer than 32 rows, or a ragged last
 /// column tile), a fifth kernel, the stock `MASK_WHERE` (a predicated move of raw words), takes

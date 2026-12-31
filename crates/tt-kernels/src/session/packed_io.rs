@@ -58,8 +58,8 @@ impl<T: Transport> Session<T> {
     }
 
     /// `input` stored as a BF16 weight ([`tensor::Elem::BF16`], half the bytes): what a product
-    /// reads as its `B` through [`SrcRoute::Tf32WithB`], equal bit for bit to the product of
-    /// `input` wherever `input` holds BF16 values (a BF16 checkpoint widened to F32). The
+    /// reads as its `B` through [`SrcRoute::Edges`](crate::matmul::SrcRoute::Edges), equal bit for bit to the product
+    /// of `input` wherever `input` holds BF16 values (a BF16 checkpoint widened to F32). The
     /// conversion is [`Session::bf16_from_f32`]'s (ties-even, NaNs quieted, BF16 subnormals to
     /// signed zero, as `Src` flushes them anyway); its padding is zero.
     pub fn store_bf16(&mut self, input: &DramTensor) -> Result<DramTensor, TensorError> {
@@ -302,7 +302,7 @@ impl<T: Transport> Session<T> {
     /// them then also takes an even share of the columns its own units would read in the
     /// product's span ([`tensor::dealt_runs`]), instead of waiting for the product's barrier. Only
     /// which unit holds a column moves: bit for bit either way. On by default (`TT_EVEN_DEAL=0`
-    /// at open turns it off); a development probe's weights ([`tensor::probe_deal`]) take
+    /// at open turns it off); a development probe's weights (`tensor::probe_deal`) take
     /// precedence.
     pub fn set_even_deal(&mut self, on: bool) {
         self.settings.even_deal = on;

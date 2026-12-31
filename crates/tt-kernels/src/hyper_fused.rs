@@ -57,7 +57,7 @@ const OUT_GPR: Gpr = Gpr::R37;
 const PACK_STRIDE_GPR: Gpr = Gpr::R38;
 
 /// What a gate leaves out of [`hyper_write_norm`], which must show in its **results**
-/// ([`probe_hyper_write_norm`]).
+/// (`probe_hyper_write_norm`).
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WriteNormFault {
@@ -68,7 +68,7 @@ pub enum WriteNormFault {
 }
 
 /// What a gate leaves out of [`hyper_read_mix`], which must show in its **results**
-/// ([`probe_hyper_read_mix`]).
+/// (`probe_hyper_read_mix`).
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ReadMixFault {

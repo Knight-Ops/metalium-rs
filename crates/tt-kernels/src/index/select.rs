@@ -95,7 +95,7 @@ pub fn select_taps_cols(table_cols: usize, taps: usize) -> usize {
 /// [`SELECT_TILES`] of its tiles; it reads the (at most two) index tiles its
 /// taps are in, then one record a tap.
 ///
-/// `block` is how many rows an index names (one tap: [`select_blocks_jobs`]), `bound` in blocks. An
+/// `block` is how many rows an index names (one tap: [`select_rows_jobs`]), `bound` in blocks. An
 /// output tile row's `32 / block` indices are then part of their tile's row, which `idx_at` is moved
 /// to in the same way.
 pub(crate) fn select_taps_jobs(

@@ -80,7 +80,7 @@ pub(super) fn dst_mutation() -> DstMutation {
 
 #[cfg(test)]
 thread_local! {
-    /// A host test's own [`probe_dst_mutation`], on its own thread.
+    /// A host test's own `probe_dst_mutation`, on its own thread.
     pub(crate) static MUTATION_HERE: std::cell::Cell<Option<DstMutation>> = const { std::cell::Cell::new(None) };
 }
 
@@ -571,8 +571,8 @@ pub(crate) fn subblock_init(
     out
 }
 
-/// Chunk programs handed out subblocked in this process ([`block_stream_programs`], built or
-/// cached), so a gate can tell the subblocked kernel ran rather than the one-tile kernel it falls
+/// Chunk programs handed out subblocked in this process ([`block_stream_programs`](super::block_stream_programs), built
+/// or cached), so a gate can tell the subblocked kernel ran rather than the one-tile kernel it falls
 /// back to.
 pub(super) static SUBBLOCKED_BUILT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);

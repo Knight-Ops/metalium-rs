@@ -7,7 +7,7 @@
 //! against and the fraction of it reached; a peak carries where it came from.
 //!
 //! Device-timed numbers are counter cycles. They are converted with the rate
-//! [`Conditions::measure`] measured for the counter against the host's clock,
+//! `Conditions::measure` measured for the counter against the host's clock,
 //! which is what the counter actually did, not with the AICLK telemetry claims
 //! (printed beside it, as a cross-check).
 

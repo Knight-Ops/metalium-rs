@@ -210,7 +210,7 @@ pub fn reference(
     reference_in(x, mask, rows, cols, scale, chunk, false)
 }
 
-/// [`reference`] for the passes that write `e` ([`crate::softmax::Mode::Written`]): pass 2 is
+/// [`reference()`] for the passes that write `e` ([`crate::softmax::Mode::Written`]): pass 2 is
 /// [`sub_exp_sum_out`], pass 3 [`div_by_sum`] over the `e` pass 2 wrote. The same programs, run by
 /// the interpreter.
 pub fn reference_written(

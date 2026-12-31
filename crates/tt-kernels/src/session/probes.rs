@@ -9,10 +9,10 @@ use crate::trace;
 
 /// A development probe (`docs/guide/matmul.md`, the small ops' cost under a
 /// stream): every capture's stream on units `first..first + units` begins with `tiles_per_unit`
-/// tiles of a scratch tensor read into a window at the top of `DATA` ([`Session::probe_stream`]'s
+/// tiles of a scratch tensor read into a window at the top of `DATA` (`Session::probe_stream`'s
 /// `READ_RUN`s), queued without a barrier and before anything else, so a replay reads GDDR on those
 /// units while its ops run. Meant for units the trace leaves idle (with
-/// [`tensor::probe_skip_weight_reads`] nothing prefetches, and a decode step's ops keep to
+/// `tensor::probe_skip_weight_reads` nothing prefetches, and a decode step's ops keep to
 /// [`THIN_STREAM_UNITS`]); [`Session::end_trace`] reports a unit that also ran an op.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,14 +51,14 @@ pub fn probe_norm_tail(on: bool) {
     NORM_TAILS_FREED.reset();
 }
 
-/// How many norms' tails [`probe_norm_tail`] has left out since it was last set.
+/// How many norms' tails `probe_norm_tail` has left out since it was last set.
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub fn probe_norm_tail_count() -> u64 {
     NORM_TAILS_FREED.count()
 }
 
-/// A negative control of [`tensor::row_statistic_apply`] for gates ([`probe_row_stat_apply`]).
+/// A negative control of [`tensor::row_statistic_apply`] for gates (`probe_row_stat_apply`).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowStatProbe {
@@ -104,7 +104,7 @@ pub fn probe_repair_views_in_place(on: bool) {
 #[cfg(any(test, feature = "test-probes"))]
 pub(super) static PROBE_ROW_MISROUTE: Switch = Switch::off();
 
-/// The negative control of [`Session::probe_row_delivery`]: with it on, each reader of a
+/// The negative control of `Session::probe_row_delivery`: with it on, each reader of a
 /// [`RowScheme::Held`](crate::residency::RowScheme::Held) row reads from the next reader after
 /// its holder instead, which holds nothing unless it is a holder too. Process-wide; dev-facing.
 #[doc(hidden)]
@@ -165,7 +165,7 @@ pub(super) fn probing_stale_b() -> bool {
 
 pub(super) static PROBE_BUSY_TOPS: Switch = Switch::off();
 
-/// A negative control (as [`probe_stale_b`]): with it on, a `BUSY_PREFETCH` list moves all the way
+/// A negative control (as `probe_stale_b`): with it on, a `BUSY_PREFETCH` list moves all the way
 /// to its unit's own anchor ([`PrefetchAnchor::Own`]) whatever the ops between planned, so it can
 /// read into `DATA` an op between still uses. Process-wide; dev-facing.
 #[doc(hidden)]
@@ -251,11 +251,11 @@ pub fn probe_skip_stream_restore(on: bool) {
     PROBE_SKIP_STREAM_RESTORE.set(on);
 }
 
-/// [`probe_unrepaired`]: a measurement inside a capture runs beside the capture's programs.
+/// `probe_unrepaired`: a measurement inside a capture runs beside the capture's programs.
 pub const UNREPAIRED_ROOM: u8 = 1;
-/// [`probe_unrepaired`]: a measured candidate may begin program segments.
+/// `probe_unrepaired`: a measured candidate may begin program segments.
 pub const UNREPAIRED_SEGMENTS: u8 = 2;
-/// [`probe_unrepaired`]: a capture scattered in a cleared cache is refused again.
+/// `probe_unrepaired`: a capture scattered in a cleared cache is refused again.
 pub const UNREPAIRED_SCATTERED: u8 = 4;
 static PROBE_UNREPAIRED: Probe<u8> = Probe::unset();
 

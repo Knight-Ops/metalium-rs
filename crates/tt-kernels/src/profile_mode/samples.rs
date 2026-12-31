@@ -15,10 +15,7 @@ use super::{entries, median, pairs, quantile, replays, traffic, waits};
 use crate::profile::Event;
 
 #[cfg(doc)]
-use super::{
-    attribute_entries, card_reads, outruns_a_window, probe_window_unflagged, Detail,
-    ProfileOptions, UnitPipes,
-};
+use super::{attribute_entries, card_reads, outruns_a_window, Detail, ProfileOptions, UnitPipes};
 
 /// One eager op's profile.
 #[derive(Clone, Debug)]
@@ -194,7 +191,7 @@ pub struct TraceSamples {
     /// replay otherwise.
     pub spans_only: u32,
     /// Entries unit 0 stamped where its window's flags left barriers alone, over every replay:
-    /// none, unless the firmware ignores the flags ([`probe_window_unflagged`]).
+    /// none, unless the firmware ignores the flags (`probe_window_unflagged`).
     pub bare_strays: u32,
     /// Each op's stamps on its busiest unit, at most ([`ProfileOptions::stamps`]): what sizes a window.
     pub(super) stamps: Vec<u32>,

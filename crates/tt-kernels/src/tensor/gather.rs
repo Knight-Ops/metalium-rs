@@ -86,7 +86,7 @@ pub const GATHER_DEAL_ROWS: usize = 4;
 /// A tile's row is two 64-byte face-rows (`TILE_DATA + ((r / 16) 2 + h)
 /// 1024 + (r % 16) 64`, `h` the half), each congruent to `TILE_DATA` mod 64
 /// in every slot, so any source row's face-row moves straight into any
-/// output row's with one 64-byte [`dm::op::READ`] -- the mod-64 congruence a
+/// output row's with one 64-byte [`dm::op::READ`](tt_isa::dm::op::READ) -- the mod-64 congruence a
 /// GDDR read needs (`tt_isa::dram::ALIGN`), whatever the rows. Output tiles
 /// are built in staging slots (64-aligned) by B, then written out by NC, a few
 /// tiles to a batch ([`Step::Transfer`]). Two read entries a row a tile

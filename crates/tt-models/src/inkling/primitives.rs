@@ -33,7 +33,7 @@ pub(super) fn unit<B: Backend, const D: usize>(
     rms(x, eps)
 }
 
-/// The scales of ones [`unit`] norms with, made once on the model's device (a step makes no
+/// The scales of ones [`unit()`] norms with, made once on the model's device (a step makes no
 /// constant): as wide as the hidden state and as a head ([`Inkling`]'s `ones_*`).
 #[derive(Clone, Debug)]
 pub struct Ones<B: Backend> {

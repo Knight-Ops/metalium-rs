@@ -54,7 +54,8 @@ fn adopt(id: BufferName, like: &TtTensor, device: TtDevice) -> TtTensor {
 /// `[i][j]` of what is returned `parts[j]` on `parts[i]`'s card, in order and bit for bit, F32 or
 /// BF16; its own where `i == j`. The cards are of one mesh, in an order in which each is a
 /// neighbour of the one before, and all their tensors go in as few exchanges as bring them there
-/// ([`Mesh::all_gather`]): a step's gradients cost one exchange's fixed cost, not one a gradient.
+/// ([`Mesh::all_gather`](tt_kernels::mesh::Mesh::all_gather)): a step's gradients cost one exchange's fixed cost, not
+/// one a gradient.
 pub fn all_gather(parts: &[&[TtTensor]]) -> Result<Vec<Vec<Vec<TtTensor>>>, TtError> {
     let devices = parts.iter().map(|ps| ps.first().map(|t| t.device));
     let Some(devices) = devices.collect::<Option<Vec<_>>>() else {

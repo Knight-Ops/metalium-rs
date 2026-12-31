@@ -56,8 +56,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         self.rows(outs, self.plan.slots)
     }
 
-    /// The greedy token after each of `tokens`, `r` ([`Plan::checks`]) consecutive ones a slot from its
-    /// position in `positions` on: where the tokens are drafted ones, what the model says to each.
+    /// The greedy token after each of `tokens`, `r` ([`Plan::checks`](super::Plan::checks)) consecutive ones a slot
+    /// from its position in `positions` on: where the tokens are drafted ones, what the model says to each.
     /// Those a slot refuses need no undoing: its next pass starts at the first of them. A slot not
     /// `live` is written to like the others, but the pass attends no further for it.
     pub fn check(
@@ -73,8 +73,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(self.choices(outs, tokens.len())?.greedy)
     }
 
-    /// A round of `rows` ([`Plan::rounds`]) tokens a slot after its `last` token, which goes at its
-    /// position: what each writes, by its pick, the greedy tokens where none has any. Each slot's
+    /// A round of `rows` ([`Plan::rounds`](super::Plan::rounds)) tokens a slot after its `last` token, which goes at
+    /// its position: what each writes, by its pick, the greedy tokens where none has any. Each slot's
     /// tokens are the model's own choices, a draw a token: its drafts as far as the model chooses the
     /// same, and its choice after them. The logits are a pass of `rows` rows', which round otherwise
     /// than [`Self::step`]'s one: tokens a few hundredths apart may fall the other way. A slot without a

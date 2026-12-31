@@ -140,7 +140,7 @@ fn host_threads(tiles: usize) -> usize {
 const HOST_TILES_PER_THREAD: usize = 256;
 
 /// Row-major `[rows, cols]` FP32 values from packed output tiles: each tile's
-/// 1024 datums as [`tile_roles`] packs them, with no header, one after another
+/// 1024 datums as [`tile_roles`](super::tile_roles) packs them, with no header, one after another
 /// in row-major tile order -- [`tilize_f32_fp32`]'s faces, read back.
 pub fn detilize_packed(packed: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     let tiles = rows.div_ceil(32).max(1) * cols.div_ceil(32).max(1);

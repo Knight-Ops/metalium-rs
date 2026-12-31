@@ -11,7 +11,7 @@ use crate::job::{face_row, read_face_row, read_part, slot, write_bytes};
 /// other row untouched -- how a scatter of rows (an embedding's gradient)
 /// lands in a copy of its table without moving the rest. Each face-row is
 /// read into a staging slot at its own offset in a tile (64-byte reads, as
-/// [`gather_rows`]'s) by B and written straight to its place in `dst` by NC
+/// [`gather_rows`](super::gather_rows)'s) by B and written straight to its place in `dst` by NC
 /// (64-byte writes: the mod-16 congruence a write needs holds), a batch of
 /// them to a credit ([`Step::Transfer`]). The jobs only: the session runs them on `dst` itself.
 pub fn write_rows(

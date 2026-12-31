@@ -35,7 +35,7 @@ pub fn reference(
     reference_for(kind, scalar, bcast, a, b, rows, cols)
 }
 
-/// [`reference`] with the broadcast said rather than read from `b`'s length.
+/// [`reference()`] with the broadcast said rather than read from `b`'s length.
 pub fn reference_for(
     kind: SfpuOp,
     scalar: f32,

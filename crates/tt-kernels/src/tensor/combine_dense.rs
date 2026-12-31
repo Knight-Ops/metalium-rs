@@ -26,7 +26,7 @@ pub const COMBINE_PICKS_MAX: usize = 32;
 const COMBINE_SUM_ROW: u32 = crate::sfpu::kernel::A_ROW;
 const COMBINE_PICK_ROW: u32 = crate::sfpu::kernel::B_ROW;
 
-/// A [`combine_dense_jobs`] control ([`probe_combine_dense`]): negative controls for its gate.
+/// A [`combine_dense_jobs`] control (`probe_combine_dense`): negative controls for its gate.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CombineProbe {

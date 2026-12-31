@@ -43,7 +43,7 @@ pub(super) struct OnlineTrim {
 }
 
 /// What a gate gets wrong in the trim, which must show in its **results**
-/// ([`probe_attn_trim_wrong`]).
+/// (`probe_attn_trim_wrong`).
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TrimFault {
@@ -53,7 +53,7 @@ pub enum TrimFault {
     FirstHeadsRescale,
 }
 
-/// [`probe_attn_trim_wrong`]'s setting.
+/// `probe_attn_trim_wrong`'s setting.
 static ATTN_TRIM_WRONG: Probe<TrimFault> = Probe::unset();
 
 /// The trim with `fault` in it, or as it is (`None`, the default): a gate's negative controls.

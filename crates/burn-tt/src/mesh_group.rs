@@ -4,8 +4,8 @@
 //! **What it is.** A [`tt_kernels::mesh::Mesh`] (a session on each card, a link each way between
 //! neighbours, card-to-card transfers the cards start themselves) owns the cards' sessions, so
 //! their devices are attached together ([`crate::attach_together`]): each [`TtDevice`] is a
-//! [`CardEngine`] whose session is its card of the mesh ([`MeshCard`]). Every burn-tt op runs on
-//! its card as on a card alone.
+//! [`CardEngine`](crate::server::CardEngine) whose session is its card of the mesh ([`MeshCard`]). Every burn-tt op
+//! runs on its card as on a card alone.
 //!
 //! **What it adds.** [`all_gather`]: each card's tensors copied, as their stored tile slots, into
 //! new tensors on the other cards of a group, device-driven and ordered after each card's earlier
@@ -17,7 +17,7 @@
 //! **Threads.** Each card is served by its own thread, so what they run apart (an upload, an
 //! op, a capture's analysis and its store) runs at once. What several take part in ([`GroupOps`])
 //! is a job of card 0's: it waits for the other cards' jobs to end and keeps their next from
-//! starting ([`Turns`]). Its caller has had the cards it is about answer first, so what was queued
+//! starting (`card::Turns`). Its caller has had the cards it is about answer first, so what was queued
 //! there before it is done. On a simulator, one library in the process, one thread serves them all.
 //!
 //! **Safety.** An engine owns its session with the mesh, its buffers with the group and the group with
@@ -271,7 +271,7 @@ pub(crate) fn mesh_err(e: MeshError) -> TtError {
     }
 }
 
-/// How each card of a group computes: [`CardEngine`]'s fields.
+/// How each card of a group computes: [`CardEngine`](crate::server::CardEngine)'s fields.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupConfig {
     pub route: SrcRoute,

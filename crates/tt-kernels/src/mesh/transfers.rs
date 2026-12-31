@@ -137,7 +137,7 @@ pub(super) fn list_bytes((entries, pieces): (u32, u32)) -> u64 {
 }
 
 /// The most pieces a mesh trace's sender list may hold, for gates of a capture refused by its
-/// exchanges ([`probe_list_pieces`]); unset: only the descriptors' room.
+/// exchanges (`probe_list_pieces`); unset: only the descriptors' room.
 pub(super) static PROBE_LIST_PIECES: Probe<u32> = Probe::unset();
 
 /// A probe: refuse a capture's exchange once a sender's list would hold more than `max` pieces,

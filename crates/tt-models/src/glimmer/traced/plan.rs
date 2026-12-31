@@ -3,6 +3,9 @@
 use super::super::sharded::STEP_ROWS;
 use crate::generate::GenerateError;
 
+#[cfg(doc)]
+use super::Traced;
+
 /// The shortest length [`Plan::for_context`] attends to is at least this.
 const SHORTEST_LEN: usize = 4096;
 

@@ -11,8 +11,8 @@ use super::DramTensor;
 use crate::job::{names, rewrite_lists, slot, write_bytes};
 
 /// A product's jobs (`c` one tile row, `[1, n]`) also writing `c`'s packed twin
-/// ([`packed_twin_writes`]): after each list's [`record::SCATTER`] of `c`'s one tile row from
-/// slots a tile apart, the writes of those tiles' data rows, on the same writer from the same
+/// ([`packed_twin_writes`]): after each list's [`record::SCATTER`](tt_isa::dm::record::SCATTER) of `c`'s one tile row
+/// from slots a tile apart, the writes of those tiles' data rows, on the same writer from the same
 /// slots. Only if those scatters cover every one of `c`'s tile columns; `false`, and the jobs
 /// untouched, otherwise (the twin is then not `c`'s).
 pub(crate) fn twin_one_row_scatters(jobs: &mut [Job], c: &DramTensor, twin: &DramTensor) -> bool {
@@ -67,10 +67,10 @@ pub(crate) fn twin_one_row_scatters(jobs: &mut [Job], c: &DramTensor, twin: &Dra
 /// are never written), made to write `whole`'s tile columns `runs` instead (`(first tile column,
 /// tiles)` of `whole`, in the product's column order): the product's tile column `j` goes to
 /// the run holding it, counted over the runs end to end ([`Session::matmul_dram_into_runs`]).
-/// Each [`record::SCATTER`] of `c` is cut where its columns cross from one run to the next,
-/// each piece naming `whole` at its own columns from its own slots; each reload of a partial
-/// ([`record::READ_RUN`] of `c`, a K-blocked product's) is mapped alike. Nothing an output
-/// column computes changes: its `K` chain is its own whichever columns share the product.
+/// Each [`record::SCATTER`](tt_isa::dm::record::SCATTER) of `c` is cut where its columns cross from one run to the
+/// next, each piece naming `whole` at its own columns from its own slots; each reload of a partial
+/// ([`record::READ_RUN`](tt_isa::dm::record::READ_RUN) of `c`, a K-blocked product's) is mapped alike. Nothing an
+/// output column computes changes: its `K` chain is its own whichever columns share the product.
 /// Refused by name where a record names `c` in any other way, where a scatter is not one tile
 /// row, or where the scatters leave one of `c`'s columns unwritten.
 ///
@@ -172,7 +172,7 @@ pub(crate) fn scatter_one_row_into_runs(
 }
 
 /// The writes that put one-row tiles' data rows, packed, into `twin` (`[K / 32, 32]`, as
-/// [`pack_row`] lays them out): output tiles `first..first + count`, each in the slot after the
+/// [`pack_row`](super::pack_row) lays them out): output tiles `first..first + count`, each in the slot after the
 /// last from `at` with its data in row 0, two face-row writes a tile on the writer -- 64 bytes
 /// for an FP32 twin, 32 for a BF16 one (a BF16 result's tiles are packed as BF16, their faces
 /// 512 bytes apart; roadmap W1).

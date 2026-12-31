@@ -7,7 +7,7 @@ use super::probes::HEADS_AT_START;
 use crate::error::TtError;
 
 /// Where a card's block at column `c0` of a tensor placed by heads lies in its part (`col0` its
-/// first column): `c0 - col0`, or `0` under [`probe_heads_at_part_start`].
+/// first column): `c0 - col0`, or `0` under `probes::probe_heads_at_part_start`.
 pub(super) fn rebased(c0: usize, col0: usize) -> usize {
     match HEADS_AT_START.on() {
         true => 0,

@@ -21,7 +21,7 @@ use super::{attribute_replay, unit_times};
 /// it is queued and when its last read is issued, which may be under a later op.
 pub const PREFETCH_MARKS: u32 = 2;
 
-/// Parts of an op's span the card's read rate is told in ([`OpSamples::reads`]).
+/// Parts of an op's span the card's read rate is told in ([`OpSamples::reads`](super::OpSamples::reads)).
 pub const READ_BINS: usize = 8;
 
 /// One unit's GDDR reads in a replay ([`unit_reads`]), on its own clock.
@@ -211,8 +211,8 @@ pub fn card_reads(
 }
 
 impl ProfileReport {
-    /// A trace's GDDR reads card-wide over its replays ([`OpSamples::reads`]): in all, how long
-    /// the card read at what share of [`CARD_READ_GBPS`] (each op's span in [`READ_BINS`] parts),
+    /// A trace's GDDR reads card-wide over its replays ([`OpSamples::reads`](super::OpSamples::reads)): in all, how
+    /// long the card read at what share of [`CARD_READ_GBPS`] (each op's span in [`READ_BINS`] parts),
     /// and by label, against what the label's ops read in their own spans.
     pub(super) fn reads_table(
         &self,

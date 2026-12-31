@@ -1,5 +1,5 @@
 //! Host wall-clock time in each stage of the DRAM ops, process-wide: where a
-//! device-resident op's time goes. Read with [`stats::take`].
+//! device-resident op's time goes. Read with [`take`].
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

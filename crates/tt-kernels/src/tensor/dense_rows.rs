@@ -10,7 +10,7 @@ use super::work::{runs, staging, Job, Step, TransferBatch};
 use super::{DramTensor, Elem};
 use crate::job::{read_bytes, records, write_bytes};
 
-/// The most live rows a dense form carries ([`rows_to_dense`]):
+/// The most live rows a dense form carries ([`rows_to_dense_jobs`]):
 /// at 16 a tile's rows 0..16 of faces 0 and 1 are already half its bytes,
 /// so past it whole tiles are sent (a prompt chunk's 32 rows fill them).
 pub const DENSE_ROWS_MAX: usize = 16;
@@ -24,7 +24,7 @@ pub fn dense_rows(m: usize) -> Option<usize> {
         .then(|| m.next_power_of_two())
 }
 
-/// The slots the dense form of an FP32 `[m, n]` takes ([`rows_to_dense`]): `ceil(n / 32)` tiles'
+/// The slots the dense form of an FP32 `[m, n]` takes ([`rows_to_dense_jobs`]): `ceil(n / 32)` tiles'
 /// shares of `128 m'` bytes, end to end. `None` where [`dense_rows`] is.
 pub fn dense_slots(m: usize, n: usize) -> Option<usize> {
     let r = dense_rows(m)?;

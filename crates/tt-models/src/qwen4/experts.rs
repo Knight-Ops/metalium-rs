@@ -1,7 +1,7 @@
 //! Qwen4's routed experts as the FP8 checkpoint stores them: one tensor per expert and projection,
 //! `layers.{l}.mlp.experts.{e}.{gate,up,down}_proj.weight` (F8_E4M3, `[out, in]`), each with F32
 //! `weight_scale_inv` blocks of `[128, 128]`. They stay in the memory-mapped shards, and an expert
-//! is dequantised (`e4m3 * scale`, one F32 rounding: [`crate::fp8::dequantize_blocks`]) only when a
+//! is dequantised (`e4m3 * scale`, one F32 rounding: [`BlockScaled`]) only when a
 //! token is routed to it. 256 experts a layer, 40 layers: 31 GB as FP8, 129 GB as F32.
 
 use std::collections::HashMap;

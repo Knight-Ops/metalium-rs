@@ -362,7 +362,7 @@ pub struct GroupSlot<'a> {
     pub outputs: Vec<&'a [usize]>,
 }
 
-/// [`run_slot`] of traces of several cards of one mesh, no two of the same card: all replayed at
+/// [`run_slot`](super::run_slot) of traces of several cards of one mesh, no two of the same card: all replayed at
 /// once, each with its own exchanges.
 pub fn run_groups(slots: Vec<GroupSlot<'_>>) -> Result<Vec<GroupRun>, TtError> {
     let Some(first) = slots.first() else {

@@ -29,7 +29,7 @@ pub struct Controllers<B: Backend> {
 
 /// `transformers`' `Inkling2LoopBlockAttentionResidual`: for each query (`queries`, `[q, hidden]`),
 /// the softmax mix (scaled by `hidden^-0.5`) of `normed`, the states already RMS-normalised (each
-/// `[1, t, hidden]`, [`unit`]), as `[1, t, hidden]` each.
+/// `[1, t, hidden]`, [`unit()`]), as `[1, t, hidden]` each.
 pub fn attention_residual<B: Backend>(
     queries: Tensor<B, 2>,
     normed: &[Tensor<B, 3>],

@@ -27,7 +27,7 @@ pub struct LinkProof {
 }
 
 /// A forged failure of the bring-up proof, for the simulator's negative
-/// controls ([`probe_link_proof`]): ttsim models neither link resets nor
+/// controls (`probe_link_proof`): ttsim models neither link resets nor
 /// TT-link sequence numbers (divergence rows 56, 62), so a lost direction is
 /// forged on the E1s instead. Never for real work.
 #[doc(hidden)]
@@ -123,7 +123,7 @@ impl<T: Transport> Mesh<T> {
     /// failed and every end's TT-link receive state
     /// ([`MeshError::LinkProof`]). The exchanges' queues number their sends on
     /// from the proof's (`Mover::load_entries`); their doorbell counts
-    /// (`queue::ISSUED`, [`Card::rung`]) are untouched.
+    /// (`queue::ISSUED`, [`Lane::rung`](super::lane::Lane::rung)) are untouched.
     ///
     /// What it catches (silicon, 2026-12-20): after one card's reset apart
     /// from the other, a link's two ends disagree on TT-link sequence numbers;
