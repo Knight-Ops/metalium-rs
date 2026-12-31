@@ -275,7 +275,7 @@ fn folded_tile(
 
 /// The least span that holds `bytes` and may be read from GDDR.
 fn aligned(bytes: std::ops::Range<u32>) -> std::ops::Range<u32> {
-    let align = tt_isa::dram::ALIGN as u32;
+    let align = crate::l1::address(tt_isa::dram::ALIGN);
     bytes.start / align * align..bytes.end.next_multiple_of(align)
 }
 

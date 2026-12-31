@@ -16,15 +16,16 @@
 //!
 //! The arithmetic here is F32 sums that round as the packer does, not the oracle's f64 scaling: the
 //! gates hold the two (and the card) to the same bytes. Datums are in the tile's order: four 16x16 faces (top left,
-//! top right, bottom left, bottom right), each row-major, as `tt_kernels::matmul::tilize_into`
+//! top right, bottom left, bottom right), each row-major, as [`crate::fp32`]
 //! lays an F32 tile out.
 
 use tt_isa::format::TileFormat;
 use tt_isa::tile::{L1Format, TileImage};
 
-/// Datums in a tile, and in a group sharing one exponent.
-const TILE_DATUMS: usize = 1024;
-const GROUP: usize = 16;
+use crate::layout::{face_row, FACE_SIDE, TILE_DATUMS};
+
+/// Datums in a group sharing one exponent: a face row.
+const GROUP: usize = FACE_SIDE;
 
 /// A block-float storage format the host packs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -179,8 +180,7 @@ fn pack_tiles_of<'a, const W: u32>(
                         .zip(from)
                         .for_each(|(v, x)| *v = x.to_bits()),
                 }
-                // Faces are top left, top right, bottom left, bottom right, 16 groups each.
-                let group = 16 * (2 * (r / 16) + side) + r % 16;
+                let group = face_row(r, side);
                 let datums = &mut datums[group * group_bytes..][..group_bytes];
                 exponents[group] = pack_group::<W>(&values, datums);
             }

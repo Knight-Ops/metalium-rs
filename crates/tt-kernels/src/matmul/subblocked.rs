@@ -185,14 +185,10 @@ fn block_rows(
 ) {
     let (periods, left) = (rows / period, rows % period);
     if periods > 0 {
-        let start = code.ins.len() as u32;
+        let start = code.ins.len();
         code.ins.extend(of(0..period));
         if periods > 1 {
-            code.loops.push(Loop {
-                start,
-                len: code.ins.len() as u32 - start,
-                count: periods as u32,
-            });
+            code.loops.push(Loop::since(start, &code.ins, periods));
         }
     }
     code.ins.extend(of(0..left));

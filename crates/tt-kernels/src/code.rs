@@ -29,10 +29,31 @@ impl Loop {
     fn end(self) -> u32 {
         self.start + self.len
     }
+
+    /// What was written to `ins` from `start` on, `count` times.
+    pub(crate) fn since(start: usize, ins: &[Instruction], count: usize) -> Loop {
+        Loop {
+            start: start as u32,
+            len: (ins.len() - start) as u32,
+            count: count as u32,
+        }
+    }
 }
 
 /// Three role programs and each one's block repeats, as a looped builder returns them.
 pub type LoopedRoles = ([Vec<Instruction>; 3], [Vec<Loop>; 3]);
+
+/// The unpack, math and pack roles as a builder returns them, once the runner's [`check`] takes the
+/// loops of each; else the role it refuses, and why.
+pub(crate) fn looped([unpack, math, pack]: [Code; 3]) -> Result<LoopedRoles, (usize, LoopError)> {
+    for (t, role) in [&unpack, &math, &pack].into_iter().enumerate() {
+        check(&role.loops, role.ins.len() as u32).map_err(|e| (t, e))?;
+    }
+    Ok((
+        [unpack.ins, math.ins, pack.ins],
+        [unpack.loops, math.loops, pack.loops],
+    ))
+}
 
 /// A kernel's three role programs and their block repeats, as the session stores them once and runs
 /// them any number of times ([`crate::tensor::Step::Kernel`]).
@@ -178,13 +199,18 @@ impl Code {
 
     /// `self`, then `next`: `next`'s loops moved past `self`'s instructions.
     pub fn then(mut self, next: Code) -> Code {
-        let shift = self.ins.len() as u32;
-        self.ins.extend(next.ins);
-        self.loops.extend(next.loops.into_iter().map(|l| Loop {
-            start: l.start + shift,
-            ..l
-        }));
+        self.append(&next);
         self
+    }
+
+    /// [`Code::then`] in place.
+    pub(crate) fn append(&mut self, next: &Code) {
+        let shift = self.ins.len() as u32;
+        self.ins.extend_from_slice(&next.ins);
+        self.loops.extend(next.loops.iter().map(|l| Loop {
+            start: l.start + shift,
+            ..*l
+        }));
     }
 
     /// The stream the runner pushes: each loop's range `count` times, as

@@ -27,6 +27,7 @@ fn host_move(upload: bool, host: u64, l1: u32, len: u32) -> Entry {
         } else {
             words::HostOp::Write
         },
+        // The address's low half; the next line has the high one.
         host_lo: host as u32,
         host_hi: (host >> 32) as u32,
         l1,
@@ -440,6 +441,7 @@ impl TilizeChunk {
         let len = address((row_bytes - left).next_multiple_of(64)).min(self.l1_stride());
         (0..rows)
             .map(|r| {
+                // A row of the chunk's band, 32 at most.
                 let l1 = Self::BAND + r as u32 * self.l1_stride();
                 host_move(upload, first + r * stride, l1, len)
             })

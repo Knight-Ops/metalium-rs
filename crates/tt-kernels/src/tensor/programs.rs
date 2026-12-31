@@ -105,8 +105,7 @@ fn measure_sfpu_group(
             assert!(fixed < max, "a run's fixed program exceeds its slot");
             (max - fixed).checked_div(per).unwrap_or(usize::MAX)
         })
-        .min()
-        .unwrap();
+        .fold(usize::MAX, usize::min);
     let arena = if half {
         u64::from(crate::matmul::half())
     } else {
@@ -238,8 +237,7 @@ fn measure_reduce_group(
             let fixed = two[r].saturating_sub(2 * per_out);
             (max - fixed).checked_div(per_out).unwrap_or(usize::MAX)
         })
-        .min()
-        .unwrap();
+        .fold(usize::MAX, usize::min);
     Some(GROUP.min(by_slots).min(by_program).max(1))
 }
 

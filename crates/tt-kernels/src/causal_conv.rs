@@ -34,7 +34,7 @@ use tt_isa::{
     sync::{self, Unit},
 };
 
-use crate::job::slot;
+use crate::job::{read_tile, slot, transfer_scratch, write_part};
 use crate::{
     code::{Code, Loop, Programs},
     datapath::{
@@ -475,43 +475,30 @@ pub fn roles(
         p.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
         p
     };
-    let mut unpack_loops = Vec::new();
     let rest = if carried {
         unpack.extend(tile_block(true));
         tiles - 1
     } else {
         tiles
     };
+    let mut loops = Vec::new();
     if rest > 0 {
-        let start = unpack.len() as u32;
+        let start = unpack.len();
         unpack.extend(tile_block(false));
-        unpack_loops.push(Loop {
-            start,
-            len: unpack.len() as u32 - start,
-            count: rest as u32,
-        });
+        loops.push(Loop::since(start, &unpack, rest));
     }
     // Other programs reuse this thread's counters: retire the last unpack and leave them zero.
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     unpack.extend(clear_unpacker0_adcs());
+    let unpack = Code { ins: unpack, loops };
 
     // T1: a tile's sums and epilogue, repeated.
-    let math = tile_math(g.kernel, epilogue);
-    let mut m = vec![state_id()];
-    let block = m.len() as u32;
-    m.extend(sync::take(s.unpacked, Before::SFPU));
-    let at = m.len() as u32;
-    m.extend_from_slice(&math.ins);
-    m.extend(sync::post_after(Unit::Sfpu, s.computed));
-    let mut math_loops = vec![Loop {
-        start: block,
-        len: m.len() as u32 - block,
-        count: tiles as u32,
-    }];
-    math_loops.extend(math.loops.iter().map(|l| Loop {
-        start: l.start + at,
-        ..*l
-    }));
+    let mut math = Code::plain(vec![state_id()]);
+    let block = math.ins.len();
+    math.ins.extend(sync::take(s.unpacked, Before::SFPU));
+    math.append(&tile_math(g.kernel, epilogue));
+    math.ins.extend(sync::post_after(Unit::Sfpu, s.computed));
+    (math.loops).insert(0, Loop::since(block, &math.ins, tiles));
 
     // T2: each tile's result to the next output slot.
     let mut pack = vec![state_id()];
@@ -521,7 +508,7 @@ pub fn roles(
         OUT_GPR,
         pack_dest_units(layout.out_at + SLOT_DATA) - stride,
     );
-    let pack_block = pack.len() as u32;
+    let block = pack.len();
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.extend(pack_tile_from_dst_gpr(
         OUT_GPR,
@@ -529,19 +516,11 @@ pub fn roles(
         OUT_ROW,
     ));
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    let pack_loop = Loop {
-        start: pack_block,
-        len: pack.len() as u32 - pack_block,
-        count: tiles as u32,
-    };
+    let loops = vec![Loop::since(block, &pack, tiles)];
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
+    let pack = Code { ins: pack, loops };
 
-    let code = [unpack, m, pack];
-    let loops = [unpack_loops, math_loops, vec![pack_loop]];
-    for (c, l) in code.iter().zip(&loops) {
-        crate::code::check(l, c.len() as u32).expect("a causal convolution's loops fit");
-    }
-    (code, loops)
+    crate::code::looped([unpack, math, pack]).expect("a causal convolution's loops fit")
 }
 
 /// What decides a run's programs ([`roles`]).
@@ -815,48 +794,25 @@ pub fn build_carry(
     let ct = c.div_ceil(32);
     let width = ct.div_ceil(units.max(1)).clamp(1, CARRY_TILES);
     let groups = ct.div_ceil(width);
-    let mut req = Requirements::new(1);
-    let align = tt_isa::dram::ALIGN;
-    let idx = req.scratch("carry index tile", TILE_SLOT, align, 0..1);
-    let staged = req.scratch(
-        "carry staged tiles",
-        2 * 2 * CARRY_TILES as u64 * TILE_SLOT,
-        align,
-        0..1,
-    );
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, staged) = (layout.addr(idx), layout.addr(staged));
-    // The mover does not check `SELECT_ROWS`'s slots against the data arena: this does.
-    if !tt_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(staged.into(), 4 * CARRY_TILES as u64 * TILE_SLOT)
-    {
-        return Err(TensorError::Shape(
-            "the carry's slots are outside the data arena".into(),
-        ));
-    }
+    let [idx, staged] = transfer_scratch(
+        "the carry's",
+        [
+            ("carry index tile", TILE_SLOT),
+            ("carry staged tiles", 4 * CARRY_TILES as u64 * TILE_SLOT),
+        ],
+    )?;
     let out = DramTensor::alloc_elem(alloc, past, c, Elem::F32)?;
     out.set_pad(Pad::Undefined);
     // Row `q` of the index slot, read as a `[1, n]` tile's row 0.
     let row = |q: usize| idx + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
     let (rx, rs) = (x.tensor_ref().encode(), state.tensor_ref().encode());
-    let index_tile = index.tile(0, 0);
     let batch = |b: usize, g: usize| {
         let j0 = g * width;
         let w = width.min(ct - j0);
         // This batch's `x` tiles, then the state's, the other half of the staging every batch.
         let xs = slot(staged, b % 2 * 2 * CARRY_TILES);
         let ss = slot(xs, CARRY_TILES);
-        let mut read = vec![words::Move {
-            op: words::MoveOp::Read,
-            channel: u32::from(index_tile.channel().index()),
-            port: 0,
-            offset: index_tile.offset32(),
-            l1: idx,
-            len: index_tile.len32(),
-        }
-        .encode()];
+        let mut read = vec![read_tile(index.tile(0, 0), idx, 0)];
         for (at, bound, first, to, r) in [
             (row(past), x.rows, x0 + j0, xs, rx),
             (row(past + 1), past, j0, ss, rs),
@@ -890,16 +846,8 @@ pub fn build_carry(
                     }
                     .encode(),
                 );
-                let to = out.tile(0, j0 + k);
-                words::Move {
-                    op: words::MoveOp::Write,
-                    channel: u32::from(to.channel().index()),
-                    port: k as u32 % u32::from(tt_isa::dram::PORTS),
-                    offset: to.offset32() + SLOT_DATA,
-                    l1: xk + SLOT_DATA,
-                    len: 4096,
-                }
-                .encode()
+                let values = SLOT_DATA..SLOT_DATA + 4096;
+                write_part(xk, out.tile(0, j0 + k), values, k)
             })
             .collect::<Vec<_>>();
         crate::tensor::TransferBatch { read, write }

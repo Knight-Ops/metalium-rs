@@ -326,7 +326,56 @@ impl Machine {
         let cycle = self.cycle + 1;
         self.cycle = cycle;
 
-        // 1. What executes now: delays that have run out, one per sub-unit.
+        let now = self.due(cycle)?;
+        if let Some(i) = regular {
+            self.check_regular(i, &now, cycle)?;
+        }
+        let owns_next = self.check_scheduled(&now, cycle)?;
+        self.check_registers(regular, &now, cycle)?;
+
+        let mut new_busy: Vec<(u32, bool)> = Vec::new();
+        for p in &now {
+            let what = self.execute(&p.action)?;
+            self.events.push(Event {
+                cycle,
+                unit: p.unit,
+                what,
+            });
+            if p.unit == Unit::Mad {
+                let (_, w) = Self::access(&p.action)?;
+                new_busy.extend(w.into_iter().map(|r| (r, true)));
+            }
+        }
+        if let Some(i) = regular {
+            self.execute_regular(i)?;
+            if regular_unit(i.def().mnemonic()) == Some(Unit::Mad) {
+                let (_, w) = Self::regular_access(i);
+                new_busy.extend(w.into_iter().map(|r| (r, false)));
+            }
+        }
+        self.mad_busy = new_busy;
+        self.owned_cycle = if owns_next { Some(cycle + 1) } else { None };
+
+        // Count down: per instruction if any outstanding delay says so.
+        let by_instruction = self.pending.iter().any(|p| p.by_instructions);
+        if !by_instruction || regular.is_some() {
+            for p in &mut self.pending {
+                p.remaining -= 1;
+            }
+        }
+
+        // A macro issued now schedules.
+        if let Some(i) = regular {
+            if i.def().mnemonic() == "SFPLOADMACRO" {
+                self.schedule(i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What executes now: the scheduled whose delays have run out, one a sub-unit, taken off
+    /// `pending`.
+    fn due(&mut self, cycle: u64) -> Result<Vec<Pending>, SchedError> {
         let mut now: Vec<Pending> = Vec::new();
         let mut keep: Vec<Pending> = Vec::new();
         for p in self.pending.drain(..) {
@@ -344,42 +393,46 @@ impl Machine {
         }
         self.pending = keep;
         now.sort_by_key(|p| p.unit.index());
+        Ok(now)
+    }
 
-        // 2. The regular instruction against the scheduled ones.
-        let mnemonic = regular.map(|i| i.def().mnemonic());
-        if let Some(i) = regular {
-            let m = i.def().mnemonic();
-            if let Some(u) = regular_unit(m) {
-                if now.iter().any(|p| p.unit == u) {
-                    return Err(SchedError::RegularCollision { unit: u, cycle });
-                }
-                // The Simple/Round split applies to a regular instruction too: its
-                // `VD` is never 16, so a scheduled partner has to be.
-                if matches!(u, Unit::Simple | Unit::Round) {
-                    let other = if u == Unit::Simple {
-                        Unit::Round
-                    } else {
-                        Unit::Simple
-                    };
-                    if let Some(p) = now.iter().find(|p| p.unit == other) {
-                        if !Self::writes16(&p.action) {
-                            return Err(SchedError::SimpleRoundDestination { cycle });
-                        }
+    /// The regular instruction `i` against the scheduled ones.
+    fn check_regular(&self, i: Instruction, now: &[Pending], cycle: u64) -> Result<(), SchedError> {
+        let m = i.def().mnemonic();
+        if let Some(u) = regular_unit(m) {
+            if now.iter().any(|p| p.unit == u) {
+                return Err(SchedError::RegularCollision { unit: u, cycle });
+            }
+            // The Simple/Round split applies to a regular instruction too: its
+            // `VD` is never 16, so a scheduled partner has to be.
+            if matches!(u, Unit::Simple | Unit::Round) {
+                let other = if u == Unit::Simple {
+                    Unit::Round
+                } else {
+                    Unit::Simple
+                };
+                if let Some(p) = now.iter().find(|p| p.unit == other) {
+                    if !Self::writes16(&p.action) {
+                        return Err(SchedError::SimpleRoundDestination { cycle });
                     }
                 }
             }
-            if m != "SFPNOP" && self.owned_cycle == Some(cycle) {
-                return Err(SchedError::SwapNextCycle { cycle });
-            }
-            if i.def().field("VD").is_some()
-                && !matches!(m, "SFPCONFIG" | "SFPLOADMACRO")
-                && field(i, "VD").unwrap_or(0) >= 12
-            {
-                return Err(SchedError::Backdoor { word: i.word() });
-            }
         }
+        if m != "SFPNOP" && self.owned_cycle == Some(cycle) {
+            return Err(SchedError::SwapNextCycle { cycle });
+        }
+        if i.def().field("VD").is_some()
+            && !matches!(m, "SFPCONFIG" | "SFPLOADMACRO")
+            && field(i, "VD").unwrap_or(0) >= 12
+        {
+            return Err(SchedError::Backdoor { word: i.word() });
+        }
+        Ok(())
+    }
 
-        // 3. Simple/Round destinations; the `SFPSWAP` conditions; ownership.
+    /// Simple and Round's destinations, the `SFPSWAP` conditions and ownership, of the scheduled
+    /// ones: whether they own the next cycle too.
+    fn check_scheduled(&self, now: &[Pending], cycle: u64) -> Result<bool, SchedError> {
         let simple = now.iter().find(|p| p.unit == Unit::Simple);
         let round = now.iter().find(|p| p.unit == Unit::Round);
         if let (Some(s), Some(r)) = (simple, round) {
@@ -388,7 +441,7 @@ impl Machine {
             }
         }
         if self.owned_cycle == Some(cycle) {
-            for p in &now {
+            for p in now {
                 if matches!(p.unit, Unit::Simple | Unit::Round) && !matches!(p.action, Action::Nop)
                 {
                     return Err(SchedError::SwapNextCycle { cycle });
@@ -396,7 +449,7 @@ impl Machine {
             }
         }
         let mut owns_next = false;
-        for p in &now {
+        for p in now {
             if let Action::Compute { word, .. } = p.action {
                 let d = decode(word)?;
                 let m = d.mnemonic();
@@ -417,8 +470,16 @@ impl Machine {
                 }
             }
         }
+        Ok(owns_next)
+    }
 
-        // 4. Hazards on registers, then execution.
+    /// Hazards on the registers everything of the cycle reads and writes.
+    fn check_registers(
+        &self,
+        regular: Option<Instruction>,
+        now: &[Pending],
+        cycle: u64,
+    ) -> Result<(), SchedError> {
         let mut reads: Vec<(u32, usize)> = Vec::new();
         let mut writes: Vec<(u32, usize)> = Vec::new();
         for (k, p) in now.iter().enumerate() {
@@ -447,44 +508,6 @@ impl Machine {
                 || writes.iter().any(|&(w, j)| w == reg && j != k)
             {
                 return Err(SchedError::SameCycle { reg, cycle });
-            }
-        }
-
-        let mut new_busy: Vec<(u32, bool)> = Vec::new();
-        for p in &now {
-            let what = self.execute(&p.action)?;
-            self.events.push(Event {
-                cycle,
-                unit: p.unit,
-                what,
-            });
-            if p.unit == Unit::Mad {
-                let (_, w) = Self::access(&p.action)?;
-                new_busy.extend(w.into_iter().map(|r| (r, true)));
-            }
-        }
-        if let Some(i) = regular {
-            self.execute_regular(i)?;
-            if regular_unit(i.def().mnemonic()) == Some(Unit::Mad) {
-                let (_, w) = Self::regular_access(i);
-                new_busy.extend(w.into_iter().map(|r| (r, false)));
-            }
-        }
-        self.mad_busy = new_busy;
-        self.owned_cycle = if owns_next { Some(cycle + 1) } else { None };
-
-        // 5. Count down: per instruction if any outstanding delay says so.
-        let by_instruction = self.pending.iter().any(|p| p.by_instructions);
-        if !by_instruction || mnemonic.is_some() {
-            for p in &mut self.pending {
-                p.remaining -= 1;
-            }
-        }
-
-        // 6. A macro issued now schedules.
-        if let Some(i) = regular {
-            if i.def().mnemonic() == "SFPLOADMACRO" {
-                self.schedule(i)?;
             }
         }
         Ok(())

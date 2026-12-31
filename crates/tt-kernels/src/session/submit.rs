@@ -1,13 +1,12 @@
 //! Running jobs: how many units an op takes, dealing its jobs to them, and running a single tile's kernels.
 
-use tt_device::{Device, Transport};
-use tt_isa::noc::{Noc0, NocCoord};
+use tt_device::Transport;
 
 use super::deferred::Deferred;
-use super::{reset_thread_state, reset_tile, Session, RESET_BUDGET};
+use super::{Session, RESET_BUDGET};
 use crate::dm::Throttle;
 use crate::matmul::{self, Fidelity, HostProduct, SrcRoute};
-use crate::runtime::{self, Kernel, RoleImages, RunError};
+use crate::runtime::{self, Kernel, RunError};
 use crate::tensor::{self, DramTensor, Step, TensorError};
 
 /// Tiles of `t`, the unit [`Spread::Work`] counts in.
@@ -16,23 +15,6 @@ use crate::tensor::{self, DramTensor, Step, TensorError};
 pub(super) fn tiles_of(t: &DramTensor) -> usize {
     let [r, c] = t.grid();
     r * c
-}
-
-/// `product`, row-major, on `tile`, in as many runs as it takes
-/// ([`matmul::matmul_chunked`]), each preceded by the tile reset
-/// ([`reset_tile`], [`reset_thread_state`]) so no run inherits another's state.
-pub fn matmul_on<T: Transport>(
-    dev: &mut Device<T>,
-    tile: NocCoord<Noc0>,
-    images: &RoleImages<'_>,
-    product: HostProduct<'_>,
-    budget: u64,
-) -> Result<Vec<f32>, RunError> {
-    matmul::matmul_chunked(product, |chunk| {
-        reset_tile(dev, tile)?;
-        reset_thread_state(dev, tile, images)?;
-        matmul::matmul(dev, tile, images, chunk, budget)
-    })
 }
 
 /// [`trace::OpRecord::shape`] of an op laid out as `queues`: each unit's steps, their kinds and
@@ -246,9 +228,11 @@ impl<T: Transport> Session<T> {
         out
     }
 
-    /// `A[m,k] @ B[k,n]`, row-major, on the first unit's tile, chunked as
-    /// [`matmul_on`] chunks it but on the resident roles: no reset or image load
-    /// between chunks. Bit-identical to `matmul_on` (`step17_resident`).
+    /// `A[m,k] @ B[k,n]`, row-major and in host memory, on the first unit's tile
+    /// in as many runs as it takes ([`matmul::matmul_chunked`]), its tiles written
+    /// to L1 and read back by the host. No GDDR, mover or op queue is in it: the
+    /// product that the gates of [`Session::matmul_dram`] compare with. The roles
+    /// stay resident from run to run, which changes no bit (`step17_resident`).
     pub fn matmul(
         &mut self,
         a: &[f32],

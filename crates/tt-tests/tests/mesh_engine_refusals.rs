@@ -20,7 +20,7 @@ use tt_kernels::link::Link;
 use tt_kernels::mesh_trace::MeshTraceError;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::shard::{Chip, Fabric, ShardError};
-use tt_kernels::tensor::Eltwise;
+use tt_kernels::tensor::{Eltwise, Product, TensorError};
 use tt_tests::harness::{relay_tile, tensix_tile};
 
 /// A buffer nothing holds.
@@ -246,7 +246,13 @@ fn a_fabric_refuses_what_does_not_fit_it() {
         );
     }
     let mut fabric = fabric(tensix_tile(), &[]).expect("a fabric of one card");
+    fabric
+        .enable_resident(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
+        .expect("a session on the dummy card");
+    let session = fabric.chips[0].session();
+    let a = session.upload(&[1.0; 6], 2, 3).expect("a tensor");
+    let b = session.upload(&[1.0; 4], 2, 2).expect("a tensor");
     let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
-    let product = fabric.matmul(&[1.0; 5], &[1.0; 6], [2, 3, 2], how, 1);
-    assert!(matches!(product, Err(ShardError::Shape(_))), "{product:?}");
+    let product = fabric.matmul_resident(Product::new(&a, &b, how), 1);
+    assert!(matches!(product, Err(TensorError::Shape(_))), "{product:?}");
 }

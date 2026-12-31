@@ -1,6 +1,9 @@
 //! Free space in one address range: what the GDDR allocator keeps a channel, a program cache a
 //! unit's L1, and a session's shared scratch a channel.
 
+// Addresses and lengths of card memory become words here: a cast that could cut one is checked.
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
+
 use std::collections::BTreeMap;
 
 use crate::codec::{Reader, Writer};

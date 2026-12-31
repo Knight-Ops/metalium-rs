@@ -643,7 +643,7 @@ pub fn instructions_per_tile(program: &[Instruction]) -> usize {
     while i < program.len() {
         let ins = program[i];
         if core::ptr::eq(ins.def(), &defs::REPLAY) {
-            let op = |name| ins.operand(name).unwrap();
+            let op = |name| ins.operand(name).expect("`REPLAY` has the operand");
             let count = match op("Count") as usize {
                 0 => 64,
                 c => c,
@@ -668,7 +668,6 @@ pub fn instructions_per_tile(program: &[Instruction]) -> usize {
 mod tests {
     //! `approx.rs`'s interpreter gates: the fits against a Remez derivation, every
     //! program against an f64 reference over its range, special values, the mode.
-    #![allow(clippy::needless_range_loop, clippy::type_complexity)]
 
     use super::*;
     use crate::sfpu::ops::{self, kind_sfpu, reference};
@@ -687,6 +686,9 @@ mod tests {
     /// A weighted Remez exchange, independent of the programs, so the hard-coded
     /// fits are checked against a derivation.
     mod remez {
+        /// A fit's coefficients, constant first, and the level its error alternates at.
+        pub type Fit = (Vec<f64>, f64);
+
         fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
             let n = b.len();
             for c in 0..n {
@@ -695,21 +697,21 @@ mod tests {
                     .unwrap();
                 a.swap(c, p);
                 b.swap(c, p);
-                for r in c + 1..n {
-                    let f = a[r][c] / a[c][c];
-                    for k in c..n {
-                        a[r][k] -= f * a[c][k];
+                let (done, below) = a.split_at_mut(c + 1);
+                let pivot = &done[c];
+                let (known, unknown) = b.split_at_mut(c + 1);
+                for (row, b) in below.iter_mut().zip(unknown) {
+                    let f = row[c] / pivot[c];
+                    for (x, p) in row.iter_mut().zip(pivot).skip(c) {
+                        *x -= f * p;
                     }
-                    b[r] -= f * b[c];
+                    *b -= f * known[c];
                 }
             }
             let mut x = vec![0.0; n];
             for c in (0..n).rev() {
-                let mut s = b[c];
-                for k in c + 1..n {
-                    s -= a[c][k] * x[k];
-                }
-                x[c] = s / a[c][c];
+                let right = a[c].iter().zip(&x).skip(c + 1);
+                x[c] = right.fold(b[c], |s, (a, x)| s - a * x) / a[c][c];
             }
             x
         }
@@ -725,7 +727,7 @@ mod tests {
             lo: f64,
             hi: f64,
             n: usize,
-        ) -> (Vec<f64>, f64) {
+        ) -> Fit {
             let m = n + 2;
             let mut xs: Vec<f64> = (0..m)
                 .map(|i| {
@@ -737,14 +739,14 @@ mod tests {
             for _ in 0..60 {
                 let mut a = vec![vec![0.0; m]; m];
                 let mut b = vec![0.0; m];
-                for i in 0..m {
+                for (i, &x) in xs.iter().enumerate() {
                     let mut p = 1.0;
-                    for j in 0..=n {
-                        a[i][j] = p * w(xs[i]);
-                        p *= xs[i];
+                    for of_power in &mut a[i][..=n] {
+                        *of_power = p * w(x);
+                        p *= x;
                     }
                     a[i][n + 1] = if i % 2 == 0 { -1.0 } else { 1.0 };
-                    b[i] = f(xs[i]) * w(xs[i]);
+                    b[i] = f(x) * w(x);
                 }
                 let sol = solve(a, b);
                 coef = sol[..=n].to_vec();
@@ -819,7 +821,7 @@ mod tests {
             std::f64::consts::FRAC_1_SQRT_2 - 1.0,
             std::f64::consts::SQRT_2 - 1.0,
         );
-        let cases: [(&str, (Vec<f64>, f64), &[f64], f64); 3] = [
+        let cases: [(&str, remez::Fit, &[f64], f64); 3] = [
             (
                 "exp",
                 remez::fit(&|r: f64| r.exp(), &|r: f64| (-r).exp(), -h, h, 3),
@@ -1133,16 +1135,17 @@ mod tests {
     fn approx_breaks_the_precise_bound_somewhere() {
         assert_eq!(MathMode::default(), MathMode::Precise);
         let xs = linspace(-3.0, 3.0, 4000);
-        let cases: [(SfpuOp, &dyn Fn(f64) -> f64, f64); 5] = [
-            (kind_sfpu::EXP, &|x| x.exp(), ops::EXP_BOUND),
+        type Exact = fn(f64) -> f64;
+        let cases: [(SfpuOp, Exact, f64); 5] = [
+            (kind_sfpu::EXP, |x| x.exp(), ops::EXP_BOUND),
             (
                 kind_sfpu::SIGMOID,
-                &|x| 1.0 / (1.0 + (-x).exp()),
+                |x| 1.0 / (1.0 + (-x).exp()),
                 ops::SIGMOID_BOUND,
             ),
-            (kind_sfpu::TANH, &|x| x.tanh(), ops::TANH_BOUND),
-            (kind_sfpu::LOG, &|x| x.ln(), ops::LOG_BOUND),
-            (kind_sfpu::RECIP, &|x| 1.0 / x, 1.0 / 8_388_608.0),
+            (kind_sfpu::TANH, |x| x.tanh(), ops::TANH_BOUND),
+            (kind_sfpu::LOG, |x| x.ln(), ops::LOG_BOUND),
+            (kind_sfpu::RECIP, |x| 1.0 / x, 1.0 / 8_388_608.0),
         ];
         for (precise, want, bound) in cases {
             assert_eq!(MathMode::Precise.lower(precise), precise);

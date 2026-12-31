@@ -10,7 +10,8 @@
 //!
 //! # What is in scope
 //!
-//! FP32, BF16 and FP16, element by element. BFP8, BFP4 and BFP2 are packed tile by tile as
+//! FP32, BF16 and FP16, element by element ([`tilize`], [`detilize`]), and FP32 tiles of a contiguous matrix a face
+//! row at a time ([`fp32`]). BFP8, BFP4 and BFP2 are packed tile by tile as
 //! the card's packer packs them ([`bfp`], its semantics measured on both cards).
 //!
 //! # Padding
@@ -24,6 +25,7 @@
 
 pub mod bfp;
 mod convert;
+pub mod fp32;
 mod layout;
 pub mod source;
 mod view;

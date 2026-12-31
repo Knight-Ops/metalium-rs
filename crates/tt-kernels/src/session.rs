@@ -150,7 +150,6 @@ pub use programs::{probe_fuse_mutation, probe_last_fused_at};
 pub(crate) use recovery::RESET_BUDGET;
 pub use recovery::{reset_thread_state, reset_tile, restart_roles, unwedge_tile};
 pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};
-pub use submit::matmul_on;
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub use trace_report::{StoredRegion, TraceCalls};

@@ -4,6 +4,22 @@ use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 
 use crate::convert::{self, HostDtype, LayoutError};
 
+/// Rows, and columns, of [`Layout::tt_metal_32x32`]'s tile.
+pub(crate) const TILE_SIDE: usize = 32;
+/// Rows, and columns, of one of its four faces.
+pub(crate) const FACE_SIDE: usize = 16;
+/// Its datums.
+pub(crate) const TILE_DATUMS: usize = TILE_SIDE * TILE_SIDE;
+
+/// Which of [`Layout::tt_metal_32x32`]'s 64 face rows of 16 datums, in the order an image holds them, is row `row` of
+/// the tile in its left (`across` 0) or right (1) half: faces top left, top right, bottom left, bottom right, each
+/// row-major. What the paths that move whole face rows ([`crate::fp32`], [`crate::bfp`]) know of the order that
+/// [`Layout::logical_coord`] gives datum by datum.
+#[inline(always)]
+pub(crate) const fn face_row(row: usize, across: usize) -> usize {
+    FACE_SIDE * (2 * (row / FACE_SIDE) + across) + row % FACE_SIDE
+}
+
 /// What fills the elements a padded tile has but the tensor does not.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PadValue {
@@ -261,5 +277,25 @@ impl Layout {
         raw[..bytes].copy_from_slice(&tiled[at..at + bytes]);
         let datum = u32::from_le_bytes(raw);
         convert::convert(self.format, datum, self.dtype.identical_l1_format())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`face_row`] is the order the descriptor's walk gives.
+    #[test]
+    fn a_face_row_is_where_the_walk_puts_it() {
+        let shape = [1, TILE_SIDE, TILE_SIDE];
+        let layout = Layout::tt_metal_32x32(L1Format::Fp32, HostDtype::F32, shape).unwrap();
+        layout
+            .for_each_datum(0, |datum, element| {
+                let [_, row, col] = element.expect("a whole tile");
+                let at = face_row(row, col / FACE_SIDE) * FACE_SIDE + col % FACE_SIDE;
+                assert_eq!(at, datum, "({row}, {col})");
+                Ok(())
+            })
+            .unwrap();
     }
 }
