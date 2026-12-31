@@ -5,6 +5,35 @@ use tt_kernels::{
 };
 use tt_ttsim::fork_scope;
 
+/// Sums of windows of an odd shape, over a divisor that is a power of two.
+fn windows_pool<T: tt_device::Transport>(s: &mut Session<T>) {
+    let values: Vec<_> = (0..70).map(|i| (i % 13) as f32 * 0.25).collect();
+    let bits: Vec<_> = values.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let input = s.upload_bf16(&bits, 2, 35).unwrap();
+    let windows: Vec<Vec<_>> = [1usize, 3, 17, 35]
+        .into_iter()
+        .enumerate()
+        .map(|(i, count)| (0..count).map(|j| [(j + i) / 35, (j + i) % 35]).collect())
+        .collect();
+    let divisors = [1usize, 4, 32, 64];
+    let output = s
+        .bf16_pool_windows(&input, &windows, &divisors, [2, 2])
+        .unwrap();
+    // Each product, sum and power-of-two division is an exact binary
+    // rational. The 17/35-datum windows require continuation across chunks.
+    let want: Vec<_> = windows
+        .iter()
+        .zip(divisors)
+        .map(|(window, divisor)| {
+            window.iter().map(|[r, c]| values[r * 35 + c]).sum::<f32>() / divisor as f32
+        })
+        .collect();
+    assert_eq!(s.download(&output).unwrap(), want);
+    assert_eq!(s.download_bf16(&input).unwrap(), bits);
+    s.free(output).unwrap();
+    s.free_bf16(input).unwrap();
+}
+
 #[test]
 fn packed_bf16_matmul_masks_local_padding_and_preserves_parent_bits() {
     if let Err(e) = fork_scope(|| {
@@ -112,31 +141,7 @@ fn packed_bf16_matmul_masks_local_padding_and_preserves_parent_bits() {
             s.free_bf16(ta).unwrap();
             s.free_bf16(tb).unwrap();
         }
-        let values: Vec<_> = (0..70).map(|i| (i % 13) as f32 * 0.25).collect();
-        let bits: Vec<_> = values.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-        let input = s.upload_bf16(&bits, 2, 35).unwrap();
-        let windows: Vec<Vec<_>> = [1usize, 3, 17, 35]
-            .into_iter()
-            .enumerate()
-            .map(|(i, count)| (0..count).map(|j| [(j + i) / 35, (j + i) % 35]).collect())
-            .collect();
-        let divisors = [1usize, 4, 32, 64];
-        let output = s
-            .bf16_pool_windows(&input, &windows, &divisors, [2, 2])
-            .unwrap();
-        // Each product, sum and power-of-two division is an exact binary
-        // rational. The 17/35-datum windows require continuation across chunks.
-        let want: Vec<_> = windows
-            .iter()
-            .zip(divisors)
-            .map(|(window, divisor)| {
-                window.iter().map(|[r, c]| values[r * 35 + c]).sum::<f32>() / divisor as f32
-            })
-            .collect();
-        assert_eq!(s.download(&output).unwrap(), want);
-        assert_eq!(s.download_bf16(&input).unwrap(), bits);
-        s.free(output).unwrap();
-        s.free_bf16(input).unwrap();
+        windows_pool(&mut s);
     }) {
         panic!("{e}");
     }

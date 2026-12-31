@@ -4,6 +4,7 @@
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::thcon,
+    isa::Instruction,
     tile::{L1Format, TileImage},
 };
 use tt_kernels::datapath::UNPACK;
@@ -45,30 +46,80 @@ fn reference(values: &[f32], image: TileImage) -> Vec<u8> {
     result
 }
 
+/// A tile of finite values over nine octaves, with each special value in a group of its own and all of them in one.
+fn values() -> Vec<f32> {
+    let mut values: Vec<_> = (0..1024)
+        .map(|i| {
+            ((i % 16) as f32 - 8.0 + if i % 3 == 0 { 65.0 / 1024.0 } else { 0.0 })
+                * 2.0f32.powi((i / 16 % 9) - 4)
+        })
+        .collect();
+    let specials = [
+        0, 0x80000000, 1, 0x80000001, 0x00010000, 0x80010000, 0x007fffff, 0x807fffff, 0x00800000,
+        0x80800000, 0x7f7fffff, 0xff7fffff, 0x7f800000, 0xff800000, 0x7fc12345, 0xffc12345,
+    ];
+    // Isolated groups expose each special's exponent; one mixed group
+    // also tests suppression of finite values by exponent-255 peers.
+    for (group, bits) in specials.into_iter().enumerate() {
+        values[group * 16..group * 16 + 16].fill(f32::from_bits(bits));
+    }
+    for (value, bits) in values[256..272].iter_mut().zip(specials) {
+        *value = f32::from_bits(bits);
+    }
+    values
+}
+
+/// Each finite value, decoded from the packed `bytes`, is as near as its format allows.
+fn within_the_compression_bound(values: &[f32], bytes: &[u8], image: TileImage) {
+    let format = image.format();
+    // BF16 truncation loses < |x|/128. BFP8 rounding/clamping loses
+    // at most one BFP8 quantum; the subsequent sub-byte truncation
+    // increases that to at most one quantum of the requested format.
+    // Src normalization adds < 2^-126 for a flushed subnormal. This
+    // is an absolute group bound, never a guessed relative tolerance.
+    for (i, &value) in values.iter().enumerate().filter(|(_, x)| x.is_finite()) {
+        let exp = bytes[image.exponent_byte_offset(i).unwrap()];
+        if exp == 255 {
+            continue;
+        } // Special-valued peers are modelled exactly above.
+        let at = image.datum_bit_offset(i);
+        let width = format.datum_bits();
+        let datum = bytes[at / 8] >> (at % 8) & ((1u16 << width) - 1) as u8;
+        let bits = match format {
+            L1Format::Bfp8 => tt_isa::tile::bfp8_to_bf16(datum, exp),
+            L1Format::Bfp4 => tt_isa::tile::bfp4_to_bf16(datum, exp),
+            L1Format::Bfp2 => tt_isa::tile::bfp2_to_bf16(datum, exp),
+            _ => unreachable!(),
+        };
+        let decoded = if bits & 0x7f80 == 0 {
+            0.0
+        } else {
+            f32::from_bits(u32::from(bits) << 16)
+        };
+        let quantum = 2.0f64.powi(i32::from(exp) - 127 - (width as i32 - 2));
+        let bound = f64::from(value).abs() / 128.0 + quantum + 2.0f64.powi(-126);
+        assert!(
+            (f64::from(decoded) - f64::from(value)).abs() <= bound,
+            "{format:?} datum {i}: compression bound {bound}"
+        );
+    }
+}
+
+/// The pack role's program for a tile, configured by `words`.
+fn pack_program(words: &ConfigWords) -> Vec<Instruction> {
+    let mut pack = vec![datapath::state_id()];
+    pack.extend(datapath::config_program(words));
+    pack.extend(datapath::pack_rows(64));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
+    pack
+}
+
 #[test]
 fn pack_block_formats() {
     harness::in_device(|dev| {
         let layout = kernel::plan_layout(1, kernel::Operands::Unary).unwrap();
         let input_image = TileImage::new(datapath::tile_descriptor(), L1Format::Fp32).unwrap();
-        let mut values: Vec<_> = (0..1024)
-            .map(|i| {
-                ((i % 16) as f32 - 8.0 + if i % 3 == 0 { 65.0 / 1024.0 } else { 0.0 })
-                    * 2.0f32.powi((i / 16 % 9) - 4)
-            })
-            .collect();
-        let specials = [
-            0, 0x80000000, 1, 0x80000001, 0x00010000, 0x80010000, 0x007fffff, 0x807fffff,
-            0x00800000, 0x80800000, 0x7f7fffff, 0xff7fffff, 0x7f800000, 0xff800000, 0x7fc12345,
-            0xffc12345,
-        ];
-        // Isolated groups expose each special's exponent; one mixed group
-        // also tests suppression of finite values by exponent-255 peers.
-        for (group, bits) in specials.into_iter().enumerate() {
-            values[group * 16..group * 16 + 16].fill(f32::from_bits(bits));
-        }
-        for (value, bits) in values[256..272].iter_mut().zip(specials) {
-            *value = f32::from_bits(bits);
-        }
+        let values = values();
         let mut input = vec![0u8; input_image.total_bytes()];
         for (i, v) in values.iter().enumerate() {
             let at = input_image.datum_bit_offset(i) / 8;
@@ -87,7 +138,6 @@ fn pack_block_formats() {
             up.extend(datapath::config_program(&words));
             up.extend(datapath::unpack_tile_to_dst(layout.a_at, 0));
             up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
-            let mut pack = vec![datapath::state_id()];
             let mut words = ConfigWords::new();
             datapath::pack_config(&mut words, layout.out_at + 16);
             words
@@ -105,9 +155,7 @@ fn pack_block_formats() {
                     (image.exponent_section_bytes() / 16) as u32,
                 )
                 .unwrap();
-            pack.extend(datapath::config_program(&words));
-            pack.extend(datapath::pack_rows(64));
-            pack.push(backend::wait_for_packer(Before::EVERYTHING));
+            let pack = pack_program(&words);
             let sentinel = vec![0xa5; image.total_bytes() + 64];
             let out = harness::run(
                 dev,
@@ -150,47 +198,14 @@ fn pack_block_formats() {
             {
                 assert_eq!(got, want, "{format:?} byte {at}");
             }
-            // BF16 truncation loses < |x|/128. BFP8 rounding/clamping loses
-            // at most one BFP8 quantum; the subsequent sub-byte truncation
-            // increases that to at most one quantum of the requested format.
-            // Src normalization adds < 2^-126 for a flushed subnormal. This
-            // is an absolute group bound, never a guessed relative tolerance.
-            for (i, &value) in values.iter().enumerate().filter(|(_, x)| x.is_finite()) {
-                let exp = bytes[image.exponent_byte_offset(i).unwrap()];
-                if exp == 255 {
-                    continue;
-                } // Special-valued peers are modelled exactly above.
-                let at = image.datum_bit_offset(i);
-                let width = format.datum_bits();
-                let datum = bytes[at / 8] >> (at % 8) & ((1u16 << width) - 1) as u8;
-                let bits = match format {
-                    L1Format::Bfp8 => tt_isa::tile::bfp8_to_bf16(datum, exp),
-                    L1Format::Bfp4 => tt_isa::tile::bfp4_to_bf16(datum, exp),
-                    L1Format::Bfp2 => tt_isa::tile::bfp2_to_bf16(datum, exp),
-                    _ => unreachable!(),
-                };
-                let decoded = if bits & 0x7f80 == 0 {
-                    0.0
-                } else {
-                    f32::from_bits(u32::from(bits) << 16)
-                };
-                let quantum = 2.0f64.powi(i32::from(exp) - 127 - (width as i32 - 2));
-                let bound = f64::from(value).abs() / 128.0 + quantum + 2.0f64.powi(-126);
-                assert!(
-                    (f64::from(decoded) - f64::from(value)).abs() <= bound,
-                    "{format:?} datum {i}: compression bound {bound}"
-                );
-            }
+            within_the_compression_bound(&values, bytes, image);
             // Execute a safe missing-exponent-section mutant. The physical
             // oracle must reject its displaced datum stream, not merely agree
             // with the same decoding code on both sides.
             words
                 .set(thcon::THCON_SEC0_REG1_Exp_section_size, 0)
                 .unwrap();
-            let mut mutant_pack = vec![datapath::state_id()];
-            mutant_pack.extend(datapath::config_program(&words));
-            mutant_pack.extend(datapath::pack_rows(64));
-            mutant_pack.push(backend::wait_for_packer(Before::EVERYTHING));
+            let mutant_pack = pack_program(&words);
             let mutant = harness::run(
                 dev,
                 &Run::roles(Roles {

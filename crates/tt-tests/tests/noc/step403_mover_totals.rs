@@ -330,6 +330,81 @@ fn a_wait_for_a_result_slot_names_whom_it_waits_for() {
     });
 }
 
+/// The row of `entries` run between two barriers, the only two of their list. `at` is the first one's number.
+fn between_barriers(
+    d: &mut Dev<'_>,
+    w: &Window,
+    b: &mut DataMover<Noc0>,
+    (at, what, entries): (&mut u32, &str, &[[u32; 8]]),
+    word: TraceWord,
+) -> Row {
+    let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+    d.write(w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+    let list = [&[barrier(*at)], entries, &[barrier(*at + 1)]].concat();
+    *at += 2;
+    run_with(d, w, b, &list, word);
+    let (mut rows, lost) = rows(d, w);
+    assert_eq!((rows.len(), lost), (2, 0), "{what}");
+    rows.remove(1)
+}
+
+/// From the release of the barrier before a row to its own arrival.
+fn busy(r: &Row) -> u32 {
+    r.arrived.wrapping_sub(r.released)
+}
+
+/// Cycles a move of a record: four whole tiles from GDDR, as they lie (its reads planned) and transposed (each through
+/// `exec`, then rearranged).
+fn records_cost(d: &mut Dev<'_>, w: &Window, b: &mut DataMover<Noc0>, at: &mut u32) {
+    let tensor = record::TensorRef {
+        n: 8,
+        channels: std::array::from_fn(|c| c as u8),
+        base: [(300 << 20) + 0x200_0000; 8],
+        first: 0,
+        ct: 4,
+        col_tiles: 0,
+        slot: 0,
+    }
+    .encode();
+    let read_run = |flags: record::ReadRunFlags, ct: u32| {
+        vec![
+            [record::READ_RUN, 0, 4, DST, flags.bits(), ct, 0, 0],
+            tensor[0],
+            tensor[1],
+        ]
+    };
+    let records: [(&str, u32, Vec<[u32; 8]>); 2] = [
+        (
+            "record: 4 tiles read as they lie (a move)",
+            4,
+            read_run(record::ReadRunFlags::empty(), 4),
+        ),
+        (
+            "record: 4 tiles read transposed (a move)",
+            4,
+            read_run(record::ReadRunFlags::TRANSPOSED, 1),
+        ),
+    ];
+    // The records, a move: their own time (meter on) and their whole cost (meter off).
+    for (name, moves, rec) in &records {
+        let mut cost = |flags: TraceFlags, at: &mut u32| -> f64 {
+            let word = TraceWord::default().with(flags);
+            let got = [25usize, 50].map(|n| {
+                let r = between_barriers(d, w, b, (at, name, &rec.repeat(n)), word);
+                match flags.contains(TraceFlags::ENTRIES) {
+                    false => busy(&r),
+                    true => r.sums[What::Records as usize],
+                }
+            });
+            (f64::from(got[1]) - f64::from(got[0])) / f64::from(25 * moves)
+        };
+        let own = cost(TraceFlags::TOTALS | TraceFlags::ENTRIES, at);
+        let whole = cost(TraceFlags::TOTALS, at);
+        assert!(own > 0.0 && whole > 0.0, "{name}");
+        eprintln!("{name}: {own:.1} | | | {whole:.1}");
+    }
+}
+
 /// Cycles an entry of each kind that a trace runs outside records, on an idle card.
 #[test]
 fn what_an_entry_costs_alone() {
@@ -364,39 +439,8 @@ fn what_an_entry_costs_alone() {
         };
         // Output batches already written out: nothing to wait for.
         let out = d.read32(&w, t, tt_isa::dataflow::OUTPUT + 4).unwrap() & 0xffff;
-        // A record of four whole tiles from GDDR, as they lie (its reads planned) and transposed (each
-        // through `exec`, then rearranged): a record's start and moves.
-        let tensor = record::TensorRef {
-            n: 8,
-            channels: std::array::from_fn(|c| c as u8),
-            base: [(300 << 20) + 0x200_0000; 8],
-            first: 0,
-            ct: 4,
-            col_tiles: 0,
-            slot: 0,
-        }
-        .encode();
-        let read_run = |flags: record::ReadRunFlags, ct: u32| {
-            vec![
-                [record::READ_RUN, 0, 4, DST, flags.bits(), ct, 0, 0],
-                tensor[0],
-                tensor[1],
-            ]
-        };
         // Each kind with the sum its own time goes to (`bt::of_entry`): a wait's is in none.
         type Entry<'a> = (&'a str, Option<What>, &'a dyn Fn(u32) -> [u32; 8]);
-        let records: [(&str, u32, Vec<[u32; 8]>); 2] = [
-            (
-                "record: 4 tiles read as they lie (a move)",
-                4,
-                read_run(record::ReadRunFlags::empty(), 4),
-            ),
-            (
-                "record: 4 tiles read transposed (a move)",
-                4,
-                read_run(record::ReadRunFlags::TRANSPOSED, 1),
-            ),
-        ];
         let kinds: [Entry<'_>; 11] = [
             ("copy 2 words", Some(What::Copies), &|_| copy(2)),
             ("copy 16 words", Some(What::Copies), &|_| copy(16)),
@@ -419,6 +463,7 @@ fn what_an_entry_costs_alone() {
             }),
         ];
         let mut at = 1;
+        let metered = TraceWord::default().with(TraceFlags::TOTALS | TraceFlags::ENTRIES);
         eprintln!(
             "cycles an entry: its own | in no sum | register, room, land, copy, credits, loops, \
              written | all of it, meter off | the same traced (OPS, on a card)"
@@ -426,70 +471,49 @@ fn what_an_entry_costs_alone() {
         for (name, into, entry) in kinds {
             let mut told = Vec::new();
             for n in [100u32, 200] {
-                d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
-                let mut list = vec![barrier(at)];
-                list.extend((0..n).map(entry));
-                list.push(barrier(at + 1));
-                at += 2;
-                run(d, &w, &mut b, &list, true);
-                let (rows, lost) = rows(d, &w);
-                assert_eq!((rows.len(), lost), (2, 0), "{name}");
-                let r = &rows[1];
+                let entries: Vec<_> = (0..n).map(entry).collect();
+                let r = between_barriers(d, &w, &mut b, (&mut at, name, &entries), metered);
                 let parts: u32 = r.sums[..bt::CYCLES].iter().sum();
-                let busy = r.arrived.wrapping_sub(r.released);
+                let busy = busy(&r);
                 assert!(parts <= busy, "{name}: {parts} of {busy}");
                 told.push((busy - parts, r.sums));
             }
             let each = |a: u32, b: u32| (f64::from(b) - f64::from(a)) / 100.0;
             // And without the per-entry meter (the sums alone, as a plain profile keeps them): the
             // entry's whole cost, from one barrier's release to the next one's arrival.
-            let mut busy = Vec::new();
-            for n in [100u32, 200] {
-                d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
-                let mut list = vec![barrier(at)];
-                list.extend((0..n).map(entry));
-                list.push(barrier(at + 1));
-                at += 2;
-                run_with(
+            let sums = TraceWord::default().with(TraceFlags::TOTALS);
+            let bare = [100u32, 200].map(|n| {
+                let entries: Vec<_> = (0..n).map(entry).collect();
+                busy(&between_barriers(
                     d,
                     &w,
                     &mut b,
-                    &list,
-                    TraceWord::default().with(TraceFlags::TOTALS),
-                );
-                let (rows, lost) = read_rows(d, &w);
-                assert_eq!((rows.len(), lost), (2, 0), "{name}");
-                busy.push(rows[1].arrived.wrapping_sub(rows[1].released));
-            }
-            let whole = each(busy[0], busy[1]);
+                    (&mut at, name, &entries),
+                    sums,
+                ))
+            });
+            let whole = each(bare[0], bare[1]);
             // On a card, the same in a traced list (`trace_mode::OPS`, the profile mode's default
             // detail, no window): what deciding whether to stamp each entry costs a profiled run,
             // beyond its stamps (an entry of these kinds has none in `OPS`; the barriers do).
             #[cfg(feature = "silicon")]
             let traced = {
                 use tt_isa::mailbox::{TRACE_BUFFER, TRACE_BUFFER_BYTES};
-                let mut busy = Vec::new();
-                for n in [100u32, 200] {
-                    d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
+                let ops = TraceWord::new(dm::trace_mode::OPS).with(TraceFlags::TOTALS);
+                let traced = [100u32, 200].map(|n| {
                     d.configure_trace(&w, t, TRACE_BUFFER, TRACE_BUFFER_BYTES)
                         .unwrap();
                     d.write32(&w, t, Mover::B.at(dm::TRACE_WINDOW), 0).unwrap();
-                    let mut list = vec![barrier(at)];
-                    list.extend((0..n).map(entry));
-                    list.push(barrier(at + 1));
-                    at += 2;
-                    run_with(
+                    let entries: Vec<_> = (0..n).map(entry).collect();
+                    busy(&between_barriers(
                         d,
                         &w,
                         &mut b,
-                        &list,
-                        TraceWord::new(dm::trace_mode::OPS).with(TraceFlags::TOTALS),
-                    );
-                    let (rows, lost) = read_rows(d, &w);
-                    assert_eq!((rows.len(), lost), (2, 0), "{name}, traced");
-                    busy.push(rows[1].arrived.wrapping_sub(rows[1].released));
-                }
-                format!(" | {:.1} traced", each(busy[0], busy[1]))
+                        (&mut at, name, &entries),
+                        ops,
+                    ))
+                });
+                format!(" | {:.1} traced", each(traced[0], traced[1]))
             };
             #[cfg(not(feature = "silicon"))]
             let traced = "";
@@ -515,34 +539,7 @@ fn what_an_entry_costs_alone() {
             // What B does between entries to add up their time.
             assert!(rest > 0.0, "{name}: {told:?}");
         }
-        // The records, a move: their own time (meter on) and their whole cost (meter off).
-        for (name, moves, rec) in &records {
-            let mut cost = |flags: TraceFlags, at: &mut u32| -> f64 {
-                let mut got = Vec::new();
-                for n in [25u32, 50] {
-                    d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
-                    let mut list = vec![barrier(*at)];
-                    for _ in 0..n {
-                        list.extend(rec.iter().copied());
-                    }
-                    list.push(barrier(*at + 1));
-                    *at += 2;
-                    run_with(d, &w, &mut b, &list, TraceWord::default().with(flags));
-                    let (rows, lost) = read_rows(d, &w);
-                    assert_eq!((rows.len(), lost), (2, 0), "{name}");
-                    let r = &rows[1];
-                    got.push(match flags.contains(TraceFlags::ENTRIES) {
-                        false => r.arrived.wrapping_sub(r.released),
-                        true => r.sums[What::Records as usize],
-                    });
-                }
-                (f64::from(got[1]) - f64::from(got[0])) / f64::from(25 * moves)
-            };
-            let own = cost(TraceFlags::TOTALS | TraceFlags::ENTRIES, &mut at);
-            let whole = cost(TraceFlags::TOTALS, &mut at);
-            assert!(own > 0.0 && whole > 0.0, "{name}");
-            eprintln!("{name}: {own:.1} | | | {whole:.1}");
-        }
+        records_cost(d, &w, &mut b, &mut at);
         b.stop(d, &w).unwrap();
     });
 }

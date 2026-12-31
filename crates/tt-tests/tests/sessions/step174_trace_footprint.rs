@@ -12,6 +12,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_kernels::trace::{TraceId, UnitFootprint};
 use tt_tests::backend::with_tiles;
 use tt_tests::harness::BUDGET;
 
@@ -73,6 +74,107 @@ fn forward<T: tt_device::Transport>(
 /// MNIST's layer: batch, input, hidden, output.
 const MNIST: (usize, usize, usize, usize) = (64, 784, 128, 10);
 
+/// What the ops of `trace` count, with its stream's own padding and its closing wait, is every entry of each unit.
+fn counts_are_every_entry<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    trace: TraceId,
+    units: &[UnitFootprint],
+) {
+    let mut counted = vec![0u64; units.len()];
+    for (u, b) in s
+        .trace_ops(trace)
+        .unwrap()
+        .iter()
+        .flat_map(|o| &o.unit_bytes)
+    {
+        counted[usize::from(*u)] += b.listed;
+    }
+    for (u, (fp, counted)) in units.iter().zip(counted).enumerate() {
+        let in_no_op = u64::from(fp.top_level_padding + fp.closing_entries);
+        assert!(counted > 0, "unit {u}: nothing counted");
+        assert_eq!(
+            u64::from(fp.stream.entries),
+            counted + in_no_op,
+            "unit {u}: {fp:?}"
+        );
+    }
+}
+
+/// Unit `u`'s stream, sections and programs take what their entries and bytes come to, and no more than the rounding
+/// to slots adds.
+fn fits_its_sections(u: usize, fp: &UnitFootprint, sec: &[u32]) {
+    let stored: u32 = sec.iter().sum();
+    // The stream's entries are its own and every section's, padding included.
+    assert_eq!(
+        fp.stream.entries,
+        fp.top_level_entries + stored,
+        "unit {u}: {fp:?} against sections {sec:?}"
+    );
+    // One PAIR_CALL names one reader and one writer section.
+    assert_eq!(
+        fp.stream.heads.get(&op::PAIR_CALL).copied().unwrap_or(0) as usize * 2,
+        sec.len(),
+        "unit {u}"
+    );
+    assert!(
+        fp.gddr_bytes >= u64::from(fp.stream.entries) * 32,
+        "unit {u}"
+    );
+    // The stream and its sections share one region: their entries, each part from a 64-byte
+    // boundary, rounded up to whole slots once (not a slot a section).
+    let parts = sec.len() as u64 + 1;
+    let packed = u64::from(fp.stream.entries) * 32 + 64 * parts;
+    assert!(
+        fp.gddr_bytes <= packed.next_multiple_of(tt_isa::dm::TILE_SLOT),
+        "unit {u}: {} GDDR bytes for {} entries in {} sections",
+        fp.gddr_bytes,
+        fp.stream.entries,
+        sec.len()
+    );
+    assert!(fp.top_level_entries <= fp.stream.entries, "unit {u}");
+    assert!(fp.program_bytes <= fp.cache_held_bytes, "unit {u}: {fp:?}");
+    assert!(fp.cache_held_bytes <= fp.cache_bytes, "unit {u}: {fp:?}");
+    assert!(fp.programs > 0 && fp.program_bytes > 0, "unit {u}");
+    // A replay's movers restore its programs from a copy of each in GDDR, each from a 64-byte
+    // boundary plus its address's residue, rounded up to whole slots once.
+    let most = fp.program_bytes + 128 * u64::from(fp.programs);
+    assert!(
+        fp.program_store_bytes >= fp.program_bytes
+            && fp.program_store_bytes <= most.next_multiple_of(tt_isa::dm::TILE_SLOT),
+        "unit {u}: {} GDDR bytes for {} program bytes in {} programs",
+        fp.program_store_bytes,
+        fp.program_bytes,
+        fp.programs
+    );
+}
+
+fn print_units(what: &str, units: &[UnitFootprint]) {
+    // Per-unit lines, then the mix of unit 0 (the units differ only in their share of tiles).
+    for (u, fp) in units.iter().enumerate().take(2) {
+        println!(
+            "MEASURE trace {what}, unit {u}: {} entries ({} top level, {} padding = {:.1}%), \
+             {} B of entries in {} KiB of GDDR, {} programs {} KiB held of {} KiB ({:.1}%)",
+            fp.stream.entries,
+            fp.top_level_entries,
+            fp.stream.padding,
+            100.0 * f64::from(fp.stream.padding) / f64::from(fp.stream.entries),
+            u64::from(fp.stream.entries) * 32,
+            fp.gddr_bytes / 1024,
+            fp.programs,
+            fp.program_bytes / 1024,
+            fp.cache_bytes / 1024,
+            100.0 * fp.program_bytes as f64 / fp.cache_bytes as f64,
+        );
+    }
+    let mix: Vec<String> = units[0]
+        .stream
+        .heads
+        .iter()
+        .map(|(&w, n)| format!("{} {n}", name(w)))
+        .collect();
+    println!("MEASURE trace {what}, unit 0 records: {}", mix.join(", "));
+}
+
 /// One capture of `passes` forward passes of the shapes in `shapes` (each pass uses the next,
 /// cycling): its footprint per unit.
 fn footprint_of_passes<T: tt_device::Transport>(
@@ -80,7 +182,7 @@ fn footprint_of_passes<T: tt_device::Transport>(
     passes: usize,
     tiles: usize,
     shapes: &[(usize, usize, usize, usize)],
-) -> Vec<tt_kernels::trace::UnitFootprint> {
+) -> Vec<UnitFootprint> {
     let inputs: Vec<_> = shapes
         .iter()
         .map(|&(batch, input, hidden, out)| {
@@ -111,102 +213,16 @@ fn footprint_of_passes<T: tt_device::Transport>(
     s.set_count_trace_bytes(false);
     let sections = s.trace_sections(trace).unwrap();
     assert_eq!(units.len(), sections.len());
-    // What the ops count, with the stream's own padding and its closing wait, is every entry.
-    let mut counted = vec![0u64; units.len()];
-    for (u, b) in s
-        .trace_ops(trace)
-        .unwrap()
-        .iter()
-        .flat_map(|o| &o.unit_bytes)
-    {
-        counted[usize::from(*u)] += b.listed;
-    }
-    for (u, (fp, counted)) in units.iter().zip(counted).enumerate() {
-        let in_no_op = u64::from(fp.top_level_padding + fp.closing_entries);
-        assert!(counted > 0, "unit {u}: nothing counted");
-        assert_eq!(
-            u64::from(fp.stream.entries),
-            counted + in_no_op,
-            "unit {u}: {fp:?}"
-        );
-    }
+    counts_are_every_entry(s, trace, &units);
     for (u, (fp, sec)) in units.iter().zip(&sections).enumerate() {
-        let stored: u32 = sec.iter().sum();
-        // The stream's entries are its own and every section's, padding included.
-        assert_eq!(
-            fp.stream.entries,
-            fp.top_level_entries + stored,
-            "unit {u}: {fp:?} against sections {sec:?}"
-        );
-        // One PAIR_CALL names one reader and one writer section.
-        assert_eq!(
-            fp.stream.heads.get(&op::PAIR_CALL).copied().unwrap_or(0) as usize * 2,
-            sec.len(),
-            "unit {u}"
-        );
-        assert!(
-            fp.gddr_bytes >= u64::from(fp.stream.entries) * 32,
-            "unit {u}"
-        );
-        // The stream and its sections share one region: their entries, each part from a 64-byte
-        // boundary, rounded up to whole slots once (not a slot a section).
-        let parts = sec.len() as u64 + 1;
-        let packed = u64::from(fp.stream.entries) * 32 + 64 * parts;
-        assert!(
-            fp.gddr_bytes <= packed.next_multiple_of(tt_isa::dm::TILE_SLOT),
-            "unit {u}: {} GDDR bytes for {} entries in {} sections",
-            fp.gddr_bytes,
-            fp.stream.entries,
-            sec.len()
-        );
-        assert!(fp.top_level_entries <= fp.stream.entries, "unit {u}");
-        assert!(fp.program_bytes <= fp.cache_held_bytes, "unit {u}: {fp:?}");
-        assert!(fp.cache_held_bytes <= fp.cache_bytes, "unit {u}: {fp:?}");
-        assert!(fp.programs > 0 && fp.program_bytes > 0, "unit {u}");
-        // A replay's movers restore its programs from a copy of each in GDDR, each from a 64-byte
-        // boundary plus its address's residue, rounded up to whole slots once.
-        let most = fp.program_bytes + 128 * u64::from(fp.programs);
-        assert!(
-            fp.program_store_bytes >= fp.program_bytes
-                && fp.program_store_bytes <= most.next_multiple_of(tt_isa::dm::TILE_SLOT),
-            "unit {u}: {} GDDR bytes for {} program bytes in {} programs",
-            fp.program_store_bytes,
-            fp.program_bytes,
-            fp.programs
-        );
+        fits_its_sections(u, fp, sec);
     }
     let what = if shapes.len() > 1 {
         "layer-forward (mixed shapes)"
     } else {
         "layer-forward"
     };
-    // Per-unit lines, then the mix of unit 0 (the units differ only in their share of tiles).
-    for (u, fp) in units.iter().enumerate().take(2) {
-        println!(
-            "MEASURE trace {what} x{passes} on {tiles} tiles, unit {u}: {} entries ({} top level, {} padding = {:.1}%), \
-             {} B of entries in {} KiB of GDDR, {} programs {} KiB held of {} KiB ({:.1}%)",
-            fp.stream.entries,
-            fp.top_level_entries,
-            fp.stream.padding,
-            100.0 * f64::from(fp.stream.padding) / f64::from(fp.stream.entries),
-            u64::from(fp.stream.entries) * 32,
-            fp.gddr_bytes / 1024,
-            fp.programs,
-            fp.program_bytes / 1024,
-            fp.cache_bytes / 1024,
-            100.0 * fp.program_bytes as f64 / fp.cache_bytes as f64,
-        );
-    }
-    let mix: Vec<String> = units[0]
-        .stream
-        .heads
-        .iter()
-        .map(|(&w, n)| format!("{} {n}", name(w)))
-        .collect();
-    println!(
-        "MEASURE trace {what} x{passes} on {tiles} tiles, unit 0 records: {}",
-        mix.join(", ")
-    );
+    print_units(&format!("{what} x{passes} on {tiles} tiles"), &units);
     s.release_trace(trace).unwrap();
     for y in ys {
         s.free(y).unwrap();

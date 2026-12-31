@@ -195,6 +195,92 @@ fn bytes(s: &mut Sess<'_>, o: &Operands, f: Fidelity, form: Form, pages: usize) 
     units[0]
 }
 
+/// The operands of both routed products in both formats, each arm's read form checked against the exact product.
+fn checked_operands(s: &mut Sess<'_>) -> Vec<Operands> {
+    let mut operands = Vec::new();
+    for mode in [Routed::Columns, Routed::Rows] {
+        let shape = Shape {
+            mode,
+            experts: 1,
+            block: FF / 32,
+            other: HIDDEN,
+        };
+        // Small integers: exact in BFP8 and BF16, at every fidelity and in every partial sum.
+        let whole = |seed, n| -> Vec<f32> {
+            unit_floats(seed, n)
+                .iter()
+                .map(|x| (2.0 * x).round())
+                .collect()
+        };
+        let k = shape.a_cols();
+        let [br, bc] = shape.b_dims();
+        let (av, bv) = (whole(41, PAGES * 32 * k), whole(43, br * bc));
+        // Odd integers of eight significant bits, +-129 to +-255: BF16 holds them, and HiFi2's
+        // phases take seven, so it multiplies the even integer below each (towards zero).
+        let wide: Vec<f32> = unit_floats(47, 32 * k)
+            .iter()
+            .map(|x| (129.0 + 2.0 * (63.0 * x.abs()).round()).copysign(*x))
+            .collect();
+        let cut: Vec<f32> = wide.iter().map(|x| x - x.signum()).collect();
+        for format in [TileFormat::FP32, TileFormat::BF16] {
+            let o = Operands {
+                shape,
+                format,
+                one: activation(s, format, &av[..32 * k], k),
+                all: activation(s, format, &av, k),
+                b: weight(s, &bv, [br, bc]),
+            };
+            let aw = activation(s, format, &wide, k);
+            for (_, f, phases) in ARMS.into_iter().filter(|a| a.0 == format) {
+                let mut read = |a: &DramTensor| {
+                    let pages = a.rows / 32;
+                    let pid = s.upload_bits(&vec![0; pages], pages, 1, Elem::I32).unwrap();
+                    let c = product(s, (shape, a, &o.b), &pid, f, Form::Read);
+                    let got = s.download(&c).unwrap();
+                    s.free(c).unwrap();
+                    s.free(pid).unwrap();
+                    got
+                };
+                let what = format!("{mode:?}, {} A, {f:?}", name(format));
+                assert!(is_exactly(&read(&o.all), shape, &av, &bv), "{what}: exact");
+                let got = read(&aw);
+                let (taken, not) = match phases {
+                    4 => (&wide, &cut),
+                    _ => (&cut, &wide),
+                };
+                assert!(
+                    is_exactly(&got, shape, taken, &bv),
+                    "{what}: its phases' bits"
+                );
+                assert!(!is_exactly(&got, shape, not, &bv), "{what}: no other's");
+                println!("MEASURE page {what}: the product checked exactly");
+            }
+            s.free(aw).unwrap();
+            operands.push(o);
+        }
+    }
+    operands
+}
+
+/// The arms' compute, ms a page, against [`LINE_MS`]. Off the card the times mean nothing, so nothing is concluded from
+/// them.
+fn print_line(computes: &[(String, f64)]) {
+    if cfg!(feature = "silicon") {
+        let against: Vec<String> = computes
+            .iter()
+            .map(|(arm, ms)| {
+                let binds = if *ms < LINE_MS { "traffic" } else { "compute" };
+                format!("{arm} {ms:.3} ({binds})")
+            })
+            .collect();
+        println!(
+            "MEASURE page line: compute ms a page against {LINE_MS}, and what binds 2,048-row \
+                 chunks: {}",
+            against.join(", ")
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -203,69 +289,7 @@ fn bytes(s: &mut Sess<'_>, o: &Operands, f: Fidelity, form: Form, pages: usize) 
 fn a_page_computes_for() {
     with_session(TileChoice::Count(1), |s| {
         s.set_batching(true).unwrap();
-        let mut operands = Vec::new();
-        for mode in [Routed::Columns, Routed::Rows] {
-            let shape = Shape {
-                mode,
-                experts: 1,
-                block: FF / 32,
-                other: HIDDEN,
-            };
-            // Small integers: exact in BFP8 and BF16, at every fidelity and in every partial sum.
-            let whole = |seed, n| -> Vec<f32> {
-                unit_floats(seed, n)
-                    .iter()
-                    .map(|x| (2.0 * x).round())
-                    .collect()
-            };
-            let k = shape.a_cols();
-            let [br, bc] = shape.b_dims();
-            let (av, bv) = (whole(41, PAGES * 32 * k), whole(43, br * bc));
-            // Odd integers of eight significant bits, +-129 to +-255: BF16 holds them, and HiFi2's
-            // phases take seven, so it multiplies the even integer below each (towards zero).
-            let wide: Vec<f32> = unit_floats(47, 32 * k)
-                .iter()
-                .map(|x| (129.0 + 2.0 * (63.0 * x.abs()).round()).copysign(*x))
-                .collect();
-            let cut: Vec<f32> = wide.iter().map(|x| x - x.signum()).collect();
-            for format in [TileFormat::FP32, TileFormat::BF16] {
-                let o = Operands {
-                    shape,
-                    format,
-                    one: activation(s, format, &av[..32 * k], k),
-                    all: activation(s, format, &av, k),
-                    b: weight(s, &bv, [br, bc]),
-                };
-                let aw = activation(s, format, &wide, k);
-                for (_, f, phases) in ARMS.into_iter().filter(|a| a.0 == format) {
-                    let mut read = |a: &DramTensor| {
-                        let pages = a.rows / 32;
-                        let pid = s.upload_bits(&vec![0; pages], pages, 1, Elem::I32).unwrap();
-                        let c = product(s, (shape, a, &o.b), &pid, f, Form::Read);
-                        let got = s.download(&c).unwrap();
-                        s.free(c).unwrap();
-                        s.free(pid).unwrap();
-                        got
-                    };
-                    let what = format!("{mode:?}, {} A, {f:?}", name(format));
-                    assert!(is_exactly(&read(&o.all), shape, &av, &bv), "{what}: exact");
-                    let got = read(&aw);
-                    let (taken, not) = match phases {
-                        4 => (&wide, &cut),
-                        _ => (&cut, &wide),
-                    };
-                    assert!(
-                        is_exactly(&got, shape, taken, &bv),
-                        "{what}: its phases' bits"
-                    );
-                    assert!(!is_exactly(&got, shape, not, &bv), "{what}: no other's");
-                    println!("MEASURE page {what}: the product checked exactly");
-                }
-                s.free(aw).unwrap();
-                operands.push(o);
-            }
-        }
-
+        let operands = checked_operands(s);
         let more = (PAGES - 1) as u64;
         // The ids' tile.
         let tile = TileFormat::FP32.slot_bytes();
@@ -337,21 +361,7 @@ fn a_page_computes_for() {
             assert!(read > compute, "{arm}: the reads cost something");
             computes.push((arm, compute));
         }
-        // Off the card the times mean nothing, so nothing is concluded from them.
-        if cfg!(feature = "silicon") {
-            let against: Vec<String> = computes
-                .iter()
-                .map(|(arm, ms)| {
-                    let binds = if *ms < LINE_MS { "traffic" } else { "compute" };
-                    format!("{arm} {ms:.3} ({binds})")
-                })
-                .collect();
-            println!(
-                "MEASURE page line: compute ms a page against {LINE_MS}, and what binds 2,048-row \
-                 chunks: {}",
-                against.join(", ")
-            );
-        }
+        print_line(&computes);
         for o in operands {
             for t in [o.one, o.all, o.b] {
                 s.free(t).unwrap();

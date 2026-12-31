@@ -6,6 +6,8 @@
 //!   uploads them; reshapes that keep the stored matrix, whole-tile-row
 //!   slices and transposes are views; the logic ops run there.
 
+use burn::backend::Autodiff;
+use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend};
@@ -51,6 +53,46 @@ fn resident<T>(what: &str, f: impl FnOnce() -> T) -> T {
         "{what}: {during:?}"
     );
     out
+}
+
+/// The values of a tensor that must be on the card.
+fn vals(t: Tensor<TtBackend, 2>, what: &str) -> Vec<f32> {
+    let there = on_device(&t.clone().into_primitive().tensor());
+    assert!(there, "{what}: not on the device");
+    t.into_data().to_vec::<f32>().unwrap()
+}
+
+fn host(t: Tensor<Flex, 2>) -> Vec<f32> {
+    t.into_data().to_vec::<f32>().unwrap()
+}
+
+/// What a gradient is weighted by: finite, within `[-3, 3]`.
+fn weights(seed: u64, n: usize) -> Vec<f32> {
+    let of = |g: &f32| match g.is_finite() {
+        true => g.clamp(-3.0, 3.0),
+        false => 1.0,
+    };
+    floats(seed, n).iter().map(of).collect()
+}
+
+/// `d/dx sum(f(x) g)`, through Burn's own backward. Only the values are held, not where the sum is made.
+fn grad<B: Backend>(
+    f: impl FnOnce(Tensor<Autodiff<B>, 2>) -> Tensor<Autodiff<B>, 2>,
+    x: &Tensor<B, 2>,
+    g: &Tensor<B, 2>,
+) -> Vec<f32> {
+    let x = Tensor::<Autodiff<B>, 2>::from_inner(x.clone()).require_grad();
+    let y = f(x.clone()) * Tensor::from_inner(g.clone());
+    let grads = y.sum().backward();
+    x.grad(&grads).unwrap().into_data().to_vec().unwrap()
+}
+
+/// `d/dy` and `d/dx` of `sum(atan2(y, x))`.
+fn atan2_grads<B: Backend>(y: &Tensor<B, 2>, x: &Tensor<B, 2>) -> [Vec<f32>; 2] {
+    let leaf = |t: &Tensor<B, 2>| Tensor::<Autodiff<B>, 2>::from_inner(t.clone()).require_grad();
+    let (y, x) = (leaf(y), leaf(x));
+    let grads = y.clone().atan2(x.clone()).sum().backward();
+    [y, x].map(|t| t.grad(&grads).unwrap().into_data().to_vec().unwrap())
 }
 
 #[test]
@@ -386,14 +428,6 @@ fn algebraic_ops_stay_on_the_card_within_their_bounds() {
             .to_device(&d);
         let fi =
             Tensor::<Flex, 2, Int>::from_data(TensorData::new(iv.clone(), [r, c]), &FlexDevice);
-        let vals = |t: Tensor<TtBackend, 2>, what: &str| {
-            assert!(
-                on_device(&t.clone().into_primitive().tensor()),
-                "{what}: not on the device"
-            );
-            t.into_data().to_vec::<f32>().unwrap()
-        };
-        let host = |t: Tensor<Flex, 2>| t.into_data().to_vec::<f32>().unwrap();
         let g = vals(resident("sqrt", || x.clone().sqrt()), "sqrt");
         within(&g, &host(fx.clone().sqrt()), |_| 1.2e-7, "sqrt");
         let g = vals(resident("log1p", || x.clone().log1p()), "log1p");
@@ -486,6 +520,47 @@ fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
     );
 }
 
+/// `sigmoid_backward` of the same `s` is Flex's to the bit: the same order of roundings.
+fn sigmoid_backward_is_flex_s(sv: &[f32], gv: &[f32], [r, c]: [usize; 2], d: &burn_tt::TtDevice) {
+    use burn::tensor::backend::ops::ActivationOps;
+    use burn::tensor::TensorPrimitive;
+    let on_tt = |p| Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(p));
+    let on_flex = |p| Tensor::<Flex, 2>::from_primitive(TensorPrimitive::Float(p));
+    let host_of =
+        |v: &[f32]| Tensor::<Flex, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice);
+    let on_card = |v: &[f32]| {
+        Tensor::<TtBackend, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), d).to_device(d)
+    };
+    let (s, g) = (on_card(sv), on_card(gv));
+    let got = vals(
+        resident("sigmoid_backward", || {
+            on_tt(<TtBackend as ActivationOps<TtBackend>>::sigmoid_backward(
+                s.clone().into_primitive().tensor(),
+                g.clone().into_primitive().tensor(),
+            ))
+        }),
+        "sigmoid_backward",
+    );
+    let want = host(on_flex(<Flex as ActivationOps<Flex>>::sigmoid_backward(
+        host_of(sv).into_primitive().tensor(),
+        host_of(gv).into_primitive().tensor(),
+    )));
+    for i in 0..r * c {
+        // A denormal (result or Flex's own `s`) flushes to a zero.
+        let tiny = |v: f32| v != 0.0 && v.abs() < f32::MIN_POSITIVE;
+        assert!(
+            got[i].to_bits() == want[i].to_bits()
+                || (got[i].is_nan() && want[i].is_nan())
+                || ((tiny(want[i]) || tiny(sv[i])) && got[i] == 0.0),
+            "sigmoid_backward({:e}, {}): {:e} vs Flex {:e}",
+            sv[i],
+            gv[i],
+            got[i],
+            want[i]
+        );
+    }
+}
+
 /// S4's exponential family (10.2e) through Burn, on resident tensors big
 /// enough to run approximations on the device: `tanh`, `erf`, `sigmoid`,
 /// `silu` (Burn's `x * sigmoid(x)`), `gelu`, and the backwards
@@ -496,7 +571,6 @@ fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
 /// `g`.
 #[test]
 fn exp_family_activations_stay_on_the_card_within_their_bounds() {
-    use burn::backend::Autodiff;
     use burn::tensor::activation;
     use burn::tensor::backend::ops::ActivationOps;
     use burn::tensor::TensorPrimitive;
@@ -508,16 +582,7 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
         let [r, c] = [64, 128];
         // `floats`' range widened to both tails.
         let xv: Vec<f32> = floats(7, r * c).iter().map(|x| x * 4.0).collect();
-        let gv: Vec<f32> = floats(8, r * c)
-            .iter()
-            .map(|g| {
-                if g.is_finite() {
-                    g.clamp(-3.0, 3.0)
-                } else {
-                    1.0
-                }
-            })
-            .collect();
+        let gv = weights(8, r * c);
         let tt = |v: &[f32]| {
             Tensor::<TtBackend, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &d).to_device(&d)
         };
@@ -525,14 +590,6 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
             Tensor::<Flex, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
         };
         let (x, g, fx, fg) = (tt(&xv), tt(&gv), fl(&xv), fl(&gv));
-        let vals = |t: Tensor<TtBackend, 2>, what: &str| {
-            assert!(
-                on_device(&t.clone().into_primitive().tensor()),
-                "{what}: not on the device"
-            );
-            t.into_data().to_vec::<f32>().unwrap()
-        };
-        let host = |t: Tensor<Flex, 2>| t.into_data().to_vec::<f32>().unwrap();
         let check = |got: &[f32], want: &[f32], rel: f64, abs: &dyn Fn(usize) -> f64, what| {
             for i in 0..r * c {
                 close(
@@ -598,65 +655,13 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
         let gb_abs =
             |i: usize| gelu_backward_bound(xv[i], gv[i]) + f64::from(gv[i]).abs() * 2.0 * u;
         check(&got, &want_gb, 0.0, &gb_abs, "gelu_backward");
-        // Exact: the same `s`, Flex's order of roundings.
         let sv = host(activation::sigmoid(fx.clone()));
-        let s = tt(&sv);
-        let got = vals(
-            resident("sigmoid_backward", || {
-                float(<TtBackend as ActivationOps<TtBackend>>::sigmoid_backward(
-                    prim(&s),
-                    prim(&g),
-                ))
-            }),
-            "sigmoid_backward",
-        );
-        let want = host(ffloat(<Flex as ActivationOps<Flex>>::sigmoid_backward(
-            fprim(&fl(&sv)),
-            fprim(&fg),
-        )));
-        for i in 0..r * c {
-            // A denormal (result or Flex's own `s`) flushes to a zero.
-            let tiny = |v: f32| v != 0.0 && v.abs() < f32::MIN_POSITIVE;
-            assert!(
-                got[i].to_bits() == want[i].to_bits()
-                    || (got[i].is_nan() && want[i].is_nan())
-                    || ((tiny(want[i]) || tiny(sv[i])) && got[i] == 0.0),
-                "sigmoid_backward({:e}, {}): {:e} vs Flex {:e}",
-                sv[i],
-                gv[i],
-                got[i],
-                want[i]
-            );
-        }
+        sigmoid_backward_is_flex_s(&sv, &gv, [r, c], &d);
 
         // Autodiff: `d/dx sum(f(x) g) = f'(x) g`, through Burn's own backward.
-        type Ad = Autodiff<TtBackend>;
-        type Fd = Autodiff<Flex>;
-        let grad = |gelu: bool| {
-            let xa = Tensor::<Ad, 2>::from_inner(x.clone()).require_grad();
-            let y = if gelu {
-                activation::gelu(xa.clone())
-            } else {
-                activation::sigmoid(xa.clone())
-            };
-            let gs = (y * Tensor::<Ad, 2>::from_inner(g.clone()))
-                .sum()
-                .backward();
-            xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap()
-        };
-        let fgrad = |gelu: bool| {
-            let xa = Tensor::<Fd, 2>::from_inner(fx.clone()).require_grad();
-            let y = if gelu {
-                activation::gelu(xa.clone())
-            } else {
-                activation::sigmoid(xa.clone())
-            };
-            let gs = (y * Tensor::<Fd, 2>::from_inner(fg.clone()))
-                .sum()
-                .backward();
-            xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap()
-        };
-        check(&grad(true), &fgrad(true), 0.0, &gb_abs, "autodiff gelu");
+        let got = grad::<TtBackend>(activation::gelu, &x, &g);
+        let want = grad::<Flex>(activation::gelu, &fx, &fg);
+        check(&got, &want, 0.0, &gb_abs, "autodiff gelu");
         // `g s (1 - s)` with the device's `s`: its error `s SIGMOID_BOUND`
         // moves `s (1 - s)` by at most that (`|1 - 2s| <= 1`), on top of both
         // sides' three roundings.
@@ -664,13 +669,9 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
             let s = f64::from(sv[i]);
             f64::from(gv[i]).abs() * s * SIGMOID_BOUND * 1.01
         };
-        check(
-            &grad(false),
-            &fgrad(false),
-            6.0 * u,
-            &sig_abs,
-            "autodiff sigmoid",
-        );
+        let got = grad::<TtBackend>(activation::sigmoid, &x, &g);
+        let want = grad::<Flex>(activation::sigmoid, &fx, &fg);
+        check(&got, &want, 6.0 * u, &sig_abs, "autodiff sigmoid");
     });
 }
 
@@ -693,7 +694,6 @@ fn flex_atanh_error(x: f32) -> f64 {
 /// (`sinh`'s is `g cosh x`).
 #[test]
 fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
-    use burn::backend::Autodiff;
     use burn::tensor::activation;
     use tt_kernels::sfpu::ops::{
         ACOSH_BOUND, ASINH_BOUND, ATANH_BOUND, COSH_BOUND, LOG_SIGMOID_BOUND, SIGMOID_BOUND,
@@ -704,16 +704,7 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
         let [r, c] = [64, 128];
         // `floats`' range widened to both tails, and past `sinh`'s overflow.
         let xv: Vec<f32> = floats(9, r * c).iter().map(|x| x * 23.0).collect();
-        let gv: Vec<f32> = floats(10, r * c)
-            .iter()
-            .map(|g| {
-                if g.is_finite() {
-                    g.clamp(-3.0, 3.0)
-                } else {
-                    1.0
-                }
-            })
-            .collect();
+        let gv = weights(10, r * c);
         let tt = |v: &[f32]| {
             Tensor::<TtBackend, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &d).to_device(&d)
         };
@@ -721,14 +712,6 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
             Tensor::<Flex, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
         };
         let (x, g, fx, fg) = (tt(&xv), tt(&gv), fl(&xv), fl(&gv));
-        let vals = |t: Tensor<TtBackend, 2>, what: &str| {
-            assert!(
-                on_device(&t.clone().into_primitive().tensor()),
-                "{what}: not on the device"
-            );
-            t.into_data().to_vec::<f32>().unwrap()
-        };
-        let host = |t: Tensor<Flex, 2>| t.into_data().to_vec::<f32>().unwrap();
         let check = |got: &[f32], want: &[f32], rel: f64, what| {
             for i in 0..r * c {
                 close(got[i], want[i], rel, 0.0, &format!("{what}({:e})", xv[i]));
@@ -768,18 +751,8 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
 
         // Autodiff: `d/dx sum(sinh(x) g) = g cosh x`, the product one rounding
         // on each side.
-        type Ad = Autodiff<TtBackend>;
-        type Fd = Autodiff<Flex>;
-        let xa = Tensor::<Ad, 2>::from_inner(x.clone()).require_grad();
-        let gs = (xa.clone().sinh() * Tensor::<Ad, 2>::from_inner(g.clone()))
-            .sum()
-            .backward();
-        let got = xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-        let fa = Tensor::<Fd, 2>::from_inner(fx.clone()).require_grad();
-        let gs = (fa.clone().sinh() * Tensor::<Fd, 2>::from_inner(fg.clone()))
-            .sum()
-            .backward();
-        let want = fa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
+        let got = grad::<TtBackend>(Tensor::sinh, &x, &g);
+        let want = grad::<Flex>(Tensor::sinh, &fx, &fg);
         check(&got, &want, COSH_BOUND + 2.0 * u, "autodiff sinh");
 
         let got = vals(
@@ -795,17 +768,8 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
         // Autodiff: Burn's `log_sigmoid` backward is `log_sigmoid_backward`,
         // `g sigmoid(-x)` -- the sigmoid's bound and a product's rounding on
         // each side; a denormal sigmoid flushes (numerics row D).
-        let xa = Tensor::<Ad, 2>::from_inner(x).require_grad();
-        // The `sum` is R1b's (on the host): only the values are held here.
-        let gs = (activation::log_sigmoid(xa.clone()) * Tensor::<Ad, 2>::from_inner(g))
-            .sum()
-            .backward();
-        let got = xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-        let fa = Tensor::<Fd, 2>::from_inner(fx).require_grad();
-        let gs = (activation::log_sigmoid(fa.clone()) * Tensor::<Fd, 2>::from_inner(fg))
-            .sum()
-            .backward();
-        let want = fa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
+        let got = grad::<TtBackend>(activation::log_sigmoid, &x, &g);
+        let want = grad::<Flex>(activation::log_sigmoid, &fx, &fg);
         for i in 0..r * c {
             close(
                 got[i],
@@ -820,7 +784,6 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
 
 #[test]
 fn trig_stays_on_the_card_within_their_bounds() {
-    use burn::backend::Autodiff;
     use tt_kernels::sfpu::ops::{
         ACOS_BOUND, ASIN_BOUND, ATAN2_BOUND, ATAN_BOUND, COS_BOUND, SIN_BOUND, TAN_BOUND,
     };
@@ -834,16 +797,7 @@ fn trig_stays_on_the_card_within_their_bounds() {
             .enumerate()
             .map(|(i, x)| if i % 4 == 1 { x * 3.0e30 } else { x * 4.0 })
             .collect();
-        let gv: Vec<f32> = floats(14, r * c)
-            .iter()
-            .map(|g| {
-                if g.is_finite() {
-                    g.clamp(-3.0, 3.0)
-                } else {
-                    1.0
-                }
-            })
-            .collect();
+        let gv = weights(14, r * c);
         let tt = |v: &[f32]| {
             Tensor::<TtBackend, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &d).to_device(&d)
         };
@@ -851,14 +805,6 @@ fn trig_stays_on_the_card_within_their_bounds() {
             Tensor::<Flex, 2>::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
         };
         let (x, g, fx, fg) = (tt(&xv), tt(&gv), fl(&xv), fl(&gv));
-        let vals = |t: Tensor<TtBackend, 2>, what: &str| {
-            assert!(
-                on_device(&t.clone().into_primitive().tensor()),
-                "{what}: not on the device"
-            );
-            t.into_data().to_vec::<f32>().unwrap()
-        };
-        let host = |t: Tensor<Flex, 2>| t.into_data().to_vec::<f32>().unwrap();
         let check = |got: &[f32], want: &[f32], rel: f64, what| {
             for i in 0..r * c {
                 close(got[i], want[i], rel, 0.0, &format!("{what}({:e})", xv[i]));
@@ -922,85 +868,33 @@ fn trig_stays_on_the_card_within_their_bounds() {
         // Autodiff: `d/dx sum(sin(x) g) = g cos x`, `d/dx sum(cos(x) g) = -g
         // sin x` -- each the other's kind, then a product (one rounding on each
         // side). The `sum` is R1b's (on the host): only the values are held.
-        type Ad = Autodiff<TtBackend>;
-        type Fd = Autodiff<Flex>;
         for (cos, what) in [(false, "autodiff sin"), (true, "autodiff cos")] {
-            let f = |t: Tensor<Ad, 2>| if cos { t.cos() } else { t.sin() };
-            let xa = Tensor::<Ad, 2>::from_inner(x.clone()).require_grad();
-            let gs = (f(xa.clone()) * Tensor::<Ad, 2>::from_inner(g.clone()))
-                .sum()
-                .backward();
-            let got = xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-            let ff = |t: Tensor<Fd, 2>| if cos { t.cos() } else { t.sin() };
-            let fa = Tensor::<Fd, 2>::from_inner(fx.clone()).require_grad();
-            let gs = (ff(fa.clone()) * Tensor::<Fd, 2>::from_inner(fg.clone()))
-                .sum()
-                .backward();
-            let want = fa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
+            let got = grad::<TtBackend>(|t| if cos { t.cos() } else { t.sin() }, &x, &g);
+            let want = grad::<Flex>(|t| if cos { t.cos() } else { t.sin() }, &fx, &fg);
             check(&got, &want, SIN_BOUND + 2.0 * u, what);
         }
         // Burn's `tan` backward: `g (tan(x)^2 + 1)`, `tan` recomputed --
         // `TAN_BOUND` twice in the square, then the add and the product.
-        let xa = Tensor::<Ad, 2>::from_inner(x.clone()).require_grad();
-        let gs = (xa.clone().tan() * Tensor::<Ad, 2>::from_inner(g.clone()))
-            .sum()
-            .backward();
-        let got = xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-        let fa = Tensor::<Fd, 2>::from_inner(fx.clone()).require_grad();
-        let gs = (fa.clone().tan() * Tensor::<Fd, 2>::from_inner(fg.clone()))
-            .sum()
-            .backward();
-        let want = fa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
+        let got = grad::<TtBackend>(Tensor::tan, &x, &g);
+        let want = grad::<Flex>(Tensor::tan, &fx, &fg);
         check(&got, &want, 2.0 * TAN_BOUND + 4.0 * u, "autodiff tan");
         // `atan`: `g / (x^2 + 1)`; `atan2(y, x)`: `g x / (x^2 + y^2)` and `-g y
         // / (x^2 + y^2)` -- Burn's compositions on ops already on the card,
         // the host's roundings but the reciprocal's or the quotient's (an ulp,
         // `2u`), which the products after it carry: within `6u` and `8u`.
-        let xa = Tensor::<Ad, 2>::from_inner(x.clone()).require_grad();
-        let gs = (xa.clone().atan() * Tensor::<Ad, 2>::from_inner(g.clone()))
-            .sum()
-            .backward();
-        let got = xa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-        let fa = Tensor::<Fd, 2>::from_inner(fx.clone()).require_grad();
-        let gs = (fa.clone().atan() * Tensor::<Fd, 2>::from_inner(fg.clone()))
-            .sum()
-            .backward();
-        let want = fa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
+        let got = grad::<TtBackend>(Tensor::atan, &x, &g);
+        let want = grad::<Flex>(Tensor::atan, &fx, &fg);
         check(&got, &want, 6.0 * u, "autodiff atan");
-        let (ya, xb) = (
-            Tensor::<Ad, 2>::from_inner(x.clone()).require_grad(),
-            Tensor::<Ad, 2>::from_inner(g.clone()).require_grad(),
-        );
-        let gs = ya.clone().atan2(xb.clone()).sum().backward();
-        let (got_y, got_x) = (
-            ya.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap(),
-            xb.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap(),
-        );
-        let (fya, fxb) = (
-            Tensor::<Fd, 2>::from_inner(fx).require_grad(),
-            Tensor::<Fd, 2>::from_inner(fg.clone()).require_grad(),
-        );
-        let gs = fya.clone().atan2(fxb.clone()).sum().backward();
-        let want_y = fya.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-        let want_x = fxb.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
+        let [got_y, got_x] = atan2_grads(&x, &g);
+        let [want_y, want_x] = atan2_grads(&fx, &fg);
         check(&got_y, &want_y, 8.0 * u, "autodiff atan2 dy");
         check(&got_x, &want_x, 8.0 * u, "autodiff atan2 dx");
         // `asin`: `g / sqrt(1 - x^2)`, `acos` its negation -- the host's
         // roundings but the root's and the reciprocal's (an ulp each), which
         // the product carries: within `8u`.
         for (acos, what) in [(false, "autodiff asin"), (true, "autodiff acos")] {
-            let f = |t: Tensor<Ad, 2>| if acos { t.acos() } else { t.asin() };
-            let wa = Tensor::<Ad, 2>::from_inner(w.clone()).require_grad();
-            let gs = (f(wa.clone()) * Tensor::<Ad, 2>::from_inner(g.clone()))
-                .sum()
-                .backward();
-            let got = wa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
-            let ff = |t: Tensor<Fd, 2>| if acos { t.acos() } else { t.asin() };
-            let fwa = Tensor::<Fd, 2>::from_inner(fw.clone()).require_grad();
-            let gs = (ff(fwa.clone()) * Tensor::<Fd, 2>::from_inner(fg.clone()))
-                .sum()
-                .backward();
-            let want = fwa.grad(&gs).unwrap().into_data().to_vec::<f32>().unwrap();
+            let got = grad::<TtBackend>(|t| if acos { t.acos() } else { t.asin() }, &w, &g);
+            let want = grad::<Flex>(|t| if acos { t.acos() } else { t.asin() }, &fw, &fg);
             checkw(&got, &want, 8.0 * u, what);
         }
     });

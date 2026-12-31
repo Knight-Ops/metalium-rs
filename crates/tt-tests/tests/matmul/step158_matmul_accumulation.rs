@@ -173,63 +173,146 @@ fn random_operands_equal_the_model_bit_for_bit() {
     });
 }
 
+/// A `conv3d`: batch, channels in and out, then kernel, padding, stride, dilation, groups and the input's size.
+struct Conv {
+    name: &'static str,
+    n: usize,
+    ci: usize,
+    co: usize,
+    k: [usize; 3],
+    p: [usize; 3],
+    s: [usize; 3],
+    dl: [usize; 3],
+    g: usize,
+    sz: [usize; 3],
+}
+
+impl Conv {
+    /// Of each output in order: its channel, and the terms of its sum, of the input `x` (zeros where the kernel lies
+    /// in the padding) and of the weights `w`.
+    fn sums(&self, x: &[f32], w: &[f32]) -> Vec<(usize, Vec<f32>, Vec<f32>)> {
+        let Self {
+            k, p, s, dl, sz, ..
+        } = *self;
+        let [out_d, out_h, out_w] =
+            [0, 1, 2].map(|i| (sz[i] + 2 * p[i] - dl[i] * (k[i] - 1) - 1) / s[i] + 1);
+        let mut sums = Vec::new();
+        for nn in 0..self.n {
+            for oc in 0..self.co {
+                for od in 0..out_d {
+                    for oh in 0..out_h {
+                        for ow in 0..out_w {
+                            let (row, col) = self.terms(x, w, [nn, oc], [od, oh, ow]);
+                            sums.push((oc, row, col));
+                        }
+                    }
+                }
+            }
+        }
+        sums
+    }
+
+    fn terms(
+        &self,
+        x: &[f32],
+        w: &[f32],
+        [nn, oc]: [usize; 2],
+        out: [usize; 3],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let Self {
+            ci,
+            k,
+            p,
+            s,
+            dl,
+            sz,
+            ..
+        } = *self;
+        let a_group = ci / self.g;
+        let grp = oc / (self.co / self.g);
+        let (mut row, mut col) = (Vec::new(), Vec::new());
+        for ic in 0..a_group {
+            for a in 0..k[0] {
+                for b in 0..k[1] {
+                    for c in 0..k[2] {
+                        let kk = [a, b, c];
+                        let at = [0, 1, 2].map(|ax| {
+                            (out[ax] * s[ax] + kk[ax] * dl[ax]) as isize - p[ax] as isize
+                        });
+                        let inside = (0..3).all(|ax| at[ax] >= 0 && at[ax] < sz[ax] as isize);
+                        col.push(w[(((oc * a_group + ic) * k[0] + a) * k[1] + b) * k[2] + c]);
+                        row.push(if inside {
+                            let [d, h, w] = at.map(|v| v as usize);
+                            x[(((nn * ci + grp * a_group + ic) * sz[0] + d) * sz[1] + h) * sz[2]
+                                + w]
+                        } else {
+                            0.0
+                        });
+                    }
+                }
+            }
+        }
+        (row, col)
+    }
+}
+
 /// Burn's `conv3d` tests, whose outputs miss the vendored 1e-5: the device equals the model, with and
 /// without the bias, on every output; exact arithmetic is wrong where they fail and nowhere in the case
 /// that passes (`simple`, whose sums stay below 2^16).
 #[test]
 fn burn_conv3d_cases_are_this_rounding() {
-    type Case = (
-        &'static str,
-        usize,
-        usize,
-        usize,
-        [usize; 3],
-        [usize; 3],
-        [usize; 3],
-        [usize; 3],
-        usize,
-        [usize; 3],
-    );
     with_device(Config::default(), |d| {
-        let cases: [Case; 3] = [
-            (
-                "groups",
-                1,
-                2,
-                2,
-                [3, 3, 3],
-                [0; 3],
-                [1; 3],
-                [1; 3],
-                2,
-                [5, 5, 5],
-            ),
-            (
-                "complex",
-                2,
-                3,
-                4,
-                [4, 3, 2],
-                [1, 2, 3],
-                [2, 3, 4],
-                [1, 2, 3],
-                1,
-                [4, 5, 6],
-            ),
-            (
-                "simple",
-                1,
-                2,
-                2,
-                [3, 3, 3],
-                [1; 3],
-                [1; 3],
-                [1; 3],
-                1,
-                [4, 4, 4],
-            ),
+        let cases = [
+            Conv {
+                name: "groups",
+                n: 1,
+                ci: 2,
+                co: 2,
+                k: [3, 3, 3],
+                p: [0; 3],
+                s: [1; 3],
+                dl: [1; 3],
+                g: 2,
+                sz: [5, 5, 5],
+            },
+            Conv {
+                name: "complex",
+                n: 2,
+                ci: 3,
+                co: 4,
+                k: [4, 3, 2],
+                p: [1, 2, 3],
+                s: [2, 3, 4],
+                dl: [1, 2, 3],
+                g: 1,
+                sz: [4, 5, 6],
+            },
+            Conv {
+                name: "simple",
+                n: 1,
+                ci: 2,
+                co: 2,
+                k: [3, 3, 3],
+                p: [1; 3],
+                s: [1; 3],
+                dl: [1; 3],
+                g: 1,
+                sz: [4, 4, 4],
+            },
         ];
-        for (name, n, ci, co, k, p, s, dl, g, sz) in cases {
+        for case in cases {
+            let Conv {
+                name,
+                n,
+                ci,
+                co,
+                k,
+                p,
+                s,
+                dl,
+                g,
+                sz,
+            } = case;
             let x: Vec<f32> = (0..n * ci * sz[0] * sz[1] * sz[2])
                 .map(|v| v as f32)
                 .collect();
@@ -237,9 +320,6 @@ fn burn_conv3d_cases_are_this_rounding() {
                 .map(|v| v as f32)
                 .collect();
             let bias: Vec<f32> = (0..co).map(|v| v as f32).collect();
-            let out: Vec<usize> = (0..3)
-                .map(|i| (sz[i] + 2 * p[i] - dl[i] * (k[i] - 1) - 1) / s[i] + 1)
-                .collect();
             let xt = Tensor::<TtBackend, 5>::from_data(
                 TensorData::new(x.clone(), [n, ci, sz[0], sz[1], sz[2]]),
                 &d,
@@ -258,64 +338,23 @@ fn burn_conv3d_cases_are_this_rounding() {
                 .into_data()
                 .to_vec::<f32>()
                 .unwrap();
-            let (mut i, mut inexact) = (0, 0);
-            for nn in 0..n {
-                for oc in 0..co {
-                    for od in 0..out[0] {
-                        for oh in 0..out[1] {
-                            for ow in 0..out[2] {
-                                let grp = oc / (co / g);
-                                let (mut row, mut col) = (Vec::new(), Vec::new());
-                                for ic in 0..ci / g {
-                                    for a in 0..k[0] {
-                                        for bb in 0..k[1] {
-                                            for c in 0..k[2] {
-                                                let at = [(od, a, 0), (oh, bb, 1), (ow, c, 2)].map(
-                                                    |(o, kk, ax)| {
-                                                        (o * s[ax] + kk * dl[ax]) as isize
-                                                            - p[ax] as isize
-                                                    },
-                                                );
-                                                let inside = (0..3).all(|ax| {
-                                                    at[ax] >= 0 && at[ax] < sz[ax] as isize
-                                                });
-                                                col.push(
-                                                    w[(((oc * (ci / g) + ic) * k[0] + a) * k[1]
-                                                        + bb)
-                                                        * k[2]
-                                                        + c],
-                                                );
-                                                row.push(if inside {
-                                                    x[(((nn * ci + grp * (ci / g) + ic) * sz[0]
-                                                        + at[0] as usize)
-                                                        * sz[1]
-                                                        + at[1] as usize)
-                                                        * sz[2]
-                                                        + at[2] as usize]
-                                                } else {
-                                                    0.0
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                                let (want, bound) = dot(&row, &col, MEASURED);
-                                assert_eq!(plain[i], want, "{name} output {i}");
-                                assert_eq!(
-                                    biased[i],
-                                    want + bias[oc],
-                                    "{name} output {i} with the bias"
-                                );
-                                assert!(
-                                    (f64::from(plain[i]) - exact(&row, &col)).abs() <= bound,
-                                    "{name} output {i}: over the bound"
-                                );
-                                inexact += usize::from(exact(&row, &col) as f32 != plain[i]);
-                                i += 1;
-                            }
-                        }
-                    }
-                }
+            let sums = case.sums(&x, &w);
+            assert_eq!((plain.len(), biased.len()), (sums.len(), sums.len()));
+            let mut inexact = 0;
+            for (i, (oc, row, col)) in sums.iter().enumerate() {
+                let (want, bound) = dot(row, col, MEASURED);
+                assert_eq!(plain[i], want, "{name} output {i}");
+                assert_eq!(
+                    biased[i],
+                    want + bias[*oc],
+                    "{name} output {i} with the bias"
+                );
+                let sum = exact(row, col);
+                assert!(
+                    (f64::from(plain[i]) - sum).abs() <= bound,
+                    "{name} output {i}: over the bound"
+                );
+                inexact += usize::from(sum as f32 != plain[i]);
             }
             match name {
                 "simple" => assert_eq!(inexact, 0),

@@ -562,6 +562,137 @@ fn dump_the_identity_block() {
     }
 }
 
+/// Entry 1 advances `SrcB` by `b_incr` and `Dst` by `d_incr`; entry 2, nothing.
+fn modifiers(p: &mut Vec<Instruction>, b_incr: u16, d_incr: u16) {
+    p.push(thread_entry(thread::ADDR_MOD_AB_SEC1_SrcBIncr, b_incr));
+    p.push(thread_entry(thread::ADDR_MOD_DST_SEC1_DestIncr, d_incr));
+    p.push(thread_entry(thread::ADDR_MOD_AB_SEC2_SrcBIncr, 0));
+    p.push(thread_entry(thread::ADDR_MOD_DST_SEC2_DestIncr, 0));
+    // Entry 4, reached by the third bit alone, as entry 1.
+    p.push(thread_entry(thread::ADDR_MOD_AB_SEC4_SrcBIncr, b_incr));
+    p.push(thread_entry(thread::ADDR_MOD_DST_SEC4_DestIncr, d_incr));
+}
+
+fn raw(i: Instruction, bits: u32) -> Instruction {
+    Instruction::new(i.word() | bits, i.def())
+}
+
+fn dst_rwc_zero() -> Instruction {
+    encode::Setrwc::ZERO.dst(1).dst_val(0).encode().unwrap()
+}
+
+/// MOVD2A: B rows 0..8 into `Dst` 0..8; `Dst` 0..4, then `Dst` RWC..+4,
+/// into `SrcA` 24..28 and 28..32; `SrcA` 24..32 back into `Dst` 8..16.
+fn movd2a_twice(bits: u32) -> Body {
+    Box::new(move |_banks, p| {
+        modifiers(p, 0, 4);
+        for row in [0, 4] {
+            p.push(
+                encode::Movb2D::ZERO
+                    .move4_rows(1)
+                    .src_row(row)
+                    .dst_row(row)
+                    .encode()
+                    .unwrap(),
+            );
+        }
+        for src_row in [8, 12] {
+            let i = encode::Movd2A::ZERO
+                .move4_rows(1)
+                .src_row(src_row)
+                .encode()
+                .unwrap();
+            p.push(raw(i, bits));
+        }
+        p.push(dst_rwc_zero());
+        p.push(
+            encode::Mova2D::ZERO
+                .move8_rows(1)
+                .src_row(8)
+                .dst_row(8)
+                .encode()
+                .unwrap(),
+        );
+    })
+}
+
+/// MOVD2B: A rows 0..8 into `Dst` 0..8; `Dst` 0..4, then `Dst` RWC..+4,
+/// into `SrcB` 16..20 and 20..24; those back into `Dst` 8..16.
+fn movd2b_twice(bits: u32) -> Body {
+    Box::new(move |_banks, p| {
+        modifiers(p, 0, 4);
+        p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
+        for src_row in [8, 12] {
+            let i = encode::Movd2B::ZERO
+                .move4_rows(1)
+                .src_row(src_row)
+                .encode()
+                .unwrap();
+            p.push(raw(i, bits));
+        }
+        p.push(dst_rwc_zero());
+        for row in [8, 12] {
+            p.push(
+                encode::Movb2D::ZERO
+                    .move4_rows(1)
+                    .src_row(row)
+                    .dst_row(row)
+                    .encode()
+                    .unwrap(),
+            );
+        }
+    })
+}
+
+/// MOVB2A: `SrcB` 8..12, then `SrcB` RWC..+4 (B rows 0..4, then 4..8 or
+/// 0..4 again), into `SrcA` 24..28 and 28..32; `SrcA` 24..32 back into
+/// `Dst` 0..8.
+fn movb2a_twice(bits: u32) -> Body {
+    Box::new(move |_banks, p| {
+        modifiers(p, 4, 0);
+        for src_a_row in [8, 12] {
+            // (src_a_row, addr_mod, move4_rows, src_b_row)
+            let i = encode::movb2_a(src_a_row, 0, 1, 0).unwrap();
+            p.push(raw(i, bits));
+        }
+        p.push(
+            encode::Mova2D::ZERO
+                .move8_rows(1)
+                .src_row(8)
+                .encode()
+                .unwrap(),
+        );
+    })
+}
+
+/// Two moves of four rows of `from`, the second behind what the address modifier of the first added, are run with the
+/// measured encoding, with its third bit (entry 4) and with the Wormhole one, whose modifier adds nothing. Their rows
+/// are read from `Dst` row `at` on.
+fn follow<const R: usize>(
+    name: &str,
+    [measured, entry_4, wormhole]: [u32; 3],
+    moves: fn(u32) -> Body,
+    run: impl Fn(Body) -> Vec<u32>,
+    at: usize,
+    from: &[[f32; 16]; R],
+) {
+    let row_bits = |r: usize| from[r].map(f32::to_bits);
+    for (word, encoding, second) in [
+        (measured, "measured", 4),
+        (entry_4, "measured entry 4", 4),
+        (wormhole, "Wormhole", 0),
+    ] {
+        let dst = run(moves(word & 0x00ff_ffff));
+        let dst_row = |r: usize| &dst[r * ROW..(r + 1) * ROW];
+        assert_eq!(dst_row(at), row_bits(0), "{name} {encoding}: first");
+        assert_eq!(
+            dst_row(at + 4),
+            row_bits(second),
+            "{name} {encoding}: second"
+        );
+    }
+}
+
 /// `MOVD2A`'s, `MOVD2B`'s and `MOVB2A`'s `AddrMod` sit at bits 14..16 on
 /// Blackhole, one bit lower than the Wormhole diagrams draw them -- as `MVMUL`'s,
 /// `MOVA2D`'s and `MOVB2D`'s do (row 42), and as LLK's `addr_mode << 14` has them.
@@ -618,177 +749,36 @@ fn mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole() {
     for (k, v) in b.iter_mut().flatten().enumerate() {
         *v = 1000.0 + k as f32;
     }
-    let row_bits = |r: &[f32; 16]| -> Vec<u32> { r.iter().map(|v| v.to_bits()).collect() };
-    let dst_row = |dst: &[u32], r: usize| dst[r * ROW..(r + 1) * ROW].to_vec();
-
-    // Entry 1 advances `SrcB` by `b_incr` and `Dst` by `d_incr`; entry 2, nothing.
-    let modifiers = |p: &mut Vec<Instruction>, b_incr: u16, d_incr: u16| {
-        p.push(thread_entry(thread::ADDR_MOD_AB_SEC1_SrcBIncr, b_incr));
-        p.push(thread_entry(thread::ADDR_MOD_DST_SEC1_DestIncr, d_incr));
-        p.push(thread_entry(thread::ADDR_MOD_AB_SEC2_SrcBIncr, 0));
-        p.push(thread_entry(thread::ADDR_MOD_DST_SEC2_DestIncr, 0));
-        // Entry 4, reached by the third bit alone, as entry 1.
-        p.push(thread_entry(thread::ADDR_MOD_AB_SEC4_SrcBIncr, b_incr));
-        p.push(thread_entry(thread::ADDR_MOD_DST_SEC4_DestIncr, d_incr));
-    };
-    let raw = |i: Instruction, bits: u32| Instruction::new(i.word() | bits, i.def());
-    let dst_rwc_zero = || encode::Setrwc::ZERO.dst(1).dst_val(0).encode().unwrap();
-
-    for (addr_mod, encoding) in [
-        (words[0].1, "measured"),
-        (
-            addr_mod_bits(encode::Movd2A::ZERO.encode().unwrap(), 4),
-            "measured entry 4",
-        ),
-        (words[0].2, "Wormhole"),
-    ] {
-        let bits = addr_mod & 0x00ff_ffff;
-        let second = if encoding == "Wormhole" { 0 } else { 4 };
-
-        // MOVD2A: B rows 0..8 into `Dst` 0..8; `Dst` 0..4, then `Dst` RWC..+4,
-        // into `SrcA` 24..28 and 28..32; `SrcA` 24..32 back into `Dst` 8..16.
-        let dst = run(
-            &a,
-            &b,
-            Box::new(move |_banks, p| {
-                modifiers(p, 0, 4);
-                for row in [0, 4] {
-                    p.push(
-                        encode::Movb2D::ZERO
-                            .move4_rows(1)
-                            .src_row(row)
-                            .dst_row(row)
-                            .encode()
-                            .unwrap(),
-                    );
-                }
-                for src_row in [8, 12] {
-                    let i = encode::Movd2A::ZERO
-                        .move4_rows(1)
-                        .src_row(src_row)
-                        .encode()
-                        .unwrap();
-                    p.push(raw(i, bits));
-                }
-                p.push(dst_rwc_zero());
-                p.push(
-                    encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .src_row(8)
-                        .dst_row(8)
-                        .encode()
-                        .unwrap(),
-                );
-            }),
-        );
-        assert_eq!(
-            dst_row(&dst, 8),
-            row_bits(&b[0]),
-            "MOVD2A {encoding}: first"
-        );
-        assert_eq!(
-            dst_row(&dst, 12),
-            row_bits(&b[second]),
-            "MOVD2A {encoding}: second"
-        );
-    }
-
-    for (addr_mod, encoding) in [
-        (words[1].1, "measured"),
-        (
-            addr_mod_bits(encode::Movd2B::ZERO.encode().unwrap(), 4),
-            "measured entry 4",
-        ),
-        (words[1].2, "Wormhole"),
-    ] {
-        let bits = addr_mod & 0x00ff_ffff;
-        let second = if encoding == "Wormhole" { 0 } else { 4 };
-
-        // MOVD2B: A rows 0..8 into `Dst` 0..8; `Dst` 0..4, then `Dst` RWC..+4,
-        // into `SrcB` 16..20 and 20..24; those back into `Dst` 8..16.
-        let dst = run(
-            &a,
-            &b,
-            Box::new(move |_banks, p| {
-                modifiers(p, 0, 4);
-                p.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
-                for src_row in [8, 12] {
-                    let i = encode::Movd2B::ZERO
-                        .move4_rows(1)
-                        .src_row(src_row)
-                        .encode()
-                        .unwrap();
-                    p.push(raw(i, bits));
-                }
-                p.push(dst_rwc_zero());
-                for row in [8, 12] {
-                    p.push(
-                        encode::Movb2D::ZERO
-                            .move4_rows(1)
-                            .src_row(row)
-                            .dst_row(row)
-                            .encode()
-                            .unwrap(),
-                    );
-                }
-            }),
-        );
-        assert_eq!(
-            dst_row(&dst, 8),
-            row_bits(&a[0]),
-            "MOVD2B {encoding}: first"
-        );
-        assert_eq!(
-            dst_row(&dst, 12),
-            row_bits(&a[second]),
-            "MOVD2B {encoding}: second"
-        );
-    }
-
-    for (addr_mod, encoding) in [
-        (words[2].1, "measured"),
-        (
-            addr_mod_bits(encode::movb2_a(0, 0, 0, 0).unwrap(), 4),
-            "measured entry 4",
-        ),
-        (words[2].2, "Wormhole"),
-    ] {
-        let bits = addr_mod & 0x00ff_ffff;
-        let second = if encoding == "Wormhole" { 0 } else { 4 };
-
-        // MOVB2A: `SrcB` 8..12, then `SrcB` RWC..+4 (B rows 0..4, then 4..8 or
-        // 0..4 again), into `SrcA` 24..28 and 28..32; `SrcA` 24..32 back into
-        // `Dst` 0..8.
-        let dst = run(
-            &a,
-            &b,
-            Box::new(move |_banks, p| {
-                modifiers(p, 4, 0);
-                for src_a_row in [8, 12] {
-                    // (src_a_row, addr_mod, move4_rows, src_b_row)
-                    let i = encode::movb2_a(src_a_row, 0, 1, 0).unwrap();
-                    p.push(raw(i, bits));
-                }
-                p.push(
-                    encode::Mova2D::ZERO
-                        .move8_rows(1)
-                        .src_row(8)
-                        .encode()
-                        .unwrap(),
-                );
-            }),
-        );
-        assert_eq!(
-            dst_row(&dst, 0),
-            row_bits(&b[0]),
-            "MOVB2A {encoding}: first"
-        );
-        assert_eq!(
-            dst_row(&dst, 4),
-            row_bits(&b[second]),
-            "MOVB2A {encoding}: second"
-        );
-    }
+    let entry_4 = |i: Instruction| addr_mod_bits(i, 4);
+    let [d2a, d2b, b2a] = [
+        entry_4(encode::Movd2A::ZERO.encode().unwrap()),
+        entry_4(encode::Movd2B::ZERO.encode().unwrap()),
+        entry_4(encode::movb2_a(0, 0, 0, 0).unwrap()),
+    ];
+    follow(
+        "MOVD2A",
+        [words[0].1, d2a, words[0].2],
+        movd2a_twice,
+        |m| run(&a, &b, m),
+        8,
+        &b,
+    );
+    follow(
+        "MOVD2B",
+        [words[1].1, d2b, words[1].2],
+        movd2b_twice,
+        |m| run(&a, &b, m),
+        8,
+        &a,
+    );
+    follow(
+        "MOVB2A",
+        [words[2].1, b2a, words[2].2],
+        movb2a_twice,
+        |m| run(&a, &b, m),
+        0,
+        &b,
+    );
 }
 
 /// The other Matrix Unit instructions that write `Dst` -- `ELWADD`, `ELWSUB`,
