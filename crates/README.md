@@ -59,6 +59,8 @@ tt-isa                    encodings, registers and protocols that host and firmw
 | [`tt-models`](tt-models/README.md) | no | Pretrained models, one README each |
 | [`tt-serve`](tt-serve/README.md) | no | An HTTP server for the language models |
 | [`tt-quant`](tt-quant/README.md) | no | Quantizes a model's weights to BFP8, BFP4 and BFP2 offline |
+| [`mflashkv`](mflashkv/README.md) | yes | Vendored mflashkv-rs: 4 KiB NVMe block cache, io_uring backend, sys ABI |
+| [`tt-nvme-kv`](tt-nvme-kv/README.md) | no | NVMe to GDDR KV staging bridge: ring of slots, card/vector sinks, pinned staging |
 | [`tt-dummy`](tt-dummy/README.md) | no | A card that executes nothing, to build a model's traces without one |
 | [`tt-tests`](tt-tests/README.md) | no | The gates and benchmarks that span crates |
 | [`burn-tt-conformance`](burn-tt-conformance/README.md) | no | Burn's backend tests, with the expected failures |

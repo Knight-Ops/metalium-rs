@@ -17941,3 +17941,41 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
     `step57_host_dma` 3/3 (`1798735372`), `step481_host_gather` 2/2 (`1798735375`),
     `step482_host_routed_matmul` 2/2 (`1798735377`), `step483_burn_host_matmul` 1/1
     (`1798735379`).
+
+- **Final NemoChonk performance on rebased main and cross-model applicability** (2026-12-31, card 0,
+  real checkpoint, performance contract ADR 0008, rebased onto `99a411a0`):
+  - **Port:** adapted the host-gather path to the newer typed record API (`GatherWord`,
+    `GatherFlags`, `IndexedBy`, `TileProduct`, `MoverError`) and the stricter clippy lints;
+    `cargo xtask check-quality` and clippy with `-D warnings` pass. The host-gather ADR is
+    now ADR 0012 (upstream took 0011 for tt-isa/bitflags).
+  - **Whole-step traced host experts, `TT_TILES=all`, run `1798737986`:** staging 47.25 GiB in
+    32.9 s; one capture for 37 positions in 22.9 s; prefill 4 tokens 0.62 s; **32 decode
+    tokens in 4.95 s = 0.155 s/token (6.46 tok/s)**; greedy prefix
+    `[1594, 2296, 53648, ...]`, matching the fixed ring baseline. This is 2.36x faster than
+    the rebased pre-optimization trace (`0.366 s/token`, run `1798712603`).
+  - **Eager ring baseline on the final build, run `1798738086`:** prefill 4 tokens 9.07 s;
+    decode 2 tokens 4.10 s = 2.05 s/token (0.488 tok/s), greedy `[1594, 2296]`. Traced decode
+    is 13.2x faster than eager.
+  - **Final profile** (run `1798738303`, `TT_RESIDENCY=0`, 8 decode tokens, 138 of 3,237 ops
+    timed): memory traffic per replay **17.51 GB** (down from 55.81 GB before this work):
+    weights/inputs read 8.92 GB, trace-made values read back 4.74 GB, written 3.82 GB; 34.2 ms
+    at full GDDR speed. The two host-routed products remain the largest device ops
+    (`1798730405`: gate ~1.08 ms, down ~1.20 ms per MoE layer; down uses 24 of 120 units).
+  - **Rapidtt comparison:** rapidtt is 132-138 tok/s (7.2-7.6 ms/token; 147 published), so the
+    final traced result is **~20-21x slower** and eager is ~275x slower. The all-miss host read
+    floor is 25.0 ms/token, so ~0.13 s/token remains device-side per-op latency.
+  - **Silicon gates on the final rebased build:** `probe_nemochonk_ops` 7/7 (`1798737943`),
+    `step57_host_dma` 3/3 (`1798737946`), `step481_host_gather` 2/2 (`1798737952`),
+    `step482_host_routed_matmul` 2/2 (`1798737958`), `step483_burn_host_matmul` 1/1
+    (`1798737961`).
+  - **Local checkpoints and applicability:** `/mnt/models-3/NemoChonk-Nano/NemoChonk-Nano-95B-A7B-Preview`
+    (NemoChonk, full, used here); `/mnt/models-3/fitq-exp/glimmer-base` and
+    `vendor/weights/muse-glimmer-1.5` (Glimmer 1.5, full; served form needs two cards);
+    `/mnt/models-1/Qwen3.5-9B-hf` (full HF Qwen3.5-9B; metalium qwen35 reads the 4B shape);
+    `/mnt/models/Inkling-2-Mini-hf*` (Inkling 2 Mini; two-card served form);
+    `vendor/weights/smollm2-135m` and `smollm2-1.7b-instruct` (Llama loader); `/mnt/models/ISTA-DASLab-Qwen4-GSQ-RCO`
+    holds only a GGUF IQ3_XXS checkpoint, not the Qwen4 safetensors the loader takes. The
+    transposed-BF16 packed-weight fix applies to any model that stores logical F32 weights as BF16 and multiplies
+    `x @ w^T` with PyTorch `[out, in]` orientation: currently only NemoChonk. Other card models load Burn `Linear`
+    weights already transposed to `[in, out]` and use BFP8/BFP4 for inference, which the packed path already reads
+    non-transposed; Glimmer has no experts, and the column-major `GATHER_HOST` path is currently NemoChonk-only.

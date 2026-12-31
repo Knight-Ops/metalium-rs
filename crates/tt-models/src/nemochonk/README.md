@@ -52,7 +52,7 @@ Checkpoint handling, the L1 forward and the device path for the NemoChonk releas
   one ulp per expert datum against the F32 reference; its ring is about 8x smaller than F32.
 - **Host experts** (`host_experts.rs`): `NemoModel::stage_host_experts` packs all 512 experts
   of every MoE layer's `gate` and `down` into read-only host memory pinned for the card
-  (`HostLayer`: two 864 MiB segments a layer, 56 segments / 47.25 GiB in all; 33.9 s).
+  (`HostLayer`: two 864 MiB segments a layer, 56 segments / 47.25 GiB in all; 32.9 s).
   The host fills a segment before it is mapped for the card (`Transport::host_memory_read_only`),
   so the DMA mapping is made after the writes. Each block is stored column-major by tile,
   matching the plan's by-column L1 order, so a gather reads each column as one contiguous host
@@ -77,16 +77,16 @@ Checkpoint handling, the L1 forward and the device path for the NemoChonk releas
   to the capacity: `AttnState::write_row_at` and `IndexerState::write_and_rows_at` scatter the
   new KV/indexer rows at the runtime position with `burn_tt::write_rows`, and
   `AttnW::forward_at` / `IndexerW::select_at` read the fixed `0..capacity` buffer masked by
-  `0`/`-1e30`. On silicon with the whole card (`TT_TILES=all`, run `1798734744`): staging
-  47.25 GiB 33.9 s, one capture for 37 positions 23.0 s, 4 prompt tokens 0.69 s, 32 decode
-  tokens 5.49 s = **0.172 s/token (5.83 tok/s)**; its first 8 decode tokens match the fixed
-  eager ring baseline (run `1798735251`, 2.18 s/token). `probe_nemochonk_ops` passes 7/7
-  on ttsim and on silicon (run `1798735370`). `SegmentedNemo` still splits capture around
+  `0`/`-1e30`. On silicon with the whole card (`TT_TILES=all`, run `1798737986`): staging
+  47.25 GiB 32.9 s, one capture for 37 positions 22.9 s, 4 prompt tokens 0.62 s, 32 decode
+  tokens 4.95 s = **0.155 s/token (6.46 tok/s)**; its first 8 decode tokens match the fixed
+  eager ring baseline (run `1798738086`, 2.05 s/token). `probe_nemochonk_ops` passes 7/7
+  on ttsim and on silicon (run `1798737943`). `SegmentedNemo` still splits capture around
   each MoE layer and per length; with host experts it keeps a block's route and serve
   host-free (ids stay on the card in `GATHER_HOST`). Rapidtt is 7.2-7.6 ms/token (132-138
-  tok/s), so the remaining ~23-24x gap is device-side per-op/segment latency, not host weight
-  bandwidth (the all-miss host floor is 25.0 ms/token at 39.6 GB/s). The path is
-  [ADR 0011](../../../../docs/adr/0011-expert-weights-are-gathered-from-host-memory-by-the-card.md).
+  tok/s), so the remaining ~20-21x gap is device-side per-op/segment latency, not host weight
+  bandwidth (the all-miss host floor is 25.0 ms/token at 39.6 GB/s; remaining ~0.13 s/token is device latency). The path is
+  [ADR 0012](../../../../docs/adr/0012-expert-weights-are-gathered-from-host-memory-by-the-card.md).
 
 ## Gates and bench
 

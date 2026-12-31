@@ -1,5 +1,5 @@
 ---
-number: 11
+number: 12
 title: "Expert weights that do not fit in GDDR are gathered by the card from read-only host memory"
 status: "accepted"
 affected_paths:
@@ -28,7 +28,7 @@ affected_paths:
   - "crates/tt-models/src/nemochonk/traced.rs"
 ---
 
-# 11. Expert weights that do not fit in GDDR are gathered by the card from read-only host memory
+# 12. Expert weights that do not fit in GDDR are gathered by the card from read-only host memory
 
 ## Context
 NemoChonk has 28 MoE layers of 512 experts, 10 picks per token, `latent` 768 and
@@ -134,12 +134,12 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
   (`TraceStep`): `AttnState::write_row_at` / `IndexerState::write_and_rows_at` write the KV
   and indexer rows at the runtime position with `burn_tt::write_rows`; `AttnW::forward_at` /
   `IndexerW::select_at` read the fixed `0..capacity` buffer with a `0`/`-1e30` mask.
-  `probe_nemochonk_ops` passes 7/7 on ttsim and on silicon (run `1798735370`). On silicon
-  with the whole card (`TT_TILES=all`), run `1798734744`: staging 47.25 GiB in 33.9 s, one
-  capture for 37 positions in 23.0 s, prefill 4 tokens in 0.69 s, 32 decode tokens in
-  5.49 s = **0.172 s/token (5.83 tok/s)**; its first 8 decode tokens `[1594, 2296, 53648,
-  53648, 53648, 18049, 18049, 53648]` match the fixed eager ring baseline (run `1798735251`,
-  2.18 s/token).
+  `probe_nemochonk_ops` passes 7/7 on ttsim and on silicon (run `1798737943`). On silicon
+  with the whole card (`TT_TILES=all`), run `1798737986`: staging 47.25 GiB in 32.9 s, one
+  capture for 37 positions in 22.9 s, prefill 4 tokens in 0.62 s, 32 decode tokens in
+  4.95 s = **0.155 s/token (6.46 tok/s)**; its first 8 decode tokens `[1594, 2296, 53648,
+  53648, 53648, 18049, 18049, 53648]` match the fixed eager ring baseline (run `1798738086`,
+  2.05 s/token).
 - **Card state after a reset event:** intermittent wrong results and `DOMAIN` errors were seen
   on this branch, `1894f7ae` and `origin/main` after card 0 re-enumerated. The driver's ASIC
   reset (`/usr/src/tenstorrent-2.11.1-pre/tools/reset.c 0`, the ioctl `tt-smi -r` uses; `tt-smi`
@@ -148,7 +148,7 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
   `1798702805`). Two concurrent silicon jobs on one card also fail with `LENGTH`/`DOMAIN`.
 - **Real model (real checkpoint, performance contract ADR 0008, `numactl
   --interleave=0,2,3` for host experts):**
-  - Staging all 28 layers (47.25 GiB in 56 segments of 864 MiB) takes 33.9 s on the final
+  - Staging all 28 layers (47.25 GiB in 56 segments of 864 MiB) takes 32.9 s on the final
     build and reads/packs the checkpoint's MXFP4 experts into column-major BFP4 host segments.
   - A pager bug was found and fixed on the way:
     `ExpertRing::assign` and `PackedRing::assign` checked all picks of a token against the
@@ -156,8 +156,8 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
     of X look like a hit on the slot being overwritten by the miss. Both now update the slot
     as it is claimed; regression tests cover it. The old greedy baseline `[5162, 47457]` was
     produced under this bug; the corrected baseline prefix is `[1594, 2296]`.
-  - **Eager on the final build (`TT_TILES=all`, run `1798735251`):** prefill 4 tokens
-    9.55 s, decode 2 tokens 4.36 s = 2.18 s/token (0.459 tok/s), greedy `[1594, 2296]`.
+  - **Eager on the final build (`TT_TILES=all`, run `1798738086`):** prefill 4 tokens
+    9.07 s, decode 2 tokens 4.10 s = 2.05 s/token (0.488 tok/s), greedy `[1594, 2296]`.
   - **Host experts vs ring (pre-rebase, `TT_TILES=8`):** ring run `1798683607` (16.47 s/token)
     and host run `1798683419` (16.22 s/token) both gave `[1594, 2296]`.
   - **Segmented traced (`NEMOCHONK_TRACED=1`), host experts, 8 tiles:** run `1798683974`:
@@ -173,15 +173,15 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
       column of a gather is one contiguous `kt * slot` host read instead of `kt` tiny reads.
     - The embedding table is stored as a BF16 tensor (not F32-in-BF16-storage), so its lookup
       gathers the one row where it lies and casts only that row; previously each token widened
-      the whole 1.6 GB table. On its own this cut capture from 35.3 s to 23.0 s and 32-token
-      decode from 6.12 s to 5.49 s, with the same tokens.
-    - Together these cut 32-token decode from 11.70 s to **5.49 s** and capture from 67.0 s to
-      23.0 s. A profile before the embedding change (run `1798730405`, residency off) shows
-      **22.37 GB moved per replay** (down from 55.81 GB): weights/inputs read 10.59 GB,
-      4.72 GB of trace-made values read back, 7.03 GB written; 43.7 ms at full GDDR speed.
-      The trace still has about 3,272 ops; the two host-routed products cost ~1.08 ms (gate)
-      and ~1.20 ms (down) per MoE layer, the down product on 24 of 120 units because its 24
-      output tile columns are the jobs.
+      the whole 1.6 GB table.
+    - Together these cut 32-token decode from 11.70 s to **4.95 s** and capture from 67.0 s to
+      **22.9 s** on the final build. A profile after the changes (run `1798738303`, residency
+      off) shows **17.51 GB moved per replay** (down from 55.81 GB): weights/inputs read
+      8.92 GB, 4.72 GB of trace-made values read back, 3.82 GB written; 34.2 ms at full GDDR
+      speed. The trace still has about 3,237 ops; an earlier MoE-window profile (run
+      `1798730405`) put the two host-routed products at ~1.08 ms (gate) and ~1.20 ms (down)
+      per MoE layer, the down product on 24 of 120 units because its 24 output tile columns
+      are the jobs.
 
 ## Consequences
 - **All-miss cost bounds parity from below.** One token's 280 picks × 3.375 MiB = 945 MiB
@@ -189,12 +189,12 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
   rapidtt's 132–138 tok/s (7.2–7.6 ms/token) requires keeping a large share of expert bytes
   resident in GDDR and reading only misses from host. `GATHER_HOST`'s per-record base/bound
   allow that split later; the resident table and eviction policy are not decided here.
-- **Measured traced host decode is still ~23-24x slower than rapidtt.** The best measured
-  decode is 0.172 s/token (5.83 tok/s, one whole-step trace on all tiles, run `1798734744`,
+- **Measured traced host decode is still ~20-21x slower than rapidtt.** The best measured
+  decode is 0.155 s/token (6.46 tok/s, one whole-step trace on all tiles, run `1798737986`,
   32 decode tokens), against rapidtt's 7.2-7.6 ms/token (132-138 tok/s). The host read floor
-  for all 280 picks is 25.0 ms, so ~0.17 s/token is device-side per-op/segment latency and
-  repeated small kernel launches, not host weight bandwidth. Eager is 2.18 s/token
-  (run `1798735251`), ~290x slower than rapidtt.
+  for all 280 picks is 25.0 ms, so ~0.13 s/token is device-side per-op/segment latency and
+  repeated small kernel launches, not host weight bandwidth. Eager is 2.05 s/token
+  (run `1798738086`), ~275x slower than rapidtt.
 - **Per-length traces no longer bind `TracedNemo`.** `TracedNemo` captures once at the state's
   capacity and serves every position through the `pos`/mask inputs (one trace, ~0.94 GiB
   GDDR on the real model). `SegmentedNemo` still captures per length; attention cost now
@@ -204,8 +204,8 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
   `placed_by_index`, barrier `indexed`, residency `Use::of`, profile names and move kinds.
 - **Pinned host memory must outlive the trace.** Its base address is baked into captured
   records; repinning at another address requires recapturing.
-- **Firmware room:** the profile `dm_b` image is 54,224 bytes of its 58,368-byte slot
-  (4,144 bytes of room); the safe image is 48,880 bytes. `dm_nc` is 19,124 safe / 22,576
+- **Firmware room:** the profile `dm_b` image is 55,912 bytes of its 58,368-byte slot
+  (2,456 bytes of room); the safe image is 50,412 bytes. `dm_nc` is 18,980 safe / 22,408
   profile. Later B-mover code must watch `fw-size`.
 - **Host layout follows the plan.** `GATHER_HOST` reads both interleaved host storage (tests) and
   column-major host storage in the plan's by-column L1 order; NemoChonk's host store is
