@@ -105,14 +105,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Every test binary with debug information outgrows the runner's free disk (`No space
-      # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
-      # uses are removed first (~20 GB).
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - name: Install toolchain
         run: rustup toolchain install --no-self-update
 
@@ -133,9 +125,6 @@ jobs:
 
       - name: Clippy (host workspace)
         run: cargo clippy --workspace --all-targets
-
-      - name: Type-check the silicon-only suite
-        run: cargo test --workspace --features tt-tests/silicon --no-run
 
       - name: Clippy (silicon build)
         run: cargo clippy --workspace --all-targets --features tt-tests/silicon
@@ -161,19 +150,19 @@ jobs:
       - name: Clippy (conformance suite, silicon build)
         run: cargo clippy -p burn-tt-conformance --all-targets --features silicon
 
+      # Clippy has checked the same code. What only a build can find is a constant that fails in one instance of a
+      # generic, or a symbol that does not link: rare, and seven minutes, so not on a pull request.
+      - name: Build the silicon-only suite
+        if: github.event_name != 'pull_request'
+        run: |
+          cargo test --workspace --features tt-tests/silicon --no-run
+          df -h /
+
   unit-tests:
     name: Host unit & doc tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      # Every test binary with debug information outgrows the runner's free disk (`No space
-      # left on device` while linking, 2026-12-05): the preinstalled SDKs this workflow never
-      # uses are removed first (~20 GB).
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
 
       - name: Install toolchain
         run: rustup toolchain install --no-self-update

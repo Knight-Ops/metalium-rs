@@ -43,9 +43,10 @@ TT_BLESS=1 cargo xtask silicon --release --device 0 \
 | `prek` on commit | By the files changed: formatting, clippy (workspace, silicon feature, firmware in both builds, conformance suite), firmware image sizes, generators' `--check`, the ship and no-Flex checks |
 | `prek` on push | `cargo xtask miri`, if a crate it proves something of changed and its toolchain, or any nightly with Miri, is installed |
 | CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, Miri, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
-| CI on `main`, nightly and on request | All of `cargo xtask sim --package tt-tests`, and the conformance suite |
+| CI on `main`, nightly and on request | Also a build of the silicon-only suite, all of `cargo xtask sim --package tt-tests`, and the conformance suite |
 
-CI has no card. Silicon gates are run by hand, for the layers a change touches.
+CI runs a branch through its pull request; one without is run by hand (`gh workflow run CI --ref <branch>`). It has no
+card: silicon gates are run by hand, for the layers a change touches.
 
 ## The simulator runner
 
