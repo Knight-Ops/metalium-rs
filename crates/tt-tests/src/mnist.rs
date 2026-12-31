@@ -31,7 +31,13 @@ fn read(name: &str) -> Vec<u8> {
 }
 
 fn header(bytes: &[u8], magic: u32, dims: usize) -> Vec<usize> {
-    let word = |i: usize| u32::from_be_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+    let word = |i: usize| {
+        u32::from_be_bytes(
+            bytes[4 * i..4 * i + 4]
+                .try_into()
+                .expect("four bytes a word"),
+        )
+    };
     assert_eq!(word(0), magic, "not an IDX file of the expected kind");
     (1..=dims).map(|i| word(i) as usize).collect()
 }

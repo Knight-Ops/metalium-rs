@@ -73,9 +73,11 @@ impl Shape {
 
 /// `v` stored as BFP8.
 pub fn weight<T: Transport>(s: &mut Session<T>, v: &[f32], [rows, cols]: [usize; 2]) -> DramTensor {
-    let f = s.upload(v, rows, cols).unwrap();
-    let w = s.store_bfp(&f, BfpFormat::Bfp8).unwrap();
-    s.free(f).unwrap();
+    let f = s.upload(v, rows, cols).expect("GDDR for an upload");
+    let w = s
+        .store_bfp(&f, BfpFormat::Bfp8)
+        .expect("a weight stored in the format");
+    s.free(f).expect("the tensor is alive");
     w
 }
 
@@ -88,7 +90,9 @@ pub fn product<T: Transport>(
     pid: &[u32],
     skip: Option<usize>,
 ) -> Result<Vec<u32>, String> {
-    let ids = s.upload_bits(pid, pid.len(), 1, Elem::I32).unwrap();
+    let ids = s
+        .upload_bits(pid, pid.len(), 1, Elem::I32)
+        .expect("GDDR for the page ids");
     let (block, mode) = (shape.block, shape.mode);
     let f = Fidelity::HiFi2;
     let c = s
@@ -106,8 +110,8 @@ pub fn product<T: Transport>(
         )
         .map_err(|e| e.to_string())?;
     let got = s.download(&c).map_err(|e| e.to_string())?;
-    s.free(c).unwrap();
-    s.free(ids).unwrap();
+    s.free(c).expect("the tensor is alive");
+    s.free(ids).expect("the tensor is alive");
     Ok(got.iter().map(|x| x.to_bits()).collect())
 }
 
@@ -120,7 +124,9 @@ pub fn bytes<T: Transport>(
     pid: &[u32],
     skip: Option<usize>,
 ) -> Vec<OpBytes> {
-    let ids = s.upload_bits(pid, pid.len(), 1, Elem::I32).unwrap();
+    let ids = s
+        .upload_bits(pid, pid.len(), 1, Elem::I32)
+        .expect("GDDR for the page ids");
     let (block, mode) = (shape.block, shape.mode);
     let f = Fidelity::HiFi2;
     let n = s
@@ -136,8 +142,8 @@ pub fn bytes<T: Transport>(
             f,
             pid,
         )
-        .unwrap();
-    s.free(ids).unwrap();
+        .expect("a grouped matmul");
+    s.free(ids).expect("the tensor is alive");
     n
 }
 
@@ -153,18 +159,21 @@ pub fn poison<T: Transport>(s: &mut Session<T>, shape: Shape, pages: usize) {
     let (a_rows, a_cols) = (pages * 32, shape.a_cols());
     let a = s
         .upload(&vec![POISON; a_rows * a_cols], a_rows, a_cols)
-        .unwrap();
+        .expect("GDDR for an upload");
     let ones = vec![1.0; rows * cols];
     let b = weight(s, &ones, [rows, cols]);
-    let out = product(s, shape, &a, &b, &vec![0; pages], None).unwrap();
+    let out = product(s, shape, &a, &b, &vec![0; pages], None)
+        .expect("a grouped matmul that reads every page");
     assert!(
         out.iter().all(|&x| f32::from_bits(x) >= POISON),
         "the poison took"
     );
     let n = shape.out_cols();
-    let stale = s.upload(&vec![POISON; a_rows * n], a_rows, n).unwrap();
+    let stale = s
+        .upload(&vec![POISON; a_rows * n], a_rows, n)
+        .expect("GDDR for an upload");
     for t in [stale, a, b] {
-        s.free(t).unwrap();
+        s.free(t).expect("the tensor is alive");
     }
 }
 

@@ -26,19 +26,25 @@ pub fn pipeline<T: Transport>(
         detail: Detail::Pipeline,
         ..ProfileOptions::default()
     };
-    s.profile_mode(Some(options)).unwrap();
-    s.begin_trace().unwrap();
+    s.profile_mode(Some(options))
+        .expect("the profile mode changes between steps");
+    s.begin_trace().expect("a capture starts");
     let out = op(s);
-    let id = s.end_trace().unwrap();
-    s.profile_mode(None).unwrap();
-    s.profile_mode(Some(options)).unwrap();
+    let id = s.end_trace().expect("the capture is a trace");
+    s.profile_mode(None)
+        .expect("the profile mode changes between steps");
+    s.profile_mode(Some(options))
+        .expect("the profile mode changes between steps");
     for _ in 0..3 {
-        s.replay(id).unwrap();
+        s.replay(id).expect("the trace replays");
     }
-    s.sync().unwrap();
-    let report = s.profile_mode(None).unwrap().expect("the mode was on");
-    s.release_trace(id).unwrap();
-    s.free(out).unwrap();
+    s.sync().expect("the card finishes its queue");
+    let report = s
+        .profile_mode(None)
+        .expect("the profile mode changes between steps")
+        .expect("the mode was on");
+    s.release_trace(id).expect("the trace is alive");
+    s.free(out).expect("the tensor is alive");
     let us = |c: u64| c as f64 / report.ticks_per_us;
     for t in report.traces.values() {
         println!(

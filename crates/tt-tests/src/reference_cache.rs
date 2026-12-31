@@ -200,7 +200,9 @@ fn read(p: &Path) -> Option<Rows> {
             let raw = take(&mut at, len.checked_mul(4)?)?;
             case.push(
                 raw.chunks_exact(4)
-                    .map(|c| f32::from_bits(u32::from_le_bytes(c.try_into().unwrap())))
+                    .map(|c| {
+                        f32::from_bits(u32::from_le_bytes(c.try_into().expect("four bytes a word")))
+                    })
                     .collect(),
             );
         }
