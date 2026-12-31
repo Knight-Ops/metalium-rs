@@ -88,9 +88,13 @@ impl Op {
     #[allow(non_snake_case)] // The operands keep the specification's names.
     pub(super) fn decode(site: Site, ins: Instruction) -> Result<Op, InterpError> {
         site.no_template_load(ins)?;
-        // The two drawings of `SFPSHFT2` are one word to a device: only `Mod1` says which is meant.
+        // The two drawings of `SFPSHFT2`, and of `SFP_STOCH_RND`, are one word to a device: only
+        // `Mod1` says which is meant. The one read here has every operand of the other.
         if core::ptr::eq(ins.def(), &defs::SFPSHFT2b) {
             return Op::decode(site, Instruction::new(ins.word(), &defs::SFPSHFT2));
+        }
+        if core::ptr::eq(ins.def(), &defs::SFPSTOCHRND) {
+            return Op::decode(site, Instruction::new(ins.word(), &defs::SFPSTOCHRNDi));
         }
         decode! { ins;
             NOP {} => Op::Pass;
@@ -140,10 +144,14 @@ impl Op {
             SFPLUTFP32 { VD Mod1 } => Op::Float(Float::LutFp32 { vd: VD, mod1: Mod1 });
             SFPARECIP { VB VC VD Mod1 } =>
                 Op::Float(Float::Arecip { vb: VB, vc: VC, vd: VD, mod1: Mod1 });
-            SFPSTOCHRND { RoundingMode VC VD Mod1 } =>
-                Op::Float(Float::Round { rounding: RoundingMode, vc: VC, vd: VD, mod1: Mod1 });
-            SFPSTOCHRNDi { RoundingMode VC VD Mod1 } =>
-                Op::Float(Float::Round { rounding: RoundingMode, vc: VC, vd: VD, mod1: Mod1 });
+            SFPSTOCHRNDi { RoundingMode Imm5 VC VD UseImm5 Mod1 } =>
+                Op::Float(Float::Round {
+                    rounding: RoundingMode,
+                    shifts: Imm5 != 0 || UseImm5 != 0,
+                    vc: VC,
+                    vd: VD,
+                    mod1: Mod1,
+                });
             SFPCAST { VC VD Mod1 } => Op::Float(Float::Cast { vc: VC, vd: VD, mod1: Mod1 });
             SFPABS { VC VD Mod1 } => Op::Float(Float::Abs { vc: VC, vd: VD, mod1: Mod1 });
             SFPSETSGN { Imm1 VC VD Mod1 } =>

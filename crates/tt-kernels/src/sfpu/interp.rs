@@ -425,6 +425,26 @@ mod tests {
         assert_eq!(v.lreg, before);
     }
 
+    /// A rounding to a narrower float reads neither `Imm5` nor `UseImm5`, and its page promises
+    /// nothing where one is set: refused, by whichever drawing of the word.
+    #[test]
+    fn a_float_rounding_with_a_shift_is_refused() {
+        let round = encode::SfpstochrnDi::ZERO.vc(1).vd(2);
+        for mod1 in [0, 1] {
+            let plain = round.mod1(mod1).encode().unwrap();
+            Vector::new().run(&[plain]).unwrap();
+            for shifted in [round.mod1(mod1).imm5(1), round.mod1(mod1).use_imm5(1)] {
+                let ins = shifted.encode().unwrap();
+                for def in [&defs::SFPSTOCHRND, &defs::SFPSTOCHRNDi] {
+                    let e = Vector::new()
+                        .run(&[Instruction::new(ins.word(), def)])
+                        .unwrap_err();
+                    assert!(e.to_string().contains("UseImm5"), "{e}");
+                }
+            }
+        }
+    }
+
     /// `SFPSHFT` shifts right by a negative amount, in a register or in its signed immediate; the
     /// most negative one, `-0.0`'s bits, is a shift by 0.
     #[test]

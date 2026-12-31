@@ -38,6 +38,8 @@ pub(super) enum Float {
     /// `SFP_STOCH_RND`.
     Round {
         rounding: u32,
+        /// Whether `Imm5` or `UseImm5`, the shift of an integer conversion, is set.
+        shifts: bool,
         vc: u32,
         vd: u32,
         mod1: u32,
@@ -146,10 +148,17 @@ impl Vector {
             }
             Float::Round {
                 rounding,
+                shifts,
                 vc,
                 vd,
                 mod1,
             } => {
+                // Only `Mod1` 4 and 5, which `round` has no model for, read the two.
+                if shifts && !matches!(mod1, 4 | 5) {
+                    return Err(site.unmodelled(format!(
+                        "SFPSTOCHRND with Mod1 {mod1} and Imm5 or UseImm5 (NonContractualBehavior)"
+                    )));
+                }
                 self.round(site, rounding, vc, vd, mod1)?;
             }
             Float::Cast { vc, vd, mod1 } => {
