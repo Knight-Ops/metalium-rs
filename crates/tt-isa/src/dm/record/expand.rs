@@ -192,7 +192,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                         port: (i + j) % PORTS,
                         offset,
                         l1: to,
-                        len: TILE_SLOT as u32,
+                        len: SLOT_BYTES,
                     }
                     .encode())
                 };
@@ -253,15 +253,14 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                         // tile measured slower on small products).
                         Some(c) => {
                             let (ch, off) = c.next_with_slot(a_slot)?;
-                            const DATA: u32 = TILE_DATA as u32;
                             let port = (i0 + i + kk) % PORTS;
                             sink.entry(
                                 Move {
                                     op: MoveOp::Read,
                                     channel: ch,
                                     port,
-                                    offset: off + DATA,
-                                    l1: to + DATA,
+                                    offset: off + SLOT_DATA,
+                                    l1: to + SLOT_DATA,
                                     len: thin_bytes(a_slot as u32, r),
                                 }
                                 .encode(),
@@ -326,7 +325,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                             op: MoveOp::Write,
                             channel: ch,
                             port: (i + j) % PORTS,
-                            offset: off + TILE_DATA as u32,
+                            offset: off + SLOT_DATA,
                             l1: out,
                             len: data,
                         }
@@ -388,7 +387,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                         (i, j) = (i + 1, 0);
                     }
                 }
-                let slot = at + n * TILE_SLOT as u32;
+                let slot = at + n * SLOT_BYTES;
                 let (ch, off) = match run.as_mut() {
                     Some(r) => r.next_with_slot(u64::from(whole))?,
                     None if transposed => x.tile(j, i)?,
@@ -420,8 +419,8 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                         op: MoveOp::Write,
                         channel: ch,
                         port: n % PORTS,
-                        offset: off + TILE_DATA as u32,
-                        l1: slot + TILE_DATA as u32,
+                        offset: off + SLOT_DATA,
+                        l1: slot + SLOT_DATA,
                         len: data,
                     }
                     .encode()
@@ -465,8 +464,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // free of a copy of them.
             // 32-bit arithmetic throughout: on this core a `u64` costs
             // instructions at every step.
-            const DATA: u32 = TILE_DATA as u32;
-            let index_word = |r: u32| idx_at + DATA + (r / 16 * 256 + r % 16) * 4;
+            let index_word = |r: u32| idx_at + SLOT_DATA + (r / 16 * 256 + r % 16) * 4;
             for r in 0..count {
                 if index(index_word(r)) >= bound {
                     return Err(super::error::DOMAIN);
@@ -486,7 +484,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // table's row is one read, `cols` columns of 32 datums from its one slot to its block
             // row. One loop for all: the word picks values, not code (the mover has little room).
             let (row_bytes, slot) = (64 >> half, table.slot_bytes());
-            let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * row_bytes;
+            let face_row = |r: u32| SLOT_DATA + (r / 16 * 32 + r % 16) * row_bytes;
             let (halves, len) = match dense {
                 true => (1, cols * 2 * row_bytes),
                 false => (2, row_bytes << block),
@@ -495,7 +493,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             for r in 0..count {
                 let v = index(index_word(r)) << block;
                 let (i, from, to) = match dense {
-                    true => (v, DATA + at * 2 * row_bytes, r * len),
+                    true => (v, SLOT_DATA + at * 2 * row_bytes, r * len),
                     false => (v / 32, face_row(v % 32), face_row(r << block)),
                 };
                 let mut row = table.cursor(i, j0)?;
@@ -503,7 +501,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     let (ch, off) = row.next_with_slot(slot)?;
                     for half in 0..core::hint::black_box(halves) {
                         let at = half * 16 * row_bytes;
-                        let to = stage_at + j * TILE_SLOT as u32 + to + at;
+                        let to = stage_at + j * SLOT_BYTES + to + at;
                         sink.entry(
                             Move {
                                 op: MoveOp::Read,
@@ -549,9 +547,8 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             let (mut len, slot) = ((4096 >> half >> log) / halves, x.slot_bytes());
             // As `SELECT_ROWS`: every index checked before any write, each
             // read again where it is used, 32-bit arithmetic throughout.
-            const DATA: u32 = TILE_DATA as u32;
             let column = word.is_column();
-            let index_word = |r: u32| idx_at + DATA + scattered_index(column, r);
+            let index_word = |r: u32| idx_at + SLOT_DATA + scattered_index(column, r);
             for r in 0..count {
                 if index(index_word(r)) >= bound {
                     return Err(super::error::DOMAIN);
@@ -572,7 +569,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     (end, halves, len) = (1, 1, x.data_bytes());
                 }
             }
-            let face_row = |r: u32| DATA + (r / 16 * 32 + r % 16) * len;
+            let face_row = |r: u32| SLOT_DATA + (r / 16 * 32 + r % 16) * len;
             for r in first..end.min(count) {
                 let v = index(index_word(r));
                 // A later index naming the same row is the one written.
@@ -584,8 +581,8 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     continue;
                 }
                 let (to, from, step) = match dense {
-                    true => (DATA + v % (1 << log) * len, r * cols * len, len),
-                    false => (face_row(v % 32), face_row(r), TILE_SLOT as u32),
+                    true => (SLOT_DATA + v % (1 << log) * len, r * cols * len, len),
+                    false => (face_row(v % 32), face_row(r), SLOT_BYTES),
                 };
                 let mut row = x.cursor(v >> log, j0)?;
                 for j in 0..cols {

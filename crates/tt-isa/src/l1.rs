@@ -32,6 +32,13 @@ impl Region {
     }
 }
 
+/// [`dm::TILE_SLOT`] and [`dm::TILE_DATA`] as an L1 address counts, in the 32 bits a list entry and
+/// a register hold: a tile slot's bytes, and where its datums start.
+pub const SLOT_BYTES: u32 = 4160;
+pub const SLOT_DATA: u32 = 16;
+const _: () = assert!(SLOT_BYTES as u64 == dm::TILE_SLOT && SLOT_DATA as u64 == dm::TILE_DATA);
+const _: () = assert!(tensix::L1_SIZE <= u32::MAX as u64);
+
 /// RISCV B's hardwired reset PC: one jump, over [`ARC_COUNTER`] to its image's own start.
 pub const B_RESET: Region = Region {
     name: "RISCV B's reset vector",

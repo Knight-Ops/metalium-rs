@@ -13,7 +13,8 @@
 //! **In place.** The `q`th kept datum comes from a place at or past `q`, and a place is read before it
 //! is written, so each region is its own output.
 
-use crate::dm::{face_index, MoverError, TILE_DATA, TILE_SLOT};
+use crate::dm::{face_index, MoverError, TILE_SLOT};
+use crate::l1::{SLOT_BYTES, SLOT_DATA};
 
 /// What fills the keys' places past the kept: the least in the hardware's order, no score's key
 /// (`tt_kernels::sfpu::choose`).
@@ -44,9 +45,7 @@ pub struct Compact {
 /// The byte offset, from a dense row's first slot, of run `r`'s first datum.
 pub const fn run_at(r: u32) -> u32 {
     let (row, half) = (r / 2 % 32, r % 2);
-    r / 64 * TILE_SLOT as u32
-        + TILE_DATA as u32
-        + face_index(row as usize, (half * RUN) as usize) as u32 * 4
+    r / 64 * SLOT_BYTES + SLOT_DATA + face_index(row as usize, (half * RUN) as usize) as u32 * 4
 }
 
 impl Compact {
@@ -230,9 +229,7 @@ mod tests {
     fn a_place_is_where_a_packed_row_has_it() {
         for c in [0u32, 1, 15, 16, 31, 32, 511, 512, 1023, 1024, 6143] {
             let (t, r, j) = (c / 1024, c / 32 % 32, c % 32);
-            let want = t * TILE_SLOT as u32
-                + TILE_DATA as u32
-                + face_index(r as usize, j as usize) as u32 * 4;
+            let want = t * SLOT_BYTES + SLOT_DATA + face_index(r as usize, j as usize) as u32 * 4;
             assert_eq!(at(c), want, "{c}");
         }
     }

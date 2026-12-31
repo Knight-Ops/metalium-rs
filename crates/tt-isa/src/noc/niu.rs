@@ -587,7 +587,7 @@ impl DramMove {
             .ok_or(RequestError::PortNoc)?;
         let len = u32::try_from(range.len()).map_err(|_| RequestError::Length)?;
         // `CHANNEL_BYTES` is below 4 GiB, so the offset fits the low word.
-        let dram_at = range.offset() as u32;
+        let dram_at = range.offset32();
         let modulus = if write { 16 } else { crate::dram::ALIGN as u32 };
         if len == 0 {
             return Err(RequestError::Length);

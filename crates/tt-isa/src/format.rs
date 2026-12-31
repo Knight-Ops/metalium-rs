@@ -131,6 +131,12 @@ impl TileFormat {
         }
     }
 
+    /// [`Self::data_offset`] as a step from an L1 address, which is 32 bits.
+    pub const fn l1_data(self) -> u32 {
+        // 16 or none.
+        self.data_offset() as u32
+    }
+
     /// Bytes of a tile's values: its exponents (BFP) and datums.
     pub const fn data_bytes(self) -> usize {
         let image = self.image();
@@ -152,6 +158,12 @@ impl TileFormat {
     /// is [`crate::dm::TILE_SLOT`] and BF16's [`crate::dm::BF16_TILE_SLOT`].
     pub const fn slot_bytes(self) -> u64 {
         self.tile_bytes().next_multiple_of(Self::SLOT_ALIGN) as u64
+    }
+
+    /// [`Self::slot_bytes`] as a step between L1 addresses, which are 32 bits.
+    pub const fn l1_slot(self) -> u32 {
+        // The largest slot is FP32's, 4,160 bytes.
+        self.slot_bytes() as u32
     }
 
     /// The family the format computes in, or `None` for a format no `MVMUL` takes

@@ -291,6 +291,17 @@ impl DramRange {
     pub const fn len(self) -> u64 {
         self.len
     }
+    /// [`Self::offset`] as the word of a list entry or a register. A range ends at or below
+    /// [`CHANNEL_BYTES`], so both this and [`Self::len32`] are whole.
+    pub const fn offset32(self) -> u32 {
+        const { assert!(CHANNEL_BYTES <= u32::MAX as u64) };
+        self.offset as u32
+    }
+    /// [`Self::len`] as the word of a list entry or a register ([`Self::offset32`]).
+    pub const fn len32(self) -> u32 {
+        const { assert!(CHANNEL_BYTES <= u32::MAX as u64) };
+        self.len as u32
+    }
     pub const fn is_empty(self) -> bool {
         self.len == 0
     }
@@ -400,5 +411,8 @@ mod tests {
         assert!(c.range(CHANNEL_BYTES - 4, 4).is_some());
         assert!(c.range(CHANNEL_BYTES - 4, 8).is_none());
         assert!(c.range(u64::MAX, 2).is_none());
+        // The highest range there is, whole in its words.
+        let last = c.range(CHANNEL_BYTES - 64, 64).unwrap();
+        assert_eq!((last.offset32(), last.len32()), (0xFEFF_FFC0, 64));
     }
 }
