@@ -3,7 +3,7 @@
 use burn::tensor::{
     module,
     ops::{AttentionModuleOptions, ConvOptions},
-    Int, Tensor, TensorData,
+    Int, Tensor, TensorData, TensorPrimitive,
 };
 use burn_tt::TtBackend;
 use std::time::Instant;
@@ -281,7 +281,7 @@ mod norm_bench {
         nn::{LayerNormConfig, RmsNormConfig},
         tensor::{
             backend::{AutodiffBackend, Backend},
-            DType,
+            DType, TensorCreationOptions,
         },
     };
     use burn_flex::{Flex, FlexDevice};
@@ -513,11 +513,134 @@ mod norm_bench {
         println!("MEASURE {key}: downloads_per_run={downloads}");
     }
 
-    fn flex_vec(values: &[f32]) -> Tensor<Flex, 1> {
-        Tensor::<Flex, 1>::from_data(
-            TensorData::new(values.to_vec(), [values.len()]),
-            &FlexDevice,
-        )
+    /// A shape's inputs, and what its results are held to.
+    struct Case<'a> {
+        shape: [usize; 2],
+        rms: bool,
+        x: &'a [f32],
+        g: &'a [f32],
+        /// `y`, `dx`, `dgamma` and `dbeta` in f64.
+        want: [Vec<f64>; 4],
+        /// How far F32 may be from each of `want`.
+        flex_bounds: [f64; 4],
+        /// burn-flex's F32 `y`, or its gradients.
+        flex: Vec<Vec<f32>>,
+    }
+
+    impl Case<'_> {
+        /// `values` of the case's shape.
+        fn tensor<B: Backend>(
+            &self,
+            values: &[f32],
+            to: impl Into<TensorCreationOptions<B>>,
+        ) -> Tensor<B, 2> {
+            Tensor::from_data(TensorData::new(values.to_vec(), self.shape), to)
+        }
+
+        /// `gamma` or `beta`: `value` in every column.
+        fn columns<B: Backend>(
+            &self,
+            value: f32,
+            to: impl Into<TensorCreationOptions<B>>,
+        ) -> Tensor<B, 1> {
+            let cols = self.shape[1];
+            Tensor::from_data(TensorData::new(vec![value; cols], [cols]), to)
+        }
+
+        /// burn-flex's F32 results, held to the exact ones.
+        fn on_flex(&self, forward: bool) -> Vec<Vec<f32>> {
+            let d = &FlexDevice;
+            if forward {
+                let x = self.tensor::<Flex>(self.x, d);
+                let y = norm(x, self.columns(1.0, d), self.columns(0.0, d), self.rms);
+                let y = read(y.into_data());
+                within_exact(&y, &self.want[0], self.flex_bounds[0], "flex y vs exact");
+                return vec![y];
+            }
+            let grads = gradients::<FlexAd>(
+                &self.tensor(self.x, d).require_grad(),
+                &self.columns(1.0, d).require_grad(),
+                &self.columns(0.0, d).require_grad(),
+                &self.tensor(self.g, d),
+                self.rms,
+            );
+            for (i, grad) in grads.iter().enumerate() {
+                let bound = self.flex_bounds[i + 1];
+                within_exact(grad, &self.want[i + 1], bound, "flex grad vs exact");
+            }
+            grads
+        }
+
+        fn forward(&self, tag: &str, d: burn_tt::TtDevice, dtype: DType) {
+            let ([rows, cols], rms) = (self.shape, self.rms);
+            let bound = bounds(rows, cols, rms, dtype == DType::BF16)[0];
+            let tx = self.tensor::<TtBackend>(self.x, (&d, dtype)).to_device(&d);
+            let gamma = self.columns::<TtBackend>(1.0, (&d, dtype)).to_device(&d);
+            let beta = self.columns::<TtBackend>(0.0, (&d, dtype)).to_device(&d);
+            let (out, report_) = burn_tt::with_report(|| {
+                let before = tensor_traffic();
+                let out = norm(tx.clone(), gamma.clone(), beta.clone(), rms);
+                assert_eq!(
+                    tensor_traffic().downloads,
+                    before.downloads,
+                    "{tag}: a download before readback"
+                );
+                out
+            });
+            assert_native_model(&report_);
+            let got = read(out.into_data());
+            within_exact(&got, &self.want[0], bound, &format!("{tag} vs exact"));
+            within(
+                &got,
+                &self.flex[0],
+                bound + self.flex_bounds[0],
+                &format!("{tag} vs flex"),
+            );
+            if dtype != DType::BF16 {
+                same_bits(
+                    &got,
+                    &model(self.x, rows, cols, rms),
+                    &format!("{tag} vs spec model"),
+                );
+            }
+            time(
+                tag,
+                || {
+                    vec![read(
+                        norm(tx.clone(), gamma.clone(), beta.clone(), rms).into_data(),
+                    )]
+                },
+                &[got],
+            );
+        }
+
+        fn backward(&self, tag: &str, d: burn_tt::TtDevice, dtype: DType) {
+            let ([rows, cols], rms) = (self.shape, self.rms);
+            let tt_bounds = bounds(rows, cols, rms, dtype == DType::BF16);
+            let tx = self.tensor::<Ad>(self.x, (&d, dtype)).require_grad();
+            let tg = self.tensor::<Ad>(self.g, (&d, dtype));
+            let gamma = self.columns::<Ad>(1.0, (&d, dtype)).require_grad();
+            let beta = self.columns::<Ad>(0.0, (&d, dtype)).require_grad();
+            let (got, report_) =
+                burn_tt::with_report(|| gradients::<Ad>(&tx, &gamma, &beta, &tg, rms));
+            assert_native_model(&report_);
+            assert_eq!(got.len(), self.flex.len());
+            for (i, name) in ["dx", "dgamma", "dbeta"].iter().enumerate().take(got.len()) {
+                within_exact(
+                    &got[i],
+                    &self.want[i + 1],
+                    tt_bounds[i + 1],
+                    &format!("{tag} {name} vs exact"),
+                );
+                within(
+                    &got[i],
+                    &self.flex[i],
+                    tt_bounds[i + 1] + self.flex_bounds[i + 1],
+                    &format!("{tag} {name} vs flex"),
+                );
+            }
+            time(tag, || gradients::<Ad>(&tx, &gamma, &beta, &tg, rms), &got);
+        }
     }
 
     pub fn run(forward: bool) {
@@ -525,52 +648,19 @@ mod norm_bench {
         with_device(Config::default(), |d| {
             for (rows, cols) in [(37usize, 8193usize), (65, 70)] {
                 let (x, g) = inputs(rows, cols);
-                let (ones, zeros) = (vec![1.0f32; cols], vec![0.0f32; cols]);
                 for rms in [false, true] {
                     // Flex's F32 result, once per shape, is the reference for every dtype.
-                    let fx = Tensor::<Flex, 2>::from_data(
-                        TensorData::new(x.clone(), [rows, cols]),
-                        &FlexDevice,
-                    );
-                    let flex_y = if forward {
-                        read(norm(fx, flex_vec(&ones), flex_vec(&zeros), rms).into_data())
-                    } else {
-                        Vec::new()
+                    let mut case = Case {
+                        shape: [rows, cols],
+                        rms,
+                        x: &x,
+                        g: &g,
+                        want: exact(&x, &g, rows, cols, rms),
+                        flex_bounds: bounds(rows, cols, rms, false),
+                        flex: Vec::new(),
                     };
-                    let flex_grads = if forward {
-                        Vec::new()
-                    } else {
-                        let fx = Tensor::<FlexAd, 2>::from_data(
-                            TensorData::new(x.clone(), [rows, cols]),
-                            &FlexDevice,
-                        )
-                        .require_grad();
-                        let fg = Tensor::<FlexAd, 2>::from_data(
-                            TensorData::new(g.clone(), [rows, cols]),
-                            &FlexDevice,
-                        );
-                        let gamma = Tensor::<FlexAd, 1>::from_data(
-                            TensorData::new(ones.clone(), [cols]),
-                            &FlexDevice,
-                        )
-                        .require_grad();
-                        let beta = Tensor::<FlexAd, 1>::from_data(
-                            TensorData::new(zeros.clone(), [cols]),
-                            &FlexDevice,
-                        )
-                        .require_grad();
-                        gradients::<FlexAd>(&fx, &gamma, &beta, &fg, rms)
-                    };
-                    let want = exact(&x, &g, rows, cols, rms);
-                    let f32_bounds = bounds(rows, cols, rms, false);
-                    if forward {
-                        within_exact(&flex_y, &want[0], f32_bounds[0], "flex y vs exact");
-                    }
-                    for (i, grad) in flex_grads.iter().enumerate() {
-                        within_exact(grad, &want[i + 1], f32_bounds[i + 1], "flex grad vs exact");
-                    }
+                    case.flex = case.on_flex(forward);
                     for dtype in [DType::F32, DType::BF16] {
-                        let bf16 = dtype == DType::BF16;
                         let tag = format!(
                             "norm/{}/{dtype:?}/{}/[{rows},{cols}]",
                             if rms { "RmsNorm" } else { "LayerNorm" },
@@ -580,99 +670,10 @@ mod norm_bench {
                                 "forward+backward"
                             }
                         );
-                        let tt_bounds = bounds(rows, cols, rms, bf16);
-                        let data =
-                            |v: &[f32], shape: [usize; 2]| TensorData::new(v.to_vec(), shape);
                         if forward {
-                            let tx = Tensor::<TtBackend, 2>::from_data(
-                                data(&x, [rows, cols]),
-                                (&d, dtype),
-                            )
-                            .to_device(&d);
-                            let gamma = Tensor::<TtBackend, 1>::from_data(
-                                TensorData::new(ones.clone(), [cols]),
-                                (&d, dtype),
-                            )
-                            .to_device(&d);
-                            let beta = Tensor::<TtBackend, 1>::from_data(
-                                TensorData::new(zeros.clone(), [cols]),
-                                (&d, dtype),
-                            )
-                            .to_device(&d);
-                            let (out, report_) = burn_tt::with_report(|| {
-                                let before = tensor_traffic();
-                                let out = norm(tx.clone(), gamma.clone(), beta.clone(), rms);
-                                assert_eq!(
-                                    tensor_traffic().downloads,
-                                    before.downloads,
-                                    "{tag}: a download before readback"
-                                );
-                                out
-                            });
-                            assert_native_model(&report_);
-                            let got = read(out.into_data());
-                            within_exact(&got, &want[0], tt_bounds[0], &format!("{tag} vs exact"));
-                            within(
-                                &got,
-                                &flex_y,
-                                tt_bounds[0] + f32_bounds[0],
-                                &format!("{tag} vs flex"),
-                            );
-                            if !bf16 {
-                                same_bits(
-                                    &got,
-                                    &model(&x, rows, cols, rms),
-                                    &format!("{tag} vs spec model"),
-                                );
-                            }
-                            time(
-                                &tag,
-                                || {
-                                    vec![read(
-                                        norm(tx.clone(), gamma.clone(), beta.clone(), rms)
-                                            .into_data(),
-                                    )]
-                                },
-                                &[got],
-                            );
+                            case.forward(&tag, d, dtype);
                         } else {
-                            let tx =
-                                Tensor::<Ad, 2>::from_data(data(&x, [rows, cols]), (&d, dtype))
-                                    .require_grad();
-                            let tg =
-                                Tensor::<Ad, 2>::from_data(data(&g, [rows, cols]), (&d, dtype));
-                            let gamma = Tensor::<Ad, 1>::from_data(
-                                TensorData::new(ones.clone(), [cols]),
-                                (&d, dtype),
-                            )
-                            .require_grad();
-                            let beta = Tensor::<Ad, 1>::from_data(
-                                TensorData::new(zeros.clone(), [cols]),
-                                (&d, dtype),
-                            )
-                            .require_grad();
-                            let (got, report_) = burn_tt::with_report(|| {
-                                gradients::<Ad>(&tx, &gamma, &beta, &tg, rms)
-                            });
-                            assert_native_model(&report_);
-                            assert_eq!(got.len(), flex_grads.len());
-                            for (i, name) in
-                                ["dx", "dgamma", "dbeta"].iter().enumerate().take(got.len())
-                            {
-                                within_exact(
-                                    &got[i],
-                                    &want[i + 1],
-                                    tt_bounds[i + 1],
-                                    &format!("{tag} {name} vs exact"),
-                                );
-                                within(
-                                    &got[i],
-                                    &flex_grads[i],
-                                    tt_bounds[i + 1] + f32_bounds[i + 1],
-                                    &format!("{tag} {name} vs flex"),
-                                );
-                            }
-                            time(&tag, || gradients::<Ad>(&tx, &gamma, &beta, &tg, rms), &got);
+                            case.backward(&tag, d, dtype);
                         }
                     }
                 }
@@ -726,7 +727,7 @@ fn norm_backward_baselines() {
 #[test]
 #[ignore = "benchmark"]
 fn matmul_throughput() {
-    use burn::tensor::{backend::Backend, TensorPrimitive};
+    use burn::tensor::backend::Backend;
     use burn_tt::{InputPayload, OutputPayload, TracedInference};
     with_device(
         Config {
@@ -735,7 +736,6 @@ fn matmul_throughput() {
         },
         |d| {
             println!("BENCH {{\"kind\":\"conditions\",\"git\":\"{}\",\"release\":{},\"tiles\":\"all\",\"warmups\":2,\"samples\":7,\"route\":\"Tf32FromFp32\",\"fidelity\":\"HiFi4\",\"inputs\":\"resident GDDR tensors\",\"timing\":\"eager: host dispatch through sync; replay: the card's side of a trace replay, input write and output read excluded; validation outside timing\"}}", tt_tests::bench::git_sha(), !cfg!(debug_assertions));
-            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             burn_tt::set_count_trace_bytes(d, true).unwrap();
             // `TT_MATMUL_SHAPES` (`m,k,n;m,k,n;...`) replaces the default shapes: a prefill chunk's
             // own products, say.
@@ -787,61 +787,9 @@ fn matmul_throughput() {
                         eager.push(elapsed);
                     }
                 }
-                for i in (0..m).step_by(37).chain([m - 1]) {
-                    for j in (0..n).step_by(61).chain([n - 1]) {
-                        let exact: i64 = (0..k)
-                            .map(|kk| av[i * k + kk] as i64 * bv[kk * n + j] as i64)
-                            .sum();
-                        assert_eq!(want[i * n + j], exact as f32, "{key}: element ({i}, {j})");
-                    }
-                }
+                exact_on_a_grid(&key, &want, (&av, &bv), [m, k, n]);
                 report(&format!("{key}/eager"), "us", "host", Stats::of(eager));
-                // The eager product timed again, 7 samples after 2 warmups, each checked.
-                // The session's host stages over the timed runs, ms an op (a diagnosis's split).
-                let stages = || burn_tt::host_stage_times(d).unwrap();
-                let eager_again = |label: String| {
-                    let mut times = Vec::new();
-                    let mut before = Vec::new();
-                    for repetition in 0..9 {
-                        if repetition == 2 {
-                            before = stages();
-                        }
-                        let start = Instant::now();
-                        let c = a.clone().matmul(b.clone());
-                        TtBackend::sync(&d).unwrap();
-                        let elapsed = start.elapsed().as_secs_f64() * 1e6;
-                        let got = c.into_data().to_vec::<f32>().unwrap();
-                        assert_eq!(bits(&got), bits(&want), "{key}: {label}, {repetition}");
-                        if repetition >= 2 {
-                            times.push(elapsed);
-                        }
-                    }
-                    let split: Vec<String> = stages()
-                        .iter()
-                        .zip(&before)
-                        .filter(|(after, before)| after.2 > before.2)
-                        .map(|(after, before)| {
-                            format!(
-                                "{} {:.3} ms x{} w{}",
-                                after.0,
-                                (after.1 - before.1) / 7.0,
-                                (after.2 - before.2) / 7,
-                                (after.3 - before.3) / 7
-                            )
-                        })
-                        .collect();
-                    // The process's resident memory, a footprint the capture may leave.
-                    let rss = std::fs::read_to_string("/proc/self/status")
-                        .ok()
-                        .and_then(|st| {
-                            st.lines()
-                                .find(|l| l.starts_with("VmRSS:"))
-                                .map(|l| l.split_whitespace().nth(1).unwrap_or("?").to_string())
-                        })
-                        .unwrap_or_default();
-                    eprintln!("STAGES {key}/{label}: RSS {rss} kB, {}", split.join(", "));
-                    report(&format!("{key}/{label}"), "us", "host", Stats::of(times));
-                };
+                let eager_again = |label: String| time_again(d, (&a, &b), &want, &key, &label);
                 // The control of the rounds after the capture (below): as many rounds before it.
                 let rounds: usize = std::env::var("TT_MATMUL_EAGER_AFTER")
                     .ok()
@@ -855,14 +803,17 @@ fn matmul_throughput() {
                     unreachable!()
                 };
                 ap.ensure_resident();
-                let (trace, first) = TracedInference::capture(&[&ap], || {
-                    let TensorPrimitive::Float(c) = a.clone().matmul(b.clone()).into_primitive()
-                    else {
-                        unreachable!()
-                    };
-                    vec![c]
-                })
-                .unwrap_or_else(|e| panic!("{key}: capture: {e}"));
+                let capture = || {
+                    TracedInference::capture(&[&ap], || {
+                        let TensorPrimitive::Float(c) =
+                            a.clone().matmul(b.clone()).into_primitive()
+                        else {
+                            unreachable!()
+                        };
+                        vec![c]
+                    })
+                };
+                let (trace, first) = capture().unwrap_or_else(|e| panic!("{key}: capture: {e}"));
                 let out = |o: &[OutputPayload]| match &o[0] {
                     OutputPayload::F32(v) => v.clone(),
                     other @ OutputPayload::Bits(_) => panic!("{key}: output as {other:?}"),
@@ -882,48 +833,7 @@ fn matmul_throughput() {
                         replay.push(run.replay.as_secs_f64() * 1e6);
                     }
                 }
-                report(
-                    &format!("{key}/replay"),
-                    "us",
-                    "host",
-                    Stats::of(replay.clone()),
-                );
-                report(
-                    &format!("{key}/replay TFLOPS"),
-                    "TFLOPS",
-                    "host",
-                    Stats::of(replay.iter().map(|us| flops / us / 1e6)),
-                );
-                let ops = trace.ops().unwrap();
-                let mut moved = tt_kernels::profile_mode::OpBytes::default();
-                for op in &ops {
-                    moved.add(&op.bytes);
-                }
-                let units = (0..ops.first().map_or(0, |op| op.entries.len()))
-                    .filter(|&u| ops.iter().any(|op| !op.entries[u].is_empty()))
-                    .count();
-                eprintln!(
-                    "MEASURE {key}: {} ops on {units} units; GDDR read {:.1} MB (A {:.1}, B {:.1}) \
-                     in {} entries, written {:.1} MB",
-                    ops.len(),
-                    moved.read as f64 / 1e6,
-                    moved.a as f64 / 1e6,
-                    moved.b as f64 / 1e6,
-                    moved.reads,
-                    moved.write as f64 / 1e6,
-                );
-                report(
-                    &format!("{key}/replay GDDR read"),
-                    "GB/s",
-                    "host",
-                    Stats::of(replay.iter().map(|us| moved.read as f64 / us / 1e3)),
-                );
-                report(
-                    &format!("{key}/read entries"),
-                    "entries",
-                    "count",
-                    Stats::of([moved.reads as f64]),
-                );
+                report_replays(&key, &trace, &replay, flops);
                 // The eager product again after its own shape's capture, `TT_MATMUL_EAGER_AFTER`
                 // rounds of it, each round capturing once more after it (roadmap, "F4b's
                 // leftovers": 3-10% more host time once a measured, pulled capture ran).
@@ -943,21 +853,130 @@ fn matmul_throughput() {
                 }
                 for round in 0..rounds {
                     eager_again(format!("eager after capture, round {round}"));
-                    let (again, first) = TracedInference::capture(&[&ap], || {
-                        let TensorPrimitive::Float(c) =
-                            a.clone().matmul(b.clone()).into_primitive()
-                        else {
-                            unreachable!()
-                        };
-                        vec![c]
-                    })
-                    .unwrap_or_else(|e| panic!("{key}: capture again: {e}"));
+                    let (again, first) =
+                        capture().unwrap_or_else(|e| panic!("{key}: capture again: {e}"));
                     assert_eq!(bits(&out(&first)), bits(&want), "{key}: capture {round}");
                     drop(again);
                 }
                 drop(trace);
             }
         },
+    );
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// A product's elements on a grid equal exact integer arithmetic.
+fn exact_on_a_grid(key: &str, want: &[f32], (av, bv): (&[f32], &[f32]), [m, k, n]: [usize; 3]) {
+    for i in (0..m).step_by(37).chain([m - 1]) {
+        for j in (0..n).step_by(61).chain([n - 1]) {
+            let exact: i64 = (0..k)
+                .map(|kk| av[i * k + kk] as i64 * bv[kk * n + j] as i64)
+                .sum();
+            assert_eq!(want[i * n + j], exact as f32, "{key}: element ({i}, {j})");
+        }
+    }
+}
+
+/// The eager product timed again, 7 samples after 2 warmups, each held to `want`; with the session's host stages over
+/// the timed runs, ms an op (a diagnosis's split).
+fn time_again(
+    d: burn_tt::TtDevice,
+    (a, b): (&Tensor<TtBackend, 2>, &Tensor<TtBackend, 2>),
+    want: &[f32],
+    key: &str,
+    label: &str,
+) {
+    use burn::tensor::backend::Backend;
+    let stages = || burn_tt::host_stage_times(d).unwrap();
+    let mut times = Vec::new();
+    let mut before = Vec::new();
+    for repetition in 0..9 {
+        if repetition == 2 {
+            before = stages();
+        }
+        let start = Instant::now();
+        let c = a.clone().matmul(b.clone());
+        TtBackend::sync(&d).unwrap();
+        let elapsed = start.elapsed().as_secs_f64() * 1e6;
+        let got = c.into_data().to_vec::<f32>().unwrap();
+        assert_eq!(bits(&got), bits(want), "{key}: {label}, {repetition}");
+        if repetition >= 2 {
+            times.push(elapsed);
+        }
+    }
+    let split: Vec<String> = stages()
+        .iter()
+        .zip(&before)
+        .filter(|(after, before)| after.2 > before.2)
+        .map(|(after, before)| {
+            format!(
+                "{} {:.3} ms x{} w{}",
+                after.0,
+                (after.1 - before.1) / 7.0,
+                (after.2 - before.2) / 7,
+                (after.3 - before.3) / 7
+            )
+        })
+        .collect();
+    // The process's resident memory, a footprint the capture may leave.
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .map(|l| l.split_whitespace().nth(1).unwrap_or("?").to_string())
+        })
+        .unwrap_or_default();
+    eprintln!("STAGES {key}/{label}: RSS {rss} kB, {}", split.join(", "));
+    report(&format!("{key}/{label}"), "us", "host", Stats::of(times));
+}
+
+/// A product's replays (us), their rate, and what its trace moves through GDDR.
+fn report_replays(key: &str, trace: &burn_tt::TracedInference, replay: &[f64], flops: f64) {
+    report(
+        &format!("{key}/replay"),
+        "us",
+        "host",
+        Stats::of(replay.iter().copied()),
+    );
+    report(
+        &format!("{key}/replay TFLOPS"),
+        "TFLOPS",
+        "host",
+        Stats::of(replay.iter().map(|us| flops / us / 1e6)),
+    );
+    let ops = trace.ops().unwrap();
+    let mut moved = tt_kernels::profile_mode::OpBytes::default();
+    for op in &ops {
+        moved.add(&op.bytes);
+    }
+    let units = (0..ops.first().map_or(0, |op| op.entries.len()))
+        .filter(|&u| ops.iter().any(|op| !op.entries[u].is_empty()))
+        .count();
+    eprintln!(
+        "MEASURE {key}: {} ops on {units} units; GDDR read {:.1} MB (A {:.1}, B {:.1}) \
+                     in {} entries, written {:.1} MB",
+        ops.len(),
+        moved.read as f64 / 1e6,
+        moved.a as f64 / 1e6,
+        moved.b as f64 / 1e6,
+        moved.reads,
+        moved.write as f64 / 1e6,
+    );
+    report(
+        &format!("{key}/replay GDDR read"),
+        "GB/s",
+        "host",
+        Stats::of(replay.iter().map(|us| moved.read as f64 / us / 1e3)),
+    );
+    report(
+        &format!("{key}/read entries"),
+        "entries",
+        "count",
+        Stats::of([moved.reads as f64]),
     );
 }
 
@@ -1035,8 +1054,7 @@ fn qwen4_masked_attention_by_length() {
 #[test]
 #[ignore = "benchmark"]
 fn qwen4_attention_core_at_a_chunk() {
-    use burn::tensor::{Bool, DType, TensorPrimitive};
-    use burn_tt::{InputPayload, OutputPayload, TracedInference};
+    use burn::tensor::{Bool, DType};
     // The model bench's set-up (`silicon_bench_models::bench_config`): every unit unless `TT_TILES`
     // says otherwise, and the inference default, the performance contract. The gate's default (one
     // unit, HiFi4) measured 46x the model's own spans (run `1797871726`).
@@ -1052,27 +1070,16 @@ fn qwen4_attention_core_at_a_chunk() {
                 2usize, 8usize, 1024usize, 256usize, 9216usize, 256usize, 4096usize,
             );
             let m = groups * t;
-            let vals = |n: usize, seed: u64| -> Vec<f32> {
-                let mut s = seed | 1;
-                (0..n)
-                    .map(|_| {
-                        s = s
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.5
-                    })
-                    .collect()
-            };
-            let qv = vals(kv * m * dd, 1);
+            let qv = uniform(kv * m * dd, 1);
             let q =
                 Tensor::<TtBackend, 4>::from_data(TensorData::new(qv.clone(), [1, kv, m, dd]), &d);
             let k = Tensor::<TtBackend, 4>::from_data(
-                TensorData::new(vals(kv * l * dd, 2), [1, kv, l, dd]),
+                TensorData::new(uniform(kv * l * dd, 2), [1, kv, l, dd]),
                 &d,
             )
             .cast(DType::BF16);
             let v = Tensor::<TtBackend, 4>::from_data(
-                TensorData::new(vals(kv * l * dd, 3), [1, kv, l, dd]),
+                TensorData::new(uniform(kv * l * dd, 3), [1, kv, l, dd]),
                 &d,
             )
             .cast(DType::BF16);
@@ -1085,45 +1092,11 @@ fn qwen4_attention_core_at_a_chunk() {
                 .greater(own.reshape([t, 1]).expand([t, l]))
                 .reshape([1, 1, t, l]);
             let scale = 1.0 / (dd as f64).sqrt();
-            let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {
-                TensorPrimitive::Float(x) => x,
-                TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
-            };
             let qp = prim(q.clone());
             qp.ensure_resident();
-            let floats = |o: &OutputPayload| match o {
-                OutputPayload::F32(v) => v.clone(),
-                other @ OutputPayload::Bits(_) => panic!("an output as {other:?}"),
-            };
-            // A small corner of each result, so that a replay's read is small.
-            let corner = |x: Tensor<TtBackend, 4>| {
-                let [a, b, _, _] = x.dims();
-                x.slice([0..a, 0..b.min(2), 0..32, 0..32])
-            };
             let traced =
                 |key: &str, f: &dyn Fn(Tensor<TtBackend, 4>) -> Vec<Tensor<TtBackend, 4>>| {
-                    let (trace, first) = TracedInference::capture(&[&qp], || {
-                        f(q.clone()).into_iter().map(|x| prim(corner(x))).collect()
-                    })
-                    .unwrap_or_else(|e| panic!("{key}: capture: {e}"));
-                    let want: Vec<Vec<f32>> = first.iter().map(floats).collect();
-                    let mut replay = Vec::new();
-                    for repetition in 0..7 {
-                        let run = trace
-                            .run_timed(vec![InputPayload::F32(qv.clone())])
-                            .unwrap();
-                        let got: Vec<Vec<f32>> = run.outputs.iter().map(floats).collect();
-                        let same = got
-                            .iter()
-                            .zip(&want)
-                            .all(|(g, w)| g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
-                        assert!(same, "{key}: replay {repetition} differs from the capture");
-                        if repetition >= 2 {
-                            replay.push(run.replay.as_secs_f64() * 1e6);
-                        }
-                    }
-                    report(&format!("{key}/replay"), "us", "host", Stats::of(replay));
-                    want
+                    corners_replayed(key, (&q, &qp, &qv), f)
                 };
             // Today's composition: the mask repeated over the groups, then `attention`, the cache read
             // as it lies where the backend's attention takes it (`GatedAttention::forward_fixed`).
@@ -1180,20 +1153,9 @@ fn qwen4_attention_core_at_a_chunk() {
             let combined = traced(
                 &format!("qwen4/attention/flash[2,8192,256]x{live}x256 (live blocks + combine)"),
                 &|q| {
-                    let [o, mx, sm]: [Tensor<TtBackend, 4>; 3] =
+                    let parts =
                         flash(q, &narrow_mask, &narrow_bias, Some(&blocks)).expect("one op");
-                    let nb = o.dims()[1];
-                    let slice = |x: &Tensor<TtBackend, 4>, j: usize| x.clone().narrow(1, j, 1);
-                    let top = (1..nb).fold(slice(&mx, 0), |a, j| a.max_pair(slice(&mx, j)));
-                    let w: Vec<Tensor<TtBackend, 4>> = (0..nb)
-                        .map(|j| (slice(&mx, j) - top.clone()).exp())
-                        .collect();
-                    let den = (1..nb).fold(w[0].clone() * slice(&sm, 0), |a, j| {
-                        a + w[j].clone() * slice(&sm, j)
-                    });
-                    let part = |j: usize| slice(&o, j) * w[j].clone();
-                    let out = (1..nb).fold(part(0), |a, j| a + part(j)) / den;
-                    vec![out.reshape([1, kv, m, dd])]
+                    vec![combined_blocks(parts).reshape([1, kv, m, dd])]
                 },
             );
             // The whole rows as one op over every block, the blocks combined as they come
@@ -1209,17 +1171,9 @@ fn qwen4_attention_core_at_a_chunk() {
                     "part {i}: the live blocks differ"
                 );
             }
-            let worst = composed[0]
-                .iter()
-                .zip(&combined[0])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let worst = furthest(&composed[0], &combined[0]);
             println!("BENCH {{\"kind\":\"note\",\"flash_vs_composed_max_abs\":{worst}}}");
-            let worst = composed[0]
-                .iter()
-                .zip(&online[0])
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let worst = furthest(&composed[0], &online[0]);
             println!("BENCH {{\"kind\":\"note\",\"online_vs_composed_max_abs\":{worst}}}");
             println!(
             "BENCH {{\"kind\":\"note\",\"bias_bytes_all\":{},\"bias_bytes_live\":{},\"live_blocks\":{live},\"blocks\":{}}}",
@@ -1229,4 +1183,86 @@ fn qwen4_attention_core_at_a_chunk() {
         );
         });
     });
+}
+
+/// `n` values in [-0.5, 0.5] from a generator of its own.
+fn uniform(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.5
+        })
+        .collect()
+}
+
+fn prim(x: Tensor<TtBackend, 4>) -> burn_tt::TtTensor {
+    match x.into_primitive() {
+        TensorPrimitive::Float(x) => x,
+        TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
+    }
+}
+
+/// `f` of `q` captured and its replays timed, each held to the capture: a small corner of each result, so that a
+/// replay's read is small.
+fn corners_replayed(
+    key: &str,
+    (q, qp, qv): (&Tensor<TtBackend, 4>, &burn_tt::TtTensor, &[f32]),
+    f: &dyn Fn(Tensor<TtBackend, 4>) -> Vec<Tensor<TtBackend, 4>>,
+) -> Vec<Vec<f32>> {
+    use burn_tt::{InputPayload, OutputPayload, TracedInference};
+    let floats = |o: &OutputPayload| match o {
+        OutputPayload::F32(v) => v.clone(),
+        other @ OutputPayload::Bits(_) => panic!("an output as {other:?}"),
+    };
+    let corner = |x: Tensor<TtBackend, 4>| {
+        let [a, b, _, _] = x.dims();
+        x.slice([0..a, 0..b.min(2), 0..32, 0..32])
+    };
+    let (trace, first) = TracedInference::capture(&[qp], || {
+        f(q.clone()).into_iter().map(|x| prim(corner(x))).collect()
+    })
+    .unwrap_or_else(|e| panic!("{key}: capture: {e}"));
+    let want: Vec<Vec<f32>> = first.iter().map(floats).collect();
+    let mut replay = Vec::new();
+    for repetition in 0..7 {
+        let run = trace
+            .run_timed(vec![InputPayload::F32(qv.to_vec())])
+            .unwrap();
+        let got: Vec<Vec<f32>> = run.outputs.iter().map(floats).collect();
+        let same = got
+            .iter()
+            .zip(&want)
+            .all(|(g, w)| g.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(same, "{key}: replay {repetition} differs from the capture");
+        if repetition >= 2 {
+            replay.push(run.replay.as_secs_f64() * 1e6);
+        }
+    }
+    report(&format!("{key}/replay"), "us", "host", Stats::of(replay));
+    want
+}
+
+/// The blocks' outputs weighed by their largest and summed scores and added up.
+fn combined_blocks([o, mx, sm]: [Tensor<TtBackend, 4>; 3]) -> Tensor<TtBackend, 4> {
+    let nb = o.dims()[1];
+    let slice = |x: &Tensor<TtBackend, 4>, j: usize| x.clone().narrow(1, j, 1);
+    let top = (1..nb).fold(slice(&mx, 0), |a, j| a.max_pair(slice(&mx, j)));
+    let w: Vec<Tensor<TtBackend, 4>> = (0..nb)
+        .map(|j| (slice(&mx, j) - top.clone()).exp())
+        .collect();
+    let den = (1..nb).fold(w[0].clone() * slice(&sm, 0), |a, j| {
+        a + w[j].clone() * slice(&sm, j)
+    });
+    let part = |j: usize| slice(&o, j) * w[j].clone();
+    (1..nb).fold(part(0), |a, j| a + part(j)) / den
+}
+
+fn furthest(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max)
 }
