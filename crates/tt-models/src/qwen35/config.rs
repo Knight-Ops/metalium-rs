@@ -37,7 +37,7 @@ pub struct Qwen35Config {
     pub output_gate: GateActivation,
 }
 
-/// The activation of the DeltaNet output norm's gate ([`GatedNorm`]).
+/// The activation of the DeltaNet output norm's gate ([`GatedNorm`](super::GatedNorm)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateActivation {
     Silu,
@@ -73,8 +73,8 @@ pub const QWEN3_5_4B: Qwen35Config = Qwen35Config {
 
 /// MOSS-Image-Base's text encoder (`text_encoder/` of `OpenMOSS-Team/MOSS-Image-Base`, Qwen3.5-9B's
 /// shape): [`QWEN3_5_4B`]'s heads and layer pattern at width 4096 with an MLP of 12,288. It is read
-/// for its last hidden states, so it has no output head ([`Qwen35::text_encoder`]); `tied_head` is
-/// the checkpoint's `false`. Checked against its `config.json` by
+/// for its last hidden states, so it has no output head ([`Qwen35::text_encoder`](super::Qwen35::text_encoder));
+/// `tied_head` is the checkpoint's `false`. Checked against its `config.json` by
 /// `crates/tt-models/reference/moss_image_reference.py` (`tests/moss_image_host.rs`).
 pub const MOSS_TEXT_ENCODER: Qwen35Config = Qwen35Config {
     hidden: 4096,

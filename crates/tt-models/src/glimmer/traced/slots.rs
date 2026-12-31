@@ -140,8 +140,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(at)
     }
 
-    /// [`Plan::resumes`] in the staging cache, which holds `held` tokens and may have been written on
-    /// past them.
+    /// [`Plan::resumes`](super::Plan::resumes) in the staging cache, which holds `held` tokens and may have been
+    /// written on past them.
     pub fn resumes_staged(&self, held: usize, common: usize) -> usize {
         let written = held.max(self.staged.borrow().written);
         self.plan.resumes(self.model.config(), written, common)
@@ -159,7 +159,7 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
 
     /// Where a prompt may start that shares its first `common` tokens with the `held` of `slot`, whose
     /// idle steps were given the position after them: where the slot's own rings allow
-    /// ([`Plan::resumes`]), or those its prompt left.
+    /// ([`Plan::resumes`](super::Plan::resumes)), or those its prompt left.
     pub fn resumes(&self, slot: usize, held: usize, common: usize) -> usize {
         let of = |written, common| {
             let config = self.model.config();

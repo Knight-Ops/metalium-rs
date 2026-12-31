@@ -9,7 +9,7 @@
 //! `p + 1` on its own streams and guess, whose keys the model's own streams later replace.
 //!
 //! So the layer is a [`Qwen4`] of one layer ([`Mtp::layer`]), whose passes are the model's
-//! ([`Enter::Streams`]), and this file is the sum before it. Wiring: vLLM's
+//! ([`Enter::Streams`](crate::pipeline::Enter::Streams)), and this file is the sum before it. Wiring: vLLM's
 //! `models/qwen4_exp/nvidia/mtp.py`, held to `transformers`' decoder layer by
 //! `reference/qwen4_mtp_reference.py`.
 

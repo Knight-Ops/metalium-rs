@@ -280,9 +280,9 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         })
     }
 
-    /// A pass's results as a trace leaves them, on each card: its part of the logits ([`LOGITS`]),
-    /// each row's first largest of them and its value ([`BEST`]), its short lists of the largest
-    /// ([`LISTS`]), and the new state.
+    /// A pass's results as a trace leaves them, on each card: its part of the logits ([`LOGITS`](super::LOGITS)),
+    /// each row's first largest of them and its value ([`BEST`](super::BEST)), its short lists of the largest
+    /// ([`LISTS`](super::LISTS)), and the new state.
     fn passed((logits, state): (Vec<Tensor<B, 2>>, State<B>)) -> Passed {
         let outs = logits.into_iter().map(|y| {
             // The value by a reduction: a `gather` of one column reads the whole row on one unit.

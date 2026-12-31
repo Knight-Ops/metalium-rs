@@ -2,7 +2,7 @@
 //! dequantises them.
 //!
 //! Two layouts appear in the checkpoints the ladder pins:
-//! - **Block scales** ([`dequantize_blocks`]): one F32 `weight_scale_inv` per `[128, 128]` block of a
+//! - **Block scales** ([`BlockScaled`]): one F32 `weight_scale_inv` per `[128, 128]` block of a
 //!   `[rows, cols]` matrix (Qwen4-35B-A3B's routed experts). The dequantised value is
 //!   `e4m3(v) * scale`, one F32 rounding (`transformers`' `_dequantize_fp8_weight`).
 //! - **A per-tensor BF16 scale** ([`scaled_bf16`]): Qwen4's n-gram table (`FP8Embedding`), whose

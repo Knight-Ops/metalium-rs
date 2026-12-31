@@ -14,20 +14,21 @@ pub(crate) enum At<B: Backend> {
     Step(Tensor<B, 1, Int>),
     /// A chunk from `start` (`[1]`) whose prompt ends at row `last` (`[1]`); with `mask` false, its
     /// padding rows run through the recurrence as tokens (wrong by construction: the negative
-    /// control of [`Padding`]).
+    /// control of [`Padding`](super::layer::Padding)).
     Chunk {
         start: Tensor<B, 1, Int>,
         last: Tensor<B, 1, Int>,
         mask: bool,
     },
-    /// Tokens from `start` (`[1]`, not 0) that may yet be refused ([`GatedDeltaNet::forward_held`]).
+    /// Tokens from `start` (`[1]`, not 0) that may yet be refused
+    /// ([`GatedDeltaNet::forward_held`](super::GatedDeltaNet::forward_held)).
     Held { start: Tensor<B, 1, Int> },
 }
 
 impl<B: Backend> Qwen35<B> {
     /// An empty [`HybridCache`] for `max_len` positions: keys and values in `dtype` (laid out as
-    /// [`CacheLayout::for_heads`] says), the convolutions' inputs in their taps' dtype, the
-    /// recurrent states in F32.
+    /// [`CacheLayout::for_heads`](crate::kv_cache::CacheLayout::for_heads) says), the convolutions' inputs in their
+    /// taps' dtype, the recurrent states in F32.
     pub fn hybrid_cache(&self, max_len: usize, dtype: DType, device: &B::Device) -> HybridCache<B> {
         self.hybrid_cache_as(max_len, dtype, dtype, device)
     }

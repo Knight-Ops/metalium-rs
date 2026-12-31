@@ -16,6 +16,9 @@ use super::projection::concat;
 use crate::nn::{linear, project, split_columns};
 use crate::short_conv::After;
 
+#[cfg(doc)]
+use super::Qwen35;
+
 /// A Gated DeltaNet: linear attention with a recurrent state per value head.
 #[derive(Module, Debug)]
 pub struct GatedDeltaNet<B: Backend> {

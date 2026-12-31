@@ -27,7 +27,7 @@ impl GlimmerConfig {
 pub struct ShardedCache<B: Backend> {
     /// `[shard][k0, v0, k1, v1, ..]`, each `[batch, 1, rows, kv_heads / n head_dim]`, `rows` the
     /// ring's for a sliding layer and `max_len` for a global one; then a draft's layers', a row a
-    /// head and the ring's rows ([`draft`]).
+    /// head and the ring's rows ([`draft`](super::draft)).
     pub(super) state: State<B>,
     pub(super) index: Vec<Index<B>>,
     pub(super) batch: usize,

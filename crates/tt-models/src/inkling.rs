@@ -129,7 +129,7 @@ pub struct Inkling<B: Backend> {
     /// `embed` and `unembed` are never made on the device.
     embed_parts: Vec<Param<Tensor<B, 2>>>,
     unembed_parts: Vec<Param<Tensor<B, 2>>>,
-    /// The scales of ones the unit norms take on the card ([`unit`]): not the checkpoint's.
+    /// The scales of ones the unit norms take on the card ([`unit`](primitives::unit)): not the checkpoint's.
     ones_hidden: Param<Tensor<B, 1>>,
     ones_head: Param<Tensor<B, 1>>,
     /// The numeric contract the model was made for ([`Inkling::pretrained_for_inference`]), or `None`.

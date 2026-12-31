@@ -30,7 +30,7 @@ pub(super) fn product_as<B: Backend>(
         .unwrap_or_else(|| cast(cast(x, w.dtype()).matmul(w.clone().unsqueeze()), dtype))
 }
 
-/// How a shard's part of a sum leaves its product ([`Storage`]).
+/// How a shard's part of a sum leaves its product ([`Storage`](super::Storage)).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Part {
     pub(super) operand: DType,

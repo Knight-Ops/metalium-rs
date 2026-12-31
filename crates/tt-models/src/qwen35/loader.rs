@@ -35,7 +35,7 @@ impl<B: Backend> Qwen35<B> {
     }
 
     /// A pretrained Qwen3.5 base model without an output head, read for its last hidden states
-    /// ([`Self::hidden`]): a text encoder, such as [`MOSS_TEXT_ENCODER`].
+    /// ([`Self::hidden`]): a text encoder, such as [`MOSS_TEXT_ENCODER`](super::MOSS_TEXT_ENCODER).
     pub fn text_encoder(
         config: &Qwen35Config,
         weights: &str,

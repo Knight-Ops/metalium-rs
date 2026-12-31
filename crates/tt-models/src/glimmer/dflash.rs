@@ -7,8 +7,8 @@
 //! and held to the transcription in `crates/tt-models/reference/glimmer_dflash_reference.py`:
 //!
 //! - **Target features.** The target's residual stream leaving layers 1, 13, 25, 37 and 49, not
-//!   normed, one row a committed token ([`Glimmer::hidden_with_taps`]). `fc` maps the five,
-//!   concatenated, to one width, and `hidden_norm` norms the result.
+//!   normed, one row a committed token ([`Glimmer::hidden_with_taps`](super::Glimmer::hidden_with_taps)). `fc` maps the
+//!   five, concatenated, to one width, and `hidden_norm` norms the result.
 //! - **Context keys and values.** Every layer projects that one feature with the `k_proj` and `v_proj`
 //!   its block uses; the keys are head-normed and rotated at the token's position. Only committed
 //!   tokens enter. They depend on nothing the draft computes, so they are kept, in a ring of the
