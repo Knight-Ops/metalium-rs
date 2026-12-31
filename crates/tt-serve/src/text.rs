@@ -107,6 +107,15 @@ fn token_string(v: Option<&Json>) -> Option<String> {
     }
 }
 
+/// The token ids `v` names, one or an array of them. A number that no id can be names none.
+fn token_ids(v: &Json) -> Vec<u32> {
+    let id = |v: &Json| u32::try_from(v.as_u64()?).ok();
+    match v {
+        Json::Array(ids) => ids.iter().filter_map(id).collect(),
+        one => id(one).into_iter().collect(),
+    }
+}
+
 fn read_json(path: &Path) -> Result<Json, TextError> {
     let s = std::fs::read_to_string(path)
         .map_err(|e| err(format!("reading {}: {e}", path.display())))?;
@@ -194,13 +203,7 @@ impl Text {
             stops.push(t);
         }
         if let Ok(g) = read_json(&dir.join("generation_config.json")) {
-            match g.get("eos_token_id") {
-                Some(Json::Number(n)) => stops.extend(n.as_u64().map(|n| n as u32)),
-                Some(Json::Array(a)) => {
-                    stops.extend(a.iter().filter_map(Json::as_u64).map(|n| n as u32))
-                }
-                _ => {}
-            }
+            stops.extend(g.get("eos_token_id").map(token_ids).unwrap_or_default());
         }
         let suggested = read_json(&dir.join("generation_config.json")).unwrap_or_default();
         let suggested = |key: &str| suggested[key].as_f64();
@@ -568,5 +571,18 @@ impl Text {
         self.tokenizer
             .decode(ids, true)
             .map_err(|e| err(format!("detokenizing: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_end_of_sequence_id_past_32_bits_is_no_other_token() {
+        assert_eq!(token_ids(&serde_json::json!(7)), [7]);
+        let ids = serde_json::json!([7, (1u64 << 32) + 5, -1, "9", 11]);
+        assert_eq!(token_ids(&ids), [7, 11]);
+        assert!(token_ids(&serde_json::json!((1u64 << 32) + 5)).is_empty());
     }
 }
