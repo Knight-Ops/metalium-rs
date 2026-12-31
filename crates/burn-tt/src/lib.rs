@@ -65,7 +65,7 @@ mod unsupported;
 mod views;
 
 pub use error::TtError;
-pub use host_rows::{rows_from_host, rows_to_host, TileRows};
+pub use host_rows::{rows_from_host, rows_to_host, tile_runs_from_host, TileRows, TileRun};
 pub use matmul_mode::MatmulMode;
 pub use numerics::{numerics, Numerics};
 pub use ops::block_cache::{
@@ -102,12 +102,12 @@ pub use ops::{
     attention_bounded, attention_bounded_folded, attention_bounded_on, attention_online,
     attention_online_folded, attention_partials, attention_partials_folded, attention_sinks,
     attention_sinks_folded, combine_dense, fold_row, hyper_read_mix, hyper_write_norm, leave_out,
-    matmul_grouped, matmul_grouped_dense, matmul_routed, matmul_routed_pair, moe_grouped_fused,
-    route_pages, routed_rows_max, row_products, select_dense, set_accurate_matmul_slicing,
-    set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
-    set_softmax_rows_auto, set_softmax_short, sum_cards, top_k_ids, top_k_pick_normalize,
-    BoundedBias, BoundedKeys, DenseRows, Pages, PartialAttention, ATTENTION_COMPOSED,
-    ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
+    matmul_grouped, matmul_grouped_dense, matmul_routed, matmul_routed_host, matmul_routed_pair,
+    moe_grouped_fused, route_pages, routed_rows_max, row_products, select_dense,
+    set_accurate_matmul_slicing, set_argmax_row, set_attention_rows,
+    set_exact_matmul_chunk_products, set_softmax_rows, set_softmax_rows_auto, set_softmax_short,
+    sum_cards, top_k_ids, top_k_pick_normalize, BoundedBias, BoundedKeys, DenseRows, Pages,
+    PartialAttention, ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
 };
 #[doc(hidden)]
 pub use ops::{
@@ -131,8 +131,8 @@ pub use server::{
 };
 #[doc(hidden)]
 pub use server::{
-    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, Float, GroupedFilter,
-    GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
+    gddr_free_probe, one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, Float,
+    GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
     PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
 };
 pub use tensor::kept_made;
@@ -156,7 +156,7 @@ pub use tt_kernels::sfpu::candidates::{
 };
 pub use tt_kernels::sfpu::SfpuOp;
 pub use tt_kernels::startup;
-pub use tt_kernels::tensor::Routed;
+pub use tt_kernels::tensor::{HostWeight, Routed};
 #[doc(hidden)]
 pub use views::set_split_row;
 

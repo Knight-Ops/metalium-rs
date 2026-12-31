@@ -27,6 +27,15 @@ panics = 0
 undocumented_unsafe = 0
 unwraps = 0
 
+[crates.mflashkv]
+clippy_allows = 0
+env_reads = 0
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 1
+
 [crates.tt-device]
 clippy_allows = 0
 env_reads = 0
@@ -116,6 +125,15 @@ many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
 unwraps = 5
+
+[crates.tt-nvme-kv]
+clippy_allows = 0
+env_reads = 0
+expects = 0
+many_arguments = 0
+panics = 0
+undocumented_unsafe = 0
+unwraps = 1
 
 [crates.tt-quant]
 clippy_allows = 0
@@ -208,12 +226,15 @@ unwraps = 1
 "dflash/model.py" = "z-lab/dflash"
 "fused_moe.py" = "vllm"
 "gdn_chunk_cutedsl/kernel_kkt_inv_uw.py" = "vllm"
+"kernel-specs.md" = "burn-vllm"
 "libttsim_api.md" = "ttsim"
 "llms.md" = "tt-metal"
 "mlp.in" = "a part of a profiled layer, not a file"
 "model_config.py" = "tt-metal"
 "models/README.md" = "tt-metal"
 "muse-glimmer/tests/dflash_reference.py" = "executorch"
+"nemochonk-oracle.md" = "burn-vllm"
+"nets/mistral5.py" = "rapidtt"
 "pipeline_moss_image.py" = "the MOSS-Image checkpoint"
 "prefetcher_matmul_design.md" = "tt-metal"
 "test_all_ethernet_links_bandwidth.py" = "tt-metal"
@@ -221,6 +242,7 @@ unwraps = 1
 "test_matmul_run_to_run_determinism.py" = "tt-metal"
 "test_moreh_microbenchmark.py" = "tt-metal"
 "test_perf_device_resnet50.py" = "tt-metal"
+"tools/convert/mistral5.py" = "rapidtt"
 "tt/mlp.py" = "tt-metal"
 "tt_moe.py" = "tt-metal"
 "tt_routed_expert.py" = "tt-metal"

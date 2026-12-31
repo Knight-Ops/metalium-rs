@@ -67,9 +67,14 @@ pub(crate) fn packed_weight_matmul_as(a: &TtTensor, b: &TtTensor, out: DType) ->
 /// `out`: F32, BF16, or BFP8 -- a logical F32 tensor stored so.
 pub(crate) fn packed_weight_matmul_into(a: &TtTensor, b: &TtTensor, out: Elem) -> Option<TtTensor> {
     use crate::storage::StorageFormat;
+    // A transposed BF16-stored weight is read as it lies and transposed by the kernel's
+    // unpacker (`GATHER_B_UNPACK_TRANSPOSE`, `step272_transposed_bf16_b`): the common
+    // `x @ w^T` projection needs no widening of the whole weight. BFP weights may not be
+    // transposed this way.
+    let b_transposed = b.is_transposed();
     if b.storage_format() == StorageFormat::F32
         || a.storage_format() != StorageFormat::F32
-        || b.is_transposed()
+        || (b_transposed && b.storage_format() != StorageFormat::Bf16)
         || b.is_view()
         || !crate::server::supports_dram(a.device)
     {
@@ -91,7 +96,12 @@ pub(crate) fn packed_weight_matmul_into(a: &TtTensor, b: &TtTensor, out: Elem) -
     let shape = burn_backend::Shape::from(shape);
     let a = float::float_reshape(a.clone(), burn_backend::Shape::new([rows, k]));
     let (device, da, db) = (a.device, a.to_dram().clone(), b.to_dram().clone());
-    let (ia, ib) = (MatmulArg::from(&da), db.buffer.id.into());
+    let ib = if b_transposed {
+        MatmulArg::transpose_of(db.buffer.id)
+    } else {
+        db.buffer.id.into()
+    };
+    let (ia, ib) = (MatmulArg::from(&da), ib);
     let (id, dims) = match out {
         Elem::F32 => crate::server::matmul_dram(device, ia, ib),
         _ => crate::server::matmul_dram_as(device, ia, ib, out),

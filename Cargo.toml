@@ -17,6 +17,8 @@ members = [
     "crates/burn-tt-conformance",
     "crates/tt-dummy",
     "crates/tt-quant",
+    "crates/mflashkv",
+    "crates/tt-nvme-kv",
     "xtask",
 ]
 # tt-firmware builds for riscv32im and is driven by xtask, not the host workspace.
@@ -44,6 +46,8 @@ tt-quant = { path = "crates/tt-quant" }
 tt-serve = { path = "crates/tt-serve" }
 tt-tests = { path = "crates/tt-tests" }
 tt-dummy = { path = "crates/tt-dummy" }
+mflashkv = { path = "crates/mflashkv" }
+tt-nvme-kv = { path = "crates/tt-nvme-kv" }
 # Exact pins (PINS.toml, [burn]): `cargo xtask gen-burn-ops` reads the
 # op traits of exactly this burn-backend, so a caret range would let the
 # generated operation implementations drift from their trait source.

@@ -222,6 +222,18 @@ impl Transport for LibTtsim<'_> {
         Ok(Box::new(crate::host::SimHostMemory::new(len)))
     }
 
+    fn host_memory_read_only(
+        &mut self,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<Box<dyn tt_device::HostMemory>> {
+        let mut host = crate::host::SimHostMemory::new(len);
+        let n = tt_device::HostMemory::len(&host);
+        // SAFETY: nothing is queued on the simulated card while the host fills it.
+        unsafe { tt_device::HostMemory::with_bytes(&mut host, 0..n, fill) };
+        Ok(Box::new(host))
+    }
+
     fn bar_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> Result<()> {
         Self::validate(bar, offset, dst.len() as u64, Dir::Read)?;
         // SAFETY: the access has been validated against libttsim's decode map, and

@@ -496,6 +496,10 @@ where
         self.buffers
             .rows_from_host(&mut *self.session, groups, from)
     }
+    fn tile_runs_from_host(&mut self, groups: &[RowGroup], from: &[&[u8]]) -> Result<(), TtError> {
+        self.buffers
+            .tile_runs_from_host(&mut *self.session, groups, from)
+    }
 }
 
 impl<S, T> ProfileOps for CardEngine<S>

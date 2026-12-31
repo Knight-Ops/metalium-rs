@@ -36,7 +36,7 @@ pub enum StorageFormat {
     F32,
 }
 impl StorageFormat {
-    fn packed(self) -> Option<BfpFormat> {
+    pub(crate) fn packed(self) -> Option<BfpFormat> {
         match self {
             Self::F32 | Self::Bf16 => None,
             Self::Bfp8 => Some(BfpFormat::Bfp8),

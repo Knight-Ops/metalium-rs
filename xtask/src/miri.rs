@@ -87,12 +87,20 @@ const PROVED: &[Proved] = &[
 /// Every other crate with `unsafe` blocks, and why Miri runs none of its tests.
 const NOT_PROVED: &[(&str, &str)] = &[
     (
+        "mflashkv",
+        "its `unsafe` is the io_uring submission-queue push, which needs a real io_uring ring",
+    ),
+    (
         "tt-firmware",
         "it runs on the card's RISC-V cores, on registers and L1 at fixed addresses",
     ),
     (
         "tt-models",
         "its `unsafe` code maps files and advises the kernel on them",
+    ),
+    (
+        "tt-nvme-kv",
+        "its `unsafe` reaches staging host memory through the card's DMA, which needs a card",
     ),
     (
         "tt-quant",

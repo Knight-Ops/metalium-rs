@@ -1,0 +1,19 @@
+[package]
+name = "tt-nvme-kv"
+description = "Host-staged NVMe to GDDR KV paging for the Blackhole card: a GDDR KV ring with stable slots plus the mflashkv bridge (docs/proposals/nvme-kv-staging.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mflashkv = { workspace = true, features = ["uring"] }
+tt-isa.workspace = true
+tt-device.workspace = true
+tt-kmd.workspace = true
+tt-kernels.workspace = true
+tt-firmware-images.workspace = true
+
+[lints]
+workspace = true

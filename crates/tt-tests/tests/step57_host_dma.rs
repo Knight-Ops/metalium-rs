@@ -114,3 +114,99 @@ fn the_mover_reads_and_writes_host_memory() {
         m.stop(d, &w).unwrap();
     });
 }
+
+/// Host memory pinned only for the card to read (`Transport::host_memory_read_only`):
+/// the card reads it through the host IOMMU at the address the transport gives,
+/// in several requests, and every byte lands. The host can still fill it.
+#[test]
+fn the_mover_reads_read_only_host_memory() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let dram = d.dram_grid(&w).unwrap();
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let len = 256 << 10;
+        let data = pattern(len, 0x51);
+        let host = d
+            .transport()
+            .host_memory_read_only(len, &mut |buf| buf[..len].copy_from_slice(&data))
+            .unwrap();
+        assert!(host.len() >= len, "the transport gave {} bytes", host.len());
+        let base = host.noc_address();
+        println!("read-only host memory at NoC address {base:#x}");
+        let mut m = DataMover::start(d, &w, t, &dram, tt_firmware_images::DM_B.1).unwrap();
+        // Several requests, at an offset inside the buffer.
+        let (offset, at) = (64usize, 4096u32);
+        let n = m
+            .enqueue(
+                d,
+                &w,
+                &[entry(
+                    op::HOST_READ,
+                    base + offset as u64,
+                    L1_AT + at,
+                    (len - offset) as u32,
+                )],
+            )
+            .unwrap();
+        m.wait_for(d, &w, n).unwrap();
+        let mut back = vec![0u8; len - offset];
+        d.l1_read(&w, t, u64::from(L1_AT) + u64::from(at), &mut back)
+            .unwrap();
+        assert!(
+            back == data[offset..],
+            "the read-only host read did not land byte for byte"
+        );
+        m.stop(d, &w).unwrap();
+    });
+}
+
+/// A read from host memory above the 4 GiB boundary (the high address word non-zero). The
+/// simulated host region starts at 64 GiB; on silicon, pin read-only buffers until the
+/// driver's low DMA addresses run out and one lands above 4 GiB, then read it the same way.
+#[test]
+fn the_mover_reads_host_memory_above_4_gib() {
+    in_device(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let dram = d.dram_grid(&w).unwrap();
+        let t = tile(d, GATE_TILE.0, GATE_TILE.1);
+        let len = 256 << 10;
+        let offset = 64 << 10;
+        let data = pattern(len, 0x77);
+        let mut held = Vec::new();
+        let mut found = None;
+        for _ in 0..8 {
+            let host = d
+                .transport()
+                .host_memory_read_only(1 << 30, &mut |buf| {
+                    buf[offset..offset + len].copy_from_slice(&data);
+                })
+                .unwrap();
+            let base = host.noc_address();
+            held.push(host);
+            if base >= 1 << 32 {
+                found = Some((held.len() - 1, base));
+                break;
+            }
+        }
+        let (which, base) = found.expect("a read-only host buffer above 4 GiB");
+        println!("above 4 GiB: {base:#x} (buffer {which})");
+        let mut m = DataMover::start(d, &w, t, &dram, tt_firmware_images::DM_B.1).unwrap();
+        let n = m
+            .enqueue(
+                d,
+                &w,
+                &[entry(
+                    op::HOST_READ,
+                    base + offset as u64,
+                    L1_AT,
+                    len as u32,
+                )],
+            )
+            .unwrap();
+        m.wait_for(d, &w, n).unwrap();
+        let mut back = vec![0u8; len];
+        d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
+        assert!(back == data, "a host read above 4 GiB did not land");
+        m.stop(d, &w).unwrap();
+    });
+}

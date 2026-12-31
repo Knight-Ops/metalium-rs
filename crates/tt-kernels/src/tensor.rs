@@ -140,7 +140,8 @@ pub(crate) use matmul_dram::probes::{
 pub(crate) use matmul_dram::reads::Reads;
 pub use matmul_dram::reads::{thin_rows, BlockStream, Reuse};
 pub use matmul_dram::routed::{
-    probe_joined_parts_aliased, probe_routed_rows_swapped, Routed, Routes, ROUTED_ROWS_MAX,
+    probe_joined_parts_aliased, probe_routed_rows_swapped, HostWeight, Routed, Routes,
+    ROUTED_ROWS_MAX,
 };
 pub(crate) use matmul_dram::routed::{IndexedJobs, JoinedWork, RoutedProduct};
 pub(crate) use matmul_dram::thin::probing_deal;

@@ -1,0 +1,24 @@
+[package]
+name = "mflashkv"
+description = "Vendored copy of the local mflashkv-rs (MiniMax MFlashKV's portable Rust core): 4 KiB NVMe block I/O, LRU block cache, io_uring backend. Keep in sync with /home/lu_zero/Sources/mflashkv-rs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+io-uring = { version = "0.7", optional = true }
+
+[features]
+uring = ["dep:io-uring"]
+# Reserved for the hardware backends (CUDA DOCA / Ascend CANN); never enabled here.
+cuda = []
+ascend = []
+
+[lints]
+workspace = true

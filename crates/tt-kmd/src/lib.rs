@@ -275,6 +275,17 @@ impl Kmd {
         Ok(host::HostBuffer::pin(fd, len)?)
     }
 
+    /// `len` bytes of anonymous host memory filled by `fill` and pinned read-only
+    /// for the card through the host IOMMU ([`host::HostBuffer::pin_read_only`]).
+    pub fn pin_host_read_only(
+        &self,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<host::HostBuffer, TransportError> {
+        let fd = self.fd.try_clone()?;
+        Ok(host::HostBuffer::pin_read_only(fd, len, fill)?)
+    }
+
     /// The PCI address of this card, as sysfs spells it.
     pub fn bdf(&self) -> &str {
         &self.bdf
@@ -426,7 +437,25 @@ impl Transport for Kmd {
     }
 
     fn host_memory(&mut self, len: usize) -> tt_device::Result<Box<dyn tt_device::HostMemory>> {
-        Ok(Box::new(self.pin_host(len)?))
+        // A buffer of more than one page must be one hugepage, and only the
+        // sizes the kernel has reserved exist: ask for the largest reserved
+        // hugepage up to the requested size (the caller reads the real size
+        // back from `HostMemory::len`).
+        const PAGE: usize = 4096;
+        let want = if len > PAGE {
+            host::HostBuffer::largest_reserved_hugepage_at_most(len).unwrap_or(len)
+        } else {
+            len
+        };
+        Ok(Box::new(self.pin_host(want)?))
+    }
+
+    fn host_memory_read_only(
+        &mut self,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> tt_device::Result<Box<dyn tt_device::HostMemory>> {
+        Ok(Box::new(self.pin_host_read_only(len, fill)?))
     }
 
     fn bar_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> tt_device::Result<()> {

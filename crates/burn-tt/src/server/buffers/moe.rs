@@ -32,6 +32,29 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
+    pub fn matmul_routed_host<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        of: RoutedProduct,
+        fidelity: Fidelity,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (ta, tb, ti) = (
+            self.get(a)?.clone(),
+            self.get(b)?.clone(),
+            self.get(ids)?.clone(),
+        );
+        let host = of
+            .host
+            .ok_or_else(|| TtError::Device("matmul_routed_host without a host weight".into()))?;
+        let c = s
+            .matmul_routed_host(&ta, &tb, &of.routes(&ti), fidelity, Elem::F32, host)
+            .map_err(TtError::from)?;
+        Ok(self.insert(c))
+    }
+
     pub fn matmul_routed_many<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,

@@ -3,7 +3,6 @@
 use tt_device::Transport;
 use tt_isa::l1::SLOT_DATA;
 
-use super::host_dma::HOST_DMA_STAGING;
 use super::host_io::PackTiles;
 use super::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, TensorError};
@@ -239,7 +238,7 @@ impl<T: Transport> Session<T> {
         let tiles = t.tile_count();
         let values = tt_isa::format::TileFormat::new(t.format().l1_format()).l1_data();
         if self.staging().is_some() && self.capture.is_none() {
-            let per = HOST_DMA_STAGING / slot;
+            let per = self.staging.len() / slot;
             for first in (0..tiles).step_by(per) {
                 let n = (tiles - first).min(per);
                 let base = self.fill_staging(n * slot, &mut |buf| {

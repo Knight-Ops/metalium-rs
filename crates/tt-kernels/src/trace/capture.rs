@@ -85,7 +85,7 @@ pub(crate) const PROGRAM_STORE: u32 = u32::MAX;
 pub(crate) fn placed_by_index(op: u32) -> bool {
     matches!(
         op,
-        record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED
+        record::SELECT_ROWS | record::SCATTER_ROWS | record::GATHER_INDEXED | record::GATHER_HOST
     )
 }
 

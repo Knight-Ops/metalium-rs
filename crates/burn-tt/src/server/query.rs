@@ -110,6 +110,13 @@ pub fn device_traffic(device: TtDevice) -> Option<tt_device::Traffic> {
     run_if_attached(device, |engine, _| engine.device_traffic()).flatten()
 }
 
+/// GDDR bytes free on the fullest channel and in all, for benchmarks and gates.
+pub fn gddr_free_probe(device: TtDevice) -> Option<(u64, u64)> {
+    super::try_run(device, move |engine, _| engine.gddr_free_bytes())
+        .ok()
+        .and_then(Result::ok)
+}
+
 /// Wait for queued work, then report completed per-chip products and mover ACKs.
 pub fn mesh_execution(device: TtDevice) -> Option<tt_kernels::shard::FabricExecution> {
     run(device, |engine, _| engine.mesh_execution())

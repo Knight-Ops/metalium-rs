@@ -414,10 +414,14 @@ impl OpBytes {
                 // `A` resident reads only `B` (a packed `A`'s tiles are a `READ_RUN` of their
                 // own, counted as reads, not as `A`).
                 let by_index = crate::trace::placed_by_index(head[0]);
-                let a_slots = gather.map(|g| {
-                    let word = g.word;
+                let is_gather = matches!(
+                    head[0],
+                    record::GATHER | record::GATHER_INDEXED | record::GATHER_HOST
+                );
+                let word = record::GatherWord::from_bits(head[1]);
+                let a_slots = is_gather.then(|| {
                     let (a_at, rows, kt) =
-                        (u64::from(g.a_at), u64::from(g.rows), u64::from(word.kt()));
+                        (u64::from(head[2]), u64::from(head[5]), u64::from(word.kt()));
                     if word.contains(record::GatherFlags::A_RESIDENT) {
                         return 0..0;
                     }
@@ -428,7 +432,7 @@ impl OpBytes {
                 });
                 let read = match head[0] {
                     record::SELECT_ROWS => mover::Move::Select,
-                    record::GATHER_INDEXED => mover::Move::Indexed,
+                    record::GATHER_INDEXED | record::GATHER_HOST => mover::Move::Indexed,
                     _ => mover::Move::Gather,
                 };
                 let emit = |e: [u32; 8]| {

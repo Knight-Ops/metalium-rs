@@ -820,7 +820,52 @@ What does order the cards is the exchanges, made in one order on both (`tensor::
 
 - **MMIO is slow here whatever the guest maps.** Under KVM passthrough the BARs stay uncached: about 226 MB/s into
   GDDR, 38 MB/s reading (row M). Tensors move by the card's own DMA through pinned host memory (`dm::op::HOST_READ`, a
-  1 GiB hugepage), about 20 GB/s up and 27 down. Packed weights upload the same way (`step306_packed_upload`).
+  1 GiB hugepage), measured at about 20 GB/s up and 27 GB/s down in the small-buffer session transfer bench
+  (`silicon_bench_host_dma::session_transfers`; host tilize/detilize and page faults are part of that). Packed
+  weights upload the same way (`step306_packed_upload`).
+- **Sustained card reads of host memory reach ~39.6 GB/s, and the read-only host-IOMMU path matches the hugepage
+  path.** With a B-mover `LOOP` of 32 16 KiB `HOST_READ`s (32 MiB a run, amortizing host list submission), 1 unit
+  reads 37.4-37.9 GB/s and 4-32 units read 38.9-39.5 GB/s from both a 512 MiB reserved HugeTLB page (window 4,
+  outbound iATU) and ordinary anonymous memory pinned read-only through the host IOMMU (window 0) (run `1798671576`).
+  Card writes to host memory reached 42.8 GB/s on 1 tile and 47.9 GB/s on 32 tiles
+  (`silicon_bench_host_dma::host_dma_bandwidth`, run `1798671598`). `GATHER_HOST` (expert-block gathers through
+  record expansion) reached 39.55 GB/s in Columns mode and 39.49 GB/s in Rows mode at 32 units, and 31.87 / 31.43
+  GB/s on one unit (run `1798671567`).
+- **Transparent huge pages here are 512 MiB and need defragmented memory.** Base pages are 64 KiB
+  (`getconf PAGESIZE`) and `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` is 512 MiB;
+  `MADV_HUGEPAGE` + `MADV_POPULATE_WRITE` + `MADV_COLLAPSE` left 0 `AnonHugePages` on every node (collapse returned
+  `ENOMEM` under fragmentation). Ordinary 64 KiB pages still reached the same 39.6 GB/s as reserved hugepages, so
+  read-only host pinning treats THP as best effort.
+- **Read-only host memory uses `PIN_PAGES` with `READ_ONLY` (flag 8) and needs a translated IOMMU.** The driver
+  returns a 48-bit IOVA that the card addresses in the NoC-to-host window `0x0...` through the host IOMMU; no
+  reserved hugepage or outbound iATU window is used (`Transport::host_memory_read_only`,
+  `HostBuffer::pin_read_only`). The `NOC_DMA` path still returns an iATU-backed NoC address in window `0x1000_...`.
+  A read-only pin test pinned 54 GiB of NUMA node 0 with 48-bit IOVAs on card 0, then the next 1 GiB failed
+  (`could only pin 645 of 16384 pages`) once the node's 65 GiB filled: large segments must be spread over NUMA
+  nodes or given the card's node.
+- **Fill read-only host memory before pinning it.** `host_memory_read_only` runs the caller's fill closure
+  before `PIN_PAGES` so the driver's DMA mapping is made after the writes; writing the mapping after it is pinned
+  was not reliably visible to the card (`step483_burn_host_matmul` failed intermittently when the host wrote after
+  pinning, and passes 10/10 on silicon with fill-before-pin, logs `1798683397`-`1798683406`).
+- **After a chip reset event, a card can compute wrongly until an ASIC reset is issued.** On 2026-12-31 card 0
+  re-enumerated and then failed pre-existing compute gates intermittently or consistently: `step189_scatter_rows`
+  trace and plain tests, `probe_nemochonk_ops`, and even an untouched `origin/main` worktree failed with `DOMAIN`
+  or wrong values. The driver's own reset tool (`/usr/src/tenstorrent-2.11.1-pre/tools/reset.c 0`, the
+  `RESET_DEVICE_ASIC_RESET` ioctl `tt-smi -r` uses; `tt-smi` is not installed here) restored the card:
+  `step189_scatter_rows::a_trace_replays_a_row_scatter_at_the_indices_it_finds` passed again (run `1798702506`),
+  `probe_nemochonk_ops` passed 7/7 on the default tile (run `1798702805`), and whole-step traced NemoChonk gave
+  `[1594, 2296]` (run `1798703028`). Do not conclude a tile or kernel is bad until the card has been reset.
+- **Never run two silicon processes on one card at once.** Two `cargo xtask silicon|bench` jobs launched
+  concurrently on card 0 failed with mover `LENGTH`/`DOMAIN` errors even after the card was healthy (runs
+  `1798702774`-`1798702780`); sequential reruns passed (run `1798702805`).
+- **The p150 is bare-metal aarch64, not a VM, and its hugepages are not 1 GiB.** With 64 KiB base pages the kernel
+  exposes 2 MiB, 512 MiB (PMD) and 16 GiB (PUD) under `/sys/kernel/mm/hugepages/` — no 1 GiB size exists, so the
+  x86-style `vm.nr_hugepages` sysctl is a no-op here (`/etc/sysctl.d/99-hugepages.conf` predates that). 2 MiB and,
+  after `echo 3 > /proc/sys/vm/compact_memory`, 512 MiB reserve at runtime; 16 GiB refuses with EINVAL at runtime
+  and needs a boot-time `hugepagesz=16G hugepages=N`. `tt_kmd::host` reads the reserved sizes from sysfs and pins the
+  smallest that fits, and a session's staging arena is the hugepage that landed (at most 1 GiB), so on the p150 it is
+  a 512 MiB arena while 512 MiB pages are reserved. `PIN_PAGES` with `CONTIGUOUS` accepts them (step470_host_slots
+  passes through the pinned path).
 - **Opening a card costs about 0.7 s, most of it BAR4's page tables.** `Kmd::open` maps BAR4 twice, uncached and
   write-combining, 32 GiB each: 230 ms to map, 370 to unmap. The clock's settling adds about 110 ms and the
   hugepage 52. That is most of a short silicon gate's time.

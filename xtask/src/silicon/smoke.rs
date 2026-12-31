@@ -6,6 +6,10 @@
 /// tier that says burn-tt still computes what Burn's CPU backend computes, on
 /// the hardware it is for.
 pub const SMOKE: &[&str] = &[
+    // NVMe-KV staging: pages staged NVMe -> pinned host -> GDDR read back bit-exact.
+    "silicon_nvme_kv::nvme_kv_pages_stage_bit_exact",
+    // NemoChonk's tiny decoder forward natively on burn-tt, against burn-flex.
+    "probe_nemochonk_ops::",
     // The retired host-encoded read is refused as an unknown op (step172).
     "step172_encoded_reads::",
     "step173_mover_differential::",

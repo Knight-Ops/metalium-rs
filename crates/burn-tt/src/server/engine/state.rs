@@ -42,4 +42,12 @@ pub trait StateOps {
     fn rows_from_host(&mut self, _groups: &[RowGroup], _from: &[&[u8]]) -> Result<(), TtError> {
         Err(unsupported())
     }
+    /// `rows_from_host` over tile runs of packed tensors: each group `(buffer, first, tiles)`.
+    fn tile_runs_from_host(
+        &mut self,
+        _groups: &[RowGroup],
+        _from: &[&[u8]],
+    ) -> Result<(), TtError> {
+        Err(unsupported())
+    }
 }

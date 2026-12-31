@@ -93,6 +93,7 @@ pub fn matmul_routed<B: burn_backend::Backend>(
         k,
         block,
         mode,
+        host: None,
     };
     let made = card_op(
         "burn-tt:matmul_routed",
@@ -101,6 +102,45 @@ pub fn matmul_routed<B: burn_backend::Backend>(
         move |x| {
             product_by_ids(x, "matmul_routed", |device, [a, b, ids]| {
                 crate::server::matmul_routed(device, a, b, ids, of)
+            })
+        },
+    );
+    made.map(|[y]| y.float())
+}
+
+/// [`matmul_routed`] with `B`'s expert blocks in read-only host memory pinned for the card
+/// (`tt_kernels::session::Session::matmul_routed_host`,
+/// `tt_isa::dm::record::GATHER_HOST`): `a` (one row, F32) against the host block of expert
+/// `ids[row, r]` for each pick. `b` supplies geometry and packed format only; its GDDR bytes are
+/// never read.
+pub fn matmul_routed_host<B: burn_backend::Backend>(
+    a: &burn_tensor::Tensor<B, 2>,
+    b: &burn_tensor::Tensor<B, 2>,
+    ids: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    [row, k]: [usize; 2],
+    block: usize,
+    mode: Routed,
+    host: tt_kernels::tensor::HostWeight,
+) -> Option<burn_tensor::Tensor<B, 2>> {
+    let [ar, ac] = a.dims();
+    if !rows_fit(ar, ids.dims(), [row, k]) || a.dtype() != DType::F32 {
+        return None;
+    }
+    let n = blocks_product(ac, b.dims(), k, block, mode)?;
+    let of = RoutedProduct {
+        row,
+        k,
+        block,
+        mode,
+        host: Some(host),
+    };
+    let made = card_op(
+        "burn-tt:matmul_routed_host",
+        [float(a.clone())?, float(b.clone())?, int(ids.clone())],
+        [(&[ar, n], DType::F32)],
+        move |x| {
+            product_by_ids(x, "matmul_routed_host", |device, [a, b, ids]| {
+                crate::server::matmul_routed_host(device, a, b, ids, of)
             })
         },
     );
@@ -136,6 +176,7 @@ pub fn matmul_routed_pair<B: burn_backend::Backend>(
         k,
         block,
         mode,
+        host: None,
     };
     let made = card_op(
         "burn-tt:matmul_routed_pair",

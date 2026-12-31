@@ -116,6 +116,34 @@ impl<F: FnMut([u32; 8]) -> Result<(), u32>> Sink for Entries<F> {
     }
 }
 
+/// Emit `HOST_READ` entries covering `len` bytes of host memory at `host` into L1 at `to`,
+/// split wherever a read would cross a 4 GiB boundary of the host address
+/// (`tt_isa::dm::op::HOST_READ`'s contract).
+#[inline(never)]
+fn emit_host(mut host: u64, mut to: u32, mut len: u32, sink: &mut impl Sink) -> Result<(), u32> {
+    if len == 0 {
+        return Err(super::error::LENGTH);
+    }
+    while len > 0 {
+        let room = (1u64 << 32) - (host & 0xffff_ffff);
+        let n = u64::from(len).min(room) as u32;
+        sink.entry([
+            op::HOST_READ,
+            host as u32,
+            (host >> 32) as u32,
+            0,
+            to,
+            n,
+            0,
+            0,
+        ])?;
+        host = host.checked_add(u64::from(n)).ok_or(super::error::RANGE)?;
+        to = to.checked_add(n).ok_or(super::error::RANGE)?;
+        len -= n;
+    }
+    Ok(())
+}
+
 #[inline(always)]
 fn expand_for<const READS: bool, const WRITES: bool>(
     rec: &[[u32; 8]],
@@ -132,7 +160,13 @@ fn expand_for<const READS: bool, const WRITES: bool>(
         _ => {}
     }
     match h[0] {
-        GATHER => {
+        GATHER | GATHER_HOST => {
+            // A host-backed gather resolves its expert first; the rest of the arm is the
+            // plain gather's with B's tiles read from host memory instead of GDDR.
+            let resolved = match h[0] {
+                GATHER_HOST => Some(host_gather(rec, index)?),
+                _ => None,
+            };
             let Some(Gather {
                 op: _,
                 word,
@@ -142,9 +176,24 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 rows,
                 j0,
                 cols,
-            }) = Gather::of(&h)
+            }) = Gather::of(&h).or_else(|| {
+                (h[0] == GATHER_HOST).then_some(Gather {
+                    op: GatherOp::Gather,
+                    word: GatherWord::from_bits(h[1]),
+                    a_at: h[2],
+                    b_at: h[3],
+                    i0: h[4],
+                    rows: h[5],
+                    j0: h[6],
+                    cols: h[7],
+                })
+            })
             else {
                 return Err(super::error::OP);
+            };
+            let word = match &resolved {
+                Some(hg) => hg.flags,
+                None => word,
             };
             let a_t = word.contains(GatherFlags::A_TRANSPOSED);
             let b_t = word.contains(GatherFlags::B_TRANSPOSED);
@@ -212,11 +261,13 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // A `B` taken into L1 by column ([`BSpan`]) beside an interleaved (or resident) `A`
             // stays too: `A`'s tiles take the loop below ([`Sink::read`]), and `B`'s span, checked
             // before anything is read, is read out of line after them ([`gather_span_reads`]).
-            let b_span = !b_resident
+            let b_span = resolved.is_none()
+                && !b_resident
                 && l1_by_column(rec, 3)
                 && !l1_by_column(rec, 1)
                 && (resident || a.col_tiles == 0);
-            if !b_span
+            if resolved.is_none()
+                && !b_span
                 && (l1_by_column(rec, 1)
                     || (!resident && a.col_tiles != 0)
                     || (!b_resident && (b.col_tiles != 0 || l1_by_column(rec, 3))))
@@ -273,29 +324,82 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             if let Some(span) = span {
                 return gather_span_reads(&span, &b, &mut |e| sink.entry(e));
             }
-            for kk in (0..kt).filter(|_| !b_resident) {
-                let mut row = if b_t { None } else { Some(b.cursor(kk, j0)?) };
-                // An untransposed row of whole tiles: one call.
-                if let Some(r) = row.as_mut() {
-                    let to = b_at + kk * cols * b_slot as u32;
-                    sink.row(r, cols, (kk + j0) % PORTS, to, b_slot as u32)?;
-                    continue;
+            if let Some(hg) = &resolved {
+                if !b_resident {
+                    if hg.by_column {
+                        // Column-major host storage and L1 by column: column `j`'s `kt`
+                        // tiles (this gather's K range) are contiguous on both sides.
+                        let len = kt.checked_mul(b_slot as u32).ok_or(super::error::RANGE)?;
+                        if len == 0 {
+                            return Err(super::error::LENGTH);
+                        }
+                        for j in 0..cols {
+                            let col = hg.first_col.checked_add(j).ok_or(super::error::RANGE)?;
+                            let tile = u64::from(col)
+                                .checked_mul(u64::from(hg.block_rows))
+                                .and_then(|t| t.checked_add(u64::from(hg.first_row)))
+                                .ok_or(super::error::RANGE)?;
+                            let host = hg
+                                .host
+                                .checked_add(tile.checked_mul(b_slot).ok_or(super::error::RANGE)?)
+                                .ok_or(super::error::RANGE)?;
+                            let to = b_at
+                                .checked_add(j.checked_mul(len).ok_or(super::error::RANGE)?)
+                                .ok_or(super::error::RANGE)?;
+                            emit_host(host, to, len, sink)?;
+                        }
+                    } else {
+                        let len = cols.checked_mul(b_slot as u32).ok_or(super::error::RANGE)?;
+                        if len == 0 {
+                            return Err(super::error::LENGTH);
+                        }
+                        for kk in 0..kt {
+                            let tile = hg
+                                .first_tile
+                                .checked_add(
+                                    kk.checked_mul(hg.row_tiles).ok_or(super::error::RANGE)?,
+                                )
+                                .ok_or(super::error::RANGE)?;
+                            let host = hg
+                                .host
+                                .checked_add(u64::from(tile) * b_slot)
+                                .ok_or(super::error::RANGE)?;
+                            let to = b_at
+                                .checked_add(
+                                    kk.checked_mul(cols)
+                                        .and_then(|n| n.checked_mul(b_slot as u32))
+                                        .ok_or(super::error::RANGE)?,
+                                )
+                                .ok_or(super::error::RANGE)?;
+                            emit_host(host, to, len, sink)?;
+                        }
+                    }
                 }
-                for j in 0..cols {
-                    let to = b_at + (kk * cols + j) * b_slot as u32;
-                    let port = (kk + j0 + j) % PORTS;
-                    match row.as_mut() {
-                        // Untransposed: a whole tile in its slot (a packed `B`'s its own).
-                        Some(r) => {
-                            let (ch, off) = r.next_with_slot(b_slot)?;
-                            sink.read(ch, port, off, to, b_slot as u32)?;
+            } else {
+                for kk in (0..kt).filter(|_| !b_resident) {
+                    let mut row = if b_t { None } else { Some(b.cursor(kk, j0)?) };
+                    // An untransposed row of whole tiles: one call.
+                    if let Some(r) = row.as_mut() {
+                        let to = b_at + kk * cols * b_slot as u32;
+                        sink.row(r, cols, (kk + j0) % PORTS, to, b_slot as u32)?;
+                        continue;
+                    }
+                    for j in 0..cols {
+                        let to = b_at + (kk * cols + j) * b_slot as u32;
+                        let port = (kk + j0 + j) % PORTS;
+                        match row.as_mut() {
+                            // Untransposed: a whole tile in its slot (a packed `B`'s its own).
+                            Some(r) => {
+                                let (ch, off) = r.next_with_slot(b_slot)?;
+                                sink.read(ch, port, off, to, b_slot as u32)?;
+                            }
+                            // The kernel transposes it: the tile as it lies, in its own slot.
+                            None if b_unpacked => {
+                                let (ch, off) = b.tile_in(j0 + j, kk, b_slot)?;
+                                sink.read(ch, port, off, to, b_slot as u32)?;
+                            }
+                            None => sink.entry(fetch(&b, b_t, kk, j0 + j, to)?)?,
                         }
-                        // The kernel transposes it: the tile as it lies, in its own slot.
-                        None if b_unpacked => {
-                            let (ch, off) = b.tile_in(j0 + j, kk, b_slot)?;
-                            sink.read(ch, port, off, to, b_slot as u32)?;
-                        }
-                        None => sink.entry(fetch(&b, b_t, kk, j0 + j, to)?)?,
                     }
                 }
             }
