@@ -581,13 +581,13 @@ fn failed_reader_cancels_the_waiting_writer() {
             device
                 .read32(&window, tile, Mover::NC.at(dm::ERROR))
                 .unwrap(),
-            dm::error::OP
+            dm::MoverError::OP.word()
         );
         assert_eq!(
             device
                 .read32(&window, tile, tt_isa::dataflow::ABORT)
                 .unwrap(),
-            dm::error::OP
+            dm::MoverError::OP.word()
         );
         reader.stop(device, &window).unwrap();
         writer.stop(device, &window).unwrap();
@@ -647,13 +647,13 @@ fn failed_writer_cancels_the_waiting_reader() {
         assert_eq!(device.read32(&window, tile, dm::DONE).unwrap(), 1);
         assert_eq!(
             device.read32(&window, tile, dm::ERROR).unwrap(),
-            dm::error::OP
+            dm::MoverError::OP.word()
         );
         assert_eq!(
             device
                 .read32(&window, tile, tt_isa::dataflow::ABORT)
                 .unwrap(),
-            dm::error::OP
+            dm::MoverError::OP.word()
         );
         reader.stop(device, &window).unwrap();
         writer.stop(device, &window).unwrap();
@@ -955,7 +955,7 @@ fn a_failed_transfer_only_packet_recovers_without_reusing_storage() {
                 &window,
                 tile,
                 tt_isa::dm::QUEUE_ERROR,
-                tt_isa::dm::error::OP,
+                tt_isa::dm::MoverError::OP.word(),
             )
             .unwrap();
         let doomed = session.copy(&input).unwrap();

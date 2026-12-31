@@ -65,8 +65,12 @@ mod split;
 #[cfg(test)]
 mod tests;
 
-pub use raw::{delta_blocks_raw, fits_raw, probe_delta_wy_raw, probing_raw};
-pub use split::{delta_blocks_split, probe_delta_split, SplitWork};
+#[cfg(any(test, feature = "test-probes"))]
+pub use raw::probe_delta_wy_raw;
+pub use raw::{delta_blocks_raw, fits_raw};
+#[cfg(any(test, feature = "test-probes"))]
+pub use split::probe_delta_split;
+pub use split::{delta_blocks_split, SplitWork};
 pub(crate) use split::{fits_split, split_pays};
 
 /// The rows of a block: one tile.

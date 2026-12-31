@@ -18,7 +18,7 @@
 #![no_main]
 
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::dm::{self, nc};
+use tt_isa::dm::{self, nc, MoverError};
 use tt_isa::dram::Dram;
 use tt_isa::mailbox::offset;
 use tt_isa::noc::niu::{Command, Niu, TxnId};
@@ -75,15 +75,15 @@ fn wr(addr: u64, v: u32) {
     unsafe { l1_write32(addr, v) }
 }
 
-fn run() -> Result<(), u32> {
+fn run() -> Result<(), MoverError> {
     let usable = rd(at(dm::USABLE));
     let ch = Dram::from_usable_mask(usable as u8)
         .channel(rd(at(dm::CHANNEL)) as u8)
-        .ok_or(dm::error::RANGE)?;
+        .ok_or(MoverError::RANGE)?;
     let len = rd(at(dm::LEN));
     let range = ch
         .range(u64::from(rd(at(dm::DRAM_OFFSET))), u64::from(len))
-        .ok_or(dm::error::RANGE)?;
+        .ok_or(MoverError::RANGE)?;
     let l1 = rd(at(dm::L1_ADDR));
     let me0 = noc::me(Niu::Noc0);
     let me1 = noc::me(Niu::Noc1);
@@ -92,7 +92,7 @@ fn run() -> Result<(), u32> {
         to: range,
         port: ch.port_for(Niu::Noc1, 1),
     };
-    noc::issue(Niu::Noc1, &write, me1, TXN).map_err(|_| dm::error::ALIGNMENT)?;
+    noc::issue(Niu::Noc1, &write, me1, TXN).map_err(|_| MoverError::ALIGNMENT)?;
     let (mask, ctrl) = kept(Niu::Noc1, &write, me1);
     wr(REGS_KEPT_NOC1, mask);
     wr(CTRL_NOC1, ctrl);
@@ -102,7 +102,7 @@ fn run() -> Result<(), u32> {
         port: ch.port_for(Niu::Noc0, 1),
         to_local: l1 + len,
     };
-    noc::issue(Niu::Noc0, &read, me0, TXN).map_err(|_| dm::error::ALIGNMENT)?;
+    noc::issue(Niu::Noc0, &read, me0, TXN).map_err(|_| MoverError::ALIGNMENT)?;
     let (mask, ctrl) = kept(Niu::Noc0, &read, me0);
     wr(REGS_KEPT_NOC0, mask);
     wr(CTRL_NOC0, ctrl);
@@ -126,7 +126,10 @@ pub extern "Rust" fn firmware_main() -> ! {
             continue;
         }
         let r = run();
-        wr(at(dm::ERROR), r.err().unwrap_or(dm::error::NONE));
+        wr(
+            at(dm::ERROR),
+            r.err().map_or(dm::error::NONE, MoverError::word),
+        );
         publish();
         wr(at(dm::DONE), seq);
         publish();

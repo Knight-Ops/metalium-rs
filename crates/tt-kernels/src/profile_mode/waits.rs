@@ -903,16 +903,6 @@ impl ProfileReport {
         }
         out
     }
-
-    /// Ops whose parts exceed their time, over every trace and replay.
-    pub fn waits_counted_twice(&self) -> usize {
-        self.traces
-            .values()
-            .flat_map(|t| &t.by_op)
-            .flat_map(|op| &op.waits.slowest)
-            .filter(|w| w.rest().is_some_and(|r| r < 0))
-            .count()
-    }
 }
 
 /// An op's work on unit 0, as its sums row holds it: the span less the barrier. Under split

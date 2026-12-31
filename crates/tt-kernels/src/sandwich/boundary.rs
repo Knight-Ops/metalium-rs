@@ -14,6 +14,7 @@ use crate::between_units::{copy_from, copy_to, multicast_in_run, At, CreditSlot,
 use crate::code::Programs;
 use crate::job::{push_chunk, records, slot, Entry, ListNames};
 use crate::l1::{Placed, Requirements};
+use crate::probe::Switch;
 use crate::runtime::SemaphoreInit;
 use crate::sfpu::kernel::{self as sk, Formats, Input, Out};
 use crate::sfpu::reduce;
@@ -868,15 +869,16 @@ pub fn linked_ops() -> u64 {
 }
 
 /// A gate's negative control: each inverse is sent 16 bytes past where its readers take it.
-static MISROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MISROUTE: Switch = Switch::off();
 
 /// Whether [`linked`]'s inverses land 16 bytes past their slots on every unit but the one that made
 /// them (a gate's negative control: the results must then differ). Read as an op is built.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_misroute(on: bool) {
-    MISROUTE.store(on, std::sync::atomic::Ordering::Relaxed);
+    MISROUTE.set(on);
 }
 
 fn skew() -> u32 {
-    16 * u32::from(MISROUTE.load(std::sync::atomic::Ordering::Relaxed))
+    16 * u32::from(MISROUTE.on())
 }

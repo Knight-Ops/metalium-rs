@@ -12,6 +12,7 @@ use tt_isa::dm::face_index;
 use tt_isa::dm::op;
 use tt_isa::dm::record;
 use tt_isa::dm::words::{CopyOp, L1Copy, Move, MoveOp, Tilize, TilizeOp};
+use tt_isa::dm::MoverError;
 use tt_isa::dm::TILE_DATA;
 
 /// GDDR and one unit's L1 as bytes, and the movers' entries a segment scatter's jobs make, run
@@ -30,7 +31,7 @@ impl Card {
         }))
     }
 
-    fn run(&mut self, jobs: &[Job]) -> std::result::Result<(), u32> {
+    fn run(&mut self, jobs: &[Job]) -> std::result::Result<(), MoverError> {
         for job in jobs {
             let [Step::Transfer { batches, .. }] = &job[..] else {
                 panic!("one transfer a job: {job:?}");
@@ -231,7 +232,10 @@ struct Case {
 
 /// Every element of `dst` after `c`'s jobs ran (as `forge` leaves them), and what the host's
 /// write of the row leaves.
-fn written(c: &Case, forge: impl Fn(&mut Vec<Job>)) -> std::result::Result<[Vec<u32>; 2], u32> {
+fn written(
+    c: &Case,
+    forge: impl Fn(&mut Vec<Job>),
+) -> std::result::Result<[Vec<u32>; 2], MoverError> {
     let [rows, g, width] = c.shape;
     let [vr, vc] = c.values;
     let mut alloc = DramAlloc::new(&tt_isa::dram::Dram::FULL);
@@ -353,10 +357,7 @@ fn a_segment_scatter_needs_its_counts_and_its_index_copies() {
             batches[0].read.retain(|e| e[0] != op::COPY_WORDS);
         }
     };
-    assert_eq!(
-        written(&c, no_copies).err(),
-        Some(tt_isa::dm::error::DOMAIN)
-    );
+    assert_eq!(written(&c, no_copies).err(), Some(MoverError::DOMAIN));
 }
 
 /// What it does not take is refused by name: more than one index, a segment not whole tiles,

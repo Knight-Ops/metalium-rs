@@ -10,7 +10,7 @@
 //! them is written; and a malformed entry is refused on the host.
 
 use tt_device::tlb::WindowKind;
-use tt_isa::dm::{error, fill, op};
+use tt_isa::dm::{fill, op, MoverError};
 use tt_kernels::dm::{DataMover, DmError};
 use tt_kernels::matmul;
 use tt_tests::backend::GATE_TILE;
@@ -106,16 +106,19 @@ fn the_mover_tilizes_and_untilizes_a_ragged_band() {
         for (bad, code) in [
             (
                 [op::TILIZE, BAND + 2, STRIDE, SLOTS, 0, 0, 0, 0],
-                error::ALIGNMENT,
+                MoverError::ALIGNMENT.word(),
             ),
-            ([op::TILIZE, BAND, 64, SLOTS, 0, 0, 0, 0], error::ALIGNMENT),
+            (
+                [op::TILIZE, BAND, 64, SLOTS, 0, 0, 0, 0],
+                MoverError::ALIGNMENT.word(),
+            ),
             (
                 [op::UNTILIZE, BAND, STRIDE, SLOTS + 8, 0, 0, 0, 0],
-                error::ALIGNMENT,
+                MoverError::ALIGNMENT.word(),
             ),
             (
                 [op::TILIZE, BAND, STRIDE, SLOTS, 0x2020, 0, 0, 0],
-                error::OP,
+                MoverError::OP.word(),
             ),
         ] {
             let e = m.enqueue(d, &w, &[bad]).unwrap_err();

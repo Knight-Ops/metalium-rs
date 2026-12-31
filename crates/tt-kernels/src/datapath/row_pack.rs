@@ -312,6 +312,7 @@ pub fn pack_face_order_body(tiles: u32) -> Vec<Instruction> {
 /// the face-order tile a product or a tile writer wants, from the row-major block an
 /// unpack tileize leaves (`step367`). [`pack_face_order_config`] and
 /// [`pack_face_order_body`], after whatever pack came before.
+#[cfg(any(test, feature = "test-probes"))]
 pub fn pack_face_order_from_row_major(
     l1_dest: u64,
     dst_row: u32,
@@ -450,6 +451,7 @@ pub fn pack_rows_untilized_body(tiles: u32) -> Vec<Instruction> {
 /// row_pitch_bytes`, after whatever pack came before. The rows a product's writer wants
 /// (`docs/guide/storage-formats.md`: rows out of a product). [`pack_rows_untilized_config`]
 /// and [`pack_rows_untilized_body`].
+#[cfg(any(test, feature = "test-probes"))]
 pub fn pack_rows_untilized(
     l1_first_row: u64,
     row_pitch_bytes: u32,

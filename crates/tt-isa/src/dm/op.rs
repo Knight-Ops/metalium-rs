@@ -74,7 +74,7 @@ pub const WRITE: u32 = 2;
 /// what is written, and every one of them exists (`docs/guide/l1-residency.md`).
 /// **Or an Ethernet tile's translated coordinate** (`crate::noc::grid::is_ethernet_translated`),
 /// writing into its E1 ring's TX slots (`crate::eth::tensix_may_write`), which NC runs only on
-/// NoC #1 with its writes not alternating (else [`super::error::DIRECTION`]): E1 is on NoC #1,
+/// NoC #1 with its writes not alternating (else [`super::MoverError::DIRECTION`]): E1 is on NoC #1,
 /// and base firmware on E0 uses NoC #0 (`docs/guide/multi-card.md`).
 /// Response-marked, so the drain at a list's end waits for it: a unit's writes have landed
 /// before it reports done and arrives at its barrier. NC's only. Only in a list entry.
@@ -83,7 +83,7 @@ pub const WRITE_L1: u32 = 0x24;
 /// 0]`, [`WRITE_L1`] to each of the tiles `x0..=x1` by `y0..=y1`, `corners` `x0 | y0 << 8 |
 /// x1 << 16 | y1 << 24` ([`super::words::Corners`]). One response-marked, path-reserved
 /// multicast (`crate::noc::multicast::registers_to`) through NoC #1, which NC's writes must go
-/// out on ([`super::WRITE_NOC`]; NoC #0 is [`super::error::DIRECTION`]): RISCV NC counts the
+/// out on ([`super::WRITE_NOC`]; NoC #0 is [`super::MoverError::DIRECTION`]): RISCV NC counts the
 /// rectangle's acknowledgements on that NIU's write-ack counter before it runs the next
 /// entry, having first waited for its earlier writes. A multicast's ID counter proves nothing
 /// (one up, one down a recipient), nothing else NC sends is then in flight to add to the
@@ -146,7 +146,7 @@ pub const WAIT_CREDIT: u32 = 0x4E;
 /// [`crate::dataflow::dead`]`(word, bound)`, steps over every following data entry
 /// ([`super::skippable`]: a record whole, by its length, undecoded) until the next [`CB`],
 /// which runs and ends the skip, or the pair's end; any other entry under the skip is refused
-/// ([`super::error::OP`]), so a credit, a release, a barrier or a launch is never left out.
+/// ([`super::MoverError::OP`]), so a credit, a release, a barrier or a launch is never left out.
 /// The word must have landed before: the host places it in an earlier batch's gather (whose
 /// `CB` push waited for its reads), so the entry waits for nothing. A gated batch's kernels
 /// read the same word ([`crate::dataflow::gate`]) and skip their bodies, their credits kept.
@@ -183,7 +183,7 @@ pub const FILL: u32 = 5;
 /// `PROGRAM_ADDR` and `PROGRAM_LEN` -- a program resident in the program
 /// cache (`crate::l1::PROGRAM_CACHE`) -- and then `generation` to all three
 /// `GENERATION`s (`crate::mailbox::role`), and waits until each has
-/// acknowledged it, or reports [`super::error::ROLE`] if one panics. With
+/// acknowledged it, or reports [`super::MoverError::ROLE`] if one panics. With
 /// every `at` zero the roles run what the host staged. So a whole op, of
 /// any number of block shapes, is one list and one host round trip. Only in
 /// a list entry.
@@ -255,8 +255,8 @@ pub const POKE: u32 = 11;
 pub const LAUNCH: u32 = 14;
 /// The second half of [`KERNEL`]: `[KERNEL_WAIT, generation, 0, ...]`.
 /// Waits until each role has acknowledged `generation`, or reports
-/// [`super::error::ROLE`] if one panics. `generation` must be the last one
-/// the mover launched: anything else is [`super::error::GENERATION`], not
+/// [`super::MoverError::ROLE`] if one panics. `generation` must be the last one
+/// the mover launched: anything else is [`super::MoverError::GENERATION`], not
 /// a wait that could never end. Only in a list entry.
 pub const KERNEL_WAIT: u32 = 15;
 /// Host memory -> L1, the card's own DMA: `[HOST_READ, host_lo,

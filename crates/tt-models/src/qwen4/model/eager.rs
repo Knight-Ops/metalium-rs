@@ -12,7 +12,7 @@ use crate::generate::{eager_tokens, EagerDecoder, Generation};
 use crate::llama::Precision;
 use crate::moe::{bank_experts, dense_experts, routed_experts_swiglu, softmax_routing, swiglu};
 use crate::nn::{project, read_to, write_at, KeyValues};
-use crate::qwen35::{LayerState, Qwen35Config};
+use crate::qwen35::LayerState;
 use crate::rope::Rope;
 use crate::short_conv::After;
 use burn_tt::profile::section;
@@ -277,11 +277,6 @@ impl<B: Backend> Qwen4<B> {
         let h = self.config.mixer.hidden;
         let x = self.mixed(self.streams(tokens, state)).reshape([t, h]);
         x.matmul(self.head_weight())
-    }
-
-    /// The mixer configuration, for gates that compare layer by layer.
-    pub fn mixer_config(&self) -> &Qwen35Config {
-        &self.config.mixer
     }
 }
 

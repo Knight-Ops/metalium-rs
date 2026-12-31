@@ -1,6 +1,5 @@
 //! Replaying a trace, waiting for it, and releasing it.
 
-use std::sync::atomic::Ordering;
 use tt_isa::dm::words;
 
 use tt_device::Transport;
@@ -64,7 +63,7 @@ impl<T: Transport> Session<T> {
             return Err(TraceError::Stale.into());
         }
         // A tensor a refused capture's caller still holds would be written over, with nothing said.
-        let probing = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 2;
+        let probing = PROBE_SHARE_OUTPUTS.get() == Some(2);
         if self.sharing.left() > 0 && !probing {
             return Err(TensorError::Shape(format!(
                 "trace {} replayed while {} tensors of refused captures, still held, lie in the traces' \
@@ -154,7 +153,7 @@ impl<T: Transport> Session<T> {
         // (`ProgramCache::restore`).
         for (u, record) in records.iter_mut().enumerate() {
             if let Some(record) = record {
-                if !store_landed && !PROBE_UNFENCED_STORE.load(Ordering::Relaxed) {
+                if !store_landed && !PROBE_UNFENCED_STORE.on() {
                     self.catch_up(u)?;
                 }
                 self.restore_programs(u, id, record)?;
@@ -262,7 +261,7 @@ impl<T: Transport> Session<T> {
                     ut.walked = Some(unit.programs.edits());
                     ut.settled = None;
                     if let Some(mut records) = before.and_then(|b| unit.programs.settle(&b)) {
-                        if PROBE_WRONG_RECORDS.load(Ordering::Relaxed) {
+                        if PROBE_WRONG_RECORDS.on() {
                             records.probe_wrong();
                         }
                         ut.settled = Some(trace::SettledReplay {

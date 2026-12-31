@@ -9,28 +9,7 @@ use crate::emit;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::thcon;
 use tt_isa::isa::Instruction;
-use tt_isa::tile::{L1Format, TileDescriptor};
-
-// ---- unpacker input modes: tileize and transpose (M3, D5) --------------------
-//
-// `tt_isa::unpacker` has the checked field staging; these are the program
-// builders `step113_unpacker_modes` gates. Both are UNVERIFIED on Blackhole
-// silicon. ttsim models both (tileize with Blackhole's 32-datum input rows;
-// transpose on unpacker 0 into `SrcA`) and refuses transpose with
-// `UnpackToDst` by name.
-
-/// Unpacker 0 for FP32 into `Dst` reading `datums` datums of a row-major
-/// matrix: 32 datums from each input row, the rows `row_stride_bytes` apart
-/// (`Tileize_mode`). [`unpack_config`] with the mode staged over it.
-pub fn unpack_tileize_config(
-    words: &mut ConfigWords,
-    descriptor: TileDescriptor,
-    l1_base: u64,
-    row_stride_bytes: u32,
-) -> Result<(), tt_isa::unpacker::UnpackModeError> {
-    unpack_config(words, descriptor, l1_base);
-    tt_isa::unpacker::stage_tileize(words, row_stride_bytes, 32)
-}
+use tt_isa::tile::L1Format;
 
 // ---- tileize blocks: tiles from row-major rows on the core (row layout, Phase 0) ----
 //

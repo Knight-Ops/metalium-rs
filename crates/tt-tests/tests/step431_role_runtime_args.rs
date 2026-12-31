@@ -7,7 +7,7 @@
 //! - **`ReplaceWord`** replaces an entire instruction word from `ARG[1]` (`SFPNOP` vs `SFPADD`).
 //! - **`LoopCount` (`PARAMED | LOOPED`)** runs a cached loop with `ARG[0] = 2` then `ARG[0] = 5`
 //!   repetitions from one binary.
-//! - **Negative controls** (refused by role panic / `error::ROLE` or encoding checks):
+//! - **Negative controls** (refused by role panic / `MoverError::ROLE` or encoding checks):
 //!   `param_count == 0`, `param_count > params::MAX`, invalid `kind`, `word_idx >= code_len`,
 //!   `loop_idx >= n_loops`, `LoopCount` value `0` or `> params::LOOP_COUNT_MAX`, and
 //!   `PARAMED | FUSED`.
@@ -334,7 +334,7 @@ fn paramed_header_encoding_and_negative_controls() {
     )
     .is_err());
 
-    // Card-side negative controls on T1: malformed PARAMED headers panic role (`error::ROLE`).
+    // Card-side negative controls on T1: malformed PARAMED headers panic role (`MoverError::ROLE`).
     let bad_cases: [(&str, Vec<u32>, u32, [u32; 4]); 7] = [
         (
             "param_count = 0",
@@ -410,7 +410,7 @@ fn paramed_header_encoding_and_negative_controls() {
             write_words(d, &w, CACHE_AT, &words);
             let res = run_t1_paramed(d, &w, &mut b, CACHE_AT, len_word, args, 2, false);
             assert!(
-                matches!(res, Err(DmError::Mover(c)) if c == dm::error::ROLE),
+                matches!(res, Err(DmError::Mover(c)) if c == dm::MoverError::ROLE.word()),
                 "{name}: expected ROLE refusal, got {res:?}"
             );
             b.stop(d, &w).unwrap();

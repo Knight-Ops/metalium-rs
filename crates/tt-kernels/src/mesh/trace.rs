@@ -285,7 +285,7 @@ where
                 continue;
             };
             let (entries, pieces) = list_size(list.iter());
-            let probe = PROBE_STREAM_SLOTS.load(std::sync::atomic::Ordering::Relaxed);
+            let probe = PROBE_STREAM_SLOTS.get().unwrap_or(0);
             if probe == 0 && tt_isa::eth::mover::queue::fits(entries, pieces) {
                 if self.lanes[s].loaded == Some(id) {
                     self.settle_sender(s)?;

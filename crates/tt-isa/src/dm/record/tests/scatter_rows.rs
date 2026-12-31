@@ -128,7 +128,7 @@ fn scatter_rows_writes_bf16_rows_whole() {
     ] {
         assert_eq!(
             expand_writes(&rec, l1_of(&values), |_| Ok(())),
-            Err(crate::dm::error::RANGE)
+            Err(MoverError::RANGE)
         );
     }
 }
@@ -205,7 +205,7 @@ fn scatter_rows_ranges_split_one_records_writes() {
     for bad in [(3, 3), (5, 2), (0, 33), (40, 41)] {
         assert_eq!(
             writes(ScatterRowsWord::from_bits(bad.0 << 8 | bad.1 << 16)),
-            Err(crate::dm::error::RANGE),
+            Err(MoverError::RANGE),
             "{bad:?}"
         );
     }
@@ -364,11 +364,7 @@ fn scatter_rows_refuses_an_index_out_of_range_before_any_write() {
         if ok {
             assert_eq!((got, issued), (Ok(()), 3 * 3 * 2), "{values:?}");
         } else {
-            assert_eq!(
-                (got, issued),
-                (Err(crate::dm::error::DOMAIN), 0),
-                "{values:?}"
-            );
+            assert_eq!((got, issued), (Err(MoverError::DOMAIN), 0), "{values:?}");
         }
     }
     let rec = scatter(x, 100, 4, 0, 3, COLUMN);
@@ -383,27 +379,29 @@ fn scatter_rows_refuses_an_index_out_of_range_before_any_write() {
 
 #[test]
 fn scatter_rows_refuses_what_it_should() {
-    use crate::dm::error::{DIRECTION, LENGTH, RANGE};
     let x = t(3, 4);
     let ok = scatter(x, 64, 3, 1, 3, PLAIN);
     let run = |rec: &[[u32; 8]]| expand_writes(rec, |_| 0, |_| Ok(()));
     assert_eq!(run(&ok), Ok(()));
     // The reader's code does not hold it, nor does its mover run it.
-    assert_eq!(expand_reads(&ok, |_| 0, |_| Ok(())), Err(DIRECTION));
+    assert_eq!(
+        expand_reads(&ok, |_| 0, |_| Ok(())),
+        Err(MoverError::DIRECTION)
+    );
     assert_eq!(direction(SCATTER_ROWS), Some(Direction::Write));
     assert_eq!(len(SCATTER_ROWS), 3);
     assert!(crate::dm::Mover::NC.permits(SCATTER_ROWS));
     assert!(!crate::dm::Mover::B.permits(SCATTER_ROWS));
     for (word, value, want) in [
-        (2, 0, LENGTH),       // no indices
-        (2, 33, LENGTH),      // more than a tile of them
-        (3, 0, LENGTH),       // no rows
-        (3, 1 << 31, LENGTH), // more than an I32 names
-        (5, 0, LENGTH),       // no tile columns
-        (4, 2, RANGE),        // columns 2..5 of 4
-        (5, 4, RANGE),        // columns 1..5 of 4
-        (7, 1, RANGE),        // 16-bit datums are not implemented
-        (7, 8, RANGE),        // an unknown flag
+        (2, 0, MoverError::LENGTH),       // no indices
+        (2, 33, MoverError::LENGTH),      // more than a tile of them
+        (3, 0, MoverError::LENGTH),       // no rows
+        (3, 1 << 31, MoverError::LENGTH), // more than an I32 names
+        (5, 0, MoverError::LENGTH),       // no tile columns
+        (4, 2, MoverError::RANGE),        // columns 2..5 of 4
+        (5, 4, MoverError::RANGE),        // columns 1..5 of 4
+        (7, 1, MoverError::RANGE),        // 16-bit datums are not implemented
+        (7, 8, MoverError::RANGE),        // an unknown flag
     ] {
         let mut bad = ok;
         bad[0][word] = value;
@@ -415,9 +413,9 @@ fn scatter_rows_refuses_what_it_should() {
     };
     assert_eq!(
         run(&scatter(wide, i32::MAX as u32, 3, 0, 3, PLAIN)),
-        Err(RANGE)
+        Err(MoverError::RANGE)
     );
     let mut none = ok;
     none[1][0] = 0;
-    assert_eq!(run(&none), Err(RANGE));
+    assert_eq!(run(&none), Err(MoverError::RANGE));
 }

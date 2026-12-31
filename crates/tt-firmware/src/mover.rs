@@ -52,7 +52,7 @@ use stamps::{
 };
 use totals::{nc_waited, publish_stalls};
 use tt_firmware::{l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::dm::{self, op, Descriptor};
+use tt_isa::dm::{self, op, Descriptor, MoverError};
 use tt_isa::mailbox::offset;
 use tt_isa::noc::niu::{Niu, TxnId};
 use writes::{run, Writes, WRITES};
@@ -66,11 +66,11 @@ const RELEASE_TXN: TxnId = noc::txn(5);
 /// `dm::WAIT_PREFETCH`, and before a list is reported done.
 const PREFETCH_TXN: TxnId = noc::txn(dm::TXN_PREFETCH);
 
-/// RISCV B's trace fetches read ahead ([`fetch_ahead`]): drained only by B, before it runs the
+/// RISCV B's trace fetches read ahead (`prefetch::fetch_ahead`): drained only by B, before it runs the
 /// chunk they bring and at a list's end.
 const FETCH_TXN: TxnId = noc::txn(dm::TXN_FETCH);
 
-/// This mover's credits ([`credit`]): apart from its moves', so the wait for a credit's response
+/// This mover's credits ([`writes::credit`]): apart from its moves', so the wait for a credit's response
 /// is for the credit alone, and from the other mover's, since an ID's count is the tile's NIU's.
 const CREDIT_TXN: TxnId = noc::txn(if IS_NC {
     dm::TXN_CREDIT_NC
@@ -100,9 +100,9 @@ const IS_NC: bool = matches!(M.core, tt_isa::tensix::Core::NC);
 /// (`Mover::permits`, which the host checks lists against too): NC runs
 /// writes, waits and credits only, B everything but GDDR writes. Const, so
 /// each image drops the other's arms.
-const fn reader_only() -> Result<(), u32> {
+const fn reader_only() -> Result<(), MoverError> {
     if IS_NC {
-        Err(dm::error::DIRECTION)
+        Err(MoverError::DIRECTION)
     } else {
         Ok(())
     }
@@ -209,7 +209,7 @@ pub extern "Rust" fn firmware_main() -> ! {
                 Ok(()) => wr(M.at(dm::QUEUE_DONE), done.wrapping_add(1)),
                 Err(code) => {
                     wr(M.at(dm::QUEUE_ERROR_AT), done.wrapping_add(1));
-                    wr(M.at(dm::QUEUE_ERROR), code);
+                    wr(M.at(dm::QUEUE_ERROR), code.word());
                 }
             }
             publish();
@@ -230,7 +230,7 @@ pub extern "Rust" fn firmware_main() -> ! {
                 || address + u64::from(count) * dm::ENTRY_BYTES
                     > dm::LIST + u64::from(dm::LIST_MAX) * dm::ENTRY_BYTES
             {
-                Err(dm::error::RANGE)
+                Err(MoverError::RANGE)
             } else {
                 run_entries(me, usable, address, count)
             }
@@ -270,7 +270,10 @@ pub extern "Rust" fn firmware_main() -> ! {
                 tt_firmware::dataflow::abort_with(code);
             }
         }
-        wr(M.at(dm::ERROR), result.err().unwrap_or(dm::error::NONE));
+        wr(
+            M.at(dm::ERROR),
+            result.err().map_or(dm::error::NONE, MoverError::word),
+        );
         // The data is in L1 (a read) or acknowledged by the DRAM tile (a write,
         // response-marked) before DONE is published.
         nc_pair_done();

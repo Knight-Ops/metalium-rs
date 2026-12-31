@@ -382,10 +382,4 @@ impl<B: Backend> Inkling<B> {
     pub fn bank(&self) -> Option<&Arc<ExpertBank>> {
         self.bank.as_ref()
     }
-
-    /// The same model reading its experts from `bank` (a [`ExpertBank::rounded`] one, say).
-    pub fn with_bank(mut self, bank: Arc<ExpertBank>) -> Self {
-        self.bank = Some(bank);
-        self
-    }
 }

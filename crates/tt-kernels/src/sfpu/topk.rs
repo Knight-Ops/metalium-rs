@@ -529,6 +529,7 @@ pub fn reference(rows: &[Vec<f32>], k: usize) -> Vec<Vec<usize>> {
 /// tiles, as a wide row's jobs run it: each run's partial ([`partial_finish`]); while more than
 /// `fan_in` partials remain, levels that fold them in runs of `fan_in`; then the choice over the
 /// partials ([`accumulate_pairs`], [`finish`]). `rows[r]`'s indices.
+#[cfg(test)]
 pub fn reference_wide(rows: &[Vec<f32>], k: usize, run: usize, fan_in: usize) -> Vec<Vec<usize>> {
     use super::interp::Vector;
     use tt_isa::dm::face_index;

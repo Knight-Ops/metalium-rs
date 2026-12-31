@@ -1,6 +1,5 @@
 //! The scores an index picks from each row, normalised as one op.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use tt_isa::l1::SLOT_BYTES;
 
 use tt_isa::dm::{fill, words};
@@ -11,6 +10,7 @@ use super::programs::{placed_reduction, placed_run, RowsOp, RunSlots};
 use super::work::{scratch, Chain, Job, Step, Work};
 use super::{DramTensor, Elem};
 use crate::job::{read_part, slot, write_run, Entry};
+use crate::probe::Switch;
 use crate::sfpu::kernel::Formats;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::ReduceOp;
@@ -31,12 +31,13 @@ pub fn pick_normalize_fits(rows: usize, cols: usize, k: usize) -> bool {
 /// For the gate's negative control: the scale applied to the picks before the division
 /// (`(p s) / sum`, a reordering a contract lever might make), not to the quotient.
 #[doc(hidden)]
-static PROBE_PICK_NORMALIZE_SCALE_FIRST: AtomicBool = AtomicBool::new(false);
+static PROBE_PICK_NORMALIZE_SCALE_FIRST: Switch = Switch::off();
 
 /// For `step323`'s negative control only: [`PROBE_PICK_NORMALIZE_SCALE_FIRST`].
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_pick_normalize_scale_first(on: bool) {
-    PROBE_PICK_NORMALIZE_SCALE_FIRST.store(on, Ordering::Relaxed);
+    PROBE_PICK_NORMALIZE_SCALE_FIRST.set(on);
 }
 
 /// A router's weights from its picks (`docs/guide/mixture-of-experts.md`): `p = x[r, ids[r, j]]`,
@@ -234,7 +235,7 @@ fn normalize(
     };
     let kernel = |op, slots| -> Result<Step> { placed_run(op, slots, Formats::FP32) };
     let scaled = scale.map(|s| by_scalar(crate::kind::MUL_SCALAR, s));
-    let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.load(Ordering::Relaxed);
+    let scale_first = PROBE_PICK_NORMALIZE_SCALE_FIRST.on();
     // The probe's reordering scales the picks first (into the quotient's slot).
     let numerator = match scaled.filter(|_| scale_first) {
         Some(op) => {

@@ -5,6 +5,7 @@ use tt_device::Transport;
 use super::error::{MeshError, Result};
 use super::Mesh;
 use crate::link::{Entry, LinkError, Mover, QueueStream, RingShape, StreamFault, StreamStats};
+use crate::probe::Probe;
 use crate::session::Session;
 
 #[cfg(doc)]
@@ -57,14 +58,7 @@ where
                 lane.rung
             )));
         }
-        st.set_fault(
-            match PROBE_STREAM_FAULT.load(std::sync::atomic::Ordering::Relaxed) {
-                1 => Some(StreamFault::LimitEarly),
-                2 => Some(StreamFault::SlotEarly),
-                3 => Some(StreamFault::NoAdvance),
-                _ => None,
-            },
-        );
+        st.set_fault(PROBE_STREAM_FAULT.get());
         Ok(st)
     }
 
@@ -72,12 +66,11 @@ where
     /// with no host. Fails, naming the card, on a refill's error or a stall: no stream's
     /// sender has sent anything for [`STREAM_STALL`] (on the simulator, that many polls' cycles).
     pub(super) fn stream(&mut self, streams: &mut [Option<QueueStream>]) -> Result<()> {
-        use std::sync::atomic::Ordering::Relaxed;
         let simulated = self
             .cards
             .iter_mut()
             .any(|c| c.session.device().transport().is_simulated());
-        let delay = PROBE_STREAM_DELAY.load(Relaxed);
+        let delay = PROBE_STREAM_DELAY.get().unwrap_or(0);
         let mut quiet = std::time::Instant::now();
         let mut quiet_ticks = 0u64;
         loop {
@@ -178,31 +171,22 @@ const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(10);
 /// [`STREAM_STALL`] on the simulator, in cycles.
 const STREAM_STALL_TICKS: u64 = 10_000_000;
 
-/// A probe: stream every mesh trace's sender list through a ring of this many slots (0: only a
+/// A probe: stream every mesh trace's sender list through a ring of this many slots (unset: only a
 /// list the region does not hold whole, through its own ring).
-pub(super) static PROBE_STREAM_SLOTS: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0);
-/// A probe: the streams' hazard-rule mutation (1 `LimitEarly`, 2 `SlotEarly`, 3 `NoAdvance`).
-static PROBE_STREAM_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) static PROBE_STREAM_SLOTS: Probe<u32> = Probe::unset();
+/// A probe: the streams' hazard-rule mutation.
+static PROBE_STREAM_FAULT: Probe<StreamFault> = Probe::unset();
 /// A probe: a slower refill, this many more cycles between polls on the simulator (µs on a card).
-static PROBE_STREAM_DELAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_STREAM_DELAY: Probe<u32> = Probe::unset();
 
 /// A probe: stream every mesh trace's sender lists through rings of `slots` slots (`None`: only
 /// lists the region does not hold, through their own), with `fault` mutating the hazard rule and
 /// `delay` more cycles between refills. Process-wide; for gates on the simulator, whose captures
 /// are too small to outgrow the region.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_stream(slots: Option<u32>, fault: Option<StreamFault>, delay: u32) {
-    use std::sync::atomic::Ordering::Relaxed;
-    PROBE_STREAM_SLOTS.store(slots.unwrap_or(0), Relaxed);
-    PROBE_STREAM_FAULT.store(
-        match fault {
-            None => 0,
-            Some(StreamFault::LimitEarly) => 1,
-            Some(StreamFault::SlotEarly) => 2,
-            Some(StreamFault::NoAdvance) => 3,
-        },
-        Relaxed,
-    );
-    PROBE_STREAM_DELAY.store(delay, Relaxed);
+    PROBE_STREAM_SLOTS.set(slots.filter(|&n| n != 0));
+    PROBE_STREAM_FAULT.set(fault);
+    PROBE_STREAM_DELAY.set(delay);
 }

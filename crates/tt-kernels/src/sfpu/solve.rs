@@ -55,6 +55,7 @@ pub fn program() -> Vec<Instruction> {
 /// Gate-only negative control of [`program`]: each step's `a_ij` broadcast from the lane beside
 /// column `j`'s (another column of `A`), which the solve's gate must catch.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn wrong_lane_program() -> Vec<Instruction> {
     with_lane_off_by(1)
 }

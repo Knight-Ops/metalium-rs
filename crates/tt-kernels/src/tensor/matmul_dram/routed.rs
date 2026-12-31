@@ -1,7 +1,5 @@
 //! Routed products: each row's `B` blocks chosen by an index on the card.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use tt_isa::dm::record::{GatherFlags, GatherWord};
 use tt_isa::dm::{record, words};
 use tt_isa::l1::SLOT_DATA;
@@ -13,6 +11,7 @@ use super::thin::thin_runs;
 use crate::graph::{OpDesc, TileDesc};
 use crate::job::{names, read_run, records, rewrite_lists, write_bytes, Entry};
 use crate::matmul::{self, Arithmetic};
+use crate::probe::Switch;
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::packed_rows::packed_row_bytes;
@@ -118,7 +117,7 @@ impl RoutedProduct<'_> {
         let outs = (bs.iter())
             .map(|_| DramTensor::alloc_elem(alloc, rows, n, elem))
             .collect::<Result<Vec<_>>>()?;
-        let aliased = PARTS_ALIASED.load(Ordering::Relaxed);
+        let aliased = PARTS_ALIASED.on();
         let mut jobs: Vec<Job> = Vec::new();
         // The row of `A` each job reads.
         let mut row_of = Vec::new();
@@ -278,7 +277,7 @@ impl RoutedProduct<'_> {
             },
         )?;
         if self.a.rows > 1 {
-            let mirrored = ROWS_SWAPPED.load(Ordering::Relaxed);
+            let mirrored = ROWS_SWAPPED.on();
             let to = if mirrored { self.a.rows - 1 - row } else { row };
             scatter_one_row_to_row(&mut jobs, c, to)?;
         }
@@ -366,7 +365,7 @@ pub(super) fn break_between(jobs: &mut [Job], a_of: &[usize], units: usize, what
     }
 }
 
-static PARTS_ALIASED: AtomicBool = AtomicBool::new(false);
+static PARTS_ALIASED: Switch = Switch::off();
 
 /// A negative control for a joined routed op ([`RoutedProduct::against`]): every product after the
 /// first writes the first one's result, and says so, so its parts write one tensor from different
@@ -374,8 +373,9 @@ static PARTS_ALIASED: AtomicBool = AtomicBool::new(false);
 /// with that check off (`graph::probe_parts_undeclared`), at the capture's end
 /// (`barriers::check_parts`). **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_joined_parts_aliased(on: bool) {
-    PARTS_ALIASED.store(on, Ordering::Relaxed);
+    PARTS_ALIASED.set(on);
 }
 
 /// Whether any of `job`'s gathers holds its `A` resident ([`record::GatherFlags::A_RESIDENT`]): read
@@ -391,13 +391,14 @@ pub(crate) fn holds_a(job: &Job) -> bool {
     })
 }
 
-static ROWS_SWAPPED: AtomicBool = AtomicBool::new(false);
+static ROWS_SWAPPED: Switch = Switch::off();
 
 /// A negative control for a [`RoutedProduct`] of several rows: each row's output written to the mirrored row's
 /// place (row `i` of `t` to row `t - 1 - i`). **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_routed_rows_swapped(on: bool) {
-    ROWS_SWAPPED.store(on, Ordering::Relaxed);
+    ROWS_SWAPPED.set(on);
 }
 
 /// The tiles one packed row of `kt` tiles takes ([`packed_row_tensor`]).

@@ -18,76 +18,127 @@
 
 pub use tt_layout::source;
 
-pub mod adc_copy;
-pub mod atomics;
 pub mod attention;
 pub mod attention_bounded;
-pub mod barriers;
-mod between_units;
 pub mod bf16;
 pub mod bfp;
 pub mod block_cache;
 pub mod cache;
 pub mod causal_conv;
-pub mod channel;
-mod choice;
 pub mod chosen_attention;
-pub mod code;
 #[doc(hidden)]
 pub mod codec;
-mod config;
-pub mod datapath;
 pub mod delta_blocks;
 pub mod delta_rule;
 pub mod dm;
-mod emit;
 pub mod fp16;
 pub mod fpu;
-mod free_list;
-pub mod graph;
 pub mod grouped_filter;
 pub mod hyper_fused;
 pub mod index;
-mod job;
 pub mod kind;
-pub mod l1;
-mod laid;
 pub mod lease;
 pub mod link;
-pub mod loops;
 pub mod matmul;
 pub mod matrix_eltwise;
 pub mod memo;
 pub mod mesh;
 pub mod mesh_trace;
 pub mod moe_fused;
-mod parallel;
-mod plan_context;
 pub mod plan_store;
 pub mod prng;
+#[doc(hidden)]
+pub mod probe;
 pub mod profile;
 pub mod profile_mode;
 pub mod program_cache;
-pub mod residency;
 pub mod route;
 pub mod runtime;
 pub mod sandwich;
-mod scratch;
 pub mod session;
 pub mod sfpu;
-mod sfpu_roles;
 pub mod shard;
-pub mod shortlist;
 pub mod softmax;
-pub mod source_banks;
 pub mod startup;
 pub mod tensor;
-pub mod tile_op;
 pub mod trace;
 pub mod trace_snapshot;
-pub mod wide_top_k;
 
+mod adc_copy;
+mod between_units;
+mod choice;
+mod config;
+mod emit;
+mod free_list;
+mod job;
+mod laid;
 mod local_movement;
+mod parallel;
+mod plan_context;
+mod scratch;
+mod sfpu_roles;
+mod wide_top_k;
+
+// What a build of this crate alone names unused is dead: these are public only where the gates, which
+// check them directly, are built (the feature `test-probes`).
+#[cfg(not(any(test, feature = "test-probes")))]
+mod barriers;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod barriers;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod channel;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod channel;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod code;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod code;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod datapath;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod datapath;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod graph;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod graph;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod l1;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod l1;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod loops;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod loops;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod residency;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod residency;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod shortlist;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod shortlist;
+#[cfg(not(any(test, feature = "test-probes")))]
+mod tile_op;
+#[cfg(any(test, feature = "test-probes"))]
+#[doc(hidden)]
+pub mod tile_op;
+
+// Runners the gates check the hardware with. No op uses them.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub mod atomics;
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub mod source_banks;
 
 #[cfg(test)]
 mod hazard_corpus;

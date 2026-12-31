@@ -291,11 +291,13 @@ pub fn write_config<T: Transport, N: NocId>(
     index: u16,
     config: &TlbConfig<N>,
 ) -> crate::Result<()> {
-    let kind = window_kind(index).ok_or_else(|| TransportError::OutOfBounds {
-        bar: Bar::Bar0,
-        offset: u64::from(index),
-        len: 0,
-    })?;
+    let (Some(kind), Some(base)) = (window_kind(index), window_config_offset(index)) else {
+        return Err(TransportError::OutOfBounds {
+            bar: Bar::Bar0,
+            offset: u64::from(index),
+            len: 0,
+        });
+    };
     let words = config
         .encode(kind)
         .map_err(|e| TransportError::Misaligned {
@@ -306,7 +308,6 @@ pub fn write_config<T: Transport, N: NocId>(
                 TlbConfigError::Unaligned { .. } => "device address is not window-aligned",
             },
         })?;
-    let base = window_config_offset(index).expect("index was validated above");
     for (i, word) in words.iter().enumerate() {
         transport.bar_write32(Bar::Bar0, base + 4 * i as u64, *word)?;
     }

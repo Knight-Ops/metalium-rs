@@ -45,7 +45,7 @@ fn a_gather_with_both_operands_resident_reads_nothing() {
     for flags in [both | GatherFlags::PREFETCH, both | GatherFlags::STREAM] {
         assert_eq!(
             expand_reads(&[head(flags), a0, a1, b0, b1], |_| 0, |_| Ok(())),
-            Err(super::super::error::RANGE),
+            Err(MoverError::RANGE),
             "{flags:?}"
         );
     }
@@ -53,23 +53,61 @@ fn a_gather_with_both_operands_resident_reads_nothing() {
     x0[0] = 9;
     assert_eq!(
         expand_reads(&[head(both), x0, x1, b0, b1], |_| 0, |_| Ok(())),
-        Err(super::super::error::RANGE),
+        Err(MoverError::RANGE),
         "a reference past eight channels is refused, read or not"
     );
 }
 
-/// Every tile a record names is the one `TensorRef::tile` gives: the
+/// The tiles `rows` from `i0` by `cols` from `j0` of a product of `kt` terms.
+struct Block {
+    i0: u32,
+    rows: u32,
+    j0: u32,
+    cols: u32,
+    kt: u32,
+}
+
+const BLOCK: Block = Block {
+    i0: 1,
+    rows: 2,
+    j0: 2,
+    cols: 3,
+    kt: 4,
+};
+
+/// An `A` and a `B` that hold [`BLOCK`], each from the middle of a grid.
+fn operands() -> (TensorRef, TensorRef) {
+    let (mut a, mut b) = (t(3, 5), t(3, 7));
+    (a.first, b.first) = (2, 4);
+    (a, b)
+}
+
+/// The channel and offset of each entry of `rec`, all of them `op`s.
+fn places(rec: &[[u32; 8]], op: u32) -> Vec<(u32, u32)> {
+    let mut got = Vec::new();
+    expand(rec, |e| {
+        assert_eq!(e[0], op);
+        got.push((e[1], e[3]));
+        Ok(())
+    })
+    .unwrap();
+    got
+}
+
+/// Every tile a gather names is the one `TensorRef::tile` gives: the
 /// cursor that steps along rows agrees with dividing per tile, across a
 /// channel wrap mid-row and a tensor that starts mid-grid.
 #[test]
 fn records_walk_rows_to_the_same_tiles_as_dividing_per_tile() {
-    let mut a = t(3, 5);
-    a.first = 2;
-    let mut b = t(3, 7);
-    b.first = 4;
-    let [a0, a1] = a.encode();
-    let [b0, b1] = b.encode();
-    let (i0, rows, j0, cols, kt) = (1u32, 2u32, 2u32, 3u32, 4u32);
+    let (a, b) = operands();
+    let ([a0, a1], [b0, b1]) = (a.encode(), b.encode());
+    let Block {
+        i0,
+        rows,
+        j0,
+        cols,
+        kt,
+    } = BLOCK;
     for flags in TRANSPOSES {
         let head = [
             GATHER,
@@ -110,65 +148,45 @@ fn records_walk_rows_to_the_same_tiles_as_dividing_per_tile() {
         }
         assert_eq!(got, want, "{flags:?}");
     }
-    // A scatter, and a plain run from mid-row.
+}
+
+/// A scatter's tiles and a run's, as [`TensorRef::tile`] gives them, from mid-row.
+#[test]
+fn a_scatter_and_a_run_walk_to_the_same_tiles_as_dividing_per_tile() {
+    let (a, b) = operands();
+    let ([a0, a1], [b0, b1]) = (a.encode(), b.encode());
+    let Block {
+        i0, rows, j0, cols, ..
+    } = BLOCK;
     let head = [SCATTER, 0x2_0000, TILE_SLOT as u32, i0, rows, j0, cols, 0];
-    let mut got = Vec::new();
-    expand(&[head, b0, b1], |e| {
-        got.push((e[1], e[3] - TILE_DATA as u32));
-        Ok(())
-    })
-    .unwrap();
     let want: Vec<_> = (0..rows)
         .flat_map(|i| (0..cols).map(move |j| (i0 + i, j0 + j)))
         .map(|(i, j)| b.tile(i, j).unwrap())
+        .map(|(channel, offset)| (channel, offset + TILE_DATA as u32))
         .collect();
-    assert_eq!(got, want, "scatter");
+    assert_eq!(places(&[head, b0, b1], op::WRITE), want, "scatter");
     let head = [READ_RUN, 6, 11, 0x2_0000, 0, 0, 0, 0];
-    let mut got = Vec::new();
-    expand(&[head, a0, a1], |e| {
-        got.push((e[1], e[3]));
-        Ok(())
-    })
-    .unwrap();
     let want: Vec<_> = (6..17).map(|n| a.tile(n / 5, n % 5).unwrap()).collect();
-    assert_eq!(got, want, "run");
-    // Transposed, over a 3-wide grid: tile `(i, j)` is `(j, i)`, each
-    // read through `READ_TRANSPOSED`.
-    let head = [
-        READ_RUN,
-        1,
-        5,
-        0x2_0000,
-        ReadRunFlags::TRANSPOSED.bits(),
-        3,
-        0,
-        0,
-    ];
-    let mut got = Vec::new();
-    expand(&[head, a0, a1], |e| {
-        assert_eq!(e[0], op::READ_TRANSPOSED);
-        got.push((e[1], e[3]));
-        Ok(())
-    })
-    .unwrap();
+    assert_eq!(places(&[head, a0, a1], op::READ), want, "run");
+}
+
+/// A run over a 3-wide grid that is not the tensor's own: transposed, tile `(i, j)` is `(j, i)`, each
+/// read through `READ_TRANSPOSED`; a column broadcast, tile `(i, 0)` for every `(i, j)`, through
+/// `READ_BROADCAST_COL` or read as it lies.
+#[test]
+fn a_run_reads_a_grid_transposed_or_from_a_column() {
+    let (a, _) = operands();
+    let [a0, a1] = a.encode();
+    let run = |flags: ReadRunFlags| [[READ_RUN, 1, 5, 0x2_0000, flags.bits(), 3, 0, 0], a0, a1];
     let want: Vec<_> = (1..6).map(|n| a.tile(n % 3, n / 3).unwrap()).collect();
-    assert_eq!(got, want, "transposed run");
-    // A column broadcast over a 3-wide grid: tile `(i, 0)` for every
-    // `(i, j)`, through `READ_BROADCAST_COL`, or read as it lies.
-    for (flags, want_op) in [
+    let transposed = run(ReadRunFlags::TRANSPOSED);
+    assert_eq!(places(&transposed, op::READ_TRANSPOSED), want);
+    let want: Vec<_> = (1..6).map(|n| a.tile(n / 3, 0).unwrap()).collect();
+    for (flags, op) in [
         (ReadRunFlags::BROADCAST_COL, op::READ_BROADCAST_COL),
         (ReadRunFlags::COL_AS_IT_LIES, op::READ),
     ] {
-        let head = [READ_RUN, 1, 5, 0x2_0000, flags.bits(), 3, 0, 0];
-        let mut got = Vec::new();
-        expand(&[head, a0, a1], |e| {
-            assert_eq!(e[0], want_op, "{flags:?}");
-            got.push((e[1], e[3]));
-            Ok(())
-        })
-        .unwrap();
-        let want: Vec<_> = (1..6).map(|n| a.tile(n / 3, 0).unwrap()).collect();
-        assert_eq!(got, want, "column run, {flags:?}");
+        assert_eq!(places(&run(flags), op), want, "{flags:?}");
     }
     // Not with a broadcast or column-major order.
     for other in [
@@ -200,13 +218,15 @@ fn records_walk_rows_to_the_same_tiles_as_dividing_per_tile() {
 /// as before; `r` past 16, or with `A` transposed, is refused.
 #[test]
 fn a_thin_gather_reads_the_first_rows_of_a_last_tile_row() {
-    let mut a = t(3, 5);
-    a.first = 2;
-    let mut b = t(3, 7);
-    b.first = 4;
-    let [a0, a1] = a.encode();
-    let [b0, b1] = b.encode();
-    let (i0, rows, j0, cols, kt) = (1u32, 2u32, 2u32, 3u32, 4u32);
+    let (a, b) = operands();
+    let ([a0, a1], [b0, b1]) = (a.encode(), b.encode());
+    let Block {
+        i0,
+        rows,
+        j0,
+        cols,
+        kt,
+    } = BLOCK;
     let (a_at, b_at) = (0x2_0000u32, 0x6_0000u32);
     let gather = |word: GatherWord| {
         let head = [
@@ -268,7 +288,7 @@ fn a_thin_gather_reads_the_first_rows_of_a_last_tile_row() {
         PLAIN.with_rows(31),
         flagged(GatherFlags::A_TRANSPOSED).with_rows(1),
     ] {
-        assert_eq!(gather(bad), Err(super::super::error::RANGE), "{bad:?}");
+        assert_eq!(gather(bad), Err(MoverError::RANGE), "{bad:?}");
     }
 }
 
@@ -328,7 +348,7 @@ fn a_prefetch_cursor_reads_what_the_expansion_does() {
                             Some(Err(code)) => break Err(code),
                         }
                     },
-                    Err(e) => Err(e.word()),
+                    Err(e) => Err(*e),
                 };
                 assert_eq!(walked, expanded, "{word:?} kt {kt} cols {cols}");
                 if expanded.is_ok() {
@@ -378,7 +398,7 @@ fn a_prefetch_cursor_reads_what_the_expansion_does() {
         ];
         let expanded = expand_reads(&rec, |_| 0, |_| Ok(()));
         assert!(expanded.is_err(), "{word:?}");
-        let walked = PrefetchCursor::new(&rec).map_err(u32::from).and_then(|c| {
+        let walked = PrefetchCursor::new(&rec).and_then(|c| {
             let mut c = c.expect("its");
             c.next().transpose().map(|_| ())
         });
@@ -386,62 +406,65 @@ fn a_prefetch_cursor_reads_what_the_expansion_does() {
     }
 }
 
+/// The entries of [`BLOCK`]'s gather of [`operands`] with `word`, `A`'s first, or its refusal.
+fn gathered(word: GatherWord) -> Result<Vec<[u32; 8]>, MoverError> {
+    let (a, b) = operands();
+    let ([a0, a1], [b0, b1]) = (a.encode(), b.encode());
+    let Block {
+        i0,
+        rows,
+        j0,
+        cols,
+        kt,
+    } = BLOCK;
+    let word = word.with_kt(kt).bits();
+    let head = [GATHER, word, 0x2_0000, 0x6_0000, i0, rows, j0, cols];
+    let mut got = Vec::new();
+    expand(&[head, a0, a1, b0, b1], |e| {
+        got.push(e);
+        Ok(())
+    })
+    .map(|()| got)
+}
+
+/// How many of [`gathered`]'s entries are `A`'s.
+const A_ENTRIES: usize = (BLOCK.rows * BLOCK.kt) as usize;
+
 /// A gather with `A` resident is the same gather without `A`'s entries -- whole, thin,
 /// transposed and packed BF16 -- with `B`'s unchanged, and one with `B` resident the same
-/// gather without `B`'s; `kt` is read past the flags; and a flag bit above it is refused.
+/// gather without `B`'s; `kt` is read past the flags.
 #[test]
-fn a_resident_gather_reads_only_b() {
-    let mut a = t(3, 5);
-    a.first = 2;
-    let mut b = t(3, 7);
-    b.first = 4;
-    let [a0, a1] = a.encode();
-    let [b0, b1] = b.encode();
-    let (i0, rows, j0, cols, kt) = (1u32, 2u32, 2u32, 3u32, 4u32);
-    let gather = |word: GatherWord, a0: [u32; 8], b0: [u32; 8]| {
-        let head = [
-            GATHER,
-            word.with_kt(kt).bits(),
-            0x2_0000,
-            0x6_0000,
-            i0,
-            rows,
-            j0,
-            cols,
-        ];
-        let mut got = Vec::new();
-        expand(&[head, a0, a1, b0, b1], |e| {
-            got.push(e);
-            Ok(())
-        })
-        .map(|_| got)
-    };
-    let a_entries = (rows * kt) as usize;
+fn a_resident_gather_reads_only_the_other_operand() {
     let words = TRANSPOSES.map(flagged).into_iter().chain([
         PLAIN.with_rows(1),
         flagged(GatherFlags::B_TRANSPOSED).with_rows(16),
     ]);
     let (a_resident, b_resident) = (GatherFlags::A_RESIDENT, GatherFlags::B_RESIDENT);
     for word in words.clone() {
-        let whole = gather(word, a0, b0).unwrap();
-        let resident = gather(word.with(a_resident), a0, b0).unwrap();
-        assert_eq!(resident, whole[a_entries..], "{word:?}");
+        let whole = gathered(word).unwrap();
+        let resident = gathered(word.with(a_resident)).unwrap();
+        assert_eq!(resident, whole[A_ENTRIES..], "{word:?}");
         assert!(resident.iter().all(|e| e[4] >= 0x6_0000), "only B's slots");
     }
     // `B` resident: `A`'s entries, unchanged, and nothing of `B`'s.
     for word in words {
-        let whole = gather(word, a0, b0).unwrap();
-        let resident = gather(word.with(b_resident), a0, b0).unwrap();
-        assert_eq!(resident, whole[..a_entries], "{word:?}");
+        let whole = gathered(word).unwrap();
+        let resident = gathered(word.with(b_resident)).unwrap();
+        assert_eq!(resident, whole[..A_ENTRIES], "{word:?}");
         assert!(resident.iter().all(|e| e[4] < 0x6_0000), "only A's slots");
         assert_eq!(
-            gather(word.with(a_resident | b_resident), a0, b0),
+            gathered(word.with(a_resident | b_resident)),
             Ok(Vec::new()),
             "{word:?}"
         );
     }
-    // A prefetch reads what the same record reads without the flag (only the ID differs),
-    // and only as plain reads: not packed BF16, not a transposing move.
+}
+
+/// A prefetch reads what the same record reads without the flag (only the ID differs), and only as
+/// plain reads: not packed BF16, not a transposing move. A weight stream does too, and is no prefetch.
+#[test]
+fn a_prefetch_and_a_stream_read_what_the_record_reads() {
+    let (a_resident, b_resident) = (GatherFlags::A_RESIDENT, GatherFlags::B_RESIDENT);
     let (ahead, stream) = (GatherFlags::PREFETCH, GatherFlags::STREAM);
     for flags in [
         GatherFlags::empty(),
@@ -450,8 +473,8 @@ fn a_resident_gather_reads_only_b() {
         UNPACKED,
     ] {
         assert_eq!(
-            gather(flagged(flags | ahead), a0, b0),
-            gather(flagged(flags), a0, b0),
+            gathered(flagged(flags | ahead)),
+            gathered(flagged(flags)),
             "{flags:?}"
         );
     }
@@ -462,88 +485,90 @@ fn a_resident_gather_reads_only_b() {
         GatherFlags::B_TRANSPOSED,
     ] {
         assert_eq!(
-            gather(flagged(flags | ahead), a0, b0),
-            Err(super::super::error::RANGE),
+            gathered(flagged(flags | ahead)),
+            Err(MoverError::RANGE),
             "{flags:?}"
         );
     }
-    // A weight stream reads what the record reads; it is no prefetch.
     for flags in [GatherFlags::empty(), a_resident, UNPACKED] {
         assert_eq!(
-            gather(flagged(flags | stream), a0, b0),
-            gather(flagged(flags), a0, b0),
+            gathered(flagged(flags | stream)),
+            gathered(flagged(flags)),
             "{flags:?}"
         );
         assert_eq!(
-            gather(flagged(flags | stream | ahead), a0, b0),
-            Err(super::super::error::RANGE),
+            gathered(flagged(flags | stream | ahead)),
+            Err(MoverError::RANGE),
             "{flags:?}"
         );
     }
-    // Bits 29-31 name `B`'s format: codes past the last format are refused, and each format
-    // reads `B` whole in slots of its own size.
+}
+
+/// Bits 29-31 name `B`'s format: codes past the last format are refused, and each format
+/// reads `B` whole in slots of its own size.
+#[test]
+fn a_gather_reads_b_in_its_format() {
     for code in GATHER_FORMATS.len() as u32..8 {
         assert_eq!(
-            gather(GatherWord::from_bits(code << 29), a0, b0),
-            Err(super::super::error::RANGE),
+            gathered(GatherWord::from_bits(code << 29)),
+            Err(MoverError::RANGE),
             "code {code}"
         );
     }
     for format in GATHER_FORMATS {
         let word = PLAIN.with_b_format(format).unwrap();
         let slot = crate::format::TileFormat::new(format).slot_bytes() as u32;
-        let reads = gather(word.with(a_resident), a0, b0).unwrap();
+        let reads = gathered(word.with(GatherFlags::A_RESIDENT)).unwrap();
         assert!(
             !reads.is_empty() && reads.iter().all(|e| e[5] == slot),
             "{format:?}"
         );
     }
-    // Bits 22-24 name `A`'s, alike: each format reads `A` whole in slots of its own size, one
-    // after another from `a_at`, and `B` as before; codes past the last are refused, and so is
-    // a packed `A` with what only an FP32 one takes (a transposed read), or only an FP32 or a
-    // BF16 one (thin rows).
-    let fp32 = gather(PLAIN, a0, b0).unwrap();
-    let a_entries = (rows * kt) as usize;
+}
+
+/// Bits 22-24 name `A`'s, alike: each format reads `A` whole in slots of its own size, one
+/// after another from `a_at`, and `B` as before; codes past the last are refused, and so is
+/// a packed `A` with what only an FP32 one takes (a transposed read), or only an FP32 or a
+/// BF16 one (thin rows).
+#[test]
+fn a_gather_reads_a_in_its_format() {
+    let fp32 = gathered(PLAIN).unwrap();
     for code in GATHER_FORMATS.len() as u32..8 {
         assert_eq!(
-            gather(GatherWord::from_bits(code << 22), a0, b0),
-            Err(super::super::error::RANGE),
+            gathered(GatherWord::from_bits(code << 22)),
+            Err(MoverError::RANGE),
             "code {code}"
         );
     }
     for format in GATHER_FORMATS {
         let word = PLAIN.with_a_format(format).unwrap();
         let slot = crate::format::TileFormat::new(format).slot_bytes() as u32;
-        let reads = gather(word, a0, b0).unwrap();
-        assert_eq!(reads[a_entries..], fp32[a_entries..], "{format:?}: B");
-        for (n, e) in reads[..a_entries].iter().enumerate() {
+        let reads = gathered(word).unwrap();
+        assert_eq!(reads[A_ENTRIES..], fp32[A_ENTRIES..], "{format:?}: B");
+        for (n, e) in reads[..A_ENTRIES].iter().enumerate() {
             assert_eq!(e[5], slot, "{format:?}");
             assert_eq!(e[4], 0x2_0000 + n as u32 * slot, "{format:?}");
         }
         assert_eq!(
-            gather(word.with(a_resident), a0, b0).unwrap(),
-            fp32[a_entries..],
+            gathered(word.with(GatherFlags::A_RESIDENT)).unwrap(),
+            fp32[A_ENTRIES..],
             "{format:?}: resident"
         );
         if format != crate::tile::L1Format::Fp32 {
-            let refused = Err(super::super::error::RANGE);
+            let refused = Err(MoverError::RANGE);
             let transposed = word.with(GatherFlags::A_TRANSPOSED);
-            assert_eq!(
-                gather(transposed, a0, b0),
-                refused,
-                "{format:?}: transposed"
-            );
-            let thin = gather(word.with_rows(3), a0, b0);
+            assert_eq!(gathered(transposed), refused, "{format:?}: transposed");
+            let thin = gathered(word.with_rows(3));
             if format != crate::tile::L1Format::Bf16 {
                 assert_eq!(thin, refused, "{format:?}: thin");
                 continue;
             }
             // The last row's tiles: face 0 and three rows of 32 bytes of face 1.
             let thin = thin.unwrap();
-            let last = ((rows - 1) * kt) as usize;
+            let last = ((BLOCK.rows - 1) * BLOCK.kt) as usize;
             assert_eq!(thin[..last], reads[..last], "rows above the last");
-            assert_eq!(thin[a_entries..], reads[a_entries..], "B");
-            for (t, w) in thin[last..a_entries].iter().zip(&reads[last..]) {
+            assert_eq!(thin[A_ENTRIES..], reads[A_ENTRIES..], "B");
+            for (t, w) in thin[last..A_ENTRIES].iter().zip(&reads[last..]) {
                 let d = TILE_DATA as u32;
                 assert_eq!(
                     *t,
@@ -607,13 +632,15 @@ fn a_gather_word_keeps_its_flags_and_fields_apart() {
 #[test]
 fn a_bf16_b_reads_its_own_slots_whole() {
     use super::super::BF16_TILE_SLOT;
-    let mut a = t(3, 5);
-    a.first = 2;
-    let mut b = t(3, 7);
-    b.first = 4;
-    let [a0, a1] = a.encode();
-    let [b0, b1] = b.encode();
-    let (i0, rows, j0, cols, kt) = (1u32, 2u32, 2u32, 3u32, 4u32);
+    let (a, b) = operands();
+    let ([a0, a1], [b0, b1]) = (a.encode(), b.encode());
+    let Block {
+        i0,
+        rows,
+        j0,
+        cols,
+        kt,
+    } = BLOCK;
     let gather = |word: GatherWord| {
         let head = [
             GATHER,
@@ -685,7 +712,7 @@ fn a_bf16_b_reads_its_own_slots_whole() {
         bfp8.with(GatherFlags::B_TRANSPOSED),
         bfp8.with(UNPACKED),
     ] {
-        assert_eq!(gather(bad), Err(super::super::error::RANGE), "{bad:?}");
+        assert_eq!(gather(bad), Err(MoverError::RANGE), "{bad:?}");
     }
 }
 
@@ -736,6 +763,6 @@ fn an_unpacker_transposed_b_is_read_as_it_lies() {
     }
     assert_eq!(
         gather(flagged(GatherFlags::B_UNPACK_TRANSPOSE)),
-        Err(super::super::error::RANGE)
+        Err(MoverError::RANGE)
     );
 }

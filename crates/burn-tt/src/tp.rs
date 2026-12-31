@@ -88,12 +88,16 @@ pub use layout::{
     check_units, deal, deal_units, row_parallel_halves, row_split, set_row_parallel_halves,
 };
 pub use place::{cards_of, place_experts, place_heads, place_split, place_split_units};
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub use probes::TraceMeter;
+#[cfg(any(test, feature = "test-probes"))]
 pub use probes::{
     probe_exchange_meter, probe_expert_ids_one_off, probe_fused_adds, probe_fused_sum_one_block,
     probe_halves_card1_first, probe_heads_at_part_start, probe_k_half_one_tile_off,
     probe_no_exchanges, probe_no_row_ops, probe_park_receiver_at, probe_parked_at,
     probe_parts_one_tile_off, probe_perturb_next_split, probe_reuse_at_once,
-    probe_split_pick_local, probe_whole_products, TraceMeter,
+    probe_split_pick_local, probe_whole_products,
 };
 use reserve::{Gather, Reserve};
 
@@ -122,6 +126,8 @@ pub const RESERVE_TILES: usize = 1024;
 pub const TRANSPOSED_SPLIT_MIN: usize = 4096;
 
 /// A card's part of a tensor split by columns ([`TpEngine::probe_parts`]).
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartDims {
     /// Its columns of the whole: the first, and how many.
@@ -324,6 +330,9 @@ pub struct TpEngine<T: Transport> {
     /// While the profile mode is on: each card's replays' input write, replay and output read,
     /// by its session trace.
     replay_times: Option<[std::collections::BTreeMap<u64, Vec<[std::time::Duration; 4]>>; 2]>,
+    /// Every gather but the pick's is its op alone, without the transfer (`TT_TP_EXCHANGES=none`, a
+    /// meter: the step's compute with the exchanges taken out in place). The results are wrong.
+    no_exchanges: bool,
     /// While the exchange meter is armed ([`probe_exchange_meter`]): each trace's replays so
     /// far and its last one metered, by name.
     metered: Option<std::collections::BTreeMap<String, (u32, tt_kernels::mesh::MeteredReplay)>>,
@@ -355,9 +364,7 @@ where
             )));
         }
         let reserves = vec![Reserve::new(Elem::F32), Reserve::new(Elem::BF16)];
-        if let Some(none) = crate::config::TpConfig::from_env()?.no_exchanges {
-            probe_no_exchanges(none);
-        }
+        let no_exchanges = crate::config::TpConfig::from_env()?.no_exchanges == Some(true);
         row_parallel_halves()?;
         mesh.sync()?;
         Ok(TpEngine {
@@ -384,6 +391,7 @@ where
             card_names: Default::default(),
             replay_times: None,
             metered: None,
+            no_exchanges,
             local_ids: HashMap::new(),
         })
     }
@@ -421,6 +429,7 @@ where
     /// `None` for any other.
     /// What a gate reads to see a cache placed by heads hold half the columns a card.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_parts(&self, id: BufferId) -> Option<[Vec<PartDims>; 2]> {
         let Some(Placed::Parts(p)) = self.placed.get(&id) else {
             return None;
@@ -444,6 +453,7 @@ where
     /// argmax ranks first), so an op that reads past its card's columns is seen. For gates of
     /// the split forms' readers; the result is gathered when read whole, as any other.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_split_row(
         &mut self,
         values: &[f32],

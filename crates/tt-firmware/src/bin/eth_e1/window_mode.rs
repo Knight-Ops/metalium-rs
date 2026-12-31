@@ -6,7 +6,7 @@ use super::ring_mode::COMMANDS_A_PASS;
 use super::transfer::{anomaly, check_piece, entry, legacy, piece, signalled};
 use super::{fail, rd, reached, stamp, wr, Nic, TXN};
 use tt_firmware::{noc, publish};
-use tt_isa::eth::mover::{event, queue, ring};
+use tt_isa::eth::mover::{queue, ring, EthMoverError, Event};
 use tt_isa::eth::{self, mover};
 use tt_isa::noc::niu::{Command, Endpoint, TxnId, MAX_REQUEST_BYTES};
 
@@ -86,7 +86,7 @@ impl Window {
     pub(super) fn new() -> Option<Window> {
         let depth = rd(queue::WINDOW);
         if !queue::is_window(depth) {
-            fail(mover::error::RING);
+            fail(EthMoverError::RING);
         }
         if depth == 0 {
             return None;
@@ -190,9 +190,9 @@ impl Window {
             && past(landed) <= past(self.sent);
         if !in_order && !legacy() {
             let got = if acked != self.acked { acked } else { landed };
-            anomaly(me, mover::error::ACK_SEQ, self.landed, got);
+            anomaly(me, EthMoverError::ACK_SEQ, self.landed, got);
         }
-        stamps(tracing, event::ACK_SEEN, self.acked, acked);
+        stamps(tracing, Event::ACK_SEEN, self.acked, acked);
         self.acked = acked;
         self.landed = landed;
     }
@@ -212,7 +212,7 @@ impl Window {
             return;
         }
         if len > queue::MAX {
-            fail(mover::error::LENGTH);
+            fail(EthMoverError::LENGTH);
         }
         loop {
             let n = self.filled.wrapping_add(1);
@@ -224,7 +224,7 @@ impl Window {
                 {
                     return;
                 }
-                stamp(tracing, event::SEND_PICKUP, n);
+                stamp(tracing, Event::SEND_PICKUP, n);
                 self.begin_read(n, len);
             }
             if !self.ask(me, n, true) {
@@ -250,7 +250,7 @@ impl Window {
             || data % 16 != 0
             || u64::from(data) + table > u64::from(queue::window_slot_bytes(self.depth))
         {
-            fail(mover::error::LENGTH);
+            fail(EthMoverError::LENGTH);
         }
         self.held[self.at(n)] = Held {
             total: data + table as u32,
@@ -328,7 +328,7 @@ impl Window {
             );
             self.record = false;
             self.sent = n;
-            stamp(tracing, event::RECORD_SENT, n);
+            stamp(tracing, Event::RECORD_SENT, n);
             wr(mover::SENT, n);
             wr(queue::ISSUED, n.wrapping_sub(self.zero));
             return true;
@@ -341,7 +341,7 @@ impl Window {
             if noc::outstanding(me.niu, window_txn(self, n)) != 0 {
                 return false;
             }
-            stamp(tracing, event::NOC_IN_DONE, n);
+            stamp(tracing, Event::NOC_IN_DONE, n);
             // The pieces laid after the data are in L1 before the queue reads them.
             publish();
         }
@@ -355,7 +355,7 @@ impl Window {
             return true;
         }
         self.off = 0;
-        stamp(tracing, event::DATA_SENT, n);
+        stamp(tracing, Event::DATA_SENT, n);
         let at = self.record_at(ring::TX_RECORDS, n);
         let [signal, addr] = held.signal;
         let record = [
@@ -396,7 +396,7 @@ impl Window {
             value: n,
             ret_local: queue::ATOMIC_RETURN as u32,
         };
-        issue(me, &cmd, mover::error::SIGNAL);
+        issue(me, &cmd, EthMoverError::SIGNAL);
         self.signalling = [addr, n];
         self.owed[2] = 0;
     }
@@ -413,10 +413,10 @@ impl Window {
                 break;
             }
             if first != n {
-                anomaly(me, mover::error::RECORD_SEQ, n, first);
+                anomaly(me, EthMoverError::RECORD_SEQ, n, first);
             }
             self.seen = n;
-            stamp(tracing, event::RECORD_SEEN, n);
+            stamp(tracing, Event::RECORD_SEEN, n);
         }
         // TT-link delivers in order: once no write of the RX queue is outstanding, the data before
         // every record seen is in L1.
@@ -424,7 +424,7 @@ impl Window {
             && (rd(mover::LANDING_WAIT) == 0
                 || rd(eth::rxq_base(eth::DATA_QUEUE) + eth::rxq::OUTSTANDING_WR_CNT) == 0)
         {
-            stamps(tracing, event::LANDED, self.taken, self.seen);
+            stamps(tracing, Event::LANDED, self.taken, self.seen);
             self.taken = self.seen;
         }
         while self.issued != self.taken {
@@ -445,14 +445,14 @@ impl Window {
             let [word, addr] = self.held[self.at(n)].signal;
             if word & mover::SIGNAL_VALID != 0 {
                 if word & mover::SIGNAL_SELF != 0 {
-                    fail(mover::error::SIGNAL);
+                    fail(EthMoverError::SIGNAL);
                 }
                 if self.owed[2] != 0 && self.owed[..2] != [word, addr] {
                     break;
                 }
                 self.owed = [word, addr, self.owed[2] + 1];
             }
-            stamp(tracing, event::NOC_OUT_DONE, n);
+            stamp(tracing, Event::NOC_OUT_DONE, n);
             self.done = n;
             wr(mover::RECEIVED, n);
         }
@@ -467,7 +467,7 @@ impl Window {
             || total > queue::window_slot_bytes(self.depth)
             || u64::from(data) + u64::from(pieces) * queue::PIECE_BYTES != u64::from(total)
         {
-            fail(mover::error::LENGTH);
+            fail(EthMoverError::LENGTH);
         }
         self.held[self.at(n)] = Held {
             total,
@@ -494,7 +494,7 @@ impl Window {
         wr(ring::ACK_STAGE + 4, counts[1]);
         publish();
         txq_send(ring::ACK_STAGE, ring::TX_ACKED, 16);
-        stamps(tracing, event::ACK_SENT, self.told[0], counts[0]);
+        stamps(tracing, Event::ACK_SENT, self.told[0], counts[0]);
         self.told = counts;
         true
     }
@@ -513,7 +513,7 @@ impl Window {
 }
 
 /// `event` stamped for every transfer past `from` up to `to`: one acknowledgement may count several.
-fn stamps(tracing: bool, event: u32, from: u32, to: u32) {
+fn stamps(tracing: bool, event: Event, from: u32, to: u32) {
     if tracing {
         let mut n = from;
         while n != to {

@@ -1,8 +1,13 @@
 //! What a gate or a probe may leave out of an attention job, or cap: process-wide, results mostly wrong.
 
-/// Which of a job's kernels run ([`probe_stages`]): bit `s` for kernel `s`.
-pub(super) static PROBE_STAGES: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(u32::MAX);
+use crate::probe::{Probe, Switch};
+
+/// Which of a job's kernels run ([`probe_stages`]): bit `s` for kernel `s`. All where unset.
+static PROBE_STAGES: Probe<u32> = Probe::unset();
+
+pub(super) fn stages() -> u32 {
+    PROBE_STAGES.get().unwrap_or(u32::MAX)
+}
 
 /// The seven kernels of a job whose softmax clamps (`Softmax::Clamped`), in order.
 #[doc(hidden)]
@@ -31,6 +36,7 @@ impl Stage {
         Stage::Context,
     ];
 
+    #[cfg(any(test, feature = "test-probes"))]
     fn bit(self) -> u32 {
         1 << self as u32
     }
@@ -51,6 +57,7 @@ pub enum Stages<'a> {
 /// [`Stage::Scores`] may be left out too (the reads alone beside one small kernel). For
 /// `silicon_probe_attention_rows` only.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_stages(kept: Stages<'_>) {
     let mask = match kept {
         Stages::All => u32::MAX,
@@ -58,37 +65,37 @@ pub fn probe_stages(kept: Stages<'_>) {
         Stages::Only(stages) => stages.iter().fold(0, |mask, s| mask | s.bit()),
     };
     assert_ne!(mask, 0, "a job runs a kernel");
-    PROBE_STAGES.store(mask, std::sync::atomic::Ordering::SeqCst);
+    PROBE_STAGES.set(mask);
 }
 
 /// Whether every job's reads are left out ([`probe_skip_gathers`]).
-pub(super) static PROBE_SKIP_GATHERS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static PROBE_SKIP_GATHERS: Switch = Switch::off();
 
 /// Leave out every job's reads (its query rows, keys, mask and values), its kernels and writes
 /// kept, so a probe can time what the reads leave: the kernels run on whatever the slots hold and
 /// **the result is wrong**. For `silicon_probe_attention_rows` only (the bound of
 /// reading the next job's operands ahead, `docs/learnings/failed-approaches.md`).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_gathers(on: bool) {
-    PROBE_SKIP_GATHERS.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_GATHERS.set(on);
 }
 
 /// Whether every job's mask read is left out ([`probe_skip_mask`]).
-pub(super) static PROBE_SKIP_MASK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static PROBE_SKIP_MASK: Switch = Switch::off();
 
 /// Leave out every job's read of the mask (its `READ_RUN` of `nt` tiles), everything else kept,
 /// so a probe can time what reading the mask once a job costs: the kernels add whatever the
 /// mask's slots hold and **the result is wrong**. For `silicon_probe_attention_rows` only
 /// (attention's read rate, `docs/guide/attention.md`).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_mask(on: bool) {
-    PROBE_SKIP_MASK.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_MASK.set(on);
 }
 
 /// Whether each head's positions run as two halves on two units ([`probe_split`]).
-static PROBE_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROBE_SPLIT: Switch = Switch::off();
 
 /// Run each head whose positions are an even number of tiles as two jobs, each over half of
 /// them on its own unit, the first half's jobs then the second's, both writing the head's rows:
@@ -96,29 +103,29 @@ static PROBE_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// them (the result is then wrong). For `silicon_probe_attention_rows` and
 /// `traced_generation_stream_ceiling` only.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_split(on: bool) {
-    PROBE_SPLIT.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SPLIT.set(on);
 }
 
-/// Most heads a job of [`attention_rows`] runs ([`probe_heads_a_job`]); 0 for no cap.
+/// Most heads a job of [`attention_rows`] runs ([`probe_heads_a_job`]).
 ///
 /// [`attention_rows`]: super::attention_rows
-pub(super) static PROBE_HEADS_A_JOB: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+pub(super) static PROBE_HEADS_A_JOB: Probe<usize> = Probe::unset();
 
 /// Run at most `cap` heads a job (0: as many as [`items_per_job`] holds), the deal unchanged
 /// otherwise, so a probe can time one head a job against several in one process. The result
 /// keeps its bits. For `silicon_probe_attention_rows` only.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_heads_a_job(cap: usize) {
-    PROBE_HEADS_A_JOB.store(cap, std::sync::atomic::Ordering::SeqCst);
+    PROBE_HEADS_A_JOB.set((cap != 0).then_some(cap));
 }
 
 /// How many jobs a head runs as under [`probe_split`]: 2 for an even number of position tiles.
-#[doc(hidden)]
-pub fn probe_runs(l: usize) -> usize {
+pub(super) fn runs_a_head(l: usize) -> usize {
     let nt = l / 32;
-    if PROBE_SPLIT.load(std::sync::atomic::Ordering::Relaxed) && nt >= 2 && nt % 2 == 0 {
+    if PROBE_SPLIT.on() && nt >= 2 && nt % 2 == 0 {
         2
     } else {
         1

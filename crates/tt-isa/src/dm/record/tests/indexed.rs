@@ -11,7 +11,7 @@ fn indexed(gather: &[[u32; 8]], r: u32, block: u32, bound: u32, mode: u32) -> Ve
     rec
 }
 
-fn reads_with(rec: &[[u32; 8]], ids: &[u32]) -> Result<Vec<[u32; 8]>, u32> {
+fn reads_with(rec: &[[u32; 8]], ids: &[u32]) -> Result<Vec<[u32; 8]>, MoverError> {
     let mut reads = Vec::new();
     expand_reads(rec, l1_of(ids), |e| {
         reads.push(e);
@@ -115,7 +115,6 @@ fn an_indexed_gather_reads_the_chosen_block_s_rows_of_a_transposed_b() {
 /// `bound` is still refused.
 #[test]
 fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
-    use super::super::error::{DOMAIN, RANGE};
     let (block, bound) = (3, 5);
     let cases = [
         (
@@ -164,7 +163,7 @@ fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
         ids[7] = bound;
         assert_eq!(
             reads_with(&rec, &ids),
-            Err(DOMAIN),
+            Err(MoverError::DOMAIN),
             "no skip, index {bound}"
         );
     }
@@ -179,7 +178,7 @@ fn an_indexed_gather_reads_nothing_for_a_skipped_block() {
     over[5][5] = 1;
     let mut ids = vec![0; 32];
     ids[7] = 4;
-    assert_eq!(reads_with(&over, &ids), Err(RANGE));
+    assert_eq!(reads_with(&over, &ids), Err(MoverError::RANGE));
 }
 
 /// The host's expansion has no L1: it reads the index as 0, so it checks the geometry.
@@ -203,7 +202,6 @@ fn the_host_reads_an_indexed_gather_s_index_as_zero() {
 /// prefetched `B`, an unknown mode, stray words, a zero block or bound.
 #[test]
 fn an_indexed_gather_refuses_what_it_should_before_any_read() {
-    use super::super::error::{DOMAIN, LENGTH, RANGE};
     let (block, bound) = (3, 4);
     let b = t(2, block * bound);
     let gather = b_gather(PLAIN, 2, 0, 3, &b, false);
@@ -223,12 +221,12 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
         r.unwrap_err()
     };
     assert!(reads_with(&ok, &with(bound - 1)).is_ok());
-    assert_eq!(refused(&ok, &with(bound)), DOMAIN);
-    assert_eq!(refused(&ok, &with(u32::MAX)), DOMAIN);
-    assert_eq!(refused(&ok, &with(-5i32 as u32)), DOMAIN);
+    assert_eq!(refused(&ok, &with(bound)), MoverError::DOMAIN);
+    assert_eq!(refused(&ok, &with(u32::MAX)), MoverError::DOMAIN);
+    assert_eq!(refused(&ok, &with(-5i32 as u32)), MoverError::DOMAIN);
     // Past the block: columns 1..4 of a 3-column block; and a block moved past `B`'s columns.
     let over = indexed(&b_gather(PLAIN, 2, 1, 3, &b, false), 2, block, bound, 0);
-    assert_eq!(refused(&over, &with(0)), RANGE);
+    assert_eq!(refused(&over, &with(0)), MoverError::RANGE);
     let short = indexed(
         &b_gather(PLAIN, 2, 0, 3, &t(2, 8), false),
         2,
@@ -237,12 +235,12 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
         0,
     );
     assert!(reads_with(&short, &with(1)).is_ok());
-    assert_eq!(refused(&short, &with(2)), RANGE);
+    assert_eq!(refused(&short, &with(2)), MoverError::RANGE);
     // Rows past the block: `K` of 2 from row 2 of a 3-row block.
     let mut deep = b;
     deep.first = 2 * deep.ct;
     let rows = indexed(&b_gather(PLAIN, 2, 0, 1, &deep, false), 2, block, bound, 1);
-    assert_eq!(refused(&rows, &with(0)), RANGE);
+    assert_eq!(refused(&rows, &with(0)), MoverError::RANGE);
     // `B` transposed, resident or prefetched.
     for flag in [
         GatherFlags::B_TRANSPOSED,
@@ -256,7 +254,7 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
             bound,
             0,
         );
-        assert_eq!(refused(&rec, &with(0)), RANGE, "{flag:?}");
+        assert_eq!(refused(&rec, &with(0)), MoverError::RANGE, "{flag:?}");
     }
     // Transposed: only with the unpacker's transpose and moved by rows, its columns (`B`'s
     // tile rows) inside one block.
@@ -270,7 +268,7 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
         1,
     );
     assert!(reads_with(&fine, &with(bound - 1)).is_ok());
-    assert_eq!(refused(&fine, &with(bound)), DOMAIN);
+    assert_eq!(refused(&fine, &with(bound)), MoverError::DOMAIN);
     let moved = indexed(
         &b_gather(flagged(GatherFlags::B_TRANSPOSED), 2, 0, 3, &keys, false),
         2,
@@ -278,7 +276,11 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
         bound,
         1,
     );
-    assert_eq!(refused(&moved, &with(0)), RANGE, "transposed by the mover");
+    assert_eq!(
+        refused(&moved, &with(0)),
+        MoverError::RANGE,
+        "transposed by the mover"
+    );
     let by_cols = indexed(
         &b_gather(unpacked, 2, 0, 3, &keys, false),
         2,
@@ -288,7 +290,7 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
     );
     assert_eq!(
         refused(&by_cols, &with(0)),
-        RANGE,
+        MoverError::RANGE,
         "transposed, moved by columns"
     );
     let past = indexed(
@@ -300,44 +302,52 @@ fn an_indexed_gather_refuses_what_it_should_before_any_read() {
     );
     assert_eq!(
         refused(&past, &with(0)),
-        RANGE,
+        MoverError::RANGE,
         "columns 1..4 of a 3-row block"
     );
     let mut odd = ok.clone();
     odd[5][4] = 2;
-    assert_eq!(refused(&odd, &with(0)), RANGE);
+    assert_eq!(refused(&odd, &with(0)), MoverError::RANGE);
     for w in 6..8 {
         let mut stray = ok.clone();
         stray[5][w] = 1;
-        assert_eq!(refused(&stray, &with(0)), RANGE, "word {w}");
+        assert_eq!(refused(&stray, &with(0)), MoverError::RANGE, "word {w}");
     }
     // A skip past `bound`.
     let mut skip_past = ok.clone();
     skip_past[5][5] = bound + 1;
-    assert_eq!(refused(&skip_past, &with(0)), RANGE, "skip past bound");
+    assert_eq!(
+        refused(&skip_past, &with(0)),
+        MoverError::RANGE,
+        "skip past bound"
+    );
     let mut far = ok.clone();
     far[5][1] = 32;
-    assert_eq!(refused(&far, &with(0)), RANGE);
+    assert_eq!(refused(&far, &with(0)), MoverError::RANGE);
     for (w, v) in [(2, 0), (3, 0), (2, MAX_EXTENT + 1)] {
         let mut zero = ok.clone();
         zero[5][w] = v;
-        assert_eq!(refused(&zero, &with(0)), LENGTH, "word {w} = {v}");
+        assert_eq!(
+            refused(&zero, &with(0)),
+            MoverError::LENGTH,
+            "word {w} = {v}"
+        );
     }
     assert_eq!(len(GATHER_INDEXED), 6);
     assert_eq!(direction(GATHER_INDEXED), Some(Direction::Read));
     // Unresolved, the sink's expansion refuses it: its caller resolves it first.
     struct Nothing;
     impl Sink for Nothing {
-        fn entry(&mut self, _: [u32; 8]) -> Result<(), u32> {
+        fn entry(&mut self, _: [u32; 8]) -> Result<(), MoverError> {
             panic!("nothing is read")
         }
     }
     assert_eq!(
         expand_reads_into(&ok, l1_of(&with(0)), &mut Nothing),
-        Err(super::super::error::OP)
+        Err(MoverError::OP)
     );
     assert_eq!(
         expand_writes(&ok, |_| 0, |_| Ok(())),
-        Err(super::super::error::DIRECTION)
+        Err(MoverError::DIRECTION)
     );
 }

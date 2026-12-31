@@ -176,18 +176,6 @@ pub(super) fn prefetch_cap(large_pieces: bool) -> Option<u32> {
 /// unit's 60-73 MB stream at 1,024-row chunks takes ~9 `CALL` lists of a mover's 16 queue slots.
 pub const TRACE_PIECE_BYTES: u64 = 8 << 20;
 
-/// How [`Session::probe_stream`] deals a tensor's tiles over its units.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamOrder {
-    /// Unit `u` reads columns `u, u + units, ..`, each down its tile rows: how an `m = 1`
-    /// product deals its `B`, a column a job.
-    Columns,
-    /// Each unit reads one contiguous share of the tiles, row-major: consecutive tiles, so
-    /// consecutive channels.
-    Rows,
-}
-
 impl Spread {
     /// The units an op with `work` (as [`Spread::Work`] counts it) runs on, of `units`.
     pub fn units_for(self, work: usize, units: usize) -> usize {

@@ -246,13 +246,12 @@ impl Entry {
             // (`silicon_perf::mover_read_shapes` times it per entry).
             op::READ | op::WRITE => {
                 // [`Move`]'s words, by place: by name the mover's code for them is laid out anew.
-                match Descriptor::decode(usable, w[0], w[1], w[2], w[3], w[4], w[5]) {
-                    Ok(descriptor) => Ok(Entry::Move {
+                Descriptor::decode(usable, w[0], w[1], w[2], w[3], w[4], w[5]).map(|descriptor| {
+                    Entry::Move {
                         descriptor,
                         transform: Transform::None,
-                    }),
-                    Err(word) => Err(MoverError::from_word(word)),
-                }
+                    }
+                })
             }
             op::CHECK_FLAGS => Self::decode_check_flags(w),
             op::COPY_WORDS | op::COPY_HALFWORDS => Self::decode_copy_words(w),
@@ -592,8 +591,7 @@ impl Entry {
             Move::offset(&w),
             SCRATCH as u32,
             Move::len(&w),
-        )
-        .map_err(MoverError::from_word)?;
+        )?;
         if u64::from(Move::l1(&w)) + TILE_SLOT > crate::tensix::L1_SIZE {
             return Err(MoverError::ALIGNMENT);
         }

@@ -13,6 +13,7 @@ use crate::cfg::write_config_field;
 use crate::tensix::{load_mop_config, read_dst32, wait_for_coprocessor};
 use crate::{fail, finish, l1_read32, l1_write32, publish, spin};
 use tt_isa::cfg::ConfigBank;
+use tt_isa::dm::MoverError;
 use tt_isa::mailbox::guard::{self, Guard};
 use tt_isa::mailbox::role::Mailbox;
 use tt_isa::mailbox::{self, panic_code, status};
@@ -320,7 +321,7 @@ where
             fail_in(mb, panic_code::EXPLICIT);
         }
         trace(tracing, Thread::INDEX, mailbox::trace::START);
-        if let Err(code) = run_stream::<Riscv, Thread>(
+        if let Err(error) = run_stream::<Riscv, Thread>(
             mb,
             program,
             program_len,
@@ -329,8 +330,8 @@ where
             &mut totals,
             &batches,
         ) {
-            crate::dataflow::abort_with(code);
-            fail_in(mb, code);
+            crate::dataflow::abort_with(error);
+            fail_in(mb, error.word());
         }
         trace(tracing, Thread::INDEX, mailbox::trace::RETIRED);
         totals.publish(mb);
@@ -420,7 +421,6 @@ where
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn push_parsed<Riscv, Thread>(
     mb: Mailbox,
     program: u32,
@@ -470,12 +470,12 @@ fn push_body<Riscv, Thread>(
     push_window: u32,
     last_traced: bool,
     totals: &mut Totals,
-) -> Result<(), u32>
+) -> Result<(), MoverError>
 where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
 {
-    use tt_isa::{dataflow, dm};
+    use tt_isa::dataflow;
     if address == 0 && length == 0 {
         trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
         return Ok(());
@@ -491,7 +491,7 @@ where
         // Fused `.ttinsn` code (`crate::fused`), the math role's only; the run invalidated this
         // core's instruction cache before its first batch (`run_stream`).
         if Thread::INDEX != 1 {
-            return Err(dm::error::PROGRAM);
+            return Err(MoverError::PROGRAM);
         }
         let since = totals.now();
         // SAFETY: the host validated the code and ran it against the program's expansion
@@ -520,7 +520,7 @@ where
     } else if push_parsed::<Riscv, Thread>(mb, address, words, paramed, looped, push_window, totals)
         .is_err()
     {
-        return Err(dm::error::PROGRAM);
+        return Err(MoverError::PROGRAM);
     }
     let since = totals.pushed(since);
     trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
@@ -537,19 +537,19 @@ fn run_stream<Riscv, Thread>(
     tracing: bool,
     totals: &mut Totals,
     batches: &Batches,
-) -> Result<(), u32>
+) -> Result<(), MoverError>
 where
     Thread: TensixThread,
     Riscv: PushesTo<Thread>,
 {
-    use tt_isa::{dataflow, dm};
+    use tt_isa::dataflow;
     let read = |index| {
         // SAFETY: a word of the staged program, which `run_once` placed inside the program region or
         // cache; every index is checked against `words`, its length, first.
         unsafe { l1_read32(program + index * 4) }
     };
     if words < 4 || read(0) != dataflow::VERSION || read(3) != Thread::INDEX {
-        return Err(dm::error::PROGRAM);
+        return Err(MoverError::PROGRAM);
     }
     let count = read(1);
     let capacity = read(2);
@@ -559,7 +559,7 @@ where
         || capacity == 0
         || capacity >= 0x8000
     {
-        return Err(dm::error::PROGRAM);
+        return Err(MoverError::PROGRAM);
     }
     // Every batch before any runs: a program refused once a peer pushes its kernel would leave that
     // peer in it.
@@ -571,7 +571,7 @@ where
             || read(offset + 2) != 0
             || read(offset + 3) != 0
         {
-            return Err(dm::error::PROGRAM);
+            return Err(MoverError::PROGRAM);
         }
         if length & tt_isa::ttinsn::FUSED != 0 {
             fused = address;
@@ -579,7 +579,7 @@ where
     }
     if fused != 0 {
         if Thread::INDEX != 1 {
-            return Err(dm::error::PROGRAM);
+            return Err(MoverError::PROGRAM);
         }
         // Once a run, before any of its fused code: the host wrote it before the run's
         // generation, and nothing writes the program cache while a run uses it.

@@ -13,6 +13,7 @@ use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::job::{face_row, read_bytes, read_part, slot, write_part, Entry};
 use crate::memo::KeptPrograms;
+use crate::probe::Probe;
 
 #[cfg(test)]
 mod tests;
@@ -29,29 +30,26 @@ const COMBINE_PICK_ROW: u32 = crate::sfpu::kernel::B_ROW;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CombineProbe {
     /// The op as built.
-    Off = 0,
+    Off,
     /// The unpacker reads each pick's block with `Tileize_mode` off: 1,024 contiguous datums
     /// from its first, not 32 rows at the pitch.
-    TileizeOff = 1,
+    TileizeOff,
     /// The packer packs the row-major sum as it lies (a plain pack), not in face order.
-    FaceOrderOff = 2,
+    FaceOrderOff,
 }
 
-static PROBE_COMBINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBE_COMBINE: Probe<CombineProbe> = Probe::unset();
 
 /// Turn a [`combine_dense_jobs`] control on, or off with [`CombineProbe::Off`]. Process-wide;
 /// a gate's negative control only (**results wrong**).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_combine_dense(p: CombineProbe) {
-    PROBE_COMBINE.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+    PROBE_COMBINE.set(p);
 }
 
 fn probing_combine() -> CombineProbe {
-    match PROBE_COMBINE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => CombineProbe::TileizeOff,
-        2 => CombineProbe::FaceOrderOff,
-        _ => CombineProbe::Off,
-    }
+    PROBE_COMBINE.get().unwrap_or(CombineProbe::Off)
 }
 
 /// One half of [`combine_dense_jobs`]' double-buffered staging: the picks' index tile, its

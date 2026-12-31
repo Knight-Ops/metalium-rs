@@ -282,6 +282,7 @@ impl InstructionDef {
     /// Called by generated code only, one row of the table a call: the fields are private, so that
     /// no definition is made by hand.
     #[doc(hidden)]
+    // One argument a field: a struct to group them would be this one with its fields public.
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
         key: &'static str,

@@ -5,6 +5,7 @@ use tt_isa::isa::Instruction;
 use super::super::kernel::{A_ROW, OUT_ROW};
 use super::super::{Cond, Format, LReg, LoopPolicy, Program, Scope};
 use super::{Axis, ReduceOp};
+use crate::probe::Probe;
 
 /// `into = op(other, into)`, lanewise.
 pub(crate) fn combine(p: &mut Program, op: ReduceOp, other: LReg, into: LReg) {
@@ -203,32 +204,37 @@ pub fn accumulate_squares_in_order(first: bool, valid: u32) -> Vec<Instruction> 
     in_order(first, valid, true, Scope::TILE)
 }
 
-std::thread_local! {
-    static PRODUCTS_REVERSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// What a gate gets wrong in a sum of products' programs, which must show in the sums
+/// (`step324_route`).
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProductsFault {
+    /// Each four-row group's rows are added last to first: a reordering.
+    Reversed,
+    /// The column broadcast is lane 0's of its load, whichever lane the column has: every column but
+    /// those at lane 0 takes another's bits.
+    LaneZero,
 }
 
-/// Gate-only negative control of [`accumulate_products_in_order`]: each four-row group's rows
-/// added last to first on this thread, a reordering the bits must catch (`step324_route`).
+static PRODUCTS_FAULT: Probe<ProductsFault> = Probe::unset();
+
+/// The fault an op built now is to have: a part of its programs' key.
+pub(crate) fn products_fault() -> Option<ProductsFault> {
+    PRODUCTS_FAULT.get()
+}
+
+/// Build the sums of products from now on with [`ProductsFault::Reversed`], or as they are.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_products_reversed(on: bool) {
-    PRODUCTS_REVERSED.with(|r| r.set(on));
+    PRODUCTS_FAULT.set(on.then_some(ProductsFault::Reversed));
 }
 
-std::thread_local! {
-    static PRODUCTS_LANE_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Gate-only negative control of [`accumulate_products_of_column`]: lane 0 of the column's load
-/// held whatever the column (the lane's selection lost), on this thread; every column but those at
-/// lane 0 then broadcasts another column's bits, which `step324_route` must catch.
+/// Build the sums of products from now on with [`ProductsFault::LaneZero`], or as they are.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_products_lane_zero(on: bool) {
-    PRODUCTS_LANE_ZERO.with(|r| r.set(on));
-}
-
-/// Which of this module's probes are on, on this thread (the key of every kept program holds it).
-pub(in crate::sfpu) fn probes() -> u32 {
-    u32::from(PRODUCTS_REVERSED.get()) | u32::from(PRODUCTS_LANE_ZERO.get()) << 1
+    PRODUCTS_FAULT.set(on.then_some(ProductsFault::LaneZero));
 }
 
 /// Where [`accumulate_products_in_order`] keeps its running sums between inputs: one register's
@@ -252,7 +258,7 @@ const PRODUCTS_ACC: u32 = 4;
 /// which moves them to row 0 of their blocks, where [`finish`] and the packer read them, and zeroes
 /// rows 4..8 again. `docs/guide/mixture-of-experts.md`.
 pub fn accumulate_products_in_order(first: bool, last: bool, valid: u32) -> Vec<Instruction> {
-    accumulate_products_of_column(first, last, valid, 0)
+    accumulate_products_of_column(first, last, valid, 0, None)
 }
 
 /// [`accumulate_products_in_order`] with `x`'s column `col` (0..32) broadcast instead of column 0:
@@ -268,9 +274,10 @@ pub fn accumulate_products_of_column(
     last: bool,
     valid: u32,
     col: u32,
+    fault: Option<ProductsFault>,
 ) -> Vec<Instruction> {
     assert!(col < 32, "column {col} of a tile");
-    products_of(first, last, valid, ColumnOf::Fixed(col))
+    products_of(first, last, valid, ColumnOf::Fixed(col), fault)
 }
 
 /// Which column of `x` a sum of products broadcasts.
@@ -296,10 +303,10 @@ pub(super) fn accumulate_products_counted(
     first: bool,
     last: bool,
     valid: u32,
-    face: u32,
-    odd: bool,
+    (face, odd): (u32, bool),
+    fault: Option<ProductsFault>,
 ) -> Vec<Instruction> {
-    products_of(first, last, valid, ColumnOf::Counted { face, odd })
+    products_of(first, last, valid, ColumnOf::Counted { face, odd }, fault)
 }
 
 /// A run's lane counter set to twice `lane`, before its first column.
@@ -312,10 +319,10 @@ pub(super) fn lane_counter_set(lane: u32) -> Vec<Instruction> {
 }
 
 /// A run's lane counter moved to its next column's lane, after a column. Unmoved with
-/// [`probe_products_lane_zero`] on: every column then broadcasts its run's first.
-pub(super) fn lane_counter_step() -> Vec<Instruction> {
+/// [`ProductsFault::LaneZero`]: every column then broadcasts its run's first.
+pub(super) fn lane_counter_step(fault: Option<ProductsFault>) -> Vec<Instruction> {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
-    if !PRODUCTS_LANE_ZERO.with(std::cell::Cell::get) {
+    if fault != Some(ProductsFault::LaneZero) {
         p.load(LReg::L7, Format::Int32, LANE_COUNTER);
         p.iadd_imm(LReg::L7, 2, LReg::L7);
         p.store(LReg::L7, Format::Int32, LANE_COUNTER);
@@ -323,7 +330,13 @@ pub(super) fn lane_counter_step() -> Vec<Instruction> {
     p.finish()
 }
 
-fn products_of(first: bool, last: bool, valid: u32, column: ColumnOf) -> Vec<Instruction> {
+fn products_of(
+    first: bool,
+    last: bool,
+    valid: u32,
+    column: ColumnOf,
+    fault: Option<ProductsFault>,
+) -> Vec<Instruction> {
     use super::kernel::B_ROW;
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     let acc = |r: u32| OUT_ROW + r;
@@ -347,9 +360,9 @@ fn products_of(first: bool, last: bool, valid: u32, column: ColumnOf) -> Vec<Ins
         // `held` = `2 (lane & 7) - 2 lane` (or its negation): zero only in the held lane.
         let held = match column {
             ColumnOf::Fixed(col) => {
-                let lane = match PRODUCTS_LANE_ZERO.with(std::cell::Cell::get) {
-                    true => 0,
-                    false => (col % 16 / 2) as i32,
+                let lane = match fault {
+                    Some(ProductsFault::LaneZero) => 0,
+                    _ => (col % 16 / 2) as i32,
                 };
                 p.loadi_bits(LReg::L7, 14);
                 p.and(LReg::LANE_X2, LReg::L7, LReg::L7);
@@ -387,7 +400,7 @@ fn products_of(first: bool, last: bool, valid: u32, column: ColumnOf) -> Vec<Ins
     if first {
         p.for_each_row_group(64, |p, o| p.store(LReg::ZERO, Format::Fp32, acc(o)));
     }
-    let reversed = PRODUCTS_REVERSED.with(std::cell::Cell::get);
+    let reversed = fault == Some(ProductsFault::Reversed);
     for g in 0..8u32 {
         let rows = valid.saturating_sub(4 * g).min(4);
         if rows == 0 {

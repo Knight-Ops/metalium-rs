@@ -18,11 +18,11 @@ use super::{rd, reader_only, wr, IS_NC, PREFETCH_TXN, TXN};
 use crate::M;
 use tt_firmware::{noc, publish};
 use tt_isa::dataflow::{Action, Endpoint};
-use tt_isa::dm::{self, op, Descriptor, Entry, Transform};
+use tt_isa::dm::{self, op, Descriptor, Entry, MoverError, Transform};
 
 /// Whether `op` is one of the other mover's alone. Constant lists, not `Mover::permits`: with them
 /// the compiler drops every branch of `Entry::decode` this mover never runs (it is inlined in
-/// [`exec`]), and an op that is no op at all is left for `decode` to call `error::OP`.
+/// [`exec`]), and an op that is no op at all is left for `decode` to call `MoverError::OP`.
 const fn refused(op: u32) -> bool {
     if IS_NC {
         matches!(
@@ -72,9 +72,9 @@ const _: () = {
 /// first waits for everything before it. The ops' handlers are inlined, so that all of it is one
 /// function in the hot section.
 #[link_section = ".text.hot"]
-pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
+pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), MoverError> {
     if refused(w[0]) {
-        return Err(dm::error::DIRECTION);
+        return Err(MoverError::DIRECTION);
     }
     // B's peer read skips the general decode, as a GDDR read skips `exec` ([`read_l1`]).
     if !IS_NC && w[0] == op::READ_L1 {
@@ -150,7 +150,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             len,
         } => {
             if !IS_NC {
-                return Err(dm::error::DIRECTION);
+                return Err(MoverError::DIRECTION);
             }
             let since = nc_clock();
             issue_l1_write(me, (x, y), to, from, len)?;
@@ -177,7 +177,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             run,
         } => {
             if !IS_NC {
-                return Err(dm::error::DIRECTION);
+                return Err(MoverError::DIRECTION);
             }
             let since = nc_clock();
             multicast_l1(me, start, end, [to, from, len], run)?;
@@ -234,13 +234,13 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         }
         Entry::CheckFlags { slot, rows, cols } => {
             if !IS_NC {
-                return Err(dm::error::DIRECTION);
+                return Err(MoverError::DIRECTION);
             }
             check_flags(slot, rows, cols)?;
         }
         Entry::Compact(c) => {
             if !IS_NC {
-                return Err(dm::error::DIRECTION);
+                return Err(MoverError::DIRECTION);
             }
             // As `CHECK_FLAGS`: the packed flags are visible first, and the slid datums before
             // the writes that follow read them.
@@ -321,7 +321,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
 
 /// [`op::INDEX_PICK`]: datums of the source's tiles, each at the index the index tile holds for it.
 #[inline(always)]
-fn index_pick(pick: dm::IndexPick) -> Result<(), u32> {
+fn index_pick(pick: dm::IndexPick) -> Result<(), MoverError> {
     let dm::IndexPick {
         indices,
         source,
@@ -343,7 +343,7 @@ fn index_pick(pick: dm::IndexPick) -> Result<(), u32> {
             let at = dm::face_index(r as usize, c as usize) as u64;
             let index = rd(u64::from(indices) + dm::TILE_DATA + at * 4);
             if index >= bound {
-                return Err(dm::error::DOMAIN);
+                return Err(MoverError::DOMAIN);
             }
         }
     }
@@ -389,7 +389,11 @@ fn index_pick(pick: dm::IndexPick) -> Result<(), u32> {
 
 /// [`op::CB`]: a circular buffer's counters moved, or waited for.
 #[inline(always)]
-fn buffer(stream: tt_isa::dataflow::Stream, action: Action, capacity: u16) -> Result<(), u32> {
+fn buffer(
+    stream: tt_isa::dataflow::Stream,
+    action: Action,
+    capacity: u16,
+) -> Result<(), MoverError> {
     let (endpoint, actor) = if M == dm::Mover::B {
         (Endpoint::Reader, 0)
     } else {
@@ -411,7 +415,11 @@ fn buffer(stream: tt_isa::dataflow::Stream, action: Action, capacity: u16) -> Re
 
 /// A read whose tile is rearranged on its way into its slot, by way of the scratch.
 #[inline(always)]
-fn read_rearranged(me: (u8, u8), descriptor: Descriptor, transform: Transform) -> Result<(), u32> {
+fn read_rearranged(
+    me: (u8, u8),
+    descriptor: Descriptor,
+    transform: Transform,
+) -> Result<(), MoverError> {
     // Everything before it has landed, and the scratch is free.
     land();
     let since = since_now();
@@ -436,7 +444,7 @@ fn read_rearranged(me: (u8, u8), descriptor: Descriptor, transform: Transform) -
 
 /// [`op::WAIT_CREDIT`].
 #[inline(always)]
-fn wait_credit(addr: u32, target: u32) -> Result<(), u32> {
+fn wait_credit(addr: u32, target: u32) -> Result<(), MoverError> {
     let since = nc_clock();
     let began = since_now();
     // B issues its queued prefetch while it waits, as at a barrier (`pump` is nothing on NC).
@@ -450,7 +458,7 @@ fn wait_credit(addr: u32, target: u32) -> Result<(), u32> {
 
 /// [`op::WAIT`]: everything before it has landed, the reads that went ahead too with `prefetch`.
 #[inline(always)]
-fn wait(prefetch: bool) -> Result<(), u32> {
+fn wait(prefetch: bool) -> Result<(), MoverError> {
     land();
     // NC issues no prefetch, and the reads in flight on the ID are B's ([`finish_prefetch`]).
     if prefetch && !IS_NC {
@@ -471,7 +479,7 @@ fn wait(prefetch: bool) -> Result<(), u32> {
 
 /// [`op::CHECK_FLAGS`]: a status tile's flags are all 1.
 #[inline(always)]
-fn check_flags(slot: u32, rows: u32, cols: u32) -> Result<(), u32> {
+fn check_flags(slot: u32, rows: u32, cols: u32) -> Result<(), MoverError> {
     // The packet's ready credit follows pack retirement. Fence the
     // SFPU-generated status tile before validating it; no tensor
     // arithmetic or host intermediate download is involved.
@@ -480,13 +488,13 @@ fn check_flags(slot: u32, rows: u32, cols: u32) -> Result<(), u32> {
         for c in 0..cols {
             let index = dm::face_index(r as usize, c as usize);
             if rd(u64::from(slot) + dm::TILE_DATA + index as u64 * 4) != 1 {
-                return Err(dm::error::DOMAIN);
+                return Err(MoverError::DOMAIN);
             }
         }
     }
     Ok(())
 }
 
-/// What [`exec`] returns for a valid `CALL`, which only [`run_list_at`] runs:
+/// What [`exec`] returns for a valid `CALL`, which only [`super::list::run_list_at`] runs:
 /// no `dm::error` code.
-pub(super) const IS_CALL: u32 = u32::MAX;
+pub(super) const IS_CALL: MoverError = MoverError::from_word(u32::MAX);
