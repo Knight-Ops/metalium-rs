@@ -9,9 +9,9 @@ use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Bool, Int, Tensor};
 
 use super::config::Qwen35Config;
+use super::layer::FixedAt;
 use super::projection::{concat, split_columns};
 use crate::chosen_keys::{ChosenKeys, BY_ROW};
-use crate::kv_cache::FixedWrite;
 use crate::nn::{linear, project, read_to, repeat_kv, write_at, CenteredNorm, KeyValues};
 use crate::rope::Rope;
 
@@ -161,10 +161,9 @@ impl<B: Backend> GatedAttention<B> {
         &self,
         cfg: &Qwen35Config,
         [k, v]: [Tensor<B, 3>; 2],
-        rope: &Rope<B>,
         [cache_k, cache_v]: [Tensor<B, 4>; 2],
-        write: &FixedWrite<B>,
-    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        at: &FixedAt<B>,
+    ) -> [Tensor<B, 4>; 2] {
         let [n, t, _] = k.dims();
         let k = k.reshape([n, t, cfg.kv_heads, cfg.head_dim]);
         let v = v.reshape([n, t, cfg.kv_heads, cfg.head_dim]);
@@ -173,9 +172,10 @@ impl<B: Backend> GatedAttention<B> {
             true => t,
             false => t.cast(kv_dtype),
         };
-        let k = Self::rotate(cfg, self.k_norm.forward(k).swap_dims(1, 2), rope);
+        let k = Self::rotate(cfg, self.k_norm.forward(k).swap_dims(1, 2), &at.rope);
+        let write = at.write();
         let (k, v) = (in_cache(k), in_cache(v.swap_dims(1, 2)));
-        (write.write(cache_k, k), write.write(cache_v, v))
+        [write.write(cache_k, k), write.write(cache_v, v)]
     }
 
     /// [`Self::forward_fixed`]'s keys and values without its output.
@@ -183,31 +183,27 @@ impl<B: Backend> GatedAttention<B> {
         &self,
         cfg: &Qwen35Config,
         x: Tensor<B, 3>,
-        rope: &Rope<B>,
-        cache_k: Tensor<B, 4>,
-        cache_v: Tensor<B, 4>,
-        write: &FixedWrite<B>,
-    ) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        cached: [Tensor<B, 4>; 2],
+        at: &FixedAt<B>,
+    ) -> [Tensor<B, 4>; 2] {
         let [_, k, v] = self.project_in(cfg, x);
-        self.written(cfg, [k, v], rope, [cache_k, cache_v], write)
+        self.written(cfg, [k, v], cached, at)
     }
 
-    /// [`Self::forward`] over a [`FixedCache`] layer (`cache_k`, `cache_v`, as it stores them):
-    /// the keys and values written where `write` says, each query attending to the positions
+    /// [`Self::forward`] over a [`FixedCache`] layer (`cached`, its keys and values as it stores
+    /// them): the new ones written where `at` says, each query attending to the positions
     /// `reads` says, with each group of query heads folded into the rows, as
     /// `crate::llama::Layer::forward` does. The output and the layer's new keys and values.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_fixed(
         &self,
         cfg: &Qwen35Config,
         x: Tensor<B, 3>,
-        rope: &Rope<B>,
-        cache_k: Tensor<B, 4>,
-        cache_v: Tensor<B, 4>,
-        write: &FixedWrite<B>,
+        cached: [Tensor<B, 4>; 2],
+        at: &FixedAt<B>,
         reads: Reads<'_, B>,
         online: bool,
-    ) -> (Tensor<B, 3>, Tensor<B, 4>, Tensor<B, 4>) {
+    ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
+        let write = at.write();
         let [n, t, _] = x.dims();
         let (heads, kv_heads, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
         let groups = heads / kv_heads;
@@ -217,8 +213,9 @@ impl<B: Backend> GatedAttention<B> {
         let gate = qg
             .slice([0..n, 0..t, 0..heads, d..2 * d])
             .reshape([n, t, heads * d]);
-        let q = Self::rotate(cfg, self.q_norm.forward(q).swap_dims(1, 2), rope);
-        let (new_k, new_v) = self.written(cfg, [k, v], rope, [cache_k, cache_v], write);
+        let q = Self::rotate(cfg, self.q_norm.forward(q).swap_dims(1, 2), &at.rope);
+        let new = self.written(cfg, [k, v], cached, at);
+        let [new_k, new_v] = &new;
         let q = q.reshape([n, kv_heads, groups * t, d]);
         let out_of = |out: Tensor<B, 4>, gate: Tensor<B, 3>| {
             let context = out
@@ -232,7 +229,7 @@ impl<B: Backend> GatedAttention<B> {
             Reads::Prefix(mask) => (
                 write.attended(new_k.clone()),
                 write.attended(new_v.clone()),
-                *mask,
+                mask,
             ),
             // The written cache's rows: a query's own block holds its own keys.
             Reads::Chosen(chosen, ids) if t == 1 => {
@@ -244,14 +241,14 @@ impl<B: Backend> GatedAttention<B> {
                 )
             }
             Reads::Chosen(chosen, ids) if t <= BY_ROW => {
-                let out = chosen.attend_by_row(write.layout(), q, [&new_k, &new_v], ids);
-                return (out_of(out, gate), new_k, new_v);
+                let out = chosen.attend_by_row(write.layout(), q, [new_k, new_v], ids);
+                return (out_of(out, gate), new);
             }
             Reads::Chosen(chosen, ids) => {
                 let kv = [new_k.clone(), new_v.clone()];
                 let scale = (d as f64).powf(-0.5);
                 let out = burn_tt::attention_chosen(q, kv, ids, chosen.skips(), scale);
-                return (out_of(out, gate), new_k, new_v);
+                return (out_of(out, gate), new);
             }
         };
         // `online`: a chunk's rows (whole tile rows a head) as one op on the card, its key blocks
@@ -274,7 +271,7 @@ impl<B: Backend> GatedAttention<B> {
             };
             crate::chosen_keys::composed(q, keys, values, mask)
         });
-        (out_of(out, gate), new_k, new_v)
+        (out_of(out, gate), new)
     }
 }
 
@@ -282,7 +279,7 @@ impl<B: Backend> GatedAttention<B> {
 pub(crate) enum Reads<'a, B: Backend> {
     /// The positions the write reads but those the mask (`[1, 1, groups t, len]`, or
     /// `[1, 1, 1, len]` for one token) sets.
-    Prefix(&'a Tensor<B, 4, Bool>),
+    Prefix(Tensor<B, 4, Bool>),
     /// Each query's chosen blocks, by their ids ([`ChosenKeys::choose`]): a step's one query's
     /// gathered, a chunk's each read by the attention itself (`burn_tt::attention_chosen`, a cache
     /// laid by block).

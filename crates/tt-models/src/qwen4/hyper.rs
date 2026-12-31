@@ -192,7 +192,7 @@ impl<B: Backend> HyperConnection<B> {
 
 /// `layer` of a few rows (2 to `SLICED_ROWS`), each row its own product of its packed row: a routed
 /// product that chooses every block in order. The plain product of a few rows reads two faces of every
-/// tile of `K` on one unit (159 us at `[3, 8192] @ [8192, 4]` against 74 so, 2026-12-24). `layer`'s
+/// tile of `K` on one unit (159 us at `[3, 8192] @ [8192, 4]` against 74 so). `layer`'s
 /// own forward where the backend has no routed product.
 fn row_by_row<B: Backend>(layer: &Linear<B>, x: Tensor<B, 3>) -> Tensor<B, 3> {
     const BLOCK: usize = 32;

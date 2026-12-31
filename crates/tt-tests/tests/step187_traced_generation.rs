@@ -138,7 +138,8 @@ fn a_performance_contract_llama_generates_as_eagerly() {
     with_device(Config::default(), |d| {
         for (what, config) in synthetic_configs() {
             let model = Llama::<TtBackend>::new(&config, &d)
-                .for_inference(burn_tt::Numerics::Performance, Default::default());
+                .for_inference(burn_tt::Numerics::Performance, Default::default())
+                .unwrap();
             assert_eq!(
                 model.kv_dtype(),
                 DType::BF16,

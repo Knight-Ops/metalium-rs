@@ -242,6 +242,16 @@ enum Kv<'a, B: Backend> {
     Shared(&'a KeyValues<B>),
 }
 
+/// Which layer a pass is at, and where its tokens are.
+struct At<'a, B: Backend> {
+    cfg: &'a Gemma4Config,
+    index: usize,
+    /// The rotary rows of the tokens' positions, in the layer's frequencies.
+    rope: &'a Rope<B>,
+    /// The first token's position.
+    start: usize,
+}
+
 impl<B: Backend> Attention<B> {
     fn new(cfg: &Gemma4Config, index: usize, device: &B::Device) -> Self {
         let s = cfg.shape(index);
@@ -260,15 +270,13 @@ impl<B: Backend> Attention<B> {
 
     /// The attention's output for the normed `x`. A layer with its own keys and values writes
     /// this step's into its own cache at `start..`; a sharing layer reads the source's.
-    fn forward(
-        &self,
-        cfg: &Gemma4Config,
-        index: usize,
-        x: Tensor<B, 3>,
-        rope: &Rope<B>,
-        start: usize,
-        kv: Kv<'_, B>,
-    ) -> Tensor<B, 3> {
+    fn forward(&self, x: Tensor<B, 3>, at: &At<'_, B>, kv: Kv<'_, B>) -> Tensor<B, 3> {
+        let &At {
+            cfg,
+            index,
+            rope,
+            start,
+        } = at;
         let [n, t, _] = x.dims();
         let s = cfg.shape(index);
         let (heads, d) = (cfg.heads, s.head_dim);
@@ -334,19 +342,15 @@ impl<B: Backend> Layer<B> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
-        cfg: &Gemma4Config,
-        index: usize,
         x: Tensor<B, 3>,
         per_layer_input: Tensor<B, 3>,
-        rope: &Rope<B>,
-        start: usize,
+        at: &At<'_, B>,
         kv: Kv<'_, B>,
     ) -> Tensor<B, 3> {
         let h = self.input_layernorm.forward(x.clone());
-        let h = self.self_attn.forward(cfg, index, h, rope, start, kv);
+        let h = self.self_attn.forward(h, at, kv);
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());
@@ -546,17 +550,23 @@ impl<B: Backend> Gemma4<B> {
                 .clone()
                 .slice([0..n, 0..t, i..i + 1, 0..per])
                 .reshape([n, t, per]);
+            let at = At {
+                cfg,
+                index: i,
+                rope,
+                start,
+            };
             let source = cfg.kv_source(i);
             x = if source == i {
                 let own = cache.layers[i]
                     .as_mut()
                     .expect("a layer with its own keys and values");
-                layer.forward(cfg, i, x, input, rope, start, Kv::Own(own))
+                layer.forward(x, input, &at, Kv::Own(own))
             } else {
                 let shared = cache.layers[source]
                     .as_ref()
                     .expect("the source layer's keys and values");
-                layer.forward(cfg, i, x, input, rope, start, Kv::Shared(shared))
+                layer.forward(x, input, &at, Kv::Shared(shared))
             };
         }
         cache.len += t;

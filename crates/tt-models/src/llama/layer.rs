@@ -161,6 +161,17 @@ pub(crate) fn project_into<B: Backend>(
     }
 }
 
+/// What every layer of a pass reads.
+pub(super) struct Pass<'a, B: Backend> {
+    pub(super) cfg: &'a LlamaConfig,
+    pub(super) rope: &'a Rope<B>,
+    pub(super) write: Write<'a, B>,
+    pub(super) act: Option<&'a ActFn<B>>,
+    /// The dtype the products of the norms' and the MLP's outputs read them in, where not the
+    /// stream's ([`Llama::operand`]).
+    pub(super) operand: Option<DType>,
+}
+
 impl<B: Backend> Layer<B> {
     pub(super) fn new(cfg: &LlamaConfig, device: &B::Device) -> Self {
         let (h, q, kv) = (
@@ -199,24 +210,18 @@ impl<B: Backend> Layer<B> {
         }
     }
 
-    /// The layer's output, and its cache's keys and values (`cache_k`, `cache_v`: `[1, kv_heads,
+    /// The output of layer `index` for `x`, and its cache's keys and values (`[1, kv_heads,
     /// max_len, head_dim]` for a growing cache, as a [`FixedCache`] stores them for a fixed one)
-    /// with this step's written as `write` says. `operand`: the dtype the products of the norms'
-    /// and the MLP's outputs read them in, where not the stream's ([`Llama::operand`]).
-    #[allow(clippy::too_many_arguments)]
+    /// with this step's written as the pass says.
     pub(super) fn forward(
         &self,
-        cfg: &LlamaConfig,
-        x: Tensor<B, 3>,
-        rope: &Rope<B>,
-        cache_k: &Tensor<B, 4>,
-        cache_v: &Tensor<B, 4>,
-        write: &Write<'_, B>,
         index: usize,
-        act: Option<&ActFn<B>>,
-        operand: Option<DType>,
-    ) -> (Tensor<B, 3>, Tensor<B, 4>, Tensor<B, 4>) {
-        let hook = |name: &str, t: Tensor<B, 3>| match act {
+        x: Tensor<B, 3>,
+        [cache_k, cache_v]: [&Tensor<B, 4>; 2],
+        pass: &Pass<'_, B>,
+    ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
+        let (cfg, rope, operand) = (pass.cfg, pass.rope, pass.operand);
+        let hook = |name: &str, t: Tensor<B, 3>| match pass.act {
             Some(f) => f(&format!("layers.{index}.{name}"), t),
             None => t,
         };
@@ -250,7 +255,7 @@ impl<B: Backend> Layer<B> {
         let k = rope.apply_as(heads(k, kv_heads), kv_dtype);
         let v = in_cache(heads(v, kv_heads));
 
-        let (q, new_k, new_v, keys, values, mask, is_causal) = match write {
+        let (q, new_k, new_v, keys, values, mask, is_causal) = match &pass.write {
             Write::At(start) => {
                 let total = start + t;
                 let new_k = write_at(cache_k, *start, k);
@@ -322,6 +327,7 @@ impl<B: Backend> Layer<B> {
             _ => silu(gate) * up,
         };
         let hidden = hook("mlp_hidden", hidden);
-        (x + project_into(hidden, &m.down_proj, stream), new_k, new_v)
+        let x = x + project_into(hidden, &m.down_proj, stream);
+        (x, [new_k, new_v])
     }
 }

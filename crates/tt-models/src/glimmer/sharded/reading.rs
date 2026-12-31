@@ -4,6 +4,7 @@
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 
+use super::weights::place;
 use super::{ShardedGlimmer, Storage, Weights};
 use crate::generate::GenerateError;
 use crate::parallel::ShardSpec;
@@ -70,14 +71,7 @@ impl<B: Backend> Reads<B> for Eager<'_, B> {
     fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError> {
         let new = self.model.matrix(l, name, weights, self.storage);
         for (shard, new) in self.model.shards.iter_mut().zip(new) {
-            let layer = &mut shard.layers[l];
-            let slot = match name {
-                "self_attn.qkvg" => &mut layer.qkvg,
-                "self_attn.o_proj" => &mut layer.o,
-                "mlp.gate_up" => &mut layer.gate_up,
-                "mlp.down_proj" => &mut layer.down,
-                other => panic!("no matrix '{other}'"),
-            };
+            let slot = &mut *shard.layers[l].matrices_mut()[place(name)];
             assert_eq!(slot.dims(), new.dims(), "layer {l}'s '{name}'");
             *slot = new;
         }
@@ -264,17 +258,10 @@ impl<B: Backend> ShardedGlimmer<B> {
 
     /// Layer `l`'s matrix `name` as each shard holds it.
     pub(crate) fn held(&self, l: usize, name: &str) -> Vec<Tensor<B, 2>> {
-        let held = self.shards.iter().map(|shard| {
-            let layer = &shard.layers[l];
-            match name {
-                "self_attn.qkvg" => layer.qkvg.clone(),
-                "self_attn.o_proj" => layer.o.clone(),
-                "mlp.gate_up" => layer.gate_up.clone(),
-                "mlp.down_proj" => layer.down.clone(),
-                other => panic!("no matrix '{other}'"),
-            }
-        });
-        held.collect()
+        let shards = self.shards.iter();
+        shards
+            .map(|s| s.layers[l].matrices()[place(name)].clone())
+            .collect()
     }
 }
 

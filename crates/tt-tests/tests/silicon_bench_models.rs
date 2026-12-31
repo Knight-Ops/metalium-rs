@@ -1534,7 +1534,9 @@ fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) ->
             "BENCH {{\"kind\":\"conditions\",\"numerics\":\"{}\",\"checkpoint\":\"{dir}\"}}",
             numerics.name()
         );
-        return m.for_inference_as(numerics, options, &manifest.plan());
+        return m
+            .for_inference_as(numerics, options, &manifest.plan())
+            .unwrap();
     }
     println!(
         "BENCH {{\"kind\":\"conditions\",\"numerics\":\"{}\",\"mlp_bfp4\":{},\"untied_head\":{},\"f32_kv_cache\":{}}}",
@@ -1543,7 +1545,7 @@ fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) ->
         options.untied_head,
         options.f32_kv_cache
     );
-    m.for_inference(numerics, options)
+    m.for_inference(numerics, options).unwrap()
 }
 
 /// The one format of an unfused bench under the contract: the reference's BF16, else a probe.

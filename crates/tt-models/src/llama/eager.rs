@@ -5,7 +5,7 @@ use burn::tensor::{DType, Int, Tensor, TensorData};
 
 use super::cache::{KvCache, Write};
 use super::config::Precision;
-use super::layer::{normed, ActFn};
+use super::layer::{normed, ActFn, Pass};
 use super::Llama;
 use crate::generate::{argmax, Generation};
 use crate::nn::KeyValues;
@@ -63,20 +63,15 @@ impl<B: Backend> Llama<B> {
         let cfg = &self.config;
         let rope = Rope::new(start, t, cfg.head_dim, cfg.rope_theta, dtype, &device);
         let act = cache.act.clone();
-        let write = Write::At(start);
+        let pass = Pass {
+            cfg,
+            rope: &rope,
+            write: Write::At(start),
+            act: act.as_ref(),
+            operand: self.operand,
+        };
         for (index, (layer, c)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
-            let (y, k, v) = layer.forward(
-                cfg,
-                x,
-                &rope,
-                &c.k,
-                &c.v,
-                &write,
-                index,
-                act.as_ref(),
-                self.operand,
-            );
-            (x, c.k, c.v) = (y, k, v);
+            (x, [c.k, c.v]) = layer.forward(index, x, [&c.k, &c.v], &pass);
         }
         cache.len += t;
         self.head(x, t)
@@ -96,19 +91,15 @@ impl<B: Backend> Llama<B> {
         let rope = Rope::new(0, t, cfg.head_dim, cfg.rope_theta, dtype, &device);
         let shape = [n, cfg.kv_heads, t, cfg.head_dim];
         let empty = Tensor::zeros(shape, (&device, self.kv.unwrap_or(dtype)));
-        let write = Write::At(0);
+        let pass = Pass {
+            cfg,
+            rope: &rope,
+            write: Write::At(0),
+            act,
+            operand: self.operand,
+        };
         self.layers[index]
-            .forward(
-                cfg,
-                x,
-                &rope,
-                &empty,
-                &empty,
-                &write,
-                index,
-                act,
-                self.operand,
-            )
+            .forward(index, x, [&empty, &empty], &pass)
             .0
     }
 

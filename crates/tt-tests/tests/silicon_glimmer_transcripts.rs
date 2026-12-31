@@ -258,9 +258,12 @@ fn glimmer_drafts_its_transcripts() {
             &storage,
             &devices,
             link,
-        );
+        )
+        .unwrap();
         let draft = Checkpoint::muse_glimmer_1_5_draft().unwrap();
-        let model = model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &draft, &storage);
+        let model = model
+            .with_draft(&MUSE_GLIMMER_1_5_DFLASH, &draft, &storage)
+            .unwrap();
         let plan = Plan {
             rounds: Vec::from_iter((rows > 0).then_some(rows)),
             ..Plan::for_context(4_800, slots, &[960])

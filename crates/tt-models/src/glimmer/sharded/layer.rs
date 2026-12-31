@@ -11,7 +11,8 @@ use super::super::GlimmerConfig;
 use super::cache::{Access, Seen};
 use super::norm::{ScaledNorm, TILE_ROWS};
 use super::product::{cast, product, split, swiglu, Part};
-use super::weights::{projection, Storage, Weights};
+use super::weights::{projection, Storage, Weights, HELD};
+use crate::load::{may_load, LoadError};
 use crate::parallel::ShardSpec;
 use crate::rope::Rope;
 
@@ -36,6 +37,7 @@ pub(super) struct Shard<B: Backend> {
     pub(super) table: Tensor<B, 2>,
     pub(super) embed_norm: ScaledNorm<B>,
     pub(super) layers: Vec<ShardLayer<B>>,
+    pub(super) heads: Heads,
     /// The scale a column of `q | k`, each head normed on its own: queries to
     /// `qk_scale / sqrt(head_dim)`, so that attention scales by 1, keys to 1.
     qk_norm: ScaledNorm<B>,
@@ -56,7 +58,7 @@ impl<B: Backend> Shard<B> {
         weights: &dyn Weights,
         storage: &Storage<'_, B>,
         device: &B::Device,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let h = cfg.hidden;
         let d = cfg.head_dim;
         let centred = |name: String, eps: f64| {
@@ -70,8 +72,9 @@ impl<B: Backend> Shard<B> {
         let held = |l: usize, name: &str| projection(cfg, shard, l, name, weights, storage, device);
         let layers = (0..depth)
             .map(|l| {
+                may_load()?;
                 let at = |name: &str| format!("layers.{l}.{name}");
-                ShardLayer {
+                Ok(ShardLayer {
                     input_norm: centred(at("input_layernorm"), cfg.eps),
                     qkvg: held(l, "self_attn.qkvg"),
                     o: held(l, "self_attn.o_proj"),
@@ -80,15 +83,21 @@ impl<B: Backend> Shard<B> {
                     gate_up: held(l, "mlp.gate_up"),
                     down: held(l, "mlp.down_proj"),
                     output_norm: centred(at("post_feedforward_layernorm"), cfg.post_norm_eps),
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, LoadError>>()?;
+        may_load()?;
         let table = weights.joined(&[("embed_tokens", shard.share(h))], 0..cfg.vocab);
         let q_scale = (cfg.qk_scale / (d as f64).sqrt()) as f32;
-        Self {
+        Ok(Self {
             table: (storage.table)(table, device),
             embed_norm: ScaledNorm::new(vec![1.0; h], cfg.eps, device),
             layers,
+            heads: Heads {
+                q: cfg.heads / shard.world,
+                kv: cfg.kv_heads / shard.world,
+                d,
+            },
             qk_norm: ScaledNorm::new(
                 [vec![q_scale; q.len()], vec![1.0; kv.len()]].concat(),
                 cfg.eps,
@@ -103,7 +112,7 @@ impl<B: Backend> Shard<B> {
                 device,
             ),
             device: device.clone(),
-        }
+        })
     }
 }
 
@@ -125,13 +134,25 @@ impl Heads {
 }
 
 impl<B: Backend> ShardLayer<B> {
+    /// Its matrices in the order of [`HELD`].
+    pub(super) fn matrices(&self) -> [&Tensor<B, 2>; HELD.len()] {
+        [&self.qkvg, &self.o, &self.gate_up, &self.down]
+    }
+
+    pub(super) fn matrices_mut(&mut self) -> [&mut Tensor<B, 2>; HELD.len()] {
+        [
+            &mut self.qkvg,
+            &mut self.o,
+            &mut self.gate_up,
+            &mut self.down,
+        ]
+    }
+
     /// The shard's part of the attention's output for the normed stream `h`, and the layer's new keys
     /// and values.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_part(
         &self,
         shard: &Shard<B>,
-        heads: Heads,
         rope: Option<&Rope<B>>,
         access: &Access<B>,
         [cache_k, cache_v]: [Tensor<B, 4>; 2],
@@ -139,7 +160,7 @@ impl<B: Backend> ShardLayer<B> {
         part: Part,
     ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
         let [n, t, _] = h.dims();
-        let Heads { q: qh, kv, d } = heads;
+        let Heads { q: qh, kv, d } = shard.heads;
         let kv_dtype = cache_k.dtype();
         let projected = product(h, &self.qkvg);
         let [qk, v, gate] = split(projected, [(qh + kv) * d, kv * d, qh * d]);
@@ -165,7 +186,7 @@ impl<B: Backend> ShardLayer<B> {
                 apart(k, kv).reshape([n, kv, t, d]),
             ];
             rows.extend(fill.clone());
-            let filled = heads.filled(t);
+            let filled = shard.heads.filled(t);
             let rows = Tensor::cat(rows, 2).reshape([n * kv, filled, d]);
             let rows = shard.head_norm.forward(rows, DType::F32);
             let rows = rows.reshape([n, kv, filled, d]);

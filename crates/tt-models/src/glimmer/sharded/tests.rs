@@ -72,6 +72,7 @@ pub(crate) fn sharded(model: &Glimmer<Flex>, shards: usize) -> ShardedGlimmer<Fl
         &vec![FlexDevice; shards],
         Arc::new(crate::parallel::SameDevice),
     )
+    .unwrap()
 }
 
 pub(crate) fn at(x: &[i64]) -> Tensor<Flex, 1, Int> {
