@@ -69,9 +69,6 @@
 //! flight and its held outputs: it scales with the model and the traces kept, not a fixed size. A
 //! reserve that cannot grow (GDDR full) is refused by name.
 
-// `c` names a card: it indexes the mesh and each card's buffers alike.
-#![allow(clippy::needless_range_loop)]
-
 mod engine;
 mod experts;
 mod gather;
