@@ -626,6 +626,12 @@ fn check_moved(
     (segmented, idle, with): (bool, bool, u64),
 ) -> Result<(), TensorError> {
     let trace::TransitReplay { reads, record } = &ut.transitions[i];
+    if unit.programs.fingerprint() != unit.programs.fingerprint_anew() {
+        return Err(TensorError::Shape(format!(
+            "the program cache on {:?} changed since its fingerprint was taken, with no call counted",
+            unit.tile
+        )));
+    }
     let mut real = unit.programs.clone();
     let how = (segmented, idle);
     let walked = walk_restores(&mut real, &ut.programs, &ut.restore_reads, how);
