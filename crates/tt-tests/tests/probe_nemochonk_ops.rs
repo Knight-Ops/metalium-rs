@@ -93,6 +93,8 @@ fn conn(c: &Connection<Flex>, d: &TtDevice) -> Connection<TtBackend> {
         read: to_tt(&c.read, d),
         write: to_tt(&c.write, d),
         retention: to_tt(&c.retention, d),
+        write_scale: to_tt(&c.write_scale, d),
+        keep: to_tt(&c.keep, d),
     }
 }
 

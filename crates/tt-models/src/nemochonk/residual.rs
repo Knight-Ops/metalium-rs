@@ -7,9 +7,8 @@
 
 use burn::tensor::activation::sigmoid;
 use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use burn::tensor::Tensor;
 
-use super::ops::retention_logit;
 use super::runtime::Runtime;
 
 /// The wide-residual state of one sequence: the streams and the currently active
@@ -21,25 +20,15 @@ pub struct WideResidual<B: Backend> {
     pub streams: Tensor<B, 2>,
     /// `[streams]` — set by the caller before each read.
     pub read_logit: Tensor<B, 1>,
-    /// `[streams]` — set by the caller before each write.
-    pub write_logit: Tensor<B, 1>,
-    /// `[streams]` — set by the caller before each write.
-    pub retention_logit: Tensor<B, 1>,
     pub max_forget: f32,
 }
 
 impl<B: Backend> WideResidual<B> {
-    /// Zeroed streams with the retention initialized from `retention_init`.
+    /// Zeroed streams.
     pub fn new(rt: &Runtime, device: &B::Device) -> Self {
-        let z = retention_logit(rt.retention_init, rt.max_forget);
         Self {
             streams: Tensor::zeros([rt.wide_streams, rt.dim], device),
             read_logit: Tensor::zeros([rt.wide_streams], device),
-            write_logit: Tensor::zeros([rt.wide_streams], device),
-            retention_logit: Tensor::from_data(
-                TensorData::new(vec![z; rt.wide_streams], [rt.wide_streams]),
-                device,
-            ),
             max_forget: rt.max_forget,
         }
     }
@@ -65,15 +54,25 @@ impl<B: Backend> WideResidual<B> {
         self.read_with(readout_logit)
     }
 
-    /// `S_s <- r_s S_s + u_s y` with `u_s = 2 sigmoid(write_logit_s)` and
-    /// `r_s = 1 - max_forget sigmoid(-retention_logit_s)`; then returns the read.
-    pub fn write(&mut self, y: Tensor<B, 1>) -> Tensor<B, 1> {
-        let u = (sigmoid(self.write_logit.clone()) * 2.0).unsqueeze_dim::<2>(1); // [streams, 1]
-        let r = (Tensor::ones_like(&self.retention_logit)
-            - sigmoid(self.retention_logit.clone().neg()) * self.max_forget)
-            .unsqueeze_dim::<2>(1);
+    /// `S_s <- r_s S_s + u_s y` with the connection write scale `u` and retention `r`
+    /// (`WideResidual::scales`).
+    pub fn write(&mut self, y: Tensor<B, 1>, u: &Tensor<B, 1>, r: &Tensor<B, 1>) {
+        let u = u.clone().unsqueeze_dim::<2>(1); // [streams, 1]
+        let r = r.clone().unsqueeze_dim::<2>(1);
         let yv = y.unsqueeze_dim::<2>(0); // [1, dim]
         self.streams = self.streams.clone() * r + yv * u;
-        self.read()
+    }
+
+    /// The write scale `u = 2 sigmoid(write_logit)` and retention
+    /// `r = 1 - max_forget sigmoid(-retention_logit)` of a connection, computed once.
+    pub fn scales(
+        write_logit: &Tensor<B, 1>,
+        retention_logit: &Tensor<B, 1>,
+        max_forget: f32,
+    ) -> (Tensor<B, 1>, Tensor<B, 1>) {
+        let u = sigmoid(write_logit.clone()) * 2.0;
+        let r = Tensor::ones_like(retention_logit)
+            - sigmoid(retention_logit.clone().neg()) * max_forget;
+        (u, r)
     }
 }

@@ -61,8 +61,6 @@ fn unflatten(
             it.next().expect("streams").clone(),
         )),
         read_logit: Tensor::zeros([model.rt.wide_streams], &model.embed.device()),
-        write_logit: Tensor::zeros([model.rt.wide_streams], &model.embed.device()),
-        retention_logit: Tensor::zeros([model.rt.wide_streams], &model.embed.device()),
         max_forget: model.rt.max_forget,
     };
     let mut blocks = Vec::with_capacity(model.plan.len());
@@ -607,9 +605,8 @@ impl SegmentedNemo {
                             };
                             let out = w.finish(&model.rt, y, &shared);
                             let conn = model.blocks[block_].ffn_conn.as_ref().expect("conn");
-                            st.wide.write_logit = conn.write.clone();
-                            st.wide.retention_logit = conn.retention.clone();
-                            st.wide.write(out.squeeze_dim::<1>(0));
+                            st.wide
+                                .write(out.squeeze_dim::<1>(0), &conn.write_scale, &conn.keep);
                         }
                         (Vec::new(), with_tail(&st, &tail))
                     })?;

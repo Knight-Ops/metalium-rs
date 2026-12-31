@@ -31,6 +31,29 @@ pub struct Connection<B: Backend> {
     pub read: Tensor<B, 1>,
     pub write: Tensor<B, 1>,
     pub retention: Tensor<B, 1>,
+    /// `2 sigmoid(write_logit)`, computed once from the constant connection weight.
+    pub write_scale: Tensor<B, 1>,
+    /// `1 - max_forget * sigmoid(-retention_logit)`, computed once.
+    pub keep: Tensor<B, 1>,
+}
+
+impl<B: Backend> Connection<B> {
+    /// A connection with its write and retention scales computed once.
+    pub fn new(
+        read: Tensor<B, 1>,
+        write: Tensor<B, 1>,
+        retention: Tensor<B, 1>,
+        max_forget: f32,
+    ) -> Self {
+        let (write_scale, keep) = WideResidual::scales(&write, &retention, max_forget);
+        Self {
+            read,
+            write,
+            retention,
+            write_scale,
+            keep,
+        }
+    }
 }
 
 /// A slot's mixer: the GDP mixer, or attention with its DSA indexer when the slot is sparse.
@@ -120,13 +143,14 @@ impl<B: Backend> NemoModel<B> {
             Ok(Tensor::<B, 1>::from_data(d, device).reshape([n]))
         };
         let conn = |prefix: &str, name: &str| -> Result<Connection<B>, CheckpointError> {
-            Ok(Connection {
-                read: f1(&format!("{prefix}{name}_connection.reader.read_logit"))?,
-                write: f1(&format!("{prefix}{name}_connection.writer.write_logit"))?,
-                retention: f1(&format!(
+            Ok(Connection::new(
+                f1(&format!("{prefix}{name}_connection.reader.read_logit"))?,
+                f1(&format!("{prefix}{name}_connection.writer.write_logit"))?,
+                f1(&format!(
                     "{prefix}{name}_connection.writer.discount.retention_logit"
                 ))?,
-            })
+                rt.max_forget,
+            ))
         };
         let mut blocks = Vec::with_capacity(plan.len());
         for (i, slot) in plan.slots().iter().enumerate() {
@@ -205,10 +229,13 @@ impl<B: Backend> NemoModel<B> {
         let n = Distribution::Normal(0.0, 0.02_f64);
         let r = |shape: [usize; 2]| Tensor::<B, 2>::random(shape, n, device);
         let r1 = |d: usize| Tensor::<B, 1>::random([d], n, device);
-        let conn = || Connection {
-            read: r1(rt.wide_streams),
-            write: r1(rt.wide_streams),
-            retention: r1(rt.wide_streams),
+        let conn = || {
+            Connection::new(
+                r1(rt.wide_streams),
+                r1(rt.wide_streams),
+                r1(rt.wide_streams),
+                rt.max_forget,
+            )
         };
         let mut blocks = Vec::with_capacity(plan.len());
         for slot in plan.slots() {
@@ -539,9 +566,8 @@ impl<B: Backend> NemoModel<B> {
                 _ => unreachable!("plan and state disagree at slot {i}"),
             },
         };
-        st.wide.write_logit = conn.write.clone();
-        st.wide.retention_logit = conn.retention.clone();
-        st.wide.write(y.squeeze_dim::<1>(0));
+        st.wide
+            .write(y.squeeze_dim::<1>(0), &conn.write_scale, &conn.keep);
     }
 
     /// Block `i`'s FFN, if any, the eager one-shot form (routing included).
@@ -564,9 +590,8 @@ impl<B: Backend> NemoModel<B> {
             }
             Ffn::Dense(w) => w.forward(rt, &rms_norm(h.unsqueeze::<2>(), norm, rt.norm_eps)),
         };
-        st.wide.write_logit = conn.write.clone();
-        st.wide.retention_logit = conn.retention.clone();
-        st.wide.write(y.squeeze_dim::<1>(0));
+        st.wide
+            .write(y.squeeze_dim::<1>(0), &conn.write_scale, &conn.keep);
     }
 
     /// Block `i`'s FFN up to the routing: read, norm, the MoE's shortcut input and
@@ -594,9 +619,8 @@ impl<B: Backend> NemoModel<B> {
             }
             Ffn::Dense(w) => {
                 let y = w.forward(rt, &rms_norm(h.unsqueeze::<2>(), norm, rt.norm_eps));
-                st.wide.write_logit = conn.write.clone();
-                st.wide.retention_logit = conn.retention.clone();
-                st.wide.write(y.squeeze_dim::<1>(0));
+                st.wide
+                    .write(y.squeeze_dim::<1>(0), &conn.write_scale, &conn.keep);
                 None
             }
         }
@@ -663,9 +687,8 @@ impl<B: Backend> NemoModel<B> {
             }
         };
         let out = w.finish(rt, y, shared);
-        st.wide.write_logit = conn.write.clone();
-        st.wide.retention_logit = conn.retention.clone();
-        st.wide.write(out.squeeze_dim::<1>(0));
+        st.wide
+            .write(out.squeeze_dim::<1>(0), &conn.write_scale, &conn.keep);
     }
 
     /// One token's logits `[1, vocab]`.
