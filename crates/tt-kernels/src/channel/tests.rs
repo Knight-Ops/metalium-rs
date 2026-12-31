@@ -145,8 +145,8 @@ fn a_ring_lowers_to_entries_its_movers_run_and_its_protocol_admits() {
         // third page on, a wait for the first lap's frees, counted over every consumer.
         let waits: Vec<u32> = list
             .iter()
-            .filter(|e| e[0] == op::WAIT_CREDIT)
-            .map(|e| e[2])
+            .filter_map(words::WaitCredit::of)
+            .map(|w| w.target)
             .collect();
         assert_eq!(
             waits,
@@ -279,7 +279,7 @@ fn a_producer_that_breaks_the_protocol_is_refused() {
         ));
         // A wait for one free too few.
         let mut short = good.clone();
-        short[at(op::WAIT_CREDIT, 0)][2] -= 1;
+        words::WaitCredit::edit(&mut short[at(op::WAIT_CREDIT, 0)], |w| w.target -= 1);
         assert!(matches!(
             r.check_send(&short),
             Err(ChannelError::NotFreed { page: 2, .. })

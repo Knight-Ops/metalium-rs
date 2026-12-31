@@ -81,21 +81,17 @@ fn a_blocked_job_reads_its_strips_once_and_writes_its_block_once() {
                 continue;
             };
             for e in entries {
-                match e[0] {
-                    record::GATHER => {
-                        let count = record::GatherWord::from_bits(e[1]).kt() as usize;
-                        let [rows, cols] = [e[5] as usize, e[7] as usize];
-                        assert!(block.is_none_or(|b| b == [rows, cols]));
-                        block = Some([rows, cols]);
-                        read_tiles += (rows + cols) * count;
-                        k_read += count;
-                    }
-                    record::SCATTER => {
-                        assert_eq!(index, job.len() - 1, "only the last chunk writes");
-                        written += (e[4] * e[6]) as usize;
-                        scatters += 1;
-                    }
-                    _ => {}
+                if let Some(g) = record::Gather::of(e) {
+                    let count = g.word.kt() as usize;
+                    let [rows, cols] = [g.rows as usize, g.cols as usize];
+                    assert!(block.is_none_or(|b| b == [rows, cols]));
+                    block = Some([rows, cols]);
+                    read_tiles += (rows + cols) * count;
+                    k_read += count;
+                } else if let Some(s) = record::Scatter::of(e) {
+                    assert_eq!(index, job.len() - 1, "only the last chunk writes");
+                    written += (s.rows * s.cols) as usize;
+                    scatters += 1;
                 }
             }
         }

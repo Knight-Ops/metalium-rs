@@ -150,6 +150,7 @@ fn a_spread_gives_an_op_between_one_unit_and_all_of_them() {
     }
 }
 use crate::code::{LoopedRoles, Programs};
+use tt_isa::dataflow::{Action, Release, Stream};
 use tt_isa::dm::{op, words, LIST_MAX};
 
 /// A hand-made kernel's programs.
@@ -293,7 +294,6 @@ fn transfer(what: &'static str, depth: u16, batches: usize, side: usize) -> Step
 
 #[test]
 fn transfers_are_kernelless_packets_that_pass_the_ownership_rules() {
-    use tt_isa::dataflow::{Action, Release, Stream};
     for depth in [1u16, 2] {
         let segments = transfer_segments(vec![
             transfer("upload", depth, 5, 3),
@@ -315,8 +315,8 @@ fn transfers_are_kernelless_packets_that_pass_the_ownership_rules() {
                 !matches!(entry[0], op::LAUNCH | op::KERNEL_WAIT),
                 "a transfer runs no kernel"
             );
-            if entry[0] == op::CB {
-                assert_eq!(entry[1], Stream::Transfer.word());
+            if let Some(cb) = words::Buffer::of(entry) {
+                assert_eq!(cb.stream, Stream::Transfer);
             }
         }
         // At depth two a drain separates the transfers; at depth one the
@@ -324,30 +324,25 @@ fn transfers_are_kernelless_packets_that_pass_the_ownership_rules() {
         let drains: Vec<u32> = packet
             .entries
             .iter()
-            .filter(|e| e[0] == op::RELEASED)
-            .map(|e| {
-                assert_eq!(e[2], Release::Transferred.word());
-                e[1]
+            .filter_map(words::Released::of)
+            .map(|r| {
+                assert_eq!(r.which, Release::Transferred);
+                r.target
             })
             .collect();
         assert_eq!(drains, if depth == 2 { vec![5] } else { vec![] });
         // Credits that cannot block are left out: the first `depth`
         // batches' reserves, and the last batch's pop.
-        let count = |range: std::ops::Range<usize>, action: u32| {
-            packet.entries[range]
-                .iter()
-                .filter(|e| e[0] == op::CB && e[2] == action)
-                .count()
+        let count = |range: std::ops::Range<usize>, action: Action| {
+            let credits = packet.entries[range].iter().filter_map(words::Buffer::of);
+            credits.filter(|cb| cb.action == action).count()
         };
-        let writer_at = 1 + packet.entries[0][1] as usize;
+        let writer_at = 1 + words::Pair::of(&packet.entries[0]).unwrap().reader as usize;
         let all = 1..packet.entries.len();
-        assert_eq!(
-            count(1..writer_at, Action::Reserve.word()),
-            7 - depth as usize
-        );
-        assert_eq!(count(1..writer_at, Action::Push.word()), 7);
-        assert_eq!(count(writer_at..all.end, Action::Wait.word()), 7);
-        assert_eq!(count(writer_at..all.end, Action::Pop.word()), 6);
+        assert_eq!(count(1..writer_at, Action::Reserve), 7 - depth as usize);
+        assert_eq!(count(1..writer_at, Action::Push), 7);
+        assert_eq!(count(writer_at..all.end, Action::Wait), 7);
+        assert_eq!(count(writer_at..all.end, Action::Pop), 6);
     }
 }
 
@@ -369,7 +364,8 @@ fn transfers_of_different_depths_or_too_long_for_one_packet_split_whole_batches(
         batches += packet
             .entries
             .iter()
-            .filter(|e| e[0] == op::CB && e[2] == 2)
+            .filter_map(words::Buffer::of)
+            .filter(|cb| cb.action == Action::Push)
             .count();
     }
     assert_eq!(batches, 100, "every batch pushed once, none split");
@@ -395,9 +391,9 @@ fn a_writer_section_with_a_reader_credit_is_refused() {
     let mut packet = transfer_segments(vec![transfer("t", 1, 1, 1)])
         .remove(0)
         .entries;
-    let writer = 1 + packet[0][1] as usize;
+    let writer = 1 + words::Pair::of(&packet[0]).unwrap().reader as usize;
     // NC may not push a transfer it consumes.
-    packet[writer][2] = tt_isa::dataflow::Action::Push.word();
+    words::Buffer::edit(&mut packet[writer], |b| b.action = Action::Push);
     assert!(crate::dm::check_pair(&packet).is_err());
 }
 
@@ -406,7 +402,7 @@ fn packet() -> (Vec<[u32; 8]>, usize) {
     let packet = transfer_segments(vec![transfer("t", 2, 3, 1)])
         .remove(0)
         .entries;
-    let writer = 1 + packet[0][1] as usize;
+    let writer = 1 + words::Pair::of(&packet[0]).unwrap().reader as usize;
     (packet, writer)
 }
 
@@ -427,7 +423,7 @@ fn a_writer_section_may_write_another_tiles_l1() {
     let at = (writer..packet.len())
         .find(|&i| packet[i][0] == op::WRITE)
         .expect("the writer writes GDDR");
-    let from = packet[at][4];
+    let from = words::Move::of(&packet[at]).unwrap().l1;
     packet[at] = words::L1Write {
         x: 4,
         y: 4,
@@ -441,19 +437,20 @@ fn a_writer_section_may_write_another_tiles_l1() {
 
 #[test]
 fn a_reader_holding_an_output_credit_is_refused() {
-    use tt_isa::dataflow::{Action, Stream};
     let (mut packet, writer) = packet();
     let at = (1..writer).find(|&i| packet[i][0] == op::CB).unwrap();
     // The output's producer is T2 and its consumer NC: B is neither.
     for action in [Action::Reserve, Action::Push, Action::Wait, Action::Pop] {
-        packet[at][1] = Stream::Output.word();
-        packet[at][2] = action.word();
+        words::Buffer::edit(&mut packet[at], |b| {
+            (b.stream, b.action) = (Stream::Output, action);
+        });
         assert!(crate::dm::check_pair(&packet).is_err(), "{action:?}");
     }
     // Nor does a reader take the transfer's consumer side.
-    packet[at][1] = Stream::Transfer.word();
     for action in [Action::Wait, Action::Pop] {
-        packet[at][2] = action.word();
+        words::Buffer::edit(&mut packet[at], |b| {
+            (b.stream, b.action) = (Stream::Transfer, action);
+        });
         assert!(crate::dm::check_pair(&packet).is_err(), "{action:?}");
     }
 }
@@ -465,7 +462,7 @@ fn a_credit_at_another_capacity_than_the_header_is_refused() {
         let at = section.clone().find(|&i| packet[i][0] == op::CB).unwrap();
         for capacity in [1, 3, 0x7fff] {
             let mut changed = packet.clone();
-            changed[at][3] = capacity;
+            words::Buffer::edit(&mut changed[at], |b| b.capacity = capacity);
             assert!(crate::dm::check_pair(&changed).is_err(), "{capacity}");
         }
     }
@@ -475,11 +472,9 @@ fn a_credit_at_another_capacity_than_the_header_is_refused() {
 fn a_capacity_of_zero_or_over_the_counters_is_refused() {
     for capacity in [0u32, 0x8000, 0xffff] {
         let (mut packet, _) = packet();
-        packet[0][3] = capacity;
+        words::Pair::edit(&mut packet[0], |p| p.capacity = capacity);
         for entry in &mut packet {
-            if entry[0] == op::CB {
-                entry[3] = capacity;
-            }
+            words::Buffer::edit(entry, |b| b.capacity = capacity);
         }
         assert!(crate::dm::check_pair(&packet).is_err(), "{capacity}");
     }
@@ -492,16 +487,16 @@ fn a_writer_section_may_not_read() {
     let at = (writer..packet.len())
         .find(|&i| packet[i][0] == op::WRITE)
         .unwrap();
-    packet[at][0] = op::READ;
+    words::Move::edit(&mut packet[at], |m| m.op = words::MoveOp::Read);
     assert!(crate::dm::check_pair(&packet).is_err());
 }
 
 #[test]
 fn a_section_that_does_not_fill_the_packet_is_refused() {
     let (mut packet, _) = packet();
-    packet[0][2] += 1;
+    words::Pair::edit(&mut packet[0], |p| p.writer += 1);
     assert!(crate::dm::check_pair(&packet).is_err());
-    packet[0][2] -= 2;
+    words::Pair::edit(&mut packet[0], |p| p.writer -= 2);
     assert!(crate::dm::check_pair(&packet).is_err());
 }
 
@@ -543,16 +538,15 @@ fn streaming_launches_scale_with_regions_and_serialize_slot_reuse() {
             // These moves' footprints are not modelled (zero lengths), so
             // each slot reuse waits for NC's release of the batch that
             // last used it; the first `capacity` batches wait for nothing.
-            let waits: Vec<[u32; 2]> = region
-                .entries
-                .iter()
-                .filter(|entry| entry[0] == op::RELEASED)
-                .map(|entry| [entry[1], entry[2]])
+            let waits: Vec<_> = (region.entries.iter())
+                .filter_map(words::Released::of)
                 .collect();
             let batches = region.programs.len();
             assert_eq!(waits.len(), batches.saturating_sub(capacity));
             for (index, wait) in waits.into_iter().enumerate() {
-                assert_eq!(wait, [index as u32 + 1, 0]);
+                let target = index as u32 + 1;
+                let which = Release::Written;
+                assert_eq!(wait, words::Released { target, which });
             }
         }
         assert_eq!(regions[0].programs.len(), super::GROUP_MAX);
@@ -567,7 +561,6 @@ fn streaming_launches_scale_with_regions_and_serialize_slot_reuse() {
 #[test]
 fn a_sender_s_refill_waits_for_its_send_and_not_for_that_batch_s_results() {
     use crate::tile_op::multicast::transfer;
-    use tt_isa::dataflow::Action;
     const RESULTS: u32 = 0x5_0000;
     let slot = |c: u32| 0x2_0000 + c % 3 * 0x1_0000;
     let read = |to: u32| {
@@ -632,8 +625,9 @@ fn a_sender_s_refill_waits_for_its_send_and_not_for_that_batch_s_results() {
         let regions = streaming_segments(steps, tt_isa::l1::PROGRAM_CACHE.len()).unwrap();
         assert_eq!(regions.len(), 1);
         let released = regions[0].entries.iter();
-        let released = released.filter(|e| e[0] == op::RELEASED && e[2] == 0);
-        released.map(|e| e[1]).collect::<Vec<u32>>()
+        let released = released.filter_map(words::Released::of);
+        let written = released.filter(|r| r.which == Release::Written);
+        written.map(|r| r.target).collect::<Vec<u32>>()
     };
     let guarded = |s: u32| {
         let [reserve, push] = [Action::Reserve, Action::Push].map(transfer);
@@ -659,7 +653,6 @@ fn a_sender_s_refill_waits_for_its_send_and_not_for_that_batch_s_results() {
 #[test]
 fn a_reserve_guards_only_the_sends_popped_before_it() {
     use crate::tile_op::multicast::transfer;
-    use tt_isa::dataflow::Action;
     let gather = vec![
         transfer(Action::Reserve),
         words::Move {
@@ -734,8 +727,8 @@ fn slot_reuse_waits_for_release_only_where_a_gather_meets_a_scatter() {
         regions[0]
             .entries
             .iter()
-            .filter(|entry| entry[0] == op::RELEASED)
-            .map(|entry| [entry[1], entry[2]])
+            .filter_map(words::Released::of)
+            .map(|r| [r.target, r.which.word()])
             .collect()
     };
     // Inputs and outputs apart: pack waits only.

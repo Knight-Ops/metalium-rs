@@ -705,8 +705,8 @@ mod tests {
     use super::{CreditSlot, Operand, GATHER_ENTRIES};
     use crate::matmul::{Fidelity, SrcRoute};
     use crate::tensor::{self, BlockStream, DramAlloc, DramTensor, Elem, Reads, Reuse, Step};
-    use tt_isa::dm::record::{Gather as Header, GatherFlags, GatherWord};
-    use tt_isa::dm::words::{Credit, L1Read};
+    use tt_isa::dm::record::{Gather as Header, GatherFlags};
+    use tt_isa::dm::words::{Credit, L1Read, WaitCredit};
     use tt_isa::dm::{credit_word, op, record, CREDIT_WORDS};
     use tt_isa::dram::Dram;
 
@@ -842,11 +842,8 @@ mod tests {
                 for (j, job) in jobs.iter().enumerate() {
                     for s in job {
                         if let Step::List { entries, .. } = s {
-                            if entries.iter().any(|e| {
-                                e[0] == record::GATHER
-                                    && !GatherWord::from_bits(e[1])
-                                        .contains(GatherFlags::A_RESIDENT)
-                            }) {
+                            let mut gathers = entries.iter().filter_map(Header::of);
+                            if gathers.any(|g| !g.word.contains(GatherFlags::A_RESIDENT)) {
                                 readers.insert(j % units);
                             }
                         }
@@ -870,14 +867,14 @@ mod tests {
                     assert!(at(record::GATHER).is_some_and(|g| g < copy), "{shape:?}");
                 }
                 // A holder's credits are each +1 (the last list's return to zero is not one).
-                if entries.iter().any(|e| {
-                    e[0] == op::CREDIT && e[3] == Operand::A.words().ready.address() && e[4] == 1
-                }) {
+                let ready = Operand::A.words().ready.address();
+                let mut credits = entries.iter().filter_map(Credit::of);
+                if credits.any(|c| c.addr == ready && c.value == 1) {
                     let both = GatherFlags::A_RESIDENT | GatherFlags::B_RESIDENT;
                     let gathers: Vec<_> = entries
                         .iter()
-                        .filter(|e| e[0] == record::GATHER)
-                        .map(|e| GatherWord::from_bits(e[1]).flags() & both)
+                        .filter_map(Header::of)
+                        .map(|g| g.word.flags() & both)
                         .collect();
                     assert_eq!(
                         gathers,
@@ -970,10 +967,9 @@ mod tests {
             let runnable: Vec<usize> = (0..units)
                 .filter(|&u| match programs[u].get(pc[u]) {
                     None => false,
-                    Some(e) if e[0] == op::WAIT_CREDIT => {
-                        (words[u][word(e[1])].wrapping_sub(e[2]) as i32) >= 0
-                    }
-                    Some(_) => true,
+                    Some(e) => WaitCredit::of(e).is_none_or(|w| {
+                        (words[u][word(w.addr)].wrapping_sub(w.target) as i32) >= 0
+                    }),
                 })
                 .collect();
             if runnable.is_empty() {
@@ -1078,9 +1074,8 @@ mod tests {
                         _ => None,
                     })
                     .flatten()
-                    .filter(|e| {
-                        e[0] == record::GATHER && GatherWord::from_bits(e[1]).intersects(flags)
-                    })
+                    .filter_map(Header::of)
+                    .filter(|g| g.word.intersects(flags))
                     .count()
             };
             assert!(
@@ -1148,7 +1143,9 @@ mod tests {
                 let before = entries.len();
                 // Only the waits before a gather, not the last list's before it returns.
                 let gathers = entries.iter().any(|e| e[0] == record::GATHER);
-                entries.retain(|e| !(gathers && e[0] == op::WAIT_CREDIT && freed.contains(&e[1])));
+                let freed_wait =
+                    |e: &[u32; 8]| WaitCredit::of(e).is_some_and(|w| freed.contains(&w.addr));
+                entries.retain(|e| !(gathers && freed_wait(e)));
                 dropped += before - entries.len();
             }
         }

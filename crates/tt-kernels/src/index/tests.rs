@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use tt_isa::dm::face_index;
 use tt_isa::dm::op;
 use tt_isa::dm::record;
+use tt_isa::dm::words::{CopyOp, L1Copy, Move, MoveOp, Tilize, TilizeOp};
 
 /// GDDR and one unit's L1 as bytes, and the movers' entries a segment scatter's jobs make, run
 /// over them: B's reads and word copies, then NC's records as `record::expand_writes` expands
@@ -37,24 +38,22 @@ impl Card {
                 // A fresh unit's L1 for every batch: nothing carried but what B moves.
                 self.l1.clear();
                 for e in &b.read {
-                    match e[0] {
-                        op::READ => {
-                            // A tile's header and padding hold nothing the cases set.
-                            for i in 0..e[5] {
-                                let at = (e[1], e[3] as u64 + i as u64);
-                                let v = *self.gddr.get(&at).unwrap_or(&0x5a);
-                                self.l1.insert(e[4] + i, v);
+                    if let Some(m) = Move::of(e).filter(|m| m.op == MoveOp::Read) {
+                        // A tile's header and padding hold nothing the cases set.
+                        for i in 0..m.len {
+                            let at = (m.channel, m.offset as u64 + i as u64);
+                            let v = *self.gddr.get(&at).unwrap_or(&0x5a);
+                            self.l1.insert(m.l1 + i, v);
+                        }
+                    } else if let Some(c) = L1Copy::of(e).filter(|c| c.op == CopyOp::Words) {
+                        for i in 0..c.count {
+                            let w = self.word(c.src + i * c.src_stride);
+                            for (k, byte) in w.to_le_bytes().into_iter().enumerate() {
+                                self.l1.insert(c.dst + i * c.dst_stride + k as u32, byte);
                             }
                         }
-                        op::COPY_WORDS => {
-                            for i in 0..e[3] {
-                                let w = self.word(e[1] + i * e[4]);
-                                for (k, byte) in w.to_le_bytes().into_iter().enumerate() {
-                                    self.l1.insert(e[2] + i * e[5] + k as u32, byte);
-                                }
-                            }
-                        }
-                        other => panic!("a read entry {other:#x}"),
+                    } else {
+                        panic!("a read entry {:#x}", e[0]);
                     }
                 }
                 for rec in records(&b.write) {
@@ -68,10 +67,10 @@ impl Card {
                         },
                     )?;
                     for e in writes {
-                        assert_eq!(e[0], op::WRITE);
-                        for i in 0..e[5] {
-                            let v = self.l1[&(e[4] + i)];
-                            self.gddr.insert((e[1], e[3] as u64 + i as u64), v);
+                        let m = Move::of(&e).filter(|m| m.op == MoveOp::Write).unwrap();
+                        for i in 0..m.len {
+                            let v = self.l1[&(m.l1 + i)];
+                            self.gddr.insert((m.channel, m.offset as u64 + i as u64), v);
                         }
                     }
                 }
@@ -332,11 +331,12 @@ fn a_segment_scatter_needs_its_counts_and_its_index_copies() {
                 unreachable!()
             };
             for e in batches[0].write.iter_mut() {
-                if e[0] == record::SCATTER_ROWS {
-                    e[2] = 8;
+                record::ScatterRows::edit(e, |s| {
+                    s.count = 8;
                     // Its flags alone, without the range.
-                    e[7] &= record::ScatterRowsFlags::BF16.bits();
-                }
+                    let bf16 = record::ScatterRowsFlags::BF16.bits();
+                    s.word = record::ScatterRowsWord::from_bits(s.word.bits() & bf16);
+                });
             }
         }
     };
@@ -460,35 +460,38 @@ fn run_dense_mover(table: &DramTensor, jobs: &[Job]) -> HashMap<(u32, u64), u32>
         assert_eq!(*depth, 2);
         for b in batches {
             for e in &b.read {
-                match e[0] {
-                    op::READ => {
-                        assert_eq!(e[5] % 4, 0);
-                        for k in 0..e[5] / 4 {
-                            // A slot's bytes past its datums hold nothing the copy keeps.
-                            let at = (e[1], e[3] as u64 + 4 * k as u64);
-                            let v = gddr.get(&at).copied().unwrap_or(0);
-                            l1.insert(e[4] + 4 * k, v);
+                if let Some(m) = Move::of(e).filter(|m| m.op == MoveOp::Read) {
+                    assert_eq!(m.len % 4, 0);
+                    for k in 0..m.len / 4 {
+                        // A slot's bytes past its datums hold nothing the copy keeps.
+                        let at = (m.channel, m.offset as u64 + 4 * k as u64);
+                        let v = gddr.get(&at).copied().unwrap_or(0);
+                        l1.insert(m.l1 + 4 * k, v);
+                    }
+                } else if let Some(t) = Tilize::of(e).filter(|t| t.op == TilizeOp::Untilize) {
+                    assert_eq!(t.valid, 0, "every row and column valid");
+                    for i in 0..32u32 {
+                        for c in 0..32u32 {
+                            let from = t.slot + 4 * face_index(i as usize, c as usize) as u32;
+                            let v = *l1.get(&from).expect("an untilize of what B read");
+                            l1.insert(t.block + i * t.stride + 4 * c, v);
                         }
                     }
-                    op::UNTILIZE => {
-                        assert_eq!(e[4], 0, "every row and column valid");
-                        for i in 0..32u32 {
-                            for c in 0..32u32 {
-                                let from = e[3] + 4 * face_index(i as usize, c as usize) as u32;
-                                let v = *l1.get(&from).expect("an untilize of what B read");
-                                l1.insert(e[1] + i * e[2] + 4 * c, v);
-                            }
-                        }
-                    }
-                    other => panic!("a read entry {other:#x}"),
+                } else {
+                    panic!("a read entry {:#x}", e[0]);
                 }
             }
             for e in &b.write {
-                assert_eq!(e[0], op::WRITE, "NC only writes");
-                assert_eq!(e[3] % 64, e[4] % 64, "a write's two ends congruent mod 64");
-                for k in 0..e[5] / 4 {
-                    let v = *l1.get(&(e[4] + 4 * k)).expect("a write of what B laid out");
-                    let at = (e[1], e[3] as u64 + 4 * k as u64);
+                let m = Move::of(e).filter(|m| m.op == MoveOp::Write);
+                let m = m.expect("NC only writes");
+                assert_eq!(
+                    m.offset % 64,
+                    m.l1 % 64,
+                    "a write's two ends congruent mod 64"
+                );
+                for k in 0..m.len / 4 {
+                    let v = *l1.get(&(m.l1 + 4 * k)).expect("a write of what B laid out");
+                    let at = (m.channel, m.offset as u64 + 4 * k as u64);
                     assert!(out.insert(at, v).is_none(), "{at:?} written twice");
                 }
             }
@@ -634,16 +637,15 @@ fn dense_rows_census() {
             let c = &mut per[j % units];
             let side = |entries: &[[u32; 8]], c: &mut [usize; 5]| {
                 for e in entries {
-                    match e[0] {
-                        op::READ => {
-                            c[0] += 1;
-                            c[3] += e[5] as usize;
-                        }
-                        op::WRITE => {
+                    match Move::of(e) {
+                        Some(m) if m.op == MoveOp::Write => {
                             c[1] += 1;
-                            c[4] += e[5] as usize;
+                            c[4] += m.len as usize;
                         }
-                        _ => c[0] += 1,
+                        m => {
+                            c[0] += 1;
+                            c[3] += m.map_or(0, |m| m.len as usize);
+                        }
                     }
                 }
             };

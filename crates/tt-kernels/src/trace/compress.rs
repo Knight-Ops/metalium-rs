@@ -227,12 +227,13 @@ fn compress_loops_with(
 
         if let Some(best) = best_fold(entries, &items[idx..]) {
             let block_start = out.len();
-            out.push(dm::loop_header(
-                best.reps as u32,
-                best.body_len as u32,
-                best.deltas.len().div_ceil(dm::LOOP_DELTAS_PER_ENTRY) as u32,
-                best.gen_step,
-            ));
+            let header = words::Loop {
+                reps: best.reps as u32,
+                body: best.body_len as u32,
+                deltas: best.deltas.len().div_ceil(dm::LOOP_DELTAS_PER_ENTRY) as u32,
+                gen_step: best.gen_step,
+            };
+            out.push(header.encode());
             for chunk in best.deltas.chunks(dm::LOOP_DELTAS_PER_ENTRY) {
                 let mut e = [0u32; 8];
                 for (p, &(pos_word, step)) in chunk.iter().enumerate() {

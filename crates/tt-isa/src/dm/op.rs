@@ -34,11 +34,6 @@ pub const COPY_WORDS: u32 = 0x45;
 pub const COPY_HALFWORDS: u32 = 0x46;
 /// The most repetitions one [`COPY_WORDS`] or [`COPY_HALFWORDS`] runs.
 pub const COPY_REPS_MAX: u32 = 1024;
-
-/// A copy's word 7: the source's and the destination's byte steps between repetitions.
-pub const fn copy_rep_strides(src: u16, dst: u16) -> u32 {
-    super::words::RepSteps { src, dst }.bits()
-}
 /// BF16 tile padding fill, same descriptor/region convention as FILL.
 pub const FILL_HALFWORDS: u32 = 0x47;
 /// Validate a packed tile of canonical device status flags before NC

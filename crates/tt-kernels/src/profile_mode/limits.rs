@@ -623,7 +623,6 @@ mod tests {
     use super::super::entries::Core;
     use super::super::*;
     use super::*;
-    use tt_isa::dm::op;
     use tt_isa::dm::words;
 
     const TICKS: f64 = 1350.0;
@@ -647,9 +646,11 @@ mod tests {
             .map(|u| {
                 let mut unit = OpBytes::default();
                 for (i, mut e) in entries.iter().copied().enumerate() {
-                    if e[0] == op::READ {
-                        e[1] = ((i + u as usize) % CHANNELS) as u32;
-                    }
+                    words::Move::edit(&mut e, |m| {
+                        if m.op == words::MoveOp::Read {
+                            m.channel = ((i + u as usize) % CHANNELS) as u32;
+                        }
+                    });
                     unit.count_on(&[e], Some((1, 2)), Core::B, None);
                 }
                 bytes.add(&unit);
@@ -1063,9 +1064,13 @@ mod tests {
             b.count_on(rec, None, Core::B, Some(&mut t));
             (b, t)
         };
-        let bytes = |moves: &[[u32; 8]]| moves.iter().map(|e| u64::from(e[5])).sum::<u64>();
+        let bytes = |moves: &[[u32; 8]]| -> u64 {
+            let moves = moves.iter().filter_map(words::Move::of);
+            moves.map(|m| u64::from(m.len)).sum()
+        };
         let places = |moves: &[[u32; 8]]| {
-            let mut p: Vec<_> = moves.iter().map(|e| (e[1], e[3])).collect();
+            let moves = moves.iter().filter_map(words::Move::of);
+            let mut p: Vec<_> = moves.map(|m| (m.channel, m.offset)).collect();
             p.sort_unstable();
             p.dedup();
             p

@@ -419,8 +419,9 @@ fn an_indexed_record_s_extent_is_every_row_s() {
                         let mut every: BTreeMap<u8, (u64, u64)> = BTreeMap::new();
                         for v in 0..rows {
                             let mut emit = |w: [u32; 8]| {
-                                let (lo, hi) = (u64::from(w[3]), u64::from(w[3] + w[5]));
-                                let e = every.entry(w[1] as u8).or_insert((lo, hi));
+                                let m = words::Move::of(&w).unwrap();
+                                let (lo, hi) = (u64::from(m.offset), u64::from(m.offset + m.len));
+                                let e = every.entry(m.channel as u8).or_insert((lo, hi));
                                 *e = (e.0.min(lo), e.1.max(hi));
                                 Ok(())
                             };
@@ -803,7 +804,7 @@ fn barrier_analysis_by_capture_length() {
                             };
                             // Over eight channels, as a session's tensors are.
                             let on = |mut e: [u32; 8], ch: usize| {
-                                e[1] = (ch % 8) as u32;
+                                words::Move::edit(&mut e, |m| m.channel = (ch % 8) as u32);
                                 e
                             };
                             let mut e = vec![

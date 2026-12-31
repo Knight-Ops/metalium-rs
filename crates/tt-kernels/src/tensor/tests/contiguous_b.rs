@@ -6,7 +6,7 @@
 #[test]
 fn a_contiguous_weight_stream_tiles_its_slots_exactly() {
     use super::contiguous_b_reads;
-    use tt_isa::dm::op;
+    use tt_isa::dm::words;
     let (b_at, slot) = (0x2_0000u32, 2112u64);
     for (kt, cols, entry) in [
         (64u64, 2u64, 16_384u32),
@@ -21,21 +21,17 @@ fn a_contiguous_weight_stream_tiles_its_slots_exactly() {
         assert_eq!(reads.len() as u64, bytes.div_ceil(entry as u64), "{what}");
         let mut at = 0u64;
         for (i, r) in reads.iter().enumerate() {
-            assert_eq!(
-                [r[0], r[1], r[2]],
-                [op::READ, ch, (i % 3) as u32],
-                "{what}: read {i}"
-            );
-            assert_eq!(r[3] as u64, off + at, "{what}: read {i}'s GDDR offset");
-            assert_eq!(r[4] as u64, b_at as u64 + at, "{what}: read {i}'s slot");
-            assert_eq!(
-                r[3] as u64 % 64,
-                r[4] as u64 % 64,
-                "{what}: read {i} congruent"
-            );
-            assert!(r[5] > 0 && r[5] <= entry, "{what}: read {i}'s length");
-            assert_eq!([r[6], r[7]], [0, 0]);
-            at += r[5] as u64;
+            let want = words::Move {
+                op: words::MoveOp::Read,
+                channel: ch,
+                port: (i % 3) as u32,
+                offset: (off + at) as u32,
+                l1: b_at + at as u32,
+                len: (bytes - at).min(entry.into()) as u32,
+            };
+            assert_eq!(*r, want.encode(), "{what}: read {i}");
+            assert_eq!(want.offset % 64, want.l1 % 64, "{what}: read {i} congruent");
+            at += u64::from(want.len);
         }
         assert_eq!(at, bytes, "{what}: the span covered exactly");
     }

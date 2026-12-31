@@ -4,7 +4,8 @@ use super::jobs::{freed, Streamed, SENT};
 use crate::job::Entry;
 use crate::matmul::Fidelity;
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Step};
-use tt_isa::dm::record::{GatherFlags, GatherWord};
+use tt_isa::dm::record::GatherFlags;
+use tt_isa::dm::words::{Buffer, Credit, L1Multicast, L1Write, WaitCredit};
 use tt_isa::dm::{credit_word, op, record};
 use tt_isa::format::TileFormat;
 
@@ -60,7 +61,9 @@ struct Kernel {
 
 /// What a gather of `B` reads: its record but for the slot it lands in.
 fn read_of(e: &[[u32; 8]]) -> (u32, [u32; 8]) {
-    (e[0][3], [e[0][1], e[0][6], e[0][7], e[3][2], 0, 0, 0, 0])
+    let g = record::Gather::of(&e[0]).unwrap();
+    let first = record::TensorRef::decode([e[3], e[4]]).unwrap().first;
+    (g.b_at, [g.word.bits(), g.j0, g.cols, first, 0, 0, 0, 0])
 }
 
 /// Each chunk's gather and writer's lists.
@@ -79,8 +82,7 @@ fn lists(job: &Job) -> Vec<(&Vec<Entry>, &Vec<Entry>)> {
 fn last_gather(e: &[[u32; 8]]) -> usize {
     (0..e.len())
         .rfind(|&i| {
-            e[i][0] == record::GATHER
-                && GatherWord::from_bits(e[i][1]).contains(GatherFlags::A_RESIDENT)
+            record::Gather::of(&e[i]).is_some_and(|g| g.word.contains(GatherFlags::A_RESIDENT))
         })
         .unwrap()
 }
@@ -101,7 +103,8 @@ fn units(own: &[Job], streamed: &[Job]) -> Vec<Unit> {
             let has = |l: &Vec<[u32; 8]>, op: u32| l.iter().any(|e| e[0] == op);
             let loads = r0
                 .iter()
-                .any(|e| e[0] == op::WAIT_CREDIT && e[1] == SENT.address());
+                .filter_map(WaitCredit::of)
+                .any(|w| w.addr == SENT.address());
             let packs = has(w0, record::SCATTER) || has(w0, op::WRITE_L1);
             let b = read_of(&r0[last_gather(r0)..]);
             unit.kernels.push(Kernel {
@@ -135,10 +138,10 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
     let (mut out, mut partial) = (vec![0usize; n], vec![0usize; n]);
     let (mut packed, mut wrote) = (vec![0usize; n], vec![0usize; n]);
     let mut streams = vec![[[0u32; 2]; 3]; n];
-    let stream = |w: u32| match w {
-        w if w == Stream::Input.word() => 0,
-        w if w == Stream::Output.word() => 1,
-        _ => 2,
+    let stream = |s: Stream| match s {
+        Stream::Input => 0,
+        Stream::Output => 1,
+        Stream::Transfer => 2,
     };
     // B's, the kernel's (two steps a chunk) and NC's next.
     let mut pc = vec![[0usize; 3]; n];
@@ -149,11 +152,15 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
         let mut runnable = Vec::new();
         for (u, unit) in units.iter().enumerate() {
             let ready = |e: &[u32; 8]| match e[0] {
-                op::WAIT_CREDIT => words[u][word(e[1]).unwrap()].wrapping_sub(e[2]) as i32 >= 0,
+                op::WAIT_CREDIT => {
+                    let w = WaitCredit::of(e).unwrap();
+                    words[u][word(w.addr).unwrap()].wrapping_sub(w.target) as i32 >= 0
+                }
                 op::CB => {
-                    let [rcv, cons] = streams[u][stream(e[1])];
-                    (e[2] != Action::Reserve.word() || rcv - cons < 2)
-                        && (e[2] != Action::Wait.word() || rcv > cons)
+                    let cb = Buffer::of(e).unwrap();
+                    let [rcv, cons] = streams[u][stream(cb.stream)];
+                    (cb.action != Action::Reserve || rcv - cons < 2)
+                        && (cb.action != Action::Wait || rcv > cons)
                 }
                 _ => true,
             };
@@ -221,27 +228,32 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
         pc[u][actor] += record::len(e[0]).max(1);
         match e[0] {
             op::CREDIT => {
-                let w = &mut words[at(e[1], e[2])][word(e[3]).unwrap()];
-                *w = w.wrapping_add(e[4]);
+                let c = Credit::of(&e).unwrap();
+                let w = &mut words[at(c.x, c.y)][word(c.addr).unwrap()];
+                *w = w.wrapping_add(c.value);
             }
-            op::CB => match e[2] {
-                a if a == Action::Push.word() => streams[u][stream(e[1])][0] += 1,
-                a if a == Action::Pop.word() => streams[u][stream(e[1])][1] += 1,
-                _ => {}
-            },
+            op::CB => {
+                let cb = Buffer::of(&e).unwrap();
+                match cb.action {
+                    Action::Push => streams[u][stream(cb.stream)][0] += 1,
+                    Action::Pop => streams[u][stream(cb.stream)][1] += 1,
+                    _ => {}
+                }
+            }
             op::WRITE_L1_MCAST => {
-                let [x0, y0, x1, y1] = e[1].to_le_bytes();
+                let m = L1Multicast::of(&e).unwrap();
+                let ((x0, y0), (x1, y1)) = (m.corners.start, m.corners.end);
                 for (y, x) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))) {
                     let t = at(x as u32, y as u32);
                     // The NIU leaves the sender out.
                     if t == u {
                         continue;
                     }
-                    match word(e[3]) {
+                    match word(m.to) {
                         Some(w) => words[t][w] = words[u][w],
                         None => {
-                            let sent = slots[u][&e[4]];
-                            slots[t].insert(e[3], sent);
+                            let sent = slots[u][&m.from];
+                            slots[t].insert(m.to, sent);
                         }
                     }
                 }
@@ -256,13 +268,16 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
                         out[u], wrote[u]
                     ));
                 }
-                if e[0] == op::WRITE_L1 {
-                    partial[at(e[1], e[2])] = out[u];
+                if let Some(w) = L1Write::of(&e) {
+                    partial[at(w.x, w.y)] = out[u];
                 }
             }
-            record::GATHER if GatherWord::from_bits(e[1]).contains(GatherFlags::A_RESIDENT) => {
-                let (slot, read) = read_of(&list[p..]);
-                slots[u].insert(slot, read);
+            record::GATHER => {
+                let g = record::Gather::of(&e).unwrap();
+                if g.word.contains(GatherFlags::A_RESIDENT) {
+                    let (slot, read) = read_of(&list[p..]);
+                    slots[u].insert(slot, read);
+                }
             }
             _ => {}
         }
@@ -432,9 +447,11 @@ fn a_sender_short_of_one_free_is_caught() {
         let (streamed, at) = product(tiles, s, Feed::Stream);
         let mut units = units(&own, &streamed);
         for e in units.iter_mut().flat_map(|u| &mut u.nc) {
-            if e[0] == op::WAIT_CREDIT && e[1] >= freed(0).address() {
-                e[2] = e[2].saturating_sub(1);
-            }
+            WaitCredit::edit(e, |w| {
+                if w.addr >= freed(0).address() {
+                    w.target = w.target.saturating_sub(1);
+                }
+            });
         }
         assert!(
             (0..40).any(|seed| run(&units, &at, seed).is_err()),

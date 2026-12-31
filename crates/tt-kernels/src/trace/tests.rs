@@ -342,11 +342,11 @@ fn region_reference(
 ) -> Vec<u8> {
     let mut stream = uc.stream.clone();
     for (i, &at) in uc.pair_calls.iter().enumerate() {
-        let entry = &mut stream[at];
-        entry[1] = channel;
-        entry[2] = (base + offsets[2 * i]) as u32;
-        entry[4] = channel;
-        entry[5] = (base + offsets[2 * i + 1]) as u32;
+        words::PairCall::edit(&mut stream[at], |call| {
+            (call.read_channel, call.write_channel) = (channel, channel);
+            call.read_offset = (base + offsets[2 * i]) as u32;
+            call.write_offset = (base + offsets[2 * i + 1]) as u32;
+        });
     }
     let words = chunked(&stream);
     let mut bytes = vec![0u8; len];

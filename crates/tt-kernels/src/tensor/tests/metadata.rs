@@ -1,6 +1,6 @@
 //! The transfer batches of constants.
 
-use tt_isa::dm::op;
+use tt_isa::dm::words;
 use tt_isa::dram::Dram;
 
 use crate::tensor::alloc::DramAlloc;
@@ -25,7 +25,8 @@ fn metadata_batches(bits: &[u32], dims: [usize; 2]) -> (Vec<TransferBatch>, usiz
     let words = batches
         .iter()
         .flat_map(|b| &b.read)
-        .filter(|e| e[0] == op::COPY_WORDS && e[3] == 1)
+        .filter_map(words::L1Copy::of)
+        .filter(|c| c.op == words::CopyOp::Words && c.count == 1)
         .count();
     (batches, words)
 }

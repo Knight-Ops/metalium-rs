@@ -112,28 +112,6 @@ pub const MCAST_RUN_ACKS: u32 = 1;
 /// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
 pub const MCAST_LEN_MAX: u32 = 16 * crate::noc::niu::MAX_REQUEST_BYTES;
 
-/// [`op::WRITE_L1_MCAST`]'s word 1 for the rectangle `start..=end`.
-pub const fn mcast_corners(start: (u8, u8), end: (u8, u8)) -> u32 {
-    words::Corners { start, end }.bits()
-}
-/// [`op::INDEX_PICK`]'s last word: a datum of `bytes` (2 or 4), `columns` index columns and
-/// `tiles` source tiles (each 1..=32).
-pub const fn index_pick_flags(bytes: u32, columns: u32, tiles: u32) -> u32 {
-    words::PickShape::new(bytes)
-        .with_columns(columns)
-        .with_tiles(tiles)
-        .bits()
-}
-/// Build an [`op::LOOP`] header word array.
-pub const fn loop_header(reps: u32, body: u32, deltas: u32, gen_step: u32) -> [u32; 8] {
-    words::Loop {
-        reps,
-        body,
-        deltas,
-        gen_step,
-    }
-    .encode()
-}
 /// [`op::WAIT`]'s word 1 for a wait that also drains the prefetch reads ([`TXN_PREFETCH`]).
 pub const WAIT_PREFETCH: u32 = 1;
 

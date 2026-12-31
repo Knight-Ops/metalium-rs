@@ -113,7 +113,8 @@ fn a_held_row_is_written_to_its_holders_and_read_from_them() {
     assert_eq!(out.len(), 2 * writes.len());
     assert!(out.iter().all(|e| e[0] == op::WRITE_L1));
     for (w, pair) in writes.iter().zip(out.chunks(2)) {
-        let (_, tile, byte) = index.locate(w[1], w[3]).unwrap();
+        let w = words::Move::of(w).unwrap();
+        let (_, tile, byte) = index.locate(w.channel, w.offset).unwrap();
         assert_eq!(tile, 0);
         for (e, v) in pair.iter().zip([2usize, 6]) {
             let (x, y) = a.coords[v];
@@ -123,7 +124,7 @@ fn a_held_row_is_written_to_its_holders_and_read_from_them() {
                     x: x as u32,
                     y: y as u32,
                     to: (at(v) + byte) as u32,
-                    from: w[4],
+                    from: w.l1,
                     len: 64
                 }
                 .encode()
@@ -197,7 +198,8 @@ fn each_group_s_row_is_held_by_its_own_readers() {
         let out = a.rewrite(&index, 0, 2 * row, &writes).unwrap();
         assert_eq!(out.len(), 2 * writes.len());
         for (w, pair) in writes.iter().zip(out.chunks(2)) {
-            let (_, tile, byte) = index.locate(w[1], w[3]).unwrap();
+            let w = words::Move::of(w).unwrap();
+            let (_, tile, byte) = index.locate(w.channel, w.offset).unwrap();
             assert_eq!(tile as usize, row);
             for (e, v) in pair.iter().zip(holders) {
                 let to = (a.address(0, v, tile).unwrap() + byte) as u32;
@@ -208,7 +210,7 @@ fn each_group_s_row_is_held_by_its_own_readers() {
                         x,
                         y: 2,
                         to,
-                        from: w[4],
+                        from: w.l1,
                         len: 64
                     }
                     .encode()
