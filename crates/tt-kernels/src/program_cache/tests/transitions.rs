@@ -181,7 +181,7 @@ fn a_fingerprint_is_the_contents_not_the_path() {
         "listed in another order"
     );
     assert_eq!(one.fingerprint(), two.fingerprint());
-    // The control: each thing placement reads, changed alone.
+    // The control: each thing placement reads, changed alone. Not by a call, which would count it.
     type Change = fn(&mut ProgramCache);
     let changes: [(&str, Change); 16] = [
         ("region", |c| c.region.end += 16),
@@ -214,7 +214,7 @@ fn a_fingerprint_is_the_contents_not_the_path() {
     for (what, change) in changes {
         let mut c = one.clone();
         change(&mut c);
-        assert_ne!(c.fingerprint(), one.fingerprint(), "{what}");
+        assert_ne!(c.fingerprint_anew(), one.fingerprint(), "{what}");
     }
     // And what it leaves out on purpose: the clock and last uses moved alike, a program
     // aging while it keeps its rank, the statistics.
@@ -227,7 +227,7 @@ fn a_fingerprint_is_the_contents_not_the_path() {
     oldest.last_use -= 1;
     c.stats.hits += 3;
     c.changes += 1;
-    assert_eq!(c.fingerprint(), one.fingerprint());
+    assert_eq!(c.fingerprint_anew(), one.fingerprint());
 }
 
 /// A trace's record holds where another trace's walk and its own first walk after it leave the
@@ -402,4 +402,90 @@ fn a_wrong_settled_record_differs_from_the_walk() {
     s.probe_wrong();
     c.replay_settled(&s);
     assert_eq!(by_walk.differs(&c), Some("the resident programs"));
+}
+
+/// A fingerprint taken once is given again only while the cache's contents are what they were, over
+/// every call that changes them. Without one of the counts it is kept by, this fails.
+#[test]
+fn a_fingerprint_taken_before_is_not_given_for_changed_contents() {
+    let mut x = 0x1234_5678_9ABC_DEF1u64;
+    let mut r = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 20) % n
+    };
+    const CALLS: usize = 20;
+    let mut changed = [0; CALLS];
+    for round in 0..100u32 {
+        let bytes = 16 * (32 + r(64));
+        let mut c = ProgramCache::new(region(bytes));
+        let traces =
+            [1, 2].map(|k| random_trace(&mut r, c.region().base, bytes, round % 7 * 64 + k * 1000));
+        let (mut settled, mut transition) = (None, None);
+        for step in 0..200 {
+            let taken = c.fingerprint();
+            let (call, t) = (r(CALLS as u64), &traces[r(2) as usize]);
+            let (at, words, h) = &t.0[r(t.0.len() as u64) as usize];
+            let resident = c.resident.get(r(8) as usize).map_or(0, |p| p.at);
+            let new = prog(50_000 + r(40) as u32, 4 * (1 + r(8) as usize));
+            match call {
+                0..=2 => drop(c.place(&new)),
+                3 => drop(c.place_hashed_evicting(&new[..].into(), hash(&new), true)),
+                4..=5 => drop(c.restore(words, *h, *at, r(2) == 0)),
+                6 => drop(c.restore_queued(words, *h, *at)),
+                7..=8 => c.unpin_all(),
+                9 => drop(c.hold(resident)),
+                10 => c.release(resident),
+                11 => c.protect(resident),
+                12 => c.unprotect_all(),
+                13 => c.set_reserving(!c.reserving),
+                14 => c.unreserve_all(),
+                15 => {
+                    let programs = c.programs();
+                    c.take_out();
+                    assert_eq!(c.fingerprint(), c.fingerprint_anew(), "taken out");
+                    for p in &programs {
+                        c.put_back(p).unwrap();
+                    }
+                }
+                16 => match r(4) {
+                    0 => c.clear(),
+                    1 => c.resize(region(bytes)),
+                    2 => c.clear_unheld(),
+                    _ => c.clear_unprotected(),
+                },
+                17 => {
+                    // Twice, so that the second leaves the programs the first did.
+                    c.unprotect_all();
+                    c.unreserve_all();
+                    c.unpin_all();
+                    walk(&mut c, &traces[0]);
+                    c.unpin_all();
+                    let (before, start) = (c.before(), c.start(0));
+                    walk(&mut c, &traces[0]);
+                    settled = c.settle(&before);
+                    transition = c.transition(&start);
+                    c.unpin_all();
+                }
+                18 => {
+                    if let Some(s) = settled.as_mut().filter(|s| c.is_settled(s)) {
+                        c.note_settled(s);
+                        c.replay_settled(s);
+                    }
+                }
+                _ => {
+                    if let Some(t) = &transition {
+                        if c.transition_from([t], 0).is_some() {
+                            c.transit(t, 0);
+                        }
+                    }
+                }
+            }
+            let anew = c.fingerprint_anew();
+            assert_eq!(c.fingerprint(), anew, "round {round}, step {step}: {call}");
+            changed[call as usize] += u32::from(anew != taken);
+        }
+    }
+    assert!(changed.iter().all(|&n| n > 0), "{changed:?}");
 }

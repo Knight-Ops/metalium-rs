@@ -11,12 +11,10 @@
 //! `min(limit, k)`, which needs no reading back.
 
 use std::sync::Arc;
-use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
-
-use tt_isa::dm::record;
+use tt_isa::l1::SLOT_DATA;
 
 use crate::code::Programs;
-use crate::job::{read_bytes, write_bytes};
+use crate::job::{read_bytes, read_run, slot, write_bytes, Entry};
 use crate::memo::KeptPrograms;
 use crate::sfpu::choose_ids::{self, kept, Node, MAX_K, SEGMENT};
 use crate::tensor::{DramAlloc, DramTensor, Elem, Pad, Result, Step, TensorError, Work};
@@ -38,6 +36,14 @@ impl Level<'_> {
         self.places.div_ceil(1024)
     }
 
+    /// The tiles from one row's to the next's: the ids' follow the keys'.
+    fn stride(&self) -> usize {
+        match self.limits {
+            Some(_) => self.tiles(),
+            None => 2 * self.tiles(),
+        }
+    }
+
     /// The jobs a row is.
     pub fn segments(&self) -> usize {
         self.places.div_ceil(SEGMENT)
@@ -52,42 +58,75 @@ impl Level<'_> {
     pub fn survivors(&self, k: usize) -> usize {
         self.segments() * kept(k)
     }
+
+    /// Refuses operands that are not a choice's of `k`.
+    fn check(&self, k: usize) -> Result<()> {
+        let Level {
+            dense,
+            places,
+            rows,
+            limits,
+        } = *self;
+        if rows == 0
+            || places == 0
+            || !(1..=MAX_K).contains(&k)
+            || dense.grid() != [rows * self.stride(), 1]
+            || limits.is_some_and(|l| [l.rows, l.cols] != [rows, 1])
+            || (limits.is_none() && places % 512 != 0)
+        {
+            return Err(TensorError::Shape(format!(
+                "the {k} best of {places} places in each of {rows} rows: dense rows [{}, {}], limits \
+                 {:?}; 1 to {MAX_K} of whole tiles, a limit a row",
+                dense.rows,
+                dense.cols,
+                limits.map(|l| [l.rows, l.cols]),
+            )));
+        }
+        match limits {
+            Some(limits) => {
+                dense.expect("a choice's scores", Elem::F32)?;
+                limits.expect("a choice's limits", Elem::I32)
+            }
+            None => dense.expect("a choice's survivors", Elem::I32),
+        }
+    }
+
+    /// Segment `s` of row `r`, of `places` places, read: the scores behind the row's limit, or the keys
+    /// and their ids.
+    fn read(&self, layout: &choose_ids::Layout, [r, s]: [usize; 2], places: usize) -> Vec<Entry> {
+        let first = s * SEGMENT;
+        let tile = r * self.stride() + first / 1024;
+        let run = |tile: usize, at: u32| {
+            let tiles = tile..tile + places.div_ceil(1024);
+            read_run(&self.dense.tensor_ref(), tiles, 1, at)
+        };
+        let Some(limits) = self.limits else {
+            let ids = run(tile + self.tiles(), layout.ids_at);
+            return [run(tile, layout.in_at), ids].concat();
+        };
+        // The face row that holds row `r`'s limit, to the slot's first.
+        let q = r % 32;
+        let row = SLOT_DATA + (q / 16 * 2048 + q % 16 * 64) as u32;
+        let to = layout.limit_at + SLOT_DATA;
+        let mut entries = vec![
+            layout.base_entry(first),
+            read_bytes(limits.tile(r / 32, 0), row..row + 64, r, to),
+        ];
+        entries.extend(run(tile, layout.in_at));
+        entries
+    }
 }
 
 /// One level: a job a segment, each row's `k` best of every segment, or at the last level
 /// ([`Level::is_last`]) the ids, `fill` past them.
 pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Result<Work> {
+    from.check(k)?;
     let Level {
         dense,
         places,
         rows,
         limits,
     } = from;
-    let n = from.tiles();
-    // The tiles from one row's to the next's: the ids' follow the keys'.
-    let stride = if limits.is_some() { n } else { 2 * n };
-    if rows == 0
-        || places == 0
-        || !(1..=MAX_K).contains(&k)
-        || dense.grid() != [rows * stride, 1]
-        || limits.is_some_and(|l| [l.rows, l.cols] != [rows, 1])
-        || (limits.is_none() && places % 512 != 0)
-    {
-        return Err(TensorError::Shape(format!(
-            "the {k} best of {places} places in each of {rows} rows: dense rows [{}, {}], limits \
-             {:?}; 1 to {MAX_K} of whole tiles, a limit a row",
-            dense.rows,
-            dense.cols,
-            limits.map(|l| [l.rows, l.cols]),
-        )));
-    }
-    match limits {
-        Some(limits) => {
-            dense.expect("a choice's scores", Elem::F32)?;
-            limits.expect("a choice's limits", Elem::I32)?;
-        }
-        None => dense.expect("a choice's survivors", Elem::I32)?,
-    }
     let last = from.is_last();
     // A program for each shape of segment: the whole ones', and the last's where it is shorter.
     let node = |s: usize| Node {
@@ -96,103 +135,30 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
         scores: limits.is_some(),
         last,
     };
-    let program = |node: Node| -> Result<_> {
-        static KEPT: KeptPrograms<Node, Arc<(choose_ids::Layout, Programs)>> =
-            KeptPrograms::new("wide top-k programs");
-        let kept = KEPT.get_or_try_build(node, (), |keep, &node, ()| {
-            let layout = choose_ids::plan_layout_in(node, crate::l1::arena())
-                .map_err(|e| TensorError::Shape(e.to_string()))?;
-            let programs = keep.programs(choose_ids::roles(&layout, node));
-            Ok::<_, TensorError>(Arc::new((layout, programs)))
-        })?;
-        Ok((node, kept))
+    let end = from.segments() - 1;
+    let whole = kernel(node(0))?;
+    let tail = match node(end) == node(0) {
+        true => whole.clone(),
+        false => kernel(node(end))?,
     };
-    let mut programs = vec![program(node(0))?];
-    let tail = node(from.segments() - 1);
-    if tail != programs[0].0 {
-        programs.push(program(tail)?);
-    }
     let next = from.survivors(k).div_ceil(1024);
     let out = match last {
         true => DramTensor::alloc_elem(alloc, rows, k, Elem::I32)?,
         false => DramTensor::alloc_elem(alloc, 32 * rows * 2 * next, 32, Elem::I32)?,
     };
     out.set_pad(Pad::Undefined);
-    let table = dense.tensor_ref().encode();
     let mut jobs = Vec::with_capacity(rows * from.segments());
-    for (r, s) in (0..rows).flat_map(|r| (0..from.segments()).map(move |s| (r, s))) {
-        let shape = node(s);
-        let (node, made) = programs.iter().find(|p| p.0 == shape).unwrap();
-        let (layout, programs) = &**made;
-        let first = s * SEGMENT;
-        let tiles = node.places.div_ceil(1024);
-        let run = |tile: usize, at: u32| {
-            [
-                record::ReadRun {
-                    first: tile as u32,
-                    count: tiles as u32,
-                    at,
-                    flags: record::ReadRunFlags::empty(),
-                    ct: 1,
-                    rt: 0,
-                }
-                .encode(),
-                table[0],
-                table[1],
-            ]
-        };
-        let mut gather = Vec::new();
-        if let Some(limits) = limits {
-            gather.push(layout.base_entry(first));
-            // The face row that holds row `r`'s limit, to the slot's first.
-            let (from, q) = (limits.tile(r / 32, 0), r % 32);
-            let row = SLOT_DATA + (q / 16 * 2048 + q % 16 * 64) as u32;
-            gather.push(read_bytes(
-                from,
-                row..row + 64,
-                r,
-                layout.limit_at + SLOT_DATA,
-            ));
-        }
-        let tile = r * stride + first / 1024;
-        gather.extend(run(tile, layout.in_at));
-        if limits.is_none() {
-            gather.extend(run(tile + n, layout.ids_at));
-        }
-        let mut scatter = vec![layout.compact_entry(*node, first, fill)];
-        let mut write = |to: tt_isa::dram::DramRange, at: u32, from: u32, bytes: u32| {
-            let at = SLOT_DATA + at;
-            scatter.push(write_bytes(from, to, at..at + bytes, 0));
-        };
-        if last {
-            // Sixteen ids a face row, each into row `r`.
-            let q = (r % 32) as u32;
-            for run in 0..k.div_ceil(16) {
-                let face = 2 * (q / 16) + run as u32 % 2;
-                write(
-                    out.tile(r / 32, run / 2),
-                    face * 1024 + q % 16 * 64,
-                    layout.flags_at + tt_isa::compact::run_at(run as u32),
-                    64,
-                );
-            }
-        } else {
-            for (half, (part, from)) in (0..kept(k) / 512)
-                .flat_map(|h| [(h, (0, layout.keys_at)), (h, (next, layout.flags_at))])
-            {
-                let to = s * kept(k) / 512 + half;
-                write(
-                    out.tile(r * 2 * next + part + to / 2, 0),
-                    to as u32 % 2 * 2048,
-                    from + half as u32 / 2 * SLOT_BYTES + SLOT_DATA + half as u32 % 2 * 2048,
-                    2048,
-                );
-            }
+    for (r, s) in (0..rows).flat_map(|r| (0..=end).map(move |s| (r, s))) {
+        let (layout, programs) = &**if s == end { &tail } else { &whole };
+        let mut scatter = vec![layout.compact_entry(node(s), s * SEGMENT, fill)];
+        match last {
+            true => write_ids(&mut scatter, layout, &out, [r, k]),
+            false => write_survivors(&mut scatter, layout, &out, [r, s, k], next),
         }
         jobs.push(vec![
             Step::List {
                 what: "wide top-k gather",
-                entries: gather,
+                entries: from.read(layout, [r, s], node(s).places),
             },
             Step::kernel(programs.clone(), layout.init.clone(), None),
             Step::List {
@@ -203,4 +169,58 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
     }
     let desc = crate::graph::OpDesc::new("wide top-k", [dense].into_iter().chain(limits), [&out]);
     Ok(Work { out, jobs, desc })
+}
+
+/// A segment's layout and programs.
+fn kernel(node: Node) -> Result<Arc<(choose_ids::Layout, Programs)>> {
+    static KEPT: KeptPrograms<Node, Arc<(choose_ids::Layout, Programs)>> =
+        KeptPrograms::new("wide top-k programs");
+    KEPT.get_or_try_build(node, (), |keep, &node, ()| {
+        let layout = choose_ids::plan_layout_in(node, crate::l1::arena())
+            .map_err(|e| TensorError::Shape(e.to_string()))?;
+        let programs = keep.programs(choose_ids::roles(&layout, node));
+        Ok(Arc::new((layout, programs)))
+    })
+}
+
+/// Row `r`'s `k` ids written to its row of `out`, sixteen a face row.
+fn write_ids(
+    list: &mut Vec<Entry>,
+    layout: &choose_ids::Layout,
+    out: &DramTensor,
+    [r, k]: [usize; 2],
+) {
+    let q = (r % 32) as u32;
+    for run in 0..k.div_ceil(16) {
+        let face = 2 * (q / 16) + run as u32 % 2;
+        let row = SLOT_DATA + face * 1024 + q % 16 * 64;
+        let from = layout.flags_at + tt_isa::compact::run_at(run as u32);
+        list.push(write_bytes(
+            from,
+            out.tile(r / 32, run / 2),
+            row..row + 64,
+            0,
+        ));
+    }
+}
+
+/// The survivors of segment `s` of row `r` written to their half tiles of `out`, where a row is `next`
+/// tiles of keys and as many of ids.
+fn write_survivors(
+    list: &mut Vec<Entry>,
+    layout: &choose_ids::Layout,
+    out: &DramTensor,
+    [r, s, k]: [usize; 3],
+    next: usize,
+) {
+    let half = |n: usize| SLOT_DATA + n as u32 % 2 * 2048;
+    let halves = kept(k) / 512;
+    for h in 0..halves {
+        let to = s * halves + h;
+        for (part, from) in [(0, layout.keys_at), (next, layout.flags_at)] {
+            let tile = out.tile(r * 2 * next + part + to / 2, 0);
+            let from = slot(from, h / 2) + half(h);
+            list.push(write_bytes(from, tile, half(to)..half(to) + 2048, 0));
+        }
+    }
 }

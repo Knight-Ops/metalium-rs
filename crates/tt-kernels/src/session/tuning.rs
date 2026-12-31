@@ -1,5 +1,15 @@
 //! What a session is opened and tuned with: how ops spread over the units, where a prefetch waits, the thresholds
 //! measured on the card, and the environment settings read at open.
+//!
+//! What two sessions of a process may set apart is a field of the session's settings. A few switches are the
+//! process's instead, each a `static` beside the code it changes, set by a free `set_*`: how a product's or a
+//! row's programs are built (`matmul::{set_pair_order, set_dst_subblocks, set_block_loops, set_trim_rows}`), how
+//! an op's jobs are dealt (`tensor::{set_col_once, set_pipeline_share_percent, set_channel_runs}`), and which
+//! form an op takes (`tensor::{set_row_twins, set_column_blocks, set_gather_pad_zero}`,
+//! [`set_row_stat_apply`]). A field would not hold them: programs are built once a process, by builders that
+//! have no session, and `burn-tt` routes by some of them on threads that have none. Only gates move one, to
+//! compare the two forms; what a builder takes from them is in its programs' key (`memo::KeptPrograms`), so that
+//! moving one never finds the other form's programs.
 
 /// How many of a session's units an op runs on ([`Session::set_spread`]).
 ///
@@ -134,7 +144,6 @@ pub fn row_stat_apply_fits(rows: usize, cols: usize) -> bool {
     (1..=32).contains(&rows) && (2..=32 * ROW_STAT_APPLY_TILES).contains(&cols)
 }
 
-/// [`row_stat_apply`]: 0 unread, 1 on, 2 off.
 static ROW_STAT_APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether a small multi-row statistic and its apply run as one op

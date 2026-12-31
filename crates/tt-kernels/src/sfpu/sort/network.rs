@@ -177,26 +177,27 @@ fn exchange(p: &mut Program, spec: &Spec, w: &Wires, ascending: bool, tie_break:
     }
 }
 
+/// The wire pairs `(a, b, ascending)` of the merges into sorted runs of `size` over `wires` wires, in
+/// program order.
+fn merges(wires: usize, size: usize) -> impl Iterator<Item = (usize, usize, bool)> {
+    let distances = std::iter::successors(Some(size / 2), |j| Some(j / 2)).take_while(|&j| j > 0);
+    distances.flat_map(move |j| {
+        (0..wires).filter_map(move |a| (a ^ j > a).then_some((a, a ^ j, a & size == 0)))
+    })
+}
+
 /// The wire pairs of the bitonic network over `wires` wires in program order:
 /// `(a, b, ascending)` -- the whole network.
 pub fn network(wires: usize) -> Vec<(usize, usize, bool)> {
     assert!(wires.is_power_of_two());
-    let mut out = Vec::new();
-    let mut k = 2;
-    while k <= wires {
-        let mut j = k / 2;
-        while j >= 1 {
-            for a in 0..wires {
-                let b = a ^ j;
-                if b > a {
-                    out.push((a, b, a & k == 0));
-                }
-            }
-            j /= 2;
-        }
-        k *= 2;
-    }
-    out
+    (merge_sizes(wires))
+        .flat_map(|size| merges(wires, size))
+        .collect()
+}
+
+/// 2, 4, up to `wires`.
+fn merge_sizes(wires: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(2), |k| Some(2 * k)).take_while(move |&k| k <= wires)
 }
 
 /// A deliberate defect for a gate's negative control: the sort must be
@@ -222,6 +223,39 @@ pub fn program(spec: Spec, kernel: Kernel) -> Result<Vec<Instruction>, SortError
     )
 }
 
+/// The keys of a `Local` pass's tile made ready to exchange: I32's in the order the SFPU compares,
+/// the padding past the data the sentinel, and the indices made.
+fn prepare_tile(p: &mut Program, spec: &Spec, tile: usize) {
+    let base = tile * SLOTS;
+    let valid = spec.n.saturating_sub(base).min(SLOTS);
+    if spec.elem == Elem::I32 {
+        swap_int_order(p, valid);
+    }
+    if valid < SLOTS {
+        p.loadi_bits(KA, spec.sentinel());
+        for s in valid..SLOTS {
+            p.store(KA, Format::Int32, row(0, s));
+        }
+    }
+    if spec.indices {
+        for s in 0..SLOTS {
+            p.loadi_bits(IA, (base + s) as u32);
+            p.store(IA, Format::Int32, row(1, s));
+        }
+    }
+}
+
+/// The keys of the first `slots` slots of tile 0 from two's complement to the sign and magnitude the
+/// SFPU compares, or back: the same exchange of the negative ones' lower bits.
+fn swap_int_order(p: &mut Program, slots: usize) {
+    p.loadi_bits(MASK, 0x7fff_ffff);
+    for r in (0..slots).map(|s| row(0, s)) {
+        p.load(KA, Format::Int32, r);
+        p.if_(Cond::Lt0(KA), |p| p.xor(MASK, KA));
+        p.store(KA, Format::Int32, r);
+    }
+}
+
 pub(super) fn build(
     spec: Spec,
     kernel: Kernel,
@@ -229,128 +263,57 @@ pub(super) fn build(
 ) -> Result<Vec<Instruction>, SortError> {
     spec.check()?;
     let mut p = Program::new();
-    let convert = spec.elem == Elem::I32;
-    let (keys, indexed) = match kernel {
-        Kernel::Cross { .. } => (2, spec.indices),
-        _ => (1, spec.indices),
-    };
-    // Index tiles follow the key tiles.
-    let key = |tile: usize, s: usize| row(tile, s);
-    let index = |tile: usize, s: usize| row(keys + tile, s);
-    let to_hardware_order = |p: &mut Program, rows: &mut dyn Iterator<Item = u32>| {
-        for r in rows {
-            p.load(KA, Format::Int32, r);
-            p.if_(Cond::Lt0(KA), |p| p.xor(MASK, KA));
-            p.store(KA, Format::Int32, r);
-        }
-    };
     #[cfg(not(test))]
     let tie_break = true;
     #[cfg(test)]
     let tie_break = mutation != Some(Mutation::NoTieBreak);
-    let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
-    match kernel {
-        Kernel::Local { tile, last } => {
-            let base = tile * SLOTS;
-            let valid = spec.n.saturating_sub(base).min(SLOTS);
-            if convert {
-                p.loadi_bits(MASK, 0x7fff_ffff);
-                to_hardware_order(&mut p, &mut (0..valid).map(|s| key(0, s)));
-            }
-            if valid < SLOTS {
-                p.loadi_bits(KA, spec.sentinel());
-                for s in valid..SLOTS {
-                    p.store(KA, Format::Int32, key(0, s));
-                }
-            }
-            if indexed {
-                for s in 0..SLOTS {
-                    p.loadi_bits(IA, (base + s) as u32);
-                    p.store(IA, Format::Int32, index(0, s));
-                }
-            }
-            // The merges up to size 32; in a longer network the last of them
-            // runs backwards on odd tiles, so the next level finds a bitonic
-            // sequence.
+    if let Kernel::Local { tile, .. } = kernel {
+        prepare_tile(&mut p, &spec, tile);
+    }
+    let pairs: Vec<(usize, usize, bool)> = match kernel {
+        // The merges up to size 32; in a longer network the last of them runs backwards on odd
+        // tiles, so the next level finds a bitonic sequence.
+        Kernel::Local { tile, .. } => {
             let flip = spec.tiles() > 1 && tile % 2 == 1;
-            let mut k = 2;
-            while k <= SLOTS {
-                let mut j = k / 2;
-                while j >= 1 {
-                    for a in 0..SLOTS {
-                        let b = a ^ j;
-                        if b > a {
-                            pairs.push((a, b, (a & k == 0) != (flip && k == SLOTS)));
-                        }
-                    }
-                    j /= 2;
-                }
-                k *= 2;
-            }
-            #[cfg(test)]
-            if let Some(Mutation::DropExchange(i)) = mutation {
-                if i < pairs.len() {
-                    pairs.remove(i);
-                }
-            }
-            for &(a, b, ascending) in &pairs {
-                let w = Wires {
-                    ka: key(0, a),
-                    kb: key(0, b),
-                    ia: index(0, a),
-                    ib: index(0, b),
-                };
-                exchange(&mut p, &spec, &w, ascending, tie_break);
-            }
-            if convert && last {
-                p.loadi_bits(MASK, 0x7fff_ffff);
-                to_hardware_order(&mut p, &mut (0..SLOTS).map(|s| key(0, s)));
+            (merge_sizes(SLOTS))
+                .flat_map(|size| {
+                    let turned = flip && size == SLOTS;
+                    merges(SLOTS, size).map(move |(a, b, up)| (a, b, up != turned))
+                })
+                .collect()
+        }
+        Kernel::Cross { ascending } => (0..SLOTS).map(|s| (s, s, ascending)).collect(),
+        Kernel::Merge { ascending, .. } => merges(SLOTS, SLOTS)
+            .map(|(a, b, _)| (a, b, ascending))
+            .collect(),
+    };
+    #[cfg(test)]
+    let pairs = {
+        let mut pairs = pairs;
+        if let Some(Mutation::DropExchange(i)) = mutation {
+            if i < pairs.len() {
+                pairs.remove(i);
             }
         }
-        Kernel::Cross { ascending } => {
-            let slots = 0..SLOTS;
-            #[cfg(test)]
-            let slots = slots.filter(|&s| mutation != Some(Mutation::DropExchange(s)));
-            for s in slots {
-                let w = Wires {
-                    ka: key(0, s),
-                    kb: key(1, s),
-                    ia: index(0, s),
-                    ib: index(1, s),
-                };
-                exchange(&mut p, &spec, &w, ascending, tie_break);
-            }
-        }
-        Kernel::Merge { ascending, last } => {
-            let mut j = SLOTS / 2;
-            while j >= 1 {
-                for a in 0..SLOTS {
-                    let b = a ^ j;
-                    if b > a {
-                        pairs.push((a, b, ascending));
-                    }
-                }
-                j /= 2;
-            }
-            #[cfg(test)]
-            if let Some(Mutation::DropExchange(i)) = mutation {
-                if i < pairs.len() {
-                    pairs.remove(i);
-                }
-            }
-            for &(a, b, asc) in &pairs {
-                let w = Wires {
-                    ka: key(0, a),
-                    kb: key(0, b),
-                    ia: index(0, a),
-                    ib: index(0, b),
-                };
-                exchange(&mut p, &spec, &w, asc, tie_break);
-            }
-            if convert && last {
-                p.loadi_bits(MASK, 0x7fff_ffff);
-                to_hardware_order(&mut p, &mut (0..SLOTS).map(|s| key(0, s)));
-            }
+        pairs
+    };
+    // The tile of a pair's second wire, and the key tiles, which the index tiles follow.
+    let (other, keys) = match kernel {
+        Kernel::Cross { .. } => (1, 2),
+        Kernel::Local { .. } | Kernel::Merge { .. } => (0, 1),
+    };
+    for (a, b, ascending) in pairs {
+        let w = Wires {
+            ka: row(0, a),
+            kb: row(other, b),
+            ia: row(keys, a),
+            ib: row(keys + other, b),
+        };
+        exchange(&mut p, &spec, &w, ascending, tie_break);
+    }
+    if let Kernel::Local { last: true, .. } | Kernel::Merge { last: true, .. } = kernel {
+        if spec.elem == Elem::I32 {
+            swap_int_order(&mut p, SLOTS);
         }
     }
     let ins = p.finish();

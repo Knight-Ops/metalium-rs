@@ -47,12 +47,16 @@ pub(crate) struct CapturePlan {
     pub arena_end: u64,
     /// Which op of its plan comes next, while it applies one.
     pub place: Option<Place>,
+    /// Whether its products are to say how they were planned ([`crate::tensor::ProductPlan`]): it
+    /// counts its ops, in the profile mode or for a plan.
+    pub counts_products: bool,
 }
 
 impl CapturePlan {
     pub const NONE: CapturePlan = CapturePlan {
         arena_end: DATA.end,
         place: None,
+        counts_products: false,
     };
 }
 
@@ -123,6 +127,11 @@ pub(crate) fn decision_for(layout: u64) -> Result<Option<Decision>, StaleDecisio
         p.tile += 1;
         p.decisions.get(at, layout).map(Option::<&_>::cloned)
     })
+}
+
+/// Whether the open capture's products are to say how they were planned.
+pub(crate) fn counts_products() -> bool {
+    HERE.with_borrow(|c| c.capture.counts_products)
 }
 
 /// A session's claim of the thread its layouts are planned on: one thread's at a time, the last that
@@ -305,12 +314,13 @@ mod tests {
         CapturePlan {
             arena_end: BASE,
             place: Some(Place::at_op(mark(&[(0, 0)]), 0)),
+            counts_products: true,
         }
     }
 
     /// Whether the thread has nothing of any capture or builder.
     fn whole() -> bool {
-        arena_end() == DATA.end && decision_for(7) == Ok(None)
+        arena_end() == DATA.end && decision_for(7) == Ok(None) && !counts_products()
     }
 
     /// A planned capture's decisions reach the tile op they name, counted by op and by tile op
@@ -381,10 +391,12 @@ mod tests {
             assert!(!session.take(), "the thread is still its own");
             session.install(CapturePlan::NONE);
             assert_eq!(arena_end(), BASE - 0x1000);
+            assert!(!counts_products(), "the paused one's");
             noted(|n| n.top = 9);
             session.install(CapturePlan::NONE);
         }
         drop(paused);
+        assert!(counts_products());
         assert_eq!(noted(std::mem::take).top, 5);
         assert_eq!(arena_end(), BASE - 0x1000);
         assert_eq!(decision_for(7), Ok(Some(Decision::Mark)));

@@ -7,7 +7,6 @@ use tt_isa::dm::words;
 use tt_device::Transport;
 
 use super::linking::LinkedGroups;
-use super::program_bytes::op_programs_take;
 use super::segments::{lead_with, streaming_segments, Segment};
 use super::submit::shape_of;
 use super::{linked_groups, HostStage, QueuedList, Session};
@@ -122,7 +121,7 @@ impl<T: Transport> Session<T> {
                 c.failed.get_or_insert_with(|| format!("{what}: {e}"));
             }
             let planned = crate::l1::take_planned();
-            let (cost, mut programs) = op_programs_take();
+            let (cost, mut programs) = c.programs.take_op();
             if self.profiling.mode.is_none() {
                 programs = Vec::new();
             }

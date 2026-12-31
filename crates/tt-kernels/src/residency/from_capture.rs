@@ -7,9 +7,9 @@ use tt_isa::dm::{op, record, words};
 use crate::job::records;
 use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
 use crate::tensor::Slots;
-use crate::trace::{Capture, UnitCapture};
+use crate::trace::{CallIndex, Capture, OpRecord, UnitCapture};
 
-use super::index::TimedIndex;
+use super::index::{Extent, Index, TimedIndex};
 use super::repeats::signatures_with_calls;
 use super::{Graph, Kinds, Op, Tensor, Use};
 
@@ -187,6 +187,74 @@ pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, Kind
     unread
 }
 
+/// [`walk`] over unit stream `uc`'s entries `range`, and over the sections of the packets called among
+/// them; `calls` indexes the stream's calls.
+pub(super) fn walk_stream(
+    uc: &UnitCapture,
+    calls: &CallIndex,
+    range: std::ops::Range<usize>,
+    f: &mut impl FnMut([u32; 8], bool, Kinds),
+) -> u64 {
+    let stream = &uc.stream[range.clone()];
+    let mut unread = 0;
+    let mut i = 0;
+    while i < stream.len() {
+        let head = stream[i][0];
+        if head == op::PAIR_CALL {
+            if let Some(p) = calls.get(range.start + i) {
+                for section in uc.pending_sections.iter().skip(2 * p).take(2) {
+                    unread += walk(section, f);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let n = record::len(head);
+        if n > 1 {
+            unread += walk(&stream[i..(i + n).min(stream.len())], f);
+            i += n;
+        } else {
+            if let Some(op) = words::MoveOp::of(head) {
+                f(stream[i], op.plain(), Kinds::of(None, stream[i]));
+            }
+            i += 1;
+        }
+    }
+    unread
+}
+
+/// The tensors `rec` declares in GDDR (`OpDesc`), a tensor once for each range that names it.
+pub(super) fn declared_tensors<'a>(
+    rec: &'a OpRecord,
+    index: &'a Index,
+    cache: &'a mut [Option<(u64, Extent)>; 16],
+) -> impl Iterator<Item = usize> + 'a {
+    let declared = rec.desc.reads.iter().chain(&rec.desc.writes);
+    let ranges = declared.flat_map(|d| &d.gddr);
+    ranges.filter_map(|&(channel, base, _)| {
+        let at = u32::try_from(base).ok()?;
+        Some(index.find_cached(channel.into(), at, cache)?.0)
+    })
+}
+
+/// By unit, the lists read ahead that lie outside their op's entries, each with its op, sorted by
+/// their start: an op finds the holes in its own entries without a scan of every list moved.
+fn moved_out(c: &Capture) -> Vec<Vec<(usize, std::ops::Range<usize>)>> {
+    let mut by_unit = vec![Vec::new(); c.units.len()];
+    for (k, op) in c.ops.iter().enumerate() {
+        for (u, r) in &op.ahead {
+            let own = &op.entries[*u];
+            if !(own.start <= r.start && r.end <= own.end) {
+                by_unit[*u].push((k, r.clone()));
+            }
+        }
+    }
+    for list in &mut by_unit {
+        list.sort_by_key(|(_, r): &(usize, std::ops::Range<usize>)| r.start);
+    }
+    by_unit
+}
+
 /// Non-decreasing allocation prefix length at each op (matching sequential `Index::extend`).
 pub(super) fn op_alloc_prefixes(c: &Capture, allocs_len: usize) -> Vec<usize> {
     let mut prefix = 0usize;
@@ -241,25 +309,9 @@ impl Graph {
         by_owner: bool,
         threads: usize,
     ) -> Graph {
-        // Lists read ahead that lie outside their op's entries, pre-indexed by unit and sorted by
-        // `r.start` so each op finds holes in O(log M_u + holes) instead of scanning all moved.
-        let moved_by_unit: Vec<Vec<(usize, std::ops::Range<usize>)>> = if by_owner {
-            let mut per_unit: Vec<Vec<(usize, std::ops::Range<usize>)>> =
-                vec![Vec::new(); c.units.len()];
-            for (k, op) in c.ops.iter().enumerate() {
-                for (u, r) in &op.ahead {
-                    let own = &op.entries[*u];
-                    if !(own.start <= r.start && r.end <= own.end) {
-                        per_unit[*u].push((k, r.clone()));
-                    }
-                }
-            }
-            for list in &mut per_unit {
-                list.sort_by_key(|(_, r)| r.start);
-            }
-            per_unit
-        } else {
-            Vec::new()
+        let moved_by_unit = match by_owner {
+            true => moved_out(c),
+            false => Vec::new(),
         };
         let internal_serials = freed_inside(c);
         let mut tensors: Vec<Tensor> = allocs
@@ -313,31 +365,7 @@ impl Graph {
                         }
                     };
                     let mut scan_range = |range: std::ops::Range<usize>| {
-                        let stream = &uc.stream[range.clone()];
-                        let mut i = 0;
-                        while i < stream.len() {
-                            let head = stream[i][0];
-                            if head == op::PAIR_CALL {
-                                if let Some(p) = calls[u].get(range.start + i) {
-                                    for section in uc.pending_sections.iter().skip(2 * p).take(2) {
-                                        op_unattributed += walk(section, &mut access);
-                                    }
-                                }
-                                i += 1;
-                                continue;
-                            }
-                            let n = record::len(head);
-                            if n > 1 {
-                                op_unattributed +=
-                                    walk(&stream[i..(i + n).min(stream.len())], &mut access);
-                                i += n;
-                            } else {
-                                if let Some(op) = words::MoveOp::of(head) {
-                                    access(stream[i], op.plain(), Kinds::of(None, stream[i]));
-                                }
-                                i += 1;
-                            }
-                        }
+                        op_unattributed += walk_stream(uc, &calls[u], range, &mut access);
                     };
                     if by_owner {
                         let list = &moved_by_unit[u];
@@ -368,16 +396,7 @@ impl Graph {
                 // above: each stays there, never resident and never dropped.
                 let mut agent_tensors = Vec::new();
                 if rec.desc.agent.is_some() {
-                    for d in rec.desc.reads.iter().chain(&rec.desc.writes) {
-                        for &(channel, base, _) in &d.gddr {
-                            let at = u32::try_from(base).ok();
-                            if let Some((t, _)) =
-                                at.and_then(|o| index.find_cached(channel.into(), o, &mut cache))
-                            {
-                                agent_tensors.push(t);
-                            }
-                        }
-                    }
+                    agent_tensors.extend(declared_tensors(rec, &index, &mut cache));
                 }
                 out.push((uses, order, external, op_unattributed, agent_tensors));
             }

@@ -9,12 +9,13 @@ use super::prelude::math_prelude;
 use super::probes::{skip_reload, with_throttle_override};
 use super::reload::ReloadSemaphores;
 use super::retarget::{gpr_step, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR, B_STRIDE_GPR};
+use super::src_route::SrcFormats;
 use super::subblocked::{
     block_stream_kernel_subblocked, dst_mutation, DstMutation, SUBBLOCKED_BUILT,
 };
-use super::{MatmulSemaphores, OutputTile, TILE_DST_ROWS};
-use crate::code::Programs;
-use crate::datapath::{config_program, src_thread_config};
+use super::{MatmulSemaphores, Out, OutputTile, TILE_DST_ROWS};
+use crate::code::{Code, Loop, Programs};
+use crate::datapath::{config_program, src_thread_config, tile_base_units as units};
 use crate::emit;
 use crate::job::slot;
 use crate::loops::Item;
@@ -22,6 +23,7 @@ use crate::memo::KeptPrograms;
 use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::thcon;
 use tt_isa::constant;
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::Instruction;
 use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
@@ -284,42 +286,47 @@ pub(super) const B_SLOT_GPR: Gpr = Gpr::R43;
 pub(crate) fn block_stream_kernel_looped(
     layout: &BlockStreamLayout,
     c: usize,
-    [rows, count, cols]: [usize; 3],
+    tiles: [usize; 3],
     how: Arithmetic,
     form: KernelForm,
 ) -> Option<crate::code::LoopedRoles> {
-    use crate::code::Loop;
-    use crate::datapath::{pack_dest_units, tile_base_units as units};
-    use tt_isa::dm::TILE_SLOT;
-    let Arithmetic { route, fidelity } = how;
-    let KernelForm {
-        b_transposed,
-        live,
-        out,
-    } = form;
     // A stacked `A`'s tiles are not one step apart.
     if layout.a_stacked.is_some() {
         return None;
     }
+    let Arithmetic { route, fidelity } = how;
+    let fmts = route.src_formats();
+    let at = (layout.a_at[c % 2], layout.b_at[c % 2]);
+    let pair = pair_code(at, fmts, fidelity, form.b_transposed, form.live);
+    crate::code::looped([
+        looped_unpack(layout, c, tiles, fmts, &pair),
+        looped_math(layout, c, tiles, &pair, form),
+        looped_pack(layout, c, tiles, form.out),
+    ])
+    .ok()
+}
+
+fn lowered(items: Vec<Item>) -> Vec<Instruction> {
+    crate::loops::lower_with(&items, false).words
+}
+
+/// [`block_stream_kernel_looped`]'s unpack role: an output a column inside a row.
+fn looped_unpack(
+    layout: &BlockStreamLayout,
+    c: usize,
+    [rows, count, cols]: [usize; 3],
+    fmts: SrcFormats,
+    pair: &PairCode,
+) -> Code {
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(emit::set_gpr(gpr, v));
     let h = c % 2;
     let continuing = c > 0;
     let (a_at, b_at) = (layout.a_at[h], layout.b_at[h]);
-    let fmts = route.src_formats();
     let slot = units(TILE_SLOT);
-    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(emit::set_gpr(gpr, v));
-    let lowered = |items: Vec<Item>| crate::loops::lower_with(&items, false).words;
-    let PairCode {
-        prelude,
-        words,
-        ub,
-        pair_math,
-        math_mods,
-        adc,
-    } = pair_code((a_at, b_at), fmts, fidelity, b_transposed, live);
 
-    // Unpack: the strides `gpr_step` adds, and each stepped GPR a step before its first use (the
-    // blocks add first).
-    let mut unpack = prelude;
+    // The strides `gpr_step` adds, and each stepped GPR a step before its first use (the blocks add
+    // first).
+    let mut unpack = pair.prelude.clone();
     set(&mut unpack, A_STRIDE_GPR, units(layout.slots.a));
     // `B`'s step to the next `K` tile and to the next column ([`BlockStreamLayout::b_index`]).
     let (b_kstep, b_slot) = match layout.b_by_column {
@@ -338,33 +345,12 @@ pub(crate) fn block_stream_kernel_looped(
     if continuing {
         set(&mut unpack, PRIOR_GPR, units(prior0) - slot);
     }
-    let row_block = unpack.len() as u32;
+    let row_block = unpack.len();
     set(&mut unpack, B_COL_GPR, fmts.b_base(b_at) - b_slot);
     unpack.push(emit::add_gprs(A_ROW_GPR, A_ROW_STEP_GPR, A_ROW_GPR));
-    let col_block = unpack.len() as u32;
-    if continuing && skip_reload() {
-        unpack.extend(sync::take(layout.reload.cleared, Before::UNPACKER));
-        unpack.extend(sync::post_after(Unit::Unpacker0, layout.reload.loaded));
-    } else if continuing {
-        unpack.extend(sync::take(layout.reload.cleared, Before::UNPACKER));
-        unpack.extend(crate::datapath::thread_config());
-        unpack.extend(crate::datapath::clear_unpacker0_adcs());
-        let mut prior_words = ConfigWords::new();
-        // Any prior: the base is the GPR's, written below.
-        crate::datapath::tile_unpack_config(&mut prior_words, prior0);
-        unpack.extend(config_program(&prior_words));
-        unpack.extend(crate::datapath::unpack_datums_to_dst_gpr(
-            PRIOR_GPR,
-            Some(SLOT_GPR),
-            crate::datapath::TILE_DATUMS,
-            0,
-        ));
-        unpack.extend(sync::post_after(Unit::Unpacker0, layout.reload.loaded));
-        // The whole Src configuration again: `UnpackToDst` leaves different state behind.
-        unpack.extend(src_thread_config());
-        unpack.extend(crate::datapath::clear_unpacker0_adcs());
-        unpack.extend(config_program(&words));
-        unpack.extend(adc.iter().copied());
+    let col_block = unpack.len();
+    if continuing {
+        unpack.extend(reload_stepped_prior(layout.reload, prior0, pair));
     }
     // This output's first pair: `A`'s row and `B`'s column, as `gpr_retarget` sets them.
     unpack.push(emit::add_gprs(B_COL_GPR, B_SLOT_GPR, B_COL_GPR));
@@ -375,87 +361,108 @@ pub(crate) fn block_stream_kernel_looped(
     unpack.push(emit::add_gprs(B_BASE_GPR, ZERO_GPR, B_COL_GPR));
     unpack.push(crate::datapath::gpr_settled());
     unpack.extend(write_bases());
-    let body: Vec<Item> = ub.iter().copied().chain(gpr_step()).map(Item::I).collect();
+    let step = pair.ub.iter().copied().chain(gpr_step());
     unpack.extend(lowered(vec![Item::Repeat {
         times: count as u32,
-        body,
+        body: step.map(Item::I).collect(),
     }]));
-    let end = unpack.len() as u32;
-    let mut unpack_loops = vec![Loop {
-        start: col_block,
-        len: end - col_block,
-        count: cols as u32,
-    }];
+    let mut loops = vec![Loop::since(col_block, &unpack, cols)];
     if rows > 1 {
-        unpack_loops.push(Loop {
-            start: row_block,
-            len: end - row_block,
-            count: rows as u32,
-        });
+        loops.push(Loop::since(row_block, &unpack, rows));
     }
     unpack.push(emit::wait_for_unpacker0(Before::EVERYTHING));
     unpack.push(emit::wait_for_unpacker1(Before::EVERYTHING));
+    Code { ins: unpack, loops }
+}
 
-    // Math: the same words every output.
+/// The prior partial the unpack role steps to in [`PRIOR_GPR`] put in `Dst`, once that is cleared.
+/// `any` is one of the priors' slots, which all share its configuration.
+fn reload_stepped_prior(reload: ReloadSemaphores, any: u32, pair: &PairCode) -> Vec<Instruction> {
+    let mut unpack: Vec<Instruction> = sync::take(reload.cleared, Before::UNPACKER).into();
+    if skip_reload() {
+        unpack.extend(sync::post_after(Unit::Unpacker0, reload.loaded));
+        return unpack;
+    }
+    unpack.extend(crate::datapath::tile_unpack_prelude(any));
+    unpack.extend(crate::datapath::unpack_datums_to_dst_gpr(
+        PRIOR_GPR,
+        Some(SLOT_GPR),
+        crate::datapath::TILE_DATUMS,
+        0,
+    ));
+    unpack.extend(sync::post_after(Unit::Unpacker0, reload.loaded));
+    // The whole Src configuration again: `UnpackToDst` leaves different state behind.
+    unpack.extend(src_thread_config());
+    unpack.extend(crate::datapath::clear_unpacker0_adcs());
+    unpack.extend(config_program(&pair.words));
+    unpack.extend(pair.adc.iter().copied());
+    unpack
+}
+
+/// [`block_stream_kernel_looped`]'s math role: the same words every output.
+fn looped_math(
+    layout: &BlockStreamLayout,
+    c: usize,
+    [rows, count, cols]: [usize; 3],
+    pair: &PairCode,
+    form: KernelForm,
+) -> Code {
     let mut math = math_prelude();
-    math.extend(math_mods);
-    let block = math.len() as u32;
+    math.extend(pair.math_mods.iter().copied());
+    let block = math.len();
     math.extend(sync::take(layout.sems.free, Before::MATRIX));
     math.push(crate::datapath::CLEAR_DST);
-    if continuing {
+    if c > 0 {
         math.extend(sync::post_after(Unit::Matrix, layout.reload.cleared));
         math.extend(sync::take(layout.reload.loaded, Before::MATRIX));
     }
     math.extend(lowered(vec![Item::Repeat {
         times: count as u32,
-        body: pair_math,
+        body: pair.pair_math.clone(),
     }]));
-    if out.quantized() {
+    if form.out.quantized() {
         math.push(emit::wait_for_matrix(Before::EVERYTHING));
     }
-    math.extend(lowered(finish_output(out, &[0], live, layout.sems.ready)));
-    let outputs = (rows * cols) as u32;
-    let math_loops = vec![Loop {
-        start: block,
-        len: math.len() as u32 - block,
-        count: outputs,
-    }];
+    let finish = finish_output(form.out, &[0], form.live, layout.sems.ready);
+    math.extend(lowered(finish));
+    let loops = vec![Loop::since(block, &math, rows * cols)];
+    Code { ins: math, loops }
+}
 
-    // Pack: the whole configuration once, then each output's destination from its GPR.
-    let out0 = layout.out_slot(h, cols, 0, 0) + SLOT_DATA;
+/// [`block_stream_kernel_looped`]'s pack role: the whole configuration once, then each output's
+/// destination from its GPR.
+fn looped_pack(
+    layout: &BlockStreamLayout,
+    c: usize,
+    [rows, _, cols]: [usize; 3],
+    out: Out,
+) -> Code {
+    let slot = units(TILE_SLOT);
+    let out0 = layout.out_slot(c % 2, cols, 0, 0) + SLOT_DATA;
     let mut pw = ConfigWords::new();
     crate::datapath::pack_config(&mut pw, out0);
     with_throttle_override(&mut pw);
     emit::built(pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
     let mut pack = config_program(&pw);
-    set(&mut pack, SLOT_GPR, slot);
-    set(&mut pack, OUT_GPR, pack_dest_units(out0) - slot);
-    let block = pack.len() as u32;
+    pack.extend(emit::set_gpr(SLOT_GPR, slot));
+    let first = crate::datapath::pack_dest_units(out0);
+    pack.extend(emit::set_gpr(OUT_GPR, first - slot));
+    let block = pack.len();
     pack.push(emit::wait_for_packer(Before::CONFIG));
     pack.push(emit::add_gprs(OUT_GPR, SLOT_GPR, OUT_GPR));
     pack.push(crate::datapath::gpr_settled());
     pack.push(emit::write_word(
         OUT_GPR,
-        constant!(ConfigWord::of(
-            tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr
-        )),
+        constant!(ConfigWord::of(thcon::THCON_SEC0_REG1_L1_Dest_addr)),
     ));
     pack.push(tt_isa::sfpu::nop());
     pack.push(emit::wait_for_config(Before::PACKER));
     pack.extend(sync::take(layout.sems.ready, Before::PACKER));
     pack.extend(lowered(crate::datapath::pack_rows_items(TILE_DST_ROWS)));
     pack.extend(sync::post_after(Unit::Packer, layout.sems.free));
-    let pack_loops = vec![Loop {
-        start: block,
-        len: pack.len() as u32 - block,
-        count: outputs,
-    }];
+    let loops = vec![Loop::since(block, &pack, rows * cols)];
     pack.push(emit::wait_for_packer(Before::EVERYTHING));
-
-    let code = [unpack, math, pack];
-    let loops = [unpack_loops, math_loops, pack_loops];
-    let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
-    fits.then_some((code, loops))
+    Code { ins: pack, loops }
 }
 
 /// Whether a blocked product's roles repeat an output's block ([`block_stream_kernel_looped`]) rather

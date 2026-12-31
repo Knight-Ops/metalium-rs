@@ -56,7 +56,7 @@ None of these changes the bits under the reference contract.
 | `TT_REPORT` | `1` | Prints a table at exit: each op's calls, where its results were made, the bytes it moved over PCIe. The worklist for a new model. |
 | `TT_STRICT` | `1` | A download a host op causes, or a host-staged matmul, panics with the op's name (`burn_tt::set_strict`, `strictly`, `host_ok`). |
 | `TT_TRACE_FALLBACK` | any | A backtrace whenever a device tensor is downloaded for a host op. |
-| `TT_HOST_TIMES` | `1` | The server thread's time by stage, printed on detach. |
+| `TT_HOST_TIMES` | `1` | The server thread's time by stage, and how many entries each cache of built kernels holds (`tt_kernels::memo`), printed on detach. |
 | `TT_MODELS_TRACE` | any | `tt-models` prints each forward's time, and why a sampled capture was refused. |
 | `TT_STALL_DUMP` | `1` | When a mover's list does not finish, prints what the tile was doing. |
 

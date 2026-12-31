@@ -125,6 +125,7 @@ pub const fn tile_seed(base: u64, tile: u64, stream: Stream) -> u32 {
     let mixed = splitmix64(of_stream.wrapping_add(tile.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
     let seed = (mixed >> 32) as u32;
     if seed == u32::MAX {
+        // The low half: the high one is spent.
         mixed as u32 ^ 0x5EED_5EED
     } else {
         seed

@@ -17,23 +17,15 @@ use crate::sfpu::kernel::SfpuSemaphores;
 
 /// One role's words so far, and the loops among them.
 #[derive(Default)]
-pub(crate) struct Role {
-    ins: Vec<Instruction>,
-    loops: Vec<Loop>,
-}
+pub(crate) struct Role(Code);
 
 impl Role {
     pub(crate) fn extend(&mut self, ins: impl IntoIterator<Item = Instruction>) {
-        self.ins.extend(ins);
+        self.0.ins.extend(ins);
     }
 
     pub(crate) fn code(&mut self, code: &Code) {
-        let shift = self.ins.len() as u32;
-        self.ins.extend_from_slice(&code.ins);
-        self.loops.extend(code.loops.iter().map(|l| Loop {
-            start: l.start + shift,
-            ..*l
-        }));
+        self.0.append(code);
     }
 
     pub(crate) fn set(&mut self, gpr: Gpr, v: u32) {
@@ -94,18 +86,14 @@ impl Role {
         if times == Some(0) {
             return;
         }
-        let (start, outer) = (self.ins.len() as u32, self.loops.len());
+        let (start, outer) = (self.0.ins.len(), self.0.loops.len());
         self.extend(sync::take(after, before));
         body(self);
         self.extend(sync::post_after(unit, done));
         if let Some(count) = times {
             // Before the loops inside it.
-            let whole = Loop {
-                start,
-                len: self.ins.len() as u32 - start,
-                count: count as u32,
-            };
-            self.loops.insert(outer, whole);
+            let whole = Loop::since(start, &self.0.ins, count);
+            self.0.loops.insert(outer, whole);
         }
     }
 }
@@ -125,12 +113,7 @@ pub(crate) struct SfpuRoles {
 impl SfpuRoles {
     /// The roles' preludes, the unpacker configured on the slot at `from`.
     pub(crate) fn new(from: u32, sems: SfpuSemaphores) -> Self {
-        let mut words = backend::ConfigWords::new();
-        datapath::tile_unpack_config(&mut words, from);
-        let mut unpack = Role::default();
-        unpack.extend(datapath::thread_config());
-        unpack.extend(datapath::clear_unpacker0_adcs());
-        unpack.extend(datapath::config_program(&words));
+        let unpack = Role(Code::plain(datapath::tile_unpack_prelude(from)));
         let (mut math, mut pack) = (Role::default(), Role::default());
         math.extend([state_id()]);
         pack.extend([state_id()]);
@@ -180,12 +163,7 @@ impl SfpuRoles {
         let packed = backend::wait_for_packer(Before::EVERYTHING);
         self.unpack.extend([unpacked]);
         self.pack.extend([packed]);
-        let roles = [self.unpack, self.math, self.pack];
-        for (t, role) in roles.iter().enumerate() {
-            crate::code::check(&role.loops, role.ins.len() as u32)
-                .map_err(|e| format!("{what} role {t}: {e}"))?;
-        }
-        let [u, m, p] = roles;
-        Ok(([u.ins, m.ins, p.ins], [u.loops, m.loops, p.loops]))
+        crate::code::looped([self.unpack.0, self.math.0, self.pack.0])
+            .map_err(|(t, e)| format!("{what} role {t}: {e}"))
     }
 }

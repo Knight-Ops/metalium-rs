@@ -162,109 +162,17 @@ impl<T: Transport> Mesh<T> {
             )?);
         }
         let simulated = self.cards[0].session.device().transport().is_simulated();
-        let started = std::time::Instant::now();
-        let mut ticks = 0u64;
-        let mut ack_lost = false;
         // When the host first saw each link's round trip done.
         let mut passed: Vec<Option<std::time::Duration>> = vec![None; n];
-        let reads = loop {
-            let reads = want.iter().enumerate();
-            let reads = reads.map(|(l, &want)| self.proof_read(l, want));
-            let reads: Vec<_> = reads.collect::<Result<_>>()?;
-            for (p, r) in passed.iter_mut().zip(&reads) {
-                if p.is_none() && r.done() {
-                    *p = Some(begun.elapsed());
-                }
-            }
-            if let Some(ProofFault::LoseAck(n)) = fault {
-                if !ack_lost && reads[n].received == want[n] {
-                    ack_lost = true;
-                    let from = self.lanes[n].from;
-                    let end = self.lanes[n].end_on(from);
-                    let before = self.lanes[n].start_seq();
-                    let c = &mut self.cards[from];
-                    let d = c.session.device();
-                    d.park_e1(&c.window, end).map_err(LinkError::from)?;
-                    d.write32(&c.window, end.coord(), tt_isa::eth::mover::ACKED, before)
-                        .map_err(LinkError::from)?;
-                    let _ = d
-                        .read32(&c.window, end.coord(), tt_isa::eth::mover::ACKED)
-                        .map_err(LinkError::from)?;
-                    continue;
-                }
-            }
-            let failed = reads
-                .iter()
-                .any(|r| r.sender_error != 0 || r.receiver_error != 0);
-            if reads.iter().all(ProofRead::done) || failed {
-                break reads;
-            }
-            let expired = if simulated {
-                ticks > LINK_PROOF_TICKS
-            } else {
-                started.elapsed() > LINK_PROOF_BOUND
-            };
-            if expired {
-                break reads;
-            }
-            let d = self.cards[0].session.device();
-            d.tick(tt_device::core_control::CYCLES_PER_POLL);
-            ticks += u64::from(tt_device::core_control::CYCLES_PER_POLL);
-        };
+        let reads = self.await_proofs(&want, fault, begun, &mut passed)?;
         let bound = if simulated {
             format!("{LINK_PROOF_TICKS} simulated cycles")
         } else {
             format!("{} ms", LINK_PROOF_BOUND.as_millis())
         };
         let mut failed = Vec::new();
-        for (s, r) in reads.iter().enumerate() {
-            let (x, y) = (self.lanes[s].from, self.lanes[s].to);
-            if r.sender_error != 0 || r.receiver_error != 0 {
-                let (card, code) = if r.sender_error != 0 {
-                    (x, r.sender_error)
-                } else {
-                    (y, r.receiver_error)
-                };
-                let numbers = self.anomaly_numbers(s, card, code);
-                failed.push(format!(
-                    "link {s}, card {x} -> card {y}: card {card}'s E1 mover gave up with code \
-                     {code} ({}){numbers}",
-                    tt_isa::eth::mover::error::name(code)
-                ));
-            } else if r.sent != r.want {
-                failed.push(format!(
-                    "link {s}, card {x} -> card {y}: card {x}'s E1 sent nothing within {bound}"
-                ));
-            } else if r.received != r.sent {
-                let why = self.arrival(s, y);
-                failed.push(format!(
-                    "link {s}, card {x} -> card {y}: {why}; the proof did not arrive within \
-                     {bound} (card {y}'s E1 received {}, card {x}'s sent {})",
-                    r.received, r.sent
-                ));
-            } else if r.acked != r.sent {
-                let why = self.arrival(s, x);
-                failed.push(format!(
-                    "link {s}, card {y} -> card {x}: {why}; card {y}'s acknowledgement of the \
-                     proof did not arrive within {bound} (card {x}'s E1 acked {} of {})",
-                    r.acked, r.sent
-                ));
-            } else {
-                let mut landed = [0u8; LINK_PROOF_BYTES];
-                let (c, lane) = (&mut self.cards[y], &self.lanes[s]);
-                (lane.mover).landed(c.session.device(), &c.window, lane.dir(), &mut landed)?;
-                let mut want = nonces[s];
-                if fault == Some(ProofFault::Stale(s)) {
-                    want[0] ^= 1;
-                }
-                if landed != want {
-                    let why = self.arrival(s, y);
-                    failed.push(format!(
-                        "link {s}, card {x} -> card {y}: a stale payload landed in place of the \
-                         proof's ({why})"
-                    ));
-                }
-            }
+        for (s, r) in reads.into_iter().enumerate() {
+            failed.extend(self.proof_failure(s, r, &nonces[s], &bound, fault)?);
         }
         if !failed.is_empty() {
             let ends = self.ends_seq();
@@ -296,6 +204,124 @@ impl<T: Transport> Mesh<T> {
             each.join(", ")
         );
         Ok(())
+    }
+
+    /// Every lane's words once each round trip, of the sends `want`, is done, an E1 has given up or
+    /// [`LINK_PROOF_BOUND`] is over; `passed` takes when each was first seen done, since `begun`.
+    fn await_proofs(
+        &mut self,
+        want: &[u32],
+        fault: Option<ProofFault>,
+        begun: std::time::Instant,
+        passed: &mut [Option<std::time::Duration>],
+    ) -> Result<Vec<ProofRead>> {
+        let simulated = self.cards[0].session.device().transport().is_simulated();
+        let started = std::time::Instant::now();
+        let mut ticks = 0u64;
+        let mut ack_lost = false;
+        loop {
+            let reads = want.iter().enumerate();
+            let reads = reads.map(|(l, &want)| self.proof_read(l, want));
+            let reads: Vec<_> = reads.collect::<Result<_>>()?;
+            for (p, r) in passed.iter_mut().zip(&reads) {
+                if p.is_none() && r.done() {
+                    *p = Some(begun.elapsed());
+                }
+            }
+            if let Some(ProofFault::LoseAck(n)) = fault {
+                if !ack_lost && reads[n].received == want[n] {
+                    ack_lost = true;
+                    let from = self.lanes[n].from;
+                    let end = self.lanes[n].end_on(from);
+                    let before = self.lanes[n].start_seq();
+                    let c = &mut self.cards[from];
+                    let d = c.session.device();
+                    d.park_e1(&c.window, end).map_err(LinkError::from)?;
+                    d.write32(&c.window, end.coord(), tt_isa::eth::mover::ACKED, before)
+                        .map_err(LinkError::from)?;
+                    let _ = d
+                        .read32(&c.window, end.coord(), tt_isa::eth::mover::ACKED)
+                        .map_err(LinkError::from)?;
+                    continue;
+                }
+            }
+            let failed = reads
+                .iter()
+                .any(|r| r.sender_error != 0 || r.receiver_error != 0);
+            if reads.iter().all(ProofRead::done) || failed {
+                return Ok(reads);
+            }
+            let expired = if simulated {
+                ticks > LINK_PROOF_TICKS
+            } else {
+                started.elapsed() > LINK_PROOF_BOUND
+            };
+            if expired {
+                return Ok(reads);
+            }
+            let d = self.cards[0].session.device();
+            d.tick(tt_device::core_control::CYCLES_PER_POLL);
+            ticks += u64::from(tt_device::core_control::CYCLES_PER_POLL);
+        }
+    }
+
+    /// What failed of link `s`, whose words are `r` after `bound`, if its proof `nonce` did not make
+    /// the round trip.
+    fn proof_failure(
+        &mut self,
+        s: usize,
+        r: ProofRead,
+        nonce: &[u8; LINK_PROOF_BYTES],
+        bound: &str,
+        fault: Option<ProofFault>,
+    ) -> Result<Option<String>> {
+        let (x, y) = (self.lanes[s].from, self.lanes[s].to);
+        let what = if r.sender_error != 0 || r.receiver_error != 0 {
+            let (card, code) = if r.sender_error != 0 {
+                (x, r.sender_error)
+            } else {
+                (y, r.receiver_error)
+            };
+            let numbers = self.anomaly_numbers(s, card, code);
+            format!(
+                "link {s}, card {x} -> card {y}: card {card}'s E1 mover gave up with code \
+                 {code} ({}){numbers}",
+                tt_isa::eth::mover::error::name(code)
+            )
+        } else if r.sent != r.want {
+            format!("link {s}, card {x} -> card {y}: card {x}'s E1 sent nothing within {bound}")
+        } else if r.received != r.sent {
+            let why = self.arrival(s, y);
+            format!(
+                "link {s}, card {x} -> card {y}: {why}; the proof did not arrive within \
+                 {bound} (card {y}'s E1 received {}, card {x}'s sent {})",
+                r.received, r.sent
+            )
+        } else if r.acked != r.sent {
+            let why = self.arrival(s, x);
+            format!(
+                "link {s}, card {y} -> card {x}: {why}; card {y}'s acknowledgement of the \
+                 proof did not arrive within {bound} (card {x}'s E1 acked {} of {})",
+                r.acked, r.sent
+            )
+        } else {
+            let mut landed = [0u8; LINK_PROOF_BYTES];
+            let (c, lane) = (&mut self.cards[y], &self.lanes[s]);
+            (lane.mover).landed(c.session.device(), &c.window, lane.dir(), &mut landed)?;
+            let mut want = *nonce;
+            if fault == Some(ProofFault::Stale(s)) {
+                want[0] ^= 1;
+            }
+            if landed == want {
+                return Ok(None);
+            }
+            let why = self.arrival(s, y);
+            format!(
+                "link {s}, card {x} -> card {y}: a stale payload landed in place of the \
+                 proof's ({why})"
+            )
+        };
+        Ok(Some(what))
     }
 
     /// [`ProofFault::Anomaly`]: a whole record one number past the next

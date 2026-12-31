@@ -143,14 +143,13 @@ pub use probes::{
     probe_space_report, probe_stale_b, probe_unfenced_store, probe_unrepaired, probe_verify_aside,
     probe_wrong_replay_records,
 };
-pub use program_bytes::{program_meter, program_meter_busiest};
+pub(crate) use program_bytes::ProgramMeters;
 pub use programs::{fused_placements, rebuilt_programs, FUSE_MIN_WORDS};
 #[cfg(any(test, feature = "test-probes"))]
 pub use programs::{probe_fuse_mutation, probe_last_fused_at};
 pub(crate) use recovery::RESET_BUDGET;
 pub use recovery::{reset_thread_state, reset_tile, restart_roles, unwedge_tile};
 pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};
-pub use submit::matmul_on;
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub use trace_report::{StoredRegion, TraceCalls};

@@ -165,9 +165,12 @@ impl<T: Transport> Session<T> {
             units,
             settings,
             next_op,
+            capture,
             ..
         } = self;
-        place_programs(dev, &mut units[u], seg, settings.ttinsn, next_op.label)
+        let meters = capture.as_mut().map(|c| &mut c.programs);
+        let (unit, fuse) = (&mut units[u], settings.ttinsn);
+        place_programs(dev, unit, seg, fuse, next_op.label, meters)
     }
 
     /// Begin a program segment on unit `u` for the capture in progress, which `refused` says

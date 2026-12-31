@@ -658,7 +658,7 @@ fn hifi4_is_exact_across_k_where_lo_is_not() {
 
 /// **A matmul too large for one run**, split by `matmul::plan` and reassembled
 /// by `matmul_chunked`, with the tile reset before every run
-/// (`session::matmul_on`, the path a backend takes): an MNIST-sized first layer,
+/// (`reset_product::matmul_reset_per_run`): an MNIST-sized first layer,
 /// `[64, 784] @ [784, 128]`, at HiFi4. Small-integer operands, so every order
 /// of summation is exact and the answer is the exact product whether or not `K`
 /// was split.
@@ -676,7 +676,7 @@ fn a_matmul_larger_than_one_run_is_chunked() {
     let want = exact_product(&a, &b, m, k, n);
     let path = std::env::temp_dir().join(format!("ttchunk-{}.bin", std::process::id()));
     harness::in_device(|dev| {
-        let c = tt_kernels::session::matmul_on(
+        let c = tt_tests::reset_product::matmul_reset_per_run(
             dev,
             harness::tensix_tile(),
             &tt_tests::firmware::ROLES,

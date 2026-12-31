@@ -90,14 +90,6 @@ impl ProductPlan {
     }
 }
 
-/// Whether products built are to say how they were planned ([`ProductPlan`]): while a capture counts
-/// its ops, in the profile mode or for a plan.
-static COUNT_PRODUCTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn count_products(on: bool) {
-    COUNT_PRODUCTS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 fn ns(us: f64) -> u64 {
     (us * 1e3).round() as u64
 }
@@ -111,7 +103,7 @@ pub(super) fn other_form(tiles: [usize; 3], block: [usize; 3]) -> (&'static str,
     }
 }
 
-/// The [`ProductPlan`] of a product about to be built; none where nothing counts. `model_us`: the
+/// The [`ProductPlan`] of a product about to be built; none where no capture counts them. `model_us`: the
 /// modelled time of what runs, where the model was asked.
 pub(super) fn planned_product(
     tiles: [usize; 3],
@@ -121,7 +113,7 @@ pub(super) fn planned_product(
     model_us: Option<f64>,
     route: SrcRoute,
 ) -> Vec<ProductPlan> {
-    if !COUNT_PRODUCTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::plan_context::counts_products() {
         return Vec::new();
     }
     let rivals = match model_us {

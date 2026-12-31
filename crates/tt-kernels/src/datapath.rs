@@ -8,6 +8,9 @@
 //! against the specification by hand. A tile is such a run of 1024 datums ([`tile_descriptor`]), its
 //! faces one after another as `tt_layout` lays them.
 
+// Addresses and lengths of card memory become words here: a cast that could cut one is checked.
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
+
 mod dst_tile;
 #[cfg(any(test, feature = "test-probes"))]
 mod gates;
@@ -27,6 +30,7 @@ use tt_isa::tile::{L1Format, TileDescriptor};
 
 #[cfg(any(test, feature = "test-probes"))]
 pub use dst_tile::dst_address;
+pub(crate) use dst_tile::tile_unpack_prelude;
 pub use dst_tile::{
     clear_dst_block, gpr_settled, pack_dest_units, pack_tile_from_dst, pack_tile_from_dst_as,
     pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as, tile_descriptor, tile_unpack_config,

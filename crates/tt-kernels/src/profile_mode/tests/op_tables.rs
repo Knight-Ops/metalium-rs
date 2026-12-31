@@ -156,6 +156,47 @@ fn f3s_ceiling_counts_the_writer_waits_the_next_op_need_not_wait_for() {
     assert!(none.is_empty());
 }
 
+/// Where the products read is a table: a line that begins with spaces would be code in Markdown.
+#[test]
+fn the_products_endpoints_are_a_table() {
+    let mut endpoint = OpBytes::default().endpoint;
+    endpoint[3][0] = 1_000_000;
+    let ops = vec![OpInfo {
+        label: "float_matmul",
+        units: 1,
+        bytes: OpBytes {
+            read: 1_000_000,
+            b: 1_000_000,
+            endpoint,
+            ..OpBytes::default()
+        },
+        ..OpInfo::default()
+    }];
+    let t = TraceSamples {
+        ops,
+        ..TraceSamples::default()
+    };
+    let time = OpTime {
+        span: 100,
+        ..OpTime::default()
+    };
+    let report = ProfileReport {
+        ticks_per_us: 1.0,
+        ..Default::default()
+    };
+    let mut out = String::new();
+    report.bytes_tables(&mut out, &t, &[Some(time)]);
+    let table = out
+        .split("Where the products read")
+        .nth(1)
+        .expect("written");
+    assert!(table.contains("\n| label | us |"), "{table}");
+    assert!(
+        table.contains("\n| float_matmul | 100.0 | 1.0 | 3 | 8.00 | 3.0 | 16.00 |"),
+        "{table}"
+    );
+}
+
 /// A product whose `B` was read ahead shows none of it in its slowest unit's span,
 /// one that reads in its span shows its unit's rate over its own work, and an op that reads no
 /// `B` is no product.

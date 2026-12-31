@@ -5,7 +5,7 @@ use tt_isa::l1::SLOT_DATA;
 
 use tt_isa::dm::{fill, record, words, TILE_SLOT};
 
-use crate::job::{read_tile, slot, Entry};
+use crate::job::{read_tile, slot, transfer_scratch, Entry};
 use crate::tensor::{runs, DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
 
 /// Output tile columns a [`select_rows_jobs`] batch stages: each half of the
@@ -302,29 +302,16 @@ impl<'a> RowSelect<'a> {
 /// Where [`select_taps_jobs`] stages: two index tiles, two batches' tiles, and, `with_aside`, the rows a
 /// BF16 table's records read aside (else 0).
 fn select_slots(with_aside: bool) -> Result<[u32; 3]> {
-    let tiles = 2 * SELECT_TILES as u64 * TILE_SLOT;
-    let aside_bytes = SELECT_TILES as u64 * 32 * 128;
-    let mut req = crate::l1::Requirements::new(1);
-    let idx = req.scratch("row select index tiles", 2 * TILE_SLOT, 64, 0..1);
-    let slots = req.scratch("row select staged tiles", tiles, 64, 0..1);
-    let aside =
-        with_aside.then(|| req.scratch("row select BF16 aside rows", aside_bytes, 64, 0..1));
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
-    let aside = aside.map_or(0, |a| layout.addr(a));
-    // The mover does not check that `SELECT_ROWS`'s slots are in the data
-    // arena (`record::SELECT_ROWS`); they come from its plan, and this is the
-    // check that says so.
-    let arena = tt_isa::l1::DATA;
-    if !arena.contains(idx.into(), 2 * TILE_SLOT)
-        || !arena.contains(stage.into(), tiles)
-        || (with_aside && !arena.contains(aside.into(), aside_bytes))
-    {
-        return Err(TensorError::Shape(
-            "the row select's slots are outside the data arena".into(),
-        ));
+    let what = "the row select's";
+    let idx = ("row select index tiles", 2 * TILE_SLOT);
+    let staged = (
+        "row select staged tiles",
+        2 * SELECT_TILES as u64 * TILE_SLOT,
+    );
+    let aside = ("row select BF16 aside rows", SELECT_TILES as u64 * 32 * 128);
+    if with_aside {
+        return transfer_scratch(what, [idx, staged, aside]);
     }
-    Ok([idx, stage, aside])
+    let [idx, staged] = transfer_scratch(what, [idx, staged])?;
+    Ok([idx, staged, 0])
 }

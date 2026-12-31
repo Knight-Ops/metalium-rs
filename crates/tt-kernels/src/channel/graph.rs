@@ -176,7 +176,9 @@ fn repetitions(
             }
         }
     }
-    let rate: Vec<(u64, u64)> = rate.into_iter().map(Option::unwrap).collect();
+    let rate: Vec<(u64, u64)> = (rate.into_iter())
+        .map(|r| r.expect("every process was a start or reached from one"))
+        .collect();
     let lcm = rate.iter().fold(1, |l, &(_, d)| l / gcd(l, d) * d);
     let whole: Vec<u64> = rate.iter().map(|&(n, d)| n * (lcm / d)).collect();
     let g = whole.iter().fold(0, |g, &q| gcd(g, q));

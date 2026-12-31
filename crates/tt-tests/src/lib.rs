@@ -26,6 +26,7 @@ pub mod plan;
 pub mod read_cost;
 pub mod read_loop;
 pub mod reference_cache;
+pub mod reset_product;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
 pub mod tp;

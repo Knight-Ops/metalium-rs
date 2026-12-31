@@ -332,62 +332,8 @@ impl<T: Transport> Session<T> {
             return;
         }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
-        // Unshared, `A` pulled, and `K` streamed in one-tile-row blocks where one fits (review
-        // D1): a block that does not would time the unshared product again.
-        let fits = |block: [usize; 3]| {
-            tensor::block_stream_choice(
-                tensor::BlockStream::Fixed(block),
-                q.tiles,
-                units,
-                f64::INFINITY,
-                q.route,
-                q.fidelity,
-            )
-            .is_some()
-        };
-        let blocks: Vec<[usize; 3]> = tensor::thin_blocks([q.tiles[1], q.tiles[2]], units)
-            .into_iter()
-            .filter(|&b| fits(b))
-            .collect();
-        let pulled = tensor::THIN_BLOCK_HOLDERS
-            .iter()
-            .filter(|&&h| h < units)
-            .flat_map(|&h| {
-                let pulled = move |&b: &[usize; 3]| Some(tensor::ThinChoice::PulledBlock(b, h));
-                blocks.iter().map(pulled)
-            });
-        let candidates: Vec<Option<tensor::ThinChoice>> = std::iter::once(None)
-            .chain(
-                tensor::THIN_PULL_HOLDERS
-                    .iter()
-                    .filter(|&&h| h < units)
-                    .map(|&h| Some(tensor::ThinChoice::Pull(h))),
-            )
-            .chain(blocks.iter().map(|&b| Some(tensor::ThinChoice::Block(b))))
-            .chain(pulled)
-            .collect();
-        let mode_of = |c: Option<tensor::ThinChoice>| match c {
-            None => (tensor::BlockStream::Off, tensor::Reuse::Off),
-            Some(tensor::ThinChoice::Pull(holders)) => (
-                tensor::BlockStream::Off,
-                tensor::Reuse::Pull {
-                    holders,
-                    b_holders: None,
-                },
-            ),
-            Some(tensor::ThinChoice::Block(block)) => {
-                (tensor::BlockStream::Fixed(block), tensor::Reuse::Off)
-            }
-            Some(tensor::ThinChoice::PulledBlock(block, holders)) => (
-                tensor::BlockStream::Fixed(block),
-                tensor::Reuse::Pull {
-                    holders,
-                    b_holders: None,
-                },
-            ),
-        };
+        let candidates = thin_candidates(&q);
         let was = tensor::thin_shortlisted(&q, &candidates);
-        let scores = self.settings.block_scores;
         let timed = self.paused_to_measure("a thin product's reuse", |s| {
             let recoveries = s.counters.recoveries;
             let kept = s.settings.reuse;
@@ -403,59 +349,18 @@ impl<T: Transport> Session<T> {
                 }
                 Err(Untimed::Failed(e)) => return Err(e),
             };
-            // Each candidate's median; one that does not capture is left out.
-            let mut time = |candidates: &[Option<tensor::ThinChoice>]| {
-                let mut times: Vec<(Option<tensor::ThinChoice>, Vec<f64>)> =
-                    candidates.iter().map(|&c| (c, Vec::new())).collect();
-                for _ in 0..MEASURE_ROUNDS {
-                    for (c, us) in &mut times {
-                        let (block, reuse) = mode_of(*c);
-                        let t = match s.time_candidate(product, budget, block, reuse, copies) {
-                            Ok(t) => Ok(t),
-                            Err(Untimed::Skipped(cause)) => Err(cause),
-                            Err(Untimed::Failed(e)) => return Err(e),
-                        };
-                        if s.counters.recoveries != recoveries {
-                            return Err(TensorError::Shape(format!(
-                                "{c:?}: a tile was reset ({t:?})"
-                            )));
-                        }
-                        match t {
-                            Ok(t) => us.push(scores.map_or(t, |f| {
-                                let block = match block {
-                                    tensor::BlockStream::Fixed(block) => block,
-                                    _ => [0; 3],
-                                };
-                                f(block, reuse, t)
-                            })),
-                            Err(cause) => eprintln!(
-                                "TT_MATMUL_BLOCK=measured: one-tile-row {:?} on {units} units: \
-                                     {c:?} did not capture, skipped: {cause}",
-                                q.tiles
-                            ),
-                        }
-                    }
-                }
-                let median = |v: &[f64]| {
-                    let mut v = v.to_vec();
-                    v.sort_by(f64::total_cmp);
-                    v[v.len() / 2]
-                };
-                Ok(times
-                    .iter()
-                    .filter(|(_, us)| !us.is_empty())
-                    .map(|(c, us)| (*c, median(us)))
-                    .collect::<tensor::ThinTrials>())
+            let time = |s: &mut Self, candidates: &[Option<tensor::ThinChoice>]| {
+                s.thin_medians(&q, product, budget, (copies, recoveries), candidates)
             };
             // An earlier build's fastest alone, where they take the times they took.
             if let Some(was) = &was {
                 let listed: Vec<_> = was.iter().map(|w| w.0).collect();
-                let now = time(&listed)?;
+                let now = time(s, &listed)?;
                 if crate::shortlist::holds(was, &now) {
                     return Ok((now, listed.len(), true));
                 }
             }
-            Ok((time(&candidates)?, candidates.len(), false))
+            Ok((time(s, &candidates)?, candidates.len(), false))
         });
         let counted = timed.as_ref().map_or((0, candidates.len() as u32), |t| {
             (t.0.len() as u32, (t.1 - t.0.len()) as u32)
@@ -465,29 +370,10 @@ impl<T: Transport> Session<T> {
         match timed {
             Ok((timed, ..)) => {
                 // A gate's scores are no card's times.
-                if !short && (scores.is_none() || self.is_simulated()) {
+                if !short && (self.settings.block_scores.is_none() || self.is_simulated()) {
                     tensor::note_thin_shortlist(&q, &candidates, &timed);
                 }
-                let mut ranked = timed.clone();
-                ranked.sort_by(|x, y| x.1.total_cmp(&y.1));
-                let choice = ranked.first().and_then(|t| t.0);
-                let best: Vec<String> = ranked
-                    .iter()
-                    .take(5)
-                    .map(|(c, us)| match c {
-                        None => format!("unshared {us:.2}"),
-                        Some(c) => format!("{c:?} {us:.2}"),
-                    })
-                    .collect();
-                let by = if short { SHORT_BY } else { "" };
-                eprintln!(
-                    "TT_MATMUL_BLOCK=measured: {} rows of one tile row, {:?} on {units} units, \
-                     {}us: {}",
-                    q.m,
-                    q.tiles,
-                    by,
-                    best.join("; ")
-                );
+                let choice = thin_fastest(&q, &timed, short);
                 tensor::note_thin_measured(q, choice, timed);
             }
             Err(e) => {
@@ -502,9 +388,59 @@ impl<T: Transport> Session<T> {
         }
     }
 
+    /// Each candidate's median of [`MEASURE_ROUNDS`] interleaved rounds, traces of `copies` products
+    /// each; one that does not capture is left out. A tile reset since the session counted
+    /// `recoveries` ends the measurement.
+    fn thin_medians(
+        &mut self,
+        q: &tensor::ThinQuestion,
+        product: Product<'_>,
+        budget: u64,
+        (copies, recoveries): (usize, u64),
+        candidates: &[Option<tensor::ThinChoice>],
+    ) -> Result<tensor::ThinTrials, TensorError> {
+        let scores = self.settings.block_scores;
+        let mut times: Vec<(Option<tensor::ThinChoice>, Vec<f64>)> =
+            candidates.iter().map(|&c| (c, Vec::new())).collect();
+        for _ in 0..MEASURE_ROUNDS {
+            for (c, us) in &mut times {
+                let (block, reuse) = thin_mode(*c);
+                let t = match self.time_candidate(product, budget, block, reuse, copies) {
+                    Ok(t) => Ok(t),
+                    Err(Untimed::Skipped(cause)) => Err(cause),
+                    Err(Untimed::Failed(e)) => return Err(e),
+                };
+                if self.counters.recoveries != recoveries {
+                    return Err(TensorError::Shape(format!(
+                        "{c:?}: a tile was reset ({t:?})"
+                    )));
+                }
+                match t {
+                    Ok(t) => us.push(scores.map_or(t, |f| {
+                        let block = match block {
+                            tensor::BlockStream::Fixed(block) => block,
+                            _ => [0; 3],
+                        };
+                        f(block, reuse, t)
+                    })),
+                    Err(cause) => eprintln!(
+                        "TT_MATMUL_BLOCK=measured: one-tile-row {:?} on {} units: {c:?} did not \
+                         capture, skipped: {cause}",
+                        q.tiles, q.units
+                    ),
+                }
+            }
+        }
+        Ok(times
+            .iter()
+            .filter(|(_, us)| !us.is_empty())
+            .map(|(c, us)| (*c, median(us)))
+            .collect())
+    }
+
     /// Under [`tensor::BlockStream::Measured`], time the candidates of `op(A) @ op(B)`'s question
     /// on `units` units the first time it is planned ([`tensor::block_stream_candidates`], `A`
-    /// pulled from [`tile_op::reuse::AUTO_HOLDERS`] under [`tensor::Reuse::Auto`]), climb from
+    /// pulled from [`crate::tile_op::reuse::AUTO_HOLDERS`] under [`tensor::Reuse::Auto`]), climb from
     /// each of the [`MEASURE_STARTS`] fastest one step at a time while a step gains
     /// [`MEASURE_GAIN`] ([`tensor::block_stream_neighbours`]), at most [`MEASURE_MOST`] timed,
     /// time the near ties again ([`MEASURE_TIE`], [`MEASURE_FINALISTS`], [`MEASURE_ROUNDS`]), and
@@ -547,215 +483,374 @@ impl<T: Transport> Session<T> {
             tensor::note_measured(q, Some(first), None);
             return;
         }
-        let scores = self.settings.block_scores;
-        let what = format!("the {:?} product's blocks", q.tiles);
-        let mut counted = (0, 0);
         let was = tensor::shortlisted(&q, &candidates);
-        let mut short = false;
         let most = MEASURE_MOST + was.as_ref().map_or(0, Vec::len);
+        let mut search = BlockSearch {
+            q,
+            product,
+            budget,
+            pull,
+            copies: 1,
+            most,
+            timed: Vec::new(),
+            refused: Vec::new(),
+        };
+        let mut counted = (0, 0);
+        let mut short = false;
+        let what = format!("the {:?} product's blocks", q.tiles);
         let timed = self.paused_to_measure(&what, |s| {
-            // A run that fails on the card is named before it ends the measurement: its
-            // recovery resets tiles, which makes every trace captured so far stale, so what
-            // failed must not be lost (two builds ended so, unnamed, 2026-11-17 and -18).
-            let named = |c: tensor::BlockChoice, e: TensorError| {
-                eprintln!(
-                    "TT_MATMUL_BLOCK=measured: {:?} on {} units: candidate {:?} {:?} failed on \
-                         the card, the measurement ends: {e}",
-                    q.tiles, q.units, c.block, c.reuse
-                );
-                e
-            };
-            // A run that failed inside the capture comes back as one that did not capture, but
-            // its recovery reset tiles: a failure of the card, not a skip.
-            let settled = |s: &Self, c, recoveries, timed| match timed {
-                Err(Untimed::Skipped(cause)) if s.counters.recoveries != recoveries => {
-                    let e = TensorError::Shape(format!("a tile was reset: {cause}"));
-                    Err(Untimed::Failed(named(c, e)))
-                }
-                Err(Untimed::Failed(e)) => Err(Untimed::Failed(named(c, e))),
-                timed => timed,
-            };
-            let kept = (s.settings.block_stream, s.settings.reuse);
-            let recoveries = s.counters.recoveries;
-            s.settings.block_stream = tensor::BlockStream::Fixed(first.block);
-            let set = s.set_operand_reuse(first.reuse);
-            let single = set
-                .map_err(Untimed::from)
-                .and_then(|()| s.replay_time(product, budget, 1));
-            s.settings.block_stream = kept.0;
-            s.set_operand_reuse(kept.1)?;
-            let copies = match settled(s, first, recoveries, single) {
-                Ok(us) => copies_for(us),
-                // Timed again below with the others, where a refusal is recorded.
-                Err(Untimed::Skipped(_)) => 1,
-                Err(Untimed::Failed(e)) => return Err(e),
-            };
-            // Each candidate, its score and its time, us.
-            type Timed = Vec<(tensor::BlockChoice, f64, f64)>;
-            let mut timed: Timed = Vec::new();
-            // The candidates that did not capture, and why: skipped, not the measurement's
-            // end. Which candidates a climb reaches depends on the times, so stopping at the
-            // first that does not fit left a product on `Auto`'s block in some processes
-            // and not others (the 1.7B's 128-row `down`: [2,2,3] for [2,12,3], 2026-11-17).
-            let mut refused: Vec<(tensor::BlockChoice, String)> = Vec::new();
-            let once = |s: &mut Self, c: tensor::BlockChoice| {
-                let fixed = tensor::BlockStream::Fixed(c.block);
-                let recoveries = s.counters.recoveries;
-                let us = s.time_candidate(product, budget, fixed, c.reuse, copies);
-                let us = settled(s, c, recoveries, us)?;
-                Ok((scores.map_or(us, |f| f(c.block, c.reuse, us)), us))
-            };
-            let mut time = |s: &mut Self, timed: &mut Timed, c: tensor::BlockChoice| {
-                if timed.len() + refused.len() >= most
-                    || timed.iter().any(|(t, ..)| *t == c)
-                    || refused.iter().any(|(t, _)| *t == c)
-                {
-                    return Ok(());
-                }
-                match once(s, c) {
-                    Ok((score, us)) => timed.push((c, score, us)),
-                    Err(Untimed::Skipped(cause)) => refused.push((c, cause)),
-                    Err(Untimed::Failed(e)) => return Err(e),
-                }
-                Ok::<(), TensorError>(())
-            };
-            // The fastest first; equal scores in the order timed.
-            let ranked = |timed: &[(tensor::BlockChoice, f64, f64)]| {
-                let mut r = timed.to_vec();
-                r.sort_by(|x, y| x.1.total_cmp(&y.1));
-                r
-            };
+            search.set_copies(s, first)?;
             // An earlier build's fastest alone, where they take the times they took.
             if let Some(was) = &was {
                 for c in std::iter::once(first).chain(was.iter().map(|w| w.0)) {
-                    time(s, &mut timed, c)?;
+                    search.time(s, c)?;
                 }
-                let now: Vec<_> = timed.iter().map(|t| (t.0, t.1)).collect();
-                short = crate::shortlist::holds(was, &now);
+                short = crate::shortlist::holds(was, &search.scores());
             }
             if !short {
                 for &c in &candidates {
-                    time(s, &mut timed, c)?;
+                    search.time(s, c)?;
                 }
             }
-            if timed.is_empty() {
-                let (c, cause) = &refused[0];
+            if search.timed.is_empty() {
+                let (c, cause) = &search.refused[0];
                 return Err(TensorError::Shape(format!(
                     "no candidate captured ({:?} did not: {cause})",
                     c.block
                 )));
             }
-            // Climbs: from each of the fastest listed, one step at a time while a step gains. From
-            // the fastest alone of a short list, which is what an earlier search's climbs led to.
+            // From each of the fastest listed; from the fastest alone of a short list, which is what
+            // an earlier search's climbs led to.
             let climbs = if short { 1 } else { MEASURE_STARTS };
-            let starts: Vec<_> = ranked(&timed).into_iter().take(climbs).collect();
-            for mut at in starts {
-                loop {
-                    let near = tensor::block_stream_neighbours(&q, at.0, pull);
-                    for &n in &near {
-                        time(s, &mut timed, n)?;
-                    }
-                    // This climb's own step: the fastest of its neighbours timed (another
-                    // climb's peak is reached only by stepping there).
-                    let Some(next) = timed
-                        .iter()
-                        .filter(|t| near.contains(&t.0))
-                        .copied()
-                        .min_by(|x, y| x.1.total_cmp(&y.1))
-                    else {
-                        break;
-                    };
-                    if next.1 >= at.1 * (1.0 - MEASURE_GAIN) {
-                        break;
-                    }
-                    at = next;
-                }
+            for from in search.ranked().into_iter().take(climbs) {
+                search.climb(s, from)?;
             }
-            // Near ties, timed again in interleaved rounds: the median of each one's scores.
-            let ranked = ranked(&timed);
-            let best = ranked[0];
-            let mut finalists: Vec<(tensor::BlockChoice, Vec<f64>, Vec<f64>)> = ranked
-                .iter()
-                .take(MEASURE_FINALISTS)
-                .filter(|t| t.1 <= best.1 * (1.0 + MEASURE_TIE))
-                .map(|&(c, score, us)| (c, vec![score], vec![us]))
-                .collect();
-            if finalists.len() > 1 {
-                for _ in 1..MEASURE_ROUNDS {
-                    for (c, scored, us) in &mut finalists {
-                        // It captured once; not again would be the session's fault.
-                        let (score, t) = once(s, *c).map_err(|e| match e {
-                            Untimed::Skipped(cause) => TensorError::Shape(format!(
-                                "{:?} captured, then did not: {cause}",
-                                c.block
-                            )),
-                            Untimed::Failed(e) => e,
-                        })?;
-                        scored.push(score);
-                        us.push(t);
-                    }
-                }
-            }
-            let median = |v: &[f64]| {
-                let mut v = v.to_vec();
-                v.sort_by(f64::total_cmp);
-                v[v.len() / 2]
-            };
-            let chosen = finalists
-                .iter()
-                .min_by(|x, y| median(&x.1).total_cmp(&median(&y.1)))
-                .expect("one finalist");
-            for (i, (c, cause)) in refused.iter().enumerate() {
-                eprintln!(
-                    "TT_MATMUL_BLOCK=measured: {:?} on {} units: candidate {} of {} that did \
-                         not capture, skipped: {:?} {:?}: {cause}",
-                    q.tiles,
-                    q.units,
-                    i + 1,
-                    refused.len(),
-                    c.block,
-                    c.reuse
-                );
-            }
-            counted = (timed.len() as u32, refused.len() as u32);
-            let by = if short { SHORT_BY } else { "" };
-            // The fastest, so that two processes' choices can be told a tie from a fault.
-            let best: Vec<String> = ranked
-                .iter()
-                .take(5)
-                .map(|(c, _, us)| format!("{:?} {:?} {us:.2}", c.block, c.reuse))
-                .collect();
-            eprintln!(
-                "TT_MATMUL_BLOCK=measured: {:?} on {} units: {} candidates timed, {} skipped; \
-                     {}{:?} {:?} chosen; the fastest, us: {}",
-                q.tiles,
-                q.units,
-                timed.len(),
-                refused.len(),
-                by,
-                chosen.0.block,
-                chosen.0.reuse,
-                best.join("; ")
-            );
+            let (chosen, us) = search.decide(s)?;
+            counted = (search.timed.len() as u32, search.refused.len() as u32);
+            search.say(chosen, short);
             // `Auto`'s own time, if it captured (it is the first listed).
-            let auto = timed
+            let auto = search
+                .timed
                 .iter()
-                .find(|t| t.0 == first)
-                .map_or(f64::NAN, |t| t.2);
-            if !short && (scores.is_none() || s.is_simulated()) {
-                let timed: Vec<_> = timed.iter().map(|t| (t.0, t.1)).collect();
-                tensor::note_shortlist(&q, &candidates, &timed);
+                .find(|t| t.choice == first)
+                .map_or(f64::NAN, |t| t.us);
+            if !short && (s.settings.block_scores.is_none() || s.is_simulated()) {
+                tensor::note_shortlist(&q, &candidates, &search.scores());
             }
             tensor::note_trials(
                 q,
                 (
-                    timed.iter().map(|t| (t.0, t.2)).collect(),
-                    refused.iter().map(|r| r.0).collect(),
+                    search.timed.iter().map(|t| (t.choice, t.us)).collect(),
+                    search.refused.iter().map(|r| r.0).collect(),
                 ),
             );
-            Ok((chosen.0, [auto, median(&chosen.2)]))
+            Ok((chosen, [auto, us]))
         });
         self.count_measured(timed.is_ok(), short, counted);
         tensor::note_measurement(q, first, timed);
+    }
+}
+
+/// The median of `v`, which holds at least one time.
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// What a one-tile-row product is timed as: unshared, `A` pulled, and `K` streamed in one-tile-row
+/// blocks, alone and with `A` pulled, where one fits (review D1): a block that does not would time
+/// the unshared product again.
+fn thin_candidates(q: &tensor::ThinQuestion) -> Vec<Option<tensor::ThinChoice>> {
+    use tensor::ThinChoice;
+    let units = q.units;
+    let fits = |block: [usize; 3]| {
+        tensor::block_stream_choice(
+            tensor::BlockStream::Fixed(block),
+            q.tiles,
+            units,
+            f64::INFINITY,
+            q.route,
+            q.fidelity,
+        )
+        .is_some()
+    };
+    let blocks: Vec<[usize; 3]> = tensor::thin_blocks([q.tiles[1], q.tiles[2]], units)
+        .into_iter()
+        .filter(|&b| fits(b))
+        .collect();
+    let holders = |of: &'static [usize]| of.iter().copied().filter(move |&h| h < units);
+    let pulled = holders(&tensor::THIN_BLOCK_HOLDERS)
+        .flat_map(|h| blocks.iter().map(move |&b| ThinChoice::PulledBlock(b, h)));
+    std::iter::once(None)
+        .chain(holders(&tensor::THIN_PULL_HOLDERS).map(|h| Some(ThinChoice::Pull(h))))
+        .chain(blocks.iter().map(|&b| Some(ThinChoice::Block(b))))
+        .chain(pulled.map(Some))
+        .collect()
+}
+
+/// The session's modes that run a one-tile-row product as `c`.
+fn thin_mode(c: Option<tensor::ThinChoice>) -> (tensor::BlockStream, tensor::Reuse) {
+    use tensor::{BlockStream, Reuse, ThinChoice};
+    let pull = |holders| Reuse::Pull {
+        holders,
+        b_holders: None,
+    };
+    match c {
+        None => (BlockStream::Off, Reuse::Off),
+        Some(ThinChoice::Pull(holders)) => (BlockStream::Off, pull(holders)),
+        Some(ThinChoice::Block(block)) => (BlockStream::Fixed(block), Reuse::Off),
+        Some(ThinChoice::PulledBlock(block, holders)) => (BlockStream::Fixed(block), pull(holders)),
+    }
+}
+
+/// The fastest of `timed`, said with the next four.
+fn thin_fastest(
+    q: &tensor::ThinQuestion,
+    timed: &tensor::ThinTrials,
+    short: bool,
+) -> Option<tensor::ThinChoice> {
+    let mut ranked = timed.clone();
+    ranked.sort_by(|x, y| x.1.total_cmp(&y.1));
+    let best: Vec<String> = ranked
+        .iter()
+        .take(5)
+        .map(|(c, us)| match c {
+            None => format!("unshared {us:.2}"),
+            Some(c) => format!("{c:?} {us:.2}"),
+        })
+        .collect();
+    let by = if short { SHORT_BY } else { "" };
+    eprintln!(
+        "TT_MATMUL_BLOCK=measured: {} rows of one tile row, {:?} on {} units, {}us: {}",
+        q.m,
+        q.tiles,
+        q.units,
+        by,
+        best.join("; ")
+    );
+    ranked.first().and_then(|t| t.0)
+}
+
+/// A candidate [`BlockSearch`] timed.
+#[derive(Clone, Copy)]
+struct TimedBlock {
+    choice: tensor::BlockChoice,
+    /// What is compared, least first: `us`, or a gate's score of it ([`BlockScores`]).
+    score: f64,
+    us: f64,
+}
+
+/// The search for a product's block ([`Session::measure_product`]): what it asks, and what it has
+/// timed so far.
+struct BlockSearch<'a> {
+    q: tensor::BlockQuestion,
+    product: Product<'a>,
+    budget: u64,
+    /// How a candidate may share its reads ([`tensor::block_stream_candidates`]).
+    pull: Option<tensor::Reuse>,
+    /// The products a candidate's trace holds ([`copies_for`]).
+    copies: usize,
+    /// The candidates timed or refused, at most.
+    most: usize,
+    timed: Vec<TimedBlock>,
+    /// The candidates that did not capture, and why: skipped, not the measurement's end. Which
+    /// candidates a climb reaches depends on the times, so stopping at the first that does not fit
+    /// would leave a product on `Auto`'s block in some processes and not in others.
+    refused: Vec<(tensor::BlockChoice, String)>,
+}
+
+impl BlockSearch<'_> {
+    /// `timed`, `c`'s, with a failure of the card named: its recovery resets tiles, which makes
+    /// every trace captured so far stale, so what failed must not be lost. A run that failed inside
+    /// the capture comes back as one that did not capture, but the session has counted a recovery
+    /// since `recoveries`: a failure too, not a skip.
+    fn settled<T: Transport>(
+        &self,
+        s: &Session<T>,
+        c: tensor::BlockChoice,
+        recoveries: u64,
+        timed: Result<f64, Untimed>,
+    ) -> Result<f64, Untimed> {
+        let e = match timed {
+            Err(Untimed::Skipped(cause)) if s.counters.recoveries != recoveries => {
+                TensorError::Shape(format!("a tile was reset: {cause}"))
+            }
+            Err(Untimed::Failed(e)) => e,
+            timed => return timed,
+        };
+        eprintln!(
+            "TT_MATMUL_BLOCK=measured: {:?} on {} units: candidate {:?} {:?} failed on the card, \
+             the measurement ends: {e}",
+            self.q.tiles, self.q.units, c.block, c.reuse
+        );
+        Err(Untimed::Failed(e))
+    }
+
+    /// Take [`BlockSearch::copies`] from the time of one product run as `first`. Where that does not
+    /// capture it stays 1: `first` is timed again with the others, where a refusal is recorded.
+    fn set_copies<T: Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        first: tensor::BlockChoice,
+    ) -> Result<(), TensorError> {
+        let kept = (s.settings.block_stream, s.settings.reuse);
+        let recoveries = s.counters.recoveries;
+        s.settings.block_stream = tensor::BlockStream::Fixed(first.block);
+        let set = s.set_operand_reuse(first.reuse);
+        let single = set
+            .map_err(Untimed::from)
+            .and_then(|()| s.replay_time(self.product, self.budget, 1));
+        s.settings.block_stream = kept.0;
+        s.set_operand_reuse(kept.1)?;
+        match self.settled(s, first, recoveries, single) {
+            Ok(us) => self.copies = copies_for(us),
+            Err(Untimed::Skipped(_)) => {}
+            Err(Untimed::Failed(e)) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// `c`, timed once.
+    fn once<T: Transport>(
+        &self,
+        s: &mut Session<T>,
+        c: tensor::BlockChoice,
+    ) -> Result<TimedBlock, Untimed> {
+        let fixed = tensor::BlockStream::Fixed(c.block);
+        let recoveries = s.counters.recoveries;
+        let us = s.time_candidate(self.product, self.budget, fixed, c.reuse, self.copies);
+        let us = self.settled(s, c, recoveries, us)?;
+        let score = (s.settings.block_scores).map_or(us, |f| f(c.block, c.reuse, us));
+        Ok(TimedBlock {
+            choice: c,
+            score,
+            us,
+        })
+    }
+
+    /// Time `c`, unless it was, or the search has timed its most.
+    fn time<T: Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        c: tensor::BlockChoice,
+    ) -> Result<(), TensorError> {
+        if self.timed.len() + self.refused.len() >= self.most
+            || self.timed.iter().any(|t| t.choice == c)
+            || self.refused.iter().any(|(t, _)| *t == c)
+        {
+            return Ok(());
+        }
+        match self.once(s, c) {
+            Ok(t) => self.timed.push(t),
+            Err(Untimed::Skipped(cause)) => self.refused.push((c, cause)),
+            Err(Untimed::Failed(e)) => return Err(e),
+        }
+        Ok(())
+    }
+
+    fn scores(&self) -> Vec<(tensor::BlockChoice, f64)> {
+        self.timed.iter().map(|t| (t.choice, t.score)).collect()
+    }
+
+    /// What was timed, the fastest first; equal scores in the order timed.
+    fn ranked(&self) -> Vec<TimedBlock> {
+        let mut r = self.timed.clone();
+        r.sort_by(|x, y| x.score.total_cmp(&y.score));
+        r
+    }
+
+    /// Climb from `at`, one step at a time while a step gains [`MEASURE_GAIN`].
+    fn climb<T: Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        mut at: TimedBlock,
+    ) -> Result<(), TensorError> {
+        loop {
+            let near = tensor::block_stream_neighbours(&self.q, at.choice, self.pull);
+            for &n in &near {
+                self.time(s, n)?;
+            }
+            // This climb's own step: the fastest of its neighbours timed (another climb's peak is
+            // reached only by stepping there).
+            let next = (self.timed.iter())
+                .filter(|t| near.contains(&t.choice))
+                .min_by(|x, y| x.score.total_cmp(&y.score));
+            match next {
+                Some(&next) if next.score < at.score * (1.0 - MEASURE_GAIN) => at = next,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// The choice, and its time, us: of the near ties ([`MEASURE_TIE`]), timed again in interleaved
+    /// rounds, the one of least median score.
+    fn decide<T: Transport>(
+        &self,
+        s: &mut Session<T>,
+    ) -> Result<(tensor::BlockChoice, f64), TensorError> {
+        let ranked = self.ranked();
+        let within = ranked[0].score * (1.0 + MEASURE_TIE);
+        let mut finalists: Vec<(tensor::BlockChoice, Vec<f64>, Vec<f64>)> = ranked
+            .iter()
+            .take(MEASURE_FINALISTS)
+            .filter(|t| t.score <= within)
+            .map(|t| (t.choice, vec![t.score], vec![t.us]))
+            .collect();
+        if finalists.len() > 1 {
+            for _ in 1..MEASURE_ROUNDS {
+                for (c, scored, us) in &mut finalists {
+                    // It captured once; not again would be the session's fault.
+                    let again = self.once(s, *c).map_err(|e| match e {
+                        Untimed::Skipped(cause) => TensorError::Shape(format!(
+                            "{:?} captured, then did not: {cause}",
+                            c.block
+                        )),
+                        Untimed::Failed(e) => e,
+                    })?;
+                    scored.push(again.score);
+                    us.push(again.us);
+                }
+            }
+        }
+        let chosen = finalists
+            .iter()
+            .min_by(|x, y| median(&x.1).total_cmp(&median(&y.1)))
+            .expect("the fastest is within its own tie");
+        Ok((chosen.0, median(&chosen.2)))
+    }
+
+    /// Say what was refused, what was chosen, and the fastest five, so that two processes' choices
+    /// can be told a tie from a fault.
+    fn say(&self, chosen: tensor::BlockChoice, short: bool) {
+        let q = &self.q;
+        for (i, (c, cause)) in self.refused.iter().enumerate() {
+            eprintln!(
+                "TT_MATMUL_BLOCK=measured: {:?} on {} units: candidate {} of {} that did not \
+                 capture, skipped: {:?} {:?}: {cause}",
+                q.tiles,
+                q.units,
+                i + 1,
+                self.refused.len(),
+                c.block,
+                c.reuse
+            );
+        }
+        let by = if short { SHORT_BY } else { "" };
+        let best: Vec<String> = (self.ranked().iter().take(5))
+            .map(|t| format!("{:?} {:?} {:.2}", t.choice.block, t.choice.reuse, t.us))
+            .collect();
+        eprintln!(
+            "TT_MATMUL_BLOCK=measured: {:?} on {} units: {} candidates timed, {} skipped; \
+             {}{:?} {:?} chosen; the fastest, us: {}",
+            q.tiles,
+            q.units,
+            self.timed.len(),
+            self.refused.len(),
+            by,
+            chosen.block,
+            chosen.reuse,
+            best.join("; ")
+        );
     }
 }
