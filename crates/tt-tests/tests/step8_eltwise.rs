@@ -303,12 +303,9 @@ fn each_role_waits_for_its_unit() {
         eltwise_support::kernel_roles(flat_descriptor(DATUMS), DATUMS, &binary_kernel(sfpu::mul));
     let last = |p: &[Instruction]| p.last().unwrap().word();
     let every = backend::Before::EVERYTHING;
-    assert_eq!(
-        last(&unpack),
-        backend::wait_for_unpacker0(every).unwrap().word()
-    );
-    assert_eq!(last(&math), backend::wait_for_sfpu(every).unwrap().word());
-    assert_eq!(last(&pack), backend::wait_for_packer(every).unwrap().word());
+    assert_eq!(last(&unpack), backend::wait_for_unpacker0(every).word());
+    assert_eq!(last(&math), backend::wait_for_sfpu(every).word());
+    assert_eq!(last(&pack), backend::wait_for_packer(every).word());
 }
 
 /// The tensor-level oracle: `burn-flex` decides which elements pair with which.

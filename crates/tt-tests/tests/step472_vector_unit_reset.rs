@@ -82,7 +82,9 @@ fn probe(registers: &[(u32, u32)]) -> Vec<Instruction> {
             p.push(sfpu::store(0, sfpu::store_format::FP32, 0, at).unwrap());
         }
     }
-    p.push(tt_isa::backend::wait_for_sfpu(tt_isa::backend::Before::EVERYTHING).unwrap());
+    p.push(tt_isa::backend::wait_for_sfpu(
+        tt_isa::backend::Before::EVERYTHING,
+    ));
     p
 }
 
@@ -150,7 +152,9 @@ fn meter() -> Vec<Instruction> {
     for c in [0, sfpu::DST_ODD_COLUMNS] {
         p.push(sfpu::store(0, sfpu::store_format::INT32, 0, c).unwrap());
     }
-    p.push(tt_isa::backend::wait_for_sfpu(tt_isa::backend::Before::EVERYTHING).unwrap());
+    p.push(tt_isa::backend::wait_for_sfpu(
+        tt_isa::backend::Before::EVERYTHING,
+    ));
     p
 }
 
@@ -258,7 +262,9 @@ fn draws(s: &mut tt_kernels::session::Session<tt_kmd::Kmd>) -> [[u32; 2]; 32] {
         p.push(sfpu::nop());
         p.push(sfpu::store(l, sfpu::store_format::INT32, 0, c).unwrap());
     }
-    p.push(tt_isa::backend::wait_for_sfpu(tt_isa::backend::Before::EVERYTHING).unwrap());
+    p.push(tt_isa::backend::wait_for_sfpu(
+        tt_isa::backend::Before::EVERYTHING,
+    ));
     let kernel = Kernel {
         dump_rows: 4,
         ..Kernel::new([&[], &p, &[]], Schedule::InOrder)

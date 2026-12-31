@@ -24,6 +24,7 @@
 
 use tt_device::{core_control::WaitError, tlb::WindowKind};
 use tt_isa::backend;
+use tt_isa::backend::Gpr;
 use tt_isa::cfg::generated::alu;
 use tt_isa::cfg::ConfigField;
 use tt_isa::isa::Instruction;
@@ -40,7 +41,7 @@ const CORE_THREAD: u32 = harness::CORE_THREAD;
 const DST_FMT_FP32: u32 = 0;
 const BUDGET: u64 = 400_000;
 /// A scratch GPR well clear of anything the firmware touches.
-const SCRATCH_GPR: u32 = 8;
+const SCRATCH_GPR: Gpr = Gpr::R8;
 
 fn tile() -> NocCoord<Noc0> {
     harness::tensix_tile()

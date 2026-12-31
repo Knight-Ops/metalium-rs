@@ -353,7 +353,7 @@ pub fn roles(
         ));
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut math = vec![state_id()];
     math.extend(sync::take(s.packed, Before::SFPU));
     math.extend_from_slice(prologue);
@@ -371,7 +371,7 @@ pub fn roles(
         OUT_ROW,
     ));
     pack.extend(sync::post_after(Unit::Packer, s.packed));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let loops = if tiles > 1 {
         vec![crate::code::Loop {
             start,

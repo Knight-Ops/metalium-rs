@@ -109,7 +109,7 @@ fn run_tileize(
     unpack.extend(config_program(&words));
     unpack.push(set_adc_x_unpack(0, TILE_DATUMS - 1));
     unpack.push(unpack_instruction());
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     // The second strip: the base moves 4 bytes a column, the destination to `Dst`
     // row 64 (`unpack_datums_to_dst`'s own retargeting, for a start that is not
     // a multiple of four datums of a tile image).
@@ -125,7 +125,7 @@ fn run_tileize(
             tt_kernels::datapath::dst_address(64),
         )
         .unwrap();
-    unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
     unpack.extend(config_program(&again));
     unpack.push(
         backend::stallwait(
@@ -136,12 +136,12 @@ fn run_tileize(
     );
     unpack.push(set_adc_x_unpack(0, TILE_DATUMS - 1));
     unpack.push(unpack_instruction());
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut pack = vec![state_id()];
     pack.extend(pack_tile_from_dst(OUT, 0));
     pack.extend(pack_tile_from_dst(OUT + 4096, 64));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let image = matrix_image(m);
     let sentinel = vec![0xA5u8; 8192];
@@ -225,7 +225,7 @@ fn silicon_probe_tileize_isolated() {
     p.extend(config_program(&words));
     p.push(set_adc_x_unpack(0, TILE_DATUMS - 1));
     p.push(unpack_instruction());
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     assert!(harness::survives(|dev| {
         harness::run(
             dev,
@@ -271,7 +271,7 @@ fn run_src_block_on(dev: &mut harness::Dev<'_>, bits: &[u32], transpose: bool) -
     unpack.extend(config_program(&words));
     unpack.push(set_adc_x(Unpacker::SrcA, 0, 255));
     unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut math = vec![state_id()];
     for half in [0u32, 8] {
         math.push(
@@ -283,7 +283,7 @@ fn run_src_block_on(dev: &mut harness::Dev<'_>, bits: &[u32], transpose: bool) -
                 .unwrap(),
         );
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
     let image = block_image(bits);
     let out = harness::run(
         dev,
@@ -350,7 +350,7 @@ fn ttsim_refuses_transpose_to_dst() {
         p.extend(config_program(&words));
         p.push(set_adc_x_unpack(0, 255));
         p.push(unpack_instruction());
-        p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
         p
     };
     let run = |halo: bool| {
@@ -381,7 +381,7 @@ fn silicon_probe_transpose_isolated() {
     unpack.extend(config_program(&words));
     unpack.push(set_adc_x(Unpacker::SrcA, 0, 255));
     unpack.push(unpack_src_instruction(Unpacker::SrcA, true));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let math = vec![
         state_id(),
         encode::Mova2D::ZERO
@@ -390,7 +390,7 @@ fn silicon_probe_transpose_isolated() {
             .dst_row(0)
             .encode()
             .unwrap(),
-        backend::wait_for_matrix(Before::EVERYTHING).unwrap(),
+        backend::wait_for_matrix(Before::EVERYTHING),
     ];
     assert!(harness::survives(|dev| {
         harness::run(

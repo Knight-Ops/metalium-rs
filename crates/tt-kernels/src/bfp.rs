@@ -2,7 +2,7 @@
 //! only transfer bytes. Logical values are decoded F32, not a Burn dtype.
 use crate::{
     code::Programs,
-    datapath,
+    datapath, emit,
     matmul::{late_math, LateMath},
     memo::KeptPrograms,
     sfpu::kernel::{self, LayoutKey},
@@ -14,7 +14,7 @@ use tt_isa::{
     dm::{op, TILE_DATA},
     dram::DramRange,
     format::TileFormat,
-    isa::{generated::encode, Instruction},
+    isa::{generated::typed, Bits, Instruction},
     matrix::Banks,
     sync::{self, Unit},
     tile::{L1Format, TileImage},
@@ -177,27 +177,28 @@ fn roles(
             layout.a_at,
             format.code(),
         );
-        words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-        words
-            .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-            .unwrap();
+        emit::built(words.set_all(&[
+            (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+            (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1),
+        ]));
         unpack.extend(datapath::config_program(&words));
         unpack.push(datapath::set_adc_x(datapath::Unpacker::SrcA, 0, 127));
-        let (i, banks) = Banks::after_reset()
-            .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-            .unwrap();
+        let (i, banks) = Banks::after_reset().unpack_a(datapath::UNPACK);
         unpack.push(i);
-        let (i, banks) = banks.mova2d(encode::Mova2D::ZERO.move8_rows(1)).unwrap();
+        let (i, banks) = banks.mova2d(typed::Mova2D {
+            move8_rows: Bits::ONE,
+            ..typed::Mova2D::ZERO
+        });
         math.push(i);
-        math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-        let (i, _) = banks.release_a().unwrap();
+        math.push(backend::wait_for_matrix(Before::EVERYTHING));
+        let (i, _) = banks.release_a();
         math.push(i);
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     math.extend(sync::post_after(Unit::Matrix, s.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
+    pack.push(backend::wait_for_packer(Before::CONFIG));
     let mut words = ConfigWords::new();
     // Expanded, FP32; compressed, `format`'s.
     let out = if compress {
@@ -206,23 +207,21 @@ fn roles(
         TileFormat::FP32
     };
     datapath::pack_config(&mut words, layout.out_at + out.data_offset());
-    words.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0).unwrap();
+    emit::built(words.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0));
     if compress {
-        words
-            .set(thcon::THCON_SEC0_REG1_Out_data_format, format.code())
-            .unwrap();
-        words
-            .set(
+        emit::built(words.set_all(&[
+            (thcon::THCON_SEC0_REG1_Out_data_format, format.code()),
+            (
                 thcon::THCON_SEC0_REG1_Exp_section_size,
                 (format.tile_image().exponent_section_bytes() / 16) as u32,
-            )
-            .unwrap();
+            ),
+        ]));
     }
     pack.extend(datapath::config_program(&words));
     pack.extend(datapath::pack_rows(if compress { 64 } else { 8 }));
     pack.extend(sync::post_after(Unit::Packer, s.free));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     [unpack, math, pack]
 }
 
@@ -403,7 +402,7 @@ mod tests {
     fn a_math_role_whose_tile_is_unpacked_to_dst_does_not_clear_it() {
         let layout = crate::sfpu::kernel::plan_layout(1, crate::sfpu::kernel::Operands::Unary);
         let layout = layout.unwrap();
-        let clear = tt_isa::isa::generated::encode::zeroacc(3, 0, 0, 0).unwrap();
+        let clear = datapath::CLEAR_DST;
         assert!(!roles(&layout, BfpFormat::Bfp8, true, Default::default())[1].contains(&clear));
         assert!(roles(&layout, BfpFormat::Bfp8, false, Default::default())[1].contains(&clear));
     }

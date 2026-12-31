@@ -2,7 +2,7 @@
 
 use crate::datapath::{clear_unpacker0_adcs, config_program, thread_entry};
 use crate::l1::{Placed, Requirements};
-use tt_isa::backend::{Before, ConfigWords};
+use tt_isa::backend::{Before, ConfigWords, Gpr};
 use tt_isa::cfg::generated::{thcon, thread};
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
@@ -64,7 +64,7 @@ impl PriorLoad {
     /// (`silicon-operating-notes.md`).
     pub(crate) fn tiles(
         &self,
-        [prior, slot]: [u32; 2],
+        [prior, slot]: [Gpr; 2],
         rows: impl IntoIterator<Item = u32>,
         sems: ReloadSemaphores,
     ) -> Vec<Instruction> {

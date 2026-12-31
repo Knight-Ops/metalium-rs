@@ -2,7 +2,7 @@
 //! an F32 SFPU reduction implicitly. GMPOOL is not an IEEE max instruction.
 use crate::{
     code::Programs,
-    datapath::{self, Unpacker},
+    datapath::{self, Unpacker, UNPACK},
     emit,
     matmul::SrcRoute,
     memo::KeptPrograms,
@@ -13,7 +13,7 @@ use tt_isa::{
     backend::{Before, ConfigWords},
     cfg::generated::alu,
     dm::{op, record},
-    isa::{generated::encode, Instruction},
+    isa::{generated::typed, Bits, Instruction},
     matrix::Banks,
     sync::{self, Unit},
 };
@@ -158,26 +158,7 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
     let mut up = datapath::src_thread_config();
     // Prior matmuls leave face/context counters at their last tile. A flat
     // pooling run must establish both unpackers' complete ADC state.
-    up.push(emit::built(
-        encode::Setadcxy::ZERO
-            .u0(1)
-            .u1(1)
-            .x0(1)
-            .x1(1)
-            .y0(1)
-            .y1(1)
-            .encode(),
-    ));
-    up.push(emit::built(
-        encode::Setadczw::ZERO
-            .u0(1)
-            .u1(1)
-            .z0(1)
-            .z1(1)
-            .w0(1)
-            .w1(1)
-            .encode(),
-    ));
+    up.extend(datapath::clear_unpackers_adcs());
     up.extend(sync::take(sems.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
     datapath::unpack_src_config(
@@ -201,12 +182,9 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
     up.extend(datapath::config_program(&words));
     up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 255));
     up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 63));
-    let (i, banks) = emit::built(
-        Banks::after_reset().unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1)),
-    );
+    let (i, banks) = Banks::after_reset().unpack_a(UNPACK);
     up.push(i);
-    let (i, mut banks) =
-        emit::built(banks.unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1)));
+    let (i, mut banks) = banks.unpack_b(UNPACK);
     up.push(i);
     up.push(emit::wait_for_unpacker0(Before::EVERYTHING));
     up.extend(sync::post_after(Unit::Unpacker1, sems.unpacked));
@@ -215,24 +193,25 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
     math.extend(sync::take(sems.unpacked, Before::MATRIX));
     match op {
         PoolOp::Max | PoolOp::MaxIndexProbe => {
-            let (i, next) = emit::built(
-                banks.gmpool(encode::Gmpool::ZERO.arg_max(u32::from(op == PoolOp::MaxIndexProbe))),
-            );
+            let (i, next) = banks.gmpool(typed::Gmpool {
+                arg_max: Bits::flag(op == PoolOp::MaxIndexProbe),
+                ..typed::Gmpool::ZERO
+            });
             math.push(i);
             banks = next;
         }
         PoolOp::Sum | PoolOp::Mean => {
             for _ in 0..4 {
-                let (i, next) = emit::built(banks.gapool(crate::matmul::MATH_AM_PHASE, 0));
+                let (i, next) = banks.gapool(crate::matmul::MATH_AM_PHASE, Bits::ZERO);
                 math.push(i);
                 banks = next;
             }
         }
     }
     math.push(emit::wait_for_matrix(Before::EVERYTHING));
-    let (i, banks) = emit::built(banks.release_a());
+    let (i, banks) = banks.release_a();
     math.push(i);
-    let (i, _) = emit::built(banks.release_b());
+    let (i, _) = banks.release_b();
     math.push(i);
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
@@ -330,26 +309,7 @@ fn transpose_programs(route: SrcRoute, layout: &Layout) -> Programs {
 fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
     let sems = layout.sems;
     let mut up = datapath::src_thread_config();
-    up.push(emit::built(
-        encode::Setadcxy::ZERO
-            .u0(1)
-            .u1(1)
-            .x0(1)
-            .x1(1)
-            .y0(1)
-            .y1(1)
-            .encode(),
-    ));
-    up.push(emit::built(
-        encode::Setadczw::ZERO
-            .u0(1)
-            .u1(1)
-            .z0(1)
-            .z1(1)
-            .w0(1)
-            .w1(1)
-            .encode(),
-    ));
+    up.extend(datapath::clear_unpackers_adcs());
     up.extend(sync::take(sems.free, Before::UNPACKER));
     let mut words = ConfigWords::new();
     datapath::unpack_src_config(
@@ -362,23 +322,24 @@ fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
     emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     up.extend(datapath::config_program(&words));
     up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 511));
-    let (i, banks) = emit::built(
-        Banks::after_reset().unpack_b(encode::UnpacrRegular::ZERO.multi_context_mode(1)),
-    );
+    let (i, banks) = Banks::after_reset().unpack_b(UNPACK);
     up.push(i);
     up.extend(sync::post_after(Unit::Unpacker1, sems.unpacked));
     let mut math = crate::matmul::math_prelude();
     math.extend(sync::take(sems.unpacked, Before::MATRIX));
-    let (i, mut banks) = emit::built(banks.transpose_b());
+    let (i, mut banks) = banks.transpose_b();
     math.push(i);
     for row in 0..16 {
-        let (i, next) =
-            emit::built(banks.movb2d(encode::Movb2D::ZERO.src_row(16 + row).dst_row(row)));
+        let (i, next) = banks.movb2d(typed::Movb2D {
+            src_row: emit::src_row(16 + row),
+            dst_row: emit::dst_row(row),
+            ..typed::Movb2D::ZERO
+        });
         math.push(i);
         banks = next;
     }
     math.push(emit::wait_for_matrix(Before::EVERYTHING));
-    let (i, _) = emit::built(banks.release_b());
+    let (i, _) = banks.release_b();
     math.push(i);
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];

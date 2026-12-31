@@ -1,10 +1,11 @@
 //! Taking the unneeded barriers out of a capture.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
-use tt_isa::dm::op;
+use tt_isa::dm::{op, BARRIER_STANDS_FOR};
 
-use crate::trace::{op_name, Capture};
+use crate::trace::{op_name, Capture, OpRecord};
 
 use super::{Analysis, Class, PRUNE_ALL, UNORDERED};
 
@@ -37,33 +38,266 @@ pub struct Pruned {
     pub entries: usize,
 }
 
-/// A kept barrier in a rewritten unit stream: an arrival, or a wait standing
-/// for the runs up to its target. `at` is the record's index in `out`.
-enum Mark {
-    Arrival { at: usize, run: usize },
-    Wait { at: usize, run: usize },
+/// Each op's arrivals: the units with an arrival in its range of their streams.
+fn op_arrivals(c: &Capture) -> Result<Vec<Vec<usize>>, String> {
+    let mut arrivals: Vec<Vec<usize>> = vec![Vec::new(); c.ops.len()];
+    for (k, o) in c.ops.iter().enumerate() {
+        for (u, r) in o.entries.iter().enumerate() {
+            let stream = &c.units[u].stream;
+            let found = r.clone().filter(|&i| is_arrival(&stream[i])).count();
+            match found {
+                0 => {}
+                1 => arrivals[k].push(u),
+                _ => return Err(format!("op {k}: unit {u} arrives twice")),
+            }
+        }
+        if arrivals[k].is_empty() {
+            return Err(format!("op {k}: no unit arrives"));
+        }
+    }
+    Ok(arrivals)
 }
 
-impl Mark {
-    fn arrival(at: usize, run: usize) -> Self {
-        Self::Arrival { at, run }
+fn is_barrier(e: &[u32; 8]) -> bool {
+    e[0] == op::BARRIER
+}
+
+/// A barrier its unit arrives at, not one it only waits for (word 4, [`op::BARRIER`]).
+fn is_arrival(e: &[u32; 8]) -> bool {
+    is_barrier(e) && e[4] == 0
+}
+
+/// The running sums of `counts`: each barrier's cumulative target.
+fn targets(counts: impl Iterator<Item = usize>) -> Vec<u32> {
+    counts
+        .scan(0u32, |sum, n| {
+            *sum += n as u32;
+            Some(*sum)
+        })
+        .collect()
+}
+
+/// The ops of a capture cut into runs, each ending at a kept barrier.
+struct Runs<'a> {
+    keep: &'a [bool],
+    /// Each op's run.
+    of: Vec<usize>,
+    /// The cumulative target of each op's barrier, as the capture has it.
+    op_targets: Vec<u32>,
+    /// The cumulative target of each run's barrier.
+    targets: Vec<u32>,
+    /// Each unit's last op with an arrival, by `(unit, run)`.
+    last: BTreeMap<(usize, usize), usize>,
+}
+
+impl<'a> Runs<'a> {
+    fn of(c: &Capture, keep: &'a [bool]) -> Result<Self, String> {
+        let arrivals = op_arrivals(c)?;
+        let op_targets = targets(arrivals.iter().map(Vec::len));
+        let sum = op_targets.last().copied().unwrap_or(0);
+        if sum != c.barriers {
+            return Err(format!(
+                "{sum} arrivals in the streams, {} counted",
+                c.barriers
+            ));
+        }
+        let mut of = Vec::with_capacity(keep.len());
+        let mut runs = 0usize;
+        for &kept in keep {
+            of.push(runs);
+            runs += kept as usize;
+        }
+        let mut units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); runs];
+        let mut last = BTreeMap::new();
+        for (k, a) in arrivals.iter().enumerate() {
+            for &u in a {
+                units[of[k]].insert(u);
+                last.insert((u, of[k]), k);
+            }
+        }
+        Ok(Runs {
+            keep,
+            of,
+            op_targets,
+            targets: targets(units.iter().map(BTreeSet::len)),
+            last,
+        })
     }
 
-    fn wait(at: usize, run: usize) -> Self {
-        Self::Wait { at, run }
+    fn len(&self) -> usize {
+        self.targets.len()
     }
 
-    fn at(&self) -> usize {
-        match self {
-            Self::Arrival { at, .. } | Self::Wait { at, .. } => *at,
+    /// The arrivals a replay adds.
+    fn arrivals(&self) -> u32 {
+        self.targets.last().copied().unwrap_or(0)
+    }
+
+    /// The op whose barrier has cumulative target `target` in the capture.
+    fn op_at(&self, target: u32) -> Option<usize> {
+        self.op_targets.binary_search(&target).ok()
+    }
+
+    /// The run of the last kept barrier at or before op `k`'s, if there is one.
+    fn kept_by(&self, k: usize) -> Option<usize> {
+        if self.keep[k] {
+            Some(self.of[k])
+        } else {
+            self.of[k].checked_sub(1)
         }
     }
+}
 
-    fn run(&self) -> usize {
-        match self {
-            Self::Arrival { run, .. } | Self::Wait { run, .. } => *run,
+/// A barrier in a rewritten stream, at entry `at`: an arrival at run `run`'s, or a wait for the
+/// runs up to it.
+struct Mark {
+    at: usize,
+    run: usize,
+    arrives: bool,
+}
+
+/// A unit's stream rewritten for its [`Runs`].
+struct Rewritten {
+    stream: Vec<[u32; 8]>,
+    /// Where each entry of the captured stream went, and its end.
+    map: Vec<usize>,
+    /// The `BARRIER` entries taken out.
+    removed: usize,
+}
+
+impl Rewritten {
+    fn remap(&self, r: &Range<usize>) -> Range<usize> {
+        self.map[r.start]..self.map[r.end]
+    }
+
+    /// Unit `u`'s stream with one arrival a run, after its last op in it, and its waits for kept
+    /// barriers; and those barriers, in order. What each wait stands for is [`stand_for`]'s.
+    fn of(c: &Capture, u: usize, runs: &Runs<'_>) -> Result<(Self, Vec<Mark>), String> {
+        let stream = &c.units[u].stream;
+        // The op each entry belongs to, to tell which an arrival is of.
+        let mut owner: Vec<Option<usize>> = vec![None; stream.len()];
+        for (k, o) in c.ops.iter().enumerate() {
+            owner[o.entries[u].clone()].fill(Some(k));
+        }
+        let mut out = Rewritten {
+            stream: Vec::with_capacity(stream.len()),
+            map: Vec::with_capacity(stream.len() + 1),
+            removed: 0,
+        };
+        let mut marks: Vec<Mark> = Vec::new();
+        let mut i = 0;
+        while i < stream.len() {
+            let e = stream[i];
+            let at = out.stream.len();
+            let end = (i + tt_isa::dm::entry_span(e)).min(stream.len());
+            out.map.extend(at..at + (end - i));
+            if !is_barrier(&e) {
+                out.stream.extend_from_slice(&stream[i..end]);
+                i = end;
+                continue;
+            }
+            let arrives = is_arrival(&e);
+            let run = if arrives {
+                let k = owner[i].ok_or_else(|| format!("unit {u}: an arrival outside every op"))?;
+                if runs.op_targets[k] != e[1] {
+                    return Err(format!(
+                        "unit {u}, op {k}: arrival target {} is not {}",
+                        e[1], runs.op_targets[k]
+                    ));
+                }
+                let run = runs.of[k];
+                (runs.last.get(&(u, run)) == Some(&k)).then_some(run)
+            } else {
+                let k = runs
+                    .op_at(e[1])
+                    .ok_or_else(|| format!("unit {u}: a wait for {}, no op's target", e[1]))?;
+                runs.kept_by(k)
+            };
+            match run {
+                Some(run) => {
+                    let mut kept = e;
+                    kept[1] = runs.targets[run];
+                    out.stream.push(kept);
+                    marks.push(Mark { at, run, arrives });
+                }
+                None => out.removed += 1,
+            }
+            i = end;
+        }
+        out.map.push(out.stream.len());
+        Ok((out, marks))
+    }
+
+    /// Take out the entries at `drop`, barriers that stand for nothing.
+    fn take_out(&mut self, drop: &BTreeSet<usize>) {
+        if drop.is_empty() {
+            return;
+        }
+        self.removed += drop.len();
+        let mut shift = Vec::with_capacity(self.stream.len() + 1);
+        let mut kept = Vec::with_capacity(self.stream.len());
+        for (j, e) in self.stream.iter().enumerate() {
+            shift.push(kept.len());
+            if !drop.contains(&j) {
+                kept.push(*e);
+            }
+        }
+        shift.push(kept.len());
+        for m in &mut self.map {
+            *m = shift[*m];
+        }
+        self.stream = kept;
+    }
+}
+
+/// Write into `stream` what each of unit `u`'s waits stands for, the runs since the unit's last
+/// count. Returns the entries of those that stand for none, and the runs the unit counts. Refused
+/// where a wait names a run the unit arrives at later, or its count is not at each run it arrives at.
+fn stand_for(
+    u: usize,
+    marks: &[Mark],
+    stream: &mut [[u32; 8]],
+) -> Result<(BTreeSet<usize>, usize), String> {
+    // Each mark's next arrival's run, found once from the end (a search forward from every
+    // wait grew with the square of a unit's marks).
+    let mut next_arrival: Vec<Option<usize>> = vec![None; marks.len()];
+    let mut seen = None;
+    for (next, mark) in next_arrival.iter_mut().zip(marks).rev() {
+        *next = seen;
+        if mark.arrives {
+            seen = Some(mark.run);
         }
     }
+    let mut accounted = 0usize;
+    let mut idle = BTreeSet::new();
+    for (mark, next) in marks.iter().zip(next_arrival) {
+        let h = mark.run;
+        if mark.arrives {
+            if h < accounted {
+                return Err(format!(
+                    "unit {u}: arrives at run {h} after counting {accounted}"
+                ));
+            }
+            if h != accounted {
+                return Err(format!(
+                    "unit {u}: arrives at run {h} with {accounted} counted, no wait between"
+                ));
+            }
+        } else {
+            if let Some(later) = next.filter(|&later| h >= later) {
+                return Err(format!(
+                    "unit {u}: waits for run {h} before arriving at run {later}"
+                ));
+            }
+            if h < accounted {
+                idle.insert(mark.at);
+                continue;
+            }
+            stream[mark.at][BARRIER_STANDS_FOR] = (h + 1 - accounted) as u32;
+        }
+        accounted = h + 1;
+    }
+    Ok((idle, accounted))
 }
 
 /// Drop the barriers `keep` does not keep from capture `c`'s streams (`docs/guide/traced-execution.md`).
@@ -83,276 +317,110 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     if c.ops.iter().any(|o| !o.barrier) {
         return Err("an op without a barrier".into());
     }
-    let is_barrier = |e: &[u32; 8]| e[0] == op::BARRIER;
-    let arrival = |e: &[u32; 8]| is_barrier(e) && e[4] == 0;
-    // Each op's arrivals, from the streams: the units with an arrival in its range.
-    let mut arrivals: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (k, o) in c.ops.iter().enumerate() {
-        for (u, r) in o.entries.iter().enumerate() {
-            let stream = &c.units[u].stream;
-            let found = r.clone().filter(|&i| arrival(&stream[i])).count();
-            match found {
-                0 => {}
-                1 => arrivals[k].push(u),
-                _ => return Err(format!("op {k}: unit {u} arrives twice")),
-            }
+    let runs = Runs::of(c, keep)?;
+    let mut units = Vec::with_capacity(c.units.len());
+    for u in 0..c.units.len() {
+        let (mut unit, marks) = Rewritten::of(c, u, &runs)?;
+        let (idle, counted) = stand_for(u, &marks, &mut unit.stream)?;
+        if !c.units[u].stream.is_empty() && counted != runs.len() {
+            return Err(format!("unit {u}: counts {counted} runs of {}", runs.len()));
         }
-        if arrivals[k].is_empty() {
-            return Err(format!("op {k}: no unit arrives"));
-        }
-    }
-    let mut target = Vec::with_capacity(n);
-    let mut sum = 0u32;
-    for a in &arrivals {
-        sum += a.len() as u32;
-        target.push(sum);
-    }
-    if sum != c.barriers {
-        return Err(format!(
-            "{sum} arrivals in the streams, {} counted",
-            c.barriers
-        ));
-    }
-    let op_of = |t: u32| target.binary_search(&t).ok();
-    // Runs.
-    let mut run = Vec::with_capacity(n);
-    let mut g = 0usize;
-    for &kept in keep {
-        run.push(g);
-        g += kept as usize;
-    }
-    let runs = g;
-    let mut run_units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); runs];
-    // Each unit's last op with an arrival, per run.
-    let mut last_in_run: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    for (k, a) in arrivals.iter().enumerate() {
-        for &u in a {
-            run_units[run[k]].insert(u);
-            last_in_run.insert((u, run[k]), k);
-        }
-    }
-    let mut new_target = Vec::with_capacity(runs);
-    let mut sum = 0u32;
-    for us in &run_units {
-        sum += us.len() as u32;
-        new_target.push(sum);
-    }
-    let new_arrivals = sum;
-    // The kept barrier at or before op `b`'s: its run.
-    let kept_at_or_before = |b: usize| -> Option<usize> {
-        if keep[b] {
-            Some(run[b])
-        } else {
-            run[b].checked_sub(1)
-        }
-    };
-    // Each op's owner on each unit, to tell which op an arrival belongs to.
-    let mut streams: Vec<Vec<[u32; 8]>> = Vec::with_capacity(c.units.len());
-    let mut maps: Vec<Vec<usize>> = Vec::with_capacity(c.units.len());
-    let mut removed = 0usize;
-    for (u, uc) in c.units.iter().enumerate() {
-        let mut owner: Vec<Option<usize>> = vec![None; uc.stream.len()];
-        for (k, o) in c.ops.iter().enumerate() {
-            for i in o.entries[u].clone() {
-                owner[i] = Some(k);
-            }
-        }
-        let mut out = Vec::with_capacity(uc.stream.len());
-        let mut map = Vec::with_capacity(uc.stream.len() + 1);
-        // Each wait kept so far, and each arrival, with its index in `out`.
-        let mut marks: Vec<Mark> = Vec::new();
-        let mut i = 0;
-        while i < uc.stream.len() {
-            let e = uc.stream[i];
-            let len = tt_isa::dm::entry_span(e);
-            map.push(out.len());
-            if is_barrier(&e) {
-                if e[4] == 0 {
-                    let k =
-                        owner[i].ok_or_else(|| format!("unit {u}: an arrival outside every op"))?;
-                    if target[k] != e[1] {
-                        return Err(format!(
-                            "unit {u}, op {k}: arrival target {} is not {}",
-                            e[1], target[k]
-                        ));
-                    }
-                    if last_in_run.get(&(u, run[k])) == Some(&k) {
-                        let mut a = e;
-                        a[1] = new_target[run[k]];
-                        marks.push(Mark::arrival(out.len(), run[k]));
-                        out.push(a);
-                    } else {
-                        removed += 1;
-                    }
-                } else {
-                    let b = op_of(e[1])
-                        .ok_or_else(|| format!("unit {u}: a wait for {}, no op's target", e[1]))?;
-                    match kept_at_or_before(b) {
-                        Some(h) => {
-                            let mut w = e;
-                            w[1] = new_target[h];
-                            marks.push(Mark::wait(out.len(), h));
-                            out.push(w);
-                        }
-                        None => removed += 1,
-                    }
-                }
-            } else {
-                let at = out.len();
-                let end = (i + len).min(uc.stream.len());
-                out.extend_from_slice(&uc.stream[i..end]);
-                for j in 1..end - i {
-                    map.push(at + j);
-                }
-            }
-            i += len;
-        }
-        map.push(out.len());
-        // No wait for a run the unit arrives at later; counts: arrivals one, waits what they stand for.
-        let mut accounted = 0u32;
-        let mut drop = BTreeSet::new();
-        // Each mark's next arrival's run, found once from the end (a search forward from every
-        // wait grew with the square of a unit's marks).
-        let mut next_arrival: Vec<Option<usize>> = vec![None; marks.len()];
-        let mut seen = None;
-        for (m, mark) in marks.iter().enumerate().rev() {
-            next_arrival[m] = seen;
-            if matches!(mark, Mark::Arrival { .. }) {
-                seen = Some(mark.run());
-            }
-        }
-        for (m, mark) in marks.iter().enumerate() {
-            let at = mark.at();
-            let h = mark.run();
-            if matches!(mark, Mark::Arrival { .. }) {
-                if (h as u32) < accounted {
-                    return Err(format!(
-                        "unit {u}: arrives at run {h} after counting {accounted}"
-                    ));
-                }
-                if h as u32 != accounted {
-                    return Err(format!(
-                        "unit {u}: arrives at run {h} with {accounted} counted, no wait between"
-                    ));
-                }
-                accounted = h as u32 + 1;
-            } else {
-                if let Some(later) = next_arrival[m] {
-                    if h >= later {
-                        return Err(format!(
-                            "unit {u}: waits for run {h} before arriving at run {later}"
-                        ));
-                    }
-                }
-                let stands = (h as u32 + 1).saturating_sub(accounted);
-                if stands == 0 {
-                    drop.insert(at);
-                } else {
-                    out[at][tt_isa::dm::BARRIER_STANDS_FOR] = stands;
-                    accounted = h as u32 + 1;
-                }
-            }
-        }
-        if !uc.stream.is_empty() && accounted as usize != runs {
-            return Err(format!("unit {u}: counts {accounted} runs of {runs}"));
-        }
-        // Drop the waits that stand for nothing, and shift the map past them.
-        if !drop.is_empty() {
-            removed += drop.len();
-            let mut shift = vec![0usize; out.len() + 1];
-            let mut kept = Vec::with_capacity(out.len());
-            for (j, e) in out.iter().enumerate() {
-                shift[j] = kept.len();
-                if !drop.contains(&j) {
-                    kept.push(*e);
-                }
-            }
-            shift[out.len()] = kept.len();
-            for m in map.iter_mut() {
-                *m = shift[*m];
-            }
-            out = kept;
-        }
-        streams.push(out);
-        maps.push(map);
+        unit.take_out(&idle);
+        units.push(unit);
     }
     // Every check held: rewrite.
-    let remap = |map: &Vec<usize>, r: &std::ops::Range<usize>| map[r.start]..map[r.end];
-    // Each run's label and list name, joined once ("a + b + c"): joined an op at a time, each
-    // step's string was interned and kept, growing with the square of a run's length.
-    let mut joined: Vec<(Vec<&'static str>, Vec<&'static str>)> = vec![Default::default(); runs];
-    for (k, o) in c.ops.iter().enumerate() {
-        joined[run[k]].0.push(o.label);
-        joined[run[k]].1.push(o.what);
+    let out = Pruned {
+        ops: [n, runs.len()],
+        arrivals: [c.barriers, runs.arrivals()],
+        entries: units.iter().map(|unit| unit.removed).sum(),
+    };
+    c.ops = merged_ops(&c.ops, &runs, &units);
+    for (uc, unit) in c.units.iter_mut().zip(units) {
+        for p in uc.pair_calls.iter_mut() {
+            *p = unit.map[*p];
+        }
+        uc.stream = unit.stream;
+        uc.barriers_accounted = runs.len() as u32;
     }
-    let names: Vec<(&'static str, &'static str)> = joined
+    c.barriers = runs.arrivals();
+    c.barrier_ops = runs.len() as u32;
+    Ok(out)
+}
+
+/// The capture's ops, one a run, their ranges and targets those of the rewritten `units`.
+fn merged_ops(ops: &[OpRecord], runs: &Runs<'_>, units: &[Rewritten]) -> Vec<OpRecord> {
+    let names = run_names(ops, runs);
+    let mut merged: Vec<OpRecord> = Vec::with_capacity(runs.len());
+    for (k, o) in ops.iter().enumerate() {
+        let mut o = o.clone();
+        for (r, unit) in o.entries.iter_mut().zip(units) {
+            *r = unit.remap(r);
+        }
+        for (u, r) in o.ahead.iter_mut() {
+            *r = units[*u].remap(r);
+        }
+        for (_, t) in o.ahead_waits.iter_mut() {
+            if let Some(run) = runs.op_at(*t).and_then(|k| runs.kept_by(k)) {
+                *t = runs.targets[run];
+            }
+        }
+        let run = runs.of[k];
+        match merged.get_mut(run) {
+            Some(m) => {
+                (m.label, m.what) = names[run];
+                // The run keeps its first op's section; each op from another one is a crossing.
+                m.sections_crossed += u32::from(o.section != ops[k - 1].section);
+                absorb(m, o);
+            }
+            None => merged.push(o),
+        }
+    }
+    merged
+}
+
+/// Each run's label and list name, joined once ("a + b + c"): joined an op at a time, each
+/// step's string was interned and kept, growing with the square of a run's length.
+fn run_names(ops: &[OpRecord], runs: &Runs<'_>) -> Vec<(&'static str, &'static str)> {
+    let mut joined: Vec<(Vec<&'static str>, Vec<&'static str>)> =
+        vec![Default::default(); runs.len()];
+    for (o, &run) in ops.iter().zip(&runs.of) {
+        joined[run].0.push(o.label);
+        joined[run].1.push(o.what);
+    }
+    joined
         .into_iter()
         .map(|(labels, whats)| match labels.len() {
             1 => (labels[0], whats[0]),
             _ => (op_name(&labels.join(" + ")), op_name(&whats.join(" + "))),
         })
-        .collect();
-    let mut merged: Vec<crate::trace::OpRecord> = Vec::with_capacity(runs);
-    for (k, o) in c.ops.iter().enumerate() {
-        let mut o = o.clone();
-        for (u, r) in o.entries.iter_mut().enumerate() {
-            *r = remap(&maps[u], r);
-        }
-        for (u, r) in o.ahead.iter_mut() {
-            *r = remap(&maps[*u], r);
-        }
-        for (_, t) in o.ahead_waits.iter_mut() {
-            if let Some(h) = op_of(*t).and_then(kept_at_or_before) {
-                *t = new_target[h];
-            }
-        }
-        if k > 0 && run[k] == run[k - 1] {
-            let m = merged.last_mut().expect("a run's first op");
-            (m.label, m.what) = names[run[k]];
-            // The run keeps its first op's section; each op from another one is a crossing.
-            m.sections_crossed += o.sections_crossed + u32::from(o.section != c.ops[k - 1].section);
-            for (r, s) in m.entries.iter_mut().zip(&o.entries) {
-                if r.start >= r.end {
-                    *r = s.clone();
-                } else if s.start < s.end {
-                    *r = r.start.min(s.start)..r.end.max(s.end);
-                }
-            }
-            m.ahead.extend(o.ahead);
-            m.ahead_waits.extend(o.ahead_waits);
-            m.l1_top = m.l1_top.max(o.l1_top);
-            m.l1_need = m.l1_need.max(o.l1_need);
-            m.allocs = m.allocs.max(o.allocs);
-            m.cost.add(&o.cost);
-            m.programs.extend(o.programs);
-            m.products.extend(o.products);
-            for (u, [free, of]) in o.writes_unread {
-                match m.writes_unread.iter_mut().find(|(v, _)| *v == u) {
-                    Some((_, c)) => {
-                        c[0] += free;
-                        c[1] += of;
-                    }
-                    None => m.writes_unread.push((u, [free, of])),
-                }
-            }
-        } else {
-            merged.push(o);
+        .collect()
+}
+
+/// Add `o`, the next op of its run, to the run's record `m`.
+fn absorb(m: &mut OpRecord, o: OpRecord) {
+    m.sections_crossed += o.sections_crossed;
+    for (r, s) in m.entries.iter_mut().zip(&o.entries) {
+        if r.start >= r.end {
+            *r = s.clone();
+        } else if s.start < s.end {
+            *r = r.start.min(s.start)..r.end.max(s.end);
         }
     }
-    for (uc, (stream, map)) in c.units.iter_mut().zip(streams.into_iter().zip(&maps)) {
-        for p in uc.pair_calls.iter_mut() {
-            *p = map[*p];
+    m.ahead.extend(o.ahead);
+    m.ahead_waits.extend(o.ahead_waits);
+    m.l1_top = m.l1_top.max(o.l1_top);
+    m.l1_need = m.l1_need.max(o.l1_need);
+    m.allocs = m.allocs.max(o.allocs);
+    m.cost.add(&o.cost);
+    m.programs.extend(o.programs);
+    m.products.extend(o.products);
+    for (u, [free, of]) in o.writes_unread {
+        match m.writes_unread.iter_mut().find(|(v, _)| *v == u) {
+            Some((_, c)) => {
+                c[0] += free;
+                c[1] += of;
+            }
+            None => m.writes_unread.push((u, [free, of])),
         }
-        uc.stream = stream;
-        uc.barriers_accounted = runs as u32;
     }
-    let out = Pruned {
-        ops: [n, runs],
-        arrivals: [c.barriers, new_arrivals],
-        entries: removed,
-    };
-    c.ops = merged;
-    c.barriers = new_arrivals;
-    c.barrier_ops = runs as u32;
-    Ok(out)
 }

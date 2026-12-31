@@ -6,6 +6,7 @@ use tt_isa::{
     cfg::generated::thcon,
     tile::{L1Format, TileImage},
 };
+use tt_kernels::datapath::UNPACK;
 use tt_kernels::{datapath, sfpu::kernel};
 use tt_tests::harness::{self, Roles, Run};
 
@@ -85,7 +86,7 @@ fn pack_block_formats() {
             datapath::tile_unpack_config(&mut words, layout.a_at);
             up.extend(datapath::config_program(&words));
             up.extend(datapath::unpack_tile_to_dst(layout.a_at, 0));
-            up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             let mut pack = vec![datapath::state_id()];
             let mut words = ConfigWords::new();
             datapath::pack_config(&mut words, layout.out_at + 16);
@@ -106,7 +107,7 @@ fn pack_block_formats() {
                 .unwrap();
             pack.extend(datapath::config_program(&words));
             pack.extend(datapath::pack_rows(64));
-            pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            pack.push(backend::wait_for_packer(Before::EVERYTHING));
             let sentinel = vec![0xa5; image.total_bytes() + 64];
             let out = harness::run(
                 dev,
@@ -186,7 +187,7 @@ fn pack_block_formats() {
             let mut mutant_pack = vec![datapath::state_id()];
             mutant_pack.extend(datapath::config_program(&words));
             mutant_pack.extend(datapath::pack_rows(64));
-            mutant_pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            mutant_pack.push(backend::wait_for_packer(Before::EVERYTHING));
             let mutant = harness::run(
                 dev,
                 &Run::roles(Roles {
@@ -255,16 +256,14 @@ fn unpack_raw_block_formats() {
                 words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
                 up.extend(datapath::config_program(&words));
                 up.push(datapath::set_adc_x(Unpacker::SrcA, 0, 127));
-                let (instruction, banks) = Banks::after_reset()
-                    .unpack_a(encode::UnpacrRegular::ZERO.multi_context_mode(1))
-                    .unwrap();
+                let (instruction, banks) = Banks::after_reset().unpack_a(UNPACK);
                 up.push(instruction);
                 let mut math = tt_kernels::matmul::math_prelude();
                 let (instruction, banks) =
-                    banks.mova2d(encode::Mova2D::ZERO.move8_rows(1)).unwrap();
+                    banks.mova2d(encode::Mova2D::ZERO.move8_rows(1).checked().unwrap());
                 math.push(instruction);
-                math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-                let (instruction, _) = banks.release_a().unwrap();
+                math.push(backend::wait_for_matrix(Before::EVERYTHING));
+                let (instruction, _) = banks.release_a();
                 math.push(instruction);
                 let out = harness::run(
                     dev,

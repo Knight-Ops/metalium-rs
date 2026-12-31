@@ -355,7 +355,17 @@ fn reductions(line: &mut impl FnMut(String, Vec<u32>)) {
             let chunks = reduce::plan_chunk_layout(2).unwrap();
             for (prior, last) in [(false, false), (true, false), (true, true)] {
                 let tiles = reduce::ROW_CHUNK;
-                let roles = reduce::continuation_roles(&chunks, op, axis, prior, tiles, 9, last);
+                let roles = reduce::continuation_roles(
+                    &chunks,
+                    reduce::Chunk {
+                        op,
+                        axis,
+                        prior,
+                        tiles,
+                        valid: 9,
+                        last,
+                    },
+                );
                 words.extend(roles_words(roles));
             }
             line(format!("reduce {op:?} {axis:?}"), words);
@@ -407,7 +417,18 @@ fn reductions(line: &mut impl FnMut(String, Vec<u32>)) {
     for (prior, rows, rt) in [(false, 0..4, 4), (true, 2..6, 9), (true, 5..9, 9)] {
         let slots = layout.prior_at[0];
         let lanes = reduce::roles_products_lanes(
-            &layout, 0, prior, &tiles, rows, rt, 9, &runs, slots, &finish,
+            &layout,
+            reduce::LanesChunk {
+                half: 0,
+                prior,
+                tiles: &tiles,
+                rows,
+                rt,
+                valid: 9,
+            },
+            &runs,
+            slots,
+            &finish,
         );
         words.extend(roles_words(lanes));
     }

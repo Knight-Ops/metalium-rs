@@ -453,8 +453,9 @@ mod tests {
     /// the loop runs twice, and in a body that is recorded and replayed.
     #[test]
     fn a_loop_that_ends_on_a_stepped_gpr_is_unsettled() {
-        let step = encode::adddmareg(10, 11, 10).unwrap();
-        let write = tt_isa::backend::write_word(10, 72).unwrap();
+        use tt_isa::backend::{add_gprs, write_word, ConfigWord, Gpr};
+        let step = add_gprs(Gpr::R10, Gpr::R11, Gpr::R10);
+        let write = write_word(Gpr::R10, ConfigWord::new(72).unwrap());
         let of = |body: Vec<Instruction>, count| {
             let len = body.len() as u32;
             let loops = vec![Loop {

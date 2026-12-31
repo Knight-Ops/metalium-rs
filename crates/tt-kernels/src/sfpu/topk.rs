@@ -426,7 +426,7 @@ pub fn roles(
         ));
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut math = Code::plain(vec![state_id()]);
     math.ins.extend(sync::take(s.packed, Before::SFPU));
     math.ins.extend_from_slice(prologue);
@@ -456,7 +456,7 @@ pub fn roles(
         pack.extend(pack_tile_from_dst(at + tt_isa::dm::TILE_DATA, row));
     }
     pack.extend(sync::post_after(Unit::Packer, s.packed));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     (
         [unpack, math.ins, pack],
         [Vec::new(), math.loops, Vec::new()],

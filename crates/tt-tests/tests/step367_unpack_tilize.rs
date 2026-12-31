@@ -276,7 +276,7 @@ fn dst_unpack(format: L1Format, pitch: u32, starts: &[usize], tileize: bool) -> 
     for (k, &s) in starts.iter().enumerate() {
         p.extend(unpack_tileize_block_to_dst(FIRST + s as u64 * bytes, 64 * k as u32).unwrap());
     }
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p
 }
 
@@ -286,7 +286,7 @@ fn pack_f32_blocks(blocks: usize) -> Vec<Instruction> {
     for k in 0..blocks {
         p.extend(pack_tile_from_dst(OUT_AT + 4096 * k as u64, 64 * k as u32));
     }
-    p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
 }
 
@@ -350,12 +350,11 @@ fn math_prelude() -> Vec<Instruction> {
 /// row `s` (block row `s / 2`, half `s % 2`) to its face-ordered `Dst` row; otherwise in
 /// place, eight rows a move. Then the bank goes back to the unpacker.
 fn srca_to_dst(face_order: bool) -> Vec<Instruction> {
-    use encode::{Mova2D, UnpacrRegular};
+    use encode::Mova2D;
     let mut m = math_prelude();
     // The typestate of the unpack role's bank handover, for the moves and the release.
-    let (_, mut banks) = tt_isa::matrix::Banks::after_reset()
-        .unpack_a(UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (_, mut banks) =
+        tt_isa::matrix::Banks::after_reset().unpack_a(tt_kernels::datapath::UNPACK);
     let moves: Vec<Mova2D> = if face_order {
         (0..64u32)
             .map(|s| {
@@ -370,12 +369,12 @@ fn srca_to_dst(face_order: bool) -> Vec<Instruction> {
             .collect()
     };
     for mv in moves {
-        let (i, b) = banks.mova2d(mv).unwrap();
+        let (i, b) = banks.mova2d(mv.checked().unwrap());
         m.push(i);
         banks = b;
     }
-    m.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    m.push(banks.release_a().unwrap().0);
+    m.push(backend::wait_for_matrix(Before::EVERYTHING));
+    m.push(banks.release_a().0);
     m
 }
 
@@ -397,7 +396,7 @@ fn srca_unpack(format: L1Format, pitch: u32, start: usize, tileize: bool) -> Vec
     p.extend(config_program(&words));
     let first = FIRST + (start * datum_bytes(format)) as u64;
     p.extend(unpack_tileize_block_to_srca(first, true).unwrap());
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p
 }
 
@@ -610,7 +609,7 @@ fn largest_stride_unpack(start: usize) -> Vec<Instruction> {
         256,
         0,
     ));
-    p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     p
 }
 
@@ -701,7 +700,7 @@ fn silicon_bf16_rows_tileize_into_dst_match_the_model() {
                     64 * k as u32,
                 ));
             }
-            p.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_packer(Before::EVERYTHING));
             p
         };
         harness::in_device(|dev| {
@@ -747,7 +746,7 @@ fn silicon_bf16_rows_tileize_into_dst_match_the_model() {
                     64 * k as u32,
                 ));
             }
-            plain.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+            plain.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             let reference = halves_of(&run_roles_on(dev, &plain, &[], &pack(3), &staged, 3 * 2048));
             for (k, model) in models.iter().enumerate() {
                 let got = &got[k * BLOCK..(k + 1) * BLOCK];
@@ -966,7 +965,7 @@ fn silicon_measure_tileize_rate() {
                 TileizeInto::SrcA => unpack_tileize_block_to_srca(first, false).unwrap(),
             });
         }
-        p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        p.push(backend::wait_for_unpacker0(Before::EVERYTHING));
         p
     };
     let image = |format: L1Format, tileize: bool| {

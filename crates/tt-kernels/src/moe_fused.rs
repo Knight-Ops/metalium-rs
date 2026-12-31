@@ -20,6 +20,7 @@
 //! `Err(TensorError::Shape(_))` so callers fall back cleanly to the unfused path.
 
 use std::sync::Arc;
+use tt_isa::backend::Gpr;
 
 use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
@@ -44,12 +45,12 @@ const TILIZE_WIDTH: usize = 8;
 
 /// GPRs for Phase 3's fused `swiglu * wp_col0` kernel (disjoint from `datapath::SCRATCH_GPR`
 /// and matmul's 24..28).
-const A_GPR: u32 = 32;
-const B_GPR: u32 = 33;
-const C_GPR: u32 = 34;
-const UNPACK_STRIDE_GPR: u32 = 35;
-const OUT_GPR: u32 = 36;
-const PACK_STRIDE_GPR: u32 = 37;
+const A_GPR: Gpr = Gpr::R32;
+const B_GPR: Gpr = Gpr::R33;
+const C_GPR: Gpr = Gpr::R34;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R35;
+const OUT_GPR: Gpr = Gpr::R36;
+const PACK_STRIDE_GPR: Gpr = Gpr::R37;
 
 /// What a gate leaves out of Phase 3, which must show in its **results** ([`probe_moe_fused`]).
 #[doc(hidden)]

@@ -5,7 +5,7 @@
 //! For kernels that hold a tile in `Dst` over the others, or make more than one tile of one: a plain
 //! element-wise step is [`crate::sfpu::kernel::roles`]'.
 
-use tt_isa::backend::{self, set_gpr, Before};
+use tt_isa::backend::{self, set_gpr, Before, Gpr};
 use tt_isa::dm::TILE_DATA;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
@@ -36,27 +36,27 @@ impl Role {
         }));
     }
 
-    pub(crate) fn set(&mut self, gpr: u32, v: u32) {
-        self.extend(set_gpr(gpr, v).unwrap());
+    pub(crate) fn set(&mut self, gpr: Gpr, v: u32) {
+        self.extend(set_gpr(gpr, v));
     }
 
     /// `gpr` to the slot at `at`, for [`Self::unpack`] with no step.
-    pub(crate) fn read_at(&mut self, gpr: u32, at: u64) {
+    pub(crate) fn read_at(&mut self, gpr: Gpr, at: u64) {
         self.set(gpr, tile_base_units(at));
     }
 
     /// `gpr` a step of `stride` before the slot at `at`: an unpack steps before it reads.
-    pub(crate) fn read_from(&mut self, gpr: u32, at: u64, stride: u32) {
+    pub(crate) fn read_from(&mut self, gpr: Gpr, at: u64, stride: u32) {
         self.set(gpr, before(tile_base_units(at), stride));
     }
 
     /// `gpr` a step of `stride` before the slot at `at`: a pack steps before it writes.
-    pub(crate) fn write_from(&mut self, gpr: u32, at: u64, stride: u32) {
+    pub(crate) fn write_from(&mut self, gpr: Gpr, at: u64, stride: u32) {
         self.set(gpr, before(pack_dest_units(at + TILE_DATA), stride));
     }
 
     /// The F32 tile at `gpr`, stepped first by the GPR `step`, into `Dst` from `row`.
-    pub(crate) fn unpack(&mut self, gpr: u32, step: Option<u32>, row: u32) {
+    pub(crate) fn unpack(&mut self, gpr: Gpr, step: Option<Gpr>, row: u32) {
         self.extend(datapath::unpack_datums_to_dst_gpr(
             gpr,
             step,
@@ -66,18 +66,18 @@ impl Role {
     }
 
     /// The F32 tile in the slot at `at`, by way of `gpr`, into `Dst` from `row`.
-    pub(crate) fn unpack_tile(&mut self, gpr: u32, at: u64, row: u32) {
+    pub(crate) fn unpack_tile(&mut self, gpr: Gpr, at: u64, row: u32) {
         self.read_at(gpr, at);
         self.unpack(gpr, None, row);
     }
 
     /// `Dst`'s tile at `row` to `gpr`, stepped first by the GPR `step`.
-    pub(crate) fn pack(&mut self, gpr: u32, step: Option<u32>, row: u32, format: L1Format) {
+    pub(crate) fn pack(&mut self, gpr: Gpr, step: Option<Gpr>, row: u32, format: L1Format) {
         self.extend(datapath::pack_tile_from_dst_gpr_as(gpr, step, row, format));
     }
 
     /// `Dst`'s tile at `row` to the slot at `at`, by way of `gpr`, in F32.
-    pub(crate) fn pack_tile(&mut self, gpr: u32, at: u64, row: u32) {
+    pub(crate) fn pack_tile(&mut self, gpr: Gpr, at: u64, row: u32) {
         self.set(gpr, pack_dest_units(at + TILE_DATA));
         self.pack(gpr, None, row, L1Format::Fp32);
     }
@@ -176,8 +176,8 @@ impl SfpuRoles {
 
     /// The three roles, their unpacker and packer run dry at the end; an error names the kernel `what`.
     pub(crate) fn finish(mut self, what: &str) -> Result<LoopedRoles, String> {
-        let unpacked = backend::wait_for_unpacker0(Before::EVERYTHING).unwrap();
-        let packed = backend::wait_for_packer(Before::EVERYTHING).unwrap();
+        let unpacked = backend::wait_for_unpacker0(Before::EVERYTHING);
+        let packed = backend::wait_for_packer(Before::EVERYTHING);
         self.unpack.extend([unpacked]);
         self.pack.extend([packed]);
         let roles = [self.unpack, self.math, self.pack];

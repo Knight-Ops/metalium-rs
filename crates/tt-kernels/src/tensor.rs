@@ -169,7 +169,7 @@ pub use pick_normalize::{
 pub(crate) use product::{dense_product_out, product_out};
 pub use product::{Operand, Product};
 pub(crate) use programs::{reduce_group, sfpu_group, ReduceRun, SfpuRun};
-pub(crate) use reduce::{chunk_programs, Chunk};
+pub(crate) use reduce::chunk_programs;
 pub use reduce::{
     reduce_split_partials, reduce_splits, reduce_then_fits, sfpu_reduce, sfpu_reduce_then,
     sum_rows, ReduceThen, SPLIT_ROWS,

@@ -58,7 +58,7 @@ fn packed_domain_flags_match_each_physical_face() {
                 layout.b_at.unwrap() + 16,
                 kernel::C_ROW,
             ));
-            roles[2].push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+            roles[2].push(backend::wait_for_packer(Before::EVERYTHING));
             let stage = [
                 (layout.a_at, a.as_slice()),
                 (layout.b_at.unwrap(), b.as_slice()),

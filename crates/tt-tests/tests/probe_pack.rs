@@ -15,7 +15,7 @@
 //! pages are written in terms of `Packers[i]`, so "packer 0's configuration"
 //! is `THCON_SEC0_REG1_*` and that is what this configures.
 
-use tt_isa::isa::Instruction;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::mailbox;
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 use tt_tests::datapath::{dst_round_trip_roles, flat_descriptor, staged_image, OUT, STAGE};
@@ -79,6 +79,7 @@ fn round_trip_with_kernel(
     read_intf_sel: u32,
     kernel: &[Instruction],
 ) -> (Vec<u32>, Vec<u32>) {
+    let read_intf_sel = Bits::new(read_intf_sel).unwrap();
     let roles = dst_round_trip_roles(descriptor, datums, kernel, read_intf_sel);
     let sentinel = sentinel_bytes(PACKED_DATUMS);
     let out = harness::run(
@@ -241,7 +242,7 @@ fn survey_the_round_trip() {
     let descriptor = flat_descriptor(datums);
     let staged = staged_image(descriptor, datums);
     in_device(|dev| {
-        let roles = dst_round_trip_roles(descriptor, datums, &[], 0b1111);
+        let roles = dst_round_trip_roles(descriptor, datums, &[], Bits::MAX);
         let out = harness::run(
             dev,
             &round_trip_run(&roles)

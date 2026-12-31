@@ -108,14 +108,14 @@ fn pack_roles(
     tile_unpack_config(&mut words, STAGE);
     unpack.extend(config_program(&words));
     unpack.extend(unpack_tile_to_dst(STAGE, 0));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut pack = vec![state_id()];
     pack.extend(pack_tile_from_dst_staged(OUT, 0, stages).unwrap());
     // Put the stages back to `Config`'s reset state: silicon keeps `Config`
     // across programs.
     pack.extend(pack_tile_from_dst_staged(OUT + 4096, 0, &restored()).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     (unpack, pack)
 }
 

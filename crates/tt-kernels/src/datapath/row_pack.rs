@@ -1,13 +1,14 @@
 //! Rows out of `Dst`: face order from a tileized block, and untilize.
 
 use super::dst_tile::{pack_out_code, TILE_DATUMS, TILE_DST_ROWS};
-use super::pack::{pack_config, set_adc_x_pack, DST_ROW_BYTES};
+use super::pack::{pack_config, pacr, set_adc_x_pack, DST_ROW_BYTES};
 use super::{config_program, state_id};
 use crate::emit;
+use tt_isa::adc::{self, Coordinates, Targets, ZwCoordinates};
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{global, pack0, thcon, thread};
 use tt_isa::isa::generated::encode;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::tile::L1Format;
 
 // ---- rows out of `Dst`: face order from a tileized block, and untilize (row layout) ----
@@ -161,16 +162,8 @@ fn pack_addr_mod(entry: usize, m: PackAddrMod) -> Instruction {
 fn pack_adcs_from_zero() -> [Instruction; 3] {
     [
         set_adc_x_pack(0, 15),
-        emit::built(encode::Setadcxy::ZERO.pk(1).y0(1).y1(1).encode()),
-        emit::built(
-            encode::Setadczw::ZERO
-                .pk(1)
-                .z0(1)
-                .w0(1)
-                .z1(1)
-                .w1(1)
-                .encode(),
-        ),
+        adc::zero(Targets::PACKERS, Coordinates::ROWS),
+        adc::zero_zw(Targets::PACKERS, ZwCoordinates::ALL),
     ]
 }
 
@@ -180,7 +173,7 @@ pub fn pack_with_config(words: &ConfigWords, body: &[Instruction]) -> Vec<Instru
     use tt_isa::backend::Before;
     let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     p.extend(config_program(words));
-    p.push(emit::config_landed(tt_isa::backend::block::PACKER));
+    p.push(emit::wait_for_config(Before::PACKER));
     p.extend_from_slice(body);
     p
 }
@@ -295,21 +288,19 @@ pub fn pack_face_order_body(tiles: u32) -> Vec<Instruction> {
     p.extend(pack_adcs_from_zero());
     for _ in 0..tiles {
         for face in 0..4u32 {
-            let mask = if face % 2 == 0 { 0b0101 } else { 0b1010 };
+            let mask = if face % 2 == 0 {
+                Bits::of::<0b0101>()
+            } else {
+                Bits::of::<0b1010>()
+            };
             for group in 0..8u32 {
                 let addr_mod = match (group, face) {
-                    (0..=6, _) => 0,
-                    (_, 0 | 2) => 1,
-                    (_, 1) => 2,
-                    _ => 3,
+                    (0..=6, _) => Bits::ZERO,
+                    (_, 0 | 2) => Bits::ONE,
+                    (_, 1) => Bits::of::<2>(),
+                    _ => Bits::of::<3>(),
                 };
-                p.push(emit::built(
-                    encode::Pacr::ZERO
-                        .read_intf_sel(mask)
-                        .addr_mod(addr_mod)
-                        .last(u32::from(face == 3 && group == 7))
-                        .encode(),
-                ));
+                p.push(pacr(mask, addr_mod, face == 3 && group == 7));
             }
         }
     }
@@ -427,32 +418,28 @@ pub fn pack_rows_untilized_body(tiles: u32) -> Vec<Instruction> {
     for tile in 0..tiles {
         if tile > 0 {
             p.push(emit::wait_for_packer(Before::EVERYTHING));
-            p.push(emit::built(
-                encode::Setadcxy::ZERO.pk(1).y1(1).y1_val(0).encode(),
+            p.push(adc::zero(
+                Targets::PACKERS,
+                Coordinates {
+                    y1: true,
+                    ..Coordinates::NONE
+                },
             ));
             p.push(emit::built(
                 encode::Setadczw::ZERO.pk(1).z1(1).z1_val(tile).encode(),
             ));
         }
         for r in 0..32u32 {
-            let mask = 1 << (r % 4);
+            let mask = Bits::low(1 << (r % 4));
             let addr_mod = if r % 16 == 15 {
-                3
+                Bits::of::<3>()
             } else if r % 4 == 3 {
-                2
+                Bits::of::<2>()
             } else {
-                1
+                Bits::ONE
             };
-            p.push(emit::built(
-                encode::Pacr::ZERO.read_intf_sel(mask).addr_mod(0).encode(),
-            ));
-            p.push(emit::built(
-                encode::Pacr::ZERO
-                    .read_intf_sel(mask)
-                    .addr_mod(addr_mod)
-                    .last(1)
-                    .encode(),
-            ));
+            p.push(pacr(mask, Bits::ZERO, false));
+            p.push(pacr(mask, addr_mod, true));
         }
     }
     p

@@ -252,7 +252,7 @@ impl TileProduct {
 /// in consecutive slots), interleaved, its first tile on a channel boundary and its `K` a whole
 /// number of runs. Decided for the reference the product is built with, so its one gather reads
 /// what its pairs name; the lowering refuses a gather the order does not fit
-/// (`tile_op::lower::channel_runs`).
+/// (`tile_op::lower::block::channel_runs`).
 fn b_runs(
     b: &Side,
     unpack_b: bool,

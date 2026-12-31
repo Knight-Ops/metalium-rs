@@ -62,32 +62,38 @@ fn operands(na: u32, nb: u32) -> matmul::Operands {
 /// Both operands unpacked and handed to the Matrix Unit, then `body` on the math thread.
 fn loaded_program(na: u32, nb: u32, body: LoadedBody) -> (Vec<Instruction>, Vec<Instruction>) {
     let mut up = matmul::unpack_prelude(operands(na, nb));
-    let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+    let unpack = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
     up.push(set_adc_x(Unpacker::SrcA, 0, na - 1));
-    let (i, banks) = Banks::after_reset().unpack_a(unpack).unwrap();
+    let (i, banks) = Banks::after_reset().unpack_a(unpack);
     up.push(i);
     up.push(set_adc_x(Unpacker::SrcB, 0, nb - 1));
-    let (i, banks) = banks.unpack_b(unpack).unwrap();
+    let (i, banks) = banks.unpack_b(unpack);
     up.push(i);
-    up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+    up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
     let mut math = matmul::math_prelude();
     body(banks, &mut math);
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
     (up, math)
 }
 
 /// `SrcA` unpacked *without* a flip: the unpacker still owns the bank.
 fn filling_program(na: u32, nb: u32, body: FillingBody) -> (Vec<Instruction>, Vec<Instruction>) {
     let mut up = matmul::unpack_prelude(operands(na, nb));
-    let unpack = encode::UnpacrRegular::ZERO.multi_context_mode(1);
+    let unpack = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
     up.push(set_adc_x(Unpacker::SrcA, 0, na - 1));
-    let (i, banks) = Banks::after_reset().unpack_a_partial(unpack).unwrap();
+    let (i, banks) = Banks::after_reset().unpack_a_partial(unpack);
     up.push(i);
-    up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut math = matmul::math_prelude();
     body(banks, &mut math);
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
     (up, math)
 }
 
@@ -290,7 +296,8 @@ fn loaded_moves(
             for (rows, addr_mod) in case.moves {
                 match mover {
                     Mover::Mova2d => {
-                        let (i, next) = banks.mova2d(mova2d_base(rows, addr_mod)).unwrap();
+                        let (i, next) =
+                            banks.mova2d(mova2d_base(rows, addr_mod).checked().unwrap());
                         p.push(i);
                         banks = next;
                     }
@@ -304,9 +311,9 @@ fn loaded_moves(
             }
             // Hand both banks back: the state outlives the program, so the next
             // run's reset-state assumption holds.
-            let (i, banks) = banks.release_a().unwrap();
+            let (i, banks) = banks.release_a();
             p.push(i);
-            let (i, _) = banks.release_b().unwrap();
+            let (i, _) = banks.release_b();
             p.push(i);
         }),
     )
@@ -665,7 +672,7 @@ fn simulator_refuses_every_movdbga2d_form_with_surviving_controls() {
     let control = filling_program(
         na,
         nb,
-        Box::new(|_banks, p| p.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap())),
+        Box::new(|_banks, p| p.push(backend::wait_for_unpacker0(Before::EVERYTHING))),
     );
     assert!(harness::survives(|dev| {
         run_on(dev, &control, &[(STAGE_A, &sa), (STAGE_B, &sb)]);
@@ -766,12 +773,12 @@ fn probe_gatesrcrst_minimal_survives() {
         na,
         nb,
         Box::new(|banks, p| {
-            let (i, banks) = banks.gatesrcrst().unwrap();
+            let (i, banks) = banks.gatesrcrst();
             p.push(i);
-            p.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-            let (i, banks) = banks.release_a().unwrap();
+            p.push(backend::wait_for_matrix(Before::EVERYTHING));
+            let (i, banks) = banks.release_a();
             p.push(i);
-            let (i, _) = banks.release_b().unwrap();
+            let (i, _) = banks.release_b();
             p.push(i);
         }),
     );

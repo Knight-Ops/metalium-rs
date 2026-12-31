@@ -21,15 +21,17 @@
 //! that each starts its next tile's setup while waiting. Double-buffering
 //! `Dst` is 9.8's.
 
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{self, Before, ConfigWords, Gpr};
 use tt_isa::dm::TILE_SLOT;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::generated::typed::Mova2D;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::sync::{self, Semaphore, Unit};
 
 use crate::datapath::{
     config_program, pack_tile_from_dst, state_id, thread_config, tile_unpack_config,
-    unpack_datums_to_dst, unpack_tile_to_dst, TILE_DATUMS,
+    unpack_datums_to_dst, unpack_tile_to_dst, TILE_DATUMS, UNPACK,
 };
+use crate::emit;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -406,19 +408,21 @@ pub fn widened_rows(operands: Operands) -> Option<&'static [u32]> {
 /// `SrcA` to the Matrix Unit (T0), and the `MOVA2D`s of its rows, eight each, to `Dst` from row
 /// `row` on, the wait for them and the bank's release (T1).
 fn piece(input: Input, row: u32) -> (Instruction, Vec<Instruction>) {
-    use tt_isa::isa::generated::encode::{Mova2D, UnpacrRegular};
-    let (unpack, mut banks) = tt_isa::matrix::Banks::after_reset()
-        .unpack_a(UnpacrRegular::ZERO.multi_context_mode(1))
-        .unwrap();
+    let (unpack, mut banks) = tt_isa::matrix::Banks::after_reset().unpack_a(UNPACK);
     let mut math = Vec::new();
     for at in (0..input.pieces().1 / 16).step_by(8) {
-        let to = Mova2D::ZERO.move8_rows(1).src_row(at).dst_row(row + at);
-        let (mova, after) = banks.mova2d(to).unwrap();
+        let to = Mova2D {
+            move8_rows: Bits::ONE,
+            src_row: emit::src_row(at),
+            dst_row: emit::dst_row(row + at),
+            ..Mova2D::ZERO
+        };
+        let (mova, after) = banks.mova2d(to);
         math.push(mova);
         banks = after;
     }
-    math.push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    math.push(banks.release_a().unwrap().0);
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
+    math.push(banks.release_a().0);
     (unpack, math)
 }
 
@@ -483,19 +487,19 @@ fn math_prelude(bf16: bool) -> Vec<Instruction> {
 /// `datapath::SCRATCH_GPR`, the matmul's 24..28, `local_movement`'s 12..16 and the
 /// guard's reserved 61..64. Numbered apart on the unpack and pack threads although
 /// each thread has its own.
-const A_GPR: u32 = 32;
-const B_GPR: u32 = 33;
+const A_GPR: Gpr = Gpr::R32;
+const B_GPR: Gpr = Gpr::R33;
 /// [`Operands::RowBroadcast`]'s second face row.
-const B_FACE1_GPR: u32 = 34;
-const C_GPR: u32 = 35;
-const UNPACK_STRIDE_GPR: u32 = 36;
-const OUT_GPR: u32 = 37;
-const STATUS_GPR: u32 = 38;
-const PACK_STRIDE_GPR: u32 = 39;
+const B_FACE1_GPR: Gpr = Gpr::R34;
+const C_GPR: Gpr = Gpr::R35;
+const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
+const OUT_GPR: Gpr = Gpr::R37;
+const STATUS_GPR: Gpr = Gpr::R38;
+const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 /// A BF16 run's chunk being read, the step to the next chunk (256 bytes), and zero.
-const CHUNK_GPR: u32 = 40;
-const CHUNK_STRIDE_GPR: u32 = 41;
-const NO_STEP_GPR: u32 = 42;
+const CHUNK_GPR: Gpr = Gpr::R40;
+const CHUNK_STRIDE_GPR: Gpr = Gpr::R41;
+const NO_STEP_GPR: Gpr = Gpr::R42;
 
 /// [`Layout::b_per`] where it changes anything: runs shorter than the whole.
 fn b_per(layout: &Layout) -> Option<usize> {
@@ -539,7 +543,7 @@ fn roles_looped(
 
     let bf16 = input.packed();
     let mut unpack = unpack_prelude(layout, input);
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(set_gpr(gpr, v).unwrap());
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
     set(&mut unpack, UNPACK_STRIDE_GPR, stride);
     if bf16 {
         set(&mut unpack, CHUNK_STRIDE_GPR, (CHUNK_BYTES / 16) as u32);
@@ -575,12 +579,12 @@ fn roles_looped(
     }
     let item_block = unpack.len() as u32;
     if per.is_some() {
-        unpack.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
+        unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
         match (operands, layout.b_at) {
             // `step38_gpr_add`, as a tile's base steps.
-            (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => unpack.push(
-                tt_isa::isa::generated::encode::adddmareg(B_GPR, UNPACK_STRIDE_GPR, B_GPR).unwrap(),
-            ),
+            (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => {
+                unpack.push(backend::add_gprs(B_GPR, UNPACK_STRIDE_GPR, B_GPR))
+            }
             (Operands::Binary | Operands::ColBroadcast, Some(b)) => {
                 set(&mut unpack, B_GPR, back(base(b)))
             }
@@ -720,8 +724,8 @@ fn roles_looped(
         count: tiles,
     };
 
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let code = [unpack, m, pack];
     let loops = [unpack_loops, math_loops, vec![pack_loop]];
     let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
@@ -905,8 +909,8 @@ fn roles_unrolled(
         }
         pack.extend(sync::post_after(Unit::Packer, s.free));
     }
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     ([unpack, m, pack], [Vec::new(), math_loops, Vec::new()])
 }
 
@@ -1129,10 +1133,10 @@ mod tests {
         let layout = plan_layout(4, Operands::Binary).unwrap();
         let (mut looped, loops) =
             roles_looped(&layout, Operands::Binary, &math, false, Formats::FP32).unwrap();
-        let wrong = tt_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 2 * 260).unwrap();
+        let wrong = tt_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 2 * 260);
         let at = looped[0]
             .windows(2)
-            .position(|w| w == tt_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 260).unwrap())
+            .position(|w| w == tt_isa::backend::set_gpr(UNPACK_STRIDE_GPR, 260))
             .expect("the stride is set");
         looped[0][at..at + 2].copy_from_slice(&wrong);
         let (unrolled, _) = roles_unrolled(&layout, Operands::Binary, &math, false, Formats::FP32);

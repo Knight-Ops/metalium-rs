@@ -13,6 +13,12 @@ use crate::tensor::{Job, Step};
 /// A `GATHER` record and its two tensor references, two words each.
 pub(super) const GATHER_ENTRIES: usize = 5;
 
+/// Last in a list: its kernel waits for every read that went ahead of it.
+pub(super) const WAIT_FOR_READS_AHEAD: [u32; 8] = {
+    use tt_isa::dm::{op, WAIT_PREFETCH};
+    [op::WAIT, WAIT_PREFETCH, 0, 0, 0, 0, 0, 0]
+};
+
 /// The first `n` gathers' contraction records split out of `job`'s lists, in order, each list
 /// keeping what came before its record (a packed operand's reads). With `prefetch`, each record
 /// reads ahead into its slots (`GATHER_PREFETCH` for `GATHER_STREAM`) for a later `WAIT_PREFETCH`.
@@ -50,16 +56,7 @@ pub fn take_reads_pumped(job: &mut Job, n: usize) -> Vec<[u32; 8]> {
         }
     }
     if let Some(Step::List { entries, .. }) = first.map(|i| &mut job[i]) {
-        entries.push([
-            tt_isa::dm::op::WAIT,
-            tt_isa::dm::WAIT_PREFETCH,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
+        entries.push(WAIT_FOR_READS_AHEAD);
     }
     reads
 }

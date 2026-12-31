@@ -15,8 +15,7 @@
 //!   builder iterates a tile: a copy so walked, to rows 128..192, packs back
 //!   as the tile it copied.
 
-use tt_isa::backend::ConfigWords;
-use tt_isa::backend::{self, Before};
+use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::sfpu::{self, mod0_fmt, DST_ODD_COLUMNS};
 use tt_isa::tile::L1Format;
 use tt_isa::tile::TileImage;
@@ -87,18 +86,18 @@ fn whole_tiles_round_trip_through_dst_and_the_sfpu_walks_every_datum() {
     unpack.extend(config_program(&words));
     unpack.extend(unpack_tile_to_dst(STAGE, 0));
     unpack.extend(unpack_tile_to_dst(STAGE_B, 64));
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
 
     let mut math = vec![state_id()];
     math.extend(sfpu_copy(0, 128));
-    math.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+    math.push(backend::wait_for_sfpu(Before::EVERYTHING));
 
     // B first, from row 64: the offset is honoured, not just row 0's default.
     let mut pack = vec![state_id()];
     pack.extend(pack_tile_from_dst(OUT, 64));
     pack.extend(pack_tile_from_dst(OUT + 4096, 0));
     pack.extend(pack_tile_from_dst(OUT + 8192, 128));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
     let sentinel = vec![0xA5u8; 3 * 4096];
     harness::in_device(|dev| {

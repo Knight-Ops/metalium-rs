@@ -5,8 +5,9 @@ use super::pack::{pack_config, pack_rows, DST_ROW_BYTES};
 use super::unpack::{set_adc_x, tile_base_units, unpack_config, unpack_src_config, Unpacker};
 use super::{config_program, flat_descriptor};
 use crate::emit;
-use tt_isa::backend::ConfigWords;
+use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::{alu, global, pack0, thcon};
+use tt_isa::constant;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::Instruction;
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
@@ -55,7 +56,6 @@ pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
 /// plus 256 bytes a chunk, the header stepped over as for a whole tile) into `SrcA`, handing the
 /// bank to the Matrix Unit: `unpack` is the `UNPACR` [`tt_isa::matrix::Banks::unpack_a`] gave.
 pub fn unpack_src_chunk(l1: u64, datums: u32, unpack: Instruction) -> Vec<Instruction> {
-    use tt_isa::backend::Before;
     let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
     emit::built(words.set(thcon::THCON_SEC0_REG3_Base_address, tile_base_units(l1)));
@@ -68,29 +68,27 @@ pub fn unpack_src_chunk(l1: u64, datums: u32, unpack: Instruction) -> Vec<Instru
 /// each `(result, right, left)`, `result = left + right` over GPRs, in order -- have set it: the
 /// same words for every chunk and tile, as [`unpack_datums_to_dst_gpr`] steps a tile's base.
 pub fn unpack_src_chunk_gpr(
-    adds: &[(u32, u32, u32)],
-    cur_gpr: u32,
+    adds: &[(Gpr, Gpr, Gpr)],
+    cur_gpr: Gpr,
     datums: u32,
     unpack: Instruction,
 ) -> Vec<Instruction> {
-    use tt_isa::backend::Before;
     let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     for &(result, right, left) in adds {
         p.push(emit::add_gprs(result, right, left));
     }
     p.push(gpr_settled());
-    p.push(emit::config_from_gpr(
-        thcon::THCON_SEC0_REG3_Base_address,
+    p.push(emit::write_word(
         cur_gpr,
+        constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
     ));
     p.extend(src_chunk_tail(datums, unpack));
     p
 }
 
 fn src_chunk_tail(datums: u32, unpack: Instruction) -> Vec<Instruction> {
-    use tt_isa::backend;
     vec![
-        emit::config_landed(backend::block::UNPACKER),
+        emit::wait_for_config(Before::UNPACKER),
         set_adc_x(Unpacker::SrcA, 0, datums - 1),
         unpack,
     ]
@@ -161,13 +159,12 @@ pub fn pack_bf16_dst16_config(words: &mut ConfigWords, l1_dest: u64) {
 /// [`pack_tile_from_dst`] for BF16 in `Dst16b`: `Dst` rows `row..row + 64` to
 /// `l1_dest` as 1024 BF16 datums, no header.
 pub fn pack_bf16_tile_from_dst16(l1_dest: u64, row: u32) -> Vec<Instruction> {
-    use tt_isa::backend::Before;
     let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_bf16_dst16_config(&mut words, l1_dest);
     emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row));
     p.extend(config_program(&words));
-    p.push(emit::config_landed(tt_isa::backend::block::PACKER));
+    p.push(emit::wait_for_config(Before::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     p
 }

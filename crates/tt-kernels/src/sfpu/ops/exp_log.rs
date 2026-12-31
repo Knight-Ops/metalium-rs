@@ -222,7 +222,7 @@ pub fn log1p_program(p: &mut Program, x: LReg, d: LReg, spill: u32) {
     p.loadi_bits(R::L6, f32::MAX.to_bits());
     p.recip(den, y, R::L4, R::L5, R::L6);
     p.loadi_bits(R::L6, 0x7f80_0000);
-    divide(p, x, den, y, q, R::L5, u, R::L6);
+    divide(p, [x, den], y, q, [R::L5, u], R::L6);
     // `ln u` in `d` survives: `divide` and `recip` use none of it. From
     // `x = 2^24` on, `u = x` and `ln(1 + x) = ln(x) (1 + O(1/x))`: `ln u` as it
     // is -- the quotient, `x / x`, would need `1/x`, which flushes from `2^126`.

@@ -23,6 +23,14 @@
 //! cite a reason; the generated layer must stay a faithful description of the
 //! encoding, or regenerating it after a specification bump becomes a merge.
 //!
+//! # Operands as words, and as types
+//!
+//! Each encoding has two encoders. [`generated::encode`]'s takes words and returns a `Result`: for
+//! operands read from somewhere, and for the gates that try what a field refuses.
+//! [`generated::typed`]'s takes [`Bits`], or what holds them ([`crate::sfpu::LReg`],
+//! [`crate::backend::Gpr`]), and returns the instruction, because nothing is left to refuse.
+//! Constants go through either: [`crate::constant!`] has the compiler work out the `Result`.
+//!
 //! # Provenance
 //!
 //! One page describes an instruction for Wormhole, Blackhole and Quasar together, and
@@ -32,6 +40,91 @@
 //! chip's.
 
 pub mod generated;
+
+/// A value of at most `W` bits: an operand no field that wide has to refuse.
+///
+/// The encoders of [`generated::typed`] take these, so what can go wrong is settled where a value
+/// is made and not where it is encoded: a constant by the compiler ([`Bits::of`]), a number worked
+/// out at run time by [`Bits::new`], and a register or a mask by its own type, which holds one.
+#[derive(Copy, Clone, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Bits<const W: u32>(u32);
+
+impl<const W: u32> Bits<W> {
+    pub const ZERO: Self = Bits(0);
+    pub const ONE: Self = Self::of::<1>();
+    /// Every bit set.
+    pub const MAX: Self = Bits(u32::MAX >> (32 - W));
+
+    /// `value`, if it fits.
+    pub const fn new(value: u32) -> Option<Self> {
+        if value <= Self::MAX.0 {
+            Some(Bits(value))
+        } else {
+            None
+        }
+    }
+
+    /// The constant `V`. One that does not fit does not compile:
+    ///
+    /// ```
+    /// use tt_isa::isa::Bits;
+    /// assert_eq!(Bits::<4>::of::<15>().get(), 15);
+    /// ```
+    /// ```compile_fail,E0080
+    /// use tt_isa::isa::Bits;
+    /// let _ = Bits::<4>::of::<16>();
+    /// ```
+    pub const fn of<const V: u32>() -> Self {
+        const { assert!(V <= Self::MAX.0, "the constant does not fit the field") };
+        Bits(V)
+    }
+
+    /// The low `W` bits of `value`, the others dropped: for a word written by its parts.
+    pub const fn low(value: u32) -> Self {
+        Bits(value & Self::MAX.0)
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Bits<1> {
+    /// A bit that is set where `on`.
+    pub const fn flag(on: bool) -> Self {
+        Bits(on as u32)
+    }
+}
+
+impl<const W: u32> core::fmt::Debug for Bits<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+/// What an encoder makes of constants, worked out by the compiler: an operand it refuses does not
+/// compile.
+///
+/// ```
+/// use tt_isa::{constant, isa::generated::encode::Setrwc};
+/// let clear = constant!(Setrwc::ZERO.dst(1).encode());
+/// assert_eq!(Ok(clear), Setrwc::ZERO.dst(1).encode());
+/// ```
+/// ```compile_fail,E0080
+/// use tt_isa::{constant, isa::generated::encode::Setrwc};
+/// let _ = constant!(Setrwc::ZERO.dst(2).encode());
+/// ```
+#[macro_export]
+macro_rules! constant {
+    ($made:expr) => {
+        const {
+            match $made {
+                Ok(made) => made,
+                Err(_) => panic!("the encoder refuses these constants"),
+            }
+        }
+    };
+}
 
 /// One bit field of an instruction.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -261,6 +354,25 @@ impl InstructionDef {
     /// The specification page this came from, relative to the documentation root.
     pub const fn page(self) -> &'static str {
         self.page
+    }
+
+    /// `value` as the operand of field `field`, which is `W` bits wide. Called by generated code
+    /// only, which gives each field its own width.
+    #[doc(hidden)]
+    pub const fn operand<const W: u32>(
+        self,
+        field: usize,
+        value: u32,
+    ) -> Result<Bits<W>, EncodeError> {
+        match Bits::new(value) {
+            Some(operand) => Ok(operand),
+            None => Err(EncodeError::FieldTooLarge {
+                instruction: self.key,
+                field: self.fields[field].name,
+                value,
+                width: self.fields[field].width,
+            }),
+        }
     }
 
     /// The instruction word with every fixed field set and every operand zero.

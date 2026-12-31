@@ -10,7 +10,7 @@ use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::memo::KeptPrograms;
-use crate::sfpu::reduce::{LaneRun, ProductsLayout};
+use crate::sfpu::reduce::{LaneRun, LanesChunk, ProductsLayout};
 
 /// Reads of the tiles whose GDDR slots are `slots` into L1 slots from `at` on, in as few reads as
 /// their placement allows: the tiles grouped by channel, each run of consecutive slots on one
@@ -440,12 +440,14 @@ fn lanes_programs(
         let rt = rows.end + usize::from(chunk.last.is_none());
         keep.programs(crate::sfpu::reduce::roles_products_lanes(
             layout,
-            h,
-            !chunk.first,
-            &at,
-            rows,
-            rt,
-            chunk.last.unwrap_or(32),
+            LanesChunk {
+                half: h,
+                prior: !chunk.first,
+                tiles: &at,
+                rows,
+                rt,
+                valid: chunk.last.unwrap_or(32),
+            },
             &runs,
             slots,
             &chunk.finish(),

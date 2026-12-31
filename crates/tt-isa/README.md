@@ -14,7 +14,7 @@ Which instructions are supported, through which helper and gate, and which are l
 
 | Module | Contents |
 |---|---|
-| `isa` | The instruction set. `isa::generated` comes from `cargo xtask gen-isa`; each encoding has a `Provenance`, and superseded Wormhole forms are under `defs::wormhole` |
+| `isa` | The instruction set. `isa::generated` comes from `cargo xtask gen-isa`: `encode` takes words and may refuse them, `typed` takes operands whose types fit (`Bits<W>`) and cannot; each encoding has a `Provenance`, and superseded Wormhole forms are under `defs::wormhole` |
 | `cfg` | Backend configuration fields, from `cargo xtask gen-cfg` |
 | `backend` | Checked configuration reads, writes and changes, GPR loads, and the waits on each unit |
 | `frontend` | `REPLAY` recording; `frontend::mop`, the MOP Expander's templates and a model of its expansion |

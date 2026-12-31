@@ -361,7 +361,7 @@ fn lane_initialisation_matches_the_model() {
         p.read_prng(LReg::L0);
         p.store(LReg::L0, Format::Int32, 0);
         code.extend(p.finish());
-        code.push(backend::wait_for_sfpu(backend::Before::EVERYTHING).unwrap());
+        code.push(backend::wait_for_sfpu(backend::Before::EVERYTHING));
         for seed in [
             0u32,
             1,

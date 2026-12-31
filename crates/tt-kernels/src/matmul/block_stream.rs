@@ -18,10 +18,10 @@ use crate::datapath::{config_program, src_thread_config};
 use crate::emit;
 use crate::loops::Item;
 use crate::memo::KeptPrograms;
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::thcon;
+use tt_isa::constant;
 use tt_isa::format::TileFormat;
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Unit};
 
@@ -263,15 +263,15 @@ pub(crate) fn block_stream_kernel(
 /// GPRs the looped block kernel ([`block_stream_kernel_looped`]) steps its addresses with, beside
 /// [`A_BASE_GPR`]..[`B_STRIDE_GPR`]: a slot, `A`'s row of the block and its step, `B`'s column, the
 /// prior partial, zero, and the packer's output.
-pub(super) const SLOT_GPR: u32 = 28;
-pub(super) const A_ROW_GPR: u32 = 29;
-pub(super) const A_ROW_STEP_GPR: u32 = 30;
-pub(super) const B_COL_GPR: u32 = 31;
-pub(super) const PRIOR_GPR: u32 = 40;
-pub(super) const ZERO_GPR: u32 = 41;
-pub(super) const OUT_GPR: u32 = 42;
+pub(super) const SLOT_GPR: Gpr = Gpr::R28;
+pub(super) const A_ROW_GPR: Gpr = Gpr::R29;
+pub(super) const A_ROW_STEP_GPR: Gpr = Gpr::R30;
+pub(super) const B_COL_GPR: Gpr = Gpr::R31;
+pub(super) const PRIOR_GPR: Gpr = Gpr::R40;
+pub(super) const ZERO_GPR: Gpr = Gpr::R41;
+pub(super) const OUT_GPR: Gpr = Gpr::R42;
 /// `B`'s slot, which `B`'s column steps by ([`BlockStreamLayout::slots`]).
-pub(super) const B_SLOT_GPR: u32 = 43;
+pub(super) const B_SLOT_GPR: Gpr = Gpr::R43;
 
 /// [`block_stream_kernel`] with each output tile's block of each role stored once and repeated
 /// by the role runner (`crate::code::Loop`; `docs/guide/matmul.md`): its
@@ -305,7 +305,7 @@ pub(crate) fn block_stream_kernel_looped(
     let (a_at, b_at) = (layout.a_at[h], layout.b_at[h]);
     let fmts = route.src_formats();
     let slot = units(TILE_SLOT);
-    let set = |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(emit::set_gpr(gpr, v));
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(emit::set_gpr(gpr, v));
     let lowered = |items: Vec<Item>| crate::loops::lower_with(&items, false).words;
     let PairCode {
         prelude,
@@ -400,7 +400,7 @@ pub(crate) fn block_stream_kernel_looped(
     math.extend(math_mods);
     let block = math.len() as u32;
     math.extend(sync::take(layout.sems.free, Before::MATRIX));
-    math.push(emit::built(encode::zeroacc(3, 0, 0, 0)));
+    math.push(crate::datapath::CLEAR_DST);
     if continuing {
         math.extend(sync::post_after(Unit::Matrix, layout.reload.cleared));
         math.extend(sync::take(layout.reload.loaded, Before::MATRIX));
@@ -433,12 +433,14 @@ pub(crate) fn block_stream_kernel_looped(
     pack.push(emit::wait_for_packer(Before::CONFIG));
     pack.push(emit::add_gprs(OUT_GPR, SLOT_GPR, OUT_GPR));
     pack.push(crate::datapath::gpr_settled());
-    pack.push(emit::config_from_gpr(
-        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+    pack.push(emit::write_word(
         OUT_GPR,
+        constant!(ConfigWord::of(
+            tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr
+        )),
     ));
     pack.push(tt_isa::sfpu::nop());
-    pack.push(emit::config_landed(backend::block::PACKER));
+    pack.push(emit::wait_for_config(Before::PACKER));
     pack.extend(sync::take(layout.sems.ready, Before::PACKER));
     pack.extend(lowered(crate::datapath::pack_rows_items(TILE_DST_ROWS)));
     pack.extend(sync::post_after(Unit::Packer, layout.sems.free));

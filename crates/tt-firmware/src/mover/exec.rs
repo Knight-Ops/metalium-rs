@@ -17,6 +17,7 @@ use super::writes::{credit, issue, issue_l1_write, multicast_l1, run};
 use super::{rd, reader_only, wr, IS_NC, PREFETCH_TXN, TXN};
 use crate::M;
 use tt_firmware::{noc, publish};
+use tt_isa::dataflow::{Action, Endpoint};
 use tt_isa::dm::{self, op, Descriptor, Entry, Transform};
 
 /// Whether `op` is one of the other mover's alone. Constant lists, not `Mover::permits`: with them
@@ -68,7 +69,8 @@ const _: () = {
 
 /// Run one list entry: plain entries are issued without waiting; a transposed
 /// read waits for its own tile before rearranging it; a kernel or a wait entry
-/// first waits for everything before it.
+/// first waits for everything before it. The ops' handlers are inlined, so that all of it is one
+/// function in the hot section.
 #[link_section = ".text.hot"]
 pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
     if refused(w[0]) {
@@ -79,68 +81,9 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         return read_l1(me, &w);
     }
     match Entry::decode(usable, w)? {
-        Entry::IndexPick {
-            indices,
-            source,
-            output,
-            bound,
-            first,
-            rows,
-            bytes,
-            columns,
-            tiles,
-        } => {
+        Entry::IndexPick(pick) => {
             reader_only()?;
-            land();
-            publish();
-            let since = since_now();
-            // Validate every logical index before copying any datum. Padding
-            // indices are never read, and an index past the source performs no access.
-            for c in 0..columns {
-                for r in 0..rows {
-                    let at = dm::face_index(r as usize, c as usize) as u64;
-                    let index = rd(indices as u64 + dm::TILE_DATA + at * 4);
-                    if index >= bound {
-                        return Err(dm::error::DOMAIN);
-                    }
-                }
-            }
-            let slot = if bytes == 2 {
-                dm::BF16_TILE_SLOT
-            } else {
-                dm::TILE_SLOT
-            };
-            for c in 0..columns {
-                for r in 0..rows {
-                    let dst = dm::face_index(r as usize, c as usize) as u64;
-                    let index = rd(indices as u64 + dm::TILE_DATA + dst * 4);
-                    if index < first || index - first >= 32 * tiles {
-                        continue;
-                    }
-                    let (t, j) = ((index - first) / 32, (index - first) % 32);
-                    let src = dm::face_index(r as usize, j as usize) as u64;
-                    let from = source as u64 + t as u64 * slot + dm::TILE_DATA + src * bytes as u64;
-                    let to = output as u64 + dm::TILE_DATA + dst * bytes as u64;
-                    // SAFETY: decode bounds/alignment cover whole slots (the source's `tiles`
-                    // of them); r, c < 32 and the checked tile-relative column < 32 bound both
-                    // face indices.
-                    unsafe {
-                        if bytes == 2 {
-                            core::ptr::write_volatile(
-                                to as *mut u16,
-                                core::ptr::read_volatile(from as *const u16),
-                            );
-                        } else {
-                            core::ptr::write_volatile(
-                                to as *mut u32,
-                                core::ptr::read_volatile(from as *const u32),
-                            );
-                        }
-                    }
-                }
-            }
-            publish();
-            spent_at(dm::b_totals::What::Loops as usize, since);
+            index_pick(pick)?;
         }
         Entry::CopyWords {
             src,
@@ -170,25 +113,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             stream,
             action,
             capacity,
-        } => {
-            use tt_isa::dataflow::{Action, Endpoint};
-            let (endpoint, actor) = if M == dm::Mover::B {
-                (Endpoint::Reader, 0)
-            } else {
-                (Endpoint::Writer, 4)
-            };
-            if matches!(action, Action::Push | Action::Pop) {
-                let since = nc_clock();
-                noc::wait(TXN);
-                nc_waited(tt_isa::dataflow::NcWait::Drain, since);
-                publish();
-            }
-            let since = nc_clock();
-            tt_firmware::dataflow::buffer(stream, action, capacity, endpoint, actor)?;
-            if action == Action::Wait {
-                nc_waited(tt_isa::dataflow::NcWait::Credits, since);
-            }
-        }
+        } => buffer(stream, action, capacity)?,
         Entry::Released { target, which } => {
             reader_only()?;
             let since = since_now();
@@ -214,25 +139,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             transform: transform @ (Transform::Transpose | Transform::BroadcastCol0),
         } => {
             reader_only()?;
-            // Everything before it has landed, and the scratch is free.
-            land();
-            let since = since_now();
-            run(
-                me,
-                Descriptor {
-                    l1: M.scratch as u32,
-                    ..descriptor
-                },
-            )?;
-            publish();
-            if transform == Transform::Transpose {
-                transpose_from_scratch(descriptor.l1 as u64);
-            } else {
-                broadcast_col0_from_scratch(descriptor.l1 as u64);
-            }
-            // Visible in L1 before anything else reads the slot.
-            publish();
-            spent_at(dm::b_totals::What::Rearrange as usize, since);
+            read_rearranged(me, descriptor, transform)?;
         }
         Entry::Move { descriptor, .. } => issue(me, descriptor)?,
         Entry::L1Write {
@@ -250,19 +157,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             nc_waited(tt_isa::dataflow::NcWait::Issue, since);
         }
         Entry::Credit { x, y, addr, value } => credit(me, (x, y), addr, value)?,
-        Entry::WaitCredit { addr, target } => {
-            let since = nc_clock();
-            let began = since_now();
-            // B issues its queued prefetch while it waits, as at a barrier (`pump` is nothing on NC).
-            tt_firmware::dataflow::credit_with(
-                addr as u64,
-                target,
-                if IS_NC { 4 } else { 0 },
-                || pump(PUMP_TURN),
-            )?;
-            nc_waited(tt_isa::dataflow::NcWait::Credits, since);
-            spent_at(dm::b_totals::What::Credits as usize, began);
-        }
+        Entry::WaitCredit { addr, target } => wait_credit(addr, target)?,
         Entry::L1Read {
             x,
             y,
@@ -298,23 +193,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             publish();
             kernel(generation, programs)?;
         }
-        Entry::Wait { prefetch } => {
-            land();
-            // NC issues no prefetch, and the reads in flight on the ID are B's ([`finish_prefetch`]).
-            if prefetch && !IS_NC {
-                let stamped = wait_begin(dm::trace_mode::PREFETCH_WAIT);
-                // The job's kernel waits for these reads now, and no small op is left to make room
-                // for: what is left goes out at B's own read cap where that is higher, then at the
-                // prefetch's cap again.
-                noc::set_cap_in_flight(PREFETCH_TXN, noc::cap(TXN).max(prefetch_cap()));
-                let pumped = pump_finish();
-                noc::wait(PREFETCH_TXN);
-                noc::set_cap(PREFETCH_TXN, prefetch_cap());
-                pumped?;
-                wait_end(stamped);
-            }
-            publish();
-        }
+        Entry::Wait { prefetch } => wait(prefetch)?,
         Entry::Barrier {
             target,
             x,
@@ -357,18 +236,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             if !IS_NC {
                 return Err(dm::error::DIRECTION);
             }
-            // The packet's ready credit follows pack retirement. Fence the
-            // SFPU-generated status tile before validating it; no tensor
-            // arithmetic or host intermediate download is involved.
-            publish();
-            for r in 0..rows {
-                for c in 0..cols {
-                    let index = dm::face_index(r as usize, c as usize);
-                    if rd(slot as u64 + dm::TILE_DATA + index as u64 * 4) != 1 {
-                        return Err(dm::error::DOMAIN);
-                    }
-                }
-            }
+            check_flags(slot, rows, cols)?;
         }
         Entry::Compact(c) => {
             if !IS_NC {
@@ -440,6 +308,173 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             let since = since_now();
             fill(value, param, dst as u64, halfwords);
             spent_at(dm::b_totals::What::Loops as usize, since);
+        }
+    }
+    Ok(())
+}
+
+/// [`op::INDEX_PICK`]: datums of the source's tiles, each at the index the index tile holds for it.
+#[inline(always)]
+fn index_pick(pick: dm::IndexPick) -> Result<(), u32> {
+    let dm::IndexPick {
+        indices,
+        source,
+        output,
+        bound,
+        first,
+        rows,
+        bytes,
+        columns,
+        tiles,
+    } = pick;
+    land();
+    publish();
+    let since = since_now();
+    // Validate every logical index before copying any datum. Padding
+    // indices are never read, and an index past the source performs no access.
+    for c in 0..columns {
+        for r in 0..rows {
+            let at = dm::face_index(r as usize, c as usize) as u64;
+            let index = rd(indices as u64 + dm::TILE_DATA + at * 4);
+            if index >= bound {
+                return Err(dm::error::DOMAIN);
+            }
+        }
+    }
+    let slot = if bytes == 2 {
+        dm::BF16_TILE_SLOT
+    } else {
+        dm::TILE_SLOT
+    };
+    for c in 0..columns {
+        for r in 0..rows {
+            let dst = dm::face_index(r as usize, c as usize) as u64;
+            let index = rd(indices as u64 + dm::TILE_DATA + dst * 4);
+            if index < first || index - first >= 32 * tiles {
+                continue;
+            }
+            let (t, j) = ((index - first) / 32, (index - first) % 32);
+            let src = dm::face_index(r as usize, j as usize) as u64;
+            let from = source as u64 + t as u64 * slot + dm::TILE_DATA + src * bytes as u64;
+            let to = output as u64 + dm::TILE_DATA + dst * bytes as u64;
+            // SAFETY: decode bounds/alignment cover whole slots (the source's `tiles`
+            // of them); r, c < 32 and the checked tile-relative column < 32 bound both
+            // face indices.
+            unsafe {
+                if bytes == 2 {
+                    core::ptr::write_volatile(
+                        to as *mut u16,
+                        core::ptr::read_volatile(from as *const u16),
+                    );
+                } else {
+                    core::ptr::write_volatile(
+                        to as *mut u32,
+                        core::ptr::read_volatile(from as *const u32),
+                    );
+                }
+            }
+        }
+    }
+    publish();
+    spent_at(dm::b_totals::What::Loops as usize, since);
+    Ok(())
+}
+
+/// [`op::CB`]: a circular buffer's counters moved, or waited for.
+#[inline(always)]
+fn buffer(stream: tt_isa::dataflow::Stream, action: Action, capacity: u16) -> Result<(), u32> {
+    let (endpoint, actor) = if M == dm::Mover::B {
+        (Endpoint::Reader, 0)
+    } else {
+        (Endpoint::Writer, 4)
+    };
+    if matches!(action, Action::Push | Action::Pop) {
+        let since = nc_clock();
+        noc::wait(TXN);
+        nc_waited(tt_isa::dataflow::NcWait::Drain, since);
+        publish();
+    }
+    let since = nc_clock();
+    tt_firmware::dataflow::buffer(stream, action, capacity, endpoint, actor)?;
+    if action == Action::Wait {
+        nc_waited(tt_isa::dataflow::NcWait::Credits, since);
+    }
+    Ok(())
+}
+
+/// A read whose tile is rearranged on its way into its slot, by way of the scratch.
+#[inline(always)]
+fn read_rearranged(me: (u8, u8), descriptor: Descriptor, transform: Transform) -> Result<(), u32> {
+    // Everything before it has landed, and the scratch is free.
+    land();
+    let since = since_now();
+    run(
+        me,
+        Descriptor {
+            l1: M.scratch as u32,
+            ..descriptor
+        },
+    )?;
+    publish();
+    if transform == Transform::Transpose {
+        transpose_from_scratch(descriptor.l1 as u64);
+    } else {
+        broadcast_col0_from_scratch(descriptor.l1 as u64);
+    }
+    // Visible in L1 before anything else reads the slot.
+    publish();
+    spent_at(dm::b_totals::What::Rearrange as usize, since);
+    Ok(())
+}
+
+/// [`op::WAIT_CREDIT`].
+#[inline(always)]
+fn wait_credit(addr: u32, target: u32) -> Result<(), u32> {
+    let since = nc_clock();
+    let began = since_now();
+    // B issues its queued prefetch while it waits, as at a barrier (`pump` is nothing on NC).
+    tt_firmware::dataflow::credit_with(addr as u64, target, if IS_NC { 4 } else { 0 }, || {
+        pump(PUMP_TURN)
+    })?;
+    nc_waited(tt_isa::dataflow::NcWait::Credits, since);
+    spent_at(dm::b_totals::What::Credits as usize, began);
+    Ok(())
+}
+
+/// [`op::WAIT`]: everything before it has landed, the reads that went ahead too with `prefetch`.
+#[inline(always)]
+fn wait(prefetch: bool) -> Result<(), u32> {
+    land();
+    // NC issues no prefetch, and the reads in flight on the ID are B's ([`finish_prefetch`]).
+    if prefetch && !IS_NC {
+        let stamped = wait_begin(dm::trace_mode::PREFETCH_WAIT);
+        // The job's kernel waits for these reads now, and no small op is left to make room
+        // for: what is left goes out at B's own read cap where that is higher, then at the
+        // prefetch's cap again.
+        noc::set_cap_in_flight(PREFETCH_TXN, noc::cap(TXN).max(prefetch_cap()));
+        let pumped = pump_finish();
+        noc::wait(PREFETCH_TXN);
+        noc::set_cap(PREFETCH_TXN, prefetch_cap());
+        pumped?;
+        wait_end(stamped);
+    }
+    publish();
+    Ok(())
+}
+
+/// [`op::CHECK_FLAGS`]: a status tile's flags are all 1.
+#[inline(always)]
+fn check_flags(slot: u32, rows: u32, cols: u32) -> Result<(), u32> {
+    // The packet's ready credit follows pack retirement. Fence the
+    // SFPU-generated status tile before validating it; no tensor
+    // arithmetic or host intermediate download is involved.
+    publish();
+    for r in 0..rows {
+        for c in 0..cols {
+            let index = dm::face_index(r as usize, c as usize);
+            if rd(slot as u64 + dm::TILE_DATA + index as u64 * 4) != 1 {
+                return Err(dm::error::DOMAIN);
+            }
         }
     }
     Ok(())

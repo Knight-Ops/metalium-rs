@@ -55,9 +55,9 @@
 
 use std::sync::Arc;
 use tt_device::Transport;
+use tt_isa::backend;
 use tt_isa::dataflow::seed_directive;
 use tt_isa::dm::record;
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::numerics::stochastic::advance;
 
@@ -307,8 +307,7 @@ impl Kernel {
 /// The head of a role program that restarts the PRNG from `seed` before the rest is pushed
 /// ([`seed_directive`]), its words carried as NOPs.
 pub fn seed_program(seed: u32) -> [Instruction; 2] {
-    let nop = encode::nop().unwrap();
-    seed_directive(seed).map(|w| Instruction::new(w, nop.def()))
+    seed_directive(seed).map(|w| Instruction::new(w, backend::nop().def()))
 }
 
 /// What a tile is drawn for. Each is a stream of its own ([`tile_seed`]), so that two draws of one

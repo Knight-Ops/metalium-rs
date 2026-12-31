@@ -1,22 +1,28 @@
 //! The unpackers' configuration and `UNPACR`s: a flat FP32 run into `Dst`, `SrcA` or `SrcB`.
 
-use super::{fp32_code, DST_BASE};
+use super::{fp32_code, state_id, DST_BASE};
 use crate::emit;
-use tt_isa::backend::ConfigWords;
+use tt_isa::adc::{self, Coordinates, Targets, ZwCoordinates};
+use tt_isa::backend::{thread_entry, ConfigWords};
 use tt_isa::cfg::generated::{thcon, thread, unpack1};
+use tt_isa::constant;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::generated::encode;
-use tt_isa::isa::Instruction;
+use tt_isa::isa::generated::typed::UnpacrRegular;
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 
 pub fn thread_config() -> Vec<Instruction> {
     vec![
         // `SETC16.md`: after coming out of reset this must be executed for some
         // value before anything else relies on the configuration bank.
-        emit::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)]),
+        state_id(),
         // `UnpackToDst` with this set is `UndefinedBehavior` (`UNPACR_Regular.md`).
-        emit::thread_entry(&[(thread::SRCA_SET_SetOvrdWithAddr, 0)]),
-        emit::thread_entry(&[(thread::UNPACK_MISC_CFG_CfgContextOffset_0, 0)]),
+        constant!(thread_entry(&[(thread::SRCA_SET_SetOvrdWithAddr, 0)])),
+        constant!(thread_entry(&[(
+            thread::UNPACK_MISC_CFG_CfgContextOffset_0,
+            0
+        )])),
     ]
 }
 
@@ -92,9 +98,12 @@ pub enum Unpacker {
 /// shares entry 5 with `SRCA_SET_Base`, which stays zero.
 pub fn src_thread_config() -> Vec<Instruction> {
     vec![
-        emit::thread_entry(&[(thread::CFG_STATE_ID_StateID, 0)]),
-        emit::thread_entry(&[(thread::SRCA_SET_SetOvrdWithAddr, 1)]),
-        emit::thread_entry(&[(thread::UNPACK_MISC_CFG_CfgContextOffset_0, 0)]),
+        state_id(),
+        constant!(thread_entry(&[(thread::SRCA_SET_SetOvrdWithAddr, 1)])),
+        constant!(thread_entry(&[(
+            thread::UNPACK_MISC_CFG_CfgContextOffset_0,
+            0
+        )])),
     ]
 }
 
@@ -158,6 +167,13 @@ pub fn unpack_src_config(
     }
 }
 
+/// The `UNPACR` every kernel issues, but for its unpacker and `FlipSrc`, which
+/// [`tt_isa::matrix::Banks`] sets: the whole run its counters and configuration name.
+pub const UNPACK: UnpacrRegular = UnpacrRegular {
+    multi_context_mode: Bits::ONE,
+    ..UnpacrRegular::ZERO
+};
+
 /// `SETADCXX` for either unpacker's channels.
 pub fn set_adc_x(unpacker: Unpacker, first: u32, last: u32) -> Instruction {
     let adc = encode::Setadcxx::ZERO.x0_val(first).x1_val(last);
@@ -170,57 +186,41 @@ pub fn set_adc_x(unpacker: Unpacker, first: u32, last: u32) -> Instruction {
 
 /// `UNPACR` into `SrcA`/`SrcB`, handing the bank to the Matrix Unit if `flip`.
 pub fn unpack_src_instruction(unpacker: Unpacker, flip: bool) -> Instruction {
-    emit::built(
-        encode::UnpacrRegular::ZERO
-            .which_unpacker(unpacker as u32)
-            .multi_context_mode(1)
-            .flip_src(u32::from(flip))
-            .encode(),
-    )
+    UnpacrRegular {
+        which_unpacker: Bits::flag(unpacker == Unpacker::SrcB),
+        flip_src: Bits::flag(flip),
+        ..UNPACK
+    }
+    .encode()
 }
 
+/// [`set_adc_x`] of unpacker 0.
 pub fn set_adc_x_unpack(first: u32, last: u32) -> Instruction {
-    emit::built(
-        encode::Setadcxx::ZERO
-            .u0(1)
-            .x0_val(first)
-            .x1_val(last)
-            .encode(),
-    )
+    set_adc_x(Unpacker::SrcA, first, last)
 }
 
+/// `UNPACR` of unpacker 0, which `UnpackToDst` sends into `Dst`.
 pub fn unpack_instruction() -> Instruction {
-    emit::built(
-        encode::UnpacrRegular::ZERO
-            .which_unpacker(0)
-            .multi_context_mode(1)
-            .encode(),
-    )
+    UNPACK.encode()
 }
 
-/// Unpacker 0's address counters -- X, Y, Z and W of both channels -- back to
-/// zero, for the issuing thread (`SETADCXY`, `SETADCZW`).
-pub fn clear_unpacker0_adcs() -> [Instruction; 2] {
+/// `targets`' address counters -- X, Y, Z and W of both channels -- back to zero, for the issuing
+/// thread (`SETADCXY`, `SETADCZW`).
+pub fn clear_adcs(targets: Targets) -> [Instruction; 2] {
     [
-        emit::built(
-            encode::Setadcxy::ZERO
-                .u0(1)
-                .x0(1)
-                .y0(1)
-                .x1(1)
-                .y1(1)
-                .encode(),
-        ),
-        emit::built(
-            encode::Setadczw::ZERO
-                .u0(1)
-                .z0(1)
-                .w0(1)
-                .z1(1)
-                .w1(1)
-                .encode(),
-        ),
+        adc::zero(targets, Coordinates::ALL),
+        adc::zero_zw(targets, ZwCoordinates::ALL),
     ]
+}
+
+/// [`clear_adcs`] of unpacker 0.
+pub fn clear_unpacker0_adcs() -> [Instruction; 2] {
+    clear_adcs(Targets::UNPACKER0)
+}
+
+/// [`clear_adcs`] of both unpackers.
+pub fn clear_unpackers_adcs() -> [Instruction; 2] {
+    clear_adcs(Targets::UNPACKER0.union(Targets::UNPACKER1))
 }
 
 /// Unpacker 0 into `SrcA` ([`unpack_src_config`]) with transpose staged:

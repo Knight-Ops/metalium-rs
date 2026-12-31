@@ -20,7 +20,6 @@ use crate::emit;
 use crate::loops::Item;
 use tt_isa::backend::{Before, ConfigWords};
 use tt_isa::format::TileFormat;
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::sync::{self, Semaphore, Unit};
 use tt_isa::tile::L1Format;
@@ -294,7 +293,7 @@ pub(crate) fn matmul_items_laid(
             // finish back at zero.
             let prior = reload.priors[o];
             if o > 0 {
-                math.push(Item::I(emit::built(encode::zeroacc(3, 0, 0, 0))));
+                math.push(Item::I(crate::datapath::CLEAR_DST));
             }
             math.extend(i(sync::post_after(Unit::Matrix, reload.sems.cleared)));
             math.extend(i(sync::take(reload.sems.loaded, Before::MATRIX)));
@@ -318,7 +317,7 @@ pub(crate) fn matmul_items_laid(
                 current = (u64::MAX, u64::MAX);
             }
         } else {
-            math.push(Item::I(emit::built(encode::zeroacc(3, 0, 0, 0))));
+            math.push(Item::I(crate::datapath::CLEAR_DST));
         }
         let runs = even_runs(&output.pairs);
         match even_strides(&output.pairs) {

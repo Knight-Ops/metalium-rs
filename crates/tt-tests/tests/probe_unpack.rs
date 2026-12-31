@@ -30,7 +30,7 @@
 // the silicon build.
 #![cfg_attr(feature = "silicon", allow(dead_code, unused_imports))]
 
-use tt_isa::backend::{self, ConfigWords, ThreadConfigEntry};
+use tt_isa::backend::{self, ConfigWords, Gpr, ThreadConfigEntry};
 use tt_isa::cfg::generated::{thcon, thread, unpack1};
 use tt_isa::isa::generated::{defs, encode};
 use tt_isa::isa::Instruction;
@@ -39,7 +39,7 @@ use tt_isa::sfpu;
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 use tt_tests::harness::{self, in_device, survives, Run, SENTINEL};
 
-const SCRATCH_GPR: u32 = 8;
+const SCRATCH_GPR: Gpr = Gpr::R8;
 
 /// Where the tile image is staged. Clear of the firmware at `0x6000` and of the
 /// mailboxes past the data arena (`l1::DATA`), and 16-byte aligned as a tile base must be
@@ -274,7 +274,7 @@ fn unpack_program_with_base(
     p.extend_from_slice(&staged[..n]);
     p.push(set_adc_x(0, datums - 1));
     p.push(unpack_instruction(true));
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     p
 }
 
@@ -311,7 +311,7 @@ fn unpack_program_with_ystride(
     );
     p.push(set_adc_x(0, datums - 1));
     p.push(unpack_instruction(true));
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     p
 }
 
@@ -324,7 +324,7 @@ fn unpack_program(descriptor: TileDescriptor, out_format: u32, datums: u32) -> V
     p.extend_from_slice(&staged[..n]);
     p.push(set_adc_x(0, datums - 1));
     p.push(unpack_instruction(true));
-    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+    p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
     p
 }
 
@@ -587,7 +587,7 @@ fn unpacr_without_its_fixed_last_bit_is_refused() {
             p.extend_from_slice(&buf[..n]);
             p.push(set_adc_x(0, count - 1));
             p.push(unpack_instruction(last));
-            p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING).unwrap());
+            p.push(backend::wait_for_unpacker0(backend::Before::EVERYTHING));
             let _ = run(dev, &staged, &p, 4);
         })
     }
@@ -633,7 +633,7 @@ fn ttsim_does_not_model_state_reset_en() {
         p.extend(sfpu::load_f32(0, 1.5f32.to_bits()).unwrap());
         p.push(sfpu::store(0, sfpu::store_format::FP32, 0, 0).unwrap());
     };
-    let mut reset = tt_isa::backend::reset_config(SCRATCH_GPR).unwrap().to_vec();
+    let mut reset = tt_isa::backend::reset_config(SCRATCH_GPR).to_vec();
     tail(&mut reset);
     assert!(!survives(|dev| {
         let _ = run(dev, &[], &reset, 1);

@@ -8,6 +8,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use tt_isa::backend::Gpr;
 
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::tile::L1Format;
@@ -90,8 +91,8 @@ fn decay_add_math() -> crate::code::Code {
 
 /// `S = S gamma + D` over `tiles` tiles, `D` the outer product's.
 fn decay_add_step(keep: &Keep, at: &Slots, tiles: usize) -> Result<Step> {
-    const STRIDE_GPR: u32 = 36;
-    const PACK_STRIDE_GPR: u32 = 38;
+    const STRIDE_GPR: Gpr = Gpr::R36;
+    const PACK_STRIDE_GPR: Gpr = Gpr::R38;
     let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
     let stride = crate::datapath::tile_base_units(TILE_SLOT);
     let mut roles = SfpuRoles::new(at.s, planned.sems);

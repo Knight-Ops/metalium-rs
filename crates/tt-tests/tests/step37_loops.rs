@@ -43,10 +43,10 @@ fn on_device(
     let unpack = thread_config();
     let mut m = vec![state_id()];
     m.extend_from_slice(math);
-    m.push(backend::wait_for_sfpu(Before::EVERYTHING).unwrap());
+    m.push(backend::wait_for_sfpu(Before::EVERYTHING));
     let mut pack = vec![state_id()];
     pack.extend(pack_tile_from_dst(OUT, 128));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
+    pack.push(backend::wait_for_packer(Before::EVERYTHING));
     let sentinel = vec![0xA5u8; 4096];
     let out = harness::run(
         dev,
