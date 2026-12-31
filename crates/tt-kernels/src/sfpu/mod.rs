@@ -456,9 +456,8 @@ impl Program {
         self.push(encode::sfpshft(amount, s.index(), Self::dst(d), 1 | 4).unwrap());
     }
 
-    /// `d = s >> amount`, logical (`SFPSHFT` by `-amount` from a register
-    /// holding it: the immediate is unsigned). `amount_reg` must hold
-    /// `-amount`, `d` the value.
+    /// `d = d >> amount`, logical (`SFPSHFT` by `-amount`), `neg_amount` a
+    /// register holding `-amount`.
     pub fn shr_by(&mut self, neg_amount: LReg, d: LReg) {
         self.push(encode::sfpshft(0, neg_amount.index(), Self::dst(d), 0).unwrap());
     }

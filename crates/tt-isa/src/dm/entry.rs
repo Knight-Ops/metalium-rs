@@ -19,25 +19,30 @@ pub const fn index_pick_flags(bytes: u32, columns: u32, tiles: u32) -> u32 {
     bytes | columns << 8 | tiles << 16
 }
 
+/// The fields of an [`op::INDEX_PICK`], checked.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct IndexPick {
+    pub indices: u32,
+    pub source: u32,
+    pub output: u32,
+    pub bound: u32,
+    pub first: u32,
+    pub rows: u32,
+    pub bytes: u32,
+    /// Index columns, each picking into the output's same column (1..=32).
+    pub columns: u32,
+    /// The source's consecutive tiles (1..=32).
+    pub tiles: u32,
+}
+
 /// A decoded list entry: a move ([`Descriptor`], possibly a transposed tile
 /// read), work on tiles in L1, or a step of the list's control.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Entry {
     /// [`op::SKIP_IF`]: the word at `at` read against `bound`.
     SkipIf { at: u32, bound: u32 },
-    IndexPick {
-        indices: u32,
-        source: u32,
-        output: u32,
-        bound: u32,
-        first: u32,
-        rows: u32,
-        bytes: u32,
-        /// Index columns, each picking into the output's same column (1..=32).
-        columns: u32,
-        /// The source's consecutive tiles (1..=32).
-        tiles: u32,
-    },
+    /// [`op::INDEX_PICK`].
+    IndexPick(IndexPick),
     CopyWords {
         src: u32,
         dst: u32,
@@ -459,7 +464,7 @@ impl Entry {
                 return Err(MoverError::ALIGNMENT);
             }
         }
-        Ok(Self::IndexPick {
+        Ok(Self::IndexPick(IndexPick {
             indices: w[1],
             source: w[2],
             output: w[3],
@@ -469,7 +474,7 @@ impl Entry {
             bytes,
             columns,
             tiles,
-        })
+        }))
     }
 
     /// [`op::RELEASED`].

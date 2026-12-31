@@ -10,6 +10,9 @@
 //! oracle that silently ignores an instruction would agree with a device that
 //! did the same.
 //!
+//! An instruction is read once, into a typed `Op` (`interp/decode.rs`), and run by its group's
+//! file: `moves.rs`, `float.rs`, `integer.rs`, `flags.rs`, `config.rs`.
+//!
 //! Two things are modelled as the hardware's defaults rather than in full:
 //! `LaneConfig` is all zero (no row masks, no column exchange), and the `Dst`
 //! address adjustments other than the row counter (`DEST_TARGET_REG_CFG_MATH`,
@@ -20,10 +23,16 @@
 //! The arithmetic is `tt_isa::numerics::fma_bh`, itself held bit for bit to
 //! the specification's `VectorUnitMAD.md` (`fma_oracle`).
 
-use tt_isa::isa::generated::defs;
 use tt_isa::isa::Instruction;
-use tt_isa::numerics::fma_bh;
-use tt_isa::numerics::sfpu::sign_mag_is_smaller;
+
+mod config;
+mod decode;
+mod flags;
+mod float;
+mod integer;
+mod moves;
+
+use decode::{Op, Replay};
 
 /// `Dst` rows the model holds: the ten bits of a `Dst` row address.
 pub const DST_ROWS: usize = 1024;
@@ -59,6 +68,45 @@ impl std::fmt::Display for InterpError {
 }
 
 impl std::error::Error for InterpError {}
+
+/// Where a program is, for what an instruction is refused with.
+#[derive(Copy, Clone)]
+struct Site {
+    at: usize,
+    mnemonic: &'static str,
+}
+
+impl Site {
+    fn of(at: usize, ins: Instruction) -> Site {
+        Site {
+            at,
+            mnemonic: ins.def().mnemonic(),
+        }
+    }
+
+    fn unmodelled(self, what: impl Into<String>) -> InterpError {
+        InterpError::Unmodelled {
+            at: self.at,
+            what: what.into(),
+        }
+    }
+
+    fn undefined(self, what: &'static str) -> InterpError {
+        InterpError::Undefined { at: self.at, what }
+    }
+
+    /// Refuse `VD >= 12`, which writes the instruction into an `SFPLOADMACRO` template while
+    /// `LaneConfig.DISABLE_BACKDOOR_LOAD` is clear, as it is here.
+    fn no_template_load(self, vd: u32) -> Result<(), InterpError> {
+        if vd >= 12 {
+            return Err(self.unmodelled(format!(
+                "{} with VD {vd} (a backdoor template load)",
+                self.mnemonic
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// The Vector Unit, its thread's counters, and `Dst`, as the models see them.
 #[derive(Clone)]
@@ -115,8 +163,11 @@ impl Vector {
         !self.use_flags[lane] || self.lane_flags[lane]
     }
 
-    fn read(&self, at: usize, r: u32) -> Result<[u32; 32], InterpError> {
-        self.lreg[r as usize].ok_or(InterpError::Unknown { at, lreg: r })
+    fn read(&self, site: Site, r: u32) -> Result<[u32; 32], InterpError> {
+        self.lreg[r as usize].ok_or(InterpError::Unknown {
+            at: site.at,
+            lreg: r,
+        })
     }
 
     /// Write lane-wise where enabled (`LaneEnabled`), and only to registers an
@@ -134,795 +185,74 @@ impl Vector {
         }
     }
 
-    /// The `Dst` row and column lane `lane` of an `SFPLOAD`/`SFPSTORE` at
-    /// `imm10` reaches, and the counter stepped by `addr_mod`.
-    fn dst_at(&self, imm10: u32, lane: usize) -> (usize, usize) {
-        let addr = (imm10 + self.rwc_dst) & 0x3ff;
-        let row = (addr & !3) as usize + lane / 8;
-        let col = (lane & 7) * 2 + usize::from(addr & 2 != 0);
-        (row, col)
-    }
-
-    fn step(&mut self, addr_mod: u32) {
-        self.rwc_dst = (self.rwc_dst + self.dst_incr[addr_mod as usize]) & 0x3ff;
+    /// Step the PRNG of every enabled lane, where its state is known.
+    fn advance_prng(&mut self) {
+        let Some(mut state) = self.prng else { return };
+        for (lane, value) in state.iter_mut().enumerate() {
+            if self.lane_enabled(lane) {
+                *value = tt_isa::numerics::stochastic::advance(*value);
+            }
+        }
+        self.prng = Some(state);
     }
 
     /// Run `program`, the math thread's stream. Instructions for other units
     /// that an SFPU program carries -- waits, semaphores -- have no effect on
     /// this state and are passed over by name.
     pub fn run(&mut self, program: &[Instruction]) -> Result<(), InterpError> {
-        let mut i = 0;
-        while i < program.len() {
-            let ins = program[i];
-            if core::ptr::eq(ins.def(), &defs::REPLAY) {
-                let op = |n| ins.operand(n).unwrap();
-                let (index, count) = (op("Index") as usize, op("Count") as usize);
-                let count = if count == 0 { 64 } else { count };
-                if op("Load") != 0 {
-                    for k in 0..count {
-                        let Some(&b) = program.get(i + 1 + k) else {
-                            return Err(InterpError::Undefined {
-                                at: i,
-                                what: "REPLAY records past the end of the program",
-                            });
-                        };
-                        self.replay[(index + k) % 32] = Some(b);
-                        if op("Exec") != 0 {
-                            self.exec(i + 1 + k, b)?;
-                        }
-                    }
-                    i += 1 + count;
-                } else {
-                    for k in 0..count {
-                        let b = self.replay[(index + k) % 32].ok_or(InterpError::Undefined {
-                            at: i,
-                            what: "REPLAY of a slot nothing recorded",
-                        })?;
-                        self.exec(i, b)?;
-                    }
-                    i += 1;
-                }
-                continue;
+        let mut at = 0;
+        while let Some(&ins) = program.get(at) {
+            let site = Site::of(at, ins);
+            match Op::decode(site, ins)? {
+                Op::Replay(replay) => at += self.replay(site, replay, &program[at + 1..])?,
+                op => self.exec(site, op)?,
             }
-            self.exec(i, ins)?;
-            i += 1;
+            at += 1;
         }
         Ok(())
     }
 
-    fn exec(&mut self, at: usize, ins: Instruction) -> Result<(), InterpError> {
-        let op = |n: &str| ins.operand(n).unwrap_or(0);
-        let unmodelled = |what: String| Err(InterpError::Unmodelled { at, what });
-        // `VD >= 12` writes the instruction into an `SFPLOADMACRO` template
-        // while `LaneConfig.DISABLE_BACKDOOR_LOAD` is clear, as it is here.
-        let backdoor = |vd: u32| {
-            if vd >= 12 {
-                Err(InterpError::Unmodelled {
-                    at,
-                    what: format!(
-                        "{} with VD {vd} (a backdoor template load)",
-                        ins.def().mnemonic()
-                    ),
-                })
-            } else {
-                Ok(())
+    /// `REPLAY`, `next` the instructions after it: how many of those it records.
+    fn replay(
+        &mut self,
+        site: Site,
+        replay: Replay,
+        next: &[Instruction],
+    ) -> Result<usize, InterpError> {
+        let slots = (0..replay.count).map(|k| (replay.index + k) % 32);
+        if !replay.load {
+            for slot in slots {
+                let ins = self.replay[slot]
+                    .ok_or_else(|| site.undefined("REPLAY of a slot nothing recorded"))?;
+                let recorded = Site::of(site.at, ins);
+                self.exec(recorded, Op::decode(recorded, ins)?)?;
             }
-        };
-        match ins.def().mnemonic() {
-            "SFPNOP" | "STALLWAIT" | "SEMWAIT" | "SEMPOST" | "SEMGET" | "NOP" => {}
-            "SFPLOAD" | "SFPSTORE" => {
-                let (vd, mod0, imm) = (op("VD"), op("Mod0"), op("Imm10"));
-                // `MOD0_FMT_FP32` and `MOD0_FMT_INT32`: `Dst32b` as is on a
-                // load; on a store FP32 flushes denormals (`ToFP32`).
-                if mod0 != 3 && mod0 != 4 {
-                    return unmodelled(format!("{} with Mod0 {mod0}", ins.def().mnemonic()));
-                }
-                if ins.def().mnemonic() == "SFPLOAD" {
-                    if vd < 8 {
-                        let mut v = [0; 32];
-                        for (l, x) in v.iter_mut().enumerate() {
-                            let (r, c) = self.dst_at(imm, l);
-                            *x = self.dst[r][c];
-                        }
-                        self.write(vd, v, false);
-                    }
-                } else {
-                    if vd >= 12 {
-                        return unmodelled(format!("SFPSTORE from LReg[{vd}]"));
-                    }
-                    let v = self.read(at, vd)?;
-                    for (l, &x) in v.iter().enumerate() {
-                        if self.lane_enabled(l) {
-                            let (r, c) = self.dst_at(imm, l);
-                            self.dst[r][c] = if mod0 == 3 && x & 0x7f80_0000 == 0 {
-                                x & 0x8000_0000
-                            } else {
-                                x
-                            };
-                        }
-                    }
-                }
-                self.step(op("AddrMod"));
-            }
-            "SFPLOADI" => {
-                let (vd, mod0, imm) = (op("VD"), op("Mod0"), op("Imm16"));
-                let old = self.lreg[vd.min(16) as usize].unwrap_or([0; 32]);
-                let v: [u32; 32] = std::array::from_fn(|l| match mod0 {
-                    0 => imm << 16,
-                    1 => {
-                        let (s, e, m) = (imm >> 15, (imm >> 10) & 0x1f, imm & 0x3ff);
-                        (s << 31) | ((e + 112) << 23) | (m << 13)
-                    }
-                    2 => imm,
-                    4 => imm as u16 as i16 as i32 as u32,
-                    8 => (imm << 16) | (old[l] & 0xffff),
-                    10 => (old[l] & 0xffff_0000) | imm,
-                    _ => 0,
-                });
-                if ![0, 1, 2, 4, 8, 10].contains(&mod0) {
-                    return Err(InterpError::Undefined {
-                        at,
-                        what: "SFPLOADI with an undefined Mod0",
-                    });
-                }
-                self.write(vd, v, false);
-            }
-            "SFPMAD" | "SFPMUL" | "SFPADD" => {
-                let (va, vb, vc, vd, mod1) = (op("VA"), op("VB"), op("VC"), op("VD"), op("Mod1"));
-                if mod1 & 12 != 0 {
-                    return unmodelled(format!("{} with indirect registers", ins.def().mnemonic()));
-                }
-                let (a, b, c) = (self.read(at, va)?, self.read(at, vb)?, self.read(at, vc)?);
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    let a = a[l] ^ if mod1 & 1 != 0 { 0x8000_0000 } else { 0 };
-                    let c = c[l] ^ if mod1 & 2 != 0 { 0x8000_0000 } else { 0 };
-                    fma_bh(a, b[l], c)
-                });
-                self.write(vd, v, false);
-            }
-            "SFPMOV" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1") & !4);
-                if mod1 & 8 != 0 && vc == 9 {
-                    let mut state = self.prng.ok_or_else(|| InterpError::Unmodelled {
-                        at,
-                        what: "unknown PRNG state".into(),
-                    })?;
-                    let old = state;
-                    for (lane, value) in state.iter_mut().enumerate() {
-                        if self.lane_enabled(lane) {
-                            *value = tt_isa::numerics::stochastic::advance(*value);
-                        }
-                    }
-                    self.prng = Some(state);
-                    self.write(vd, old, false);
-                    return Ok(());
-                }
-                if mod1 & 8 != 0 {
-                    return unmodelled("SFPMOV from a special register".into());
-                }
-                let x = self.read(at, vc)?;
-                let v = x.map(|x| if mod1 & 1 != 0 { x ^ 0x8000_0000 } else { x });
-                self.write(vd, v, mod1 == 2);
-            }
-            "SFP_STOCH_RND" => {
-                use tt_isa::numerics::stochastic::{self, Precision, Rounding};
-                let precision = match op("Mod1") {
-                    0 => Precision::Tf32,
-                    1 => Precision::Bf16,
-                    _ => return unmodelled("SFPSTOCHRND integer conversion".into()),
-                };
-                let rounding = match op("RoundingMode") {
-                    0 => Rounding::Nearest,
-                    1 => Rounding::Stochastic,
-                    2 => Rounding::TowardZero,
-                    _ => return unmodelled("SFPSTOCHRND rounding mode".into()),
-                };
-                if rounding == Rounding::Stochastic && self.prng.is_none() {
-                    return unmodelled("unknown PRNG state".into());
-                }
-                let input = self.read(at, op("VC"))?;
-                let state = self.prng.unwrap_or([0; 32]);
-                let result = std::array::from_fn(|l| {
-                    stochastic::round(input[l], state[l], precision, rounding)
-                });
-                if self.prng.is_some() {
-                    let mut next = state;
-                    for l in 0..32 {
-                        if self.lane_enabled(l) {
-                            next[l] = stochastic::advance(state[l]);
-                        }
-                    }
-                    self.prng = Some(next);
-                }
-                self.write(op("VD"), result, false);
-            }
-            "SFPABS" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                let v = self.read(at, vc)?.map(|x| {
-                    if x < 0x8000_0000 {
-                        x
-                    } else if mod1 & 1 != 0 {
-                        if x > 0xff80_0000 {
-                            x
-                        } else {
-                            x & 0x7fff_ffff
-                        }
-                    } else {
-                        x.wrapping_neg()
-                    }
-                });
-                self.write(vd, v, false);
-            }
-            "SFPSETSGN" => {
-                let (vc, vd, mod1, imm1) = (op("VC"), op("VD"), op("Mod1"), op("Imm1"));
-                let c = self.read(at, vc)?;
-                let b = if mod1 & 1 != 0 {
-                    [0; 32]
-                } else {
-                    self.read(at, vd)?
-                };
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    let sign = if mod1 & 1 != 0 { imm1 & 1 } else { b[l] >> 31 };
-                    (sign << 31) | (c[l] & 0x7fff_ffff)
-                });
-                self.write(vd, v, false);
-            }
-            "SFPSETCC" => {
-                let (vc, mod1, imm1) = (op("VC"), op("Mod1"), op("Imm1"));
-                let c = self.read(at, vc)?;
-                for l in 0..32 {
-                    if !self.lane_enabled(l) {
-                        continue;
-                    }
-                    self.lane_flags[l] = if !self.use_flags[l] || mod1 & 8 != 0 {
-                        false
-                    } else if mod1 & 1 != 0 {
-                        imm1 != 0
-                    } else {
-                        let c = c[l] as i32;
-                        match mod1 {
-                            0 => c < 0,
-                            2 => c != 0,
-                            4 => c >= 0,
-                            6 => c == 0,
-                            _ => {
-                                return Err(InterpError::Undefined {
-                                    at,
-                                    what: "SFPSETCC with an undefined Mod1",
-                                })
-                            }
-                        }
-                    };
-                }
-            }
-            "SFPAND" | "SFPOR" => {
-                let (vb, vc, vd, mod1) = (op("VB"), op("VC"), op("VD"), op("Mod1"));
-                let b = self.read(at, if mod1 & 1 != 0 { vb } else { vd })?;
-                let c = self.read(at, vc)?;
-                let and = ins.def().mnemonic() == "SFPAND";
-                let v: [u32; 32] =
-                    std::array::from_fn(|l| if and { b[l] & c[l] } else { b[l] | c[l] });
-                self.write(vd, v, false);
-            }
-            "SFPSHFT2" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                // `SFPSHFT2_MOD1_SUBVEC_SHFLROR1`, and its zero-filling twin.
-                if mod1 != 3 && mod1 != 4 {
-                    return unmodelled(format!("SFPSHFT2 with Mod1 {mod1}"));
-                }
-                let c = self.read(at, vc)?;
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    if l & 7 != 0 {
-                        c[l - 1]
-                    } else if mod1 == 3 {
-                        c[l + 7]
-                    } else {
-                        0
-                    }
-                });
-                self.write(vd, v, false);
-            }
-            "SFPTRANSP" => {
-                for base in [0usize, 4] {
-                    let mut r: [[u32; 32]; 4] = [[0; 32]; 4];
-                    for (i, ri) in r.iter_mut().enumerate() {
-                        *ri = self.read(at, (base + i) as u32)?;
-                    }
-                    let old = r;
-                    for col in 0..8 {
-                        for i in 0..4 {
-                            for j in 0..i {
-                                let (ij, ji) = (old[i][j * 8 + col], old[j][i * 8 + col]);
-                                if self.lane_enabled(j * 8 + col) {
-                                    r[i][j * 8 + col] = ji;
-                                }
-                                if self.lane_enabled(i * 8 + col) {
-                                    r[j][i * 8 + col] = ij;
-                                }
-                            }
-                        }
-                    }
-                    for (i, ri) in r.iter().enumerate() {
-                        self.lreg[base + i] = Some(*ri);
-                    }
-                }
-            }
-            "SFPIADD" => {
-                let (imm, vc, vd, mod1) = (op("Imm12"), op("VC"), op("VD"), op("Mod1"));
-                let c = self.read(at, vc)?;
-                let b = self.read(at, vd)?;
-                let sext = ((imm << 20) as i32 >> 20) as u32;
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    if mod1 & 1 != 0 {
-                        c[l].wrapping_add(sext)
-                    } else if mod1 & 2 != 0 {
-                        c[l].wrapping_sub(b[l])
-                    } else {
-                        c[l].wrapping_add(b[l])
-                    }
-                });
-                let en: [bool; 32] = std::array::from_fn(|l| self.lane_enabled(l));
-                self.write(vd, v, false);
-                if vd < 8 {
-                    for l in 0..32 {
-                        if !en[l] {
-                            continue;
-                        }
-                        if mod1 & 4 == 0 {
-                            self.lane_flags[l] = (v[l] as i32) < 0;
-                        }
-                        if mod1 & 8 != 0 {
-                            self.lane_flags[l] = !self.lane_flags[l];
-                        }
-                    }
-                }
-            }
-            "SFPSHFT" => {
-                let (imm, vc, vd, mod1) = (op("Imm12"), op("VC"), op("VD"), op("Mod1"));
-                if mod1 > 7 || mod1 == 4 || mod1 == 6 {
-                    return unmodelled(format!("SFPSHFT with reserved Mod1 {mod1}"));
-                }
-                let c = self.read(at, vc)?;
-                let b = self.read(at, vd)?;
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    let mut x = b[l];
-                    let mut amount = c[l] as i32;
-                    if mod1 & 1 != 0 {
-                        if mod1 & 4 != 0 {
-                            x = c[l];
-                        }
-                        amount = imm as i32;
-                    }
-                    if amount >= 0 {
-                        x << (amount & 31)
-                    } else if mod1 & 2 != 0 {
-                        ((x as i32) >> ((-amount) & 31)) as u32
-                    } else {
-                        x >> ((-amount) & 31)
-                    }
-                });
-                self.write(vd, v, false);
-            }
-            "SFPEXEXP" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                let bias = if mod1 & 1 != 0 { 0 } else { 127 };
-                let c = self.read(at, vc)?;
-                let v = c.map(|c| (((c >> 23) & 0xff) as i32 - bias) as u32);
-                let en: [bool; 32] = std::array::from_fn(|l| self.lane_enabled(l));
-                self.write(vd, v, false);
-                if vd < 8 && mod1 & 10 != 0 {
-                    for l in 0..32 {
-                        if en[l] {
-                            if mod1 & 2 != 0 {
-                                self.lane_flags[l] = (v[l] as i32) < 0;
-                            }
-                            if mod1 & 8 != 0 {
-                                self.lane_flags[l] = !self.lane_flags[l];
-                            }
-                        }
-                    }
-                }
-            }
-            "SFPEXMAN" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                let hidden = if mod1 & 1 != 0 { 0 } else { 1 << 23 };
-                let v = self.read(at, vc)?.map(|c| hidden + (c & 0x7f_ffff));
-                self.write(vd, v, false);
-            }
-            "SFPSETEXP" => {
-                let (imm, vc, vd, mod1) = (op("Imm8"), op("VC"), op("VD"), op("Mod1"));
-                let c = self.read(at, vc)?;
-                let b = if mod1 & 1 != 0 {
-                    [0; 32]
-                } else {
-                    self.read(at, vd)?
-                };
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    let e = if mod1 & 1 != 0 {
-                        imm
-                    } else if mod1 & 2 != 0 {
-                        (b[l] >> 23) & 0xff
-                    } else {
-                        b[l] & 0xff
-                    };
-                    (c[l] & 0x807f_ffff) | (e << 23)
-                });
-                self.write(vd, v, false);
-            }
-            "SFPSETMAN" => {
-                let (imm, vc, vd, mod1) = (op("Imm12"), op("VC"), op("VD"), op("Mod1"));
-                let c = self.read(at, vc)?;
-                let b = if mod1 & 1 != 0 {
-                    [0; 32]
-                } else {
-                    self.read(at, vd)?
-                };
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    let m = if mod1 & 1 != 0 {
-                        imm << 11
-                    } else {
-                        b[l] & 0x7f_ffff
-                    };
-                    (c[l] & 0xff80_0000) | m
-                });
-                self.write(vd, v, false);
-            }
-            "SFPDIVP2" => {
-                let (imm, vc, vd, mod1) = (op("Imm8"), op("VC"), op("VD"), op("Mod1"));
-                let v = self.read(at, vc)?.map(|c| {
-                    let e = (c >> 23) & 0xff;
-                    let e = if mod1 & 1 != 0 {
-                        if e == 255 {
-                            e
-                        } else {
-                            (e + imm) & 0xff
-                        }
-                    } else {
-                        imm
-                    };
-                    (c & 0x807f_ffff) | (e << 23)
-                });
-                self.write(vd, v, false);
-            }
-            "SFPARECIP" => {
-                let (vb, vc, vd, mod1) = (op("VB"), op("VC"), op("VD"), op("Mod1"));
-                if vd >= 8 {
-                    return unmodelled(format!("SFPARECIP into LReg[{vd}]"));
-                }
-                let c = self.read(at, vc)?;
-                let b = if mod1 == 1 {
-                    self.read(at, vb)?
-                } else {
-                    [0; 32]
-                };
-                let d = self.read(at, vd)?;
-                let v: [u32; 32] =
-                    std::array::from_fn(|l| tt_isa::numerics::sfpu::arecip(mod1, b[l], c[l], d[l]));
-                self.write(vd, v, false);
-            }
-            "SFPGT" | "SFPLE" => {
-                let m = ins.def().mnemonic();
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                if mod1 & 2 != 0 {
-                    return unmodelled(format!("{m} mutating the flag stack"));
-                }
-                backdoor(vd)?;
-                // `SFPGT`: `SignMagIsSmaller(C, D)`, `D > C`; `SFPLE`: its
-                // negation, `D <= C`.
-                let le = m == "SFPLE";
-                let (c, d) = (self.read(at, vc)?, self.read(at, vd)?);
-                let holds: [bool; 32] =
-                    std::array::from_fn(|l| sign_mag_is_smaller(c[l], d[l]) != le);
-                if mod1 & 8 != 0 {
-                    let v = holds.map(|s| if s { u32::MAX } else { 0 });
-                    self.write(vd, v, false);
-                }
-                if mod1 & 1 != 0 {
-                    for (l, &h) in holds.iter().enumerate() {
-                        if self.lane_enabled(l) {
-                            self.lane_flags[l] = h;
-                        }
-                    }
-                }
-            }
-            "SFPSWAP" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                backdoor(vd)?;
-                // `VDGetsMin`, one bit a lane; `LaneConfig` is zero here, so
-                // neither `EXCHANGE_SRCB_SRCC` nor `ENABLE_DEST_INDEX` applies.
-                let gets_min: u32 = match mod1 {
-                    1 => 0xffff_ffff,
-                    2 => 0x0000_ffff,
-                    3 => 0x00ff_00ff,
-                    4 => 0xff00_00ff,
-                    5 => 0x0000_00ff,
-                    6 => 0x0000_ff00,
-                    7 => 0x00ff_0000,
-                    8 => 0xff00_0000,
-                    _ => 0,
-                };
-                if mod1 > 9 {
-                    return unmodelled(format!(
-                        "SFPSWAP with Mod1 {mod1} (NonContractualBehavior)"
-                    ));
-                }
-                let (c, d) = (self.read(at, vc)?, self.read(at, vd)?);
-                let (mut nc, mut nd) = (c, d);
-                for l in 0..32 {
-                    if !self.lane_enabled(l) {
-                        continue;
-                    }
-                    let swap = mod1 == 0 || {
-                        let s = sign_mag_is_smaller(c[l], d[l])
-                            || (c[l] == d[l] && c[l] & 0x8000_0000 != 0);
-                        s == (gets_min >> l & 1 != 0)
-                    };
-                    if swap {
-                        nc[l] = d[l];
-                        nd[l] = c[l];
-                    }
-                }
-                if vc < 8 {
-                    self.lreg[vc as usize] = Some(nc);
-                }
-                if vd < 8 {
-                    self.lreg[vd as usize] = Some(nd);
-                }
-            }
-            "SFPMULI" | "SFPADDI" => {
-                let m = ins.def().mnemonic();
-                let (imm, vd, mod1) = (op("Imm16"), op("VD"), op("Mod1"));
-                if mod1 & 8 != 0 {
-                    return unmodelled(format!("{m} with an indirect VD"));
-                }
-                backdoor(vd)?;
-                let c = self.read(at, vd)?;
-                let v = c.map(|c| {
-                    let c = if mod1 & 2 != 0 { c ^ 0x8000_0000 } else { c };
-                    if m == "SFPMULI" {
-                        fma_bh(imm << 16, c, 0)
-                    } else {
-                        fma_bh(imm << 16, 1.0f32.to_bits(), c)
-                    }
-                });
-                self.write(vd, v, false);
-            }
-            "SFPXOR" => {
-                let (vc, vd) = (op("VC"), op("VD"));
-                let (c, b) = (self.read(at, vc)?, self.read(at, vd)?);
-                let v: [u32; 32] = std::array::from_fn(|l| b[l] ^ c[l]);
-                self.write(vd, v, false);
-            }
-            "SFPNOT" => {
-                let (vc, vd) = (op("VC"), op("VD"));
-                let v = self.read(at, vc)?.map(|c| !c);
-                self.write(vd, v, false);
-            }
-            "SFPLZ" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                if mod1 & 1 != 0 {
-                    return unmodelled("SFPLZ with its reserved Mod1 bit".into());
-                }
-                let c = self
-                    .read(at, vc)?
-                    .map(|c| if mod1 & 4 != 0 { c & 0x7fff_ffff } else { c });
-                let v = c.map(|c| c.leading_zeros());
-                let en: [bool; 32] = std::array::from_fn(|l| self.lane_enabled(l));
-                self.write(vd, v, false);
-                if vd < 8 {
-                    for l in 0..32 {
-                        if en[l] {
-                            if mod1 & 2 != 0 {
-                                self.lane_flags[l] = c[l] != 0;
-                            }
-                            if mod1 & 8 != 0 {
-                                self.lane_flags[l] = !self.lane_flags[l];
-                            }
-                        }
-                    }
-                }
-            }
-            "SFPMUL24" => {
-                let (va, vb, vc, vd, mod1) = (op("VA"), op("VB"), op("VC"), op("VD"), op("Mod1"));
-                if mod1 & 12 != 0 {
-                    return unmodelled("SFPMUL24 with indirect registers".into());
-                }
-                backdoor(vd)?;
-                if self.read(at, vc)?.iter().any(|&c| c != 0) {
-                    return unmodelled(
-                        "SFPMUL24 with a non-zero VC (its shift-add is NonContractualBehavior)"
-                            .into(),
-                    );
-                }
-                let (a, b) = (self.read(at, va)?, self.read(at, vb)?);
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    tt_isa::numerics::sfpu::mul24(a[l], b[l], mod1 & 1 != 0)
-                });
-                self.write(vd, v, false);
-            }
-            "SFPCAST" => {
-                let (vc, vd, mod1) = (op("VC"), op("VD"), op("Mod1"));
-                // Only `SFPCAST_IntFloat` rounding to nearest; the stochastic
-                // mode draws on the PRNG, and the other two flavours are other
-                // pages (one of them the Tier 2 `IntAbs` bug).
-                if mod1 != 0 {
-                    return unmodelled(format!("SFPCAST with Mod1 {mod1}"));
-                }
-                backdoor(vd)?;
-                let v = self
-                    .read(at, vc)?
-                    .map(tt_isa::numerics::sfpu::cast_sm32_to_fp32_rne);
-                self.write(vd, v, false);
-            }
-            "SFPCONFIG" => {
-                let (imm, vd, mod1) = (op("Imm16"), op("VD"), op("Mod1"));
-                // Only the writes of `LReg[11..15]`: the `SFPLOADMACRO`
-                // templates, `Misc` and `LaneConfig` are not modelled.
-                if !(11..15).contains(&vd) {
-                    return unmodelled(format!("SFPCONFIG of target {vd}"));
-                }
-                let fixed = [0xbf80_0000u32, 0x3b00_0000, 0xbf2c_c4c7, 0xbeb0_8ff9];
-                let src = if mod1 & 1 != 0 {
-                    [fixed[vd as usize - 11]; 32]
-                } else {
-                    self.read(at, 0)?
-                };
-                let mut r = self.lreg[vd as usize].unwrap_or([0; 32]);
-                let mut all = true;
-                for (l, x) in r.iter_mut().enumerate() {
-                    // Both the lane mask and the predication are lane `l & 7`'s.
-                    let masked = mod1 & 8 != 0 && imm >> ((l & 7) * 2) & 1 == 0;
-                    let off = self.use_flags[l & 7] && !self.lane_flags[l & 7];
-                    if masked || off {
-                        all = false;
-                        continue;
-                    }
-                    *x = src[l & 7];
-                }
-                if !all && self.lreg[vd as usize].is_none() {
-                    return unmodelled(format!(
-                        "SFPCONFIG writing some lanes of LReg[{vd}], which holds nothing established"
-                    ));
-                }
-                self.lreg[vd as usize] = Some(r);
-            }
-            "SFPLUT" => {
-                let (vd, mod0) = (op("VD"), op("Mod0"));
-                if mod0 & 8 != 0 {
-                    return unmodelled("SFPLUT with an indirect VD".into());
-                }
-                backdoor(vd)?;
-                let l3 = self.read(at, 3)?;
-                let t = [self.read(at, 0)?, self.read(at, 1)?, self.read(at, 2)?];
-                let v: [u32; 32] = std::array::from_fn(|l| {
-                    let i = tt_isa::numerics::sfpu::lut_index(l3[l]);
-                    tt_isa::numerics::sfpu::lut(t[i][l], l3[l], mod0 & 4 != 0)
-                });
-                self.write(vd, v, false);
-            }
-            "SFPLUTFP32" => {
-                use tt_isa::numerics::sfpu::{lutfp32, lutfp32_mod1 as m};
-                let (vd, mod1) = (op("VD"), op("Mod1"));
-                backdoor(vd)?;
-                let fp16_3 = mod1 & m::FP16_3ENTRY_TABLE == m::FP16_3ENTRY_TABLE;
-                let mut regs = vec![0, 1, 2, 3];
-                if !fp16_3 {
-                    regs.extend([4, 5, 6]);
-                }
-                if mod1 & m::INDIRECT_VD != 0 {
-                    regs.push(7);
-                }
-                let mut l = [[0u32; 32]; 8];
-                for r in regs {
-                    l[r] = self.read(at, r as u32)?;
-                }
-                let en: [bool; 32] = std::array::from_fn(|lane| self.lane_enabled(lane));
-                for lane in 0..32 {
-                    if !en[lane] {
-                        continue;
-                    }
-                    let lanes: [u32; 8] = std::array::from_fn(|r| l[r][lane]);
-                    let d = lutfp32(mod1, &lanes);
-                    // The Tier 2 hazard, modelled: with `INDIRECT_VD` set --
-                    // and `FP16_3ENTRY_TABLE` sets it -- the result goes to
-                    // `LReg[LReg[7] & 15]`, whatever `VD` says.
-                    let to = if mod1 & m::INDIRECT_VD != 0 {
-                        lanes[7] & 15
-                    } else {
-                        vd
-                    };
-                    if to < 8 {
-                        self.lreg[to as usize].get_or_insert([0; 32])[lane] = d;
-                    }
-                }
-            }
-            "SFPENCC" => {
-                let (mod1, imm2) = (op("Mod1"), op("Imm2"));
-                for l in 0..32 {
-                    if mod1 & 2 != 0 {
-                        self.use_flags[l] = imm2 & 1 != 0;
-                    } else if mod1 & 1 != 0 {
-                        self.use_flags[l] = !self.use_flags[l];
-                    }
-                    self.lane_flags[l] = if mod1 & 8 != 0 { imm2 & 2 != 0 } else { true };
-                }
-            }
-            "SFPPUSHC" => {
-                let mod1 = op("Mod1");
-                if mod1 != 0 {
-                    return unmodelled(format!("SFPPUSHC with Mod1 {mod1}"));
-                }
-                for l in 0..32 {
-                    if self.stack[l].len() >= 8 {
-                        return Err(InterpError::Undefined {
-                            at,
-                            what: "SFPPUSHC on a full flag stack",
-                        });
-                    }
-                    self.stack[l].push((self.lane_flags[l], self.use_flags[l]));
-                }
-            }
-            "SFPPOPC" => {
-                let mod1 = op("Mod1");
-                if mod1 != 0 {
-                    return unmodelled(format!("SFPPOPC with Mod1 {mod1}"));
-                }
-                for l in 0..32 {
-                    let (f, u) = self.stack[l].pop().ok_or(InterpError::Undefined {
-                        at,
-                        what: "SFPPOPC on an empty flag stack",
-                    })?;
-                    self.lane_flags[l] = f;
-                    self.use_flags[l] = u;
-                }
-            }
-            "SFPCOMPC" => {
-                for l in 0..32 {
-                    let (tf, tu) = self.stack[l].last().copied().unwrap_or((true, true));
-                    self.lane_flags[l] = if tu && self.use_flags[l] {
-                        tf && !self.lane_flags[l]
-                    } else {
-                        false
-                    };
-                }
-            }
-            "SETRWC" => {
-                // Only the counter-clearing form the builder emits.
-                let bits: u32 = [
-                    "FlipSrcB", "FlipSrcA", "DstCtoCr", "DstCr", "SrcBCr", "SrcACr", "DstVal",
-                    "Fidelity", "SrcB",
-                ]
-                .iter()
-                .map(|n| op(n))
-                .sum();
-                if bits != 0 || op("SrcA") != 0 || op("SrcAVal") != 0 || op("SrcBVal") != 0 {
-                    return unmodelled("SETRWC other than clearing Dst".into());
-                }
-                if op("Dst") != 0 {
-                    self.rwc_dst = 0;
-                }
-            }
-            "SETC16" => {
-                // An address modifier's `Dst` increment, and only that: the
-                // field's word is written whole, and anything else in it set
-                // would be a mode this model does not have.
-                let (index, value) = (op("CfgIndex"), op("NewValue"));
-                let entry = (0..8).find(|&e| {
-                    crate::datapath::addr_mod_entry(e).dst_incr.addr32() as u32 == index
-                });
-                match entry {
-                    Some(e) if value & !0x3ff == 0 => self.dst_incr[e] = value,
-                    Some(_) => {
-                        return unmodelled(
-                            "an address modifier's CR, clear or fidelity bits".into(),
-                        )
-                    }
-                    None => return unmodelled(format!("SETC16 of ThreadConfig entry {index}")),
-                }
-            }
-            m => return unmodelled(m.to_string()),
+            return Ok(0);
         }
-        Ok(())
+        for (k, slot) in slots.enumerate() {
+            let &ins = next
+                .get(k)
+                .ok_or_else(|| site.undefined("REPLAY records past the end of the program"))?;
+            self.replay[slot] = Some(ins);
+            if replay.exec {
+                let recorded = Site::of(site.at + 1 + k, ins);
+                self.exec(recorded, Op::decode(recorded, ins)?)?;
+            }
+        }
+        Ok(replay.count)
+    }
+
+    fn exec(&mut self, site: Site, op: Op) -> Result<(), InterpError> {
+        match op {
+            Op::Pass => Ok(()),
+            Op::Move(op) => self.exec_move(site, op),
+            Op::Float(op) => self.exec_float(site, op),
+            Op::Integer(op) => self.exec_integer(site, op),
+            Op::Flags(op) => self.exec_flags(site, op),
+            Op::Config(op) => self.exec_config(site, op),
+            // One that a replay buffer holds.
+            Op::Replay(_) => Err(site.unmodelled(site.mnemonic)),
+        }
     }
 
     /// Write a 64-row FP32 tile -- face order, as the unpacker lays it down --
@@ -944,6 +274,7 @@ impl Vector {
 mod tests {
     use super::super::{Cond, Format, LoopPolicy, Program};
     use super::*;
+    use tt_isa::isa::generated::encode;
     use tt_isa::sfpu::LReg;
 
     fn tiles() -> (Vec<u32>, Vec<u32>) {
@@ -1032,13 +363,44 @@ mod tests {
     #[test]
     fn what_has_no_model_is_refused_by_name() {
         let mut v = Vector::new();
-        let p = [tt_isa::isa::generated::encode::sfpcast(1, 2, 1).unwrap()];
+        let p = [encode::sfpcast(1, 2, 1).unwrap()];
         let e = v.run(&p).unwrap_err();
         assert!(e.to_string().contains("SFPCAST"), "{e}");
-        let read8 = [tt_isa::isa::generated::encode::sfpmov(8, 0, 0).unwrap()];
+        let read8 = [encode::sfpmov(8, 0, 0).unwrap()];
         assert_eq!(
             Vector::new().run(&read8),
             Err(InterpError::Unknown { at: 0, lreg: 8 })
         );
+    }
+
+    /// A word made by Wormhole's layout of an instruction is another instruction, or other
+    /// operands, to this device: refused, not run as its author meant it.
+    #[test]
+    fn a_wormhole_layout_is_refused() {
+        let store = encode::wormhole::sfpstore(0, 3, 1, 0).unwrap();
+        let e = Vector::new().run(&[store]).unwrap_err();
+        assert!(e.to_string().contains("SFPSTORE in Wormhole"), "{e}");
+    }
+
+    /// `SFPSHFT` shifts right by a negative amount, in a register or in its signed immediate; the
+    /// most negative one, `-0.0`'s bits, is a shift by 0.
+    #[test]
+    fn a_negative_shift_goes_right() {
+        let x = 0x8040_0000u32;
+        let shifted = |amount: u32, ins: Instruction| {
+            let mut v = Vector::new();
+            v.lreg[1] = Some([amount; 32]);
+            v.lreg[2] = Some([x; 32]);
+            v.run(&[ins]).unwrap();
+            v.lreg[2].unwrap()[0]
+        };
+        let by_register = encode::sfpshft(0, 1, 2, 0).unwrap();
+        assert_eq!(shifted(-3i32 as u32, by_register), x >> 3);
+        assert_eq!(shifted(0x8000_0000, by_register), x);
+        let minus_3 = -3i32 as u32 & 0xfff;
+        let logical = encode::sfpshft(minus_3, 1, 2, 1).unwrap();
+        assert_eq!(shifted(0, logical), x >> 3);
+        let arithmetic = encode::sfpshft(minus_3, 1, 2, 1 | 2).unwrap();
+        assert_eq!(shifted(0, arithmetic), ((x as i32) >> 3) as u32);
     }
 }

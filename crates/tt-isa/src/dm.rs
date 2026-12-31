@@ -58,7 +58,7 @@ pub mod b_totals;
 mod tests;
 
 pub use descriptor::Descriptor;
-pub use entry::{index_pick_flags, Entry, Transform};
+pub use entry::{index_pick_flags, Entry, IndexPick, Transform};
 pub use error::MoverError;
 pub use loops::{
     entry_span, loop_delta_pos, loop_delta_unpack, loop_forbidden_in_body, loop_header, loop_span,
