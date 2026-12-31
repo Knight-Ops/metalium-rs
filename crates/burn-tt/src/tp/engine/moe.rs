@@ -1,7 +1,6 @@
 //! [`MoeOps`] over the two cards.
 
 use crate::error::TtError;
-use crate::profile::intern;
 use crate::server::engine::{BufferOps, MoeOps};
 use crate::server::{BufferId, GroupedFilter, GroupedMoe, GroupedProduct, RoutedProduct};
 use crate::tp::{Experts, Local, Placed, TpEngine};
@@ -9,6 +8,7 @@ use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
+use tt_kernels::trace::op_name;
 
 impl<T: Transport> MoeOps for TpEngine<T>
 where
@@ -101,7 +101,7 @@ where
                 }
             }
         }
-        let made = intern(format!("the route table of each card's {held} experts"));
+        let made = op_name(&format!("the route table of each card's {held} experts"));
         let mut out = Vec::with_capacity(4);
         for (a, b) in r[0].iter().zip(&r[1]) {
             let id = self.name(Placed::Local(Local {

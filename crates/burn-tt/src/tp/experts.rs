@@ -11,11 +11,11 @@ use super::place::expert_extent;
 use super::probes::EXPERT_IDS_OFF;
 use super::{ExpertBlocks, Experts, Local, Placed, TpEngine};
 use crate::error::TtError;
-use crate::profile::intern;
 use crate::server::engine::BufferOps;
 #[cfg(doc)]
 use crate::server::engine::PlacementOps;
 use crate::server::{BufferId, RoutedProduct};
+use tt_kernels::trace::op_name;
 
 impl Experts {
     /// Whether `what`, a product of `mode` over blocks of `block` tiles, reads its `B` as these are dealt.
@@ -214,14 +214,14 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         match mode {
             Routed::Columns => {
-                let made = intern(format!("routed product of {k} experts, [{m}, {n}]"));
+                let made = op_name(&format!("routed product of {k} experts, [{m}, {n}]"));
                 let id = self.name(Placed::Local(Local { ids: p, made }));
                 Ok((id, [m, n]))
             }
             Routed::Rows => {
                 let k = k * block * 32;
                 let made = format!("routed product {m}x{k}x{n}'s dense partials by expert");
-                self.partials_as_halves(p, [m, n], intern(made))
+                self.partials_as_halves(p, [m, n], op_name(&made))
             }
         }
     }

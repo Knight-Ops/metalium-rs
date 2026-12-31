@@ -85,6 +85,7 @@ pub use tt_kernels::profile_mode::{
 
 use crate::error::TtError;
 use crate::{server, TtDevice};
+use tt_kernels::trace::op_name;
 
 /// What the profile mode recorded on one card: see the module documentation.
 #[derive(Clone, Debug)]
@@ -427,21 +428,6 @@ pub(crate) fn current_section() -> &'static str {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `name`, kept for the process's life: what labels a job, an op's record or a stamp window is
-/// `'static`, so that carrying one costs an op nothing. Each name is kept once, and a model has a
-/// few.
-pub(crate) fn intern(name: String) -> &'static str {
-    static NAMES: std::sync::Mutex<BTreeMap<String, &'static str>> =
-        std::sync::Mutex::new(BTreeMap::new());
-    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&n) = names.get(&name) {
-        return n;
-    }
-    let n: &'static str = Box::leak(name.clone().into_boxed_str());
-    names.insert(name, n);
-    n
-}
-
 /// Make `name` the section of the ops `B` queues from here on, in order with them: under
 /// `Fusion<TtBackend>`, drain the device's fusion stream and set it on the stream's thread; on
 /// `TtBackend`, set it here; on any other backend, nothing (no burn-tt records to name).
@@ -491,7 +477,7 @@ where
     let opened = OPEN.with(|o| {
         let mut o = o.borrow_mut();
         o.push(name);
-        intern(o.join("."))
+        op_name(&o.join("."))
     });
     publish::<B>(device, opened);
     let device = device.clone();
@@ -503,7 +489,7 @@ where
                 if o.is_empty() {
                     ""
                 } else {
-                    intern(o.join("."))
+                    op_name(&o.join("."))
                 }
             });
             publish::<B>(&device, outer);
@@ -528,7 +514,7 @@ where
     if !sections_on() {
         return Section { close: None };
     }
-    let name = intern(tt_kernels::profile_mode::layers::name(kind, here, of));
+    let name = op_name(&tt_kernels::profile_mode::layers::name(kind, here, of));
     section::<B>(device, name)
 }
 

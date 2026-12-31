@@ -9,8 +9,8 @@ use tt_kernels::session::Session;
 use super::probes::NO_ROW_OPS;
 use super::{Experts, Local, Parts, Placed, RowParts, Rows, TpEngine};
 use crate::error::TtError;
-use crate::profile::intern;
 use crate::server::{BlockArg, BufferId, DramBuffers, PowArg};
+use tt_kernels::trace::op_name;
 
 /// A row-parallel weight read by anything but a product with it as `B`: refused by name.
 pub(super) fn row_parts_refused(p: &RowParts, op: &str) -> TtError {
@@ -479,7 +479,7 @@ where
         }
         let id = self.name(Placed::Local(Local {
             ids: [r[0].0, r[1].0],
-            made: intern(format!("{op} of each card's experts")),
+            made: op_name(&format!("{op} of each card's experts")),
         }));
         Ok((id, r[0].1))
     }

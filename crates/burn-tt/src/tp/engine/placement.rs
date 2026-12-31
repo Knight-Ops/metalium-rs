@@ -1,7 +1,6 @@
 //! [`PlacementOps`] over the two cards.
 
 use crate::error::TtError;
-use crate::profile::intern;
 use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::BufferId;
 use crate::server::HalfCast;
@@ -12,6 +11,7 @@ use crate::tp::{ExpertBlocks, Experts, Placed, TpEngine};
 use tt_device::Transport;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
+use tt_kernels::trace::op_name;
 
 impl<T: Transport> PlacementOps for TpEngine<T>
 where
@@ -148,7 +148,7 @@ where
         // wherever a tile sits), the sum seen again as `[m, n]`. One exchange whatever `m`, its
         // descriptors the run's bytes'.
         let w = m.div_ceil(32) * n.div_ceil(32) * 32;
-        let made = intern(format!("the cards' {m}x{n} partials"));
+        let made = op_name(&format!("the cards' {m}x{n} partials"));
         let (id, whole) = self.destination(32, 2 * w, Elem::F32)?;
         let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
             for c in 0..2 {
