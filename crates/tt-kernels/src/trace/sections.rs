@@ -141,7 +141,7 @@ pub(crate) fn lay_sections<'a>(
 mod tests {
     use super::*;
     use crate::trace::{encode::put_entries, encode_region, UnitCapture};
-    use tt_isa::dm::op;
+    use tt_isa::dm::words;
 
     /// Every `PAIR_CALL` of a region laid out beside held sections names bytes that are its section's,
     /// whether they lie in this region, once for equal ones, or in another trace's; and sections that
@@ -169,7 +169,19 @@ mod tests {
         let region = |sections: &[Vec<[u32; 8]>], held: &[KeptSection], channel: u32, base: u64| {
             let calls = sections.len() / 2;
             let uc = UnitCapture {
-                stream: vec![[op::PAIR_CALL, 0, 0, 0, 0, 0, 0, 0]; calls],
+                stream: vec![
+                    words::PairCall {
+                        read_channel: 0,
+                        read_offset: 0,
+                        read_count: 0,
+                        write_channel: 0,
+                        write_offset: 0,
+                        write_count: 0,
+                        capacity: 0
+                    }
+                    .encode();
+                    calls
+                ],
                 pair_calls: (0..calls).collect(),
                 pending_sections: sections.to_vec(),
                 ..Default::default()

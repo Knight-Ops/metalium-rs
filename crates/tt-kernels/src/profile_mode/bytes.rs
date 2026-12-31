@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use tt_isa::dm::op;
+use tt_isa::dm::{op, record, words};
 
 use super::attribute::TIMED;
 use super::{entries, mover, replays};
@@ -170,29 +170,29 @@ impl Touched {
 
     /// A read of `e`'s tensor at a row not known (the host expands its index as 0).
     fn pick(&mut self, e: &[u32; 8]) {
-        if matches!(
-            e[0],
-            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL
-        ) {
-            let at = u64::from(e[1]) << 40 | u64::from(e[3]);
-            self.picked.push((at, u64::from(e[5])));
+        if let Some(m) = words::Move::of(e).filter(|m| !m.op.writes()) {
+            let (at, _) = gddr(&m);
+            self.picked.push((at, u64::from(m.len)));
         }
     }
 
     pub(super) fn see(&mut self, e: &[u32; 8], product: bool) {
-        if crate::trace::is_program_copy(e) {
+        if crate::trace::program_copy(e).is_some() {
             return;
         }
-        let ranges = match e[0] {
-            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => &mut self.read,
-            op::WRITE => &mut self.write,
-            _ => return,
+        let Some(m) = words::Move::of(e) else {
+            return;
         };
-        let at = u64::from(e[1]) << 40 | u64::from(e[3]);
-        let end = at + u64::from(e[5]);
+        let writes = m.op.writes();
+        let ranges = if writes {
+            &mut self.write
+        } else {
+            &mut self.read
+        };
+        let (at, end) = gddr(&m);
         ranges.push((at, end));
         let mine = self.written_by.entry(self.unit).or_default();
-        if e[0] == op::WRITE {
+        if writes {
             // One range for what overlaps or touches it.
             let (mut a, mut b) = (at, end);
             let joined: Vec<(u64, u64)> = mine
@@ -211,7 +211,7 @@ impl Touched {
                 self.self_read.push((s.max(at), e.min(end)));
             }
         }
-        if product && e[0] != op::WRITE {
+        if product && !writes {
             self.products.push((self.unit, at, end));
         }
     }
@@ -225,6 +225,12 @@ impl Touched {
     }
 }
 
+/// The bytes of GDDR that `m` moves: the first and the end, each with its channel above bit 40.
+fn gddr(m: &words::Move) -> (u64, u64) {
+    let at = u64::from(m.channel) << 40 | u64::from(m.offset);
+    (at, at + u64::from(m.len))
+}
+
 /// `record::expand` of the whole record `rec`, for what counts its bytes: a
 /// `record::SCATTER_ROWS`'s indices, which only the card knows, are taken as all different. Read
 /// as zeros they would be one row written once. They are not a run upwards either (a whole tile row
@@ -233,12 +239,10 @@ pub(crate) fn expand_every_row(
     rec: &[[u32; 8]],
     emit: impl FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
-    use tt_isa::dm::record;
-    let head = rec[0];
-    if head[0] != record::SCATTER_ROWS {
+    let Some(record::ScatterRows { bound, .. }) = record::ScatterRows::of(&rec[0]) else {
         return record::expand(rec, emit);
-    }
-    let (bound, mut seen) = (head[3], Vec::new());
+    };
+    let mut seen = Vec::new();
     let index = |at: u32| {
         let k = seen.iter().position(|&s| s == at).unwrap_or_else(|| {
             seen.push(at);
@@ -371,28 +375,25 @@ impl OpBytes {
         core: entries::Core,
         mut touched: Option<&mut Touched>,
     ) {
-        use tt_isa::dm::{record, TILE_SLOT};
+        use tt_isa::dm::TILE_SLOT;
         self.listed += entries.len() as u64;
         let mut i = 0;
         while i < entries.len() {
             let head = entries[i];
-            if head[0] == op::COPY_WORDS || head[0] == op::COPY_HALFWORDS {
-                self.copies += 1;
-            }
-            use tt_isa::dataflow::{Action, Stream};
+            let gather = record::Gather::of(&head);
+            // A gather whose index moves its `B` is counted as no product.
+            let product = gather.filter(|g| g.op == record::GatherOp::Gather);
             match head[0] {
+                op::COPY_WORDS | op::COPY_HALFWORDS => self.copies += 1,
                 op::KERNEL | op::LAUNCH => self.launches += 1,
-                op::CB
-                    if Stream::decode(head[1]) == Some(Stream::Input)
-                        && Action::decode(head[2]) == Some(Action::Reserve) =>
-                {
-                    self.batches += 1;
-                }
-                record::GATHER => {
-                    let terms = u64::from(record::GatherWord::from_bits(head[1]).kt());
-                    self.products += u64::from(head[5]) * terms * u64::from(head[7]);
+                op::CB => {
+                    let begins = words::Buffer::of(&head).is_some_and(|b| b.begins_batch());
+                    self.batches += u32::from(begins);
                 }
                 _ => {}
+            }
+            if let Some(g) = product {
+                self.products += u64::from(g.rows) * u64::from(g.word.kt()) * u64::from(g.cols);
             }
             let n = tt_isa::dm::entry_span(head);
             let slots = n.min(entries.len() - i) as u32;
@@ -412,10 +413,9 @@ impl OpBytes {
                 // `A` resident reads only `B` (a packed `A`'s tiles are a `READ_RUN` of their
                 // own, counted as reads, not as `A`).
                 let by_index = crate::trace::placed_by_index(head[0]);
-                let gathers = matches!(head[0], record::GATHER | record::GATHER_INDEXED);
-                let a_slots = gathers.then(|| {
-                    let word = record::GatherWord::from_bits(head[1]);
-                    let (a_at, rows, kt) = (head[2] as u64, head[5] as u64, word.kt() as u64);
+                let a_slots = gather.map(|g| {
+                    let word = g.word;
+                    let (a_at, rows, kt) = (g.a_at as u64, g.rows as u64, word.kt() as u64);
                     if word.contains(record::GatherFlags::A_RESIDENT) {
                         return 0..0;
                     }
@@ -430,17 +430,18 @@ impl OpBytes {
                 let emit = |e: [u32; 8]| {
                     self.steps[core as usize] += 1;
                     self.moved(&e, core, read);
-                    let of_a = a_slots.as_ref().is_some_and(|a| a.contains(&(e[4] as u64)));
+                    let l1 = words::Move::of(&e).map(|m| u64::from(m.l1));
+                    let of_a = (a_slots.as_ref().zip(l1)).is_some_and(|(a, l1)| a.contains(&l1));
                     // An indexed gather's index moves its `B` alone.
                     let placed = !by_index || of_a;
                     let len = self.entry(e, on, placed);
                     if let Some(t) = touched.as_deref_mut() {
                         match placed {
-                            true => t.see(&e, gathers),
+                            true => t.see(&e, gather.is_some()),
                             false => t.pick(&e),
                         }
                     }
-                    if len > 0 && head[0] == record::GATHER {
+                    if len > 0 && product.is_some() {
                         match of_a {
                             true => self.a += len,
                             false => self.b += len,
@@ -490,54 +491,54 @@ impl OpBytes {
     /// Count one plain entry: the bytes it reads from GDDR (returned), or writes.
     /// `placed`: whether `e`'s GDDR address is the one the card will use ([`Self::hidden`]).
     fn entry(&mut self, e: [u32; 8], on: Option<(u32, u32)>, placed: bool) -> u64 {
-        match e[0] {
-            // A transposed or broadcast read is one tile slot, its length in the same word.
-            op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => {
-                self.read += e[5] as u64;
-                self.reads += 1;
-                if crate::trace::is_program_copy(&e) {
-                    self.program_reads += 1;
-                    self.program_bytes += e[5] as u64;
-                }
-                let class = READ_SIZES.iter().position(|&s| e[5] <= s);
-                self.sizes[class.unwrap_or(READ_SIZES.len() - 1)] += 1;
-                if !placed {
-                    self.hidden.reads += 1;
-                    self.hidden.read += e[5] as u64;
-                    return e[5] as u64;
-                }
-                let all = tt_isa::dram::Dram::from_usable_mask(u8::MAX);
-                if let Some(ch) = u8::try_from(e[1]).ok().and_then(|c| all.channel(c)) {
-                    let port =
-                        ch.port_for(tt_isa::noc::niu::Niu::Noc0, (e[2] % PORTS as u32) as u8);
-                    self.endpoint[ch.index() as usize][port as usize] += e[5] as u64;
-                    self.channel_reads[ch.index() as usize] += 1;
-                }
-                e[5] as u64
-            }
-            op::WRITE => {
-                self.write += e[5] as u64;
+        if let Some(m) = words::Move::of(&e) {
+            let len = u64::from(m.len);
+            if m.op.writes() {
+                self.write += len;
                 self.writes += 1;
                 if !placed {
                     self.hidden.writes += 1;
-                    self.hidden.write += e[5] as u64;
-                } else if let Some(c) = self.channel_writes.get_mut(e[1] as usize) {
-                    *c += e[5] as u64;
+                    self.hidden.write += len;
+                } else if let Some(c) = self.channel_writes.get_mut(m.channel as usize) {
+                    *c += len;
                 }
-                0
+                return 0;
             }
-            op::WRITE_L1 | op::WRITE_L1_MCAST | op::READ_L1 => {
-                self.l1 += e[5] as u64;
-                if e[0] == op::READ_L1 {
-                    self.l1_reads += 1;
-                    if on.is_some_and(|on| on != (e[1], e[2])) {
-                        self.peer_reads += 1;
-                        self.peer_bytes += e[5] as u64;
-                    }
-                }
-                0
+            // A transposed or broadcast read is one tile slot.
+            self.read += len;
+            self.reads += 1;
+            if crate::trace::program_copy(&e).is_some() {
+                self.program_reads += 1;
+                self.program_bytes += len;
             }
-            _ => 0,
+            let class = READ_SIZES.iter().position(|&s| m.len <= s);
+            self.sizes[class.unwrap_or(READ_SIZES.len() - 1)] += 1;
+            if !placed {
+                self.hidden.reads += 1;
+                self.hidden.read += len;
+                return len;
+            }
+            let all = tt_isa::dram::Dram::from_usable_mask(u8::MAX);
+            if let Some(ch) = u8::try_from(m.channel).ok().and_then(|c| all.channel(c)) {
+                let port = ch.port_for(tt_isa::noc::niu::Niu::Noc0, (m.port % PORTS as u32) as u8);
+                self.endpoint[ch.index() as usize][port as usize] += len;
+                self.channel_reads[ch.index() as usize] += 1;
+            }
+            return len;
         }
+        if let Some(r) = words::L1Read::of(&e) {
+            let len = u64::from(r.len);
+            self.l1 += len;
+            self.l1_reads += 1;
+            if on.is_some_and(|on| on != (r.x, r.y)) {
+                self.peer_reads += 1;
+                self.peer_bytes += len;
+            }
+        } else if let Some(w) = words::L1Write::of(&e) {
+            self.l1 += u64::from(w.len);
+        } else if let Some(m) = words::L1Multicast::of(&e) {
+            self.l1 += u64::from(m.len);
+        }
+        0
     }
 }

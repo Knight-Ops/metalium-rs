@@ -1,6 +1,7 @@
 //! Measured loads on the NoC and GDDR (streams, gathers, row delivery, multicasts), run as lists of their own.
 
 use tt_device::Transport;
+use tt_isa::dm::words;
 
 use super::probes::PROBE_ROW_MISROUTE;
 use super::{ProbeWrites, Session, StreamOrder, RESET_BUDGET};
@@ -56,16 +57,15 @@ impl<T: Transport> Session<T> {
             .map(|u| match u.checked_sub(units.start) {
                 None => Vec::new(),
                 Some(k) => {
-                    let mut entries = vec![[
-                        record::READ_RUN,
-                        (k * per_unit) as u32,
-                        per_unit as u32,
-                        at as u32,
-                        0,
-                        ct as u32,
-                        0,
-                        0,
-                    ]];
+                    let mut entries = vec![record::ReadRun {
+                        first: (k * per_unit) as u32,
+                        count: per_unit as u32,
+                        at: at as u32,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: ct as u32,
+                        rt: 0,
+                    }
+                    .encode()];
                     entries.extend(x.encode());
                     vec![Step::List {
                         what: "probe prefetch",
@@ -121,44 +121,45 @@ impl<T: Transport> Session<T> {
         let q = row % 32;
         let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
         let mut entries = vec![
-            [
-                record::READ_RUN,
-                ((row / 32) * ids.grid()[1]) as u32,
-                1,
-                idx_slot as u32,
-                0,
-                ids.grid()[1] as u32,
-                0,
-                0,
-            ],
+            record::ReadRun {
+                first: ((row / 32) * ids.grid()[1]) as u32,
+                count: 1,
+                at: idx_slot as u32,
+                flags: record::ReadRunFlags::empty(),
+                ct: ids.grid()[1] as u32,
+                rt: 0,
+            }
+            .encode(),
             ri[0],
             ri[1],
-            [
-                record::GATHER_INDEXED,
-                word.bits(),
-                b_at as u32,
-                b_at as u32,
-                0,
-                1,
-                0,
-                1,
-            ],
+            record::Gather {
+                op: record::GatherOp::Indexed,
+                word,
+                a_at: b_at as u32,
+                b_at: b_at as u32,
+                i0: 0,
+                rows: 1,
+                j0: 0,
+                cols: 1,
+            }
+            .encode(),
         ];
         entries.extend(ri);
         entries.extend(rb);
-        entries.push([
-            idx_at,
-            r as u32,
-            block as u32,
-            bound as u32,
-            match mode {
-                tensor::Routed::Columns => record::GATHER_INDEXED_COLUMNS,
-                tensor::Routed::Rows => record::GATHER_INDEXED_ROWS,
-            },
-            0,
-            0,
-            0,
-        ]);
+        entries.push(
+            record::IndexedBy {
+                idx_at,
+                r: r as u32,
+                block: block as u32,
+                bound: bound as u32,
+                mode: match mode {
+                    tensor::Routed::Columns => record::GATHER_INDEXED_COLUMNS,
+                    tensor::Routed::Rows => record::GATHER_INDEXED_ROWS,
+                },
+                skip: 0,
+            }
+            .encode(),
+        );
         let job = vec![Step::List {
             what: "probe gather indexed",
             entries,
@@ -222,16 +223,21 @@ impl<T: Transport> Session<T> {
         for unit_runs in &runs {
             let mut entries = Vec::new();
             for &(first, count, column_major) in unit_runs {
-                entries.push([
-                    record::READ_RUN,
-                    first as u32,
-                    count as u32,
-                    at,
-                    if column_major { 4 } else { 0 },
-                    ct as u32,
-                    if column_major { rt as u32 } else { 0 },
-                    0,
-                ]);
+                entries.push(
+                    record::ReadRun {
+                        first: first as u32,
+                        count: count as u32,
+                        at,
+                        flags: if column_major {
+                            record::ReadRunFlags::COLUMN_MAJOR
+                        } else {
+                            record::ReadRunFlags::empty()
+                        },
+                        ct: ct as u32,
+                        rt: if column_major { rt as u32 } else { 0 },
+                    }
+                    .encode(),
+                );
                 entries.extend(x.encode());
             }
             last.push(unit_runs.last().map_or(Vec::new(), |&(first, count, cm)| {
@@ -281,7 +287,7 @@ impl<T: Transport> Session<T> {
         twin: &DramTensor,
     ) -> Result<RowLayout, TensorError> {
         use crate::residency::{holders, rectangles, RowScheme};
-        use tt_isa::dm::{mcast_corners, op, record, TILE_DATA, TILE_SLOT};
+        use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
         const FACE: u64 = 1024;
         let refuse = |why: String| Err(TensorError::Shape(format!("probe_row_delivery: {why}")));
         let n = self.units.len();
@@ -355,7 +361,14 @@ impl<T: Transport> Session<T> {
                         + (r % 16) * 64) as u32;
                     let unicast = |t: (u8, u8)| {
                         let (x, y) = xy(t);
-                        [op::WRITE_L1, x, y, to, from, 64, 0, 0]
+                        words::L1Write {
+                            x,
+                            y,
+                            to,
+                            from,
+                            len: 64,
+                        }
+                        .encode()
                     };
                     match scheme {
                         RowScheme::Multicast | RowScheme::MulticastRunAcks => {
@@ -366,18 +379,18 @@ impl<T: Transport> Session<T> {
                             if reading.contains(&u) {
                                 out.push(unicast(all[u]));
                             }
-                            out.extend(rects.iter().map(|&(s, e)| match s == e {
-                                true => unicast(s),
-                                false => [
-                                    op::WRITE_L1_MCAST,
-                                    mcast_corners(s, e),
-                                    0,
-                                    to,
-                                    from,
-                                    64,
-                                    run,
-                                    0,
-                                ],
+                            out.extend(rects.iter().map(|&(s, e)| {
+                                match s == e {
+                                    true => unicast(s),
+                                    false => words::L1Multicast {
+                                        corners: words::Corners { start: s, end: e },
+                                        to,
+                                        from,
+                                        len: 64,
+                                        run,
+                                    }
+                                    .encode(),
+                                }
                             }));
                         }
                         _ => out.extend(held.iter().map(|&h| unicast(all[h]))),
@@ -425,8 +438,22 @@ impl<T: Transport> Session<T> {
                 let (a, len) = ((region + off) as u32, (bytes - off).min(max) as u32);
                 for (s, e) in rectangles(&others) {
                     writes.push(match s == e {
-                        true => [op::WRITE_L1, s.0 as u32, s.1 as u32, a, a, len, 0, 0],
-                        false => [op::WRITE_L1_MCAST, mcast_corners(s, e), 0, a, a, len, 0, 0],
+                        true => words::L1Write {
+                            x: s.0 as u32,
+                            y: s.1 as u32,
+                            to: a,
+                            from: a,
+                            len,
+                        }
+                        .encode(),
+                        false => words::L1Multicast {
+                            corners: words::Corners { start: s, end: e },
+                            to: a,
+                            from: a,
+                            len,
+                            run: 0,
+                        }
+                        .encode(),
                     });
                 }
             }
@@ -443,7 +470,15 @@ impl<T: Transport> Session<T> {
         }
         let reader = |u: usize| -> Vec<[u32; 8]> {
             if scheme == RowScheme::Gddr {
-                let mut e = vec![[record::READ_RUN, 0, rt as u32, dst as u32, 0, 1, 0, 0]];
+                let mut e = vec![record::ReadRun {
+                    first: 0,
+                    count: rt as u32,
+                    at: dst as u32,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 1,
+                    rt: 0,
+                }
+                .encode()];
                 e.extend(twin.tensor_ref().encode());
                 return e;
             }
@@ -461,16 +496,14 @@ impl<T: Transport> Session<T> {
                 .step_by(max as usize)
                 .map(|off| {
                     let len = (bytes - off).min(max) as u32;
-                    [
-                        op::READ_L1,
+                    words::L1Read {
                         x,
                         y,
-                        (region + off) as u32,
-                        (dst + off) as u32,
+                        from: (region + off) as u32,
+                        to: (dst + off) as u32,
                         len,
-                        0,
-                        0,
-                    ]
+                    }
+                    .encode()
                 })
                 .collect()
         };
@@ -514,7 +547,7 @@ impl<T: Transport> Session<T> {
         writes: ProbeWrites,
     ) -> Result<std::time::Duration, TensorError> {
         use crate::residency::rectangles;
-        use tt_isa::dm::{mcast_corners, op, MCAST_RUN_ACKS};
+        use tt_isa::dm::MCAST_RUN_ACKS;
         let refuse = |why: String| Err(TensorError::Shape(format!("probe_multicast: {why}")));
         let n = self.units.len();
         if sender >= n || receivers.is_empty() || receivers.iter().any(|&r| r >= n || r == sender) {
@@ -581,10 +614,16 @@ impl<T: Transport> Session<T> {
             for k in 0..pieces {
                 let (at, last) = (a + k * piece, k + 1 == pieces);
                 match writes {
-                    ProbeWrites::Unicast => list
-                        .extend(to.iter().map(|&(x, y)| {
-                            [op::WRITE_L1, x as u32, y as u32, at, at, piece, 0, 0]
-                        })),
+                    ProbeWrites::Unicast => list.extend(to.iter().map(|&(x, y)| {
+                        words::L1Write {
+                            x: x as u32,
+                            y: y as u32,
+                            to: at,
+                            from: at,
+                            len: piece,
+                        }
+                        .encode()
+                    })),
                     ProbeWrites::Multicast { run } => {
                         for (i, &(s, e)) in rects.iter().enumerate() {
                             // A run's acknowledgements settled at the strip's last request, as a
@@ -592,16 +631,16 @@ impl<T: Transport> Session<T> {
                             let in_run = run && !(last && i + 1 == rects.len());
                             // Every rectangle a multicast, one tile too, as a product's sender
                             // sends (`tile_op::multicast`).
-                            list.push([
-                                op::WRITE_L1_MCAST,
-                                mcast_corners(s, e),
-                                0,
-                                at,
-                                at,
-                                piece,
-                                if in_run { MCAST_RUN_ACKS } else { 0 },
-                                0,
-                            ]);
+                            list.push(
+                                words::L1Multicast {
+                                    corners: words::Corners { start: s, end: e },
+                                    to: at,
+                                    from: at,
+                                    len: piece,
+                                    run: if in_run { MCAST_RUN_ACKS } else { 0 },
+                                }
+                                .encode(),
+                            );
                         }
                     }
                 }

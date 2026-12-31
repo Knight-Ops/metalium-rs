@@ -624,11 +624,20 @@ mod tests {
     use super::super::*;
     use super::*;
     use tt_isa::dm::op;
+    use tt_isa::dm::words;
 
     const TICKS: f64 = 1350.0;
 
     fn read(len: u32) -> [u32; 8] {
-        [op::READ, 0, 0, 0, 0x2_0000, len, 0, 0]
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: 0,
+            port: 0,
+            offset: 0,
+            l1: 0x2_0000,
+            len,
+        }
+        .encode()
     }
 
     /// An op whose every unit runs `entries`, the GDDR reads going round the channels.
@@ -724,7 +733,16 @@ mod tests {
     /// A tile's reads of its own L1 and of another's: only the second is the NoC's.
     #[test]
     fn reads_of_other_tiles_are_told_from_its_own() {
-        let l1 = |x, y| [op::READ_L1, x, y, 0x2_0000, 0x3_0000, 256, 0, 0];
+        let l1 = |x, y| {
+            words::L1Read {
+                x,
+                y,
+                from: 0x2_0000,
+                to: 0x3_0000,
+                len: 256,
+            }
+            .encode()
+        };
         let entries = [l1(1, 2), l1(3, 2), l1(3, 2)];
         let o = op_of(&entries, 1);
         assert_eq!((o.bytes.l1_reads, o.bytes.reads), (3, 0));
@@ -822,7 +840,17 @@ mod tests {
     /// another channel's same offset another byte.
     #[test]
     fn a_tensor_every_unit_reads_is_counted_once() {
-        let at = |channel, offset| [op::READ, channel, 0, offset, 0x2_0000, 4096, 0, 0];
+        let at = |channel, offset| {
+            words::Move {
+                op: words::MoveOp::Read,
+                channel,
+                port: 0,
+                offset,
+                l1: 0x2_0000,
+                len: 4096,
+            }
+            .encode()
+        };
         let tensor = [at(0, 0), at(0, 4096), at(1, 0)];
         let mut touched = Touched::default();
         let mut bytes = OpBytes::default();
@@ -830,7 +858,15 @@ mod tests {
             bytes.count_on(&tensor, None, Core::B, Some(&mut touched));
         }
         bytes.count_on(
-            &[[op::WRITE, 0, 0, 0, 0x2_0000, 64, 0, 0]],
+            &[words::Move {
+                op: words::MoveOp::Write,
+                channel: 0,
+                port: 0,
+                offset: 0,
+                l1: 0x2_0000,
+                len: 64,
+            }
+            .encode()],
             None,
             Core::Nc,
             Some(&mut touched),
@@ -861,7 +897,15 @@ mod tests {
             for (c, &n) in channels.iter().enumerate() {
                 for _ in 0..n {
                     unit.count_on(
-                        &[[op::READ, c as u32, 0, 0, 0x2_0000, bytes, 0, 0]],
+                        &[words::Move {
+                            op: words::MoveOp::Read,
+                            channel: c as u32,
+                            port: 0,
+                            offset: 0,
+                            l1: 0x2_0000,
+                            len: bytes,
+                        }
+                        .encode()],
                         None,
                         Core::B,
                         None,
@@ -933,12 +977,30 @@ mod tests {
     /// **Control:** the data alone has no address read twice and nothing read back.
     #[test]
     fn one_row_of_zeros_read_for_every_padded_row_is_named() {
-        let read = |channel, at| [op::READ, channel, 0, at, 0x2_0000, 64, 0, 0];
+        let read = |channel, at| {
+            words::Move {
+                op: words::MoveOp::Read,
+                channel,
+                port: 0,
+                offset: at,
+                l1: 0x2_0000,
+                len: 64,
+            }
+            .encode()
+        };
         let data: Vec<[u32; 8]> = (0..16_384)
             .map(|i| read(i % 8, 0x10_0000 + i * 64))
             .collect();
         let zeros = (0..114_688).map(|i| read(0, 64 * (i % 2)));
-        let written = [op::WRITE, 1, 0, 0x10_0000 + 64, 0x2_0000, 128, 0, 0];
+        let written = words::Move {
+            op: words::MoveOp::Write,
+            channel: 1,
+            port: 0,
+            offset: 0x10_0000 + 64,
+            l1: 0x2_0000,
+            len: 128,
+        }
+        .encode();
         let reuse = |entries: &[[u32; 8]]| {
             let (mut b, mut t) = (OpBytes::default(), Touched::default());
             b.count_on(entries, None, Core::B, Some(&mut t));
@@ -1013,7 +1075,16 @@ mod tests {
         let zeros = [0; 32];
 
         let select = [
-            [record::SELECT_ROWS, IDX, 32, 256, 0, 2, 0x2_0000, 0],
+            record::SelectRows {
+                idx_at: IDX,
+                count: 32,
+                bound: 256,
+                j0: 0,
+                cols: 2,
+                stage_at: 0x2_0000,
+                word: record::SelectRowsWord::default(),
+            }
+            .encode(),
             x0,
             x1,
         ];
@@ -1026,7 +1097,16 @@ mod tests {
         assert!(places(&moved).len() > 8 * places(&mover(&select, &zeros, false)).len());
 
         let scatter = [
-            [record::SCATTER_ROWS, IDX, 32, 256, 0, 2, 0x2_0000, 0],
+            record::ScatterRows {
+                idx_at: IDX,
+                count: 32,
+                bound: 256,
+                j0: 0,
+                cols: 2,
+                stage_at: 0x2_0000,
+                word: record::ScatterRowsWord::default(),
+            }
+            .encode(),
             x0,
             x1,
         ];
@@ -1043,21 +1123,30 @@ mod tests {
 
         let kt = 2;
         let gather = [
-            [
-                record::GATHER_INDEXED,
-                record::GatherWord::new(kt).bits(),
-                0x2_0000,
-                0x6_0000,
-                0,
-                1,
-                0,
-                2,
-            ],
+            record::Gather {
+                op: record::GatherOp::Indexed,
+                word: record::GatherWord::new(kt),
+                a_at: 0x2_0000,
+                b_at: 0x6_0000,
+                i0: 0,
+                rows: 1,
+                j0: 0,
+                cols: 2,
+            }
+            .encode(),
             x0,
             x1,
             x0,
             x1,
-            [IDX, 7, kt, 4, record::GATHER_INDEXED_ROWS, 0, 0, 0],
+            record::IndexedBy {
+                idx_at: IDX,
+                r: 7,
+                block: kt,
+                bound: 4,
+                mode: record::GATHER_INDEXED_ROWS,
+                skip: 0,
+            }
+            .encode(),
         ];
         let (b, t) = count(&gather);
         let moved = mover(

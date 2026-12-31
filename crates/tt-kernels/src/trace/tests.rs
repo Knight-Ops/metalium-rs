@@ -1,9 +1,10 @@
 //! Captures, their encoding and their loops.
 
 use super::*;
+use tt_isa::dataflow::{Action, Release, Stream};
 
 use tt_isa::dm;
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{op, record, words};
 
 /// A capture whose op failed on the card says so, not only that it is stale.
 #[test]
@@ -220,7 +221,7 @@ fn no_record_crosses_a_chunk() {
     let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
     // A stream of WAITs with a five-entry record placed to straddle the
     // first chunk's end.
-    let mut v = vec![[op::WAIT, 0, 0, 0, 0, 0, 0, 0]; chunk - 2];
+    let mut v = vec![words::Wait::MOVES.encode(); chunk - 2];
     let rec_len = record::len(record::GATHER);
     let mut rec = vec![[0u32; 8]; rec_len];
     rec[0][0] = record::GATHER;
@@ -239,14 +240,29 @@ fn no_record_crosses_a_chunk() {
 #[test]
 fn a_launch_and_its_wait_can_fall_in_different_chunks() {
     let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
-    let launch = [op::LAUNCH, 7, 16, 1, 32, 1, 48, 1];
-    let wait = [op::KERNEL_WAIT, 7, 0, 0, 0, 0, 0, 0];
+    let launch = words::Kernel {
+        op: words::KernelOp::Launch,
+        generation: 7,
+        programs: [(16, 1), (32, 1), (48, 1)],
+    }
+    .encode();
+    let wait = words::KernelWait { generation: 7 }.encode();
     let rec_len = record::len(record::GATHER);
     let mut stream = vec![launch];
     // Enough five-entry records to fill two chunks and a part.
     for tag in 0..(2 * chunk / rec_len + 3) {
         let mut rec = vec![[0u32; 8]; rec_len];
-        rec[0] = [record::GATHER, tag as u32, 0, 0, 0, 0, 0, 0];
+        rec[0] = record::Gather {
+            op: record::GatherOp::Gather,
+            word: record::GatherWord::from_bits(tag as u32),
+            a_at: 0,
+            b_at: 0,
+            i0: 0,
+            rows: 0,
+            j0: 0,
+            cols: 0,
+        }
+        .encode();
         stream.extend_from_slice(&rec);
     }
     stream.push(wait);
@@ -258,7 +274,7 @@ fn a_launch_and_its_wait_can_fall_in_different_chunks() {
     // Nothing was dropped or reordered: what is not padding is the stream.
     let kept: Vec<_> = out
         .iter()
-        .filter(|e| **e != [op::WAIT, 0, 0, 0, 0, 0, 0, 0])
+        .filter(|e| **e != words::Wait::MOVES.encode())
         .copied()
         .collect();
     assert_eq!(kept, stream);
@@ -275,13 +291,27 @@ fn a_launch_and_its_wait_can_fall_in_different_chunks() {
 fn a_composition_counts_records_once_and_padding_apart() {
     let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
     let rec_len = record::len(record::GATHER);
-    let poke = [op::POKE, 1, 2, 0, 0, 0, 0, 0];
+    let poke = words::Poke {
+        address: 1,
+        value: 2,
+    }
+    .encode();
     let mut stream = vec![poke, poke];
     // Records until one would straddle the first chunk's end, so there is padding.
     let records = chunk / rec_len + 1;
     for tag in 0..records {
         let mut rec = vec![[0u32; 8]; rec_len];
-        rec[0] = [record::GATHER, tag as u32, 0, 0, 0, 0, 0, 0];
+        rec[0] = record::Gather {
+            op: record::GatherOp::Gather,
+            word: record::GatherWord::from_bits(tag as u32),
+            a_at: 0,
+            b_at: 0,
+            i0: 0,
+            rows: 0,
+            j0: 0,
+            cols: 0,
+        }
+        .encode();
         stream.extend_from_slice(&rec);
     }
     let laid = chunked(&stream);
@@ -360,7 +390,18 @@ fn a_region_encoded_in_place_is_the_old_construction() {
         while stream.len() < target {
             if next(5) == 0 {
                 calls.push(stream.len());
-                stream.push([op::PAIR_CALL, 0, 0, 7, 0, 0, 9, case]);
+                stream.push(
+                    words::PairCall {
+                        read_channel: 0,
+                        read_offset: 0,
+                        read_count: 7,
+                        write_channel: 0,
+                        write_offset: 0,
+                        write_count: 9,
+                        capacity: case,
+                    }
+                    .encode(),
+                );
                 continue;
             }
             let head = heads[next(heads.len() as u64) as usize];
@@ -484,16 +525,17 @@ fn compress_loops_round_trips_bit_for_bit() {
     // 1. Strided COPY_WORDS repeated 20 times -> single op::LOOP (saves 17 >= 16).
     let copies: Vec<[u32; 8]> = (0..20u32)
         .map(|r| {
-            [
-                op::COPY_WORDS,
-                0x2_0000 + r * 64,
-                0x3_0000 + r * 32,
-                4,
-                4,
-                4,
-                0,
-                0,
-            ]
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: 0x2_0000 + r * 64,
+                dst: 0x3_0000 + r * 32,
+                count: 4,
+                src_stride: 4,
+                dst_stride: 4,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode()
         })
         .collect();
     let comp = compress_loops(&copies);
@@ -505,8 +547,21 @@ fn compress_loops_round_trips_bit_for_bit() {
     let mb_arg = tt_isa::mailbox::role::Mailbox::of(1).arg(0) as u32;
     let mut pk = Vec::new();
     for r in 0..10u32 {
-        pk.push([op::POKE, mb_arg, 100 + r * 7, 0, 0, 0, 0, 0]);
-        pk.push([op::KERNEL, 10 + r, 0, 0, 0x14_2000, 16, 0, 0]);
+        pk.push(
+            words::Poke {
+                address: mb_arg,
+                value: 100 + r * 7,
+            }
+            .encode(),
+        );
+        pk.push(
+            words::Kernel {
+                op: words::KernelOp::Run,
+                generation: 10 + r,
+                programs: [(0, 0), (0x14_2000, 16), (0, 0)],
+            }
+            .encode(),
+        );
     }
     let comp_pk = compress_loops(&pk);
     assert_eq!(comp_pk[0][0], op::LOOP);
@@ -518,7 +573,15 @@ fn compress_loops_round_trips_bit_for_bit() {
     let rr_ok: Vec<[u32; 8]> = (0..10u32)
         .flat_map(|r| {
             [
-                [record::READ_RUN, 0, 0, 1, 0, 0, 0, 0],
+                record::ReadRun {
+                    first: 0,
+                    count: 0,
+                    at: 1,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 0,
+                    rt: 0,
+                }
+                .encode(),
                 [0x1111, 0x100 + r * 64, 0x2_0000 + r * 64, 64, 0, 0, 0, 0],
                 [0x2222, 0, 0, 0, 0, 0, 0, 0],
             ]
@@ -531,7 +594,15 @@ fn compress_loops_round_trips_bit_for_bit() {
     let rr_bad: Vec<[u32; 8]> = (0..10u32)
         .flat_map(|r| {
             [
-                [record::READ_RUN, 0, 0, 1, 0, 0, 0, 0],
+                record::ReadRun {
+                    first: 0,
+                    count: 0,
+                    at: 1,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 0,
+                    rt: 0,
+                }
+                .encode(),
                 [
                     0x1111 + r,
                     0x100 + r * 64,
@@ -551,10 +622,33 @@ fn compress_loops_round_trips_bit_for_bit() {
 
     // 4. Forbidden ops split runs; SKIP_IF suppresses looping until CB.
     let mut mixed = copies.clone();
-    mixed.push([op::BARRIER, 1, 0, 0, 0, 0, 0, 0]);
-    mixed.push([op::SKIP_IF, 0x2_0000, 1, 0, 0, 0, 0, 0]);
+    mixed.push(
+        words::Barrier {
+            target: 1,
+            x: 0,
+            y: 0,
+            wait_only: 0,
+            stands_for: 0,
+            release: 0,
+        }
+        .encode(),
+    );
+    mixed.push(
+        words::SkipIf {
+            at: 0x2_0000,
+            bound: 1,
+        }
+        .encode(),
+    );
     mixed.extend_from_slice(&copies);
-    mixed.push([op::CB, 0, 0, 0, 0, 0, 0, 0]);
+    mixed.push(
+        words::Buffer {
+            stream: Stream::Input,
+            action: Action::Reserve,
+            capacity: 0,
+        }
+        .encode(),
+    );
     mixed.extend_from_slice(&copies);
     let comp_mixed = compress_loops(&mixed);
     assert_eq!(comp_mixed[0][0], op::LOOP);
@@ -575,28 +669,59 @@ fn a_body_of_two_blocks_folds() {
     let block = |b: u32| -> Vec<[u32; 8]> {
         let half = b % 2;
         let mut p = vec![
-            [op::RELEASED, b + 1, 1, 0, 0, 0, 0, 0],
-            [op::CB, 0, 0, 2, 0, 0, 0, 0],
-            [op::WAIT_CREDIT, 0x1000 + 16 * half, 3 * b, 0, 0, 0, 0, 0],
+            words::Released {
+                target: b + 1,
+                which: Release::Packed,
+            }
+            .encode(),
+            words::Buffer {
+                stream: Stream::Input,
+                action: Action::Reserve,
+                capacity: 2,
+            }
+            .encode(),
+            words::WaitCredit {
+                addr: 0x1000 + 16 * half,
+                target: 3 * b,
+            }
+            .encode(),
         ];
         for t in 0..3 {
             let slot = 0x4_0000 + half * 0x1_0000 + t * 0x4000;
-            p.push([
-                record::GATHER,
-                record::GatherWord::new(8).bits(),
-                0x2_0000,
-                slot,
-                0,
-                1,
-                0,
-                4,
-            ]);
+            p.push(
+                record::Gather {
+                    op: record::GatherOp::Gather,
+                    word: record::GatherWord::new(8),
+                    a_at: 0x2_0000,
+                    b_at: slot,
+                    i0: 0,
+                    rows: 1,
+                    j0: 0,
+                    cols: 4,
+                }
+                .encode(),
+            );
             p.extend([[7, 0, 0, 0, 0, 0, 0, 0]; 2]);
             p.push([9 + t, b * 0x4200, 0, 0, 0, 0, 0, 0]);
             p.push([1, 0, 0, 0, 0, 0, 0, 0]);
         }
-        p.extend((0..3).map(|r| [op::CREDIT, r, 2, 0x1000, 1, 0, 0, 0]));
-        p.push([op::CB, 0, 2, 2, 0, 0, 0, 0]);
+        p.extend((0..3).map(|r| {
+            words::Credit {
+                x: r,
+                y: 2,
+                addr: 0x1000,
+                value: 1,
+            }
+            .encode()
+        }));
+        p.push(
+            words::Buffer {
+                stream: Stream::Input,
+                action: Action::Wait,
+                capacity: 2,
+            }
+            .encode(),
+        );
         p
     };
     let flat: Vec<[u32; 8]> = (0..14).flat_map(block).collect();
@@ -613,47 +738,62 @@ fn compress_unit_capture_remaps_pair_calls_and_reader_sections() {
     // short (<= 64 entries) reader section is left flat.
     let loopable_big: Vec<[u32; 8]> = (0..70u32)
         .map(|r| {
-            [
-                op::COPY_WORDS,
-                0x2_0000 + r * 64,
-                0x3_0000 + r * 32,
-                4,
-                4,
-                4,
-                0,
-                0,
-            ]
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: 0x2_0000 + r * 64,
+                dst: 0x3_0000 + r * 32,
+                count: 4,
+                src_stride: 4,
+                dst_stride: 4,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode()
         })
         .collect();
     let loopable_small: Vec<[u32; 8]> = loopable_big[..16].to_vec();
     let writer: Vec<[u32; 8]> = (0..70u32)
-        .map(|r| [op::WRITE, 0, 0, r * 64, 0x3_0000 + r * 64, 64, 0, 0])
+        .map(|r| {
+            words::Move {
+                op: words::MoveOp::Write,
+                channel: 0,
+                port: 0,
+                offset: r * 64,
+                l1: 0x3_0000 + r * 64,
+                len: 64,
+            }
+            .encode()
+        })
         .collect();
     let mut stream = Vec::new();
     stream.extend_from_slice(&loopable_big);
     let p0_at = stream.len();
-    stream.push([
-        op::PAIR_CALL,
-        0,
-        0,
-        loopable_big.len() as u32,
-        0,
-        0,
-        writer.len() as u32,
-        0,
-    ]);
+    stream.push(
+        words::PairCall {
+            read_channel: 0,
+            read_offset: 0,
+            read_count: loopable_big.len() as u32,
+            write_channel: 0,
+            write_offset: 0,
+            write_count: writer.len() as u32,
+            capacity: 0,
+        }
+        .encode(),
+    );
     stream.extend_from_slice(&loopable_big);
     let p1_at = stream.len();
-    stream.push([
-        op::PAIR_CALL,
-        0,
-        0,
-        loopable_small.len() as u32,
-        0,
-        0,
-        writer.len() as u32,
-        1,
-    ]);
+    stream.push(
+        words::PairCall {
+            read_channel: 0,
+            read_offset: 0,
+            read_count: loopable_small.len() as u32,
+            write_channel: 0,
+            write_offset: 0,
+            write_count: writer.len() as u32,
+            capacity: 1,
+        }
+        .encode(),
+    );
     // Reordered pair_calls (as move_block can produce).
     let mut uc = UnitCapture {
         stream: stream.clone(),

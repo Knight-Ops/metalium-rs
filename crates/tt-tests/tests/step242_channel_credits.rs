@@ -327,7 +327,7 @@ fn one_credit_too_few_stalls_and_never_races() {
         rig.producer.wait_for(d, &w, last).unwrap();
         // Long enough for the consumer to take every page sent and reach its last wait.
         let t = tile(d, CONSUMER.0, CONSUMER.1);
-        let want = r.receive(sent);
+        let want = tt_isa::dm::words::WaitCredit::of(&r.receive(sent)).unwrap();
         let mut stall = None;
         for _ in 0..2000 {
             stall = channel::stalled(d, &w, t, Mover::B, want).unwrap();

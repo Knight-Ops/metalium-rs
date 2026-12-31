@@ -34,18 +34,17 @@ fn a_gathers_reads_are_counted_by_channel_and_endpoint() {
     };
     let [a0, a1] = record::TensorRef::default().encode();
     let [b0, b1] = b.encode();
-    let head = [
-        record::GATHER,
-        record::GatherWord::new(kt)
-            .with(record::GatherFlags::A_RESIDENT)
-            .bits(),
-        0x2_0000,
-        0x6_0000,
-        0,
-        1,
-        0,
-        ct,
-    ];
+    let head = record::Gather {
+        op: record::GatherOp::Gather,
+        word: record::GatherWord::new(kt).with(record::GatherFlags::A_RESIDENT),
+        a_at: 0x2_0000,
+        b_at: 0x6_0000,
+        i0: 0,
+        rows: 1,
+        j0: 0,
+        cols: ct,
+    }
+    .encode();
     let mut got = OpBytes::default();
     got.count(&[head, a0, a1, b0, b1]);
     let tile = tt_isa::dm::TILE_SLOT;

@@ -375,7 +375,6 @@ impl ProfileReport {
 
 #[cfg(test)]
 mod tests {
-    use tt_isa::dm::op;
 
     use super::super::entries::Core;
     use super::super::*;
@@ -476,19 +475,15 @@ mod tests {
     /// time they need, is held up by neither.
     #[test]
     fn work_cut_into_single_tiles_is_told_from_work_that_is_large() {
-        use tt_isa::dm::record;
+        use tt_isa::dm::{record, words};
         let op_of = |pieces: u32, terms: u32, busy: u16| {
             let mut unit = OpBytes::default();
-            let reserve = [
-                op::CB,
-                tt_isa::dataflow::Stream::Input.word(),
-                tt_isa::dataflow::Action::Reserve.word(),
-                1,
-                0,
-                0,
-                0,
-                0,
-            ];
+            let reserve = words::Buffer {
+                stream: tt_isa::dataflow::Stream::Input,
+                action: tt_isa::dataflow::Action::Reserve,
+                capacity: 1,
+            }
+            .encode();
             let tensor = record::TensorRef {
                 n: 8,
                 channels: [0, 1, 2, 3, 4, 5, 6, 7],
@@ -498,26 +493,33 @@ mod tests {
             }
             .encode();
             let gather = [
-                [
-                    record::GATHER,
-                    record::GatherWord::new(terms).bits(),
-                    0x2_0000,
-                    0x4_0000,
-                    0,
-                    1,
-                    0,
-                    1,
-                ],
+                record::Gather {
+                    op: record::GatherOp::Gather,
+                    word: record::GatherWord::new(terms),
+                    a_at: 0x2_0000,
+                    b_at: 0x4_0000,
+                    i0: 0,
+                    rows: 1,
+                    j0: 0,
+                    cols: 1,
+                }
+                .encode(),
                 tensor[0],
                 tensor[1],
                 tensor[0],
                 tensor[1],
             ];
+            let launch = words::Kernel {
+                op: words::KernelOp::Launch,
+                generation: 1,
+                programs: [(0, 0); 3],
+            }
+            .encode();
             for _ in 0..pieces {
                 unit.count_on(&[reserve], None, Core::B, None);
                 unit.count_on(&gather, None, Core::B, None);
             }
-            unit.count_on(&[[op::LAUNCH, 1, 0, 0, 0, 0, 0, 0]], None, Core::B, None);
+            unit.count_on(&[launch], None, Core::B, None);
             OpInfo {
                 units: busy as usize,
                 flops: 1,

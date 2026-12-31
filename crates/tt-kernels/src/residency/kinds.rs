@@ -32,46 +32,41 @@ impl Kinds {
 
     /// The kind of move `w`, plain or expanded from the record `head`.
     pub fn of(head: Option<[u32; 8]>, w: [u32; 8]) -> Self {
-        use tt_isa::dm::{op, record, record::ReadRunFlags};
-        match head {
-            None => match w[0] {
-                op::READ | op::WRITE => Self::PLAIN,
-                op::READ_TRANSPOSED => Self::TRANSPOSED,
-                op::READ_BROADCAST_COL => Self::BROADCAST,
-                _ => Self::OTHER,
-            },
-            Some(h) => match h[0] {
-                record::READ_RUN => match ReadRunFlags::from_bits_retain(h[4]) {
-                    f if f.is_empty() => Self::PLAIN,
-                    f if f
-                        .intersects(ReadRunFlags::BROADCAST_ROW | ReadRunFlags::BROADCAST_COL) =>
-                    {
-                        Self::BROADCAST
-                    }
-                    f if f.contains(ReadRunFlags::TRANSPOSED) => Self::TRANSPOSED,
-                    _ => Self::COLUMN,
-                },
-                record::WRITE_RUN | record::SCATTER => Self::PLAIN,
-                // `A` goes to `a_at` (`h[2]`), `B` to `b_at` (`h[3]`): which side of the higher one
-                // the read lands on says which operand it is.
-                record::GATHER => {
-                    let b = match h[3] >= h[2] {
-                        true => w[4] >= h[3],
-                        false => w[4] < h[2],
-                    };
-                    if b {
-                        Self::GATHER_B
-                    } else {
-                        Self::GATHER_A
-                    }
-                }
-                record::FILL_PAD | record::PAD_WRITE => Self::PAD,
-                record::SELECT_ROWS
-                | record::SCATTER_ROWS
-                | record::GATHER_INDEXED
-                | record::POKE_RUN => Self::ROWS,
-                _ => Self::OTHER,
-            },
+        use tt_isa::dm::record::{self, GatherOp, ReadRunFlags};
+        use tt_isa::dm::words::{self, MoveOp};
+        let Some(h) = head else {
+            return match MoveOp::of(w[0]) {
+                Some(MoveOp::Read | MoveOp::Write) => Self::PLAIN,
+                Some(MoveOp::ReadTransposed) => Self::TRANSPOSED,
+                Some(MoveOp::ReadBroadcastCol) => Self::BROADCAST,
+                None => Self::OTHER,
+            };
+        };
+        if let Some(record::ReadRun { flags, .. }) = record::ReadRun::of(&h) {
+            let spread = ReadRunFlags::BROADCAST_ROW | ReadRunFlags::BROADCAST_COL;
+            return match flags {
+                f if f.is_empty() => Self::PLAIN,
+                f if f.intersects(spread) => Self::BROADCAST,
+                f if f.contains(ReadRunFlags::TRANSPOSED) => Self::TRANSPOSED,
+                _ => Self::COLUMN,
+            };
+        }
+        if let Some(g) = record::Gather::of(&h).filter(|g| g.op == GatherOp::Gather) {
+            // Which side of the higher operand's slots the read lands on says which it is of.
+            let b = words::Move::of(&w).is_some_and(|m| match g.b_at >= g.a_at {
+                true => m.l1 >= g.b_at,
+                false => m.l1 < g.a_at,
+            });
+            return if b { Self::GATHER_B } else { Self::GATHER_A };
+        }
+        match h[0] {
+            record::WRITE_RUN | record::SCATTER => Self::PLAIN,
+            record::FILL_PAD | record::PAD_WRITE => Self::PAD,
+            record::SELECT_ROWS
+            | record::SCATTER_ROWS
+            | record::GATHER_INDEXED
+            | record::POKE_RUN => Self::ROWS,
+            _ => Self::OTHER,
         }
     }
 

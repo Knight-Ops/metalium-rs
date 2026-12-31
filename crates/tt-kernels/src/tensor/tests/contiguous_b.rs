@@ -66,7 +66,16 @@ fn only_a_weight_stream_is_moved_to_contiguous_reads() {
     use tt_isa::dm::record::{self, GatherFlags, GatherWord};
     let fp32 = GatherWord::new(64);
     let bf16 = fp32.with_b_format(tt_isa::tile::L1Format::Bf16).unwrap();
-    let header = |word: GatherWord| [record::GATHER, word.bits(), 0x3_0000, 0x2_0000, 0, 1, 4, 3];
+    let header = |word: GatherWord| record::Gather {
+        op: record::GatherOp::Gather,
+        word,
+        a_at: 0x3_0000,
+        b_at: 0x2_0000,
+        i0: 0,
+        rows: 1,
+        j0: 4,
+        cols: 3,
+    };
     let stream = GatherFlags::STREAM | GatherFlags::A_RESIDENT;
     assert_eq!(
         contiguous_b_bytes(&header(bf16.with(stream))).unwrap(),

@@ -177,9 +177,9 @@ impl<T: Transport> Session<T> {
         for uc in capture.units.iter_mut() {
             if !uc.stream.is_empty() && uc.barriers_accounted != ops {
                 let mut wait = self.barrier_wait(last);
-                wait[tt_isa::dm::BARRIER_STANDS_FOR] = ops - uc.barriers_accounted;
+                wait.stands_for = ops - uc.barriers_accounted;
                 uc.barriers_accounted = ops;
-                uc.stream.push(wait);
+                uc.stream.push(wait.encode());
                 uc.closing += 1;
             }
         }

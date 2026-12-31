@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 use std::sync::atomic::Ordering;
+use tt_isa::dm::record::{Gather, GatherOp};
+use tt_isa::dm::words::Barrier;
 
 use super::probes::PROBE_BUSY_TOPS;
 use crate::trace;
@@ -130,8 +132,9 @@ fn busy_start(
     // The ring's first slot, from the list's own `GATHER` records.
     let Some(b_at) = capture.units[u].stream[block.clone()]
         .iter()
-        .filter(|e| e[0] == tt_isa::dm::record::GATHER)
-        .map(|e| u64::from(e[3]))
+        .filter_map(Gather::of)
+        .filter(|g| g.op == GatherOp::Gather)
+        .map(|g| u64::from(g.b_at))
         .min()
     else {
         return last;
@@ -161,8 +164,8 @@ fn early_start(
 ) -> usize {
     let stream = &capture.units[u].stream;
     // An arrival, not a wait for a barrier the unit sat out.
-    let arrival = |e: &[u32; 8]| e[0] == tt_isa::dm::op::BARRIER && e[4] == 0;
-    let Some(at) = to.checked_sub(1).filter(|&at| arrival(&stream[at])) else {
+    let arrives = |&at: &usize| Barrier::of(&stream[at]).is_some_and(Barrier::arrives);
+    let Some(at) = to.checked_sub(1).filter(arrives) else {
         return to;
     };
     let Some(k) = capture

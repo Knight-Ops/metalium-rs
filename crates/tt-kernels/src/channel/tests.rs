@@ -1,4 +1,5 @@
 use super::*;
+use tt_isa::dm::words;
 
 #[test]
 fn a_local_credit_is_the_streams_cb_entry_and_passes_its_ownership_rule() {
@@ -10,16 +11,12 @@ fn a_local_credit_is_the_streams_cb_entry_and_passes_its_ownership_rule() {
                 let entry = channel.credit(action);
                 assert_eq!(
                     entry,
-                    [
-                        tt_isa::dm::op::CB,
-                        stream.word(),
-                        action.word(),
-                        depth as u32,
-                        0,
-                        0,
-                        0,
-                        0
-                    ]
+                    words::Buffer {
+                        stream,
+                        action,
+                        capacity: depth as u32
+                    }
+                    .encode()
                 );
                 let owner = match action {
                     Action::Reserve | Action::Push => channel.producer.endpoint,
@@ -168,9 +165,22 @@ fn a_ring_lowers_to_entries_its_movers_run_and_its_protocol_admits() {
         // The consumer's side: waits for page k at k + 1, and frees to the producer.
         assert_eq!(
             r.receive(4),
-            [op::WAIT_CREDIT, r.received, 5, 0, 0, 0, 0, 0]
+            words::WaitCredit {
+                addr: r.received,
+                target: 5
+            }
+            .encode()
         );
-        assert_eq!(r.free(), [op::CREDIT, 1, 2, r.freed, 1, 0, 0, 0]);
+        assert_eq!(
+            r.free(),
+            words::Credit {
+                x: 1,
+                y: 2,
+                addr: r.freed,
+                value: 1
+            }
+            .encode()
+        );
         assert!(Mover::B.permits(r.receive(0)[0]) && Mover::B.permits(r.free()[0]));
     }
     let gddr = &rings()[2];

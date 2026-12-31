@@ -2,6 +2,7 @@
 
 use tt_device::{Device, Transport, TransportError};
 use tt_isa::dm::trace_mode::TraceWord;
+use tt_isa::dm::words;
 use tt_isa::noc::Noc0;
 
 use super::dataflow::{clear_nc_log, nc_log_words, take_nc_log, take_totals, write_counter_table};
@@ -214,16 +215,12 @@ pub(super) fn op_stamps(
             for (c, d) in count.iter_mut().zip(&details) {
                 *c += d.stamps(head);
             }
-            if head == tt_isa::dm::op::WAIT && entries[i][1] == tt_isa::dm::WAIT_PREFETCH {
+            if words::Wait::of(&entries[i]) == Some(words::Wait::PREFETCH) {
                 count[0] += 2;
                 count[2] += 2;
                 count[3] += 2;
             }
-            use tt_isa::dataflow::{Action, Stream};
-            if head == tt_isa::dm::op::CB
-                && Stream::decode(entries[i][1]) == Some(Stream::Input)
-                && Action::decode(entries[i][2]) == Some(Action::Reserve)
-            {
+            if words::Buffer::of(&entries[i]).is_some_and(|b| b.begins_batch()) {
                 log_words += tt_isa::mailbox::BATCH_TIME_WORDS * 2;
             }
             if matches!(head, tt_isa::dm::op::KERNEL | tt_isa::dm::op::KERNEL_WAIT) {
@@ -231,8 +228,10 @@ pub(super) fn op_stamps(
                 log_words += 1 + 3 * tt_isa::mailbox::ROLE_TOTAL_WORDS;
             }
             use tt_isa::dm::record;
-            let word = record::GatherWord::from_bits(entries[i][1]);
-            if head == record::GATHER && word.contains(record::GatherFlags::PREFETCH) {
+            let ahead = |g: record::Gather| {
+                g.op == record::GatherOp::Gather && g.word.contains(record::GatherFlags::PREFETCH)
+            };
+            if record::Gather::of(&entries[i]).is_some_and(ahead) {
                 for c in &mut count {
                     *c += crate::profile_mode::PREFETCH_MARKS;
                 }

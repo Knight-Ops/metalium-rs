@@ -86,7 +86,7 @@ impl Kind {
 
     /// The kind of the entry, or of the record, that begins with `e`.
     pub fn of(e: &[u32; 8]) -> Kind {
-        if crate::trace::is_program_copy(e) {
+        if crate::trace::program_copy(e).is_some() {
             return Kind::Program;
         }
         if record::is_record(e[0]) {
@@ -330,9 +330,26 @@ pub fn most(kinds: &Kinds) -> String {
 mod tests {
     use super::super::*;
     use super::*;
+    use tt_isa::dm::words;
 
-    const READ: [u32; 8] = [op::READ, 0, 0, 0, 0x2_0000, 64, 0, 0];
-    const WRITE: [u32; 8] = [op::WRITE, 0, 0, 0, 0x2_0000, 64, 0, 0];
+    const READ: [u32; 8] = words::Move {
+        op: words::MoveOp::Read,
+        channel: 0,
+        port: 0,
+        offset: 0,
+        l1: 0x2_0000,
+        len: 64,
+    }
+    .encode();
+    const WRITE: [u32; 8] = words::Move {
+        op: words::MoveOp::Write,
+        channel: 0,
+        port: 0,
+        offset: 0,
+        l1: 0x2_0000,
+        len: 64,
+    }
+    .encode();
 
     fn unit(u: u16, reads: usize, writes: usize) -> (u16, OpBytes) {
         let mut b = OpBytes::default();
@@ -365,22 +382,31 @@ mod tests {
     /// included; and a copy of a program is told from a read of a tensor.
     #[test]
     fn the_kinds_add_up_to_the_slots() {
-        let program = [
-            op::READ,
-            crate::trace::PROGRAM_STORE,
-            0,
-            7,
-            0x3_0000,
-            640,
-            0,
-            0,
-        ];
+        let program = words::Move {
+            op: words::MoveOp::Read,
+            channel: crate::trace::PROGRAM_STORE,
+            port: 0,
+            offset: 7,
+            l1: 0x3_0000,
+            len: 640,
+        }
+        .encode();
         let stream = [
             program,
             READ,
-            [op::WAIT, 0, 0, 0, 0, 0, 0, 0],
+            words::Wait::MOVES.encode(),
             [op::CB, 0, 0, 0, 0, 0, 0, 0],
-            [op::COPY_WORDS, 0, 0, 0, 0, 0, 0, 0],
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: 0,
+                dst: 0,
+                count: 0,
+                src_stride: 0,
+                dst_stride: 0,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(),
         ];
         let mut touched = Touched::default();
         let mut b = OpBytes::default();
@@ -427,7 +453,15 @@ mod tests {
         let run = |flags: record::ReadRunFlags| {
             let [x0, x1] = x.encode();
             [
-                [record::READ_RUN, 0, 4, 0x2_0000, flags.bits(), 2, 0, 0],
+                record::ReadRun {
+                    first: 0,
+                    count: 4,
+                    at: 0x2_0000,
+                    flags,
+                    ct: 2,
+                    rt: 0,
+                }
+                .encode(),
                 x0,
                 x1,
             ]
@@ -445,21 +479,62 @@ mod tests {
             [0; Soft::COUNT]
         );
         let plain = [
-            [op::READ_TRANSPOSED, 0, 0, 0x1000, 0x2_0000, 4160, 0, 0],
-            [op::COPY_WORDS, 0x2_0000, 0x3_0000, 48, 4, 4, 0, 0],
-            [op::COPY_HALFWORDS, 0x2_0000, 0x3_0000, 16, 2, 2, 0, 0],
-            [
-                op::INDEX_PICK,
-                0x2_0000,
-                0x3_0000,
-                0x4_0000,
-                64,
-                0,
-                32,
-                tt_isa::dm::index_pick_flags(4, 3, 1),
-            ],
-            [op::UNTILIZE, 0x2_0000, 128, 0x3_0000, 0, 0, 0, 0],
-            [op::FILL, 0, 0x0101, 0x3_0000, 0, 0, 0, 0],
+            words::Move {
+                op: words::MoveOp::ReadTransposed,
+                channel: 0,
+                port: 0,
+                offset: 0x1000,
+                l1: 0x2_0000,
+                len: 4160,
+            }
+            .encode(),
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: 0x2_0000,
+                dst: 0x3_0000,
+                count: 48,
+                src_stride: 4,
+                dst_stride: 4,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(),
+            words::L1Copy {
+                op: words::CopyOp::Halfwords,
+                src: 0x2_0000,
+                dst: 0x3_0000,
+                count: 16,
+                src_stride: 2,
+                dst_stride: 2,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(),
+            words::Pick {
+                indices: 0x2_0000,
+                source: 0x3_0000,
+                output: 0x4_0000,
+                bound: 64,
+                first: 0,
+                rows: 32,
+                shape: words::PickShape::new(4).with_columns(3).with_tiles(1),
+            }
+            .encode(),
+            words::Tilize {
+                op: words::TilizeOp::Untilize,
+                block: 0x2_0000,
+                stride: 128,
+                slot: 0x3_0000,
+                valid: 0,
+            }
+            .encode(),
+            words::Fill {
+                op: words::FillOp::Words,
+                value: 0,
+                valid: 0x0101,
+                dst: 0x3_0000,
+            }
+            .encode(),
         ];
         let b = soft(&plain, Core::B);
         assert_eq!(b, [1, 64, 96, 1, 1]);
