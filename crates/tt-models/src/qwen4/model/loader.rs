@@ -407,8 +407,9 @@ pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
                 let dim = inner.experts_along();
                 let source = Arc::new(LaidOut { layout, inner, dim });
                 burn_tt::storage::from_source::<B>(source, format.storage(), device)
+                    .map_err(LoadError::device(format!("layer {layer}'s experts")))
             });
-            return Ok(DenseExperts::new(gate, up, down));
+            return Ok(DenseExperts::new(gate?, up?, down?));
         }
     }
     let [gate, up, down] = bank.dense(layer, 0..e);

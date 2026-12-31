@@ -849,7 +849,7 @@ mod tests {
             each(formats).concat().iter().sum::<f64>() / 8.0
         };
         let storage = Storage {
-            matrix: &|s, _, d| whole(s, d),
+            matrix: &|s, _, d| Ok(whole(s, d)),
             table: &|s, d| whole(s, d),
             operand: DType::F32,
             parts: None,

@@ -13,6 +13,7 @@
 //! Serialization returns decoded F32; reapply a storage policy after loading.
 use crate::server::HalfCast;
 use crate::{
+    error::TtError,
     tensor::{Buffer, DramRef},
     unsupported::fail,
     TtBackend, TtTensor,
@@ -198,28 +199,35 @@ pub trait StorageBackend: burn_backend::Backend {
     /// The F32 matrix `source` gives, stored as `format`: what its values uploaded and then
     /// [`StorageBackend::with_storage`] make, bit for bit. To a block format on one card it goes with no copy of the
     /// matrix on the host, decoded on the card's own thread.
+    ///
+    /// An error where the device cannot be attached or stores no tensor in a format of its own (a
+    /// mesh). The upload itself is not waited for: what the card refuses of it (no room) is, as any
+    /// op's failure, the error of the first wait on the result.
     fn from_source(
         source: Arc<dyn RowSource>,
         format: StorageFormat,
         device: &Self::Device,
-    ) -> Self::FloatTensorPrimitive {
-        let data = burn_backend::TensorData::new(source.values(), source.shape());
-        Self::with_storage(Self::float_from_data(data, device), format)
-    }
+    ) -> Result<Self::FloatTensorPrimitive, TtError>;
 }
 impl StorageBackend for TtBackend {
     fn from_source(
         source: Arc<dyn RowSource>,
         format: StorageFormat,
         device: &crate::TtDevice,
-    ) -> TtTensor {
+    ) -> Result<TtTensor, TtError> {
         let shape = source.shape();
         let [rows, cols] = shape;
-        match format.packed() {
+        crate::server::ensure_attached(*device)?;
+        if crate::server::on_a_mesh(*device) {
+            return Err(TtError::Unsupported {
+                what: format!(
+                    "a [{rows}, {cols}] matrix stored as {format:?} on {device}: {ON_A_MESH}; load \
+                     it on one card, or on a tensor-parallel device"
+                ),
+            });
+        }
+        Ok(match format.packed() {
             Some(packed) if rows * cols > 0 && crate::server::supports_dram(*device) => {
-                if crate::server::on_a_mesh(*device) {
-                    fail("from_source", ON_A_MESH);
-                }
                 let id = crate::server::upload_bfp_source(*device, source, packed);
                 let dram = TtTensor::stored_ref(id, shape, format, *device);
                 TtTensor::on_device(dram, shape.into(), DType::F32, *device)
@@ -229,7 +237,7 @@ impl StorageBackend for TtBackend {
                 <Self as burn_backend::ops::FloatTensorOps<Self>>::float_from_data(data, device)
                     .with_storage(format)
             }
-        }
+        })
     }
     fn with_storage(t: TtTensor, f: StorageFormat) -> TtTensor {
         t.with_storage(f)
@@ -241,6 +249,14 @@ impl StorageBackend for TtBackend {
 impl<B: StorageBackend, C: burn_autodiff::checkpoint::strategy::CheckpointStrategy> StorageBackend
     for burn_autodiff::Autodiff<B, C>
 {
+    fn from_source(
+        source: Arc<dyn RowSource>,
+        format: StorageFormat,
+        device: &Self::Device,
+    ) -> Result<Self::FloatTensorPrimitive, TtError> {
+        let stored = B::from_source(source, format, device)?;
+        Ok(<Self as burn_backend::AutodiffBackend>::from_inner(stored))
+    }
     fn with_storage(t: Self::FloatTensorPrimitive, f: StorageFormat) -> Self::FloatTensorPrimitive {
         use burn_autodiff::ops::{unary, Backward, Ops};
         #[derive(Debug)]
@@ -296,9 +312,9 @@ impl StorageBackend for burn_fusion::Fusion<TtBackend> {
         source: Arc<dyn RowSource>,
         format: StorageFormat,
         device: &Self::Device,
-    ) -> Self::FloatTensorPrimitive {
-        let native = <TtBackend as StorageBackend>::from_source(source, format, device);
-        crate::fusion::register_float_tensor(native)
+    ) -> Result<Self::FloatTensorPrimitive, TtError> {
+        let native = <TtBackend as StorageBackend>::from_source(source, format, device)?;
+        Ok(crate::fusion::register_float_tensor(native))
     }
 }
 
@@ -307,10 +323,9 @@ pub fn from_source<B: StorageBackend>(
     source: Arc<dyn RowSource>,
     format: StorageFormat,
     device: &B::Device,
-) -> Tensor<B, 2> {
-    Tensor::from_primitive(TensorPrimitive::Float(B::from_source(
-        source, format, device,
-    )))
+) -> Result<Tensor<B, 2>, TtError> {
+    let stored = B::from_source(source, format, device)?;
+    Ok(Tensor::from_primitive(TensorPrimitive::Float(stored)))
 }
 
 /// Import this trait for `Tensor::with_storage` and `storage_format`.

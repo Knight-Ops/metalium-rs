@@ -7,6 +7,7 @@ use std::sync::Arc;
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 use burn_tt::storage::{BfpFormat, RowSource};
+use burn_tt::TtError;
 
 use super::super::GlimmerConfig;
 use crate::parallel::ShardSpec;
@@ -34,8 +35,10 @@ pub trait Weights {
 /// Puts the matrix a source gives on a device, in the format it is held in.
 pub type Stored<B, D> = dyn Fn(Arc<dyn RowSource>, &D) -> Tensor<B, 2>;
 
-/// Likewise, given the format the matrix was rounded for ([`Weights::format`]).
-pub type Projected<B, D> = dyn Fn(Arc<dyn RowSource>, Option<Format>, &D) -> Tensor<B, 2>;
+/// Likewise, given the format the matrix was rounded for ([`Weights::format`]), or the device's
+/// refusal of it.
+pub type Projected<B, D> =
+    dyn Fn(Arc<dyn RowSource>, Option<Format>, &D) -> Result<Tensor<B, 2>, TtError>;
 
 /// How a shard holds its values.
 pub struct Storage<'a, B: Backend> {
@@ -95,7 +98,7 @@ pub(super) fn projection<B: Backend>(
     weights: &dyn Weights,
     storage: &Storage<'_, B>,
     device: &B::Device,
-) -> Tensor<B, 2> {
+) -> Result<Tensor<B, 2>, TtError> {
     let d = cfg.head_dim;
     let q = shard.share(cfg.heads * d);
     let kv = shard.share(cfg.kv_heads * d);

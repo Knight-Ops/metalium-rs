@@ -226,7 +226,7 @@ Merge `W4.A`–`W4.E`; update `xtask/quality-ratchet.toml`; verify workspace bui
 
 ### `W5.C` — `tt-models` (`glimmer`)
 - **Owned files:** `crates/tt-models/src/glimmer.rs`, `crates/tt-models/src/glimmer/**`, `crates/tt-models/src/bin/glimmer_acceptance.rs`.
-- **Left on purpose:** `Weights::joined` and `Storage` have no error: a mapped checkpoint's tensors are checked when it is opened, and what a card refuses of one is a panic in `burn_tt::storage::from_source`, which returns a tensor. The `expect()`s left state what the model itself made (its parts, its rings, a dtype it converted to).
+- **Left on purpose:** `Weights::joined` and `Storage`'s embedding table have no error: a mapped checkpoint's tensors are checked when it is opened, and the table is uploaded as Burn uploads any tensor. The `expect()`s left state what the model itself made (its parts, its rings, a dtype it converted to).
 
 ### `W5.D` — `tt-serve`: what was left
 - **Owned files:** `crates/tt-serve/src/**`.

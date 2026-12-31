@@ -46,7 +46,7 @@ pub use serve::Serve;
 pub use tt_kernels::tensor::Elem;
 
 pub(crate) use attachments::{
-    attach_under, attached_devices, attachment, detach, forget_failures, init,
+    attach_under, attached_devices, attachment, detach, ensure_attached, forget_failures, init,
 };
 pub(crate) use card::card_engine_with_elementwise;
 pub(crate) use client::*;

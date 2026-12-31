@@ -93,7 +93,7 @@ impl<B: TracedBackend> Reads<B> for TracedTexts<'_, B> {
             },
             ..card_storage()
         };
-        let new = self.model.matrix(l, name, weights, &storage);
+        let new = self.model.matrix(l, name, weights, &storage)?;
         for (held, new) in self.model.held(l, name).into_iter().zip(new) {
             burn_tt::overwrite(&float(held), &float(new))?;
         }

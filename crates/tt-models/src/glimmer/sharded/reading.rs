@@ -69,7 +69,7 @@ impl<B: Backend> Reads<B> for Eager<'_, B> {
     }
 
     fn hold(&mut self, l: usize, name: &str, weights: &dyn Weights) -> Result<(), GenerateError> {
-        let new = self.model.matrix(l, name, weights, self.storage);
+        let new = self.model.matrix(l, name, weights, self.storage)?;
         for (shard, new) in self.model.shards.iter_mut().zip(new) {
             let slot = &mut *shard.layers[l].matrices_mut()[place(name)];
             assert_eq!(slot.dims(), new.dims(), "layer {l}'s '{name}'");
@@ -246,7 +246,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         name: &str,
         weights: &dyn Weights,
         storage: &Storage<'_, B>,
-    ) -> Vec<Tensor<B, 2>> {
+    ) -> Result<Vec<Tensor<B, 2>>, burn_tt::TtError> {
         let shards = self.shards.iter().enumerate();
         shards
             .map(|(i, s)| {
@@ -346,7 +346,7 @@ mod tests {
         };
         let at = [1, 5, 11];
         let storage = Storage {
-            matrix: &|s, _, d| f32s::<Flex>(&*s, d),
+            matrix: &|s, _, d| Ok(f32s::<Flex>(&*s, d)),
             table: &|s, d| f32s::<Flex>(&*s, d),
             operand: DType::F32,
             parts: None,

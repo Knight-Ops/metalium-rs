@@ -252,7 +252,8 @@ fn a_matrix_given_by_the_block_is_the_matrix() {
             };
             let source = Arc::new(Rows::new(v.to_vec(), dims));
             let whole = Tensor::<B, 2>::from_data(TensorData::new(v.to_vec(), dims), d);
-            let (got, want) = (from_source::<B>(source, f, d), whole.with_storage(f));
+            let got = from_source::<B>(source, f, d).unwrap();
+            let want = whole.with_storage(f);
             assert!(bits(got) == bits(want), "{f:?}");
         }
         for f in [F::Bfp8, F::Bfp4, F::Bfp2, F::F32] {

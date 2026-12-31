@@ -387,7 +387,7 @@ fn a_matrix_in_fewer_bits_costs_on_a_card_what_it_does_on_the_host() {
             Tensor::from_data(TensorData::new(w, s.shape()), d)
         }
         let storage = Storage {
-            matrix: &|s, _, d| held(s, true, d),
+            matrix: &|s, _, d| Ok(held(s, true, d)),
             table: &|s, d| held(s, false, d),
             operand: DType::F32,
             parts: None,

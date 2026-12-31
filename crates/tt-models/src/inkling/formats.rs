@@ -186,13 +186,20 @@ fn dense_layer<B: burn_tt::storage::StorageBackend>(
             let stored = |matrices: [_; 3]| {
                 let [gate, up, down] = matrices.map(|source| {
                     let source = Arc::new(source);
-                    let stored =
-                        burn_tt::storage::from_source::<B>(source, format.storage(), device);
-                    Param::from_tensor(stored)
+                    burn_tt::storage::from_source::<B>(source, format.storage(), device)
+                        .map(Param::from_tensor)
                 });
-                DenseChunk { gate, up, down }
+                Ok(DenseChunk {
+                    gate: gate?,
+                    up: up?,
+                    down: down?,
+                })
             };
-            return Ok(sources.into_iter().map(stored).collect());
+            return sources
+                .into_iter()
+                .map(stored)
+                .collect::<Result<_, _>>()
+                .map_err(LoadError::device(format!("layer {layer}'s experts")));
         }
     }
     let wide = cfg.expert_blocks() * ff;
