@@ -15,42 +15,30 @@ use super::syntax::{self, Chips, Embedded, MacroCall, Page, Term};
 /// Python silently keeps the last of two equal keys. Doing the same would hide the day
 /// two copies diverge, so this compares them and keeps one.
 pub fn dedupe(diagrams: Vec<Diagram>) -> Result<Vec<Diagram>, String> {
-    let mut seen: BTreeMap<String, Diagram> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-
+    let mut kept: Vec<Diagram> = Vec::new();
     for d in diagrams {
-        match seen.get(&d.key) {
-            None => {
-                order.push(d.key.clone());
-                seen.insert(d.key.clone(), d);
-            }
-            Some(first) => {
-                // Compared on content, not on `DrawnField::line`: the two copies
-                // are at different lines by definition, and that is not a
-                // disagreement about the encoding.
-                let same = |a: &Diagram, b: &Diagram| {
-                    a.nbits == b.nbits
-                        && a.fields.len() == b.fields.len()
-                        && a.fields.iter().zip(&b.fields).all(|(x, y)| {
-                            x.first_bit == y.first_bit && x.width == y.width && x.label == y.label
-                        })
-                };
-                if !same(first, &d) {
-                    return Err(format!(
-                        "`{}` is defined twice, at lines {} and {}, and the two \
-                         definitions differ. Python keeps the last silently; decide \
-                         which is right rather than inheriting that.",
-                        d.key, first.line, d.line
-                    ));
-                }
-            }
+        let Some(first) = kept.iter().find(|k| k.key == d.key) else {
+            kept.push(d);
+            continue;
+        };
+        // Compared on content, not on `DrawnField::line`: the two copies are at
+        // different lines by definition, and that is not a disagreement about the
+        // encoding.
+        let same = first.nbits == d.nbits
+            && first.fields.len() == d.fields.len()
+            && first.fields.iter().zip(&d.fields).all(|(x, y)| {
+                x.first_bit == y.first_bit && x.width == y.width && x.label == y.label
+            });
+        if !same {
+            return Err(format!(
+                "`{}` is defined twice, at lines {} and {}, and the two \
+                 definitions differ. Python keeps the last silently; decide \
+                 which is right rather than inheriting that.",
+                d.key, first.line, d.line
+            ));
         }
     }
-
-    Ok(order
-        .into_iter()
-        .map(|k| seen.remove(&k).unwrap())
-        .collect())
+    Ok(kept)
 }
 
 /// Per-diagram structural invariants.
@@ -265,7 +253,10 @@ pub fn cross_check(diagrams: &[Diagram], pages: &[Page]) -> Result<CrossCheck, S
                     continue;
                 }
                 let beside = page.beside(d, chip);
-                let index = beside.iter().position(|e| e.key == d.key).unwrap();
+                let index = beside
+                    .iter()
+                    .position(|e| e.key == d.key)
+                    .expect("a diagram is among those beside it");
                 // `RMWCIB` is one diagram with four macros -- `TT_RMWCIB0` through
                 // `TT_RMWCIB3` -- because the digit is part of the opcode. They differ
                 // only in that digit, so checking the first checks all four.

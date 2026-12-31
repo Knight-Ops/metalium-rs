@@ -17,11 +17,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::cmd;
 use crate::toml;
-use crate::util::workspace_root;
+use crate::util::{in_parallel, workspace_root};
 
 mod docs;
 mod lexer;
@@ -400,37 +399,9 @@ fn repository_files(root: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-/// Run `f` on each item, on every core, in order.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let work = || {
-            let mut done = Vec::new();
-            while let Some((i, item)) = {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                items.get(i).map(|item| (i, item))
-            } {
-                done.push((i, f(item)));
-            }
-            done
-        };
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        workers
-            .into_iter()
-            .flat_map(|w| match w.join() {
-                Ok(done) => done,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
-    });
-    done.sort_by_key(|(i, _)| *i);
-    done.into_iter().map(|(_, r)| r).collect()
-}
-
 fn read<'a>(root: &Path, files: impl Iterator<Item = &'a String>) -> Result<Texts, String> {
     let files: Vec<&String> = files.collect();
-    in_parallel(&files, |path| {
+    in_parallel(None, &files, |path| {
         std::fs::read_to_string(root.join(path))
             .map(|text| ((*path).clone(), text))
             .map_err(|e| format!("reading {path}: {e}"))
@@ -457,7 +428,7 @@ fn survey(texts: &Texts, exists: impl Fn(&str) -> bool) -> Result<Survey, String
     }
 
     let sources: Vec<(&String, &String)> = texts.iter().filter(|(p, _)| is_source(p)).collect();
-    let scanned = in_parallel(&sources, |(path, text)| {
+    let scanned = in_parallel(None, &sources, |(path, text)| {
         let is_config = path.ends_with("/config.rs") || path.contains("/config/");
         source::scan(text, is_config).map_err(|e| format!("{path}: {e}"))
     });
