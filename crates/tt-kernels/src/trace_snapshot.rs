@@ -146,8 +146,10 @@ struct Drive {
 fn drive(dir: &Path) -> Option<Drive> {
     use std::os::unix::ffi::OsStrExt;
     let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    // SAFETY: all zeros is a value of this plain struct, and both pointers are alive for the call.
+    // SAFETY: the struct holds integers alone, and all zeros is a value of each.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is a `CString`, so it ends in a zero byte, and `s` is a whole `statvfs` for the
+    // answer; the call keeps neither pointer.
     let got = unsafe { libc::statvfs(dir.as_ptr(), &mut s) };
     let bytes = |blocks: u64| blocks * s.f_frsize;
     (got == 0).then(|| Drive {

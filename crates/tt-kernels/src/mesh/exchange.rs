@@ -91,7 +91,7 @@ impl<T: Transport> Mesh<T> {
     /// write to a sent one before that. No op but the exchange's own runs on any card, unless a
     /// tensor lands on one whose padding an op takes to be zero, and its own is not known to be: its
     /// card makes it so first.
-    pub fn move_into(&mut self, moves: &[Move]) -> Result<()> {
+    pub fn move_into(&mut self, moves: &[Move<'_>]) -> Result<()> {
         if let Some(met) = self.met(moves)? {
             let sent: Vec<Vec<&DramTensor>> = met.iter().map(|ts| ts.iter().collect()).collect();
             let each = moves.iter().zip(&sent);
@@ -108,7 +108,7 @@ impl<T: Transport> Mesh<T> {
     }
 
     /// [`Mesh::move_into`], the padding sent as it is: into tensors no op has read.
-    fn send_across(&mut self, moves: &[Move]) -> Result<()> {
+    fn send_across(&mut self, moves: &[Move<'_>]) -> Result<()> {
         let mut lists: Vec<Vec<Entry>> = vec![Vec::new(); self.lanes.len()];
         let mut bytes = vec![0; self.lanes.len()];
         let mut tensors = vec![Vec::new(); self.lanes.len()];
@@ -193,7 +193,7 @@ impl<T: Transport> Mesh<T> {
 
     /// What to send in place of `moves`' tensors where some land on padding that an op takes to be
     /// zero and their own is not known to be ([`Session::meet`]): `None` where none does.
-    fn met(&mut self, moves: &[Move]) -> Result<Option<Vec<Vec<DramTensor>>>> {
+    fn met(&mut self, moves: &[Move<'_>]) -> Result<Option<Vec<Vec<DramTensor>>>> {
         let dirties =
             |t: &DramTensor, o: &DramTensor| o.keeps_zero_padding() && t.claimed_pad() != Pad::Zero;
         let mut all = moves.iter().flat_map(|m| m.sent.iter().zip(m.into));

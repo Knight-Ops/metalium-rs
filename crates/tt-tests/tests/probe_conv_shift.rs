@@ -327,7 +327,8 @@ const SHIFTS: [usize; 8] = [0, 1, 2, 3, 6, 9, 16, 17];
 fn check_path(path: Path) {
     let t = tiles();
     let image = window_image(&t);
-    let cases: Vec<(usize, Source<'_>)> = SHIFTS.iter().map(|&s| (s, &pair as Source)).collect();
+    let cases: Vec<(usize, Source<'_>)> =
+        SHIFTS.iter().map(|&s| (s, &pair as Source<'_>)).collect();
     harness::in_device(|dev| {
         let got = shifted_on(dev, path, &cases, &image);
         for (i, &(s, src)) in cases.iter().enumerate() {

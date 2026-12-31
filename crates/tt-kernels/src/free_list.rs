@@ -132,7 +132,7 @@ impl IntervalFreeList {
     }
 
     /// What [`IntervalFreeList::write_to`] wrote; `None` for runs that are no free list.
-    pub(crate) fn read_from(r: &mut Reader) -> Option<Self> {
+    pub(crate) fn read_from(r: &mut Reader<'_>) -> Option<Self> {
         let runs = r.all(|r| Some((r.u64()?, r.u64()?)))?;
         let mut end = None;
         for &(at, len) in &runs {

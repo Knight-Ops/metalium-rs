@@ -153,24 +153,12 @@ pub struct TlbConfig<N: NocId> {
 }
 
 /// Why a window configuration could not be encoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TlbConfigError {
     /// `base_address` is not a multiple of the window size.
+    #[error("device address {address:#x} is not aligned to the {window_size:#x}-byte window size")]
     Unaligned { address: u64, window_size: u64 },
 }
-
-impl core::fmt::Display for TlbConfigError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            TlbConfigError::Unaligned { address, window_size } => write!(
-                f,
-                "device address {address:#x} is not aligned to the {window_size:#x}-byte window size"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TlbConfigError {}
 
 /// Set `count` bits of `value` starting at `first_bit` within a 96-bit little-endian
 /// field, expressed as three dwords.

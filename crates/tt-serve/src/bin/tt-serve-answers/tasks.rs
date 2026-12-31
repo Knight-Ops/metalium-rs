@@ -6,36 +6,27 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 /// Why a task set, an answer file or a server did not serve.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// What was asked of the tool on its command line.
+    #[error("{0}")]
     Usage(String),
+    #[error("{}: {}", .0.display(), .1)]
     File(PathBuf, std::io::Error),
+    #[error("{}: {}", .0.display(), .1)]
     Json(PathBuf, serde_json::Error),
     /// The program that runs an answer's code.
+    #[error("{0}: {1}")]
     Program(&'static str, std::io::Error),
     /// A task whose set lacks its answer.
+    #[error("{0} has no answer in its set")]
     NoAnswer(String),
     /// The server's reply to a task, by its status.
+    #[error("{0}: {1}")]
     Server(String, String),
     /// A thread of the tool's panicked.
+    #[error("a worker panicked")]
     Worker,
-}
-
-impl std::error::Error for Error {}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Usage(why) => write!(f, "{why}"),
-            Self::File(path, e) => write!(f, "{}: {e}", path.display()),
-            Self::Json(path, e) => write!(f, "{}: {e}", path.display()),
-            Self::Program(name, e) => write!(f, "{name}: {e}"),
-            Self::NoAnswer(id) => write!(f, "{id} has no answer in its set"),
-            Self::Server(id, why) => write!(f, "{id}: {why}"),
-            Self::Worker => write!(f, "a worker panicked"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

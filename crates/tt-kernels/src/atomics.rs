@@ -55,55 +55,27 @@ use tt_isa::scalar::{self, OffsetHalf, OffsetIncrement, TransferWidth};
 use tt_isa::sync::{self, Semaphore};
 
 /// Why a guarded run could not be built or did not finish.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AtomicsError {
-    Transport(TransportError),
+    #[error("{0}")]
+    Transport(#[from] TransportError),
     /// The program or its guard was refused before anything ran.
+    #[error("refused: {0}")]
     Refused(String),
     /// A bad atomic operand.
-    Operand(AtomicError),
+    #[error("{0}")]
+    Operand(#[from] AtomicError),
     /// The setup run (semaphore initialisation) did not finish.
+    #[error("setup run: {0}")]
     Setup(WaitError),
     /// A role panicked.
-    Panicked {
-        thread: usize,
-        code: u32,
-    },
+    #[error("role {thread} panicked with code {code:#x}")]
+    Panicked { thread: usize, code: u32 },
     /// The host's own budget expired waiting for `what`. The cores are left
     /// running; call [`Launch::abort`].
-    HostTimeout {
-        what: String,
-    },
+    #[error("host timed out waiting for {what}")]
+    HostTimeout { what: String },
 }
-
-impl From<TransportError> for AtomicsError {
-    fn from(e: TransportError) -> Self {
-        AtomicsError::Transport(e)
-    }
-}
-
-impl From<AtomicError> for AtomicsError {
-    fn from(e: AtomicError) -> Self {
-        AtomicsError::Operand(e)
-    }
-}
-
-impl std::fmt::Display for AtomicsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AtomicsError::Transport(e) => write!(f, "{e}"),
-            AtomicsError::Refused(why) => write!(f, "refused: {why}"),
-            AtomicsError::Operand(e) => write!(f, "{e}"),
-            AtomicsError::Setup(e) => write!(f, "setup run: {e}"),
-            AtomicsError::Panicked { thread, code } => {
-                write!(f, "role {thread} panicked with code {code:#x}")
-            }
-            AtomicsError::HostTimeout { what } => write!(f, "host timed out waiting for {what}"),
-        }
-    }
-}
-
-impl std::error::Error for AtomicsError {}
 
 /// Role-side polls per second of a guarded run on silicon.
 ///

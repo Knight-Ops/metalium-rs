@@ -64,7 +64,7 @@ impl Dealt {
     /// Run the tests of one card on both at once, then the others. Each process of the first part holds the lock of its own
     /// card alone (`TT_LOCK_CARD`), so that the driver's binding refuses it the other one (`tt_kmd::Kmd::open`). A failure
     /// ends the run, once the other card's test has ended, unless the run goes on after failures.
-    pub(super) fn run(&self, run: &Run) -> Result<Vec<Finished>, String> {
+    pub(super) fn run(&self, run: &Run<'_>) -> Result<Vec<Finished>, String> {
         let results = Mutex::new(Vec::new());
         let stopped = Mutex::new(None);
         let next = AtomicUsize::new(0);

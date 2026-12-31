@@ -85,7 +85,7 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
 const CONSTANT: f32 = 0.372_914;
 
 /// The input and two weights.
-fn weights(s: &mut S, order: [usize; 3]) -> [DramTensor; 3] {
+fn weights(s: &mut S<'_>, order: [usize; 3]) -> [DramTensor; 3] {
     let shapes = [[64, 1024], [1024, 512], [512, 64]];
     let mut out = [None, None, None];
     for i in order {
@@ -95,7 +95,7 @@ fn weights(s: &mut S, order: [usize; 3]) -> [DramTensor; 3] {
     out.map(Option::unwrap)
 }
 
-fn ew(s: &mut S, kind: SfpuOp, a: &DramTensor, b: Option<&DramTensor>) -> DramTensor {
+fn ew(s: &mut S<'_>, kind: SfpuOp, a: &DramTensor, b: Option<&DramTensor>) -> DramTensor {
     let op = Eltwise {
         scalar2: 0.0,
         kind,
@@ -105,9 +105,9 @@ fn ew(s: &mut S, kind: SfpuOp, a: &DramTensor, b: Option<&DramTensor>) -> DramTe
 }
 
 /// `x w1`, the constant row added, relu, `w2`; `twice`: and the row added again.
-fn forward(s: &mut S, w: &[DramTensor; 3], row: &DramTensor, twice: bool) -> DramTensor {
+fn forward(s: &mut S<'_>, w: &[DramTensor; 3], row: &DramTensor, twice: bool) -> DramTensor {
     let [x, w1, w2] = w;
-    let mm = |s: &mut S, a, b| {
+    let mm = |s: &mut S<'_>, a, b| {
         s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
             .unwrap()
     };
@@ -126,7 +126,7 @@ fn forward(s: &mut S, w: &[DramTensor; 3], row: &DramTensor, twice: bool) -> Dra
 
 /// What another process may have left around the weights' values: a slot's header and its end, which no
 /// upload writes, hold something else than where the snapshot was made.
-fn leave_in_slots(s: &mut S, w: &[DramTensor; 3]) {
+fn leave_in_slots(s: &mut S<'_>, w: &[DramTensor; 3]) {
     let window = s.device().alloc_window(WindowKind::FourGib).unwrap();
     for t in w {
         for k in 0..t.placement.tiles() {
@@ -149,12 +149,12 @@ fn places(w: &[DramTensor; 3]) -> [&Placement; 3] {
     w.each_ref().map(|t| &t.placement)
 }
 
-fn bits(s: &mut S, t: &DramTensor) -> Vec<u32> {
+fn bits(s: &mut S<'_>, t: &DramTensor) -> Vec<u32> {
     s.download(t).unwrap().iter().map(|v| v.to_bits()).collect()
 }
 
 /// Each trace replayed in turn, on two inputs: every output's bits.
-fn replayed(s: &mut S, x: &DramTensor, traces: &[(TraceId, DramTensor); 2]) -> Vec<Vec<u32>> {
+fn replayed(s: &mut S<'_>, x: &DramTensor, traces: &[(TraceId, DramTensor); 2]) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     for seed in [31, 32] {
         s.write(x, &values(seed, 64 * 1024)).unwrap();

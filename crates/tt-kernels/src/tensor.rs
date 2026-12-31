@@ -305,7 +305,7 @@ impl std::ops::Deref for DramTensor {
 }
 
 /// What [`WeakTensor::write_to`] writes before the placement.
-fn read_header(r: &mut Reader) -> Option<(usize, usize, Elem, Pad, [bool; 2])> {
+fn read_header(r: &mut Reader<'_>) -> Option<(usize, usize, Elem, Pad, [bool; 2])> {
     let (rows, cols) = (r.size()?, r.size()?);
     let elem = match r.size()? {
         0 => Elem::F32,
@@ -368,7 +368,7 @@ impl WeakTensor {
     }
 
     /// What it wrote, of a tensor `of` knows a holder of.
-    pub(crate) fn read_from(r: &mut Reader, of: &Restored) -> Option<WeakTensor> {
+    pub(crate) fn read_from(r: &mut Reader<'_>, of: &Restored) -> Option<WeakTensor> {
         let (rows, cols, elem, pad, padding) = read_header(r)?;
         let placement = of.weak(r)?;
         read_padding(placement.padding(), padding);
@@ -410,7 +410,7 @@ impl DramTensor {
 
     /// What [`DramTensor::write_to`] wrote, held as `of` holds a snapshot's tensors.
     #[doc(hidden)]
-    pub fn read_from(r: &mut Reader, of: &Restored) -> Option<DramTensor> {
+    pub fn read_from(r: &mut Reader<'_>, of: &Restored) -> Option<DramTensor> {
         let (rows, cols, elem, pad, padding) = read_header(r)?;
         let placement = of.placement(r)?;
         read_padding(placement.padding(), padding);

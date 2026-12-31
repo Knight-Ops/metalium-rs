@@ -76,9 +76,10 @@ impl Twins {
         }
     }
 
-    pub(super) fn read_from(r: &mut Reader, of: &Restored) -> Option<Self> {
-        let pair =
-            |r: &mut Reader| Some((WeakTensor::read_from(r, of)?, DramTensor::read_from(r, of)?));
+    pub(super) fn read_from(r: &mut Reader<'_>, of: &Restored) -> Option<Self> {
+        let pair = |r: &mut Reader<'_>| {
+            Some((WeakTensor::read_from(r, of)?, DramTensor::read_from(r, of)?))
+        };
         Some(Twins {
             made: r.all(|r| {
                 Some((

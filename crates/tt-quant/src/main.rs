@@ -1,5 +1,7 @@
 //! `tt-quant`: a model's matrices quantized for the card, and what each format costs it.
 
+#![forbid(unsafe_code)]
+
 mod cli;
 mod models;
 mod tasks;

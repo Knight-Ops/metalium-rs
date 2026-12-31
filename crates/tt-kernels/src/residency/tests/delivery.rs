@@ -65,10 +65,10 @@ fn twin_applied(rows: Rows) -> (Applied, crate::tensor::DramTensor, Index) {
     alloc.start_log();
     let twin = crate::tensor::DramTensor::alloc(&mut alloc, 64, 32).unwrap();
     let index = Index::new(alloc.logged());
-    let writes: Vec<Access> = (0..4)
+    let writes: Vec<Access<'_>> = (0..4)
         .map(|u| (0, u, true, if u < 2 { &[0u32][..] } else { &[1u32][..] }))
         .collect();
-    let reads: Vec<Access> = (0..8).map(|u| (0, u, false, &[0u32, 1][..])).collect();
+    let reads: Vec<Access<'_>> = (0..8).map(|u| (0, u, false, &[0u32, 1][..])).collect();
     let g = graph(&[2], &[("mul", &writes), ("matmul", &reads)]);
     let plan = Plan::make_rows(&g, 96 << 10, rows, |_, _| true);
     plan.check(&g).unwrap();
@@ -159,10 +159,10 @@ fn each_group_s_row_is_held_by_its_own_readers() {
     let twin = crate::tensor::DramTensor::alloc(&mut alloc, 64, 32).unwrap();
     let index = Index::new(alloc.logged());
     let of_two_rows = |pieces: usize, more: &[&'static [u32]]| {
-        let writes: Vec<Access> = (0..2 * pieces)
+        let writes: Vec<Access<'_>> = (0..2 * pieces)
             .map(|u| (0, u, true, ROWS[u / pieces]))
             .collect();
-        let mut reads: Vec<Access> = (0..12).map(|u| (0, u, false, ROWS[u / 6])).collect();
+        let mut reads: Vec<Access<'_>> = (0..12).map(|u| (0, u, false, ROWS[u / 6])).collect();
         reads.extend(
             more.iter()
                 .zip(12..)
@@ -234,8 +234,8 @@ fn a_scatter_writes_into_its_readers_l1() {
         [(op::WRITE, true); 2],
         "a SCATTER's writes are plain"
     );
-    let writes: Vec<Access> = vec![(0, 0, true, &[0, 1]), (0, 1, true, &[2, 3])];
-    let reads: Vec<Access> = vec![
+    let writes: Vec<Access<'_>> = vec![(0, 0, true, &[0, 1]), (0, 1, true, &[2, 3])];
+    let reads: Vec<Access<'_>> = vec![
         (0, 0, false, &[0]),
         (0, 2, false, &[1]),
         (0, 3, false, &[2]),
@@ -304,8 +304,8 @@ fn rows_choose_the_delivery_and_a_misrouted_holder_is_refused() {
     let out = a.rewrite(&index, 0, 0, &writes).unwrap();
     assert!(out.iter().any(|e| e[0] == op::WRITE_L1_MCAST), "{out:x?}");
     let held = twin_applied(Rows::Held(2)).0;
-    let reads: Vec<Access> = (0..8).map(|u| (0, u, false, &[0u32, 1][..])).collect();
-    let writes: Vec<Access> = vec![(0, 0, true, &[0u32, 1][..])];
+    let reads: Vec<Access<'_>> = (0..8).map(|u| (0, u, false, &[0u32, 1][..])).collect();
+    let writes: Vec<Access<'_>> = vec![(0, 0, true, &[0u32, 1][..])];
     let g = graph(&[2], &[("mul", &writes), ("matmul", &reads)]);
     let p = Plan::make_rows(&g, 96 << 10, Rows::Gddr, |_, _| true);
     assert_eq!(p.place[0], Place::Gddr(Reason::NoPath));
@@ -329,8 +329,8 @@ fn a_never_read_tensor_s_writes_are_dropped() {
     let twin = crate::tensor::DramTensor::alloc(&mut alloc, 64, 32).unwrap();
     let tiles = crate::tensor::DramTensor::alloc(&mut alloc, 1, 64).unwrap();
     let index = Index::new(alloc.logged());
-    let writes: Vec<Access> = vec![(0, 0, true, &[0u32, 1][..]), (1, 0, true, &[0u32, 1][..])];
-    let reads: Vec<Access> = (0..8).map(|u| (0, u, false, &[0u32, 1][..])).collect();
+    let writes: Vec<Access<'_>> = vec![(0, 0, true, &[0u32, 1][..]), (1, 0, true, &[0u32, 1][..])];
+    let reads: Vec<Access<'_>> = (0..8).map(|u| (0, u, false, &[0u32, 1][..])).collect();
     let g = graph(&[2, 2], &[("mul", &writes), ("matmul", &reads)]);
     let plan = Plan::make_rows(&g, 96 << 10, Rows::Held(2), |_, _| true);
     assert_eq!(plan.place[1], Place::Gddr(Reason::NeverRead));
@@ -364,9 +364,9 @@ fn a_never_read_tensor_s_writes_are_dropped() {
 /// copy is what each reads, so `Rows::Held` leaves it in GDDR.
 #[test]
 fn a_row_not_read_alike_is_not_held() {
-    let writes: Vec<Access> = vec![(0, 0, true, &[0u32, 1][..])];
-    let whole: Vec<Access> = (0..4).map(|u| (0, u, false, &[0u32, 1][..])).collect();
-    let part: Vec<Access> = vec![(0, 5, false, &[1u32][..])];
+    let writes: Vec<Access<'_>> = vec![(0, 0, true, &[0u32, 1][..])];
+    let whole: Vec<Access<'_>> = (0..4).map(|u| (0, u, false, &[0u32, 1][..])).collect();
+    let part: Vec<Access<'_>> = vec![(0, 5, false, &[1u32][..])];
     let g = graph(
         &[2],
         &[("mul", &writes), ("matmul", &whole), ("add", &part)],

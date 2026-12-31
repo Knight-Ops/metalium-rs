@@ -218,7 +218,7 @@ fn bench_checkpoint(
     m: &HostModel,
     dir: &Path,
     bank: &Bank,
-    judge: &Judge,
+    judge: &Judge<'_>,
 ) -> Result<(), String> {
     let dir = dir.canonicalize().map_err(at(dir))?;
     let model = m.read(dir.to_str().ok_or("a directory whose name is not text")?)?;

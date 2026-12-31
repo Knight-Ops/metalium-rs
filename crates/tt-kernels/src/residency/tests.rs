@@ -184,7 +184,7 @@ fn random_graph(seed: u64, layers: usize, body: usize) -> Graph {
     }
     let last = tiles.len() - 1;
     ops.push(("tail".into(), vec![(last, 0, false, vec![0])]));
-    let ops: Vec<(&str, Vec<Access>)> = ops
+    let ops: Vec<(&str, Vec<Access<'_>>)> = ops
         .iter()
         .map(|(s, a)| {
             (
@@ -195,7 +195,7 @@ fn random_graph(seed: u64, layers: usize, body: usize) -> Graph {
             )
         })
         .collect();
-    let ops: Vec<(&str, &[Access])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
+    let ops: Vec<(&str, &[Access<'_>])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
     let mut g = graph(&tiles, &ops);
     // Some tensors outlive the capture (its outputs), some go through a path the plan has not.
     for t in 0..g.tensors.len() {
@@ -246,7 +246,7 @@ type Access<'a> = (usize, usize, bool, &'a [u32]);
 
 /// A graph from ops given as `(signature, [(tensor, unit, writes, tiles)])`, each tensor
 /// internal, of `tiles` tiles.
-fn graph(tiles: &[usize], ops: &[(&str, &[Access])]) -> Graph {
+fn graph(tiles: &[usize], ops: &[(&str, &[Access<'_>])]) -> Graph {
     let mut tensors: Vec<Tensor> = tiles
         .iter()
         .map(|&n| Tensor {
@@ -312,7 +312,7 @@ fn residual(layers: usize) -> Graph {
         ops.push(("add2", vec![r(h), r(m), w(next)]));
     }
     ops.push(("tail", vec![r(5 * layers)]));
-    let ops: Vec<(&str, Vec<Access>)> = ops
+    let ops: Vec<(&str, Vec<Access<'_>>)> = ops
         .iter()
         .map(|(s, a)| {
             (
@@ -323,7 +323,7 @@ fn residual(layers: usize) -> Graph {
             )
         })
         .collect();
-    let ops: Vec<(&str, &[Access])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
+    let ops: Vec<(&str, &[Access<'_>])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
     graph(&tiles, &ops)
 }
 
@@ -679,7 +679,7 @@ fn a_pinning_that_costs_room_is_not_kept() {
     }
     tiles.push(1);
     let all: Vec<Vec<u32>> = tiles.iter().map(|&n| (0..n as u32).collect()).collect();
-    let mut ops: Vec<(&str, Vec<Access>)> = vec![("head", vec![(6, 0, true, &all[6][..])])];
+    let mut ops: Vec<(&str, Vec<Access<'_>>)> = vec![("head", vec![(6, 0, true, &all[6][..])])];
     for i in 0..sizes.len() {
         let (a, b) = (2 * i, 2 * i + 1);
         ops.push(("p", vec![(a, 0, true, &all[a][..])]));
@@ -690,7 +690,7 @@ fn a_pinning_that_costs_room_is_not_kept() {
         ops.push(("s", vec![(b, 0, false, &all[b][..])]));
     }
     ops.push(("tail", vec![(6, 0, false, &all[6][..])]));
-    let ops: Vec<(&str, &[Access])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
+    let ops: Vec<(&str, &[Access<'_>])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
     let g = graph(&tiles, &ops);
     let budget = 6 * ONE;
     let pinned = Plan::make_inner(
@@ -726,7 +726,7 @@ fn a_short_region_keeps_what_spares_most_a_byte() {
     let one: &[u32] = &[0];
     let three: &[u32] = &[0, 1, 2];
     let sigs: Vec<String> = (0..9).map(|k| format!("op{k}")).collect();
-    let mut ops: Vec<(&str, Vec<Access>)> = vec![(&sigs[0], vec![(0, 0, true, one)])];
+    let mut ops: Vec<(&str, Vec<Access<'_>>)> = vec![(&sigs[0], vec![(0, 0, true, one)])];
     for (k, sig) in sigs.iter().enumerate().skip(1) {
         let mut a = vec![(0, 0, false, one)];
         match k {
@@ -736,7 +736,7 @@ fn a_short_region_keeps_what_spares_most_a_byte() {
         }
         ops.push((sig, a));
     }
-    let ops: Vec<(&str, &[Access])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
+    let ops: Vec<(&str, &[Access<'_>])> = ops.iter().map(|(s, a)| (*s, a.as_slice())).collect();
     let g = graph(&[1, 3], &ops);
     let budget = 3 * ONE;
     let longest = Plan::make_inner(

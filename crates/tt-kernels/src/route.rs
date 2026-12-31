@@ -143,7 +143,7 @@ impl RoutePlan {
     /// What [`RoutePlan::write_to`] wrote, on a chip of the channels `of`.
     #[doc(hidden)]
     pub fn read_from(
-        r: &mut crate::codec::Reader,
+        r: &mut crate::codec::Reader<'_>,
         of: &crate::lease::Restored,
     ) -> Option<RoutePlan> {
         let shape = RouteShape {

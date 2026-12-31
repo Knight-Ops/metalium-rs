@@ -261,24 +261,28 @@ impl Outcome {
 }
 
 /// Why a run failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum RunError {
-    Transport(TransportError),
+    #[error("{0}")]
+    Transport(#[from] TransportError),
     /// A role's program does not fit its slot.
-    ProgramTooLong {
-        thread: usize,
-        len: usize,
-    },
+    #[error(
+        "role {thread} program is {len} instructions; a program slot holds {}",
+        mailbox::PROGRAM_MAX
+    )]
+    ProgramTooLong { thread: usize, len: usize },
     /// More `Dst` rows asked for than the mailbox dump holds.
-    TooManyDumpRows {
-        rows: u32,
-    },
+    #[error("{rows} Dst rows asked for; the dump holds {}", mailbox::DUMP_MAX_ROWS)]
+    TooManyDumpRows { rows: u32 },
     /// The concurrent schedule's setup program did not finish.
+    #[error("setup run: {0}")]
     Setup(WaitError),
     /// Roles that did not finish, as `(thread, core, why)`. The cores are held
     /// in reset again before this is returned.
+    #[error("{}", unfinished(.0))]
     Roles(Vec<(usize, Core, WaitError)>),
     /// Something staged in L1 does not fit the region reserved for it.
+    #[error("{what} need {bytes} bytes of L1; the region holds {limit}")]
     DoesNotFit {
         what: &'static str,
         bytes: u64,
@@ -286,13 +290,16 @@ pub enum RunError {
     },
     /// Work queued earlier failed when the session waited for it
     /// (`crate::session::Session::sync`).
+    #[error("{0}")]
     Queued(String),
     /// Role `thread`'s MOP Expander configuration was refused.
+    #[error("role {thread}'s MOP configuration: {reason}")]
     Mop {
         thread: usize,
         reason: tt_isa::frontend::mop::MopError,
     },
     /// Role `thread`'s block repeats were refused (`crate::code::check`).
+    #[error("role {thread}'s program: {reason}")]
     Loops {
         thread: usize,
         reason: crate::code::LoopError,
@@ -302,71 +309,32 @@ pub enum RunError {
     /// their `Src` banks fed (`session::unwedge_tile`). What else holds them is
     /// unknown; a board reset clears it (`docs/learnings/isa-coverage.md`,
     /// X5).
-    Wedged {
-        tile: (u8, u8),
-        roles: Vec<Core>,
-    },
+    #[error(
+        "tile ({},{}) is wedged: {} took no instruction after the reset \
+         released every semaphore, nor after its `Src` banks were fed (on \
+         silicon; ttsim cannot finish that recovery). Software could not \
+         clear it; reset the board (`tt-smi -r`, or a power cycle), or \
+         choose another tile",
+        .tile.0,
+        .tile.1,
+        names(roles)
+    )]
+    Wedged { tile: (u8, u8), roles: Vec<Core> },
 }
 
-impl From<TransportError> for RunError {
-    fn from(e: TransportError) -> Self {
-        RunError::Transport(e)
-    }
+/// Each role that did not finish, and why.
+fn unfinished(roles: &[(usize, Core, WaitError)]) -> String {
+    let parts: Vec<String> = roles
+        .iter()
+        .map(|(thread, core, why)| format!("role {thread} ({}): {why}", core.name()))
+        .collect();
+    parts.join("; ")
 }
 
-impl std::fmt::Display for RunError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RunError::Transport(e) => write!(f, "{e}"),
-            RunError::ProgramTooLong { thread, len } => write!(
-                f,
-                "role {thread} program is {len} instructions; a program slot holds {}",
-                mailbox::PROGRAM_MAX
-            ),
-            RunError::TooManyDumpRows { rows } => write!(
-                f,
-                "{rows} Dst rows asked for; the dump holds {}",
-                mailbox::DUMP_MAX_ROWS
-            ),
-            RunError::Setup(e) => write!(f, "setup run: {e}"),
-            RunError::Queued(e) => write!(f, "{e}"),
-            RunError::Mop { thread, reason } => {
-                write!(f, "role {thread}'s MOP configuration: {reason}")
-            }
-            RunError::Loops { thread, reason } => {
-                write!(f, "role {thread}'s program: {reason}")
-            }
-            RunError::DoesNotFit { what, bytes, limit } => write!(
-                f,
-                "{what} need {bytes} bytes of L1; the region holds {limit}"
-            ),
-            RunError::Wedged {
-                tile: (x, y),
-                roles,
-            } => {
-                let names: Vec<&str> = roles.iter().map(|c| c.name()).collect();
-                write!(
-                    f,
-                    "tile ({x},{y}) is wedged: {} took no instruction after the reset \
-                     released every semaphore, nor after its `Src` banks were fed (on \
-                     silicon; ttsim cannot finish that recovery). Software could not \
-                     clear it; reset the board (`tt-smi -r`, or a power cycle), or \
-                     choose another tile",
-                    names.join(", ")
-                )
-            }
-            RunError::Roles(stuck) => {
-                let parts: Vec<String> = stuck
-                    .iter()
-                    .map(|(t, core, e)| format!("role {t} ({}): {e}", core.name()))
-                    .collect();
-                write!(f, "{}", parts.join("; "))
-            }
-        }
-    }
+fn names(roles: &[Core]) -> String {
+    let names: Vec<&str> = roles.iter().map(|c| c.name()).collect();
+    names.join(", ")
 }
-
-impl std::error::Error for RunError {}
 
 /// What one role is given for one run.
 struct RoleRun {

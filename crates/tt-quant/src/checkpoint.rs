@@ -36,7 +36,7 @@ pub struct Origin<'a> {
 /// and whether the file has it the other way around: `[outputs, inputs]`.
 pub fn write<M: Whole>(
     out: &Path,
-    origin: Origin,
+    origin: Origin<'_>,
     file_name: impl Fn(&str) -> (String, bool),
     model: &M,
     formats: &BTreeMap<String, BfpFormat>,

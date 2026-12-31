@@ -234,7 +234,7 @@ impl RowGather<'_> {
     /// would cost it 64 entries. Dealt by rows instead, a column's padding after its rows.
     fn jobs_by_row(&self, units: usize) -> Vec<Job> {
         let columns = self.out.grid()[1];
-        let items: Vec<(usize, Dealt)> = (0..columns)
+        let items: Vec<(usize, Dealt<'_>)> = (0..columns)
             .flat_map(|column| {
                 let rows = self.rows.iter().enumerate();
                 rows.filter(|(_, from)| from.0 != GATHER_HOLE)
@@ -251,7 +251,7 @@ impl RowGather<'_> {
     /// The job of `items`, each with its output column. A row is one read of its two face rows (1,024
     /// bytes apart in any tile, so 1,088 bytes land both where the output row's go) into a slot of its
     /// own, and two 64-byte writes into place.
-    fn rows_job(&self, items: &[(usize, Dealt)]) -> Job {
+    fn rows_job(&self, items: &[(usize, Dealt<'_>)]) -> Job {
         let (mut read, mut write) = (Vec::new(), Vec::new());
         // The slot the unit's zeros are read into, once: every column's are alike.
         let mut zeros: Option<u64> = None;

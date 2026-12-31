@@ -98,7 +98,7 @@ fn join<'a>(
     plan: &'a BTreeMap<String, Json>,
     profiled: &BTreeMap<String, Vec<ProfiledOp>>,
 ) -> (Joins<'a>, String) {
-    let mut joined: Vec<Joined> = Vec::new();
+    let mut joined: Vec<Joined<'_>> = Vec::new();
     let mut unmeasured: BTreeMap<&str, Vec<&Json>> = BTreeMap::new();
     let mut report =
         String::from("| trace | plan ops | profiled ops | joined |\n|---|--:|--:|--:|\n");
@@ -171,12 +171,12 @@ struct Model<'a> {
 impl<'a> Model<'a> {
     /// `terms`: the most coefficients of a class that are not zero.
     fn of(joined: &[Joined<'a>], terms: usize) -> Self {
-        let fit_of = |ops: &[&Joined]| -> Vec<f64> {
+        let fit_of = |ops: &[&Joined<'_>]| -> Vec<f64> {
             let a: Vec<Vec<f64>> = ops.iter().map(|j| class_features(j.op).to_vec()).collect();
             let b: Vec<f64> = ops.iter().map(|j| j.span_us).collect();
             nnls_at_most(&a, &b, FEATURES, terms)
         };
-        let mut by_class: BTreeMap<&str, Vec<&Joined>> = BTreeMap::new();
+        let mut by_class: BTreeMap<&str, Vec<&Joined<'_>>> = BTreeMap::new();
         for j in joined {
             by_class.entry(j.class).or_default().push(j);
         }
@@ -195,7 +195,7 @@ impl<'a> Model<'a> {
     }
 
     /// How well it fits, and its classes.
-    fn text(&self, joined: &[Joined]) -> String {
+    fn text(&self, joined: &[Joined<'_>]) -> String {
         let n = joined.len() as f64;
         let mean = joined.iter().map(|j| j.span_us).sum::<f64>() / n;
         let rss: f64 = joined
@@ -234,8 +234,8 @@ impl<'a> Model<'a> {
 /// took beyond its measured ops' spans and the fit's estimate of its other unmeasured ops
 /// (non-negative least squares over the traces). As class lines, and a table of what each trace left.
 fn beyond_the_fit(
-    joins: &Joins,
-    model: &Model,
+    joins: &Joins<'_>,
+    model: &Model<'_>,
     walls: &BTreeMap<String, f64>,
 ) -> Result<(String, String), String> {
     let Joins { joined, unmeasured } = joins;
@@ -293,7 +293,7 @@ fn beyond_the_fit(
 }
 
 /// Each trace's sums (the card's, the fit's, the plan's own estimate), and the classes the fit misses most.
-fn sums(joined: &[Joined], estimates: &[f64]) -> String {
+fn sums(joined: &[Joined<'_>], estimates: &[f64]) -> String {
     let mut report = String::new();
     // Each trace's joined ops: the card's sum, the fit's and the plan's own estimate.
     let mut by_trace: BTreeMap<&str, [f64; 3]> = BTreeMap::new();

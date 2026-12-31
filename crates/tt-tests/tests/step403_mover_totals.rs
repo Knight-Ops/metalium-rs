@@ -383,7 +383,7 @@ fn what_an_entry_costs_alone() {
                 read_run(8, 1),
             ),
         ];
-        let kinds: [Entry; 11] = [
+        let kinds: [Entry<'_>; 11] = [
             ("copy 2 words", Some(What::Copies), &|_| copy(2)),
             ("copy 16 words", Some(What::Copies), &|_| copy(16)),
             ("read 64 bytes", Some(What::Reads), &|i| read(i, 64)),

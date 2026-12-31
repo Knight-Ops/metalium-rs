@@ -271,7 +271,7 @@ impl Timed<'_> {
 impl ProfileReport {
     /// A trace's ops against their best possible time: by label, then the ops that lost the most.
     pub(super) fn limits_table(&self, out: &mut String, t: &TraceSamples) {
-        let ops: Vec<Timed> = t
+        let ops: Vec<Timed<'_>> = t
             .ops
             .iter()
             .zip(t.breakdowns())
@@ -352,7 +352,7 @@ impl ProfileReport {
                 "- {quiet} ops do arithmetic off the matrix unit, which `math` leaves out."
             );
         }
-        let mut worst: Vec<&Timed> = ops.iter().collect();
+        let mut worst: Vec<&Timed<'_>> = ops.iter().collect();
         worst.sort_by(|a, b| b.lost().total_cmp(&a.lost()));
         let _ = writeln!(
             out,

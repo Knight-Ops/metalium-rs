@@ -29,16 +29,9 @@ use messages::{check_recipients, hide, marked};
 use template::{raise_exception, strftime_now, strip_generation_tags, tojson};
 
 /// Why a model's text could not be read, or a request's text rendered.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct TextError(pub String);
-
-impl std::fmt::Display for TextError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for TextError {}
 
 pub(crate) fn err(s: impl Into<String>) -> TextError {
     TextError(s.into())

@@ -83,12 +83,12 @@ pub(super) fn compare(
     );
     // (class, (ops, ms) first, the same second where it has the class)
     type Row<'a> = (&'a String, (u32, f64), Option<(u32, f64)>);
-    let mut rows: Vec<Row> = ca
+    let mut rows: Vec<Row<'_>> = ca
         .iter()
         .map(|(c, &v)| (c, v, cb.get(c).copied()))
         .collect();
     rows.sort_by(|x, y| {
-        let d = |r: &Row| r.2.map_or(0.0, |b| (b.1 - r.1 .1).abs());
+        let d = |r: &Row<'_>| r.2.map_or(0.0, |b| (b.1 - r.1 .1).abs());
         d(y).total_cmp(&d(x))
     });
     for (c, (n, sa), b) in rows {

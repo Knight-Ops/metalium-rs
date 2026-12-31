@@ -467,7 +467,7 @@ impl ProfileReport {
     pub fn chrome_trace(&self, name: &dyn Fn(u64) -> String) -> String {
         type Op<'a> = (&'a str, &'a str, &'a OpTime, Option<[u64; READ_BINS]>);
         let mut events = Vec::new();
-        let mut track = |pid: usize, title: &str, ops: Vec<Op>| {
+        let mut track = |pid: usize, title: &str, ops: Vec<Op<'_>>| {
             events.push(format!(
                 "{{\"ph\":\"M\",\"pid\":{pid},\"name\":\"process_name\",\"args\":{{\"name\":{title:?}}}}}"
             ));

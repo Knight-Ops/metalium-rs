@@ -5292,6 +5292,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "tt-device"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.20",
  "tt-isa",
 ]
 
@@ -5326,6 +5327,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libm",
+ "thiserror 2.0.20",
  "tt-device",
  "tt-isa",
  "tt-kmd",
@@ -5462,6 +5464,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rayon",
+ "thiserror 2.0.20",
  "tt-device",
  "tt-isa",
  "tt-ttsim-sys",
@@ -5472,6 +5475,7 @@ name = "tt-ttsim-sys"
 version = "0.1.0"
 dependencies = [
  "libloading 0.8.9",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

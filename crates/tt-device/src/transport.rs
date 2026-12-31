@@ -4,7 +4,6 @@
 //! the real kernel driver via `/dev/tenstorrent/N`, and that same driver inside a
 //! QEMU guest. Everything above this trait is written once.
 
-use std::fmt;
 use std::ops::Range;
 
 use tt_isa::noc::ChipId;
@@ -93,11 +92,16 @@ pub const VENDOR_ID_TENSTORRENT: u16 = 0x1E52;
 /// Blackhole's PCI device ID (`ethdump.c:143`).
 pub const DEVICE_ID_BLACKHOLE: u16 = 0xB140;
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     /// The access would fall outside the BAR.
+    #[error(
+        "access of {len} bytes at {bar:?}+{offset:#x} falls outside the BAR ({:#x} bytes)",
+        .bar.size()
+    )]
     OutOfBounds { bar: Bar, offset: u64, len: u64 },
     /// The access violates an alignment or size rule for this region.
+    #[error("access of {len} bytes at {bar:?}+{offset:#x} is not permitted: {reason}")]
     Misaligned {
         bar: Bar,
         offset: u64,
@@ -105,67 +109,29 @@ pub enum TransportError {
         reason: &'static str,
     },
     /// The device reported something other than a Blackhole.
+    #[error(
+        "expected Blackhole ({VENDOR_ID_TENSTORRENT:#06x}:{DEVICE_ID_BLACKHOLE:#06x}), \
+         found {vendor:#06x}:{device:#06x}"
+    )]
     NotBlackhole { vendor: u16, device: u16 },
     /// The operating system refused (an ioctl, a missing device node).
-    Io(std::io::Error),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
     /// The kernel driver, or how this host is set up around it, is not one this
     /// code can use the card through.
+    #[error("{0}")]
     Driver(String),
     /// What the chip or its ARC firmware reports, or fails to, is nothing this
     /// code can go on from.
+    #[error("{0}")]
     Chip(String),
     /// This transport does not do what was asked of it.
+    #[error("{0}")]
     Unsupported(&'static str),
     /// The access is addressable but is known to hang or corrupt the chip in the
     /// current state, so it was refused before reaching the transport.
+    #[error("refused access at {address:#x}: {reason}")]
     Hazard { address: u64, reason: &'static str },
-}
-
-impl fmt::Display for TransportError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TransportError::OutOfBounds { bar, offset, len } => write!(
-                f,
-                "access of {len} bytes at {bar:?}+{offset:#x} falls outside the BAR ({:#x} bytes)",
-                bar.size()
-            ),
-            TransportError::Misaligned {
-                bar,
-                offset,
-                len,
-                reason,
-            } => write!(
-                f,
-                "access of {len} bytes at {bar:?}+{offset:#x} is not permitted: {reason}"
-            ),
-            TransportError::NotBlackhole { vendor, device } => write!(
-                f,
-                "expected Blackhole ({VENDOR_ID_TENSTORRENT:#06x}:{DEVICE_ID_BLACKHOLE:#06x}), \
-                 found {vendor:#06x}:{device:#06x}"
-            ),
-            TransportError::Io(e) => write!(f, "{e}"),
-            TransportError::Driver(why) | TransportError::Chip(why) => f.write_str(why),
-            TransportError::Unsupported(why) => f.write_str(why),
-            TransportError::Hazard { address, reason } => {
-                write!(f, "refused access at {address:#x}: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for TransportError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            TransportError::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for TransportError {
-    fn from(e: std::io::Error) -> Self {
-        TransportError::Io(e)
-    }
 }
 
 pub type Result<T> = std::result::Result<T, TransportError>;

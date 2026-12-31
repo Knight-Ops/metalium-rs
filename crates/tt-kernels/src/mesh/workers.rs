@@ -56,7 +56,7 @@ pub(super) fn fan<A: Send, R: Send>(
     let mut others: Vec<Option<R>> = rest.iter().map(|_| None).collect();
     let r0 = {
         // Dropped before `others`, on every path out of this block.
-        let mut joined: Vec<Joined> = Vec::with_capacity(rest.len());
+        let mut joined: Vec<Joined<'_>> = Vec::with_capacity(rest.len());
         for (i, ((worker, item), slot)) in workers.iter().zip(rest).zip(&mut others).enumerate() {
             let item: &mut A = item;
             let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || *slot = Some(f(i + 1, item)));

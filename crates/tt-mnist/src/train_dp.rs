@@ -26,7 +26,7 @@ use crate::{print_traffic, BATCH, LR, PIXELS};
 /// step. The losses reported are rank 0's; accuracy is rank 0's replica's (all replicas hold the
 /// same bits).
 fn train_dp<B: AutodiffBackend, R: Reducer<B::InnerBackend>>(
-    job: &Job,
+    job: &Job<'_>,
     devices: &[B::Device],
     reducer: &R,
     report: impl Fn(usize, f32),
@@ -101,7 +101,7 @@ fn train_dp<B: AutodiffBackend, R: Reducer<B::InnerBackend>>(
 /// [`train_dp`] as [`TracedReplicas`] over `link`: step 0 captured on every card, the steps after
 /// it replayed, each card given its batch as `batches` says.
 fn train_dp_traced(
-    job: &Job,
+    job: &Job<'_>,
     devices: &[TtDevice],
     link: Link,
     batches: Batches,
@@ -217,7 +217,7 @@ impl Cards {
 
 /// [`train_dp`] or [`train_dp_traced`] on the cards `dp` names, and with `--host` the same steps on
 /// burn-flex (the oracle: same shards, same fold order).
-pub(super) fn data_parallel(a: &Args, dp: &DataParallel, job: &Job) -> Result<(), String> {
+pub(super) fn data_parallel(a: &Args, dp: &DataParallel, job: &Job<'_>) -> Result<(), String> {
     let cards = Cards::open(dp)?;
     let n = dp.cards.len();
     println!(

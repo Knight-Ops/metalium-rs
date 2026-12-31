@@ -5,6 +5,8 @@
 //! `common/backend.rs` and `common/autodiff.rs`: those name `burn_dispatch`'s
 //! closed enum, which cannot hold `TtBackend`. See `README.md`.
 
+#![forbid(unsafe_code)]
+
 /// The attribute the vendored tests import as `burn_backend_tests::might_panic`.
 #[cfg(feature = "run")]
 pub use burn_tensor_testgen::might_panic;

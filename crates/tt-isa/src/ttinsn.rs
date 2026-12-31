@@ -159,7 +159,7 @@ impl Writer<'_> {
 }
 
 fn walk(
-    w: &mut Writer,
+    w: &mut Writer<'_>,
     code: &[u32],
     loops: &[(u32, u32, u32)],
     (lo, hi): (u32, u32),
@@ -205,7 +205,7 @@ fn walk(
     }
 }
 
-fn words(w: &mut Writer, code: &[u32], lo: u32, hi: u32) -> Result<(), Refusal> {
+fn words(w: &mut Writer<'_>, code: &[u32], lo: u32, hi: u32) -> Result<(), Refusal> {
     for (index, &word) in code.iter().enumerate().take(hi as usize).skip(lo as usize) {
         let fused = rotate(word).ok_or(Refusal::NoForm { index, word })?;
         if !is_tensix(word) {

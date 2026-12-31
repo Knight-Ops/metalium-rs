@@ -32,7 +32,9 @@ fn approx_recip_and_approx_exp_are_the_page_s() {
     for hi in 0..=0xffffu32 {
         for lo in [0u32, 1, 0x7fff, 0x8000, 0xfffe, 0xffff] {
             let x = (hi << 16) | lo;
-            // Safe: pure functions of one integer, from the pinned pages.
+            // SAFETY: declared as the pages define them, and pure: `ApproxRecip` indexes its
+            // 128 entries with seven bits, `ApproxExp` its 896 with the high half of an `x`
+            // it has bounded to `0x3c80..0x4000`.
             let (r, e) = unsafe { (c_approx_recip(x), c_approx_exp(x)) };
             assert_eq!(approx_recip(x), r, "ApproxRecip({x:#010x})");
             assert_eq!(approx_exp(x), e, "ApproxExp({x:#010x})");
@@ -44,14 +46,12 @@ fn approx_recip_and_approx_exp_are_the_page_s() {
 #[test]
 fn the_lut_decodings_are_the_page_s() {
     for x in 0..=u8::MAX {
-        // Safe: pure functions of one integer, from the pinned pages.
-        assert_eq!(
-            lut8_to_fp32(x),
-            unsafe { c_lut8_to_fp32(x) },
-            "Lut8ToFp32({x:#04x})"
-        );
+        // SAFETY: declared as its page defines it: shifts and masks of one byte, no memory.
+        let c = unsafe { c_lut8_to_fp32(x) };
+        assert_eq!(lut8_to_fp32(x), c, "Lut8ToFp32({x:#04x})");
     }
     for x in 0..=u16::MAX {
+        // SAFETY: declared as its page defines it: shifts and masks of one `u16`, no memory.
         let c = unsafe { c_lut16_to_fp32(x) };
         assert_eq!(lut16_to_fp32(x), c, "Lut16ToFp32({x:#06x})");
     }
@@ -87,6 +87,8 @@ fn sign_mag_is_smaller_is_the_page_s() {
     }
     for &c in &v {
         for &d in &v {
+            // SAFETY: declared as its page defines it: two integers compared, no memory. A C++
+            // `bool` returned is 0 or 1, as Rust's is.
             let want = unsafe { c_sign_mag_is_smaller(c, d) };
             assert_eq!(sign_mag_is_smaller(c, d), want, "({c:#x}, {d:#x})");
         }
