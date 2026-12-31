@@ -461,7 +461,7 @@ fn retired_peer_ops_are_refused() {
 }
 
 #[test]
-fn list_entries_decode_and_refuse() {
+fn a_move_decodes_with_its_transform() {
     let e = Entry::decode(
         ALL,
         [
@@ -542,7 +542,11 @@ fn list_entries_decode_and_refuse() {
             ..
         }
     ));
-    // A fill: a slot inside L1 and a region, nothing else.
+}
+
+/// A fill names a slot inside L1 and a region, nothing else; a copy, halfwords that lie in it.
+#[test]
+fn a_fill_and_a_copy_decode_and_refuse() {
     let fill = [
         op::FILL,
         0xff80_0000,
@@ -625,7 +629,11 @@ fn list_entries_decode_and_refuse() {
         Err(MoverError::OP)
     );
     assert_eq!((fill::extent(0), fill::extent(7)), (32, 7));
-    // A kernel entry names a non-zero generation; a wait takes nothing.
+}
+
+/// A kernel entry names a non-zero generation, and programs inside the cache or none.
+#[test]
+fn a_kernel_entry_decodes_and_refuses() {
     assert_eq!(
         Entry::decode(ALL, [op::KERNEL, 7, 0, 0, 0, 0, 0, 0]),
         Ok(Entry::Kernel {
@@ -685,6 +693,10 @@ fn list_entries_decode_and_refuse() {
         Entry::decode(ALL, [op::KERNEL, 0, 0, 0, 0, 0, 0, 0]),
         Err(MoverError::GENERATION)
     );
+}
+
+#[test]
+fn a_wait_names_the_prefetch_or_nothing() {
     assert_eq!(
         Entry::decode(ALL, [op::WAIT, 0, 0, 0, 0, 0, 0, 0]),
         Ok(Entry::Wait { prefetch: false })
