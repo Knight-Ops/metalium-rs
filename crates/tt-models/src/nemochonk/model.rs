@@ -707,6 +707,7 @@ impl<B: burn_tt::storage::StorageBackend> NemoModel<B> {
     pub fn pack_bf16(&mut self) {
         use burn_tt::storage::{StorageFormat, TensorStorageExt};
         let c2 = |t: &mut Tensor<B, 2>| *t = t.clone().with_storage(StorageFormat::Bf16);
+        let c2f = |t: &mut Tensor<B, 2>| *t = t.clone().with_storage(StorageFormat::F32);
         let c1 = |t: &mut Tensor<B, 1>| *t = t.clone().with_storage(StorageFormat::F32);
         c2(&mut self.embed);
         c2(&mut self.head);
@@ -734,9 +735,11 @@ impl<B: burn_tt::storage::StorageBackend> NemoModel<B> {
                     c2(&mut w.wq);
                     c2(&mut w.wk);
                     c2(&mut w.wv);
-                    c2(&mut w.conv_q);
-                    c2(&mut w.conv_k);
-                    c2(&mut w.conv_v);
+                    // The conv taps are small and read element-wise; keeping them F32
+                    // avoids widening them on every token.
+                    c2f(&mut w.conv_q);
+                    c2f(&mut w.conv_k);
+                    c2f(&mut w.conv_v);
                     c2(&mut w.w_decay);
                     c1(&mut w.a_log);
                     c1(&mut w.dt_bias);
