@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use tt_isa::dataflow::Action;
 use tt_isa::dm::{self, record, TILE_SLOT};
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::programs::{HALF_BYTES, HALF_ROWS};
 use super::{error, part_reads, part_tiles, parts_input, pass_programs, takes, Entries, Pass};
@@ -332,16 +333,16 @@ impl Strips {
         }
     }
 
-    fn sums(&self, i: usize) -> u64 {
+    fn sums(&self, i: usize) -> u32 {
         slot(self.l1.addr("stream sums"), i * self.strip)
     }
 
-    fn results(&self, i: usize) -> u64 {
+    fn results(&self, i: usize) -> u32 {
         slot(self.l1.addr("stream results"), i * self.strip)
     }
 
     /// Where row `i`'s second part is read to.
-    fn second(&self, i: usize) -> u64 {
+    fn second(&self, i: usize) -> u32 {
         match i {
             0 if self.apart => self.l1.addr("stream second part"),
             _ => self.results(i),
@@ -349,25 +350,25 @@ impl Strips {
     }
 
     /// The strip whose tiles are a norm's: the inverse of row `i` before them, their squares after.
-    fn of_norm(&self, norm: usize, i: usize) -> u64 {
+    fn of_norm(&self, norm: usize, i: usize) -> u32 {
         [self.sums(i), self.results(i)][norm]
     }
 
     /// Where a hub gathers a norm's sums of squares.
-    fn squares(&self, norm: usize) -> u64 {
+    fn squares(&self, norm: usize) -> u32 {
         slot(self.l1.addr("stream squares"), norm * self.norm_squares)
     }
 
-    fn scale(&self) -> u64 {
+    fn scale(&self) -> u32 {
         self.l1.addr("stream scale")
     }
 
-    fn next_scale(&self) -> u64 {
+    fn next_scale(&self) -> u32 {
         self.l1.addr("stream next scale")
     }
 
     /// Where a hub of a half makes its inverse.
-    fn inverse(&self) -> u64 {
+    fn inverse(&self) -> u32 {
         self.l1.addr("stream inverse")
     }
 }
@@ -520,12 +521,12 @@ struct Unit<'a> {
 }
 
 /// `n` tiles of `t` from tile `at`, read to consecutive slots from `to`.
-fn read_run(t: &DramTensor, at: usize, n: usize, to: u64) -> [Entry; 3] {
+fn read_run(t: &DramTensor, at: usize, n: usize, to: u32) -> [Entry; 3] {
     crate::job::read_run(&t.tensor_ref(), at..at + n, t.grid()[1], to)
 }
 
 /// `n` consecutive slots from `from` written to the tiles of `t` from tile `at`.
-fn write_run(t: &DramTensor, at: usize, n: usize, from: u64) -> [Entry; 3] {
+fn write_run(t: &DramTensor, at: usize, n: usize, from: u32) -> [Entry; 3] {
     crate::job::write_run(from, &t.tensor_ref(), at..at + n)
 }
 
@@ -697,8 +698,8 @@ impl Unit<'_> {
             if let (Some(stack), Some(height)) =
                 (self.stream.stack, tensor::stack_height(self.cut.rows))
             {
-                let (tiles, from) = (first..first + n, from + dm::TILE_DATA);
-                writes.extend(tensor::stack_writes(stack, height, tiles, from, TILE_SLOT));
+                let (tiles, from) = (first..first + n, from + SLOT_DATA);
+                writes.extend(tensor::stack_writes(stack, height, tiles, from, SLOT_BYTES));
             }
             let programs = kernels.pass(Which::Scale, i, n, self.live(i))?;
             self.chunk(reads, programs, kernels, writes);
@@ -712,9 +713,9 @@ impl Unit<'_> {
         if !cut.sent {
             return vec![squares_word(norm).add(self.tile(cut.hub(norm, i)), 1)];
         }
-        let own = slot(at.of_norm(norm, i), 1 + self.tiles()) + dm::TILE_DATA;
-        let to = slot(at.squares(norm), self.p / 2) + dm::TILE_DATA;
-        let to = to + (self.p % 2) as u64 * HALF_BYTES;
+        let own = slot(at.of_norm(norm, i), 1 + self.tiles()) + SLOT_DATA;
+        let to = slot(at.squares(norm), self.p / 2) + SLOT_DATA;
+        let to = to + (self.p % 2) as u32 * HALF_BYTES;
         // Every half's write before the credits, each of which waits for them all.
         let (mut writes, mut credits) = (Vec::new(), Vec::new());
         for half in 0..self.halves().len() {
@@ -723,8 +724,8 @@ impl Unit<'_> {
                 let [open, _] = half_words(half);
                 writes.push(open.wait(1));
             }
-            let from = own + half as u64 * HALF_BYTES;
-            writes.extend(copy_to(hub, from as u32, to as u32, HALF_BYTES as u32));
+            let from = own + half as u32 * HALF_BYTES;
+            writes.extend(copy_to(hub, from, to, HALF_BYTES));
             credits.push(squares_word(norm).add(hub, 1));
         }
         writes.extend(credits);
@@ -760,12 +761,11 @@ impl Unit<'_> {
     ) {
         let at = self.strips;
         reads.push(squares_word(norm).wait(self.cut.parts as u32));
-        let from = (at.inverse() + dm::TILE_DATA) as u32;
-        let to = at.of_norm(norm, 0) + dm::TILE_DATA + half as u64 * HALF_BYTES;
-        let (to, bytes) = (to as u32, HALF_BYTES as u32);
+        let from = at.inverse() + SLOT_DATA;
+        let to = at.of_norm(norm, 0) + SLOT_DATA + half as u32 * HALF_BYTES;
         let [_, ready] = half_words(half);
-        let mut writes = self.to_others(from, to, bytes);
-        writes.extend(copy_to(self.me(), from, to, bytes));
+        let mut writes = self.to_others(from, to, HALF_BYTES);
+        writes.extend(copy_to(self.me(), from, to, HALF_BYTES));
         writes.extend(self.tell_group(ready));
         let programs = kernels.inverse(norm, 0, live);
         self.chunk(reads, programs, kernels, writes);
@@ -774,14 +774,14 @@ impl Unit<'_> {
     /// Row `i`'s inverse for a norm, in its place here and on every other unit of the group.
     fn invert_row(&mut self, norm: usize, i: usize, mut reads: Entries, kernels: &mut Kernels<'_>) {
         let (cut, at) = (self.cut, self.strips);
-        let (inverse, bytes) = (at.of_norm(norm, i), TILE_SLOT as u32);
+        let (inverse, bytes) = (at.of_norm(norm, i), SLOT_BYTES);
         reads.push(squares_word(norm).wait(cut.parts as u32));
         for q in 0..cut.parts {
-            let from = slot(inverse, 1 + cut.long(q)) as u32;
-            let to = slot(at.squares(norm), q) as u32;
+            let from = slot(inverse, 1 + cut.long(q));
+            let to = slot(at.squares(norm), q);
             reads.extend(copy_from(self.tile(q), from, to, bytes));
         }
-        let mut writes = self.to_others(inverse as u32, inverse as u32, bytes);
+        let mut writes = self.to_others(inverse, inverse, bytes);
         writes.extend(self.tell_group(ready_word(i)));
         let programs = kernels.inverse(norm, i, self.live(i));
         self.chunk(reads, programs, kernels, writes);

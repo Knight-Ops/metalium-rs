@@ -235,7 +235,8 @@ impl Ring {
         Some(Ring {
             producer,
             consumers: vec![tile.translated()?],
-            depth: geometry.depth as u16,
+            // A depth past 16 bits stays one that `Ring::validate` refuses.
+            depth: u16::try_from(geometry.depth).unwrap_or(u16::MAX),
             page_bytes: geometry.slot_bytes,
             slots: Slots::L1 {
                 base: tt_isa::eth::mover::ring::TX_SLOTS as u32,

@@ -158,7 +158,7 @@ impl<'a> Partials<'a> {
     }
 
     /// Item `i`'s `O` (from slot `o`) and `L` (`l`) written as piece `piece`'s.
-    fn writes(self, [piece, i, g]: [usize; 3], dvt: usize, [o, l]: [u64; 2]) -> Result<Vec<Entry>> {
+    fn writes(self, [piece, i, g]: [usize; 3], dvt: usize, [o, l]: [u32; 2]) -> Result<Vec<Entry>> {
         let mut writes = Vec::new();
         match self {
             Partials::Rows(t) => {
@@ -206,12 +206,12 @@ fn job(gather: Vec<Entry>, kernels: Vec<Step>, writes: Vec<Entry>) -> Job {
 }
 
 /// `n` tiles of a tile row of `t` from `at`, read to consecutive FP32 slots from `to`.
-fn read_row(t: &DramTensor, at: [usize; 2], n: usize, to: u64) -> Result<[Entry; 3]> {
+fn read_row(t: &DramTensor, at: [usize; 2], n: usize, to: u32) -> Result<[Entry; 3]> {
     read_tiles(t, at, [32, n * 32], to, "a tile row")
 }
 
 /// Consecutive FP32 slots from `from` written to `n` tiles of a tile row of `t` from `at`.
-fn write_row(t: &DramTensor, at: [usize; 2], n: usize, from: u64) -> Result<[Entry; 3]> {
+fn write_row(t: &DramTensor, at: [usize; 2], n: usize, from: u32) -> Result<[Entry; 3]> {
     write_tiles(t, at, [32, n * 32], from, "a tile row")
 }
 
@@ -620,7 +620,7 @@ impl ChainJobs<'_> {
         t: &DramTensor,
         from: [usize; 2],
         [n, m]: [usize; 2],
-        slot: u64,
+        slot: u32,
     ) -> Result<[Entry; 5]> {
         // A bias's one tile of columns may be ragged.
         let extent = [n * 32, (m * 32).min(t.cols.saturating_sub(from[1]))];
@@ -656,7 +656,7 @@ impl ChainJobs<'_> {
     fn block_reads(&mut self, block: &Block, unit: usize, half: usize) -> Result<Vec<Entry>> {
         let s = &self.asked.segments[block.segment];
         let ([kt, _, dvt], nt, at) = (self.tiles, block.keys / 32, self.at);
-        let bytes = |t: usize| (t * nt) as u64 * self.route.b_slot();
+        let bytes = |t: usize| (t * nt) as u32 * self.route.b_slot();
         let (mut own, mut keyed) = (Vec::new(), Vec::new());
         let with_keys = with_keys(self.sharing.one_tile, self.asked.segments, block).is_some();
         if let Some((bias, _)) = s.bias {

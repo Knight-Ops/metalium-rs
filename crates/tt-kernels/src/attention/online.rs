@@ -456,7 +456,7 @@ pub fn attention_online_merge(
         result,
         ..
     } = ONLINE_STEPS;
-    let state = |piece: usize, to: [u64; 3]| -> Result<Vec<Entry>> {
+    let state = |piece: usize, to: [u32; 3]| -> Result<Vec<Entry>> {
         let mut entries = Vec::with_capacity(9 * g);
         for (to, row, cols) in state_of_a_piece(to, piece, g, dvt) {
             entries.extend(read_tiles(partials, row, cols, to, "a piece's state")?);
@@ -517,11 +517,11 @@ const MERGE_LISTS: ListNames = ListNames {
 /// head: `O` (`dvt` tiles) at the slots `o`, `L` and `M` (a tile each) at `l` and `m`, each with its
 /// place and its extent there ([`online_partial_cols`]).
 fn state_of_a_piece(
-    [o, l, m]: [u64; 3],
+    [o, l, m]: [u32; 3],
     piece: usize,
     g: usize,
     dvt: usize,
-) -> impl Iterator<Item = (u64, [usize; 2], [usize; 2])> {
+) -> impl Iterator<Item = (u32, [usize; 2], [usize; 2])> {
     (0..g).flat_map(move |i| {
         let row = (piece * g + i) * 32;
         [

@@ -162,6 +162,7 @@ impl Slots {
         };
         for (i, (c, b)) in self.channels.iter().zip(&self.base).enumerate() {
             r.channels[i] = c.index();
+            // The offset of a region the allocator placed in a channel, whose end is below 4 GiB.
             r.base[i] = *b as u32;
         }
         // The control: the card reads by the reference's layout, so a rotated one misreads.

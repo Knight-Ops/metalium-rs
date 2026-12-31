@@ -12,6 +12,7 @@ use tt_isa::dm::face_index;
 use tt_isa::dm::op;
 use tt_isa::dm::record;
 use tt_isa::dm::words::{CopyOp, L1Copy, Move, MoveOp, Tilize, TilizeOp};
+use tt_isa::dm::TILE_DATA;
 
 /// GDDR and one unit's L1 as bytes, and the movers' entries a segment scatter's jobs make, run
 /// over them: B's reads and word copies, then NC's records as `record::expand_writes` expands
@@ -696,7 +697,7 @@ fn dense_rows_census() {
             |item| (item / ct, item % ct),
             |item, half| {
                 let (r, j) = (item / ct, item % ct);
-                let at = TILE_DATA + (j % 32) as u64 * 128 + half * 64;
+                let at = tt_isa::l1::SLOT_DATA + (j % 32) as u32 * 128 + half * 64;
                 Some((dense.tile(r, j / 32), at))
             },
             None,

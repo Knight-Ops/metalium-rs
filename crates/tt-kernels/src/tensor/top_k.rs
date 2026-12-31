@@ -1,6 +1,7 @@
 //! The indices of each row's largest `k` values, and the ops that take them.
 
-use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_SLOT};
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -9,7 +10,7 @@ use super::pick_normalize::{pick_normalize_fits, pick_normalize_jobs, PICK_NORMA
 use super::work::{runs, share_semaphore_init, Job, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
-use crate::job::{face_row, read_face_row, read_run, write_part, write_run};
+use crate::job::{face_row, read_face_row, read_run, slot, write_part, write_run};
 use crate::memo::KeptPrograms;
 use crate::sfpu::reduce::{Layout, LayoutKey};
 
@@ -275,7 +276,7 @@ pub fn leave_out_rows(
                 limit,
                 [r % 32, 0],
                 r,
-                layout.limit_at + TILE_DATA,
+                layout.limit_at + SLOT_DATA,
             ));
             vec![
                 Step::List {
@@ -289,7 +290,7 @@ pub fn leave_out_rows(
                         record::WriteRun {
                             first: (r * n) as u32,
                             count: n as u32,
-                            at: layout.out_at as u32,
+                            at: layout.out_at,
                             ct: 1,
                         }
                         .encode(),
@@ -365,26 +366,26 @@ pub fn top_k_pick_normalize(
             rows: select.rows,
         };
         let (mut job, layout) = choice.job(rows, 0..ct, 0, arena)?;
-        let after = |a: u64| a.next_multiple_of(tt_isa::dram::ALIGN);
-        let mut end = after((layout.in_at + ct as u64 * TILE_SLOT).max(layout.out_at + TILE_SLOT));
+        let after = |a: u32| a.next_multiple_of(tt_isa::dram::ALIGN as u32);
+        let mut end = after(slot(layout.in_at, ct).max(layout.out_at + SLOT_BYTES));
         let source_at = if source.placement == select.placement {
             layout.in_at
         } else {
             // `source`'s tiles beside `select`'s, read in the top-k's gather.
             let at = end;
-            end = after(at + ct as u64 * TILE_SLOT);
+            end = after(slot(at, ct));
             let Some(Step::List { entries, .. }) = job.first_mut() else {
                 unreachable!("a top-k job begins with its gather");
             };
             entries.extend(read_run(&source.tensor_ref(), 0..ct, ct, at));
             at
         };
-        if end >= arena.end {
+        if u64::from(end) >= arena.end {
             return Err(TensorError::Shape("a top-k's pick past the arena".into()));
         }
         let rest = tt_isa::l1::Region {
             name: arena.name,
-            base: end,
+            base: end.into(),
             end: arena.end,
         };
         let mut pick = pick_normalize_jobs(
@@ -513,7 +514,7 @@ fn candidates_programs(
 /// reading its tiles once. The result's padding is undefined.
 pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
     use crate::sfpu::{candidates, reduce};
-    use tt_isa::dm::TILE_SLOT;
+
     // An entry's place in its run is eight bits of a word.
     const { assert!(TOP_K_RUN_MAX * candidates::KEEP <= 256) };
     a.expect("a row's candidates", Elem::F32)?;
@@ -536,9 +537,9 @@ pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
                 op: words::MoveOp::Read,
                 channel: u32::from(from.channel().index()),
                 port: n as u32 % u32::from(tt_isa::dram::PORTS),
-                offset: from.offset() as u32,
-                l1: (layout.in_at + n as u64 * TILE_SLOT) as u32,
-                len: TILE_SLOT as u32,
+                offset: from.offset32(),
+                l1: slot(layout.in_at, n),
+                len: SLOT_BYTES,
             }
             .encode()
         });
@@ -547,7 +548,7 @@ pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
         let write = record::WriteRun {
             first: at as u32,
             count: 2,
-            at: layout.out_at as u32,
+            at: layout.out_at,
             ct: 0,
         }
         .encode();

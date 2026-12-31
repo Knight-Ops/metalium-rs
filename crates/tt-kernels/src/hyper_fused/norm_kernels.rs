@@ -1,6 +1,7 @@
 //! The kernels of the grouped norm: the sum of squares, then the scale.
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::tile::L1Format;
 
 use super::{
@@ -98,8 +99,8 @@ pub(crate) fn norm_scale_math(skip_scale: bool) -> crate::code::Code {
 /// weight column (the stream).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Inject {
-    pub(super) y_at: u64,
-    pub(super) w_at: u64,
+    pub(super) y_at: u32,
+    pub(super) w_at: u32,
     pub(super) stream: u32,
 }
 
@@ -124,9 +125,9 @@ pub(crate) fn sum_sq_math(first: bool) -> crate::code::Code {
 /// `x + w y`, packed back where `x` lay; without, `x`'s own, and only the statistic is packed.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Phase0 {
-    pub(super) x_at: u64,
+    pub(super) x_at: u32,
     pub(super) inject: Option<Inject>,
-    pub(super) stat_at: u64,
+    pub(super) stat_at: u32,
     pub(super) cols: usize,
     pub(super) first: bool,
     /// The last strip of a row: its statistic's columns, epsilon and live rows.
@@ -210,7 +211,7 @@ impl Phase0 {
         if self.finalize.is_some() {
             roles
                 .pack
-                .set(OUT_GPR, pack_dest_units(self.stat_at + TILE_DATA));
+                .set(OUT_GPR, pack_dest_units(self.stat_at + SLOT_DATA));
             roles.packs(None, |pack| {
                 pack.pack(OUT_GPR, None, OUT_ROW, L1Format::Fp32);
             });
@@ -234,7 +235,7 @@ impl Phase0 {
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Phase1 {
     /// Where the strip, the scale, the statistic and the result lie.
-    pub(super) at: [u64; 4],
+    pub(super) at: [u32; 4],
     pub(super) cols: usize,
     pub(super) sems: SfpuSemaphores,
     pub(super) skip_scale: bool,

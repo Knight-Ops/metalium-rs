@@ -148,6 +148,7 @@ impl Event {
     pub fn parse(line: &str) -> Option<Event> {
         let f: Vec<&str> = line.split('\t').collect();
         let n = |i: usize| f.get(i)?.parse::<u64>().ok();
+        let count = |i: usize| f.get(i)?.parse::<u32>().ok();
         let b = |i: usize| Some(n(i)? != 0);
         let o = |i: usize| {
             let at = n(i + 1)?;
@@ -162,20 +163,20 @@ impl Event {
         Some(match *f.first()? {
             "place" => Event::Place {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 held_too: b(3)?,
                 result: o(4)?,
             },
             "restore" => Event::Restore {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 at: n(3)?,
                 evict: b(4)?,
                 result: o(5)?,
             },
             "restore_queued" => Event::RestoreQueued {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 at: n(3)?,
                 result: o(4)?,
             },
@@ -200,9 +201,9 @@ impl Event {
             "clear" => Event::Clear,
             "resident" => Event::Resident {
                 hash: n(1)?,
-                words: n(2)? as u32,
+                words: count(2)?,
                 at: n(3)?,
-                held: n(4)? as u32,
+                held: count(4)?,
                 protected: b(5)?,
                 pinned: b(6)?,
             },

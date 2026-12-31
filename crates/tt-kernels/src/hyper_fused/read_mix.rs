@@ -67,9 +67,9 @@ pub(crate) fn mix_accum_math(
 /// divides by, and the gate's controls.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Accumulation {
-    logits_at: u64,
-    xn_at: u64,
-    acc_at: u64,
+    logits_at: u32,
+    xn_at: u32,
+    acc_at: u32,
     cols: usize,
     add_prev: bool,
     /// The last of so many streams: their mean.
@@ -176,10 +176,10 @@ impl Operands<'_> {
 }
 
 /// Bytes of L1 a job takes whatever its columns, and for each of its columns of tiles.
-pub(super) fn mix_bytes(rt: usize, streams: usize, b_slot: u64) -> [u64; 2] {
+pub(super) fn mix_bytes(rt: usize, streams: usize, b_slot: u32) -> [u64; 2] {
     [
         rt as u64 * TILE_SLOT + 512,
-        streams as u64 * rt as u64 * b_slot + 3 * TILE_SLOT,
+        streams as u64 * rt as u64 * u64::from(b_slot) + 3 * TILE_SLOT,
     ]
 }
 
@@ -191,19 +191,24 @@ pub(super) fn mix_widest(ht: usize) -> usize {
 /// A job's slots.
 struct Slots {
     /// Every stream's `W_up`, the job's columns of it.
-    w: u64,
-    m: u64,
-    logits: u64,
-    xn: u64,
-    acc: u64,
+    w: u32,
+    m: u32,
+    logits: u32,
+    xn: u32,
+    acc: u32,
     product: MatmulSemaphores,
     accumulate: SfpuSemaphores,
 }
 
-fn plan(bw: usize, rt: usize, streams: usize, b_slot: u64) -> Result<Slots> {
+fn plan(bw: usize, rt: usize, streams: usize, b_slot: u32) -> Result<Slots> {
     let [bw, rt, streams] = [bw, rt, streams].map(|n| n as u64);
     let mut req = Requirements::new(3);
-    let w = req.scratch("hc_rm w_buf", streams * rt * bw * b_slot, 64, 0..3);
+    let w = req.scratch(
+        "hc_rm w_buf",
+        streams * rt * bw * u64::from(b_slot),
+        64,
+        0..3,
+    );
     let m = req.scratch("hc_rm m_buf", rt * TILE_SLOT, 64, 1..3);
     let logits = req.scratch("hc_rm logits", bw * TILE_SLOT, 64, 1..3);
     let xn = req.scratch("hc_rm xn_buf", bw * TILE_SLOT, 64, 2..3);
@@ -251,14 +256,15 @@ pub(crate) fn hyper_read_mix(
     of.check(how.route)?;
     let ([ht, rt], mt) = (of.tiles(), m_low.rows.div_ceil(32));
     let arena = crate::l1::arena();
+    let base = crate::l1::address(arena.base);
     let b_slot = how.route.b_slot();
     // `W_up`'s block of `cols` columns, at no plan's slots yet.
     let block = |cols: usize| ResidentBlock {
         kt: rt,
         cols,
-        a_at: arena.base,
-        b_at: arena.base,
-        out_at: arena.base,
+        a_at: base,
+        b_at: base,
+        out_at: base,
         route: how.route,
         fidelity: how.fidelity,
         b_by_column: w_up.placement.layout() == Layout::ByColumn,
@@ -338,7 +344,7 @@ fn stream_kernels(at: &Slots, block: ResidentBlock, streams: usize) -> Result<Ve
         let last = s + 1 == streams;
         let own = ResidentBlock {
             a_at: at.m,
-            b_at: at.w + (s * block.kt * block.cols) as u64 * block.route.b_slot(),
+            b_at: at.w + (s * block.kt * block.cols) as u32 * block.route.b_slot(),
             out_at: at.logits,
             sems: at.product,
             ..block

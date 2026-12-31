@@ -205,9 +205,9 @@ fn instruction_roundtrip(four: bool, address_case: u32) {
 
                             let staged = matmul::stage_operand(0, &[[0f32; 16]; 16]).0;
                             let mut up = matmul::unpack_prelude(matmul::Operands {
-                                a_addr: d::STAGE,
+                                a_addr: tt_kernels::l1::address(d::STAGE),
                                 na: 256,
-                                b_addr: d::STAGE + 0x2000,
+                                b_addr: tt_kernels::l1::address(d::STAGE + 0x2000),
                                 nb: 256,
                                 out: precision,
                             });
@@ -699,9 +699,9 @@ fn safe_negative_controls_detect_register_reuse_errors() {
             let sa = matmul::stage_operand(0, &a).0;
             let sb = matmul::stage_operand(0, &b).0;
             let mut up = matmul::unpack_prelude(matmul::Operands {
-                a_addr: d::STAGE,
+                a_addr: tt_kernels::l1::address(d::STAGE),
                 na: 256,
-                b_addr: d::STAGE + 0x2000,
+                b_addr: tt_kernels::l1::address(d::STAGE + 0x2000),
                 nb: 256,
                 out: 4,
             });

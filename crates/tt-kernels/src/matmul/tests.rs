@@ -4,6 +4,7 @@ use super::block_stream::{block_stream_bytes, block_stream_layout};
 use super::items::matmul_items_reloading;
 use super::k_block::{k_block_layout_with, k_stream_layout};
 use super::subblocked::block_stream_kernel_subblocked;
+use crate::job::slot;
 use tt_isa::backend::ConfigWords;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::generated::encode;
@@ -392,13 +393,11 @@ fn a_plan_stands_down_to_its_floor_and_narrows_below_it() {
 /// bytes a page, and a decode product is planned an FP32 `B`'s columns.
 #[test]
 fn a_bf16_b_plans_compact_slots() {
-    use tt_isa::dm::{BF16_TILE_SLOT, TILE_SLOT};
+    use tt_isa::l1::SLOT_BYTES;
+    const BF16_SLOT: u32 = TileFormat::BF16.l1_slot();
     let fid = Fidelity::HiFi4;
     let (f32_b, bf16_b) = (SrcRoute::Tf32FromFp32, SrcRoute::TF32_WITH_BF16_B);
-    assert_eq!(
-        (f32_b.b_slot(), bf16_b.b_slot()),
-        (TILE_SLOT, BF16_TILE_SLOT)
-    );
+    assert_eq!((f32_b.b_slot(), bf16_b.b_slot()), (SLOT_BYTES, BF16_SLOT));
     // 1.7B `qkv`, `gate|up`, `o`; Qwen2.5-1.5B's `gate|up`: an FP32 `B`'s columns a job.
     for (k, n, nc) in [
         (2048, 6144, 2),
@@ -418,16 +417,16 @@ fn a_bf16_b_plans_compact_slots() {
             L1Format::Fp32,
             st,
             Slots {
-                a: TILE_SLOT,
-                b: BF16_TILE_SLOT,
+                a: SLOT_BYTES,
+                b: BF16_SLOT,
             },
         )
         .unwrap();
         for (o, out) in l.outputs.iter().enumerate() {
             let (i, j) = (o / 3, o % 3);
             for (kk, &(a, b)) in out.pairs.iter().enumerate() {
-                assert_eq!(a, l.a_at + ((i * 5 + kk) as u64) * TILE_SLOT);
-                assert_eq!(b, l.b_at + ((kk * 3 + j) as u64) * BF16_TILE_SLOT);
+                assert_eq!(a, slot(l.a_at, i * 5 + kk));
+                assert_eq!(b, l.b_at + (kk * 3 + j) as u32 * BF16_SLOT);
             }
         }
     }
@@ -435,62 +434,59 @@ fn a_bf16_b_plans_compact_slots() {
         7,
         2,
         Slots {
-            a: TILE_SLOT,
-            b: BF16_TILE_SLOT,
+            a: SLOT_BYTES,
+            b: BF16_SLOT,
         },
     )
     .unwrap();
     assert!(kb.outputs[0]
         .pairs
         .windows(2)
-        .all(|p| p[1].1 - p[0].1 == BF16_TILE_SLOT));
-    let s = k_stream_layout(16, 2, BF16_TILE_SLOT).unwrap();
+        .all(|p| p[1].1 - p[0].1 == BF16_SLOT));
+    let s = k_stream_layout(16, 2, BF16_SLOT).unwrap();
     let (c, _) = s.chunk(1, 16, 16, 64);
     assert!(c.outputs[0]
         .pairs
         .windows(2)
-        .all(|p| p[1].1 - p[0].1 == BF16_TILE_SLOT));
-    assert!(s.b_at[0].abs_diff(s.b_at[1]) >= 16 * BF16_TILE_SLOT);
+        .all(|p| p[1].1 - p[0].1 == BF16_SLOT));
+    assert!(s.b_at[0].abs_diff(s.b_at[1]) >= 16 * BF16_SLOT);
     let bl = block_stream_layout(
         [2, 4, 3],
         Slots {
-            a: TILE_SLOT,
-            b: BF16_TILE_SLOT,
+            a: SLOT_BYTES,
+            b: BF16_SLOT,
         },
     )
     .unwrap();
     let (c, _) = bl.chunk(0, [2, 4, 3]);
     assert_eq!(
         c.outputs[4].pairs[3].1,
-        bl.b_at[0] + (3 * 3 + 1) * BF16_TILE_SLOT
+        bl.b_at[0] + (3 * 3 + 1) * BF16_SLOT
     );
     assert_eq!(
         block_stream_bytes(
             [2, 4, 3],
             Slots {
-                a: TILE_SLOT,
-                b: BF16_TILE_SLOT
+                a: SLOT_BYTES,
+                b: BF16_SLOT
             }
         ),
-        2 * ((8 + 6) * TILE_SLOT + 12 * BF16_TILE_SLOT)
+        u64::from(2 * ((8 + 6) * SLOT_BYTES + 12 * BF16_SLOT))
     );
     // A packed `A` likewise: its tiles its own slot apart, the outputs FP32 slots.
     let packed_a = Slots {
-        a: BF16_TILE_SLOT,
-        b: TILE_SLOT,
+        a: BF16_SLOT,
+        b: SLOT_BYTES,
     };
     let bl = block_stream_layout([2, 4, 3], packed_a).unwrap();
     let (c, _) = bl.chunk(1, [2, 4, 3]);
-    assert_eq!(
-        c.outputs[4].pairs[3].0,
-        bl.a_at[1] + (4 + 3) * BF16_TILE_SLOT
-    );
+    assert_eq!(c.outputs[4].pairs[3].0, bl.a_at[1] + (4 + 3) * BF16_SLOT);
     assert_eq!(
         block_stream_bytes([2, 4, 3], packed_a),
-        2 * (8 * BF16_TILE_SLOT + (6 + 12) * TILE_SLOT)
+        u64::from(2 * (8 * BF16_SLOT + (6 + 12) * SLOT_BYTES))
     );
     let l = plan_layout_route([2, 5, 3], L1Format::Fp32, Staging::Slots, packed_a).unwrap();
-    assert_eq!(l.outputs[4].pairs[3].0, l.a_at + (5 + 3) * BF16_TILE_SLOT);
+    assert_eq!(l.outputs[4].pairs[3].0, l.a_at + (5 + 3) * BF16_SLOT);
 }
 
 #[test]

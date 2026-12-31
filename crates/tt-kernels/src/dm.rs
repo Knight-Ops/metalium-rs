@@ -316,9 +316,9 @@ impl<N: NocId> DataMover<N> {
                 u32::from(range.channel().index()),
             ),
             (self.mover.at(dm::PORT), u32::from(port)),
-            (self.mover.at(dm::DRAM_OFFSET), range.offset() as u32),
+            (self.mover.at(dm::DRAM_OFFSET), range.offset32()),
             (self.mover.at(dm::L1_ADDR), l1),
-            (self.mover.at(dm::LEN), range.len() as u32),
+            (self.mover.at(dm::LEN), range.len32()),
         ];
         // The mover's own check, run first, so a bad descriptor costs no PCIe.
         let [(_, o), (_, c), (_, p), (_, off), (_, a), (_, n)] = words;

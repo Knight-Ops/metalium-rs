@@ -338,11 +338,11 @@ struct Slots {
     /// The strips in flight, on alternating slots: two, but of a job of one strip, which has no other to
     /// alternate with (its row, weight and statistic slots are the next job's).
     buffers: u64,
-    x: u64,
-    y: u64,
-    w: u64,
-    stat: u64,
-    out: u64,
+    x: u32,
+    y: u32,
+    w: u32,
+    stat: u32,
+    out: u32,
     sems: SfpuSemaphores,
 }
 
@@ -391,7 +391,7 @@ fn plan(ht: usize) -> Result<Slots> {
 
 impl Slots {
     /// Batch `batch`'s strip of the ring at `ring`.
-    fn turn(&self, ring: u64, batch: usize) -> u64 {
+    fn turn(&self, ring: u32, batch: usize) -> u32 {
         slot(ring, (batch as u64 % self.buffers) as usize * self.bw)
     }
 
@@ -516,9 +516,9 @@ impl Strips<'_> {
                     op: words::MoveOp::Read,
                     channel: u32::from(tile.channel().index()),
                     port: 0,
-                    offset: tile.offset() as u32,
-                    l1: at.w as u32,
-                    len: tile.len() as u32,
+                    offset: tile.offset32(),
+                    l1: at.w,
+                    len: tile.len32(),
                 }
                 .encode(),
             );
@@ -577,7 +577,7 @@ impl Strips<'_> {
         })
     }
 
-    fn scale_programs(&mut self, at: [u64; 4], cols: usize) -> Result<Programs> {
+    fn scale_programs(&mut self, at: [u32; 4], cols: usize) -> Result<Programs> {
         let phase = Phase1 {
             at,
             cols,

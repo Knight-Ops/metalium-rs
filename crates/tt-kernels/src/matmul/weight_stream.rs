@@ -130,10 +130,10 @@ fn estimate([mt, kt, nt]: [usize; 3], s: Shape, slots: Slots) -> f64 {
     let subblocks = nt.div_ceil(s.groups).div_ceil(WIDTH);
     let units = mt.div_ceil(s.rows) * s.parts * s.groups;
     // Every unit reads its strip before its first subblock ends: GDDR's rate.
-    let load = (units * s.rows * k_part) as f64 * slots.a as f64 / 450e3;
+    let load = (units * s.rows * k_part) as f64 * f64::from(slots.a) / 450e3;
     // A chunk: its kernel, or its sender's part, whichever is longer.
     let kernel = 0.27 * s.kq as f64;
-    let send = 2.7 + 0.17 * s.kq as f64 * slots.b as f64 / 1152.0;
+    let send = 2.7 + 0.17 * s.kq as f64 * f64::from(slots.b) / 1152.0;
     // A subblock whose partial is both loaded and handed on.
     let handed = if s.parts > 2 { 1.0 } else { 0.0 };
     load + (subblocks + s.parts - 1) as f64 * (chunks as f64 * (kernel.max(send) + 0.1) + handed)

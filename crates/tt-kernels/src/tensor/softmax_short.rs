@@ -157,12 +157,12 @@ fn runs_hold(per: usize, scale: Option<f32>) -> Result<()> {
 
 /// Where a job has its tiles: the same for every shape of so many tiles a row.
 struct Slots {
-    row: u64,
-    maximum: u64,
-    e: u64,
-    sum: u64,
-    mask: u64,
-    out: u64,
+    row: u32,
+    maximum: u32,
+    e: u32,
+    sum: u32,
+    mask: u32,
+    out: u32,
 }
 
 impl Slots {
@@ -269,7 +269,7 @@ impl ShortSoftmax<'_> {
     }
 
     /// `op` over the row's columns at `from`, its last tile's padding columns masked.
-    fn reduction(&self, op: ReduceOp, from: u64, to: u64) -> Result<Step> {
+    fn reduction(&self, op: ReduceOp, from: u32, to: u32) -> Result<Step> {
         let valid = match self.x.cols % 32 {
             0 => 32,
             v => v as u32,

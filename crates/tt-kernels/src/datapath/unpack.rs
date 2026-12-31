@@ -37,17 +37,17 @@ pub fn thread_config() -> Vec<Instruction> {
 /// what divergence rows 30 and 35 recorded as a "hidden output base" scaling
 /// with the input width -- ttsim, silicon and the specification all agreed, and
 /// the error was here.
-pub fn tile_base_units(l1_base: u64) -> u32 {
-    (l1_base / TileImage::ALIGNMENT as u64) as u32
+pub fn tile_base_units(l1_base: impl Into<u64>) -> u32 {
+    crate::l1::address(l1_base.into() / TileImage::ALIGNMENT as u64)
 }
 
 /// [`tile_base_units`] of a tile of `format` in the slot at `slot` ([`TileFormat::image_at`]).
-pub fn slot_base_units(format: L1Format, slot: u64) -> u32 {
-    tile_base_units(TileFormat::new(format).image_at(slot))
+pub fn slot_base_units(format: L1Format, slot: impl Into<u64>) -> u32 {
+    tile_base_units(TileFormat::new(format).image_at(slot.into()))
 }
 
 /// Unpacker configuration, as established by `probe_unpack.rs`.
-pub fn unpack_config(words: &mut ConfigWords, descriptor: TileDescriptor, l1_base: u64) {
+pub fn unpack_config(words: &mut ConfigWords, descriptor: TileDescriptor, l1_base: impl Into<u64>) {
     let base_units = tile_base_units(l1_base);
     emit::built(words.set_all(&[
         (thcon::THCON_SEC0_REG3_Base_address, base_units),
@@ -122,7 +122,7 @@ pub fn unpack_src_config(
     words: &mut ConfigWords,
     unpacker: Unpacker,
     descriptor: TileDescriptor,
-    l1_base: u64,
+    l1_base: impl Into<u64>,
     out: u32,
 ) {
     let base_units = tile_base_units(l1_base);
@@ -228,7 +228,7 @@ pub fn clear_unpackers_adcs() -> [Instruction; 2] {
 pub fn unpack_src_transposed_config(
     words: &mut ConfigWords,
     descriptor: TileDescriptor,
-    l1_base: u64,
+    l1_base: impl Into<u64>,
     out: u32,
 ) -> Result<(), tt_isa::unpacker::UnpackModeError> {
     unpack_src_config(words, Unpacker::SrcA, descriptor, l1_base, out);

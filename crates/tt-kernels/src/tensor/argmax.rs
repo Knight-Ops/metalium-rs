@@ -171,7 +171,7 @@ pub fn argmax_tall(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
                         record::WriteRun {
                             first: tr as u32,
                             count: 1,
-                            at: layout.out_at as u32,
+                            at: layout.out_at,
                             ct: out.grid()[1] as u32,
                         }
                         .encode(),

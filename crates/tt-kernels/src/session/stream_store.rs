@@ -256,7 +256,7 @@ impl<T: Transport> Session<T> {
         let calls = pieces.iter().filter(|p| p.holds.start < stream_bytes);
         let calls = calls.map(|p| {
             let entries = (p.holds.end.min(stream_bytes) - p.holds.start) / ENTRY_BYTES;
-            [p.channel(), p.range.offset() as u32, entries as u32]
+            [p.channel(), p.range.offset32(), entries as u32]
         });
         let mut composition = trace::Composition::of(&uc.stream, top);
         composition.add(&uc.sections_composition);

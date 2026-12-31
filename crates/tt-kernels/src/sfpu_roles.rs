@@ -6,8 +6,8 @@
 //! element-wise step is [`crate::sfpu::kernel::roles`]'.
 
 use tt_isa::backend::{self, set_gpr, Before, Gpr};
-use tt_isa::dm::TILE_DATA;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 use tt_isa::tile::L1Format;
 
@@ -41,18 +41,18 @@ impl Role {
     }
 
     /// `gpr` to the slot at `at`, for [`Self::unpack`] with no step.
-    pub(crate) fn read_at(&mut self, gpr: Gpr, at: u64) {
+    pub(crate) fn read_at(&mut self, gpr: Gpr, at: u32) {
         self.set(gpr, tile_base_units(at));
     }
 
     /// `gpr` a step of `stride` before the slot at `at`: an unpack steps before it reads.
-    pub(crate) fn read_from(&mut self, gpr: Gpr, at: u64, stride: u32) {
+    pub(crate) fn read_from(&mut self, gpr: Gpr, at: u32, stride: u32) {
         self.set(gpr, before(tile_base_units(at), stride));
     }
 
     /// `gpr` a step of `stride` before the slot at `at`: a pack steps before it writes.
-    pub(crate) fn write_from(&mut self, gpr: Gpr, at: u64, stride: u32) {
-        self.set(gpr, before(pack_dest_units(at + TILE_DATA), stride));
+    pub(crate) fn write_from(&mut self, gpr: Gpr, at: u32, stride: u32) {
+        self.set(gpr, before(pack_dest_units(at + SLOT_DATA), stride));
     }
 
     /// The F32 tile at `gpr`, stepped first by the GPR `step`, into `Dst` from `row`.
@@ -66,7 +66,7 @@ impl Role {
     }
 
     /// The F32 tile in the slot at `at`, by way of `gpr`, into `Dst` from `row`.
-    pub(crate) fn unpack_tile(&mut self, gpr: Gpr, at: u64, row: u32) {
+    pub(crate) fn unpack_tile(&mut self, gpr: Gpr, at: u32, row: u32) {
         self.read_at(gpr, at);
         self.unpack(gpr, None, row);
     }
@@ -77,8 +77,8 @@ impl Role {
     }
 
     /// `Dst`'s tile at `row` to the slot at `at`, by way of `gpr`, in F32.
-    pub(crate) fn pack_tile(&mut self, gpr: Gpr, at: u64, row: u32) {
-        self.set(gpr, pack_dest_units(at + TILE_DATA));
+    pub(crate) fn pack_tile(&mut self, gpr: Gpr, at: u32, row: u32) {
+        self.set(gpr, pack_dest_units(at + SLOT_DATA));
         self.pack(gpr, None, row, L1Format::Fp32);
     }
 
@@ -124,7 +124,7 @@ pub(crate) struct SfpuRoles {
 
 impl SfpuRoles {
     /// The roles' preludes, the unpacker configured on the slot at `from`.
-    pub(crate) fn new(from: u64, sems: SfpuSemaphores) -> Self {
+    pub(crate) fn new(from: u32, sems: SfpuSemaphores) -> Self {
         let mut words = backend::ConfigWords::new();
         datapath::tile_unpack_config(&mut words, from);
         let mut unpack = Role::default();

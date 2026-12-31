@@ -1,6 +1,7 @@
 //! B copies selected raw datums using checked resident indices; no arithmetic.
 
-use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{words, TILE_SLOT};
+use tt_isa::l1::SLOT_DATA;
 
 use crate::tensor::{DramTensor, Elem, Job, Placement, Result, Step, TensorError, TransferBatch};
 
@@ -67,9 +68,9 @@ pub(crate) fn jobs(
             },
             channel: u32::from(range.channel().index()),
             port: 0,
-            offset: range.offset() as u32,
-            l1: at as u32,
-            len: range.len() as u32,
+            offset: range.offset32(),
+            l1: at,
+            len: range.len32(),
         }
         .encode()
     };
@@ -87,7 +88,7 @@ pub(crate) fn jobs(
                     },
                     value: 0,
                     valid: 1 | (1 << 8),
-                    dst: zero as u32,
+                    dst: zero,
                 }
                 .encode(),
             );
@@ -98,8 +99,8 @@ pub(crate) fn jobs(
                     } else {
                         words::CopyOp::Words
                     },
-                    src: (zero + TILE_DATA + u64::from(bytes)) as u32,
-                    dst: (dst + TILE_DATA) as u32,
+                    src: zero + SLOT_DATA + bytes,
+                    dst: dst + SLOT_DATA,
                     count: 1024,
                     src_stride: 0,
                     dst_stride: bytes,
@@ -114,9 +115,9 @@ pub(crate) fn jobs(
         read.push(transfer(input.slot(tile), src, true));
         read.push(
             words::Pick {
-                indices: idx as u32,
-                source: src as u32,
-                output: dst as u32,
+                indices: idx,
+                source: src,
+                output: dst,
                 bound: cols as u32,
                 first: (tile * 32) as u32,
                 rows: rows as u32,

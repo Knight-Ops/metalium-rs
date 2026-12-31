@@ -25,6 +25,7 @@ use tt_isa::backend::{self, Before, ConfigWords, Gpr};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::generated::typed::Mova2D;
 use tt_isa::isa::{Bits, Instruction};
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 
 use crate::datapath::{
@@ -32,6 +33,7 @@ use crate::datapath::{
     unpack_datums_to_dst, unpack_tile_to_dst, TILE_DATUMS, UNPACK,
 };
 use crate::emit;
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -189,9 +191,9 @@ pub struct SfpuSemaphores {
 pub struct Layout {
     pub tiles: usize,
     /// The first operand's slots, one per tile.
-    pub a_at: u64,
+    pub a_at: u32,
     /// The second operand's, unless unary.
-    pub b_at: Option<u64>,
+    pub b_at: Option<u32>,
     /// `B` is one slot, read for every tile: a `[rows, 1]` column that every tile of a row
     /// broadcasts ([`Operands::ColBroadcast`]), held in L1 once (`crate::attention`).
     pub b_once: bool,
@@ -202,9 +204,9 @@ pub struct Layout {
     /// `per` of the whole run, is the run's `B` as `b_once` alone says.
     pub b_per: Option<usize>,
     /// The third operand's, for a ternary op.
-    pub c_at: Option<u64>,
+    pub c_at: Option<u32>,
     /// The packer's output slots: datums at `TILE_DATA` past each slot's start.
-    pub out_at: u64,
+    pub out_at: u32,
     pub sems: SfpuSemaphores,
     pub init: Vec<SemaphoreInit>,
 }
@@ -213,7 +215,7 @@ pub struct Layout {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct LayoutKey {
     tiles: usize,
-    slots: [Option<u64>; 4],
+    slots: [Option<u32>; 4],
     b_once: bool,
     b_per: Option<usize>,
     sems: SfpuSemaphores,
@@ -244,7 +246,7 @@ impl Layout {
 
     /// This layout with every slot `by` bytes on, its semaphores where they
     /// were: the second half of a double-buffered pair.
-    pub fn shifted(&self, by: u64) -> Layout {
+    pub fn shifted(&self, by: u32) -> Layout {
         Layout {
             a_at: self.a_at + by,
             b_at: self.b_at.map(|b| b + by),
@@ -539,7 +541,7 @@ fn roles_looped(
     // Each stepped GPR starts a slot before its first tile: the block adds first.
     let back = |units: u32| units.checked_sub(stride).expect("a slot below the arena");
     let input = formats.input;
-    let base = |slot: u64| crate::datapath::slot_base_units(input.tile().l1(), slot);
+    let base = |slot: u32| crate::datapath::slot_base_units(input.tile().l1(), slot);
 
     let bf16 = input.packed();
     let mut unpack = unpack_prelude(layout, input);
@@ -554,7 +556,7 @@ fn roles_looped(
     // `B` held once is read from one slot: never stepped.
     let b_step = if layout.b_once { None } else { step };
     // Moved a slot on at each item's start, when an item has one slot of its own.
-    let b_start = |b: u64| {
+    let b_start = |b: u32| {
         if layout.b_once && per.is_none() {
             base(b)
         } else {
@@ -693,7 +695,7 @@ fn roles_looped(
 
     let mut pack = vec![state_id()];
     set(&mut pack, PACK_STRIDE_GPR, stride);
-    let out = |at: u64| back(pack_dest_units(at + tt_isa::dm::TILE_DATA));
+    let out = |at: u32| back(pack_dest_units(at + SLOT_DATA));
     set(&mut pack, OUT_GPR, out(layout.out_at));
     if checked {
         set(
@@ -797,7 +799,6 @@ fn roles_unrolled(
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
     use crate::code::Loop;
     let s = layout.sems;
-    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
     let per = b_per(layout);
     // Tile `n`'s `B` slot ([`Layout::b_per`]); a row broadcast steps a tile whatever `b_once`
     // says.
@@ -807,7 +808,7 @@ fn roles_unrolled(
         (false, Some(p)) => n % p,
         (false, None) => n,
     };
-    let b_slot = |base: u64, n: usize| slot(base, b_index(n, layout.b_once));
+    let b_slot = |base: u32, n: usize| slot(base, b_index(n, layout.b_once));
     let input = formats.input;
     let bf16 = input.packed();
 
@@ -831,7 +832,7 @@ fn roles_unrolled(
                 for c in 0..input.pieces().0 {
                     unpack.extend(sync::take(s.free, Before::UNPACKER));
                     unpack.extend(crate::datapath::unpack_src_chunk(
-                        input.tile().image_at(at) + u64::from(c) * CHUNK_BYTES,
+                        input.tile().image_at(at.into()) + u64::from(c) * CHUNK_BYTES,
                         input.pieces().1,
                         piece(input, 0).0,
                     ));
@@ -897,13 +898,13 @@ fn roles_unrolled(
 
         pack.extend(sync::take(s.computed, Before::PACKER));
         pack.extend(crate::datapath::pack_tile_from_dst_as(
-            slot(layout.out_at, n) + tt_isa::dm::TILE_DATA,
+            slot(layout.out_at, n) + SLOT_DATA,
             OUT_ROW,
             formats.pack(),
         ));
         if checked {
             pack.extend(pack_tile_from_dst(
-                slot(layout.c_at.expect("domain status slots"), n) + tt_isa::dm::TILE_DATA,
+                slot(layout.c_at.expect("domain status slots"), n) + SLOT_DATA,
                 C_ROW,
             ));
         }
@@ -1045,10 +1046,10 @@ mod tests {
                 // Each item alone, its slots where the run puts them.
                 let mut want: Vec<_> = Vec::new();
                 for g in 0..items {
-                    let a_by = (g * per) as u64 * TILE_SLOT;
+                    let a_by = slot(0, g * per);
                     let b_by = match (operands, b_once) {
                         (Operands::RowBroadcast, _) | (_, false) => 0,
-                        (_, true) => g as u64 * TILE_SLOT,
+                        (_, true) => slot(0, g),
                     };
                     let alone = Layout {
                         tiles: per,

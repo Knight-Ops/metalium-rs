@@ -264,17 +264,17 @@ pub const MAX_OPERANDS: usize = 3;
 pub struct RunCode {
     /// Each operand's first slot, `None` for one the body reads no tiles of (or past the
     /// operands it has).
-    pub operands: [Option<u64>; MAX_OPERANDS],
+    pub operands: [Option<u32>; MAX_OPERANDS],
     /// Where a chunk reloads its item's partial ([`Combine::GddrPartials`]).
-    pub prior: Option<u64>,
+    pub prior: Option<u32>,
     /// The results' first slot.
-    pub out: u64,
+    pub out: u32,
     /// The results' slot stride, where a run is a block ([`Microkernel::block`]).
-    pub stride: u64,
+    pub stride: u32,
     /// Where a block's first operand is held for more terms than the chunk's: the terms its
     /// slots hold and their first slot (read once and kept while they repeat on a unit). `None`:
     /// the chunk's terms, at its slot in [`RunCode::operands`].
-    pub resident: Option<(std::ops::Range<usize>, u64)>,
+    pub resident: Option<(std::ops::Range<usize>, u32)>,
     pub mop: [Option<MopConfig>; 3],
     pub init: Vec<SemaphoreInit>,
     pub programs: Programs,

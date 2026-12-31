@@ -512,7 +512,7 @@ fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, 
                 math: &math,
                 pack: &[],
             })
-            .stage(&[(input, &staged)])
+            .stage(&[(input.into(), &staged)])
             .dump_rows(9),
         );
         for row in [0, 8] {
@@ -738,7 +738,7 @@ fn handover_release_feeds_matmul_pooling_and_changed_input_replay() {
                         pack: &[],
                     })
                     .concurrent(&p.init)
-                    .stage(&[(p.input, &stage), (at, &a), (at + 2048, &b)])
+                    .stage(&[(p.input, &stage), (at.into(), &a), ((at + 2048).into(), &b)])
                     .dump_rows(8),
                 );
                 for row in 0..if pool { 1 } else { 8 } {
@@ -841,7 +841,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
             d::flat_descriptor(512),
             input
                 + if round == 3 {
-                    image.total_bytes() as u64
+                    image.total_bytes() as u32
                 } else {
                     0
                 },
@@ -901,7 +901,7 @@ fn explicit_b_resets_source_row_to_nonzero_base() {
                 pack: &[],
             })
             .concurrent(&plan.semaphore_init())
-            .stage(&[(input, &stage)])
+            .stage(&[(input.into(), &stage)])
             .dump_rows(2),
         );
         for row in 0..2 {

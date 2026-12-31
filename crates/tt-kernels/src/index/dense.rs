@@ -1,9 +1,11 @@
 //! A table's rows laid dense, and the selects that read them so.
 
-use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_SLOT};
+use tt_isa::l1::SLOT_DATA;
 
 use super::select::SELECT_BATCHES;
 use crate::code::Programs;
+use crate::job::{slot, write_bytes};
 use crate::memo::KeptPrograms;
 use crate::tensor::{runs, DramTensor, Elem, Job, Pad, Result, Step, TensorError, TransferBatch};
 
@@ -134,8 +136,8 @@ const DENSE_DST_ROWS: [u32; 2] = [0, crate::datapath::TILE_DST_ROWS];
 /// bytes apart).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DenseHalf {
-    tiles: u64,
-    rows: u64,
+    tiles: u32,
+    rows: u32,
 }
 
 /// [`dense_rows_jobs`]' L1 for blocks of up to `w` tile columns: two halves, and the copy
@@ -175,19 +177,19 @@ fn dense_plan(w: usize) -> Option<DensePlan> {
         .iter()
         .flat_map(|[tiles, rows]| {
             [
-                plan.addr(*tiles) + w as u64 * TILE_SLOT,
-                plan.addr(*rows) + block + 64,
+                u64::from(plan.addr(*tiles)) + w as u64 * TILE_SLOT,
+                u64::from(plan.addr(*rows)) + block + 64,
             ]
         })
         .max()?;
     let halves = bufs.map(|[tiles, rows]| DenseHalf {
         tiles: plan.addr(tiles),
-        rows: plan.addr(rows) + TILE_DATA,
+        rows: plan.addr(rows) + SLOT_DATA,
     });
     // The mover does not check a list's slots against the data arena: this does.
     let inside = halves.iter().all(|h| {
-        tt_isa::l1::DATA.contains(h.tiles, w as u64 * TILE_SLOT)
-            && tt_isa::l1::DATA.contains(h.rows, block)
+        tt_isa::l1::DATA.contains(h.tiles.into(), w as u64 * TILE_SLOT)
+            && tt_isa::l1::DATA.contains(h.rows.into(), block)
     });
     inside.then(|| DensePlan {
         halves,
@@ -292,10 +294,7 @@ pub(super) fn dense_roles(
     unpack.extend(dp::config_program(&words));
     for c in 0..w {
         unpack.extend(sync::take(free, Before::UNPACKER));
-        unpack.extend(dp::unpack_tile_to_dst(
-            half.tiles + c as u64 * TILE_SLOT,
-            dst(c),
-        ));
+        unpack.extend(dp::unpack_tile_to_dst(slot(half.tiles, c), dst(c)));
         unpack.extend(sync::post_after(Unit::Unpacker0, unpacked));
     }
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
@@ -305,10 +304,10 @@ pub(super) fn dense_roles(
     let mut pack = vec![dp::state_id()];
     for c in 0..w {
         pack.extend(sync::take(unpacked, Before::PACKER));
-        let at = half.rows + ((c + shift) % w * 128) as u64;
+        let at = half.rows + ((c + shift) % w * 128) as u32;
         let mut words = ConfigWords::new();
         if c == 0 {
-            dp::pack_rows_untilized_config(&mut words, at, pitch, dst(c), 1)
+            dp::pack_rows_untilized_config(&mut words, at.into(), pitch, dst(c), 1)
                 .map_err(|e| TensorError::Shape(format!("a dense rows copy's untilize: {e:?}")))?;
         } else {
             // The configuration stands; only the output and the `Dst` place move
@@ -404,7 +403,6 @@ pub(super) fn dense_rows_jobs_shifted(
     let (wmax, plan) = dense_width().ok_or_else(|| {
         TensorError::Shape("a dense rows copy: one tile column's two halves do not fit".into())
     })?;
-    let ports = u32::from(tt_isa::dram::PORTS);
     // The packer form's programs, by half and width.
     let mut programs: std::collections::BTreeMap<(usize, usize), Programs> = Default::default();
     let mut jobs = Vec::new();
@@ -421,28 +419,21 @@ pub(super) fn dense_rows_jobs_shifted(
                         op: words::MoveOp::Read,
                         channel: u32::from(src.channel().index()),
                         port: ((j0 + c) % tt_isa::dram::PORTS as usize) as u32,
-                        offset: src.offset() as u32,
-                        l1: (half.tiles + c as u64 * TILE_SLOT) as u32,
-                        len: src.len() as u32,
+                        offset: src.offset32(),
+                        l1: slot(half.tiles, c),
+                        len: src.len32(),
                     }
                     .encode()
                 })
                 .collect();
-            let pitch = w as u64 * 128;
-            let column = |c: usize| half.rows + ((c + shift) % w) as u64 * 128;
+            let pitch = w as u32 * 128;
+            let column = |c: usize| half.rows + ((c + shift) % w) as u32 * 128;
             let valid = 32.min(rows - 32 * tr);
             let write: Vec<[u32; 8]> = (0..valid)
                 .map(|i| {
                     let to = dense.tile(32 * tr + i, j0 / 32);
-                    words::Move {
-                        op: words::MoveOp::Write,
-                        channel: u32::from(to.channel().index()),
-                        port: i as u32 % ports,
-                        offset: (to.offset() + TILE_DATA + (j0 % 32) as u64 * 128) as u32,
-                        l1: (half.rows + i as u64 * pitch) as u32,
-                        len: pitch as u32,
-                    }
-                    .encode()
+                    let part = SLOT_DATA + (j0 % 32) as u32 * 128;
+                    write_bytes(half.rows + i as u32 * pitch, to, part..part + pitch, i)
                 })
                 .collect();
             match how {
@@ -451,9 +442,9 @@ pub(super) fn dense_rows_jobs_shifted(
                     read.extend((0..w).map(|c| {
                         words::Tilize {
                             op: words::TilizeOp::Untilize,
-                            block: column(c) as u32,
-                            stride: pitch as u32,
-                            slot: (half.tiles + c as u64 * TILE_SLOT + TILE_DATA) as u32,
+                            block: column(c),
+                            stride: pitch,
+                            slot: slot(half.tiles, c) + SLOT_DATA,
                             valid: 0,
                         }
                         .encode()
@@ -540,11 +531,11 @@ pub(crate) fn select_dense_jobs(
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let (idx, stage) = (layout.addr(idx), layout.addr(slots));
     // A GDDR read's two ends are congruent mod 64, and a slot's datums start at `TILE_DATA`.
-    let rows_at = layout.addr(rows_at) + TILE_DATA;
+    let rows_at = layout.addr(rows_at) + SLOT_DATA;
     // The mover does not check the record's slots against the data arena: this does.
-    if !tt_isa::l1::DATA.contains(idx, TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(rows_at, block)
-        || !tt_isa::l1::DATA.contains(stage, 2 * DENSE_TILES as u64 * TILE_SLOT)
+    if !tt_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
+        || !tt_isa::l1::DATA.contains(rows_at.into(), block)
+        || !tt_isa::l1::DATA.contains(stage.into(), 2 * DENSE_TILES as u64 * TILE_SLOT)
     {
         return Err(TensorError::Shape(
             "the row select's slots are outside the data arena".into(),
@@ -561,38 +552,38 @@ pub(crate) fn select_dense_jobs(
         let (oi, j0) = (item / groups, item % groups * width);
         let cols = width.min(ct - j0);
         let count = 32.min(n - oi * 32) as u32;
-        let first = stage + (b % 2 * DENSE_TILES) as u64 * TILE_SLOT;
+        let first = slot(stage, b % 2 * DENSE_TILES);
         let range = indices.tile(0, oi);
         let mut read = vec![
             words::Move {
                 op: words::MoveOp::Read,
                 channel: u32::from(range.channel().index()),
                 port: 0,
-                offset: range.offset() as u32,
-                l1: idx as u32,
-                len: range.len() as u32,
+                offset: range.offset32(),
+                l1: idx,
+                len: range.len32(),
             }
             .encode(),
             record::SelectRows {
-                idx_at: idx as u32,
+                idx_at: idx,
                 count,
                 bound: rows as u32,
                 j0: (j0 / 32) as u32,
                 cols: cols as u32,
-                stage_at: rows_at as u32,
+                stage_at: rows_at,
                 word: record::SelectRowsWord::dense(j0 as u32 % 32),
             }
             .encode(),
         ];
         read.extend(dense_ref);
-        let slot = |k: usize| first + k as u64 * TILE_SLOT + TILE_DATA;
+        let slot = |k: usize| slot(first, k) + SLOT_DATA;
         // Each waits for the reads before it; rows past `count` are zero.
         read.extend((0..cols).map(|k| {
             words::Tilize {
                 op: words::TilizeOp::Tilize,
-                block: (rows_at + k as u64 * 128) as u32,
+                block: rows_at + k as u32 * 128,
                 stride: cols as u32 * 128,
-                slot: slot(k) as u32,
+                slot: slot(k),
                 valid: fill::param(count, 32),
             }
             .encode()
@@ -604,8 +595,8 @@ pub(crate) fn select_dense_jobs(
                     op: words::MoveOp::Write,
                     channel: u32::from(to.channel().index()),
                     port: k as u32 % u32::from(tt_isa::dram::PORTS),
-                    offset: (to.offset() + TILE_DATA) as u32,
-                    l1: slot(k) as u32,
+                    offset: to.offset32() + SLOT_DATA,
+                    l1: slot(k),
                     len: 4096,
                 }
                 .encode()

@@ -82,7 +82,7 @@ pub fn matmul_dram(alloc: &mut DramAlloc, product: Product<'_>, units: usize) ->
             }
             for kk in 0..kt {
                 for j in 0..cols {
-                    let to = b_at + (kk * cols + j) as u64 * TILE_SLOT;
+                    let to = u64::from(crate::job::slot(b_at, kk * cols + j));
                     list.push(fetch(b, b_transposed, kk, j0 + j, to));
                 }
             }
@@ -114,7 +114,7 @@ pub fn matmul_dram(alloc: &mut DramAlloc, product: Product<'_>, units: usize) ->
                             channel: u32::from(data.channel().index()),
                             port: (i + j) as u32 % u32::from(tt_isa::dram::PORTS),
                             offset: data.offset() as u32,
-                            l1: out as u32,
+                            l1: out,
                             len: 4096,
                         }
                         .encode(),

@@ -20,7 +20,7 @@ pub const BF16_CHUNK_DATUMS: u32 = 128;
 /// `bf16::expand`'s, the first chunk at `l1`, with the Matrix Unit's `Dst` FP32 and its zero
 /// flags off (`MOVA2D` then writes every BF16 pattern widened, as the expand does). The thread
 /// takes [`src_thread_config`].
-pub fn bf16_chunk_config(words: &mut ConfigWords, l1: u64) {
+pub fn bf16_chunk_config(words: &mut ConfigWords, l1: impl Into<u64>) {
     unpack_src_config(
         words,
         Unpacker::SrcA,
@@ -36,13 +36,13 @@ pub fn bf16_chunk_config(words: &mut ConfigWords, l1: u64) {
 
 /// [`bf16_chunk_config`] for whole BFP8 tiles, the first in the slot at `l1`: `SrcA` holds a tile's 64 rows, and
 /// takes the datums in the format they have, as `bfp::expand` does.
-pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
+pub fn bfp8_tile_config(words: &mut ConfigWords, l1: impl Into<u64>) {
     let code = L1Format::Bfp8.code().expect("BFP8's code is measured");
     unpack_src_config(
         words,
         Unpacker::SrcA,
         flat_descriptor(TILE_DATUMS).with_in_data_format_raw(code),
-        TileFormat::BFP8.image_at(l1),
+        TileFormat::BFP8.image_at(l1.into()),
         code,
     );
     emit::built(words.set_all(&[
@@ -55,7 +55,7 @@ pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
 /// whole BFP8 one ([`bfp8_tile_config`]); `l1` is the image's start ([`TileFormat::image_at`])
 /// plus 256 bytes a chunk, the header stepped over as for a whole tile) into `SrcA`, handing the
 /// bank to the Matrix Unit: `unpack` is the `UNPACR` [`tt_isa::matrix::Banks::unpack_a`] gave.
-pub fn unpack_src_chunk(l1: u64, datums: u32, unpack: Instruction) -> Vec<Instruction> {
+pub fn unpack_src_chunk(l1: impl Into<u64>, datums: u32, unpack: Instruction) -> Vec<Instruction> {
     let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
     emit::built(words.set(thcon::THCON_SEC0_REG3_Base_address, tile_base_units(l1)));
@@ -131,7 +131,11 @@ pub fn staged_bf16_image(descriptor: TileDescriptor, patterns: &[u16]) -> Vec<u8
 /// A [`unpack_datums_to_dst`] after it retargets base and row as for FP32. Only
 /// the first eight of every sixteen `Dst16b` rows are visible through the
 /// firmware's FP32 dump (the 32-bit view pairs row `r` with `r + 8`).
-pub fn unpack_bf16_config(words: &mut ConfigWords, descriptor: TileDescriptor, l1_base: u64) {
+pub fn unpack_bf16_config(
+    words: &mut ConfigWords,
+    descriptor: TileDescriptor,
+    l1_base: impl Into<u64>,
+) {
     assert_eq!(
         descriptor.in_data_format_raw(),
         bf16_code(),
@@ -145,7 +149,7 @@ pub fn unpack_bf16_config(words: &mut ConfigWords, descriptor: TileDescriptor, l
 /// with the 16-bit read path -- `Read_32b_data` clear, a 32-byte `Dst` row stride,
 /// BF16 both ways, and `Fp32_enabled` clear
 /// (`Packers/InputAddressGenerator.md`; the gate is `step114_bf16_unpack_to_dst`).
-pub fn pack_bf16_dst16_config(words: &mut ConfigWords, l1_dest: u64) {
+pub fn pack_bf16_dst16_config(words: &mut ConfigWords, l1_dest: impl Into<u64>) {
     pack_config(words, l1_dest);
     emit::built(words.set_all(&[
         (thcon::THCON_SEC0_REG1_In_data_format, bf16_code()),
@@ -158,7 +162,7 @@ pub fn pack_bf16_dst16_config(words: &mut ConfigWords, l1_dest: u64) {
 
 /// [`pack_tile_from_dst`] for BF16 in `Dst16b`: `Dst` rows `row..row + 64` to
 /// `l1_dest` as 1024 BF16 datums, no header.
-pub fn pack_bf16_tile_from_dst16(l1_dest: u64, row: u32) -> Vec<Instruction> {
+pub fn pack_bf16_tile_from_dst16(l1_dest: impl Into<u64>, row: u32) -> Vec<Instruction> {
     let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_bf16_dst16_config(&mut words, l1_dest);

@@ -1,6 +1,7 @@
 //! Tensors of constants written from descriptor immediates.
 
-use tt_isa::dm::{face_index, fill, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, fill, words};
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -44,10 +45,10 @@ pub(crate) fn metadata(
             // The first batch clears the tile; a later one reads back what those before it wrote.
             let mut read = match batches.is_empty() {
                 true => vec![fill_one(0, constant), copy_one(constant, dst, 0, 1024)],
-                false => vec![read_part(range, 0..TILE_SLOT, 0, dst)],
+                false => vec![read_part(range, 0..SLOT_BYTES, 0, dst)],
             };
             left = &left[place_words(left, [constant, dst], &mut read)..];
-            let write = vec![write_part(dst, range, TILE_DATA..TILE_DATA + 4096, 0)];
+            let write = vec![write_part(dst, range, SLOT_DATA..SLOT_DATA + 4096, 0)];
             batches.push(TransferBatch { read, write });
         }
         rereads |= batches.len() > 1;
@@ -68,24 +69,24 @@ pub(crate) fn metadata(
 
 /// The entry that sets the first two datums of the slot at `constant`, of which [`copy_one`] reads the
 /// second.
-fn fill_one(value: u32, constant: u64) -> Entry {
+fn fill_one(value: u32, constant: u32) -> Entry {
     words::Fill {
         op: words::FillOp::Words,
         value,
         valid: fill::param(1, 1),
-        dst: constant as u32,
+        dst: constant,
     }
     .encode()
 }
 
 /// The constant copied to `count` datums of the tile at `dst`, from its datum `at` on.
-fn copy_one(constant: u64, dst: u64, at: usize, count: u32) -> Entry {
-    let from = constant + TILE_DATA + 4;
-    let to = dst + TILE_DATA + at as u64 * 4;
+fn copy_one(constant: u32, dst: u32, at: usize, count: u32) -> Entry {
+    let from = constant + SLOT_DATA + 4;
+    let to = dst + SLOT_DATA + at as u32 * 4;
     words::L1Copy {
         op: words::CopyOp::Words,
-        src: from as u32,
-        dst: to as u32,
+        src: from,
+        dst: to,
         count,
         src_stride: 0,
         dst_stride: 4,
@@ -101,7 +102,7 @@ fn copy_one(constant: u64, dst: u64, at: usize, count: u32) -> Entry {
 /// Up to 200 words a batch, fewer when each needs its own fill: a word costs two entries unless it
 /// repeats the one before, and a side must fit a packet ([`TRANSFER_SIDE_MAX`]); the word count
 /// alone cannot bound it.
-fn place_words(words: &[(u32, usize)], [constant, dst]: [u64; 2], read: &mut Vec<Entry>) -> usize {
+fn place_words(words: &[(u32, usize)], [constant, dst]: [u32; 2], read: &mut Vec<Entry>) -> usize {
     let mut prior = None;
     for (taken, &(value, at)) in words.iter().enumerate().take(200) {
         let fresh = prior != Some(value);

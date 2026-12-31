@@ -21,13 +21,14 @@
 
 use std::sync::Arc;
 use tt_isa::backend::Gpr;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
-use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
 use crate::code::Programs;
 use crate::datapath::tile_base_units;
-use crate::job::{gather_of_block, push_block, slot, unread_row, Entry, ListNames};
+use crate::job::{gather_of_block, push_block, read_tile, slot, unread_row, Entry, ListNames};
 use crate::l1::{Placed, Requirements};
 use crate::matmul::{
     self, Arithmetic, BlockKernel, MatmulSemaphores, Out, PackLayout, ResidentBlock,
@@ -115,11 +116,11 @@ fn swiglu_mul_col_math(out: Out, fault: Option<MoeFault>) -> crate::code::Code {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SwigluMulCol {
     ft: usize,
-    g: u64,
-    u: u64,
-    wp: u64,
-    h: u64,
-    h_slot: u64,
+    g: u32,
+    u: u32,
+    wp: u32,
+    h: u32,
+    h_slot: u32,
     out: Out,
     sems: SfpuSemaphores,
     fault: Option<MoeFault>,
@@ -201,9 +202,9 @@ struct Sizes {
     ht: usize,
     ft: usize,
     /// The bytes of a slot of `h`, of gate and up, and of down.
-    h_slot: u64,
-    b_slot_gu: u64,
-    b_slot_down: u64,
+    h_slot: u32,
+    b_slot_gu: u32,
+    b_slot_down: u32,
     write: RowsWrite,
 }
 
@@ -212,18 +213,18 @@ struct Layout {
     /// Columns of tiles of a gate's or an up's block, and of a down's.
     nb_gu: usize,
     nb_down: usize,
-    pid: u64,
-    wp: u64,
-    row_idx: u64,
+    pid: u32,
+    wp: u32,
+    row_idx: u32,
     /// The rows gathered of `x`, not yet tiles.
-    rows: u64,
-    a: u64,
-    g: u64,
-    u: u64,
-    h: u64,
-    b_gu: u64,
-    b_down: u64,
-    out_down: u64,
+    rows: u32,
+    a: u32,
+    g: u32,
+    u: u32,
+    h: u32,
+    b_gu: u32,
+    b_down: u32,
+    out_down: u32,
     products: MatmulSemaphores,
     swiglu: SfpuSemaphores,
 }
@@ -232,10 +233,10 @@ struct Layout {
 type Planned = (Layout, Requirements, crate::l1::Plan);
 
 /// The slots [`Elem`] tiles of `h` take.
-fn h_slot(elem: Elem) -> u64 {
+fn h_slot(elem: Elem) -> u32 {
     match elem {
-        Elem::BF16 => TileFormat::BF16.slot_bytes(),
-        _ => TILE_SLOT,
+        Elem::BF16 => TileFormat::BF16.l1_slot(),
+        _ => SLOT_BYTES,
     }
 }
 
@@ -251,7 +252,7 @@ impl Sizes {
         let (ht, ft) = (self.ht, self.ft);
         let fixed = 2 * TILE_SLOT + (ht + 2 * ft) as u64 * TILE_SLOT + 512;
         let room = |cols: usize| {
-            fixed + cols as u64 * ht as u64 * self.b_slot_gu <= crate::l1::arena().len()
+            fixed + cols as u64 * ht as u64 * u64::from(self.b_slot_gu) <= crate::l1::arena().len()
         };
         nb_gu_candidates(ft, ft.min(8))
             .into_iter()
@@ -262,8 +263,8 @@ impl Sizes {
     /// packer can lay side by side. Powers of two, so that `Untilize` blocks stay aligned within 32
     /// columns of tiles.
     fn plan(&self, nb_gu: usize, admitted: impl Fn(usize) -> bool) -> Option<Planned> {
-        let fixed = TILE_SLOT + self.ft as u64 * self.h_slot + 512;
-        let per_col = self.ft as u64 * self.b_slot_down + TILE_SLOT;
+        let fixed = TILE_SLOT + self.ft as u64 * u64::from(self.h_slot) + 512;
+        let per_col = self.ft as u64 * u64::from(self.b_slot_down) + TILE_SLOT;
         let most = match self.write {
             RowsWrite::FaceRows => self.ht.min(tensor::FACE_ROWS_RUN),
             RowsWrite::Untilize => self.ht.min(32),
@@ -279,8 +280,8 @@ impl Sizes {
     fn plan_of(&self, nb_gu: usize, nb_down: usize) -> Option<Planned> {
         let (ht, ft) = (self.ht as u64, self.ft as u64);
         let tilize_bytes = self.tilized() as u64 * 32 * 128 + 64;
-        let ring_gu = nb_gu as u64 * ht * self.b_slot_gu;
-        let ring_down = nb_down as u64 * ft * self.b_slot_down;
+        let ring_gu = nb_gu as u64 * ht * u64::from(self.b_slot_gu);
+        let ring_down = nb_down as u64 * ft * u64::from(self.b_slot_down);
         let mut req = Requirements::new(5);
         let pid = req.scratch("moe_fused pid", TILE_SLOT, 64, 0..5);
         let wp = req.scratch("moe_fused wp", TILE_SLOT, 64, 0..4);
@@ -289,7 +290,7 @@ impl Sizes {
         let a = req.scratch("moe_fused a_page", ht * TILE_SLOT, 64, 0..3);
         let g = req.scratch("moe_fused g_page", ft * TILE_SLOT, 64, 1..4);
         let u = req.scratch("moe_fused u_page", ft * TILE_SLOT, 64, 2..4);
-        let h = req.scratch("moe_fused h_page", ft * self.h_slot, 64, 3..5);
+        let h = req.scratch("moe_fused h_page", ft * u64::from(self.h_slot), 64, 3..5);
         let b_gu = req.scratch("moe_fused b_ring_gu", ring_gu, 64, 1..3);
         // Before down's ring, so that its output sits low in the arena: the packer's stride limit is on
         // the address.
@@ -302,7 +303,7 @@ impl Sizes {
         let plan = req.plan(crate::l1::arena()).ok()?;
         let out_down = plan.addr(out_down);
         if self.write == RowsWrite::Untilize
-            && !matmul::untilized_fits(out_down + TILE_DATA, nb_down)
+            && !matmul::untilized_fits(out_down + SLOT_DATA, nb_down)
         {
             return None;
         }
@@ -312,7 +313,7 @@ impl Sizes {
             pid: plan.addr(pid),
             wp: plan.addr(wp),
             row_idx: plan.addr(row_idx),
-            rows: plan.addr(tilize) + TILE_DATA,
+            rows: plan.addr(tilize) + SLOT_DATA,
             a: plan.addr(a),
             g: plan.addr(g),
             u: plan.addr(u),
@@ -345,8 +346,8 @@ pub fn fits(
         ht: h_cols.div_ceil(32),
         ft: ff / 32,
         h_slot: h_slot(h_elem),
-        b_slot_gu: b_fmt_gu.slot_bytes(),
-        b_slot_down: b_fmt_down.slot_bytes(),
+        b_slot_gu: b_fmt_gu.l1_slot(),
+        b_slot_down: b_fmt_down.l1_slot(),
         write: dense_out_how,
     };
     if sizes.ht == 0 || sizes.ft == 0 || ff % 32 != 0 {
@@ -544,7 +545,7 @@ impl GroupedMoe<'_> {
             ))
         })?;
         // `SelectRowsWord::dense` and `op::TILIZE` take only the regions a list may name.
-        let listed = |at, len| tt_isa::l1::LISTED.contains(at, len);
+        let listed = |at: u32, len| tt_isa::l1::LISTED.contains(at.into(), len);
         if !listed(layout.row_idx, TILE_SLOT)
             || !listed(layout.rows, sizes.tilized() as u64 * 32 * 128)
             || !listed(layout.a, sizes.ht as u64 * TILE_SLOT)
@@ -559,7 +560,7 @@ impl GroupedMoe<'_> {
 
     /// A block of `cols` columns of one of the page's products, at no plan's slots yet.
     fn product_block(&self, phase: Phase, cols: usize) -> ResidentBlock {
-        let base = crate::l1::arena().base;
+        let base = crate::l1::address(crate::l1::arena().base);
         let Sizes { ht, ft, .. } = self.sizes();
         let (weights, how, kt) = match phase {
             Phase::Gate => (self.of.gate, self.how_gu, ht),
@@ -615,10 +616,9 @@ impl<'a> Product<'a> {
         };
         let mut blocks: Vec<(usize, ResidentBlock, BlockKernel)> = Vec::new();
         for j0 in (0..n).step_by(width) {
-            let past = j0 as u64 * TILE_SLOT;
             let (a_at, b_at, out_at) = match phase {
-                Phase::Gate => (at.a, at.b_gu, at.g + past),
-                Phase::Up => (at.a, at.b_gu, at.u + past),
+                Phase::Gate => (at.a, at.b_gu, slot(at.g, j0)),
+                Phase::Up => (at.a, at.b_gu, slot(at.u, j0)),
                 Phase::Down => (at.h, at.b_down, at.out_down),
             };
             let block = ResidentBlock {
@@ -764,39 +764,27 @@ impl PageStages<'_> {
         let mut reads = vec![record::ReadRun {
             first: ((p / 32) * pid_ct) as u32,
             count: 1,
-            at: at.pid as u32,
+            at: at.pid,
             flags: record::ReadRunFlags::empty(),
             ct: pid_ct as u32,
             rt: 0,
         }
         .encode()];
         reads.extend(asked.of.pid.tensor_ref().encode());
-        let tile = |t: tt_isa::dram::DramRange, port: u32, to: u64| {
-            let (channel, from, len) = (t.channel().index(), t.offset(), t.len());
-            words::Move {
-                op: words::MoveOp::Read,
-                channel: u32::from(channel),
-                port: port % u32::from(tt_isa::dram::PORTS),
-                offset: from as u32,
-                l1: to as u32,
-                len: len as u32,
-            }
-            .encode()
-        };
-        reads.push(tile(asked.of.wp.tile(p, 0), 0, at.wp));
-        reads.push(tile(asked.of.page_rows.tile(0, p), 1, at.row_idx));
+        reads.push(read_tile(asked.of.wp.tile(p, 0), at.wp, 0));
+        reads.push(read_tile(asked.of.page_rows.tile(0, p), at.row_idx, 1));
         let of_x = asked.dense_x.tensor_ref().encode();
         let mut j0 = 0;
         while j0 < ht {
             let cols = asked.sizes().tilized().min(32 - (j0 % 32)).min(ht - j0);
             reads.push(
                 record::SelectRows {
-                    idx_at: at.row_idx as u32,
+                    idx_at: at.row_idx,
                     count: 32,
                     bound: asked.x_rows as u32,
                     j0: (j0 / 32) as u32,
                     cols: cols as u32,
-                    stage_at: at.rows as u32,
+                    stage_at: at.rows,
                     word: record::SelectRowsWord::dense(j0 as u32 % 32),
                 }
                 .encode(),
@@ -805,9 +793,9 @@ impl PageStages<'_> {
             reads.extend((0..cols).map(|k| {
                 words::Tilize {
                     op: words::TilizeOp::Tilize,
-                    block: (at.rows + k as u64 * 128) as u32,
+                    block: at.rows + k as u32 * 128,
                     stride: cols as u32 * 128,
-                    slot: (slot(at.a, j0 + k) + TILE_DATA) as u32,
+                    slot: slot(at.a, j0 + k) + SLOT_DATA,
                     valid: fill::param(32, 32),
                 }
                 .encode()
@@ -830,7 +818,7 @@ impl PageStages<'_> {
         let skip = (self.asked.of.skip).filter(|&s| p + 1 < pages || s == bound);
         // Where `pid`'s tile holds page `p`'s expert.
         let q = p % 32;
-        let expert = self.at.pid as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+        let expert = self.at.pid + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
         let mut reads = gather_of_block(block, *first, product.a, product.weights).to_vec();
         record::Gather::edit(&mut reads[0], |g| g.op = record::GatherOp::Indexed);
         let by = record::IndexedBy {
@@ -859,8 +847,8 @@ impl PageStages<'_> {
         let c_ref = self.out.tensor_ref();
         let [c0, c1] = c_ref.encode();
         let head = record::Scatter {
-            out_at: (self.at.out_down + TILE_DATA) as u32,
-            stride: TILE_SLOT as u32,
+            out_at: self.at.out_down + SLOT_DATA,
+            stride: SLOT_BYTES,
             i0: 0,
             rows: 1,
             j0: j0 as u32,

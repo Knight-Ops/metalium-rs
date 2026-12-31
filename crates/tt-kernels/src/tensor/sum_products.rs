@@ -1,15 +1,16 @@
 //! Sums of element-wise products over rows or columns.
 
 use std::sync::Arc;
+use tt_isa::l1::SLOT_BYTES;
 
-use tt_isa::dm::{words, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
-use crate::job::write_run;
+use crate::job::{read_bytes, slot, write_run};
 use crate::memo::KeptPrograms;
 use crate::sfpu::reduce::{LaneRun, LanesChunk, ProductsLayout};
 
@@ -20,16 +21,17 @@ use crate::sfpu::reduce::{LaneRun, LanesChunk, ProductsLayout};
 /// consecutive L1 slots. Returns the entries and each tile's L1 slot. An interleaved column of
 /// tiles is a few spans (a matrix of 4 tile columns over 8 channels: its even rows on one channel,
 /// its odd on another, each run consecutive); a placement without runs is a read a tile.
-fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8]>, Vec<u64>)> {
-    let max = u64::from(tt_isa::noc::niu::MAX_REQUEST_BYTES);
+fn span_reads(slots: &[tt_isa::dram::DramRange], at: u32) -> Result<(Vec<[u32; 8]>, Vec<u32>)> {
+    let max = tt_isa::noc::niu::MAX_REQUEST_BYTES;
     let mut order: Vec<usize> = (0..slots.len()).collect();
     order.sort_by_key(|&k| (slots[k].channel().index(), slots[k].offset()));
-    let mut addr = vec![0u64; slots.len()];
+    let mut addr = vec![0u32; slots.len()];
     let mut entries = Vec::new();
     let (mut next, mut i) = (at, 0);
     while i < order.len() {
         let first = slots[order[i]];
-        if first.len() != TILE_SLOT || first.offset() % tt_isa::dram::ALIGN != next % 64 {
+        if first.len() != TILE_SLOT || first.offset() % tt_isa::dram::ALIGN != u64::from(next % 64)
+        {
             return Err(TensorError::Shape(format!(
                 "a span read of {} bytes at {:#x} into {next:#x}",
                 first.len(),
@@ -45,23 +47,14 @@ fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8
             j += 1;
         }
         for (n, &k) in order[i..j].iter().enumerate() {
-            addr[k] = next + n as u64 * TILE_SLOT;
+            addr[k] = slot(next, n);
         }
-        let bytes = (j - i) as u64 * TILE_SLOT;
+        let bytes = (j - i) as u32 * SLOT_BYTES;
         let mut done = 0;
         while done < bytes {
             let len = (bytes - done).min(max);
-            entries.push(
-                words::Move {
-                    op: words::MoveOp::Read,
-                    channel: u32::from(first.channel().index()),
-                    port: (entries.len() % tt_isa::dram::PORTS as usize) as u32,
-                    offset: (first.offset() + done) as u32,
-                    l1: (next + done) as u32,
-                    len: len as u32,
-                }
-                .encode(),
-            );
+            let turn = entries.len();
+            entries.push(read_bytes(first, done..done + len, turn, next + done));
             done += len;
         }
         next += bytes;
@@ -164,7 +157,7 @@ pub fn sum_products_columns(
                 let (mut gather, w_at) = span_reads(&w_slots, layout.w_at[h])?;
                 let (x_reads, x_at) = span_reads(&x_slots, layout.x_at[h])?;
                 gather.extend(x_reads);
-                let at: Vec<[u64; 2]> = w_at.into_iter().zip(x_at).map(|(w, x)| [w, x]).collect();
+                let at: Vec<[u32; 2]> = w_at.into_iter().zip(x_at).map(|(w, x)| [w, x]).collect();
                 let chunk = ProductsChunk::of(tiles, rt, valid);
                 let programs = products_programs(chunk, h, (j % 32) as u32, at, &layout);
                 let scatter = if k + 1 == chunks.len() {
@@ -266,7 +259,7 @@ fn sum_products_lanes(
         }
         let q = job % width;
         last_set[q] ^= 1;
-        let slots = prior_base + (last_set[q] * lanes) as u64 * TILE_SLOT;
+        let slots = slot(prior_base, last_set[q] * lanes);
         let tile_cols: Vec<u32> = cols.iter().map(|&j| (j % 32) as u32).collect();
         let (runs, order) = lane_runs(&tile_cols);
         for (k, tiles) in chunks.iter().enumerate() {
@@ -276,10 +269,7 @@ fn sum_products_lanes(
             // The chunk's tiles, each in its own read, slot `i` of the half row `tiles.start + i`.
             let mut gather = Vec::with_capacity(2 * tiles.len());
             for (i, r) in tiles.clone().enumerate() {
-                let (wa, xa) = (
-                    layout.w_at[h] + i as u64 * TILE_SLOT,
-                    layout.x_at[h] + i as u64 * TILE_SLOT,
-                );
+                let (wa, xa) = (slot(layout.w_at[h], i), slot(layout.x_at[h], i));
                 gather.extend(span_reads(&[w.tile(r, col)], wa)?.0);
                 gather.extend(span_reads(&[x.tile(r, g)], xa)?.0);
             }
@@ -292,11 +282,7 @@ fn sum_products_lanes(
                     .enumerate()
                     .flat_map(|(i, &c)| {
                         let j = 32 * g + c as usize;
-                        write_run(
-                            slots + i as u64 * TILE_SLOT,
-                            &ro,
-                            j * ct + col..j * ct + col + 1,
-                        )
+                        write_run(slot(slots, i), &ro, j * ct + col..j * ct + col + 1)
                     })
                     .collect()
             } else {
@@ -361,11 +347,11 @@ fn products_programs(
     chunk: ProductsChunk,
     h: usize,
     column: u32,
-    at: Vec<[u64; 2]>,
+    at: Vec<[u32; 2]>,
     layout: &ProductsLayout,
 ) -> Programs {
     /// The layout by its chunks' most tile rows.
-    type Key = (ProductsChunk, usize, u32, Vec<[u64; 2]>, usize);
+    type Key = (ProductsChunk, usize, u32, Vec<[u32; 2]>, usize);
     static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("sum of products programs");
     let key = (chunk, h, column, at, layout.kq);
     KEPT.get_or_build(key, layout, |keep, k, layout| {
@@ -407,20 +393,19 @@ fn lanes_programs(
     chunk: ProductsChunk,
     h: usize,
     runs: &[LaneRun],
-    slots: u64,
+    slots: u32,
     layout: &ProductsLayout,
 ) -> Programs {
     /// The layout by its chunks' most tile rows.
-    type Key = (ProductsChunk, usize, [Option<LaneRun>; 2], u64, usize);
+    type Key = (ProductsChunk, usize, [Option<LaneRun>; 2], u32, usize);
     static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("sums of products programs");
     let two = [runs.first().copied(), runs.get(1).copied()];
     let key = (chunk, h, two, slots, layout.kq);
     KEPT.get_or_build(key, layout, |keep, k, layout| {
         let &(chunk, h, runs, slots, _) = k;
         let runs: Vec<LaneRun> = runs.into_iter().flatten().collect();
-        let tile = |base: u64, i: usize| base + i as u64 * TILE_SLOT;
-        let at: Vec<[u64; 2]> = (0..chunk.rows)
-            .map(|i| [tile(layout.w_at[h], i), tile(layout.x_at[h], i)])
+        let at: Vec<[u32; 2]> = (0..chunk.rows)
+            .map(|i| [slot(layout.w_at[h], i), slot(layout.x_at[h], i)])
             .collect();
         // Any rows of a matrix that start and end as the chunk does.
         let start = usize::from(!chunk.first);

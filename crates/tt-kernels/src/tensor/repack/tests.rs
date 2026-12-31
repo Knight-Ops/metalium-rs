@@ -1,6 +1,6 @@
 //! A repack's folded copies, and the tiles it reads whole.
 
-use tt_isa::dm::TILE_DATA;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::whole_source_tile;
 
@@ -120,10 +120,10 @@ fn folded_repack_copies_move_the_same_words_in_order() {
                 "{name}, {width}-byte datums: {copies:?}"
             );
             for c in &copies {
-                let e = c.entry(slot + TILE_DATA as u32, out + TILE_DATA as u32);
+                let e = c.entry(slot + SLOT_DATA, out + SLOT_DATA);
                 assert!(Entry::decode(0xff, e).is_ok(), "{name}: {e:x?} decodes");
                 assert!(
-                    c.src_span()[1] <= TILE_SLOT - TILE_DATA,
+                    c.src_span()[1] <= SLOT_BYTES - SLOT_DATA,
                     "{name}: inside the slot"
                 );
             }

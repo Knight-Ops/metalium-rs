@@ -196,6 +196,7 @@ const LOOPED_TILES: usize = 16;
 /// loaded for it ([`runtime::run`]) and on the resident roles, gives one answer.
 #[test]
 fn a_looped_unpack_role_runs_behind_its_setup() {
+    use tt_isa::dm::{TILE_DATA, TILE_SLOT};
     use tt_kernels::runtime;
     use tt_kernels::sfpu::{kernel, ops};
     with_session(|s| {
@@ -212,8 +213,8 @@ fn a_looped_unpack_role_runs_behind_its_setup() {
         let input: Vec<u8> = (floats(17, LOOPED_TILES * 1024).iter())
             .flat_map(|x| x.to_le_bytes())
             .collect();
-        let (data, bytes) = (tt_isa::dm::TILE_DATA, 4096usize);
-        let at = |tiles: u64, n: usize| tiles + n as u64 * tt_isa::dm::TILE_SLOT + data;
+        let bytes = 4096usize;
+        let at = |tiles: u32, n: usize| u64::from(tiles) + n as u64 * TILE_SLOT + TILE_DATA;
         let stage: Vec<(u64, &[u8])> = (input.chunks_exact(bytes).enumerate())
             .map(|(n, t)| (at(layout.a_at, n), t))
             .collect();

@@ -209,7 +209,7 @@ fn phases_outer_mods() -> Vec<Instruction> {
 /// [`PairCode`] for a product whose first pair is in the slots at `(a0, b0)` (the bases its
 /// configuration names until a retarget moves them).
 pub(crate) fn pair_code(
-    first: (u64, u64),
+    first: (u32, u32),
     fmts: SrcFormats,
     fidelity: Fidelity,
     b_transposed: bool,
@@ -246,13 +246,13 @@ pub(crate) fn pair_code(
 }
 
 /// The `Src` configuration of a product: `B` into `SrcA` and `A` into `SrcB`, the first pair's.
-fn src_words((a0, b0): (u64, u64), fmts: SrcFormats, b_transposed: bool) -> ConfigWords {
+fn src_words((a0, b0): (u32, u32), fmts: SrcFormats, b_transposed: bool) -> ConfigWords {
     let mut words = ConfigWords::new();
     unpack_src_config(
         &mut words,
         Unpacker::SrcA,
         tile_descriptor(fmts.b),
-        TileFormat::new(fmts.b).image_at(b0),
+        TileFormat::new(fmts.b).image_at(b0.into()),
         fmts.b_out,
     );
     if b_transposed {
@@ -262,7 +262,7 @@ fn src_words((a0, b0): (u64, u64), fmts: SrcFormats, b_transposed: bool) -> Conf
         &mut words,
         Unpacker::SrcB,
         tile_descriptor(fmts.a),
-        TileFormat::new(fmts.a).image_at(a0),
+        TileFormat::new(fmts.a).image_at(a0.into()),
         fmts.a_out,
     );
     emit::built(words.set_all(&[

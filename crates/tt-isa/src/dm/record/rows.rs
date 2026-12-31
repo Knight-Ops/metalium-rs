@@ -403,16 +403,15 @@ pub(super) fn select_bf16_rows(
     [idx_at, count, j0, cols, stage_at, word]: [u32; 6],
     emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
-    const DATA: u32 = TILE_DATA as u32;
     let aside = SelectRowsWord(word).aside();
     let slot = table.slot_bytes();
-    let word = |r: u32| idx_at + DATA + (r / 16 * 256 + r % 16) * 4;
+    let word = |r: u32| idx_at + SLOT_DATA + (r / 16 * 256 + r % 16) * 4;
     // A BF16 tile's face-row `h` of row `r`: 32 bytes, at 16 or 48 mod 64.
-    let face_row = |r: u32, h: u32| DATA + ((r / 16 * 2 + h) * 16 + r % 16) * 32;
+    let face_row = |r: u32, h: u32| SLOT_DATA + ((r / 16 * 2 + h) * 16 + r % 16) * 32;
     // Where row `r`'s face-row `h` of tile column `j` lands (`from` its source), and whether that
     // is the aside region.
     let at = |from: u32, r: u32, j: u32, h: u32| {
-        let to = stage_at + j * TILE_SLOT as u32 + face_row(r, h);
+        let to = stage_at + j * SLOT_BYTES + face_row(r, h);
         if (from ^ to) % 64 == 0 {
             (to, to, false)
         } else {

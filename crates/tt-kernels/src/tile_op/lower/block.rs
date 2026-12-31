@@ -162,7 +162,7 @@ pub(super) fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -
 
 /// The first operand's tiles (rows, terms) that a unit's last run left in its slots, and the
 /// first of those.
-type Held = (Range<usize>, Range<usize>, u64);
+type Held = (Range<usize>, Range<usize>, u32);
 
 /// Where a run's first operand is read from.
 enum FirstOperand {
@@ -237,11 +237,11 @@ struct Link {
     count: usize,
     half: Option<u8>,
     code: RunCode,
-    a_at: u64,
-    b_at: u64,
+    a_at: u32,
+    b_at: u32,
     /// The terms of `A` its slots hold, and the first of those slots.
     terms: Range<usize>,
-    terms_at: u64,
+    terms_at: u32,
     /// The slots hold them already.
     resident: bool,
 }
@@ -484,8 +484,8 @@ impl<'a> Contracted<'a> {
             record::Gather {
                 op: record::GatherOp::Gather,
                 word,
-                a_at: link.a_at as u32,
-                b_at: link.b_at as u32,
+                a_at: link.a_at,
+                b_at: link.b_at,
                 i0: block.rows.start as u32,
                 rows: block.rows.len() as u32,
                 j0: cols[0],
@@ -506,8 +506,8 @@ impl<'a> Contracted<'a> {
         }
         vec![
             record::Scatter {
-                out_at: link.code.out as u32,
-                stride: link.code.stride as u32,
+                out_at: link.code.out,
+                stride: link.code.stride,
                 i0: block.rows.start as u32,
                 rows: block.rows.len() as u32,
                 j0: block.cols.start as u32,
@@ -532,7 +532,7 @@ impl<'a> Contracted<'a> {
         // record reads plainly (a read ahead may not transpose).
         let may = block.turn < self.units
             && (!self.pair.transposed[1] || self.unpacks_b)
-            && matches!(self.op.ahead.get(block.turn), Some(Some(top)) if link.b_at >= *top);
+            && matches!(self.op.ahead.get(block.turn), Some(Some(top)) if u64::from(link.b_at) >= *top);
         if !may {
             return;
         }

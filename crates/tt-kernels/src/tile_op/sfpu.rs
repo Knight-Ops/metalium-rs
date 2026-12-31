@@ -517,7 +517,7 @@ impl Microkernel for Cast {
         // The looped roles are one tile's whatever the run (`sfpu::kernel::roles_looped`): the
         // arena alone bounds a run.
         let arena = if half {
-            crate::matmul::half()
+            u64::from(crate::matmul::half())
         } else {
             crate::l1::arena().len()
         };

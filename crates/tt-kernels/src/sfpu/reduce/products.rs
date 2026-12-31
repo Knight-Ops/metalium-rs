@@ -3,6 +3,7 @@
 use tt_isa::backend::{self, Before, ConfigWords, Gpr};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::sync::{self, Unit};
 
 use crate::datapath::{
@@ -69,7 +70,7 @@ pub struct LanesChunk<'a> {
     /// It continues the sums an earlier chunk packed.
     pub prior: bool,
     /// Where each row's tile of the matrix, and of `x`, is.
-    pub tiles: &'a [[u64; 2]],
+    pub tiles: &'a [[u32; 2]],
     /// Its rows of the matrix's `rt`.
     pub rows: std::ops::Range<usize>,
     pub rt: usize,
@@ -90,7 +91,7 @@ pub fn roles_products_lanes(
     layout: &ProductsLayout,
     chunk: LanesChunk<'_>,
     runs: &[LaneRun],
-    slots: u64,
+    slots: u32,
     finish: &[Instruction],
 ) -> crate::code::LoopedRoles {
     use super::kernel::B_ROW;
@@ -132,7 +133,7 @@ pub fn roles_products_lanes(
             tile_base_units(slots) - slot,
         );
     }
-    let read = |p: &mut Vec<Instruction>, gpr: Gpr, at: u64, row: u32| {
+    let read = |p: &mut Vec<Instruction>, gpr: Gpr, at: u32, row: u32| {
         p.push(backend::wait_for_unpacker0(Before::CONFIG));
         p.extend(set_gpr(gpr, tile_base_units(at)));
         p.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
@@ -215,7 +216,7 @@ pub fn roles_products_lanes(
     set(
         &mut pack,
         OUT_GPR,
-        pack_dest_units(slots + tt_isa::dm::TILE_DATA) - slot,
+        pack_dest_units(slots + SLOT_DATA) - slot,
     );
     let column = pack.len() as u32;
     pack.extend(sync::take(s.computed, Before::PACKER));
@@ -295,17 +296,17 @@ pub fn products_lanes_requirements(kq: usize, lanes: usize) -> Requirements {
 #[derive(Clone, Debug)]
 pub struct ProductsLayout {
     pub kq: usize,
-    pub w_at: [u64; 2],
-    pub x_at: [u64; 2],
-    pub prior_at: [u64; 2],
-    pub out_at: u64,
+    pub w_at: [u32; 2],
+    pub x_at: [u32; 2],
+    pub prior_at: [u32; 2],
+    pub out_at: u32,
     pub sems: ReduceSemaphores,
     pub init: Vec<SemaphoreInit>,
 }
 
 impl ProductsLayout {
     pub fn placed(kq: usize, l1: &crate::l1::Placed) -> ProductsLayout {
-        let half = kq as u64 * TILE_SLOT;
+        let half = kq as u32 * SLOT_BYTES;
         let (w, x, prior) = (
             l1.addr("products matrix"),
             l1.addr("products column"),
@@ -315,7 +316,7 @@ impl ProductsLayout {
             kq,
             w_at: [w, w + half],
             x_at: [x, x + half],
-            prior_at: [prior, prior + TILE_SLOT],
+            prior_at: [prior, prior + SLOT_BYTES],
             out_at: l1.addr("reduce outputs"),
             sems: ReduceSemaphores {
                 unpacked: l1.semaphore("reduce unpacked"),
@@ -356,9 +357,9 @@ const PRODUCT_PRIOR_GPR: Gpr = Gpr::R42;
 pub fn roles_products(
     layout: &ProductsLayout,
     h: usize,
-    prior: Option<u64>,
-    tiles: &[[u64; 2]],
-    pack_at: u64,
+    prior: Option<u32>,
+    tiles: &[[u32; 2]],
+    pack_at: u32,
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
@@ -392,7 +393,7 @@ pub fn roles_products(
     // Each input's two tiles where its chunk's reads landed them (`tensor::sum_products_rows`
     // groups a chunk's reads by channel, so a tile's slot is not its row's): one absolute address
     // a tile, the role unrolled (a few instructions an input).
-    let read = |p: &mut Vec<Instruction>, gpr: Gpr, at: u64, row: u32| {
+    let read = |p: &mut Vec<Instruction>, gpr: Gpr, at: u32, row: u32| {
         // The last unpack done with the register before it moves (as a stepped base waits).
         p.push(backend::wait_for_unpacker0(Before::CONFIG));
         p.extend(set_gpr(gpr, tile_base_units(at)));
@@ -440,7 +441,7 @@ pub fn roles_products(
     set(
         &mut pack,
         OUT_GPR,
-        pack_dest_units(pack_at + tt_isa::dm::TILE_DATA) - slot,
+        pack_dest_units(pack_at + SLOT_DATA) - slot,
     );
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.extend(pack_tile_from_dst_gpr(

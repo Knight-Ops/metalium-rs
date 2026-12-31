@@ -5,6 +5,7 @@ use super::layout::Slots;
 use super::prelude::TF32_CODE;
 use super::{Fidelity, BF16_CODE};
 use tt_isa::format::{SrcType, TileFormat};
+use tt_isa::l1::SLOT_BYTES;
 use tt_isa::tile::L1Format;
 
 /// How operands reach `Src`, and so the precision the Matrix Unit multiplies
@@ -61,12 +62,12 @@ const fn edge_code(format: TileFormat) -> u32 {
 impl SrcFormats {
     /// Unpacker 1's base address for `A`'s tile in the slot at `slot`
     /// ([`crate::datapath::slot_base_units`]).
-    pub fn a_base(self, slot: u64) -> u32 {
+    pub fn a_base(self, slot: u32) -> u32 {
         crate::datapath::slot_base_units(self.a, slot)
     }
 
     /// Unpacker 0's base address for `B`'s tile in the slot at `slot`, as [`SrcFormats::a_base`].
-    pub fn b_base(self, slot: u64) -> u32 {
+    pub fn b_base(self, slot: u32) -> u32 {
         crate::datapath::slot_base_units(self.b, slot)
     }
 
@@ -158,7 +159,7 @@ impl SrcRoute {
 
     /// Bytes of a face row of a one-row `A` packed `[K / 32, 32]` in `A`'s format
     /// ([`crate::tensor::pack_row`], [`packed_a_pairs`]): 64 for FP32, 32 for BF16.
-    pub const fn packed_row_bytes(self) -> u64 {
+    pub const fn packed_row_bytes(self) -> u32 {
         match self.packed_a() {
             Some(format) => crate::tensor::packed_row_bytes(format),
             None => crate::tensor::packed_row_bytes(TileFormat::FP32),
@@ -169,7 +170,7 @@ impl SrcRoute {
     /// whatever its format (`READ_RUN` steps by it), `B`'s its own ([`SrcRoute::b_slot`]).
     pub const fn packed_row_slots(self) -> Slots {
         Slots {
-            a: tt_isa::dm::TILE_SLOT,
+            a: SLOT_BYTES,
             b: self.b_slot(),
         }
     }
@@ -191,20 +192,20 @@ impl SrcRoute {
     /// The bytes a `B` tile takes in a GDDR-staged plan's L1: a packed `B`'s own slot (its format's,
     /// [`tt_isa::dm::record::GatherWord::b_format`] reads it there), so a ring holds more tiles
     /// (`docs/guide/storage-formats.md`); [`tt_isa::dm::TILE_SLOT`] otherwise.
-    pub const fn b_slot(self) -> u64 {
+    pub const fn b_slot(self) -> u32 {
         match self.packed_b() {
-            Some(format) => format.slot_bytes(),
-            None => tt_isa::dm::TILE_SLOT,
+            Some(format) => format.l1_slot(),
+            None => SLOT_BYTES,
         }
     }
 
     /// The bytes an `A` tile takes in a GDDR-staged plan's L1: a packed `A`'s own slot (its
     /// format's, [`tt_isa::dm::record::GatherWord::a_format`] reads it there), as [`SrcRoute::b_slot`] is
     /// `B`'s; [`tt_isa::dm::TILE_SLOT`] otherwise.
-    pub const fn a_slot(self) -> u64 {
+    pub const fn a_slot(self) -> u32 {
         match self.packed_a() {
-            Some(format) => format.slot_bytes(),
-            None => tt_isa::dm::TILE_SLOT,
+            Some(format) => format.l1_slot(),
+            None => SLOT_BYTES,
         }
     }
 

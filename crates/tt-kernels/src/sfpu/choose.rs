@@ -20,8 +20,9 @@
 //! IEEE comparison have it ([`reference`]).
 
 use tt_isa::backend::{self, Before, ConfigWords};
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::{Bits, Instruction};
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 
 use super::{Cond, Format, LReg, LoopPolicy, Program, ROW_LOOP_ADDR_MOD};
@@ -32,6 +33,7 @@ use crate::datapath::{
     CLEAR_DST_RWC,
 };
 use crate::emit;
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -327,9 +329,9 @@ pub fn math(cols: usize, k: usize) -> Code {
 /// A job's slots and semaphores: the dense row's tiles, the limit's slot and the result's tiles.
 #[derive(Clone, Debug)]
 pub struct Layout {
-    pub in_at: u64,
-    pub limit_at: u64,
-    pub out_at: u64,
+    pub in_at: u32,
+    pub limit_at: u32,
+    pub out_at: u32,
     unpacked: Semaphore,
     computed: Semaphore,
     pub init: Vec<SemaphoreInit>,
@@ -367,10 +369,7 @@ pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles
     tile_unpack_config(&mut words, layout.in_at);
     unpack.extend(config_program(&words));
     for t in 0..n {
-        unpack.extend(unpack_tile_to_dst(
-            layout.in_at + t as u64 * TILE_SLOT,
-            64 * t as u32,
-        ));
+        unpack.extend(unpack_tile_to_dst(slot(layout.in_at, t), 64 * t as u32));
     }
     unpack.extend(unpack_datums_to_dst(
         layout.limit_at,
@@ -389,7 +388,7 @@ pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles
     pack.extend(sync::take(layout.computed, Before::PACKER));
     for t in 0..n {
         pack.extend(pack_tile_from_dst(
-            layout.out_at + t as u64 * TILE_SLOT + TILE_DATA,
+            slot(layout.out_at, t) + SLOT_DATA,
             64 * t as u32,
         ));
     }

@@ -188,7 +188,7 @@ fn dram_words(range: tt_isa::dram::DramRange, niu: Niu) -> (u32, u32, u32) {
     let c = (0..tt_isa::dram::PORTS)
         .find_map(|port| range.channel().endpoint(niu, port))
         .expect("an endpoint the NoC owns");
-    (u32::from(c.x()), u32::from(c.y()), range.offset() as u32)
+    (u32::from(c.x()), u32::from(c.y()), range.offset32())
 }
 
 pub(super) fn check_lengths(len: u32, sa: u32, da: u32) -> Result<()> {

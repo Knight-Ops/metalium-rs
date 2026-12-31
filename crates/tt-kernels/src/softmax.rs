@@ -21,8 +21,9 @@
 //! B starts it only once NC has written the last pass's output, which pass 2 and 3 read back.
 
 use tt_isa::backend::{self, Before, ConfigWords, Gpr};
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 
 use crate::code::{Code, Loop, LoopedRoles, Programs};
@@ -120,12 +121,12 @@ pub struct Semaphores {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub kq: usize,
-    pub x: [u64; 2],
-    pub mask: [u64; 2],
-    pub out: [u64; 2],
-    pub acc: u64,
-    pub max: u64,
-    pub sum: u64,
+    pub x: [u32; 2],
+    pub mask: [u32; 2],
+    pub out: [u32; 2],
+    pub acc: u32,
+    pub max: u32,
+    pub sum: u32,
     pub sems: Semaphores,
     pub init: Vec<SemaphoreInit>,
 }
@@ -224,7 +225,7 @@ pub fn roles(
 
     // What each kernel unpacks once, first: the statistics the pass reads, and the accumulator
     // a later chunk continues from.
-    let mut once: Vec<(u64, u32)> = match pass {
+    let mut once: Vec<(u32, u32)> = match pass {
         Pass::Max => vec![],
         Pass::Sum | Pass::SumOut => vec![(l.max, MAX_ROW)],
         Pass::Out => vec![(l.max, MAX_ROW), (l.sum, SUM_ROW)],
@@ -320,7 +321,7 @@ pub fn roles(
         set(
             &mut pack,
             OUT_GPR,
-            back(pack_dest_units(l.out[h] + TILE_DATA)),
+            back(pack_dest_units(l.out[h] + SLOT_DATA)),
         );
         let block = pack.len();
         pack.extend(sync::take(s.computed, Before::PACKER));
@@ -339,7 +340,7 @@ pub fn roles(
             (true, Statistic::Sum) => l.sum,
         };
         pack.extend(sync::take(s.computed, Before::PACKER));
-        pack.extend(pack_tile_from_dst(to + TILE_DATA, OUT_ROW));
+        pack.extend(pack_tile_from_dst(to + SLOT_DATA, OUT_ROW));
         pack.extend(sync::post_after(Unit::Packer, s.free));
     }
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
@@ -429,7 +430,7 @@ pub fn softmax_rows(
     let l = layout_for(ct)?;
     let out = DramTensor::alloc_elem(alloc, x.rows, x.cols, Elem::F32)?;
     let (xr, mr, or) = (x.tensor_ref(), mask.tensor_ref(), out.tensor_ref());
-    let read = |first: usize, count: usize, at: u64, t: &tt_isa::dm::record::TensorRef| {
+    let read = |first: usize, count: usize, at: u32, t: &tt_isa::dm::record::TensorRef| {
         read_run(t, first..first + count, ct, at)
     };
     let chunks = ct.div_ceil(l.kq);

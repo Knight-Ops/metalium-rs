@@ -1,6 +1,7 @@
 //! Rotary position embedding as one op.
 
 use tt_isa::dm::TILE_SLOT;
+use tt_isa::l1::SLOT_BYTES;
 
 use super::alloc::DramAlloc;
 use super::eltwise::{eltwise_rows, f32_result_formats, result_elem, BlockOperand};
@@ -97,7 +98,7 @@ impl Rope<'_> {
                 let src = x
                     .tensor
                     .tile(x.at[0] / 32 + i, x.at[1] / 32 + h * dt + (k + half) % dt);
-                gather.push(read_part(src, 0..TILE_SLOT, n, slot(r_at, n)));
+                gather.push(read_part(src, 0..SLOT_BYTES, n, slot(r_at, n)));
             }
             let mut job = Chain::after("rope gather", gather);
             job.then("rope product", product);
@@ -110,8 +111,8 @@ impl Rope<'_> {
 }
 
 /// Where a run of `len` tiles has `x`, `cos`, `rotate(x)`, `sin`, the product and the result.
-fn run_slots(len: usize) -> [u64; 6] {
-    std::array::from_fn(|k| slot(tt_isa::l1::DATA.base, k * len))
+fn run_slots(len: usize) -> [u32; 6] {
+    std::array::from_fn(|k| slot(crate::l1::DATA_BASE, k * len))
 }
 
 /// The two kernels of a run of `len` tiles at [`run_slots`], `x cos` and `rotate(x) sin` added to
@@ -119,7 +120,7 @@ fn run_slots(len: usize) -> [u64; 6] {
 fn run_kernels(len: usize, live: u32, last: Formats) -> Result<[Step; 2]> {
     use crate::sfpu::ops::kind_sfpu;
     let [x_at, c_at, r_at, s_at, p_at, o_at] = run_slots(len);
-    crate::l1::note_planned_top(slot(o_at, len));
+    crate::l1::note_planned_top(slot(o_at, len).into());
     let op = |kind| RowsOp {
         rows: live,
         ..RowsOp::whole(kind)

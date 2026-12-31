@@ -158,7 +158,7 @@ fn units_of_the_same_reads_share_them_in_groups() {
             cols: 0,
         }
         .encode()];
-        let slots = [(0x2_0000, 40_000u64), (0x4_0000, 100)];
+        let slots = [(0x2_0000, 40_000u32), (0x4_0000, 100)];
         let own = record::ReadRun {
             first: 0,
             count: 0,

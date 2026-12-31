@@ -1,7 +1,8 @@
 //! Element-wise SFPU ops: operands, broadcasts, formats and jobs.
 
+use tt_isa::dm::record;
 use tt_isa::dm::record::{ReadRunFlags, TensorRef};
-use tt_isa::dm::{record, TILE_DATA};
+use tt_isa::l1::SLOT_DATA;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -417,12 +418,12 @@ fn sfpu_divide(
     let flags_at = layout.c_at.expect("declared domain status slots");
     let mut jobs = Vec::new();
     for tile in 0..rt * ct {
-        let read = |at: u64, flags: ReadRunFlags, reference: [[u32; 8]; 2]| {
+        let read = |at: u32, flags: ReadRunFlags, reference: [[u32; 8]; 2]| {
             vec![
                 record::ReadRun {
                     first: tile as u32,
                     count: 1,
-                    at: at as u32,
+                    at,
                     flags,
                     ct: ct as u32,
                     rt: 0,
@@ -443,17 +444,14 @@ fn sfpu_divide(
             if bcast == Broadcast::Row {
                 // Materialize this one row within its local tile so the
                 // long divide body can use the runner's compact row loop.
+                let datum = |r, c| b_at + SLOT_DATA + tt_isa::dm::face_index(r, c) as u32 * 4;
                 for row in 1..32 {
                     for col in [0, 16] {
                         gather.push(
                             words::L1Copy {
                                 op: words::CopyOp::Words,
-                                src: (b_at + TILE_DATA + tt_isa::dm::face_index(0, col) as u64 * 4)
-                                    as u32,
-                                dst: (b_at
-                                    + TILE_DATA
-                                    + tt_isa::dm::face_index(row, col) as u64 * 4)
-                                    as u32,
+                                src: datum(0, col),
+                                dst: datum(row, col),
                                 count: 16,
                                 src_stride: 4,
                                 dst_stride: 4,
@@ -476,7 +474,7 @@ fn sfpu_divide(
                 what: "checked integer division scatter",
                 entries: vec![
                     words::CheckFlags {
-                        slot: flags_at as u32,
+                        slot: flags_at,
                         rows: (a.rows - tile / ct * 32).min(32) as u32,
                         cols: (a.cols - tile % ct * 32).min(32) as u32,
                     }
@@ -484,7 +482,7 @@ fn sfpu_divide(
                     record::WriteRun {
                         first: tile as u32,
                         count: 1,
-                        at: layout.out_at as u32,
+                        at: layout.out_at,
                         ct: 0,
                     }
                     .encode(),
