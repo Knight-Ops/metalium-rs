@@ -12,7 +12,7 @@ use super::applied::Applied;
 use super::from_capture::{
     declared_tensors, freed_inside, op_alloc_prefixes, walk, walk_stream, UnitUses,
 };
-use super::index::{Index, TimedIndex};
+use super::index::{Index, TimedExtent, TimedIndex};
 use super::{Kinds, Use};
 
 /// The prefix of `allocs` already verified by [`Applied::check_op`] for an ongoing capture, keyed
@@ -275,87 +275,22 @@ impl Applied {
         let events = live_events(&timed, &tracked, max_allocs);
         let calls: Vec<crate::trace::CallIndex> =
             c.units.iter().map(crate::trace::CallIndex::of).collect();
-        let n_channels = timed.channels.len();
         let threads = threads.min(c.ops.len()).max(1);
         let scan_ops = |ops: std::ops::Range<usize>| -> BTreeMap<usize, usize> {
-            let init_step = op_allocs[ops.start];
-            let mut live_channels: Vec<BTreeMap<u64, (u64, usize)>> =
-                vec![BTreeMap::new(); n_channels];
-            let mut bounds: Vec<(u64, u64)> = vec![(u64::MAX, 0); n_channels];
-            let mut dirty: Vec<bool> = vec![false; n_channels];
-            let mut live_count = 0usize;
-            for (ci, list) in timed.channels.iter().enumerate() {
-                for e in list {
-                    if tracked[e.extent.tensor] && e.born <= init_step && init_step < e.died {
-                        live_channels[ci].insert(e.base, (e.extent.end, e.extent.tensor));
-                        live_count += 1;
-                    }
-                }
-                if let (Some((&min_b, _)), Some((_, &(max_e, _)))) = (
-                    live_channels[ci].first_key_value(),
-                    live_channels[ci].last_key_value(),
-                ) {
-                    bounds[ci] = (min_b, max_e);
-                }
-            }
-            let mut ev_idx = events.partition_point(|ev| ev.step <= init_step);
+            let mut live = LiveExtents::at(&timed, &tracked, &events, op_allocs[ops.start]);
             let mut first_hit: BTreeMap<usize, usize> = BTreeMap::new();
             for k in ops {
-                let cur_step = op_allocs[k];
-                let mut any_dirty = false;
-                while ev_idx < events.len() && events[ev_idx].step <= cur_step {
-                    let ev = &events[ev_idx];
-                    ev_idx += 1;
-                    let ci = usize::from(ev.channel);
-                    if ev.birth {
-                        if live_channels[ci]
-                            .insert(ev.base, (ev.end, ev.tensor))
-                            .is_none()
-                        {
-                            live_count += 1;
-                        }
-                    } else if live_channels[ci].remove(&ev.base).is_some() {
-                        live_count -= 1;
-                    }
-                    dirty[ci] = true;
-                    any_dirty = true;
-                }
-                if any_dirty {
-                    for ci in 0..n_channels {
-                        if dirty[ci] {
-                            dirty[ci] = false;
-                            bounds[ci] = match (
-                                live_channels[ci].first_key_value(),
-                                live_channels[ci].last_key_value(),
-                            ) {
-                                (Some((&min_b, _)), Some((_, &(max_e, _)))) => (min_b, max_e),
-                                _ => (u64::MAX, 0),
-                            };
-                        }
-                    }
-                }
-                if live_count == 0 {
+                live.advance(op_allocs[k]);
+                if live.count == 0 {
                     continue;
                 }
-                let rec = &c.ops[k];
                 let mut check_move = |w: [u32; 8], _whole: bool, _kind: Kinds| {
-                    let Some(m) = words::Move::of(&w) else {
-                        return;
-                    };
-                    let ci = m.channel as usize;
-                    if let Some(&(min_b, max_e)) = bounds.get(ci) {
-                        let at = u64::from(m.offset);
-                        if at >= min_b && at < max_e {
-                            if let Some((_, &(end, t))) = live_channels[ci].range(..=at).next_back()
-                            {
-                                if at < end {
-                                    first_hit.entry(t).or_insert(k);
-                                }
-                            }
-                        }
+                    let held = words::Move::of(&w).and_then(|m| live.tensor(m.channel, m.offset));
+                    if let Some(t) = held {
+                        first_hit.entry(t).or_insert(k);
                     }
                 };
-                for ((uc, own), calls) in c.units.iter().zip(&rec.entries).zip(&calls) {
+                for ((uc, own), calls) in c.units.iter().zip(&c.ops[k].entries).zip(&calls) {
                     walk_stream(uc, calls, own.clone(), &mut check_move);
                 }
             }
@@ -419,4 +354,68 @@ fn live_events(timed: &TimedIndex, tracked: &[bool], steps: usize) -> Vec<LiveEv
     }
     events.sort_unstable_by_key(|ev| (ev.step, ev.birth));
     events
+}
+
+/// The extents of [`live_events`]' tensors that are live after some step, by channel.
+struct LiveExtents<'a> {
+    /// The events not yet taken.
+    events: &'a [LiveEvent],
+    /// By channel, each extent's end and tensor, by its base.
+    channels: Vec<BTreeMap<u64, (u64, usize)>>,
+    /// By channel, the lowest base and the highest one's end: most moves lie outside them.
+    bounds: Vec<(u64, u64)>,
+    /// The extents live in all.
+    count: usize,
+}
+
+impl<'a> LiveExtents<'a> {
+    fn at(timed: &TimedIndex, tracked: &[bool], events: &'a [LiveEvent], step: usize) -> Self {
+        let live = |list: &Vec<TimedExtent>| -> BTreeMap<u64, (u64, usize)> {
+            list.iter()
+                .filter(|e| tracked[e.extent.tensor] && e.born <= step && step < e.died)
+                .map(|e| (e.base, (e.extent.end, e.extent.tensor)))
+                .collect()
+        };
+        let channels: Vec<_> = timed.channels.iter().map(live).collect();
+        LiveExtents {
+            events: &events[events.partition_point(|ev| ev.step <= step)..],
+            bounds: channels.iter().map(Self::bounds_of).collect(),
+            count: channels.iter().map(BTreeMap::len).sum(),
+            channels,
+        }
+    }
+
+    fn bounds_of(channel: &BTreeMap<u64, (u64, usize)>) -> (u64, u64) {
+        match (channel.first_key_value(), channel.last_key_value()) {
+            (Some((&base, _)), Some((_, &(end, _)))) => (base, end),
+            _ => (u64::MAX, 0),
+        }
+    }
+
+    /// Take the events up to `step`, no earlier than the last one asked for.
+    fn advance(&mut self, step: usize) {
+        while let Some((ev, rest)) = self.events.split_first().filter(|(ev, _)| ev.step <= step) {
+            self.events = rest;
+            let channel = &mut self.channels[usize::from(ev.channel)];
+            let before = channel.len();
+            if ev.birth {
+                channel.insert(ev.base, (ev.end, ev.tensor));
+            } else {
+                channel.remove(&ev.base);
+            }
+            self.count = self.count + channel.len() - before;
+            self.bounds[usize::from(ev.channel)] = Self::bounds_of(channel);
+        }
+    }
+
+    /// The tensor whose live extent holds `offset` of `channel`.
+    fn tensor(&self, channel: u32, offset: u32) -> Option<usize> {
+        let at = u64::from(offset);
+        let &(low, high) = self.bounds.get(channel as usize)?;
+        if at < low || at >= high {
+            return None;
+        }
+        let (_, &(end, t)) = self.channels[channel as usize].range(..=at).next_back()?;
+        (at < end).then_some(t)
+    }
 }

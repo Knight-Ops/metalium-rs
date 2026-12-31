@@ -394,7 +394,7 @@ fn registry() -> MutexGuard<'static, Vec<&'static dyn Counted>> {
 }
 
 /// The entries of each cache used so far, by name: whether a long run's caches settle. Only one that
-/// keeps growing needs a bound.
+/// keeps growing needs a bound. `burn-tt` prints them as a card detaches (`TT_HOST_TIMES=1`).
 pub fn counts() -> Vec<(&'static str, usize)> {
     let used = registry().clone();
     let mut counts: Vec<_> = used.into_iter().map(Counted::count).collect();
