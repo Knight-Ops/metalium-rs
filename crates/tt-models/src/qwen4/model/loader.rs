@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use burn::module::{Module, ModuleMapper, Param};
 use burn::tensor::backend::Backend;
-use burn::tensor::{DType, Tensor, TensorData};
+use burn::tensor::{DType, Tensor};
 use burn_tt::Zeros;
 
 use super::super::experts::ExpertBank;
@@ -14,9 +14,9 @@ use super::super::mtp::Mtp;
 use super::super::ple::{NgramRows, NgramTable};
 use super::super::{Qwen4Config, QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 use super::{experts_format, storage_plan, Qwen4};
-use crate::expert_bank::ExpertProj;
+use crate::expert_bank::store_experts;
 use crate::llama::Precision;
-use crate::load::{load_mapped_shards, weights_files, LoadError, Loaded, Source};
+use crate::load::{load_mapped_shards, may_load, weights_files, LoadError, Loaded, Source};
 use crate::moe::{DenseExperts, ExpertLayout, LaidOut};
 use crate::nn::{FilledIn, ToF32, Values};
 use crate::quant::Format;
@@ -283,8 +283,8 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
     /// computes the MoE with. With `halves`, each half of the experts closed by a zero block, and
     /// on a tensor-parallel device each matrix dealt by expert as soon as it is on the card
     /// (`burn_tt::tp::place_experts`, before its stored format lays it out). A layer's three F32
-    /// matrices pass through the host one at a time.
-    pub fn with_dense_experts(mut self, format: Format, halves: bool) -> Self {
+    /// matrices pass through the host one at a time. An error where a card refuses a matrix.
+    pub fn with_dense_experts(mut self, format: Format, halves: bool) -> Result<Self, LoadError> {
         let bank = self.bank.take().expect("a bank to read the experts from");
         let device = self.device();
         self.zeros = halves_or_none(halves);
@@ -299,9 +299,9 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
                 hidden,
                 format,
                 &device,
-            )];
+            )?];
         }
-        self
+        Ok(self)
     }
 
     /// The pretrained checkpoint on `device` as inference runs it under the numeric contract
@@ -354,7 +354,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
         let dense: Vec<DenseExperts<B>> = span
             .clone()
             .map(|i| dense_layer(&bank, i, layout, config.mixer.hidden, format, device))
-            .collect();
+            .collect::<Result<_, _>>()?;
         drop(bank);
         let (model, loaded) = Self::load(config, span, &paths, false, device)?;
         let mut model = crate::quant::apply(model, &storage_plan(numerics), &crate::quant::Native);
@@ -387,9 +387,7 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
 
 /// Layer `layer`'s experts from `bank` as one [`DenseExperts`] on `device` in `layout`, stored in
 /// `format`: each matrix passes through the card as F32 once, one at a time. With the halves'
-/// layout each is dealt by expert as soon as it is on the card (on two cards a layer's matrices
-/// whole on both would not fit beside the others'; on one card nothing), before its stored format
-/// lays it out for the products: each card's half is then stored on its own.
+/// layout each is dealt by expert ([`store_experts`]).
 pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
     bank: &ExpertBank,
     layer: usize,
@@ -397,40 +395,33 @@ pub(in crate::qwen4) fn dense_layer<B: burn_tt::storage::StorageBackend>(
     hidden: usize,
     format: Format,
     device: &B::Device,
-) -> DenseExperts<B> {
-    use burn_tt::storage::TensorStorageExt;
+) -> Result<DenseExperts<B>, LoadError> {
+    may_load()?;
     let (h, ff, e) = (hidden, layout.ff, layout.experts);
-    let blocks = layout.blocks();
     // To a block format on one card each goes straight from the file, packed as it is read; not from a
     // bank that rounds, whose values are not the file's.
-    if layout.zeros != Zeros::Halves
-        && bank.format().is_none()
-        && matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2)
-    {
-        let [gate, up, down] = ExpertProj::ALL.map(|proj| {
-            let inner = bank.source(layer, 0..e, proj);
-            let inner = inner.expect("a bank that does not round");
-            let dim = proj.experts_along();
-            let source = Arc::new(LaidOut { layout, inner, dim });
-            burn_tt::storage::from_source::<B>(source, format.storage(), device)
-        });
-        return DenseExperts::new(gate, up, down);
+    let packed = matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2);
+    if packed && layout.zeros != Zeros::Halves {
+        if let Some(sources) = bank.sources(layer, 0..e) {
+            let [gate, up, down] = sources.map(|inner| {
+                let dim = inner.experts_along();
+                let source = Arc::new(LaidOut { layout, inner, dim });
+                burn_tt::storage::from_source::<B>(source, format.storage(), device)
+            });
+            return Ok(DenseExperts::new(gate, up, down));
+        }
     }
     let [gate, up, down] = bank.dense(layer, 0..e);
-    let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
-        let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
-        if layout.zeros == Zeros::Halves {
-            burn_tt::tp::place_experts(&t, dim, e)
-                .unwrap_or_else(|err| panic!("layer {layer}'s experts dealt by expert: {err}"));
-        }
-        match format {
-            Format::F32 => t,
-            _ => t.with_storage(format.storage()),
-        }
+    let wide = layout.blocks() * ff;
+    let store = |values: Vec<f32>, shape: [usize; 2], dim: usize| {
+        let dealt = (layout.zeros == Zeros::Halves).then_some((dim, e));
+        store_experts(values, shape, dealt, format, device).map_err(LoadError::device(format!(
+            "layer {layer}'s experts dealt by expert"
+        )))
     };
-    DenseExperts::new(
-        store(layout.lay_out(gate, h, e * ff, 1), h, blocks * ff, 1),
-        store(layout.lay_out(up, h, e * ff, 1), h, blocks * ff, 1),
-        store(layout.lay_out(down, e * ff, h, 0), blocks * ff, h, 0),
-    )
+    Ok(DenseExperts::new(
+        store(layout.lay_out(gate, h, e * ff, 1), [h, wide], 1)?,
+        store(layout.lay_out(up, h, e * ff, 1), [h, wide], 1)?,
+        store(layout.lay_out(down, e * ff, h, 0), [wide, h], 0)?,
+    ))
 }

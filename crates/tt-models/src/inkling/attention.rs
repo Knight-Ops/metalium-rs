@@ -8,9 +8,11 @@ use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 
 use super::config::InklingConfig;
 use super::conv::KvConv;
-use super::primitives::{l2_clip, unit, Ones, Scale};
+use super::forward::{Pass, Slot};
+use super::primitives::{l2_clip, unit, Scale};
 #[cfg(doc)]
 use super::Inkling;
+use crate::attention_sinks::{attention_sinks_by_length, attention_sinks_window, SinkAttention};
 use crate::nn::project;
 use burn_tt::profile::section;
 
@@ -325,24 +327,19 @@ pub trait KvSlot<B: Backend> {
 
 impl<B: Backend> Attention<B> {
     /// The attention of a layer: queries, gate, sink and position bias from `q_in`, keys from
-    /// `k_in`, values from `v_in` (each `[1, t, hidden]`, normed).
-    #[allow(clippy::too_many_arguments)]
+    /// `k_in`, values from `v_in` (each `[1, t, hidden]`, normed), its keys, values and their
+    /// convolutions' inputs kept in `slot`.
     pub(super) fn forward(
         &self,
         cfg: &InklingConfig,
         full: bool,
-        q_in: Tensor<B, 3>,
-        k_in: Tensor<B, 3>,
-        v_in: Tensor<B, 3>,
-        kv: &mut dyn KvSlot<B>,
-        conv: [&mut Tensor<B, 3>; 2],
-        carry: Option<&crate::short_conv::Carry<B>>,
-        at: &RelativeIndex<B>,
-        ones: &Ones<B>,
+        [q_in, k_in, v_in]: [Tensor<B, 3>; 3],
+        slot: &mut Slot<'_, B>,
+        pass: &Pass<'_, B>,
     ) -> Tensor<B, 3> {
+        let Pass { at, carry, ones } = pass;
         let [_, t, _] = q_in.dims();
         let (hs, kvh, hd, dr) = (cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.d_rel);
-        let [k_state, v_state] = conv;
         let dev = q_in.device();
         let s = section::<B>(&dev, "attn.qkv");
         let log_scaled = |x: Tensor<B, 4>| match (&at.tau, full) {
@@ -361,14 +358,18 @@ impl<B: Backend> Attention<B> {
         let q = log_scaled(q).swap_dims(1, 2);
         // Keys and values: projected, convolved, then clipped (keys) or normed (values).
         let kp = project(k_in.clone(), &self.wk_dv);
-        let k = self.k_sconv.forward(cfg, kp, k_in, k_state, carry);
+        let k = self
+            .k_sconv
+            .forward(cfg, kp, k_in, &mut slot.convs.k, *carry);
         let k = l2_clip(k.reshape([1, t, kvh, hd]), cfg.qk_clip).swap_dims(1, 2);
         let vp = project(v_in.clone(), &self.wv_dv);
-        let v = self.v_sconv.forward(cfg, vp, v_in, v_state, carry);
+        let v = self
+            .v_sconv
+            .forward(cfg, vp, v_in, &mut slot.convs.v, *carry);
         let v = unit(v.reshape([1, t, kvh, hd]), &ones.head, cfg.eps).swap_dims(1, 2);
         drop(s);
         let s = section::<B>(&dev, "attn.kv_write");
-        let (k, v) = kv.store(k, v);
+        let (k, v) = slot.kv.store(k, v);
         drop(s);
         let s = section::<B>(&dev, "attn.bias");
         // A sliding layer whose window is fewer blocks than all reads those alone (bit for bit
@@ -446,26 +447,18 @@ impl<B: Backend> Attention<B> {
         // positions one softmax (one op a decode step on the card), past them flash-style blocks,
         // each block's part one op, combined with the sink in order (ADR 0006's amendment).
         let scale = (hd as f64).powf(-0.5);
+        let reads = SinkAttention {
+            q,
+            k,
+            v,
+            mask: mask.clone(),
+            bias,
+            sink,
+            scale,
+        };
         let o = match window {
-            Some(w) => crate::attention_sinks::attention_sinks_window(
-                q,
-                k,
-                v,
-                mask.clone(),
-                bias,
-                sink,
-                scale,
-                w.blocks.clone(),
-            ),
-            None => crate::attention_sinks::attention_sinks_by_length(
-                q,
-                k,
-                v,
-                mask.clone(),
-                bias,
-                sink,
-                scale,
-            ),
+            Some(w) => attention_sinks_window(reads, w.blocks.clone()),
+            None => attention_sinks_by_length(reads),
         };
         drop(s);
         let _s = section::<B>(&dev, "attn.out");

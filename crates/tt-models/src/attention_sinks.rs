@@ -7,10 +7,26 @@
 use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, DType, Int, Tensor};
 
-/// `softmax([scale q K^T + bias, masked; sink]) V`, the sink's column dropped: `q` `[b, h, t, d]`,
-/// `k`/`v` `[b, kv, l, d]`/`[b, kv, l, dv]` (`h` a multiple of `kv`: query head `i` reads key/value
-/// head `i / (h / kv)`), `mask` `[1, 1, t, l]` (`true` not attended), `bias` `[b, h, t, l]`,
-/// `sink` `[b, h, t, 1]`. The result is `[b, h, t, dv]`, F32. In this order, unclamped:
+/// What an attention with sinks reads.
+#[derive(Clone, Debug)]
+pub struct SinkAttention<B: Backend> {
+    /// `[b, h, t, d]`.
+    pub q: Tensor<B, 4>,
+    /// `[b, kv, l, d]`, `h` a multiple of `kv`: query head `i` reads key/value head `i / (h / kv)`.
+    pub k: Tensor<B, 4>,
+    /// `[b, kv, l, dv]`.
+    pub v: Tensor<B, 4>,
+    /// `[1, 1, t, l]`, `true` not attended.
+    pub mask: Tensor<B, 4, Bool>,
+    /// `[b, h, t, l]`.
+    pub bias: Tensor<B, 4>,
+    /// `[b, h, t, 1]`.
+    pub sink: Tensor<B, 4>,
+    pub scale: f64,
+}
+
+/// `softmax([scale q K^T + bias, masked; sink]) V`, the sink's column dropped: `[b, h, t, dv]`, F32.
+/// In this order, unclamped:
 ///
 /// ```text
 /// s = q K^T * scale + bias, masked to -inf;  top = max_pair(max_dim(s), sink)
@@ -20,15 +36,16 @@ use burn::tensor::{Bool, DType, Int, Tensor};
 /// A decode step's rows (`t` 1) on the card are one op, bit for bit this composition: each key/value
 /// head's query rows folded into one job (`burn_tt::attention_sinks`), keys and values read as they
 /// lie (a BF16 cache's widened values, bit for bit).
-pub fn attention_sinks<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    mask: Tensor<B, 4, Bool>,
-    bias: Tensor<B, 4>,
-    sink: Tensor<B, 4>,
-    scale: f64,
-) -> Tensor<B, 4> {
+pub fn attention_sinks<B: Backend>(x: SinkAttention<B>) -> Tensor<B, 4> {
+    let SinkAttention {
+        q,
+        k,
+        v,
+        mask,
+        bias,
+        sink,
+        scale,
+    } = x;
     let [b, h, t, d] = q.dims();
     let [_, kv, l, _] = k.dims();
     let dv = v.dims()[3];
@@ -67,21 +84,12 @@ pub const FLASH_PAST: usize = 512;
 /// Attention with sinks as the shape decides (ADR 0006's amendment): over at most
 /// [`FLASH_PAST`] positions one softmax, today's arithmetic bit for bit ([`attention_sinks`]);
 /// over more, flash-style blocks ([`attention_sinks_flash`]). Fixed by `l`, never by the backend or
-/// the units, so every backend computes the same arithmetic for a shape. Operands as
-/// [`attention_sinks`]'.
-pub fn attention_sinks_by_length<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    mask: Tensor<B, 4, Bool>,
-    bias: Tensor<B, 4>,
-    sink: Tensor<B, 4>,
-    scale: f64,
-) -> Tensor<B, 4> {
-    if k.dims()[2] <= FLASH_PAST {
-        attention_sinks(q, k, v, mask, bias, sink, scale)
+/// the units, so every backend computes the same arithmetic for a shape.
+pub fn attention_sinks_by_length<B: Backend>(x: SinkAttention<B>) -> Tensor<B, 4> {
+    if x.k.dims()[2] <= FLASH_PAST {
+        attention_sinks(x)
     } else {
-        attention_sinks_flash(q, k, v, mask, bias, sink, scale)
+        attention_sinks_flash(x)
     }
 }
 
@@ -117,17 +125,9 @@ pub fn flash_block(l: usize) -> usize {
 /// The sums over `b` are sums over rows (the blocks a tensor's rows), so they run in block order
 /// from `+0.0`, one block at a time (`tt_kernels::sfpu::reduce`'s rule over rows). A block every key
 /// of which is masked for a row has `m_b = -f32::MAX`, so `w_b`, `l_b` and `o_b` are `0` there and
-/// it changes nothing: such a block may be left out. Operands as [`attention_sinks`]'.
-pub fn attention_sinks_flash<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    mask: Tensor<B, 4, Bool>,
-    bias: Tensor<B, 4>,
-    sink: Tensor<B, 4>,
-    scale: f64,
-) -> Tensor<B, 4> {
-    flash(q, k, v, mask, bias, sink, scale, None)
+/// it changes nothing: such a block may be left out.
+pub fn attention_sinks_flash<B: Backend>(x: SinkAttention<B>) -> Tensor<B, 4> {
+    flash(x, None)
 }
 
 /// The blocks of a sliding window ([`attention_sinks_window`]): `n` blocks of `block` positions,
@@ -172,22 +172,15 @@ pub fn flash_window<B: Backend>(
     Some((blocks, keys))
 }
 
-/// [`attention_sinks_flash`] over the blocks `blocks` (from [`window_blocks`]) alone: `k` and `v`
-/// as there (every position, `l` of them), `mask` and `bias` `n block` columns wide, block `j`'s at
-/// `j block` (each its own positions'). Every other block must be masked for every row: it would
+/// [`attention_sinks_flash`] over the blocks `blocks` (from [`window_blocks`]) alone: `x.k` and `x.v`
+/// as there (every position, `l` of them), `x.mask` and `x.bias` `n block` columns wide, block `j`'s
+/// at `j block` (each its own positions'). Every other block must be masked for every row: it would
 /// add exactly zero, so the result is [`attention_sinks_flash`]'s over all `l`, bit for bit.
-#[allow(clippy::too_many_arguments)]
 pub fn attention_sinks_window<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    mask: Tensor<B, 4, Bool>,
-    bias: Tensor<B, 4>,
-    sink: Tensor<B, 4>,
-    scale: f64,
+    x: SinkAttention<B>,
     blocks: Tensor<B, 2, Int>,
 ) -> Tensor<B, 4> {
-    flash(q, k, v, mask, bias, sink, scale, Some(blocks))
+    flash(x, Some(blocks))
 }
 
 /// The positions of `blocks`' blocks of `block`, in order: `[n block]`.
@@ -205,17 +198,16 @@ pub fn block_positions<B: Backend>(blocks: &Tensor<B, 2, Int>, block: usize) -> 
     .reshape([n * block])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flash<B: Backend>(
-    q: Tensor<B, 4>,
-    k: Tensor<B, 4>,
-    v: Tensor<B, 4>,
-    mask: Tensor<B, 4, Bool>,
-    bias: Tensor<B, 4>,
-    sink: Tensor<B, 4>,
-    scale: f64,
-    blocks: Option<Tensor<B, 2, Int>>,
-) -> Tensor<B, 4> {
+fn flash<B: Backend>(x: SinkAttention<B>, blocks: Option<Tensor<B, 2, Int>>) -> Tensor<B, 4> {
+    let SinkAttention {
+        q,
+        k,
+        v,
+        mask,
+        bias,
+        sink,
+        scale,
+    } = x;
     let [b, h, t, d] = q.dims();
     let [_, kv, lk, _] = k.dims();
     let dv = v.dims()[3];
@@ -353,15 +345,15 @@ mod tests {
         let f = |x: &[f32], s: [usize; 4]| {
             Tensor::<Flex, 4>::from_data(TensorData::new(x.to_vec(), s), &dev)
         };
-        let got = attention_sinks_flash(
-            f(&q, [1, h, t, d]),
-            f(&k, [1, kv, l, d]),
-            f(&v, [1, kv, l, d]),
-            Tensor::<Flex, 4, Bool>::from_data(TensorData::new(mask, [1, 1, t, l]), &dev),
-            f(&bias, [1, h, t, l]),
-            f(&sink, [1, h, t, 1]),
-            scale as f64,
-        )
+        let got = attention_sinks_flash(SinkAttention {
+            q: f(&q, [1, h, t, d]),
+            k: f(&k, [1, kv, l, d]),
+            v: f(&v, [1, kv, l, d]),
+            mask: Tensor::from_data(TensorData::new(mask, [1, 1, t, l]), &dev),
+            bias: f(&bias, [1, h, t, l]),
+            sink: f(&sink, [1, h, t, 1]),
+            scale: scale as f64,
+        })
         .into_data()
         .to_vec::<f32>()
         .unwrap();
@@ -535,25 +527,22 @@ mod tests {
             let positions = Tensor::<Flex, 1, Int>::arange(p0 as i64..(p0 + t) as i64, &dev);
             let blocks = window_blocks(&positions, window, l).expect("fewer blocks than all");
             let at = block_positions(&blocks, flash_block(l));
-            let all = attention_sinks_flash(
-                q.clone(),
-                k.clone(),
-                v.clone(),
-                mask.clone(),
-                bias.clone(),
-                sink.clone(),
-                0.125,
-            );
-            let some = attention_sinks_window(
+            let whole = SinkAttention {
                 q,
                 k,
                 v,
-                mask.select(3, at.clone()),
-                bias.select(3, at),
+                mask,
+                bias,
                 sink,
-                0.125,
-                blocks,
-            );
+                scale: 0.125,
+            };
+            let own = SinkAttention {
+                mask: whole.mask.clone().select(3, at.clone()),
+                bias: whole.bias.clone().select(3, at),
+                ..whole.clone()
+            };
+            let all = attention_sinks_flash(whole);
+            let some = attention_sinks_window(own, blocks);
             (all.into_data(), some.into_data())
         };
         for (t, p0) in [

@@ -2,7 +2,7 @@ use burn::tensor::TensorData;
 use burn_flex::{Flex, FlexDevice};
 
 use super::*;
-use crate::delta_bound::{chunkwise_head, sequential_head, Bounded, Units};
+use crate::delta_bound::{chunkwise_head, sequential_head, Bounded, Head, Units};
 
 struct Case {
     kh: usize,
@@ -81,7 +81,7 @@ fn inputs(c: &Case, seed: u64, alike: bool) -> [Tensor<Flex, 4>; 6] {
 }
 
 /// Value head `h`'s inputs as [`Bounded`] exact values.
-fn head(c: &Case, x: &[Tensor<Flex, 4>; 6], h: usize) -> [Bounded; 6] {
+fn head(c: &Case, x: &[Tensor<Flex, 4>; 6], h: usize) -> Head<Bounded> {
     let kh = h / (c.vh / c.kh);
     let f = |x: &Tensor<Flex, 4>| values(x).into_iter().map(f64::from).collect::<Vec<_>>();
     let [s, q, k, v, g, beta] = x;
@@ -93,14 +93,14 @@ fn head(c: &Case, x: &[Tensor<Flex, 4>; 6], h: usize) -> [Bounded; 6] {
             .collect()
     };
     let s = f(s)[h * c.kd * c.vd..(h + 1) * c.kd * c.vd].to_vec();
-    [
-        Bounded::exact(c.kd, c.vd, s),
-        Bounded::exact(c.t, c.kd, pick(f(q), c.kh, kh, c.kd)),
-        Bounded::exact(c.t, c.kd, pick(f(k), c.kh, kh, c.kd)),
-        Bounded::exact(c.t, c.vd, pick(f(v), c.vh, h, c.vd)),
-        Bounded::exact(c.t, 1, pick(f(g), c.vh, h, 1)),
-        Bounded::exact(c.t, 1, pick(f(beta), c.vh, h, 1)),
-    ]
+    Head {
+        s: Bounded::exact(c.kd, c.vd, s),
+        q: Bounded::exact(c.t, c.kd, pick(f(q), c.kh, kh, c.kd)),
+        k: Bounded::exact(c.t, c.kd, pick(f(k), c.kh, kh, c.kd)),
+        v: Bounded::exact(c.t, c.vd, pick(f(v), c.vh, h, c.vd)),
+        g: Bounded::exact(c.t, 1, pick(f(g), c.vh, h, 1)),
+        beta: Bounded::exact(c.t, 1, pick(f(beta), c.vh, h, 1)),
+    }
 }
 
 /// The flex evaluation's outputs `[t, vh, vd]` and state `[vh, kd, vd]` against each head's
@@ -115,8 +115,8 @@ fn worst(
 ) -> f64 {
     let mut worst = 0.0f64;
     for h in 0..c.vh {
-        let [s, q, k, v, g, beta] = head(c, x, h);
-        let (o, s_after) = chunkwise_head(&s, &q, &k, &v, &g, &beta, block, less, Units::FLEX_F32);
+        let head = head(c, x, h);
+        let (o, s_after) = chunkwise_head(&head, block, less, Units::FLEX_F32);
         let got_o: Vec<f64> = (0..c.t)
             .flat_map(|r| {
                 out[(r * c.vh + h) * c.vd..(r * c.vh + h + 1) * c.vd]
@@ -133,7 +133,7 @@ fn worst(
             .max(s_after.worst_against(&got_s).0);
         // The bound's f64 value is the token-at-a-time rule's, to f64's rounding.
         if less == 0 {
-            let (so, ss) = sequential_head(&s.v, &q.v, &k.v, &v.v, &g.v, &beta.v, c.kd, c.vd);
+            let (so, ss) = sequential_head(&head.values(), [c.kd, c.vd]);
             assert!(o.worst_against(&so).0 <= 1.0 && s_after.worst_against(&ss).0 <= 1.0);
         }
     }
@@ -145,7 +145,7 @@ fn run(x: &[Tensor<Flex, 4>; 6], c: &Case, block: usize) -> (Vec<f32>, Vec<f32>)
     let mut s = s;
     let g = g.reshape([1, c.t, c.vh]);
     let beta = beta.reshape([1, c.t, c.vh]);
-    let o = delta_rule_chunkwise(&mut s, q, k, v, g, beta, block);
+    let o = delta_rule_chunkwise(&mut s, DeltaTokens { q, k, v, g, beta }, block);
     (values(&o), values(&s))
 }
 
@@ -154,7 +154,7 @@ fn run_blocks(x: &[Tensor<Flex, 4>; 6], c: &Case) -> (Vec<f32>, Vec<f32>) {
     let mut s = s;
     let g = g.reshape([1, c.t, c.vh]);
     let beta = beta.reshape([1, c.t, c.vh]);
-    let o = delta_rule_blocks(&mut s, q, k, v, g, beta);
+    let o = delta_rule_blocks(&mut s, DeltaTokens { q, k, v, g, beta });
     (values(&o), values(&s))
 }
 
@@ -168,18 +168,8 @@ fn apart(
 ) -> f64 {
     let mut worst = 0f64;
     for h in 0..c.vh {
-        let [s, q, k, v, g, beta] = head(c, x, h);
-        let (o, s_after) = chunkwise_head(
-            &s,
-            &q,
-            &k,
-            &v,
-            &g,
-            &beta,
-            DELTA_BLOCK_ROWS,
-            0,
-            Units::FLEX_F32,
-        );
+        let head = head(c, x, h);
+        let (o, s_after) = chunkwise_head(&head, DELTA_BLOCK_ROWS, 0, Units::FLEX_F32);
         let outs = |all: &[f32]| -> Vec<f64> {
             (0..c.t)
                 .flat_map(|r| {
@@ -272,13 +262,13 @@ fn the_blocked_delta_rule_is_the_chunkwise_rule_within_its_bound() {
         // swapped (every operand of theirs).
         let x = inputs(c, 17 + n as u64, false);
         let [s, q, k, v, g, beta] = x.clone();
-        let parts = delta_blocks_wide(
+        let parts = delta_blocks_wide(DeltaTokens {
             q,
             k,
             v,
-            g.reshape([1, c.t, c.vh]),
-            beta.reshape([1, c.t, c.vh]),
-        );
+            g: g.reshape([1, c.t, c.vh]),
+            beta: beta.reshape([1, c.t, c.vh]),
+        });
         let fed = |parts: &DeltaBlocks<Flex>| {
             let mut s = s.clone();
             let o = delta_blocks_composed(&mut s, parts).swap_dims(1, 2).slice([

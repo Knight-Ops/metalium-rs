@@ -12,6 +12,8 @@
 //!
 //! Inkling's MXFP8 and NVFP4 experts use [`e4m3`] too.
 
+use std::ops::Range;
+
 use tt_isa::tile::fp32_to_bf16_round;
 
 /// The whole matrix `source` gives, row-major, filled in parallel: for a store that takes no source.
@@ -59,70 +61,105 @@ pub fn e4m3_looked_up(b: u8) -> f32 {
     e4m3_table()[b as usize]
 }
 
-/// A `[rows, cols]` E4M3 matrix with block scales, as [`dequantize_blocks`] reads it, dequantised
-/// and transposed: the block of its transpose that is its columns `cs` by its rows `rs`, column `c`
-/// written as `out[(c - cs.start) * stride + col0..][..rs.len()]`. The values are
-/// [`dequantize_blocks`]' bit for bit (`e4m3(v) * scale`, one F32 rounding); only where they land
-/// differs, so a caller assembles a transposed matrix, or several side by side, without an
-/// intermediate copy. Shapes are checked, never guessed.
-#[allow(clippy::too_many_arguments)]
-pub fn dequantize_blocks_transposed(
-    values: &[u8],
-    [rows, cols]: [usize; 2],
-    scales: &[f32],
-    [br, bc]: [usize; 2],
-    cs: std::ops::Range<usize>,
-    rs: std::ops::Range<usize>,
-    out: &mut [f32],
-    stride: usize,
-    col0: usize,
-) {
-    assert_eq!(values.len(), rows * cols, "an E4M3 [{rows}, {cols}] matrix");
-    let (sr, sc) = (rows.div_ceil(br), cols.div_ceil(bc));
-    assert_eq!(
-        scales.len(),
-        sr * sc,
-        "[{sr}, {sc}] scales for [{rows}, {cols}] in [{br}, {bc}] blocks"
-    );
-    assert!(cs.end <= cols, "columns {cs:?} of {cols}");
-    assert!(rs.end <= rows, "rows {rs:?} of {rows}");
-    let taken = rs.len();
-    assert!(
-        col0 + taken <= stride,
-        "a transposed row of {taken} at {col0} in rows of {stride}"
-    );
-    assert!(out.len() >= cs.len().saturating_sub(1) * stride + col0 + taken || cs.is_empty());
-    // A square at a time: decoded and scaled by the row, which vectorises, then transposed.
-    let mut square = [[0f32; SQUARE]; SQUARE];
-    for r0 in rs.clone().step_by(SQUARE) {
-        let height = SQUARE.min(rs.end - r0);
-        for c0 in cs.clone().step_by(SQUARE) {
-            let width = SQUARE.min(cs.end - c0);
-            for (r, line) in (r0..).zip(&mut square[..height]) {
-                let srow = &scales[(r / br) * sc..][..sc];
-                let bytes = &values[r * cols + c0..][..width];
-                for (v, &b) in line.iter_mut().zip(bytes) {
-                    *v = e4m3_branchless(b);
+/// An E4M3 matrix with one F32 scale a block of it.
+#[derive(Clone, Copy)]
+pub struct BlockScaled<'a> {
+    /// `size`'s `[rows, cols]`, row-major.
+    pub values: &'a [u8],
+    pub size: [usize; 2],
+    /// Row-major over `[ceil(rows / block rows), ceil(cols / block cols)]`.
+    pub scales: &'a [f32],
+    pub block: [usize; 2],
+}
+
+impl BlockScaled<'_> {
+    /// The scales a row of blocks has. Shapes are checked, never guessed.
+    fn scales_a_row(&self) -> usize {
+        let ([rows, cols], [br, bc]) = (self.size, self.block);
+        assert_eq!(
+            self.values.len(),
+            rows * cols,
+            "an E4M3 [{rows}, {cols}] matrix"
+        );
+        let (sr, sc) = (rows.div_ceil(br), cols.div_ceil(bc));
+        assert_eq!(
+            self.scales.len(),
+            sr * sc,
+            "[{sr}, {sc}] scales for [{rows}, {cols}] in [{br}, {bc}] blocks"
+        );
+        sc
+    }
+
+    /// The matrix, row-major: `e4m3(v) * scale`, one F32 rounding.
+    pub fn dequantized(&self) -> Vec<f32> {
+        let sc = self.scales_a_row();
+        let ([rows, cols], [br, bc]) = (self.size, self.block);
+        let mut out = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            let srow = &self.scales[(r / br) * sc..][..sc];
+            out.extend(
+                self.values[r * cols..][..cols]
+                    .iter()
+                    .enumerate()
+                    .map(|(c, &v)| e4m3(v) * srow[c / bc]),
+            );
+        }
+        out
+    }
+
+    /// The block of its transpose that is its columns `cs` by its rows `rs`, column `c` written as
+    /// `out[(c - cs.start) * stride..][..rs.len()]`: [`Self::dequantized`]'s values bit for bit. A
+    /// caller so assembles a transposed matrix, or several side by side, without an intermediate
+    /// copy.
+    pub fn dequantize_transposed(
+        &self,
+        cs: Range<usize>,
+        rs: Range<usize>,
+        out: &mut [f32],
+        stride: usize,
+    ) {
+        let sc = self.scales_a_row();
+        let ([rows, cols], [br, bc]) = (self.size, self.block);
+        assert!(cs.end <= cols, "columns {cs:?} of {cols}");
+        assert!(rs.end <= rows, "rows {rs:?} of {rows}");
+        let taken = rs.len();
+        assert!(
+            taken <= stride,
+            "a transposed row of {taken} in rows of {stride}"
+        );
+        assert!(out.len() >= cs.len().saturating_sub(1) * stride + taken || cs.is_empty());
+        // A square at a time: decoded and scaled by the row, which vectorises, then transposed.
+        let mut square = [[0f32; SQUARE]; SQUARE];
+        for r0 in rs.clone().step_by(SQUARE) {
+            let height = SQUARE.min(rs.end - r0);
+            for c0 in cs.clone().step_by(SQUARE) {
+                let width = SQUARE.min(cs.end - c0);
+                for (r, line) in (r0..).zip(&mut square[..height]) {
+                    let srow = &self.scales[(r / br) * sc..][..sc];
+                    let bytes = &self.values[r * cols + c0..][..width];
+                    for (v, &b) in line.iter_mut().zip(bytes) {
+                        *v = e4m3_branchless(b);
+                    }
+                    let mut c = c0;
+                    while c < c0 + width {
+                        let end = ((c / bc + 1) * bc).min(c0 + width);
+                        let scale = srow[c / bc];
+                        line[c - c0..end - c0].iter_mut().for_each(|v| *v *= scale);
+                        c = end;
+                    }
                 }
-                let mut c = c0;
-                while c < c0 + width {
-                    let end = ((c / bc + 1) * bc).min(c0 + width);
-                    let scale = srow[c / bc];
-                    line[c - c0..end - c0].iter_mut().for_each(|v| *v *= scale);
-                    c = end;
-                }
-            }
-            for k in 0..width {
-                let to = &mut out[(c0 + k - cs.start) * stride + col0 + r0 - rs.start..][..height];
-                for (v, line) in to.iter_mut().zip(&square) {
-                    *v = line[k];
+                for k in 0..width {
+                    let to = &mut out[(c0 + k - cs.start) * stride + r0 - rs.start..][..height];
+                    for (v, line) in to.iter_mut().zip(&square) {
+                        *v = line[k];
+                    }
                 }
             }
         }
     }
 }
 
-/// Side of the squares [`dequantize_blocks_transposed`] works in.
+/// Side of the squares [`BlockScaled::dequantize_transposed`] works in.
 const SQUARE: usize = 32;
 
 /// [`e4m3`], bit for bit, without a branch or a table, so a loop over bytes vectorises.
@@ -151,35 +188,6 @@ pub fn bf16(bits: u16) -> f32 {
 /// product: the F32 product is exact (4 + 8 significand bits), so this is its one rounding.
 pub fn scaled_bf16(b: u8, scale: u16) -> u16 {
     fp32_to_bf16_round((e4m3(b) * bf16(scale)).to_bits())
-}
-
-/// A `[rows, cols]` E4M3 matrix (row-major) dequantised with one F32 scale per `block` (`[block
-/// rows, block cols]`; `scales` row-major over `[ceil(rows / br), ceil(cols / bc)]`): `e4m3(v) *
-/// scale`, one F32 rounding. Shapes are checked, never guessed.
-pub fn dequantize_blocks(
-    values: &[u8],
-    [rows, cols]: [usize; 2],
-    scales: &[f32],
-    [br, bc]: [usize; 2],
-) -> Vec<f32> {
-    assert_eq!(values.len(), rows * cols, "an E4M3 [{rows}, {cols}] matrix");
-    let (sr, sc) = (rows.div_ceil(br), cols.div_ceil(bc));
-    assert_eq!(
-        scales.len(),
-        sr * sc,
-        "[{sr}, {sc}] scales for [{rows}, {cols}] in [{br}, {bc}] blocks"
-    );
-    let mut out = Vec::with_capacity(rows * cols);
-    for r in 0..rows {
-        let srow = &scales[(r / br) * sc..][..sc];
-        out.extend(
-            values[r * cols..][..cols]
-                .iter()
-                .enumerate()
-                .map(|(c, &v)| e4m3(v) * srow[c / bc]),
-        );
-    }
-    out
 }
 
 #[cfg(test)]
@@ -236,7 +244,13 @@ mod tests {
         // [3, 5] in [2, 2] blocks: scales [2, 3].
         let values = [0x38u8; 15]; // all 1.0
         let scales = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let out = dequantize_blocks(&values, [3, 5], &scales, [2, 2]);
+        let out = BlockScaled {
+            values: &values,
+            size: [3, 5],
+            scales: &scales,
+            block: [2, 2],
+        }
+        .dequantized();
         assert_eq!(&out[..5], &[1.0, 1.0, 2.0, 2.0, 3.0]);
         assert_eq!(&out[5..10], &[1.0, 1.0, 2.0, 2.0, 3.0]);
         assert_eq!(&out[10..], &[4.0, 4.0, 5.0, 5.0, 6.0]);
@@ -250,33 +264,19 @@ mod tests {
         let scales: Vec<f32> = (0..3 * 3)
             .map(|i| f32::from_bits(0x3c00_0001 + i as u32 * 0x0012_3457))
             .collect();
-        let want = dequantize_blocks(&values, [rows, cols], &scales, block);
+        let matrix = BlockScaled {
+            values: &values,
+            size: [rows, cols],
+            scales: &scales,
+            block,
+        };
+        let want = matrix.dequantized();
         // Into the middle of wider rows, in two calls of column ranges.
         let (stride, col0) = (rows + 50, 30);
         let mut out = vec![f32::NAN; cols * stride];
         let (a, b) = out.split_at_mut(100 * stride);
-        dequantize_blocks_transposed(
-            &values,
-            [rows, cols],
-            &scales,
-            block,
-            0..100,
-            0..rows,
-            a,
-            stride,
-            col0,
-        );
-        dequantize_blocks_transposed(
-            &values,
-            [rows, cols],
-            &scales,
-            block,
-            100..cols,
-            0..rows,
-            b,
-            stride,
-            col0,
-        );
+        matrix.dequantize_transposed(0..100, 0..rows, &mut a[col0..], stride);
+        matrix.dequantize_transposed(100..cols, 0..rows, &mut b[col0..], stride);
         for r in 0..rows {
             for c in 0..cols {
                 assert_eq!(
@@ -289,17 +289,7 @@ mod tests {
         // A block that starts inside a scale's both ways.
         let (cs, rs) = (90..200, 117..290);
         let mut block_out = vec![f32::NAN; cs.len() * rs.len()];
-        dequantize_blocks_transposed(
-            &values,
-            [rows, cols],
-            &scales,
-            block,
-            cs.clone(),
-            rs.clone(),
-            &mut block_out,
-            rs.len(),
-            0,
-        );
+        matrix.dequantize_transposed(cs.clone(), rs.clone(), &mut block_out, rs.len());
         for (i, c) in cs.enumerate() {
             for (j, r) in rs.clone().enumerate() {
                 let got = block_out[i * rs.len() + j].to_bits();
@@ -311,6 +301,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "scales for")]
     fn a_scale_grid_of_the_wrong_shape_is_refused() {
-        dequantize_blocks(&[0x38; 4], [2, 2], &[1.0, 2.0], [1, 1]);
+        BlockScaled {
+            values: &[0x38; 4],
+            size: [2, 2],
+            scales: &[1.0, 2.0],
+            block: [1, 1],
+        }
+        .dequantized();
     }
 }

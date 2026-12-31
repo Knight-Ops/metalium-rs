@@ -14,19 +14,23 @@ use super::Inkling;
 use crate::moe::Routing;
 
 /// The MoE's router and, on the card, its experts as dense matrices
-/// ([`Inkling::with_dense_experts`]), in chunks of [`InklingConfig::expert_chunk`] experts.
+/// ([`Inkling::pretrained_for_inference`]), in chunks of [`InklingConfig::expert_chunk`] experts.
 #[derive(Module, Debug)]
 pub struct Moe<B: Backend> {
     pub(super) gate: Linear<B>,
     /// The selection bias (`e_score_correction_bias`): it chooses experts, it does not weight them.
     pub(super) gate_bias: Param<Tensor<B, 1>>,
     pub(super) dense: Vec<DenseChunk<B>>,
+    /// Every expert computed though the card takes the routed form
+    /// ([`Inkling::computing_every_expert`]).
+    #[module(skip)]
+    pub(super) every_expert: bool,
 }
 
 /// A chunk of experts as three dense matrices ([`crate::moe::DenseExperts`]). One chunk holds every
 /// expert ([`InklingConfig::expert_chunk`]): a routed product reads any expert's block of it. Its
-/// dense products are the routed form's reference, eager: one over all 128 of Inkling 2 Mini's
-/// experts in a trace filled a unit's program cache with two layers (card 1, 2026-11-25).
+/// dense products are the routed form's reference, eager: in a trace, two layers' products over all
+/// 128 of Inkling 2 Mini's experts fill a unit's program cache.
 pub use crate::moe::DenseExperts as DenseChunk;
 
 // ---------------------------------------------------------------------------------------------
@@ -42,16 +46,6 @@ pub fn route<B: Backend>(cfg: &InklingConfig, moe: &Moe<B>, x: Tensor<B, 2>) -> 
         cfg.top_k,
         cfg.route_scale,
     )
-}
-
-/// Whether [`moe_experts`] takes the routed form on the card; on unless turned off.
-static ROUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Turn the routed form off (or back on), process-wide: off, the card computes every expert (the
-/// dense form). For gates' comparisons. Dev-facing.
-#[doc(hidden)]
-pub fn set_routed_experts(on: bool) {
-    ROUTED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The MoE's output `[t, hidden]` for `x` (`[t, hidden]`, normed) and its routing (each token's
@@ -81,7 +75,7 @@ pub fn moe_experts<B: Backend>(
     };
     // The routed form: each token's products read only its experts' blocks of the whole matrices,
     // chosen on the card -- the dense form's arithmetic over the chosen blocks, bit for bit.
-    if moe.dense.len() == 1 && ROUTED.load(std::sync::atomic::Ordering::Relaxed) {
+    if moe.dense.len() == 1 && !moe.every_expert {
         if let Some(y) =
             crate::moe::routed_experts(cfg.layout(), &moe.dense[0], x.clone(), routing, &act)
         {

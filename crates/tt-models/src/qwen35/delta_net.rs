@@ -8,7 +8,7 @@ use burn::tensor::{DType, Distribution, Int, Tensor};
 
 use super::config::Qwen35Config;
 use super::delta_rule::{
-    delta_rule_blocks, delta_rule_composed, DELTA_BLOCK_ROWS, GROUPED_NORM_ROWS,
+    delta_rule_blocks, delta_rule_composed, DeltaTokens, DELTA_BLOCK_ROWS, GROUPED_NORM_ROWS,
 };
 use super::layer::{Padding, Rows};
 use super::norm::GatedNorm;
@@ -351,20 +351,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         rows: Rows<'_, B>,
         blocks: bool,
     ) -> (Tensor<B, 3>, Option<Tensor<B, 3>>) {
-        let padding = match rows {
-            Rows::Padded(p) => Some(p),
-            Rows::Tokens | Rows::Held => None,
-        };
-        let holds = matches!(rows, Rows::Held);
-        let [n, t, _] = x.dims();
         let stream = x.dtype();
-        let (kh, kd, vh, vd) = (
-            cfg.linear_k_heads,
-            cfg.linear_k_dim,
-            cfg.linear_v_heads,
-            cfg.linear_v_dim,
-        );
-        let (key_dim, value_dim) = (cfg.key_dim(), cfg.value_dim());
         // The model's sections (`burn_tt::profile::section`, `TT_SECTIONS=1`; nothing otherwise).
         let dev = x.device();
         let section = |name| burn_tt::profile::section::<B>(&dev, name);
@@ -380,6 +367,63 @@ impl<B: Backend> GatedDeltaNet<B> {
         let mixed = self.convolve(qkv, conv, &after);
         drop(conv_section);
         let prep = section("deltanet.prep");
+        let updates = self.updates(cfg, &mixed, a, b, &rows);
+        let held = matches!(rows, Rows::Held).then(|| updates.held(conv));
+        drop(prep);
+        let rule_section = section("deltanet.rule");
+        // Under `blocks`, one sequence's rows go through the fused raw WY block op, which takes any
+        // number of them (a decode step's row alone too: 0.10 ms a layer against the token-at-a-time
+        // op's 0.24, Qwen4 on card 1): no `wy_wide` intermediates, a token-major output fed straight
+        // into the grouped norm. Where it does not run, the chunkwise or the token-at-a-time rule.
+        let raw = (blocks && mixed.dims()[0] == 1).then(|| updates.raw_rule(s, &rows));
+        if let Some(out) = raw.flatten() {
+            drop(rule_section);
+            let _out = section("deltanet.out");
+            let out = out.cast(stream);
+            let out = self.norm.forward_grouped(out, z, cfg.linear_v_heads);
+            return (project(out, &self.out_proj), held);
+        }
+        let [n, t, _] = mixed.dims();
+        let keys = |x: Tensor<B, 3>| x.reshape([n, t, cfg.linear_k_heads, cfg.linear_k_dim]);
+        let (q, k) = (keys(updates.q), keys(updates.k));
+        let (from, to) = (2 * cfg.key_dim(), 2 * cfg.key_dim() + cfg.value_dim());
+        let v = mixed.clone().slice([0..n, 0..t, from..to]);
+        let v = v
+            .reshape([n, t, cfg.linear_v_heads, cfg.linear_v_dim])
+            .cast(DType::F32);
+        let (g, beta) = (updates.g, updates.beta);
+        let out = if let Rows::Held = rows {
+            // The other forms write the next state over `s` where a capture owns it.
+            delta_rule_composed(s, q, k, v, g.exp(), beta)
+        } else if blocks && n * t >= DELTA_BLOCK_ROWS {
+            let g = padded(g, &rows, 0.0);
+            delta_rule_blocks(s, DeltaTokens { q, k, v, g, beta })
+        } else {
+            // `s 1 = s`, exactly.
+            let decay = padded(g.exp(), &rows, 1.0);
+            match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
+                Some((out, next)) => {
+                    *s = next;
+                    out
+                }
+                None => delta_rule_composed(s, q, k, v, decay, beta),
+            }
+        };
+        drop(rule_section);
+        let _out = section("deltanet.out");
+        (self.heads_out(cfg, out, z, stream), held)
+    }
+
+    /// What the rows do to the state, from the convolution's outputs `mixed` and the logits of the
+    /// decay, `a`, and of the write strength, `b`.
+    fn updates(
+        &self,
+        cfg: &Qwen35Config,
+        mixed: &Tensor<B, 3>,
+        a: Tensor<B, 3>,
+        b: Tensor<B, 3>,
+        rows: &Rows<'_, B>,
+    ) -> Updates<B> {
         let beta = sigmoid(b).cast(DType::F32);
         let a = a.cast(DType::F32);
         let neg_rate = match &self.neg_rate {
@@ -388,35 +432,17 @@ impl<B: Backend> GatedDeltaNet<B> {
         }
         .unsqueeze::<3>();
         let bias = self.dt_bias.val().cast(DType::F32).unsqueeze::<3>();
-        // The decay, in log space, `[1, t, v_heads]`: `-(exp(A_log) softplus)`, the negation on
-        // the rate (the same bits).
+        // The decay, in log space: `-(exp(A_log) softplus)`, the negation on the rate (the same bits).
         let g = neg_rate * softplus(a + bias);
-        // Per token and head, `[1, t, v_heads]`: the decay factor and the write strength, a
-        // padding row's 1 and 0 (exact: `s 1 = s`, and the update it adds is zeros). The chunkwise
-        // rule takes the log decay, a padding row's 0 (its decay `exp(0)`, its update zeros all
-        // the same).
-        let chunkwise = blocks && n * t >= DELTA_BLOCK_ROWS;
-        let log_decay = |g: Tensor<B, 3>| match padding {
-            Some(p) => g.mask_fill(p.rows.clone(), 0.0),
-            None => g,
-        };
-        let beta = match padding {
-            Some(p) => beta.mask_fill(p.rows.clone(), 0.0),
-            None => beta,
-        };
-
-        let split = |from: usize, to: usize, heads: usize, width: usize| {
-            mixed
-                .clone()
-                .slice([0..n, 0..t, from..to])
-                .reshape([n, t, heads, width])
-                .cast(DType::F32)
-        };
+        let beta = padded(beta, rows, 0.0);
+        let [n, t, _] = mixed.dims();
+        let (kh, kd) = (cfg.linear_k_heads, cfg.linear_k_dim);
+        let (key_dim, value_dim) = (cfg.key_dim(), cfg.value_dim());
         // The queries and keys L2-normed per head: one grouped norm over the projection's rows as
         // they lie, so each head stays a run of whole tile columns of its token's row (the rule's
         // head-major blocks are then whole tiles), else [`Self::unit`] over each head's `k_dim`.
         type Scale<B> = Option<Param<Tensor<B, 1>>>;
-        let normed_flat = |from: usize, gamma: &Scale<B>, heads: &Scale<B>, scale: f64| {
+        let normed = |from: usize, gamma: &Scale<B>, heads: &Scale<B>, scale: f64| {
             let x = mixed
                 .clone()
                 .slice([0..n, 0..t, from..from + key_dim])
@@ -429,86 +455,39 @@ impl<B: Backend> GatedDeltaNet<B> {
             }
             Self::unit(x.reshape([n, t, kh, kd]), gamma, scale).reshape([n, t, key_dim])
         };
-        let q_flat = normed_flat(
-            0,
-            &self.q_scale,
-            &self.q_scale_heads,
-            (kd as f64).powf(-0.5),
-        );
-        let k_flat = normed_flat(key_dim, &self.k_scale, &self.k_scale_heads, 1.0);
-        let v_flat = mixed
-            .clone()
-            .slice([0..n, 0..t, 2 * key_dim..2 * key_dim + value_dim])
-            .cast(DType::F32);
-        let held = holds.then(|| {
-            let inputs = conv.clone().cast(DType::F32);
-            let of = [
-                inputs,
-                k_flat.clone(),
-                v_flat.clone(),
-                g.clone(),
-                beta.clone(),
-            ];
-            Tensor::cat(of.to_vec(), 2)
-        });
-        drop(prep);
-        let rule = section("deltanet.rule");
-        // Under `blocks`, one sequence's rows go through the fused raw WY block op, which takes any
-        // number of them (a decode step's row alone too: 0.10 ms a layer against the token-at-a-time
-        // op's 0.24, Qwen4 on card 1): no `wy_wide` intermediates, a token-major output fed straight
-        // into the grouped norm. Where it does not run, `delta_rule_blocks` or the token-at-a-time op.
-        let raw_out = if blocks && n == 1 {
-            let g = log_decay(g.clone());
-            match holds {
-                true => burn_tt::delta_wy_raw_from(s, &q_flat, &k_flat, &v_flat, &g, &beta),
-                false => burn_tt::delta_wy_raw(s, &q_flat, &k_flat, &v_flat, &g, &beta).map(
-                    |(out, next)| {
-                        *s = next;
-                        out
-                    },
-                ),
-            }
-        } else {
-            None
-        };
-        if let Some(out_tok) = raw_out {
-            drop(rule);
-            let _out = section("deltanet.out");
-            let out = self.norm.forward_grouped(out_tok.cast(stream), z, vh);
-            return (project(out, &self.out_proj), held);
+        let q_scale = (kd as f64).powf(-0.5);
+        Updates {
+            q: normed(0, &self.q_scale, &self.q_scale_heads, q_scale),
+            k: normed(key_dim, &self.k_scale, &self.k_scale_heads, 1.0),
+            v: mixed
+                .clone()
+                .slice([0..n, 0..t, 2 * key_dim..2 * key_dim + value_dim])
+                .cast(DType::F32),
+            g,
+            beta,
         }
-        let q = q_flat.reshape([n, t, kh, kd]);
-        let k = k_flat.reshape([n, t, kh, kd]);
-        let v = split(2 * key_dim, 2 * key_dim + value_dim, vh, vd);
-        let out = if holds {
-            // The other forms write the next state over `s` where a capture owns it.
-            delta_rule_composed(s, q, k, v, g.exp(), beta)
-        } else if chunkwise {
-            delta_rule_blocks(s, q, k, v, log_decay(g), beta)
-        } else {
-            let decay = match padding {
-                Some(p) => g.exp().mask_fill(p.rows.clone(), 1.0),
-                None => g.exp(),
-            };
-            match burn_tt::delta_rule(s, &q, &k, &v, &decay, &beta) {
-                Some((out, next)) => {
-                    *s = next;
-                    out
-                }
-                None => delta_rule_composed(s, q, k, v, decay, beta),
-            }
-        };
-        drop(rule);
-        let _out = section("deltanet.out");
-        // From a tile row of tokens (a prompt chunk): token-major again, `[n, t, value_dim]`, each
-        // tile one tile of the rule's head-major output (a head is whole tile columns of its
-        // token's row), one copy of whole tiles; the gated norm then runs over those rows as they
-        // lie, as `z` lies. Under it (a decode step) the heads as rows, `[n, t, vh, vd]`: one
-        // token's 32 heads fill a tile row, where its one row would be 1/32 of each of
-        // `value_dim / 32` tiles (+0.27 ms a four-layer step on the card).
-        let out = if t >= GROUPED_NORM_ROWS {
-            // The rule's head-major heads normed where they lie (`burn_tt::rms_norm_heads`,
-            // R1-general: no token-major copy first), else that copy and the grouped norm.
+    }
+
+    /// The output `[n, t, hidden]` for the rule's `out` (`[n, t, v_heads, v_dim]`): the gated norm, then
+    /// the projection.
+    ///
+    /// From a tile row of tokens (a prompt chunk): token-major again, each tile one tile of the rule's
+    /// head-major output (a head is whole tile columns of its token's row), one copy of whole tiles;
+    /// the norm then runs over those rows as they lie, as `z` lies. Under it (a decode step) the heads
+    /// as rows: one token's 32 heads fill a tile row, where its one row would be 1/32 of each of
+    /// `value_dim / 32` tiles (+0.27 ms a four-layer step on the card).
+    fn heads_out(
+        &self,
+        cfg: &Qwen35Config,
+        out: Tensor<B, 4>,
+        z: Tensor<B, 3>,
+        stream: DType,
+    ) -> Tensor<B, 3> {
+        let [n, t, vh, vd] = out.dims();
+        let value_dim = cfg.value_dim();
+        let normed = if t >= GROUPED_NORM_ROWS {
+            // The heads normed where they lie (`burn_tt::rms_norm_heads`: no token-major copy first),
+            // else that copy and the grouped norm.
             let heads = (out.dtype() == stream)
                 .then(|| self.norm.forward_heads(out.clone(), z.clone()))
                 .flatten();
@@ -521,10 +500,53 @@ impl<B: Backend> GatedDeltaNet<B> {
             }
         } else {
             let z = z.reshape([n, t, vh, vd]);
-            self.norm
-                .forward(out.cast(stream), z)
-                .reshape([n, t, value_dim])
+            let y = self.norm.forward(out.cast(stream), z);
+            y.reshape([n, t, value_dim])
         };
-        (project(out, &self.out_proj), held)
+        project(normed, &self.out_proj)
+    }
+}
+
+/// What a pass's rows do to the state, and what they ask of it: `[n, t, _]` each, F32.
+struct Updates<B: Backend> {
+    /// The queries and the keys, `[n, t, key_dim]`, each head normed.
+    q: Tensor<B, 3>,
+    k: Tensor<B, 3>,
+    /// `[n, t, value_dim]`.
+    v: Tensor<B, 3>,
+    /// The log decay a value head, a padding row's as it was computed: the rule takes it as 0, or its
+    /// `exp` as 1.
+    g: Tensor<B, 3>,
+    /// The write strength a value head, a padding row's 0: the update it adds is zeros.
+    beta: Tensor<B, 3>,
+}
+
+/// `x` (`[n, t, v_heads]`) with `value` in a padded chunk's padding rows.
+fn padded<B: Backend>(x: Tensor<B, 3>, rows: &Rows<'_, B>, value: f64) -> Tensor<B, 3> {
+    match rows {
+        Rows::Padded(p) => x.mask_fill(p.rows.clone(), value),
+        Rows::Tokens | Rows::Held => x,
+    }
+}
+
+impl<B: Backend> Updates<B> {
+    /// They and the convolution's `inputs` side by side, as [`GatedDeltaNet::settle`] takes them.
+    fn held(&self, inputs: &Tensor<B, 3>) -> Tensor<B, 3> {
+        let of = [&self.k, &self.v, &self.g, &self.beta].map(Tensor::clone);
+        let inputs = inputs.clone().cast(DType::F32);
+        Tensor::cat([vec![inputs], of.to_vec()].concat(), 2)
+    }
+
+    /// The rule as the fused raw WY block op, `s` advanced unless the rows are held. `None` where it
+    /// does not run.
+    fn raw_rule(&self, s: &mut Tensor<B, 4>, rows: &Rows<'_, B>) -> Option<Tensor<B, 3>> {
+        let Self { q, k, v, beta, .. } = self;
+        let g = padded(self.g.clone(), rows, 0.0);
+        if let Rows::Held = rows {
+            return burn_tt::delta_wy_raw_from(s, q, k, v, &g, beta);
+        }
+        let (out, next) = burn_tt::delta_wy_raw(s, q, k, v, &g, beta)?;
+        *s = next;
+        Some(out)
     }
 }

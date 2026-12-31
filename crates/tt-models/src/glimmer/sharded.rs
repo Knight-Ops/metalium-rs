@@ -9,10 +9,10 @@
 //! every shard, so the streams stay equal bit for bit. One shard is the whole model and exchanges
 //! nothing.
 //!
-//! **Caches.** Keys and values are position-major: a row a position, every head's side by side. A global layer keeps every
-//! position. A sliding layer keeps a ring of [`GlimmerConfig::ring`] rows: position `p` is written
-//! at row `p mod R`, so with `last` the latest position written, row `r` holds position
-//! `last - ((last - r) mod R)`, and a query at `q` sees it when that is in `q - window < p <= q` and
+//! **Caches.** Keys and values are position-major: a row a position, every head's side by side. A
+//! global layer keeps every position. A sliding layer keeps a ring of [`GlimmerConfig::ring`] rows:
+//! position `p` is written at row `p mod R`, so with `last` the latest position written, row `r`
+//! holds position `last - ((last - r) mod R)`, and a query at `q` sees it when that is in `q - window < p <= q` and
 //! not negative. With `R >= window - 1 + c` a chunk of `c` rows never overwrites a position one of
 //! its rows still sees, a padded chunk's rows past its prompt included.
 //!
@@ -37,6 +37,7 @@ use burn::tensor::{DType, Int, Tensor};
 use burn_tt::storage::BfpFormat;
 
 use super::GlimmerConfig;
+use crate::load::LoadError;
 use crate::parallel::{Echo, Link, ShardSpec};
 use cache::Pass;
 use draft::ShardedDraft;
@@ -58,6 +59,9 @@ const BOUNDED_ROWS: usize = 128;
 /// The tokens of a sequence a step may take: those a tile's rows are whole multiples of.
 pub const STEP_ROWS: [usize; 5] = [1, 4, 8, 16, 32];
 
+/// What a cache keeps on each shard ([`ShardedCache::state`]).
+pub type State<B> = Vec<Vec<Tensor<B, 4>>>;
+
 /// The model's first `depth` layers in shards. See the module's documentation.
 pub struct ShardedGlimmer<B: Backend> {
     config: GlimmerConfig,
@@ -78,7 +82,7 @@ pub struct ShardedGlimmer<B: Backend> {
 
 impl<B: Backend> ShardedGlimmer<B> {
     /// The first `depth` layers of the model `weights` holds, shard `c` of `devices.len()` on
-    /// `devices[c]`.
+    /// `devices[c]`. An error once builds were stopped ([`burn_tt::stop_builds`]).
     pub fn new(
         config: &GlimmerConfig,
         depth: usize,
@@ -86,7 +90,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         storage: &Storage<'_, B>,
         devices: &[B::Device],
         link: Arc<dyn Link<B>>,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let of = devices.len();
         Self::dealt(config, depth, weights, storage, devices, of, link)
     }
@@ -100,7 +104,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         storage: &Storage<'_, B>,
         device: &B::Device,
         of: usize,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let devices = std::slice::from_ref(device);
         Self::dealt(
             config,
@@ -121,7 +125,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         devices: &[B::Device],
         of: usize,
         link: Arc<dyn Link<B>>,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         config.check();
         assert!(
             depth <= config.layers,
@@ -143,8 +147,8 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let shard = ShardSpec { rank, world: of };
                 Shard::new(config, depth, shard, weights, storage, device)
             })
-            .collect();
-        Self {
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
             config: *config,
             shards,
             of,
@@ -155,7 +159,7 @@ impl<B: Backend> ShardedGlimmer<B> {
             bounded: None,
             draft: None,
             files: weights.files(),
-        }
+        })
     }
 
     pub fn config(&self) -> &GlimmerConfig {
@@ -203,11 +207,7 @@ impl<B: Backend> ShardedGlimmer<B> {
     }
 
     fn heads(&self) -> Heads {
-        Heads {
-            q: self.config.heads / self.of,
-            kv: self.config.kv_heads / self.of,
-            d: self.config.head_dim,
-        }
+        self.shards[0].heads
     }
 
     /// Whether shard `s` attends by `burn_tt::attention_bounded`, which takes a pass's rows if
@@ -284,9 +284,8 @@ impl<B: Backend> ShardedGlimmer<B> {
         tokens: &[Tensor<B, 2, Int>],
         passes: &[Pass<B>],
         cache: &ShardedCache<B>,
-    ) -> (Vec<Tensor<B, 3>>, Vec<Vec<Tensor<B, 4>>>) {
+    ) -> (Vec<Tensor<B, 3>>, State<B>) {
         let cfg = &self.config;
-        let heads = self.heads();
         let part = self.part(tokens[0].dims().iter().product());
         let mut xs: Vec<Stream<B>> = self
             .embedded(tokens)
@@ -297,7 +296,7 @@ impl<B: Backend> ShardedGlimmer<B> {
                 normed: None,
             })
             .collect();
-        let mut state: Vec<Vec<Tensor<B, 4>>> = vec![Vec::new(); self.shards.len()];
+        let mut state: State<B> = vec![Vec::new(); self.shards.len()];
         let taps = self.draft.as_ref().map_or(&[][..], |d| d.config.taps);
         let mut tapped: Vec<Vec<Tensor<B, 3>>> = vec![Vec::new(); self.shards.len()];
         for l in 0..self.depth() {
@@ -314,7 +313,6 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let h = xs[s].normed(&layer.input_norm, self.operand);
                 let (made, new) = layer.attention_part(
                     shard,
-                    heads,
                     cfg.rope_theta_of(l).map(|_| &pass.rope),
                     access,
                     kv,
@@ -398,7 +396,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         last: &[Tensor<B, 1, Int>],
         len: usize,
         cache: &ShardedCache<B>,
-    ) -> (Vec<Tensor<B, 2>>, Vec<Vec<Tensor<B, 4>>>) {
+    ) -> (Vec<Tensor<B, 2>>, State<B>) {
         let c = tokens[0].dims()[1];
         self.check(tokens, cache, [1, c]);
         assert_eq!(cache.batch, 1, "a chunk is one sequence's");
@@ -439,7 +437,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         positions: &[Tensor<B, 1, Int>],
         len: usize,
         cache: &ShardedCache<B>,
-    ) -> (Vec<Tensor<B, 2>>, Vec<Vec<Tensor<B, 4>>>) {
+    ) -> (Vec<Tensor<B, 2>>, State<B>) {
         let n = cache.batch;
         let r = tokens[0].dims()[1];
         self.check(tokens, cache, [n, r]);
@@ -448,34 +446,40 @@ impl<B: Backend> ShardedGlimmer<B> {
             "a step of {r} rows a sequence over a ring of {}",
             cache.ring
         );
-        let (_, passes) = self.step_passes(positions, r, len, cache);
+        let passes = self.step_passes(&self.step_rows(positions, r, cache), len, cache);
         self.stepped(tokens, &passes, cache)
     }
 
-    /// Each shard's positions of a step's rows, `[n r]`, and its pass of them.
-    #[allow(clippy::type_complexity)]
-    fn step_passes(
+    /// Each shard's positions of a step's rows, `[n r]`.
+    fn step_rows(
         &self,
         positions: &[Tensor<B, 1, Int>],
         r: usize,
-        len: usize,
         cache: &ShardedCache<B>,
-    ) -> (Vec<Tensor<B, 1, Int>>, Vec<Pass<B>>) {
+    ) -> Vec<Tensor<B, 1, Int>> {
         let n = cache.batch;
         (0..self.shards.len())
-            .map(|s| {
-                let own = match r {
-                    1 => positions[s].clone(),
-                    _ => {
-                        let rows = cache.index[s].positions.clone().narrow(0, 0, r);
-                        let first = positions[s].clone().reshape([n, 1]).expand([n, r]);
-                        (first + rows.reshape([1, r]).expand([n, r])).reshape([n * r])
-                    }
-                };
-                let pass = cache.pass(s, own.clone(), len, self.bounded(s, true), true);
-                (own, pass)
+            .map(|s| match r {
+                1 => positions[s].clone(),
+                _ => {
+                    let rows = cache.index[s].positions.clone().narrow(0, 0, r);
+                    let first = positions[s].clone().reshape([n, 1]).expand([n, r]);
+                    (first + rows.reshape([1, r]).expand([n, r])).reshape([n * r])
+                }
             })
-            .unzip()
+            .collect()
+    }
+
+    /// Each shard's pass of a step's rows `own` ([`Self::step_rows`]).
+    fn step_passes(
+        &self,
+        own: &[Tensor<B, 1, Int>],
+        len: usize,
+        cache: &ShardedCache<B>,
+    ) -> Vec<Pass<B>> {
+        let own = own.iter().enumerate();
+        own.map(|(s, own)| cache.pass(s, own.clone(), len, self.bounded(s, true), true))
+            .collect()
     }
 
     /// [`Self::step`] by its passes.
@@ -484,7 +488,7 @@ impl<B: Backend> ShardedGlimmer<B> {
         tokens: &[Tensor<B, 2, Int>],
         passes: &[Pass<B>],
         cache: &ShardedCache<B>,
-    ) -> (Vec<Tensor<B, 2>>, Vec<Vec<Tensor<B, 4>>>) {
+    ) -> (Vec<Tensor<B, 2>>, State<B>) {
         let [n, r] = tokens[0].dims();
         let (xs, state) = self.layers(tokens, passes, cache);
         let hidden = self.config.hidden;

@@ -45,6 +45,18 @@ pub struct LayerCache<B: Backend> {
     pub(super) threads: usize,
 }
 
+/// Where a layer's pass is: which layer of which model, over which positions.
+#[derive(Debug)]
+pub struct At<'a, B: Backend> {
+    pub cfg: &'a GlimmerConfig,
+    /// The layer, which decides its window.
+    pub index: usize,
+    /// The rotary rows of the positions, `None` for a layer that does not rotate.
+    pub rope: Option<&'a Rope<B>>,
+    /// The first position.
+    pub start: usize,
+}
+
 /// Sees a named activation of a layer ([`Layer::forward_seen`]).
 pub type Seen<'a, B> = dyn FnMut(&'static str, &Tensor<B, 3>) + 'a;
 
@@ -143,8 +155,10 @@ pub(super) fn parted_attention<B: Backend>(
             s.spawn(move || grouped_attention(q, k, v, mask, scale))
         };
         let running: Vec<_> = (0..t).step_by(rows).map(part).collect();
-        let done = running.into_iter().map(|r| r.join().expect("a part"));
-        done.collect::<Vec<_>>()
+        let done = running.into_iter().map(|r| r.join());
+        // A part's panic goes on as its caller's, in its own words.
+        done.map(|part| part.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect::<Vec<_>>()
     });
     Tensor::cat(parts, 2)
 }
@@ -161,19 +175,21 @@ impl<B: Backend> Attention<B> {
         }
     }
 
-    /// The attention's output for the normed `x` (`[1, t, hidden]`) at positions `start..`, this
-    /// step's keys and values written into `cache` there. `rope` is `None` for an unrotated layer.
-    #[allow(clippy::too_many_arguments)]
+    /// The attention's output for the normed `x` (`[1, t, hidden]`), this step's keys and values
+    /// written into `cache` at its positions.
     fn forward(
         &self,
-        cfg: &GlimmerConfig,
-        index: usize,
         x: Tensor<B, 3>,
-        rope: Option<&Rope<B>>,
-        start: usize,
+        at: &At<'_, B>,
         cache: &mut LayerCache<B>,
         see: &mut Seen<'_, B>,
     ) -> Tensor<B, 3> {
+        let At {
+            cfg,
+            index,
+            rope,
+            start,
+        } = *at;
         see("attn_in", &x);
         let [n, t, _] = x.dims();
         let (heads, kv_heads, d) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
@@ -252,18 +268,14 @@ impl<B: Backend> Layer<B> {
         Ok((layer, loaded))
     }
 
-    /// The layer's output for the stream `x` at positions `start..`, its keys and values written
-    /// into `cache`.
+    /// The layer's output for the stream `x`, its keys and values written into `cache`.
     pub fn forward(
         &self,
-        cfg: &GlimmerConfig,
-        index: usize,
         x: Tensor<B, 3>,
-        rope: Option<&Rope<B>>,
-        start: usize,
+        at: &At<'_, B>,
         cache: &mut LayerCache<B>,
     ) -> Tensor<B, 3> {
-        self.forward_seen(cfg, index, x, rope, start, cache, &mut |_, _| {})
+        self.forward_seen(x, at, cache, &mut |_, _| {})
     }
 
     /// Layer `index`'s output for whole sequences `x` (`[n, t, hidden]`) from position 0, `see` as in
@@ -281,27 +293,27 @@ impl<B: Backend> Layer<B> {
             .rope_theta_of(index)
             .map(|theta| Rope::new(0, t, cfg.head_dim, theta, dtype, &device));
         let mut cache = LayerCache::for_sequences(n, cfg, t, dtype, &device);
-        self.forward_seen(cfg, index, x, rope.as_ref(), 0, &mut cache, see)
+        let at = At {
+            cfg,
+            index,
+            rope: rope.as_ref(),
+            start: 0,
+        };
+        self.forward_seen(x, &at, &mut cache, see)
     }
 
     /// [`Layer::forward`], handing `see` what each of the layer's matrices reads (`attn_in` for the
     /// query, key, value and gate projections, `attn_ctx` for the output's, `mlp_in` for the MLP's
     /// gate and up, `mlp_hidden` for down): what a quantizer calibrates on.
-    #[allow(clippy::too_many_arguments)]
     pub fn forward_seen(
         &self,
-        cfg: &GlimmerConfig,
-        index: usize,
         x: Tensor<B, 3>,
-        rope: Option<&Rope<B>>,
-        start: usize,
+        at: &At<'_, B>,
         cache: &mut LayerCache<B>,
         see: &mut Seen<'_, B>,
     ) -> Tensor<B, 3> {
         let h = self.input_layernorm.forward(x.clone());
-        let h = self
-            .self_attn
-            .forward(cfg, index, h, rope, start, cache, see);
+        let h = self.self_attn.forward(h, at, cache, see);
         let x = x + self.post_attention_layernorm.forward(h);
 
         let h = self.pre_feedforward_layernorm.forward(x.clone());

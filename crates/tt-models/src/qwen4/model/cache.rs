@@ -6,7 +6,7 @@ use burn::tensor::{DType, Tensor};
 use super::Qwen4;
 use crate::generate::FixedShapeCache;
 use crate::kv_cache::{CacheLayout, FixedCache};
-use crate::qwen35::{GatedDeltaNet, HybridCache};
+use crate::qwen35::{GatedDeltaNet, HybridCache, Kept};
 
 /// What a fixed-shape pass of `t` rows returns.
 pub struct Passed<B: Backend> {
@@ -171,9 +171,13 @@ impl<B: Backend> Qwen4<B> {
             self.span.clone(),
             convs,
             max_len,
-            DType::F32,
-            (kv, true),
-            (selects && max_len >= self.blocks_from).then_some(self.config.indexer_compress),
+            Kept {
+                table: DType::F32,
+                kv,
+                whole: true,
+                blocks: (selects && max_len >= self.blocks_from)
+                    .then_some(self.config.indexer_compress),
+            },
             device,
         );
         let ple = self.layers.iter().find_map(|l| l.ple.as_ref()).map(|ple| {

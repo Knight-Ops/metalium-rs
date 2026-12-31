@@ -108,7 +108,7 @@ fn device_logits(
     cases: &[Case],
     d: &burn_tt::TtDevice,
 ) -> Logits {
-    let model = model.clone().for_inference(numerics, options);
+    let model = model.clone().for_inference(numerics, options).unwrap();
     let g = TracedGenerator::<_, burn_tt::Tt>::new(&model, &shapes(cases), d).unwrap();
     assert_eq!(g.numerics(), numerics, "the traces' contract");
     cases

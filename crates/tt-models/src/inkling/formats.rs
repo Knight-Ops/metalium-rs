@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use burn::module::Param;
 use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
 
 use super::config::InklingConfig;
 use super::expert_bank::ExpertBank;
@@ -14,17 +13,17 @@ use super::moe::DenseChunk;
 #[cfg(doc)]
 use super::moe::{route, Moe};
 use super::Inkling;
-use crate::expert_bank::ExpertProj;
+use crate::expert_bank::store_experts;
 #[cfg(doc)]
 use crate::generate::FixedShapeDecoder;
-use crate::load::{weights_files, LoadError, Loaded};
+use crate::load::{may_load, weights_files, LoadError, Loaded};
 use crate::quant::Format;
 
 impl<B: Backend> Inkling<B> {
-    /// The host reference of [`Inkling::for_inference`]: the same values in F32, every matrix the
-    /// card would store in a block format rounded as the card holds it (`quant::Emulated`), and
-    /// the bank's experts rounded to `experts` ([`ExpertBank::rounded`]). What the card's model
-    /// is checked against (the KV cache's BF16 rounding is the card's alone).
+    /// The host reference of [`Inkling::pretrained_for_inference`]: the same values in F32, every
+    /// matrix the card would store in a block format rounded as the card holds it
+    /// (`quant::Emulated`), and the bank's experts rounded to `experts` ([`ExpertBank::rounded`]).
+    /// What the card's model is checked against (the KV cache's BF16 rounding is the card's alone).
     pub fn emulating(self, numerics: burn_tt::Numerics, experts: Format) -> Self {
         let mut model =
             crate::quant::apply(self, &plan(numerics, experts), &crate::quant::Emulated);
@@ -37,8 +36,8 @@ impl<B: Backend> Inkling<B> {
 }
 
 impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
-    /// The model as inference runs it on the card under the numeric contract `numerics` (ADR 0006),
-    /// its experts dense matrices ([`Self::with_dense_experts`]):
+    /// The pretrained checkpoint on `device` as inference runs it under the numeric contract
+    /// `numerics` (ADR 0006), its experts dense matrices:
     ///
     /// - **Reference**: the experts F32 (an NVFP4 value is not a BF16 one), the checkpoint's BF16
     ///   matrices stored BF16 (exact), the embedding table BF16.
@@ -48,17 +47,12 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     ///
     /// Under both the router, the sinks, the dynamic taps' projections, the queries and every
     /// scale stay F32: small, and the routing is the reference's own F32 ([`route`]).
-    pub fn for_inference(self, numerics: burn_tt::Numerics, experts: Format) -> Self {
-        let model = self.with_dense_experts(experts);
-        model.storing(numerics, experts)
-    }
-
-    /// The pretrained checkpoint on `device` as [`Self::for_inference`] makes it, the experts stored
-    /// before anything else is on the card: each layer's F32 matrix (1.36 GB) goes up to be stored
-    /// and the next one fits the hole it leaves. Loading the other weights first (their random
-    /// initialisation then the checkpoint's values, then their formats) leaves holes of every size,
-    /// and a later layer's F32 matrix found no run long enough in a channel (2026-11-25, card 1:
-    /// 668 MB free in the channel, its longest run 125 MB).
+    ///
+    /// The experts are stored before anything else is on the card: each layer's F32 matrix (1.36 GB)
+    /// goes up to be stored and the next one fits the hole it leaves. Loading the other weights first
+    /// (their random initialisation, then the checkpoint's values, then their formats) leaves holes of
+    /// every size, and a later layer's F32 matrix finds no run long enough in a channel that has the
+    /// room.
     pub fn pretrained_for_inference(
         config: &InklingConfig,
         numerics: burn_tt::Numerics,
@@ -83,7 +77,7 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
         let bank = Arc::new(ExpertBank::open(&path[0], config)?);
         let dense: Vec<Vec<DenseChunk<B>>> = (0..config.layers)
             .map(|i| dense_layer::<B>(&bank, i, config, experts, device))
-            .collect();
+            .collect::<Result<_, _>>()?;
         drop(bank);
         let (mut model, loaded) = Self::load(config, device, &path, true, parts)?;
         for (l, chunks) in model.layers.iter_mut().zip(dense) {
@@ -93,8 +87,8 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
     }
 
     /// A model whose experts are dense already ([`Self::new`]'s random ones) as
-    /// [`Self::for_inference`] makes it: the experts stored in `experts`, the rest in `numerics`'
-    /// formats. For probes of the card's model at other shapes.
+    /// [`Self::pretrained_for_inference`] makes it: the experts stored in `experts`, the rest in
+    /// `numerics`' formats. For probes of the card's model at other shapes.
     pub fn with_formats(mut self, numerics: burn_tt::Numerics, experts: Format) -> Self {
         use burn_tt::storage::TensorStorageExt;
         if experts != Format::F32 {
@@ -122,24 +116,10 @@ impl<B: burn_tt::storage::StorageBackend> Inkling<B> {
         model.numerics = Some(numerics);
         model
     }
-
-    /// Every layer's experts made dense matrices on the module from the bank, stored in `format`
-    /// (F32, or a block floating-point format the card's products read where it lies): what the
-    /// card computes the MoE with. A layer's three F32 matrices pass through the host one at a time.
-    pub fn with_dense_experts(mut self, format: Format) -> Self {
-        let bank = self.bank.clone().expect("a bank to read the experts from");
-        let device = self.device();
-        let config = self.config;
-        for (i, l) in self.layers.iter_mut().enumerate() {
-            l.mlp.dense = dense_layer::<B>(&bank, i, &config, format, &device);
-        }
-        self.bank = None;
-        self
-    }
 }
 
-/// The formats `numerics` stores the non-expert matrices in ([`Inkling::for_inference`]), its
-/// experts in `experts`.
+/// The formats `numerics` stores the non-expert matrices in
+/// ([`Inkling::pretrained_for_inference`]), its experts in `experts`.
 fn plan(numerics: burn_tt::Numerics, experts: Format) -> crate::quant::Plan {
     plan_onto(crate::quant::Plan::new(), numerics, experts)
 }
@@ -185,66 +165,60 @@ fn plan_onto(
 }
 
 /// Layer `layer`'s experts from `bank` as [`Moe`]'s dense chunks on `device`, stored in `format`:
-/// each matrix passes through the card as F32 once, one at a time.
+/// each matrix passes through the card as F32 once, one at a time. With the halves' layout each is
+/// dealt by expert ([`store_experts`]).
 fn dense_layer<B: burn_tt::storage::StorageBackend>(
-    bank: &Arc<ExpertBank>,
+    bank: &ExpertBank,
     layer: usize,
     cfg: &InklingConfig,
     format: Format,
     device: &B::Device,
-) -> Vec<DenseChunk<B>> {
-    use burn_tt::storage::TensorStorageExt;
+) -> Result<Vec<DenseChunk<B>>, LoadError> {
+    use burn_tt::startup::{timed, Stage};
+    may_load()?;
     let (h, ff, n) = (cfg.hidden, cfg.expert_ff, cfg.expert_chunk());
-    let blocks = cfg.expert_blocks();
-    // With the halves' layout each matrix is dealt by expert as soon as it is on the card (on two
-    // cards: a layer's matrices whole on both would not fit beside the others'; on one card
-    // nothing), and dealt as F32, before its stored format lays it out for the products: each
-    // card's half is then stored on its own, as a split weight's parts are.
-    let store = |v: Vec<f32>, r: usize, c: usize, dim: usize| {
-        let t = Tensor::<B, 2>::from_data(TensorData::new(v, [r, c]), device);
-        if cfg.expert_halves {
-            burn_tt::tp::place_experts(&t, dim, cfg.experts)
-                .unwrap_or_else(|e| panic!("layer {layer}'s experts dealt by expert: {e}"));
-        }
-        let t = if format == Format::F32 {
-            t
-        } else {
-            t.with_storage(format.storage())
-        };
-        Param::from_tensor(t)
-    };
+    let chunks = (0..cfg.experts / n).map(|c| c * n..(c + 1) * n);
     // To a block format on one card each goes straight from the file, packed as it is read.
     let packed = matches!(format, Format::Bfp8 | Format::Bfp4 | Format::Bfp2);
-    if packed && !cfg.expert_halves && bank.format().is_none() {
-        return (0..cfg.experts / n)
-            .map(|c| {
-                let [gate, up, down] = ExpertProj::ALL.map(|proj| {
-                    let source = bank.source(layer, c * n..(c + 1) * n, proj);
-                    let source = Arc::new(source.expect("a bank that does not round"));
+    if packed && !cfg.expert_halves {
+        let sources: Option<Vec<_>> = chunks.clone().map(|c| bank.sources(layer, c)).collect();
+        if let Some(sources) = sources {
+            let stored = |matrices: [_; 3]| {
+                let [gate, up, down] = matrices.map(|source| {
+                    let source = Arc::new(source);
                     let stored =
                         burn_tt::storage::from_source::<B>(source, format.storage(), device);
                     Param::from_tensor(stored)
                 });
                 DenseChunk { gate, up, down }
-            })
-            .collect();
+            };
+            return Ok(sources.into_iter().map(stored).collect());
+        }
     }
-    (0..cfg.experts / n)
-        .map(|c| {
-            use burn_tt::startup::{timed, Stage};
-            let [gate, up, down] = bank.dense(layer, c * n..(c + 1) * n);
-            let [gate, up, down] = timed(Stage::HostCopy, || {
-                [
-                    cfg.expert_layout(gate, h, n * ff, 1),
-                    cfg.expert_layout(up, h, n * ff, 1),
-                    cfg.expert_layout(down, n * ff, h, 0),
-                ]
-            });
-            DenseChunk {
-                gate: store(gate, h, blocks * ff, 1),
-                up: store(up, h, blocks * ff, 1),
-                down: store(down, blocks * ff, h, 0),
-            }
+    let wide = cfg.expert_blocks() * ff;
+    let store = |values: Vec<f32>, shape: [usize; 2], dim: usize| {
+        let dealt = cfg.expert_halves.then_some((dim, cfg.experts));
+        store_experts(values, shape, dealt, format, device).map(Param::from_tensor)
+    };
+    let chunk = |c| -> Result<DenseChunk<B>, burn_tt::TtError> {
+        let [gate, up, down] = bank.dense(layer, c);
+        let [gate, up, down] = timed(Stage::HostCopy, || {
+            [
+                cfg.expert_layout(gate, h, n * ff, 1),
+                cfg.expert_layout(up, h, n * ff, 1),
+                cfg.expert_layout(down, n * ff, h, 0),
+            ]
+        });
+        Ok(DenseChunk {
+            gate: store(gate, [h, wide], 1)?,
+            up: store(up, [h, wide], 1)?,
+            down: store(down, [wide, h], 0)?,
         })
-        .collect()
+    };
+    chunks
+        .map(chunk)
+        .collect::<Result<_, _>>()
+        .map_err(LoadError::device(format!(
+            "layer {layer}'s experts dealt by expert"
+        )))
 }

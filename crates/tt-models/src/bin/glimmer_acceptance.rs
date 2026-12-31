@@ -22,8 +22,10 @@
 //! too; kept apart in `DIR`).
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::time::Instant;
 
 use burn::tensor::{DType, Tensor, TensorData};
@@ -33,10 +35,11 @@ use tt_models::acceptance::{
     agreeing, drawn, expected, histogram, replay, splitmix, tokens_a_round, Round, Sampling,
 };
 use tt_models::glimmer::dflash::{DFlash, DFlashDrafter, Read, MUSE_GLIMMER_1_5_DFLASH};
-use tt_models::glimmer::{Glimmer, MUSE_GLIMMER_1_5};
+use tt_models::glimmer::{Glimmer, Streamed, MUSE_GLIMMER_1_5};
 use tt_models::llama::Precision;
 
 type B = Flex;
+type Fallible<T> = Result<T, Box<dyn Error>>;
 const DEV: FlexDevice = FlexDevice;
 /// `generation_config.json` of the target.
 const SAMPLING: Sampling = Sampling {
@@ -76,12 +79,12 @@ struct Args {
     taps: Vec<usize>,
 }
 
-fn numbers(list: &str) -> Vec<usize> {
-    let number = |n: &str| n.trim().parse().unwrap_or_else(|e| panic!("{n}: {e}"));
+fn numbers(list: &str) -> Fallible<Vec<usize>> {
+    let number = |n: &str| n.trim().parse().map_err(|e| format!("{n}: {e}").into());
     list.split(',').map(number).collect()
 }
 
-fn args() -> Args {
+fn args() -> Fallible<Args> {
     let mut a = Args {
         cases: Vec::new(),
         keep: PathBuf::new(),
@@ -92,18 +95,13 @@ fn args() -> Args {
     };
     let mut given = std::env::args().skip(1);
     while let Some(flag) = given.next() {
-        let mut value = || {
-            given
-                .next()
-                .unwrap_or_else(|| panic!("{flag} takes a value"))
-        };
+        let mut value = || given.next().ok_or(format!("{flag} takes a value"));
         match flag.as_str() {
             "--transcripts" => {
-                let path = value();
-                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-                let read: Vec<Case> =
-                    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
-                a.cases.extend(read);
+                let path = value()?;
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                let read = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+                a.cases.extend::<Vec<Case>>(read);
             }
             "--prompt-set" => a.cases.extend(
                 tt_models::prompt_sets::muse_glimmer_1_5::CASES
@@ -115,30 +113,35 @@ fn args() -> Args {
                         sampled: false,
                     }),
             ),
-            "--keep" => a.keep = value().into(),
-            "--blocks" => a.blocks = numbers(&value()),
-            "--taps" => a.taps = numbers(&value()),
-            "--rounds" => a.rounds = Some(value().into()),
+            "--keep" => a.keep = value()?.into(),
+            "--blocks" => a.blocks = numbers(&value()?)?,
+            "--taps" => a.taps = numbers(&value()?)?,
+            "--rounds" => a.rounds = Some(value()?.into()),
             "--controls" => a.controls = true,
-            other => panic!("unknown argument {other}; see the head of glimmer_acceptance.rs"),
+            other => {
+                let why =
+                    format!("unknown argument {other}; see the head of glimmer_acceptance.rs");
+                return Err(why.into());
+            }
         }
     }
-    assert!(
-        !a.cases.is_empty(),
-        "--transcripts FILE.json or --prompt-set"
-    );
-    assert!(!a.keep.as_os_str().is_empty(), "--keep DIR");
+    if a.cases.is_empty() {
+        return Err("--transcripts FILE.json or --prompt-set".into());
+    }
+    if a.keep.as_os_str().is_empty() {
+        return Err("--keep DIR".into());
+    }
     let vocab = MUSE_GLIMMER_1_5.vocab as i32;
     for c in &a.cases {
-        assert!(
-            !c.prompt.is_empty() && c.continuation.len() >= 2,
-            "{}",
-            c.name
-        );
+        if c.prompt.is_empty() || c.continuation.len() < 2 {
+            return Err(format!("{}: a prompt and two tokens after it", c.name).into());
+        }
         let mut ids = c.prompt.iter().chain(&c.continuation);
-        assert!(ids.all(|id| (0..vocab).contains(id)), "{}: a token", c.name);
+        if let Some(id) = ids.find(|id| !(0..vocab).contains(id)) {
+            return Err(format!("{}: {id} is not a token", c.name).into());
+        }
     }
-    a
+    Ok(a)
 }
 
 /// FNV-1a over the token ids and the taps: the name of what is kept for a transcript.
@@ -159,9 +162,9 @@ fn bytes<T: Copy, const N: usize>(v: &[T], le: impl Fn(T) -> [u8; N]) -> Vec<u8>
     v.iter().flat_map(|&x| le(x)).collect()
 }
 
-fn write(path: &Path, ids: &[i32], t: &Target) {
+fn write(path: &Path, ids: &[i32], t: &Target) -> Fallible<()> {
     let dims = t.taps.dims();
-    let taps = t.taps.clone().into_data().to_vec::<f32>().unwrap();
+    let taps = t.taps.clone().into_data().to_vec::<f32>()?;
     let taps = bytes(&taps, f32::to_le_bytes);
     let each = t.likeliest.iter().flatten();
     let tokens: Vec<i32> = each.clone().map(|x| x.0).collect();
@@ -172,61 +175,58 @@ fn write(path: &Path, ids: &[i32], t: &Target) {
     );
     let logits_b = bytes(&logits, f32::to_le_bytes);
     let top = vec![ids.len(), SAMPLING.top_k];
-    let view = |dtype, shape, data| TensorView::new(dtype, shape, data).unwrap();
+    let view = |dtype, shape, data| TensorView::new(dtype, shape, data);
     let all = [
-        ("ids", view(Dtype::I32, vec![ids.len()], &ids_b)),
-        ("taps", view(Dtype::F32, dims.to_vec(), &taps)),
-        ("tokens", view(Dtype::I32, top.clone(), &tokens_b)),
-        ("logits", view(Dtype::F32, top, &logits_b)),
+        ("ids", view(Dtype::I32, vec![ids.len()], &ids_b)?),
+        ("taps", view(Dtype::F32, dims.to_vec(), &taps)?),
+        ("tokens", view(Dtype::I32, top.clone(), &tokens_b)?),
+        ("logits", view(Dtype::F32, top, &logits_b)?),
     ];
     // Under its final name only once whole.
     let part = path.with_extension("partial");
-    safetensors::serialize_to_file(all, None, &part).unwrap();
-    std::fs::rename(part, path).unwrap();
+    safetensors::serialize_to_file(all, None, &part)?;
+    std::fs::rename(part, path)?;
+    Ok(())
 }
 
-fn read(path: &Path, ids: &[i32]) -> Target {
-    let data = std::fs::read(path).unwrap();
-    let file = SafeTensors::deserialize(&data).unwrap();
-    let words = |name: &str| -> Vec<[u8; 4]> {
-        let view = file.tensor(name).unwrap();
-        view.data()
-            .chunks_exact(4)
-            .map(|b| b.try_into().unwrap())
-            .collect()
+/// What [`write`] kept at `path` for the transcript `ids`.
+fn read(path: &Path, ids: &[i32]) -> Fallible<Target> {
+    let data = std::fs::read(path)?;
+    let file = SafeTensors::deserialize(&data)?;
+    let words = |name: &str| -> Fallible<Vec<[u8; 4]>> {
+        let view = file.tensor(name)?;
+        let words = view.data().chunks_exact(4);
+        Ok(words.map(|b| [b[0], b[1], b[2], b[3]]).collect())
     };
-    let int = |name| words(name).into_iter().map(i32::from_le_bytes);
-    let float = |name| words(name).into_iter().map(f32::from_le_bytes);
-    assert_eq!(int("ids").collect::<Vec<_>>(), ids, "{}", path.display());
-    let shape: [usize; 3] = file.tensor("taps").unwrap().shape().try_into().unwrap();
-    let likeliest: Vec<(i32, f32)> = int("tokens").zip(float("logits")).collect();
-    Target {
-        taps: Tensor::from_data(TensorData::new(float("taps").collect(), shape), &DEV),
+    let int = |name| Ok::<_, Box<dyn Error>>(words(name)?.into_iter().map(i32::from_le_bytes));
+    let float = |name| Ok::<_, Box<dyn Error>>(words(name)?.into_iter().map(f32::from_le_bytes));
+    if !int("ids")?.eq(ids.iter().copied()) {
+        return Err("kept for another transcript".into());
+    }
+    let shape: [usize; 3] = file.tensor("taps")?.shape().try_into()?;
+    let likeliest: Vec<(i32, f32)> = int("tokens")?.zip(float("logits")?).collect();
+    Ok(Target {
+        taps: Tensor::from_data(TensorData::new(float("taps")?.collect(), shape), &DEV),
         likeliest: likeliest
             .chunks(SAMPLING.top_k)
             .map(<[_]>::to_vec)
             .collect(),
-    }
+    })
 }
 
 /// The target over every transcript `keep` lacks.
-fn run_target(shell: &Glimmer<B>, taps: &[usize], missing: &[(PathBuf, Vec<i32>)]) {
+fn run_target(shell: &Glimmer<B>, taps: &[usize], missing: &[(PathBuf, Vec<i32>)]) -> Fallible<()> {
     let sequences: Vec<&[i32]> = missing.iter().map(|(_, ids)| ids.as_slice()).collect();
     let started = Instant::now();
-    let runs = shell
-        .streamed_with_taps(
-            &sequences,
-            MUSE_GLIMMER_1_5.layers,
-            taps,
-            ROWS,
-            DType::F32,
-            &DEV,
-            |i| {
-                eprintln!("layer {i}, {:.0} s", started.elapsed().as_secs_f64());
-                Glimmer::<B>::muse_glimmer_1_5_layer(i, Precision::F32, &DEV).map(|(l, _)| l)
-            },
-        )
-        .unwrap();
+    let read = Streamed {
+        depth: MUSE_GLIMMER_1_5.layers,
+        taps,
+        rows: ROWS,
+    };
+    let runs = shell.streamed_with_taps(&sequences, read, DType::F32, &DEV, |i| {
+        eprintln!("layer {i}, {:.0} s", started.elapsed().as_secs_f64());
+        Glimmer::<B>::muse_glimmer_1_5_layer(i, Precision::F32, &DEV).map(|(l, _)| l)
+    })?;
     for ((path, ids), (x, taps)) in missing.iter().zip(runs) {
         let [_, t, h] = x.dims();
         let x = x.reshape([t, h]);
@@ -235,7 +235,7 @@ fn run_target(shell: &Glimmer<B>, taps: &[usize], missing: &[(PathBuf, Vec<i32>)
             let rows = x.clone().slice([from..(from + HEAD_ROWS).min(t), 0..h]);
             let logits = shell.logits(rows);
             let vocab = logits.dims()[1];
-            for row in logits.into_data().to_vec::<f32>().unwrap().chunks(vocab) {
+            for row in logits.into_data().to_vec::<f32>()?.chunks(vocab) {
                 let mut order: Vec<i32> = (0..vocab as i32).collect();
                 // Equal logits by the lower id: `torch.argmax`'s choice among them.
                 let by =
@@ -246,12 +246,13 @@ fn run_target(shell: &Glimmer<B>, taps: &[usize], missing: &[(PathBuf, Vec<i32>)
                 likeliest.push(order.into_iter().map(|i| (i, row[i as usize])).collect());
             }
         }
-        write(path, ids, &Target { taps, likeliest });
+        write(path, ids, &Target { taps, likeliest })?;
     }
     eprintln!(
         "the target's pass: {:.0} s",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
 }
 
 /// What one block length gave over one transcript.
@@ -330,7 +331,7 @@ fn table(
     blocks: &[usize],
     mut log: Option<&mut std::fs::File>,
     what: &str,
-) {
+) -> std::io::Result<()> {
     println!("\n| {what}: transcript | tokens | block | tokens a round | whole rounds | tokens / passes to its end | sampled: tokens a round | accepted drafts, rounds with 0, 1, .. |");
     println!("|---|--:|--:|--:|--:|--:|--:|---|");
     for &block in blocks {
@@ -377,7 +378,7 @@ fn table(
                     .map(|w| w.iter().map(|r| (r.at, r.accepted, r.whole)).collect())
                     .collect();
                 let line = serde_json::json!({"what": what, "name": c.name, "block": block, "sampled": c.sampled, "prompt": c.prompt.len(), "len": ids.len(), "rounds": of});
-                writeln!(log, "{line}").unwrap();
+                writeln!(log, "{line}")?;
             }
             eprintln!(
                 "{} block {block}: {:.1} s",
@@ -406,12 +407,23 @@ fn table(
             histogram(&rounds, block - 1),
         );
     }
+    Ok(())
 }
 
-fn main() {
-    let a = args();
-    std::fs::create_dir_all(&a.keep).unwrap();
-    let (shell, _) = Glimmer::<B>::muse_glimmer_1_5(0, Precision::F32, &DEV).unwrap();
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("{why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Fallible<()> {
+    let a = args()?;
+    std::fs::create_dir_all(&a.keep)?;
+    let (shell, _) = Glimmer::<B>::muse_glimmer_1_5(0, Precision::F32, &DEV)?;
     let named = |ids: &[i32]| a.keep.join(name_of(ids, &a.taps));
     let ids = |c: &Case| [&c.prompt[..], &c.continuation[..]].concat();
     let missing: Vec<(PathBuf, Vec<i32>)> = a
@@ -422,17 +434,18 @@ fn main() {
         .filter(|(p, _)| !p.exists())
         .collect();
     if !missing.is_empty() {
-        run_target(&shell, &a.taps, &missing);
+        run_target(&shell, &a.taps, &missing)?;
     }
-    let cases: Vec<(Case, Vec<i32>, Target)> = a
+    let cases = a
         .cases
         .into_iter()
         .map(|c| {
             let ids = ids(&c);
-            let t = read(&a.keep.join(name_of(&ids, &a.taps)), &ids);
-            (c, ids, t)
+            let path = a.keep.join(name_of(&ids, &a.taps));
+            let t = read(&path, &ids).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((c, ids, t))
         })
-        .collect();
+        .collect::<Fallible<Vec<(Case, Vec<i32>, Target)>>>()?;
 
     println!("The target's own greedy choice against the transcripts:");
     for (c, ids, t) in &cases {
@@ -462,10 +475,10 @@ fn main() {
         );
     }
 
-    let (draft, loaded) = DFlash::<B>::muse_glimmer_1_5(&DEV).unwrap();
+    let (draft, loaded) = DFlash::<B>::muse_glimmer_1_5(&DEV)?;
     eprintln!("the draft: {} tensors", loaded.applied);
-    let mut log = a.rounds.map(|p| std::fs::File::create(p).unwrap());
-    table(&cases, &draft, &shell, &a.blocks, log.as_mut(), "draft");
+    let mut log = a.rounds.map(std::fs::File::create).transpose()?;
+    table(&cases, &draft, &shell, &a.blocks, log.as_mut(), "draft")?;
     if a.controls {
         let of = MUSE_GLIMMER_1_5;
         let draft = draft.with_logits(of.output_multiplier, Some(of.logit_cap));
@@ -476,6 +489,7 @@ fn main() {
             &[16],
             log.as_mut(),
             "control, logits scaled and capped",
-        );
+        )?;
     }
+    Ok(())
 }

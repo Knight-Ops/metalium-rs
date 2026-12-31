@@ -15,7 +15,7 @@
 
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
-use tt_models::attention_sinks::{attention_sinks_flash, attention_sinks_window};
+use tt_models::attention_sinks::{attention_sinks_flash, attention_sinks_window, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
@@ -65,6 +65,20 @@ struct Case {
     bias: Tensor<TtBackend, 4>,
     sink: Tensor<TtBackend, 4>,
     scale: f64,
+}
+
+impl Case {
+    fn reads(&self) -> SinkAttention<TtBackend> {
+        SinkAttention {
+            q: self.q.clone(),
+            k: self.k.clone(),
+            v: self.v.clone(),
+            mask: self.mask.clone(),
+            bias: self.bias.clone(),
+            sink: self.sink.clone(),
+            scale: self.scale,
+        }
+    }
 }
 
 /// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which `lo..hi` are
@@ -147,25 +161,8 @@ fn run(
     burn_tt::set_attention_rows(one_op);
     tt_kernels::attention::probe_partials_rounds(rounds);
     let call = || match blocks {
-        None => attention_sinks_flash(
-            c.q.clone(),
-            c.k.clone(),
-            c.v.clone(),
-            c.mask.clone(),
-            c.bias.clone(),
-            c.sink.clone(),
-            c.scale,
-        ),
-        Some(b) => attention_sinks_window(
-            c.q.clone(),
-            c.k.clone(),
-            c.v.clone(),
-            c.mask.clone(),
-            c.bias.clone(),
-            c.sink.clone(),
-            c.scale,
-            b.clone(),
-        ),
+        None => attention_sinks_flash(c.reads()),
+        Some(b) => attention_sinks_window(c.reads(), b.clone()),
     };
     let _ = bits(call());
     let (out, report) = burn_tt::with_report(call);

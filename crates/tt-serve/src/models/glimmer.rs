@@ -65,19 +65,19 @@ fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), StartError> {
         &card_storage(),
         &devices,
         Arc::new(RingLink),
-    );
+    )
+    .map_err(StartError::loading(config, ""))?;
     let model = match config.guess {
         None => model,
-        Some(_) => {
-            let weights = Checkpoint::muse_glimmer_1_5_draft().map_err(|why| StartError::Load {
+        Some(_) => Checkpoint::muse_glimmer_1_5_draft()
+            .and_then(|draft| model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &draft, &card_storage()))
+            .map_err(|why| StartError::Load {
                 what: format!(
                     "what guesses {}'s tokens (or serve it with --guess off)",
                     config.model.name()
                 ),
                 why,
-            })?;
-            model.with_draft(&MUSE_GLIMMER_1_5_DFLASH, &weights, &card_storage())
-        }
+            })?,
     };
     let load_secs = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();

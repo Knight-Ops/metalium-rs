@@ -124,10 +124,8 @@ impl<B: Backend> Layer<B> {
                 (y, [conv.reshape([1, 1, past, c]), s])
             }
             (None, Some(attn)) => {
-                let write = at.attend.as_ref().expect("a write for an attention layer");
-                let reads = Reads::Prefix(&write.later());
-                let (y, k, v) = attn.forward_fixed(cfg, h, &at.rope, a, b, write, reads, false);
-                (y, [k, v])
+                let reads = Reads::Prefix(at.write().later());
+                attn.forward_fixed(cfg, h, [a, b], at, reads, false)
             }
             _ => unreachable!("a layer has one mixer"),
         };
@@ -166,4 +164,12 @@ pub(crate) struct FixedAt<B: Backend> {
     pub(crate) attend: Option<FixedWrite<B>>,
     pub(crate) rope: Rope<B>,
     pub(crate) padding: Option<Padding<B>>,
+}
+
+impl<B: Backend> FixedAt<B> {
+    /// Where an attention layer's keys and values go.
+    pub(crate) fn write(&self) -> &FixedWrite<B> {
+        let write = self.attend.as_ref();
+        write.expect("a write for an attention layer")
+    }
 }

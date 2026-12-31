@@ -31,27 +31,40 @@ pub struct HybridCache<B: Backend> {
     pub(super) max_len: usize,
 }
 
+/// How a [`HybridCache`] keeps what it is made with.
+pub(crate) struct Kept {
+    /// The rotary table's dtype.
+    pub(crate) table: DType,
+    /// The keys' and values' dtype.
+    pub(crate) kv: DType,
+    /// The keys and values whole on every card of a tensor-parallel device
+    /// ([`FixedCache::zeros_whole_in`]: a model whose attention such a device runs replicated), else
+    /// placed by heads ([`FixedCache::zeros_in`]).
+    pub(crate) whole: bool,
+    /// The positions of the blocks attention past some length chooses its keys by, if it does: the
+    /// cache is laid by them where it can be ([`CacheLayout::for_chosen_blocks`]), else as
+    /// [`CacheLayout::for_heads`] says.
+    pub(crate) blocks: Option<usize>,
+}
+
 impl<B: Backend> HybridCache<B> {
     /// An empty cache for `max_len` positions of a model shaped as `cfg`, its DeltaNets'
-    /// convolution inputs in `convs`' dtypes (one a DeltaNet, in layer order): keys and values in
-    /// `kv` (laid out as [`CacheLayout::for_heads`] says), the rotary table in `dtype`, the
-    /// recurrent states in F32. With `whole`, the keys and values are kept whole on every card of
-    /// a tensor-parallel device ([`FixedCache::zeros_whole_in`]: a model whose attention such a
-    /// device runs replicated), else placed by heads ([`FixedCache::zeros_in`]). `layers` are the
-    /// layers the cache serves, all of the model's or a pipeline stage's. With `blocks`, attention
-    /// past some length chooses its keys by blocks of that many positions, and the cache is laid by
-    /// them where it can be ([`CacheLayout::for_chosen_blocks`]).
-    #[allow(clippy::too_many_arguments)]
+    /// convolution inputs in `convs`' dtypes (one a DeltaNet, in layer order), the recurrent states
+    /// in F32. `layers` are the layers the cache serves, all of the model's or a pipeline stage's.
     pub(crate) fn new(
         cfg: &Qwen35Config,
         layers: std::ops::Range<usize>,
         convs: impl Iterator<Item = DType>,
         max_len: usize,
-        dtype: DType,
-        (kv, whole): (DType, bool),
-        blocks: Option<usize>,
+        kept: Kept,
         device: &B::Device,
     ) -> Self {
+        let Kept {
+            table,
+            kv,
+            whole,
+            blocks,
+        } = kept;
         let full = layers.filter(|&i| cfg.is_full(i)).count();
         assert!(max_len >= cfg.conv_kernel, "a cache of {max_len} positions");
         let layout = match blocks {
@@ -76,7 +89,7 @@ impl<B: Backend> HybridCache<B> {
         HybridCache {
             kv,
             recurrent,
-            rope: Rope::table(max_len, cfg.rotary_dim, cfg.rope_theta, dtype, device),
+            rope: Rope::table(max_len, cfg.rotary_dim, cfg.rope_theta, table, device),
             positions: Tensor::arange(0..max_len as i64, device),
             max_len,
         }
