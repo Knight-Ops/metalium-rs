@@ -14,9 +14,8 @@
 use burn::tensor::activation::silu;
 use burn::tensor::{Int, Tensor, TensorData};
 use tt_kernels::session::TileChoice;
-use tt_models::moe::{
-    probe_skip_from, routed_experts, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
-};
+use tt_models::moe::probe::{set_grouped_rows, set_unused_pages, UnusedPages};
+use tt_models::moe::{routed_experts, DenseExperts, ExpertLayout, Routing};
 use tt_tests::grouped::{values, POISON};
 
 const EXPERTS: usize = 8;
@@ -110,16 +109,16 @@ fn nothing_reads_a_skipped_page() {
         };
         let x = values(35, TOKENS * HIDDEN);
         // Every page read.
-        probe_skip_from(Some(usize::MAX));
+        set_unused_pages(UnusedPages::Read);
         let want = bits(&run(x.clone()));
         assert!(want.iter().any(|&b| b << 1 != 0));
-        probe_skip_from(None);
+        set_unused_pages(UnusedPages::Skipped);
         poison();
         assert_eq!(bits(&run(x.clone())), want, "unused pages skipped");
         poison();
-        probe_skip_from(Some(1));
+        set_unused_pages(UnusedPages::SkippedFrom(1));
         assert_ne!(bits(&run(x)), want, "used pages skipped are caught");
-        probe_skip_from(None);
+        set_unused_pages(UnusedPages::Skipped);
         set_grouped_rows(usize::MAX);
     });
 }
@@ -130,13 +129,13 @@ fn a_replay_after_poisoned_tokens_is_the_eager_layer() {
         type B = burn_tt::Tt;
         let x = values(36, TOKENS * HIDDEN);
         set_grouped_rows(1);
-        probe_skip_from(Some(usize::MAX));
+        set_unused_pages(UnusedPages::Read);
         let want = {
             type P = burn_tt::TtBackend;
             let y = layer::<P>(&experts::<P>(&d), tokens::<P>(x.clone(), &d), &routing(&d));
             bits(&y.into_data().to_vec::<f32>().unwrap())
         };
-        probe_skip_from(None);
+        set_unused_pages(UnusedPages::Skipped);
         let (e, r) = (experts::<B>(&d), routing::<B>(&d));
         let poison = tokens::<B>(vec![POISON; TOKENS * HIDDEN], &d);
         let input = burn_tt::resolve_float_tensor(&poison.clone().into_primitive().tensor());

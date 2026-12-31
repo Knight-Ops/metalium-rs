@@ -14,6 +14,9 @@ use burn::tensor::activation::{silu, softmax};
 use burn::tensor::{backend::Backend, DType, IndexingUpdateOp, Int, Tensor, TensorData};
 use rayon::prelude::*;
 
+#[doc(hidden)]
+pub mod probe;
+
 /// A router's choice for `t` tokens: each token's `k` experts, their ids ascending (`[t, k]`, I32),
 /// and each one's weight (`[t, k]`, F32, column `j` the weight of `ids[.., j]`), of `experts`.
 #[derive(Clone, Debug)]
@@ -428,36 +431,9 @@ pub fn dense_experts<B: Backend>(
 
 /// The fewest rows [`routed_experts`] takes grouped by expert ([`grouped_experts`]); below it, a
 /// row's experts stream once a row. 32, a page's picks: at 32-row chunks the grouped form is 7.1%
-/// faster end to end (runs `1797473792` / `1797480906`); [`set_grouped_rows`] for gates
+/// faster end to end (runs `1797473792` / `1797480906`); [`probe::set_grouped_rows`] for gates
 /// that compare the two forms.
 pub const GROUPED_ROWS: usize = 32;
-
-fn grouped_rows() -> usize {
-    GROUPED_ROWS_NOW.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static GROUPED_ROWS_NOW: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(GROUPED_ROWS);
-
-/// Set the fewest rows [`routed_experts`] groups by expert (`usize::MAX`: never), process-wide,
-/// for gates that compare the two forms.
-#[doc(hidden)]
-pub fn set_grouped_rows(rows: usize) {
-    GROUPED_ROWS_NOW.store(rows, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// `0`: the layout's zero block; `usize::MAX`: none.
-static SKIP_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// The block from which [`grouped_experts`]' pages read nothing (`docs/guide/mixture-of-experts.md`),
-/// process-wide, for gates: `None`, the layout's zero block (the default); `usize::MAX`,
-/// every page read (a halves layout only: with no zero block an unused page
-/// names no block, so it is skipped whatever this says); any other block, a negative control
-/// (**results wrong**: the pages of every expert from it on are taken as unused).
-#[doc(hidden)]
-pub fn probe_skip_from(block: Option<usize>) {
-    SKIP_FROM.store(block.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
-}
 
 /// A prompt chunk's routed experts **grouped by expert**
 /// (`docs/guide/mixture-of-experts.md`; ADR 0008's performance contract):
@@ -503,12 +479,7 @@ fn grouped_experts_inner<B: Backend>(
     // Pages that hold no picks read nothing: they name the layout's zero block, or with none (one
     // card) a block past the weight's, which only a skipped page may name, so they are always
     // skipped there.
-    let unused = match SKIP_FROM.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => pages.unused,
-        usize::MAX if layout.zeros != burn_tt::Zeros::None => None,
-        usize::MAX => pages.unused,
-        block => Some(block),
-    };
+    let unused = probe::skipped_from(pages.unused, layout.zeros);
     let slots = pages.slots.clone();
     let p32 = pages.rows.dims()[0];
     let w = Tensor::cat(
@@ -522,7 +493,7 @@ fn grouped_experts_inner<B: Backend>(
     drop(s);
     // The fused grouped stage in L1 for one card's SwiGLU experts (skips
     // `x.select(0, pages.rows)` and keeps `a_page`, `g_page`, `u_page`, `h_page` wholly in L1).
-    if is_swiglu && cards < 2 && !layout.halves() && dense_combine() {
+    if is_swiglu && cards < 2 && !layout.halves() && probe::dense_combine() {
         let s = section("experts_fused");
         if let Some(d) =
             burn_tt::moe_grouped_fused(&x, &pages, &wp, [&gate, &up, &down], block, unused)
@@ -530,7 +501,7 @@ fn grouped_experts_inner<B: Backend>(
             drop(s);
             let _s = section("combine");
             debug_assert_eq!(d.dims()[0], p32);
-            DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            probe::count_dense_combine();
             return Some(
                 burn_tt::combine_dense(&d, &slots)
                     .expect("the combine of the dense rows of the fused grouped MoE"),
@@ -548,12 +519,12 @@ fn grouped_experts_inner<B: Backend>(
     // One card's experts, not the halves' oracle: `down` writes its rows laid dense and each pick
     // is read from there in one piece (`docs/guide/mixture-of-experts.md`), the same rows and the
     // same adds in the same order, so the same bits.
-    if cards < 2 && !layout.halves() && dense_combine() {
+    if cards < 2 && !layout.halves() && probe::dense_combine() {
         let d = burn_tt::matmul_grouped_dense(&h, &down, &pages.ids, block, Routed::Rows, unused)?;
         drop(s);
         let _s = section("combine");
         debug_assert_eq!(d.dims()[0], p32);
-        DENSE_COMBINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        probe::count_dense_combine();
         // Each token's picks' rows added in pick order from the first, as one op: the
         // card took the dense product, so a combine it then refuses is an error, not another
         // form. On one card the cards' sum is the card's own (`burn_tt::sum_cards`).
@@ -591,54 +562,6 @@ fn grouped_experts_inner<B: Backend>(
         return Some(sum(first)? + sum(second)?);
     }
     burn_tt::sum_cards(&sum(slots)?)
-}
-
-/// Whether [`grouped_experts`] on one card's experts writes `down`'s rows dense and picks each
-/// token's rows from them ([`probe_dense_combine`]): on by default.
-fn dense_combine() -> bool {
-    DENSE_COMBINE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static DENSE_COMBINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-static DENSE_COMBINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// How many layers [`grouped_experts`] has combined from a `down` written as dense rows in this
-/// process: for gates that show the form ran.
-#[doc(hidden)]
-pub fn probe_dense_combines() -> usize {
-    DENSE_COMBINES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Set whether [`grouped_experts`] combines from a `down` written as dense rows (on by default)
-/// or from its tiles by face rows, as before: the same bits. Process-wide, for gates that compare
-/// the two forms.
-#[doc(hidden)]
-pub fn probe_dense_combine(on: bool) {
-    DENSE_COMBINE.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// `0`: on (the default); `1`: off; `2`: on ([`probe_moe_joined`]).
-static JOINED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Whether [`routed_experts`] runs a visit's routed `gate` and `up` as one joined op
-/// (`burn_tt::matmul_routed_pair`), bit for bit the two products alone: on
-/// (`docs/learnings/performance-log.md`: Inkling 2 Mini -1.67% one card; two -1.79%). Off only through
-/// [`probe_moe_joined`], for gates that compare the two forms.
-pub fn moe_joined() -> bool {
-    JOINED.load(std::sync::atomic::Ordering::Relaxed) != 1
-}
-
-/// Set [`moe_joined`] for this process (`None`: the default, on), for gates that compare the two
-/// forms in one process. Process-wide.
-#[doc(hidden)]
-pub fn probe_moe_joined(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    JOINED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// [`routed_experts`] for exact SwiGLU (`silu(g) * u`), allowing the fused L1-resident grouped
@@ -686,7 +609,7 @@ fn routed_experts_inner<B: Backend>(
         return None;
     }
     let block = ff / 32;
-    if t >= grouped_rows() {
+    if t >= probe::grouped_rows() {
         if let Some(y) = grouped_experts_inner(layout, experts, x.clone(), routing, act, is_swiglu)
         {
             return Some(y);
@@ -737,8 +660,9 @@ fn routed_experts_inner<B: Backend>(
             let wi = picked.clone().narrow(0, r, n);
             let mut sum: Option<Tensor<B, 2>> = None;
             for ids in &halves {
-                let (g, u) = match moe_joined() {
-                    // One joined op: the same bits as the two products.
+                // One joined op: the same bits as the two products
+                // (`docs/learnings/performance-log.md`: Inkling 2 Mini -1.67% on one card, -1.79% on two).
+                let (g, u) = match probe::joined() {
                     true => {
                         let [g, u] = burn_tt::matmul_routed_pair(
                             &xi,

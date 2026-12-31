@@ -29,7 +29,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Layout, Routed, TensorError};
 use tt_models::moe::{
-    routed_experts_swiglu, set_grouped_rows, DenseExperts, ExpertLayout, Routing,
+    probe::set_grouped_rows, routed_experts_swiglu, DenseExperts, ExpertLayout, Routing,
 };
 use tt_tests::kept::runs_again;
 use tt_ttsim::fork_scope;

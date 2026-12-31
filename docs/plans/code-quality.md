@@ -194,11 +194,6 @@ Merge `W3.A`–`W3.E`; update `xtask/quality-ratchet.toml`; run `gen-burn-ops --
 
 ## Wave 4 — `tt-models` shared abstractions & independent upper crates (5 parallel agents)
 
-### `W4.A` — `tt-models` shared parts: what is left
-- **Owned files:** `crates/tt-models/src/{moe.rs,attention_sinks.rs,delta_bound.rs,fp8.rs,parallel.rs}`.
-- **Scope:** Replace the 5 process-wide atomics in `moe.rs` with `MoeConfig` (gates set them between models of one process).
-- **Gate:** `cargo test -p tt-models --lib`.
-
 ### `W4.C` — `tt-quant` on the shared loader
 - **Owned files:** `crates/tt-quant/src/**`.
 - **Scope:** Once `W4.A`'s loader is in `tt-models::load`, use its file mapping in `src/files.rs` (`map`) and its tensor lookup in `src/bank.rs` and `src/checkpoint.rs`.

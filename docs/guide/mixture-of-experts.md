@@ -130,7 +130,7 @@ there.
 part first and then adds the parts, so its bits differ. That is allowed under
 [ADR 0008](../adr/0008-the-performance-contract-is-held-to-the-base-model-not-to-bits.md): results are deterministic and
 the model is held to its agreement thresholds. The switch is made by the row count, not by the contract, so a gate that
-needs the routed bits on 32 rows or more must call `set_grouped_rows(usize::MAX)`.
+needs the routed bits on 32 rows or more must call `moe::probe::set_grouped_rows(usize::MAX)`.
 
 ## Two cards
 
@@ -172,8 +172,9 @@ See [multi-card](multi-card.md) for placement in general and for Qwen4's pipelin
 ## Switches and gates
 
 There is no environment variable for this path in normal use. Process-wide switches exist for gates and are hidden from
-the documentation: `moe::set_grouped_rows`, `probe_moe_joined`, `probe_dense_combine` and `probe_skip_from`, and
-`burn_tt::set_route_joined`. `Inkling::computing_every_expert` is a model that takes the dense form.
+the documentation: those of `tt_models::moe::probe` (the row count that groups, the unused pages, the dense combine, the
+joined `gate` and `up`), and `burn_tt::set_route_joined`. `Inkling::computing_every_expert` is a model that takes the
+dense form.
 
 | Gate | Holds |
 |---|---|
