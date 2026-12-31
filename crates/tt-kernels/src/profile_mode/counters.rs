@@ -195,7 +195,7 @@ impl ProfileReport {
     /// between its samples (units and replays summed), with how far the samples lay from B's
     /// stamps of the same boundaries.
     pub(super) fn counter_table(&self, out: &mut String, t: &TraceSamples) {
-        if t.streams.iter().all(|s| s.counts.pairs == 0) || self.counter_names.len() < 2 {
+        if t.by_op.iter().all(|op| op.streams.counts.pairs == 0) || self.counter_names.len() < 2 {
             return;
         }
         let names = &self.counter_names[1..];
@@ -204,7 +204,8 @@ impl ProfileReport {
         let mut all = NcCounts::default();
         let mut runs = 0;
         let mut distinct: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
-        for (o, streams) in t.ops.iter().zip(&t.streams) {
+        for (o, op) in t.ops.iter().zip(&t.by_op) {
+            let streams = &op.streams;
             let c = &streams.counts;
             if c.pairs == 0 && c.unpaired == 0 {
                 continue;
@@ -220,9 +221,9 @@ impl ProfileReport {
         }
         // The units that streamed any op of the trace in the replays kept.
         let streamed = t
-            .streams
+            .by_op
             .iter()
-            .flat_map(|s| s.first.iter().map(|u| u.unit))
+            .flat_map(|op| op.streams.first.iter().map(|u| u.unit))
             .collect::<std::collections::BTreeSet<u16>>()
             .len();
         let _ = write!(
@@ -289,7 +290,8 @@ impl ProfileReport {
         out.push_str("\tbegin_after\tend_before\tmisses\n");
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, streams)) in t.ops.iter().zip(&t.streams).enumerate() {
+            for (i, (o, op)) in t.ops.iter().zip(&t.by_op).enumerate() {
+                let streams = &op.streams;
                 for unit in &streams.first {
                     let (u, c) = (unit.unit, &unit.nc.counters);
                     if c.pairs == 0 && c.unpaired == 0 {

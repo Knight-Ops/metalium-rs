@@ -121,7 +121,7 @@ pub fn pipeline<T: Transport>(
                 println!("{roles}");
             }
         };
-        for streams in &t.streams {
+        for streams in t.by_op.iter().map(|op| &op.streams) {
             let Some(sample) = streams.samples.first() else {
                 continue;
             };
@@ -163,13 +163,13 @@ pub fn pipeline<T: Transport>(
                 );
             }
         }
-        for b in t.streams.iter().flat_map(|s| &s.first) {
+        for b in t.by_op.iter().flat_map(|op| &op.streams.first) {
             if picked.contains(&usize::from(b.unit)) {
                 line(&format!("unit {}", b.unit), &b.stats(), 1);
             }
         }
         if ranked > 0 {
-            for (k, op) in t.streams.iter().enumerate() {
+            for (k, op) in t.by_op.iter().map(|op| &op.streams).enumerate() {
                 let Some(info) = t.ops.get(k) else {
                     continue;
                 };

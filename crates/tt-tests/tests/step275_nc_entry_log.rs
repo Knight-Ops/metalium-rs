@@ -254,29 +254,25 @@ fn the_pipeline_detail_tells_the_senders() {
         let t = report.traces.values().next().expect("one trace");
         assert_eq!(t.overflowed, 0);
         assert!(
-            t.whole.iter().all(Vec::is_empty),
+            t.by_op.iter().all(|op| op.whole.is_empty()),
             "the product outgrew a window: make it smaller"
         );
         assert_eq!(t.pipe_dropped, [0; 7], "a pair not told");
         let sample = t
-            .streams
+            .by_op
             .iter()
-            .find_map(|s| s.samples.first())
+            .find_map(|op| op.streams.samples.first())
             .expect("the product sampled");
         assert!(sample.sender_units >= 2, "{sample:?}");
         let mut senders = 0;
         // The product's units (NC's log also keeps the trace's plain transfers, with no batches).
-        let streamed = t
-            .streams
-            .iter()
-            .flat_map(|s| &s.first)
-            .filter(|u| !u.batches.is_empty());
+        let streamed = t.by_op.iter().flat_map(|op| &op.streams.first);
         for UnitBatches {
             unit: u,
             batches,
             nc,
             ..
-        } in streamed
+        } in streamed.filter(|u| !u.batches.is_empty())
         {
             let sent = batches.iter().filter(|b| b.sent()).count() as u64;
             assert_eq!(nc.lost, 0, "unit {u}: NC records lost");

@@ -526,7 +526,8 @@ impl ProfileReport {
         );
         for (&id, t) in &self.traces {
             let source = name(id);
-            for (i, (o, rs)) in t.ops.iter().zip(&t.releases).enumerate() {
+            for (i, (o, op)) in t.ops.iter().zip(&t.by_op).enumerate() {
+                let rs = &op.releases;
                 if rs.is_empty() {
                     continue;
                 }
@@ -564,7 +565,7 @@ impl ProfileReport {
     pub fn release_summary(&self, name: &dyn Fn(u64) -> String) -> Option<String> {
         let mut out = String::new();
         for (&id, t) in &self.traces {
-            if t.releases.iter().all(Vec::is_empty) {
+            if t.by_op.iter().all(|op| op.releases.is_empty()) {
                 continue;
             }
             let _ = writeln!(
@@ -587,8 +588,9 @@ impl ProfileReport {
             );
             for coordinator in [true, false] {
                 let ops: Vec<&Vec<ReleaseSample>> = t
-                    .releases
+                    .by_op
                     .iter()
+                    .map(|op| &op.releases)
                     .filter(|rs| {
                         !rs.is_empty()
                             && (rs.iter().filter(|r| r.coordinator_last).count() * 2 > rs.len())

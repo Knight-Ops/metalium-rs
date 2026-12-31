@@ -187,7 +187,7 @@ fn a_long_trace_is_covered_window_by_window() {
             assert_eq!(t.overflowed, 0, "a window outran the buffer");
             if t.covered() == ops {
                 // No op is stamped twice before every op has been once.
-                assert!(t.samples.iter().all(|s| s.len() <= replays));
+                assert!(t.by_op.iter().all(|op| op.times.len() <= replays));
                 eprintln!("{}", p.summary());
                 assert!(p.summary().contains("chain of 600"), "named");
                 // B's fetches of the trace and its waits for its writer are stamped too, inside
@@ -242,16 +242,17 @@ fn a_long_trace_is_covered_window_by_window() {
                 }
                 // Each unit's own stamps, op by op.
                 assert_eq!(t.unit_mismatches, 0, "a unit's stamps did not line up");
-                for (k, (spans, units)) in t.samples.iter().zip(&t.units).enumerate() {
-                    let unit0: Vec<u64> = units
+                for (k, op) in t.by_op.iter().enumerate() {
+                    let unit0: Vec<u64> = op
+                        .units
                         .iter()
                         .filter(|u| u.unit == 0)
                         .map(|u| u.work + u.wait)
                         .collect();
-                    assert!(units.len() > unit0.len(), "op {k}: only unit 0's times");
+                    assert!(op.units.len() > unit0.len(), "op {k}: only unit 0's times");
                     assert_eq!(
                         unit0,
-                        spans.iter().map(|s| s.span).collect::<Vec<_>>(),
+                        op.times.iter().map(|s| s.span).collect::<Vec<_>>(),
                         "op {k}: unit 0's work and wait against its span"
                     );
                 }
@@ -289,13 +290,13 @@ const TWIN_REPLAYS: usize = 8;
 /// told)`. The rest of the rows were dropped because two replays of the same work fetched for
 /// different lengths.
 fn told_of(t: &tt_kernels::profile_mode::TraceSamples, k: usize) -> (usize, usize, usize, usize) {
-    let rows = &t.waits[k].unit0;
+    let rows = &t.by_op[k].waits.unit0;
     let unclocked = rows
         .iter()
         .filter(|u| u.clocks.apart().is_none() || u.stamped.is_none())
         .count();
     (
-        t.samples[k].len(),
+        t.by_op[k].times.len(),
         rows.len(),
         unclocked,
         t.launching(k).len(),
@@ -357,12 +358,13 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
         // Each row's clocks against the stamps of the same barriers: one unit, one replay.
         let (mut released, mut arrived, mut apart) = (Vec::new(), Vec::new(), Vec::new());
         let mut first_of_window = 0;
-        for (k, w) in t.waits.iter().enumerate() {
-            let m = w
+        for (k, op) in t.by_op.iter().enumerate() {
+            let m = op
+                .waits
                 .middle()
                 .unwrap_or_else(|| panic!("op {k} of {ops} is not told"));
             assert!(m.busy > 0 && m.stamped.is_some(), "op {k}: {m:?}");
-            for s in &w.slowest {
+            for s in &op.waits.slowest {
                 assert!(
                     s.rest() >= Some(0),
                     "op {k}: more in its parts than in all: {s:?}"
@@ -375,9 +377,7 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
                 // Less its distance, a row is the stamps' own time of that op on that unit.
                 let work = s.busy - u64::from(d);
                 assert!(
-                    t.units[k]
-                        .iter()
-                        .any(|u| u.unit == s.unit && u.work == work),
+                    op.units.iter().any(|u| u.unit == s.unit && u.work == work),
                     "op {k}: no stamped work of {work} cycles on unit {}: {s:?}",
                     s.unit
                 );
@@ -402,10 +402,10 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
         eprintln!("{first_of_window} rows of a window's first op, whose release is not stamped");
         // Over every unit, not only the slowest.
         let (k, far) = t
-            .waits
+            .by_op
             .iter()
             .enumerate()
-            .filter_map(|(k, w)| Some((k, w.furthest?)))
+            .filter_map(|(k, op)| Some((k, op.waits.furthest?)))
             .max_by_key(|(_, w)| w.clocks.apart())
             .expect("a row between two stamps");
         eprintln!("the furthest of all units: op {k}, {far:?}");
@@ -424,7 +424,7 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
 
         // Under split barriers an op's work begins under the barrier before it: its row holds that
         // part (`hidden`) with the rest, and never more of it than its work.
-        let rows = t.waits.iter().flat_map(|w| &w.slowest);
+        let rows = t.by_op.iter().flat_map(|op| &op.waits.slowest);
         let hidden = rows.clone().filter(|u| u.hidden > 0).count();
         eprintln!(
             "{hidden} of {} rows ran work hidden behind a barrier",
@@ -495,9 +495,9 @@ fn windows_stitch_to_the_whole_trace() {
             }
             for r in 0..replays {
                 sums.push(
-                    t.samples
+                    t.by_op
                         .iter()
-                        .map(|s| s.get(r).map_or(0, |o| o.span))
+                        .map(|op| op.times.get(r).map_or(0, |o| o.span))
                         .sum(),
                 );
             }
@@ -562,8 +562,12 @@ fn an_op_too_big_for_a_window_is_timed_whole() {
         assert_eq!(t.overflowed, 0, "{summary}");
         assert_eq!(t.bare_strays, 0, "only barriers stamped: {summary}");
         assert!(t.ops.iter().all(|o| o.units_over > 0), "every op too big");
-        assert!(t.samples.iter().all(Vec::is_empty), "none stamped in parts");
-        assert!(t.whole.iter().all(|w| w.len() == 2), "{:?}", t.whole);
+        assert!(
+            t.by_op.iter().all(|op| op.times.is_empty()),
+            "none stamped in parts"
+        );
+        let whole: Vec<_> = t.by_op.iter().map(|op| &op.whole).collect();
+        assert!(whole.iter().all(|w| w.len() == 2), "{whole:?}");
         // Within each replay, what it attributed lies within its wall: the op timed whole, and a
         // lead from the replay's start before it, one after the other. Each op was timed in a
         // replay of its own, with its own stamps in its span, so the spans of all the ops summed
@@ -603,7 +607,7 @@ fn an_op_too_big_for_a_window_is_timed_whole() {
         let (_, t) = p.device.traces.iter().next().unwrap();
         assert_eq!((t.overflowed, t.bare_strays), (0, 0), "{}", p.summary());
         assert_eq!(t.covered(), ops, "every op in parts");
-        assert!(t.whole.iter().all(Vec::is_empty));
+        assert!(t.by_op.iter().all(|op| op.whole.is_empty()));
         // The control: the same windows without their flags stamp what the flags leave out.
         let p = run(9, true, 1);
         let (_, t) = p.device.traces.iter().next().unwrap();
@@ -818,9 +822,9 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
         // The units that streamed the product's batches (NC's log also keeps the trace's other
         // ops, its plain transfers).
         let units: Vec<_> = t
-            .streams
+            .by_op
             .iter()
-            .flat_map(|s| &s.first)
+            .flat_map(|op| &op.streams.first)
             .filter(|u| !u.batches.is_empty())
             .collect();
         assert!(units.len() > 8, "{what}: {} units told", units.len());
@@ -886,7 +890,7 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
             }
             batches += b.len();
         }
-        let samples: usize = t.streams.iter().map(|s| s.samples.len()).sum();
+        let samples: usize = t.by_op.iter().map(|op| op.streams.samples.len()).sum();
         assert!(samples > 0, "{what}: no op sampled");
         let (with, without) = (product_span(t), product_span(o));
         eprintln!(
@@ -905,10 +909,10 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
         );
         // The control: under `Ops`, no batches are told.
         assert!(
-            o.streams.iter().all(|s| s.samples.is_empty()),
+            o.by_op.iter().all(|op| op.streams.samples.is_empty()),
             "{what}: Ops told batches"
         );
-        assert!(o.streams.iter().all(|s| s.first.is_empty()));
+        assert!(o.by_op.iter().all(|op| op.streams.first.is_empty()));
     }
     eprintln!("{}", report.summary(&|id| id.to_string()));
     for (id, tensors) in traces {
@@ -949,7 +953,7 @@ fn a_barriers_release_is_taken_apart() {
             };
             let (_, t) = p.device.traces.iter().next().unwrap();
             assert_eq!(t.unit_mismatches, 0, "a unit's stamps did not line up");
-            let samples: Vec<_> = t.releases.iter().flatten().collect();
+            let samples: Vec<_> = t.by_op.iter().flat_map(|op| &op.releases).collect();
             if detail == Detail::Ops {
                 assert!(samples.is_empty(), "the ops detail takes no release apart");
                 profile_mode(d, None).unwrap();
@@ -961,7 +965,7 @@ fn a_barriers_release_is_taken_apart() {
                 t.release_incomplete, 0,
                 "an op's units did not all arrive in it"
             );
-            let taken = t.releases.iter().filter(|r| !r.is_empty()).count();
+            let taken = t.by_op.iter().filter(|op| !op.releases.is_empty()).count();
             assert!(
                 taken * 10 >= ops * 9,
                 "{taken} of {ops} ops' releases taken apart"

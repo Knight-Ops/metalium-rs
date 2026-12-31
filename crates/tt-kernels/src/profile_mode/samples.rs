@@ -72,7 +72,7 @@ pub struct OpInfo {
     /// (`graph::OpDesc::agent`).
     pub other_card: bool,
     /// The units whose own stamps for it would outrun a window ([`outruns_a_window`]): where a
-    /// replay times it whole, by its barriers ([`TraceSamples::whole`]).
+    /// replay times it whole, by its barriers ([`OpSamples::whole`]).
     pub units_over: u32,
 }
 
@@ -132,37 +132,49 @@ impl OpStreams {
     }
 }
 
-/// A trace's ops and their samples, one per replay that stamped them.
+/// What the replays that stamped a captured op told of it.
+#[derive(Clone, Debug, Default)]
+pub struct OpSamples {
+    /// Its time on unit 0, by its parts, once per replay.
+    pub times: Vec<OpTime>,
+    /// Each unit that arrived at its barrier, once per replay.
+    pub units: Vec<UnitTime>,
+    /// [`Detail::Release`]: its release taken apart, once per replay.
+    pub releases: Vec<ReleaseSample>,
+    /// What B did in it on every unit ([`waits`]).
+    pub waits: waits::OpWork,
+    /// [`Detail::Full`]: unit 0's entries by kind ([`attribute_entries`]), summed over the replays
+    /// ([`OpSamples::times`] has one of each).
+    pub entries: EntryCosts,
+    /// Once per replay, the GDDR bytes every unit's B issued in each of [`READ_BINS`] equal parts
+    /// of the op's span on unit 0, and whose ([`card_reads`]).
+    pub reads: Vec<ReadBins>,
+    /// What its units streamed and what their NCs counted.
+    pub streams: OpStreams,
+    /// Its spans from replays that timed it whole, its barriers alone stamped
+    /// (`tt_isa::dm::TRACE_WINDOW_BARE`): an op whose entries outrun a window on its busiest unit
+    /// by themselves, which no window could time otherwise. Its parts are not seen.
+    pub whole: Vec<u64>,
+}
+
+/// A trace's ops and their samples.
 #[derive(Clone, Debug, Default)]
 pub struct TraceSamples {
     pub ops: Vec<OpInfo>,
-    pub samples: Vec<Vec<OpTime>>,
-    /// Per op, each unit that arrived at its barrier, once per replay that stamped it.
-    pub units: Vec<Vec<UnitTime>>,
+    /// What was told of each of `ops`, in their order.
+    pub by_op: Vec<OpSamples>,
     /// Units' replays whose barrier stamps did not line up with their streams: not attributed.
     pub unit_mismatches: u32,
-    /// [`Detail::Release`]: per op, its release taken apart, once per replay that stamped it.
-    pub releases: Vec<Vec<ReleaseSample>>,
-    /// [`Detail::Release`]: ops' replays left out of `releases` because fewer of the op's units
-    /// arrived in it than ran a share of it (a unit without B entries in an op, such as a gather
-    /// matmul fed by prefetch, arrives outside the op's entries): their last unit is unknown, and
-    /// unit 0 alone would pass its wait for their work off as the release's `sight`.
+    /// [`Detail::Release`]: ops' replays left out of [`OpSamples::releases`] because fewer of the
+    /// op's units arrived in it than ran a share of it (a unit without B entries in an op, such as
+    /// a gather matmul fed by prefetch, arrives outside the op's entries): their last unit is
+    /// unknown, and unit 0 alone would pass its wait for their work off as the release's `sight`.
     pub release_incomplete: u32,
-    /// Per op, what B did in it on every unit ([`waits`]).
-    pub waits: Vec<waits::OpWork>,
     /// The trace's window with the most stamps, as read.
     pub raw: waits::RawWindow,
     /// B's rows that did not fit its table, and units' replays whose rows match no barrier.
     pub rows_lost: u64,
     pub rows_unmatched: u32,
-    /// [`Detail::Full`]: per op, unit 0's entries by kind ([`attribute_entries`]), summed over the
-    /// replays that stamped it (`samples[k].len()` of them).
-    pub entries: Vec<EntryCosts>,
-    /// Per op, once per replay that stamped it, the GDDR bytes every unit's B issued in each of
-    /// [`READ_BINS`] equal parts of the op's span on unit 0, and whose ([`card_reads`]).
-    pub reads: Vec<Vec<ReadBins>>,
-    /// Per op, what its units streamed and what their NCs counted.
-    pub streams: Vec<OpStreams>,
     /// [`Detail::Pipeline`]: pairs whose batches could not be told, by reason
     /// ([`UnitPipes::dropped`], [`DROP_REASONS`]).
     pub pipe_dropped: [u32; DROP_REASONS.len()],
@@ -181,10 +193,6 @@ pub struct TraceSamples {
     /// on another unit than a window holds (a top-k's sort on two units) is timed so, and by no
     /// replay otherwise.
     pub spans_only: u32,
-    /// Each op's spans from replays that timed it whole, its barriers alone stamped
-    /// (`tt_isa::dm::TRACE_WINDOW_BARE`): an op whose entries outrun a window on its busiest unit
-    /// by themselves, which no window could time otherwise. Its parts are not seen.
-    pub whole: Vec<Vec<u64>>,
     /// Entries unit 0 stamped where its window's flags left barriers alone, over every replay:
     /// none, unless the firmware ignores the flags ([`probe_window_unflagged`]).
     pub bare_strays: u32,
@@ -276,6 +284,15 @@ pub fn spans_past_walls(records: &[ReplayRecord]) -> Vec<usize> {
 }
 
 impl TraceSamples {
+    /// The samples of `ops`, none taken yet.
+    pub(super) fn of(ops: Vec<OpInfo>) -> Self {
+        TraceSamples {
+            by_op: vec![OpSamples::default(); ops.len()],
+            ops,
+            ..Default::default()
+        }
+    }
+
     /// [`Detail::Pipeline`]: one replay's streamed batches on every unit, by op ([`unit_pipes`]).
     pub(super) fn pipelines(&mut self, units: &[Vec<TraceEvent>], lo: u32, hi: u32) {
         let mut by_op: BTreeMap<usize, (PipeSample, Vec<UnitBatches>)> = BTreeMap::new();
@@ -293,12 +310,12 @@ impl TraceSamples {
                 *d += n;
             }
             for (k, n) in found.dropped_ops {
-                if let Some(op) = self.streams.get_mut(k) {
-                    op.dropped += n;
+                if let Some(op) = self.by_op.get_mut(k) {
+                    op.streams.dropped += n;
                 }
             }
             for (k, since, arrive, batches, nc) in found.ops {
-                let Some(op) = self.streams.get_mut(k) else {
+                let Some(op) = self.by_op.get_mut(k) else {
                     continue;
                 };
                 let unit = UnitBatches {
@@ -309,12 +326,12 @@ impl TraceSamples {
                     nc,
                 };
                 let (sample, units) = by_op.entry(k).or_default();
-                op.add(sample, &unit);
+                op.streams.add(sample, &unit);
                 units.push(unit);
             }
         }
         for (k, (sample, units)) in by_op {
-            let op = &mut self.streams[k];
+            let op = &mut self.by_op[k].streams;
             op.samples.push(sample);
             if op.first.is_empty() {
                 op.first = units;
@@ -325,9 +342,10 @@ impl TraceSamples {
     /// Each op's median time over the replays that stamped it (component by component), or `None`
     /// for an op no replay covered yet.
     pub fn medians(&self) -> Vec<Option<OpTime>> {
-        self.samples
+        self.by_op
             .iter()
-            .map(|s| {
+            .map(|op| {
+                let s = &op.times;
                 (!s.is_empty()).then(|| {
                     let m = |f: fn(&OpTime) -> u64| median(s.iter().map(f).collect());
                     OpTime {
@@ -371,11 +389,11 @@ impl TraceSamples {
     /// Per op, each unit's median work, wait and math role's totals over the replays that stamped
     /// it, by unit.
     pub fn unit_medians(&self) -> Vec<Vec<UnitMedian>> {
-        self.units
+        self.by_op
             .iter()
-            .map(|times| {
+            .map(|op| {
                 let mut by: BTreeMap<u16, Vec<&UnitTime>> = BTreeMap::new();
-                for t in times {
+                for t in &op.units {
                     by.entry(t.unit).or_default().push(t);
                 }
                 by.into_iter()
@@ -400,7 +418,7 @@ impl TraceSamples {
             .collect()
     }
 
-    /// Per op, the card's reads in its span ([`TraceSamples::reads`]) from the replay with the
+    /// Per op, the card's reads in its span ([`OpSamples::reads`]) from the replay with the
     /// median total, or `None` for an op none measured.
     pub fn read_medians(&self) -> Vec<Option<[u64; READ_BINS]>> {
         self.read_bin_medians()
@@ -411,10 +429,10 @@ impl TraceSamples {
 
     /// [`TraceSamples::read_medians`] with who issued the reads and the op's units at work.
     pub fn read_bin_medians(&self) -> Vec<Option<ReadBins>> {
-        self.reads
+        self.by_op
             .iter()
-            .map(|s| {
-                let mut s = s.clone();
+            .map(|op| {
+                let mut s = op.reads.clone();
                 s.sort_by_key(|b| b.all.iter().sum::<u64>());
                 s.get(s.len() / 2).copied()
             })
@@ -428,16 +446,17 @@ impl TraceSamples {
 
     /// Ops that at least one replay stamped.
     pub fn covered(&self) -> usize {
-        self.samples.iter().filter(|s| !s.is_empty()).count()
+        self.by_op.iter().filter(|op| !op.times.is_empty()).count()
     }
 
     /// Each op's median span over the replays that timed it whole, by its barriers
-    /// ([`TraceSamples::whole`]), where no replay stamped its parts.
+    /// ([`OpSamples::whole`]), where no replay stamped its parts.
     pub fn whole_medians(&self) -> Vec<Option<u64>> {
-        self.whole
+        self.by_op
             .iter()
-            .zip(&self.samples)
-            .map(|(w, s)| (s.is_empty() && !w.is_empty()).then(|| median(w.clone())))
+            .map(|op| {
+                (op.times.is_empty() && !op.whole.is_empty()).then(|| median(op.whole.clone()))
+            })
             .collect()
     }
 

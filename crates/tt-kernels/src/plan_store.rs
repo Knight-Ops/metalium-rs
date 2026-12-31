@@ -19,14 +19,14 @@
 //! removed ([`LIMIT`]), by the first store a process opens. One that goes while a process still uses it is
 //! made again, and its plans with it.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::cache::{Entry, Limit};
 use crate::codec::{sum, Reader, Writer};
-use crate::residency::{Applied, Graph, Held, Op, Period, Place, Plan, Reason, Tensor, Use};
+use crate::residency::{Applied, Graph, Held, Kinds, Op, Period, Place, Plan, Reason, Tensor, Use};
+use crate::trace::op_name;
 
 /// The format of a plan file: raise it whenever its bytes, or what they mean, change.
 pub const PLANS_VERSION: u32 = 2;
@@ -217,7 +217,7 @@ fn encode(a: &Applied, spread: bool) -> Vec<u8> {
             w.by_unit(&u.writes);
             u.bytes.iter().for_each(|&b| w.u64(b));
             w.flag(u.plain);
-            w.u64(u.kinds.into());
+            w.u64(u.kinds.bits().into());
         });
     });
     w.u64(g.unattributed);
@@ -269,19 +269,6 @@ fn encode(a: &Applied, spread: bool) -> Vec<u8> {
     out
 }
 
-/// One `&'static str` for each distinct text: an op's names are its code's constants, which a
-/// process that reads them back must keep for good. As many as the ops' distinct names.
-fn constant(s: &str) -> &'static str {
-    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-    let mut names = NAMES.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(&s) = names.get(s) {
-        return s;
-    }
-    let s: &'static str = Box::leak(s.into());
-    names.insert(s);
-    s
-}
-
 /// A plan's file read back, held to the plan's own rules.
 fn decode(bytes: &[u8]) -> Option<Kept> {
     parse(bytes).filter(|k| k.applied.plan.check(&k.applied.graph).is_ok())
@@ -297,8 +284,8 @@ fn parse(bytes: &[u8]) -> Option<Kept> {
     let spread = r.flag()?;
     let ops = r.all(|r| {
         Some(Op {
-            label: constant(r.text()?),
-            what: constant(r.text()?),
+            label: op_name(r.text()?),
+            what: op_name(r.text()?),
             signature: r.text()?.into(),
             l1_top: r.u64()?,
             l1_need: r.u64()?,
@@ -319,7 +306,7 @@ fn parse(bytes: &[u8]) -> Option<Kept> {
                     writes: r.by_unit()?,
                     bytes: [r.u64()?, r.u64()?],
                     plain: r.flag()?,
-                    kinds: r.u64()?.try_into().ok()?,
+                    kinds: Kinds::from_bits(r.u64()?.try_into().ok()?),
                 })
             })?,
         })
@@ -384,6 +371,8 @@ fn parse(bytes: &[u8]) -> Option<Kept> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     /// A graph of three ops over a chain of two tensors made in it and one it reads, dealt over
@@ -398,7 +387,7 @@ mod tests {
                 writes: writes.into_iter().collect(),
                 bytes: [4096 * op as u64, 1 << 40],
                 plain: true,
-                kinds: 1 << 15 | 1,
+                kinds: Kinds::from_bits(1 << 15 | 1),
             };
         let op = |k: usize, tensors: Vec<usize>| Op {
             label: "float_add",

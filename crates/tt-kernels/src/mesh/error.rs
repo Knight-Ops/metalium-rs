@@ -28,11 +28,11 @@ pub enum MeshError {
         card: usize,
         why: String,
     },
-    /// The mesh's senders stopped at a failed replay (`why`): a streamed one
-    /// ([`MeshError::Stream`]), or one that a card did not issue. An E1 was left
-    /// with its doorbell ahead of what it sent, or a ring was never made, so every exchange, replay and settle is refused at once rather
-    /// than wait out a deadline. Open a new mesh ([`Mesh::new`]) to exchange
-    /// again.
+    /// The mesh's senders stopped (`why`): at a streamed replay that failed
+    /// ([`MeshError::Stream`]), or at a replay or an exchange that a card did not issue. An E1 was
+    /// left with its doorbell ahead of what it sent, or a ring was never made, so every exchange,
+    /// replay and settle is refused at once rather than wait out a deadline. Open a new mesh
+    /// ([`Mesh::new`]) to exchange again.
     Stopped {
         why: String,
     },
@@ -80,8 +80,8 @@ impl std::fmt::Display for MeshError {
             }
             MeshError::Stopped { why } => write!(
                 f,
-                "the mesh's senders stopped at a failed replay ({why}): open a new \
-                 mesh (Mesh::new) to exchange again"
+                "the mesh's senders stopped at a failed replay or exchange ({why}): open a \
+                 new mesh (Mesh::new) to exchange again"
             ),
             MeshError::LinkProof { failed, ends } => write!(
                 f,

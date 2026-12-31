@@ -281,7 +281,7 @@ impl ProfileReport {
                     index,
                     op,
                     us: self.us(b?.span),
-                    replays: t.samples[index].len(),
+                    replays: t.by_op[index].times.len(),
                     limits: Limits::of(op, self.ticks_per_us),
                 })
             })
@@ -776,10 +776,14 @@ mod tests {
     #[test]
     fn ops_are_ranked_by_the_time_they_lost() {
         let time = |us| {
-            vec![OpTime {
+            let time = OpTime {
                 span: us,
                 ..OpTime::default()
-            }]
+            };
+            OpSamples {
+                times: vec![time],
+                ..OpSamples::default()
+            }
         };
         // At one tick a microsecond a unit's read costs 100 us: 80 reads take 8,000, 64 6,400.
         let t = TraceSamples {
@@ -793,7 +797,7 @@ mod tests {
                     ..op_of(&vec![read(64); 64], 120)
                 },
             ],
-            samples: vec![time(8010), time(6500)],
+            by_op: vec![time(8010), time(6500)],
             ..TraceSamples::default()
         };
         let report = ProfileReport {
@@ -880,10 +884,13 @@ mod tests {
         let mut t = TraceSamples::default();
         let mut push = |o: OpInfo, us: f64| {
             t.ops.push(o);
-            t.samples.push(vec![OpTime {
-                span: (us * 1350.0) as u64,
-                ..OpTime::default()
-            }]);
+            t.by_op.push(OpSamples {
+                times: vec![OpTime {
+                    span: (us * 1350.0) as u64,
+                    ..OpTime::default()
+                }],
+                ..OpSamples::default()
+            });
         };
         push(op_of("large", [7_000; CHANNELS], 2112), 400.0);
         push(op_of("small", [20_000; CHANNELS], 64), 400.0);

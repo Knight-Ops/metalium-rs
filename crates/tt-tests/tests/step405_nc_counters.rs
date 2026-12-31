@@ -473,10 +473,10 @@ fn counted_copy<T: tt_device::Transport>(
     s.free(t).unwrap();
     s.free(out).unwrap();
     let tr = report.traces.values().next().expect("one trace");
-    (
-        tr.streams.iter().map(|s| s.sampled.clone()).collect(),
-        tr.streams.iter().map(|s| s.counts.pairs).collect(),
-    )
+    tr.by_op
+        .iter()
+        .map(|op| (op.streams.sampled.clone(), op.streams.counts.pairs))
+        .unzip()
 }
 
 /// `TT_PROFILE_COUNTERS` at the default detail: an op too big for the pipeline detail's window
@@ -543,18 +543,11 @@ fn every_unit_started_during_a_profile_is_sampled() {
         s.free(t).unwrap();
         s.free(out).unwrap();
         let tr = report.traces.values().next().expect("one trace");
-        let ran: std::collections::BTreeSet<u16> = tr
-            .streams
-            .iter()
-            .flat_map(|s| &s.first)
-            .map(|u| u.unit)
-            .collect();
-        let sampled: std::collections::BTreeSet<u16> = tr
-            .streams
-            .iter()
-            .flat_map(|s| &s.sampled)
-            .copied()
-            .collect();
+        let streams = || tr.by_op.iter().map(|op| &op.streams);
+        let ran: std::collections::BTreeSet<u16> =
+            streams().flat_map(|s| &s.first).map(|u| u.unit).collect();
+        let sampled: std::collections::BTreeSet<u16> =
+            streams().flat_map(|s| &s.sampled).copied().collect();
         eprintln!(
             "{} units ran the copy's pairs, {} sampled: {sampled:?}",
             ran.len(),
