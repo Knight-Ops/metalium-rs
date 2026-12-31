@@ -78,7 +78,7 @@ Checkpoint handling, the L1 forward and the device path for the NemoChonk releas
   new KV/indexer rows at the runtime position with `burn_tt::write_rows`, and
   `AttnW::forward_at` / `IndexerW::select_at` read the fixed `0..capacity` buffer masked by
   `0`/`-1e30`. On silicon with the whole card (`TT_TILES=all`, run `1798737986`): staging
-  47.25 GiB 32.9 s, one capture for 37 positions 22.9 s, 4 prompt tokens 0.62 s, 32 decode
+  47.25 GiB 32.9 s, one capture for 37 positions 18.6 s, 4 prompt tokens 0.62 s, 32 decode
   tokens 4.95 s = **0.155 s/token (6.46 tok/s)**; its first 8 decode tokens match the fixed
   eager ring baseline (run `1798738086`, 2.05 s/token). `probe_nemochonk_ops` passes 7/7
   on ttsim and on silicon (run `1798737943`). `SegmentedNemo` still splits capture around

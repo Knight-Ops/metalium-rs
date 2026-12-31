@@ -174,8 +174,11 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
     - The embedding table is stored as a BF16 tensor (not F32-in-BF16-storage), so its lookup
       gathers the one row where it lies and casts only that row; previously each token widened
       the whole 1.6 GB table.
+    - The wide-residual connection scales (write and retention) are cached once at load and
+      `WideResidual::write` no longer computes a read its callers discarded; capture fell from
+      23.0 s to 18.6 s (`1798753305`) with identical tokens.
     - Together these cut 32-token decode from 11.70 s to **4.95 s** and capture from 67.0 s to
-      **22.9 s** on the final build. A profile after the changes (run `1798738303`, residency
+      **18.6 s** on the final build. A profile after the changes (run `1798738303`, residency
       off) shows **17.51 GB moved per replay** (down from 55.81 GB): weights/inputs read
       8.92 GB, 4.72 GB of trace-made values read back, 3.82 GB written; 34.2 ms at full GDDR
       speed. The trace still has about 3,237 ops; an earlier MoE-window profile (run

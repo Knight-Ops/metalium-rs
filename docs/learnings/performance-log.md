@@ -17979,3 +17979,18 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
     `x @ w^T` with PyTorch `[out, in]` orientation: currently only NemoChonk. Other card models load Burn `Linear`
     weights already transposed to `[in, out]` and use BFP8/BFP4 for inference, which the packed path already reads
     non-transposed; Glimmer has no experts, and the column-major `GATHER_HOST` path is currently NemoChonk-only.
+
+- **NemoChonk: cached wide-residual scales and no read after write** (2026-12-31, card 0, real
+  checkpoint, performance contract ADR 0008):
+  - **Change:** `WideResidual::write` now only updates the streams; every caller discarded the
+    read it returned. `Connection` caches `2 sigmoid(write_logit)` and
+    `1 - max_forget * sigmoid(-retention_logit)` once at load instead of recomputing them every
+    token. The values and greedy tokens are unchanged.
+  - **Measurements:** whole-step traced host experts, `TT_TILES=all`, run `1798753305`:
+    staging 33.8 s, capture **18.6 s** (from 23.0 s), prefill 4 tokens 0.69 s, 32 decode
+    tokens 5.52 s = 0.1725 s/token (5.80 tok/s), greedy prefix unchanged. Repeat run
+    `1798753661`: capture 19.7 s, prefill 0.69 s, decode 5.53 s. An A/B run of the parent
+    commit under the same host load, run `1798753784`: capture 20.8 s, decode 5.66 s. The best
+    quiet-host run remains `1798737986` (capture 22.9 s, prefill 0.62 s, decode 4.95 s =
+    0.155 s/token, 6.46 tok/s), the later runs having overlapped host-wide builds and the
+    peer NUMA benchmark.
