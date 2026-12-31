@@ -68,7 +68,7 @@ impl BufferId {
         w.u64(self.0);
     }
 
-    pub(crate) fn read_from(r: &mut Reader) -> Option<Self> {
+    pub(crate) fn read_from(r: &mut Reader<'_>) -> Option<Self> {
         r.u64().map(Self)
     }
 }
@@ -118,7 +118,7 @@ impl EngineTrace {
         w.u64(self.0);
     }
 
-    pub(crate) fn read_from(r: &mut Reader) -> Option<Self> {
+    pub(crate) fn read_from(r: &mut Reader<'_>) -> Option<Self> {
         r.u64().map(Self)
     }
 }

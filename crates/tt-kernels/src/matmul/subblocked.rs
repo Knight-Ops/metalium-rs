@@ -591,17 +591,7 @@ pub fn set_dst_subblocks(on: bool) {
 /// ([`block_stream_kernel_subblocked`]): [`set_dst_subblocks`]'s, else `TT_DST_SUBBLOCKS`, on when
 /// unset.
 pub fn dst_subblocks() -> bool {
-    #[cfg(test)]
-    if let Some(on) = SUBBLOCKS_HERE.get() {
-        return on;
-    }
     DST_SUBBLOCKS.get_or_set(|| crate::config::process().dst_subblocks)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A host test's own [`set_dst_subblocks`], on its own thread.
-    pub(crate) static SUBBLOCKS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The row plan a blocked product of `cols` output tiles a block row runs, when

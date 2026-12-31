@@ -239,14 +239,11 @@ impl<T: Transport> Session<T> {
         budget: u64,
         copies: usize,
     ) -> Result<f64, Untimed> {
-        let arena_end = crate::l1::arena().end;
         self.begin_trace()?;
         // A candidate whose programs do not fit does not capture, and is skipped: in segments,
         // its time would hold their copies, and its replay could copy over a paused capture's.
         let segments = self.settings.program_segments;
         self.settings.program_segments = segments && unrepaired(UNREPAIRED_SEGMENTS);
-        // Its own capture plans in the whole arena; the products, where they would.
-        crate::l1::set_arena_end(arena_end);
         let mut outs = Vec::with_capacity(copies);
         let mut made = Ok(());
         for _ in 0..copies {

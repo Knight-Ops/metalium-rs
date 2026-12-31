@@ -25,6 +25,7 @@ use std::fmt::Write as _;
 use tt_isa::dram::Dram;
 use tt_isa::format::TileFormat;
 
+use crate::choice::{own, Own};
 use crate::kind;
 use crate::matmul::{Fidelity, PairOrder, SrcRoute, ORDER_HERE};
 use crate::sfpu::kernel::Operands;
@@ -283,7 +284,7 @@ fn pinned_twice(client: &str, cases: impl Fn(&mut String)) {
 }
 
 /// The switches the goldens are the defaults of, held for the test's length.
-fn defaults() -> std::sync::MutexGuard<'static, ()> {
+fn defaults() -> (std::sync::MutexGuard<'static, ()>, Own<PairOrder>) {
     for var in [
         "TT_PAIR_ORDER",
         "TT_MATMUL_BLOCK",
@@ -297,8 +298,7 @@ fn defaults() -> std::sync::MutexGuard<'static, ()> {
         );
     }
     let held = tensor::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
-    ORDER_HERE.set(Some(PairOrder::Auto));
-    held
+    (held, own(&ORDER_HERE, PairOrder::Auto))
 }
 
 fn fresh() -> DramAlloc {
@@ -616,7 +616,7 @@ impl Product {
     }
 
     fn run(&self, out: &mut String, order: PairOrder) {
-        ORDER_HERE.set(Some(order));
+        let _order = own(&ORDER_HERE, order);
         let mut alloc = fresh();
         let elem = |f: TileFormat| {
             if f == TileFormat::FP32 {
@@ -694,7 +694,6 @@ impl Product {
             }
             Err(e) => case(out, &name, Err(e)),
         }
-        ORDER_HERE.set(Some(PairOrder::Auto));
     }
 }
 
@@ -768,11 +767,12 @@ fn matmul_jobs_are_pinned() {
         let mut p = Product::new([1024, 2048], [2048, 2048], 120);
         p.reads.block_stream = BlockStream::Off;
         p.run(out, PairOrder::Auto);
-        crate::matmul::LOOPS_HERE.set(Some(false));
         let mut p = Product::new([256, 512], [512, 416], 3);
         p.reads.block_stream = BlockStream::Fixed([3, 4, 5]);
-        p.run(out, PairOrder::Auto);
-        crate::matmul::LOOPS_HERE.set(None);
+        {
+            let _written_out = own(&crate::matmul::LOOPS_HERE, false);
+            p.run(out, PairOrder::Auto);
+        }
         // K blocked by a limit, and by the program slot alone.
         for (a, b, limit) in [
             ([64, 8192], [8192, 512], Some(64)),

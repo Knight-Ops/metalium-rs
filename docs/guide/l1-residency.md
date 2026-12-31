@@ -51,11 +51,11 @@ let plan = r.plan(l1::arena())?;                           // addresses, or a Pl
 - `against_end` puts a buffer at the end of the arena. A product's `B` ring goes there. The ops between two products
   plan low, so they leave alone what the next product has already read ahead.
 
-The arena normally ends where `DATA` does. During a planned capture it ends lower, or the products' rings end
-elsewhere (below). **Anything that caches a layout, or a program that names an address, must include `l1::arena()`'s
-end and `l1::ring_end()` in its key.** An op whose layout depends on the arena's size must also note the lowest end at
-which that layout still stands (`OpRecord::l1_need`, `matmul::plan_floor`). An op that notes nothing makes its capture
-unplanned.
+The arena normally ends where `DATA` does. During a planned capture it may end lower (below), and so it does while a
+builder keeps a slot at its end for itself (`l1::keeping_a_slot`). **Anything that caches a layout, or a program that
+names an address, must include `l1::arena()`'s end in its key** (`memo::PlannedMemo` and `memo::KeptPrograms` do). An op
+whose layout depends on the arena's size must also note the lowest end at which that layout still stands
+(`OpRecord::l1_need`, `matmul::plan_floor`). An op that notes nothing makes its capture unplanned.
 
 ## Residency: what it does
 
