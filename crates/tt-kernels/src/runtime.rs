@@ -29,7 +29,7 @@ use tt_device::core_control::{WaitError, WaitLimit};
 use tt_device::tlb::WindowKind;
 use tt_device::trace::TraceEvent;
 
-use tt_device::{Device, Traffic, Transport, TransportError};
+use tt_device::{Device, Traffic, Transport, TransportError, Window};
 use tt_isa::backend::{self, Before};
 use tt_isa::isa::Instruction;
 use tt_isa::mailbox::role::Mailbox;
@@ -460,6 +460,109 @@ fn assemble(kernel: &Kernel<'_>) -> Result<Unpack, RunError> {
     })
 }
 
+/// A kernel's run on one tile, for the steps of [`run`].
+struct TileRun<'a, N: NocId> {
+    window: Window,
+    tile: NocCoord<N>,
+    kernel: &'a Kernel<'a>,
+    push_window: u32,
+    /// Simulated cycles a role is given ([`run`]).
+    budget: u64,
+}
+
+/// What [`TileRun::read_back`] reads: `Dst`'s rows, the trace and the kernel's L1 ranges.
+type ReadBack = (Vec<u32>, Vec<TraceEvent>, Vec<Vec<u8>>);
+
+impl<N: NocId> TileRun<'_, N> {
+    /// Write `role`'s program and descriptor, and a sentinel in each word it is to dump.
+    fn stage<T: Transport>(
+        &self,
+        dev: &mut Device<T>,
+        role: RoleRun,
+        traced: bool,
+    ) -> Result<(), RunError> {
+        let mb = Mailbox::of(role.thread as u32);
+        dev.write32(&self.window, self.tile, mb.status(), 0)?;
+        let (words, len) = role.program;
+        let d = mailbox::Descriptor {
+            thread_index: role.thread as u32,
+            dst_access_fmt: self.kernel.dst_fmt,
+            program_len: len,
+            dump_row_count: role.dump_rows,
+            trace: u32::from(traced),
+            push_window: self.push_window,
+            unwedge: u32::from(self.kernel.unwedge),
+            mop_cfg: role.mop,
+            ..Default::default()
+        };
+        for (at, v) in d.writes(mb) {
+            dev.write32(&self.window, self.tile, at, v)?;
+        }
+        dev.write(&self.window, self.tile, mb.program(), &word_bytes(&words))?;
+        for row in 0..role.dump_rows {
+            for col in 0..mailbox::DUMP_ROW_WORDS {
+                dev.write32(
+                    &self.window,
+                    self.tile,
+                    mb.dump_offset(row, col),
+                    DUMP_SENTINEL,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait<T: Transport>(
+        &self,
+        dev: &mut Device<T>,
+        thread: usize,
+    ) -> Result<Result<(), WaitError>, RunError> {
+        let mb = Mailbox::of(thread as u32);
+        let mut limit = WaitLimit::cycles(self.budget);
+        if let Some(patience) = self.kernel.patience {
+            limit.silicon = patience;
+        }
+        Ok(dev
+            .wait_for_role(&self.window, self.tile, mb, limit, |s| s == status::DONE)?
+            .map(|_| ()))
+    }
+
+    /// Hold every role's core in reset.
+    fn hold<T: Transport>(
+        &self,
+        dev: &mut Device<T>,
+        images: &RoleImages<'_>,
+    ) -> Result<(), RunError> {
+        for (core, _, _) in images {
+            dev.set_core_reset(&self.window, self.tile, *core, true)?;
+        }
+        Ok(())
+    }
+
+    fn read_back<T: Transport>(&self, dev: &mut Device<T>) -> Result<ReadBack, RunError> {
+        let math = Mailbox::of(1);
+        let mut dst =
+            Vec::with_capacity((self.kernel.dump_rows * mailbox::DUMP_ROW_WORDS) as usize);
+        for row in 0..self.kernel.dump_rows {
+            for col in 0..mailbox::DUMP_ROW_WORDS {
+                dst.push(dev.read32(&self.window, self.tile, math.dump_offset(row, col))?);
+            }
+        }
+        let trace = if self.kernel.trace {
+            dev.read_trace(&self.window, self.tile, mailbox::TRACE_BUFFER)?
+        } else {
+            Vec::new()
+        };
+        let mut l1 = Vec::with_capacity(self.kernel.read_back.len());
+        for (addr, len) in self.kernel.read_back {
+            let mut buf = vec![0u8; *len];
+            dev.read(&self.window, self.tile, *addr, &mut buf)?;
+            l1.push(buf);
+        }
+        Ok((dst, trace, l1))
+    }
+}
+
 /// Run `kernel` on the Tensix tile at `tile`, waiting up to `budget` simulated
 /// cycles for each role (`Device::wait_for_mailbox`; on silicon a floor of one
 /// second applies).
@@ -492,83 +595,51 @@ pub fn run<T: Transport, N: NocId>(
     }
     clock.lap(dev, Phase::Stage);
 
-    let push_window = push_window(dev);
-    let stage_role = |dev: &mut Device<T>, role: RoleRun, traced: bool| -> Result<(), RunError> {
-        let mb = Mailbox::of(role.thread as u32);
-        dev.write32(&w, tile, mb.status(), 0)?;
-        let (words, len) = role.program;
-        let d = mailbox::Descriptor {
-            thread_index: role.thread as u32,
-            dst_access_fmt: kernel.dst_fmt,
-            program_len: len,
-            dump_row_count: role.dump_rows,
-            trace: u32::from(traced),
-            push_window,
-            unwedge: u32::from(kernel.unwedge),
-            mop_cfg: role.mop,
-            ..Default::default()
-        };
-        for (at, v) in d.writes(mb) {
-            dev.write32(&w, tile, at, v)?;
-        }
-        dev.write(&w, tile, mb.program(), &word_bytes(&words))?;
-        for row in 0..role.dump_rows {
-            for col in 0..mailbox::DUMP_ROW_WORDS {
-                dev.write32(&w, tile, mb.dump_offset(row, col), DUMP_SENTINEL)?;
-            }
-        }
-        Ok(())
+    let run = TileRun {
+        push_window: push_window(dev),
+        window: w,
+        tile,
+        kernel,
+        budget,
     };
-    let wait = |dev: &mut Device<T>, thread: usize| -> Result<Result<(), WaitError>, RunError> {
-        let mb = Mailbox::of(thread as u32);
-        let mut limit = WaitLimit::cycles(budget);
-        if let Some(patience) = kernel.patience {
-            limit.silicon = patience;
-        }
-        Ok(dev
-            .wait_for_role(&w, tile, mb, limit, |s| s == status::DONE)?
-            .map(|_| ()))
-    };
-    let hold_all = |dev: &mut Device<T>| -> Result<(), RunError> {
-        for (core, _, _) in images {
-            dev.set_core_reset(&w, tile, *core, true)?;
-        }
-        Ok(())
-    };
-
     if let Some(setup) = &setup {
-        stage_role(dev, RoleRun::setup(setup)?, false)?;
+        run.stage(dev, RoleRun::setup(setup)?, false)?;
         let (core, image, at) = images[0];
-        dev.load_and_start(&w, tile, core, image, at)?;
-        if let Err(e) = wait(dev, 0)? {
-            hold_all(dev)?;
+        dev.load_and_start(&run.window, tile, core, image, at)?;
+        if let Err(e) = run.wait(dev, 0)? {
+            run.hold(dev, images)?;
             return Err(RunError::Setup(e));
         }
         clock.lap(dev, Phase::Setup);
     }
     for (thread, program) in programs.iter().enumerate() {
-        stage_role(dev, RoleRun::of(kernel, thread, program)?, kernel.trace)?;
+        run.stage(dev, RoleRun::of(kernel, thread, program)?, kernel.trace)?;
     }
     if kernel.trace {
-        dev.configure_trace(&w, tile, mailbox::TRACE_BUFFER, mailbox::TRACE_BUFFER_BYTES)?;
+        dev.configure_trace(
+            &run.window,
+            tile,
+            mailbox::TRACE_BUFFER,
+            mailbox::TRACE_BUFFER_BYTES,
+        )?;
     }
     clock.lap(dev, Phase::Programs);
 
     let mut stuck = Vec::new();
     if setup.is_some() {
         // Every role released before any is waited for, by one write.
-        dev.load_and_start_together(&w, tile, images)?;
+        dev.load_and_start_together(&run.window, tile, images)?;
         clock.lap(dev, Phase::Launch);
         for (thread, (core, _, _)) in images.iter().enumerate() {
-            if let Err(e) = wait(dev, thread)? {
+            if let Err(e) = run.wait(dev, thread)? {
                 stuck.push((thread, *core, e));
             }
         }
     } else {
         for (thread, &(core, image, at)) in images.iter().enumerate() {
-            dev.load_and_start(&w, tile, core, image, at)?;
+            dev.load_and_start(&run.window, tile, core, image, at)?;
             clock.lap(dev, Phase::Launch);
-            let waited = wait(dev, thread)?;
+            let waited = run.wait(dev, thread)?;
             clock.lap(dev, Phase::Wait);
             if let Err(e) = waited {
                 stuck.push((thread, core, e));
@@ -581,29 +652,12 @@ pub fn run<T: Transport, N: NocId>(
     }
     // Leave the cores the way they were found: held. They spin after `DONE`,
     // and whatever runs next may depend on a core being in reset.
-    hold_all(dev)?;
+    run.hold(dev, images)?;
     if !stuck.is_empty() {
         return Err(RunError::Roles(stuck));
     }
 
-    let math = Mailbox::of(1);
-    let mut dst = Vec::with_capacity((kernel.dump_rows * mailbox::DUMP_ROW_WORDS) as usize);
-    for row in 0..kernel.dump_rows {
-        for col in 0..mailbox::DUMP_ROW_WORDS {
-            dst.push(dev.read32(&w, tile, math.dump_offset(row, col))?);
-        }
-    }
-    let trace = if kernel.trace {
-        dev.read_trace(&w, tile, mailbox::TRACE_BUFFER)?
-    } else {
-        Vec::new()
-    };
-    let mut l1 = Vec::with_capacity(kernel.read_back.len());
-    for (addr, len) in kernel.read_back {
-        let mut buf = vec![0u8; *len];
-        dev.read(&w, tile, *addr, &mut buf)?;
-        l1.push(buf);
-    }
+    let (dst, trace, l1) = run.read_back(dev)?;
     clock.lap(dev, Phase::ReadBack);
     Ok(Outcome {
         dst,
