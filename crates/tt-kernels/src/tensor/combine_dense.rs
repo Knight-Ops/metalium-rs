@@ -11,6 +11,7 @@ use super::error::{Result, TensorError};
 use super::work::{runs, Job, Step};
 use super::{DramTensor, Elem};
 use crate::code::{Code, Loop, Programs};
+use crate::emit;
 use crate::job::{face_row, read_bytes, read_part, slot, write_part, Entry};
 use crate::memo::KeptPrograms;
 
@@ -287,12 +288,10 @@ fn combine_roles(
             } else {
                 // The configuration stands; only the output moves (`pack_with_config` drains
                 // the last column's `PACR`s first).
-                words
-                    .set(
-                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
-                        dp::pack_dest_units(to),
-                    )
-                    .unwrap();
+                emit::built(words.set(
+                    tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                    dp::pack_dest_units(to),
+                ));
             }
             pack.extend(dp::pack_with_config(&words, &dp::pack_face_order_body(1)));
         }

@@ -502,7 +502,8 @@ pub fn reference(rows: &[Vec<f32>], k: usize) -> Vec<Vec<usize>> {
     let mut out = vec![Vec::new(); rows.len()];
     for g in 0..rows.len().div_ceil(4) {
         let mut v = Vector::new();
-        v.run(&prologue(0, k)).unwrap();
+        v.run(&prologue(0, k))
+            .expect("the interpreter runs the prologue");
         let body = accumulate(g, n - 1, k);
         for j in 0..ct {
             v.put_tile(A_ROW as usize, &tile(j));
@@ -546,7 +547,8 @@ pub fn reference_wide(rows: &[Vec<f32>], k: usize, run: usize, fan_in: usize) ->
             .step_by(run.max(1))
             .map(|first| {
                 let mut v = Vector::new();
-                v.run(&prologue(32 * first, k)).unwrap();
+                v.run(&prologue(32 * first, k))
+                    .expect("the interpreter runs the prologue");
                 for j in first..(first + run).min(ct) {
                     v.put_tile(A_ROW as usize, &tile(j));
                     v.run(&body).unwrap_or_else(|e| panic!("accumulate: {e}"));
@@ -559,7 +561,8 @@ pub fn reference_wide(rows: &[Vec<f32>], k: usize, run: usize, fan_in: usize) ->
         let pairs = accumulate_pairs(g, k);
         let combined = |tiles: &[Vec<u32>], finish: &Code| {
             let mut v = Vector::new();
-            v.run(&prologue(0, k)).unwrap();
+            v.run(&prologue(0, k))
+                .expect("the interpreter runs the prologue");
             for t in tiles {
                 v.put_tile(A_ROW as usize, t);
                 v.run(&pairs).unwrap_or_else(|e| panic!("pairs: {e}"));

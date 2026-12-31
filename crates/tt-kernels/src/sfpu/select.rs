@@ -405,7 +405,8 @@ pub fn reference(row: &[f32], run: usize, fan_in: usize) -> usize {
     for first in (0..ct).step_by(run.max(1)) {
         let len = run.min(ct - first);
         let mut v = Vector::new();
-        v.run(&prologue(32 * first)).unwrap();
+        v.run(&prologue(32 * first))
+            .expect("the interpreter runs the prologue");
         for n in 0..len {
             v.put_tile(A_ROW as usize, &tile(first + n));
             v.run(&body).unwrap_or_else(|e| panic!("accumulate: {e}"));
@@ -415,7 +416,8 @@ pub fn reference(row: &[f32], run: usize, fan_in: usize) -> usize {
     }
     let combined = |tiles: &[Vec<u32>], finish: &[Instruction]| {
         let mut v = Vector::new();
-        v.run(&choice_prologue()).unwrap();
+        v.run(&choice_prologue())
+            .expect("the interpreter runs the prologue");
         for t in tiles {
             v.put_tile(A_ROW as usize, t);
             v.run(&combine()).unwrap_or_else(|e| panic!("combine: {e}"));
@@ -455,7 +457,8 @@ pub fn reference_rows(rows: &[Vec<f32>], run: usize, fan_in: usize) -> Vec<usize
     for first in (0..ct).step_by(run.max(1)) {
         let len = run.min(ct - first);
         let mut v = Vector::new();
-        v.run(&prologue_rows(32 * first, r)).unwrap();
+        v.run(&prologue_rows(32 * first, r))
+            .expect("the interpreter runs the prologue");
         for k in 0..len {
             v.put_tile(A_ROW as usize, &tile(first + k));
             v.run(&body).unwrap_or_else(|e| panic!("accumulate: {e}"));
@@ -465,7 +468,8 @@ pub fn reference_rows(rows: &[Vec<f32>], run: usize, fan_in: usize) -> Vec<usize
     }
     let combined = |tiles: &[Vec<u32>], finish: &[Instruction]| {
         let mut v = Vector::new();
-        v.run(&choice_prologue_rows(r)).unwrap();
+        v.run(&choice_prologue_rows(r))
+            .expect("the interpreter runs the prologue");
         for t in tiles {
             v.put_tile(A_ROW as usize, t);
             v.run(&combine_rows(r))

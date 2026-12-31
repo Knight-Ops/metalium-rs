@@ -15,10 +15,14 @@ pub fn tilize_f32(
 ) -> (Vec<u8>, tt_layout::Layout) {
     use tt_layout::{tilize, HostDtype, Layout, TensorView};
     assert_eq!(values.len(), rows * cols);
-    let layout = Layout::tt_metal_32x32(format, HostDtype::F32, [1, rows, cols]).unwrap();
+    let layout = Layout::tt_metal_32x32(format, HostDtype::F32, [1, rows, cols])
+        .expect("a matrix of F32 has a layout in the formats a product reads");
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let view = TensorView::contiguous(&bytes, HostDtype::F32, [1, rows, cols]);
-    (tilize(&view, &layout).unwrap(), layout)
+    (
+        tilize(&view, &layout).expect("the view is of the shape the layout was made for"),
+        layout,
+    )
 }
 
 /// [`tilize_f32`] for FP32 tiles, a face row at a time ([`tt_layout::fp32`]).

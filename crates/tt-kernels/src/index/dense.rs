@@ -5,6 +5,7 @@ use tt_isa::l1::SLOT_DATA;
 
 use super::select::SELECT_BATCHES;
 use crate::code::Programs;
+use crate::emit;
 use crate::job::{slot, transfer_scratch, write_bytes};
 use crate::memo::KeptPrograms;
 use crate::tensor::{runs, DramTensor, Elem, Job, Pad, Result, Step, TensorError, TransferBatch};
@@ -288,9 +289,7 @@ pub(super) fn dense_roles(
     // `Dst` FP32 before the first unpack into it, not only from T2's pack configuration (which
     // writes the same word, the same value): a unit's last op may have left it 16-bit (a BF16
     // pack), and T0 runs ahead of T2.
-    words
-        .set(tt_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1)
-        .unwrap();
+    emit::built(words.set(tt_isa::cfg::generated::alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     unpack.extend(dp::config_program(&words));
     for c in 0..w {
         unpack.extend(sync::take(free, Before::UNPACKER));
@@ -312,17 +311,14 @@ pub(super) fn dense_roles(
         } else {
             // The configuration stands; only the output and the `Dst` place move
             // (`pack_with_config` drains the last tile's `PACR`s first).
-            words
-                .set(
-                    tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
-                    dp::pack_dest_units(at),
-                )
-                .unwrap()
-                .set(
-                    tt_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset,
-                    dst(c),
-                )
-                .unwrap();
+            emit::built(words.set(
+                tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                dp::pack_dest_units(at),
+            ));
+            emit::built(words.set(
+                tt_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset,
+                dst(c),
+            ));
         }
         pack.extend(dp::pack_with_config(
             &words,
