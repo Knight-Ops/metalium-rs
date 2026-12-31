@@ -266,7 +266,7 @@ pub(super) fn place_programs<T: Transport>(
                     FUSED_PLACED.fetch_add(1, Ordering::Relaxed);
                     LAST_FUSED_AT.store(at, Ordering::Relaxed);
                 }
-                p[t] = (at as u32, len_word);
+                p[t] = (crate::l1::address(at), len_word);
             }
             if let Some(map) = seen_kernels.as_mut() {
                 map.insert(programs.id(), k);
@@ -316,7 +316,7 @@ pub(super) fn place_programs<T: Transport>(
                         )))
                     }
                 };
-                *script = (address as u32, length);
+                *script = (crate::l1::address(address), length);
             }
             if !full {
                 return Ok(vec![scripts]);
@@ -486,7 +486,7 @@ impl<T: Transport> Session<T> {
                     channel: trace::PROGRAM_STORE,
                     port: 0,
                     offset: index,
-                    l1: at as u32,
+                    l1: crate::l1::address(at),
                     len: 4 * words.len() as u32,
                 }
                 .encode(),

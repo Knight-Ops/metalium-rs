@@ -580,6 +580,13 @@ fn a_log_reads_back() {
         assert_eq!(Event::parse(&e.line()).as_ref(), Some(e), "{}", e.line());
     }
     assert_eq!(Event::parse("bogus\t1"), None);
+    let place = |words: u64| format!("place\t1\t{words}\t0\tbypass\t0");
+    assert!(Event::parse(&place(4)).is_some());
+    assert_eq!(
+        Event::parse(&place((1 << 32) + 4)),
+        None,
+        "a count cut to 4"
+    );
 }
 
 /// A linked op's programs, reserved while its lists are queued (`Session::place_linked`):

@@ -345,7 +345,7 @@ impl<T: Transport> Session<T> {
                     let at = self.place_program(u, &setup)?;
                     let words = setup.iter().map(|i| i.word()).collect();
                     let (r, _) = self.units[u].started()?;
-                    r.setup_from_cache(words, at as u32);
+                    r.setup_from_cache(words, crate::l1::address(at));
                 }
             }
             let Session {

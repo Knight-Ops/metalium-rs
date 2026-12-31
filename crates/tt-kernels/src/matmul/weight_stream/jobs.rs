@@ -745,7 +745,7 @@ impl Unit<'_> {
     fn hand_on(&self, chunk: &Chunk, write: &mut Vec<Entry>) {
         let (to, at) = (self.partner(self.p + 1), self.of.at);
         write.push(TAKEN.wait(chunk.n as u32 + 1));
-        let bytes = ((self.rows.len() * chunk.cols) as u64 * TILE_SLOT) as u32;
+        let bytes = (self.rows.len() * chunk.cols) as u32 * SLOT_BYTES;
         write.extend(copy_to(to, at.out, at.partial, bytes));
         write.push(SENT.add(to, 1));
     }

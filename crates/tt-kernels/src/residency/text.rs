@@ -151,7 +151,10 @@ impl Graph {
                         plain: f[4] == "1",
                         reads: tiles(f[5])?,
                         writes: tiles(f.get(6).copied().unwrap_or(""))?,
-                        kinds: Kinds::from_bits(f.get(7).map_or(Ok(0), |k| num(k))? as u16),
+                        kinds: Kinds::from_bits(match f.get(7) {
+                            Some(k) => k.parse().map_err(|e| format!("{k:?}: {e}"))?,
+                            None => 0,
+                        }),
                     };
                     g.tensors
                         .last_mut()

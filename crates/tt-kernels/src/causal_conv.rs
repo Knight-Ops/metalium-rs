@@ -61,7 +61,7 @@ pub const MAX_KERNEL: usize = 4;
 pub const MAX_PAST: usize = 32;
 /// Datums from one tile slot's data to the next's: the flat descriptor's `XDim`, so channel 0's
 /// `Z` names a slot.
-pub const SLOT_DATUMS: u32 = (TILE_SLOT / 4) as u32;
+pub const SLOT_DATUMS: u32 = SLOT_BYTES / 4;
 const _: () = assert!(SLOT_DATUMS as u64 * 4 == TILE_SLOT);
 /// Where the taps lie in `Dst`, row-broadcast as `sfpu::kernel::Operands::RowBroadcast` lays a
 /// row: tap `j`'s columns `0..16` in rows `TAP_ROW + 8 j + 0..4`, `16..32` in `+ 4..8`. Above
