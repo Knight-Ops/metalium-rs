@@ -445,21 +445,32 @@ impl Round<'_> {
         // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
         let to = self.at.sink as u32;
         let columns = ix.grid()[1] as u32;
-        gather.push([record::READ_RUN, 0, 1, to, 0, columns, 0, 0]);
+        gather.push(
+            record::ReadRun {
+                first: 0,
+                count: 1,
+                at: to,
+                flags: record::ReadRunFlags::empty(),
+                ct: columns,
+                rt: 0,
+            }
+            .encode(),
+        );
         gather.extend(ix.tensor_ref().encode());
         for mut record in records {
-            record[0][0] = record::GATHER_INDEXED;
+            record::Gather::edit(&mut record[0], |g| g.op = record::GatherOp::Indexed);
             gather.extend(record);
-            gather.push([
-                to,
-                r,
-                (lb / 32) as u32,
-                bound as u32,
-                record::GATHER_INDEXED_ROWS,
-                0,
-                0,
-                0,
-            ]);
+            gather.push(
+                record::IndexedBy {
+                    idx_at: to,
+                    r,
+                    block: (lb / 32) as u32,
+                    bound: bound as u32,
+                    mode: record::GATHER_INDEXED_ROWS,
+                    skip: 0,
+                }
+                .encode(),
+            );
         }
         Ok(())
     }

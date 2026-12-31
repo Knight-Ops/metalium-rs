@@ -73,8 +73,10 @@ libloading = "0.8"
 libc = "0.2"
 # For host crates only: `tt-isa` and `tt-firmware` write their errors by hand.
 thiserror = "2"
-# The one dependency of `tt-isa` (docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md), whose host users go through it.
+# The one dependency of `tt-isa` outside its tests (docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md), whose host users go through it.
 bitflags = { version = "2", default-features = false }
+# For tests only: `tt-isa` and `tt-layout` generate their round trips with it.
+proptest = "1"
 rayon = "1.12"
 memmap2 = "0.9"
 safetensors = "0.7"

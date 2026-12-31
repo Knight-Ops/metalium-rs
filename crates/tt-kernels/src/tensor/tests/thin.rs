@@ -141,8 +141,8 @@ fn the_probe_deals_the_in_span_columns_over_the_prefetching_units_too() {
                 let Step::List { entries, .. } = step else {
                     continue;
                 };
-                for e in entries.iter().filter(|e| e[0] == record::SCATTER) {
-                    cols[u].extend(e[5] as usize..(e[5] + e[6]) as usize);
+                for s in entries.iter().filter_map(record::Scatter::of) {
+                    cols[u].extend(s.j0 as usize..(s.j0 + s.cols) as usize);
                 }
             }
         }

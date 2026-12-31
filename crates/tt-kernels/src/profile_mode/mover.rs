@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use tt_isa::dm::{op, words};
 
 use super::{named, OpBytes, OpInfo, ProfileReport, TraceSamples};
 
@@ -138,12 +139,14 @@ impl Soft {
 
     /// How much of it entry `e` gives core B, if `e` is of its kind.
     pub fn of(e: &[u32; 8]) -> Option<(Soft, u32)> {
-        use tt_isa::dm::op;
+        if let Some(copy) = words::L1Copy::of(e) {
+            return Some((Soft::Copied, copy.count.saturating_mul(copy.reps.max(1))));
+        }
+        if let Some(pick) = words::Pick::of(e) {
+            return Some((Soft::Picked, pick.rows * pick.shape.columns()));
+        }
         Some(match e[0] {
             op::READ_TRANSPOSED | op::READ_BROADCAST_COL => (Soft::Rearranged, 1),
-            op::COPY_WORDS | op::COPY_HALFWORDS => (Soft::Copied, e[3].saturating_mul(e[6].max(1))),
-            // Rows by index columns (`tt_isa::dm::index_pick_flags`, 0 columns meaning 1).
-            op::INDEX_PICK => (Soft::Picked, e[6] * ((e[7] >> 8) & 0xff).max(1)),
             op::TILIZE | op::UNTILIZE => (Soft::Laid, 1),
             op::FILL | op::FILL_HALFWORDS => (Soft::Filled, 1),
             _ => return None,
@@ -580,7 +583,7 @@ const METER_INSIDE: u64 = 25;
 mod tests {
     use super::super::*;
     use super::*;
-    use tt_isa::dm::op;
+    use tt_isa::dm::words;
 
     fn moves(entries: &[[u32; 8]]) -> Moves {
         let mut b = OpBytes::default();
@@ -591,16 +594,38 @@ mod tests {
     /// A tile read transposed or spread costs its mover a rearrangement, not a read.
     #[test]
     fn a_tile_rearranged_as_it_is_read_is_not_a_plain_read() {
-        let read = |o: u32| [o, 0, 0, 0x1000, 0x2_0000, 4160, 0, 0];
+        let read = |op| {
+            words::Move {
+                op,
+                channel: 0,
+                port: 0,
+                offset: 0x1000,
+                l1: 0x2_0000,
+                len: 4160,
+            }
+            .encode()
+        };
         let m = moves(&[
-            read(op::READ),
-            read(op::READ_TRANSPOSED),
-            read(op::READ_BROADCAST_COL),
+            read(words::MoveOp::Read),
+            read(words::MoveOp::ReadTransposed),
+            read(words::MoveOp::ReadBroadcastCol),
         ]);
         assert_eq!(m[Move::Read as usize], 1);
         assert_eq!(m[Move::Rearrange as usize], 2);
         assert!(cycles(&m) > 20_000);
-        let copies = moves(&[[op::COPY_WORDS, 0, 0, 0, 0, 16, 0, 0]; 3]);
+        let copies = moves(
+            &[words::L1Copy {
+                op: words::CopyOp::Words,
+                src: 0,
+                dst: 0,
+                count: 0,
+                src_stride: 0,
+                dst_stride: 16,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(); 3],
+        );
         assert_eq!(copies[Move::Copy as usize], 3);
     }
 
@@ -608,7 +633,14 @@ mod tests {
     #[test]
     fn the_writers_moves_are_not_the_readers() {
         let mut b = OpBytes::default();
-        let copy = [op::READ_L1, 1, 2, 0x1000, 0x2000, 64, 0, 0];
+        let copy = words::L1Read {
+            x: 1,
+            y: 2,
+            from: 0x1000,
+            to: 0x2000,
+            len: 64,
+        }
+        .encode();
         b.count_on(&[copy], Some((1, 2)), entries::Core::Nc, None);
         assert_eq!(b.moves, Moves::default());
         b.count_on(&[copy], Some((1, 2)), entries::Core::B, None);
@@ -648,9 +680,36 @@ mod tests {
     /// kind; NC's entries are not B's requests.
     #[test]
     fn a_units_requests_are_counted_by_size_and_kind() {
-        let read = |len| [op::READ, 0, 0, 0x1000, 0x2_0000, len, 0, 0];
-        let l1 = [op::READ_L1, 1, 2, 0x1000, 0x2000, 64, 0, 0];
-        let copy = [op::COPY_WORDS, 0, 0, 0, 0, 16, 0, 0];
+        let read = |len| {
+            words::Move {
+                op: words::MoveOp::Read,
+                channel: 0,
+                port: 0,
+                offset: 0x1000,
+                l1: 0x2_0000,
+                len,
+            }
+            .encode()
+        };
+        let l1 = words::L1Read {
+            x: 1,
+            y: 2,
+            from: 0x1000,
+            to: 0x2000,
+            len: 64,
+        }
+        .encode();
+        let copy = words::L1Copy {
+            op: words::CopyOp::Words,
+            src: 0,
+            dst: 0,
+            count: 0,
+            src_stride: 0,
+            dst_stride: 16,
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode();
         let mut b = OpBytes::default();
         b.count_on(
             &[read(64), read(64), read(4160), read(16384), l1, copy],
@@ -672,7 +731,17 @@ mod tests {
     #[test]
     fn the_requests_table_reads_the_slowest_unit() {
         use super::super::waits::UnitWork;
-        let read = |len| [op::READ, 0, 0, 0x1000, 0x2_0000, len, 0, 0];
+        let read = |len| {
+            words::Move {
+                op: words::MoveOp::Read,
+                channel: 0,
+                port: 0,
+                offset: 0x1000,
+                l1: 0x2_0000,
+                len,
+            }
+            .encode()
+        };
         let (mut slow, mut other) = (OpBytes::default(), OpBytes::default());
         slow.count(&[read(64), read(64), read(64)]);
         other.count(&[read(4160)]);

@@ -30,7 +30,7 @@ impl PrefetchCursor {
     /// order, up to its first read of `B`.
     pub fn new(rec: &[[u32; 8]]) -> Result<Option<Self>, MoverError> {
         let h = rec[0];
-        let word = GatherWord::from_bits(h[1]);
+        let word = Gather::word(&h);
         if h[0] != GATHER
             || !word.contains(GatherFlags::PREFETCH)
             || !word.contains(GatherFlags::A_RESIDENT)
@@ -38,7 +38,8 @@ impl PrefetchCursor {
         {
             return Ok(None);
         }
-        let [_, _, _, b_at, _, rows, j0, cols] = h;
+        let (b_at, rows) = (Gather::b_at(&h), Gather::rows(&h));
+        let (j0, cols) = (Gather::j0(&h), Gather::cols(&h));
         let a_t = word.contains(GatherFlags::A_TRANSPOSED);
         let b_t = word.contains(GatherFlags::B_TRANSPOSED);
         let kt = extent(word.kt())?;
@@ -115,16 +116,15 @@ impl Iterator for PrefetchCursor {
             self.b.tile_in(kk, self.j0 + j, self.slot as u64)
         };
         Some(at.map_err(u32::from).map(|(ch, off)| {
-            [
-                super::op::READ,
-                ch,
-                (kk + self.j0 + j) % PORTS,
-                off,
-                self.b_at + (kk * self.cols + j) * self.slot,
-                self.slot,
-                0,
-                0,
-            ]
+            Move {
+                op: MoveOp::Read,
+                channel: ch,
+                port: (kk + self.j0 + j) % PORTS,
+                offset: off,
+                l1: self.b_at + (kk * self.cols + j) * self.slot,
+                len: self.slot,
+            }
+            .encode()
         }))
     }
 }

@@ -1,6 +1,6 @@
 //! A table's rows laid dense, and the selects that read them so.
 
-use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
 
 use super::select::SELECT_BATCHES;
 use crate::code::Programs;
@@ -417,16 +417,15 @@ pub(super) fn dense_rows_jobs_shifted(
             let mut read: Vec<[u32; 8]> = (0..w)
                 .map(|c| {
                     let src = table.tile(tr, j0 + c);
-                    [
-                        op::READ,
-                        src.channel().index() as u32,
-                        ((j0 + c) % tt_isa::dram::PORTS as usize) as u32,
-                        src.offset() as u32,
-                        (half.tiles + c as u64 * TILE_SLOT) as u32,
-                        src.len() as u32,
-                        0,
-                        0,
-                    ]
+                    words::Move {
+                        op: words::MoveOp::Read,
+                        channel: src.channel().index() as u32,
+                        port: ((j0 + c) % tt_isa::dram::PORTS as usize) as u32,
+                        offset: src.offset() as u32,
+                        l1: (half.tiles + c as u64 * TILE_SLOT) as u32,
+                        len: src.len() as u32,
+                    }
+                    .encode()
                 })
                 .collect();
             let pitch = w as u64 * 128;
@@ -435,32 +434,29 @@ pub(super) fn dense_rows_jobs_shifted(
             let write: Vec<[u32; 8]> = (0..valid)
                 .map(|i| {
                     let to = dense.tile(32 * tr + i, j0 / 32);
-                    [
-                        op::WRITE,
-                        to.channel().index() as u32,
-                        i as u32 % ports,
-                        (to.offset() + TILE_DATA + (j0 % 32) as u64 * 128) as u32,
-                        (half.rows + i as u64 * pitch) as u32,
-                        pitch as u32,
-                        0,
-                        0,
-                    ]
+                    words::Move {
+                        op: words::MoveOp::Write,
+                        channel: to.channel().index() as u32,
+                        port: i as u32 % ports,
+                        offset: (to.offset() + TILE_DATA + (j0 % 32) as u64 * 128) as u32,
+                        l1: (half.rows + i as u64 * pitch) as u32,
+                        len: pitch as u32,
+                    }
+                    .encode()
                 })
                 .collect();
             match how {
                 DenseBuild::Mover => {
                     // Each waits for every move before it: the tiles are in.
                     read.extend((0..w).map(|c| {
-                        [
-                            op::UNTILIZE,
-                            column(c) as u32,
-                            pitch as u32,
-                            (half.tiles + c as u64 * TILE_SLOT + TILE_DATA) as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ]
+                        words::Tilize {
+                            op: words::TilizeOp::Untilize,
+                            block: column(c) as u32,
+                            stride: pitch as u32,
+                            slot: (half.tiles + c as u64 * TILE_SLOT + TILE_DATA) as u32,
+                            valid: 0,
+                        }
+                        .encode()
                     }));
                     batches.push(TransferBatch { read, write });
                 }
@@ -568,55 +564,51 @@ pub(crate) fn select_dense_jobs(
         let first = stage + (b % 2 * DENSE_TILES) as u64 * TILE_SLOT;
         let range = indices.tile(0, oi);
         let mut read = vec![
-            [
-                op::READ,
-                range.channel().index() as u32,
-                0,
-                range.offset() as u32,
-                idx as u32,
-                range.len() as u32,
-                0,
-                0,
-            ],
-            [
-                record::SELECT_ROWS,
-                idx as u32,
+            words::Move {
+                op: words::MoveOp::Read,
+                channel: range.channel().index() as u32,
+                port: 0,
+                offset: range.offset() as u32,
+                l1: idx as u32,
+                len: range.len() as u32,
+            }
+            .encode(),
+            record::SelectRows {
+                idx_at: idx as u32,
                 count,
-                rows as u32,
-                (j0 / 32) as u32,
-                cols as u32,
-                rows_at as u32,
-                record::SelectRowsWord::dense(j0 as u32 % 32).bits(),
-            ],
+                bound: rows as u32,
+                j0: (j0 / 32) as u32,
+                cols: cols as u32,
+                stage_at: rows_at as u32,
+                word: record::SelectRowsWord::dense(j0 as u32 % 32),
+            }
+            .encode(),
         ];
         read.extend(dense_ref);
         let slot = |k: usize| first + k as u64 * TILE_SLOT + TILE_DATA;
         // Each waits for the reads before it; rows past `count` are zero.
         read.extend((0..cols).map(|k| {
-            [
-                op::TILIZE,
-                (rows_at + k as u64 * 128) as u32,
-                cols as u32 * 128,
-                slot(k) as u32,
-                fill::param(count, 32),
-                0,
-                0,
-                0,
-            ]
+            words::Tilize {
+                op: words::TilizeOp::Tilize,
+                block: (rows_at + k as u64 * 128) as u32,
+                stride: cols as u32 * 128,
+                slot: slot(k) as u32,
+                valid: fill::param(count, 32),
+            }
+            .encode()
         }));
         let write = (0..cols)
             .map(|k| {
                 let to = output.tile(oi, j0 + k);
-                [
-                    op::WRITE,
-                    to.channel().index() as u32,
-                    k as u32 % tt_isa::dram::PORTS as u32,
-                    (to.offset() + TILE_DATA) as u32,
-                    slot(k) as u32,
-                    4096,
-                    0,
-                    0,
-                ]
+                words::Move {
+                    op: words::MoveOp::Write,
+                    channel: to.channel().index() as u32,
+                    port: k as u32 % tt_isa::dram::PORTS as u32,
+                    offset: (to.offset() + TILE_DATA) as u32,
+                    l1: slot(k) as u32,
+                    len: 4096,
+                }
+                .encode()
             })
             .collect();
         TransferBatch { read, write }

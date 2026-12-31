@@ -548,28 +548,48 @@ fn index(at: u64, n: usize) -> u64 {
     at + (n / 16 * 1024 + n % 16 * 4) as u64
 }
 
-/// The record `code` of `count` rows of `y`, by their indices at `idx`, in the tile columns `j ..`, their
+/// Which way a record of [`rows_of`] moves its rows.
+enum Way {
+    Read,
+    Write,
+}
+
+/// The record that moves `count` rows of `y`, by their indices at `idx`, in the tile columns `j ..`, their
 /// slots from `at`.
 fn rows_of(
-    code: u32,
+    way: Way,
     y: &DramTensor,
     idx: u64,
     count: usize,
     [j, cols]: [usize; 2],
     at: u64,
 ) -> [Entry; 3] {
-    let r = y.tensor_ref().encode();
-    let head = [
-        code,
-        idx as u32,
-        count as u32,
-        y.rows as u32,
-        j as u32,
-        cols as u32,
-        at as u32,
-        0,
-    ];
-    [head, r[0], r[1]]
+    let [r0, r1] = y.tensor_ref().encode();
+    let (idx_at, count, bound) = (idx as u32, count as u32, y.rows as u32);
+    let (j0, cols, stage_at) = (j as u32, cols as u32, at as u32);
+    let head = match way {
+        Way::Read => record::SelectRows {
+            idx_at,
+            count,
+            bound,
+            j0,
+            cols,
+            stage_at,
+            word: record::SelectRowsWord::default(),
+        }
+        .encode(),
+        Way::Write => record::ScatterRows {
+            idx_at,
+            count,
+            bound,
+            j0,
+            cols,
+            stage_at,
+            word: record::ScatterRowsWord::default(),
+        }
+        .encode(),
+    };
+    [head, r0, r1]
 }
 
 /// What the jobs of [`attention_chosen`] are made from, one a position.
@@ -648,16 +668,16 @@ impl Positions<'_> {
             0 => self.scores[0],
             _ => base - self.steps.len() + self.scores[self.scores.len() - 1] + 2,
         };
-        let read = rows_of(record::SELECT_ROWS, q, its, per, [0, dt], at.q);
+        let read = rows_of(Way::Read, q, its, per, [0, dt], at.q);
         lists.gathers[queries].extend(read);
-        let write = rows_of(record::SCATTER_ROWS, self.out, its, per, [0, dt], at.o);
+        let write = rows_of(Way::Write, self.out, its, per, [0, dt], at.o);
         lists.scatters[base + self.steps.len() - 1].extend(write);
         for (i, (part, _)) in self.steps.iter().enumerate() {
             match *part {
                 Part::Mask { b } => {
                     // The position itself: head 0's row.
                     let (row, run) = (index(own, 0), self.head.run(b));
-                    let mask = rows_of(record::SELECT_ROWS, skip, row, 1, run, at.mask);
+                    let mask = rows_of(Way::Read, skip, row, 1, run, at.mask);
                     lists.gathers[base + i].extend(mask);
                 }
                 Part::Tile { values, b } => self.read_run(h, values, b, &mut lists.gathers),

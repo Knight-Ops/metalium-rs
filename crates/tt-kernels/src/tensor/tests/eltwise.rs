@@ -1,6 +1,6 @@
 //! Element-wise runs and broadcasts.
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_SLOT};
 use tt_isa::dram::Dram;
 
 use super::expanded;
@@ -90,6 +90,12 @@ fn row_runs_keep_to_tile_rows() {
     );
 }
 
+/// The channel and the offset of the tile that the read `e` reads.
+fn place(e: &[u32; 8]) -> (u32, u32) {
+    let read = words::Move::of(e).unwrap();
+    (read.channel, read.offset)
+}
+
 /// A column broadcast (`B` `[rows, 1]`) whose rows hold a run each reads, a run, `A`'s tiles
 /// inside one tile row and that row's one tile of `B`, once, into one slot; switched off
 /// ([`set_col_once`]), `B`'s tile beside every tile of `A` as before.
@@ -127,19 +133,28 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
             let Step::List { entries, .. } = &job[0] else {
                 panic!("a job begins with its gather")
             };
-            let (first, count) = (entries[0][1] as usize, entries[0][2] as usize);
+            let [of_a, of_b] = [0, 3].map(|i| record::ReadRun::of(&entries[i]).unwrap());
+            let (first, count) = (of_a.first as usize, of_a.count as usize);
             assert_eq!(first / ct, (first + count - 1) / ct, "a run inside one row");
-            assert_eq!(entries[3][2], 1, "one tile of B a run");
+            assert_eq!(of_b.count, 1, "one tile of B a run");
             let reads = tile_of(&entries[3..6]);
             assert_eq!(reads.len(), 1);
             let want = tile_of(&[
-                [record::READ_RUN, (first / ct) as u32, 1, 0, 0, 1, 0, 0],
+                record::ReadRun {
+                    first: (first / ct) as u32,
+                    count: 1,
+                    at: 0,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 1,
+                    rt: 0,
+                }
+                .encode(),
                 b_ref[0],
                 b_ref[1],
             ]);
             assert_eq!(
-                (reads[0][1], reads[0][3]),
-                (want[0][1], want[0][3]),
+                place(&reads[0]),
+                place(&want[0]),
                 "row {}'s tile",
                 first / ct
             );
@@ -160,8 +175,9 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
         let Step::List { entries, .. } = &job[0] else {
             panic!("a job begins with its gather")
         };
+        let [of_a, of_b] = [0, 3].map(|i| record::ReadRun::of(&entries[i]).unwrap());
         assert_eq!(
-            entries[3][2], entries[0][2],
+            of_b.count, of_a.count,
             "off: B's tile beside every tile of A"
         );
     }
@@ -197,14 +213,22 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
             let mut out = Vec::new();
             expanded(
                 &[
-                    [record::READ_RUN, t as u32, 1, 0, 0, ct as u32, 0, 0],
+                    record::ReadRun {
+                        first: t as u32,
+                        count: 1,
+                        at: 0,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: ct as u32,
+                        rt: 0,
+                    }
+                    .encode(),
                     b_ref[0],
                     b_ref[1],
                 ],
                 &mut out,
             );
             let e = out[0].clone().unwrap();
-            (e[1], e[3])
+            place(&e)
         };
         for (units, overlap) in [
             (1, Overlap::Off),
@@ -223,8 +247,9 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
                     panic!("a job begins with its gather")
                 };
                 // `A`'s run first, then `B`'s records.
-                let (first, count) = (entries[0][1] as usize, entries[0][2] as usize);
-                let b_at = entries[3][3];
+                let [of_a, of_b] = [0, 3].map(|i| record::ReadRun::of(&entries[i]).unwrap());
+                let (first, count) = (of_a.first as usize, of_a.count as usize);
+                let b_at = of_b.at;
                 let mut reads = Vec::new();
                 expanded(&entries[3..], &mut reads);
                 let reads: Vec<[u32; 8]> = reads.into_iter().map(Result::unwrap).collect();
@@ -232,9 +257,10 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
                 for (n, e) in reads.iter().enumerate() {
                     let t = first + n;
                     let (i, j) = (t / ct, t % ct);
-                    assert_eq!(e[4], b_at + (n as u64 * TILE_SLOT) as u32, "slot {n}");
+                    let l1 = words::Move::of(e).unwrap().l1;
+                    assert_eq!(l1, b_at + (n as u64 * TILE_SLOT) as u32, "slot {n}");
                     assert_eq!(
-                        (e[1], e[3]),
+                        place(e),
                         source((i % brt) * ct + j),
                         "A's tile ({i}, {j}) reads B's ({}, {j})",
                         i % brt

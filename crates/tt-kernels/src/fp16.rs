@@ -23,10 +23,11 @@
 //! ([`Narrowing::Rounded`], [`Narrowing::RawPacker`], [`Widening::SrcRaw`]) so
 //! the probe can record what they do.
 use tt_device::Transport;
+use tt_isa::dm::words;
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
-    dm::{op, TILE_DATA},
+    dm::TILE_DATA,
     dram::DramRange,
     isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
@@ -416,16 +417,17 @@ fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
     });
     let (a, out) = (layout.a_at, layout.out_at);
     let halfwords = |src: u64, dst: u64, src_stride: u32, dst_stride: u32| {
-        [
-            op::COPY_HALFWORDS,
-            (src + TILE_DATA) as u32,
-            (dst + TILE_DATA) as u32,
-            1024,
+        words::L1Copy {
+            op: words::CopyOp::Halfwords,
+            src: (src + TILE_DATA) as u32,
+            dst: (dst + TILE_DATA) as u32,
+            count: 1024,
             src_stride,
             dst_stride,
-            0,
-            0,
-        ]
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode()
     };
     Ok((0..input.tiles())
         .map(|t| {
@@ -499,16 +501,17 @@ fn compact_jobs(staged: &Placement, output: &Placement) -> Result<Vec<Job>> {
                 batches: vec![TransferBatch {
                     read: vec![
                         transfer(staged.slot(t), true, src, tt_isa::dm::TILE_SLOT as u32),
-                        [
-                            op::COPY_HALFWORDS,
-                            (src + TILE_DATA) as u32,
-                            (dst + TILE_DATA) as u32,
-                            1024,
-                            4,
-                            2,
-                            0,
-                            0,
-                        ],
+                        words::L1Copy {
+                            op: words::CopyOp::Halfwords,
+                            src: (src + TILE_DATA) as u32,
+                            dst: (dst + TILE_DATA) as u32,
+                            count: 1024,
+                            src_stride: 4,
+                            dst_stride: 2,
+                            reps: 0,
+                            steps: words::RepSteps::NONE,
+                        }
+                        .encode(),
                     ],
                     write: vec![transfer(output.slot(t), false, dst, 2048)],
                 }],

@@ -7,6 +7,7 @@ use super::error::{Result, TensorError};
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
+use crate::job::{read_run, write_run};
 use crate::memo::KeptPrograms;
 use crate::sfpu::reduce::{self, Layout, LayoutKey};
 
@@ -105,34 +106,8 @@ pub fn argmax_partials_from(
         };
         let first = first + 32 * run.start;
         let programs = argmax_programs(Stage::Partial { first, last }, rows, &layout);
-        let gather = [
-            [
-                record::READ_RUN,
-                run.start as u32,
-                len as u32,
-                layout.in_at as u32,
-                0,
-                ct as u32,
-                0,
-                0,
-            ],
-            ra.encode()[0],
-            ra.encode()[1],
-        ];
-        let scatter = [
-            [
-                record::WRITE_RUN,
-                j as u32,
-                1,
-                layout.out_at as u32,
-                0,
-                0,
-                0,
-                0,
-            ],
-            ro.encode()[0],
-            ro.encode()[1],
-        ];
+        let gather = read_run(&ra, run.clone(), ct, layout.in_at);
+        let scatter = write_run(layout.out_at, &ro, j..j + 1);
         jobs.push(vec![
             Step::List {
                 what: "argmax gather",
@@ -169,15 +144,7 @@ pub fn argmax_tall(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
         Step::kernel(programs, layout.init.clone(), None)
     };
     let out = DramTensor::alloc_elem(alloc, a.rows, 1, Elem::I32)?;
-    let run = |what: u32, t: &DramTensor, first: usize, n: usize, at: u64| {
-        let r = t.tensor_ref().encode();
-        let stride = t.grid()[1] as u32;
-        vec![
-            [what, first as u32, n as u32, at as u32, 0, stride, 0, 0],
-            r[0],
-            r[1],
-        ]
-    };
+    let ro = out.tensor_ref().encode();
     let whole = kernel(32);
     let jobs = (0..rt)
         .map(|tr| {
@@ -185,7 +152,13 @@ pub fn argmax_tall(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
             vec![
                 Step::List {
                     what: "argmax gather",
-                    entries: run(record::READ_RUN, a, tr * ct, ct, layout.in_at),
+                    entries: read_run(
+                        &a.tensor_ref(),
+                        tr * ct..(tr + 1) * ct,
+                        a.grid()[1],
+                        layout.in_at,
+                    )
+                    .to_vec(),
                 },
                 if rows == 32 {
                     whole.clone()
@@ -194,7 +167,17 @@ pub fn argmax_tall(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
                 },
                 Step::List {
                     what: "argmax scatter",
-                    entries: run(record::WRITE_RUN, &out, tr, 1, layout.out_at),
+                    entries: vec![
+                        record::WriteRun {
+                            first: tr as u32,
+                            count: 1,
+                            at: layout.out_at as u32,
+                            ct: out.grid()[1] as u32,
+                        }
+                        .encode(),
+                        ro[0],
+                        ro[1],
+                    ],
                 },
             ]
         })
@@ -223,34 +206,8 @@ fn argmax_combine_job(
     let layout = reduce::plan_layout(1, len).map_err(|e| TensorError::Shape(e.to_string()))?;
     let programs = argmax_programs(Stage::Combine { index }, partials.rows, &layout);
     let (rp, ro) = (partials.tensor_ref(), out.tensor_ref());
-    let gather = [
-        [
-            record::READ_RUN,
-            tiles.start as u32,
-            len as u32,
-            layout.in_at as u32,
-            0,
-            pt as u32,
-            0,
-            0,
-        ],
-        rp.encode()[0],
-        rp.encode()[1],
-    ];
-    let scatter = [
-        [
-            record::WRITE_RUN,
-            at as u32,
-            1,
-            layout.out_at as u32,
-            0,
-            0,
-            0,
-            0,
-        ],
-        ro.encode()[0],
-        ro.encode()[1],
-    ];
+    let gather = read_run(&rp, tiles.clone(), pt, layout.in_at);
+    let scatter = write_run(layout.out_at, &ro, at..at + 1);
     Ok(vec![
         Step::List {
             what: "argmax choice gather",

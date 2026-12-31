@@ -4,6 +4,7 @@ mod entry;
 mod loops;
 mod read_plan;
 mod tile_to_tile;
+mod words;
 
 const ALL: u32 = 0xFF;
 

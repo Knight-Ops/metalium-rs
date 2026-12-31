@@ -1,7 +1,7 @@
 //! A unit's stream as the bytes its mover streams from GDDR, in chunks.
 
 use tt_isa::dm;
-use tt_isa::dm::op;
+use tt_isa::dm::words;
 
 use super::sections::SectionAt;
 
@@ -12,7 +12,7 @@ use super::capture::UnitCapture;
 /// runs a chunk at a time (`dm::op::CALL`).
 pub(crate) fn chunked(entries: &[[u32; 8]]) -> Vec<[u32; 8]> {
     let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
-    let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+    let wait = words::Wait::MOVES.encode();
     let mut out = Vec::with_capacity(entries.len() + entries.len() / chunk + 1);
     let mut i = 0;
     while i < entries.len() {
@@ -80,7 +80,7 @@ pub(crate) fn encode_region(
     let place = |k: usize| sections[k].placed(place);
     const E: usize = dm::ENTRY_BYTES as usize;
     let chunk = dm::TRACE_CHUNK_ENTRIES as usize;
-    let wait = [op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+    let wait = words::Wait::MOVES.encode();
     let stream = &uc.stream;
     // The calls in stream order (moving a block, `Capture::move_block`, may reorder them).
     let mut calls: Vec<(usize, usize)> = uc

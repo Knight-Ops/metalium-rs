@@ -1,7 +1,7 @@
 //! Attention for a few query rows a head, one job a head or several: a decode step's.
 
 use tt_isa::dm::record::{GatherFlags, GatherWord};
-use tt_isa::dm::{op, TILE_DATA};
+use tt_isa::dm::{words, TILE_DATA};
 
 use super::kernels::{kernels, JobOf};
 use super::plan::{
@@ -448,15 +448,18 @@ fn gather_sinks(gather: &mut Vec<Entry>, x: Sinks<'_>, rows: &[[usize; 2]], nt: 
         let staged = at.lt + TILE_DATA + r as u64 * 64;
         let tile = x.sink.tile(0, qr / 32);
         gather.push(read_face_row(tile, [0, c / 16], r, staged));
-        gather.push([
-            op::COPY_WORDS,
-            staged as u32 + c as u32 % 16 * 4,
-            (at.sink + face_row(r, 0)) as u32,
-            1,
-            4,
-            4,
-            0,
-            0,
-        ]);
+        gather.push(
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: staged as u32 + c as u32 % 16 * 4,
+                dst: (at.sink + face_row(r, 0)) as u32,
+                count: 1,
+                src_stride: 4,
+                dst_stride: 4,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(),
+        );
     }
 }

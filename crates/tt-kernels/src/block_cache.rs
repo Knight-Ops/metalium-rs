@@ -19,7 +19,7 @@
 
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::dm::record::{ScatterRowsFlags, ScatterRowsWord, SelectRowsFlags, SelectRowsWord};
-use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
 use tt_isa::isa::generated::typed;
 use tt_isa::isa::{Bits, Instruction};
 use tt_isa::sync::{self, Unit};
@@ -70,16 +70,16 @@ pub(crate) fn read_blocks(
     }
     let r = cache.tensor_ref().encode();
     [
-        [
-            record::SELECT_ROWS,
-            idx as u32,
-            count as u32,
-            cache.grid()[0] as u32,
-            h as u32,
-            32,
-            to as u32,
-            word.bits(),
-        ],
+        record::SelectRows {
+            idx_at: idx as u32,
+            count: count as u32,
+            bound: cache.grid()[0] as u32,
+            j0: h as u32,
+            cols: 32,
+            stage_at: to as u32,
+            word,
+        }
+        .encode(),
         r[0],
         r[1],
     ]
@@ -270,16 +270,15 @@ pub fn write_blocks(
     let [idx, tiles, rows] = [idx, tiles, rows].map(|b| plan.addr(b));
     let ports = tt_isa::dram::PORTS as u32;
     let read = |range: tt_isa::dram::DramRange, skip: u64, len: u64, to: u64, port: usize| {
-        [
-            op::READ,
-            range.channel().index() as u32,
-            port as u32 % ports,
-            (range.offset() + skip) as u32,
-            (to + skip) as u32,
-            len as u32,
-            0,
-            0,
-        ]
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: range.channel().index() as u32,
+            port: port as u32 % ports,
+            offset: (range.offset() + skip) as u32,
+            l1: (to + skip) as u32,
+            len: len as u32,
+        }
+        .encode()
     };
     let mut flags = ScatterRowsFlags::empty();
     flags.set(ScatterRowsFlags::BF16, cache.elem == Elem::BF16);
@@ -332,33 +331,42 @@ pub fn write_blocks(
                     let dst =
                         stage + (from - first) as u64 * pitch + (c as u64 * 2 + side as u64) * line;
                     let reps = (end - from) as u32;
-                    let (reps, strides) = match reps {
-                        1 => (0, 0),
-                        n => (n, op::copy_rep_strides(line as u16, pitch as u16)),
+                    let (reps, steps) = match reps {
+                        1 => (0, words::RepSteps::NONE),
+                        n => (
+                            n,
+                            words::RepSteps {
+                                src: line as u16,
+                                dst: pitch as u16,
+                            },
+                        ),
                     };
-                    gather.push([
-                        op::COPY_WORDS,
-                        src as u32,
-                        dst as u32,
-                        line as u32 / 4,
-                        4,
-                        4,
-                        reps,
-                        strides,
-                    ]);
+                    gather.push(
+                        words::L1Copy {
+                            op: words::CopyOp::Words,
+                            src: src as u32,
+                            dst: dst as u32,
+                            count: line as u32 / 4,
+                            src_stride: 4,
+                            dst_stride: 4,
+                            reps,
+                            steps,
+                        }
+                        .encode(),
+                    );
                 }
             }
         }
-        let write = [
-            record::SCATTER_ROWS,
-            at as u32,
-            count as u32,
-            (blocks * block) as u32,
-            h as u32,
-            1,
-            stage as u32,
-            word.bits(),
-        ];
+        let write = record::ScatterRows {
+            idx_at: at as u32,
+            count: count as u32,
+            bound: (blocks * block) as u32,
+            j0: h as u32,
+            cols: 1,
+            stage_at: stage as u32,
+            word,
+        }
+        .encode();
         TransferBatch {
             read: gather,
             write: vec![write, to[0], to[1]],
@@ -445,16 +453,15 @@ pub fn take_blocks(
                     let mut gather: Vec<[u32; 8]> = (w / 16..=(w + a_row - 1) / 16)
                         .map(|f| {
                             let skip = TILE_DATA + f as u64 * 1024;
-                            [
-                                op::READ,
-                                from.channel().index() as u32,
-                                f as u32 % ports,
-                                (from.offset() + skip) as u32,
-                                (idx + skip) as u32,
-                                64,
-                                0,
-                                0,
-                            ]
+                            words::Move {
+                                op: words::MoveOp::Read,
+                                channel: from.channel().index() as u32,
+                                port: f as u32 % ports,
+                                offset: (from.offset() + skip) as u32,
+                                l1: (idx + skip) as u32,
+                                len: 64,
+                            }
+                            .encode()
                         })
                         .collect();
                     let first = idx + (w / 16 * 1024 + w % 16 * 4) as u64;
@@ -468,16 +475,16 @@ pub fn take_blocks(
                     let scatter = (0..dt)
                         .map(|c| {
                             let to = out.tile(h * rows + i, c);
-                            [
-                                op::WRITE,
-                                to.channel().index() as u32,
-                                c as u32 % ports,
-                                (to.offset() + TILE_DATA) as u32,
-                                (tiles + (half * dt as u64 + c as u64) * slot + TILE_DATA) as u32,
-                                slot_values as u32,
-                                0,
-                                0,
-                            ]
+                            words::Move {
+                                op: words::MoveOp::Write,
+                                channel: to.channel().index() as u32,
+                                port: c as u32 % ports,
+                                offset: (to.offset() + TILE_DATA) as u32,
+                                l1: (tiles + (half * dt as u64 + c as u64) * slot + TILE_DATA)
+                                    as u32,
+                                len: slot_values as u32,
+                            }
+                            .encode()
                         })
                         .collect();
                     [

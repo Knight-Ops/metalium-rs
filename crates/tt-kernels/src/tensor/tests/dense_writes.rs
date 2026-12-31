@@ -20,7 +20,7 @@ use crate::tensor::{DramTensor, Elem};
 #[test]
 fn dense_rows_writes_put_each_row_in_its_slot() {
     use std::collections::HashMap;
-    use tt_isa::dm::op;
+    use tt_isa::dm::words;
     use tt_isa::format::TileFormat;
     // A scatter's `(at, stride, page, j0, cols)`.
     type Run = (u64, u64, usize, usize, usize);
@@ -63,18 +63,18 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
                         continue;
                     };
                     for (i, e) in entries.iter().enumerate() {
-                        if e[0] == record::SCATTER {
+                        if let Some(s) = record::Scatter::of(e) {
                             let first = record::TensorRef::decode([entries[i + 1], entries[i + 2]])
                                 .unwrap()
                                 .first as usize;
-                            assert_eq!([e[3], e[4]], [0, 1], "{what}: one tile row a run");
+                            assert_eq!([s.i0, s.rows], [0, 1], "{what}: one tile row a run");
                             let page = first / nt;
                             mine.push((
-                                u64::from(e[1]),
-                                u64::from(e[2]),
+                                u64::from(s.out_at),
+                                u64::from(s.stride),
                                 page,
-                                e[5] as usize,
-                                e[6] as usize,
+                                s.j0 as usize,
+                                s.cols as usize,
                             ));
                         }
                     }
@@ -157,15 +157,26 @@ fn dense_rows_writes_put_each_row_in_its_slot() {
                             };
                             assert_eq!(writes, want, "{what}: job {j}'s writes");
                             for e in entries {
-                                assert_eq!(e[0], op::WRITE, "{what}: job {j}: plain writes");
-                                assert_eq!(e[3] % 64, e[4] % 64, "{what}: ends congruent mod 64");
-                                assert!(e[5] <= 4096 && e[5] % 64 == 0, "{what}: {e:?}");
-                                for w in 0..u64::from(e[5]) / 4 {
+                                let m = words::Move::of(e).unwrap();
+                                let words::Move {
+                                    offset,
+                                    l1: from,
+                                    len,
+                                    ..
+                                } = m;
+                                assert_eq!(
+                                    m.op,
+                                    words::MoveOp::Write,
+                                    "{what}: job {j}: plain writes"
+                                );
+                                assert_eq!(offset % 64, from % 64, "{what}: ends congruent mod 64");
+                                assert!(len <= 4096 && len % 64 == 0, "{what}: {e:?}");
+                                for w in 0..u64::from(len) / 4 {
                                     let v =
-                                        *l1.get(&(u64::from(e[4]) + 4 * w)).unwrap_or_else(|| {
+                                        *l1.get(&(u64::from(from) + 4 * w)).unwrap_or_else(|| {
                                             panic!("{what}: job {j} writes L1 not packed")
                                         });
-                                    let at = (e[1] as u8, u64::from(e[3]) + 4 * w);
+                                    let at = (m.channel as u8, u64::from(offset) + 4 * w);
                                     assert!(
                                         gddr.insert(at, v).is_none(),
                                         "{what}: {at:?} written twice"

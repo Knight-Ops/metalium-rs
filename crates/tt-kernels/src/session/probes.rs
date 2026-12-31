@@ -375,16 +375,17 @@ impl<T: Transport> Session<T> {
                 ((k * 61 * PROBE_BACKGROUND_WINDOW) % total, b.tiles_per_unit);
             while left > 0 {
                 let count = PROBE_BACKGROUND_WINDOW.min(left).min(total - first);
-                stream.push([
-                    record::READ_RUN,
-                    first as u32,
-                    count as u32,
-                    at,
-                    0,
-                    ct as u32,
-                    0,
-                    0,
-                ]);
+                stream.push(
+                    record::ReadRun {
+                        first: first as u32,
+                        count: count as u32,
+                        at,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: ct as u32,
+                        rt: 0,
+                    }
+                    .encode(),
+                );
                 stream.extend(x.encode());
                 left -= count;
                 first = (first + count) % total;

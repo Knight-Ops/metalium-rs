@@ -27,18 +27,13 @@ pub const READ: u32 = 1;
 /// `reps` 0 copies once (then `rep_strides` is 0); 2 to [`COPY_REPS_MAX`] repeats the
 /// `count` copies that many times, the `r`th from `src + r * src_rep` to
 /// `dst + r * dst_rep`, `rep_strides` holding the two unsigned 16-bit byte steps
-/// ([`copy_rep_strides`]). 1 is refused: one form a copy.
+/// ([`super::words::RepSteps`]). 1 is refused: one form a copy.
 pub const COPY_WORDS: u32 = 0x45;
 /// Copy aligned 16-bit datums in the data arena, with byte strides.
 /// Same descriptor as COPY_WORDS. Used for bit-preserving BF16 views.
 pub const COPY_HALFWORDS: u32 = 0x46;
 /// The most repetitions one [`COPY_WORDS`] or [`COPY_HALFWORDS`] runs.
 pub const COPY_REPS_MAX: u32 = 1024;
-
-/// A copy's word 7: the source's and the destination's byte steps between repetitions.
-pub const fn copy_rep_strides(src_rep: u16, dst_rep: u16) -> u32 {
-    src_rep as u32 | (dst_rep as u32) << 16
-}
 /// BF16 tile padding fill, same descriptor/region convention as FILL.
 pub const FILL_HALFWORDS: u32 = 0x47;
 /// Validate a packed tile of canonical device status flags before NC
@@ -54,7 +49,7 @@ pub const CHECK_FLAGS: u32 = 0x48;
 pub const COMPACT: u32 = 0x51;
 /// B selects one datum per row using resident I32 indices. All three slots
 /// are in L1: `[INDEX_PICK, indices, source, output, bound, first, rows,
-/// flags]`, `flags` built by [`super::index_pick_flags`]: the datum's bytes (2 or 4),
+/// flags]`, `flags` built by [`super::words::PickShape`]: the datum's bytes (2 or 4),
 /// the index columns `n` (column `c` of the indices picks into column `c` of
 /// the output; 0 is 1) and the source's tiles `t` (0 is 1), consecutive slots
 /// of the datum's tile holding columns `first..first + 32 t`. Indices outside
@@ -86,7 +81,7 @@ pub const WRITE: u32 = 2;
 pub const WRITE_L1: u32 = 0x24;
 /// L1 -> the L1 of every tile of a rectangle: `[WRITE_L1_MCAST, corners, 0, to, from, len, 0,
 /// 0]`, [`WRITE_L1`] to each of the tiles `x0..=x1` by `y0..=y1`, `corners` `x0 | y0 << 8 |
-/// x1 << 16 | y1 << 24` ([`super::mcast_corners`]). One response-marked, path-reserved
+/// x1 << 16 | y1 << 24` ([`super::words::Corners`]). One response-marked, path-reserved
 /// multicast (`crate::noc::multicast::registers_to`) through NoC #1, which NC's writes must go
 /// out on ([`super::WRITE_NOC`]; NoC #0 is [`super::error::DIRECTION`]): RISCV NC counts the
 /// rectangle's acknowledgements on that NIU's write-ack counter before it runs the next
@@ -223,7 +218,7 @@ pub const READ_BROADCAST_COL: u32 = 8;
 /// (`TRACE_WINDOW`) counts as an arrival counts one, so every unit's count is the op's index.
 /// Zero for an arrival, at most `0xffff`.
 ///
-/// Word 6 ([`super::BARRIER_RELEASE_MODE`]), 0 or 1: 1 waits for the coordinator's release,
+/// Word 6 ([`super::words::Barrier::release`]), 0 or 1: 1 waits for the coordinator's release,
 /// not by polling its counter. The coordinator (the mover whose tile is `(x, y)`) waits on
 /// its own counter, then writes `target` into [`super::BARRIER_RELEASE`] of every tile of the
 /// rectangles at [`super::BARRIER_RECTS`] by NoC multicast; every other mover waits on its own

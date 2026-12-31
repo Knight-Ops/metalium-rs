@@ -15,5 +15,9 @@ profile = []
 [dependencies]
 bitflags = { workspace = true }
 
+# For its tests alone: the firmware does not build it.
+[dev-dependencies]
+proptest = { workspace = true }
+
 [lints]
 workspace = true

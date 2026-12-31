@@ -2,6 +2,7 @@
 
 use tt_isa::dm;
 use tt_isa::dm::op;
+use tt_isa::dm::words;
 
 use super::capture::UnitCapture;
 use super::encode::{chunked, chunked_len};
@@ -37,6 +38,12 @@ impl Fold {
 fn may_repeat(entries: &[[u32; 8]], item: Item) -> bool {
     let w0 = entries[item.0][0];
     dm::Mover::B.permits(w0) && !dm::loop_forbidden_in_body(w0)
+}
+
+/// The generation a kernel's entry posts or its wait waits for.
+fn generation(e: &[u32; 8]) -> Option<u32> {
+    let kernel = words::Kernel::of(e).map(|k| k.generation);
+    kernel.or_else(|| words::KernelWait::of(e).map(|w| w.generation))
 }
 
 /// The best loop that begins at the first of `items`, if one saves enough.
@@ -81,9 +88,9 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
         let mut gen_ok = true;
         let mut rel_ei = 0usize;
         for &(_, span) in &items[..k] {
-            let w0 = iter0[rel_ei][0];
-            if is_gen_op(w0) {
-                let dg = iter1[rel_ei][1].wrapping_sub(iter0[rel_ei][1]);
+            if let (Some(from), Some(to)) = (generation(&iter0[rel_ei]), generation(&iter1[rel_ei]))
+            {
+                let dg = to.wrapping_sub(from);
                 if dg == 0 {
                     gen_ok = false;
                     break;
@@ -220,12 +227,13 @@ fn compress_loops_with(
 
         if let Some(best) = best_fold(entries, &items[idx..]) {
             let block_start = out.len();
-            out.push(dm::loop_header(
-                best.reps as u32,
-                best.body_len as u32,
-                best.deltas.len().div_ceil(dm::LOOP_DELTAS_PER_ENTRY) as u32,
-                best.gen_step,
-            ));
+            let header = words::Loop {
+                reps: best.reps as u32,
+                body: best.body_len as u32,
+                deltas: best.deltas.len().div_ceil(dm::LOOP_DELTAS_PER_ENTRY) as u32,
+                gen_step: best.gen_step,
+            };
+            out.push(header.encode());
             for chunk in best.deltas.chunks(dm::LOOP_DELTAS_PER_ENTRY) {
                 let mut e = [0u32; 8];
                 for (p, &(pos_word, step)) in chunk.iter().enumerate() {
@@ -275,7 +283,7 @@ pub(crate) fn compress_unit_capture(uc: &mut UnitCapture) {
                 let new_len = rechunked.len() as u32;
                 uc.pending_sections[sec_idx] = rechunked;
                 uc.sections[sec_idx] = new_len;
-                uc.stream[uc.pair_calls[p]][3] = new_len;
+                words::PairCall::edit(&mut uc.stream[uc.pair_calls[p]], |c| c.read_count = new_len);
                 shrank_section = true;
             }
         }

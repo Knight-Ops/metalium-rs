@@ -1,6 +1,6 @@
 //! Rows moved between tiles and dense slots.
 
-use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
 
 use super::error::{Result, TensorError};
 use super::work::{runs, staging, Job, Step, TransferBatch};
@@ -104,7 +104,6 @@ pub fn rows_to_dense_jobs(t: &DramTensor, dense: &DramTensor, units: usize) -> R
 /// The steps that pack tiles `tiles` of `t` (at most [`DENSE_GROUP`]) into `dense`: one
 /// transfer, two reads and one write a tile ([`rows_to_dense_jobs`]).
 fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Result<Vec<Step>> {
-    use tt_isa::dm::op;
     let (r, _) = dense_check(t, dense, "a dense form")?;
     let first = DENSE_FIRST_ROW.load(std::sync::atomic::Ordering::Relaxed);
     if first + r > 16 {
@@ -122,29 +121,31 @@ fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Resu
         let src = t.tile(0, kk);
         let at = stage + (q * 2 * piece) as u64;
         for h in 0..2u64 {
-            read.push([
-                op::READ,
-                src.channel().index() as u32,
-                (kk % tt_isa::dram::PORTS as usize) as u32,
-                (src.offset() + TILE_DATA + h * 1024 + first as u64 * 64) as u32,
-                (at + h * piece as u64) as u32,
-                piece as u32,
-                0,
-                0,
-            ]);
+            read.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: src.channel().index() as u32,
+                    port: (kk % tt_isa::dram::PORTS as usize) as u32,
+                    offset: (src.offset() + TILE_DATA + h * 1024 + first as u64 * 64) as u32,
+                    l1: (at + h * piece as u64) as u32,
+                    len: piece as u32,
+                }
+                .encode(),
+            );
         }
         let (s, off) = dense_at(kk, 0, r);
         let dst = dense.tile(0, s);
-        write.push([
-            op::WRITE,
-            dst.channel().index() as u32,
-            0,
-            (dst.offset() + off) as u32,
-            at as u32,
-            (2 * piece) as u32,
-            0,
-            0,
-        ]);
+        write.push(
+            words::Move {
+                op: words::MoveOp::Write,
+                channel: dst.channel().index() as u32,
+                port: 0,
+                offset: (dst.offset() + off) as u32,
+                l1: at as u32,
+                len: (2 * piece) as u32,
+            }
+            .encode(),
+        );
     }
     Ok(vec![Step::Transfer {
         what: "dense rows",
@@ -167,7 +168,7 @@ pub fn probe_dense_misdeal(on: bool) {
 /// entries and records as the movers expand them, its transfers' writes) write the tile's first
 /// datum. `None` where a tile is written by no job or by two.
 pub fn tile_writers(jobs: &[Job], t: &DramTensor) -> Option<Vec<usize>> {
-    use tt_isa::dm::op;
+    use tt_isa::dm::words;
     let nt = t.grid()[1];
     let at: Vec<(u32, u64)> = (0..nt)
         .map(|kk| {
@@ -179,8 +180,9 @@ pub fn tile_writers(jobs: &[Job], t: &DramTensor) -> Option<Vec<usize>> {
     for (j, job) in jobs.iter().enumerate() {
         let mut writes: Vec<(u32, u64, u64)> = Vec::new();
         let mut note = |w: [u32; 8]| {
-            if w[0] == op::WRITE {
-                writes.push((w[1], u64::from(w[3]), u64::from(w[3]) + u64::from(w[5])));
+            if let Some(m) = words::Move::of(&w).filter(|m| m.op.writes()) {
+                let at = u64::from(m.offset);
+                writes.push((m.channel, at, at + u64::from(m.len)));
             }
         };
         for step in job {
@@ -258,7 +260,6 @@ pub fn rows_from_dense_jobs(
     into: &DramTensor,
     units: usize,
 ) -> Result<Vec<Job>> {
-    use tt_isa::dm::op;
     let (r, nt) = dense_check(into, dense, "rows from a dense form")?;
     let skew = DENSE_SKEW.load(std::sync::atomic::Ordering::Relaxed);
     let piece = 64 * r;
@@ -274,28 +275,30 @@ pub fn rows_from_dense_jobs(
                 let at = stage + skew + (q * 2 * piece) as u64;
                 let (s, off) = dense_at(kk, 0, r);
                 let src = dense.tile(0, s);
-                read.push([
-                    op::READ,
-                    src.channel().index() as u32,
-                    (kk % tt_isa::dram::PORTS as usize) as u32,
-                    (src.offset() + off + skew) as u32,
-                    at as u32,
-                    (2 * piece) as u32,
-                    0,
-                    0,
-                ]);
+                read.push(
+                    words::Move {
+                        op: words::MoveOp::Read,
+                        channel: src.channel().index() as u32,
+                        port: (kk % tt_isa::dram::PORTS as usize) as u32,
+                        offset: (src.offset() + off + skew) as u32,
+                        l1: at as u32,
+                        len: (2 * piece) as u32,
+                    }
+                    .encode(),
+                );
                 let dst = into.tile(0, kk);
                 for h in 0..2u64 {
-                    write.push([
-                        op::WRITE,
-                        dst.channel().index() as u32,
-                        0,
-                        (dst.offset() + TILE_DATA + h * 1024) as u32,
-                        (at + h * piece as u64) as u32,
-                        piece as u32,
-                        0,
-                        0,
-                    ]);
+                    write.push(
+                        words::Move {
+                            op: words::MoveOp::Write,
+                            channel: dst.channel().index() as u32,
+                            port: 0,
+                            offset: (dst.offset() + TILE_DATA + h * 1024) as u32,
+                            l1: (at + h * piece as u64) as u32,
+                            len: piece as u32,
+                        }
+                        .encode(),
+                    );
                 }
             }
             vec![Step::Transfer {

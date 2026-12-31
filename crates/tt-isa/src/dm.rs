@@ -17,6 +17,9 @@
 //! [`DONE`]. On a refused descriptor it writes the reason to [`ERROR`] and
 //! `SEQ` to `DONE` without moving anything, so the host never waits forever.
 
+// First: its macros are used in `record`.
+pub mod words;
+
 mod descriptor;
 mod entry;
 pub mod error;
@@ -58,11 +61,11 @@ pub mod b_totals;
 mod tests;
 
 pub use descriptor::Descriptor;
-pub use entry::{index_pick_flags, Entry, IndexPick, Transform};
+pub use entry::{Entry, IndexPick, Transform};
 pub use error::MoverError;
 pub use loops::{
-    entry_span, loop_delta_pos, loop_delta_unpack, loop_forbidden_in_body, loop_header, loop_span,
-    LoopBlock, LOOP_DELTAS_PER_ENTRY, LOOP_DELTA_ENTRIES_MAX,
+    entry_span, loop_delta_pos, loop_delta_unpack, loop_forbidden_in_body, loop_span, LoopBlock,
+    LOOP_DELTAS_PER_ENTRY, LOOP_DELTA_ENTRIES_MAX,
 };
 pub use mailbox::*;
 pub use read_plan::{ReadPlan, ReadTable};
@@ -109,10 +112,6 @@ pub const MCAST_RUN_ACKS: u32 = 1;
 /// `crate::noc::niu::MAX_REQUEST_BYTES` (a multicast product's strip, up to 16 of them).
 pub const MCAST_LEN_MAX: u32 = 16 * crate::noc::niu::MAX_REQUEST_BYTES;
 
-/// [`op::WRITE_L1_MCAST`]'s word 1 for the rectangle `start..=end`.
-pub const fn mcast_corners(start: (u8, u8), end: (u8, u8)) -> u32 {
-    u32::from_le_bytes([start.0, start.1, end.0, end.1])
-}
 /// [`op::WAIT`]'s word 1 for a wait that also drains the prefetch reads ([`TXN_PREFETCH`]).
 pub const WAIT_PREFETCH: u32 = 1;
 

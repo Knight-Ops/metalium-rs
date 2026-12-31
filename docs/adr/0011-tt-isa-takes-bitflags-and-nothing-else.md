@@ -24,6 +24,9 @@ flags beside other fields is a type too, and the one place that packs and unpack
 
 **`tt-firmware` depends on `tt-isa` alone,** and `tt-isa` on nothing else. `cargo xtask check-quality` holds both.
 
+**Dev-dependencies count too, with one exception:** `tt-isa`'s tests may use `proptest`, under `[dev-dependencies]` only.
+The firmware never builds it, so none of what follows applies to it. Any other needs an entry in `FEW_DEPENDENCIES`' `dev`.
+
 ## What another dependency of `tt-isa` must show
 - It builds without `std` and without `alloc`.
 - It has no mandatory dependencies of its own.

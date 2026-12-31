@@ -56,7 +56,7 @@ mod sections;
 mod tests;
 
 pub(crate) use capture::{
-    is_program_copy, placed_by_index, CallIndex, Capture, UnitCapture, PROGRAM_STORE,
+    placed_by_index, program_copy, CallIndex, Capture, UnitCapture, PROGRAM_STORE,
 };
 #[cfg(test)]
 pub(crate) use compress::compress_loops;

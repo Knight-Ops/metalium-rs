@@ -1,5 +1,6 @@
 //! [`op::LOOP`]: a block of entries run several times over, its header, its deltas and its expansion.
 
+use super::words::Loop;
 use super::*;
 
 /// Most delta entries a [`op::LOOP`] header may carry (4 `(pos, step)` pairs per entry).
@@ -17,23 +18,16 @@ pub const fn loop_delta_unpack(pos: u32) -> (usize, usize) {
     ((pos >> 3) as usize, (pos & 7) as usize)
 }
 
-/// Build an [`op::LOOP`] header word array.
-pub const fn loop_header(count: u32, body_len: u32, delta_entries: u32, gen_step: u32) -> [u32; 8] {
-    [op::LOOP, count, body_len, delta_entries, gen_step, 0, 0, 0]
-}
-
 /// Total entries consumed by an [`op::LOOP`] block (`1 + delta_entries + body_len`), or `None`
 /// if its header is malformed or exceeds [`TRACE_CHUNK_ENTRIES`].
 pub const fn loop_span(header: [u32; 8]) -> Option<usize> {
-    if header[0] != op::LOOP {
+    let Some(Loop { body, deltas, .. }) = Loop::of(&header) else {
+        return None;
+    };
+    if body == 0 || deltas > LOOP_DELTA_ENTRIES_MAX {
         return None;
     }
-    let body_len = header[2];
-    let delta_entries = header[3];
-    if body_len == 0 || delta_entries > LOOP_DELTA_ENTRIES_MAX {
-        return None;
-    }
-    let total = body_len.saturating_add(1 + delta_entries);
+    let total = body.saturating_add(1 + deltas);
     if total > TRACE_CHUNK_ENTRIES {
         return None;
     }
@@ -84,17 +78,22 @@ impl<'a> LoopBlock<'a> {
     /// does not run.
     pub fn decode(entries: &'a [[u32; 8]]) -> Result<Self, MoverError> {
         let header = *entries.first().ok_or(MoverError::LENGTH)?;
-        if header[0] != op::LOOP || header[5..].iter().any(|&v| v != 0) {
+        let Some(Loop {
+            reps,
+            body: _,
+            deltas,
+            gen_step,
+        }) = Loop::of(&header).filter(|_| header[5..].iter().all(|&v| v == 0))
+        else {
             return Err(MoverError::OP);
-        }
-        let [_, reps, _, delta_entries, gen_step, ..] = header;
+        };
         if !(2..=record::MAX_EXTENT).contains(&reps) {
             return Err(MoverError::RANGE);
         }
         let block = loop_span(header)
             .and_then(|span| entries.get(1..span))
             .ok_or(MoverError::LENGTH)?;
-        let (deltas, body) = block.split_at(delta_entries as usize);
+        let (deltas, body) = block.split_at(deltas as usize);
         for (pos, _) in steps(deltas) {
             let (entry_idx, word_idx) = loop_delta_unpack(pos);
             if word_idx == 0 || entry_idx >= body.len() {

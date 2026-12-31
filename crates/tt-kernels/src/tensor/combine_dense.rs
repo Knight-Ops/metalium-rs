@@ -3,7 +3,7 @@
 use std::collections::btree_map::{self, BTreeMap};
 use std::ops::Range;
 
-use tt_isa::dm::{face_index, op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, record, words, TILE_DATA, TILE_SLOT};
 use tt_isa::dram::DramRange;
 
 use super::error::{Result, TensorError};
@@ -436,16 +436,18 @@ pub(crate) fn combine_dense_jobs(
             for j in 0..k {
                 // Row `j` of the slot, read as row 0 of one moved by its place in the face layout.
                 let row = face_row(j, 0) - TILE_DATA;
-                gather.push([
-                    record::SELECT_ROWS,
-                    (half.by_pick + row) as u32,
-                    count as u32,
-                    rows as u32,
-                    (j0 / 32) as u32,
-                    w as u32,
-                    (half.rows + j as u64 * block) as u32,
-                    record::SelectRowsWord::dense(j0 as u32 % 32).bits(),
-                ]);
+                gather.push(
+                    record::SelectRows {
+                        idx_at: (half.by_pick + row) as u32,
+                        count: count as u32,
+                        bound: rows as u32,
+                        j0: (j0 / 32) as u32,
+                        cols: w as u32,
+                        stage_at: (half.rows + j as u64 * block) as u32,
+                        word: record::SelectRowsWord::dense(j0 as u32 % 32),
+                    }
+                    .encode(),
+                );
                 gather.extend(dense_ref);
             }
             if let Some(zero) = zero.filter(|_| count < 32) {
@@ -490,7 +492,19 @@ fn picks_by_row(picks: &DramTensor, ti: usize, half: &CombineHalf) -> Vec<Entry>
         for h in 0..2 {
             let from = half.idx + TILE_DATA + 4 * face_index(16 * h, j) as u64;
             let to = half.by_pick + face_row(j, h);
-            entries.push([op::COPY_WORDS, from as u32, to as u32, 16, 64, 4, 0, 0]);
+            entries.push(
+                words::L1Copy {
+                    op: words::CopyOp::Words,
+                    src: from as u32,
+                    dst: to as u32,
+                    count: 16,
+                    src_stride: 64,
+                    dst_stride: 4,
+                    reps: 0,
+                    steps: words::RepSteps::NONE,
+                }
+                .encode(),
+            );
         }
     }
     entries

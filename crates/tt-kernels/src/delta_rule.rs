@@ -32,7 +32,7 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{fill, op, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, words, TILE_DATA, TILE_SLOT};
 use tt_isa::tile::L1Format;
 
 use crate::job::{
@@ -237,16 +237,15 @@ fn token_gather(
         let rr = r % 32;
         for kk in 0..n {
             let src = t.tile(r / 32, c / 32 + kk);
-            gather.push([
-                op::FILL,
-                0,
-                fill::param(1, 32),
-                slot(dst, kk) as u32,
-                0,
-                0,
-                0,
-                0,
-            ]);
+            gather.push(
+                words::Fill {
+                    op: words::FillOp::Words,
+                    value: 0,
+                    valid: fill::param(1, 32),
+                    dst: slot(dst, kk) as u32,
+                }
+                .encode(),
+            );
             for half in 0..2 {
                 let to = slot(dst, kk) + face_row(0, half);
                 gather.push(read_face_row(src, [rr, half], 2 * kk + half, to));
@@ -262,20 +261,29 @@ fn token_gather(
         let src = t.tile(r / 32, c / 32);
         let (rr, cc) = (r % 32, c % 32);
         gather.extend([
-            [op::FILL, 0, fill::param(32, 1), dst as u32, 0, 0, 0, 0],
+            words::Fill {
+                op: words::FillOp::Words,
+                value: 0,
+                valid: fill::param(32, 1),
+                dst: dst as u32,
+            }
+            .encode(),
             read_face_row(src, [rr, cc / 16], 0, stage + TILE_DATA),
         ]);
         for face in [0u64, 2] {
-            gather.push([
-                op::COPY_WORDS,
-                (stage + TILE_DATA + (cc % 16) as u64 * 4) as u32,
-                (dst + TILE_DATA + face * 1024) as u32,
-                16,
-                0,
-                64,
-                0,
-                0,
-            ]);
+            gather.push(
+                words::L1Copy {
+                    op: words::CopyOp::Words,
+                    src: (stage + TILE_DATA + (cc % 16) as u64 * 4) as u32,
+                    dst: (dst + TILE_DATA + face * 1024) as u32,
+                    count: 16,
+                    src_stride: 0,
+                    dst_stride: 64,
+                    reps: 0,
+                    steps: words::RepSteps::NONE,
+                }
+                .encode(),
+            );
         }
     };
     column_of(decay, x.decay, slot(at.p, 0), at.dcol);
@@ -283,27 +291,29 @@ fn token_gather(
     // `k` as a column: tile `kk`'s row 0 (face 0 and face 1's first rows) down column 0 (faces 0
     // and 2), the other columns zero.
     for kk in 0..kt {
-        gather.push([
-            op::FILL,
-            0,
-            fill::param(32, 1),
-            slot(at.kcol, kk) as u32,
-            0,
-            0,
-            0,
-            0,
-        ]);
+        gather.push(
+            words::Fill {
+                op: words::FillOp::Words,
+                value: 0,
+                valid: fill::param(32, 1),
+                dst: slot(at.kcol, kk) as u32,
+            }
+            .encode(),
+        );
         for (from, to) in [(0u64, 0u64), (1, 2)] {
-            gather.push([
-                op::COPY_WORDS,
-                (slot(at.k, kk) + TILE_DATA + from * 1024) as u32,
-                (slot(at.kcol, kk) + TILE_DATA + to * 1024) as u32,
-                16,
-                4,
-                64,
-                0,
-                0,
-            ]);
+            gather.push(
+                words::L1Copy {
+                    op: words::CopyOp::Words,
+                    src: (slot(at.k, kk) + TILE_DATA + from * 1024) as u32,
+                    dst: (slot(at.kcol, kk) + TILE_DATA + to * 1024) as u32,
+                    count: 16,
+                    src_stride: 4,
+                    dst_stride: 64,
+                    reps: 0,
+                    steps: words::RepSteps::NONE,
+                }
+                .encode(),
+            );
         }
     }
     gather

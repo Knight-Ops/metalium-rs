@@ -9,11 +9,12 @@ use crate::{
     memo::KeptPrograms,
     tensor::{Job, Placement, Result, Step, TensorError},
 };
+use tt_isa::dm::words;
 use tt_isa::{
     backend::{self, Before, ConfigWords, Gpr},
     cfg::generated::thcon,
     constant,
-    dm::{op, TILE_DATA},
+    dm::TILE_DATA,
     isa::{generated::typed, Instruction},
     scalar::{self, OffsetHalf, OffsetIncrement, TransferWidth},
     sync::{self, Semaphore},
@@ -217,16 +218,19 @@ impl Local {
     }
 }
 fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
-    [
-        if read { op::READ } else { op::WRITE },
-        range.channel().index() as u32,
-        0,
-        (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
-        (l1 + if read { 0 } else { TILE_DATA }) as u32,
-        bytes,
-        0,
-        0,
-    ]
+    words::Move {
+        op: if read {
+            words::MoveOp::Read
+        } else {
+            words::MoveOp::Write
+        },
+        channel: range.channel().index() as u32,
+        port: 0,
+        offset: (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
+        l1: (l1 + if read { 0 } else { TILE_DATA }) as u32,
+        len: bytes,
+    }
+    .encode()
 }
 /// What a tile's kernel does, and what decides its programs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

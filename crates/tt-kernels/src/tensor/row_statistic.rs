@@ -1,12 +1,11 @@
 //! A statistic of each row (RMS and its kin), whole or from parts.
 
-use tt_isa::dm::record;
-
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
+use crate::job::{read_run, write_run};
 use crate::memo::{KeptPrograms, Scalar};
 use crate::sandwich;
 use crate::sfpu::norm::{Statistic, StatisticKey};
@@ -46,34 +45,8 @@ pub fn sfpu_row_statistic(alloc: &mut DramAlloc, a: &DramTensor, stat: Statistic
             // As a reduction over columns gathers and scatters a run of one output. Whole
             // tiles even for a decode row: reading only its rows (`1024 + 64 r` bytes a tile)
             // measured slower, 21.0 us a 2048-wide row against 19.2 (`docs/learnings/performance-log.md`).
-            let gather = [
-                [
-                    record::READ_RUN,
-                    (k * per) as u32,
-                    per as u32,
-                    layout.in_at as u32,
-                    0,
-                    per as u32,
-                    0,
-                    0,
-                ],
-                ra.encode()[0],
-                ra.encode()[1],
-            ];
-            let scatter = [
-                [
-                    record::WRITE_RUN,
-                    k as u32,
-                    1,
-                    layout.out_at as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                ro.encode()[0],
-                ro.encode()[1],
-            ];
+            let gather = read_run(&ra, k * per..k * per + per, per, layout.in_at);
+            let scatter = write_run(layout.out_at, &ro, k..k + 1);
             let programs = match &whole {
                 Some(w) if k + 1 < rt => w,
                 _ => &last,
@@ -156,7 +129,7 @@ pub(crate) fn statistic_jobs(
 ) -> Result<Vec<Vec<Step>>> {
     use crate::sfpu::reduce;
     let [rt, per] = a.grid();
-    let (ra, ro) = (a.tensor_ref().encode(), out.tensor_ref().encode());
+    let (ra, ro) = (a.tensor_ref(), out.tensor_ref());
     // A program a run length and rows held: four at most.
     let mut made: std::collections::BTreeMap<(usize, usize), (Programs, Layout)> =
         Default::default();
@@ -174,31 +147,16 @@ pub(crate) fn statistic_jobs(
             e.insert((programs, layout));
         }
         let (programs, layout) = &made[&(tiles, rows)];
-        let run = |op: u32, first: usize, tiles: usize, at: u64, ct: usize| {
-            [
-                op,
-                first as u32,
-                tiles as u32,
-                at as u32,
-                0,
-                ct as u32,
-                0,
-                0,
-            ]
-        };
+
         jobs.push(vec![
             Step::List {
                 what: "rms part gather",
-                entries: vec![
-                    run(record::READ_RUN, first, tiles, layout.in_at, per),
-                    ra[0],
-                    ra[1],
-                ],
+                entries: read_run(&ra, first..first + tiles, per, layout.in_at).to_vec(),
             },
             Step::kernel(programs.clone(), layout.init.clone(), None),
             Step::List {
                 what: "rms part scatter",
-                entries: vec![run(record::WRITE_RUN, k, 1, layout.out_at, 0), ro[0], ro[1]],
+                entries: write_run(layout.out_at, &ro, k..k + 1).to_vec(),
             },
         ]);
     }
@@ -319,25 +277,8 @@ pub fn sfpu_rms_packed(
     let programs = packed_statistic_programs(cols, eps, &layout);
     let out = DramTensor::alloc_elem(alloc, 1, 1, Elem::F32)?;
     let (rp, ro) = (packed.tensor_ref(), out.tensor_ref());
-    let gather = [
-        [
-            record::READ_RUN,
-            0,
-            pt as u32,
-            layout.in_at as u32,
-            0,
-            1,
-            0,
-            0,
-        ],
-        rp.encode()[0],
-        rp.encode()[1],
-    ];
-    let scatter = [
-        [record::WRITE_RUN, 0, 1, layout.out_at as u32, 0, 0, 0, 0],
-        ro.encode()[0],
-        ro.encode()[1],
-    ];
+    let gather = read_run(&rp, 0..pt, 1, layout.in_at);
+    let scatter = write_run(layout.out_at, &ro, 0..1);
     let jobs = vec![vec![
         Step::List {
             what: "rms gather",

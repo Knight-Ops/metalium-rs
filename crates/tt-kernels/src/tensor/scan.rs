@@ -1,12 +1,13 @@
 //! Inclusive scans down a matrix's rows.
 
-use tt_isa::dm::record;
+use tt_isa::dm::words;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{Step, Work};
 use super::DramTensor;
 use crate::code::Programs;
+use crate::job::{read_run, write_run};
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel;
 use crate::sfpu::scan::ScanOp;
@@ -41,11 +42,7 @@ pub fn sfpu_scan(alloc: &mut DramAlloc, a: &DramTensor, op: ScanOp) -> Result<Wo
     let next = scan_programs(op, false, &next_layout);
     let out = DramTensor::alloc_elem(alloc, a.rows, a.cols, op.elem())?;
     let read = |tensor: &DramTensor, tile: usize, at: u64| {
-        vec![
-            [record::READ_RUN, tile as u32, 1, at as u32, 0, 0, 0, 0],
-            tensor.tensor_ref().encode()[0],
-            tensor.tensor_ref().encode()[1],
-        ]
+        read_run(&tensor.tensor_ref(), tile..tile + 1, 0, at).to_vec()
     };
     let mut jobs = Vec::new();
     for c in 0..ct {
@@ -55,7 +52,7 @@ pub fn sfpu_scan(alloc: &mut DramAlloc, a: &DramTensor, op: ScanOp) -> Result<Wo
             let layout = if r == 0 { &first_layout } else { &next_layout };
             let mut gather = read(a, tile, layout.a_at);
             if r > 0 {
-                gather.insert(0, [tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                gather.insert(0, words::Wait::MOVES.encode());
                 gather.extend(read(&out, tile - ct, layout.b_at.expect("continuation B")));
             }
             steps.push(Step::List {
@@ -66,20 +63,7 @@ pub fn sfpu_scan(alloc: &mut DramAlloc, a: &DramTensor, op: ScanOp) -> Result<Wo
             steps.push(Step::kernel(programs.clone(), layout.init.clone(), None));
             steps.push(Step::List {
                 what: "scan scatter",
-                entries: vec![
-                    [
-                        record::WRITE_RUN,
-                        tile as u32,
-                        1,
-                        layout.out_at as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                    out.tensor_ref().encode()[0],
-                    out.tensor_ref().encode()[1],
-                ],
+                entries: write_run(layout.out_at, &out.tensor_ref(), tile..tile + 1).to_vec(),
             });
         }
         jobs.push(steps);

@@ -1,7 +1,8 @@
 //! Stamps attributed to ops and entries.
 
 use super::*;
-use tt_isa::dm::record;
+use tt_isa::dataflow::{Action, Stream};
+use tt_isa::dm::{record, words};
 
 use tt_device::trace::TraceEvent;
 use tt_isa::dm::op;
@@ -143,8 +144,15 @@ fn a_deferred_wait_made_inside_a_fetch_is_not_the_fetchs() {
 #[test]
 fn each_control_phase_of_a_pair_lands_in_its_own_class() {
     use tt_isa::dm::{entry_detail, record, trace_mode as m};
-    let cb = entry_detail(&[op::CB, 0, 1, 0, 0, 0, 0, 0]);
-    let wait_credit = entry_detail(&[op::WAIT_CREDIT, 0, 0, 0, 0, 0, 0, 0]);
+    let cb = entry_detail(
+        &words::Buffer {
+            stream: Stream::Input,
+            action: Action::Push,
+            capacity: 0,
+        }
+        .encode(),
+    );
+    let wait_credit = entry_detail(&words::WaitCredit { addr: 0, target: 0 }.encode());
     let mut v = vec![e(ev::LIST_BEGIN, 1, 0)];
     let phases: [(u32, u64); 13] = [
         (m::FETCH, 3),

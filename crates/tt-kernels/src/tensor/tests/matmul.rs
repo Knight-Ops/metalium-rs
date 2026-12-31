@@ -764,10 +764,10 @@ fn decode_products_jobs_rounds_and_bytes() {
                     continue;
                 };
                 counted.count(entries);
-                for e in entries.iter().filter(|e| e[0] == record::GATHER) {
-                    let word = GatherWord::from_bits(e[1]);
+                for g in entries.iter().filter_map(record::Gather::of) {
+                    let word = g.word;
                     let kt = u64::from(word.kt());
-                    let [rows, cols] = [u64::from(e[5]), u64::from(e[7])];
+                    let [rows, cols] = [u64::from(g.rows), u64::from(g.cols)];
                     // A thin last tile row reads through row `r` of face 1.
                     let r = u64::from(word.rows());
                     let last = if r == 0 { TILE_SLOT } else { 1024 + 64 * r };

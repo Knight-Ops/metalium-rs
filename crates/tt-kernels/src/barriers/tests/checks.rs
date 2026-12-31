@@ -5,25 +5,38 @@ use super::*;
 use std::collections::BTreeSet;
 
 use super::super::access::{credit_owner_at, signals_agent};
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{record, words};
 
 /// Only a read of what another unit writes is found: not a unit's own, not a neighbouring
 /// range, not the same address of another channel; and under a longer range that began before.
 #[test]
 fn a_read_of_what_another_unit_writes_is_found() {
     use crate::tensor::{Step, TransferBatch};
-    let of = |head, ch, at, len| [head, ch, 0, at, 0x2_0000, len, 0, 0];
+    let of = |op, channel, offset, len| {
+        words::Move {
+            op,
+            channel,
+            port: 0,
+            offset,
+            l1: 0x2_0000,
+            len,
+        }
+        .encode()
+    };
     let list = |entries| Step::List {
         what: "test",
         entries,
     };
     let units = [(1, 2), (2, 2)];
-    let write = || list(vec![of(op::WRITE, 3, 0x1000, 0x1000)]);
+    let write = || list(vec![of(words::MoveOp::Write, 3, 0x1000, 0x1000)]);
     let read = |ch, at| Step::Transfer {
         what: "test",
         depth: 1,
         batches: vec![TransferBatch {
-            read: vec![of(op::READ, 3, 0x800, 0x40), of(op::READ, ch, at, 0x40)],
+            read: vec![
+                of(words::MoveOp::Read, 3, 0x800, 0x40),
+                of(words::MoveOp::Read, ch, at, 0x40),
+            ],
             write: vec![],
         }],
     };
@@ -35,7 +48,7 @@ fn a_read_of_what_another_unit_writes_is_found() {
         found(vec![write()], vec![read(3, 0x1fc0)]),
         Some((1, 0, 3, 0x1fc0))
     );
-    let long = list(vec![of(op::READ, 3, 0, 0x4000)]);
+    let long = list(vec![of(words::MoveOp::Read, 3, 0, 0x4000)]);
     assert_eq!(found(vec![long], vec![write()]), Some((0, 1, 3, 0x1000)));
 }
 
@@ -48,23 +61,34 @@ fn a_move_outside_the_declared_tensors_is_found() {
     let mut desc = OpDesc::new("test", [], []);
     desc.reads = vec![Declared::test(1, vec![(3, 0x1000, 0x1000)])];
     desc.writes = vec![Declared::test(2, vec![(3, 0x4000, 0x1000)])];
-    let found = |desc: &OpDesc, head, ch, at, len| {
-        let entries = vec![[head, ch, 0, at, 0x2_0000, len, 0, 0]];
+    let found = |desc: &OpDesc, op, channel, offset, len| {
+        let entries = vec![words::Move {
+            op,
+            channel,
+            port: 0,
+            offset,
+            l1: 0x2_0000,
+            len,
+        }
+        .encode()];
         let list = Step::List {
             what: "test",
             entries,
         };
         undeclared_move(&[vec![list]], desc, &[(1, 2)])
     };
-    assert_eq!(found(&desc, op::READ, 3, 0x1800, 0x800), None);
-    assert_eq!(found(&desc, op::READ, 3, 0x4000, 0x40), None);
-    assert_eq!(found(&desc, op::WRITE, 3, 0x4000, 0x1000), None);
+    assert_eq!(found(&desc, words::MoveOp::Read, 3, 0x1800, 0x800), None);
+    assert_eq!(found(&desc, words::MoveOp::Read, 3, 0x4000, 0x40), None);
+    assert_eq!(found(&desc, words::MoveOp::Write, 3, 0x4000, 0x1000), None);
     let outside = Some((false, 3, 0x1fc0, 0x2040));
-    assert_eq!(found(&desc, op::READ, 3, 0x1fc0, 0x80), outside);
+    assert_eq!(found(&desc, words::MoveOp::Read, 3, 0x1fc0, 0x80), outside);
     let other = Some((false, 4, 0x1000, 0x1040));
-    assert_eq!(found(&desc, op::READ, 4, 0x1000, 0x40), other);
+    assert_eq!(found(&desc, words::MoveOp::Read, 4, 0x1000, 0x40), other);
     let into_operand = Some((true, 3, 0x1000, 0x1040));
-    assert_eq!(found(&desc, op::WRITE, 3, 0x1000, 0x40), into_operand);
+    assert_eq!(
+        found(&desc, words::MoveOp::Write, 3, 0x1000, 0x40),
+        into_operand
+    );
     // A row select of a 96-row table on two channels, whose indices the card reads: held to
     // each row it may read, not to the span between them.
     let table = record::TensorRef {
@@ -78,7 +102,16 @@ fn a_move_outside_the_declared_tensors_is_found() {
     }
     .encode();
     let select = |rows| {
-        let head = [record::SELECT_ROWS, 0x2_0000, 1, rows, 0, 1, 0x3_0000, 0];
+        let head = record::SelectRows {
+            idx_at: 0x2_0000,
+            count: 1,
+            bound: rows,
+            j0: 0,
+            cols: 1,
+            stage_at: 0x3_0000,
+            word: record::SelectRowsWord::default(),
+        }
+        .encode();
         let list = Step::List {
             what: "test",
             entries: vec![head, table[0], table[1]],
@@ -103,7 +136,7 @@ fn a_move_outside_the_declared_tensors_is_found() {
     assert_eq!(undeclared_move(&select(64), &of, &[(1, 2)]), None);
     // One tensor known by its identity alone: nothing can be said.
     desc.reads.push(Declared::test(3, vec![]));
-    assert_eq!(found(&desc, op::READ, 4, 0x1000, 0x40), None);
+    assert_eq!(found(&desc, words::MoveOp::Read, 4, 0x1000, 0x40), None);
 }
 
 /// F3's footprint: a unit's writes are unread when the next op, on any unit (its own too),
@@ -167,10 +200,7 @@ fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
         &[vec![
             Some(vec![local()]),
             // Unit 1 reads unit 0's L1 below the ring and writes unit 2's at it.
-            Some(vec![
-                l1(op::READ_L1, 0, ring - 0x1000),
-                l1(op::WRITE_L1, 2, ring),
-            ]),
+            Some(vec![read_l1(0, ring - 0x1000), write_l1(2, ring)]),
             Some(vec![read(0)]),
         ]],
     );
@@ -207,9 +237,17 @@ fn a_list_may_read_ahead_before_an_arrival_only_where_no_peer_touches_its_l1() {
     assert!(others_touch_l1(&c, 0, 0, 0..1, &coords(2)));
     // Where a list's reads land: a `READ` and a `READ_L1`, and a list that does more.
     let list = [
-        [op::READ, 0, 0, 0x2000, 0x8000, 0x800, 0, 0],
-        [op::WAIT, 0, 0, 0, 0, 0, 0, 0],
-        l1(op::READ_L1, 1, 0x9000),
+        words::Move {
+            op: words::MoveOp::Read,
+            channel: 0,
+            port: 0,
+            offset: 0x2000,
+            l1: 0x8000,
+            len: 0x800,
+        }
+        .encode(),
+        words::Wait::MOVES.encode(),
+        read_l1(1, 0x9000),
     ];
     assert_eq!(landing(&list), Some(0x1000..0x8800));
     assert_eq!(landing(&[write(0)]), None, "a write is not a read ahead");
@@ -228,16 +266,13 @@ fn every_credit_word_is_owned() {
             Some(CreditWord::Session),
             "{slot:?}"
         );
-        assert!(!signals_agent([
-            op::WAIT_CREDIT,
-            slot.address(),
-            1,
-            0,
-            0,
-            0,
-            0,
-            0
-        ]));
+        assert!(!signals_agent(
+            words::WaitCredit {
+                addr: slot.address(),
+                target: 1
+            }
+            .encode()
+        ));
     }
     for i in [crate::mesh::BELL, crate::mesh::ARRIVED] {
         assert_eq!(
@@ -245,26 +280,22 @@ fn every_credit_word_is_owned() {
             Some(CreditWord::Agent),
             "{i}"
         );
-        assert!(signals_agent([
-            op::WAIT_CREDIT,
-            credit_word(i),
-            1,
-            0,
-            0,
-            0,
-            0,
-            0
-        ]));
-        assert!(signals_agent([
-            op::CREDIT,
-            1,
-            2,
-            credit_word(i),
-            1,
-            0,
-            0,
-            0
-        ]));
+        assert!(signals_agent(
+            words::WaitCredit {
+                addr: credit_word(i),
+                target: 1
+            }
+            .encode()
+        ));
+        assert!(signals_agent(
+            words::Credit {
+                x: 1,
+                y: 2,
+                addr: credit_word(i),
+                value: 1
+            }
+            .encode()
+        ));
     }
     assert_eq!(credit_owner_at(tt_isa::dm::CREDITS_END as u32), None);
     assert_eq!(credit_owner_at(tt_isa::dm::CREDITS as u32 - 16), None);

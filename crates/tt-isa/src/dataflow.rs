@@ -12,6 +12,7 @@
 //! B and writes out on NC, one batch a credit. A packet of only transfer
 //! batches has no `LAUNCH` and no `KERNEL_WAIT`.
 
+use crate::dm::words::Pair;
 use crate::{
     dm::{self, MoverError},
     l1, mailbox,
@@ -286,16 +287,19 @@ pub fn program(address: u32, length: u32) -> bool {
 }
 pub fn packet_length(header: [u32; 8]) -> Result<usize, MoverError> {
     if header[0] != dm::op::PAIR
-        || header[3] == 0
-        || header[3] >= 0x8000
-        || header[4] > 1
+        || Pair::capacity(&header) == 0
+        || Pair::capacity(&header) >= 0x8000
+        || Pair::barriers(&header) > 1
         || header[5..].iter().any(|&word| word != 0)
-        || header[1] == 0
-        || header[2] == 0
+        || Pair::reader(&header) == 0
+        || Pair::writer(&header) == 0
     {
         return Err(MoverError::OP);
     }
-    let length = 1u64 + header[1] as u64 + header[2] as u64 + header[4] as u64;
+    let length = 1u64
+        + Pair::reader(&header) as u64
+        + Pair::writer(&header) as u64
+        + Pair::barriers(&header) as u64;
     if length > dm::LIST_MAX as u64 {
         return Err(MoverError::LENGTH);
     }

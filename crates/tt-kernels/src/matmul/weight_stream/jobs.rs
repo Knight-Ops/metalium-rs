@@ -20,7 +20,7 @@ use crate::tile_op::matmul::result_elem;
 use crate::tile_op::multicast::transfer;
 use tt_isa::dataflow::Action;
 use tt_isa::dm::record::{GatherFlags, GatherWord, TensorRef};
-use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
 
 /// The credit words of a partial handed on: how many the second part's unit has been sent, and how
 /// many it has taken.
@@ -85,16 +85,17 @@ fn column_reads(b: &DramTensor, chunk: &Chunk, at: u64, slot: u64) -> Vec<Entry>
         for k in (0..chunk.count).step_by(most) {
             let from = b.placement.slot((chunk.k0 + k) * nt + chunk.j0 + j);
             let n = most.min(chunk.count - k) as u64;
-            reads.push([
-                op::READ,
-                from.channel().index() as u32,
-                (j + k / most) as u32 % 2,
-                from.offset() as u32,
-                (at + (j * chunk.count + k) as u64 * slot) as u32,
-                (n * slot) as u32,
-                0,
-                0,
-            ]);
+            reads.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: from.channel().index() as u32,
+                    port: (j + k / most) as u32 % 2,
+                    offset: from.offset() as u32,
+                    l1: (at + (j * chunk.count + k) as u64 * slot) as u32,
+                    len: (n * slot) as u32,
+                }
+                .encode(),
+            );
         }
     }
     reads
@@ -661,20 +662,17 @@ impl Unit<'_> {
         if self.of.b_by_column {
             record::RefMarks::L1_BY_COLUMN.add_to(&mut b[0]);
         }
-        let head = [
-            record::GATHER,
-            self.of
-                .formats
-                .with(resident)
-                .with_kt(chunk.count as u32)
-                .bits(),
-            a_at as u32,
-            self.of.ring_slot(chunk.c) as u32,
-            self.rows.start as u32,
-            self.rows.len() as u32,
-            chunk.j0 as u32,
-            chunk.cols as u32,
-        ];
+        let head = record::Gather {
+            op: record::GatherOp::Gather,
+            word: self.of.formats.with(resident).with_kt(chunk.count as u32),
+            a_at: a_at as u32,
+            b_at: self.of.ring_slot(chunk.c) as u32,
+            i0: self.rows.start as u32,
+            rows: self.rows.len() as u32,
+            j0: chunk.j0 as u32,
+            cols: chunk.cols as u32,
+        }
+        .encode();
         [head, a[0], a[1], b[0], b[1]]
     }
 
@@ -760,29 +758,29 @@ impl Unit<'_> {
             let tile = out_tile(out);
             write.extend((0..rows * cols).map(|t| {
                 let to = self.of.c.tile(i0 + t / cols, chunk.j0 + t % cols);
-                [
-                    op::WRITE,
-                    to.channel().index() as u32,
-                    0,
-                    (to.offset() + tile.data_offset()) as u32,
-                    (slot(from, t) + tile.data_offset()) as u32,
-                    tile.data_bytes() as u32,
-                    0,
-                    0,
-                ]
+                words::Move {
+                    op: words::MoveOp::Write,
+                    channel: to.channel().index() as u32,
+                    port: 0,
+                    offset: (to.offset() + tile.data_offset()) as u32,
+                    l1: (slot(from, t) + tile.data_offset()) as u32,
+                    len: tile.data_bytes() as u32,
+                }
+                .encode()
             }));
             return;
         }
-        write.push([
-            record::SCATTER,
-            (from + TILE_DATA) as u32,
-            TILE_SLOT as u32,
-            i0 as u32,
-            rows as u32,
-            chunk.j0 as u32,
-            cols as u32,
-            0,
-        ]);
+        write.push(
+            record::Scatter {
+                out_at: (from + TILE_DATA) as u32,
+                stride: TILE_SLOT as u32,
+                i0: i0 as u32,
+                rows: rows as u32,
+                j0: chunk.j0 as u32,
+                cols: cols as u32,
+            }
+            .encode(),
+        );
         write.extend(self.of.c.tensor_ref().encode());
     }
 

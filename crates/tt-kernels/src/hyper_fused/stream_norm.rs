@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tt_isa::dm::{op, TILE_SLOT};
+use tt_isa::dm::{words, TILE_SLOT};
 
 use super::norm_kernels::{Inject, Phase0, Phase1};
 use super::{pick_pow2_bw, read_run, write_norm_fault, write_tiles, WriteNormFault};
@@ -511,16 +511,17 @@ impl Strips<'_> {
         let mut gather = Vec::new();
         if let (0, Some(Residual { w, .. })) = (n, write) {
             let tile = w.tile(row, 0);
-            gather.push([
-                op::READ,
-                tile.channel().index() as u32,
-                0,
-                tile.offset() as u32,
-                at.w as u32,
-                tile.len() as u32,
-                0,
-                0,
-            ]);
+            gather.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: tile.channel().index() as u32,
+                    port: 0,
+                    offset: tile.offset() as u32,
+                    l1: at.w as u32,
+                    len: tile.len() as u32,
+                }
+                .encode(),
+            );
         }
         gather.extend(read_run(x, row * x.grid()[1] + first, cols, phase.x_at));
         if let (Some(Residual { y, .. }), Some(i)) = (write, phase.inject) {

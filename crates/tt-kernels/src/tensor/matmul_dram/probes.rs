@@ -1,7 +1,8 @@
 //! Process-wide switches and probes of how a product is built: timing bounds, negative controls
 //! and A/B switches.
 
-use tt_isa::dm::record::{GatherFlags, GatherWord};
+use tt_isa::dm::record::{self, GatherFlags};
+use tt_isa::dm::words;
 
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::DramTensor;
@@ -123,7 +124,7 @@ pub(crate) fn probe_gather(
 ) -> Vec<[u32; 8]> {
     if packed_a && probing_skip_weights() {
         if gather.is_empty() {
-            gather.push([tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+            gather.push(words::Wait::MOVES.encode());
         }
     } else {
         gather.extend(record);
@@ -182,13 +183,13 @@ pub(crate) fn probing_contiguous_b() -> Option<u32> {
 /// What [`PROBE_CONTIGUOUS_B`] does with a `GATHER` record's header: `Some((B's bytes, its first
 /// slot in L1))` for a weight stream it moves, `None` for any other gather (it counts a read
 /// ahead's bytes as left).
-pub(crate) fn contiguous_b_bytes(header: &[u32; 8]) -> Result<Option<(u64, u32)>> {
-    let word = GatherWord::from_bits(header[1]);
+pub(crate) fn contiguous_b_bytes(header: &record::Gather) -> Result<Option<(u64, u32)>> {
+    let word = header.word;
     let refuse =
         |code| TensorError::Shape(format!("a gather's flags ({:#x}): {code}", word.bits()));
     let bytes = || -> Result<u64> {
         let slot = word.b_format().map_err(refuse)?.slot_bytes();
-        Ok(word.kt() as u64 * header[7] as u64 * slot)
+        Ok(word.kt() as u64 * header.cols as u64 * slot)
     };
     if word.contains(GatherFlags::PREFETCH) {
         PROBE_CONTIGUOUS_BYTES[1].fetch_add(bytes()?, std::sync::atomic::Ordering::Relaxed);
@@ -203,7 +204,7 @@ pub(crate) fn contiguous_b_bytes(header: &[u32; 8]) -> Result<Option<(u64, u32)>
             word.bits()
         )));
     }
-    Ok(Some((bytes()?, header[3])))
+    Ok(Some((bytes()?, header.b_at)))
 }
 
 /// A weight stream's `B`, `bytes` from L1 `b_at` on, as plain `READ`s of `entry` bytes from
@@ -244,16 +245,17 @@ pub(crate) fn contiguous_b_reads(
     let mut at = 0u64;
     while at < bytes {
         let len = (bytes - at).min(entry as u64);
-        reads.push([
-            tt_isa::dm::op::READ,
-            channel,
-            (reads.len() % 3) as u32,
-            (off + at) as u32,
-            (b_at as u64 + at) as u32,
-            len as u32,
-            0,
-            0,
-        ]);
+        reads.push(
+            words::Move {
+                op: words::MoveOp::Read,
+                channel,
+                port: (reads.len() % 3) as u32,
+                offset: (off + at) as u32,
+                l1: (b_at as u64 + at) as u32,
+                len: len as u32,
+            }
+            .encode(),
+        );
         at += len;
     }
     PROBE_CONTIGUOUS_BYTES[0].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);

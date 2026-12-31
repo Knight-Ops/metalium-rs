@@ -1,6 +1,7 @@
 //! Replaying a trace, waiting for it, and releasing it.
 
 use std::sync::atomic::Ordering;
+use tt_isa::dm::words;
 
 use tt_device::Transport;
 
@@ -199,16 +200,14 @@ impl<T: Transport> Session<T> {
             // A stream in pieces: a `CALL` list for each, in order, with the same bases (a
             // `KERNEL`'s generation and a `BARRIER`'s target are the capture's, whichever piece).
             for &[channel, offset, count] in &ut.calls {
-                let entry = [
-                    tt_isa::dm::op::CALL,
+                let entry = words::Call {
                     channel,
                     offset,
                     count,
                     generation_base,
                     barrier_base,
-                    0,
-                    0,
-                ];
+                }
+                .encode();
                 unit.queue(dev, &[entry], "trace", ut.generations != 0)?;
             }
             // The replay sets the roles' descriptors and semaphores without

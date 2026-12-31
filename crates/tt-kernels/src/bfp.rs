@@ -8,10 +8,11 @@ use crate::{
     sfpu::kernel::{self, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
+use tt_isa::dm::words;
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon},
-    dm::{op, TILE_DATA},
+    dm::TILE_DATA,
     dram::DramRange,
     format::TileFormat,
     isa::{generated::typed, Bits, Instruction},
@@ -136,16 +137,19 @@ impl BfpTensor {
 }
 
 fn transfer(range: DramRange, read: bool, offset: u64, l1: u64, bytes: u32) -> [u32; 8] {
-    [
-        if read { op::READ } else { op::WRITE },
-        range.channel().index() as u32,
-        0,
-        (range.offset() + offset) as u32,
-        l1 as u32,
-        bytes,
-        0,
-        0,
-    ]
+    words::Move {
+        op: if read {
+            words::MoveOp::Read
+        } else {
+            words::MoveOp::Write
+        },
+        channel: range.channel().index() as u32,
+        port: 0,
+        offset: (range.offset() + offset) as u32,
+        l1: l1 as u32,
+        len: bytes,
+    }
+    .encode()
 }
 
 fn roles(
@@ -317,26 +321,28 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                 what: "BFP unpack gather",
                 entries: vec![
                     transfer(input.slot(t), true, offset, datums, chunk_bytes),
-                    [
-                        op::COPY_HALFWORDS,
-                        datums as u32,
-                        (layout.a_at + 32) as u32,
-                        chunk_bytes / 2,
-                        2,
-                        2,
-                        0,
-                        0,
-                    ],
-                    [
-                        op::COPY_HALFWORDS,
-                        (exponents + chunk * 8) as u32,
-                        (layout.a_at + 16) as u32,
-                        4,
-                        2,
-                        2,
-                        0,
-                        0,
-                    ],
+                    words::L1Copy {
+                        op: words::CopyOp::Halfwords,
+                        src: datums as u32,
+                        dst: (layout.a_at + 32) as u32,
+                        count: chunk_bytes / 2,
+                        src_stride: 2,
+                        dst_stride: 2,
+                        reps: 0,
+                        steps: words::RepSteps::NONE,
+                    }
+                    .encode(),
+                    words::L1Copy {
+                        op: words::CopyOp::Halfwords,
+                        src: (exponents + chunk * 8) as u32,
+                        dst: (layout.a_at + 16) as u32,
+                        count: 4,
+                        src_stride: 2,
+                        dst_stride: 2,
+                        reps: 0,
+                        steps: words::RepSteps::NONE,
+                    }
+                    .encode(),
                 ],
             });
             job.push(Step::kernel(programs.clone(), layout.init.clone(), None));

@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
+use tt_isa::dm::words::Corners;
 use tt_isa::dm::{self, op, Mover};
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::Noc0;
@@ -652,7 +653,7 @@ fn p3_big_multicasts() {
                 .map(|_| {
                     [
                         op::WRITE_L1_MCAST,
-                        dm::mcast_corners(a, b),
+                        Corners { start: a, end: b }.bits(),
                         0,
                         to,
                         SRC,
@@ -769,7 +770,11 @@ fn chain_lists(rounds: u32) -> [Vec<[u32; 8]>; 4] {
         lists[3].push([op::WAIT_CREDIT, arrived_word(), i, 0, 0, 0, 0, 0]);
         lists[3].push([
             op::WRITE_L1_MCAST,
-            dm::mcast_corners(c[0], c[2]),
+            Corners {
+                start: c[0],
+                end: c[2],
+            }
+            .bits(),
             0,
             stat_slot(),
             in_slot(),

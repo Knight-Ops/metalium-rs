@@ -25,7 +25,7 @@ Standards enforced by every workstream live in
 - **Full workspace scope:** Cover all runtime/library crates (`tt-isa`, `tt-firmware`, `tt-firmware-images`,
   `tt-device`, `tt-kmd`, `tt-layout`, `tt-kernels`, `burn-tt`, `tt-models`, `tt-serve`, `tt-quant`, `tt-mnist`,
   `tt-dummy`), plus `xtask` and `tt-tests` binary consolidation.
-- **Dependency policy:** `tt-isa` takes `bitflags` and `tt-firmware` nothing
+- **Dependency policy:** `tt-isa` takes `bitflags`, its tests `proptest`, and `tt-firmware` nothing
   ([ADR 0011](../adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)). Lightweight standard
   helper crates (`thiserror`, `bitflags`) are permitted in host crates where they cleanly eliminate boilerplate. Keep
   shared versions centralized in `[workspace.dependencies]` and preserve `check-no-sim-in-ship` and
@@ -85,7 +85,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope**, each once `tt-firmware` takes the type:
   - `Descriptor::decode`, `record::Sink`, `record::expand*` and `PrefetchCursor`'s items refuse with a bare `u32`; give them `MoverError`, which is one word and compiles to the same code. The bare-word constants `dm::error::*` and `eth::mover::error::*` then go.
   - Remove the empty `profile` feature, which `tt-firmware` and `tt-firmware-images` still pass on.
-- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed ones (`LReg::store`, `Destination`): a gate also encodes what they refuse. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path. The `KIND_*` bits of the mover's `op_kinds.rs` stay `u16` constants: one file packs and reads them, beside a length, and `tt-firmware` takes no `bitflags`. The flag words of `dm/record/` keep a few raw bit tests (`GatherWord::b_transpose_refused`, the refusals of `SelectRowsWord` and `ScatterRowsWord`): with `contains` there, `run_record` is laid out anew and some read loops grow, so compare each function's instructions with the base before changing one.
+- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed ones (`LReg::store`, `Destination`): a gate also encodes what they refuse. An entry stays `[u32; 8]` where it is stored, queued and sent, and word 0 is compared with `dm::op` as it is; its other words are read through its struct (`dm::words`, `dm::record`), except in `Entry::decode`'s arms for `READ`, `WRITE` and `WAIT`, where the struct changes the movers' code. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path. The `KIND_*` bits of the mover's `op_kinds.rs` stay `u16` constants: one file packs and reads them, beside a length, and `tt-firmware` takes no `bitflags`. The flag words of `dm/record/` keep a few raw bit tests (`GatherWord::b_transpose_refused`, the refusals of `SelectRowsWord` and `ScatterRowsWord`): with `contains` there, `run_record` is laid out anew and some read loops grow, so compare each function's instructions with the base before changing one.
 - **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images`: `tt-isa`'s types in the mover
@@ -140,6 +140,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.C` — `sfpu/`: its negative controls
 - **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
+  - `sort.rs` and `choose_ids.rs` each write one entry as words: take `tt_isa::dm::words::{Wait, Fill}`.
   - The two negative controls in `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags that `step324_route` sets around a `Session` call: make each a program of its own, as the unit-lower solve's wrong lane is.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 

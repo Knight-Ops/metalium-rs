@@ -470,8 +470,7 @@ fn the_words_of_indexed_rows_keep_their_bits() {
     assert_eq!(row.with(column).with_range(0..1).bits(), 2 | 1 << 16);
     assert_eq!(ScatterRowsWord::dense(8).bits(), 4 | 3 << 24);
     // As many indices as a tile row holds, whichever record the word is of.
-    let rows = |head, word| indices_a_tile_row(head, word);
-    assert_eq!(rows(SELECT_ROWS, SelectRowsWord::dense(5).bits()), 1);
-    assert_eq!(rows(SCATTER_ROWS, ScatterRowsWord::dense(8).bits()), 8);
-    assert_eq!(rows(SCATTER_ROWS, row.with(column).bits()), 32);
+    assert_eq!(SelectRowsWord::dense(5).indices_a_tile_row(), 1);
+    assert_eq!(ScatterRowsWord::dense(8).indices_a_tile_row(), 8);
+    assert_eq!(row.with(column).indices_a_tile_row(), 32);
 }

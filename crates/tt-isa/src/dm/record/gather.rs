@@ -11,6 +11,28 @@ use bitflags::bitflags;
 /// `b_at + (kk * cols + j) * slot`, `A`'s ([`GatherWord::a_format`]) at `a_at + (i * kt + kk) * slot`.
 pub const GATHER: u32 = 0x10;
 
+ops! {
+    /// Which record a [`Gather`] heads.
+    pub enum GatherOp {
+        Gather = GATHER,
+        /// With an [`IndexedBy`] after its tensors.
+        Indexed = GATHER_INDEXED,
+    }
+}
+
+words! {
+    /// A [`GATHER`]'s header, and a [`GATHER_INDEXED`]'s.
+    pub struct Gather: enum GatherOp {
+        1 => word: GatherWord,
+        2 => a_at: u32,
+        3 => b_at: u32,
+        4 => i0: u32,
+        5 => rows: u32,
+        6 => j0: u32,
+        7 => cols: u32,
+    }
+}
+
 bitflags! {
     /// The flags among a [`GatherWord`]'s fields.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -365,6 +387,51 @@ pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
 /// kernels that read them compute rows nobody reads. Its geometry is still checked as block 0's.
 /// A `skip` past `bound` is [`super::error::RANGE`].
 pub const GATHER_INDEXED: u32 = 0x1B;
+/// A [`GATHER_INDEXED`]'s last entry, after its tensors: which index moves `B`, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexedBy {
+    /// The slot of the indices' tile.
+    pub idx_at: u32,
+    /// Which of its row 0.
+    pub r: u32,
+    /// The tiles of a block.
+    pub block: u32,
+    /// The indices' end.
+    pub bound: u32,
+    /// [`GATHER_INDEXED_COLUMNS`] or [`GATHER_INDEXED_ROWS`].
+    pub mode: u32,
+    /// The first index that names a block of no work, or 0.
+    pub skip: u32,
+}
+
+impl IndexedBy {
+    /// The entry's words, which name no op: it is a record's last.
+    pub const fn encode(self) -> [u32; 8] {
+        let Self {
+            idx_at,
+            r,
+            block,
+            bound,
+            mode,
+            skip,
+        } = self;
+        [idx_at, r, block, bound, mode, skip, 0, 0]
+    }
+
+    /// The fields of a [`GATHER_INDEXED`]'s last entry.
+    #[inline(always)]
+    pub const fn of([idx_at, r, block, bound, mode, skip, ..]: &[u32; 8]) -> Self {
+        Self {
+            idx_at: *idx_at,
+            r: *r,
+            block: *block,
+            bound: *bound,
+            mode: *mode,
+            skip: *skip,
+        }
+    }
+}
+
 /// [`GATHER_INDEXED`]'s mode: the index moves `B`'s columns.
 pub const GATHER_INDEXED_COLUMNS: u32 = 0;
 /// [`GATHER_INDEXED`]'s mode: the index moves `B`'s tile rows.
@@ -381,8 +448,15 @@ pub fn indexed_gather(
     if rec.len() != len(GATHER_INDEXED) || rec[0][0] != GATHER_INDEXED {
         return Err(MoverError::OP);
     }
-    let [idx_at, r, block, bound, mode, skip, w6, w7] = rec[5];
-    if w6 | w7 != 0 || mode > GATHER_INDEXED_ROWS || r >= 32 {
+    let IndexedBy {
+        idx_at,
+        r,
+        block,
+        bound,
+        mode,
+        skip,
+    } = IndexedBy::of(&rec[5]);
+    if rec[5][6] | rec[5][7] != 0 || mode > GATHER_INDEXED_ROWS || r >= 32 {
         return Err(MoverError::RANGE);
     }
     if block == 0 || block > MAX_EXTENT || bound == 0 || bound > MAX_EXTENT {
@@ -391,7 +465,7 @@ pub fn indexed_gather(
     if skip > bound {
         return Err(MoverError::RANGE);
     }
-    let word = GatherWord::from_bits(rec[0][1]);
+    let word = Gather::word(&rec[0]);
     // A transposed `B` only as the unpacker transposes it (its tiles read as they lie) and moved by
     // rows: its tile rows are op(B)'s columns, `j0..j0 + cols` (attention's keys, a block of
     // positions at the offset the index names).

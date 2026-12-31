@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use tt_isa::dm::words;
 
 use tt_device::Transport;
 
@@ -442,7 +443,7 @@ impl<T: Transport> Session<T> {
                             // A list whose every move was a dropped write keeps its place: a
                             // `WAIT`, which waits for nothing still in flight.
                             if rewritten.is_empty() && !entries.is_empty() {
-                                rewritten.push([tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
+                                rewritten.push(words::Wait::MOVES.encode());
                             }
                             Step::List {
                                 what,

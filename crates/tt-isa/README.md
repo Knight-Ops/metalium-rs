@@ -4,7 +4,7 @@ What host and firmware must agree on about a Blackhole card: instruction encodin
 spaces, and the protocols between them. `no_std` and `#![forbid(unsafe_code)]`, because it is compiled twice: for the
 host, which generates instruction streams, and for `riscv32im-unknown-none-elf`, which pushes them. Anything that cannot
 build for both belongs elsewhere. Its one dependency is `bitflags`, for words whose bits are flags
-([ADR 0011](../../docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)).
+([ADR 0011](../../docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)); its tests use `proptest` too.
 
 Which instructions are supported, through which helper and gate, and which are left out:
 [isa-coverage.md](../../docs/learnings/isa-coverage.md).
@@ -41,8 +41,9 @@ Which instructions are supported, through which helper and gate, and which are l
 |---|---|
 | `l1` | The map of a tile's L1 (`REGIONS`, `FIXED`), checked at compile time. Kernels never name an address in `l1::DATA`: `tt_kernels::l1` places their buffers |
 | `mailbox` | Status words, run descriptors, program slots, block repeats (`mailbox::loops`), run-time arguments (`params`), and `guard`, the deadline that makes a blocking instruction safe to run |
-| `dm` | The data movers: list entries (`dm::op`), which mover may run which (`Mover::permits`), queues, errors |
-| `dm::record` | Records that stand for a whole op's moves. `expand` runs on the tile and, first, on the host |
+| `dm` | The data movers: list entries (`dm::op`, checked by `Entry::decode`), which mover may run which (`Mover::permits`), queues, errors |
+| `dm::words` | Every entry's words by name: a struct an entry, built with `encode`, read with `of`, changed with `edit` |
+| `dm::record` | Records that stand for a whole op's moves, each header a struct as `dm::words` has them. `expand` runs on the tile and, first, on the host |
 | `dataflow` | The credits and streamed programs that overlap reader, roles and writer |
 | `compact` | Sliding a row's chosen datums together in L1 |
 

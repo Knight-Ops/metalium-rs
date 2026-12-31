@@ -3,7 +3,7 @@
 use super::*;
 
 use super::super::from_capture::walk;
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{op, record, words};
 
 #[test]
 fn rectangles_cover_exactly_the_tiles() {
@@ -80,7 +80,15 @@ fn twin_applied(rows: Rows) -> (Applied, crate::tensor::DramTensor, Index) {
 
 /// The reads of the whole twin into slots from `at`: the packed `A` read a product queues.
 fn twin_reads(twin: &crate::tensor::DramTensor, at: u32) -> Vec<[u32; 8]> {
-    let mut e = vec![[record::READ_RUN, 0, 2, at, 0, 1, 0, 0]];
+    let mut e = vec![record::ReadRun {
+        first: 0,
+        count: 2,
+        at,
+        flags: record::ReadRunFlags::empty(),
+        ct: 1,
+        rt: 0,
+    }
+    .encode()];
     e.extend(twin.tensor_ref().encode());
     e
 }
@@ -105,22 +113,21 @@ fn a_held_row_is_written_to_its_holders_and_read_from_them() {
     assert_eq!(out.len(), 2 * writes.len());
     assert!(out.iter().all(|e| e[0] == op::WRITE_L1));
     for (w, pair) in writes.iter().zip(out.chunks(2)) {
-        let (_, tile, byte) = index.locate(w[1], w[3]).unwrap();
+        let w = words::Move::of(w).unwrap();
+        let (_, tile, byte) = index.locate(w.channel, w.offset).unwrap();
         assert_eq!(tile, 0);
         for (e, v) in pair.iter().zip([2usize, 6]) {
             let (x, y) = a.coords[v];
             assert_eq!(
                 *e,
-                [
-                    op::WRITE_L1,
-                    x as u32,
-                    y as u32,
-                    (at(v) + byte) as u32,
-                    w[4],
-                    64,
-                    0,
-                    0
-                ]
+                words::L1Write {
+                    x: x as u32,
+                    y: y as u32,
+                    to: (at(v) + byte) as u32,
+                    from: w.l1,
+                    len: 64
+                }
+                .encode()
             );
         }
     }
@@ -132,16 +139,14 @@ fn a_held_row_is_written_to_its_holders_and_read_from_them() {
         let (x, y) = a.coords[holder];
         assert_eq!(
             out,
-            [[
-                op::READ_L1,
-                x as u32,
-                y as u32,
-                at(holder) as u32,
-                0x5_0000,
-                2 * SLOT as u32,
-                0,
-                0
-            ]],
+            [words::L1Read {
+                x: x as u32,
+                y: y as u32,
+                from: at(holder) as u32,
+                to: 0x5_0000,
+                len: 2 * SLOT as u32
+            }
+            .encode()],
             "unit {u}"
         );
     }
@@ -193,12 +198,23 @@ fn each_group_s_row_is_held_by_its_own_readers() {
         let out = a.rewrite(&index, 0, 2 * row, &writes).unwrap();
         assert_eq!(out.len(), 2 * writes.len());
         for (w, pair) in writes.iter().zip(out.chunks(2)) {
-            let (_, tile, byte) = index.locate(w[1], w[3]).unwrap();
+            let w = words::Move::of(w).unwrap();
+            let (_, tile, byte) = index.locate(w.channel, w.offset).unwrap();
             assert_eq!(tile as usize, row);
             for (e, v) in pair.iter().zip(holders) {
                 let to = (a.address(0, v, tile).unwrap() + byte) as u32;
                 let x = a.coords[v].0 as u32;
-                assert_eq!(*e, [op::WRITE_L1, x, 2, to, w[4], 64, 0, 0]);
+                assert_eq!(
+                    *e,
+                    words::L1Write {
+                        x,
+                        y: 2,
+                        to,
+                        from: w.l1,
+                        len: 64
+                    }
+                    .encode()
+                );
             }
         }
     }
@@ -223,7 +239,15 @@ fn a_scatter_writes_into_its_readers_l1() {
     let c = crate::tensor::DramTensor::alloc(&mut alloc, 32, 128).unwrap();
     let index = Index::new(alloc.logged());
     let scatter = |j0: u32| {
-        let mut e = vec![[record::SCATTER, 0x4_0010, SLOT as u32, 0, 1, j0, 2, 0]];
+        let mut e = vec![record::Scatter {
+            out_at: 0x4_0010,
+            stride: SLOT as u32,
+            i0: 0,
+            rows: 1,
+            j0,
+            cols: 2,
+        }
+        .encode()];
         e.extend(c.tensor_ref().encode());
         e
     };
@@ -252,16 +276,14 @@ fn a_scatter_writes_into_its_readers_l1() {
     let at = |u: usize, tile: u32| a.address(0, u, tile).unwrap() as u32;
     let to = |u: usize, tile: u32, from: u32| {
         let (x, y) = a.coords[u];
-        [
-            op::WRITE_L1,
-            x as u32,
-            y as u32,
-            at(u, tile) + 16,
+        words::L1Write {
+            x: x as u32,
+            y: y as u32,
+            to: at(u, tile) + 16,
             from,
-            4096,
-            0,
-            0,
-        ]
+            len: 4096,
+        }
+        .encode()
     };
     assert_eq!(
         a.rewrite(&index, 0, 0, &scatter(0)).unwrap(),
@@ -276,21 +298,27 @@ fn a_scatter_writes_into_its_readers_l1() {
         ]
     );
     // Unit 5 reads tile 3 (a `READ_RUN` of one tile) from its own region.
-    let mut read = vec![[record::READ_RUN, 3, 1, 0x5_0000, 0, 4, 0, 0]];
+    let mut read = vec![record::ReadRun {
+        first: 3,
+        count: 1,
+        at: 0x5_0000,
+        flags: record::ReadRunFlags::empty(),
+        ct: 4,
+        rt: 0,
+    }
+    .encode()];
     read.extend(c.tensor_ref().encode());
     let (x, y) = a.coords[5];
     assert_eq!(
         a.rewrite(&index, 1, 5, &read).unwrap(),
-        [[
-            op::READ_L1,
-            x as u32,
-            y as u32,
-            at(5, 3),
-            0x5_0000,
-            SLOT as u32,
-            0,
-            0
-        ]]
+        [words::L1Read {
+            x: x as u32,
+            y: y as u32,
+            from: at(5, 3),
+            to: 0x5_0000,
+            len: SLOT as u32
+        }
+        .encode()]
     );
 }
 
@@ -340,7 +368,13 @@ fn a_never_read_tensor_s_writes_are_dropped() {
     let base = tt_isa::l1::DATA.end - (96 << 10);
     let a = Applied::new(g.clone(), plan.clone(), vec![0, 0], base, coords).unwrap();
     // The tile writes of tensor 1 (a `WRITE_RUN`) vanish; the twin's face rows do not.
-    let mut list = vec![[record::WRITE_RUN, 0, 2, 0x4_0000, 0, 2, 0, 0]];
+    let mut list = vec![record::WriteRun {
+        first: 0,
+        count: 2,
+        at: 0x4_0000,
+        ct: 2,
+    }
+    .encode()];
     list.extend(tiles.tensor_ref().encode());
     assert_eq!(
         a.rewrite(&index, 0, 0, &list).unwrap(),
@@ -350,7 +384,15 @@ fn a_never_read_tensor_s_writes_are_dropped() {
     let out = a.rewrite(&index, 0, 0, &twin_writes).unwrap();
     assert_eq!(out.len(), 2 * twin_writes.len(), "each to two holders");
     // A read of it: refused.
-    let mut read = vec![[record::READ_RUN, 0, 2, 0x5_0000, 0, 2, 0, 0]];
+    let mut read = vec![record::ReadRun {
+        first: 0,
+        count: 2,
+        at: 0x5_0000,
+        flags: record::ReadRunFlags::empty(),
+        ct: 2,
+        rt: 0,
+    }
+    .encode()];
     read.extend(tiles.tensor_ref().encode());
     let why = a.rewrite(&index, 1, 3, &read).unwrap_err();
     assert!(why.contains("dropped"), "{why}");

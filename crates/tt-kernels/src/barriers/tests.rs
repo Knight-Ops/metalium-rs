@@ -8,7 +8,7 @@ use super::*;
 
 use std::collections::BTreeSet;
 
-use tt_isa::dm::op;
+use tt_isa::dm::{op, words};
 
 use crate::trace::Capture;
 
@@ -37,8 +37,17 @@ fn capture(n: usize, ops: &[Vec<Option<Vec<[u32; 8]>>>]) -> Capture {
     let mut records = Vec::new();
     let mut target = 0u32;
     let mut seen = vec![0u32; n];
-    let barrier =
-        |t: u32, wait: bool, stands: u32| [op::BARRIER, t, 1, 2, wait as u32, stands, 1, 0];
+    let barrier = |t: u32, wait: bool, stands: u32| {
+        words::Barrier {
+            target: t,
+            x: 1,
+            y: 2,
+            wait_only: wait as u32,
+            stands_for: stands,
+            release: 1,
+        }
+        .encode()
+    };
     for (k, per) in ops.iter().enumerate() {
         let ran: Vec<usize> = (0..n)
             .filter(|&u| per.get(u).is_some_and(Option::is_some))
@@ -128,17 +137,57 @@ fn capture(n: usize, ops: &[Vec<Option<Vec<[u32; 8]>>>]) -> Capture {
 }
 
 fn read(at: u32) -> [u32; 8] {
-    [op::READ, 0, 0, at, 0x1000, 64, 0, 0]
+    words::Move {
+        op: words::MoveOp::Read,
+        channel: 0,
+        port: 0,
+        offset: at,
+        l1: 0x1000,
+        len: 64,
+    }
+    .encode()
 }
 fn write(at: u32) -> [u32; 8] {
-    [op::WRITE, 0, 0, at, 0x1000, 64, 0, 0]
+    words::Move {
+        op: words::MoveOp::Write,
+        channel: 0,
+        port: 0,
+        offset: at,
+        l1: 0x1000,
+        len: 64,
+    }
+    .encode()
 }
 fn local() -> [u32; 8] {
-    [op::LAUNCH, 1, 0, 0, 0, 0, 0, 0]
+    words::Kernel {
+        op: words::KernelOp::Launch,
+        generation: 1,
+        programs: [(0, 0); 3],
+    }
+    .encode()
 }
 
-fn l1(op: u32, unit: u8, at: u32) -> [u32; 8] {
-    [op, u32::from(unit) + 1, 2, at, 0x1000, 64, 0, 0]
+fn write_l1(unit: u8, to: u32) -> [u32; 8] {
+    let x = u32::from(unit) + 1;
+    words::L1Write {
+        x,
+        y: 2,
+        to,
+        from: 0x1000,
+        len: 64,
+    }
+    .encode()
+}
+fn read_l1(unit: u8, from: u32) -> [u32; 8] {
+    let x = u32::from(unit) + 1;
+    words::L1Read {
+        x,
+        y: 2,
+        from,
+        to: 0x1000,
+        len: 64,
+    }
+    .encode()
 }
 
 /// The classes of a capture of two or three ops.
@@ -151,8 +200,8 @@ fn barriers_of(c: &Capture, u: usize) -> Vec<(u32, bool, u32)> {
     c.units[u]
         .stream
         .iter()
-        .filter(|e| e[0] == op::BARRIER)
-        .map(|e| (e[1], e[4] == 1, e[tt_isa::dm::BARRIER_STANDS_FOR]))
+        .filter_map(words::Barrier::of)
+        .map(|b| (b.target, !b.arrives(), b.stands_for))
         .collect()
 }
 
@@ -169,17 +218,16 @@ fn random_capture(seed: u64, n: usize, ops: usize) -> Capture {
         x ^= x << 17;
         x % m.max(1)
     };
-    let gddr = |op: u32, ch: u64, at: u64, len: u64| {
-        [
+    let gddr = |op, ch: u64, at: u64, len: u64| {
+        words::Move {
             op,
-            ch as u32,
-            0,
-            (64 * at) as u32,
-            0x1000,
-            (64 * len) as u32,
-            0,
-            0,
-        ]
+            channel: ch as u32,
+            port: 0,
+            offset: (64 * at) as u32,
+            l1: 0x1000,
+            len: (64 * len) as u32,
+        }
+        .encode()
     };
     let mut plan: Vec<Vec<Option<Vec<[u32; 8]>>>> = Vec::new();
     for _ in 0..ops {
@@ -196,13 +244,28 @@ fn random_capture(seed: u64, n: usize, ops: usize) -> Capture {
             for _ in 0..next(6) {
                 let peer = next(n as u64) as u8;
                 e.push(match next(20) {
-                    0..=4 => gddr(op::READ, next(4), next(48), 1 + next(4)),
-                    5..=8 => gddr(op::WRITE, next(4), next(48), 1 + next(4)),
-                    9..=10 => l1(op::READ_L1, peer, 0x2_0000 + 64 * next(16) as u32),
-                    11..=12 => l1(op::WRITE_L1, peer, 0x2_0000 + 64 * next(16) as u32),
-                    13 => [op::CREDIT, u32::from(peer) + 1, 2, 0x1_0000, 1, 0, 0, 0],
+                    0..=4 => gddr(words::MoveOp::Read, next(4), next(48), 1 + next(4)),
+                    5..=8 => gddr(words::MoveOp::Write, next(4), next(48), 1 + next(4)),
+                    9..=10 => read_l1(peer, 0x2_0000 + 64 * next(16) as u32),
+                    11..=12 => write_l1(peer, 0x2_0000 + 64 * next(16) as u32),
+                    13 => words::Credit {
+                        x: u32::from(peer) + 1,
+                        y: 2,
+                        addr: 0x1_0000,
+                        value: 1,
+                    }
+                    .encode(),
                     14 => [0xEE, 0, 0, 0, 0, 0, 0, 0],
-                    15..=16 => [op::PAIR_CALL, 0, 0, 0, 0, 0, 0, 0],
+                    15..=16 => words::PairCall {
+                        read_channel: 0,
+                        read_offset: 0,
+                        read_count: 0,
+                        write_channel: 0,
+                        write_offset: 0,
+                        write_count: 0,
+                        capacity: 0,
+                    }
+                    .encode(),
                     _ => local(),
                 });
             }
@@ -222,7 +285,11 @@ fn random_capture(seed: u64, n: usize, ops: usize) -> Capture {
             .map(|_| {
                 (0..1 + next(3))
                     .map(|_| {
-                        let kind = if next(2) == 0 { op::READ } else { op::WRITE };
+                        let kind = if next(2) == 0 {
+                            words::MoveOp::Read
+                        } else {
+                            words::MoveOp::Write
+                        };
                         gddr(kind, next(4), next(48), 1 + next(4))
                     })
                     .collect()
