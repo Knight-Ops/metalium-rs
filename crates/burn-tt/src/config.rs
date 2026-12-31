@@ -126,7 +126,8 @@ pub(crate) struct SessionConfig {
     /// `TT_TILIZE=card`: tensors take the tile layout on the card's movers rather than the host's
     /// cores (`Session::set_tilize`); `host`, the default, is faster on every size measured.
     tilize: Tilize,
-    /// `TT_HOST_TIMES=1`: say where the server thread's time went when the card detaches.
+    /// `TT_HOST_TIMES=1`: say where the server thread's time went, and what the kernels' caches hold, when
+    /// the card detaches.
     pub(crate) host_times: bool,
 }
 
