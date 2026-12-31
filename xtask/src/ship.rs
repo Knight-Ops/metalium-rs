@@ -1,30 +1,29 @@
 //! The checks on what shippable crates may depend on: no simulator, no burn-flex, no dev-only feature.
 
-use std::process::Command;
-
+use crate::cmd;
+use crate::toml;
 use crate::util::workspace_root;
+
+/// What `cargo tree` prints with `args`, from the workspace root.
+fn tree(args: &[&str]) -> Result<String, String> {
+    let mut cargo = cmd::cargo();
+    cargo.arg("tree").args(args).current_dir(workspace_root());
+    cmd::text(&mut cargo).map_err(|e| format!("cargo tree {}: {e}", args.join(" ")))
+}
 
 /// Flex is a workspace reference backend, never part of burn-tt's dependency graph.
 pub fn check_no_flex_in_backend() -> Result<(), String> {
-    let out = Command::new("cargo")
-        .args([
-            "tree",
-            "--offline",
-            "--package",
-            "burn-tt",
-            "--all-features",
-            "--edges",
-            "normal,build,dev",
-            "--prefix",
-            "none",
-        ])
-        .current_dir(workspace_root())
-        .output()
-        .map_err(|e| format!("could not run cargo tree: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-    }
-    if String::from_utf8_lossy(&out.stdout)
+    let tree = tree(&[
+        "--offline",
+        "--package",
+        "burn-tt",
+        "--all-features",
+        "--edges",
+        "normal,build,dev",
+        "--prefix",
+        "none",
+    ])?;
+    if tree
         .lines()
         .any(|line| line.split_whitespace().next() == Some("burn-flex"))
     {
@@ -71,17 +70,12 @@ fn check_every_member_is_classified(root: &std::path::Path) -> Result<(), String
     let manifest = std::fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|e| format!("could not read the workspace manifest: {e}"))?;
 
-    // The `members` array of the `[workspace]` table. Hand-parsed for the same
-    // reason the rest of xtask is: this crate has no dependencies.
-    let start = manifest
-        .find("members = [")
-        .ok_or("the workspace manifest has no `members` list")?;
-    let rest = &manifest[start..];
-    let end = rest.find(']').ok_or("`members` is not terminated")?;
-    let members: Vec<&str> = rest[..end]
-        .split('"')
-        .skip(1)
-        .step_by(2)
+    let manifest = toml::parse(&manifest).map_err(|e| format!("Cargo.toml: {e}"))?;
+    let members: Vec<&str> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.path() == ["workspace", "members"])
+        .flat_map(toml::Entry::strings)
         .map(|path| path.rsplit('/').next().unwrap_or(path))
         .collect();
 
@@ -160,34 +154,22 @@ fn leaks(crate_name: &str, tree: &str) -> Vec<String> {
 /// if something checks, so this is that check. burn-flex, the gates' CPU reference, and
 /// the features of [`DEV_FEATURES`] are held to the same rule.
 pub fn check_no_sim_in_ship() -> Result<(), String> {
-    let root = workspace_root();
     let mut violations = Vec::new();
 
-    check_every_member_is_classified(&root)?;
+    check_every_member_is_classified(&workspace_root())?;
 
     for crate_name in SHIPPABLE {
-        let out = Command::new("cargo")
-            .args([
-                "tree",
-                "--package",
-                crate_name,
-                "--edges",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}|{f}",
-            ])
-            .current_dir(&root)
-            .output()
-            .map_err(|e| format!("could not run cargo tree: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "cargo tree failed for {crate_name}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        violations.extend(leaks(crate_name, &String::from_utf8_lossy(&out.stdout)));
+        let tree = tree(&[
+            "--package",
+            crate_name,
+            "--edges",
+            "normal",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}|{f}",
+        ])?;
+        violations.extend(leaks(crate_name, &tree));
     }
 
     if violations.is_empty() {

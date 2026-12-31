@@ -36,6 +36,7 @@ mod silicon;
 mod sim;
 mod spec;
 mod testrun;
+mod toml;
 mod util;
 
 /// A task: what it accepts and what it does.

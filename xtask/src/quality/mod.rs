@@ -19,6 +19,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::cmd;
+use crate::toml;
 use crate::util::workspace_root;
 
 mod docs;
@@ -26,7 +28,6 @@ mod lexer;
 mod modules;
 mod ratchet;
 mod source;
-mod toml;
 
 #[cfg(test)]
 mod tests;
@@ -365,16 +366,8 @@ fn is_source(path: &str) -> bool {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("could not run git: {e}"))?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git {}: {}", args.join(" "), why.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    cmd::text(Command::new("git").args(args).current_dir(root))
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))
 }
 
 /// The commit this branch started from.
