@@ -35,15 +35,15 @@ struct Applied {
 /// Where a run's tiles are: `a`'s, the statistic's, the results, and with a scale its tiles and the
 /// products.
 struct AppliedAt {
-    a: u64,
-    statistic: u64,
-    applied: u64,
-    scale: Option<[u64; 2]>,
+    a: u32,
+    statistic: u32,
+    applied: u32,
+    scale: Option<[u32; 2]>,
 }
 
 impl AppliedAt {
     /// The op's results.
-    fn result(&self) -> u64 {
+    fn result(&self) -> u32 {
         self.scale.map_or(self.applied, |[_, products]| products)
     }
 }
@@ -165,7 +165,7 @@ impl RmsDivide<'_> {
                 "an RMS division's packed row of {pt} tiles leaves no slots"
             )));
         }
-        let packed_at = tt_isa::l1::DATA.base;
+        let packed_at = crate::l1::DATA_BASE;
         let stat_layout = reduce::Layout {
             in_at: packed_at,
             out_at: slot(packed_at, pt),
@@ -185,7 +185,7 @@ impl RmsDivide<'_> {
                 applied: quotient,
                 scale: gamma.map(|_| [scale, products]),
             };
-            crate::l1::note_planned_top(slot(at.result(), len));
+            crate::l1::note_planned_top(slot(at.result(), len).into());
             let (divided, scaled) = applied.kernels(len, &at)?;
             let mut gather = read_run(&packed.tensor_ref(), 0..pt, 1, packed_at).to_vec();
             gather.extend(read_run(&a.tensor_ref(), run.clone(), ct, at.a));
@@ -462,7 +462,7 @@ fn longest_run(applied: &Applied, tiles: usize) -> Result<usize> {
 
 /// Where a job has its group's `tiles` tiles, and those of a run of at most `longest` of them, which
 /// starts at the group's first.
-fn plan_slots(tiles: usize, longest: usize, scaled: bool) -> Result<(u64, AppliedAt)> {
+fn plan_slots(tiles: usize, longest: usize, scaled: bool) -> Result<(u32, AppliedAt)> {
     let arena = crate::l1::arena();
     let group = ("row tiles", tiles);
     let statistic = ("row statistic", 1);
@@ -503,7 +503,7 @@ impl StatisticKernels {
     fn new(
         stat: Statistic,
         [rows, width]: [usize; 2],
-        [from, to]: [u64; 2],
+        [from, to]: [u32; 2],
         probe: RowStatProbe,
     ) -> Result<Self> {
         let tiles = width.div_ceil(32);
@@ -584,7 +584,7 @@ struct RowsApplied {
     statistic: StatisticKernels,
     applied: Applied,
     /// The group's tiles.
-    tiles_at: u64,
+    tiles_at: u32,
     /// The first run's.
     at: AppliedAt,
     /// What the list that reads them is called.

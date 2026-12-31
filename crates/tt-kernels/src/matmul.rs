@@ -165,8 +165,8 @@ impl MatmulSemaphores {
 /// where its 1024 datums are packed.
 #[derive(Clone, Debug)]
 pub struct OutputTile {
-    pub pairs: Vec<(u64, u64)>,
-    pub out: u64,
+    pub pairs: Vec<(u32, u32)>,
+    pub out: u32,
 }
 
 /// The unpacker's view of a `tt_layout::Layout::tt_metal_32x32` tile in
@@ -201,12 +201,12 @@ pub const FACE_DATUMS: u32 = 256;
 /// sixteen unpack pairs per `k` through two banks each, so the roles must run
 /// concurrently (`harness::Run::concurrent` with the plan's `Layout::init`).
 pub fn tile_roles(
-    pairs: &[(u64, u64)],
+    pairs: &[(u32, u32)],
     sems: MatmulSemaphores,
     in_fmt: L1Format,
     out_fmt: u32,
     fidelity: Fidelity,
-    out: u64,
+    out: u32,
 ) -> [Vec<Instruction>; 3] {
     matmul_roles(
         &[OutputTile {
@@ -457,7 +457,7 @@ pub(crate) fn kernel_programs(
         allow_mop: bool,
         form: KernelForm,
         /// The first output's first pair and its result.
-        first: ((u64, u64), u64),
+        first: ((u32, u32), u32),
         pack: Option<PackLayout>,
         reload: Option<k_block::Reload>,
     }

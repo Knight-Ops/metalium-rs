@@ -1,8 +1,10 @@
 //! Rows packed into whole tiles: one row, several, stacks of them, and a row split into tiles.
 
-use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
+use crate::job::{read_bytes, read_part, slot, write_bytes};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -14,7 +16,7 @@ use super::{DramTensor, Elem};
 /// Bytes of one face row (16 datums) of a packed row's tiles ([`pack_row`]): 64 in FP32, 32 in
 /// BF16. A packed `A`'s pairs start `K` tile `kk`'s unpack this many bytes a row into its packed
 /// face ([`crate::matmul::packed_a_pairs`]). Only FP32 and BF16 rows are packed.
-pub const fn packed_row_bytes(format: TileFormat) -> u64 {
+pub const fn packed_row_bytes(format: TileFormat) -> u32 {
     match format.l1() {
         tt_isa::tile::L1Format::Bf16 => 32,
         _ => 64,
@@ -90,11 +92,11 @@ pub fn unpack_rows(
         |item| (item / kt * s * 32 + item % kt, 0),
         |item, half| {
             let (r, kk) = (item / kt, item % kt);
-            let in_tile = (r % 32) as u64;
+            let in_tile = (r % 32) as u32;
             let f = 2 * (in_tile / 16) + half;
             Some((
                 out.tile(r / 32, kk),
-                TILE_DATA + f * face + (in_tile % 16) * row_bytes,
+                SLOT_DATA + f * face + (in_tile % 16) * row_bytes,
             ))
         },
         None,
@@ -157,9 +159,9 @@ fn pack_rows_to(
         |item| (item / kt, item % kt),
         |item, half| {
             let (r, kk) = (item / kt, item % kt);
-            let (dst, d) = (out.tile(r * s + kk / 32, 0), (kk % 32) as u64);
+            let (dst, d) = (out.tile(r * s + kk / 32, 0), (kk % 32) as u32);
             let f = 2 * (d / 16) + half;
-            Some((dst, TILE_DATA + f * face + (d % 16) * row_bytes))
+            Some((dst, SLOT_DATA + f * face + (d % 16) * row_bytes))
         },
         None,
         units,
@@ -174,7 +176,7 @@ fn pack_rows_to(
 /// ([`pack_rows`], [`split_row`]): FP32 or BF16 for a packed row, any 32-bit element or BF16 for a
 /// split. A BFP tensor is refused: its exponents are shared along 16 datums of a face row, which
 /// one row's move cannot carry alone.
-fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
+fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u32> {
     let ok = match t.elem {
         Elem::F32 | Elem::BF16 => true,
         Elem::I32 | Elem::Bool => [SPLIT_ROW, UNPACK_ROWS].contains(&what),
@@ -249,8 +251,8 @@ pub(crate) fn stack_writes(
     stack: &DramTensor,
     rows: usize,
     tiles: std::ops::Range<usize>,
-    at: u64,
-    step: u64,
+    at: u32,
+    step: u32,
 ) -> Vec<[u32; 8]> {
     let line = packed_row_bytes(TileFormat::BF16);
     let face = 16 * line;
@@ -259,18 +261,12 @@ pub(crate) fn stack_writes(
         false => 0,
     };
     let write = |(q, kk): (usize, usize)| {
-        let (dst, r) = (stack.tile(0, kk * rows / 32), (kk * rows % 32) as u64);
+        let (dst, r) = (stack.tile(0, kk * rows / 32), (kk * rows % 32) as u32);
         [0, 1].map(|half| {
             let to = (2 * (r / 16) + half) * face + (r % 16) * line;
-            words::Move {
-                op: words::MoveOp::Write,
-                channel: u32::from(dst.channel().index()),
-                port: 0,
-                offset: (dst.offset() + TILE_DATA + to) as u32,
-                l1: (at + q as u64 * step + half * face + shift) as u32,
-                len: (rows as u64 * line) as u32,
-            }
-            .encode()
+            let to = SLOT_DATA + to;
+            let from = at + q as u32 * step + half * face + shift;
+            write_bytes(from, dst, to..to + rows as u32 * line, 0)
         })
     };
     tiles.enumerate().flat_map(write).collect()
@@ -292,25 +288,18 @@ pub fn stack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result
     };
     let (kt, line) = (t.cols / 32, packed_row_bytes(TileFormat::BF16));
     let group = 64.min(kt);
-    let stage = staging("stacked rows", group)? + TILE_DATA;
+    let stage = staging("stacked rows", group)? + SLOT_DATA;
     let out = stack_tensor(alloc, kt, rows)?;
     let jobs = runs(kt, units, group)
         .into_iter()
         .map(|run| {
-            let write = stack_writes(&out, rows, run.clone(), stage, TILE_SLOT);
+            let write = stack_writes(&out, rows, run.clone(), stage, SLOT_BYTES);
             let read = run
                 .enumerate()
                 .map(|(q, kk)| {
                     let src = t.tile(0, kk);
-                    words::Move {
-                        op: words::MoveOp::Read,
-                        channel: u32::from(src.channel().index()),
-                        port: (kk % tt_isa::dram::PORTS as usize) as u32,
-                        offset: (src.offset() + TILE_DATA) as u32,
-                        l1: (stage + q as u64 * TILE_SLOT) as u32,
-                        len: ((16 + rows as u64 + 1) * line) as u32,
-                    }
-                    .encode()
+                    let part = SLOT_DATA..SLOT_DATA + (16 + rows as u32 + 1) * line;
+                    read_bytes(src, part, kk, slot(stage, q))
                 })
                 .collect();
             vec![Step::Transfer {
@@ -330,7 +319,7 @@ const UNPACK_ROWS: &str = "unpacked rows";
 
 /// Where a face row half goes ([`face_row_jobs`]'s `dst`): a slot's range and the byte offset
 /// inside it.
-type FaceRowDst<'a> = dyn Fn(usize, u64) -> Option<(DramRange, u64)> + 'a;
+type FaceRowDst<'a> = dyn Fn(usize, u32) -> Option<(DramRange, u32)> + 'a;
 
 /// The jobs of a move of one row of each of `n` source tiles of `t` ([`pack_rows`],
 /// [`split_row`]): item `q`'s source tile is `t.tile(r / 32, kk)` and its row `r % 32`
@@ -344,7 +333,7 @@ pub(crate) fn face_row_jobs(
     t: &DramTensor,
     n: usize,
     source: impl Fn(usize) -> (usize, usize),
-    dst: impl Fn(usize, u64) -> Option<(DramRange, u64)>,
+    dst: impl Fn(usize, u32) -> Option<(DramRange, u32)>,
     also: Option<&FaceRowDst<'_>>,
     units: usize,
     what: &'static str,
@@ -359,41 +348,26 @@ pub(crate) fn face_row_jobs(
             let (mut read, mut write) = (Vec::new(), Vec::new());
             for (q, item) in run.enumerate() {
                 let (r, kk) = source(item);
-                let (src, slot) = (t.tile(r / 32, kk), stage + q as u64 * TILE_SLOT);
-                let r = (r % 32) as u64;
+                let (src, slot) = (t.tile(r / 32, kk), slot(stage, q));
+                let r = (r % 32) as u32;
                 // Row `r` of faces `2 (r / 16)` and the next: the first's rows from `r` on, then
                 // the second's row `r` (row 0: face 0 whole, then face 1's first row).
-                let from = TILE_DATA + 2 * (r / 16) * face + (r % 16) * row_bytes;
-                read.push(
-                    words::Move {
-                        op: words::MoveOp::Read,
-                        channel: u32::from(src.channel().index()),
-                        port: (kk % tt_isa::dram::PORTS as usize) as u32,
-                        offset: (src.offset() + from) as u32,
-                        l1: (slot + from) as u32,
-                        len: (face + row_bytes) as u32,
-                    }
-                    .encode(),
-                );
-                for (half, to) in (0..2u64)
+                let from = SLOT_DATA + 2 * (r / 16) * face + (r % 16) * row_bytes;
+                read.push(read_part(src, from..from + face + row_bytes, kk, slot));
+                for (half, to) in (0..2u32)
                     .flat_map(|half| [Some(dst(item, half)), also.map(|f| f(item, half))])
                     .enumerate()
                 {
-                    let half = half as u64 / 2;
+                    let half = half as u32 / 2;
                     let Some(Some((to, at))) = to else {
                         continue;
                     };
-                    write.push(
-                        words::Move {
-                            op: words::MoveOp::Write,
-                            channel: u32::from(to.channel().index()),
-                            port: 0,
-                            offset: (to.offset() + at) as u32,
-                            l1: (slot + from + half * face) as u32,
-                            len: row_bytes as u32,
-                        }
-                        .encode(),
-                    );
+                    write.push(write_bytes(
+                        slot + from + half * face,
+                        to,
+                        at..at + row_bytes,
+                        0,
+                    ));
                 }
             }
             vec![Step::Transfer {
@@ -552,13 +526,13 @@ pub fn split_row(
     // Output column `y` of the one row at the twin's row `y / 32`, column `y % 32`.
     let to_twin = twin.map(|twin| {
         let tiles = &tiles;
-        move |q: usize, half: u64| {
+        move |q: usize, half: u32| {
             let (_, y) = s.place(32 * tiles[q] + 16 * half as usize)?;
             let (tr, tc) = (y / 32, y % 32);
             let f = 2 * ((tr % 32) / 16) + tc / 16;
             Some((
                 twin.tile(tr / 32, 0),
-                TILE_DATA + f as u64 * face + ((tr + shift) % 16) as u64 * row_bytes,
+                SLOT_DATA + f as u32 * face + ((tr + shift) % 16) as u32 * row_bytes,
             ))
         }
     });
@@ -579,7 +553,7 @@ pub fn split_row(
             let f = 2 * ((j % 32) / 16) + (y % 32) / 16;
             Some((
                 out.tile(j / 32, y / 32),
-                TILE_DATA + f as u64 * face + (j % 16) as u64 * row_bytes,
+                SLOT_DATA + f as u32 * face + (j % 16) as u32 * row_bytes,
             ))
         },
         to_twin.as_ref().map(|f| f as &FaceRowDst<'_>),

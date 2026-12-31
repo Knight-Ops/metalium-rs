@@ -11,10 +11,12 @@
 //! `min(limit, k)`, which needs no reading back.
 
 use std::sync::Arc;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
-use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::record;
 
 use crate::code::Programs;
+use crate::job::{read_bytes, write_bytes};
 use crate::memo::KeptPrograms;
 use crate::sfpu::choose_ids::{self, kept, Node, MAX_K, SEGMENT};
 use crate::tensor::{DramAlloc, DramTensor, Elem, Pad, Result, Step, TensorError, Work};
@@ -124,12 +126,12 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
         let (layout, programs) = &**made;
         let first = s * SEGMENT;
         let tiles = node.places.div_ceil(1024);
-        let run = |tile: usize, at: u64| {
+        let run = |tile: usize, at: u32| {
             [
                 record::ReadRun {
                     first: tile as u32,
                     count: tiles as u32,
-                    at: at as u32,
+                    at,
                     flags: record::ReadRunFlags::empty(),
                     ct: 1,
                     rt: 0,
@@ -144,18 +146,13 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
             gather.push(layout.base_entry(first));
             // The face row that holds row `r`'s limit, to the slot's first.
             let (from, q) = (limits.tile(r / 32, 0), r % 32);
-            gather.push(
-                words::Move {
-                    op: words::MoveOp::Read,
-                    channel: u32::from(from.channel().index()),
-                    port: (r % tt_isa::dram::PORTS as usize) as u32,
-                    offset: (from.offset() + TILE_DATA) as u32
-                        + (q / 16 * 2048 + q % 16 * 64) as u32,
-                    l1: (layout.limit_at + TILE_DATA) as u32,
-                    len: 64,
-                }
-                .encode(),
-            );
+            let row = SLOT_DATA + (q / 16 * 2048 + q % 16 * 64) as u32;
+            gather.push(read_bytes(
+                from,
+                row..row + 64,
+                r,
+                layout.limit_at + SLOT_DATA,
+            ));
         }
         let tile = r * stride + first / 1024;
         gather.extend(run(tile, layout.in_at));
@@ -163,28 +160,19 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
             gather.extend(run(tile + n, layout.ids_at));
         }
         let mut scatter = vec![layout.compact_entry(*node, first, fill)];
-        let mut write = |to: tt_isa::dram::DramRange, at: u64, from: u64, bytes: u32| {
-            scatter.push(
-                words::Move {
-                    op: words::MoveOp::Write,
-                    channel: u32::from(to.channel().index()),
-                    port: 0,
-                    offset: (to.offset() + TILE_DATA + at) as u32,
-                    l1: from as u32,
-                    len: bytes,
-                }
-                .encode(),
-            )
+        let mut write = |to: tt_isa::dram::DramRange, at: u32, from: u32, bytes: u32| {
+            let at = SLOT_DATA + at;
+            scatter.push(write_bytes(from, to, at..at + bytes, 0))
         };
         if last {
             // Sixteen ids a face row, each into row `r`.
-            let q = (r % 32) as u64;
+            let q = (r % 32) as u32;
             for run in 0..k.div_ceil(16) {
-                let face = 2 * (q / 16) + run as u64 % 2;
+                let face = 2 * (q / 16) + run as u32 % 2;
                 write(
                     out.tile(r / 32, run / 2),
                     face * 1024 + q % 16 * 64,
-                    layout.flags_at + u64::from(tt_isa::compact::run_at(run as u32)),
+                    layout.flags_at + tt_isa::compact::run_at(run as u32),
                     64,
                 );
             }
@@ -195,8 +183,8 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
                 let to = s * kept(k) / 512 + half;
                 write(
                     out.tile(r * 2 * next + part + to / 2, 0),
-                    to as u64 % 2 * 2048,
-                    from + half as u64 / 2 * TILE_SLOT + TILE_DATA + half as u64 % 2 * 2048,
+                    to as u32 % 2 * 2048,
+                    from + half as u32 / 2 * SLOT_BYTES + SLOT_DATA + half as u32 % 2 * 2048,
                     2048,
                 );
             }

@@ -341,7 +341,7 @@ impl<T: Transport> Session<T> {
         let producer = |k: usize, u: usize| -> Vec<[u32; 8]> {
             let (first, count) = (runs[k].start, runs[k].len());
             if scheme == RowScheme::Gddr {
-                return tensor::packed_twin_writes(twin, first, count, src);
+                return tensor::packed_twin_writes(twin, first, count, crate::l1::address(src));
             }
             let others: Vec<(u8, u8)> = reading
                 .iter()

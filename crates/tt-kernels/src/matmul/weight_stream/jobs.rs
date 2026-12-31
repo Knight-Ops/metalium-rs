@@ -20,7 +20,8 @@ use crate::tile_op::matmul::result_elem;
 use crate::tile_op::multicast::transfer;
 use tt_isa::dataflow::Action;
 use tt_isa::dm::record::{GatherFlags, GatherWord, TensorRef};
-use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_SLOT};
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 /// The credit words of a partial handed on: how many the second part's unit has been sent, and how
 /// many it has taken.
@@ -77,22 +78,22 @@ fn refused<T>(why: impl std::fmt::Display) -> tensor::Result<T> {
 /// [`record::GATHER`] of them reads, as entries of a list. The mover takes some 0.4 us a read to walk
 /// that record by column, 3.3 a chunk of the 5.7 its sender has, and every unit of the group waits for
 /// its sender.
-fn column_reads(b: &DramTensor, chunk: &Chunk, at: u64, slot: u64) -> Vec<Entry> {
+fn column_reads(b: &DramTensor, chunk: &Chunk, at: u32, slot: u32) -> Vec<Entry> {
     let nt = b.grid()[1];
     let most = tt_isa::noc::niu::MAX_REQUEST_BYTES as usize / slot as usize;
     let mut reads = Vec::new();
     for j in 0..chunk.cols {
         for k in (0..chunk.count).step_by(most) {
             let from = b.placement.slot((chunk.k0 + k) * nt + chunk.j0 + j);
-            let n = most.min(chunk.count - k) as u64;
+            let n = most.min(chunk.count - k) as u32;
             reads.push(
                 words::Move {
                     op: words::MoveOp::Read,
                     channel: u32::from(from.channel().index()),
                     port: (j + k / most) as u32 % 2,
-                    offset: from.offset() as u32,
-                    l1: (at + (j * chunk.count + k) as u64 * slot) as u32,
-                    len: (n * slot) as u32,
+                    offset: from.offset32(),
+                    l1: at + (j * chunk.count + k) as u32 * slot,
+                    len: n * slot,
                 }
                 .encode(),
             );
@@ -133,11 +134,11 @@ pub(super) fn place(s: Shape, k_part: usize, slots: Slots) -> tensor::Result<Pla
     let mut req = Requirements::new(1);
     let a = req.scratch(
         "weight-stream A",
-        (s.rows * k_part) as u64 * slots.a,
+        (s.rows * k_part) as u64 * u64::from(slots.a),
         64,
         0..1,
     );
-    let chunk = (s.kq * WIDTH) as u64 * slots.b;
+    let chunk = (s.kq * WIDTH) as u64 * u64::from(slots.b);
     let ring = req.scratch("weight-stream B", s.ring as u64 * chunk, 64, 0..1);
     let tiles = (s.rows * WIDTH) as u64 * TILE_SLOT;
     let out = req.scratch("weight-stream out", tiles, 64, 0..1);
@@ -335,10 +336,10 @@ impl Cut {
 /// Where a unit's operands and results lie in its L1.
 #[derive(Clone, Copy)]
 struct Addresses {
-    a: u64,
-    ring: u64,
-    out: u64,
-    partial: u64,
+    a: u32,
+    ring: u32,
+    out: u32,
+    partial: u32,
 }
 
 impl Addresses {
@@ -454,9 +455,9 @@ impl Lists<'_> {
     }
 
     /// Where chunk `c` of a stream lies in its unit's ring.
-    fn ring_slot(&self, c: usize) -> u64 {
+    fn ring_slot(&self, c: usize) -> u32 {
         let s = self.cut.shape;
-        self.at.ring + ((c % s.ring) * s.kq * WIDTH) as u64 * self.cut.slots.b
+        self.at.ring + ((c % s.ring) * s.kq * WIDTH) as u32 * self.cut.slots.b
     }
 }
 
@@ -526,10 +527,10 @@ impl Unit<'_> {
     }
 
     /// Where `chunk`'s first tile of the strip lies.
-    fn strip_at(&self, chunk: &Chunk) -> u64 {
+    fn strip_at(&self, chunk: &Chunk) -> u32 {
         let cut = &self.of.cut;
         let before = (chunk.k0 - cut.inner(self.p).start) * cut.shape.rows;
-        self.of.at.a + before as u64 * cut.slots.a
+        self.of.at.a + before as u32 * cut.slots.a
     }
 
     /// Every chunk of its stream as a gather, a kernel and a writer's list, at the end of `job`.
@@ -598,8 +599,8 @@ impl Unit<'_> {
         };
         let tail = ChunkCode {
             count: chunk.count - one,
-            a_at: code.a_at + one as u64 * slots.a,
-            b_at: code.b_at + (one * down) as u64 * slots.b,
+            a_at: code.a_at + one as u32 * slots.a,
+            b_at: code.b_at + (one * down) as u32 * slots.b,
             setup: !self.of.probe.no_setup,
             first: None,
             ..code
@@ -654,7 +655,7 @@ impl Unit<'_> {
 
     /// The gather of `chunk` less the operand whose flag is `resident`: its rows of the strip, to
     /// `a_at`, or its tiles of `B`, to their ring slot.
-    fn gather(&self, resident: GatherFlags, chunk: &Chunk, a_at: u64) -> [Entry; 5] {
+    fn gather(&self, resident: GatherFlags, chunk: &Chunk, a_at: u32) -> [Entry; 5] {
         let (mut a, mut b) = (self.of.a_ref, self.of.b_ref);
         a.first += chunk.k0 as u32;
         b.first += (chunk.k0 * self.of.cut.grid[2]) as u32;
@@ -665,8 +666,8 @@ impl Unit<'_> {
         let head = record::Gather {
             op: record::GatherOp::Gather,
             word: self.of.formats.with(resident).with_kt(chunk.count as u32),
-            a_at: a_at as u32,
-            b_at: self.of.ring_slot(chunk.c) as u32,
+            a_at,
+            b_at: self.of.ring_slot(chunk.c),
             i0: self.rows.start as u32,
             rows: self.rows.len() as u32,
             j0: chunk.j0 as u32,
@@ -692,7 +693,7 @@ impl Unit<'_> {
 
     /// The sender's part of `chunk`: read into its ring slot, and sent from the head of the same chunk's
     /// writes, which run a chunk ahead of the kernel's. `a_at` is what its gather names and never reads.
-    fn send(&self, chunk: &Chunk, a_at: u64, moves: &mut Moves) {
+    fn send(&self, chunk: &Chunk, a_at: u32, moves: &mut Moves) {
         let Lists { product, probe, .. } = self.of;
         let (slot, bytes_a_tile) = (self.of.ring_slot(chunk.c), self.of.cut.slots.b);
         moves.read.push(transfer(Action::Reserve));
@@ -714,10 +715,10 @@ impl Unit<'_> {
         // Its own tile alone is no multicast.
         let alone = self.readers == 0;
         if !alone && !probe.skips(probe.no_data, chunk.c) {
-            let bytes = (chunk.cols * chunk.count) as u32 * bytes_a_tile as u32;
+            let bytes = (chunk.cols * chunk.count) as u32 * bytes_a_tile;
             let misrouted = MISROUTE.load(std::sync::atomic::Ordering::Relaxed);
-            let to = slot as u32 + u32::from(misrouted) * bytes_a_tile as u32;
-            write.push(multicast(self.rect, slot as u32, to, bytes));
+            let to = slot + u32::from(misrouted) * bytes_a_tile;
+            write.push(multicast(self.rect, slot, to, bytes));
         }
         // The credit settles the multicasts first: the count follows the data.
         write.push(READY.add(self.me, 1));
@@ -745,7 +746,7 @@ impl Unit<'_> {
         let (to, at) = (self.partner(self.p + 1), self.of.at);
         write.push(TAKEN.wait(chunk.n as u32 + 1));
         let bytes = ((self.rows.len() * chunk.cols) as u64 * TILE_SLOT) as u32;
-        write.extend(copy_to(to, at.out as u32, at.partial as u32, bytes));
+        write.extend(copy_to(to, at.out, at.partial, bytes));
         write.push(SENT.add(to, 1));
     }
 
@@ -762,8 +763,8 @@ impl Unit<'_> {
                     op: words::MoveOp::Write,
                     channel: u32::from(to.channel().index()),
                     port: 0,
-                    offset: (to.offset() + tile.data_offset()) as u32,
-                    l1: (slot(from, t) + tile.data_offset()) as u32,
+                    offset: to.offset32() + tile.l1_data(),
+                    l1: slot(from, t) + tile.l1_data(),
                     len: tile.data_bytes() as u32,
                 }
                 .encode()
@@ -772,8 +773,8 @@ impl Unit<'_> {
         }
         write.push(
             record::Scatter {
-                out_at: (from + TILE_DATA) as u32,
-                stride: TILE_SLOT as u32,
+                out_at: from + SLOT_DATA,
+                stride: SLOT_BYTES,
                 i0: i0 as u32,
                 rows: rows as u32,
                 j0: chunk.j0 as u32,

@@ -1,7 +1,7 @@
 //! Grouped products: pages of rows, each page by the block its id names.
 
 use tt_isa::dm::record::{self, TensorRef};
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::block_model::chunk_plan;
 use super::routed::{break_between, ChosenBlocks, IndexedJobs, NamedBy, Routed};
@@ -304,7 +304,7 @@ pub(crate) fn dense_row_writes(
     how: RowsWrite,
 ) -> Result<()> {
     // A tile row's 32 FP32 datums.
-    const ROW: u64 = 32 * 4;
+    const ROW: u32 = 32 * 4;
     let refuse = |why: String| {
         Err(TensorError::Shape(format!(
             "a grouped matmul written as dense rows: {why}"
@@ -322,12 +322,12 @@ pub(crate) fn dense_row_writes(
                 "its record {kind:#x} names its result other than as one tile row's scatter"
             ));
         };
-        let [at, stride, j0, cols] = [row.out_at, row.stride, row.j0, row.cols].map(u64::from);
+        let [at, stride, j0, cols] = [row.out_at, row.stride, row.j0, row.cols];
         let mut turn = 0;
         // Row `r`'s datums from `32 j + skip` on, `len` bytes from L1 `from`.
-        let mut write = |r: u64, j: u64, skip: u64, from: u64, len: u64| {
+        let mut write = |r: u32, j: u32, skip: u32, from: u32, len: u32| {
             let to = dense.tile(32 * page + r as usize, (j / 32) as usize);
-            let place = TILE_DATA + (j % 32) * ROW + 4 * skip;
+            let place = SLOT_DATA + (j % 32) * ROW + 4 * skip;
             out.push(write_bytes(from, to, place..place + len, turn));
             turn += 1;
         };
@@ -346,7 +346,7 @@ pub(crate) fn dense_row_writes(
             }
             // Row `r` of the run's block at `at + r 128 cols`, each piece within one slot.
             RowsWrite::Untilize => {
-                if stride != TILE_SLOT {
+                if stride != SLOT_BYTES {
                     return refuse(format!("its outputs {stride} bytes apart, not a slot"));
                 }
                 let pitch = cols * ROW;
@@ -372,7 +372,7 @@ pub(crate) fn grouped_bytes(
     jobs: &[Job],
     units: usize,
     pid: &[u32],
-    idx_slot: u64,
+    idx_slot: u32,
 ) -> Vec<crate::profile_mode::OpBytes> {
     let units = units.max(1);
     let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units];
@@ -385,7 +385,7 @@ pub(crate) fn grouped_bytes(
                 continue;
             };
             for rec in records(entries) {
-                let ids = record::ReadRun::of(&rec[0]).filter(|r| u64::from(r.at) == idx_slot);
+                let ids = record::ReadRun::of(&rec[0]).filter(|r| r.at == idx_slot);
                 if let Some(ids) = ids {
                     held[u] = ids.first as usize;
                 }
@@ -393,7 +393,7 @@ pub(crate) fn grouped_bytes(
                     record::GATHER_INDEXED => {
                         let row0 = held[u] * 32;
                         let mut index = |at: u32| {
-                            let w = (u64::from(at) - idx_slot - TILE_DATA) / 4;
+                            let w = (at - idx_slot - SLOT_DATA) / 4;
                             let (face, r) = (w / 256, (w % 256) / 16);
                             pid.get(row0 + (face / 2 * 16 + r) as usize)
                                 .copied()

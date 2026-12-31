@@ -24,8 +24,9 @@
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::compact::Compact;
 use tt_isa::dm::words::{Fill, FillOp};
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 
 use super::choose::{self, At, Order, CUT_ROUNDS, LAST, NONE};
@@ -35,6 +36,7 @@ use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_datums_to_dst, unpack_tile_to_dst,
 };
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 use crate::runtime::SemaphoreInit;
 
@@ -169,15 +171,15 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
 #[derive(Clone, Debug)]
 pub struct Layout {
     /// The dense row's tiles, scores or keys.
-    pub in_at: u64,
+    pub in_at: u32,
     /// The row's limit at datum 0 and the segment's first place at [`BASE_DATUM`]; the first level's.
-    pub limit_at: u64,
+    pub limit_at: u32,
     /// The places' ids, past the first level.
-    pub ids_at: u64,
+    pub ids_at: u32,
     /// The keys, then the kept places' keys.
-    pub keys_at: u64,
+    pub keys_at: u32,
     /// The flags, then the kept places' ids.
-    pub flags_at: u64,
+    pub flags_at: u32,
     keyed: Semaphore,
     packed: Semaphore,
     unpacked: Semaphore,
@@ -193,7 +195,7 @@ impl Layout {
             value: first as u32,
             // All but the tile's first 31 rows.
             valid: tt_isa::dm::fill::param(31, 32),
-            dst: self.limit_at as u32,
+            dst: self.limit_at,
         }
         .encode()
     }
@@ -201,9 +203,9 @@ impl Layout {
     /// The entry that slides the job's kept places together, places past the kept `fill`.
     pub fn compact_entry(&self, node: Node, first: usize, fill: u32) -> [u32; 8] {
         Compact {
-            flags: self.flags_at as u32,
-            keys: if node.last { 0 } else { self.keys_at as u32 },
-            ids: if node.scores { 0 } else { self.ids_at as u32 },
+            flags: self.flags_at,
+            keys: if node.last { 0 } else { self.keys_at },
+            ids: if node.scores { 0 } else { self.ids_at },
             count: node.places as u32,
             first: first as u32,
             keep: kept(node.k) as u32,
@@ -272,10 +274,7 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
     tile_unpack_config(&mut words, layout.in_at);
     unpack.extend(config_program(&words));
     for t in 0..n {
-        unpack.extend(unpack_tile_to_dst(
-            layout.in_at + t as u64 * TILE_SLOT,
-            64 * t as u32,
-        ));
+        unpack.extend(unpack_tile_to_dst(slot(layout.in_at, t), 64 * t as u32));
     }
     if node.scores {
         let limit = At::of(n).limit;
@@ -300,12 +299,9 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
         .extend(sync::post_after(Unit::Sfpu, layout.computed));
 
     let mut pack = vec![state_id()];
-    let tiles_to = |pack: &mut Vec<Instruction>, at: u64| {
+    let tiles_to = |pack: &mut Vec<Instruction>, at: u32| {
         for t in 0..n {
-            pack.extend(pack_tile_from_dst(
-                at + t as u64 * TILE_SLOT + TILE_DATA,
-                64 * t as u32,
-            ));
+            pack.extend(pack_tile_from_dst(slot(at, t) + SLOT_DATA, 64 * t as u32));
         }
     };
     if !node.last {

@@ -281,7 +281,7 @@ impl Stages<'_> {
             let block @ [h, _] = [item / rule.blocks, item % rule.blocks];
             let steps = raw_kernels(tiles, (h % 32) as u32, self.how)?;
             let mut gather = rule.read_block(&raw, block, &(0..rule.vd))?;
-            let to = |first: usize, n: usize, slot: u64, what: &str| {
+            let to = |first: usize, n: usize, slot: u32, what: &str| {
                 let [at, extent] = self.place(block, first, n);
                 write_tiles(self.between, at, extent, slot, what)
             };
@@ -340,7 +340,7 @@ impl Stages<'_> {
         [out, s_out]: [&DramTensor; 2],
     ) -> Result<Job> {
         let (rule, z) = (&self.rule, &self.columns);
-        let from = |b: usize, first: usize, n: usize, to: u64| {
+        let from = |b: usize, first: usize, n: usize, to: u32| {
             let [place, extent] = self.place([h, b], first, n);
             read_tiles(self.between, place, extent, to, "a block's wide results")
         };

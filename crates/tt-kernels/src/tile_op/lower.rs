@@ -38,11 +38,12 @@
 
 use tt_isa::dm::record::{self, ReadRunFlags};
 use tt_isa::dm::words;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::allocate;
 use super::distribute::Deal;
 use super::{Access, At, Combine, Dim, IterKind, Layout, TileMap, TileOp};
-use crate::job::write_run;
+use crate::job::{slot, write_run};
 use crate::tensor::{self, Job, Result, Step, TensorError};
 
 mod block;
@@ -111,12 +112,12 @@ const WAIT_FOR_PARTIAL: [u32; 8] = words::Wait::MOVES.encode();
 
 /// Last in such a link's gather, after its reads: the partial the last link wrote to the result's
 /// tile `tile` (`result`, its reference), reloaded into the slot `prior`.
-fn reload(tile: usize, prior: u64, result: &[[u32; 8]; 2]) -> [[u32; 8]; 3] {
+fn reload(tile: usize, prior: u32, result: &[[u32; 8]; 2]) -> [[u32; 8]; 3] {
     [
         record::ReadRun {
             first: tile as u32,
             count: 1,
-            at: prior as u32,
+            at: prior,
             flags: record::ReadRunFlags::empty(),
             ct: 0,
             rt: 0,
@@ -212,7 +213,7 @@ pub fn chunked_jobs(op: &TileOp, chunk: usize) -> Result<Vec<Job>> {
 fn run_record(
     first: usize,
     count: usize,
-    at: u64,
+    at: u32,
     flags: ReadRunFlags,
     ct: usize,
     rt: u32,
@@ -220,7 +221,7 @@ fn run_record(
     record::ReadRun {
         first: first as u32,
         count: count as u32,
-        at: at as u32,
+        at,
         flags,
         ct: ct as u32,
         rt,
@@ -270,7 +271,7 @@ impl<'a> Walk<'a> {
         &self,
         a: &Access,
         run: &Run,
-        at: u64,
+        at: u32,
         held: bool,
         out: &mut Vec<[u32; 8]>,
     ) -> Result<()> {
@@ -402,7 +403,7 @@ impl<'a> Walk<'a> {
 /// each slot, with no list of rows.
 ///
 /// [`Broadcast::Block`]: crate::sfpu::ops::Broadcast::Block
-fn block_reads(first: usize, count: usize, period: usize, at: u64, ct: usize) -> Vec<[u32; 8]> {
+fn block_reads(first: usize, count: usize, period: usize, at: u32, ct: usize) -> Vec<[u32; 8]> {
     let mut out = Vec::new();
     let mut n = 0;
     while n < count {
@@ -412,7 +413,7 @@ fn block_reads(first: usize, count: usize, period: usize, at: u64, ct: usize) ->
             record::ReadRun {
                 first: t as u32,
                 count: len as u32,
-                at: (at + n as u64 * tt_isa::dm::TILE_SLOT) as u32,
+                at: slot(at, n),
                 flags: record::ReadRunFlags::empty(),
                 ct: ct as u32,
                 rt: 0,
@@ -425,7 +426,7 @@ fn block_reads(first: usize, count: usize, period: usize, at: u64, ct: usize) ->
 }
 
 /// A result's tiles for one run, from the slots at `at`.
-fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 8]>) {
+fn write(r: &Access, run: &std::ops::Range<usize>, at: u32, out: &mut Vec<[u32; 8]>) {
     match &r.layout {
         Layout::Tiles(t) | Layout::Packed { tiles: t, .. } | Layout::Stacked { tiles: t, .. } => {
             out.extend(write_run(at, t, run.clone()));
@@ -437,8 +438,8 @@ fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 
             stack,
             *rows,
             run.clone(),
-            at + tt_isa::dm::TILE_DATA,
-            tt_isa::dm::TILE_SLOT,
+            at + SLOT_DATA,
+            SLOT_BYTES,
         )),
     }
 }

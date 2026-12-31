@@ -21,7 +21,7 @@ pub(crate) const B_STRIDE_GPR: Gpr = Gpr::R27;
 /// The constant step from each tile pair to the next, in bytes, if there is
 /// one: `(da, db)`, both non-negative multiples of the tile alignment. One
 /// pair has none to need.
-pub(super) fn even_strides(pairs: &[(u64, u64)]) -> Option<(u64, u64)> {
+pub(super) fn even_strides(pairs: &[(u32, u32)]) -> Option<(u32, u32)> {
     if pairs.len() < 2 {
         return None;
     }
@@ -31,7 +31,7 @@ pub(super) fn even_strides(pairs: &[(u64, u64)]) -> Option<(u64, u64)> {
         Some((a1.checked_sub(a0)?, b1.checked_sub(b0)?))
     };
     let first = step(0)?;
-    let align = TileImage::ALIGNMENT as u64;
+    let align = TileImage::ALIGNMENT as u32;
     if first.0 % align != 0 || first.1 % align != 0 {
         return None;
     }
@@ -46,7 +46,7 @@ pub(super) const MIN_EVEN_RUN: usize = 4;
 
 /// `pairs` cut into maximal runs each evenly spaced as [`even_strides`] needs: `(first, length,
 /// (da, db))`, a run of one taking a zero step.
-pub(super) fn even_runs(pairs: &[(u64, u64)]) -> Vec<(usize, usize, (u64, u64))> {
+pub(super) fn even_runs(pairs: &[(u32, u32)]) -> Vec<(usize, usize, (u32, u32))> {
     let mut runs = Vec::new();
     let mut start = 0;
     while start < pairs.len() {
@@ -72,10 +72,10 @@ pub(super) fn even_runs(pairs: &[(u64, u64)]) -> Vec<(usize, usize, (u64, u64))>
 /// to the unpackers.
 pub(super) fn gpr_retarget(
     fmts: SrcFormats,
-    (a_tile, b_tile): (u64, u64),
-    (da, db): (u64, u64),
+    (a_tile, b_tile): (u32, u32),
+    (da, db): (u32, u32),
 ) -> Vec<Instruction> {
-    let units = |x: u64| crate::datapath::tile_base_units(x);
+    let units = |x: u32| crate::datapath::tile_base_units(x);
     let mut p = vec![
         emit::wait_for_unpacker0(Before::CONFIG),
         emit::wait_for_unpacker1(Before::CONFIG),
@@ -131,7 +131,7 @@ pub(crate) fn gpr_step() -> Vec<Instruction> {
 /// `REG3_Base_address` is sampled by the unpacker, so the previous unpack on
 /// each must have drained first, and the next must not start before the write
 /// has landed (`WRCFG` is not visible for two cycles, `ConfigurationUnit.md`).
-pub(super) fn retarget(fmts: SrcFormats, a_tile: u64, b_tile: u64) -> Vec<Instruction> {
+pub(super) fn retarget(fmts: SrcFormats, a_tile: u32, b_tile: u32) -> Vec<Instruction> {
     let mut p = vec![
         emit::wait_for_unpacker0(Before::CONFIG),
         emit::wait_for_unpacker1(Before::CONFIG),

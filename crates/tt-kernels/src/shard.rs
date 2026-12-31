@@ -18,8 +18,10 @@
 use std::collections::VecDeque;
 
 use tt_device::{Device, Transport, TransportError, Window};
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::noc::{Noc0, NocCoord};
 
+use crate::job::slot;
 use crate::link::{Dest, Dir, Link, LinkError, Mover, Source};
 use crate::matmul::{self, Arithmetic, HostProduct, MATMUL_OUT, MATMUL_STAGE};
 use crate::runtime::{self, Kernel, RoleImages, RunError, Schedule};
@@ -634,7 +636,7 @@ impl<T: Transport> Fabric<T> {
         let (in_fmt, out_fmt) = how.route.formats();
         let staged = matmul::stage_matmul(a, b, mkn, (in_fmt, in_fmt))?;
         self.deliver(chip, MATMUL_STAGE as u32, &staged.a)?;
-        self.deliver(chip, staged.b_at as u32, &staged.b)?;
+        self.deliver(chip, staged.b_at, &staged.b)?;
         let [unpack, math, pack] =
             matmul::matmul_roles(&staged.outputs, staged.sems, in_fmt, out_fmt, how.fidelity);
         let kernel = Kernel::new([&unpack, &math, &pack], Schedule::Concurrent(&staged.init));
@@ -741,7 +743,6 @@ impl<T: Transport> Fabric<T> {
         use crate::sfpu::ops::{kind_sfpu, program};
         use crate::sfpu::reduce::{math_programs, plan_layout, roles, Axis, ReduceOp};
         use crate::sfpu::{Format, LReg, LoopPolicy, Program};
-        use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 
         let [rt, ct] = [rows.div_ceil(32), cols.div_ceil(32)];
         let (outputs, per, last, dims) = match axis {
@@ -776,13 +777,13 @@ impl<T: Transport> Fabric<T> {
                     Axis::Rows => n * ct + k,
                 };
                 stages.push((
-                    layout.in_at + (k * per + n) as u64 * TILE_SLOT,
+                    slot(layout.in_at, k * per + n).into(),
                     &tiled[tile * matmul::TILE_IMAGE_BYTES..(tile + 1) * matmul::TILE_IMAGE_BYTES],
                 ));
             }
         }
         let reads: Vec<_> = (0..outputs)
-            .map(|k| (layout.out_at + k as u64 * TILE_SLOT + TILE_DATA, 4096))
+            .map(|k| (u64::from(slot(layout.out_at, k) + SLOT_DATA), 4096))
             .collect();
         let mut kernel = Kernel::new(
             [&code[0], &code[1], &code[2]],

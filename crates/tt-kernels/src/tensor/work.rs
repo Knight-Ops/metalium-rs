@@ -230,7 +230,7 @@ pub(super) fn arena_group(want: usize) -> usize {
 /// `slots` tile slots of scratch for the mover's own use, planned in the data
 /// arena (`crate::l1`): where an element-wise run or a column sum stages its
 /// tiles.
-pub(super) fn staging(name: &'static str, slots: usize) -> Result<u64> {
+pub(super) fn staging(name: &'static str, slots: usize) -> Result<u32> {
     let [at] = scratch(crate::l1::arena(), [(name, slots)])?;
     Ok(at)
 }
@@ -239,7 +239,7 @@ pub(super) fn staging(name: &'static str, slots: usize) -> Result<u64> {
 pub(super) fn scratch<const N: usize>(
     arena: tt_isa::l1::Region,
     runs: [(&'static str, usize); N],
-) -> Result<[u64; N]> {
+) -> Result<[u32; N]> {
     let mut req = crate::l1::Requirements::new(1);
     let held = runs.map(|(name, slots)| {
         req.scratch(name, slots as u64 * TILE_SLOT, tt_isa::dram::ALIGN, 0..1)

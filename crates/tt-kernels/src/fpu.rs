@@ -10,6 +10,7 @@ use crate::{
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
 use tt_isa::dm::words;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::{
     backend::{Before, ConfigWords},
     cfg::generated::alu,
@@ -217,10 +218,7 @@ fn pool_roles(op: PoolOp, bf16: bool, layout: &Layout) -> [Vec<Instruction>; 3] 
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(datapath::pack_tile_from_dst(
-        layout.out_at + tt_isa::dm::TILE_DATA,
-        0,
-    ));
+    pack.extend(datapath::pack_tile_from_dst(layout.out_at + SLOT_DATA, 0));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [up, math, pack]
 }
@@ -258,9 +256,9 @@ fn build(
         op: words::MoveOp::Read,
         channel: u32::from(slot.channel().index()),
         port: 0,
-        offset: slot.offset() as u32,
-        l1: layout.a_at as u32,
-        len: slot.len() as u32,
+        offset: slot.offset32(),
+        l1: layout.a_at,
+        len: slot.len32(),
     }
     .encode()];
     let weight: f32 = if op == PoolOp::Mean { 1.0 / 16.0 } else { 1.0 };
@@ -271,14 +269,14 @@ fn build(
             op: words::FillOp::Words,
             value: weight.to_bits(),
             valid: 1 | (1 << 8),
-            dst: b_at as u32,
+            dst: b_at,
         }
         .encode(),
     );
     let mut scatter = vec![record::WriteRun {
         first: 0,
         count: 1,
-        at: layout.out_at as u32,
+        at: layout.out_at,
         ct: 0,
     }
     .encode()];
@@ -349,10 +347,7 @@ fn transpose_roles(route: SrcRoute, layout: &Layout) -> [Vec<Instruction>; 3] {
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(datapath::pack_tile_from_dst(
-        layout.out_at + tt_isa::dm::TILE_DATA,
-        0,
-    ));
+    pack.extend(datapath::pack_tile_from_dst(layout.out_at + SLOT_DATA, 0));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [up, math, pack]
 }
@@ -380,9 +375,9 @@ pub(crate) fn transpose_block(
         op: words::MoveOp::Read,
         channel: u32::from(slot.channel().index()),
         port: 0,
-        offset: slot.offset() as u32,
-        l1: layout.a_at as u32,
-        len: slot.len() as u32,
+        offset: slot.offset32(),
+        l1: layout.a_at,
+        len: slot.len32(),
     }
     .encode()];
     // TRNSPSRCB transposes only SrcB rows 16..32. Duplicate the first
@@ -392,8 +387,8 @@ pub(crate) fn transpose_block(
     gather.push(
         words::L1Copy {
             op: words::CopyOp::Words,
-            src: (layout.a_at + tt_isa::dm::TILE_DATA) as u32,
-            dst: (layout.a_at + tt_isa::dm::TILE_DATA + 256 * 4) as u32,
+            src: layout.a_at + SLOT_DATA,
+            dst: layout.a_at + SLOT_DATA + 256 * 4,
             count: 256,
             src_stride: 4,
             dst_stride: 4,
@@ -405,7 +400,7 @@ pub(crate) fn transpose_block(
     let mut scatter = vec![record::WriteRun {
         first: 0,
         count: 1,
-        at: layout.out_at as u32,
+        at: layout.out_at,
         ct: 0,
     }
     .encode()];

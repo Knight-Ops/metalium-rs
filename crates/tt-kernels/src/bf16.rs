@@ -3,10 +3,10 @@
 //! Conversion rounds ties-even, quiets NaNs and flushes BF16 subnormals to
 //! signed zero, matching Blackhole late pack narrowing.
 use tt_isa::dm::words;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
-    dm::TILE_DATA,
     dram::DramRange,
     isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
@@ -26,6 +26,8 @@ use crate::{
 
 /// 1024 two-byte datums, a 16-byte header and 64-byte slot alignment.
 pub const TILE_SLOT: u64 = tt_isa::dm::BF16_TILE_SLOT;
+/// [`TILE_SLOT`] as the length of a read.
+const SLOT: u32 = tt_isa::format::TileFormat::BF16.l1_slot();
 
 /// A resident BF16 matrix, with an explicit physical allocation. It is
 /// intentionally distinct from `DramTensor`'s 32-bit datum contract.
@@ -94,7 +96,7 @@ impl Bf16Tensor {
     }
 }
 
-pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
+pub(crate) fn transfer(range: DramRange, read: bool, l1: u32, bytes: u32) -> [u32; 8] {
     words::Move {
         op: if read {
             words::MoveOp::Read
@@ -103,8 +105,8 @@ pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u3
         },
         channel: u32::from(range.channel().index()),
         port: 0,
-        offset: (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
-        l1: (l1 + if read { 0 } else { TILE_DATA }) as u32,
+        offset: range.offset32() + if read { 0 } else { SLOT_DATA },
+        l1: l1 + if read { 0 } else { SLOT_DATA },
         len: bytes,
     }
     .encode()
@@ -219,7 +221,7 @@ fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instru
             math.extend(sync::take(s.unpacked, Before::MATRIX));
             let (i, banks) = banks.mova2d(typed::Mova2D {
                 move8_rows: Bits::ONE,
-                dst_row: emit::dst_row(chunk as u32 * 8),
+                dst_row: emit::dst_row(chunk * 8),
                 ..typed::Mova2D::ZERO
             });
             math.push(i);
@@ -237,7 +239,7 @@ fn roles(layout: &kernel::Layout, compress: bool, late: LateMath) -> [Vec<Instru
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.push(backend::wait_for_packer(Before::CONFIG));
     let mut words = ConfigWords::new();
-    datapath::pack_config(&mut words, layout.out_at + TILE_DATA);
+    datapath::pack_config(&mut words, layout.out_at + SLOT_DATA);
     if compress {
         emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, 5));
     }
@@ -268,11 +270,7 @@ fn jobs(input: &Placement, output: &Placement, compress: bool) -> Result<Vec<Job
                         input.slot(t),
                         true,
                         layout.a_at,
-                        if compress {
-                            tt_isa::dm::TILE_SLOT as u32
-                        } else {
-                            TILE_SLOT as u32
-                        },
+                        if compress { SLOT_BYTES } else { SLOT },
                     )],
                 },
                 Step::kernel(programs.clone(), layout.init.clone(), None),
@@ -437,7 +435,7 @@ pub(crate) fn copy_into(
                 what: "BF16 tile copy",
                 depth: 1,
                 batches: vec![TransferBatch {
-                    read: vec![transfer(src.slot(tile), true, buf, TILE_SLOT as u32)],
+                    read: vec![transfer(src.slot(tile), true, buf, SLOT)],
                     write: vec![transfer(dst.slot(tile), false, buf, 2048)],
                 }],
             }]
@@ -505,7 +503,7 @@ fn repack_tiles(
                 what: "BF16 bit repack",
                 depth: 1,
                 batches: vec![TransferBatch {
-                    read: vec![transfer(from, true, dst, TILE_SLOT as u32)],
+                    read: vec![transfer(from, true, dst, SLOT)],
                     write: vec![transfer(output.slot(tile), false, dst, 2048)],
                 }],
             }]);
@@ -533,13 +531,13 @@ fn repack_tiles(
                     op: words::FillOp::Halfwords,
                     value: u32::from(padding),
                     valid: 1 | (1 << 8),
-                    dst: constant as u32,
+                    dst: constant,
                 }
                 .encode(),
                 words::L1Copy {
                     op: words::CopyOp::Halfwords,
-                    src: (constant + TILE_DATA + 2) as u32,
-                    dst: (dst + TILE_DATA) as u32,
+                    src: constant + SLOT_DATA + 2,
+                    dst: dst + SLOT_DATA,
                     count: 1024,
                     src_stride: 0,
                     dst_stride: 2,
@@ -565,21 +563,16 @@ fn repack_tiles(
             for chunk in copies.chunks(200) {
                 let mut read = Vec::new();
                 if !batches.is_empty() {
-                    read.push(transfer(out_range, true, dst, TILE_SLOT as u32));
+                    read.push(transfer(out_range, true, dst, SLOT));
                     rereads = true;
                 } else {
                     read.extend(initialise());
                 }
-                read.push(transfer(
-                    input.slot(source_tile),
-                    true,
-                    src,
-                    TILE_SLOT as u32,
-                ));
+                read.push(transfer(input.slot(source_tile), true, src, SLOT));
                 read.extend(
                     chunk
                         .iter()
-                        .map(|c| c.entry((src + TILE_DATA) as u32, (dst + TILE_DATA) as u32)),
+                        .map(|c| c.entry(src + SLOT_DATA, dst + SLOT_DATA)),
                 );
                 batches.push(TransferBatch {
                     read,
@@ -660,14 +653,10 @@ mod tests {
                 let b = batches(job);
                 assert_eq!(b.len(), 1, "tile {tile}");
                 assert_eq!([b[0].read.len(), b[0].write.len()], [1, 1], "tile {tile}");
-                assert_eq!(
-                    b[0].read[0][3],
-                    src.slot(tile).offset() as u32,
-                    "tile {tile}"
-                );
+                assert_eq!(b[0].read[0][3], src.slot(tile).offset32(), "tile {tile}");
                 assert_eq!(
                     b[0].write[0][3],
-                    (dst.slot(tile).offset() + tt_isa::dm::TILE_DATA) as u32,
+                    dst.slot(tile).offset32() + tt_isa::l1::SLOT_DATA,
                     "tile {tile}"
                 );
             } else {

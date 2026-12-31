@@ -25,9 +25,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use tt_isa::dm::TILE_SLOT;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use crate::code::{Code, Programs};
-use crate::job::{read_run, write_run};
+use crate::job::{read_run, slot, write_run};
 use crate::l1::{Placed, Requirements};
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{
@@ -41,7 +42,7 @@ pub const GROUP: usize = 16;
 /// Tiles of a stream whose groups one tile of coefficients holds.
 const TILES_A_COEFFICIENT_TILE: usize = GROUP;
 /// A row of an F32 tile's face in L1.
-const ROW_BYTES: u64 = 64;
+const ROW_BYTES: u32 = 64;
 /// The fewest tiles a job takes, which a looped program needs (`sfpu::kernel::roles_staged`), and the
 /// most.
 const JOB_TILES: [usize; 2] = [2, 8];
@@ -313,23 +314,23 @@ impl Plan {
 
     /// Slot `n` of `x`'s run, of the fixed coefficients' of `tap` and of the result's: the first the
     /// one before the tiles.
-    fn rows(&self, n: usize) -> u64 {
-        self.l1.addr("filter rows") + ROW_BYTES + n as u64 * TILE_SLOT
+    fn rows(&self, n: usize) -> u32 {
+        self.l1.addr("filter rows") + slot(ROW_BYTES, n)
     }
-    fn fixed(&self, tap: usize, n: usize) -> u64 {
-        self.l1.addr(["filter fixed", "filter next fixed"][tap]) + n as u64 * TILE_SLOT
+    fn fixed(&self, tap: usize, n: usize) -> u32 {
+        self.l1.addr(["filter fixed", "filter next fixed"][tap]) + n as u32 * SLOT_BYTES
     }
-    fn result(&self, n: usize) -> u64 {
-        self.l1.addr("filter result") + n as u64 * TILE_SLOT
+    fn result(&self, n: usize) -> u32 {
+        slot(self.l1.addr("filter result"), n)
     }
 
     fn layout(
         &self,
         tiles: usize,
-        a_at: u64,
-        b_at: u64,
-        c_at: Option<u64>,
-        out_at: u64,
+        a_at: u32,
+        b_at: u32,
+        c_at: Option<u32>,
+        out_at: u32,
     ) -> sk::Layout {
         sk::Layout {
             tiles,
@@ -457,7 +458,7 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
     };
 
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
-    let read = |t: &DramTensor, at: usize, n: usize, slot: u64| {
+    let read = |t: &DramTensor, at: usize, n: usize, slot: u32| {
         read_run(&t.tensor_ref(), at..at + n, t.grid()[1], slot)
     };
     let init = plan.l1.semaphore_init();
@@ -486,13 +487,13 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
             }
             let mut writes = write_run(plan.result(1), &out.tensor_ref(), at..at + n).to_vec();
             if let (Some(stack), Some(height)) = (x.stack, tensor::stack_height(rows)) {
-                let from = plan.result(1) + tt_isa::dm::TILE_DATA;
+                let from = plan.result(1) + SLOT_DATA;
                 writes.extend(tensor::stack_writes(
                     stack,
                     height,
                     col..col + n,
                     from,
-                    TILE_SLOT,
+                    SLOT_BYTES,
                 ));
             }
             let kernels = &programs[&(live, col % TILES_A_COEFFICIENT_TILE)];

@@ -12,7 +12,7 @@ use tt_isa::tile::L1Format;
 
 use super::raw_kernels::raw_kernels;
 use super::{fits, plan_slots, shape_error, slices, tiles_needed, write_rows, Slots, BLOCK};
-use crate::job::{push_block, read_tiles, write_tiles, Entry, ListNames};
+use crate::job::{push_block, read_tiles, slot, write_tiles, Entry, ListNames};
 use crate::matmul::{self, Arithmetic, SrcRoute, Staging};
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Work};
 
@@ -34,21 +34,21 @@ pub fn probing_raw() -> bool {
 #[derive(Copy, Clone, Debug)]
 pub(super) struct RawSlots {
     pub(super) inner: Slots,
-    pub(super) q_raw: u64,
-    pub(super) k_raw: u64,
-    pub(super) v_raw: u64,
-    pub(super) g_tile: u64,
-    pub(super) beta_tile: u64,
-    pub(super) beta_col: u64,
-    pub(super) g_scan: u64,
-    pub(super) grow: u64,
-    pub(super) tail: u64,
-    pub(super) strict: u64,
-    pub(super) lower: u64,
-    pub(super) kbeta: u64,
-    pub(super) kd_tmp: u64,
-    pub(super) a_raw: u64,
-    pub(super) p_raw: u64,
+    pub(super) q_raw: u32,
+    pub(super) k_raw: u32,
+    pub(super) v_raw: u32,
+    pub(super) g_tile: u32,
+    pub(super) beta_tile: u32,
+    pub(super) beta_col: u32,
+    pub(super) g_scan: u32,
+    pub(super) grow: u32,
+    pub(super) tail: u32,
+    pub(super) strict: u32,
+    pub(super) lower: u32,
+    pub(super) kbeta: u32,
+    pub(super) kd_tmp: u32,
+    pub(super) a_raw: u32,
+    pub(super) p_raw: u32,
 }
 
 pub(super) fn raw_tiles_needed([kt, vt]: [usize; 2]) -> usize {
@@ -61,10 +61,10 @@ pub(super) fn plan_raw_slots([kt, vt]: [usize; 2]) -> Option<RawSlots> {
         return None;
     }
     let inner = plan_slots([kt, vt])?;
-    let mut at = arena.base + tiles_needed([kt, vt]) as u64 * TILE_SLOT;
+    let mut at = slot(crate::l1::address(arena.base), tiles_needed([kt, vt]));
     let mut take = |n: usize| {
         let here = at;
-        at += n as u64 * TILE_SLOT;
+        at = slot(at, n);
         here
     };
     Some(RawSlots {
@@ -200,7 +200,7 @@ impl<'a> RawRule<'a> {
     }
 
     /// Value head `h`'s state in its columns `cols`, read to `to`.
-    pub(super) fn read_state(&self, h: usize, cols: &Range<usize>, to: u64) -> Result<[Entry; 3]> {
+    pub(super) fn read_state(&self, h: usize, cols: &Range<usize>, to: u32) -> Result<[Entry; 3]> {
         let (from, extent) = ([h * self.kd, cols.start], [self.kd, cols.len()]);
         read_tiles(self.s, from, extent, to, "a head's state")
     }
@@ -235,7 +235,7 @@ impl<'a> RawRule<'a> {
         out: &DramTensor,
         [h, b]: [usize; 2],
         cols: &Range<usize>,
-        from: u64,
+        from: u32,
     ) -> Result<[Entry; 3]> {
         let (to, extent) = ([b * BLOCK, h * self.vd + cols.start], [BLOCK, cols.len()]);
         write_tiles(out, to, extent, from, "a block's token-major output")
@@ -247,7 +247,7 @@ impl<'a> RawRule<'a> {
         s_out: &DramTensor,
         h: usize,
         cols: &Range<usize>,
-        from: u64,
+        from: u32,
     ) -> Result<Vec<Entry>> {
         let (to, extent) = ([h * self.kd, cols.start], [self.kd, cols.len()]);
         write_rows(s_out, to, extent, from, "a head's state written")

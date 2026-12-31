@@ -74,7 +74,7 @@ pub fn attention_bounded_merge(
         }
         let ([sum, next], add, divide) = &plans[&m];
         // Every item's `O`, then every item's `L`.
-        let state = |piece: usize, base: u64| -> Result<Vec<Entry>> {
+        let state = |piece: usize, base: u32| -> Result<Vec<Entry>> {
             let mut v = Vec::with_capacity(6 * m);
             for (i, (_, at)) in items.iter().enumerate() {
                 let o = slot(base, i * dvt);

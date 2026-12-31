@@ -3,6 +3,7 @@
 use tt_isa::dm::record::{GatherFlags, GatherWord};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::format::TileFormat;
+use tt_isa::l1::SLOT_BYTES;
 use tt_isa::tile::L1Format;
 
 use super::Softmax;
@@ -23,30 +24,30 @@ const MAX_ROW_WRITES: usize = 128;
 /// plan's `fits` is about them. What the ops do share is in `job` and `laid`.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct Slots {
-    pub(super) q: u64,
-    pub(super) k: u64,
-    pub(super) mask: u64,
-    pub(super) s: u64,
-    pub(super) t: u64,
-    pub(super) max: u64,
-    pub(super) sum: u64,
-    pub(super) v: u64,
-    pub(super) o: u64,
+    pub(super) q: u32,
+    pub(super) k: u32,
+    pub(super) mask: u32,
+    pub(super) s: u32,
+    pub(super) t: u32,
+    pub(super) max: u32,
+    pub(super) sum: u32,
+    pub(super) v: u32,
+    pub(super) o: u32,
     /// [`Softmax::BiasSink`] only (else 0): the bias's `nt` tiles, the sink's column, `max < sink`,
     /// the row's `top`, `exp(sink - top)`.
-    pub(super) bias: u64,
-    pub(super) sink: u64,
-    pub(super) lt: u64,
-    pub(super) top: u64,
-    pub(super) se: u64,
+    pub(super) bias: u32,
+    pub(super) sink: u32,
+    pub(super) lt: u32,
+    pub(super) top: u32,
+    pub(super) se: u32,
     /// [`Softmax::Online`] only (else 0): the running `O` (`g dvt` tiles), `L` and `M` (`g` each),
     /// in two parities (a block's combine reads one and writes the other), and two `g`-tile
     /// scratch columns. `lt`, `top` and `se` are `g` tiles each there: `M < m_b`, `a` and `c`.
-    pub(super) os: [u64; 2],
-    pub(super) ls: [u64; 2],
-    pub(super) mm: [u64; 2],
-    pub(super) x1: u64,
-    pub(super) y1: u64,
+    pub(super) os: [u32; 2],
+    pub(super) ls: [u32; 2],
+    pub(super) mm: [u32; 2],
+    pub(super) x1: u32,
+    pub(super) y1: u32,
 }
 
 /// The L1 bytes a job of `g` heads of `[kt, nt, dvt]` tiles takes: each head's `q` tile row,
@@ -56,7 +57,7 @@ pub(super) struct Slots {
 pub(super) fn bytes_needed(
     [kt, nt, dvt]: [usize; 3],
     g: usize,
-    kv_slot: u64,
+    kv_slot: u32,
     softmax: Softmax,
 ) -> u64 {
     if let Softmax::Online { .. } = softmax {
@@ -64,7 +65,7 @@ pub(super) fn bytes_needed(
         // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
         // block of keys and values for every head.
         return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
-            + (kt * nt + nt * dvt) as u64 * kv_slot;
+            + (kt * nt + nt * dvt) as u64 * u64::from(kv_slot);
     }
     let extra = match softmax {
         Softmax::Clamped => 0,
@@ -72,7 +73,7 @@ pub(super) fn bytes_needed(
         Softmax::Online { .. } => 0,
     };
     (g * (kt + 2 * nt + 2 + dvt) + nt + extra) as u64 * TILE_SLOT
-        + (g * (kt * nt + nt * dvt)) as u64 * kv_slot
+        + (g * (kt * nt + nt * dvt)) as u64 * u64::from(kv_slot)
 }
 
 /// Each head's slots run one after another in each of [`Slots`]' regions: head `i`'s first `q`
@@ -85,7 +86,7 @@ pub(super) fn bytes_needed(
 pub(super) fn plan_slots(
     tiles: [usize; 3],
     g: usize,
-    kv_slot: u64,
+    kv_slot: u32,
     softmax: Softmax,
 ) -> Option<Slots> {
     let [kt, nt, dvt] = tiles;
@@ -97,22 +98,23 @@ pub(super) fn plan_slots(
     }
     // Every head of an online job reads one block of keys and values, a head of the others its own.
     let kv_heads = if online { 1 } else { g };
-    let mut at = arena.base;
-    let mut take = |n: usize, slot: u64| {
+    // The slots end in the arena, by the check above.
+    let mut at = crate::l1::address(arena.base);
+    let mut take = |n: usize, slot: u32| {
         let here = at;
-        at += n as u64 * slot;
+        at += n as u32 * slot;
         here
     };
     let mut slots = Slots {
-        mask: take(nt, TILE_SLOT),
-        q: take(g * kt, TILE_SLOT),
+        mask: take(nt, SLOT_BYTES),
+        q: take(g * kt, SLOT_BYTES),
         k: take(kv_heads * kt * nt, kv_slot),
-        s: take(g * nt, TILE_SLOT),
-        t: take(g * nt, TILE_SLOT),
-        max: take(g, TILE_SLOT),
-        sum: take(g, TILE_SLOT),
+        s: take(g * nt, SLOT_BYTES),
+        t: take(g * nt, SLOT_BYTES),
+        max: take(g, SLOT_BYTES),
+        sum: take(g, SLOT_BYTES),
         v: take(kv_heads * nt * dvt, kv_slot),
-        o: take(g * dvt, TILE_SLOT),
+        o: take(g * dvt, SLOT_BYTES),
         bias: 0,
         sink: 0,
         lt: 0,
@@ -124,7 +126,7 @@ pub(super) fn plan_slots(
         x1: 0,
         y1: 0,
     };
-    let mut take = |n: usize| take(n, TILE_SLOT);
+    let mut take = |n: usize| take(n, SLOT_BYTES);
     if online {
         slots.os = [take(g * dvt), take(g * dvt)];
         slots.ls = [take(g), take(g)];

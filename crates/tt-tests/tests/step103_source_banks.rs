@@ -540,7 +540,7 @@ fn released_sources_feed_existing_matmul_and_pooling_sequences() {
                         pack: &[],
                     })
                     .concurrent(&p.init)
-                    .stage(&[(p.input, &stage), (at, &a), (at + 2048, &b)])
+                    .stage(&[(p.input, &stage), (at.into(), &a), ((at + 2048).into(), &b)])
                     .dump_rows(8),
                 );
                 for row in 0..if pool { 1 } else { 8 } {
@@ -696,7 +696,7 @@ fn unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held() {
                     pack: &[],
                 })
                 .concurrent(&init)
-                .stage(&[(at, &stage)])
+                .stage(&[(at.into(), &stage)])
                 .dump_rows(16),
             );
             for row in 0..4 {

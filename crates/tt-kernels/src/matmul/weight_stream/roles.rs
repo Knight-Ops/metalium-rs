@@ -19,6 +19,7 @@ use tt_isa::constant;
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_BYTES;
 use tt_isa::sync::{self, Unit};
 
 /// Unpack role: each strip row's `A` tile, each column's `B` tile (bases), and their `K` steps.
@@ -40,8 +41,8 @@ pub(super) struct ChunkCode {
     pub(super) cols: usize,
     pub(super) count: usize,
     /// The chunk's `A` tile `(0, 0)`: row-major, `laid` tiles a row.
-    pub(super) a_at: u64,
-    pub(super) b_at: u64,
+    pub(super) a_at: u32,
+    pub(super) b_at: u32,
     /// The `K` tiles the chunk's operands are laid with: `count`, unless [`Probe::cut`].
     pub(super) laid: usize,
     /// `B`'s tiles in the chunk by column (`laid` a column), else by row.
@@ -49,9 +50,9 @@ pub(super) struct ChunkCode {
     /// The roles' setup written: not where [`Probe::no_setup`] leaves the last kernel's.
     pub(super) setup: bool,
     /// The subblock's first chunk: `Dst` cleared, or loaded with the partial at this address.
-    pub(super) first: Option<Option<u64>>,
+    pub(super) first: Option<Option<u32>>,
     /// Its last: packed as this at this address.
-    pub(super) last: Option<(Out, u64)>,
+    pub(super) last: Option<(Out, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,7 +168,7 @@ impl Chunk<'_> {
         let mut code = Code::plain(self.setup(self.pair.prelude.clone()));
         let p = &mut code.ins;
         for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-            let row = c.a_at + (r * c.laid) as u64 * self.slots.a;
+            let row = c.a_at + (r * c.laid) as u32 * self.slots.a;
             set(p, gpr, self.fmts.a_base(row));
         }
         let (across, down) = if c.b_by_column {
@@ -176,11 +177,11 @@ impl Chunk<'_> {
             (1, c.cols)
         };
         for (t, &gpr) in B_GPR[..c.cols].iter().enumerate() {
-            let column = c.b_at + (t * across) as u64 * self.slots.b;
+            let column = c.b_at + (t * across) as u32 * self.slots.b;
             set(p, gpr, self.fmts.b_base(column));
         }
         set(p, A_STEP, units(self.slots.a));
-        set(p, B_STEP, units(down as u64 * self.slots.b));
+        set(p, B_STEP, units(down as u32 * self.slots.b));
         if let Some(Some(partial)) = c.first {
             set(p, SLOT, units(TILE_SLOT));
             set(p, PARTIAL, units(partial) - units(TILE_SLOT));
@@ -293,7 +294,7 @@ impl Chunk<'_> {
 
     fn pack(&self) -> Vec<Instruction> {
         let mut pack = match self.c.last {
-            Some((out, at)) => self.pack_tiles(out, at + out_tile(out).data_offset()),
+            Some((out, at)) => self.pack_tiles(out, at + out_tile(out).l1_data()),
             None => Vec::new(),
         };
         pack.push(emit::wait_for_packer(Before::EVERYTHING));
@@ -301,7 +302,7 @@ impl Chunk<'_> {
     }
 
     /// The subblock packed as `out`, its first tile's datums at `first`.
-    fn pack_tiles(&self, out: Out, first: u64) -> Vec<Instruction> {
+    fn pack_tiles(&self, out: Out, first: u32) -> Vec<Instruction> {
         let mut words = ConfigWords::new();
         crate::datapath::pack_config(&mut words, first);
         emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
@@ -317,7 +318,7 @@ impl Chunk<'_> {
             ]));
         }
         let mut p = config_program(&words);
-        let tile = pack_dest_units(first + TILE_SLOT) - pack_dest_units(first);
+        let tile = pack_dest_units(first + SLOT_BYTES) - pack_dest_units(first);
         set(&mut p, OUT_STEP, tile);
         set(&mut p, OUT, pack_dest_units(first));
         p.extend(sync::take(self.sems.pack.ready, Before::PACKER));

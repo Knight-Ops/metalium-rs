@@ -1,6 +1,6 @@
 //! A chain's L1, and the choice of how many items a chain and keys a block take.
 
-use tt_isa::dm::TILE_SLOT;
+use tt_isa::l1::SLOT_BYTES;
 use tt_isa::sync::Semaphore;
 
 use super::{Block, Chain};
@@ -13,17 +13,17 @@ use crate::tile_op::dst::DstPlan;
 /// A chain's L1.
 #[derive(Clone, Debug)]
 pub(super) struct Slots {
-    pub(super) q: u64,
-    pub(super) first: u64,
-    pub(super) eye: u64,
+    pub(super) q: u32,
+    pub(super) first: u32,
+    pub(super) eye: u32,
     /// Keys (their bias's tiles after them) and values, a half a block in turn.
-    pub(super) k: [u64; 2],
+    pub(super) k: [u32; 2],
     /// The tile of ones, both halves of the values in the slots after it.
-    pub(super) ones_b: u64,
-    pub(super) v: [u64; 2],
-    pub(super) p: u64,
-    pub(super) o: u64,
-    pub(super) l: u64,
+    pub(super) ones_b: u32,
+    pub(super) v: [u32; 2],
+    pub(super) p: u32,
+    pub(super) o: u32,
+    pub(super) l: u32,
     pub(super) sems: MatmulSemaphores,
     pub(super) cleared: Semaphore,
     pub(super) loaded: Semaphore,
@@ -34,7 +34,7 @@ pub(super) struct Slots {
     pub(super) init: Vec<crate::runtime::SemaphoreInit>,
 }
 
-pub(super) fn plan(tiles: [usize; 3], g: usize, kv_slot: u64) -> Option<Slots> {
+pub(super) fn plan(tiles: [usize; 3], g: usize, kv_slot: u32) -> Option<Slots> {
     plan_in(crate::l1::arena(), tiles, g, kv_slot)
 }
 
@@ -42,21 +42,26 @@ fn plan_in(
     arena: tt_isa::l1::Region,
     [kt, nt, dvt]: [usize; 3],
     g: usize,
-    kv_slot: u64,
+    kv_slot: u32,
 ) -> Option<Slots> {
     let mut req = Requirements::new(1);
-    let mut take = |name, tiles: usize, slot: u64| {
-        req.scratch(name, tiles as u64 * slot, tt_isa::dram::ALIGN, 0..1)
+    let mut take = |name, tiles: usize, slot: u32| {
+        req.scratch(
+            name,
+            tiles as u64 * u64::from(slot),
+            tt_isa::dram::ALIGN,
+            0..1,
+        )
     };
-    let q = take("bounded q", g * kt, TILE_SLOT);
-    let first = take("bounded first column", 1, TILE_SLOT);
-    let eye = take("bounded identity", 1, TILE_SLOT);
+    let q = take("bounded q", g * kt, SLOT_BYTES);
+    let first = take("bounded first column", 1, SLOT_BYTES);
+    let eye = take("bounded identity", 1, SLOT_BYTES);
     // The bias's tiles follow the keys'.
     let k = [0; 2].map(|_| take("bounded k", (kt + 1) * nt, kv_slot));
     let v = take("bounded ones and values", 1 + 2 * nt * dvt, kv_slot);
-    let p = take("bounded p", g * nt.max(dvt), TILE_SLOT);
-    let o = take("bounded o", g * dvt, TILE_SLOT);
-    let l = take("bounded l", g, TILE_SLOT);
+    let p = take("bounded p", g * nt.max(dvt), SLOT_BYTES);
+    let o = take("bounded o", g * dvt, SLOT_BYTES);
+    let l = take("bounded l", g, SLOT_BYTES);
     let sems = MatmulSemaphores::declare(&mut req, 0..1);
     let cleared = req.semaphore("bounded cleared", 0, 0..1);
     let loaded = req.semaphore("bounded loaded", 0, 0..1);
@@ -70,7 +75,7 @@ fn plan_in(
         eye: plan.addr(eye),
         k: k.map(|k| plan.addr(k)),
         ones_b: plan.addr(v),
-        v: [0, 1].map(|half| plan.addr(v) + (1 + half * nt * dvt) as u64 * kv_slot),
+        v: [0, 1].map(|half| plan.addr(v) + (1 + half * nt * dvt) as u32 * kv_slot),
         p: plan.addr(p),
         o: plan.addr(o),
         l: plan.addr(l),
@@ -175,7 +180,7 @@ pub fn shape(
     kv: Elem,
     units: usize,
 ) -> Option<(usize, usize)> {
-    let slot = kv_route(kv)?.b_slot();
+    let slot = u64::from(kv_route(kv)?.b_slot());
     let tiles = (d / 32 + 1 + dv / 32) as u64;
     let cycles = |g: usize, lb: usize| {
         let chains = rows * (groups / g);

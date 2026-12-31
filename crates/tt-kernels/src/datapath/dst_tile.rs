@@ -48,7 +48,7 @@ pub fn tile_descriptor() -> TileDescriptor {
 
 /// Unpacker 0's configuration for whole FP32 tiles into `Dst`, starting with
 /// the tile at `l1` into row 0 (`ThreadConfig` from [`thread_config`]).
-pub fn tile_unpack_config(words: &mut ConfigWords, l1: u64) {
+pub fn tile_unpack_config(words: &mut ConfigWords, l1: impl Into<u64>) {
     unpack_config(words, tile_descriptor(), l1);
 }
 
@@ -56,7 +56,7 @@ pub fn tile_unpack_config(words: &mut ConfigWords, l1: u64) {
 /// `Dst` rows `row..row + 64`, after whatever unpack came before: the
 /// previous one drains before the base and destination are rewritten, and
 /// the rewrite lands before this one starts (`ConfigurationUnit.md`).
-pub fn unpack_tile_to_dst(l1: u64, row: u32) -> Vec<Instruction> {
+pub fn unpack_tile_to_dst(l1: impl Into<u64>, row: u32) -> Vec<Instruction> {
     unpack_datums_to_dst(l1, 0, TILE_DATUMS, row)
 }
 
@@ -65,14 +65,19 @@ pub fn unpack_tile_to_dst(l1: u64, row: u32) -> Vec<Instruction> {
 /// row `row`. An uncompressed unpack always starts at the image's first datum
 /// (`UNPACR_Regular.md`: `XPos = 0`), so the run is reached by moving the base
 /// instead: the unpacker reads from `(Base_address + 1) * 16`, one header on.
-pub fn unpack_datums_to_dst(l1: u64, first: u32, count: u32, row: u32) -> Vec<Instruction> {
+pub fn unpack_datums_to_dst(
+    l1: impl Into<u64>,
+    first: u32,
+    count: u32,
+    row: u32,
+) -> Vec<Instruction> {
     assert!(first % 4 == 0 && count > 0 && first + count <= TILE_DATUMS);
     let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
     emit::built(words.set_all(&[
         (
             thcon::THCON_SEC0_REG3_Base_address,
-            tile_base_units(l1 + 4 * u64::from(first)),
+            tile_base_units(l1.into() + 4 * u64::from(first)),
         ),
         (thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row)),
     ]));
@@ -127,8 +132,8 @@ pub fn gpr_settled() -> Instruction {
 
 /// What `l1_dest` is in `THCON_SEC0_REG1_L1_Dest_addr` ([`pack_config`]): for
 /// [`pack_tile_from_dst_gpr`]'s GPR.
-pub fn pack_dest_units(l1_dest: u64) -> u32 {
-    (l1_dest / 16 - 1) as u32
+pub fn pack_dest_units(l1_dest: impl Into<u64>) -> u32 {
+    crate::l1::address(l1_dest.into() / 16 - 1)
 }
 
 /// [`pack_tile_from_dst`] with the destination taken from `dest_gpr` (in
@@ -160,7 +165,7 @@ pub fn pack_tile_from_dst_gpr_as(
     ));
     let mut words = ConfigWords::new();
     // Any address: its word is left out below, the GPR's written instead.
-    pack_config(&mut words, 16);
+    pack_config(&mut words, 16u32);
     emit::built(words.set_all(&[
         (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row),
         (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
@@ -186,12 +191,12 @@ pub fn pack_tile_from_dst_gpr_as(
 /// tile), with the `Dst` read offset at `row`: the input address generator
 /// adds `DEST_TARGET_REG_CFG_PACK_SEC0_Offset << 4` datums, a row each
 /// (`Packers/InputAddressGenerator.md`).
-pub fn pack_tile_from_dst(l1_dest: u64, row: u32) -> Vec<Instruction> {
+pub fn pack_tile_from_dst(l1_dest: impl Into<u64>, row: u32) -> Vec<Instruction> {
     pack_tile_from_dst_as(l1_dest, row, L1Format::Fp32)
 }
 
 /// [`pack_tile_from_dst`] writing `out` to L1 ([`pack_tile_from_dst_gpr_as`]).
-pub fn pack_tile_from_dst_as(l1_dest: u64, row: u32, out: L1Format) -> Vec<Instruction> {
+pub fn pack_tile_from_dst_as(l1_dest: impl Into<u64>, row: u32, out: L1Format) -> Vec<Instruction> {
     let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_config(&mut words, l1_dest);
@@ -217,7 +222,7 @@ pub(super) fn pack_out_code(out: L1Format) -> u32 {
 /// [`pack_tile_from_dst`] with `stages` on: the packer's configuration is
 /// rewritten whole, so the stages ride in the same `WRCFG` run.
 pub fn pack_tile_from_dst_staged(
-    l1_dest: u64,
+    l1_dest: impl Into<u64>,
     row: u32,
     stages: &PackStages,
 ) -> Result<Vec<Instruction>, tt_isa::packer::PackModeError> {

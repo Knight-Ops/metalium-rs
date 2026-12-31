@@ -1,7 +1,8 @@
 //! Attention for a few query rows a head, one job a head or several: a decode step's.
 
 use tt_isa::dm::record::{GatherFlags, GatherWord};
-use tt_isa::dm::{words, TILE_DATA};
+use tt_isa::dm::words;
+use tt_isa::l1::SLOT_DATA;
 
 use super::kernels::{kernels, JobOf};
 use super::plan::{
@@ -333,7 +334,7 @@ impl JobsOf<'_> {
             transposed.set(GatherFlags::B_UNPACK_TRANSPOSE, unpack_b);
             let keys = GatherB {
                 a: q_at,
-                b: at.k + (p * kt * nt) as u64 * route.b_slot(),
+                b: at.k + (p * kt * nt) as u32 * route.b_slot(),
                 inner: kt,
                 cols: nt,
                 word: b_format.with(transposed),
@@ -342,7 +343,7 @@ impl JobsOf<'_> {
             // The values: `B` of the last product, its `A` (`P`) already in L1.
             let its_values = GatherB {
                 a: slot(at.t, p * nt),
-                b: at.v + (p * nt * dvt) as u64 * route.b_slot(),
+                b: at.v + (p * nt * dvt) as u32 * route.b_slot(),
                 inner: nt,
                 cols: dvt,
                 word: b_format,
@@ -398,7 +399,7 @@ impl JobsOf<'_> {
         &self,
         writes: &mut Vec<Entry>,
         item: &Item,
-        from: u64,
+        from: u32,
         out: &DramTensor,
         twin: Option<&DramTensor>,
     ) {
@@ -445,14 +446,14 @@ fn gather_sinks(gather: &mut Vec<Entry>, x: Sinks<'_>, rows: &[[usize; 2]], nt: 
         // A row: the 64-byte face row holding column `qr` into `lt` (free until
         // the comparison), then that word into column 0 of row `r`.
         let c = qr % 32;
-        let staged = at.lt + TILE_DATA + r as u64 * 64;
+        let staged = at.lt + SLOT_DATA + r as u32 * 64;
         let tile = x.sink.tile(0, qr / 32);
         gather.push(read_face_row(tile, [0, c / 16], r, staged));
         gather.push(
             words::L1Copy {
                 op: words::CopyOp::Words,
-                src: staged as u32 + c as u32 % 16 * 4,
-                dst: (at.sink + face_row(r, 0)) as u32,
+                src: staged + c as u32 % 16 * 4,
+                dst: at.sink + face_row(r, 0),
                 count: 1,
                 src_stride: 4,
                 dst_stride: 4,

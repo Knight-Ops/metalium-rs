@@ -51,9 +51,9 @@ type FillingBody = Box<dyn FnOnce(Banks<Filling, Empty>, &mut Vec<Instruction>)>
 
 fn operands(na: u32, nb: u32) -> matmul::Operands {
     matmul::Operands {
-        a_addr: STAGE_A,
+        a_addr: tt_kernels::l1::address(STAGE_A),
         na,
-        b_addr: STAGE_B,
+        b_addr: tt_kernels::l1::address(STAGE_B),
         nb,
         out: TF32_CODE,
     }

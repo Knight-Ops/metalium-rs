@@ -27,14 +27,14 @@ pub fn place(req: &Arc<Requirements>, half: Option<u8>) -> Result<Placed> {
     static MEMO: PlannedMemo<(u64, Option<u8>), Placed> = PlannedMemo::new("placed runs");
     MEMO.get_or_try_build((req.id(), half), || {
         let (region, by) = match half {
-            Some(h) => (l1::half_arena(), u64::from(h) * l1::half()),
+            Some(h) => (l1::half_arena(), u32::from(h) * l1::half()),
             None => (l1::arena(), 0),
         };
         let (plan, planned) = l1::planned_by(|| req.plan(region));
         let plan = plan.map_err(|e| TensorError::Shape(e.to_string()))?;
         l1::check(req, &plan, region).map_err(TensorError::Shape)?;
         // Noted where the run lies: `by` up.
-        let up = |v: u64| if v == 0 { 0 } else { v + by };
+        let up = |v: u64| if v == 0 { 0 } else { v + u64::from(by) };
         let planned = Planned {
             top: up(planned.top),
             need: up(planned.need),
@@ -75,8 +75,8 @@ mod tests {
             second.semaphore("sfpu computed"),
             first.semaphore("sfpu computed")
         );
-        assert_eq!(p1.top, p0.top + by);
-        assert_eq!(p1.need, p0.need + by);
+        assert_eq!(p1.top, p0.top + u64::from(by));
+        assert_eq!(p1.need, p0.need + u64::from(by));
         let again = place(&req, Some(1)).unwrap();
         assert_eq!(l1::take_planned(), p1);
         assert_eq!(again.addr("sfpu A slots"), second.addr("sfpu A slots"));

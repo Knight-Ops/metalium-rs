@@ -25,6 +25,7 @@
 use std::sync::Arc;
 
 use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
+use tt_isa::l1::SLOT_DATA;
 
 use crate::block_cache::{blocks_fit, read_blocks, sizes, tile_step, TILE_VALUES};
 use crate::job::{read_face_row, slot, Entry};
@@ -64,23 +65,23 @@ pub struct Shape {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 struct Slots {
     /// Two halves of a run's blocks as read: `nt` tiles' rows each. One, where two do not fit.
-    raw: [u64; 2],
+    raw: [u32; 2],
     /// The run's keys or values as tiles, `kv_slot` apart.
-    tiles: u64,
+    tiles: u32,
     /// The row's scores, then its exponentials.
-    s: u64,
-    mask: u64,
-    q: u64,
-    max: u64,
-    sum: u64,
+    s: u32,
+    mask: u32,
+    q: u32,
+    max: u32,
+    sum: u32,
     /// The result so far, and a run's part of it.
-    o: u64,
-    x: u64,
+    o: u32,
+    x: u32,
     /// The row's ids: 16 index tiles' one row each to two kilobytes.
-    ids: u64,
+    ids: u32,
     /// The queries' rows, for this job and the next one of its unit: NC reads one job's while B
     /// reads the next's.
-    rows: [u64; 2],
+    rows: [u32; 2],
     /// Bytes from the arena's base to the last slot's end.
     bytes: u64,
 }
@@ -88,27 +89,28 @@ struct Slots {
 /// Index tiles whose one row each share a window of [`IDS_WINDOW`] bytes: a face row is 64 bytes
 /// and the two of a tile row 1,024 apart.
 const IDS_A_WINDOW: usize = 16;
-const IDS_WINDOW: u64 = 2048;
+const IDS_WINDOW: u32 = 2048;
 
 fn plan_slots([dt, kt, nt]: [usize; 3], ids: usize, kv: Elem, halves: usize) -> Option<Slots> {
     let route = crate::attention::kv_route(kv)?;
     let arena = crate::l1::arena();
     let mut at = arena.base;
+    // An address past 32 bits is past the arena's end too: the test below refuses the plan.
     let mut take = |bytes: u64| {
-        let here = at;
+        let here = crate::l1::address(at);
         at += bytes.next_multiple_of(tt_isa::dram::ALIGN);
         here
     };
     let datum = if kv == Elem::BF16 { 2 } else { 4 };
     // One alignment unit more, so that the first datum lies `TILE_DATA` past one, as a slot's.
     let raw_bytes = (nt * dt * TILE_VALUES * datum) as u64 + tt_isa::dram::ALIGN;
-    let raw0 = take(raw_bytes) + TILE_DATA;
+    let raw0 = take(raw_bytes).saturating_add(SLOT_DATA);
     let raw1 = if halves == 2 {
-        take(raw_bytes) + TILE_DATA
+        take(raw_bytes).saturating_add(SLOT_DATA)
     } else {
         raw0
     };
-    let tiles = take((nt * dt) as u64 * route.b_slot());
+    let tiles = take((nt * dt) as u64 * u64::from(route.b_slot()));
     let s = take(kt as u64 * TILE_SLOT);
     let mask = take(nt as u64 * TILE_SLOT);
     let q = take(dt as u64 * TILE_SLOT);
@@ -116,8 +118,9 @@ fn plan_slots([dt, kt, nt]: [usize; 3], ids: usize, kv: Elem, halves: usize) -> 
     let sum = take(TILE_SLOT);
     let o = take(dt as u64 * TILE_SLOT);
     let x = take(dt as u64 * TILE_SLOT);
-    let ids = take(ids.div_ceil(32).div_ceil(IDS_A_WINDOW) as u64 * IDS_WINDOW + TILE_DATA);
-    let rows = [0; 2].map(|_| take(IDS_WINDOW + TILE_DATA));
+    let ids =
+        take(ids.div_ceil(32).div_ceil(IDS_A_WINDOW) as u64 * u64::from(IDS_WINDOW) + TILE_DATA);
+    let rows = [0; 2].map(|_| take(u64::from(IDS_WINDOW) + TILE_DATA));
     (at <= arena.end).then_some(Slots {
         raw: [raw0, raw1],
         tiles,
@@ -212,7 +215,7 @@ impl HeadOf {
     }
 
     /// The half that run `b`'s blocks are read to: every tileize's in turn, the values' after the keys'.
-    fn raw(&self, values: bool, b: usize) -> u64 {
+    fn raw(&self, values: bool, b: usize) -> u32 {
         self.at.raw[(b + usize::from(values) * self.runs()) % self.halves]
     }
 }
@@ -258,7 +261,7 @@ impl Build<'_> {
                 pairs: (0..dt)
                     .map(|c| (slot(at.q, c), self.tile(c * n + j)))
                     .collect(),
-                out: slot(at.s, first + j) + TILE_DATA,
+                out: slot(at.s, first + j) + SLOT_DATA,
             })
             .collect();
         let scores = self.product(outputs, [1, dt, n], true)?;
@@ -295,7 +298,7 @@ impl Build<'_> {
                 pairs: (0..n)
                     .map(|r| (slot(at.s, first + r), self.tile(r * dt + c)))
                     .collect(),
-                out: slot(to, c) + TILE_DATA,
+                out: slot(to, c) + SLOT_DATA,
             })
             .collect();
         let part = self.product(outputs, [1, n, dt], false)?;
@@ -323,8 +326,8 @@ impl Build<'_> {
     }
 
     /// Where tile `n` of a run lies.
-    fn tile(&self, n: usize) -> u64 {
-        self.head.at.tiles + n as u64 * self.route.b_slot()
+    fn tile(&self, n: usize) -> u32 {
+        self.head.at.tiles + n as u32 * self.route.b_slot()
     }
 
     /// Run `b`'s blocks as read, to the run's tiles in the order of `tiles`, each a row and a column of
@@ -338,8 +341,8 @@ impl Build<'_> {
         let &HeadOf { d, kv, ref at, .. } = self.head;
         let datum = if kv == Elem::BF16 { 2 } else { 4 };
         let (raw, pitch) = (self.head.raw(values, b), d * datum);
-        let from = |(r, c)| raw + (r * 32 * pitch + c * 32 * datum) as u64;
-        let blocks: Vec<u64> = tiles.map(from).collect();
+        let from = |(r, c)| raw + (r * 32 * pitch + c * 32 * datum) as u32;
+        let blocks: Vec<u32> = tiles.map(from).collect();
         let step = tile_step(&blocks, pitch as u32, at.tiles, kv)?;
         self.out.push((Part::Tile { values, b }, step));
         Ok(())
@@ -371,7 +374,7 @@ impl Build<'_> {
         bcast: Broadcast,
         rows: Scope,
         n: usize,
-        [a, b, out]: [u64; 3],
+        [a, b, out]: [u32; 3],
     ) -> Result<Step> {
         let (operands, code) = laid::code_of(kind, scalars, bcast, rows).map_err(shape_error)?;
         let step = Elementwise {
@@ -388,7 +391,7 @@ impl Build<'_> {
     }
 
     /// The row's scores reduced to one datum a query at `out`, `clamp` at least.
-    fn over_row(&self, reduction: ReduceOp, clamp: f32, out: u64) -> Result<Step> {
+    fn over_row(&self, reduction: ReduceOp, clamp: f32, out: u32) -> Result<Step> {
         let &HeadOf { per, kt, .. } = self.head;
         let layout = reduce::Layout {
             in_at: self.head.at.s,
@@ -535,17 +538,17 @@ pub fn attention_chosen(
 }
 
 /// Row `p` of tile `j` of an index tensor, to the first rows of a slot's two upper faces.
-fn row_of(y: &DramTensor, p: usize, j: usize, to: u64) -> [Entry; 2] {
+fn row_of(y: &DramTensor, p: usize, j: usize, to: u32) -> [Entry; 2] {
     let range = y.tile(p / 32, j);
     [0usize, 1].map(|f| {
-        let to = to + TILE_DATA + f as u64 * 1024;
+        let to = to + SLOT_DATA + f as u32 * 1024;
         read_face_row(range, [p % 32, f], j * 2 + f, to)
     })
 }
 
 /// Datum `n` of a row that [`row_of`] read to `at`, as a record names its first index.
-fn index(at: u64, n: usize) -> u64 {
-    at + (n / 16 * 1024 + n % 16 * 4) as u64
+fn index(at: u32, n: usize) -> u32 {
+    at + (n / 16 * 1024 + n % 16 * 4) as u32
 }
 
 /// Which way a record of [`rows_of`] moves its rows.
@@ -554,19 +557,19 @@ enum Way {
     Write,
 }
 
-/// The record that moves `count` rows of `y`, by their indices at `idx`, in the tile columns `j ..`, their
-/// slots from `at`.
+/// The record that moves `count` rows of `y`, by their indices at `idx_at`, in the tile columns `j ..`, their
+/// slots from `stage_at`.
 fn rows_of(
     way: Way,
     y: &DramTensor,
-    idx: u64,
+    idx_at: u32,
     count: usize,
     [j, cols]: [usize; 2],
-    at: u64,
+    stage_at: u32,
 ) -> [Entry; 3] {
     let [r0, r1] = y.tensor_ref().encode();
-    let (idx_at, count, bound) = (idx as u32, count as u32, y.rows as u32);
-    let (j0, cols, stage_at) = (j as u32, cols as u32, at as u32);
+    let (count, bound) = (count as u32, y.rows as u32);
+    let (j0, cols) = (j as u32, cols as u32);
     let head = match way {
         Way::Read => record::SelectRows {
             idx_at,
@@ -603,7 +606,7 @@ struct Positions<'a> {
     tileizes: Vec<usize>,
     scores: Vec<usize>,
     /// The bytes of a block's slot.
-    slot_bytes: u64,
+    slot_bytes: u32,
 }
 
 /// A job's lists around its steps, every head's in turn.
@@ -649,14 +652,14 @@ impl Positions<'_> {
     }
 
     /// Where the ids of index tile `c` are read to.
-    fn id_row(&self, c: usize) -> u64 {
-        let (window, row) = ((c / IDS_A_WINDOW) as u64, (c % IDS_A_WINDOW) as u64);
+    fn id_row(&self, c: usize) -> u32 {
+        let (window, row) = ((c / IDS_A_WINDOW) as u32, (c % IDS_A_WINDOW) as u32);
         self.head.at.ids + window * IDS_WINDOW + row * 64
     }
 
     /// What key/value head `h` reads and writes; `own` is where the position's rows of the queries are
     /// named.
-    fn move_head(&self, h: usize, own: u64, lists: &mut Lists) {
+    fn move_head(&self, h: usize, own: u32, lists: &mut Lists) {
         let (Operands { q, skip, .. }, at) = (self.of, &self.head.at);
         let (per, dt) = (self.shape.per, self.head.dt());
         let base = h * self.steps.len();
@@ -710,7 +713,7 @@ impl Positions<'_> {
             let count = BLOCKS_A_READ.min(first + run - i0);
             // Id `i0` of a row: in face 0 or face 1 of its index tile.
             let idx = index(self.id_row(i0 / 32), i0 % 32);
-            let to = raw + (piece * BLOCKS_A_READ) as u64 * self.slot_bytes;
+            let to = raw + (piece * BLOCKS_A_READ) as u32 * self.slot_bytes;
             gathers[step].extend(read_blocks(y, h, idx, count, to));
         }
     }

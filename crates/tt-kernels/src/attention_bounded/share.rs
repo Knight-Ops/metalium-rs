@@ -142,7 +142,7 @@ pub(super) fn shared_reads(
     half: usize,
     own: Vec<Entry>,
     gathers: Vec<Entry>,
-    slots: &[(u64, u64)],
+    slots: &[(u32, u32)],
 ) -> Vec<Entry> {
     let mut p = Vec::new();
     match part {
@@ -171,7 +171,7 @@ pub(super) fn shared_reads(
             }
             COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             for &(at, bytes) in slots {
-                p.extend(copy_from(unit, at as u32, at as u32, bytes as u32));
+                p.extend(copy_from(unit, at, at, bytes));
             }
             p.push(FREED[half].add(holder, 1));
         }

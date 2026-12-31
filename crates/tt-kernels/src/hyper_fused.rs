@@ -20,11 +20,12 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use tt_isa::backend::Gpr;
+use tt_isa::l1::SLOT_DATA;
 
-use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
 use crate::graph::OpDesc;
+use crate::job::{slot, write_part};
 use crate::tensor::{DramTensor, Job};
 
 mod norm_kernels;
@@ -144,31 +145,20 @@ pub fn read_mix_fits(h_cols: usize, r_cols: usize, streams: usize, w_fmt: TileFo
     if streams == 0 || h_cols == 0 || h_cols % 32 != 0 || r_cols == 0 || r_cols % 32 != 0 {
         return false;
     }
-    let [fixed, per_col] = mix_bytes(r_cols / 32, streams, w_fmt.slot_bytes());
+    let [fixed, per_col] = mix_bytes(r_cols / 32, streams, w_fmt.l1_slot());
     let widest = mix_widest(h_cols / 32);
     pick_pow2_bw(widest, fixed, per_col, crate::l1::arena().len()).is_some()
 }
 
 /// Build a `READ_RUN` record reading `count` consecutive tiles from tile `first` of `t` into `at`.
-fn read_run(t: &DramTensor, first: usize, count: usize, at: u64) -> Vec<[u32; 8]> {
+fn read_run(t: &DramTensor, first: usize, count: usize, at: u32) -> Vec<[u32; 8]> {
     crate::job::read_run(&t.tensor_ref(), first..first + count, t.grid()[1], at).to_vec()
 }
 
 /// Build `op::WRITE` entries writing `count` consecutive tiles from `at` into `t` starting at `(tr, col0)`.
-fn write_tiles(t: &DramTensor, tr: usize, col0: usize, count: usize, at: u64) -> Vec<[u32; 8]> {
-    let ports = u32::from(tt_isa::dram::PORTS);
+fn write_tiles(t: &DramTensor, tr: usize, col0: usize, count: usize, at: u32) -> Vec<[u32; 8]> {
+    let datums = SLOT_DATA..SLOT_DATA + 4096;
     (0..count)
-        .map(|k| {
-            let to = t.tile(tr, col0 + k);
-            words::Move {
-                op: words::MoveOp::Write,
-                channel: u32::from(to.channel().index()),
-                port: k as u32 % ports,
-                offset: (to.offset() + TILE_DATA) as u32,
-                l1: (at + k as u64 * TILE_SLOT + TILE_DATA) as u32,
-                len: 4096,
-            }
-            .encode()
-        })
+        .map(|k| write_part(slot(at, k), t.tile(tr, col0 + k), datums.clone(), k))
         .collect()
 }

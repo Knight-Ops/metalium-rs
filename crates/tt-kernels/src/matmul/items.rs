@@ -17,6 +17,7 @@ use super::src_route::SrcFormats;
 use super::{Fidelity, MatmulSemaphores, Out, OutputTile, TILE_DST_ROWS};
 use crate::datapath::{config_program, src_thread_config};
 use crate::emit;
+use crate::job::slot;
 use crate::loops::Item;
 use tt_isa::backend::{Before, ConfigWords};
 use tt_isa::format::TileFormat;
@@ -136,7 +137,7 @@ pub(crate) fn matmul_items_reloading(
 /// continuation reloads them through ([`Reload`] for a block of outputs).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Continuation<'a> {
-    pub priors: &'a [u64],
+    pub priors: &'a [u32],
     pub sems: ReloadSemaphores,
 }
 
@@ -182,12 +183,12 @@ pub enum PackLayout {
 /// The pack role's configuration and `PACR`s of output `o` of `n` under [`PackLayout::Rows`]:
 /// the untilize's whole configuration (at the pitch of `n` tiles) before the first, then only its
 /// first row's address (`L1_Dest_addr`, the column `o` of the block from `first`).
-fn untilized_output(first: u64, o: usize, n: usize, out: Out) -> (ConfigWords, Vec<Item>) {
-    let at = first + o as u64 * u64::from(crate::datapath::TILE_ROW_BYTES);
+fn untilized_output(first: u32, o: usize, n: usize, out: Out) -> (ConfigWords, Vec<Item>) {
+    let at = first + o as u32 * crate::datapath::TILE_ROW_BYTES;
     let mut pw = ConfigWords::new();
     if o == 0 {
         let pitch = crate::datapath::TILE_ROW_BYTES * n as u32;
-        crate::datapath::pack_rows_untilized_config(&mut pw, at, pitch, 0, 1)
+        crate::datapath::pack_rows_untilized_config(&mut pw, at.into(), pitch, 0, 1)
             .expect("a row block the builder checked ([`untilized_fits`])");
         with_throttle_override(&mut pw);
         emit::built(pw.set(
@@ -209,14 +210,14 @@ fn untilized_output(first: u64, o: usize, n: usize, out: Out) -> (ConfigWords, V
 
 /// Whether `n` output tiles from `first` (one slot apart) can be packed as [`PackLayout::Rows`]:
 /// the pitch of `n` tiles within the packer's output stride and the block in L1.
-pub(crate) fn untilized_fits(first: u64, n: usize) -> bool {
+pub(crate) fn untilized_fits(first: u32, n: usize) -> bool {
     let mut words = ConfigWords::new();
     n > 0
         && n as u64 * u64::from(crate::datapath::TILE_ROW_BYTES)
             <= u64::from(crate::datapath::MAX_PACK_OUT_STRIDE_BYTES)
         && crate::datapath::pack_rows_untilized_config(
             &mut words,
-            first,
+            first.into(),
             crate::datapath::TILE_ROW_BYTES * n as u32,
             0,
             1,
@@ -248,7 +249,7 @@ pub(crate) fn matmul_items_laid(
             outputs
                 .iter()
                 .enumerate()
-                .all(|(o, t)| t.out == outputs[0].out + o as u64 * tt_isa::dm::TILE_SLOT),
+                .all(|(o, t)| t.out == slot(outputs[0].out, o)),
             "an untilized pack's outputs lie one slot apart"
         );
         assert!(
@@ -314,7 +315,7 @@ pub(crate) fn matmul_items_laid(
                 unpack.extend(i(crate::datapath::clear_unpacker0_adcs()));
                 unpack.extend(i(config_program(&words)));
                 unpack.extend(i(adc.iter().copied()));
-                current = (u64::MAX, u64::MAX);
+                current = (u32::MAX, u32::MAX);
             }
         } else {
             math.push(Item::I(crate::datapath::CLEAR_DST));
@@ -335,7 +336,7 @@ pub(crate) fn matmul_items_laid(
                     body: pair_math.clone(),
                 });
                 // Where the last step left the bases: one stride past the last pair.
-                current = (u64::MAX, u64::MAX);
+                current = (u32::MAX, u32::MAX);
             }
             // Runs of evenly spaced pairs (a packed `A`'s 16 rows a face, [`packed_a_pairs`]):
             // each run a loop of its own, from bases set once a run.
@@ -353,7 +354,7 @@ pub(crate) fn matmul_items_laid(
                     times: output.pairs.len() as u32,
                     body: pair_math.clone(),
                 });
-                current = (u64::MAX, u64::MAX);
+                current = (u32::MAX, u32::MAX);
             }
             None => {
                 for &(a, b) in &output.pairs {

@@ -1,5 +1,6 @@
 //! Bit-preserving rectangular F32 copies using unpacker XY counters.
 //! Column boundaries are whole 16-datum faces; rows may start anywhere.
+use crate::job::slot;
 use crate::{
     code::Programs,
     datapath, emit,
@@ -11,11 +12,12 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use tt_isa::dm::words;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::{
     adc::{self, Coordinates, Targets, Xy},
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon, unpack1},
-    dm::{record, TILE_DATA, TILE_SLOT},
+    dm::record,
     isa::{Bits, Instruction},
     sync::{self, Unit},
 };
@@ -135,7 +137,7 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     for run in runs {
         unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
         let mut words = ConfigWords::new();
-        let at = layout.a_at + run.tile as u64 * TILE_SLOT + run.face as u64 * 1024;
+        let at = layout.a_at + run.tile as u32 * SLOT_BYTES + run.face as u32 * 1024;
         datapath::unpack_config(&mut words, datapath::flat_descriptor(16).with_y_dim(16), at);
         // Input is sixteen contiguous datums per source face row. Output
         // channel Y selects one sixteen-datum Dst row (byte stride 64).
@@ -184,7 +186,7 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.unpacked, Before::EVERYTHING));
     pack.extend(datapath::clear_adcs(Targets::PACKERS));
-    pack.extend(datapath::pack_tile_from_dst(layout.out_at + TILE_DATA, 0));
+    pack.extend(datapath::pack_tile_from_dst(layout.out_at + SLOT_DATA, 0));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [unpack, math, pack]
 }
@@ -218,7 +220,7 @@ pub(crate) fn build(
                     record::ReadRun {
                         first: src as u32,
                         count: 1,
-                        at: (layout.a_at + index as u64 * TILE_SLOT) as u32,
+                        at: slot(layout.a_at, index),
                         flags: record::ReadRunFlags::empty(),
                         ct: 0,
                         rt: 0,
@@ -230,7 +232,7 @@ pub(crate) fn build(
             let mut write = vec![record::WriteRun {
                 first: tile as u32,
                 count: 1,
-                at: layout.out_at as u32,
+                at: layout.out_at,
                 ct: 0,
             }
             .encode()];
@@ -369,7 +371,7 @@ fn plane_roles(layout: &kernel::Layout) -> [Vec<Instruction>; 3] {
     datapath::unpack_config(
         &mut words,
         datapath::flat_descriptor(16).with_z_dim(8),
-        layout.a_at + TILE_SLOT,
+        layout.a_at + SLOT_BYTES,
     );
     emit::built(words.set_all(&[
         (unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 64),
@@ -424,8 +426,8 @@ pub(crate) fn build_planes(
     // declared lifetimes. Scratch is bounded independently of global planes.
     let layout = kernel::plan_layout(3, kernel::Operands::Unary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let stage = layout.a_at + TILE_SLOT;
-    let zero = stage + TILE_SLOT;
+    let stage = layout.a_at + SLOT_BYTES;
+    let zero = stage + SLOT_BYTES;
     let out = DramTensor::alloc_elem(alloc, rows, cols, Elem::F32)?;
     out.set_pad(RectPadding.produces(&[source]));
     static KEPT: KeptPrograms<LayoutKey, Programs> = KeptPrograms::new("ADC plane programs");
@@ -444,13 +446,13 @@ pub(crate) fn build_planes(
                 op: words::FillOp::Words,
                 value: 0,
                 valid: 1 | (1 << 8),
-                dst: zero as u32,
+                dst: zero,
             }
             .encode(),
             words::L1Copy {
                 op: words::CopyOp::Words,
-                src: (zero + TILE_DATA + 4) as u32,
-                dst: (stage + TILE_DATA) as u32,
+                src: zero + SLOT_DATA + 4,
+                dst: stage + SLOT_DATA,
                 count: 1024,
                 src_stride: 0,
                 dst_stride: 4,
@@ -464,7 +466,7 @@ pub(crate) fn build_planes(
                 record::ReadRun {
                     first: src as u32,
                     count: 1,
-                    at: layout.a_at as u32,
+                    at: layout.a_at,
                     flags: record::ReadRunFlags::empty(),
                     ct: 0,
                     rt: 0,
@@ -476,8 +478,8 @@ pub(crate) fn build_planes(
                 read.push(
                     words::L1Copy {
                         op: words::CopyOp::Words,
-                        src: (layout.a_at + TILE_DATA + f.word as u64 * 4) as u32,
-                        dst: (stage + TILE_DATA + f.slab as u64 * 64) as u32,
+                        src: layout.a_at + SLOT_DATA + f.word as u32 * 4,
+                        dst: stage + SLOT_DATA + f.slab as u32 * 64,
                         count: f.count as u32,
                         src_stride: 4,
                         dst_stride: 4,
@@ -494,7 +496,7 @@ pub(crate) fn build_planes(
         let mut write = vec![record::WriteRun {
             first: tile as u32,
             count: 1,
-            at: layout.out_at as u32,
+            at: layout.out_at,
             ct: 0,
         }
         .encode()];

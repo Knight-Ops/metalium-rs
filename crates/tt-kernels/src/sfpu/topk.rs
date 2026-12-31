@@ -25,10 +25,12 @@
 //! held them, and the job's writer writes back only its rows (`tensor::top_k_ids`).
 
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_DATA;
 
 use super::kernel::{A_ROW, C_ROW, OUT_ROW, SPILL_ROW};
 use super::{Cond, Format, LReg, LoopPolicy, Program};
 use crate::code::{Code, Loop};
+use crate::job::slot;
 
 /// The largest `k`: each lane's list takes two `Dst` vectors an entry, four rows, from
 /// [`SPILL_ROW`] (`16 x 4 = 64` rows), and the chosen indices fit one face's columns.
@@ -420,10 +422,7 @@ pub fn roles(
     unpack.extend(config_program(&words));
     for n in 0..tiles {
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
-        unpack.extend(unpack_tile_to_dst(
-            layout.in_at + n as u64 * tt_isa::dm::TILE_SLOT,
-            A_ROW,
-        ));
+        unpack.extend(unpack_tile_to_dst(slot(layout.in_at, n), A_ROW));
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
@@ -452,8 +451,8 @@ pub fn roles(
     let mut pack = vec![state_id()];
     pack.extend(sync::take(s.computed, Before::PACKER));
     for (i, &row) in outs.iter().enumerate() {
-        let at = layout.out_at + i as u64 * tt_isa::dm::TILE_SLOT;
-        pack.extend(pack_tile_from_dst(at + tt_isa::dm::TILE_DATA, row));
+        let at = slot(layout.out_at, i);
+        pack.extend(pack_tile_from_dst(at + SLOT_DATA, row));
     }
     pack.extend(sync::post_after(Unit::Packer, s.packed));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));

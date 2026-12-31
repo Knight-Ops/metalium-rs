@@ -1,7 +1,7 @@
 //! What a tensor's padding holds, what each op needs of it and leaves in it, and the fill that
 //! repairs it.
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::record;
 
 use super::eltwise::Eltwise;
 use super::error::Result;
@@ -319,9 +319,9 @@ pub fn fill_pad(t: &DramTensor, value: f32, units: usize) -> Result<Vec<Job>> {
                 .enumerate()
                 .map(|(b, first)| {
                     let count = per_batch.min(run.end - first);
-                    let at = stage + (b % 2 * per_batch) as u64 * TILE_SLOT;
+                    let at = crate::job::slot(stage, b % 2 * per_batch);
                     let side = |op| {
-                        let head = edge_tiles(op, t, value, first as u32, count as u32, at as u32);
+                        let head = edge_tiles(op, t, value, first as u32, count as u32, at);
                         vec![head, r.encode()[0], r.encode()[1]]
                     };
                     TransferBatch {

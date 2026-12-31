@@ -9,10 +9,10 @@ use crate::{
     tensor::{DramAlloc, DramTensor, Elem, Job, Pad, Placement, Result, Step, TensorError, Work},
 };
 use tt_isa::dm::words;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon},
-    dm::TILE_DATA,
     dram::DramRange,
     format::TileFormat,
     isa::{generated::typed, Bits, Instruction},
@@ -136,7 +136,7 @@ impl BfpTensor {
     }
 }
 
-fn transfer(range: DramRange, read: bool, offset: u64, l1: u64, bytes: u32) -> [u32; 8] {
+fn transfer(range: DramRange, read: bool, offset: u32, l1: u32, bytes: u32) -> [u32; 8] {
     words::Move {
         op: if read {
             words::MoveOp::Read
@@ -145,8 +145,8 @@ fn transfer(range: DramRange, read: bool, offset: u64, l1: u64, bytes: u32) -> [
         },
         channel: u32::from(range.channel().index()),
         port: 0,
-        offset: (range.offset() + offset) as u32,
-        l1: l1 as u32,
+        offset: range.offset32() + offset,
+        l1,
         len: bytes,
     }
     .encode()
@@ -210,7 +210,7 @@ fn roles(
     } else {
         TileFormat::FP32
     };
-    datapath::pack_config(&mut words, layout.out_at + out.data_offset());
+    datapath::pack_config(&mut words, layout.out_at + out.l1_data());
     emit::built(words.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0));
     if compress {
         emit::built(words.set_all(&[
@@ -267,13 +267,7 @@ pub(crate) fn compress(
             vec![
                 Step::List {
                     what: "BFP pack gather",
-                    entries: vec![transfer(
-                        input.slot(t),
-                        true,
-                        0,
-                        layout.a_at,
-                        tt_isa::dm::TILE_SLOT as u32,
-                    )],
+                    entries: vec![transfer(input.slot(t), true, 0, layout.a_at, SLOT_BYTES)],
                 },
                 Step::kernel(programs.clone(), layout.init.clone(), None),
                 Step::List {
@@ -281,8 +275,8 @@ pub(crate) fn compress(
                     entries: vec![transfer(
                         out.slot(t),
                         false,
-                        stored.data_offset(),
-                        layout.out_at + stored.data_offset(),
+                        stored.l1_data(),
+                        layout.out_at + stored.l1_data(),
                         stored.data_bytes() as u32,
                     )],
                 },
@@ -298,7 +292,7 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
     let layout = kernel::plan_layout(1, kernel::Operands::Binary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let scratch = layout.b_at.expect("declared exponent and datum scratch");
-    let values = TileFormat::new(input.format.l1_format()).data_offset();
+    let values = TileFormat::new(input.format.l1_format()).l1_data();
     let exponents = scratch + values;
     let programs = programs(&layout, input.format, false);
     let out = DramTensor::alloc(alloc, input.rows, input.cols)?;
@@ -309,10 +303,10 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
             what: "BFP exponent gather",
             entries: vec![transfer(input.slot(t), true, values, exponents, 64)],
         }];
-        for chunk in 0..8u64 {
+        for chunk in 0..8u32 {
             let offset = values
-                + input.format.tile_image().exponent_section_bytes() as u64
-                + chunk * u64::from(chunk_bytes);
+                + input.format.tile_image().exponent_section_bytes() as u32
+                + chunk * chunk_bytes;
             // NoC reads require congruent GDDR/L1 low six address bits.
             // Read into declared scratch, then byte-preserving halfword copy
             // to the compact unpack image. Exponents remain live at +16..80.
@@ -323,8 +317,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                     transfer(input.slot(t), true, offset, datums, chunk_bytes),
                     words::L1Copy {
                         op: words::CopyOp::Halfwords,
-                        src: datums as u32,
-                        dst: (layout.a_at + 32) as u32,
+                        src: datums,
+                        dst: layout.a_at + 32,
                         count: chunk_bytes / 2,
                         src_stride: 2,
                         dst_stride: 2,
@@ -334,8 +328,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                     .encode(),
                     words::L1Copy {
                         op: words::CopyOp::Halfwords,
-                        src: (exponents + chunk * 8) as u32,
-                        dst: (layout.a_at + 16) as u32,
+                        src: exponents + chunk * 8,
+                        dst: layout.a_at + 16,
                         count: 4,
                         src_stride: 2,
                         dst_stride: 2,
@@ -351,8 +345,8 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
                 entries: vec![transfer(
                     out.slot(t),
                     false,
-                    TILE_DATA + chunk * 512,
-                    layout.out_at + TILE_DATA,
+                    SLOT_DATA + chunk * 512,
+                    layout.out_at + SLOT_DATA,
                     512,
                 )],
             });

@@ -1,6 +1,6 @@
 //! Copies of whole tensors and of blocks.
 
-use tt_isa::dm::{record, record::ReadRunFlags, TILE_SLOT};
+use tt_isa::dm::{record, record::ReadRunFlags};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -168,7 +168,7 @@ pub fn copy_all_into(
             let (src, dst) = pairs[stretch.pair];
             let tile = (stretch.first + at.start - starts[*i]) as u32;
             let count = at.len() as u32;
-            let slot = (stage + (at.start - first) as u64 * TILE_SLOT) as u32;
+            let slot = crate::job::slot(stage, at.start - first);
             let [from, to] = match stretch.edge {
                 true => [record::PadOp::Fill, record::PadOp::Write]
                     .map(|op| edge_tiles(op, src, 0.0, tile, count, slot)),

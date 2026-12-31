@@ -70,6 +70,7 @@ use tt_device::Transport;
 use tt_isa::backend::{self, Before, ConfigWords};
 use tt_isa::dm::{record, TILE_SLOT};
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Unit};
 
 use crate::code::Programs;
@@ -77,6 +78,7 @@ use crate::datapath::{
     clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
     tile_unpack_config, unpack_tile_to_dst,
 };
+use crate::job::slot;
 use crate::l1::Requirements;
 use crate::memo::KeptPrograms;
 use crate::session::Session;
@@ -208,8 +210,8 @@ pub fn plane_dims(problems: usize, n: usize) -> [usize; 2] {
 /// Where a sort kernel's slots are in L1, and its semaphores.
 #[derive(Clone, Debug)]
 pub struct Layout {
-    pub in_at: u64,
-    pub out_at: u64,
+    pub in_at: u32,
+    pub out_at: u32,
     pub sems: super::kernel::SfpuSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
 }
@@ -246,7 +248,6 @@ pub fn roles(
     math: &[Instruction],
 ) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
-    let slot = |base: u64, n: usize| base + n as u64 * TILE_SLOT;
     let mut unpack = thread_config();
     unpack.extend(clear_unpacker0_adcs());
     let mut words = ConfigWords::new();
@@ -268,7 +269,7 @@ pub fn roles(
     pack.extend(sync::take(s.computed, Before::PACKER));
     for t in 0..outputs {
         pack.extend(pack_tile_from_dst(
-            slot(layout.out_at, t) + tt_isa::dm::TILE_DATA,
+            slot(layout.out_at, t) + SLOT_DATA,
             TILE_ROWS * t as u32,
         ));
     }
@@ -335,9 +336,9 @@ impl<T: Transport> Session<T> {
         } else {
             None
         };
-        let run = |tensor: &DramTensor, tile: usize, at: u64, write: bool| {
+        let run = |tensor: &DramTensor, tile: usize, at: u32, write: bool| {
             let r = tensor.tensor_ref().encode();
-            let (first, count, at) = (tile as u32, 1, at as u32);
+            let (first, count) = (tile as u32, 1);
             let head = if write {
                 record::WriteRun {
                     first,
@@ -376,8 +377,8 @@ impl<T: Transport> Session<T> {
                 let tile_of = |t: usize| t * ct + cb;
                 for pass in stage {
                     let (layout, programs) = &*kernels[&pass.kernel()];
-                    let slot_in = |i: usize| layout.in_at + i as u64 * TILE_SLOT;
-                    let slot_out = |i: usize| layout.out_at + i as u64 * TILE_SLOT;
+                    let slot_in = |i: usize| slot(layout.in_at, i);
+                    let slot_out = |i: usize| slot(layout.out_at, i);
                     let mut gather = Vec::new();
                     let mut scatter = Vec::new();
                     // The tiles a pass reads and writes: keys, then indices; the

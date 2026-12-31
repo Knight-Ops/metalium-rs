@@ -32,7 +32,8 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{fill, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, words, TILE_SLOT};
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::tile::L1Format;
 
 use crate::job::{
@@ -73,25 +74,25 @@ pub struct Item {
 #[derive(Copy, Clone, Debug)]
 struct Slots {
     /// The state as read, then as written (`kt vt` each).
-    a: u64,
+    a: u32,
     /// The decayed state.
-    b: u64,
+    b: u32,
     /// `k^T d`.
-    outer: u64,
+    outer: u32,
     /// The rows of `q`, `k` (`kt` each), `k` as a column (`kt`) and `v` (`vt`).
-    q: u64,
-    k: u64,
-    kcol: u64,
-    v: u64,
+    q: u32,
+    k: u32,
+    kcol: u32,
+    v: u32,
     /// `k S`, `v - k S`, `d` (`vt` each).
-    p: u64,
-    d0: u64,
-    d: u64,
+    p: u32,
+    d0: u32,
+    d: u32,
     /// The decay's and the write strength's columns.
-    dcol: u64,
-    bcol: u64,
+    dcol: u32,
+    bcol: u32,
     /// `q S` (`vt`).
-    o: u64,
+    o: u32,
 }
 
 /// A job's tiles for a `[kt, vt]`-tile state.
@@ -104,10 +105,10 @@ fn plan_slots([kt, vt]: [usize; 2]) -> Option<Slots> {
     if kt == 0 || vt == 0 || tiles_needed([kt, vt]) as u64 * TILE_SLOT > arena.len() {
         return None;
     }
-    let mut at = arena.base;
+    let mut at = crate::l1::address(arena.base);
     let mut take = |n: usize| {
         let here = at;
-        at += n as u64 * TILE_SLOT;
+        at = slot(at, n);
         here
     };
     Some(Slots {
@@ -174,17 +175,17 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
         };
         laid::product(keep, &outputs, shape, how, form).map_err(shape_error)
     };
-    let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
+    let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u32, b: u32, out: u32| {
         laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
     };
     // A row (`kt` tiles at `row`) times the state's `[kt, vt]` tiles at `state`, into `vt` tiles.
-    let row_by_state = |row: u64, state: u64, out: u64| -> Vec<OutputTile> {
+    let row_by_state = |row: u32, state: u32, out: u32| -> Vec<OutputTile> {
         (0..vt)
             .map(|j| OutputTile {
                 pairs: (0..kt)
                     .map(|kk| (slot(row, kk), slot(state, kk * vt + j)))
                     .collect(),
-                out: slot(out, j) + TILE_DATA,
+                out: slot(out, j) + SLOT_DATA,
             })
             .collect()
     };
@@ -205,7 +206,7 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
         .flat_map(|r| {
             (0..vt).map(move |j| OutputTile {
                 pairs: vec![(slot(at.kcol, r), slot(at.d, j))],
-                out: slot(at.outer, r * vt + j) + TILE_DATA,
+                out: slot(at.outer, r * vt + j) + SLOT_DATA,
             })
         })
         .collect();
@@ -233,7 +234,7 @@ fn token_gather(
 ) -> Vec<Entry> {
     let mut gather: Vec<Entry> = Vec::new();
     // A row of `n` tiles into row 0 of the slots at `dst`, its other rows zero.
-    let mut row_into = |t: &DramTensor, [r, c]: [usize; 2], n: usize, dst: u64| {
+    let mut row_into = |t: &DramTensor, [r, c]: [usize; 2], n: usize, dst: u32| {
         let rr = r % 32;
         for kk in 0..n {
             let src = t.tile(r / 32, c / 32 + kk);
@@ -242,7 +243,7 @@ fn token_gather(
                     op: words::FillOp::Words,
                     value: 0,
                     valid: fill::param(1, 32),
-                    dst: slot(dst, kk) as u32,
+                    dst: slot(dst, kk),
                 }
                 .encode(),
             );
@@ -257,7 +258,7 @@ fn token_gather(
     row_into(v, x.v, vt, at.v);
     // One value down column 0 of the tile at `dst` (its other columns zero), through the face row
     // holding it, read into `stage`.
-    let mut column_of = |t: &DramTensor, [r, c]: [usize; 2], stage: u64, dst: u64| {
+    let mut column_of = |t: &DramTensor, [r, c]: [usize; 2], stage: u32, dst: u32| {
         let src = t.tile(r / 32, c / 32);
         let (rr, cc) = (r % 32, c % 32);
         gather.extend([
@@ -265,17 +266,17 @@ fn token_gather(
                 op: words::FillOp::Words,
                 value: 0,
                 valid: fill::param(32, 1),
-                dst: dst as u32,
+                dst,
             }
             .encode(),
-            read_face_row(src, [rr, cc / 16], 0, stage + TILE_DATA),
+            read_face_row(src, [rr, cc / 16], 0, stage + SLOT_DATA),
         ]);
-        for face in [0u64, 2] {
+        for face in [0u32, 2] {
             gather.push(
                 words::L1Copy {
                     op: words::CopyOp::Words,
-                    src: (stage + TILE_DATA + (cc % 16) as u64 * 4) as u32,
-                    dst: (dst + TILE_DATA + face * 1024) as u32,
+                    src: stage + SLOT_DATA + (cc % 16) as u32 * 4,
+                    dst: dst + SLOT_DATA + face * 1024,
                     count: 16,
                     src_stride: 0,
                     dst_stride: 64,
@@ -296,16 +297,16 @@ fn token_gather(
                 op: words::FillOp::Words,
                 value: 0,
                 valid: fill::param(32, 1),
-                dst: slot(at.kcol, kk) as u32,
+                dst: slot(at.kcol, kk),
             }
             .encode(),
         );
-        for (from, to) in [(0u64, 0u64), (1, 2)] {
+        for (from, to) in [(0u32, 0u32), (1, 2)] {
             gather.push(
                 words::L1Copy {
                     op: words::CopyOp::Words,
-                    src: (slot(at.k, kk) + TILE_DATA + from * 1024) as u32,
-                    dst: (slot(at.kcol, kk) + TILE_DATA + to * 1024) as u32,
+                    src: slot(at.k, kk) + SLOT_DATA + from * 1024,
+                    dst: slot(at.kcol, kk) + SLOT_DATA + to * 1024,
                     count: 16,
                     src_stride: 4,
                     dst_stride: 64,

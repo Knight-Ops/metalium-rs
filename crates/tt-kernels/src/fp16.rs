@@ -24,10 +24,10 @@
 //! the probe can record what they do.
 use tt_device::Transport;
 use tt_isa::dm::words;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
-    dm::TILE_DATA,
     dram::DramRange,
     isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
@@ -51,6 +51,8 @@ use crate::{
 
 /// 1024 two-byte datums, a 16-byte header and 64-byte slot alignment.
 pub const TILE_SLOT: u64 = tt_isa::dm::BF16_TILE_SLOT;
+/// [`TILE_SLOT`] as the length of a read.
+const SLOT: u32 = tt_isa::format::TileFormat::BF16.l1_slot();
 
 /// The unpacker/packer code for FP16 (`L1Format::Fp16`, measured by
 /// `probe_src::survey_src_out_formats`).
@@ -356,7 +358,7 @@ fn roles(layout: &kernel::Layout, mode: Mode, late: LateMath) -> [Vec<Instructio
             math.extend(sync::take(s.unpacked, Before::MATRIX));
             let (i, banks) = banks.mova2d(typed::Mova2D {
                 move8_rows: Bits::ONE,
-                dst_row: emit::dst_row(chunk as u32 * 8),
+                dst_row: emit::dst_row(chunk * 8),
                 ..typed::Mova2D::ZERO
             });
             math.push(i);
@@ -390,7 +392,7 @@ fn roles(layout: &kernel::Layout, mode: Mode, late: LateMath) -> [Vec<Instructio
     pack.extend(sync::take(s.computed, Before::PACKER));
     pack.push(backend::wait_for_packer(Before::CONFIG));
     let mut words = ConfigWords::new();
-    datapath::pack_config(&mut words, layout.out_at + TILE_DATA);
+    datapath::pack_config(&mut words, layout.out_at + SLOT_DATA);
     if matches!(
         mode,
         Mode::Narrow(Narrowing::Rounded | Narrowing::RawPacker)
@@ -416,11 +418,11 @@ fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
         keep.plain(roles(layout, mode, late))
     });
     let (a, out) = (layout.a_at, layout.out_at);
-    let halfwords = |src: u64, dst: u64, src_stride: u32, dst_stride: u32| {
+    let halfwords = |src: u32, dst: u32, src_stride: u32, dst_stride: u32| {
         words::L1Copy {
             op: words::CopyOp::Halfwords,
-            src: (src + TILE_DATA) as u32,
-            dst: (dst + TILE_DATA) as u32,
+            src: src + SLOT_DATA,
+            dst: dst + SLOT_DATA,
             count: 1024,
             src_stride,
             dst_stride,
@@ -435,34 +437,24 @@ fn jobs(input: &Placement, output: &Placement, mode: Mode) -> Result<Vec<Job>> {
                 // Stage one: raw words (a halfword in each datum's low half) to
                 // an F32 staging tensor, as any F32 kernel writes its result.
                 Mode::Narrow(Narrowing::Integer) => (
-                    vec![transfer(
-                        input.slot(t),
-                        true,
-                        a,
-                        tt_isa::dm::TILE_SLOT as u32,
-                    )],
+                    vec![transfer(input.slot(t), true, a, SLOT_BYTES)],
                     vec![transfer(output.slot(t), false, out, 4096)],
                 ),
                 Mode::Narrow(_) => (
-                    vec![transfer(
-                        input.slot(t),
-                        true,
-                        a,
-                        tt_isa::dm::TILE_SLOT as u32,
-                    )],
+                    vec![transfer(input.slot(t), true, a, SLOT_BYTES)],
                     vec![transfer(output.slot(t), false, out, 2048)],
                 ),
                 Mode::Widen(Widening::Integer) => (
                     // The slot is staged in the (still unused) output region
                     // and widened into the input tile.
                     vec![
-                        transfer(input.slot(t), true, out, TILE_SLOT as u32),
+                        transfer(input.slot(t), true, out, SLOT),
                         halfwords(out, a, 2, 4),
                     ],
                     vec![transfer(output.slot(t), false, out, 4096)],
                 ),
                 Mode::Widen(Widening::SrcRaw) => (
-                    vec![transfer(input.slot(t), true, a, TILE_SLOT as u32)],
+                    vec![transfer(input.slot(t), true, a, SLOT)],
                     vec![transfer(output.slot(t), false, out, 4096)],
                 ),
             };
@@ -500,11 +492,11 @@ fn compact_jobs(staged: &Placement, output: &Placement) -> Result<Vec<Job>> {
                 depth: 1,
                 batches: vec![TransferBatch {
                     read: vec![
-                        transfer(staged.slot(t), true, src, tt_isa::dm::TILE_SLOT as u32),
+                        transfer(staged.slot(t), true, src, SLOT_BYTES),
                         words::L1Copy {
                             op: words::CopyOp::Halfwords,
-                            src: (src + TILE_DATA) as u32,
-                            dst: (dst + TILE_DATA) as u32,
+                            src: src + SLOT_DATA,
+                            dst: dst + SLOT_DATA,
                             count: 1024,
                             src_stride: 4,
                             dst_stride: 2,
