@@ -43,7 +43,7 @@ pub(crate) struct PriorLoad {
 impl PriorLoad {
     /// Between products of `Src` configuration `words` and unpacker ranges `adc`, for FP32 priors, one of
     /// them at `prior`.
-    pub(crate) fn new(words: &ConfigWords, adc: &[Instruction], prior: u64) -> Self {
+    pub(crate) fn new(words: &ConfigWords, adc: &[Instruction], prior: u32) -> Self {
         let (to_dst, to_src) = reload_switch(words, prior);
         let turned = |to_src: bool, words: &ConfigWords| {
             let mut p = vec![src_set_ovrd(to_src)];
@@ -101,7 +101,7 @@ pub(super) fn no_tiles(sems: ReloadSemaphores) -> Vec<Instruction> {
 /// fraction of the words.
 ///
 /// [`datapath::tile_unpack_config`]: crate::datapath::tile_unpack_config
-fn reload_switch(words: &ConfigWords, prior: u64) -> (ConfigWords, ConfigWords) {
+fn reload_switch(words: &ConfigWords, prior: u32) -> (ConfigWords, ConfigWords) {
     let mut prior_words = ConfigWords::new();
     crate::datapath::tile_unpack_config(&mut prior_words, prior);
     let value = |w: &ConfigWords, a: u16| w.words().iter().find(|&&(x, _)| x == a).map(|&(_, v)| v);

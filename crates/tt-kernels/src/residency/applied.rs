@@ -250,10 +250,10 @@ impl Applied {
                         })?,
                         None => u,
                     };
-                    let held = self
+                    let held = crate::l1::address(self
                         .address(t, src, tile)
                         .ok_or_else(|| format!("op {k}: unit {u} reads tile {tile} of tensor {t}, which the plan has unit {src} not hold"))?
-                        + byte;
+                        + byte);
                     let (x, y) = self.coords[src];
                     let mut done = 0;
                     while done < len {
@@ -261,7 +261,7 @@ impl Applied {
                         let read = words::L1Read {
                             x: u32::from(x),
                             y: u32::from(y),
-                            from: held as u32 + done,
+                            from: held + done,
                             to: m.l1 + done,
                             len,
                         };
@@ -275,7 +275,7 @@ impl Applied {
                             continue;
                         };
                         let (x, y) = self.coords[v];
-                        let to = (at + byte) as u32;
+                        let to = crate::l1::address(at + byte);
                         out.push(
                             words::L1Write {
                                 x: u32::from(x),
@@ -294,7 +294,7 @@ impl Applied {
                     }
                 } else {
                     for (at, units) in self.holders(t, tile) {
-                        let to = (at + byte) as u32;
+                        let to = crate::l1::address(at + byte);
                         let me = units.contains(&u).then_some(u);
                         if me.is_some() {
                             let (x, y) = self.coords[u];

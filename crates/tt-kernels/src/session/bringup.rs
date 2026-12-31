@@ -454,10 +454,10 @@ impl<T: Transport> Session<T> {
             .plan(arena)
             .map_err(|error| TensorError::Shape(error.to_string()))?;
         crate::l1::check(&requirements, &plan, arena).map_err(TensorError::Shape)?;
-        if plan.addr(input) != tt_isa::dataflow::INPUT
-            || plan.addr(output) != tt_isa::dataflow::OUTPUT
-            || plan.addr(state) != tt_isa::dataflow::ABORT
-            || plan.addr(transfer) != tt_isa::dataflow::TRANSFER
+        if u64::from(plan.addr(input)) != tt_isa::dataflow::INPUT
+            || u64::from(plan.addr(output)) != tt_isa::dataflow::OUTPUT
+            || u64::from(plan.addr(state)) != tt_isa::dataflow::ABORT
+            || u64::from(plan.addr(transfer)) != tt_isa::dataflow::TRANSFER
         {
             return Err(TensorError::Shape(
                 "stream-control plan disagrees with firmware".into(),

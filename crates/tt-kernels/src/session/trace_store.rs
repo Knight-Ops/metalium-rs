@@ -237,7 +237,7 @@ impl<T: Transport> Session<T> {
                     let Some(ut) = ut else { continue };
                     d.word(u as u32);
                     for (at, words, _) in ut.programs.iter().chain(&ut.stream_programs) {
-                        d.word(*at as u32);
+                        d.word(crate::l1::address(*at));
                         d.words(words);
                     }
                 }

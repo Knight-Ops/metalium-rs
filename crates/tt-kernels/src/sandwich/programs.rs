@@ -123,7 +123,7 @@ fn with_reciprocal(mut fin: Vec<Instruction>, rows: u32) -> Vec<Instruction> {
 
 /// Tensor rows of half a tile, its two faces side by side, and their bytes.
 pub(crate) const HALF_ROWS: u32 = 16;
-pub(super) const HALF_BYTES: u64 = 2048;
+pub(super) const HALF_BYTES: u32 = 2048;
 
 /// [`inverse_code`] of `rows` rows, [`HALF_ROWS`] at most, whose parts' sums lie two a tile, the
 /// second part's in the tile's lower half: the same additions in the same order, so its bits.

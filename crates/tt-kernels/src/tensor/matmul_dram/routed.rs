@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tt_isa::dm::record::{GatherFlags, GatherWord};
-use tt_isa::dm::{record, words, TILE_DATA};
+use tt_isa::dm::{record, words};
+use tt_isa::l1::SLOT_DATA;
 
 use super::block_model::chunk_plan;
 use super::k_blocks::{packed_k_block, stream_chunk_fits, stream_chunks};
@@ -52,7 +53,7 @@ pub(crate) struct IndexedJobs {
     pub units: usize,
     /// Where each job reads the indices' tile: a tile slot no layout of the job uses (the caller keeps
     /// it out of the arena).
-    pub slot: u64,
+    pub slot: u32,
 }
 
 /// The blocks of a product's `B` that indices on the card choose ([`record::GATHER_INDEXED`]).
@@ -62,7 +63,7 @@ pub(crate) struct ChosenBlocks<'a> {
     pub ids: &'a DramTensor,
     /// Where a job reads the indices' tile: a slot no layout of the job uses (the caller keeps it out
     /// of the arena).
-    pub slot: u64,
+    pub slot: u32,
     pub mode: Routed,
     /// Tiles of a block, along `mode`.
     pub tiles: usize,
@@ -423,7 +424,7 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
     let nt = c.grid()[1];
     let row_bytes = packed_row_bytes(c.format());
     let face = 16 * row_bytes;
-    let r = r as u64;
+    let r = r as u32;
     rewrite_lists(jobs, |record, out| {
         if !names(record, &to) {
             out.extend(record);
@@ -438,12 +439,12 @@ fn scatter_one_row_to_row(jobs: &mut [Job], c: &DramTensor, r: usize) -> Result<
                  as one tile row's scatter"
             )));
         };
-        let [at, stride, j0, cols] = [row.out_at, row.stride, row.j0, row.cols].map(u64::from);
+        let [at, stride, j0, cols] = [row.out_at, row.stride, row.j0, row.cols];
         for j in 0..cols {
             let tile = c.tile(0, (j0 + j) as usize);
             for half in 0..2 {
                 let from = at + j * stride + half * face;
-                let place = TILE_DATA + (2 * (r / 16) + half) * face + (r % 16) * row_bytes;
+                let place = SLOT_DATA + (2 * (r / 16) + half) * face + (r % 16) * row_bytes;
                 let turn = (j0 + j + half) as usize;
                 out.push(write_bytes(from, tile, place..place + row_bytes, turn));
             }
@@ -475,7 +476,7 @@ impl ChosenBlocks<'_> {
         let read = read_run(&self.ids.tensor_ref(), tile..tile + 1, ct, self.slot);
         // Row `q` of the slot's tile, read as row 0 of an `idx_at` moved by its place in the face
         // layout (as `SELECT_ROWS` reads a row of indices).
-        let idx_at = self.slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+        let idx_at = self.slot + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
         let along = match self.mode {
             Routed::Columns => record::GATHER_INDEXED_COLUMNS,
             Routed::Rows => record::GATHER_INDEXED_ROWS,

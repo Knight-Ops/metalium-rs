@@ -74,7 +74,7 @@ impl<T: Transport> Session<T> {
                         ..Default::default()
                     },
                 );
-                let (at, len) = (at as u32, program.len() as u32);
+                let (at, len) = (crate::l1::address(at), program.len() as u32);
                 let rel = generation.wrapping_sub(base);
                 out.stream.push(
                     words::Kernel {

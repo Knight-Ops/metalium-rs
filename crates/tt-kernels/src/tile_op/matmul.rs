@@ -8,8 +8,9 @@
 //! models in `tensor`), and always one of the bit-equivalent options under the default contract.
 
 use tt_isa::dm::record::TensorRef;
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::format::TileFormat;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -328,7 +329,7 @@ enum Shape {
     BlockStream([usize; 3], Slots, bool),
     Slots([usize; 3], usize, bool, Slots),
     KBlock(usize, usize, Slots),
-    Stream(usize, usize, u64),
+    Stream(usize, usize, u32),
 }
 
 impl Mma {
@@ -450,7 +451,7 @@ impl Microkernel for Mma {
             operands: [Some(a_at), Some(b_at), None],
             prior,
             out,
-            stride: TILE_SLOT,
+            stride: SLOT_BYTES,
             resident,
             init,
             programs,
@@ -476,7 +477,7 @@ impl Microkernel for Mma {
                 Ok(code(
                     chunk.a_at,
                     chunk.b_at,
-                    layout.out_slot(c % 2, cols, 0, 0) + TILE_DATA,
+                    layout.out_slot(c % 2, cols, 0, 0) + SLOT_DATA,
                     init,
                     programs,
                     None,
@@ -505,7 +506,7 @@ impl Microkernel for Mma {
                     for (o, out) in outputs.iter_mut().enumerate() {
                         let j = o % nt;
                         for (kk, pair) in out.pairs.iter_mut().enumerate() {
-                            pair.1 = b_at + (j * kt + kk) as u64 * slots.b;
+                            pair.1 = b_at + (j * kt + kk) as u32 * slots.b;
                         }
                     }
                 }
@@ -516,7 +517,7 @@ impl Microkernel for Mma {
                     let run = tiles[1] / n;
                     for out in &mut outputs {
                         for (kk, pair) in out.pairs.iter_mut().enumerate() {
-                            pair.1 = b_at + ((kk % n) * run + kk / n) as u64 * slots.b;
+                            pair.1 = b_at + ((kk % n) * run + kk / n) as u32 * slots.b;
                         }
                     }
                 }
@@ -552,7 +553,7 @@ impl Microkernel for Mma {
                 debug_assert!(outputs
                     .iter()
                     .enumerate()
-                    .all(|(k, o)| o.out == out + k as u64 * TILE_SLOT));
+                    .all(|(k, o)| o.out == out + k as u32 * SLOT_BYTES));
                 Ok(code(a_at, b_at, out, init, programs, None, None, mop))
             }
             Schedule::KBlocks { .. } => {

@@ -1,8 +1,9 @@
 //! Rows of a table picked by an index the card holds, whole or a few taps of each.
 
 use std::ops::Range;
+use tt_isa::l1::SLOT_DATA;
 
-use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_SLOT};
 
 use crate::job::{read_tile, slot, Entry};
 use crate::tensor::{runs, DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
@@ -139,11 +140,11 @@ struct RowSelect<'a> {
     block: usize,
     output: &'a DramTensor,
     /// The index tiles a batch's taps are in, two at most.
-    idx: u64,
+    idx: u32,
     /// The tiles of two batches by turns, [`SELECT_TILES`] each.
-    stage: u64,
+    stage: u32,
     /// Where a BF16 table's rows of the other face-row parity are read first; 0 where none are.
-    aside: u64,
+    aside: u32,
 }
 
 impl<'a> RowSelect<'a> {
@@ -219,7 +220,7 @@ impl<'a> RowSelect<'a> {
                     op: fill,
                     value: 0,
                     valid,
-                    dst: slot(first, k) as u32,
+                    dst: slot(first, k),
                 }
                 .encode()
             };
@@ -232,8 +233,8 @@ impl<'a> RowSelect<'a> {
                 op: words::MoveOp::Write,
                 channel: u32::from(to.channel().index()),
                 port: k as u32 % u32::from(tt_isa::dram::PORTS),
-                offset: (to.offset() + TILE_DATA) as u32,
-                l1: (from + TILE_DATA) as u32,
+                offset: to.offset32() + SLOT_DATA,
+                l1: from + SLOT_DATA,
                 len: if self.half() { 2048 } else { 4096 },
             }
             .encode()
@@ -263,31 +264,31 @@ impl<'a> RowSelect<'a> {
     }
 
     /// One record a tap: its tile columns among `tiles`, their slots from `first`.
-    fn select_taps(&self, row: usize, tiles: &Range<usize>, first: u64, read: &mut Vec<Entry>) {
+    fn select_taps(&self, row: usize, tiles: &Range<usize>, first: u32, read: &mut Vec<Entry>) {
         let (block, ct) = (self.block, self.table.grid()[1]);
         let count = 32.min(self.output.rows - row * 32);
         // The first of this tile row's indices, in the index tile's row.
-        let index_at = tt_isa::dm::face_index(0, row % block * (32 / block)) as u64 * 4;
+        let index_at = tt_isa::dm::face_index(0, row % block * (32 / block)) as u32 * 4;
         let mut word = record::SelectRowsWord::default().with_block(block as u32);
         if self.half() {
             word = word.with(record::SelectRowsFlags::BF16);
-            word = word.with_aside(self.aside as u32);
+            word = word.with_aside(self.aside);
         }
         let mut k = tiles.start;
         while k < tiles.end {
             let (tap, j0) = (k / ct, k % ct);
             let j1 = ct.min(j0 + (tiles.end - k));
             let index_tile = usize::from(tap / 32 != self.index_rows(tiles)[0]);
-            let q = (tap % 32) as u64;
+            let q = (tap % 32) as u32;
             let tap_row = (q / 16 * 512 + q % 16 * 16) * 4;
             read.push(
                 record::SelectRows {
-                    idx_at: (slot(self.idx, index_tile) + tap_row + index_at) as u32,
+                    idx_at: slot(self.idx, index_tile) + tap_row + index_at,
                     count: (count / block) as u32,
                     bound: self.bound as u32,
                     j0: j0 as u32,
                     cols: (j1 - j0) as u32,
-                    stage_at: slot(first, k - tiles.start) as u32,
+                    stage_at: slot(first, k - tiles.start),
                     word,
                 }
                 .encode(),
@@ -300,7 +301,7 @@ impl<'a> RowSelect<'a> {
 
 /// Where [`select_taps_jobs`] stages: two index tiles, two batches' tiles, and, `with_aside`, the rows a
 /// BF16 table's records read aside (else 0).
-fn select_slots(with_aside: bool) -> Result<[u64; 3]> {
+fn select_slots(with_aside: bool) -> Result<[u32; 3]> {
     let tiles = 2 * SELECT_TILES as u64 * TILE_SLOT;
     let aside_bytes = SELECT_TILES as u64 * 32 * 128;
     let mut req = crate::l1::Requirements::new(1);
@@ -317,9 +318,9 @@ fn select_slots(with_aside: bool) -> Result<[u64; 3]> {
     // arena (`record::SELECT_ROWS`); they come from its plan, and this is the
     // check that says so.
     let arena = tt_isa::l1::DATA;
-    if !arena.contains(idx, 2 * TILE_SLOT)
-        || !arena.contains(stage, tiles)
-        || (with_aside && !arena.contains(aside, aside_bytes))
+    if !arena.contains(idx.into(), 2 * TILE_SLOT)
+        || !arena.contains(stage.into(), tiles)
+        || (with_aside && !arena.contains(aside.into(), aside_bytes))
     {
         return Err(TensorError::Shape(
             "the row select's slots are outside the data arena".into(),

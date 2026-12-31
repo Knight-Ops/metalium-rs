@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use tt_isa::dm::record::{ScatterRowsFlags, ScatterRowsWord};
-use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_SLOT};
+use tt_isa::l1::SLOT_DATA;
 
 use crate::job::{read_tile, slot, Entry};
 use crate::tensor::{DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
@@ -132,8 +133,8 @@ struct RowScatter<'a> {
     /// How many indices there are.
     n: usize,
     /// The slots of two batches by turns: an index tile each, and [`SCATTER_TILES`] each.
-    idx: u64,
-    stage: u64,
+    idx: u32,
+    stage: u32,
     /// The word of every [`record::SCATTER_ROWS`], but for the range of its indices.
     word: ScatterRowsWord,
 }
@@ -240,12 +241,12 @@ impl<'a> RowScatter<'a> {
             read_tile(tile, slot(first, k), k + 1)
         }));
         let head = record::ScatterRows {
-            idx_at: at as u32,
+            idx_at: at,
             count: count as u32,
             bound: self.dst.rows as u32,
             j0: columns.start as u32,
             cols: columns.len() as u32,
-            stage_at: first as u32,
+            stage_at: first,
             word,
         }
         .encode();
@@ -259,7 +260,7 @@ impl<'a> RowScatter<'a> {
     /// The `count` indices of batch `b` read to the slot at `at`. Sixteen or fewer sit in face 0, which
     /// the record reads alone: its row 0 (`[1, n]`), or its first rows' column 0 (`[n, 1]`), from
     /// `TILE_DATA` on. A decode step's one position is 64 bytes, not the tile.
-    fn read_indices(&self, b: usize, count: usize, at: u64) -> Entry {
+    fn read_indices(&self, b: usize, count: usize, at: u32) -> Entry {
         let tile = if self.column {
             self.indices.tile(b, 0)
         } else {
@@ -267,8 +268,8 @@ impl<'a> RowScatter<'a> {
         };
         let mut read = read_tile(tile, at, 0);
         if count <= 16 {
-            read[3] = (tile.offset() + TILE_DATA) as u32;
-            read[4] = (at + TILE_DATA) as u32;
+            read[3] = tile.offset32() + SLOT_DATA;
+            read[4] = at + SLOT_DATA;
             read[5] = if self.column { count as u32 * 64 } else { 64 };
         }
         read
@@ -276,7 +277,7 @@ impl<'a> RowScatter<'a> {
 }
 
 /// Where [`scatter_rows_jobs`] stages: two index tiles, and two batches' tiles.
-fn scatter_slots() -> Result<[u64; 2]> {
+fn scatter_slots() -> Result<[u32; 2]> {
     let tiles = 2 * SCATTER_TILES as u64 * TILE_SLOT;
     let mut req = crate::l1::Requirements::new(1);
     let idx = req.scratch("row scatter index tiles", 2 * TILE_SLOT, 64, 0..1);
@@ -288,7 +289,9 @@ fn scatter_slots() -> Result<[u64; 2]> {
     // The mover does not check that `SCATTER_ROWS`'s slots are in the data
     // arena (`record::SCATTER_ROWS`); they come from this plan, and this is
     // the check that says so.
-    if !tt_isa::l1::DATA.contains(idx, 2 * TILE_SLOT) || !tt_isa::l1::DATA.contains(stage, tiles) {
+    if !tt_isa::l1::DATA.contains(idx.into(), 2 * TILE_SLOT)
+        || !tt_isa::l1::DATA.contains(stage.into(), tiles)
+    {
         return Err(TensorError::Shape(
             "the row scatter's slots are outside the data arena".into(),
         ));
@@ -386,8 +389,8 @@ pub(crate) fn scatter_row_segments_jobs(
     let (idx, stage) = (layout.addr(idx), layout.addr(slots));
     // As `scatter_rows_jobs`: the mover does not check `SCATTER_ROWS`'s slots are in the data
     // arena; this plan placed them, and this is the check that says so.
-    if !tt_isa::l1::DATA.contains(idx, TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(stage, SCATTER_TILES as u64 * TILE_SLOT)
+    if !tt_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
+        || !tt_isa::l1::DATA.contains(stage.into(), SCATTER_TILES as u64 * TILE_SLOT)
     {
         return Err(TensorError::Shape(
             "the segment scatter's slots are outside the data arena".into(),
@@ -402,11 +405,11 @@ pub(crate) fn scatter_row_segments_jobs(
     // `16..32` a face on).
     let index_tile = indices.tile(0, 0);
     let mut index_read = read_tile(index_tile, idx, 0);
-    index_read[3] = (index_tile.offset() + TILE_DATA) as u32;
-    index_read[4] = (idx + TILE_DATA) as u32;
+    index_read[3] = index_tile.offset32() + SLOT_DATA;
+    index_read[4] = idx + SLOT_DATA;
     index_read[5] = 64;
     let words = (r0 + g) as u32;
-    let word0 = (idx + TILE_DATA) as u32;
+    let word0 = idx + SLOT_DATA;
     let mut index_side = vec![index_read];
     if words > 1 {
         index_side.push(
@@ -444,7 +447,7 @@ pub(crate) fn scatter_row_segments_jobs(
             let j1 = (j0 + per_job).min(ct);
             let mut read_side = index_side.clone();
             for j in j0..j1 {
-                let slot = stage + (j - j0) as u64 * TILE_SLOT;
+                let slot = slot(stage, j - j0);
                 read_side.push(read_tile(vt.tile(tr, c0 + j), slot, j - j0 + 1));
             }
             let mut write = Vec::new();
@@ -452,12 +455,12 @@ pub(crate) fn scatter_row_segments_jobs(
                 let r = (r0 + k) as u32;
                 write.push(
                     record::ScatterRows {
-                        idx_at: idx as u32,
+                        idx_at: idx,
                         count: r + 1,
                         bound: dst.rows as u32,
                         j0: (k * ct + j0) as u32,
                         cols: (j1 - j0) as u32,
-                        stage_at: stage as u32,
+                        stage_at: stage,
                         word: word.with_range(r..r + 1),
                     }
                     .encode(),
@@ -504,13 +507,13 @@ pub(crate) fn zero_tile_row_jobs(out: &DramTensor, tile_row: usize) -> Result<Ve
                     op: words::FillOp::Words,
                     value: 0,
                     valid: fill::param(1, 1),
-                    dst: zero as u32,
+                    dst: zero,
                 }
                 .encode(),
                 words::L1Copy {
                     op: words::CopyOp::Words,
-                    src: (zero + TILE_DATA + 4) as u32,
-                    dst: (zero + TILE_DATA) as u32,
+                    src: zero + SLOT_DATA + 4,
+                    dst: zero + SLOT_DATA,
                     count: 1024,
                     src_stride: 0,
                     dst_stride: 4,
@@ -528,8 +531,8 @@ pub(crate) fn zero_tile_row_jobs(out: &DramTensor, tile_row: usize) -> Result<Ve
                         op: words::MoveOp::Write,
                         channel: u32::from(to.channel().index()),
                         port: k as u32 % u32::from(tt_isa::dram::PORTS),
-                        offset: (to.offset() + TILE_DATA) as u32,
-                        l1: (zero + TILE_DATA) as u32,
+                        offset: to.offset32() + SLOT_DATA,
+                        l1: zero + SLOT_DATA,
                         len: 4096,
                     }
                     .encode()

@@ -1,11 +1,12 @@
 //! One block of a product whose `A` a fused op already holds in L1.
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_isa::frontend::mop::MopConfig;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_DATA;
 
 use super::{Fidelity, KernelForm, MatmulSemaphores, OutputTile, PackLayout, SrcRoute};
 use crate::code::Programs;
+use crate::job::slot;
 use crate::memo::KeptPrograms;
 
 /// One block `[1, kt, cols]` of a product: `A` resident at `a_at`, `B` in `b_at`, the FP32 result
@@ -14,9 +15,9 @@ use crate::memo::KeptPrograms;
 pub(crate) struct ResidentBlock {
     pub(crate) kt: usize,
     pub(crate) cols: usize,
-    pub(crate) a_at: u64,
-    pub(crate) b_at: u64,
-    pub(crate) out_at: u64,
+    pub(crate) a_at: u32,
+    pub(crate) b_at: u32,
+    pub(crate) out_at: u32,
     pub(crate) route: SrcRoute,
     pub(crate) fidelity: Fidelity,
     /// `B`'s tiles lie column by column, not row by row.
@@ -57,11 +58,11 @@ impl ResidentBlock {
                         } else {
                             kk * cols + j
                         };
-                        let a = self.a_at + kk as u64 * slots.a;
-                        (a, self.b_at + b_idx as u64 * slots.b)
+                        let a = self.a_at + kk as u32 * slots.a;
+                        (a, self.b_at + b_idx as u32 * slots.b)
                     })
                     .collect(),
-                out: self.out_at + j as u64 * TILE_SLOT + TILE_DATA,
+                out: slot(self.out_at, j) + SLOT_DATA,
             })
             .collect();
         super::matmul_kernel_as(

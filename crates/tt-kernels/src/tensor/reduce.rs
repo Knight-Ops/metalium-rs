@@ -8,7 +8,7 @@ use super::programs::reduce_group;
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
-use crate::job::{read_run, write_run};
+use crate::job::{read_run, slot, write_run};
 use crate::memo::{KeptPrograms, MemoCache};
 use crate::sfpu::reduce::{Chunk, ChunkLayout, LayoutKey};
 use crate::sfpu::SfpuOp;
@@ -140,7 +140,7 @@ pub fn reduce_split_partials(
 
 /// `chunk`'s programs over `c`.
 pub(crate) fn chunk_programs(c: &ChunkLayout, chunk: Chunk) -> Programs {
-    static KEPT: KeptPrograms<(LayoutKey, u64, Chunk), Programs> =
+    static KEPT: KeptPrograms<(LayoutKey, u32, Chunk), Programs> =
         KeptPrograms::new("chunked reduction programs");
     let key = (c.layout.key(), c.prior_at, chunk);
     KEPT.get_or_build(key, c, |keep, &(_, _, chunk), c| {
@@ -151,7 +151,7 @@ pub(crate) fn chunk_programs(c: &ChunkLayout, chunk: Chunk) -> Programs {
 /// The programs of `tiles` tiles of a long sum over rows, over `c`, the last with `valid` rows, after
 /// the sums before it when `prior`.
 fn long_sum_programs(c: &ChunkLayout, prior: bool, tiles: usize, valid: u32) -> Programs {
-    type Key = (LayoutKey, u64, bool, usize, u32);
+    type Key = (LayoutKey, u32, bool, usize, u32);
     static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("long sum programs");
     let key = (c.layout.key(), c.prior_at, prior, tiles, valid);
     KEPT.get_or_build(key, c, |keep, &(_, _, prior, tiles, valid), c| {
@@ -250,12 +250,12 @@ pub fn sum_rows(
                 gather.extend(read_run(&ro, run.clone(), ct, c.prior_at));
             }
             for k in 0..len {
-                let at = c.layout.in_at + (k * ROW_CHUNK) as u64 * TILE_SLOT;
+                let at = slot(c.layout.in_at, k * ROW_CHUNK);
                 gather.extend([
                     record::ReadRun {
                         first: ((run.start + k) * rt + r0) as u32,
                         count: tiles as u32,
-                        at: at as u32,
+                        at,
                         flags: record::ReadRunFlags::COLUMN_MAJOR,
                         ct: ct as u32,
                         rt: rt as u32,

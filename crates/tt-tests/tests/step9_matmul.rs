@@ -67,9 +67,9 @@ fn program(na: u32, nb: u32, body: Body) -> (Vec<Instruction>, Vec<Instruction>)
     // Split the way LLK splits it (`harness::Roles`): the unpacks on thread 0,
     // everything the Matrix Unit does on thread 1 (`tt_tests::matmul`).
     let mut up = matmul::unpack_prelude(matmul::Operands {
-        a_addr: STAGE_A,
+        a_addr: tt_kernels::l1::address(STAGE_A),
         na,
-        b_addr: STAGE_B,
+        b_addr: tt_kernels::l1::address(STAGE_B),
         nb,
         out: TF32_CODE,
     });

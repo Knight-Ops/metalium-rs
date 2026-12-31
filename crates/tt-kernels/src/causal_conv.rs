@@ -23,16 +23,18 @@
 //! the first run of each column takes its previous rows from the state.
 use std::sync::Arc;
 use tt_isa::constant;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use tt_isa::dm::words;
 use tt_isa::{
     backend::{self, set_gpr, Before, ConfigWord, ConfigWords, Gpr},
     cfg::generated::{thcon, unpack1},
-    dm::{record, TILE_DATA, TILE_SLOT},
+    dm::{record, TILE_SLOT},
     isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
 };
 
+use crate::job::slot;
 use crate::{
     code::{Code, Loop, Programs},
     datapath::{
@@ -59,7 +61,7 @@ pub const MAX_KERNEL: usize = 4;
 pub const MAX_PAST: usize = 32;
 /// Datums from one tile slot's data to the next's: the flat descriptor's `XDim`, so channel 0's
 /// `Z` names a slot.
-pub const SLOT_DATUMS: u32 = (TILE_SLOT / 4) as u32;
+pub const SLOT_DATUMS: u32 = SLOT_BYTES / 4;
 const _: () = assert!(SLOT_DATUMS as u64 * 4 == TILE_SLOT);
 /// Where the taps lie in `Dst`, row-broadcast as `sfpu::kernel::Operands::RowBroadcast` lays a
 /// row: tap `j`'s columns `0..16` in rows `TAP_ROW + 8 j + 0..4`, `16..32` in `+ 4..8`. Above
@@ -322,11 +324,11 @@ pub struct Layout {
     /// Tiles a job computes, at most.
     pub run: usize,
     /// The taps' tile.
-    pub taps_at: u64,
+    pub taps_at: u32,
     /// The previous tile row's tile (or the state's), then the run's `run` input tiles.
-    pub window_at: u64,
+    pub window_at: u32,
     /// The packer's output slots.
-    pub out_at: u64,
+    pub out_at: u32,
     pub sems: SfpuSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
 }
@@ -517,7 +519,7 @@ pub fn roles(
     set(
         &mut pack,
         OUT_GPR,
-        pack_dest_units(layout.out_at + TILE_DATA) - stride,
+        pack_dest_units(layout.out_at + SLOT_DATA) - stride,
     );
     let pack_block = pack.len() as u32;
     pack.extend(sync::take(s.computed, Before::PACKER));
@@ -545,9 +547,9 @@ pub fn roles(
 /// What decides a run's programs ([`roles`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RunKey {
-    taps_at: u64,
-    window_at: u64,
-    out_at: u64,
+    taps_at: u32,
+    window_at: u32,
+    out_at: u32,
     sems: SfpuSemaphores,
     kernel: usize,
     dilation: usize,
@@ -654,7 +656,7 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                 .clone();
             let read = |first: usize,
                         count: usize,
-                        at: u64,
+                        at: u32,
                         flags: record::ReadRunFlags,
                         r: [[u32; 8]; 2]| {
                 let (grid_ct, grid_rt) = match flags.contains(record::ReadRunFlags::COLUMN_MAJOR) {
@@ -665,7 +667,7 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                     record::ReadRun {
                         first: first as u32,
                         count: count as u32,
-                        at: at as u32,
+                        at,
                         flags,
                         ct: grid_ct as u32,
                         rt: grid_rt as u32,
@@ -696,7 +698,7 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                 gather.extend(read(
                     (x0 + j) * rt,
                     len,
-                    layout.window_at + TILE_SLOT,
+                    layout.window_at + SLOT_BYTES,
                     record::ReadRunFlags::COLUMN_MAJOR,
                     rx,
                 ));
@@ -715,7 +717,7 @@ pub fn build(alloc: &mut DramAlloc, conv: &Conv<'_>, units: usize) -> Result<Wor
                     record::WriteRun {
                         first: ((a + n) * ct + j) as u32,
                         count: 1,
-                        at: (layout.out_at + n as u64 * TILE_SLOT) as u32,
+                        at: slot(layout.out_at, n),
                         ct: 0,
                     }
                     .encode(),
@@ -827,8 +829,8 @@ pub fn build_carry(
         .map_err(|e| TensorError::Shape(e.to_string()))?;
     let (idx, staged) = (layout.addr(idx), layout.addr(staged));
     // The mover does not check `SELECT_ROWS`'s slots against the data arena: this does.
-    if !tt_isa::l1::DATA.contains(idx, TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(staged, 4 * CARRY_TILES as u64 * TILE_SLOT)
+    if !tt_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
+        || !tt_isa::l1::DATA.contains(staged.into(), 4 * CARRY_TILES as u64 * TILE_SLOT)
     {
         return Err(TensorError::Shape(
             "the carry's slots are outside the data arena".into(),
@@ -837,22 +839,22 @@ pub fn build_carry(
     let out = DramTensor::alloc_elem(alloc, past, c, Elem::F32)?;
     out.set_pad(Pad::Undefined);
     // Row `q` of the index slot, read as a `[1, n]` tile's row 0.
-    let row = |q: usize| idx + ((q / 16 * 512 + q % 16 * 16) * 4) as u64;
+    let row = |q: usize| idx + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
     let (rx, rs) = (x.tensor_ref().encode(), state.tensor_ref().encode());
     let index_tile = index.tile(0, 0);
     let batch = |b: usize, g: usize| {
         let j0 = g * width;
         let w = width.min(ct - j0);
         // This batch's `x` tiles, then the state's, the other half of the staging every batch.
-        let xs = staged + (b % 2 * 2 * CARRY_TILES) as u64 * TILE_SLOT;
-        let ss = xs + CARRY_TILES as u64 * TILE_SLOT;
+        let xs = slot(staged, b % 2 * 2 * CARRY_TILES);
+        let ss = slot(xs, CARRY_TILES);
         let mut read = vec![words::Move {
             op: words::MoveOp::Read,
             channel: u32::from(index_tile.channel().index()),
             port: 0,
-            offset: index_tile.offset() as u32,
-            l1: idx as u32,
-            len: index_tile.len() as u32,
+            offset: index_tile.offset32(),
+            l1: idx,
+            len: index_tile.len32(),
         }
         .encode()];
         for (at, bound, first, to, r) in [
@@ -861,12 +863,12 @@ pub fn build_carry(
         ] {
             read.push(
                 record::SelectRows {
-                    idx_at: at as u32,
+                    idx_at: at,
                     count: past as u32,
                     bound: bound as u32,
                     j0: first as u32,
                     cols: w as u32,
-                    stage_at: to as u32,
+                    stage_at: to,
                     word: record::SelectRowsWord::default(),
                 }
                 .encode(),
@@ -875,12 +877,12 @@ pub fn build_carry(
         }
         let write = (0..w)
             .map(|k| {
-                let (xk, sk) = (xs + k as u64 * TILE_SLOT, ss + k as u64 * TILE_SLOT);
+                let (xk, sk) = (slot(xs, k), slot(ss, k));
                 read.push(
                     words::Pick {
-                        indices: idx as u32,
-                        source: sk as u32,
-                        output: xk as u32,
+                        indices: idx,
+                        source: sk,
+                        output: xk,
                         bound: 64,
                         first: 0,
                         rows: past as u32,
@@ -893,8 +895,8 @@ pub fn build_carry(
                     op: words::MoveOp::Write,
                     channel: u32::from(to.channel().index()),
                     port: k as u32 % u32::from(tt_isa::dram::PORTS),
-                    offset: (to.offset() + TILE_DATA) as u32,
-                    l1: (xk + TILE_DATA) as u32,
+                    offset: to.offset32() + SLOT_DATA,
+                    l1: xk + SLOT_DATA,
                     len: 4096,
                 }
                 .encode()
@@ -1031,7 +1033,7 @@ mod tests {
                 for w in &b.write {
                     let k = (0..256)
                         .find(|&k| {
-                            work.out.tile(0, k).offset() as u32 + TILE_DATA as u32 == w[3]
+                            work.out.tile(0, k).offset32() + SLOT_DATA == w[3]
                                 && u32::from(work.out.tile(0, k).channel().index()) == w[1]
                         })
                         .expect("an output tile");

@@ -16,6 +16,7 @@ use tt_isa::matrix::Banks;
 use tt_isa::numerics::mvmul_reference;
 use tt_isa::sync::{self, Semaphore, Unit};
 use tt_isa::tile::L1Format;
+use tt_kernels::l1::address;
 use tt_tests::datapath::{self, config_program, pack_config, set_adc_x, Unpacker, OUT, STAGE};
 use tt_tests::harness::{self, Roles, Run, SemaphoreInit};
 use tt_tests::matmul::{self, stage_operand, Fidelity, ROW, SRC_A_ROW, SRC_B_ROW, TF32_CODE};
@@ -75,9 +76,9 @@ enum Handoff {
 /// alongside it to hand `Src` banks back.
 fn roles(na: u32, nb: u32, rounds: usize, handoff: Handoff) -> [Vec<Instruction>; 3] {
     let mut unpack = matmul::unpack_prelude(matmul::Operands {
-        a_addr: STAGE_A,
+        a_addr: address(STAGE_A),
         na,
-        b_addr: STAGE_B,
+        b_addr: address(STAGE_B),
         nb,
         out: TF32_CODE,
     });
@@ -328,7 +329,14 @@ fn run_tile_at(a: &Tile, b: &Tile, in_fmt: L1Format, out_fmt: u32, fidelity: Fid
     let (sems, init) = matmul::MatmulSemaphores::alone();
     // It reads the process's settings, which the first to ask makes under a lock.
     let [unpack, math, pack] = tt_ttsim::outside_fork(|| {
-        matmul::tile_roles(&[(A_AT, B_AT)], sems, in_fmt, out_fmt, fidelity, OUT)
+        matmul::tile_roles(
+            &[(address(A_AT), address(B_AT))],
+            sems,
+            in_fmt,
+            out_fmt,
+            fidelity,
+            address(OUT),
+        )
     });
     let path = std::env::temp_dir().join(format!(
         "tttile-{}-{:?}.bin",

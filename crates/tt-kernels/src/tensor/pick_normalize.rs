@@ -1,8 +1,9 @@
 //! The scores an index picks from each row, normalised as one op.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use tt_isa::l1::SLOT_BYTES;
 
-use tt_isa::dm::{fill, words, TILE_SLOT};
+use tt_isa::dm::{fill, words};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -96,7 +97,7 @@ pub(super) fn pick_normalize_jobs(
     out: &DramTensor,
     eps: Option<f32>,
     scale: Option<f32>,
-    from: Option<[u64; 2]>,
+    from: Option<[u32; 2]>,
     arena: tt_isa::l1::Region,
 ) -> Result<Vec<Job>> {
     pick_normalize_check(x, ids)?;
@@ -121,14 +122,14 @@ pub(super) fn pick_normalize_jobs(
 
 /// Where a job has its tiles.
 struct Slots {
-    indices: u64,
+    indices: u32,
     /// [`PICK_SOURCE_TILES`] of them.
-    source: u64,
-    picks: u64,
-    sum: u64,
-    denominator: u64,
-    quotient: u64,
-    out: u64,
+    source: u32,
+    picks: u32,
+    sum: u32,
+    denominator: u32,
+    quotient: u32,
+    out: u32,
 }
 
 impl Slots {
@@ -160,12 +161,12 @@ fn pick_gather(
     x: &DramTensor,
     ids: &DramTensor,
     r: usize,
-    from: Option<[u64; 2]>,
+    from: Option<[u32; 2]>,
     at: &Slots,
 ) -> Vec<Entry> {
     let (tiles, k) = (x.grid()[1], ids.cols as u32);
     let rows = (x.rows - 32 * r).min(32) as u32;
-    let read = |tile, to| read_part(tile, 0..TILE_SLOT, 0, to);
+    let read = |tile, to| read_part(tile, 0..SLOT_BYTES, 0, to);
     let mut gather = Vec::new();
     let idx_at = match from {
         Some([indices, _]) => indices,
@@ -181,7 +182,7 @@ fn pick_gather(
             op: words::FillOp::Words,
             value: 0,
             valid: kept,
-            dst: at.picks as u32,
+            dst: at.picks,
         }
         .encode(),
     );
@@ -198,9 +199,9 @@ fn pick_gather(
         };
         gather.push(
             words::Pick {
-                indices: idx_at as u32,
-                source: source_at as u32,
-                output: at.picks as u32,
+                indices: idx_at,
+                source: source_at,
+                output: at.picks,
                 bound: x.cols as u32,
                 first: (t0 * 32) as u32,
                 rows,

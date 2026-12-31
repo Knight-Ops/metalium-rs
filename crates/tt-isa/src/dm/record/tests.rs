@@ -87,14 +87,14 @@ fn a_tensor_ref_round_trips() {
 fn tiles_interleave_over_the_channels() {
     let r = t(3, 4);
     // Tile 5 (row 1, column 1): channel 5 % 3 = 2, slot 5 / 3 = 1.
-    assert_eq!(r.tile(1, 1), Ok((2, 0x3000 + TILE_SLOT as u32)));
+    assert_eq!(r.tile(1, 1), Ok((2, 0x3000 + SLOT_BYTES)));
     assert!(t(0, 4).tile(0, 0).is_err());
 }
 
 #[test]
 fn records_have_their_lengths_and_refuse_what_they_should() {
     let mut rec = [[0u32; 8]; 3];
-    rec[0] = [SCATTER, 0x8_0010, TILE_SLOT as u32, 0, 1, 0, 2, 0];
+    rec[0] = [SCATTER, 0x8_0010, SLOT_BYTES, 0, 1, 0, 2, 0];
     [rec[1], rec[2]] = t(1, 2).encode();
     let mut got = [[0u32; 8]; 4];
     let mut n = 0;
@@ -105,7 +105,7 @@ fn records_have_their_lengths_and_refuse_what_they_should() {
     })
     .unwrap();
     assert_eq!(n, 2);
-    assert_eq!(got[1][4], 0x8_0010 + TILE_SLOT as u32);
+    assert_eq!(got[1][4], 0x8_0010 + SLOT_BYTES);
     // A zero extent, a wrong length, and a plain entry are all refused.
     let mut zero = rec;
     zero[0][4] = 0;

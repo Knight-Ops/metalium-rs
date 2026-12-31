@@ -1,14 +1,14 @@
 //! A one-row result also written as its packed twin.
 
 use tt_isa::dm::record::{ReadRun, Scatter};
-use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::error::{Result, TensorError};
 use super::packed_rows::packed_row_bytes;
 use super::repack::PROBE_TWIN_ROW_SHIFT;
 use super::work::{Job, Step};
 use super::DramTensor;
-use crate::job::{names, rewrite_lists, slot};
+use crate::job::{names, rewrite_lists, slot, write_bytes};
 
 /// A product's jobs (`c` one tile row, `[1, n]`) also writing `c`'s packed twin
 /// ([`packed_twin_writes`]): after each list's [`record::SCATTER`] of `c`'s one tile row from
@@ -19,16 +19,16 @@ pub(crate) fn twin_one_row_scatters(jobs: &mut [Job], c: &DramTensor, twin: &Dra
     let enc = c.tensor_ref().encode();
     let nt = c.grid()[1];
     // `c`'s one-row scatters in `entries`: (index, slot of the first tile, first column, columns).
-    let scatters = |entries: &[[u32; 8]]| -> Vec<(usize, u64, usize, usize)> {
+    let scatters = |entries: &[[u32; 8]]| -> Vec<(usize, u32, usize, usize)> {
         (0..entries.len())
             .filter(|&i| entries.get(i + 1..i + 3) == Some(&enc[..]))
             .filter_map(|i| {
                 let s = Scatter::of(&entries[i])?;
-                let (at, j0, cols) = (u64::from(s.out_at), s.j0 as usize, s.cols as usize);
+                let (at, j0, cols) = (s.out_at, s.j0 as usize, s.cols as usize);
                 (s.i0 == 0
                     && s.rows == 1
-                    && u64::from(s.stride) == TILE_SLOT
-                    && at >= TILE_DATA
+                    && s.stride == SLOT_BYTES
+                    && at >= SLOT_DATA
                     && j0 + cols <= nt)
                     .then_some((i, at, j0, cols))
             })
@@ -55,7 +55,7 @@ pub(crate) fn twin_one_row_scatters(jobs: &mut [Job], c: &DramTensor, twin: &Dra
             // From the last, so the earlier indices stay put.
             // A product's `out_at` is its first output's datums, a slot's `TILE_DATA` in.
             for (i, at, j0, cols) in scatters(entries).into_iter().rev() {
-                let writes = packed_twin_writes(twin, j0, cols, at - TILE_DATA);
+                let writes = packed_twin_writes(twin, j0, cols, at - SLOT_DATA);
                 entries.splice(i + 3..i + 3, writes);
             }
         }
@@ -146,7 +146,7 @@ pub(crate) fn scatter_one_row_into_runs(
                     let of_run = ReadRun {
                         first: g as u32,
                         count: n as u32,
-                        at: slot(r.at.into(), o) as u32,
+                        at: slot(r.at, o),
                         ..r
                     };
                     out.push(of_run.encode());
@@ -176,7 +176,7 @@ pub(crate) fn scatter_one_row_into_runs(
 /// last from `at` with its data in row 0, two face-row writes a tile on the writer -- 64 bytes
 /// for an FP32 twin, 32 for a BF16 one (a BF16 result's tiles are packed as BF16, their faces
 /// 512 bytes apart; roadmap W1).
-pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u64) -> Vec<[u32; 8]> {
+pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u32) -> Vec<[u32; 8]> {
     let row = packed_row_bytes(twin.format());
     let face = 16 * row;
     // The negative control's shift: the face row after the data row.
@@ -186,21 +186,11 @@ pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u64
     };
     (0..count)
         .flat_map(|n| {
-            let (kk, slot) = (first + n, at + shift + n as u64 * TILE_SLOT);
-            let (dst, r) = (twin.tile(kk / 32, 0), (kk % 32) as u64);
-            (0..2u64).map(move |half| {
-                words::Move {
-                    op: words::MoveOp::Write,
-                    channel: u32::from(dst.channel().index()),
-                    port: 0,
-                    offset: (dst.offset()
-                        + TILE_DATA
-                        + (2 * (r / 16) + half) * face
-                        + (r % 16) * row) as u32,
-                    l1: (slot + TILE_DATA + half * face) as u32,
-                    len: row as u32,
-                }
-                .encode()
+            let (kk, slot) = (first + n, slot(at + shift, n));
+            let (dst, r) = (twin.tile(kk / 32, 0), (kk % 32) as u32);
+            (0..2u32).map(move |half| {
+                let to = SLOT_DATA + (2 * (r / 16) + half) * face + (r % 16) * row;
+                write_bytes(slot + SLOT_DATA + half * face, dst, to..to + row, 0)
             })
         })
         .collect()

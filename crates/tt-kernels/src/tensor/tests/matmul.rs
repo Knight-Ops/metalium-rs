@@ -216,7 +216,7 @@ fn a_packed_bf16_a_is_read_in_k_over_1024_tiles() {
     let units = 64;
     let route = SrcRoute::edges(TileFormat::BF16, TileFormat::FP32).unwrap();
     assert_eq!(route.packed_row_bytes(), 32);
-    assert_eq!(route.packed_row_slots().a, TILE_SLOT);
+    assert_eq!(route.packed_row_slots().a, tt_isa::l1::SLOT_BYTES);
     let fp32 = super::packed_k_block(256, None, SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
     let bf16 = super::packed_k_block(256, None, route, Fidelity::HiFi4);
     assert_eq!(bf16.unwrap(), fp32.unwrap());

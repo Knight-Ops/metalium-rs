@@ -3,8 +3,9 @@
 use std::collections::btree_map::{self, BTreeMap};
 use std::ops::Range;
 
-use tt_isa::dm::{face_index, record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, record, words, TILE_SLOT};
 use tt_isa::dram::DramRange;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 use super::error::{Result, TensorError};
 use super::work::{runs, Job, Step};
@@ -58,10 +59,10 @@ fn probing_combine() -> CombineProbe {
 /// mod 64 as a dense slot's datums are) and the sums' output slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CombineHalf {
-    idx: u64,
-    by_pick: u64,
-    rows: u64,
-    out: u64,
+    idx: u32,
+    by_pick: u32,
+    rows: u32,
+    out: u32,
 }
 
 /// [`combine_dense_jobs`]' L1: two halves for blocks of up to `w` tile columns of `k` picks, and
@@ -126,16 +127,16 @@ fn combine_plan(k: usize, w: usize) -> Option<CombinePlan> {
     let halves = bufs.map(|[idx, by_pick, rows, out]| CombineHalf {
         idx: plan.addr(idx),
         by_pick: plan.addr(by_pick),
-        rows: plan.addr(rows) + TILE_DATA,
+        rows: plan.addr(rows) + SLOT_DATA,
         out: plan.addr(out),
     });
     // The mover does not check the records' slots against the data arena: this does.
     let block = (k * w) as u64 * 32 * 128;
     let inside = halves.iter().all(|h| {
-        tt_isa::l1::DATA.contains(h.idx, TILE_SLOT)
-            && tt_isa::l1::DATA.contains(h.by_pick, TILE_SLOT)
-            && tt_isa::l1::DATA.contains(h.rows, block)
-            && tt_isa::l1::DATA.contains(h.out, w as u64 * TILE_SLOT)
+        tt_isa::l1::DATA.contains(h.idx.into(), TILE_SLOT)
+            && tt_isa::l1::DATA.contains(h.by_pick.into(), TILE_SLOT)
+            && tt_isa::l1::DATA.contains(h.rows.into(), block)
+            && tt_isa::l1::DATA.contains(h.out.into(), w as u64 * TILE_SLOT)
     });
     inside.then(|| CombinePlan {
         halves,
@@ -196,7 +197,7 @@ fn combine_roles(
     use tt_isa::sync::{self, Unit};
     let [unpacked, free, computed, pick_free] = *sems;
     let pitch = (w * 128) as u32;
-    let first = |j: usize, c: usize| half.rows + (j * 32 * w * 128 + c * 128) as u64;
+    let first = |j: usize, c: usize| u64::from(half.rows) + (j * 32 * w * 128 + c * 128) as u64;
     let refused =
         |e: dp::TileizeError| TensorError::Shape(format!("a dense combine's tileize: {e:?}"));
     let tileize = |j: usize, c: usize, row: u32| dp::unpack_tileize_block_to_dst(first(j, c), row);
@@ -279,16 +280,22 @@ fn combine_roles(
     let mut pack = vec![dp::state_id()];
     for c in 0..w {
         pack.extend(sync::take(computed, Before::PACKER));
-        let to = half.out + c as u64 * TILE_SLOT + TILE_DATA;
+        let to = slot(half.out, c) + SLOT_DATA;
         if probe == CombineProbe::FaceOrderOff {
             pack.extend(dp::pack_tile_from_dst(to, COMBINE_SUM_ROW));
         } else {
             let mut words = ConfigWords::new();
             if c == 0 {
-                dp::pack_face_order_config(&mut words, to, COMBINE_SUM_ROW, 1, dp::TILE_BYTES)
-                    .map_err(|e| {
-                        TensorError::Shape(format!("a dense combine's face-order pack: {e:?}"))
-                    })?;
+                dp::pack_face_order_config(
+                    &mut words,
+                    to.into(),
+                    COMBINE_SUM_ROW,
+                    1,
+                    dp::TILE_BYTES,
+                )
+                .map_err(|e| {
+                    TensorError::Shape(format!("a dense combine's face-order pack: {e:?}"))
+                })?;
             } else {
                 // The configuration stands; only the output moves (`pack_with_config` drains
                 // the last column's `PACR`s first).
@@ -432,18 +439,18 @@ pub(crate) fn combine_dense_jobs(
             let half = &plan.halves[h];
             let count = 32.min(t - 32 * ti);
             let mut gather = picks_by_row(picks, ti, half);
-            let block = (32 * w * 128) as u64;
+            let block = (32 * w * 128) as u32;
             for j in 0..k {
                 // Row `j` of the slot, read as row 0 of one moved by its place in the face layout.
-                let row = face_row(j, 0) - TILE_DATA;
+                let row = face_row(j, 0) - SLOT_DATA;
                 gather.push(
                     record::SelectRows {
-                        idx_at: (half.by_pick + row) as u32,
+                        idx_at: half.by_pick + row,
                         count: count as u32,
                         bound: rows as u32,
                         j0: (j0 / 32) as u32,
                         cols: w as u32,
-                        stage_at: (half.rows + j as u64 * block) as u32,
+                        stage_at: half.rows + j as u32 * block,
                         word: record::SelectRowsWord::dense(j0 as u32 % 32),
                     }
                     .encode(),
@@ -451,8 +458,8 @@ pub(crate) fn combine_dense_jobs(
                 gather.extend(dense_ref);
             }
             if let Some(zero) = zero.filter(|_| count < 32) {
-                let blocks = (0..k as u64).map(|j| half.rows + j * block);
-                let padding = blocks.map(|at| at + (count * w * 128) as u64..at + block);
+                let blocks = (0..k as u32).map(|j| half.rows + j * block);
+                let padding = blocks.map(|at| at + (count * w * 128) as u32..at + block);
                 gather.extend(zeroed(zero, padding));
             }
             let scatter = (0..w)
@@ -482,21 +489,21 @@ pub(crate) fn combine_dense_jobs(
 }
 
 /// The datums of an FP32 tile's slot.
-const DATUMS: Range<u64> = TILE_DATA..TILE_DATA + 4096;
+const DATUMS: Range<u32> = SLOT_DATA..SLOT_DATA + 4096;
 
 /// The entries that read tile row `ti` of `picks` and lay pick `j`'s column of 32 tokens (two faces'
 /// column `j % 16`, 16 rows each, 64 bytes apart) as row `j` (its two faces' row `j % 16`).
 fn picks_by_row(picks: &DramTensor, ti: usize, half: &CombineHalf) -> Vec<Entry> {
-    let mut entries = vec![read_part(picks.tile(ti, 0), 0..TILE_SLOT, 0, half.idx)];
+    let mut entries = vec![read_part(picks.tile(ti, 0), 0..SLOT_BYTES, 0, half.idx)];
     for j in 0..picks.cols {
         for h in 0..2 {
-            let from = half.idx + TILE_DATA + 4 * face_index(16 * h, j) as u64;
+            let from = half.idx + SLOT_DATA + 4 * face_index(16 * h, j) as u32;
             let to = half.by_pick + face_row(j, h);
             entries.push(
                 words::L1Copy {
                     op: words::CopyOp::Words,
-                    src: from as u32,
-                    dst: to as u32,
+                    src: from,
+                    dst: to,
                     count: 16,
                     src_stride: 64,
                     dst_stride: 4,
@@ -511,7 +518,7 @@ fn picks_by_row(picks: &DramTensor, ti: usize, half: &CombineHalf) -> Vec<Entry>
 }
 
 /// Each of `spans` of L1 filled from the datums of the zeroed tile `zero`, a tile's worth at a time.
-fn zeroed(zero: DramRange, spans: impl Iterator<Item = Range<u64>>) -> impl Iterator<Item = Entry> {
+fn zeroed(zero: DramRange, spans: impl Iterator<Item = Range<u32>>) -> impl Iterator<Item = Entry> {
     spans
         .flat_map(|span| {
             let end = span.end;
@@ -519,7 +526,7 @@ fn zeroed(zero: DramRange, spans: impl Iterator<Item = Range<u64>>) -> impl Iter
         })
         .enumerate()
         .map(move |(n, to)| {
-            let part = TILE_DATA..TILE_DATA + to.end - to.start;
+            let part = SLOT_DATA..SLOT_DATA + to.end - to.start;
             read_bytes(zero, part, n, to.start)
         })
 }

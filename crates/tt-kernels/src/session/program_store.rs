@@ -175,7 +175,7 @@ impl<T: Transport> Session<T> {
         let mut reads = Vec::with_capacity(programs.len());
         let mut next = 0;
         for piece in &pieces {
-            let (channel, base) = (piece.channel(), piece.range.offset());
+            let (channel, base) = (piece.channel(), piece.range.offset32());
             let len = piece.range.len() as usize;
             let written = crate::startup::span(crate::startup::Stage::ProgramWrite);
             written.bytes(len as u64);
@@ -195,8 +195,8 @@ impl<T: Transport> Session<T> {
                             op: words::MoveOp::Read,
                             channel,
                             port: ((u + next) % tt_isa::dram::PORTS as usize) as u32,
-                            offset: (base + o as u64) as u32,
-                            l1: *at as u32,
+                            offset: base + o as u32,
+                            l1: crate::l1::address(*at),
                             len: 4 * words.len() as u32,
                         }
                         .encode(),

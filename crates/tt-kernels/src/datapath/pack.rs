@@ -9,7 +9,7 @@ use tt_isa::isa::generated::{encode, typed};
 use tt_isa::isa::{Bits, Instruction};
 
 /// Packer configuration: read `Dst` as 32-bit data, write FP32 to `l1_dest`.
-pub fn pack_config(words: &mut ConfigWords, l1_dest: u64) {
+pub fn pack_config(words: &mut ConfigWords, l1_dest: impl Into<u64>) {
     // `Packers/OutputAddressGenerator.md`: `Addr = L1_Dest_addr +
     // !Sub_l1_tile_header_size`, and on Blackhole the `YZW_Addr` term is in bytes
     // and gets `>>= 4`, so the whole address is in 16-byte units.
@@ -18,9 +18,9 @@ pub fn pack_config(words: &mut ConfigWords, l1_dest: u64) {
     // written -- `tensix_cfg_wr32: THCON_SEC0_REG1_Sub_l1_tile_header_size`, a
     // named field refusal rather than the `reg=N` the unpacker path gives -- so the
     // `+1` is unavoidable here and gets compensated in the base instead.
-    let dest_units = l1_dest / 16 - 1;
+    let dest_units = super::pack_dest_units(l1_dest);
     emit::built(words.set_all(&[
-        (thcon::THCON_SEC0_REG1_L1_Dest_addr, dest_units as u32),
+        (thcon::THCON_SEC0_REG1_L1_Dest_addr, dest_units),
         (thcon::THCON_SEC0_REG1_In_data_format, fp32_code()),
         (thcon::THCON_SEC0_REG1_Out_data_format, fp32_code()),
         // Input comes from `Dst`, not from L1 (`Packers/InputAddressGenerator.md`:

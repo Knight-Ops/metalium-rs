@@ -347,7 +347,7 @@ const _: () = assert!(matches!(
 /// or BF16's: [`GatherWord::a_slot`]).
 pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
     let bytes = 1024 + 64 * r;
-    if slot == TILE_SLOT as u32 {
+    if slot == SLOT_BYTES {
         bytes
     } else {
         bytes / 2
@@ -475,7 +475,7 @@ pub fn indexed_gather(
     {
         return Err(MoverError::RANGE);
     }
-    let v = index(idx_at + TILE_DATA as u32 + (r / 16 * 256 + r % 16) * 4);
+    let v = index(idx_at + SLOT_DATA + (r / 16 * 256 + r % 16) * 4);
     // A skipped block: block 0's geometry checked below, then nothing read.
     let skipped = skip != 0 && v >= skip;
     if v >= bound && !skipped {

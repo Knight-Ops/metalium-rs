@@ -16,6 +16,7 @@ use super::{MatmulSemaphores, OutputTile, TILE_DST_ROWS};
 use crate::code::Programs;
 use crate::datapath::{config_program, src_thread_config};
 use crate::emit;
+use crate::job::slot;
 use crate::loops::Item;
 use crate::memo::KeptPrograms;
 use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
@@ -23,6 +24,7 @@ use tt_isa::cfg::generated::thcon;
 use tt_isa::constant;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::sync::{self, Unit};
 
 /// The L1 of a 2-D blocked product streamed over `K` ([`block_stream_layout`],
@@ -37,12 +39,12 @@ use tt_isa::sync::{self, Unit};
 pub(crate) struct BlockStreamLayout {
     /// `[mb, kq, nb]`: the block's output tiles and the longest chunk.
     pub tiles: [usize; 3],
-    pub a_at: [u64; 2],
-    pub b_at: [u64; 2],
+    pub a_at: [u32; 2],
+    pub b_at: [u32; 2],
     /// `A`'s and `B`'s tiles apart ([`SrcRoute::slots`]).
     pub slots: Slots,
     /// Each set's first output slot (its first byte: the packer writes past the header).
-    pub out: [u64; 2],
+    pub out: [u32; 2],
     pub sems: MatmulSemaphores,
     pub reload: ReloadSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
@@ -61,14 +63,14 @@ impl BlockStreamLayout {
     /// stacked one's rows are `rows` of a face's, so the unpacker, which reads two faces from here
     /// on, takes them as the tile's first and the next tiles' as its later ones: rows past those the
     /// product has.
-    pub fn a_offset(&self, q: usize) -> u64 {
+    pub fn a_offset(&self, q: usize) -> u32 {
         let Some([rows, before]) = self.a_stacked else {
-            return q as u64 * self.slots.a;
+            return q as u32 * self.slots.a;
         };
         let q = before + q;
-        let (tile, row) = ((q * rows / 32) as u64, (q * rows % 32) as u64);
+        let (tile, row) = ((q * rows / 32) as u32, (q * rows % 32) as u32);
         let line = crate::tensor::packed_row_bytes(TileFormat::BF16);
-        tile * tt_isa::dm::TILE_SLOT + (row / 16) * 32 * line + (row % 16) * line
+        tile * SLOT_BYTES + (row / 16) * 32 * line + (row % 16) * line
     }
 
     /// Where `B` tile `(kk, j)` of a chunk of `count` `K` tiles and `cols` columns sits in its half,
@@ -82,16 +84,15 @@ impl BlockStreamLayout {
 
     /// Output tile `(i, j)` of a block `cols` wide: its slot in set `h`, header included, row-major
     /// as `record::SCATTER` writes a block out.
-    pub fn out_slot(&self, h: usize, cols: usize, i: usize, j: usize) -> u64 {
-        self.out[h] + (i * cols + j) as u64 * tt_isa::dm::TILE_SLOT
+    pub fn out_slot(&self, h: usize, cols: usize, i: usize, j: usize) -> u32 {
+        slot(self.out[h], i * cols + j)
     }
 
     /// Chunk `c` of a block of `rows x cols` output tiles, its `count` `K` tiles, as the
     /// gather stages it (`record::GATHER`: `A` tile `(i, kk)` at `a_at + (i count + kk)`
     /// slots, `B` tile `(kk, j)` at `b_at` plus [`BlockStreamLayout::b_index`]): its layout, its
     /// outputs row-major, and their priors when it continues.
-    pub fn chunk(&self, c: usize, [rows, count, cols]: [usize; 3]) -> (Layout, Option<Vec<u64>>) {
-        use tt_isa::dm::TILE_DATA;
+    pub fn chunk(&self, c: usize, [rows, count, cols]: [usize; 3]) -> (Layout, Option<Vec<u32>>) {
         let [mb, kq, nb] = self.tiles;
         assert!(
             (1..=mb).contains(&rows) && (1..=kq).contains(&count) && (1..=nb).contains(&cols),
@@ -107,13 +108,13 @@ impl BlockStreamLayout {
                     .map(|kk| {
                         (
                             a_at + self.a_offset(i * count + kk),
-                            b_at + self.b_index(kk, j, count, cols) as u64 * self.slots.b,
+                            b_at + self.b_index(kk, j, count, cols) as u32 * self.slots.b,
                         )
                     })
                     .collect();
                 outputs.push(OutputTile {
                     pairs,
-                    out: self.out_slot(h, cols, i, j) + TILE_DATA,
+                    out: self.out_slot(h, cols, i, j) + SLOT_DATA,
                 });
                 priors.push(self.out_slot(1 - h, cols, i, j));
             }
@@ -208,7 +209,7 @@ impl BlockStreamLayout {
         let b_at = match b_top {
             true => {
                 let b = l1.addr(BLOCK_B_TOP);
-                let upper = b + (kq * nb) as u64 * slots.b;
+                let upper = b + (kq * nb) as u32 * slots.b;
                 // The first chunk's half is the upper one, which fewer of the ops before reach: the
                 // product waits for the first chunk's reads, and computes it under the second's.
                 [upper, b]
@@ -232,16 +233,16 @@ impl BlockStreamLayout {
 
 /// The bytes of a [`block_stream_layout`]'s slots: two halves of `A` and `B` and two output sets.
 pub(crate) fn block_stream_bytes([mb, kq, nb]: [usize; 3], slots: Slots) -> u64 {
-    2 * ((kq * mb) as u64 * slots.a
+    2 * ((kq * mb) as u64 * u64::from(slots.a)
         + (mb * nb) as u64 * tt_isa::dm::TILE_SLOT
-        + (kq * nb) as u64 * slots.b)
+        + (kq * nb) as u64 * u64::from(slots.b))
 }
 
 /// The three role programs of a [`BlockStreamLayout`] chunk: every output tile of the block over
 /// the chunk's pairs, continuing from `priors` when given.
 pub(crate) fn block_stream_kernel(
     layout: &Layout,
-    priors: Option<&[u64]>,
+    priors: Option<&[u32]>,
     reload: ReloadSemaphores,
     how: Arithmetic,
     form: KernelForm,
@@ -289,7 +290,7 @@ pub(crate) fn block_stream_kernel_looped(
 ) -> Option<crate::code::LoopedRoles> {
     use crate::code::Loop;
     use crate::datapath::{pack_dest_units, tile_base_units as units};
-    use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+    use tt_isa::dm::TILE_SLOT;
     let Arithmetic { route, fidelity } = how;
     let KernelForm {
         b_transposed,
@@ -322,15 +323,15 @@ pub(crate) fn block_stream_kernel_looped(
     set(&mut unpack, A_STRIDE_GPR, units(layout.slots.a));
     // `B`'s step to the next `K` tile and to the next column ([`BlockStreamLayout::b_index`]).
     let (b_kstep, b_slot) = match layout.b_by_column {
-        true => (1, count as u64),
-        false => (cols as u64, 1),
+        true => (1, count as u32),
+        false => (cols as u32, 1),
     };
     let b_slot = units(b_slot * layout.slots.b);
     set(&mut unpack, B_STRIDE_GPR, units(b_kstep * layout.slots.b));
     set(&mut unpack, SLOT_GPR, slot);
     set(&mut unpack, B_SLOT_GPR, b_slot);
     set(&mut unpack, ZERO_GPR, 0);
-    let a_row_step = units(count as u64 * layout.slots.a);
+    let a_row_step = units(count as u32 * layout.slots.a);
     set(&mut unpack, A_ROW_STEP_GPR, a_row_step);
     set(&mut unpack, A_ROW_GPR, fmts.a_base(a_at) - a_row_step);
     let prior0 = layout.out_slot(1 - h, cols, 0, 0);
@@ -421,7 +422,7 @@ pub(crate) fn block_stream_kernel_looped(
     }];
 
     // Pack: the whole configuration once, then each output's destination from its GPR.
-    let out0 = layout.out_slot(h, cols, 0, 0) + TILE_DATA;
+    let out0 = layout.out_slot(h, cols, 0, 0) + SLOT_DATA;
     let mut pw = ConfigWords::new();
     crate::datapath::pack_config(&mut pw, out0);
     with_throttle_override(&mut pw);
@@ -494,7 +495,7 @@ pub(crate) fn block_stream_programs(
         tiles: [usize; 3],
         layout: [usize; 3],
         /// Where its rings and output sets are: a shape is laid two ways ([`block_stream_requirements`]).
-        at: [[u64; 2]; 3],
+        at: [[u32; 2]; 3],
         sems: MatmulSemaphores,
         b_by_column: bool,
         a_stacked: Option<[usize; 2]>,

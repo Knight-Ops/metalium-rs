@@ -47,9 +47,9 @@ pub fn stage_operand(src_row: usize, rows: &[[f32; 16]]) -> (Vec<u8>, u32) {
 /// Where the two operands of a block are staged, and how many datums each is.
 #[derive(Copy, Clone, Debug)]
 pub struct Operands {
-    pub a_addr: u64,
+    pub a_addr: u32,
     pub na: u32,
-    pub b_addr: u64,
+    pub b_addr: u32,
     pub nb: u32,
     /// `OutDataFormat` for both unpackers.
     pub out: u32,

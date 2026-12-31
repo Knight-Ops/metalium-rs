@@ -116,8 +116,11 @@ fn pack_block_formats() {
                     math: &[],
                     pack: &pack,
                 })
-                .stage(&[(layout.a_at, &input), (layout.out_at, &sentinel)])
-                .read_back(&[(layout.out_at, sentinel.len())]),
+                .stage(&[
+                    (layout.a_at.into(), &input),
+                    (layout.out_at.into(), &sentinel),
+                ])
+                .read_back(&[(layout.out_at.into(), sentinel.len())]),
             );
             let bytes = &out.l1[0];
             println!(
@@ -195,8 +198,11 @@ fn pack_block_formats() {
                     math: &[],
                     pack: &mutant_pack,
                 })
-                .stage(&[(layout.a_at, &input), (layout.out_at, &sentinel)])
-                .read_back(&[(layout.out_at, sentinel.len())]),
+                .stage(&[
+                    (layout.a_at.into(), &input),
+                    (layout.out_at.into(), &sentinel),
+                ])
+                .read_back(&[(layout.out_at.into(), sentinel.len())]),
             );
             assert_ne!(
                 &mutant.l1[0][16..image.total_bytes()],

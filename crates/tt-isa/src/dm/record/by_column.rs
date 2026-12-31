@@ -237,7 +237,7 @@ fn walk_by_column(
         let (op, data, bytes) = match (w.transposed, thin) {
             (Some(op), _) => (op, 0, w.slot),
             (None, 0) => (op::READ, 0, w.slot),
-            (None, thin) => (op::READ, TILE_DATA as u32, thin_bytes(w.slot, thin)),
+            (None, thin) => (op::READ, SLOT_DATA, thin_bytes(w.slot, thin)),
         };
         for k in 0..w.inner {
             // `c < n <= 8` (`TensorRef::decode`), so the mask only spares a bounds check.

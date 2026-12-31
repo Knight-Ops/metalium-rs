@@ -46,7 +46,8 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::tile::L1Format;
 
 use crate::job::{push_block, read_tiles, slot, write_tiles, Entry, ListNames};
@@ -101,24 +102,24 @@ pub struct Item {
 #[derive(Copy, Clone, Debug)]
 struct Slots {
     /// The state as read, then as written (`kt vt` each), the decayed state, and `Kd^T V'`.
-    s: u64,
-    s2: u64,
-    outer: u64,
+    s: u32,
+    s2: u32,
+    outer: u32,
     /// A block's `W`, `Qg` (`kt` each, a row of tiles), `Kd^T` (`kt`, a column of tiles), `U`
     /// (`vt`, right after `W`'s, so a solve writes both as one run), `P` and `gamma` (one each).
-    w: u64,
-    qg: u64,
-    kdt: u64,
-    u: u64,
-    p: u64,
-    gamma: u64,
+    w: u32,
+    qg: u32,
+    kdt: u32,
+    u: u32,
+    p: u32,
+    gamma: u32,
     /// `W S`, `V'` and the outputs (`vt` each).
-    ws: u64,
-    vp: u64,
-    o: u64,
+    ws: u32,
+    vp: u32,
+    o: u32,
     /// The right-hand sides (`kt + vt`, `W`'s then `U`'s) and `A`.
-    r: u64,
-    a: u64,
+    r: u32,
+    a: u32,
 }
 
 /// A job's tiles for a `[kt, vt]`-tile state.
@@ -131,10 +132,10 @@ fn plan_slots([kt, vt]: [usize; 2]) -> Option<Slots> {
     if kt == 0 || vt == 0 || tiles_needed([kt, vt]) as u64 * TILE_SLOT > arena.len() {
         return None;
     }
-    let mut at = arena.base;
+    let mut at = crate::l1::address(arena.base);
     let mut take = |n: usize| {
         let here = at;
-        at += n as u64 * TILE_SLOT;
+        at = slot(at, n);
         here
     };
     let (s, s2, outer) = (take(kt * vt), take(kt * vt), take(kt * vt));
@@ -144,7 +145,7 @@ fn plan_slots([kt, vt]: [usize; 2]) -> Option<Slots> {
         s2,
         outer,
         w,
-        u: w + (kt as u64) * TILE_SLOT,
+        u: slot(w, kt),
         qg: take(kt),
         kdt: take(kt),
         p: take(1),
@@ -201,11 +202,11 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
     let matmul_step = |outputs: Vec<OutputTile>, shape: [usize; 3]| {
         laid::product(keep, &outputs, shape, how, KernelForm::PLAIN).map_err(shape_error)
     };
-    let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
+    let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u32, b: u32, out: u32| {
         laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
     };
     // A row of `kt` tiles at `row` times the state, tile column `j`: its `K` pairs in order.
-    let row_by_state = |row: u64, j: usize| -> Vec<(u64, u64)> {
+    let row_by_state = |row: u32, j: usize| -> Vec<(u32, u32)> {
         (0..kt)
             .map(|kk| (slot(row, kk), slot(at.s, kk * vt + j)))
             .collect()
@@ -213,7 +214,7 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
     let ws: Vec<OutputTile> = (0..vt)
         .map(|j| OutputTile {
             pairs: row_by_state(at.w, j),
-            out: slot(at.ws, j) + TILE_DATA,
+            out: slot(at.ws, j) + SLOT_DATA,
         })
         .collect();
     let ws = matmul_step(ws, [1, kt, vt])?;
@@ -225,7 +226,7 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
             pairs.push((at.p, slot(at.vp, j)));
             OutputTile {
                 pairs,
-                out: slot(at.o, j) + TILE_DATA,
+                out: slot(at.o, j) + SLOT_DATA,
             }
         })
         .collect();
@@ -243,7 +244,7 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
         .flat_map(|r| {
             (0..vt).map(move |j| OutputTile {
                 pairs: vec![(slot(at.kdt, r), slot(at.vp, j))],
-                out: slot(at.outer, r * vt + j) + TILE_DATA,
+                out: slot(at.outer, r * vt + j) + SLOT_DATA,
             })
         })
         .collect();
@@ -318,7 +319,7 @@ fn write_rows(
     t: &DramTensor,
     [r0, c0]: [usize; 2],
     [rows, cols]: [usize; 2],
-    src: u64,
+    src: u32,
     what: &str,
 ) -> Result<Vec<Entry>> {
     let ct = cols / 32;
@@ -443,7 +444,7 @@ impl DeltaBlocks<'_> {
                         u,
                         x.u,
                         [BLOCK, vd],
-                        at.r + (kt as u64) * TILE_SLOT,
+                        slot(at.r, kt),
                         "a block's U",
                     )?);
                     gather.extend(read_tiles(a, x.a, [BLOCK, BLOCK], at.a, "a block's A")?);

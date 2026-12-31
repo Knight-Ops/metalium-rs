@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
-use tt_isa::dm::{face_index, fill as fill_param, op, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{face_index, fill as fill_param, op, words};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -122,16 +123,16 @@ pub fn spread_cols(alloc: &mut DramAlloc, t: &DramTensor) -> Result<Work> {
         for j in 0..k {
             let col = if rotated { (j + 1) % k } else { j };
             let src = t.tile(i, col / 32);
-            let mut read = vec![read_part(src, 0..TILE_SLOT, 0, input)];
+            let mut read = vec![read_part(src, 0..SLOT_BYTES, 0, input)];
             for r in 0..32.min(t.rows - i * 32) {
-                let from = input + TILE_DATA + 4 * face_index(r, col % 32) as u64;
+                let from = input + SLOT_DATA + 4 * face_index(r, col % 32) as u32;
                 for half in 0..2 {
-                    let to = output + TILE_DATA + 4 * face_index(r, 16 * half) as u64;
+                    let to = output + SLOT_DATA + 4 * face_index(r, 16 * half) as u32;
                     read.push(
                         words::L1Copy {
                             op: words::CopyOp::Words,
-                            src: from as u32,
-                            dst: to as u32,
+                            src: from,
+                            dst: to,
                             count: 16,
                             src_stride: 0,
                             dst_stride: 4,
@@ -211,13 +212,12 @@ fn folded_tile(
     [rows, cols]: [usize; 2],
     fill: u32,
     [i, j]: [usize; 2],
-    [input, output]: [u64; 2],
+    [input, output]: [u32; 2],
 ) -> Vec<Entry> {
     let n = t.cols;
     // The place of datum `(r, c)` in a tile slot.
-    let datum = |r, c| TILE_DATA + 4 * face_index(r, c) as u64;
-    let copy = |src: u64, dst: u64, count: usize| {
-        let (src, dst) = (src as u32, dst as u32);
+    let datum = |r, c| SLOT_DATA + 4 * face_index(r, c) as u32;
+    let copy = |src: u32, dst: u32, count: usize| {
         words::L1Copy {
             op: words::CopyOp::Words,
             src,
@@ -240,11 +240,11 @@ fn folded_tile(
                 op: words::FillOp::Words,
                 value: fill,
                 valid: but_one,
-                dst: output as u32,
+                dst: output,
             }
             .encode(),
         );
-        copies.push(copy(output + datum(0, 1), output + TILE_DATA, 1));
+        copies.push(copy(output + datum(0, 1), output + SLOT_DATA, 1));
     }
     for r in 0..32.min(rows - i * 32) {
         let start = (i * 32 + r) * cols + j * 32;
@@ -261,7 +261,7 @@ fn folded_tile(
                 continue;
             }
             let from = datum(0, face_col);
-            let span = aligned(from..from + 4 * words as u64);
+            let span = aligned(from..from + 4 * words as u32);
             read.push(read_part(src, span, 0, at));
             copies.push(copy(at + from, output + datum(r, face_col), words));
         }
@@ -271,8 +271,8 @@ fn folded_tile(
 }
 
 /// The least span that holds `bytes` and may be read from GDDR.
-fn aligned(bytes: std::ops::Range<u64>) -> std::ops::Range<u64> {
-    let align = tt_isa::dram::ALIGN;
+fn aligned(bytes: std::ops::Range<u32>) -> std::ops::Range<u32> {
+    let align = tt_isa::dram::ALIGN as u32;
     bytes.start / align * align..bytes.end.next_multiple_of(align)
 }
 
@@ -295,13 +295,9 @@ pub(crate) struct WordCopy {
 
 impl WordCopy {
     /// The source bytes it reads, as a range from the slot's data.
-    pub(crate) fn src_span(&self) -> [u64; 2] {
-        let last = u64::from(self.reps - 1) * u64::from(self.src_rep)
-            + u64::from(self.count - 1) * u64::from(self.src_stride);
-        [
-            u64::from(self.src),
-            u64::from(self.src) + last + u64::from(self.width),
-        ]
+    pub(crate) fn src_span(&self) -> [u32; 2] {
+        let last = (self.reps - 1) * self.src_rep + (self.count - 1) * self.src_stride;
+        [self.src, self.src + last + self.width]
     }
 
     /// Its entry, from the source slot's data at `src` to the output slot's at `dst`.
@@ -552,9 +548,9 @@ struct Repack<'a> {
     sources: &'a [(usize, [usize; 2])],
     out: &'a DramTensor,
     /// The [`REPACK_SLOTS`] slots source tiles are read into.
-    input: u64,
+    input: u32,
     /// The slot an output tile is assembled in.
-    output: u64,
+    output: u32,
 }
 
 impl Repack<'_> {
@@ -563,7 +559,7 @@ impl Repack<'_> {
         let dims = [self.out.rows, self.out.cols];
         let source = |n: usize| Some(self.sources[n]);
         let (input, [i, j]) = whole_source_tile(source, dims, at)?;
-        let read = read_part(self.inputs[input].tile(i, j), 0..TILE_SLOT, 0, self.output);
+        let read = read_part(self.inputs[input].tile(i, j), 0..SLOT_BYTES, 0, self.output);
         Some(Step::transfer("native repack", vec![read], self.write(at)))
     }
 
@@ -604,20 +600,20 @@ impl Repack<'_> {
                     batches.push(batch(&mut reads, &mut copies));
                     let [i, j] = at;
                     let written = self.out.tile(i, j);
-                    reads.push(read_part(written, 0..TILE_SLOT, 0, self.output));
+                    reads.push(read_part(written, 0..SLOT_BYTES, 0, self.output));
                 }
                 let to = slot(self.input, reads.len());
                 // Only the 64-byte span of the slot that holds the part's words (a decode row's
                 // two face rows are 1,152 bytes of 4,160): a unit's reads are bound by its own
                 // stream (~7 GB/s), not by their count. Slot offsets on both sides, so the read
                 // keeps the C64 congruence.
-                let (lo, hi) = part.iter().fold((u64::MAX, 0), |(lo, hi), c| {
+                let (lo, hi) = part.iter().fold((u32::MAX, 0), |(lo, hi), c| {
                     let [from, to] = c.src_span();
-                    (lo.min(TILE_DATA + from), hi.max(TILE_DATA + to))
+                    (lo.min(SLOT_DATA + from), hi.max(SLOT_DATA + to))
                 });
                 let span = aligned(lo..hi);
-                reads.push(read_part(src, span.start..span.end.min(TILE_SLOT), 0, to));
-                let [from, to] = [to, self.output].map(|slot| (slot + TILE_DATA) as u32);
+                reads.push(read_part(src, span.start..span.end.min(SLOT_BYTES), 0, to));
+                let [from, to] = [to, self.output].map(|slot| slot + SLOT_DATA);
                 copies.extend(part.iter().map(|c| c.entry(from, to)));
             }
         }

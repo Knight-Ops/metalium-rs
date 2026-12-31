@@ -5,9 +5,10 @@ use tt_isa::backend::{self, Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::thcon;
 use tt_isa::cfg::ConfigField;
 use tt_isa::constant;
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::generated::typed::{self, UnpacrRegular};
 use tt_isa::isa::{Bits, Instruction};
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::matrix::Banks;
 use tt_isa::sync::{self, Unit};
 
@@ -246,8 +247,8 @@ impl<'a> BlockRoles<'a> {
         let mut unpack_loops = Vec::new();
         unpack.extend(aimed(route, &scores.words, kt).1);
         set(&mut unpack, SLOT, slot);
-        set(&mut unpack, A_ROW_STEP, units(kt as u64 * slots.a));
-        set(&mut unpack, A_ROW, units(at.q) - units(kt as u64 * slots.a));
+        set(&mut unpack, A_ROW_STEP, units(kt as u32 * slots.a));
+        set(&mut unpack, A_ROW, units(at.q) - units(kt as u32 * slots.a));
         let e = if bias == Bias::Each { at.eye } else { at.first };
         set(&mut unpack, FIXED, units(e));
         // Key `n`'s `kt` tiles lie together, its unpack transposing each: a strip crosses keys. The
@@ -274,8 +275,8 @@ impl<'a> BlockRoles<'a> {
         unpack.extend(values.prelude.iter().copied());
         let (value_words, to_values) = aimed(route, &values.words, dvt);
         unpack.extend(to_values);
-        set(&mut unpack, A_ROW_STEP, units(nt as u64 * slots.a));
-        set(&mut unpack, A_ROW, units(at.p) - units(nt as u64 * slots.a));
+        set(&mut unpack, A_ROW_STEP, units(nt as u32 * slots.a));
+        set(&mut unpack, A_ROW, units(at.p) - units(nt as u32 * slots.a));
         set(&mut unpack, O_PRIOR, units(at.o) - slot);
         set(&mut unpack, L_PRIOR, units(at.l) - slot);
         // The block's values, in rows from the tile of ones.
@@ -478,7 +479,7 @@ impl<'a> BlockRoles<'a> {
         let (g, on, slot) = (block.g, block.on, units(TILE_SLOT));
         // Pack: the configuration once, then each tile's destination and `Dst` rows from their GPRs.
         let mut words = ConfigWords::new();
-        crate::datapath::pack_config(&mut words, at.p + TILE_DATA);
+        crate::datapath::pack_config(&mut words, at.p + SLOT_DATA);
         let mut pack = crate::datapath::config_program(&words);
         set(&mut pack, SLOT, slot);
         const OFFSET: ConfigField =
@@ -521,7 +522,7 @@ impl<'a> BlockRoles<'a> {
             }
             p.extend(sync::post_after(Unit::Packer, at.sems.free));
         };
-        let dest = |slot0: u64| pack_dest_units(slot0 + TILE_DATA) - slot;
+        let dest = |slot0: u32| pack_dest_units(slot0 + SLOT_DATA) - slot;
         if on == ExpOn::Pack {
             pack.extend(self.exp_constants());
         }
@@ -591,7 +592,7 @@ fn offset(row: u32) -> Instruction {
 fn aimed(route: SrcRoute, from: &ConfigWords, row: usize) -> (ConfigWords, Vec<Instruction>) {
     let (slots, fmts) = (route.slots(), route.src_formats());
     let mut words = *from;
-    let datums = |slot: u64| (slot / ((slot - TILE_DATA) / 1024)) as u32;
+    let datums = |slot: u32| slot / ((slot - SLOT_DATA) / 1024);
     let of = |x: u32, y: usize, format| {
         tt_isa::tile::TileDescriptor::zeroed()
             .with_x_dim(x)
@@ -629,7 +630,7 @@ fn aimed(route: SrcRoute, from: &ConfigWords, row: usize) -> (ConfigWords, Vec<I
 pub(super) fn binary(
     kind: SfpuOp,
     tiles: usize,
-    slots: [u64; 3],
+    slots: [u32; 3],
     per: Option<usize>,
 ) -> Result<Step> {
     binary_with(kind, tiles, slots, per, None)
@@ -639,14 +640,14 @@ pub(super) fn binary(
 pub(super) fn binary_with(
     kind: SfpuOp,
     tiles: usize,
-    slots: [u64; 3],
+    slots: [u32; 3],
     per: Option<usize>,
     sems: Option<sk::SfpuSemaphores>,
 ) -> Result<Step> {
     type Key = (
         SfpuOp,
         usize,
-        [u64; 3],
+        [u32; 3],
         Option<usize>,
         Option<sk::SfpuSemaphores>,
     );

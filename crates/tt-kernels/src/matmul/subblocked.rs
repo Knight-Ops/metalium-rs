@@ -24,8 +24,9 @@ use std::ops::Range;
 use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
 use tt_isa::cfg::generated::{global, thcon, thread};
 use tt_isa::constant;
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Unit};
 
 /// GPRs the subblocked kernel ([`block_stream_kernel_subblocked`]) adds: column 0 of `B`'s rows,
@@ -227,7 +228,7 @@ impl Subblocked<'_> {
     }
 
     /// The first prior's slot, the others a slot apart.
-    fn prior(&self) -> u64 {
+    fn prior(&self) -> u32 {
         self.layout.out_slot(1 - self.half, self.plan.cols(), 0, 0)
     }
 
@@ -258,7 +259,7 @@ impl Subblocked<'_> {
     fn set_unpack_gprs(&self, p: &mut Vec<Instruction>) {
         let layout = self.layout;
         let slot = units(TILE_SLOT);
-        let a_steps: std::collections::BTreeMap<Gpr, u64> = (0..self.count)
+        let a_steps: std::collections::BTreeMap<Gpr, u32> = (0..self.count)
             .map(|q| {
                 let bytes = layout.a_offset(q + 1) - layout.a_offset(q);
                 (self.a_step(q), bytes)
@@ -272,21 +273,21 @@ impl Subblocked<'_> {
         // first column (by column, from [`B_KROW_GPR`]) or a row less its `w - 1` columns past its
         // last (by row).
         let by_column = layout.b_by_column;
-        let col = if by_column { self.count as u64 } else { 1 };
+        let col = if by_column { self.count as u32 } else { 1 };
         set(p, SLOT_GPR, slot);
         set(p, B_SLOT_GPR, units(col * layout.slots.b));
         set(p, ZERO_GPR, 0);
         set(p, B_COL0_GPR, self.fmts.b_base(layout.b_at[self.half]));
         for (x, &w) in self.widths.iter().enumerate() {
-            set(p, B_WIDTH_GPR[x], units(w as u64 * col * layout.slots.b));
+            set(p, B_WIDTH_GPR[x], units(w as u32 * col * layout.slots.b));
             let kstep = if by_column {
                 1
             } else {
                 self.plan.cols() - w + 1
             };
-            set(p, B_KSTEP_GPR[x], units(kstep as u64 * layout.slots.b));
+            set(p, B_KSTEP_GPR[x], units(kstep as u32 * layout.slots.b));
         }
-        let a_row_step = units(self.count as u64 * layout.slots.a);
+        let a_row_step = units(self.count as u32 * layout.slots.a);
         set(p, A_ROW_STEP_GPR, a_row_step);
         let a_first = layout.a_at[self.half] + layout.a_offset(0);
         // `ADDDMAREG` adds modulo 2^32, so a step longer than `A`'s own address comes out right.
@@ -466,7 +467,7 @@ impl Subblocked<'_> {
     /// The whole configuration once, then each output's destination and `Dst` rows.
     fn pack(&self) -> Code {
         let slot = units(TILE_SLOT);
-        let first = self.layout.out_slot(self.half, self.plan.cols(), 0, 0) + TILE_DATA;
+        let first = self.layout.out_slot(self.half, self.plan.cols(), 0, 0) + SLOT_DATA;
         let mut words = ConfigWords::new();
         crate::datapath::pack_config(&mut words, first);
         with_throttle_override(&mut words);

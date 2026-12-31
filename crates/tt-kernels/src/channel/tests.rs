@@ -316,6 +316,23 @@ fn a_ring_that_cannot_be_lowered_is_refused() {
     assert!(r.send(0, base).is_err());
 }
 
+#[test]
+fn a_ring_to_ethernet_deeper_than_sixteen_bits_is_refused_not_cut() {
+    let tile = tt_isa::eth::Ethernet::FULL
+        .tile(1)
+        .expect("an endpoint at X 1");
+    let ring = |depth| {
+        let geometry = crate::link::RingGeometry {
+            depth,
+            slot_bytes: 4096,
+        };
+        Ring::eth((1, 2), tile, geometry, 0x1000).expect("a translated tile")
+    };
+    let base = tt_isa::l1::DATA.base as u32;
+    assert!(ring(2).send(0, base).is_ok());
+    assert!(ring((1 << 16) + 2).send(0, base).is_err());
+}
+
 fn edge(from: (usize, Endpoint, u32), to: (usize, Endpoint, u32), depth: u16) -> Channel {
     let end = |(unit, endpoint, tokens)| End {
         unit,

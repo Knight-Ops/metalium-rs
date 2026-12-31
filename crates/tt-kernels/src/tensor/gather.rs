@@ -2,8 +2,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-use tt_isa::dm::TILE_DATA;
+use tt_isa::l1::SLOT_DATA;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -48,7 +47,7 @@ pub fn probe_gather_pad_skip(on: bool) {
 /// row is two 64-byte face-rows, 1,024 bytes apart, and a face's rows are contiguous, so rows
 /// `rows..32` are the tails of two faces and, below row 16, the whole of the lower two (one range:
 /// faces 2 and 3 are adjacent).
-fn pad_row_ranges(rows: usize) -> Vec<Range<u64>> {
+fn pad_row_ranges(rows: usize) -> Vec<Range<u32>> {
     debug_assert!(rows > 0 && rows < 32);
     let half = |h| face_row(rows, h)..face_row(rows / 16 * 16, h) + FACE;
     let mut ranges = vec![half(0), half(1)];
@@ -59,10 +58,10 @@ fn pad_row_ranges(rows: usize) -> Vec<Range<u64>> {
 }
 
 /// Bytes of a face: 16 rows of 16 datums.
-const FACE: u64 = 1024;
+const FACE: u32 = 1024;
 
 /// The datums of a tile slot.
-const DATUMS: Range<u64> = TILE_DATA..TILE_DATA + 4 * FACE;
+const DATUMS: Range<u32> = SLOT_DATA..SLOT_DATA + 4 * FACE;
 
 /// The `sources` a row gather's `rows` read from, each once (a [`GATHER_HOLE`] reads none).
 fn row_sources<'a>(sources: &[&'a DramTensor], rows: &[(usize, usize)]) -> Vec<&'a DramTensor> {
@@ -116,7 +115,7 @@ pub fn gather_rows(
     let elem = check_gather(sources, rows, cols, zero)?;
     let padding = zero.and_then(|z| Padding::of(rows.len(), z));
     let stage = staging("row gather slots", GROUP)?;
-    if stage % tt_isa::dram::ALIGN != 0 {
+    if u64::from(stage) % tt_isa::dram::ALIGN != 0 {
         return Err(TensorError::Shape(
             "row gather staging not 64-aligned".into(),
         ));
@@ -187,7 +186,7 @@ struct Padding<'a> {
     /// What they are read from.
     zero: &'a DramTensor,
     /// Where they lie in an edge tile's slot.
-    parts: Vec<Range<u64>>,
+    parts: Vec<Range<u32>>,
 }
 
 impl<'a> Padding<'a> {
@@ -202,7 +201,7 @@ impl<'a> Padding<'a> {
 
     /// The zeros of an edge tile of column `column` read to its slot at `to`, the first of them the
     /// `turn`-th read of its list.
-    fn read(&self, column: usize, turn: usize, to: u64) -> impl Iterator<Item = Entry> + '_ {
+    fn read(&self, column: usize, turn: usize, to: u32) -> impl Iterator<Item = Entry> + '_ {
         let from = self.zero.tile(0, column);
         let parts = self.parts.iter().enumerate();
         parts.map(move |(n, part)| read_part(from, part.clone(), turn + n, to))
@@ -217,7 +216,7 @@ struct RowGather<'a> {
     padding: Option<Padding<'a>>,
     out: &'a DramTensor,
     /// The first of [`GROUP`] slots.
-    stage: u64,
+    stage: u32,
 }
 
 /// What a unit gathers of an output column where rows are dealt.
@@ -254,7 +253,7 @@ impl RowGather<'_> {
     fn rows_job(&self, items: &[(usize, Dealt<'_>)]) -> Job {
         let (mut read, mut write) = (Vec::new(), Vec::new());
         // The slot the unit's zeros are read into, once: every column's are alike.
-        let mut zeros: Option<u64> = None;
+        let mut zeros: Option<u32> = None;
         for (n, &(column, item)) in items.iter().enumerate() {
             let at = slot(self.stage, n);
             match item {
@@ -432,12 +431,12 @@ impl<'a> TileBatches<'a> {
     }
 
     /// Slot `n` of the open batch's half.
-    fn slot(&self, n: usize) -> u64 {
+    fn slot(&self, n: usize) -> u32 {
         slot(self.gather.stage, self.done.len() % 2 * Self::HALF + n)
     }
 
     /// Build output tile `(oi, oj)` in the slot at `at`.
-    fn stage(&mut self, [oi, oj]: [usize; 2], at: u64) {
+    fn stage(&mut self, [oi, oj]: [usize; 2], at: u32) {
         let sources = self.gather.sources;
         if let Some((k, tile_row)) = self.tile_rows[oi].whole {
             let from = sources[k].tile(tile_row, oj);

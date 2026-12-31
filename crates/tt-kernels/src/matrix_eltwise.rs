@@ -9,6 +9,7 @@ use crate::{
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
 use tt_isa::dm::words;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::{
     backend::{thread_entry, Before, ConfigWords},
     cfg::generated::{alu, thread},
@@ -124,10 +125,7 @@ fn roles(config: Config) -> [Vec<Instruction>; 3] {
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.computed, Before::PACKER));
-    pack.extend(datapath::pack_tile_from_dst(
-        layout.out_at + tt_isa::dm::TILE_DATA,
-        0,
-    ));
+    pack.extend(datapath::pack_tile_from_dst(layout.out_at + SLOT_DATA, 0));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [up, math, pack]
 }
@@ -208,7 +206,7 @@ impl Config {
                 &mut words,
                 unpacker,
                 datapath::flat_descriptor(256).with_in_data_format_raw(l1_format),
-                base + source_face * 256 * bytes,
+                u64::from(base) + source_face * 256 * bytes,
                 self.precision.code(),
             );
         }
@@ -430,9 +428,9 @@ pub(crate) fn build(
                     op: words::MoveOp::Read,
                     channel: u32::from(slot.channel().index()),
                     port: 0,
-                    offset: slot.offset() as u32,
-                    l1: at as u32,
-                    len: slot.len() as u32,
+                    offset: slot.offset32(),
+                    l1: at,
+                    len: slot.len32(),
                 }
                 .encode()
             })
@@ -440,7 +438,7 @@ pub(crate) fn build(
         let mut scatter = vec![record::WriteRun {
             first: tile as u32,
             count: 1,
-            at: l.out_at as u32,
+            at: l.out_at,
             ct: 0,
         }
         .encode()];

@@ -768,7 +768,7 @@ pub fn block(req: &mut Requirements, name: &'static str, live: Range<u32>) -> Bu
 
 /// The checked [`Region16`] where `plan` put `buf`.
 pub fn region(plan: &Plan, buf: Buf) -> Result<Region16, AtomicError> {
-    Region16::new(plan.addr(buf))
+    Region16::new(plan.addr(buf).into())
 }
 
 /// The GPR an atomic names as `reg`.

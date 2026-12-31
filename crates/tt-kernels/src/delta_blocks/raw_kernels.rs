@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 use tt_isa::backend::Gpr;
+use tt_isa::l1::SLOT_DATA;
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::tile::L1Format;
 
 use super::raw::{plan_raw_slots, probing_raw, raw_tiles_needed, RawSlots};
@@ -29,11 +30,11 @@ pub(super) const RAW_B_GPR: Gpr = Gpr::R33;
 pub(super) const RAW_OUT_GPR: Gpr = Gpr::R34;
 
 /// Pack one `Dst` tile base (`row`) to L1 slot `dst` using `RAW_OUT_GPR`.
-fn pack_one_tile(pack: &mut Vec<tt_isa::isa::Instruction>, dst: u64, row: u32) {
+fn pack_one_tile(pack: &mut Vec<tt_isa::isa::Instruction>, dst: u32, row: u32) {
     use tt_isa::backend::set_gpr;
     pack.extend(set_gpr(
         RAW_OUT_GPR,
-        crate::datapath::pack_dest_units(dst + TILE_DATA),
+        crate::datapath::pack_dest_units(dst + SLOT_DATA),
     ));
     pack.extend(crate::datapath::pack_tile_from_dst_gpr_as(
         RAW_OUT_GPR,
@@ -281,8 +282,8 @@ fn decay_masks_step(keep: &Keep, at: &RawSlots, skip_decay: bool) -> Result<Step
 /// (`Haloize_mode = 1`, TF32 matching `outer`'s `SrcRoute::Tf32FromFp32`) + `MOVA2D(move8_rows=1)`.
 fn transpose_kdt_step(
     keep: &Keep,
-    src_base: u64,
-    dst_base: u64,
+    src_base: u32,
+    dst_base: u32,
     kt: usize,
     route: SrcRoute,
     sems: sk::SfpuSemaphores,
@@ -301,8 +302,8 @@ fn transpose_kdt_step(
 
     let mut banks = Banks::after_reset();
     for t in 0..kt {
-        let src = src_base + t as u64 * TILE_SLOT;
-        let dst = dst_base + t as u64 * TILE_SLOT;
+        let src = slot(src_base, t);
+        let dst = slot(dst_base, t);
         for (out_f, src_f) in [0u32, 2, 1, 3].into_iter().enumerate() {
             let last_face = out_f == 3;
             unpack.extend(sync::take(sems.free, Before::UNPACKER));
@@ -310,7 +311,7 @@ fn transpose_kdt_step(
             crate::datapath::unpack_src_transposed_config(
                 &mut words,
                 crate::datapath::flat_descriptor(256),
-                src + u64::from(src_f) * 1024,
+                src + src_f * 1024,
                 route.formats().1,
             )
             .map_err(|e| shape_error(format!("transpose_kdt config: {e:?}")))?;
@@ -388,7 +389,7 @@ fn raw_shared_kernels(
         let planned_1 = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
         let masks = decay_masks_step(keep, &at, skip_decay)?;
 
-        let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
+        let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u32, b: u32, out: u32| {
             laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
         };
 
@@ -414,7 +415,7 @@ fn raw_shared_kernels(
             vt,
             at.v_raw,
             at.beta_col,
-            at.inner.r + kt as u64 * TILE_SLOT,
+            slot(at.inner.r, kt),
         )?;
         let qg = sfpu_on(
             crate::kind::MUL,
@@ -439,13 +440,13 @@ fn raw_shared_kernels(
                 pairs: (0..kt)
                     .map(|kk| (slot(at.kbeta, kk), slot(at.k_raw, kk)))
                     .collect(),
-                out: at.a_raw + TILE_DATA,
+                out: at.a_raw + SLOT_DATA,
             },
             OutputTile {
                 pairs: (0..kt)
                     .map(|kk| (slot(at.q_raw, kk), slot(at.k_raw, kk)))
                     .collect(),
-                out: at.p_raw + TILE_DATA,
+                out: at.p_raw + SLOT_DATA,
             },
         ];
         let transposed = KernelForm {

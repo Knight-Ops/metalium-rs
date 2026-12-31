@@ -3,6 +3,7 @@
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
 
+use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
 
 use super::super::kernel::{A_ROW, OUT_ROW};
@@ -23,7 +24,7 @@ pub const ROW_CHUNK: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkLayout {
     pub layout: Layout,
-    pub prior_at: u64,
+    pub prior_at: u32,
 }
 
 pub fn plan_chunk_layout(outputs: usize) -> Result<ChunkLayout, PlanError> {
@@ -83,9 +84,9 @@ pub fn chunk_roles(
     let fin = finish(ReduceOp::Sum, Axis::Rows);
     let l = &c.layout;
     roles_at(l, &inputs, &fin, |k, n| match (prior, n) {
-        (true, 0) => c.prior_at + k as u64 * TILE_SLOT,
-        (true, n) => l.in_at + (k * ROW_CHUNK + n - 1) as u64 * TILE_SLOT,
-        (false, n) => l.in_at + (k * ROW_CHUNK + n) as u64 * TILE_SLOT,
+        (true, 0) => slot(c.prior_at, k),
+        (true, n) => slot(l.in_at, k * ROW_CHUNK + n - 1),
+        (false, n) => slot(l.in_at, k * ROW_CHUNK + n),
     })
 }
 
@@ -135,8 +136,8 @@ pub fn continuation_roles(
     }
     let fin = if last { finish(op, axis) } else { Vec::new() };
     roles_code_at(&c.layout, &inputs, &fin, |k, n| match (prior, n) {
-        (true, 0) => c.prior_at + k as u64 * TILE_SLOT,
-        (true, n) => c.layout.in_at + (k * ROW_CHUNK + n - 1) as u64 * TILE_SLOT,
-        (false, n) => c.layout.in_at + (k * ROW_CHUNK + n) as u64 * TILE_SLOT,
+        (true, 0) => slot(c.prior_at, k),
+        (true, n) => slot(c.layout.in_at, k * ROW_CHUNK + n - 1),
+        (false, n) => slot(c.layout.in_at, k * ROW_CHUNK + n),
     })
 }

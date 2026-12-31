@@ -1,12 +1,10 @@
 //! Rows written over a tensor's own rows in place.
 
-use tt_isa::dm::TILE_SLOT;
-
 use super::error::{Result, TensorError};
 use super::padding::{OpPadding, Pad, PadNeed};
 use super::work::{runs, staging, Job, Step, TransferBatch, TRANSFER_SIDE_MAX};
 use super::{DramTensor, Elem};
-use crate::job::{face_row, read_face_row, read_part, write_bytes};
+use crate::job::{face_row, read_face_row, read_part, slot, write_bytes};
 
 /// Rows of `src` written over rows of `dst` in place: `dst` row `d` becomes
 /// `src` row `s` for each `(d, s)` of `rows` (each `d` at most once), every
@@ -63,7 +61,7 @@ pub fn write_rows(
             .chunks(PER_BATCH)
             .enumerate()
             .map(|(b, batch)| {
-                let half = stage + (b % 2 * slots_per_batch) as u64 * TILE_SLOT;
+                let half = slot(stage, b % 2 * slots_per_batch);
                 let mut read = Vec::new();
                 let mut write = Vec::new();
                 for (k, &(d, s, j)) in batch.iter().enumerate() {
@@ -71,7 +69,7 @@ pub fn write_rows(
                     // own place, and every face-row offset is `TILE_DATA` mod 64
                     // wherever it is, so the read's and the write's congruences
                     // hold.
-                    let slot = half + (k / per_slot) as u64 * TILE_SLOT;
+                    let slot = slot(half, k / per_slot);
                     let r = k % per_slot;
                     let from = src.tile(s / 32, j);
                     let to = dst.tile(d / 32, j);
@@ -191,18 +189,18 @@ pub fn write_row_runs(
             .chunks(per_batch)
             .enumerate()
             .map(|(b, batch)| {
-                let half = stage + (b % 2 * per_batch) as u64 * TILE_SLOT;
+                let half = slot(stage, b % 2 * per_batch);
                 let mut read = Vec::new();
                 let mut write = Vec::new();
                 for (k, &(st, j)) in batch.iter().enumerate() {
-                    let slot = half + k as u64 * TILE_SLOT;
+                    let slot = slot(half, k);
                     let from = src.tile(st, j);
                     for &(d, s, n) in pieces.iter().filter(|p| p.1 / 32 == st) {
                         let to = dst.tile(d / 32, j);
                         // Both offsets are `TILE_DATA` mod 64, where the read's and the
                         // write's congruences hold.
                         for h in 0..2 {
-                            let (turn, len) = (read.len(), 64 * n as u64);
+                            let (turn, len) = (read.len(), 64 * n as u32);
                             let [source, dest] = [s, d].map(|r| face_row(r % 32, h));
                             read.push(read_part(from, source..source + len, turn, slot));
                             write.push(write_bytes(slot + source, to, dest..dest + len, turn));

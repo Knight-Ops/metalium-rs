@@ -353,8 +353,8 @@ mod silicon_gates {
             let reached = req.semaphore("producer reached", 0, 0..1);
             let plan = req.plan(tt_isa::l1::DATA).unwrap();
             Mem {
-                arena: plan.addr(arena),
-                results: plan.addr(results),
+                arena: plan.addr(arena).into(),
+                results: plan.addr(results).into(),
                 go: plan.semaphore(go),
                 done: done.map(|s| plan.semaphore(s)),
                 reached: plan.semaphore(reached),

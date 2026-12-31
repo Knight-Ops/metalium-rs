@@ -81,7 +81,7 @@ fn looped_reduce_roles_unpack_and_pack_what_the_unrolled_ones_do() {
                    layout: &Layout,
                    inputs: &[Vec<Instruction>],
                    fin: &[Instruction],
-                   input: &dyn Fn(usize, usize) -> u64|
+                   input: &dyn Fn(usize, usize) -> u32|
      -> [usize; 3] {
         let (looped, loops) =
             roles_looped(layout, inputs, fin, &input).unwrap_or_else(|| panic!("{what}: looped"));
@@ -128,7 +128,7 @@ fn looped_reduce_roles_unpack_and_pack_what_the_unrolled_ones_do() {
                 };
                 let (inputs, fin) = math_programs(op, axis, per, 7);
                 let what = format!("{op:?} {axis:?}, {outputs} outputs of {per}");
-                let input = |k: usize, n: usize| layout.in_at + (k * per + n) as u64 * TILE_SLOT;
+                let input = |k: usize, n: usize| slot(layout.in_at, k * per + n);
                 sizes.push(compare(&what, &layout, &inputs, &fin, &input));
             }
             // One loop counts 128; past it the middle is two sibling loops.
@@ -157,7 +157,7 @@ fn looped_reduce_roles_unpack_and_pack_what_the_unrolled_ones_do() {
                 let layout = plan_layout(outputs, per).unwrap();
                 let (inputs, fin) = math_programs(op, axis, per, 7);
                 let what = format!("{op:?} {axis:?}, {outputs} outputs of {per}");
-                let input = |k: usize, n: usize| layout.in_at + (k * per + n) as u64 * TILE_SLOT;
+                let input = |k: usize, n: usize| slot(layout.in_at, k * per + n);
                 sizes.push(compare(&what, &layout, &inputs, &fin, &input));
             }
             assert!(
@@ -186,8 +186,8 @@ fn looped_reduce_roles_unpack_and_pack_what_the_unrolled_ones_do() {
         }
         let fin = finish(ReduceOp::Max, Axis::Cols);
         let input = |k: usize, n: usize| match n {
-            0 => c.prior_at + k as u64 * TILE_SLOT,
-            n => c.layout.in_at + (k * ROW_CHUNK + n - 1) as u64 * TILE_SLOT,
+            0 => slot(c.prior_at, k),
+            n => slot(c.layout.in_at, k * ROW_CHUNK + n - 1),
         };
         compare(
             &format!("continuation of {tiles}"),
@@ -205,9 +205,9 @@ fn looped_reduce_roles_unpack_and_pack_what_the_unrolled_ones_do() {
 fn roles_that_do_not_repeat_are_not_looped() {
     let layout = plan_layout(1, 4).unwrap();
     let (mut inputs, fin) = math_programs(ReduceOp::Sum, Axis::Cols, 4, 32);
-    let input = |_: usize, n: usize| layout.in_at + n as u64 * TILE_SLOT;
+    let input = |_: usize, n: usize| slot(layout.in_at, n);
     assert!(roles_looped(&layout, &inputs, &fin, &input).is_some());
-    let backwards = |_: usize, n: usize| layout.in_at + (3 - n) as u64 * TILE_SLOT;
+    let backwards = |_: usize, n: usize| slot(layout.in_at, 3 - n);
     assert!(roles_looped(&layout, &inputs, &fin, &backwards).is_none());
     inputs[2].push(tt_isa::sfpu::nop());
     assert!(roles_looped(&layout, &inputs, &fin, &input).is_none());

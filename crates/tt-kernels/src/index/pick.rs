@@ -1,6 +1,7 @@
 //! Several picked datums a row.
 
-use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{words, TILE_SLOT};
+use tt_isa::l1::SLOT_DATA;
 
 use crate::tensor::{DramTensor, Elem, Job, Placement, Result, Step, TensorError, TransferBatch};
 
@@ -76,9 +77,9 @@ pub(crate) fn pick_many_jobs(
         layout.addr(out),
         layout.addr(zero),
     );
-    let column_idx: Vec<u64> = column_idx.into_iter().map(|s| layout.addr(s)).collect();
-    let column_out: Vec<u64> = column_out.into_iter().map(|s| layout.addr(s)).collect();
-    let transfer = |range: tt_isa::dram::DramRange, at: u64, read| {
+    let column_idx: Vec<u32> = column_idx.into_iter().map(|s| layout.addr(s)).collect();
+    let column_out: Vec<u32> = column_out.into_iter().map(|s| layout.addr(s)).collect();
+    let transfer = |range: tt_isa::dram::DramRange, at: u32, read| {
         words::Move {
             op: if read {
                 words::MoveOp::Read
@@ -87,18 +88,17 @@ pub(crate) fn pick_many_jobs(
             },
             channel: u32::from(range.channel().index()),
             port: 0,
-            offset: range.offset() as u32,
-            l1: at as u32,
-            len: range.len() as u32,
+            offset: range.offset32(),
+            l1: at,
+            len: range.len32(),
         }
         .encode()
     };
     // Column `from` of tile `a`'s rows to column `to` of tile `b`, a face's rows a copy.
-    let column = |a: u64, from: usize, b: u64, to: usize| {
+    let column = |a: u32, from: usize, b: u32, to: usize| {
         (0..rows.div_ceil(16)).map(move |half| {
-            let at = |t: u64, c: usize| {
-                (t + TILE_DATA + 4 * tt_isa::dm::face_index(16 * half, c) as u64) as u32
-            };
+            let at =
+                |t: u32, c: usize| t + SLOT_DATA + 4 * tt_isa::dm::face_index(16 * half, c) as u32;
             words::L1Copy {
                 op: words::CopyOp::Words,
                 src: at(a, from),
@@ -118,13 +118,13 @@ pub(crate) fn pick_many_jobs(
             op: words::FillOp::Words,
             value: 0,
             valid: 1 | (1 << 8),
-            dst: zero as u32,
+            dst: zero,
         }
         .encode(),
         words::L1Copy {
             op: words::CopyOp::Words,
-            src: (zero + TILE_DATA + 4) as u32,
-            dst: (out + TILE_DATA) as u32,
+            src: zero + SLOT_DATA + 4,
+            dst: out + SLOT_DATA,
             count: 1024,
             src_stride: 0,
             dst_stride: 4,
@@ -141,9 +141,9 @@ pub(crate) fn pick_many_jobs(
         for (&c, &o) in column_idx.iter().zip(&column_out) {
             read.push(
                 words::Pick {
-                    indices: c as u32,
-                    source: src as u32,
-                    output: o as u32,
+                    indices: c,
+                    source: src,
+                    output: o,
                     bound: cols as u32,
                     first: (tile * 32) as u32,
                     rows: rows as u32,

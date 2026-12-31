@@ -10,11 +10,11 @@ use crate::{
     tensor::{Job, Placement, Result, Step, TensorError},
 };
 use tt_isa::dm::words;
+use tt_isa::l1::SLOT_DATA;
 use tt_isa::{
     backend::{self, Before, ConfigWords, Gpr},
     cfg::generated::thcon,
     constant,
-    dm::TILE_DATA,
     isa::{generated::typed, Instruction},
     scalar::{self, OffsetHalf, OffsetIncrement, TransferWidth},
     sync::{self, Semaphore},
@@ -47,16 +47,16 @@ struct Local {
     plan: Plan,
     source: Buf,
     dest: Buf,
-    bytes: u64,
+    bytes: u32,
     ready: Semaphore,
     done: Semaphore,
     program: Vec<Instruction>,
 }
 impl Local {
-    fn new(bytes: u64) -> Result<Self> {
+    fn new(bytes: u32) -> Result<Self> {
         let mut req = Requirements::new(1);
-        let source = req.scratch("XMOV source tile", bytes, 16, 0..1);
-        let dest = req.scratch("XMOV destination tile", bytes, 16, 0..1);
+        let source = req.scratch("XMOV source tile", bytes.into(), 16, 0..1);
+        let dest = req.scratch("XMOV destination tile", bytes.into(), 16, 0..1);
         let ready = req.semaphore("XMOV output reserved", 0, 0..1);
         let done = req.semaphore("XMOV T0 complete", 0, 0..1);
         let plan = req
@@ -89,7 +89,7 @@ impl Local {
             program,
         })
     }
-    fn at(&self, b: Buf, offset: u64, length: u64) -> Result<u64> {
+    fn at(&self, b: Buf, offset: u32, length: u32) -> Result<u32> {
         if b != self.source && b != self.dest {
             return Err(invalid("foreign XMOV buffer"));
         }
@@ -101,14 +101,12 @@ impl Local {
             .checked_add(offset)
             .ok_or_else(|| invalid("XMOV address overflow"))
     }
-    fn scalar(&mut self, src: Option<u64>, dst: u64, width: TransferWidth) {
+    fn scalar(&mut self, src: Option<u32>, dst: u32, width: TransferWidth) {
         // Rebase every scalar transfer: offsets are always 0..15, increment is
         // None, so neither a final update nor a long transfer can wrap a half.
         if let Some(src) = src {
-            self.program
-                .extend(backend::set_gpr(Gpr::R12, (src / 16) as u32));
-            self.program
-                .extend(backend::set_gpr(Gpr::R14, (src % 16) as u32));
+            self.program.extend(backend::set_gpr(Gpr::R12, src / 16));
+            self.program.extend(backend::set_gpr(Gpr::R14, src % 16));
             self.program.push(emit::built(scalar::load_indirect(
                 width,
                 constant!(OffsetHalf::new(28)),
@@ -121,10 +119,8 @@ impl Local {
         } else {
             self.program.extend(backend::set_gpr(Gpr::R8, 0));
         }
-        self.program
-            .extend(backend::set_gpr(Gpr::R13, (dst / 16) as u32));
-        self.program
-            .extend(backend::set_gpr(Gpr::R15, (dst % 16) as u32));
+        self.program.extend(backend::set_gpr(Gpr::R13, dst / 16));
+        self.program.extend(backend::set_gpr(Gpr::R15, dst % 16));
         self.program.push(emit::built(scalar::store_indirect_l1(
             width,
             constant!(OffsetHalf::new(30)),
@@ -135,7 +131,7 @@ impl Local {
         self.program
             .push(backend::wait_for_scalar(Before::EVERYTHING));
     }
-    fn transfer(&mut self, src: Option<(Buf, u64)>, dest: (Buf, u64), length: u64) -> Result<()> {
+    fn transfer(&mut self, src: Option<(Buf, u32)>, dest: (Buf, u32), length: u32) -> Result<()> {
         let dst = self.at(dest.0, dest.1, length)?;
         let src = src.map(|(b, o)| self.at(b, o, length)).transpose()?;
         if let Some(s) = src {
@@ -160,15 +156,9 @@ impl Local {
                 .push(backend::wait_for_mover(Before::EVERYTHING));
             let mut cfg = ConfigWords::new();
             emit::built(cfg.set_all(&[
-                (
-                    thcon::THCON_SEC0_REG6_Source_address,
-                    (src.unwrap_or(0) / 16) as u32,
-                ),
-                (
-                    thcon::THCON_SEC0_REG6_Destination_address,
-                    (dst / 16) as u32,
-                ),
-                (thcon::THCON_SEC0_REG6_Buffer_size, (bulk / 16) as u32),
+                (thcon::THCON_SEC0_REG6_Source_address, src.unwrap_or(0) / 16),
+                (thcon::THCON_SEC0_REG6_Destination_address, dst / 16),
+                (thcon::THCON_SEC0_REG6_Buffer_size, bulk / 16),
                 (
                     thcon::THCON_SEC0_REG6_Transfer_direction,
                     if src.is_some() { 3 } else { 0 },
@@ -193,14 +183,14 @@ impl Local {
             ]
             .into_iter()
             .find(|w| {
-                let n = u64::from(w.bytes());
+                let n = w.bytes();
                 remaining >= n
                     && (dst + offset) % n == 0
                     && src.is_none_or(|s| (s + offset) % n == 0)
             })
             .expect("a byte is always aligned");
             self.scalar(src.map(|s| s + offset), dst + offset, width);
-            offset += u64::from(width.bytes());
+            offset += width.bytes();
         }
         Ok(())
     }
@@ -217,7 +207,7 @@ impl Local {
         [self.program, vec![], publish]
     }
 }
-fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
+fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u32, bytes: u32) -> [u32; 8] {
     words::Move {
         op: if read {
             words::MoveOp::Read
@@ -226,8 +216,8 @@ fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u64, bytes: u32) -> 
         },
         channel: u32::from(range.channel().index()),
         port: 0,
-        offset: (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
-        l1: (l1 + if read { 0 } else { TILE_DATA }) as u32,
+        offset: range.offset32() + if read { 0 } else { SLOT_DATA },
+        l1: l1 + if read { 0 } else { SLOT_DATA },
         len: bytes,
     }
     .encode()
@@ -235,14 +225,14 @@ fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u64, bytes: u32) -> 
 /// What a tile's kernel does, and what decides its programs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct TileMove {
-    elem_bytes: u64,
+    elem_bytes: u32,
     /// The tile's valid rows and columns, copied into a zeroed tile; `None`: only the zeros.
     valid: Option<[usize; 2]>,
 }
 
 struct TileKernel {
-    source_at: u64,
-    dest_at: u64,
+    source_at: u32,
+    dest_at: u32,
     step: Step,
 }
 
@@ -254,17 +244,17 @@ fn tile_kernel(of: TileMove) -> Result<Arc<TileKernel>> {
         let (source, dest) = (local.source, local.dest);
         match of.valid {
             Some([32, 32]) => {
-                local.transfer(Some((source, TILE_DATA)), (dest, TILE_DATA), whole)?;
+                local.transfer(Some((source, SLOT_DATA)), (dest, SLOT_DATA), whole)?;
             }
-            _ => local.transfer(None, (dest, TILE_DATA), whole)?,
+            _ => local.transfer(None, (dest, SLOT_DATA), whole)?,
         }
         if let Some([height, width]) = of.valid.filter(|v| *v != [32, 32]) {
-            let [height, width] = [height, width].map(|n| n as u64);
+            let [height, width] = [height, width].map(|n| n as u32);
             for (face, row) in (0..4).flat_map(|f| (0..16).map(move |r| (f, r))) {
                 if face / 2 * 16 + row >= height || face % 2 * 16 >= width {
                     continue;
                 }
-                let offset = TILE_DATA + (face * 256 + row * 16) * of.elem_bytes;
+                let offset = SLOT_DATA + (face * 256 + row * 16) * of.elem_bytes;
                 let length = (width - face % 2 * 16).min(16) * of.elem_bytes;
                 local.transfer(Some((source, offset)), (dest, offset), length)?;
             }
@@ -292,6 +282,8 @@ pub(crate) fn jobs(
     {
         return Err(invalid("XMOV storage/shape mismatch"));
     }
+    // Two or four, by the check above.
+    let elem_bytes = elem_bytes as u32;
     let slot = 1024 * elem_bytes + 64;
     let mut jobs = Vec::with_capacity(count);
     for tile in 0..count {
@@ -306,18 +298,13 @@ pub(crate) fn jobs(
         job.push(Step::List {
             what: "XMOV gather",
             entries: source.map_or_else(Vec::new, |source| {
-                vec![transfer(source.slot(tile), true, src, slot as u32)]
+                vec![transfer(source.slot(tile), true, src, slot)]
             }),
         });
         job.push(kernel.step.clone());
         job.push(Step::List {
             what: "XMOV scatter",
-            entries: vec![transfer(
-                output.slot(tile),
-                false,
-                dst,
-                (1024 * elem_bytes) as u32,
-            )],
+            entries: vec![transfer(output.slot(tile), false, dst, 1024 * elem_bytes)],
         });
         jobs.push(job);
     }
@@ -335,7 +322,7 @@ mod tests {
             .transfer(Some((local.source, 4096)), (local.dest, 4096), 0)
             .unwrap();
         assert_eq!(local.program.len(), n);
-        for (src, dst, len) in [(0, 0, 4097), (4096, 0, 1), (u64::MAX, 0, 1)] {
+        for (src, dst, len) in [(0, 0, 4097), (4096, 0, 1), (u32::MAX, 0, 1)] {
             assert!(local
                 .transfer(Some((local.source, src)), (local.dest, dst), len)
                 .is_err());
@@ -469,7 +456,7 @@ mod tests {
                         };
                         let dst = entries[0][4] as usize;
                         let slot = 1024 * bytes as usize + 64;
-                        let local = Local::new(slot as u64).unwrap();
+                        let local = Local::new(slot as u32).unwrap();
                         let src = local.plan.addr(local.source) as usize;
                         let mut memory = vec![0xa5; tt_isa::l1::DATA.end as usize];
                         let source: Vec<_> = (0..slot)

@@ -24,7 +24,7 @@ pub struct StagedMatmul {
     pub n: usize,
     pub a: Vec<u8>,
     pub b: Vec<u8>,
-    pub b_at: u64,
+    pub b_at: u32,
     pub outputs: Vec<OutputTile>,
     pub sems: MatmulSemaphores,
     pub init: Vec<crate::runtime::SemaphoreInit>,
@@ -83,7 +83,10 @@ pub fn stage_matmul(
             tile.copy_within(from..from + data, to);
         }
     }
-    debug_assert_eq!(b_at, (MATMUL_STAGE + ta.len() as u64).next_multiple_of(16));
+    debug_assert_eq!(
+        u64::from(b_at),
+        (MATMUL_STAGE + ta.len() as u64).next_multiple_of(16)
+    );
     Ok(StagedMatmul {
         m,
         n,
@@ -152,7 +155,7 @@ pub fn matmul_with(
     let [unpack, math, pack] = programs.roles();
     let stage = [
         (MATMUL_STAGE, staged.a.as_slice()),
-        (staged.b_at, staged.b.as_slice()),
+        (staged.b_at.into(), staged.b.as_slice()),
     ];
     let read_back = [(MATMUL_OUT, staged.out_bytes())];
     let kernel = Kernel {

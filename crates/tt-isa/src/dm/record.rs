@@ -36,9 +36,10 @@ pub use runs::*;
 pub use tensor_ref::*;
 
 use super::words::{ops, words, CopyOp, Fill, FillOp, L1Copy, Move, MoveOp, Poke, RepSteps};
-use super::{error, op, MoverError, BF16_TILE_SLOT, TILE_DATA, TILE_SLOT};
+use super::{error, op, MoverError, BF16_TILE_SLOT, TILE_SLOT};
 #[cfg(test)]
-use super::{Entry, Mover};
+use super::{Entry, Mover, TILE_DATA};
+use crate::l1::{SLOT_BYTES, SLOT_DATA};
 
 /// Does a record's expansion read GDDR (so B runs it) or write it (so NC
 /// does)? `None` for a plain entry.

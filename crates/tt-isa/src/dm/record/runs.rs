@@ -154,15 +154,15 @@ pub(super) fn pad<const WRITE: bool>(
         };
         let (channel, offset) = a.tile(i, j)?;
         let port = n % PORTS;
-        let at = stage + n * TILE_SLOT as u32;
+        let at = stage + n * SLOT_BYTES;
         if WRITE {
             emit(
                 Move {
                     op: MoveOp::Write,
                     channel,
                     port,
-                    offset: offset + TILE_DATA as u32,
-                    l1: at + TILE_DATA as u32,
+                    offset: offset + SLOT_DATA,
+                    l1: at + SLOT_DATA,
                     len: 4096,
                 }
                 .encode(),
@@ -175,7 +175,7 @@ pub(super) fn pad<const WRITE: bool>(
                     port,
                     offset,
                     l1: at,
-                    len: TILE_SLOT as u32,
+                    len: SLOT_BYTES,
                 }
                 .encode(),
             )?;

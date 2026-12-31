@@ -5,9 +5,10 @@
 use std::ops::Range;
 
 use tt_isa::dm::record::{GatherFlags, GatherWord, TensorRef};
-use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words};
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
+use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::tile::L1Format;
 
 use crate::code::Programs;
@@ -89,19 +90,19 @@ pub(crate) fn in_rounds<J: Default + Clone>(lists: Vec<Vec<J>>, units: usize) ->
     laid
 }
 
-/// The `n`-th [`TILE_SLOT`] from `base`.
-pub(crate) fn slot(base: u64, n: usize) -> u64 {
-    base + n as u64 * TILE_SLOT
+/// The L1 address of the `n`-th tile slot ([`SLOT_BYTES`]) from `base`.
+pub(crate) fn slot(base: u32, n: usize) -> u32 {
+    base + n as u32 * SLOT_BYTES
 }
 
 /// The tiles `run` of `t`, whose rows are `ct` tiles, read to consecutive slots from `to`.
-pub(crate) fn read_run(t: &TensorRef, run: Range<usize>, ct: usize, to: u64) -> [Entry; 3] {
+pub(crate) fn read_run(t: &TensorRef, run: Range<usize>, ct: usize, to: u32) -> [Entry; 3] {
     let (first, count) = (run.start as u32, run.len() as u32);
     let [t0, t1] = t.encode();
     let head = record::ReadRun {
         first,
         count,
-        at: to as u32,
+        at: to,
         flags: record::ReadRunFlags::empty(),
         ct: ct as u32,
         rt: 0,
@@ -111,13 +112,13 @@ pub(crate) fn read_run(t: &TensorRef, run: Range<usize>, ct: usize, to: u64) -> 
 }
 
 /// Consecutive slots from `from` written to the tiles `run` of `t`.
-pub(crate) fn write_run(from: u64, t: &TensorRef, run: Range<usize>) -> [Entry; 3] {
+pub(crate) fn write_run(from: u32, t: &TensorRef, run: Range<usize>) -> [Entry; 3] {
     let (first, count) = (run.start as u32, run.len() as u32);
     let [t0, t1] = t.encode();
     let head = record::WriteRun {
         first,
         count,
-        at: from as u32,
+        at: from,
         ct: 0,
     }
     .encode();
@@ -130,7 +131,7 @@ pub(crate) fn read_tiles(
     t: &DramTensor,
     at: [usize; 2],
     extent: [usize; 2],
-    to: u64,
+    to: u32,
     what: &str,
 ) -> Result<[Entry; 3]> {
     let [rows, cols] = extent.map(|x| x.div_ceil(32));
@@ -145,7 +146,7 @@ pub(crate) fn write_tiles(
     t: &DramTensor,
     at: [usize; 2],
     extent: [usize; 2],
-    from: u64,
+    from: u32,
     what: &str,
 ) -> Result<[Entry; 3]> {
     let count = extent[0].div_ceil(32) * extent[1].div_ceil(32);
@@ -154,37 +155,37 @@ pub(crate) fn write_tiles(
 
 /// Bytes `part` of the tile slot at `tile` read to `to`. `turn` counts such reads: they take the
 /// channel's ports in turn.
-pub(crate) fn read_bytes(tile: DramRange, part: Range<u64>, turn: usize, to: u64) -> Entry {
+pub(crate) fn read_bytes(tile: DramRange, part: Range<u32>, turn: usize, to: u32) -> Entry {
     move_bytes(words::MoveOp::Read, tile, part, turn, to)
 }
 
 /// The bytes at `from` written to bytes `part` of the tile slot at `tile`, `turn` as in [`read_bytes`].
-pub(crate) fn write_bytes(from: u64, tile: DramRange, part: Range<u64>, turn: usize) -> Entry {
+pub(crate) fn write_bytes(from: u32, tile: DramRange, part: Range<u32>, turn: usize) -> Entry {
     move_bytes(words::MoveOp::Write, tile, part, turn, from)
 }
 
 /// Bytes `part` of the tile slot at `tile` moved as `op` says, from or to the L1 at `l1`, `turn` as in
 /// [`read_bytes`].
-fn move_bytes(op: words::MoveOp, tile: DramRange, part: Range<u64>, turn: usize, l1: u64) -> Entry {
+fn move_bytes(op: words::MoveOp, tile: DramRange, part: Range<u32>, turn: usize, l1: u32) -> Entry {
     words::Move {
         op,
         channel: u32::from(tile.channel().index()),
         port: (turn % tt_isa::dram::PORTS as usize) as u32,
-        offset: (tile.offset() + part.start) as u32,
-        l1: l1 as u32,
-        len: (part.end - part.start) as u32,
+        offset: tile.offset32() + part.start,
+        l1,
+        len: part.end - part.start,
     }
     .encode()
 }
 
 /// [`read_bytes`] to the same bytes of the L1 slot at `slot`.
-pub(crate) fn read_part(tile: DramRange, part: Range<u64>, turn: usize, slot: u64) -> Entry {
+pub(crate) fn read_part(tile: DramRange, part: Range<u32>, turn: usize, slot: u32) -> Entry {
     let to = slot + part.start;
     read_bytes(tile, part, turn, to)
 }
 
 /// [`write_bytes`] from the same bytes of the L1 slot at `slot`.
-pub(crate) fn write_part(slot: u64, tile: DramRange, part: Range<u64>, turn: usize) -> Entry {
+pub(crate) fn write_part(slot: u32, tile: DramRange, part: Range<u32>, turn: usize) -> Entry {
     let from = slot + part.start;
     write_bytes(from, tile, part, turn)
 }
@@ -224,16 +225,16 @@ pub(crate) fn rewrite_lists(
 
 /// The whole of `tile` read to the slot at `to`. `turn` counts such reads: they take the channel's ports
 /// in turn.
-pub(crate) fn read_tile(tile: DramRange, to: u64, turn: usize) -> Entry {
-    read_bytes(tile, 0..tile.len(), turn, to)
+pub(crate) fn read_tile(tile: DramRange, to: u32, turn: usize) -> Entry {
+    read_bytes(tile, 0..tile.len32(), turn, to)
 }
 
 /// A `GATHER` that reads a product's `B` alone: its `A` lies in L1 already.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GatherB {
     /// The slots of `A` and `B`.
-    pub(crate) a: u64,
-    pub(crate) b: u64,
+    pub(crate) a: u32,
+    pub(crate) b: u32,
     /// The product's inner tiles, and `B`'s columns of tiles.
     pub(crate) inner: usize,
     pub(crate) cols: usize,
@@ -256,8 +257,8 @@ impl GatherB {
                 .word
                 .with(GatherFlags::A_RESIDENT)
                 .with_kt(self.inner as u32),
-            a_at: self.a as u32,
-            b_at: self.b as u32,
+            a_at: self.a,
+            b_at: self.b,
             i0: 0,
             rows: 1,
             j0: first as u32,
@@ -313,11 +314,11 @@ pub(crate) fn unread_row(like: &DramTensor, cols: usize) -> [Entry; 2] {
 }
 
 /// Bytes of one row of one face: what a tile's row is read and written in, two of them a tile.
-const FACE_ROW: u64 = 64;
+const FACE_ROW: u32 = 64;
 
 /// Where the half `half` (16 columns) of row `row` of a tile lies, from the slot's base.
-pub(crate) fn face_row(row: usize, half: usize) -> u64 {
-    TILE_DATA + ((2 * (row / 16) + half) * 1024) as u64 + (row % 16) as u64 * FACE_ROW
+pub(crate) fn face_row(row: usize, half: usize) -> u32 {
+    SLOT_DATA + ((2 * (row / 16) + half) * 1024) as u32 + (row % 16) as u32 * FACE_ROW
 }
 
 /// Half `half` of row `row` (0..32) of the tile at `tile` read to `to`, `turn` as in [`read_bytes`].
@@ -325,14 +326,14 @@ pub(crate) fn read_face_row(
     tile: DramRange,
     [row, half]: [usize; 2],
     turn: usize,
-    to: u64,
+    to: u32,
 ) -> Entry {
     let at = face_row(row, half);
     read_bytes(tile, at..at + FACE_ROW, turn, to)
 }
 
 /// The 64 bytes at `from` written to half `half` of row `row` of the tile at `tile`.
-pub(crate) fn write_face_row(from: u64, tile: DramRange, [row, half]: [usize; 2]) -> Entry {
+pub(crate) fn write_face_row(from: u32, tile: DramRange, [row, half]: [usize; 2]) -> Entry {
     let at = face_row(row, half);
     write_bytes(from, tile, at..at + FACE_ROW, 0)
 }
@@ -376,8 +377,8 @@ mod tests {
     fn a_face_row_is_where_the_tile_has_it() {
         for row in [0, 15, 16, 31] {
             for half in [0, 1] {
-                let datum = tt_isa::dm::face_index(row, 16 * half) as u64;
-                assert_eq!(face_row(row, half), TILE_DATA + 4 * datum);
+                let datum = tt_isa::dm::face_index(row, 16 * half) as u32;
+                assert_eq!(face_row(row, half), SLOT_DATA + 4 * datum);
             }
         }
     }

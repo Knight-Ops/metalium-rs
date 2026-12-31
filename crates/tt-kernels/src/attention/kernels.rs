@@ -1,8 +1,7 @@
 //! The kernels of an attention job, for each softmax.
 
 use std::sync::Arc;
-
-use tt_isa::dm::TILE_DATA;
+use tt_isa::l1::SLOT_DATA;
 
 use super::online::{online_trim, OnlineTrim, TrimFault, ONLINE_STEPS};
 use super::plan::{bytes_needed, plan_slots, Slots};
@@ -115,7 +114,7 @@ impl Builder<'_> {
 
     /// `S = q K^T` at `to`: head `i`'s output tile `j` accumulates `K` tile `kk` of its `q` row with its
     /// key tile `(kk, j)` of `K^T`, as `record::GATHER` lays them.
-    fn scores(&self, to: u64) -> Result<Step> {
+    fn scores(&self, to: u32) -> Result<Step> {
         let [kt, nt, _] = self.job.tiles;
         let (g, at, kv_slot) = (self.job.heads, &self.at, self.job.how.route.b_slot());
         let mut outputs = Vec::with_capacity(g * nt);
@@ -125,11 +124,11 @@ impl Builder<'_> {
                 OutputTile {
                     pairs: (0..kt)
                         .map(|kk| {
-                            let key = at.k + (keys + kk * nt + j) as u64 * kv_slot;
+                            let key = at.k + (keys + kk * nt + j) as u32 * kv_slot;
                             (slot(at.q, i * kt + kk), key)
                         })
                         .collect(),
-                    out: slot(to, i * nt + j) + TILE_DATA,
+                    out: slot(to, i * nt + j) + SLOT_DATA,
                 }
             }));
         }
@@ -138,7 +137,7 @@ impl Builder<'_> {
 
     /// `O = P V`, `P` at `weights`: `K` tile `kk` of head `i`'s output tile `j` is its value tile
     /// `(kk, j)`.
-    fn context(&self, weights: u64) -> Result<Step> {
+    fn context(&self, weights: u32) -> Result<Step> {
         let [_, nt, dvt] = self.job.tiles;
         let (g, at, kv_slot) = (self.job.heads, &self.at, self.job.how.route.b_slot());
         let mut outputs = Vec::with_capacity(g * dvt);
@@ -148,11 +147,11 @@ impl Builder<'_> {
                 OutputTile {
                     pairs: (0..nt)
                         .map(|kk| {
-                            let value = at.v + (values + kk * dvt + j) as u64 * kv_slot;
+                            let value = at.v + (values + kk * dvt + j) as u32 * kv_slot;
                             (slot(weights, i * nt + kk), value)
                         })
                         .collect(),
-                    out: slot(at.o, i * dvt + j) + TILE_DATA,
+                    out: slot(at.o, i * dvt + j) + SLOT_DATA,
                 }
             }));
         }
@@ -164,9 +163,9 @@ impl Builder<'_> {
         &self,
         (operands, code): (sk::Operands, Code),
         tiles: usize,
-        from: &[u64],
+        from: &[u32],
         takes_b: TakesB,
-        out: u64,
+        out: u32,
     ) -> Result<Step> {
         let step = Elementwise {
             operands,
@@ -187,8 +186,8 @@ impl Builder<'_> {
         (kind, scalars): (SfpuOp, [f32; 2]),
         bcast: Broadcast,
         tiles: usize,
-        from: &[u64],
-        out: u64,
+        from: &[u32],
+        out: u32,
     ) -> Result<Step> {
         let code = laid::code_of(kind, scalars, bcast, self.rows()).map_err(shape_error)?;
         self.elementwise(code, tiles, from, TakesB::of(bcast), out)
@@ -202,8 +201,8 @@ impl Builder<'_> {
         (kind, scalars): (SfpuOp, [f32; 2]),
         bcast: Broadcast,
         tiles: usize,
-        from: [u64; 2],
-        out: u64,
+        from: [u32; 2],
+        out: u32,
     ) -> Result<Step> {
         let code = laid::code_of(kind, scalars, bcast, scope).map_err(shape_error)?;
         let takes_b = match bcast {
@@ -214,7 +213,7 @@ impl Builder<'_> {
     }
 
     /// A head's `nt` scores into its own output slot.
-    fn reduce(&self, op: ReduceOp, clamp: Option<f32>, from: u64, out: u64) -> Result<Step> {
+    fn reduce(&self, op: ReduceOp, clamp: Option<f32>, from: u32, out: u32) -> Result<Step> {
         let nt = self.job.tiles[1];
         let planned = reduce::plan_layout(self.job.heads, nt).map_err(shape_error)?;
         let layout = reduce::Layout {
@@ -299,7 +298,7 @@ impl Builder<'_> {
     fn with_sinks(&self) -> Result<Vec<Step>> {
         let (at, nt) = (&self.at, self.job.tiles[1]);
         let col =
-            |kind, from: &[u64], out| self.each((kind, NO_SCALARS), Broadcast::None, 1, from, out);
+            |kind, from: &[u32], out| self.each((kind, NO_SCALARS), Broadcast::None, 1, from, out);
         let (sub_exp, div) = (
             (kind_sfpu::SUB_EXP, NO_SCALARS),
             (kind_sfpu::DIV, NO_SCALARS),
@@ -380,7 +379,7 @@ impl Builder<'_> {
         let (at, g, dvt) = (&self.at, self.job.heads, self.job.tiles[2]);
         let rows = self.rows();
         let column = rows.column_zero();
-        let col = |kind, from: &[u64], out| {
+        let col = |kind, from: &[u32], out| {
             let code = laid::code_of(kind, NO_SCALARS, Broadcast::None, column);
             self.elementwise(code.map_err(shape_error)?, g, from, TakesB::Each, out)
         };
@@ -420,7 +419,7 @@ impl Builder<'_> {
     /// `exp(a - b)` of a column a head, `a <= b`, its result then copied from column 0 into every column
     /// ([`crate::sfpu::Program::broadcast_col0`], raw bits): a whole tile its readers need not broadcast
     /// again, tile by tile ([`OnlineTrim`]).
-    fn whole_exp(&self, from: [u64; 2], out: u64) -> Result<Step> {
+    fn whole_exp(&self, from: [u32; 2], out: u32) -> Result<Step> {
         let scope = self.rows().column_zero().nonpositive_exponents();
         let (operands, code) =
             laid::code_of(kind_sfpu::SUB_EXP, NO_SCALARS, Broadcast::None, scope)
@@ -437,9 +436,9 @@ impl Builder<'_> {
         &self,
         scope: Scope,
         tiles: usize,
-        from: [u64; 2],
+        from: [u32; 2],
         takes_b: TakesB,
-        out: u64,
+        out: u32,
     ) -> Result<Step> {
         let code = laid::code_of(crate::kind::MUL, NO_SCALARS, Broadcast::None, scope)
             .map_err(shape_error)?;
@@ -449,7 +448,7 @@ impl Builder<'_> {
     /// The state before a chain's first block: `M = -f32::MAX`, `O = L = 0`.
     fn online_start(&self) -> Result<[Step; 3]> {
         let (at, g, dvt) = (&self.at, self.job.heads, self.job.tiles[2]);
-        let fill = |value: f32, tiles: usize, out: u64| {
+        let fill = |value: f32, tiles: usize, out: u32| {
             let fill = (kind_sfpu::FILL, [value, 0.0]);
             self.each(fill, Broadcast::None, tiles, &[at.max], out)
         };

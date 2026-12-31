@@ -408,7 +408,7 @@ fn reductions(line: &mut impl FnMut(String, Vec<u32>)) {
     let req = std::sync::Arc::new(reduce::products_lanes_requirements(kq, 8));
     let plan = req.plan(crate::l1::arena()).unwrap();
     let layout = reduce::ProductsLayout::placed(kq, &crate::l1::Placed::new(req, plan, 0));
-    let tiles: Vec<[u64; 2]> = (0..kq as u64)
+    let tiles: Vec<[u32; 2]> = (0..kq as u32)
         .map(|n| [layout.w_at[0] + n * 0x1100, layout.x_at[0] + n * 0x1100])
         .collect();
     let finish = reduce::finish(ReduceOp::Sum, Axis::Rows);

@@ -1,6 +1,7 @@
 //! Attention over blocks of positions, each block's partial results written out to be combined.
 
 use tt_isa::dm::record;
+use tt_isa::l1::SLOT_BYTES;
 
 use super::kernels::{kernels, JobOf};
 use super::plan::{fits_with, gathers_of_a_block, kv_format, kv_route, plan_slots, Slots};
@@ -99,7 +100,7 @@ fn rebased_ref(
     let ct = x.ct;
     let row_start = x.first - x.first % ct.max(1);
     let slot = match x.slot {
-        0 => tt_isa::dm::TILE_SLOT as u32,
+        0 => SLOT_BYTES,
         s => s,
     };
     let mut y = x;
@@ -443,7 +444,7 @@ impl Round<'_> {
         // The block the card chooses: the index tile read into the sink's slot (unused by the
         // partials) before the two gathers, each then a `GATHER_INDEXED` moving its `B` down
         // `v` blocks of `lb / 32` tile rows (the keys transposed by the unpacker).
-        let to = self.at.sink as u32;
+        let to = self.at.sink;
         let columns = ix.grid()[1] as u32;
         gather.push(
             record::ReadRun {
@@ -517,7 +518,7 @@ fn gather_row(
     [row, col]: [usize; 2],
     n: usize,
     r: usize,
-    to: u64,
+    to: u32,
 ) {
     for j in 0..n {
         let tile = t.tile(row / 32, col / 32 + j);

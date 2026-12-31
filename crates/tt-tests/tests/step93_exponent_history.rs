@@ -76,7 +76,7 @@ fn clear_resets_histogram_and_maximum() {
                     math: &[],
                     pack: &pack,
                 })
-                .stage(&[(layout.a_at, &input)]),
+                .stage(&[(layout.a_at.into(), &input)]),
             );
             let w = dev
                 .alloc_window(tt_device::tlb::WindowKind::TwoMib)

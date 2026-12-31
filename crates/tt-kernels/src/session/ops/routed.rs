@@ -213,7 +213,7 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         out_elem: tensor::Elem,
         dense: Option<tensor::RowsWrite>,
-    ) -> Result<(tensor::Work, usize, u64), TensorError> {
+    ) -> Result<(tensor::Work, usize, u32), TensorError> {
         let out = tensor::product_out(out_elem, "a grouped matmul's result")?;
         let route = SrcRoute::edges(of.a.format(), of.b.format()).ok_or_else(|| {
             TensorError::Shape(format!(

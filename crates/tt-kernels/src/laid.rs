@@ -64,10 +64,10 @@ pub(crate) struct Elementwise {
     pub(crate) code: Code,
     pub(crate) tiles: usize,
     /// Their first slots.
-    pub(crate) a: u64,
-    pub(crate) b: Option<u64>,
-    pub(crate) c: Option<u64>,
-    pub(crate) out: u64,
+    pub(crate) a: u32,
+    pub(crate) b: Option<u32>,
+    pub(crate) c: Option<u32>,
+    pub(crate) out: u32,
     pub(crate) takes_b: TakesB,
 }
 
@@ -114,7 +114,7 @@ pub(crate) fn binary(
     kind: SfpuOp,
     bcast: Broadcast,
     tiles: usize,
-    [a, b, out]: [u64; 3],
+    [a, b, out]: [u32; 3],
 ) -> Result<Step, Refused> {
     let (operands, code) = code_of(kind, [0.0; 2], bcast, Scope::TILE)?;
     let step = Elementwise {

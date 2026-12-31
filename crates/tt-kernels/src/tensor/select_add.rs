@@ -1,13 +1,15 @@
 //! Rows added into a tensor at the rows an index names.
 
 use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::l1::SLOT_BYTES;
 
 use super::eltwise::eltwise_rows;
 use super::error::{Result, TensorError};
 use super::programs::{placed_run, RowsOp, RunSlots};
 use super::work::{Job, Step};
 use super::{DramTensor, Elem};
-use crate::job::read_part;
+use crate::job::{read_part, slot};
+use crate::l1::DATA_BASE;
 
 /// `out`'s rows plus `values`' rows at the rows `indices` name, in index order, written over
 /// `out` in place: Burn's `select_add` along rows (an embedding's gradient), the indices resident
@@ -53,22 +55,20 @@ pub(crate) fn select_add_rows_jobs(
     let width = ct
         .div_ceil(units.max(1))
         .clamp(1, room.min(SELECT_ADD_TILES));
-    let base = tt_isa::l1::DATA.base;
-    let (idx_at, pos_at) = (base, base + TILE_SLOT);
-    let slots = width as u64 * TILE_SLOT;
-    let [a_at, b_at, o_at] = [0, 1, 2].map(|k| base + 2 * TILE_SLOT + k * slots);
-    if !tt_isa::l1::DATA.contains(base, 2 * TILE_SLOT + 3 * slots) {
+    let [idx_at, pos_at, a_at, b_at, o_at, end] =
+        [0, 1, 2, 2 + width, 2 + 2 * width, 2 + 3 * width].map(|n| slot(DATA_BASE, n));
+    if u64::from(end) > tt_isa::l1::DATA.end {
         return Err(TensorError::Shape(
             "a select-add's slots are outside the data arena".into(),
         ));
     }
-    crate::l1::note_planned_top(o_at + slots);
+    crate::l1::note_planned_top(end.into());
     let add = RowsOp {
         rows: eltwise_rows(crate::kind::ADD, 1),
         ..RowsOp::whole(crate::kind::ADD)
     };
     let (out_ref, values_ref) = (out.tensor_ref().encode(), values.tensor_ref().encode());
-    let read_tile = |tile, at: u64, port| read_part(tile, 0..TILE_SLOT, port, at);
+    let read_tile = |tile, at: u32, port| read_part(tile, 0..SLOT_BYTES, port, at);
     let mut jobs = Vec::new();
     for g in 0..ct.div_ceil(width) {
         let (j0, j1) = (g * width, ((g + 1) * width).min(ct));
@@ -79,18 +79,18 @@ pub(crate) fn select_add_rows_jobs(
         for j in 0..n {
             // Index `j` is row `q` of its tile: the records read it at `(0, 0)` of the slot that
             // row starts.
-            let q = (j % 32) as u64;
+            let q = (j % 32) as u32;
             let row = (q / 16 * 512 + q % 16 * 16) * 4;
             let mut gather = vec![
                 read_tile(indices.tile(j / 32, 0), idx_at, 0),
                 read_tile(positions.tile(j / 32, 0), pos_at, 1),
                 record::SelectRows {
-                    idx_at: (idx_at + row) as u32,
+                    idx_at: idx_at + row,
                     count: 1,
                     bound: out.rows as u32,
                     j0: j0 as u32,
                     cols: cols as u32,
-                    stage_at: a_at as u32,
+                    stage_at: a_at,
                     word: record::SelectRowsWord::default(),
                 }
                 .encode(),
@@ -98,24 +98,24 @@ pub(crate) fn select_add_rows_jobs(
             gather.extend(out_ref);
             gather.push(
                 record::SelectRows {
-                    idx_at: (pos_at + row) as u32,
+                    idx_at: pos_at + row,
                     count: 1,
                     bound: n as u32,
                     j0: j0 as u32,
                     cols: cols as u32,
-                    stage_at: b_at as u32,
+                    stage_at: b_at,
                     word: record::SelectRowsWord::default(),
                 }
                 .encode(),
             );
             gather.extend(values_ref);
             let mut scatter = vec![record::ScatterRows {
-                idx_at: (idx_at + row) as u32,
+                idx_at: idx_at + row,
                 count: 1,
                 bound: out.rows as u32,
                 j0: j0 as u32,
                 cols: cols as u32,
-                stage_at: o_at as u32,
+                stage_at: o_at,
                 word: record::ScatterRowsWord::default(),
             }
             .encode()];

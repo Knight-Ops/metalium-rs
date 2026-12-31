@@ -215,7 +215,7 @@ impl Rounds {
                 s.unpack
                     .extend(sync::take(fences.released, Before::EVERYTHING));
             }
-            configure(&mut s.unpack, input, format);
+            configure(&mut s.unpack, input.into(), format);
             if round < SEED_ROUNDS {
                 // Src contents survive programs. Establish every row of both
                 // physical banks with current-bank NOP zeros before seeding.
@@ -234,7 +234,7 @@ impl Rounds {
             unpack: s.unpack,
             math: s.math,
             init: plan.semaphore_init(),
-            input,
+            input: input.into(),
             banks,
         }
     }

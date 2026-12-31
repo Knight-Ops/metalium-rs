@@ -60,10 +60,10 @@ fn packed_domain_flags_match_each_physical_face() {
             ));
             roles[2].push(backend::wait_for_packer(Before::EVERYTHING));
             let stage = [
-                (layout.a_at, a.as_slice()),
-                (layout.b_at.unwrap(), b.as_slice()),
+                (layout.a_at.into(), a.as_slice()),
+                (layout.b_at.unwrap().into(), b.as_slice()),
             ];
-            let read_back = [(layout.b_at.unwrap() + 16, 4096)];
+            let read_back = [(u64::from(layout.b_at.unwrap() + 16), 4096)];
             let run = Kernel {
                 stage: &stage,
                 read_back: &read_back,

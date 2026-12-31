@@ -1,6 +1,7 @@
 //! Tensors to and from the host in BF16 and the block formats (BFP8, BFP4, BFP2), stored weights included.
 
 use tt_device::Transport;
+use tt_isa::l1::SLOT_DATA;
 
 use super::host_dma::HOST_DMA_STAGING;
 use super::host_io::PackTiles;
@@ -205,11 +206,11 @@ impl<T: Transport> Session<T> {
     ) -> Result<crate::bfp::BfpTensor, TensorError> {
         let span = crate::startup::span(crate::startup::Stage::Upload);
         let stored = tt_isa::format::TileFormat::new(format.l1_format());
-        let data = stored.data_bytes() as u64;
+        let data = stored.data_bytes() as u32;
         let grid = [rows.div_ceil(32), cols.div_ceil(32)];
         let tiles = grid[0] * grid[1];
         let slot = format.slot_bytes();
-        span.bytes(tiles as u64 * data);
+        span.bytes(tiles as u64 * u64::from(data));
         let placement = self
             .dram_state()?
             .alloc
@@ -233,23 +234,23 @@ impl<T: Transport> Session<T> {
         t: &crate::bfp::BfpTensor,
         pack: PackTiles<'_>,
         slot: usize,
-        data: u64,
+        data: u32,
     ) -> Result<(), TensorError> {
         let tiles = t.tile_count();
-        let values = tt_isa::format::TileFormat::new(t.format().l1_format()).data_offset();
+        let values = tt_isa::format::TileFormat::new(t.format().l1_format()).l1_data();
         if self.staging().is_some() && self.capture.is_none() {
             let per = HOST_DMA_STAGING / slot;
             for first in (0..tiles).step_by(per) {
                 let n = (tiles - first).min(per);
                 let base = self.fill_staging(n * slot, &mut |buf| {
                     let span = crate::startup::span(crate::startup::Stage::Tilize);
-                    span.bytes(n as u64 * data);
+                    span.bytes(n as u64 * u64::from(data));
                     pack(first..first + n, &mut buf[values as usize..], slot);
                 })?;
                 let units = self.spread_for(n);
                 let jobs = tensor::host_packed_upload_jobs(
                     &t.placement,
-                    slot as u64,
+                    slot as u32,
                     [values, data],
                     first..first + n,
                     base,
@@ -271,7 +272,7 @@ impl<T: Transport> Session<T> {
             let to = t.slot(tile);
             let range = to
                 .channel()
-                .range(to.offset() + values, data)
+                .range(to.offset() + u64::from(values), data.into())
                 .ok_or_else(|| TensorError::Shape("packed upload range overflow".into()))?;
             let from = tile * slot + values as usize;
             dev.dram_write(&d.w4, range, &images[from..from + data as usize])?;
@@ -447,8 +448,7 @@ impl<T: Transport> Session<T> {
                         let row = t / cols.div_ceil(32) * 32 + r;
                         let col = t % cols.div_ceil(32) * 32 + c;
                         if row < rows && col < cols {
-                            let offset =
-                                tt_isa::dm::TILE_DATA as usize + tt_isa::dm::face_index(r, c) * 2;
+                            let offset = SLOT_DATA as usize + tt_isa::dm::face_index(r, c) * 2;
                             image[offset..offset + 2]
                                 .copy_from_slice(&values[row * cols + col].to_le_bytes());
                         }
@@ -481,7 +481,7 @@ impl<T: Transport> Session<T> {
                     let row = t / ct * 32 + r;
                     let col = t % ct * 32 + c;
                     if row < tensor.rows && col < tensor.cols {
-                        let at = tt_isa::dm::TILE_DATA as usize + tt_isa::dm::face_index(r, c) * 2;
+                        let at = SLOT_DATA as usize + tt_isa::dm::face_index(r, c) * 2;
                         values[row * tensor.cols + col] =
                             u16::from_le_bytes([image[at], image[at + 1]]);
                     }

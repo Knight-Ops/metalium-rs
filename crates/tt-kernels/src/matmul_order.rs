@@ -662,7 +662,7 @@ pub fn interpret_roles(
 /// its prior first ([`PRIOR`], `priors[o]`'s tile), then its pairs.
 pub fn canonical_continuing(
     outputs: &[super::OutputTile],
-    priors: &[u64],
+    priors: &[u32],
     phases: u32,
     b_transposed: bool,
 ) -> Order {
@@ -762,9 +762,9 @@ mod tests {
     /// Output tiles over `pairs` pairs each: evenly spaced (the GPR-stepped loop), in runs (a
     /// packed `A`'s shape), or scattered (retargeted every pair).
     fn outputs(shape: &str, n: usize, pairs: usize) -> Vec<OutputTile> {
-        use tt_isa::dm::TILE_SLOT;
-        let a0 = 0x2_0000u64;
-        let b0 = 0x4_0000u64;
+        use crate::job::slot;
+        let a0 = 0x2_0000u32;
+        let b0 = 0x4_0000u32;
         (0..n)
             .map(|o| OutputTile {
                 pairs: (0..pairs)
@@ -773,14 +773,11 @@ mod tests {
                             "even" => q,
                             "runs" => q + q / 4,
                             _ => (q * 7 + o) % (pairs + 5),
-                        } as u64;
-                        (
-                            a0 + (o as u64 * 16 + q2) * TILE_SLOT,
-                            b0 + (o as u64 * 16 + q2) * TILE_SLOT,
-                        )
+                        };
+                        (slot(a0, o * 16 + q2), slot(b0, o * 16 + q2))
                     })
                     .collect(),
-                out: 0x6_0000 + o as u64 * TILE_SLOT,
+                out: slot(0x6_0000, o),
             })
             .collect()
     }

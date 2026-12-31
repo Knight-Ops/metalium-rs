@@ -41,7 +41,7 @@ pub fn sfpu_scan(alloc: &mut DramAlloc, a: &DramTensor, op: ScanOp) -> Result<Wo
     let first = scan_programs(op, true, &first_layout);
     let next = scan_programs(op, false, &next_layout);
     let out = DramTensor::alloc_elem(alloc, a.rows, a.cols, op.elem())?;
-    let read = |tensor: &DramTensor, tile: usize, at: u64| {
+    let read = |tensor: &DramTensor, tile: usize, at: u32| {
         read_run(&tensor.tensor_ref(), tile..tile + 1, 0, at).to_vec()
     };
     let mut jobs = Vec::new();

@@ -108,7 +108,7 @@ fn measure_sfpu_group(
         .min()
         .unwrap();
     let arena = if half {
-        crate::matmul::half()
+        u64::from(crate::matmul::half())
     } else {
         crate::l1::arena().len()
     };
@@ -196,7 +196,7 @@ fn measure_reduce_group(
     use crate::sfpu::reduce::{math_programs, plan_layout, roles_code};
     const GROUP: usize = 64;
     let arena = if half {
-        crate::matmul::half()
+        u64::from(crate::matmul::half())
     } else {
         crate::l1::arena().len()
     };
@@ -319,17 +319,17 @@ impl RowsOp {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RunSlots {
     pub tiles: usize,
-    pub a_at: u64,
-    pub b_at: Option<u64>,
+    pub a_at: u32,
+    pub b_at: Option<u32>,
     /// `B` is one slot for the whole run ([`Layout::b_once`](crate::sfpu::kernel::Layout::b_once)).
     pub b_once: bool,
-    pub c_at: Option<u64>,
-    pub out_at: u64,
+    pub c_at: Option<u32>,
+    pub out_at: u32,
 }
 
 impl RunSlots {
     /// `tiles` tiles from `a_at`, their results from `out_at`.
-    pub(crate) fn unary(tiles: usize, a_at: u64, out_at: u64) -> Self {
+    pub(crate) fn unary(tiles: usize, a_at: u32, out_at: u32) -> Self {
         RunSlots {
             tiles,
             a_at,
@@ -341,7 +341,7 @@ impl RunSlots {
     }
 
     /// Each tile with its own of `B`'s, from `b_at`.
-    pub(crate) fn by(self, b_at: u64) -> Self {
+    pub(crate) fn by(self, b_at: u32) -> Self {
         RunSlots {
             b_at: Some(b_at),
             b_once: false,
@@ -350,7 +350,7 @@ impl RunSlots {
     }
 
     /// Every tile with the one of `B` at `b_at`: a column.
-    pub(crate) fn by_column(self, b_at: u64) -> Self {
+    pub(crate) fn by_column(self, b_at: u32) -> Self {
         RunSlots {
             b_at: Some(b_at),
             b_once: true,
@@ -359,7 +359,7 @@ impl RunSlots {
     }
 
     /// And each tile with its own of `C`'s, from `c_at`.
-    pub(crate) fn and(self, c_at: u64) -> Self {
+    pub(crate) fn and(self, c_at: u32) -> Self {
         RunSlots {
             c_at: Some(c_at),
             ..self
@@ -428,7 +428,7 @@ pub(crate) fn placed_reduction(
     op: crate::sfpu::reduce::ReduceOp,
     per: usize,
     valid: u32,
-    [in_at, out_at]: [u64; 2],
+    [in_at, out_at]: [u32; 2],
 ) -> Result<Step> {
     use crate::sfpu::reduce::{math_programs, plan_layout, roles_code, Axis, Layout, ReduceOp};
     #[derive(PartialEq, Eq, Hash)]
@@ -436,7 +436,7 @@ pub(crate) fn placed_reduction(
         op: ReduceOp,
         per: usize,
         valid: u32,
-        at: [u64; 2],
+        at: [u32; 2],
     }
     static KEPT: KeptPrograms<Key, ReducePrograms> = KeptPrograms::new("placed reductions");
     let key = Key {

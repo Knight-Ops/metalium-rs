@@ -74,6 +74,7 @@ fn hardware_precision_modes_match_documented_bugs_and_actual_prng_state() {
                 pack.extend(pack_tile_from_dst(snapshot + 16, 0));
                 pack.push(backend::wait_for_packer(Before::EVERYTHING));
                 let sentinel = vec![0xa5u8; 4096];
+                let [out_at, first_at] = [layout.out_at, snapshot].map(|at| u64::from(at) + 16);
                 let out = harness::run(
                     dev,
                     &Run::roles(Roles {
@@ -82,11 +83,11 @@ fn hardware_precision_modes_match_documented_bugs_and_actual_prng_state() {
                         pack: &pack,
                     })
                     .stage(&[
-                        (layout.a_at, &input),
-                        (layout.out_at + 16, &sentinel),
-                        (snapshot + 16, &sentinel),
+                        (layout.a_at.into(), &input),
+                        (out_at, &sentinel),
+                        (first_at, &sentinel),
                     ])
-                    .read_back(&[(layout.out_at + 16, 4096), (snapshot + 16, 4096)]),
+                    .read_back(&[(out_at, 4096), (first_at, 4096)]),
                 );
                 let decode = |bytes: &[u8]| {
                     bytes
