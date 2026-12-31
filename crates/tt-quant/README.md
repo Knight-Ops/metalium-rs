@@ -178,6 +178,18 @@ score says whether an answer is right.
 
 Matrices only are quantized in these scores: activations and the cache stay F32 on the host. The card gate covers both.
 
+## Code
+
+| Files in `src/` | What they do |
+|---|---|
+| `cli.rs`, `tasks.rs`, `tasks/` | the command line, and a file a kind of task |
+| `models.rs`, `glimmer.rs`, `stages.rs` | the models it knows; a model as layers run one at a time |
+| `calibrate.rs`, `moments.rs`, `linalg.rs` | what each matrix's inputs look like, kept on disk; the second moment and its Cholesky factor |
+| `grid.rs`, `gptq.rs`, `equalize.rs`, `tune.rs`, `refine.rs` | the values a format holds, and the ways to round to them |
+| `bank.rs`, `checkpoint.rs`, `files.rs` | every matrix in every format; the finished checkpoint; how both are written |
+| `goal.rs`, `solve.rs`, `bench.rs` | the accuracy to keep, the smallest mix that keeps it, and what a mix costs |
+| `card.rs` | a layer's products on a card, for `refine` |
+
 ## Sources
 
 A checkpoint's matrices may be F32, F16, BF16 or FP8. An FP8 matrix's scales are dropped with its codes. Open work, and

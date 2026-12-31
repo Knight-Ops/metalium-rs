@@ -32,14 +32,17 @@ op](../../docs/guide/adding-an-op.md).
 | `dm` | `DataMover`: lists for the B (reader) and NC (writer) movers, checked before they are written; `check_pair` |
 | `program_cache` | the host's mirror of each tile's resident programs: exact-word keys, holds for traces, LRU |
 | `l1` | `Requirements`: a kernel declares buffers, lifetimes and semaphores, and `plan` places them; `check` verifies a plan independently |
+| `plan_context` | what a thread plans its layouts by: the arena, the ring and the settings of the open capture |
 | `config`, `memo`, `parallel` | the `TT_*` variables and when each is read; what is built once a process; work shared out over host threads |
-| `channel`, `code`, `loops`, `kind` | credits between tiles; a role program with its loops, and its fused form; element-wise op ids |
+| `channel`, `between_units`, `code`, `loops`, `kind` | credits between tiles; copies between units' L1s; a role program with its loops, and its fused form; element-wise op ids |
+| `emit`, `choice`, `free_list` | `tt_isa`'s encoders for the builders here; a setting that is one of a few values; free space in an address range |
 
 **Tensors and storage**
 
 | Module | Holds |
 |---|---|
 | `tensor` | `DramTensor` (rows and columns of 32x32 tiles interleaved over the GDDR channels), `DramAlloc`, jobs, block planning and measuring |
+| `lease`, `scratch` | who owns GDDR: the last handle dropped gives it back; the scratch that traces of one session share |
 | `bf16`, `fp16`, `bfp` | two-byte and block-float tensors, separate types so none enters an F32 transfer by accident |
 | `index`, `block_cache`, `route` | row selects and scatters by an index on the card; a KV cache laid by block; a mixture of experts' route table |
 | `adc_copy`, `local_movement` | bit-preserving copies by the unpacker's counters, and L1 to L1 by T0 (silicon only). Explicit APIs; Burn does not route to them |
@@ -49,10 +52,11 @@ op](../../docs/guide/adding-an-op.md).
 | Module | Holds |
 |---|---|
 | `tile_op` | the tile-generic op: a domain, tile maps, a body and a deal, lowered to jobs by passes (`distribute`, `lower`, `allocate`, `channels`, `dst`, `ahead`, `reuse`, `multicast`). Matmul, reductions and the SFPU ops are built on it |
+| `job`, `laid` | what the builders of ops with several kernels a job share: lists, moves of tiles and rows, jobs in rounds; kernels over tiles a job lays in L1 itself |
 | `matmul`, `matmul_order`, `datapath` | the Matrix Unit: `Fidelity`, `SrcRoute`, `Src` staging; accumulation order read off the instruction stream; unpacker and packer setup |
-| `sfpu` | SFPU programs and their host interpreter (`interp`): element-wise, reductions, scans, rounding, sort, top-k, chains |
+| `sfpu`, `sfpu_roles` | SFPU programs and their host interpreter (`interp`): element-wise, reductions, scans, rounding, sort, top-k, chains; the three roles of a kernel that holds tiles in `Dst` |
 | `attention`, `attention_bounded`, `chosen_attention`, `softmax` | attention as one op, for steps, chunks and chosen keys; long softmax rows |
-| `delta_rule`, `delta_blocks`, `causal_conv` | Gated DeltaNet's recurrence and convolution |
+| `delta_rule`, `delta_blocks`, `causal_conv`, `grouped_filter` | Gated DeltaNet's recurrence and convolution; a two-tap filter with coefficients a group of columns |
 | `moe_fused`, `hyper_fused`, `sandwich`, `wide_top_k` | fused stages of mixture-of-experts and residual blocks; wide top-k |
 | `fpu`, `matrix_eltwise`, `prng` | opt-in reduced-precision pooling and element-wise ops; seeded random numbers |
 
@@ -61,7 +65,7 @@ op](../../docs/guide/adding-an-op.md).
 | Module | Holds |
 |---|---|
 | `trace`, `barriers`, `graph`, `residency` | the captured streams; which barriers the data needs; the graph of a capture; what stays in L1 |
-| `cache`, `shortlist`, `plan_store`, `startup` | what is kept on disk between processes; where startup time goes |
+| `cache`, `shortlist`, `plan_store`, `trace_snapshot`, `codec`, `startup` | what is kept on disk between processes, whole traces included, and its bytes; where startup time goes |
 | `profile`, `profile_mode` | device timestamps, and the profile mode ([profiling](../../docs/learnings/profiling.md)) |
 
 **Several chips**
@@ -71,8 +75,24 @@ op](../../docs/guide/adding-an-op.md).
 | `link`, `mesh` | moves over Ethernet; two cards, or a ring of more, as one mesh |
 | `shard`, `mesh_trace` | `Fabric`: a matmul split along its columns over cabled chips, and its traces |
 
-`atomics` and `source_banks` are guarded runners for diagnostics. Most feature modules add their own `impl Session`
-block.
+`atomics` and `source_banks` are guarded runners for diagnostics, `hazard_corpus` holds the private builders to the hazard
+checker. Most feature modules add their own `impl Session` block.
+
+### Inside `session`
+
+`session.rs` has the struct and what it is made of; the parts are in `session/`:
+
+| Concern | Files |
+|---|---|
+| Opening, settings, resetting | `bringup`, `claim`, `settings`, `tuning`, `recovery`, `error` |
+| One tile and its queues | `unit`, `unit_queue`, `mover_bounds`, `programs`, `clears` |
+| From an op to the queues | `next_op`, `submit`, `segments`, `linking`, `enqueue`, `barrier_wait`, `deferred` |
+| The ops themselves | `ops/`, a file a family; `measure` times a product's blocks, `twins` keeps packed one-row operands |
+| GDDR and the host's memory | `memory`, `scratch_sharing`, `host_dma`, `host_io`, `packed_io` |
+| Capturing | `capture`, `paused`, `plan` (what stays in L1), `read_ahead`, `capture_end`, `program_bytes` |
+| Storing and replaying | `trace_store`, `stream_store`, `program_store`, `traces`, `replay`, `snapshot` |
+| Seeing what happened | `counters`, `dataflow`, `host_times`, `profiling`, `trace_report` |
+| For gates only | `probes`, `probe_loads` |
 
 ## Rules
 

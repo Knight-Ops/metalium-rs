@@ -44,6 +44,7 @@ Which instructions are supported, through which helper and gate, and which are l
 | `dm` | The data movers: list entries (`dm::op`, checked by `Entry::decode`), which mover may run which (`Mover::permits`), queues, errors |
 | `dm::words` | Every entry's words by name: a struct an entry, built with `encode`, read with `of`, changed with `edit` |
 | `dm::record` | Records that stand for a whole op's moves, each header a struct as `dm::words` has them. `expand` runs on the tile and, first, on the host |
+| `codes` | How a word of error codes that firmware leaves in L1 gets a type of its own, with names |
 | `dataflow` | The credits and streamed programs that overlap reader, roles and writer |
 | `compact` | Sliding a row's chosen datums together in L1 |
 

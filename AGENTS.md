@@ -20,8 +20,9 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
   `tt-quant` (offline quantization to BFP8, BFP4 and BFP2),
   `tt-ttsim`, `tt-ttsim-sys`, `xtask`. `tt-mnist` (training) ships.
 
-Crates live under `crates/`; each has a README. Classify a new host crate in `xtask/src/ship.rs` as `SHIPPABLE` or
-`DEV_ONLY`, and give it `[lints] workspace = true`. Versions two crates share are in `[workspace.dependencies]`.
+[crates/README.md](crates/README.md) says which crate and file to open for a task; each crate has a README. Classify a
+new host crate in `xtask/src/ship.rs` as `SHIPPABLE` or `DEV_ONLY`, and give it `[lints] workspace = true`. Versions
+two crates share are in `[workspace.dependencies]`.
 
 ## Read on demand
 
@@ -51,7 +52,8 @@ For Blackhole itself use `vendor/tt-isa-documentation/`, `vendor/cfg_defines.h` 
 
 ## Keep the documentation true
 
-- A change updates the documents it makes wrong, in the same PR: the guide, the crate or model README.
+- A change updates the documents it makes wrong, in the same PR: the guide, the crate or model README. A module that is
+  added, moved or removed changes its crate's module table; a crate changes `crates/README.md`.
 - **Guides and READMEs describe what is.** No dates, phase names or history. **Learnings** hold measured facts: hardware in
   `silicon-operating-notes.md`, simulator differences in `ttsim-divergence.md` (rows are cited by number: never
   renumber), current performance in `performance-scoreboard.md` (rows replaced in place), every measurement with its
