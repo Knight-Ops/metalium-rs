@@ -87,6 +87,7 @@ impl Op {
     /// device reads the word by Blackhole's.
     #[allow(non_snake_case)] // The operands keep the specification's names.
     pub(super) fn decode(site: Site, ins: Instruction) -> Result<Op, InterpError> {
+        site.no_template_load(ins)?;
         // The two drawings of `SFPSHFT2` are one word to a device: only `Mod1` says which is meant.
         if core::ptr::eq(ins.def(), &defs::SFPSHFT2b) {
             return Op::decode(site, Instruction::new(ins.word(), &defs::SFPSHFT2));

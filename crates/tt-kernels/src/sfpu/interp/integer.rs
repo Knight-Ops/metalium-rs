@@ -86,7 +86,6 @@ impl Vector {
                 if mod1 & 12 != 0 {
                     return Err(site.unmodelled("SFPMUL24 with indirect registers"));
                 }
-                site.no_template_load(vd)?;
                 if self.read(site, vc)?.iter().any(|&c| c != 0) {
                     return Err(site.unmodelled(
                         "SFPMUL24 with a non-zero VC (its shift-add is NonContractualBehavior)",

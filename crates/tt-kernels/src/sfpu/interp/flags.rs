@@ -63,7 +63,6 @@ impl Vector {
                         site.unmodelled(format!("{} mutating the flag stack", site.mnemonic))
                     );
                 }
-                site.no_template_load(vd)?;
                 let (c, d) = (self.read(site, vc)?, self.read(site, vd)?);
                 let holds: [bool; 32] =
                     std::array::from_fn(|l| sign_mag_is_smaller(c[l], d[l]) == greater);
@@ -130,7 +129,6 @@ impl Vector {
     }
 
     fn swap(&mut self, site: Site, vc: u32, vd: u32, mod1: u32) -> Result<(), InterpError> {
-        site.no_template_load(vd)?;
         // `VDGetsMin`, one bit a lane; `LaneConfig` is zero here, so
         // neither `EXCHANGE_SRCB_SRCC` nor `ENABLE_DEST_INDEX` applies.
         let gets_min: u32 = match mod1 {

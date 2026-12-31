@@ -85,11 +85,7 @@ impl Vector {
 
     fn store(&mut self, site: Site, access: DstAccess) -> Result<(), InterpError> {
         site.modelled_format(access.mod0)?;
-        let vd = access.vd;
-        if vd >= 12 {
-            return Err(site.unmodelled(format!("SFPSTORE from LReg[{vd}]")));
-        }
-        let v = self.read(site, vd)?;
+        let v = self.read(site, access.vd)?;
         for (l, &x) in v.iter().enumerate() {
             if self.lane_enabled(l) {
                 let (r, c) = self.dst_at(access.imm10, l);
