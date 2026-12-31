@@ -148,7 +148,7 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
   `1798702805`). Two concurrent silicon jobs on one card also fail with `LENGTH`/`DOMAIN`.
 - **Real model (real checkpoint, performance contract ADR 0008, `numactl
   --interleave=0,2,3` for host experts):**
-  - Staging all 28 layers (47.25 GiB in 56 segments of 864 MiB) takes 32.9 s on the final
+  - Staging all 28 layers (47.25 GiB in 56 segments of 864 MiB) takes 31.6 s on the final
     build and reads/packs the checkpoint's MXFP4 experts into column-major BFP4 host segments.
   - A pager bug was found and fixed on the way:
     `ExpertRing::assign` and `PackedRing::assign` checked all picks of a token against the
@@ -177,6 +177,12 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
     - The wide-residual connection scales (write and retention) are cached once at load and
       `WideResidual::write` no longer computes a read its callers discarded; capture fell from
       23.0 s to 18.6 s (`1798753305`) with identical tokens.
+    - **Bind the host expert store to the card's PCIe NUMA node, not interleaved.**
+      `silicon_bench_host_gather` at 32 units: 42.32 GB/s (`numactl --membind=2`, card 0's
+      node), 41.20 node 3, 38.93 node 1, 32.76 node 0, and 23.12 GB/s with
+      `numactl --interleave=0,2,3` (runs `1798755517`, `1798755520`, `1798755515`,
+      `1798755513`, `1798755487`). The model's 32-token decode followed: 5.52 s interleaved
+      (`1798753305`) vs 4.58 s on node 2 (`1798755543`), identical tokens.
     - Together these cut 32-token decode from 11.70 s to **4.95 s** and capture from 67.0 s to
       **18.6 s** on the final build. A profile after the changes (run `1798738303`, residency
       off) shows **17.51 GB moved per replay** (down from 55.81 GB): weights/inputs read
@@ -192,9 +198,9 @@ pages; see [performance-log.md](../learnings/performance-log.md)):
   rapidtt's 132–138 tok/s (7.2–7.6 ms/token) requires keeping a large share of expert bytes
   resident in GDDR and reading only misses from host. `GATHER_HOST`'s per-record base/bound
   allow that split later; the resident table and eviction policy are not decided here.
-- **Measured traced host decode is still ~20-21x slower than rapidtt.** The best measured
-  decode is 0.155 s/token (6.46 tok/s, one whole-step trace on all tiles, run `1798737986`,
-  32 decode tokens), against rapidtt's 7.2-7.6 ms/token (132-138 tok/s). The host read floor
+- **Measured traced host decode is still ~19-20x slower than rapidtt.** The best measured
+  decode is 0.143 s/token (6.99 tok/s, one whole-step trace on all tiles, host store on node 2,
+  run `1798755543`, 32 decode tokens), against rapidtt's 7.2-7.6 ms/token (132-138 tok/s). The host read floor
   for all 280 picks is 25.0 ms, so ~0.13 s/token is device-side per-op/segment latency and
   repeated small kernel launches, not host weight bandwidth. Eager is 2.05 s/token
   (run `1798738086`), ~275x slower than rapidtt.

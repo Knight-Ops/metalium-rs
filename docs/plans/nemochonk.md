@@ -72,14 +72,15 @@ per layer, so no ring size removes the misses: expert pages must either stream
 from host or sit packed on card. The host-gather path is wired into NemoChonk
 and produces the corrected greedy tokens `[1594, 2296]`, matching the fixed
 packed-ring baseline token for token. With host experts staged (47.25 GiB,
-32.9 s), eager decode on the whole card is 2.05 s/token (run `1798738086`),
-while the single-capture whole-step trace is **0.155 s/token (6.46 tok/s)** over
-32 decode tokens (run `1798737986`; one capture for 37 positions in 22.9 s,
-prefill 4 tokens 0.62 s). Rapidtt is 7.2-7.6 ms/token (132-138 tok/s), so the
-best traced result is still ~20-21x slower: the host read floor for 280 picks is
-only 25.0 ms; a profile of the trace shows 17.51 GB moved per replay (34.2 ms at
-full GDDR speed) and 3,237 ops, with the two host routed products still ~1.1-1.2
-ms each per MoE layer (the down product runs on 24 of 120 units).
+31.6 s) and bound to the card's PCIe NUMA node (`numactl --membind=2`), eager
+decode on the whole card is 2.18 s/token (run `1798735251`), while the
+single-capture whole-step trace is **0.143 s/token (6.99 tok/s)** over 32 decode
+tokens (run `1798755543`; one capture for 37 positions in 22.5 s, prefill 4
+tokens 0.57 s). Rapidtt is 7.2-7.6 ms/token (132-138 tok/s), so the best traced
+result is still ~19-20x slower: the host read floor for 280 picks is only
+25.0 ms; a profile of the trace shows 17.51 GB moved per replay (34.2 ms at full
+GDDR speed) and 3,237 ops, with the two host routed products still ~1.1-1.2 ms
+each per MoE layer (the down product runs on 24 of 120 units).
 
 ## Open work
 

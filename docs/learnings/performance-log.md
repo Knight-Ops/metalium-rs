@@ -17994,3 +17994,23 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
     quiet-host run remains `1798737986` (capture 22.9 s, prefill 0.62 s, decode 4.95 s =
     0.155 s/token, 6.46 tok/s), the later runs having overlapped host-wide builds and the
     peer NUMA benchmark.
+
+- **NemoChonk host expert store on the card's PCIe NUMA node** (2026-12-31, card 0 `0002:01:00.0`,
+  NUMA node 2, performance contract ADR 0008):
+  - `silicon_bench_host_gather` at 32 units, 512 MiB read-only host buffer, 768 BFP4 tiles per gather:
+    `--membind=2` 42.32 GB/s columns / 42.12 GB/s rows (run `1798755517`); node 3 41.20 / 40.88
+    (`1798755520`); node 1 38.93 / 38.65 (`1798755515`); node 0 32.76 / 39.41 (`1798755513`);
+    `--interleave=0,2,3` only 23.12 / 20.72 GB/s (`1798755487`). The HOST_READ path should stay on the
+    card's PCIe node instead of interleaving across nodes.
+  - Real model, host experts bound to node 2 (`numactl --membind=2`), whole-step traced,
+    `TT_TILES=all`, run `1798755543`: staging 47.25 GiB 31.6 s; capture 37 positions 22.5 s;
+    prefill 4 tokens 0.57 s; 32 decode tokens 4.58 s = **0.143 s/token (6.99 tok/s)**; greedy
+    prefix `[1594, 2296, 53648, ...]` unchanged. The same code interleaved over nodes 0,2,3 was
+    5.52 s (`1798753305`).
+  - Eager ring baseline (run `1798735251`): prefill 4 tokens 9.55 s; decode 2 tokens 4.36 s =
+    2.18 s/token; traced decode is 15.2x faster. Rapidtt is 132-138 tok/s (7.2-7.6 ms/token), so the
+    traced result is ~19-20x slower.
+  - Final silicon gates: `probe_nemochonk_ops` 7/7 (`1798754018`), `step57_host_dma` 3/3
+    (`1798754024`), `step481_host_gather` 2/2 (`1798754034`), `step482_host_routed_matmul` 2/2
+    (`1798754040`), `step483_burn_host_matmul` 1/1 (`1798754042`).
+
