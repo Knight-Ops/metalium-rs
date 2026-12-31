@@ -28,21 +28,11 @@ pub fn attention(
     let qs = query.shape().to_vec();
     let ks = key.shape().to_vec();
     let vs = value.shape().to_vec();
-    assert!(
-        qs.len() == 4 && ks.len() == 4 && vs.len() == 4,
-        "attention requires rank four"
+    check(
+        [&qs, &ks, &vs],
+        [query.device, key.device, value.device],
+        options.softcap,
     );
-    assert_eq!(qs[3], ks[3], "attention head dimensions differ");
-    assert_eq!(ks[2], vs[2], "attention key/value sequence lengths differ");
-    assert!(
-        !qs.contains(&0) && !ks.contains(&0) && !vs.contains(&0),
-        "attention requires nonempty inputs"
-    );
-    assert_eq!(query.device, key.device, "attention devices differ");
-    assert_eq!(query.device, value.device, "attention devices differ");
-    if let Some(cap) = options.softcap {
-        assert!(cap > 0.0, "softcap must be positive");
-    }
     let device = query.device;
     let scale = options.scale.unwrap_or_else(|| 1.0 / (qs[3] as f64).sqrt());
     // Each stage's jobs are charged to a part of `attention` of its own
@@ -101,25 +91,7 @@ pub fn attention(
             return cast_native(out, dtype);
         }
     }
-    let (mut scores, mask) = match (mask, options.softcap) {
-        (Some(mask), None) => {
-            let _part = part("attention/scale");
-            let scores =
-                float::float_scale_mask_fill(scores, scale.into(), mask, f32::NEG_INFINITY.into());
-            (scores, None)
-        }
-        (mask, softcap) => {
-            let _part = part("attention/scale");
-            let mut scores = float::float_mul_scalar(scores, scale.into());
-            if let Some(cap) = softcap {
-                scores = float::float_mul_scalar(
-                    float::float_tanh(float::float_div_scalar(scores, cap.into())),
-                    cap.into(),
-                );
-            }
-            (scores, mask)
-        }
-    };
+    let (mut scores, mask) = scaled(scores, scale, mask, options.softcap);
     let _part = part("attention/mask");
     for mask in [mask, causal].into_iter().flatten() {
         scores = float::float_mask_fill(scores, mask, f32::NEG_INFINITY.into());
@@ -130,29 +102,80 @@ pub fn attention(
         scores = float::float_add(scores, float_compute_input(bias));
     }
     drop(_part);
-    let probabilities = {
-        let _part = part("attention/softmax");
-        let max = float::reduce_clamp_min(
-            scores.clone(),
-            tt_kernels::sfpu::reduce::ReduceOp::Max,
-            3,
-            -f32::MAX,
-        );
-        let exp = float::float_sub_exp(scores, max);
-        let sum = float::reduce_clamp_min(
-            exp.clone(),
-            tt_kernels::sfpu::reduce::ReduceOp::Sum,
-            3,
-            f32::MIN_POSITIVE,
-        );
-        float::float_div(exp, sum)
-    };
+    let probabilities = softmax_composed(scores);
     let out = {
         let _part = part("attention/pv");
         wide_product(probabilities, value)
     };
     let _part = part("attention/narrow");
     cast_native(out, dtype)
+}
+
+/// Refuses what no attention is computed of: a query, a key and a value of these shapes on these devices.
+fn check([qs, ks, vs]: [&[usize]; 3], devices: [TtDevice; 3], softcap: Option<f64>) {
+    assert!(
+        qs.len() == 4 && ks.len() == 4 && vs.len() == 4,
+        "attention requires rank four"
+    );
+    assert_eq!(qs[3], ks[3], "attention head dimensions differ");
+    assert_eq!(ks[2], vs[2], "attention key/value sequence lengths differ");
+    assert!(
+        !qs.contains(&0) && !ks.contains(&0) && !vs.contains(&0),
+        "attention requires nonempty inputs"
+    );
+    assert_eq!(devices[0], devices[1], "attention devices differ");
+    assert_eq!(devices[0], devices[2], "attention devices differ");
+    if let Some(cap) = softcap {
+        assert!(cap > 0.0, "softcap must be positive");
+    }
+}
+
+/// `scores` by `scale`, and by the `softcap` where there is one. With none, `mask` is filled in the same pass;
+/// else it is given back, still to be applied.
+fn scaled(
+    scores: TtTensor,
+    scale: f64,
+    mask: Option<TtTensor>,
+    softcap: Option<f64>,
+) -> (TtTensor, Option<TtTensor>) {
+    match (mask, softcap) {
+        (Some(mask), None) => {
+            let _part = crate::report::part("attention/scale");
+            let scores =
+                float::float_scale_mask_fill(scores, scale.into(), mask, f32::NEG_INFINITY.into());
+            (scores, None)
+        }
+        (mask, softcap) => {
+            let _part = crate::report::part("attention/scale");
+            let mut scores = float::float_mul_scalar(scores, scale.into());
+            if let Some(cap) = softcap {
+                scores = float::float_mul_scalar(
+                    float::float_tanh(float::float_div_scalar(scores, cap.into())),
+                    cap.into(),
+                );
+            }
+            (scores, mask)
+        }
+    }
+}
+
+/// The softmax of `scores`' rows as ops of their own: the maximum, `SUB_EXP`, the sum, `DIV`.
+fn softmax_composed(scores: TtTensor) -> TtTensor {
+    let _part = crate::report::part("attention/softmax");
+    let max = float::reduce_clamp_min(
+        scores.clone(),
+        tt_kernels::sfpu::reduce::ReduceOp::Max,
+        3,
+        -f32::MAX,
+    );
+    let exp = float::float_sub_exp(scores, max);
+    let sum = float::reduce_clamp_min(
+        exp.clone(),
+        tt_kernels::sfpu::reduce::ReduceOp::Sum,
+        3,
+        f32::MIN_POSITIVE,
+    );
+    float::float_div(exp, sum)
 }
 
 /// `a @ b` for an F32 `a` and a `b` of F32 or BF16 (attention's keys or values over a BF16

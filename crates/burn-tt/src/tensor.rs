@@ -2,7 +2,7 @@
 //! device it belongs to.
 //!
 //! A tensor is a shared, immutable cell with two lazily filled copies. The host
-//! copy holds owned tensor bytes for input staging and explicit readback. The device copy is a buffer in the chip's GDDR (Phase 9), which the
+//! copy holds owned tensor bytes for input staging and explicit readback. The device copy is a buffer in the chip's GDDR, which the
 //! device ops read and write. An op on the device leaves its result there only;
 //! the first host op to need it downloads it once, and the first device op to
 //! need a host tensor uploads it once. Clones share both copies -- autodiff
