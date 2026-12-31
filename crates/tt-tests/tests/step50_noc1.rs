@@ -109,9 +109,9 @@ fn list(dram: &tt_isa::dram::Dram, kind: u32) -> Vec<[u32; 8]> {
             let i = out.len() as u32;
             out.push([
                 kind,
-                ch.index() as u32,
-                port as u32,
-                DRAM_AT as u32 + port as u32 * LEN as u32,
+                u32::from(ch.index()),
+                u32::from(port),
+                DRAM_AT as u32 + u32::from(port) * LEN as u32,
                 L1_AT + i * LEN as u32,
                 LEN as u32,
                 0,
@@ -135,14 +135,14 @@ fn writes_through_either_noc_land_through_every_channel_and_port() {
         let range = |e: &[u32; 8]| {
             dram.channel(e[1] as u8)
                 .unwrap()
-                .range(e[3] as u64, LEN as u64)
+                .range(u64::from(e[3]), LEN as u64)
                 .unwrap()
         };
         for (k, noc) in WRITE_NOCS.into_iter().enumerate() {
             nc.set_write_noc(d, &w, noc).unwrap();
             // L1 -> DRAM through `noc`, from fresh patterns.
             let data = pattern(writes.len() * LEN, k as u32 + 77);
-            d.l1_write(&w, t, L1_AT as u64, &data).unwrap();
+            d.l1_write(&w, t, u64::from(L1_AT), &data).unwrap();
             nc.run_list(d, &w, &writes).unwrap();
             for (i, e) in writes.iter().enumerate() {
                 let mut back = vec![0u8; LEN];
@@ -153,11 +153,11 @@ fn writes_through_either_noc_land_through_every_channel_and_port() {
                 );
             }
             // And back through NoC #0's reads, into a zeroed L1.
-            d.l1_write(&w, t, L1_AT as u64, &vec![0u8; reads.len() * LEN])
+            d.l1_write(&w, t, u64::from(L1_AT), &vec![0u8; reads.len() * LEN])
                 .unwrap();
             b.run_list(d, &w, &reads).unwrap();
             let mut back = vec![0u8; reads.len() * LEN];
-            d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+            d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
             assert!(back == data, "{noc:?}: what was written did not read back");
         }
         nc.set_write_noc(d, &w, Niu::Noc0).unwrap();
@@ -198,7 +198,7 @@ fn reads_and_writes_on_both_nocs_at_once() {
                 .unwrap();
                 reads.push([
                     op::READ,
-                    ch.index() as u32,
+                    u32::from(ch.index()),
                     (i % 3) as u32,
                     at(i, 0) as u32,
                     l1,
@@ -207,10 +207,11 @@ fn reads_and_writes_on_both_nocs_at_once() {
                     0,
                 ]);
             } else {
-                d.l1_write(&w, t, l1 as u64, &up[i * LEN..][..LEN]).unwrap();
+                d.l1_write(&w, t, u64::from(l1), &up[i * LEN..][..LEN])
+                    .unwrap();
                 writes.push([
                     op::WRITE,
-                    ch.index() as u32,
+                    u32::from(ch.index()),
                     (i % 3) as u32,
                     at(i, 64 << 20) as u32,
                     l1,
@@ -232,7 +233,7 @@ fn reads_and_writes_on_both_nocs_at_once() {
             }
             // The reads' slots zeroed, so each pass shows its own reads.
             for i in (0..N).step_by(2) {
-                d.l1_write(&w, t, L1_AT as u64 + (i * LEN) as u64, &vec![0u8; LEN])
+                d.l1_write(&w, t, u64::from(L1_AT) + (i * LEN) as u64, &vec![0u8; LEN])
                     .unwrap();
             }
             nc.set_write_noc(d, &w, noc).unwrap();
@@ -249,7 +250,7 @@ fn reads_and_writes_on_both_nocs_at_once() {
                 let ch = chans[i % chans.len()];
                 if i % 2 == 0 {
                     let mut back = vec![0u8; LEN];
-                    d.l1_read(&w, t, L1_AT as u64 + (i * LEN) as u64, &mut back)
+                    d.l1_read(&w, t, u64::from(L1_AT) + (i * LEN) as u64, &mut back)
                         .unwrap();
                     assert!(
                         back == src[i * LEN..][..LEN],
@@ -296,12 +297,12 @@ fn noc1s_cap_holds_on_its_own_counter() {
             DataMover::start_on(d, &w, t, &dram, Mover::NC, tt_firmware_images::DM_NC.1).unwrap();
         let ch = dram.channels().next().unwrap();
         let src = pattern((SLOTS * BIG) as usize, 5);
-        d.l1_write(&w, t, L1_AT as u64, &src).unwrap();
+        d.l1_write(&w, t, u64::from(L1_AT), &src).unwrap();
         let list: Vec<[u32; 8]> = (0..ENTRIES)
             .map(|i| {
                 let at = DRAM_AT as u32 + i * BIG;
                 let l1 = L1_AT + (i % SLOTS) * BIG;
-                [op::WRITE, ch.index() as u32, i % 3, at, l1, BIG, 0, 0]
+                [op::WRITE, u32::from(ch.index()), i % 3, at, l1, BIG, 0, 0]
             })
             .collect();
         let want: Vec<u8> = (0..ENTRIES)

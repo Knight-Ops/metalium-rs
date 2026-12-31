@@ -32,7 +32,7 @@ pub(crate) fn divide(
         p.if_(Cond::Less(t, inf), |p| {
             p.nmad(b, q, a, r);
             p.mad(r, y, q, q);
-        })
+        });
     });
 }
 
@@ -65,7 +65,7 @@ pub(super) fn code(op: BinaryOp, scalars: [f32; 2], scope: Scope) -> Option<Code
     let mut p = Program::over(scope);
     binary_constants(&mut p, op, scalars);
     p.for_each_row_group(64, |p, o| {
-        binary_body(p, op, A_ROW + o, B_ROW + o, OUT_ROW + o)
+        binary_body(p, op, A_ROW + o, B_ROW + o, OUT_ROW + o);
     });
     Some(p.finish_code())
 }
@@ -78,7 +78,7 @@ pub(super) fn code_with_row(op: BinaryOp, scalars: [f32; 2], scope: Scope) -> Op
     let mut p = Program::over(scope).unrolled();
     binary_constants(&mut p, op, scalars);
     p.for_each_row_group(64, |p, o| {
-        binary_body(p, op, A_ROW + o, bias_row(o / 4) + (o & 2), OUT_ROW + o)
+        binary_body(p, op, A_ROW + o, bias_row(o / 4) + (o & 2), OUT_ROW + o);
     });
     Some(p.finish_code())
 }
@@ -130,7 +130,7 @@ pub(super) fn binary_body(p: &mut Program, op: BinaryOp, a_at: u32, b_at: u32, o
             p.mul(R::L0, R::L1, R::L2);
             p.and(R::L0, R::L4, R::L3);
             p.if_(Cond::Gte0(R::L0), |p| {
-                p.if_(Cond::LessEq(R::L3, R::L5), |p| p.mov(R::L0, R::L2))
+                p.if_(Cond::LessEq(R::L3, R::L5), |p| p.mov(R::L0, R::L2));
             });
             p.if_(Cond::Eq0(R::L3), |p| p.mov(R::L0, R::L2));
         }
@@ -151,7 +151,7 @@ pub(super) fn binary_body(p: &mut Program, op: BinaryOp, a_at: u32, b_at: u32, o
             p.add(R::L0, R::L1, R::L2);
             p.mov(R::ZERO, R::L3);
             p.if_(Cond::Less(R::ZERO, R::L2), |p| {
-                p.if_(Cond::Less(R::L2, R::L5), |p| p.mov(R::L2, R::L3))
+                p.if_(Cond::Less(R::L2, R::L5), |p| p.mov(R::L2, R::L3));
             });
             out = R::L3;
         }
@@ -190,7 +190,7 @@ pub(crate) fn binary_constants(p: &mut Program, op: BinaryOp, scalars: [f32; 2])
         }
         Op::Compare(_) | Op::Prelu => compare_constants(p),
         Op::MaskFill | Op::IntMaskFill | Op::BoolMaskFill => {
-            p.loadi_bits(LReg::L3, scalars[0].to_bits())
+            p.loadi_bits(LReg::L3, scalars[0].to_bits());
         }
         // The scale as `MUL_SCALAR` loads its scalar.
         Op::ScaleMaskFill => {

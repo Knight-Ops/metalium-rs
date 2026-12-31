@@ -218,7 +218,7 @@ fn a_capture_is_held_to_its_note() {
         followed(&step, [3.0, 4.0], DIMS, &[1.0, 2.5]),
         "other values",
     );
-    let open = follow(DEVICE, step.clone(), vec![None, Some(0)], Some(NUMBERS)).unwrap();
+    let open = follow(DEVICE, step, vec![None, Some(0)], Some(NUMBERS)).unwrap();
     differs((Vec::new(), open.followed()), "0 ops of the 3 noted");
 }
 

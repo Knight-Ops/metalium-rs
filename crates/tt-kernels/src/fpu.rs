@@ -101,8 +101,8 @@ pub(crate) fn windows<T: tt_device::Transport>(
             }
             let counts: Vec<_> = (0..16)
                 .map(|i| divisors.get(group_index * 16 + i).copied().unwrap_or(1) as f32)
+                .map(f32::to_bits)
                 .collect();
-            let counts: Vec<_> = counts.into_iter().map(f32::to_bits).collect();
             let counts = s.metadata(&counts, [1, 16], Elem::F32)?;
             temps.push(counts.clone());
             let out = s.eltwise(
@@ -256,7 +256,7 @@ fn build(
     let slot = placement.slot(0);
     let mut gather = vec![words::Move {
         op: words::MoveOp::Read,
-        channel: slot.channel().index() as u32,
+        channel: u32::from(slot.channel().index()),
         port: 0,
         offset: slot.offset() as u32,
         l1: layout.a_at as u32,
@@ -378,7 +378,7 @@ pub(crate) fn transpose_block(
     let slot = input.placement.slot(0);
     let mut gather = vec![words::Move {
         op: words::MoveOp::Read,
-        channel: slot.channel().index() as u32,
+        channel: u32::from(slot.channel().index()),
         port: 0,
         offset: slot.offset() as u32,
         l1: layout.a_at as u32,

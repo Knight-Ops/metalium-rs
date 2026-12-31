@@ -68,20 +68,29 @@ impl Dealt {
         let results = Mutex::new(Vec::new());
         let stopped = Mutex::new(None);
         let next = AtomicUsize::new(0);
-        let is_stopped = || stopped.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let is_stopped = || {
+            stopped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        };
         let on = |card: u16, s: &Selected| {
             let held = card.to_string();
             let why = match run.test(card, s, &[("TT_LOCK_CARD", held)]) {
                 Ok(f) => {
                     let failed = f.verdict != Verdict::Pass;
-                    let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut results = results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     results.push(f);
                     (failed && !run.o.keep_going).then_some(Ok(()))
                 }
                 Err(e) => Some(Err(e)),
             };
             if let Some(why) = why {
-                let mut stopped = stopped.lock().unwrap_or_else(|e| e.into_inner());
+                let mut stopped = stopped
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 stopped.get_or_insert(why);
             }
         };
@@ -101,8 +110,13 @@ impl Dealt {
                 });
             }
         });
-        let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
-        match stopped.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        let mut results = results
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match stopped
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             Some(Err(e)) => return Err(e),
             Some(Ok(())) => {}
             None => results.extend(run.in_turn(&[0], &self.both)?),

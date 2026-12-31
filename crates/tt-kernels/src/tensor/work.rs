@@ -305,7 +305,7 @@ pub(crate) fn share_semaphore_init(job: &mut Job) {
     all.sort_by_key(|(s, _, _)| s.index());
     for step in job.iter_mut() {
         if let Step::Kernel { init, .. } = step {
-            *init = all.clone();
+            init.clone_from(&all);
         }
     }
 }

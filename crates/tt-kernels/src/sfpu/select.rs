@@ -69,7 +69,7 @@ fn canonical(p: &mut Program) {
     p.and(LReg::L0, LReg::L4, LReg::L5);
     p.loadi_bits(LReg::L4, 0x7f80_0000);
     p.if_(Cond::Less(LReg::L4, LReg::L5), |p| {
-        p.loadi_bits(LReg::L0, 0x7fc0_0000)
+        p.loadi_bits(LReg::L0, 0x7fc0_0000);
     });
     p.if_(Cond::Eq0(LReg::L5), |p| p.loadi_bits(LReg::L0, 0));
 }
@@ -131,7 +131,7 @@ fn accumulate_over(offsets: &[u32], base_at: u32, last: usize) -> Vec<Instructio
         // Past the row's end: the smallest key, which never wins.
         p.loadi(LReg::L7, last as f32);
         p.if_(Cond::Less(LReg::L7, LReg::L6), |p| {
-            p.loadi_bits(LReg::L0, NONE)
+            p.loadi_bits(LReg::L0, NONE);
         });
         p.load(LReg::L2, Format::Int32, OUT_ROW + o);
         p.load(LReg::L3, Format::Int32, C_ROW + o);

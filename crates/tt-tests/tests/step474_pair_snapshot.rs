@@ -145,7 +145,7 @@ fn replayed(dir: Option<&std::path::Path>, last: u64, moved: bool, alone: bool) 
 fn a_pair_s_build_put_back_replays_as_the_one_that_was_made() {
     let at = std::env::temp_dir().join(format!("tt-pair-builds-{}", std::process::id()));
     let dir = Some(at.as_path());
-    let kept = || std::fs::read_dir(at.join("snapshots")).map_or(0, |d| d.count());
+    let kept = || std::fs::read_dir(at.join("snapshots")).map_or(0, Iterator::count);
     let (want, _) = replayed(None, 2, false, false);
     assert!(want.iter().any(|w| w << 1 != 0), "states of zeros");
     assert_eq!(
@@ -218,7 +218,7 @@ fn staged(dir: &std::path::Path, apart: bool) -> (Vec<u32>, u32) {
         // The traces `which`, captured or put back, as one build on `devices`.
         let built = |which: &[usize], devices: &[TtDevice]| -> Vec<GroupTrace> {
             let point = Point::here(devices, &of_model, &format!("{which:?}"));
-            let names: Vec<String> = which.iter().map(|i| i.to_string()).collect();
+            let names: Vec<String> = which.iter().map(ToString::to_string).collect();
             let kept = point
                 .as_ref()
                 .and_then(|p| p.restore(std::slice::from_ref(&names)));

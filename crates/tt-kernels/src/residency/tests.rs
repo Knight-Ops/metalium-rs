@@ -220,7 +220,7 @@ fn the_planner_is_its_reference_plan_for_plan() {
     for seed in 0..120u64 {
         let (layers, body) = (2 + seed as usize % 5, 3 + seed as usize % 9);
         let g = random_graph(seed * 7919 + 3, layers, body);
-        let all: u64 = g.tensors.iter().map(|t| t.bytes_a_unit()).sum();
+        let all: u64 = g.tensors.iter().map(super::Tensor::bytes_a_unit).sum();
         for budget in [0, SLOT, 3 * SLOT, all / 7, all / 3, all / 2, all + SLOT] {
             for rows in [Rows::Gddr, Rows::Multicast, Rows::Held(2)] {
                 let capable = |_: &Op, u: &Use| u.plain;
@@ -261,7 +261,7 @@ fn graph(tiles: &[usize], ops: &[(&str, &[Access<'_>])]) -> Graph {
     for (k, (sig, accesses)) in ops.iter().enumerate() {
         let mut uses: BTreeMap<usize, Use> = BTreeMap::new();
         let mut order = Vec::new();
-        for &(t, unit, write, ts) in accesses.iter() {
+        for &(t, unit, write, ts) in *accesses {
             if !uses.contains_key(&t) {
                 order.push(t);
             }
@@ -506,7 +506,7 @@ fn the_repair_stays_within_the_budget_and_keeps_the_rules() {
             2 + seed as usize % 4,
             3 + seed as usize % 7,
         );
-        let all: u64 = g.tensors.iter().map(|t| t.bytes_a_unit()).sum();
+        let all: u64 = g.tensors.iter().map(super::Tensor::bytes_a_unit).sum();
         for budget in [SLOT, 3 * SLOT, all / 3, all / 2, 4 * all] {
             for rows in [Rows::Gddr, Rows::Multicast, Rows::Held(2)] {
                 let p = Plan::make_rows(&g, budget, rows, |_: &Op, u: &Use| u.plain);
@@ -540,7 +540,7 @@ fn the_put_back_only_adds_and_keeps_the_rules() {
             2 + seed as usize % 5,
             3 + seed as usize % 9,
         );
-        let all: u64 = g.tensors.iter().map(|t| t.bytes_a_unit()).sum();
+        let all: u64 = g.tensors.iter().map(super::Tensor::bytes_a_unit).sum();
         let spared = |p: &Plan| p.gddr_avoided(&g).iter().sum::<u64>();
         for budget in [0, SLOT, 3 * SLOT, all / 7, all / 3, all + SLOT] {
             for rows in [Rows::Gddr, Rows::Multicast, Rows::Held(2)] {
@@ -643,7 +643,7 @@ fn a_repair_past_the_budget_is_refused() {
     let mut offsets = vec![0, 0];
     let region = repair(&lives, &bytes, &kept, 4, NEAR_OPS, &mut offsets, u64::MAX);
     assert_eq!((offsets[0], offsets[1], region), (ONE, 0, ONE + SLOT));
-    let mut bad = tight.clone();
+    let mut bad = tight;
     for t in 0..2 {
         if let Place::Resident { offset, .. } = &mut bad.place[t] {
             *offset = offsets[t];
@@ -800,7 +800,7 @@ fn tensors_an_agent_moves_stay_in_gddr() {
     let unmarked = Plan::make(&g, tt_isa::l1::DATA.end, |_, _| true);
     assert!(matches!(unmarked.place[0], Place::Resident { .. }));
     assert!(unmarked.dropped.contains(&1));
-    let mut marked = g.clone();
+    let mut marked = g;
     marked.tensors[0].agent = true;
     marked.tensors[1].agent = true;
     let p = Plan::make(&marked, tt_isa::l1::DATA.end, |_, _| true);

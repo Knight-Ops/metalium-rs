@@ -104,7 +104,7 @@ pub fn accumulate(last: Option<usize>, runs: usize) -> Vec<Instruction> {
                 p.iadd_imm(LReg::L6, column_base(o), LReg::L6);
                 p.loadi_bits(LReg::L5, last as u32);
                 p.if_(Cond::Less(LReg::L5, LReg::L6), |p| {
-                    p.loadi_bits(LReg::L0, NONE)
+                    p.loadi_bits(LReg::L0, NONE);
                 });
             }
             p.iadd_imm(LReg::L7, i as i32, LReg::L6);
@@ -127,7 +127,7 @@ pub fn accumulate(last: Option<usize>, runs: usize) -> Vec<Instruction> {
             // What came out at its end was left out.
             p.load(LReg::L2, Format::Int32, C_ROW + list[1]);
             p.if_(Cond::Less(LReg::L2, LReg::L0), |p| {
-                p.store(LReg::L0, Format::Int32, C_ROW + list[1])
+                p.store(LReg::L0, Format::Int32, C_ROW + list[1]);
             });
         }
     }

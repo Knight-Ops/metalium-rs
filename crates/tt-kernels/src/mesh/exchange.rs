@@ -643,7 +643,7 @@ impl<T: Transport> Mesh<T> {
     pub fn null_exchange(&mut self) -> Result<()> {
         for (c, card) in self.cards.iter_mut().enumerate() {
             // Each card's op waits only for its own word.
-            let (x, y) = (card.words[0].x() as u32, card.words[0].y() as u32);
+            let (x, y) = (u32::from(card.words[0].x()), u32::from(card.words[0].y()));
             let arrived = tt_isa::dm::credit_word(ARRIVED);
             let entries = vec![
                 words::Credit {
@@ -684,7 +684,7 @@ impl<T: Transport> Mesh<T> {
 /// The jobs of a card's exchange op: `entries[p]` on its neighbour `p`'s unit; none where the card
 /// neither sends nor receives. A neighbour with nothing to do past the last with something has none.
 fn signal_jobs(what: &'static str, mut entries: Vec<Vec<[u32; 8]>>) -> Vec<Vec<Step>> {
-    while entries.last().is_some_and(|e| e.is_empty()) {
+    while entries.last().is_some_and(Vec::is_empty) {
         entries.pop();
     }
     let job = |entries: Vec<[u32; 8]>| match entries.is_empty() {
@@ -714,7 +714,7 @@ fn signal_op<T: Transport>(
 /// A card's entries for one exchange with a neighbour, whose words are at `words`: ring its sender
 /// by `k_out`, wait for `k_in` arrivals and take them back off the count.
 fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8]> {
-    let (x, y) = (words.x() as u32, words.y() as u32);
+    let (x, y) = (u32::from(words.x()), u32::from(words.y()));
     let (bell, arrived) = (
         tt_isa::dm::credit_word(BELL),
         tt_isa::dm::credit_word(ARRIVED),

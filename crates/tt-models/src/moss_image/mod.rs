@@ -143,7 +143,7 @@ impl Schedule {
         assert!(steps >= 1 && shift > 0.0);
         const TOTAL: usize = 1000;
         let grid = |count: usize, shift: f32| -> Vec<f32> {
-            let lower = shift as f64 / (TOTAL as f64 + shift as f64 - 1.0);
+            let lower = f64::from(shift) / (TOTAL as f64 + f64::from(shift) - 1.0);
             linspace(1.0, lower, count)
                 .into_iter()
                 .map(|v| shift * v / (1.0 + (shift - 1.0) * v))

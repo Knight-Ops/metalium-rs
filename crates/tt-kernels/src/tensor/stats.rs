@@ -11,7 +11,9 @@ pub(crate) fn timed<R>(what: &'static str, f: impl FnOnce() -> R) -> R {
     let t0 = Instant::now();
     let r = f();
     let d = t0.elapsed();
-    let mut t = TIMES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut t = TIMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let e = t.entry(what).or_default();
     e.0 += 1;
     e.1 += d;
@@ -20,7 +22,9 @@ pub(crate) fn timed<R>(what: &'static str, f: impl FnOnce() -> R) -> R {
 
 /// Every stage's calls and time since the last call, and reset.
 pub fn take() -> Vec<(&'static str, u64, Duration)> {
-    let mut t = TIMES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut t = TIMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::mem::take(&mut *t)
         .into_iter()
         .map(|(k, (n, d))| (k, n, d))

@@ -231,9 +231,7 @@ impl MatmulOps for FailingMatmul {
         _: burn_tt::MatmulArg,
         _: burn_tt::MatmulArg,
     ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-        if self.panics {
-            panic!("the engine blew up");
-        }
+        assert!(!self.panics, "the engine blew up");
         Err(TtError::Device("the tile hung".into()))
     }
 }
@@ -365,7 +363,7 @@ fn a_panicking_engine_is_reported_by_every_later_wait() {
     let _guard = attach_failing(device, true);
     let a = Tensor::<TtBackend, 2>::ones([2, 2], &device).to_device(&device);
     let c = a.clone().matmul(a.clone());
-    for read in [c.clone(), a.clone().mul_scalar(1.0)] {
+    for read in [c, a.mul_scalar(1.0)] {
         let text = read
             .try_into_data()
             .expect_err("the server panicked")
@@ -387,7 +385,9 @@ struct Registry(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 fn registry() -> Registry {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    let turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_default_engine();
     Registry(turn)
 }

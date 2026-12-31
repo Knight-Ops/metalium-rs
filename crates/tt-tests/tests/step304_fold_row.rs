@@ -63,7 +63,7 @@ fn check<B: burn::tensor::backend::Backend>(n: usize, cols: usize, fill: f32, d:
     let w = want(&v, cols, fill);
     assert_eq!(got, w, "[1, {n}] by {cols}, fill {fill}");
     // The negative control: the same row shifted by one is another layout.
-    let mut shifted = v.clone();
+    let mut shifted = v;
     shifted.rotate_left(1);
     assert_ne!(got, want(&shifted, cols, fill));
 }

@@ -162,7 +162,9 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
         drop(work.out);
         alloc.reclaim();
     }
-    let _held = super::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let _held = super::SWITCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let was = set_col_once(false);
     let work = SfpuEltwise {
         b: Some(&b),

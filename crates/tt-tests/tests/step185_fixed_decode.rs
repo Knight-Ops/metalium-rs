@@ -50,21 +50,21 @@ fn bits(v: &[f32]) -> Vec<u32> {
 fn float(t: Tensor<TtBackend, 4>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
 fn float2(t: Tensor<TtBackend, 2>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
 fn logits(out: &[OutputPayload]) -> Vec<f32> {
     match &out[0] {
         OutputPayload::F32(v) => v.clone(),
-        other => panic!("logits as {other:?}"),
+        other @ OutputPayload::Bits(_) => panic!("logits as {other:?}"),
     }
 }
 

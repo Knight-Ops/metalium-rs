@@ -46,7 +46,7 @@ impl Placed {
         let dram = d.dram_grid(&w).unwrap();
         let (mut data, mut channels) = (Vec::new(), Vec::new());
         for ch in dram.channels() {
-            let bytes = pattern(SPAN, 7 + 2 * ch.index() as u32);
+            let bytes = pattern(SPAN, 7 + 2 * u32::from(ch.index()));
             d.dram_write(&w4, ch.range(BASE, SPAN as u64).unwrap(), &bytes)
                 .unwrap();
             data.push(bytes);
@@ -194,7 +194,7 @@ pub fn indexed(card: &Placed, unit: usize) -> Work {
 /// Whether the tile `at` holds what its last record read.
 pub fn holds(d: &mut Dev<'_>, card: &Placed, at: NocCoord<Noc0>, work: &Work) -> bool {
     let mut l1 = vec![0u8; (IDX - L1) as usize];
-    d.l1_read(&card.w, at, L1 as u64, &mut l1).unwrap();
+    d.l1_read(&card.w, at, u64::from(L1), &mut l1).unwrap();
     work.landed.iter().all(|(to, bytes)| {
         let at = (to - L1) as usize;
         l1[at..at + bytes.len()] == bytes[..]
@@ -235,9 +235,9 @@ pub fn band(card: &Placed, unit: usize, k: u32, slot: u32, tiles: u32) -> Work {
         let to = L1 + b * k * slot;
         list.push([
             op::READ,
-            card.channels[c] as u32,
+            u32::from(card.channels[c]),
             g % 3,
-            (BASE + off as u64) as u32,
+            (BASE + u64::from(off)) as u32,
             to,
             k * slot,
             0,
@@ -274,7 +274,7 @@ pub fn scattered(card: &Placed, tile: NocCoord<Noc0>, unit: usize, len: u32, cou
                 tile,
                 card.channels[c],
                 (i % 3) as u8,
-                BASE + off as u64,
+                BASE + u64::from(off),
                 L1 + i * len,
                 len,
             )
@@ -300,11 +300,23 @@ pub fn as_a_select(card: &Placed, tile: NocCoord<Noc0>, unit: usize) -> Table {
         .iter()
         .map(|&[kind, ch, port, off, to, len, _, _]| {
             assert_eq!((kind, len), (op::READ, FACE_ROW));
-            let c = card.channels.iter().position(|&x| x as u32 == ch).unwrap();
-            let from = (off as u64 - BASE) as usize;
+            let c = card
+                .channels
+                .iter()
+                .position(|&x| u32::from(x) == ch)
+                .unwrap();
+            let from = (u64::from(off) - BASE) as usize;
             let at = (to - L1) as usize;
             window[at..at + len as usize].copy_from_slice(card.bytes(c, from, len));
-            request(&card.dram, tile, ch as u8, port as u8, off as u64, to, len)
+            request(
+                &card.dram,
+                tile,
+                ch as u8,
+                port as u8,
+                u64::from(off),
+                to,
+                len,
+            )
         })
         .collect();
     (requests, window)

@@ -516,7 +516,7 @@ fn payload_bits(out: &[OutputPayload]) -> Vec<Vec<u32>> {
     out.iter()
         .map(|o| match o {
             OutputPayload::F32(v) => v.iter().map(|x| x.to_bits()).collect(),
-            other => panic!("an output as {other:?}"),
+            other @ OutputPayload::Bits(_) => panic!("an output as {other:?}"),
         })
         .collect()
 }

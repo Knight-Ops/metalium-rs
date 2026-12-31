@@ -401,7 +401,7 @@ fn reduced_run_matches_the_golden(config: Config) {
                     burn_tt::tensor_traffic(),
                     burn_tt::device_traffic(d).expect("the engine reports its traffic"),
                     burn_tt::take_transfers(),
-                ))
+                ));
             })
         });
         let ((tt, _), ..) = training;
@@ -666,7 +666,7 @@ fn the_first_forward_pass_with_fusion_and_trace_is_within_the_derived_bound() {
         use burn::tensor::TensorPrimitive;
         let prim = |t: Tensor<burn_tt::Tt, 2>| match t.into_primitive() {
             TensorPrimitive::Float(p) => burn_tt::resolve_float_tensor(&p),
-            _ => unreachable!("a float tensor"),
+            TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
         };
         let model = Mlp::<burn_tt::Tt>::new(&init, &d);
         let (xt, _) = batch::<burn_tt::Tt>(&split, 0, n, &d);
@@ -726,11 +726,11 @@ fn compare_all_four_execution_modes_latency_and_traffic() {
 
         let prim_fused = |t: Tensor<burn_tt::Tt, 2>| match t.into_primitive() {
             TensorPrimitive::Float(p) => burn_tt::resolve_float_tensor(&p),
-            _ => unreachable!("a float tensor"),
+            TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
         };
         let prim_unfused = |t: Tensor<TtBackend, 2>| match t.into_primitive() {
             TensorPrimitive::Float(p) => p,
-            _ => unreachable!("a float tensor"),
+            TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
         };
 
         // 1. Unfused Eager

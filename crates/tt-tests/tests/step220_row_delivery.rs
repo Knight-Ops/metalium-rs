@@ -119,7 +119,11 @@ fn sources<T: tt_device::Transport>(
 /// Where the probe puts the producers' source slots: below the twin's, room for the most tiles
 /// a producer holds.
 fn src_for(layout: RowLayout, producers: usize) -> u64 {
-    let most = runs(producers).iter().map(|r| r.len()).max().unwrap() as u64;
+    let most = runs(producers)
+        .iter()
+        .map(std::iter::ExactSizeIterator::len)
+        .max()
+        .unwrap() as u64;
     (layout.dst - most * TILE_SLOT) & !63
 }
 

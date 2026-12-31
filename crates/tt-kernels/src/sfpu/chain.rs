@@ -362,7 +362,9 @@ impl ChainId {
     }
 
     fn interned(self) -> (Arc<Chain>, Facts) {
-        let r = registry().lock().unwrap_or_else(|p| p.into_inner());
+        let r = registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         r.chains[self.0 as usize].clone()
     }
 }
@@ -385,7 +387,9 @@ fn registry() -> &'static Mutex<Registry> {
 /// `chain` as an operation, the same one for the same chain; `None` once [`CAPACITY`] chains are interned
 /// (the caller runs the links as ops).
 pub fn intern(chain: Chain) -> Option<SfpuOp> {
-    let mut r = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let mut r = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&place) = r.places.get(&chain) {
         return Some(SfpuOp::Chain(ChainId(place)));
     }

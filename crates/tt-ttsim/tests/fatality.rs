@@ -20,8 +20,7 @@ use tt_ttsim_sys::Lib;
 /// `init` of its process, and no other thread calls the library.
 unsafe fn raw_simulator() -> Lib {
     let path = std::env::var_os(tt_ttsim::LIB_PATH_ENV)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(tt_ttsim::default_lib_path);
+        .map_or_else(tt_ttsim::default_lib_path, std::path::PathBuf::from);
     // SAFETY: the path is the pinned libttsim, or the build `TT_TTSIM_LIB` names in its place.
     let lib = unsafe { Lib::load(&path) }.expect("load libttsim");
     // SAFETY: the callbacks have the signatures the library declares, are functions of this
@@ -89,7 +88,7 @@ fn straddling_a_window_boundary_is_fatal() {
                 0x1_0000_0000 + (2 * 1024 * 1024 - 4),
                 buf.as_mut_ptr().cast(),
                 8,
-            )
+            );
         };
         std::hint::black_box(buf);
     });

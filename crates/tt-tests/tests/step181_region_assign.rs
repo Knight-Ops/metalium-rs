@@ -289,7 +289,7 @@ fn views_int_bool_and_half_precision() {
         let want: Vec<f32> = fa
             .clone()
             .swap_dims(0, 1)
-            .slice_assign([1..3, 0..2, 0..6], fb.clone().swap_dims(0, 1))
+            .slice_assign([1..3, 0..2, 0..6], fb.swap_dims(0, 1))
             .into_data()
             .to_vec()
             .unwrap();
@@ -298,7 +298,7 @@ fn views_int_bool_and_half_precision() {
         let got: Vec<f32> = ta
             .clone()
             .swap_dims(0, 1)
-            .slice_assign([1..3, 0..2, 0..6], tb.clone().swap_dims(0, 1))
+            .slice_assign([1..3, 0..2, 0..6], tb.swap_dims(0, 1))
             .into_data()
             .to_vec()
             .unwrap();

@@ -170,5 +170,5 @@ pub fn matmul_routed_pair<B: burn_backend::Backend>(
             Some(made.map(|(id, dims)| device_result(device, id, dims)))
         },
     );
-    made.map(|ys| ys.map(|y| y.float()))
+    made.map(|ys| ys.map(super::card_op::Operand::float))
 }

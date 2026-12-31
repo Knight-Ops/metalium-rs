@@ -63,7 +63,7 @@ fn a_settled_replay_records_what_its_walk_does() {
         let mut settled: [Option<Settled>; 2] = [None, None];
         let mut walked: [Option<u64>; 2] = [None, None];
         for step in 0..40 {
-            let k = (r(8) == 0) as usize;
+            let k = usize::from(r(8) == 0);
             if settled[k].as_ref().is_some_and(|s| c.is_settled(s)) {
                 let s = settled[k].as_mut().unwrap();
                 c.note_settled(s);
@@ -77,7 +77,7 @@ fn a_settled_replay_records_what_its_walk_does() {
                 kept += 1;
             } else {
                 let before = (walked[k] == Some(c.edits())).then(|| c.before());
-                again += before.is_some() as u32;
+                again += u32::from(before.is_some());
                 walk(&mut c, &traces[k]);
                 walked[k] = Some(c.edits());
                 settled[k] = before.and_then(|b| c.settle(&b));
@@ -200,10 +200,10 @@ fn a_fingerprint_is_the_contents_not_the_path() {
         ("held", |c| c.resident[0].held += 1),
         ("pinned", |c| c.resident[0].pinned = !c.resident[0].pinned),
         ("protected", |c| {
-            c.resident[0].protected = !c.resident[0].protected
+            c.resident[0].protected = !c.resident[0].protected;
         }),
         ("reserved", |c| {
-            c.resident[0].reserved = !c.resident[0].reserved
+            c.resident[0].reserved = !c.resident[0].reserved;
         }),
         ("order of last uses", |c| {
             let (x, y) = (c.resident[0].last_use, c.resident[1].last_use);

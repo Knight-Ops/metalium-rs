@@ -392,13 +392,14 @@ fn oracle(x: &[f32], gamma: &[f32], cols: usize, group: usize) -> Vec<Option<f64
     for (r, row) in x.chunks(cols).enumerate() {
         for g in 0..cols / group {
             let part = &row[g * group..(g + 1) * group];
-            let sum: f64 = part.iter().map(|&v| (v as f64) * (v as f64)).sum();
-            if !sum.is_finite() || sum > f32::MAX as f64 {
+            let sum: f64 = part.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            if !sum.is_finite() || sum > f64::from(f32::MAX) {
                 continue;
             }
-            let rms = (sum / group as f64 + EPS as f64).sqrt();
+            let rms = (sum / group as f64 + f64::from(EPS)).sqrt();
             for (c, &v) in part.iter().enumerate() {
-                y[r * cols + g * group + c] = Some(v as f64 / rms * gamma[g * group + c] as f64);
+                y[r * cols + g * group + c] =
+                    Some(f64::from(v) / rms * f64::from(gamma[g * group + c]));
             }
         }
     }
@@ -408,7 +409,10 @@ fn oracle(x: &[f32], gamma: &[f32], cols: usize, group: usize) -> Vec<Option<f64
 /// Whether `v` and every input of its group are finite and normal (or zero): where the derived
 /// bound holds as stated.
 fn ordinary(v: f64) -> bool {
-    v == 0.0 || (v.is_finite() && v.abs() >= f32::MIN_POSITIVE as f64 && v.abs() <= f32::MAX as f64)
+    v == 0.0
+        || (v.is_finite()
+            && v.abs() >= f64::from(f32::MIN_POSITIVE)
+            && v.abs() <= f64::from(f32::MAX))
 }
 
 #[test]
@@ -435,7 +439,7 @@ fn the_grouped_norm_is_within_its_derived_bound_of_the_host() {
                     let span = r * cols + gi * group..r * cols + (gi + 1) * group;
                     let inputs_ordinary = row[gi * group..(gi + 1) * group]
                         .iter()
-                        .all(|&v| ordinary(v as f64));
+                        .all(|&v| ordinary(f64::from(v)));
                     let has_nan = row[gi * group..(gi + 1) * group].iter().any(|v| v.is_nan());
                     for i in span {
                         let gamma_c = gv[i % cols];
@@ -466,9 +470,9 @@ fn the_grouped_norm_is_within_its_derived_bound_of_the_host() {
                                 if inputs_ordinary
                                     && ordinary(w)
                                     && gamma_c.is_finite()
-                                    && ordinary(gamma_c as f64) =>
+                                    && ordinary(f64::from(gamma_c)) =>
                             {
-                                let err = (got[i] as f64 - w).abs();
+                                let err = (f64::from(got[i]) - w).abs();
                                 assert!(
                                     err <= bound * w.abs(),
                                     "({r}, {}): {} for {w}: {err:e} over {:e}",
@@ -654,7 +658,7 @@ fn composed_burn<B: burn::tensor::backend::Backend>(
         .map(|g| {
             let part = x.clone().narrow(2, g * group, group);
             let mean_square = (part.clone() * part.clone()).mean_dim(2);
-            part * mean_square.add_scalar(EPS as f64).sqrt().recip()
+            part * mean_square.add_scalar(f64::from(EPS)).sqrt().recip()
         })
         .collect();
     Tensor::cat(parts, 2) * gamma.unsqueeze::<3>()
@@ -682,7 +686,7 @@ fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
             Tensor::<burn_flex::Flex, 3>::from_data(TensorData::new(xv.clone(), [n, t, cols]), &d);
         let g = Tensor::<burn_flex::Flex, 1>::from_data(TensorData::new(gv.clone(), [cols]), &d);
         assert!(
-            burn_tt::rms_norm_grouped(&x, &g, group, EPS as f64).is_none(),
+            burn_tt::rms_norm_grouped(&x, &g, group, f64::from(EPS)).is_none(),
             "burn-flex composes it"
         );
         composed_burn(x, g, group)
@@ -696,7 +700,7 @@ fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
         native(x.clone()).ensure_resident();
         native(g.clone()).ensure_resident();
         let before = burn_tt::rms_norm_grouped_count();
-        let y = burn_tt::rms_norm_grouped(&x, &g, group, EPS as f64).expect("Tt runs it");
+        let y = burn_tt::rms_norm_grouped(&x, &g, group, f64::from(EPS)).expect("Tt runs it");
         let got = y.into_data().to_vec::<f32>().unwrap();
         assert_eq!(
             burn_tt::rms_norm_grouped_count() - before,
@@ -708,14 +712,14 @@ fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
         let (dev, host) = (device_bound(group), host_composition_bound(group));
         let mut worst = 0f64;
         for (i, (a, b)) in got.iter().zip(&flex).enumerate() {
-            let limit = (dev + host) * (*b as f64).abs() / (1.0 - host);
-            let err = (*a as f64 - *b as f64).abs();
+            let limit = (dev + host) * f64::from(*b).abs() / (1.0 - host);
+            let err = (f64::from(*a) - f64::from(*b)).abs();
             assert!(
                 err <= limit,
                 "{i}: {a} against burn-flex's {b}: {err:e} over {limit:e}"
             );
             if *b != 0.0 {
-                worst = worst.max(err / (*b as f64).abs());
+                worst = worst.max(err / f64::from(*b).abs());
             }
         }
         println!(
@@ -743,7 +747,7 @@ fn on_tt_a_refused_grouped_norm_says_so() {
         let before = burn_tt::rms_norm_grouped_count();
         for _ in 0..2 {
             assert!(
-                burn_tt::rms_norm_grouped(&x, &g, group, EPS as f64).is_none(),
+                burn_tt::rms_norm_grouped(&x, &g, group, f64::from(EPS)).is_none(),
                 "the caller composes groups of {group}"
             );
         }
@@ -786,7 +790,7 @@ fn on_tt_columns_of_a_wider_product_are_normed_where_they_lie() {
         native(own.clone()).ensure_resident();
         native(g.clone()).ensure_resident();
         let norm = |x: Tensor<Tt, 3>| -> Vec<u32> {
-            let y = burn_tt::rms_norm_grouped(&x, &g, group, EPS as f64).expect("Tt runs it");
+            let y = burn_tt::rms_norm_grouped(&x, &g, group, f64::from(EPS)).expect("Tt runs it");
             let y = y.into_data().to_vec::<f32>().unwrap();
             y.into_iter().map(f32::to_bits).collect()
         };

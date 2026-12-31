@@ -71,7 +71,7 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
 fn src_for(layout: RowLayout, rows: usize, producers: usize) -> u64 {
     let most = tt_kernels::tensor::runs(rows, producers, usize::MAX)
         .iter()
-        .map(|r| r.len())
+        .map(std::iter::ExactSizeIterator::len)
         .max()
         .unwrap() as u64;
     (layout.dst - most * TILE_SLOT) & !63

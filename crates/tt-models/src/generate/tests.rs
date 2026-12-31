@@ -18,7 +18,7 @@ fn a_host_draw_follows_the_cut_distribution() {
         };
         let mut n = [0usize; 7];
         for i in 0..100_000 {
-            n[super::choose_on_host(&[&logits], &sampler, (i as f64 + 0.5) / 1e5)] += 1;
+            n[super::choose_on_host(&[&logits], &sampler, (f64::from(i) + 0.5) / 1e5)] += 1;
         }
         n.map(|n| n as f64 / 1e5)
     };
@@ -89,7 +89,7 @@ fn chosen_plainly(logits: &[f32], sampler: &super::Sampler, u: f64) -> usize {
         left -= w.1;
         left < 0.0
     });
-    drawn.or(kept.last()).map_or(best, |w| w.0)
+    drawn.or_else(|| kept.last()).map_or(best, |w| w.0)
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn a_sampled_choice_is_the_contract_s_on_burn_flex() {
         w: f64,
         dp: f64,
     ) -> (usize, f64) {
-        let y: Vec<f64> = x.iter().map(|&v| v as f64 / t as f64).collect();
+        let y: Vec<f64> = x.iter().map(|&v| f64::from(v) / f64::from(t)).collect();
         let mut kept: Vec<usize> = (0..y.len()).collect();
         if let Some(k) = k.filter(|&k| k < y.len()) {
             let mut s = y.clone();
@@ -346,7 +346,7 @@ fn a_sampled_choice_is_the_contract_s_on_burn_flex() {
             for &i in &order {
                 edge = y[i];
                 mass += (y[i] - top).exp() / z;
-                if mass >= p as f64 + dp {
+                if mass >= f64::from(p) + dp {
                     break;
                 }
             }
@@ -354,7 +354,7 @@ fn a_sampled_choice_is_the_contract_s_on_burn_flex() {
         }
         let mut best = (kept[0], f64::MIN, f64::MIN);
         for &i in &kept {
-            let v = y[i] + g[i] as f64;
+            let v = y[i] + f64::from(g[i]);
             if v > best.1 {
                 best = (i, v, best.1);
             } else if v > best.2 {
@@ -389,7 +389,7 @@ fn a_sampled_choice_is_the_contract_s_on_burn_flex() {
                     top_p: p,
                     seed: 0,
                 };
-                let res = CUT_RESOLUTION as f64 * 2.0;
+                let res = f64::from(CUT_RESOLUTION) * 2.0;
                 let (want, gap) = oracle(&x, k, p, t, &g, 0.0, 0.0);
                 if gap < 1e-4
                     || [(res, 0.0), (0.0, -1e-5), (0.0, 1e-5)]
@@ -429,7 +429,7 @@ fn gumbel_draws_in_parallel_are_the_stream_s() {
         let got = a.gumbel(n);
         let want: Vec<f32> = (0..n)
             .map(|_| {
-                let u = (b.next_bits() as f64 + 0.5) / (1u64 << 24) as f64;
+                let u = (f64::from(b.next_bits()) + 0.5) / (1u64 << 24) as f64;
                 (-(-u.ln()).ln()) as f32
             })
             .collect();

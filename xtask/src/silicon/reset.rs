@@ -73,7 +73,7 @@ pub fn card_reset(args: &cli::Args) -> Result<(), String> {
     ]
     .iter()
     .chain(&["--example", "link_seq", "--"])
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .chain(bdfs.iter().cloned())
     .collect();
     println!("card-reset: first {smi} {}", smi_args.join(" "));
@@ -155,6 +155,6 @@ pub(super) fn reset_command(lock: Option<&str>, pci: Option<&str>) -> Result<Vec
         ));
     }
     let mut out = vec!["-r".to_string()];
-    out.extend(functions.iter().map(|f| f.to_string()));
+    out.extend(functions.iter().map(std::string::ToString::to_string));
     Ok(out)
 }

@@ -21,7 +21,7 @@ fn bits(data: TensorData) -> Vec<u16> {
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) {
     match t.clone().into_primitive() {
         TensorPrimitive::Float(t) => assert!(t.computed_on_device()),
-        _ => panic!("unexpected quantized tensor"),
+        TensorPrimitive::QFloat(_) => panic!("unexpected quantized tensor"),
     }
 }
 
@@ -159,7 +159,7 @@ fn round(value: f32) -> f32 {
     // Independent f64 grid quantization rather than the SFPU's bit bias.
     let exponent = ((bits >> 23) & 255) as i32 - 127;
     let quantum = 2f64.powi(exponent.max(-126) - 7);
-    let rounded = (value.abs() as f64 / quantum).round_ties_even() * quantum;
+    let rounded = (f64::from(value.abs()) / quantum).round_ties_even() * quantum;
     let bits = if rounded < 2f64.powi(-126) {
         sign
     } else {
@@ -369,7 +369,6 @@ fn a_bf16_weight_stored_bfp8_meets_a_bf16_activation() {
         // Decoded, the BF16 tensor holds the values the F32 one stored BFP8 decodes to.
         let decoded = bits(stored.clone().with_storage(StorageFormat::F32).into_data());
         let via_f32: Vec<f32> = w
-            .clone()
             .cast(FloatDType::F32)
             .with_storage(StorageFormat::Bfp8)
             .with_storage(StorageFormat::F32)
@@ -788,7 +787,7 @@ fn ops_with_a_named_result_are_their_compositions_bit_for_bit() {
                 .cast(FloatDType::BF16);
             assert_eq!(named.dtype(), DType::BF16);
             assert_eq!(
-                bits(named.clone().into_data()),
+                bits(named.into_data()),
                 bits(composed.into_data()),
                 "rms_norm_as, {rows} rows"
             );

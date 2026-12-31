@@ -124,9 +124,7 @@ fn the_token_on_the_card_against_the_logits_downloaded() {
         let want = (0..v)
             .max_by(|&a, &b| values[a].partial_cmp(&values[b]).unwrap().then(b.cmp(&a)))
             .unwrap();
-        let got = token
-            .run(vec![burn_tt::InputPayload::F32(values.clone())])
-            .unwrap();
+        let got = token.run(vec![burn_tt::InputPayload::F32(values)]).unwrap();
         println!("MEASURE sampling: argmax {got:?}, host first maximum {want}");
     });
 }
@@ -188,9 +186,7 @@ fn a_wide_vocabulary_s_greedy_pick() {
         let want = (0..vocab)
             .max_by(|&a, &b| wide[a].partial_cmp(&wide[b]).unwrap().then(b.cmp(&a)))
             .unwrap();
-        let got = greedy
-            .run(vec![burn_tt::InputPayload::F32(wide.clone())])
-            .unwrap();
+        let got = greedy.run(vec![burn_tt::InputPayload::F32(wide)]).unwrap();
         println!("MEASURE greedy pick: {got:?}, host first maximum {want}");
     });
 }

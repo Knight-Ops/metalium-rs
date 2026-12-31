@@ -374,7 +374,7 @@ impl<B: Backend> Inkling<B> {
             Inkling::<B2>::skeleton(&self.config, device)
         };
         let mut out = values.fill(target, FilledIn::Default);
-        out.bank = self.bank.clone();
+        out.bank.clone_from(&self.bank);
         out
     }
 

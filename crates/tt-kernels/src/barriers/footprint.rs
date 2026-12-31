@@ -28,7 +28,7 @@ pub(super) fn range_accesses(
     coords: &[(u8, u8)],
     out: &mut Vec<Access>,
 ) {
-    range_accesses_indexed(uc, None, range, coords, out)
+    range_accesses_indexed(uc, None, range, coords, out);
 }
 
 /// [`range_accesses`], each `PAIR_CALL` found in `pairs` where given.
@@ -169,7 +169,7 @@ pub(super) fn footprint(
         .flatten()
         .filter(|a| !matches!(a, Access::Range { .. }))
         .count() as u64;
-    for (&u, accs) in per.iter_mut() {
+    for (&u, accs) in &mut per {
         route_multicasts(accs, coords[usize::from(u)]);
         coalesce(accs);
     }

@@ -283,7 +283,7 @@ fn draw(mut kept: Vec<(usize, f64)>, sampler: &Sampler, u: f64) -> Option<usize>
         left -= w.1;
         left < 0.0
     });
-    drawn.or(kept.last()).map(|w| w.0)
+    drawn.or_else(|| kept.last()).map(|w| w.0)
 }
 
 /// How far below the largest logit (after temperature) a token can still be drawn: a Gumbel draw
@@ -625,7 +625,7 @@ impl Draws {
             .with_min_len(4096)
             .map(|i| {
                 let bits = Self::mix(base.wrapping_add(Self::GOLDEN.wrapping_mul(i as u64 + 1)));
-                let u = (bits as f64 + 0.5) / (1u64 << 24) as f64;
+                let u = (f64::from(bits) + 0.5) / (1u64 << 24) as f64;
                 (-(-u.ln()).ln()) as f32
             })
             .collect()

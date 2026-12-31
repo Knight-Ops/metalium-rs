@@ -270,7 +270,7 @@ fn kind_shift(kind: WindowKind) -> u32 {
 
 /// `count` bits from `first` of a 96-bit little-endian field.
 fn bits(words: [u32; 3], first: u32, count: u32) -> u64 {
-    let wide = (words[0] as u128) | ((words[1] as u128) << 32) | ((words[2] as u128) << 64);
+    let wide = u128::from(words[0]) | (u128::from(words[1]) << 32) | (u128::from(words[2]) << 64);
     ((wide >> first) & ((1u128 << count) - 1)) as u64
 }
 
@@ -326,8 +326,8 @@ impl Transport for DummyTransport {
     fn config_read32(&mut self, offset: ConfigOffset) -> tt_device::Result<u32> {
         Ok(match offset {
             ConfigOffset::VendorDevice => {
-                ((tt_device::DEVICE_ID_BLACKHOLE as u32) << 16)
-                    | tt_device::VENDOR_ID_TENSTORRENT as u32
+                (u32::from(tt_device::DEVICE_ID_BLACKHOLE) << 16)
+                    | u32::from(tt_device::VENDOR_ID_TENSTORRENT)
             }
             _ => 0,
         })
@@ -364,7 +364,7 @@ impl HostMemory for VecHostMemory {
         self.bytes.len()
     }
     unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8])) {
-        f(&mut self.bytes[range])
+        f(&mut self.bytes[range]);
     }
 }
 

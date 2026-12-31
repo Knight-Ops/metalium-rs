@@ -157,7 +157,7 @@ fn from_fp32(fp32: u32, to: L1Format) -> Result<u32, LayoutError> {
         // Rounding rather than truncating: the packer offers both and neither is the
         // default, but round-to-nearest loses less and is what a host-side
         // conversion is normally expected to do. `tt_isa::tile` exposes the other.
-        L1Format::Bf16 => Ok(tile::fp32_to_bf16_round(fp32) as u32),
+        L1Format::Bf16 => Ok(u32::from(tile::fp32_to_bf16_round(fp32))),
         L1Format::Fp16 => {
             tile::fp32_to_fp16(fp32)
                 .map(u32::from)

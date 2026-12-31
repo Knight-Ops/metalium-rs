@@ -6,9 +6,10 @@ use super::super::*;
 /// Ulps between `got` and the exact value `want` (an f64), in units of
 /// `got`'s binade.
 fn ulps(got: f32, want: f64) -> f64 {
-    let ulp = f32::from_bits((got.abs().to_bits() & 0x7f80_0000).max(0x0080_0000)) as f64
-        * f64::powi(2.0, -23);
-    (got as f64 - want).abs() / ulp
+    let ulp = f64::from(f32::from_bits(
+        (got.abs().to_bits() & 0x7f80_0000).max(0x0080_0000),
+    )) * f64::powi(2.0, -23);
+    (f64::from(got) - want).abs() / ulp
 }
 
 /// Every input's result within `bound` of the exact value, relative (the
@@ -21,25 +22,25 @@ fn sweep(kind: SfpuOp, xs: impl Iterator<Item = f32>, exact: fn(f64) -> f64, bou
         a.resize(1024, 1.0);
         let got = reference(kind, 0.0, &a, None, 32, 32);
         for (x, g) in chunk.iter().zip(&got) {
-            let w = exact(*x as f64);
+            let w = exact(f64::from(*x));
             if w.is_nan() {
                 assert!(g.is_nan(), "kind {kind:#x}({x}): {g}");
             } else if w.is_infinite()
-                || w.abs() < f32::MIN_POSITIVE as f64
-                || w.abs() > f32::MAX as f64
+                || w.abs() < f64::from(f32::MIN_POSITIVE)
+                || w.abs() > f64::from(f32::MAX)
             {
-                let want = if w.abs() < f32::MIN_POSITIVE as f64 {
+                let want = if w.abs() < f64::from(f32::MIN_POSITIVE) {
                     0.0
                 } else {
                     w.signum() * f64::INFINITY
                 };
-                assert_eq!(*g as f64, want, "kind {kind:#x}({x:e})");
+                assert_eq!(f64::from(*g), want, "kind {kind:#x}({x:e})");
             } else {
                 let u = ulps(*g, w);
                 if u > worst.0 {
                     worst = (u, *x);
                 }
-                let rel = (*g as f64 - w).abs() / w.abs();
+                let rel = (f64::from(*g) - w).abs() / w.abs();
                 assert!(
                     rel <= bound,
                     "kind {kind:#x}({x:e}) = {g:e}, exact {w:e}: {rel:e} ({u:.2} ulps)"
@@ -110,7 +111,7 @@ fn log_is_within_its_derived_bound() {
         -f32::NAN,
     ];
     let ln = |x: f64| {
-        if x == 0.0 || x.abs() < f32::MIN_POSITIVE as f64 {
+        if x == 0.0 || x.abs() < f64::from(f32::MIN_POSITIVE) {
             f64::NEG_INFINITY
         } else {
             x.ln()
@@ -139,7 +140,7 @@ fn binades(n: u32) -> impl Iterator<Item = f32> {
 #[test]
 fn recip_is_within_one_ulp_in_every_binade() {
     let r = |x: f64| {
-        if (1.0 / x).abs() < f32::MIN_POSITIVE as f64 {
+        if (1.0 / x).abs() < f64::from(f32::MIN_POSITIVE) {
             0.0
         } else {
             1.0 / x
@@ -168,11 +169,11 @@ fn division_is_within_one_ulp_down_to_the_smallest_quotients() {
             .collect();
         let got = reference(kind_sfpu::DIV, 0.0, &a, Some(&b), 32, 32);
         for i in 0..1024 {
-            let q = a[i] as f64 / b[i] as f64;
-            if q.abs() < f32::MIN_POSITIVE as f64 || q.abs() > f32::MAX as f64 {
+            let q = f64::from(a[i]) / f64::from(b[i]);
+            if q.abs() < f64::from(f32::MIN_POSITIVE) || q.abs() > f64::from(f32::MAX) {
                 continue;
             }
-            let rel = (got[i] as f64 - q).abs() / q.abs();
+            let rel = (f64::from(got[i]) - q).abs() / q.abs();
             worst = worst.max(rel);
             assert!(
                 rel <= 1.5 / 8_388_608.0,
@@ -288,13 +289,13 @@ fn pow_has_powf_s_special_values_and_is_within_its_bound() {
                 // The exact power is infinite or flushes: the device's
                 // must be too, with its sign -- except within the bound of
                 // the range's ends, where either side may round over.
-                let exact = (ftz(xi) as f64).powf(yi as f64);
+                let exact = f64::from(ftz(xi)).powf(f64::from(yi));
                 let edge = exact.is_finite()
                     && exact != 0.0
-                    && ((exact.abs() / f32::MAX as f64 - 1.0).abs() < 2.0 * pow_bound(xi, yi)
-                        || (exact.abs() / f32::MIN_POSITIVE as f64 - 1.0).abs()
+                    && ((exact.abs() / f64::from(f32::MAX) - 1.0).abs() < 2.0 * pow_bound(xi, yi)
+                        || (exact.abs() / f64::from(f32::MIN_POSITIVE) - 1.0).abs()
                             < 2.0 * pow_bound(xi, yi)
-                        || exact.abs() < f32::MIN_POSITIVE as f64);
+                        || exact.abs() < f64::from(f32::MIN_POSITIVE));
                 if !edge {
                     let want = if host.is_infinite() {
                         host
@@ -304,13 +305,14 @@ fn pow_has_powf_s_special_values_and_is_within_its_bound() {
                     assert_eq!(g.to_bits(), want.to_bits(), "{what}");
                 }
             } else {
-                let exact = (ftz(xi) as f64).powf(yi as f64);
-                let rel = (g as f64 - exact).abs() / exact.abs();
+                let exact = f64::from(ftz(xi)).powf(f64::from(yi));
+                let rel = (f64::from(g) - exact).abs() / exact.abs();
                 // Within the bound of the range's ends either side may
                 // round over: `e^z` saturates at the threshold `exp`
                 // draws.
                 let b2 = 1.0 + 2.0 * pow_bound(xi, yi);
-                if exact.abs() * b2 > f32::MAX as f64 || exact.abs() < f32::MIN_POSITIVE as f64 * b2
+                if exact.abs() * b2 > f64::from(f32::MAX)
+                    || exact.abs() < f64::from(f32::MIN_POSITIVE) * b2
                 {
                     continue;
                 }
@@ -405,7 +407,7 @@ fn sigmoid_is_within_its_derived_bound() {
             x.exp() / (1.0 + x.exp())
         };
         // A value the device's exponential flushes.
-        if (-x).exp() > f32::MAX as f64 * 1.000001 || x < -87.33 {
+        if (-x).exp() > f64::from(f32::MAX) * 1.000001 || x < -87.33 {
             0.0
         } else {
             v
@@ -622,14 +624,14 @@ fn reduction_window(e: i64) -> u128 {
             0
         } else {
             let i = (k - 1) as usize;
-            ((TWO_OVER_PI[i / 24] >> (23 - i % 24)) & 1) as u128
+            u128::from((TWO_OVER_PI[i / 24] >> (23 - i % 24)) & 1)
         }
     };
     (0..100).fold(0u128, |w, i| (w << 1) | bit(e - 151 + i))
 }
 
 fn reduction_distance(w: u128, bits: u32) -> f64 {
-    let m = (bits & 0x7f_ffff | 0x80_0000) as u128;
+    let m = u128::from(bits & 0x7f_ffff | 0x80_0000);
     let one = 1u128 << 98;
     let fr = (m * w) & (one - 1);
     (fr.min(one - fr)) as f64 / one as f64
@@ -645,7 +647,7 @@ fn no_float_reduces_closer_than_the_hardest() {
     let start = std::f32::consts::FRAC_PI_4.to_bits();
     let mut worst = (f64::MAX, 0u32);
     for e in 126..255u32 {
-        let w = reduction_window(e as i64);
+        let w = reduction_window(i64::from(e));
         let named = HARDEST_REDUCTIONS.into_iter().filter(|b| b >> 23 == e);
         for bits in ((e << 23)..((e + 1) << 23)).step_by(step).chain(named) {
             if bits < start {
@@ -661,7 +663,7 @@ fn no_float_reduces_closer_than_the_hardest() {
     assert!(worst.0 > f64::powf(2.0, -29.87), "{worst:?}");
     let gs: Vec<f64> = HARDEST_REDUCTIONS
         .iter()
-        .map(|b| reduction_distance(reduction_window((b >> 23) as i64), *b))
+        .map(|b| reduction_distance(reduction_window(i64::from(b >> 23)), *b))
         .collect();
     assert!(gs.windows(2).all(|w| w[0] <= w[1]), "{gs:?}");
 }
@@ -855,15 +857,15 @@ fn atan2_has_ieee_s_special_values_and_is_within_its_bound() {
                 assert!(g.is_nan(), "{what}");
                 continue;
             }
-            let w = libm::atan2(fy as f64, fx as f64);
-            if w == 0.0 || w.abs() < f32::MIN_POSITIVE as f64 {
+            let w = libm::atan2(f64::from(fy), f64::from(fx));
+            if w == 0.0 || w.abs() < f64::from(f32::MIN_POSITIVE) {
                 // The zeros' signs, and a quotient below the normals
                 // flushed to one.
                 assert_eq!(g.to_bits() & 0x7fff_ffff, 0, "{what}");
                 assert_eq!(g.is_sign_negative(), want.is_sign_negative(), "{what}");
                 continue;
             }
-            let rel = (g as f64 - w).abs() / w.abs();
+            let rel = (f64::from(g) - w).abs() / w.abs();
             worst = worst.max(rel);
             assert!(rel <= ATAN2_BOUND, "{what}: {:.2}u", rel / u);
         }
@@ -916,11 +918,11 @@ fn every_fit_and_its_evaluation_are_within_their_parts() {
             let t = (a - mid) / half;
             let (mut b1, mut b2) = (0.0f64, 0.0f64);
             for k in (1..=piece.deg).rev() {
-                let b0 = c[k] as f64 + 2.0 * t * b1 - b2;
+                let b0 = f64::from(c[k]) + 2.0 * t * b1 - b2;
                 b2 = b1;
                 b1 = b0;
             }
-            c[0] as f64 + t * b1 - b2
+            f64::from(c[0]) + t * b1 - b2
         };
         // `[0, 1)` holds 2^30 floats: every 64th of them.
         let stride = match (piece.fit, cfg!(debug_assertions)) {
@@ -933,10 +935,10 @@ fn every_fit_and_its_evaluation_are_within_their_parts() {
         let (mut fit, mut eval) = (0.0f64, 0.0f64);
         for b in (lo..hi).step_by(stride) {
             let a = f32::from_bits(b);
-            let s = exact_sum(a as f64);
-            let f = piece.fit.eval(a as f64);
+            let s = exact_sum(f64::from(a));
+            let f = piece.fit.eval(f64::from(a));
             fit = fit.max((s - f).abs() / f);
-            eval = eval.max((piece_clenshaw_f32(piece, a) as f64 - s).abs() / s);
+            eval = eval.max((f64::from(piece_clenshaw_f32(piece, a)) - s).abs() / s);
         }
         let u = 1.0 / 16_777_216.0;
         println!(
@@ -1028,15 +1030,15 @@ fn gelu_is_within_its_derived_bound() {
         a.resize(1024, 1.0);
         let got = gelu_reference(&a, None, 32, 32);
         for (x, g) in chunk.iter().zip(&got) {
-            let w = exact(*x as f64);
+            let w = exact(f64::from(*x));
             if x.is_nan() || *x == f32::NEG_INFINITY {
                 assert!(g.is_nan(), "gelu({x}) = {g}");
             } else if w.is_infinite() {
-                assert_eq!(*g as f64, w, "gelu({x})");
-            } else if w.abs() < f32::MIN_POSITIVE as f64 {
+                assert_eq!(f64::from(*g), w, "gelu({x})");
+            } else if w.abs() < f64::from(f32::MIN_POSITIVE) {
                 assert_eq!(*g, 0.0, "gelu({x:e}) = {g:e}: a denormal flushes");
             } else {
-                let rel = (*g as f64 - w).abs() / w.abs();
+                let rel = (f64::from(*g) - w).abs() / w.abs();
                 worst = worst.max(rel);
                 assert!(
                     rel <= GELU_BOUND,
@@ -1064,10 +1066,10 @@ fn gelu_backward_is_within_its_derived_bound() {
         let g: Vec<f32> = (0..1024).map(|i| [1.0f32, -2.5, 0.125][i % 3]).collect();
         let got = gelu_reference(&a, Some(&g), 32, 32);
         for i in 0..chunk.len() {
-            let w = g[i] as f64 * exact(a[i] as f64);
-            let err = (got[i] as f64 - w).abs();
+            let w = f64::from(g[i]) * exact(f64::from(a[i]));
+            let err = (f64::from(got[i]) - w).abs();
             let bound = gelu_backward_bound(a[i], g[i]);
-            if w.abs() < f32::MIN_POSITIVE as f64 {
+            if w.abs() < f64::from(f32::MIN_POSITIVE) {
                 continue;
             }
             worst = worst.max(err / bound);
@@ -1101,7 +1103,7 @@ fn sqrt_is_within_one_ulp() {
     ];
     // Flushed: a positive denormal's root is `+0`; a negative one is NaN.
     let root = |x: f64| {
-        if x > 0.0 && x < f32::MIN_POSITIVE as f64 {
+        if x > 0.0 && x < f64::from(f32::MIN_POSITIVE) {
             0.0
         } else {
             x.sqrt()
@@ -1121,7 +1123,7 @@ fn sqrt_is_within_one_ulp() {
 fn rsqrt_is_within_its_derived_bound() {
     let specials = [0.0, -0.0, 1.0, 4.0, f32::MAX, f32::INFINITY, f32::NAN, -2.0];
     let r = |x: f64| {
-        if x == 0.0 || (x > 0.0 && x < f32::MIN_POSITIVE as f64) {
+        if x == 0.0 || (x > 0.0 && x < f64::from(f32::MIN_POSITIVE)) {
             f64::INFINITY.copysign(x)
         } else {
             1.0 / x.sqrt()

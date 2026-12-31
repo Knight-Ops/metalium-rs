@@ -39,7 +39,7 @@ const DIM: usize = 32;
 fn float2(t: Tensor<TtBackend, 2>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -60,7 +60,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 fn payload(out: &[OutputPayload], i: usize) -> Vec<f32> {
     match &out[i] {
         OutputPayload::F32(v) => v.clone(),
-        other => panic!("output {i} as {other:?}"),
+        other @ OutputPayload::Bits(_) => panic!("output {i} as {other:?}"),
     }
 }
 
@@ -125,7 +125,7 @@ fn run_step(d: &TtDevice) -> (Vec<Vec<f32>>, Vec<&'static str>) {
     let state = cache(d);
     let mut set = SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
     let pp = position(5, d);
-    let (s, p) = (state.clone(), pp.clone());
+    let (s, p) = (state, pp.clone());
     let first = set
         .capture(0, &[&pp], || {
             let at = Tensor::<TtBackend, 1, Int>::from_primitive(p.clone());
@@ -197,7 +197,7 @@ fn two_writes_to_one_state_chain_in_place() {
         let state = cache(&d);
         let mut set = SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
         let pp = position(5, &d);
-        let (s, p) = (state.clone(), pp.clone());
+        let (s, p) = (state, pp.clone());
         let first = set
             .capture(0, &[&pp], || {
                 let at = Tensor::<TtBackend, 1, Int>::from_primitive(p.clone());
@@ -275,7 +275,7 @@ fn refused(
         Err(e) => e
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| e.downcast_ref::<&str>().map(ToString::to_string))
             .unwrap_or_default(),
     };
     assert!(
@@ -328,7 +328,7 @@ fn a_transpose_kept_from_before_the_capture_is_not_read() {
         let mut host = tensor2(&state).into_data().to_vec::<f32>().unwrap();
         let mut set = SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
         let pp = position(5, &d);
-        let (s, p, xc) = (state.clone(), pp.clone(), x.clone());
+        let (s, p, xc) = (state, pp.clone(), x.clone());
         let first = set
             .capture(0, &[&pp], || {
                 let at = Tensor::<TtBackend, 1, Int>::from_primitive(p.clone());
@@ -538,7 +538,7 @@ fn f32_state(seed: u32, dims: [usize; 4], d: &TtDevice) -> TtTensor {
             t.ensure_resident();
             t
         }
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -567,7 +567,7 @@ fn bf16_state(bits: Vec<u16>, dims: [usize; 4], d: &TtDevice) -> TtTensor {
             t.ensure_resident();
             t
         }
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -582,10 +582,10 @@ fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
     // A step that reads both states (outputs each, as F32) and writes the F32 one back
     // unchanged; the BF16 one is handed back as it is.
     let pp = position(0, d);
-    let (fs, bs) = (f.clone(), b.clone());
+    let (fs, bs) = (f, b);
     let out = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     };
     set.capture(0, &[&pp], || {
         let f = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(fs.clone()));
@@ -684,7 +684,7 @@ fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
         "one value for two"
     );
     assert!(
-        set.write_state_block(0, &[vb.clone(), vf.clone()]).is_err(),
+        set.write_state_block(0, &[vb.clone(), vf]).is_err(),
         "swapped"
     );
     let narrow = bf16_state(bf16_bits(19, fb), [1, fd[1], fd[2], fd[3]], d);
@@ -806,7 +806,7 @@ fn a_batch_s_chunks_write_each_sequence_s_block_in_place() {
                 }
             };
             write(&mut host, starts[0], false);
-            let mut swapped = initial.clone();
+            let mut swapped = initial;
             write(&mut swapped, starts[0], true);
             let got = payload(&first, 0);
             assert_eq!(bits(&got), bits(&host), "chunks of {c} at {}", starts[0]);
@@ -837,7 +837,7 @@ fn a_batch_s_chunks_write_each_sequence_s_block_in_place() {
 fn float4(t: Tensor<TtBackend, 4>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 

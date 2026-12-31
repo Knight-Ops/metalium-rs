@@ -25,7 +25,10 @@ fn pruning_merges_a_run_and_renumbers_its_barriers() {
     assert_eq!(keep, [false, true, false, true]);
     // As the session sets them in the profile mode (F3): one op each.
     for (o, unread) in c.ops.iter_mut().zip(&a.unread) {
-        o.writes_unread = unread.iter().map(|(&u, &f)| (u, [f as u16, 1])).collect();
+        o.writes_unread = unread
+            .iter()
+            .map(|(&u, &f)| (u, [u16::from(f), 1]))
+            .collect();
     }
     let p = prune(&mut c, &keep).unwrap();
     assert_eq!(p.ops, [4, 2]);

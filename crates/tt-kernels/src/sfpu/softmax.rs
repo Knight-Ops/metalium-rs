@@ -147,7 +147,7 @@ fn link(op: BinaryOp, [a_at, b_at, out_at]: [u32; 3]) -> crate::code::Code {
     super::ops::staged_at(op, [a_at, b_at, out_at], STAGES, Scope::TILE).unwrap_or_else(|| {
         let mut p = Program::new();
         p.for_each_row_group(64, |p, o| {
-            chain_link(p, op, [0.0; 2], a_at + o, b_at + o, out_at + o)
+            chain_link(p, op, [0.0; 2], a_at + o, b_at + o, out_at + o);
         });
         p.finish_code()
     })

@@ -557,11 +557,11 @@ mod tests {
     fn views_are_read_where_they_lie_and_only_whole_rows_go_by_row() {
         // A head of a `[1, 3, 8, 64]` cache, `[1, 1, 5, 64]`: whole rows at an offset.
         let cache = view(0, &[1, 3, 8, 64]);
-        let mut head = cache.clone();
+        let mut head = cache;
         head.base = [8, 0];
         // A slice of the last dimension, `[2, 4, 32]` of a `[2, 4, 64]`: rows from column 32.
         let wide = view(1, &[2, 4, 64]);
-        let mut half = wide.clone();
+        let mut half = wide;
         half.base = [0, 32];
         // A transposed `[5, 7]` of a `[7, 5]` buffer.
         let t = view(2, &[7, 5]).swapped(0, 1);

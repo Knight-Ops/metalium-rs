@@ -69,7 +69,7 @@ impl Card {
     /// What the card's GDDR can move at all, GB/s: four bytes a transfer a channel.
     fn peak(&self) -> f64 {
         let (mts, channels) = (self.c.gddr_mts, self.c.gddr_channels);
-        mts.unwrap() as f64 * channels.unwrap() as f64 * 4.0 / 1e3
+        f64::from(mts.unwrap()) * f64::from(channels.unwrap()) * 4.0 / 1e3
     }
 
     /// Report cycles a read a unit, timed by the host from the units' start to the last one's end,
@@ -77,7 +77,7 @@ impl Card {
     /// not read together, or the clock is wrong (run 1797726411 reported 2,048 GB/s so).
     fn say(&self, what: &str, units: usize, len: u32, cap: u32, cycles: &[f64]) -> f64 {
         let s = Stats::of(cycles.iter().copied());
-        let rate = units as f64 * len as f64 / s.median * self.c.counter_mhz / 1e3;
+        let rate = units as f64 * f64::from(len) / s.median * self.c.counter_mhz / 1e3;
         println!(
             "MEASURE read cost: {what}, {units} units, cap {cap}: {rate:.1} GB/s over the card"
         );
@@ -116,8 +116,8 @@ fn shipped_records() {
             let barrier = [
                 op::BARRIER,
                 lists.len() as u32,
-                at.x() as u32,
-                at.y() as u32,
+                u32::from(at.x()),
+                u32::from(at.y()),
                 0,
                 0,
                 0,
@@ -138,7 +138,8 @@ fn shipped_records() {
         };
         let index = |d: &mut Dev<'_>, unit: usize, work: &Work| {
             for &(at, v) in &work.index {
-                d.write32(&card.w, card.tiles[unit], at as u64, v).unwrap();
+                d.write32(&card.w, card.tiles[unit], u64::from(at), v)
+                    .unwrap();
             }
         };
         type Make = fn(&Placed, usize) -> Work;
@@ -167,14 +168,14 @@ fn shipped_records() {
                             d.l1_write(
                                 &card.w,
                                 card.tiles[u],
-                                L1 as u64,
+                                u64::from(L1),
                                 &vec![0xA5u8; (IDX - L1) as usize],
                             )
                             .unwrap();
                         }
                         let empty = together(d, &mut movers, &idle);
                         let us = together(d, &mut movers, &lists) - empty;
-                        cycles.push(us * card.c.counter_mhz / works[0].reads as f64);
+                        cycles.push(us * card.c.counter_mhz / f64::from(works[0].reads));
                         for (u, work) in works[..units].iter().enumerate() {
                             assert!(
                                 holds(d, &card, card.tiles[u], work),
@@ -187,7 +188,8 @@ fn shipped_records() {
             }
             // The control: one index of unit 0 changed, and its bytes must not be the expected ones.
             let (at, v) = *works[0].index.last().unwrap();
-            d.write32(&card.w, card.tiles[0], at as u64, v ^ 1).unwrap();
+            d.write32(&card.w, card.tiles[0], u64::from(at), v ^ 1)
+                .unwrap();
             together(d, &mut movers, &[works[0].list.clone()]);
             assert!(
                 !holds(d, &card, card.tiles[0], &works[0]),
@@ -225,8 +227,8 @@ fn banded_reads() {
             let barrier = [
                 op::BARRIER,
                 lists.len() as u32,
-                at.x() as u32,
-                at.y() as u32,
+                u32::from(at.x()),
+                u32::from(at.y()),
                 0,
                 0,
                 0,
@@ -264,7 +266,7 @@ fn banded_reads() {
                         d.l1_write(
                             &card.w,
                             card.tiles[u],
-                            L1 as u64,
+                            u64::from(L1),
                             &vec![0xA5u8; (tiles * slot) as usize],
                         )
                         .unwrap();
@@ -272,7 +274,7 @@ fn banded_reads() {
                     let empty = together(d, &mut movers, &idle);
                     let us = together(d, &mut movers, &lists) - empty;
                     // Cycles a read: `say` turns them into the card's rate at `k` slots a read.
-                    cycles.push(us * card.c.counter_mhz / (works[0].reads / k) as f64);
+                    cycles.push(us * card.c.counter_mhz / f64::from(works[0].reads / k));
                     for (u, work) in works[..units].iter().enumerate() {
                         assert!(
                             holds(d, &card, card.tiles[u], work),
@@ -281,7 +283,7 @@ fn banded_reads() {
                     }
                 }
                 card.say(&format!("banded, {name}"), units, k * slot, cap, &cycles);
-                let s = Stats::of(cycles.iter().map(|c| c / k as f64));
+                let s = Stats::of(cycles.iter().map(|c| c / f64::from(k)));
                 report(
                     &format!("read cost: banded, {name}, {units} units: cycles a tile"),
                     "cycles",
@@ -296,9 +298,9 @@ fn banded_reads() {
                 let c = card
                     .dram
                     .channels()
-                    .position(|ch| ch.index() as u32 == e[1])
+                    .position(|ch| u32::from(ch.index()) == e[1])
                     .unwrap();
-                e[1] = card.dram.channels().nth((c + 1) % 8).unwrap().index() as u32;
+                e[1] = u32::from(card.dram.channels().nth((c + 1) % 8).unwrap().index());
             }
             together(d, &mut movers, &[wrong]);
             assert!(
@@ -385,18 +387,18 @@ fn bare_loop(
             "the first unit had finished before the last started"
         );
         // The untimed repetition's reads count: they are in the host's time too.
-        let reads = count * passes as f64;
+        let reads = count * f64::from(passes);
         out.whole
             .push(whole * 1e6 * card.c.counter_mhz / (2.0 * reads));
         for (&t, (_, window)) in tiles.iter().zip(tables) {
             let (cycles, landed) = repetitions(d, &card.w, t, 1)[0];
-            out.inside.push(cycles as f64 / reads);
+            out.inside.push(f64::from(cycles) / reads);
             out.landed &= landed == sum(window);
         }
     }
     for (&t, (_, window)) in tiles.iter().zip(tables) {
         let mut back = vec![0u8; window.len()];
-        d.l1_read(&card.w, t, L1 as u64, &mut back).unwrap();
+        d.l1_read(&card.w, t, u64::from(L1), &mut back).unwrap();
         out.landed &= back == *window;
         hold(d, &card.w, t);
     }

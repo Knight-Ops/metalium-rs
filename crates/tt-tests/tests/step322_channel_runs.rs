@@ -419,11 +419,11 @@ fn eager_scores_are_the_knob_off_and_within_flex() {
             let mut worst = 0.0f64;
             for (j, (&g, &w)) in got.iter().zip(&flex).enumerate() {
                 let abs: f64 = (0..K)
-                    .map(|i| (q[i] as f64 * st[j * K + i] as f64).abs())
+                    .map(|i| (f64::from(q[i]) * f64::from(st[j * K + i])).abs())
                     .sum();
                 let bound =
                     (2f64.powi(-9) + (1. + 2f64.powi(-9)) * device_gamma + flex_gamma) * abs;
-                let err = (f32::from_bits(g) as f64 - w as f64).abs();
+                let err = (f64::from(f32::from_bits(g)) - f64::from(w)).abs();
                 assert!(
                     err <= bound,
                     "rows {rows}, score {j}: {err:e} > {bound:e} against Flex"
@@ -459,7 +459,7 @@ fn programs_placed(
                 .into_iter()
                 .filter_map(|e| match e {
                     Event::Place { hash, words, .. } => {
-                        Some((hash, (words as u64 * 4).next_multiple_of(16)))
+                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
                     }
                     _ => None,
                 })

@@ -168,7 +168,7 @@ fn product(s: &mut S, a: &DramTensor, b: &DramTensor, out: Elem) -> DramTensor {
 
 fn into(s: &mut S, a: &DramTensor, b: &DramTensor, view: &DramTensor) {
     s.matmul_dram_into(a, b, (ROUTE, Fidelity::HiFi4), BUDGET, view)
-        .unwrap()
+        .unwrap();
 }
 
 /// Any tensor's datums as bits: a BF16 one's widened to the high half.
@@ -1061,7 +1061,7 @@ fn a_halfs_rows_packed_by_its_writers_share_its_op() {
                     BUDGET,
                     [&into, &d],
                 )
-                .unwrap()
+                .unwrap();
             };
             // Eager.
             let a0 = integers(51, m * k);

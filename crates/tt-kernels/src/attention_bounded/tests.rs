@@ -18,7 +18,7 @@ fn exp_is_within_its_bound() {
         let n = 1 << 18;
         let top = MAX_SCORE / f64::from(scale);
         let x: Vec<f32> = (0..=n)
-            .map(|i| (top * (2.0 * i as f64 / n as f64 - 1.0)) as f32)
+            .map(|i| (top * (2.0 * f64::from(i) / f64::from(n) - 1.0)) as f32)
             .collect();
         let mut worst = 0f64;
         for (&x, y) in x.iter().zip(reference::exp(&x, scale)) {

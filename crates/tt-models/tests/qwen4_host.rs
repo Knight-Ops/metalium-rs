@@ -20,7 +20,9 @@ use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 static PAGES: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 fn pages() -> std::sync::RwLockReadGuard<'static, ()> {
-    PAGES.read().unwrap_or_else(|e| e.into_inner())
+    PAGES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The n-gram table's 128 parts are found in the shards, and they hold exactly the rows the hash
@@ -47,7 +49,7 @@ fn the_ngram_table_is_the_one_the_hash_addresses() {
     );
     // A row is not all zeros: the rows are trained values, and the scale is finite and non-zero.
     assert!(rows[..128].iter().any(|&b| b & 0x7fff != 0));
-    let scale = f32::from_bits((table.scale() as u32) << 16);
+    let scale = f32::from_bits(u32::from(table.scale()) << 16);
     assert!(scale.is_finite() && scale != 0.0, "{scale}");
 }
 
@@ -409,7 +411,7 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     // position and its five largest logits within the guard above. The set's closest top-1
     // margin is 0.023, so no position is a tie at this model's error.
     let mut worst = 0f32;
-    for case in tt_models::prompt_sets::qwen4_35b_a3b::CASES.iter() {
+    for case in &tt_models::prompt_sets::qwen4_35b_a3b::CASES {
         let n = case.continuation.len();
         let mut ids: Vec<u32> = case.prompt.iter().map(|&t| t as u32).collect();
         ids.extend(case.continuation[..n - 1].iter().map(|&t| t as u32));
@@ -443,7 +445,9 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     ignore = "needs --features tt-models/weights"
 )]
 fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
-    let _pages = PAGES.write().unwrap_or_else(|e| e.into_inner());
+    let _pages = PAGES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use std::time::Instant;
     use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
     use tt_models::qwen4::ple::NgramRows;
@@ -497,7 +501,7 @@ fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
                 let hashed = us(t);
                 let rows = table.lookup(&ids);
                 let looked = us(t);
-                let wide = rows.iter().map(|&b| f32::from_bits((b as u32) << 16));
+                let wide = rows.iter().map(|&b| f32::from_bits(u32::from(b) << 16));
                 std::hint::black_box(wide.collect::<Vec<f32>>());
                 [hashed, looked, us(t)]
             })

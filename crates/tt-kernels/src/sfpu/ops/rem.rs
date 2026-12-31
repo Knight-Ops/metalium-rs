@@ -205,7 +205,7 @@ fn exact_body(p: &mut Program, o: u32, variant: Variant, divisor: Divisor) {
     p.mov(L5, L2);
     p.isub_from(ZERO, L2);
     p.if_(Cond::Gte0(L7), |p| {
-        p.if_(Cond::LessEq(L5, L0), |p| p.iadd(L2, L0))
+        p.if_(Cond::LessEq(L5, L0), |p| p.iadd(L2, L0));
     });
     // The long division. L0 = r, L2 = -MB, L5 = MB, L7 = the step counter,
     // kept: L1 = EB', L3 = rexp, L6 = a ^ b.

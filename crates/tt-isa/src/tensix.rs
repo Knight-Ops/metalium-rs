@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn local_ram_never_fills_more_than_its_aperture() {
         for core in Core::ALL {
-            let size = core.local_data_ram_size() as u64;
+            let size = u64::from(core.local_data_ram_size());
             assert!(size <= core.local_data_ram_noc_window());
             // B and NC fill theirs; the T-cores are given twice the window they
             // back, and what occupies the upper half is undocumented. Anything
@@ -682,7 +682,7 @@ mod tests {
         // The `pc` snapshot block and the local-RAM aperture share the hardware
         // ordering, which is why both are generated from `hardware_index`.
         for core in Core::ALL {
-            let i = core.hardware_index() as u64;
+            let i = u64::from(core.hardware_index());
             assert_eq!(core.pc_snapshot(), 0xFFB1_3138 + i * 4);
             assert_eq!(
                 core.local_data_ram_noc_address(),
@@ -709,10 +709,10 @@ mod tests {
 
     #[test]
     fn default_reset_pcs_are_in_l1_and_do_not_overlap() {
-        let mut pcs = Core::ALL.map(|c| c.default_reset_pc());
+        let mut pcs = Core::ALL.map(super::Core::default_reset_pc);
         pcs.sort_unstable();
         assert_eq!(pcs, [0x0_0000, 0x0_6000, 0x0_A000, 0x0_E000, 0x1_2000]);
-        assert!(pcs.iter().all(|&pc| (pc as u64) < L1_SIZE));
+        assert!(pcs.iter().all(|&pc| u64::from(pc) < L1_SIZE));
     }
 
     #[test]

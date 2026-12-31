@@ -247,7 +247,7 @@ fn k_block_matmul_baselines() {
                     continue;
                 }
                 s.set_matmul_k_block_limit(limit.and_then(NonZeroUsize::new));
-                let label = limit.map_or("unsplit".to_string(), |l| format!("k_block={l}"));
+                let label = limit.map_or_else(|| "unsplit".to_string(), |l| format!("k_block={l}"));
                 let before = s.dataflow_stats().clone();
                 let mut samples = Vec::new();
                 for repetition in 0..9 {
@@ -348,22 +348,27 @@ mod norm_bench {
             let mean = if rms {
                 0.0
             } else {
-                row.iter().map(|v| *v as f64).sum::<f64>() / n
+                row.iter().map(|v| f64::from(*v)).sum::<f64>() / n
             };
-            let c: Vec<f64> = row.iter().map(|v| *v as f64 - mean).collect();
+            let c: Vec<f64> = row.iter().map(|v| f64::from(*v) - mean).collect();
             let var = c.iter().map(|c| c * c).sum::<f64>() / n;
-            let d = (var + EPS as f64).sqrt();
+            let d = (var + f64::from(EPS)).sqrt();
             let mean_h = if rms {
                 0.0
             } else {
-                h.iter().map(|v| *v as f64).sum::<f64>() / n
+                h.iter().map(|v| f64::from(*v)).sum::<f64>() / n
             };
-            let mean_hc = h.iter().zip(&c).map(|(h, c)| *h as f64 * c).sum::<f64>() / n;
+            let mean_hc = h
+                .iter()
+                .zip(&c)
+                .map(|(h, c)| f64::from(*h) * c)
+                .sum::<f64>()
+                / n;
             for j in 0..cols {
                 y[r * cols + j] = c[j] / d;
-                dx[r * cols + j] = (h[j] as f64 - mean_h) / d - c[j] * mean_hc / (d * d * d);
-                dgamma[j] += h[j] as f64 * c[j] / d;
-                dbeta[j] += h[j] as f64;
+                dx[r * cols + j] = (f64::from(h[j]) - mean_h) / d - c[j] * mean_hc / (d * d * d);
+                dgamma[j] += f64::from(h[j]) * c[j] / d;
+                dbeta[j] += f64::from(h[j]);
             }
         }
         [y, dx, dgamma, dbeta]
@@ -443,13 +448,13 @@ mod norm_bench {
         let device = x.device();
         if rms {
             let mut m = RmsNormConfig::new(cols)
-                .with_epsilon(EPS as f64)
+                .with_epsilon(f64::from(EPS))
                 .init::<B>(&device);
             m.gamma = Param::from_tensor(gamma);
             m.forward(x)
         } else {
             let mut m = LayerNormConfig::new(cols)
-                .with_epsilon(EPS as f64)
+                .with_epsilon(f64::from(EPS))
                 .init::<B>(&device);
             m.gamma = Param::from_tensor(gamma);
             m.beta = Some(Param::from_tensor(beta));
@@ -482,7 +487,7 @@ mod norm_bench {
         assert_eq!(got.len(), want.len(), "{what}");
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             assert!(
-                (*g as f64 - *w as f64).abs() <= bound,
+                (f64::from(*g) - f64::from(*w)).abs() <= bound,
                 "{what}[{i}]: {g} vs {w} (bound {bound:e})"
             );
         }
@@ -492,7 +497,7 @@ mod norm_bench {
         assert_eq!(got.len(), want.len(), "{what}");
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             assert!(
-                (*g as f64 - *w).abs() <= bound,
+                (f64::from(*g) - *w).abs() <= bound,
                 "{what}[{i}]: {g} vs exact {w} (bound {bound:e})"
             );
         }
@@ -745,13 +750,15 @@ fn matmul_throughput() {
             burn_tt::set_count_trace_bytes(d, true).unwrap();
             // `TT_MATMUL_SHAPES` (`m,k,n;m,k,n;...`) replaces the default shapes: a prefill chunk's
             // own products, say.
-            let shapes: Vec<(usize, usize, usize)> = std::env::var("TT_MATMUL_SHAPES").map_or(
-                vec![
-                    (256, 2048, 2048),
-                    (256, 2048, 8192),
-                    (1024, 2048, 2048),
-                    (1024, 2048, 8192),
-                ],
+            let shapes: Vec<(usize, usize, usize)> = std::env::var("TT_MATMUL_SHAPES").map_or_else(
+                |_| {
+                    vec![
+                        (256, 2048, 2048),
+                        (256, 2048, 8192),
+                        (1024, 2048, 2048),
+                        (1024, 2048, 8192),
+                    ]
+                },
                 |v| {
                     v.split(';')
                         .map(|s| {
@@ -869,7 +876,7 @@ fn matmul_throughput() {
                 .unwrap_or_else(|e| panic!("{key}: capture: {e}"));
                 let out = |o: &[OutputPayload]| match &o[0] {
                     OutputPayload::F32(v) => v.clone(),
-                    other => panic!("{key}: output as {other:?}"),
+                    other @ OutputPayload::Bits(_) => panic!("{key}: output as {other:?}"),
                 };
                 assert_eq!(bits(&out(&first)), bits(&want), "{key}: the capture's run");
                 let mut replay = Vec::new();
@@ -983,12 +990,12 @@ fn qwen4_masked_attention_by_length() {
                 Tensor::<TtBackend, 4>::random(shape, Distribution::Uniform(-0.5, 0.5), &d)
             };
             let q = random([1, kv, m, dd]);
-            let qv = q.clone().into_data().to_vec::<f32>().unwrap();
+            let qv = q.into_data().to_vec::<f32>().unwrap();
             let q =
                 Tensor::<TtBackend, 4>::from_data(TensorData::new(qv.clone(), [1, kv, m, dd]), &d);
             let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {
                 TensorPrimitive::Float(x) => x,
-                _ => unreachable!("a float tensor"),
+                TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
             };
             let qp = prim(q.clone());
             qp.ensure_resident();
@@ -1021,8 +1028,8 @@ fn qwen4_masked_attention_by_length() {
                     Stats::of(us),
                 );
             }
-        })
-    })
+        });
+    });
 }
 
 /// Screen (docs/guide/attention.md): Qwen4's full-attention core at a 1,024-row
@@ -1091,13 +1098,13 @@ fn qwen4_attention_core_at_a_chunk() {
             let scale = 1.0 / (dd as f64).sqrt();
             let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {
                 TensorPrimitive::Float(x) => x,
-                _ => unreachable!("a float tensor"),
+                TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
             };
             let qp = prim(q.clone());
             qp.ensure_resident();
             let floats = |o: &OutputPayload| match o {
                 OutputPayload::F32(v) => v.clone(),
-                other => panic!("an output as {other:?}"),
+                other @ OutputPayload::Bits(_) => panic!("an output as {other:?}"),
             };
             // A small corner of each result, so that a replay's read is small.
             let corner = |x: Tensor<TtBackend, 4>| {
@@ -1231,6 +1238,6 @@ fn qwen4_attention_core_at_a_chunk() {
             kv * m * live * lb * 4,
             l / lb
         );
-        })
-    })
+        });
+    });
 }

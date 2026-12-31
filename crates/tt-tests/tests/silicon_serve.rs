@@ -372,7 +372,7 @@ fn chosen_again(label: &str, g: &dyn TracedDecoder, prompts: &[&[i32]]) {
     println!(
         "MEASURE serve {label}: {held} tokens chosen again as they were first, up to {most} of one pass, \
          {:.2} ms each",
-        1e3 * secs / held as f64
+        1e3 * secs / f64::from(held)
     );
 }
 

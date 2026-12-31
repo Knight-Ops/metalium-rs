@@ -79,7 +79,7 @@ fn table(head: &[String], rows: &[Vec<String>], shape: Shape, what: &str) -> Str
 }
 
 fn strings(v: &[&str]) -> Vec<String> {
-    v.iter().map(|s| s.to_string()).collect()
+    v.iter().map(std::string::ToString::to_string).collect()
 }
 
 fn share(part: f64, of: f64) -> String {

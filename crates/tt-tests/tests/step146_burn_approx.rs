@@ -108,7 +108,7 @@ const OPS: [Op; 6] = [
         positive: false,
         check: |x, _| {
             let w = 0.5 * x * libm::erfc(-x / std::f64::consts::SQRT_2);
-            (w, gelu_approx_bound(x, w) + f32::MIN_POSITIVE as f64)
+            (w, gelu_approx_bound(x, w) + f64::from(f32::MIN_POSITIVE))
         },
     },
 ];
@@ -197,10 +197,10 @@ fn approx_through_burn_is_the_program_within_its_bound_and_switchable() {
             // The f64 oracle, on every element.
             let mut worst = 0.0f64;
             for (xi, g) in v.iter().zip(&approx) {
-                let (want, bound) = (op.check)(*xi as f64, 0.0);
-                let err = (*g as f64 - want).abs();
+                let (want, bound) = (op.check)(f64::from(*xi), 0.0);
+                let err = (f64::from(*g) - want).abs();
                 assert!(
-                    err <= bound || (want.abs() < 4.0 * f32::MIN_POSITIVE as f64 && *g == 0.0),
+                    err <= bound || (want.abs() < 4.0 * f64::from(f32::MIN_POSITIVE) && *g == 0.0),
                     "{} approx({xi:e}) = {g:e} vs {want:e}: {err:e} > {bound:e}",
                     op.name
                 );
@@ -251,8 +251,8 @@ fn ragged_approx_results_feed_reductions_and_matmuls() {
                 );
             }
             assert_eq!(
-                bits(&values(y.clone().matmul(w.clone()))),
-                bits(&values(clean.clone().matmul(w.clone()))),
+                bits(&values(y.matmul(w.clone()))),
+                bits(&values(clean.matmul(w.clone()))),
                 "{} matmul: padding reached a real datum",
                 op.name
             );

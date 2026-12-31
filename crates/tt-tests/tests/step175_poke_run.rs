@@ -55,7 +55,7 @@ fn a_run_writes_what_the_pokes_it_expands_to_write() {
         for (at, values) in &cases {
             // Poison, so a word the mover does not write is not last run's value.
             let poison: Vec<u8> = (0..values.len() * 4).map(|k| 0xA5 ^ k as u8).collect();
-            d.l1_write(&w, t, *at as u64, &poison).unwrap();
+            d.l1_write(&w, t, u64::from(*at), &poison).unwrap();
             // The entries the record stands for, run one at a time.
             let pokes: Vec<[u32; 8]> = values
                 .iter()
@@ -65,9 +65,9 @@ fn a_run_writes_what_the_pokes_it_expands_to_write() {
             let n = m.enqueue(d, &w, &pokes).unwrap();
             m.wait_for(d, &w, n).unwrap();
             let mut by_pokes = vec![0u8; values.len() * 4];
-            d.l1_read(&w, t, *at as u64, &mut by_pokes).unwrap();
+            d.l1_read(&w, t, u64::from(*at), &mut by_pokes).unwrap();
 
-            d.l1_write(&w, t, *at as u64, &poison).unwrap();
+            d.l1_write(&w, t, u64::from(*at), &poison).unwrap();
             if values.len() == 1 {
                 // A one-word run is a `POKE`: the record would be the larger of the two,
                 // and `poke_run` is not built for it.
@@ -77,7 +77,7 @@ fn a_run_writes_what_the_pokes_it_expands_to_write() {
             let n = m.enqueue(d, &w, &rec).unwrap();
             m.wait_for(d, &w, n).unwrap();
             let mut by_record = vec![0u8; values.len() * 4];
-            d.l1_read(&w, t, *at as u64, &mut by_record).unwrap();
+            d.l1_read(&w, t, u64::from(*at), &mut by_record).unwrap();
 
             let want: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             assert_eq!(by_pokes, want, "the pokes at {at:#x}");
@@ -86,10 +86,10 @@ fn a_run_writes_what_the_pokes_it_expands_to_write() {
         // Nothing past the run: the word after the last is the poison it was given.
         let (at, values) = words_of(1, 3);
         let after = at + 4 * values.len() as u32;
-        d.write32(&w, t, after as u64, 0xDEAD_BEEF).unwrap();
+        d.write32(&w, t, u64::from(after), 0xDEAD_BEEF).unwrap();
         let n = m.enqueue(d, &w, &record::poke_run(at, &values)).unwrap();
         m.wait_for(d, &w, n).unwrap();
-        assert_eq!(d.read32(&w, t, after as u64).unwrap(), 0xDEAD_BEEF);
+        assert_eq!(d.read32(&w, t, u64::from(after)).unwrap(), 0xDEAD_BEEF);
         m.stop(d, &w).unwrap();
     });
 }
@@ -142,7 +142,7 @@ fn a_malformed_run_is_refused_by_the_host_and_by_the_tile() {
             let poison: Vec<u8> = (0..4 * record::POKE_RUN_MAX)
                 .map(|k| 0xA5 ^ k as u8)
                 .collect();
-            let poisoned = rec[0][1] as u64;
+            let poisoned = u64::from(rec[0][1]);
             let inside = dm::is_role_mailbox_word(rec[0][1]);
             if inside {
                 d.l1_write(&w, t, poisoned, &poison).unwrap();

@@ -277,7 +277,7 @@ pub trait Transport {
     fn bar_base(&mut self, bar: Bar) -> Result<u64> {
         let lo = self.config_read32(bar.config_offset())?;
         let hi = self.config_read32(bar.config_offset_hi())?;
-        Ok(((hi as u64) << 32) | ((lo & !0xF) as u64))
+        Ok((u64::from(hi) << 32) | u64::from(lo & !0xF))
     }
 
     /// Which chip this transport reaches.

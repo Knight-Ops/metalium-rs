@@ -1381,7 +1381,7 @@ mod tests {
                         "{tiles:?} {route:?} chunk {c}: {:?}",
                         math.fused().err()
                     );
-                    let sizes: Vec<usize> = code.iter().map(|p| p.len()).collect();
+                    let sizes: Vec<usize> = code.iter().map(Vec::len).collect();
                     println!(
                         "{tiles:?} {route:?} chunk {c}: words stored {sizes:?}, pushed {}",
                         math.expand().len()

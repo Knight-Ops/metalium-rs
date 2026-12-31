@@ -298,7 +298,10 @@ fn credits<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<u32> {
     let words = tiles
         .iter()
         .flat_map(|&t| (0..tt_isa::dm::CREDIT_WORDS).map(move |i| (t, i)))
-        .map(|(t, i)| d.read32(&w, t, tt_isa::dm::credit_word(i) as u64).unwrap())
+        .map(|(t, i)| {
+            d.read32(&w, t, u64::from(tt_isa::dm::credit_word(i)))
+                .unwrap()
+        })
         .collect();
     d.free_window(w);
     words
@@ -751,7 +754,7 @@ fn a_model_s_attention_is_one_op_within_the_products_fidelity() {
                 check("its composition", &read(composed));
             }
             // Rows that are not whole tiles compose, and say so.
-            let short = q.clone().narrow(2, 0, 20);
+            let short = q.narrow(2, 0, 20);
             let k = host(vec![0.0; 32 * D * KV], [32, KV * D], DType::F32).unsqueeze::<3>();
             let segment = burn_tt::BoundedKeys {
                 k: by_head(k.clone(), KV),

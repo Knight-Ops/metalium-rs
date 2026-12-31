@@ -291,7 +291,7 @@ impl GuardedProgram {
         Guard::of(Mailbox::of(self.thread as u32)).arm_writes(
             self.spec.deadline_polls,
             self.spec.grace_polls,
-            self.complete.index() as u32,
+            u32::from(self.complete.index()),
             self.spec.mode,
         )
     }
@@ -491,7 +491,7 @@ pub fn start<T: Transport, N: NocId>(
         |s| s == status::DONE,
     )?;
     if let Err(e) = done {
-        for (core, _, _) in images.iter() {
+        for (core, _, _) in images {
             dev.set_core_reset(&w, tile, *core, true)?;
         }
         return Err(AtomicsError::Setup(e));
@@ -695,7 +695,7 @@ impl<N: NocId> Launch<N> {
                 });
             }
             dev.tick(CYCLES_PER_POLL);
-            waited += CYCLES_PER_POLL as u64;
+            waited += u64::from(CYCLES_PER_POLL);
         }
     }
 

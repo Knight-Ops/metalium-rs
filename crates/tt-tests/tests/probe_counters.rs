@@ -74,7 +74,7 @@ impl List {
             };
             let result = got
                 .get(k)
-                .map_or("never made".into(), |v| format!("{v:#x}"));
+                .map_or_else(|| "never made".into(), |v| format!("{v:#x}"));
             out += &format!("MEASURE {k}: {what} {name} {addr:#x} = {result}\n");
         }
         out

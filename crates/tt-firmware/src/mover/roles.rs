@@ -134,7 +134,7 @@ fn stamp_batches() {
     if 1 + used + words > dm::BATCH_LOG_WORDS {
         trace(true, ev::BATCH_BASE, ev::BATCH_LOG_FULL);
     } else {
-        let record = dm::BATCH_LOG + 4 * (1 + used as u64);
+        let record = dm::BATCH_LOG + 4 * (1 + u64::from(used));
         wr(record, header);
         let mut at = record + 4;
         for batch in 0..n {

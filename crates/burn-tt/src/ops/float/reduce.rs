@@ -83,13 +83,12 @@ fn argextreme(tensor: TtTensor, dim: usize, out_dtype: IntDType, minimum: bool) 
     let axis = if shape.len() == 1 { 1 } else { dim };
     let dims = tensor.stored().expect("matrix");
     let tensor = reshaped(tensor, burn_backend::Shape::new(dims));
-    let indices = (0..dims[0] * dims[1])
+    let bits = (0..dims[0] * dims[1])
         .map(|i| {
             let index = if axis == 1 { i % dims[1] } else { i / dims[1] };
-            -(index as f32)
+            (-(index as f32)).to_bits()
         })
-        .collect::<Vec<_>>();
-    let bits = indices.into_iter().map(f32::to_bits).collect();
+        .collect();
     let id = crate::server::metadata(tensor.device, bits, dims, Elem::F32);
     let indices = device_result(tensor.device, id, dims);
     let nan = device_eltwise(kind_sfpu::IS_NAN, 0.0, &tensor, None).expect("F32 predicate");
@@ -219,7 +218,7 @@ fn native_full_sum(tensor: &TtTensor, op: &str) -> TtTensor {
     // logical shape is stored differently: reduce the source directly.
     // Other views must be materialisable on the card.
     let d = match tensor.as_strided() {
-        Some(view) if view.covers_source(&shape) => view.src.clone(),
+        Some(view) if view.covers_source(&shape) => view.src,
         _ => tensor.to_dram().clone(),
     };
     // Preserve the full-sum's established scalar chunk order, even
@@ -454,7 +453,7 @@ fn device_sum_leading(tensor: &TtTensor, dim: usize) -> Option<TtTensor> {
     let c = shape[rank - 1];
     let device = tensor.device;
     let d = Some(tensor.to_dram()).filter(|d| !d.transposed)?.clone();
-    let mut out_shape = shape.clone();
+    let mut out_shape = shape;
     out_shape[dim] = 1;
     let out_shape = burn_backend::Shape::from(out_shape);
     if q == 1 {

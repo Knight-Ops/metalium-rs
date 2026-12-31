@@ -349,7 +349,7 @@ mod tests {
             let ch = d.channel(c).unwrap();
             let n = ch
                 .endpoint(Niu::Noc0, p)
-                .or(ch.endpoint(Niu::Noc1, p))
+                .or_else(|| ch.endpoint(Niu::Noc1, p))
                 .unwrap();
             (n.x(), n.y())
         };

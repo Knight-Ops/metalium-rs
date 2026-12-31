@@ -204,19 +204,19 @@ fn exact(c: &Case, [o, mm, ll]: &[Vec<f32>; 3], skip: Option<usize>) -> (Vec<f64
             let at = |j: usize| (i * nb + j) * t + row;
             let top = blocks
                 .iter()
-                .map(|&j| mm[at(j)] as f64)
+                .map(|&j| f64::from(mm[at(j)]))
                 .fold(-f64::from(f32::MAX), f64::max);
-            let gap = |j: usize| top - mm[at(j)] as f64;
+            let gap = |j: usize| top - f64::from(mm[at(j)]);
             let den: f64 = blocks
                 .iter()
-                .map(|&j| (-gap(j)).exp() * ll[at(j)] as f64)
+                .map(|&j| (-gap(j)).exp() * f64::from(ll[at(j)]))
                 .sum();
             let e_den: f64 = blocks
                 .iter()
-                .map(|&j| weight_error(gap(j), k, r) * ll[at(j)] as f64)
+                .map(|&j| weight_error(gap(j), k, r) * f64::from(ll[at(j)]))
                 .sum();
             for col in 0..dv {
-                let ov = |j: usize| o[at(j) * dv + col] as f64;
+                let ov = |j: usize| f64::from(o[at(j) * dv + col]);
                 let num: f64 = blocks.iter().map(|&j| (-gap(j)).exp() * ov(j)).sum();
                 let e_num: f64 = blocks
                     .iter()
@@ -239,7 +239,7 @@ fn outside(got: &[f32], want: &[f64], bound: &[f64]) -> (usize, f64) {
     let mut worst = 0f64;
     let mut n = 0;
     for ((&g, &w), &b) in got.iter().zip(want).zip(bound) {
-        let e = (g as f64 - w).abs();
+        let e = (f64::from(g) - w).abs();
         worst = worst.max(e / b.max(f64::MIN_POSITIVE));
         if e.is_nan() || e > b {
             n += 1;
@@ -306,8 +306,8 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
                 named.iter().any(|w| w.starts_with("online attention")),
                 "the refusal was not named: {named:?}"
             );
-        })
-    })
+        });
+    });
 }
 
 /// The balance (`Session::attention_online`): six chains on four units,
@@ -339,8 +339,8 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
                 "{}: a merge without its last piece gave the same rows",
                 c.what
             );
-        })
-    })
+        });
+    });
 }
 
 /// The online steps' SFPU trim (`tt_kernels::attention::OnlineTrim`, always taken): the scale
@@ -396,6 +396,6 @@ fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
                     assert!(changed > 0, "{}: {what} left the bits", c.what);
                 }
             }
-        })
-    })
+        });
+    });
 }

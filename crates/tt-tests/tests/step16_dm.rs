@@ -49,8 +49,8 @@ fn dram_reaches_l1_through_every_channel_and_port() {
             for port in 0..PORTS {
                 // 40 KiB: three NoC requests, the last one short.
                 let len = 40 * 1024 + 96;
-                let off = 0x20_0000 * (1 + port as u64) + 0x60;
-                let data = pattern(len, ch.index() as u32 * 7 + port as u32);
+                let off = 0x20_0000 * (1 + u64::from(port)) + 0x60;
+                let data = pattern(len, u32::from(ch.index()) * 7 + u32::from(port));
                 let r = ch.range(off, len as u64).unwrap();
                 d.dram_write(&w4, r, &data).unwrap();
                 let l1 = L1_AT + (off % tt_isa::dram::ALIGN) as u32;
@@ -58,7 +58,7 @@ fn dram_reaches_l1_through_every_channel_and_port() {
                 m.read(d, &w, r, port, l1).unwrap();
                 let moved = d.traffic() - before;
                 let mut back = vec![0u8; len];
-                d.l1_read(&w, t, l1 as u64, &mut back).unwrap();
+                d.l1_read(&w, t, u64::from(l1), &mut back).unwrap();
                 assert!(back == data, "channel {} port {port}", ch.index());
                 // Seven descriptor words and nothing else went down; the data
                 // did not cross PCIe.
@@ -84,8 +84,8 @@ fn l1_reaches_dram_through_every_channel() {
                 .unwrap();
         for ch in dram.channels() {
             let len = 33 * 1024 + 16;
-            let data = pattern(len, 0xBEEF ^ ch.index() as u32);
-            d.l1_write(&w, t, L1_AT as u64 + 16, &data).unwrap();
+            let data = pattern(len, 0xBEEF ^ u32::from(ch.index()));
+            d.l1_write(&w, t, u64::from(L1_AT) + 16, &data).unwrap();
             let r = ch.range(0x300_0010, len as u64).unwrap();
             m.write(d, &w, L1_AT + 16, r, ch.index() % PORTS).unwrap();
             let mut back = vec![0u8; len];
@@ -107,7 +107,8 @@ fn b_does_not_write_gddr() {
         let r = ch.range(0x300_0040, 64).unwrap();
         let before = pattern(64, 9);
         d.dram_write(&w4, r, &before).unwrap();
-        d.l1_write(&w, t, L1_AT as u64, &pattern(64, 10)).unwrap();
+        d.l1_write(&w, t, u64::from(L1_AT), &pattern(64, 10))
+            .unwrap();
         let e = m.write(d, &w, L1_AT, r, 0).unwrap_err();
         assert!(
             matches!(e, DmError::Invalid(dm::MoverError::DIRECTION)),

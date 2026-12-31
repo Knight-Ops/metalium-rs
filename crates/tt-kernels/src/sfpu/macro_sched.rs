@@ -422,7 +422,7 @@ impl Machine {
         let mut reads: Vec<(u32, usize)> = Vec::new();
         let mut writes: Vec<(u32, usize)> = Vec::new();
         for (k, p) in now.iter().enumerate() {
-            let (r, w) = self.access(&p.action)?;
+            let (r, w) = Self::access(&p.action)?;
             reads.extend(r.into_iter().map(|x| (x, k)));
             writes.extend(w.into_iter().map(|x| (x, k)));
         }
@@ -459,7 +459,7 @@ impl Machine {
                 what,
             });
             if p.unit == Unit::Mad {
-                let (_, w) = self.access(&p.action)?;
+                let (_, w) = Self::access(&p.action)?;
                 new_busy.extend(w.into_iter().map(|r| (r, true)));
             }
         }
@@ -587,7 +587,7 @@ impl Machine {
     // ---- what an action reads and writes -----------------------------------
 
     /// The registers a resolved action reads and writes (`16` is `LReg[16]`).
-    fn access(&self, a: &Action) -> Result<(Vec<u32>, Vec<u32>), SchedError> {
+    fn access(a: &Action) -> Result<(Vec<u32>, Vec<u32>), SchedError> {
         Ok(match a {
             Action::Nop => (vec![], vec![]),
             Action::Store { src, .. } => (

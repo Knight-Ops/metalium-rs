@@ -16,6 +16,7 @@ use block_stream::{block_question, block_stream_plan, measured_fits};
 use k_blocks::packed_k_block;
 use measured::{
     block_source, measured_choice, thin_measured_choice, thin_source, BlockQuestion, BlockSource,
+    Measured,
 };
 use probes::probing_skip_weights;
 use reads::{thin_rows, BlockStream, Reads, Reuse};
@@ -251,11 +252,11 @@ impl BlockPick {
             BlockStream::Measured => {}
         }
         // A one-tile-row product measured to stream `K` in blocks (review D1), `A` unshared.
-        let thin =
-            ThinQuestion::of(product, on.units).and_then(|q| Some((q, thin_measured_choice(&q)?)));
+        let thin = ThinQuestion::of(product, on.units).map(|q| (q, thin_measured_choice(&q)));
+        let thin = thin.filter(|(_, known)| known.is_known());
         let (block, reuse) = match thin {
-            Some((_, Some(ThinChoice::Block(block)))) => (Some(block), Reuse::Off),
-            Some((_, Some(ThinChoice::PulledBlock(block, holders)))) => {
+            Some((_, Measured::Choice(ThinChoice::Block(block)))) => (Some(block), Reuse::Off),
+            Some((_, Measured::Choice(ThinChoice::PulledBlock(block, holders)))) => {
                 let b_holders = None;
                 (Some(block), Reuse::Pull { holders, b_holders })
             }
@@ -264,10 +265,10 @@ impl BlockPick {
         // A measured product runs its winner where it fits; one not measured yet, `Auto`'s.
         let (mode, reuse) = match (block, measured_choice(question)) {
             (Some(block), _) => (BlockStream::Fixed(block), reuse),
-            (None, Some(Some(c))) if measured_fits(question, c.block) => {
+            (None, Measured::Choice(c)) if measured_fits(question, c.block) => {
                 (BlockStream::Fixed(c.block), c.reuse)
             }
-            (None, Some(None)) => (BlockStream::Off, reuse),
+            (None, Measured::Without) => (BlockStream::Off, reuse),
             (None, _) => (mode, reuse),
         };
         let by = match thin {

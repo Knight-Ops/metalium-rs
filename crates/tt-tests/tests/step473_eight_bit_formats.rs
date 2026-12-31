@@ -91,7 +91,7 @@ fn through_srca(
 
 /// Every one-byte pattern in one mode.
 fn every_byte(dev: &mut harness::Dev<'_>, format: L1Format, code: u32, mode: Mode) -> Vec<u32> {
-    let halves = [0..128, 128..256].map(|half| half.collect::<Vec<u32>>());
+    let halves = [0..128, 128..256].map(std::iter::Iterator::collect::<Vec<u32>>);
     halves
         .iter()
         .flat_map(|half| through_srca(dev, (format, code, mode), half))

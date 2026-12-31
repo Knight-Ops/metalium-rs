@@ -49,7 +49,7 @@ const _: () =
 type Entry = [u32; 8];
 
 fn entry(kind: u32, ch: u8, port: u32, dram_off: u64, l1: u32, len: u32) -> Entry {
-    [kind, ch as u32, port, dram_off as u32, l1, len, 0, 0]
+    [kind, u32::from(ch), port, dram_off as u32, l1, len, 0, 0]
 }
 
 /// The cycles between the first `begin` and the last `end` of the mover's
@@ -214,13 +214,20 @@ type Spread = Box<dyn Fn(u32) -> (usize, u32)>;
 /// through all three of its ports, and every channel in turn.
 fn sweep(one: &mut One<'_>, kind: u32) {
     let name = if kind == op::READ { "read" } else { "write" };
-    let chans: Vec<u8> = one.dram.channels().map(|c| c.index()).collect();
+    let chans: Vec<u8> = one
+        .dram
+        .channels()
+        .map(tt_isa::dram::DramChannel::index)
+        .collect();
     let n = chans.len();
     if kind == op::WRITE {
         let src = pattern(L1_SPAN as usize, 3);
         let t = one.m.tile();
-        one.d.write(&one.w, t, L1 as u64, &src).unwrap();
-        let _ = one.d.read32(&one.w, t, (L1 + L1_SPAN - 4) as u64).unwrap();
+        one.d.write(&one.w, t, u64::from(L1), &src).unwrap();
+        let _ = one
+            .d
+            .read32(&one.w, t, u64::from(L1 + L1_SPAN - 4))
+            .unwrap();
     }
     let link = one.c.noc_link();
     let chan = one.c.gddr_channel();
@@ -229,7 +236,7 @@ fn sweep(one: &mut One<'_>, kind: u32) {
     println!("MEASURE sweep: in-flight cap {cap}");
     for len in SIZES {
         let count = entries_of(len);
-        let bytes = (count * len) as f64;
+        let bytes = f64::from(count * len);
         let shapes: [(&str, Spread, Option<&Peak>); 3] = [
             ("1ch 1port", Box::new(|_| (0, 0)), chan.as_ref()),
             ("1ch 3ports", Box::new(|i| (0, i % 3)), chan.as_ref()),
@@ -249,7 +256,7 @@ fn sweep(one: &mut One<'_>, kind: u32) {
                         kind,
                         chans[c],
                         port,
-                        BASE + (k * len) as u64,
+                        BASE + u64::from(k * len),
                         L1 + (i * len) % L1_SPAN,
                         len,
                     )
@@ -268,7 +275,7 @@ fn sweep(one: &mut One<'_>, kind: u32) {
                 &format!("gddr {name} 1 tile {shape:<10} {len:>6} B cycles/entry"),
                 "cycles",
                 "device",
-                cycles.map(|c| c / count as f64),
+                cycles.map(|c| c / f64::from(count)),
             );
         }
     }
@@ -309,7 +316,7 @@ fn mover_read_sweep() {
             one.m.run_list(one.d, &one.w, &list).unwrap();
             let mut back = vec![0u8; L1_SPAN as usize];
             one.d
-                .l1_read(&one.w, one.m.tile(), L1 as u64, &mut back)
+                .l1_read(&one.w, one.m.tile(), u64::from(L1), &mut back)
                 .unwrap();
             assert!(
                 back[..] == data[(1 << 20) - L1_SPAN as usize..],
@@ -407,7 +414,7 @@ fn mover_gather_rate() {
                 .unwrap();
             }
             let reads = plain.len() as f64;
-            assert_eq!(reads, (RECORDS * (ROWS * KT + KT * COLS)) as f64);
+            assert_eq!(reads, f64::from(RECORDS * (ROWS * KT + KT * COLS)));
             // Only the lists' begin and end stamped: the reads run as they do untraced.
             let t = one.m.tile();
             let trace = one.m.mover().at(dm::TRACE);
@@ -433,7 +440,7 @@ fn mover_gather_rate() {
                 report_rate(
                     &format!("gather rate: {what}, {reads} x {slot} B"),
                     "device",
-                    reads * slot as f64,
+                    reads * f64::from(slot),
                     cycles.map(|c| one.c.cycles_to_us(c)),
                     None,
                 );
@@ -527,7 +534,7 @@ fn mover_gather_rate() {
                 for rec in list.chunks(record::len(record::GATHER)) {
                     record::expand_reads(rec, |_| 0, |_| Ok(())).unwrap();
                 }
-                let tiles = (RECORDS * tiles) as f64;
+                let tiles = f64::from(RECORDS * tiles);
                 let cycles = list_cycles(one.d, &one.w, &mut one.m, &list);
                 report(
                     &format!("gather rate: {what}, cycles a {slot}-byte tile's bytes"),
@@ -572,7 +579,11 @@ fn mover_write_sweep() {
             one.m.run_list(one.d, &one.w, &list).unwrap();
             let mut back = vec![0u8; L1_SPAN as usize];
             one.d
-                .dram_read(&one.w4, ch.range(at, L1_SPAN as u64).unwrap(), &mut back)
+                .dram_read(
+                    &one.w4,
+                    ch.range(at, u64::from(L1_SPAN)).unwrap(),
+                    &mut back,
+                )
                 .unwrap();
             assert!(
                 back == pattern(L1_SPAN as usize, 3),
@@ -604,7 +615,7 @@ fn mover_overhead() {
                     &format!("mover {count:>3} WAITs per entry"),
                     "cycles",
                     "device",
-                    cycles.map(|c| c / count as f64),
+                    cycles.map(|c| c / f64::from(count)),
                 );
             }
             // Tracing's own cost: the same 256 x 4 KiB read, host-timed, with
@@ -616,7 +627,7 @@ fn mover_overhead() {
                         op::READ,
                         ch,
                         0,
-                        BASE + i as u64 * 4096,
+                        BASE + u64::from(i) * 4096,
                         L1 + (i * 4096) % L1_SPAN,
                         4096,
                     )
@@ -723,7 +734,7 @@ fn fleet_on(d: &mut Dev<'static>, mover: dm::Mover) -> Fleet {
     // Every span here is the mover's own stamps, which only an image built with
     // the `profile` feature carries: without it a run reads empty traces.
     assert!(
-        movers.iter().all(|m| m.stamps()),
+        movers.iter().all(tt_kernels::dm::DataMover::stamps),
         "the mover image cannot stamp: run with `cargo xtask bench --feature profile`"
     );
     let (offset, skew_bound) = skew(d, &w, &movers, &c);
@@ -767,7 +778,7 @@ fn skew(
         // The counter, less where the host's clock says tile 0's would be.
         v as f64 - (h + h2) / 2.0 * c.cycles_per_us()
     };
-    let tiles: Vec<_> = movers.iter().map(|m| m.tile()).collect();
+    let tiles: Vec<_> = movers.iter().map(tt_kernels::dm::DataMover::tile).collect();
     let fwd: Vec<f64> = tiles.iter().map(|&t| sample(d, t)).collect();
     let mut rev: Vec<f64> = tiles.iter().rev().map(|&t| sample(d, t)).collect();
     rev.reverse();
@@ -941,7 +952,7 @@ fn nearest(f: &Fleet, n: usize) -> Vec<(u8, u8)> {
             .collect()
     };
     // Rows count down from a tile's own: a row at or above it is that far.
-    let gap = |tile_y: u8, row: u8| (tile_y as i32 - row as i32).rem_euclid(12) as u8;
+    let gap = |tile_y: u8, row: u8| (i32::from(tile_y) - i32::from(row)).rem_euclid(12) as u8;
     let mut out = vec![(0u8, 0u8); n];
     for half in [0u8, 4] {
         let mut tiles: Vec<usize> = (0..n)
@@ -958,9 +969,9 @@ fn nearest(f: &Fleet, n: usize) -> Vec<(u8, u8)> {
                 .map(|&p| {
                     let row = DRAM_RAW_Y[(c % 4) as usize][p as usize];
                     if row < 2 {
-                        row as u32 + 12
+                        u32::from(row) + 12
                     } else {
-                        row as u32
+                        u32::from(row)
                     }
                 })
                 .sum::<u32>()
@@ -1022,7 +1033,7 @@ fn adjacent_tiles(f: &Fleet) -> Vec<usize> {
 /// [`nearest`] chooses.
 fn nearest_port(f: &Fleet, t: usize, ch: u8) -> u8 {
     let c = f.dram.channel(ch).unwrap();
-    let gap = |row: u8| (f.raw[t].1 as i32 - row as i32).rem_euclid(12);
+    let gap = |row: u8| (i32::from(f.raw[t].1) - i32::from(row)).rem_euclid(12);
     (0..tt_isa::dram::PORTS)
         .filter(|&p| c.owns(Niu::Noc0, p))
         .min_by_key(|&p| gap(DRAM_RAW_Y[(ch % 4) as usize][p as usize]))
@@ -1041,7 +1052,7 @@ fn banked_tiles(f: &Fleet, r: usize) -> Vec<usize> {
         group.sort_by_key(|&t| {
             let row = DRAM_RAW_Y[(c % 4) as usize][near[t].1 as usize];
             (
-                (f.raw[t].1 as i32 - row as i32).rem_euclid(12),
+                (i32::from(f.raw[t].1) - i32::from(row)).rem_euclid(12),
                 f.raw[t].0.abs_diff(dram_x),
                 t,
             )
@@ -1106,7 +1117,7 @@ impl Shape {
     };
 
     fn bytes(self) -> f64 {
-        (self.entries * self.len) as f64
+        f64::from(self.entries * self.len)
     }
 }
 
@@ -1114,14 +1125,18 @@ impl Shape {
 /// every channel, so no two tiles touch the same bytes.
 fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec<Entry> {
     let Shape { entries, len } = shape;
-    let chans: Vec<u8> = fleet.dram.channels().map(|c| c.index()).collect();
+    let chans: Vec<u8> = fleet
+        .dram
+        .channels()
+        .map(tt_isa::dram::DramChannel::index)
+        .collect();
     let nc = chans.len() as u32;
     let coord = fleet.movers[0].tile();
     let mut list = vec![[
         op::BARRIER,
         n as u32,
-        coord.x() as u32,
-        coord.y() as u32,
+        u32::from(coord.x()),
+        u32::from(coord.y()),
         0,
         0,
         0,
@@ -1137,21 +1152,21 @@ fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec
     match mix {
         Mix::Banked(r) => {
             let (ch, k) = ((tile / r as usize) as u8, (tile % r as usize) as u64);
-            let port = nearest_port(fleet, tile, ch) as u32;
+            let port = u32::from(nearest_port(fleet, tile, ch));
             for i in 0..entries {
-                let off = BASE + k * (entries * len) as u64 + (i * len) as u64;
+                let off = BASE + k * u64::from(entries * len) + u64::from(i * len);
                 list.push(entry(op::READ, ch, port, off, ring_slot(i, len), len));
             }
             return list;
         }
         Mix::Decode { nc } => {
-            let nc = nc as u32;
+            let nc = u32::from(nc);
             let (kt, ct) = (entries / nc, n as u32 * nc);
             let mut i = 0;
             for kk in 0..kt {
                 for j in tile as u32 * nc..(tile as u32 + 1) * nc {
-                    let t = (kk * ct + j) as u64;
-                    let off = BASE + (t / 8) * len as u64;
+                    let t = u64::from(kk * ct + j);
+                    let off = BASE + (t / 8) * u64::from(len);
                     let port = (kk + j) % 3;
                     list.push(entry(
                         op::READ,
@@ -1169,14 +1184,14 @@ fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec
         Mix::DecodeContiguous => {
             assert_eq!(nc, 8, "the layout assumes all eight channels");
             let ch = chans[tile % 8];
-            let share = (entries * len) as u64;
+            let share = u64::from(entries * len);
             let first = BASE + (tile / 8) as u64 * share;
             for i in 0..entries {
                 list.push(entry(
                     op::READ,
                     ch,
                     i % 3,
-                    first + (i * len) as u64,
+                    first + u64::from(i * len),
                     ring_slot(i, len),
                     len,
                 ));
@@ -1207,7 +1222,7 @@ fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec
     for i in 0..entries {
         let (c, k) = match mix {
             Mix::OneChannel | Mix::OneChannelWrite => (0, i),
-            Mix::Nearest | Mix::NearestBothPorts => (near.unwrap().0 as u32, i),
+            Mix::Nearest | Mix::NearestBothPorts => (u32::from(near.unwrap().0), i),
             Mix::Adjacent => (tile as u32, i),
             Mix::Column => {
                 let half = if fleet.raw[tile].0 < DRAM_MID_X { 0 } else { 4 };
@@ -1223,19 +1238,19 @@ fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec
             // One reader a channel: its stream starts at the channel's base.
             Mix::Adjacent => 0,
             Mix::OneChannel | Mix::OneChannelWrite | Mix::Nearest | Mix::NearestBothPorts => {
-                (entries * len) as u64
+                u64::from(entries * len)
             }
             _ => 1 << 20,
         };
-        let off = BASE + tile as u64 * per_tile + (k * len) as u64;
+        let off = BASE + tile as u64 * per_tile + u64::from(k * len);
         list.push(entry(
             kind,
             chans[c as usize],
             match (mix, near) {
                 // NoC #0's two endpoints, 0 and 2, in turn.
                 (Mix::NearestBothPorts, _) => 2 * (i % 2),
-                (Mix::Adjacent, _) => ADJ_PORT[tile] as u32,
-                (_, Some((_, p))) => p as u32,
+                (Mix::Adjacent, _) => u32::from(ADJ_PORT[tile]),
+                (_, Some((_, p))) => u32::from(p),
                 _ => tile as u32 % 3,
             },
             off,
@@ -1281,7 +1296,7 @@ fn write_packet(writes: &[Entry], trailer: Option<Entry>) -> Vec<Entry> {
         reader.len() as u32,
         writes.len() as u32 + 2,
         1,
-        trailer.is_some() as u32,
+        u32::from(trailer.is_some()),
         0,
         0,
         0,
@@ -1339,7 +1354,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
         let issuers = if mix.writes() { &f.writers } else { &f.movers };
         issuers[..n]
             .iter()
-            .map(|m| m.throttle(d, &f.w).unwrap().stalls as u64)
+            .map(|m| u64::from(m.throttle(d, &f.w).unwrap().stalls))
             .sum::<u64>()
     };
     let stalls_before = throttle(d, f);
@@ -1391,7 +1406,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
                             && event == ev::ENTRY_END
                             && ev::detail(e.token) == op::READ
                     })
-                    .map(|e| (e.cycles as i64 - f.offset[i], shape.len as u64)),
+                    .map(|e| (e.cycles as i64 - f.offset[i], u64::from(shape.len))),
             );
         }
         // The barrier is the list's first entry. Its end is this tile's arrival (split barriers,
@@ -1586,7 +1601,7 @@ fn gddr_aggregate() {
         let check = [0usize, have - 1];
         for &t in &check {
             for ch in f.dram.channels() {
-                let data = pattern(1 << 20, t as u32 * 16 + ch.index() as u32 + 1);
+                let data = pattern(1 << 20, t as u32 * 16 + u32::from(ch.index()) + 1);
                 d.dram_write(
                     &f.w4,
                     ch.range(BASE + t as u64 * (1 << 20), 1 << 20).unwrap(),
@@ -1628,7 +1643,7 @@ fn gddr_aggregate() {
             }
             if mix == Mix::Write {
                 for m in &f.movers {
-                    d.write(&f.w, m.tile(), L1 as u64, &src).unwrap();
+                    d.write(&f.w, m.tile(), u64::from(L1), &src).unwrap();
                 }
             }
             let peak = if mix == Mix::OneChannel {
@@ -1656,12 +1671,12 @@ fn gddr_aggregate() {
                     let last = &list[list.len() - 4..];
                     f.movers[t].run_list(d, &f.w, last).unwrap();
                     let mut back = vec![0u8; L1_SPAN as usize];
-                    d.l1_read(&f.w, f.movers[t].tile(), L1 as u64, &mut back)
+                    d.l1_read(&f.w, f.movers[t].tile(), u64::from(L1), &mut back)
                         .unwrap();
                     let len = agg_shape().len as usize;
                     for (k, e) in last.iter().enumerate() {
                         let ch = e[1];
-                        let at = (e[3] as u64 - BASE - t as u64 * (1 << 20)) as usize;
+                        let at = (u64::from(e[3]) - BASE - t as u64 * (1 << 20)) as usize;
                         let want = pattern(1 << 20, t as u32 * 16 + ch + 1);
                         let l1 = (e[4] - L1) as usize;
                         assert!(
@@ -1679,7 +1694,7 @@ fn gddr_aggregate() {
             let mut back = vec![0u8; AGG_LEN as usize];
             d.dram_read(
                 &f.w4,
-                ch.range(list[1][3] as u64, AGG_LEN as u64).unwrap(),
+                ch.range(u64::from(list[1][3]), u64::from(AGG_LEN)).unwrap(),
                 &mut back,
             )
             .unwrap();
@@ -1786,13 +1801,17 @@ fn gddr_aggregate_affinity() {
                 for (k, e) in last.iter().enumerate() {
                     let ch = f.dram.channel(e[1] as u8).unwrap();
                     let p = pattern(shape.len as usize, (t * 16 + k) as u32 + 7);
-                    d.dram_write(&f.w4, ch.range(e[3] as u64, shape.len as u64).unwrap(), &p)
-                        .unwrap();
+                    d.dram_write(
+                        &f.w4,
+                        ch.range(u64::from(e[3]), u64::from(shape.len)).unwrap(),
+                        &p,
+                    )
+                    .unwrap();
                     want.push(p);
                 }
                 f.movers[t].run_list(d, &f.w, last).unwrap();
                 let mut back = vec![0u8; L1_SPAN as usize];
-                d.l1_read(&f.w, f.movers[t].tile(), L1 as u64, &mut back)
+                d.l1_read(&f.w, f.movers[t].tile(), u64::from(L1), &mut back)
                     .unwrap();
                 for (k, e) in last.iter().enumerate() {
                     let l1 = (e[4] - L1) as usize;
@@ -1873,7 +1892,7 @@ fn adj_shape(fmt: &AdjFormat, stream: bool) -> Shape {
         fmt.page
     };
     Shape {
-        entries: ((fmt.per_bank / len as u64) as u32).clamp(1, dm::LIST_MAX - 2),
+        entries: ((fmt.per_bank / u64::from(len)) as u32).clamp(1, dm::LIST_MAX - 2),
         len,
     }
 }
@@ -1892,13 +1911,17 @@ fn adj_check(d: &mut Dev<'_>, f: &mut Fleet, shape: Shape) {
         for (k, e) in last.iter().enumerate() {
             let ch = f.dram.channel(e[1] as u8).unwrap();
             let p = pattern(shape.len as usize, (t * 16 + k) as u32 + 7);
-            d.dram_write(&f.w4, ch.range(e[3] as u64, shape.len as u64).unwrap(), &p)
-                .unwrap();
+            d.dram_write(
+                &f.w4,
+                ch.range(u64::from(e[3]), u64::from(shape.len)).unwrap(),
+                &p,
+            )
+            .unwrap();
             want.push(p);
         }
         f.movers[t].run_list(d, &f.w, last).unwrap();
         let mut back = vec![0u8; L1_SPAN as usize];
-        d.l1_read(&f.w, f.movers[t].tile(), L1 as u64, &mut back)
+        d.l1_read(&f.w, f.movers[t].tile(), u64::from(L1), &mut back)
             .unwrap();
         for (k, e) in last.iter().enumerate() {
             let l1 = (e[4] - L1) as usize;
@@ -1989,8 +2012,8 @@ fn gddr_adjacent_banks() {
                     fmt.name,
                     shape.entries,
                     shape.len,
-                    shape.bytes() / (1 << 20) as f64,
-                    fmt.per_bank as f64 / (1 << 20) as f64
+                    shape.bytes() / f64::from(1 << 20),
+                    fmt.per_bank as f64 / f64::from(1 << 20)
                 );
                 for &cap in &caps {
                     for m in &f.movers[..8] {
@@ -2392,7 +2415,7 @@ fn decode_unit_read_rate() {
                 // Requests in flight at most: the cap (0 is the NIU's own), or every request.
                 let piece = s.len.min(niu::MAX_REQUEST_BYTES);
                 let depth = if cap == 0 {
-                    niu::MAX_IN_FLIGHT as u32
+                    u32::from(niu::MAX_IN_FLIGHT)
                 } else {
                     cap
                 };
@@ -2403,7 +2426,7 @@ fn decode_unit_read_rate() {
                     u.median,
                     u.p10,
                     u.p90,
-                    in_flight as f64 / (u.median * 1e3)
+                    f64::from(in_flight) / (u.median * 1e3)
                 );
                 if n > 1 {
                     let by: Vec<String> = (0..8)
@@ -2429,7 +2452,7 @@ fn decode_unit_read_rate() {
             for t in [0, n - 1] {
                 let at_tile = f.movers[t].tile();
                 let mut ring = vec![0u8; L1_SPAN as usize];
-                d.l1_read(&f.w, at_tile, L1 as u64, &mut ring).unwrap();
+                d.l1_read(&f.w, at_tile, u64::from(L1), &mut ring).unwrap();
                 let c = s.channel(t);
                 for i in s.last() {
                     let at = (s.slot(i) - L1) as usize;
@@ -2476,7 +2499,7 @@ fn gddr_aggregate_nocs() {
         let cap = env_cap();
         // The writes are NC's (in B's packets): its cap and its NoC.
         for m in &f.writers {
-            d.write(&f.w, m.tile(), L1 as u64, &src).unwrap();
+            d.write(&f.w, m.tile(), u64::from(L1), &src).unwrap();
             m.set_in_flight_cap(d, &f.w, cap).unwrap();
         }
         println!("MEASURE nocs: in-flight cap {cap}");
@@ -2509,7 +2532,8 @@ fn gddr_aggregate_nocs() {
             // A write through `noc` lands: tile 0's first write entry, run
             // alone (a packet of its own, on B) from a known L1.
             let list = agg_list(&f, 0, have, Mix::Write, shape);
-            d.write(&f.w, f.movers[0].tile(), L1 as u64, &src).unwrap();
+            d.write(&f.w, f.movers[0].tile(), u64::from(L1), &src)
+                .unwrap();
             f.movers[0]
                 .run_list(d, &f.w, &write_packet(&list[1..2], None))
                 .unwrap();
@@ -2517,7 +2541,8 @@ fn gddr_aggregate_nocs() {
             let mut back = vec![0u8; shape.len as usize];
             d.dram_read(
                 &f.w4,
-                ch.range(list[1][3] as u64, shape.len as u64).unwrap(),
+                ch.range(u64::from(list[1][3]), u64::from(shape.len))
+                    .unwrap(),
                 &mut back,
             )
             .unwrap();
@@ -2604,11 +2629,11 @@ fn gddr_in_flight() {
             let last = &list[list.len() - (L1_SPAN / shape.len) as usize..];
             f.movers[t].run_list(d, &f.w, last).unwrap();
             let mut back = vec![0u8; L1_SPAN as usize];
-            d.l1_read(&f.w, f.movers[t].tile(), L1 as u64, &mut back)
+            d.l1_read(&f.w, f.movers[t].tile(), u64::from(L1), &mut back)
                 .unwrap();
             let want = pattern(per_tile, t as u32 + 101);
             for e in last {
-                let at = (e[3] as u64 - BASE) as usize - t * per_tile;
+                let at = (u64::from(e[3]) - BASE) as usize - t * per_tile;
                 let l1 = (e[4] - L1) as usize;
                 assert!(
                     back[l1..l1 + shape.len as usize] == want[at..at + shape.len as usize],
@@ -2668,13 +2693,17 @@ fn copy_entry() -> u32 {
 /// to the same place above [`COPY_DST`].
 fn copy_lists(f: &Fleet, t: usize, n: usize, copy: CopyScheme) -> (Vec<Entry>, Vec<Entry>) {
     use tt_isa::dataflow::{Action, Stream};
-    let chans: Vec<u8> = f.dram.channels().map(|c| c.index()).collect();
+    let chans: Vec<u8> = f
+        .dram
+        .channels()
+        .map(tt_isa::dram::DramChannel::index)
+        .collect();
     let nc_ = chans.len() as u32;
     let coord = f.movers[0].tile();
     let piece = copy_entry();
     let block = |k: u32, kind: u32| -> Vec<Entry> {
         let ch = chans[((k + t as u32) % nc_) as usize];
-        let off = t as u64 * (1 << 20) + ((k / nc_) * COPY_BLOCK) as u64;
+        let off = t as u64 * (1 << 20) + u64::from((k / nc_) * COPY_BLOCK);
         let dram = if kind == op::READ { BASE } else { COPY_DST } + off;
         (0..COPY_BLOCK / piece)
             .map(|p| {
@@ -2682,7 +2711,7 @@ fn copy_lists(f: &Fleet, t: usize, n: usize, copy: CopyScheme) -> (Vec<Entry>, V
                     kind,
                     ch,
                     0,
-                    dram + (p * piece) as u64,
+                    dram + u64::from(p * piece),
                     L1 + (k % 2) * COPY_BLOCK + p * piece,
                     piece,
                 )
@@ -2734,8 +2763,8 @@ fn copy_lists(f: &Fleet, t: usize, n: usize, copy: CopyScheme) -> (Vec<Entry>, V
     let barrier = vec![[
         op::BARRIER,
         n as u32,
-        coord.x() as u32,
-        coord.y() as u32,
+        u32::from(coord.x()),
+        u32::from(coord.y()),
         0,
         0,
         0,
@@ -2783,7 +2812,7 @@ fn copy_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, copy: CopyScheme) -> f64 {
         first = first.min(released as i64 - f.offset[t]);
         last = last.max(end as i64 - f.offset[t]);
     }
-    let bytes = (copy_blocks() * COPY_BLOCK) as f64 * n as f64;
+    let bytes = f64::from(copy_blocks() * COPY_BLOCK) * n as f64;
     f.c.rate(bytes, (last - first) as f64)
 }
 
@@ -2827,7 +2856,7 @@ fn copy_pipeline() {
         let check = [0usize, counts.iter().copied().max().unwrap_or(1) - 1];
         for &t in &check {
             for ch in f.dram.channels() {
-                let data = pattern(1 << 20, t as u32 * 16 + ch.index() as u32 + 1);
+                let data = pattern(1 << 20, t as u32 * 16 + u32::from(ch.index()) + 1);
                 d.dram_write(
                     &f.w4,
                     ch.range(BASE + t as u64 * (1 << 20), 1 << 20).unwrap(),
@@ -2840,7 +2869,7 @@ fn copy_pipeline() {
             for &n in &counts {
                 copy_run(d, &mut f, n, copy);
                 let rates: Vec<f64> = (0..REPS).map(|_| copy_run(d, &mut f, n, copy)).collect();
-                let bytes = (copy_blocks() * COPY_BLOCK) as f64 * n as f64;
+                let bytes = f64::from(copy_blocks() * COPY_BLOCK) * n as f64;
                 report_rate(
                     &format!("copy {copy:?} {n:>3} tiles"),
                     "device",
@@ -2853,9 +2882,9 @@ fn copy_pipeline() {
             // destinations against their sources.
             for &t in &check {
                 for ch in f.dram.channels() {
-                    let want = pattern(1 << 20, t as u32 * 16 + ch.index() as u32 + 1);
+                    let want = pattern(1 << 20, t as u32 * 16 + u32::from(ch.index()) + 1);
                     let used =
-                        (copy_blocks() / f.dram.channel_count() as u32 * COPY_BLOCK) as usize;
+                        (copy_blocks() / u32::from(f.dram.channel_count()) * COPY_BLOCK) as usize;
                     let mut back = vec![0u8; used];
                     d.dram_read(
                         &f.w4,
@@ -2939,7 +2968,7 @@ fn row_moves_per_face_row() {
         let t = one.m.tile();
         for (r, &v) in rows.iter().enumerate() {
             let at = idx_at + 16 + ((r as u32 / 16) * 256 + r as u32 % 16) * 4;
-            one.d.write32(&one.w, t, at as u64, v).unwrap();
+            one.d.write32(&one.w, t, u64::from(at), v).unwrap();
         }
     };
     let record_list = |head: u32, x: &TensorRef| -> Vec<Entry> {
@@ -2983,7 +3012,7 @@ fn row_moves_per_face_row() {
                     one,
                     &format!("NC SCATTER_ROWS {pattern}"),
                     cycles,
-                    (RECORDS as u32 * moves) as f64,
+                    f64::from(RECORDS as u32 * moves),
                 );
             }
             // The same writes `scattered` makes, as plain entries (as the record emits them).
@@ -3020,7 +3049,7 @@ fn row_moves_per_face_row() {
                 one,
                 "B SELECT_ROWS scattered",
                 cycles,
-                (RECORDS as u32 * 32 * COLS * 2) as f64,
+                f64::from(RECORDS as u32 * 32 * COLS * 2),
             );
         });
     });

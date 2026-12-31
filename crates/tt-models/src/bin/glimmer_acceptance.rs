@@ -95,7 +95,7 @@ fn args() -> Fallible<Args> {
     };
     let mut given = std::env::args().skip(1);
     while let Some(flag) = given.next() {
-        let mut value = || given.next().ok_or(format!("{flag} takes a value"));
+        let mut value = || given.next().ok_or_else(|| format!("{flag} takes a value"));
         match flag.as_str() {
             "--transcripts" => {
                 let path = value()?;
@@ -151,9 +151,9 @@ fn name_of(ids: &[i32], taps: &[usize]) -> String {
         .iter()
         .copied()
         .chain(taps)
-        .flat_map(|id| id.to_le_bytes())
+        .flat_map(i32::to_le_bytes)
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
     format!("target-{hash:016x}-{}.safetensors", ids.len())
 }
@@ -299,7 +299,7 @@ fn measure(
                 agreeing(drafts, truth)
             } else {
                 let (accepted, out) = drawn(k, truth, p, q, || splitmix(&mut state[walk]));
-                foreign += out as usize;
+                foreign += usize::from(out);
                 accepted
             }
         },
@@ -321,7 +321,7 @@ fn estimate(of: &[(Round, f64)]) -> Option<f64> {
 }
 
 fn show(x: Option<f64>) -> String {
-    x.map_or("-".into(), |x| format!("{x:.2}"))
+    x.map_or_else(|| "-".into(), |x| format!("{x:.2}"))
 }
 
 fn table(
@@ -362,7 +362,7 @@ fn table(
                 c.continuation.len(),
                 show(greedy),
                 all.iter().filter(|r| r.whole).count(),
-                sampled.unwrap_or("-".into()),
+                sampled.unwrap_or_else(|| "-".into()),
                 histogram(&all, block - 1),
             );
             if m.foreign > 0 {

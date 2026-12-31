@@ -233,7 +233,7 @@ impl Plan {
                 let spared = of(|t| t.gddr_bytes().iter().sum()).sum();
                 let ops: usize = lives.iter().map(|(a, b)| b - a + 1).sum();
                 Out {
-                    held: bytes as u128 * ops as u128,
+                    held: u128::from(bytes) * ops as u128,
                     members,
                     lives,
                     bytes,
@@ -244,8 +244,8 @@ impl Plan {
             .collect();
         // `spared / held`, compared across; the first tensor's on a tie.
         out.sort_by(|a, b| {
-            (b.spared as u128 * a.held)
-                .cmp(&(a.spared as u128 * b.held))
+            (u128::from(b.spared) * a.held)
+                .cmp(&(u128::from(a.spared) * b.held))
                 .then(a.members[0].cmp(&b.members[0]))
         });
         // What is placed, found by the buckets of ops its lifetimes touch: `(lifetime, range)`.
@@ -415,7 +415,7 @@ impl Plan {
                             .iter()
                             .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
                             .sum();
-                        (spared as u128, bytes[c].max(1) as u128)
+                        (u128::from(spared), u128::from(bytes[c].max(1)))
                     })
                     .collect();
                 out.sort_by(|&a, &b| {

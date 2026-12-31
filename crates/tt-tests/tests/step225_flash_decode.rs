@@ -161,7 +161,7 @@ fn probe_the_model_on_a_full_mantissa_product() {
                 )
                 .0;
                 if want.to_bits() != got[i * n + j].to_bits() {
-                    let ulps = got[i * n + j].to_bits() as i64 - want.to_bits() as i64;
+                    let ulps = i64::from(got[i * n + j].to_bits()) - i64::from(want.to_bits());
                     eprintln!(
                         "MISS ({i},{j}): device {} model {} ({ulps:+} ulp of the magnitude)",
                         got[i * n + j],

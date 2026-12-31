@@ -43,7 +43,7 @@ impl FakeTransport {
         let index = (offset / WindowKind::TwoMib.size()) as u16;
         let offset_in_window = offset % WindowKind::TwoMib.size();
         let w = self.tlb_cfg.get(&index)?;
-        let local_offset = (w[0] as u64) | (((w[1] & 0x7FF) as u64) << 32);
+        let local_offset = u64::from(w[0]) | (u64::from(w[1] & 0x7FF) << 32);
         let x = ((w[1] >> 11) & 0x3F) as u16;
         let y = ((w[1] >> 17) & 0x3F) as u16;
         Some((x | (y << 6), (local_offset << 21) | offset_in_window))
@@ -67,7 +67,7 @@ impl Transport for FakeTransport {
                     && i != KERNEL_RESERVED_WINDOW
                     && !taken.contains(&i)
             })
-            .ok_or(TransportError::OutOfBounds {
+            .ok_or_else(|| TransportError::OutOfBounds {
                 bar: kind.bar(),
                 offset: 0,
                 len: 0,

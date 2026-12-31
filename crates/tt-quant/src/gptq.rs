@@ -228,7 +228,7 @@ impl Factor {
             }
             sum += y[..rows * n]
                 .par_chunks(n)
-                .map(|r| r.iter().map(|v| (*v as f64).powi(2)).sum::<f64>())
+                .map(|r| r.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>())
                 .collect::<Vec<_>>()
                 .iter()
                 .sum::<f64>();
@@ -266,9 +266,9 @@ impl Factor {
                 let row = &mut q[i * cols..][..cols];
                 let mut error = 0f64;
                 for (t, q) in target.chunks(GROUP).zip(row.chunks_mut(GROUP)) {
-                    error += nearest(t, format, q) as f64;
+                    error += f64::from(nearest(t, format, q));
                 }
-                loss += error * (l[i] as f64).powi(2);
+                loss += error * f64::from(l[i]).powi(2);
                 for ((e, q), w) in e[i * cols..][..cols].iter_mut().zip(&*row).zip(from) {
                     *e = q - w;
                 }
@@ -333,7 +333,7 @@ mod tests {
                 (0..n)
                     .map(|c| {
                         (0..k)
-                            .map(|i| x[i] as f64 * (a[i * n + c] - b[i * n + c]) as f64)
+                            .map(|i| f64::from(x[i]) * f64::from(a[i * n + c] - b[i * n + c]))
                             .sum::<f64>()
                             .powi(2)
                     })
@@ -407,23 +407,23 @@ mod tests {
         let mut h = vec![0f32; k * k];
         add_second_moment(&x, k, &mut h);
         let want = noise(k * n, 6);
-        let add = DAMP * (0..k).map(|i| h[i * k + i] as f64).sum::<f64>() / k as f64;
-        let at = |i: usize, j: usize| h[i.max(j) * k + i.min(j)] as f64;
+        let add = DAMP * (0..k).map(|i| f64::from(h[i * k + i])).sum::<f64>() / k as f64;
+        let at = |i: usize, j: usize| f64::from(h[i.max(j) * k + i.min(j)]);
         let mut b = vec![0f32; k * n];
         for i in 0..k {
             for c in 0..n {
-                let sum: f64 = (0..k).map(|j| at(i, j) * want[j * n + c] as f64).sum();
-                b[i * n + c] = (sum + add * want[i * n + c] as f64) as f32;
+                let sum: f64 = (0..k).map(|j| at(i, j) * f64::from(want[j * n + c])).sum();
+                b[i * n + c] = (sum + add * f64::from(want[i * n + c])) as f32;
             }
         }
         let got = Factor::new(&h, k).unwrap().solve(&b, n);
         assert!(Factor::new(&vec![f32::NAN; k * k], k).is_err());
-        let size = |v: &mut dyn Iterator<Item = f32>| v.map(|v| (v as f64).powi(2)).sum::<f64>();
+        let size = |v: &mut dyn Iterator<Item = f32>| v.map(|v| f64::from(v).powi(2)).sum::<f64>();
         let off =
             size(&mut got.iter().zip(&want).map(|(a, b)| a - b)) / size(&mut want.iter().copied());
         // F32's rounding over k terms a row, times the matrix's condition number: the damping
         // bounds it by (largest eigenvalue <= trace) / add = k / DAMP.
-        let bound = (k as f64 * f32::EPSILON as f64 * k as f64 / DAMP).powi(2);
+        let bound = (k as f64 * f64::from(f32::EPSILON) * k as f64 / DAMP).powi(2);
         assert!(off < bound.min(1e-6), "{off:e} against {bound:e}");
     }
 }

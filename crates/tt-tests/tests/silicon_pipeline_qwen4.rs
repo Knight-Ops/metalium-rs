@@ -189,7 +189,9 @@ fn rounds_choose_as_when_given(
             let mut draws = Draws::new(11);
             let mut choose = |logits: &[f32]| match sampler {
                 Sampler::Greedy => ladder_support::argmax(logits) as i32,
-                _ => choose_on_host(&[logits], sampler, draws.uniform()) as i32,
+                Sampler::Sample { .. } => {
+                    choose_on_host(&[logits], sampler, draws.uniform()) as i32
+                }
             };
             let (all, vocab) = ([p, got].concat(), cfg.mixer.vocab as i32);
             let mut want = vec![choose(&g.prefill(p).unwrap())];
@@ -516,10 +518,10 @@ fn scores(
     let mut out = Vec::with_capacity(SCORED);
     for (at, &fed) in text.iter().enumerate().skip(after).take(SCORED) {
         let next = fed as usize;
-        let top = logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
+        let top = f64::from(logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)));
         assert!(top.is_finite(), "position {at}'s logits");
-        let sum: f64 = logits.iter().map(|&v| (v as f64 - top).exp()).sum();
-        let nll = sum.ln() + top - logits[next] as f64;
+        let sum: f64 = logits.iter().map(|&v| (f64::from(v) - top).exp()).sum();
+        let nll = sum.ln() + top - f64::from(logits[next]);
         out.push((nll, ladder_support::argmax(&logits) == next));
         logits = decode(fed, at);
     }

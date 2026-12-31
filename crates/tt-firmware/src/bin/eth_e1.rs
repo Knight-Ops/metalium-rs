@@ -95,7 +95,7 @@ fn stamp(tracing: bool, event: u32, seq: u32) {
 fn record(event: u32, seq: u32) {
     let n = rd(mover::TRACE_COUNT);
     if n < mover::TRACE_EVENTS {
-        let at = mover::TRACE_RING + n as u64 * mover::TRACE_RECORD_BYTES;
+        let at = mover::TRACE_RING + u64::from(n) * mover::TRACE_RECORD_BYTES;
         wr(at, event);
         wr(at + 4, seq);
         wr(at + 8, cycles());

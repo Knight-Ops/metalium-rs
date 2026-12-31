@@ -106,7 +106,7 @@ fn close(got: f32, want: f32, rel: f64, what: &str) {
             "{what}: sign"
         );
     } else {
-        let d = (got as f64 - want as f64).abs() / (want as f64).abs();
+        let d = (f64::from(got) - f64::from(want)).abs() / f64::from(want).abs();
         assert!(d <= rel, "{what}: {got:e} vs {want:e}, {d:e} relative");
     }
 }
@@ -121,7 +121,7 @@ fn exp_and_log_are_the_program_and_within_the_bound_of_flex() {
             let flex_error = 1.0 / 8_388_608.0;
             let cases = [
                 ("exp", kind_sfpu::EXP, values(fa.clone().exp()), EXP_BOUND),
-                ("log", kind_sfpu::LOG, values(fa.clone().log()), LOG_BOUND),
+                ("log", kind_sfpu::LOG, values(fa.log()), LOG_BOUND),
             ];
             for (name, kind, want, bound) in cases {
                 let out = s

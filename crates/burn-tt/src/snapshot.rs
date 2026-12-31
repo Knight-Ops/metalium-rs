@@ -106,7 +106,10 @@ static WRITING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// Wait for every snapshot being written: before a process that saved one exits, or it is lost.
 pub fn wait() {
     loop {
-        let next = WRITING.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let next = WRITING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
         match next {
             Some(t) => drop(t.join()),
             None => return,
@@ -303,7 +306,7 @@ impl Point {
             }?;
             for (&device, bound) in self.devices.iter().zip(bound) {
                 server::try_run(device, move |_, ids| {
-                    bound.iter().for_each(|&(id, engine)| ids.bind(id, engine))
+                    bound.iter().for_each(|&(id, engine)| ids.bind(id, engine));
                 })?;
             }
             let every = Arc::new(every);
@@ -368,7 +371,10 @@ impl Point {
         };
         let thread = std::thread::Builder::new().name("trace snapshot".into());
         if let Ok(t) = thread.spawn(write) {
-            WRITING.lock().unwrap_or_else(|p| p.into_inner()).push(t);
+            WRITING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(t);
         }
     }
 
@@ -490,7 +496,10 @@ impl Point {
 
 /// `devices`, as a line says them.
 fn on(devices: &[TtDevice]) -> String {
-    let names: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
+    let names: Vec<String> = devices
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
     names.join(" and ")
 }
 

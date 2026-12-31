@@ -38,7 +38,7 @@ impl<T: Transport> Session<T> {
     /// Let every unit's movers' lists name `arena` in L1 (`DataMover::set_arena`), and each
     /// started later.
     pub(super) fn set_mover_arena(&mut self, arena: tt_isa::l1::Region) -> Result<(), TensorError> {
-        for unit in self.units.iter_mut() {
+        for unit in &mut self.units {
             for m in unit.movers() {
                 m.set_arena(arena)?;
             }
@@ -49,7 +49,7 @@ impl<T: Transport> Session<T> {
 
     /// Let every unit's movers write `writes` ([`L1Writes`]), and each started later.
     pub(super) fn set_l1_writes(&mut self, writes: L1Writes) -> Result<(), TensorError> {
-        for unit in self.units.iter_mut() {
+        for unit in &mut self.units {
             for m in unit.movers() {
                 m.set_l1_writes(writes.clone())?;
             }

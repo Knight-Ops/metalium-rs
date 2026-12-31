@@ -29,8 +29,8 @@ pub(super) const SLOW: &str = "slow";
 /// A test's outcome from its verdict and its entry's category, if it is listed.
 pub(super) fn outcome(verdict: Verdict, listed: Option<&str>) -> Outcome {
     match (verdict, listed) {
-        (Verdict::Pass, None) | (Verdict::Pass, Some(SLOW)) => Outcome::Pass,
-        (_, Some(SLOW)) | (_, None) => Outcome::UnexpectedFailure,
+        (Verdict::Pass, None | Some(SLOW)) => Outcome::Pass,
+        (_, Some(SLOW) | None) => Outcome::UnexpectedFailure,
         (Verdict::Pass, Some(_)) => Outcome::UnexpectedPass,
         (_, Some(_)) => Outcome::ExpectedFailure,
     }
@@ -139,7 +139,7 @@ pub(super) fn read_expected(path: &Path) -> Result<Vec<Group>, String> {
                 group.category = c;
             }
             "reason" => {
-                group.reason = unquote(value).ok_or_else(|| bad(n, "expected a quoted string"))?
+                group.reason = unquote(value).ok_or_else(|| bad(n, "expected a quoted string"))?;
             }
             "timeout_secs" => {
                 let secs = value

@@ -109,16 +109,13 @@ impl<T: Transport> Session<T> {
                             self.settings.ttinsn,
                             self.next_op.label,
                         )?;
-                        let address = match self.units[u]
+                        let Ok(crate::program_cache::Placed::Hit(address)) = self.units[u]
                             .programs
                             .place_hashed(&stored.words, stored.hash)
-                        {
-                            Ok(crate::program_cache::Placed::Hit(address)) => address,
-                            _ => {
-                                return Err(TensorError::Shape(
-                                    "stream body disappeared during capture".into(),
-                                ))
-                            }
+                        else {
+                            return Err(TensorError::Shape(
+                                "stream body disappeared during capture".into(),
+                            ));
                         };
                         let programs = &mut self.units[u].programs;
                         if programs.hold(address) {

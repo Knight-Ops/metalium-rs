@@ -100,7 +100,7 @@ fn random_list(r: &mut Rng, mirror: &[Vec<u8>]) -> (Vec<[u32; 8]>, Vec<u8>) {
         if at + len > WINDOW {
             break;
         }
-        let (c, port) = (r.below(CHANNELS as u64) as usize, r.below(PORTS as u64));
+        let (c, port) = (r.below(CHANNELS as u64) as usize, r.below(u64::from(PORTS)));
         let off = 64 * r.below(((REGION - len) / 64 + 1) as u64) as usize;
         list.push([
             op::READ,
@@ -126,11 +126,11 @@ fn first_difference(got: &[u8], want: &[u8]) -> Option<usize> {
 /// Run `list` on `m` from a poisoned window and return the window.
 fn run(d: &mut Dev<'_>, w: &Window, m: &mut DataMover<Noc0>, list: &[[u32; 8]]) -> Vec<u8> {
     let t = m.tile();
-    d.l1_write(w, t, L1_AT as u64, &vec![POISON; WINDOW])
+    d.l1_write(w, t, u64::from(L1_AT), &vec![POISON; WINDOW])
         .unwrap();
     m.run_list(d, w, list).unwrap();
     let mut back = vec![0u8; WINDOW];
-    d.l1_read(w, t, L1_AT as u64, &mut back).unwrap();
+    d.l1_read(w, t, u64::from(L1_AT), &mut back).unwrap();
     back
 }
 
@@ -180,12 +180,12 @@ fn a_consistent_but_wrong_entry_is_a_mismatch() {
         // oracle knows where it was meant to land.
         let mut wrong = plain;
         wrong[4] += 64;
-        d.l1_write(&w, t, L1_AT as u64, &vec![POISON; WINDOW])
+        d.l1_write(&w, t, u64::from(L1_AT), &vec![POISON; WINDOW])
             .unwrap();
         let n = m.enqueue(d, &w, &[wrong]).unwrap();
         m.wait_for(d, &w, n).unwrap();
         let mut back = vec![0u8; WINDOW];
-        d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
         assert!(
             first_difference(&back, &want).is_some(),
             "a read 64 bytes late compared equal to the oracle"
@@ -244,8 +244,8 @@ fn the_movers_read_sets_the_initiator_as_issue_dram_on_does() {
             let mut m = start(d, &w);
             let entry = [
                 op::READ,
-                c as u32,
-                port as u32,
+                u32::from(c),
+                u32::from(port),
                 (DRAM_AT + off) as u32,
                 L1_AT + at,
                 len,

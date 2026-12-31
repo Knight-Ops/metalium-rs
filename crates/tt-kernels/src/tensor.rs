@@ -123,7 +123,7 @@ pub(crate) use matmul_dram::measured::{
 pub use matmul_dram::measured::{
     forget_measured, measured, measured_choice, measured_trials, thin_measured,
     thin_measured_choice, thin_measured_trials, unanswered_questions, BlockChoice, BlockQuestion,
-    BlockSource, Question, Trials,
+    BlockSource, Measured, Question, Trials,
 };
 pub use matmul_dram::probes::{
     channel_run_gathers, channel_runs, probe_channel_runs_unpermuted, probe_column_shift,

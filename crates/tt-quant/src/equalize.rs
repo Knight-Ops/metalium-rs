@@ -26,7 +26,7 @@ fn sizes(w: &[f32], n: usize) -> Vec<f64> {
     let mut sum = vec![0f64; n];
     for row in w.chunks(n) {
         for (s, v) in sum.iter_mut().zip(row) {
-            *s += (*v as f64).powi(2);
+            *s += f64::from(*v).powi(2);
         }
     }
     let k = (w.len() / n) as f64;
@@ -241,13 +241,13 @@ mod tests {
                     let q = nearest_matrix(&w, dims[1], BfpFormat::Bfp4);
                     // Each output's error against its own size.
                     let e = q.iter().zip(&w).enumerate();
-                    e.map(|(i, (q, w))| ((q - w) as f64 / by[i % dims[1]]).powi(2))
+                    e.map(|(i, (q, w))| (f64::from(q - w) / by[i % dims[1]]).powi(2))
                         .sum::<f64>()
                 };
                 let (before, after) = (share(&model), share(&same));
                 match m.kind {
                     "self_attn.q_proj" | "self_attn.k_proj" => {
-                        assert!((after / before - 1.0).abs() < 1e-9, "{}", m.kind)
+                        assert!((after / before - 1.0).abs() < 1e-9, "{}", m.kind);
                     }
                     kind => assert!(after < 0.5 * before, "{kind}: {after} against {before}"),
                 }

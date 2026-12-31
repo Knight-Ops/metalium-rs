@@ -34,7 +34,7 @@ pub(super) fn parse_program(
             return Err(());
         }
         // SAFETY: first word of checked program.
-        let count = unsafe { l1_read32(at as u64) };
+        let count = unsafe { l1_read32(u64::from(at)) };
         if count == 0 || count as usize > mailbox::params::MAX || count + 1 > rem {
             return Err(());
         }
@@ -50,7 +50,7 @@ pub(super) fn parse_program(
             return Err(());
         }
         // SAFETY: first word of checked loops header.
-        let n = unsafe { l1_read32(at as u64) };
+        let n = unsafe { l1_read32(u64::from(at)) };
         if n as usize > mailbox::loops::MAX || n + 1 > rem {
             return Err(());
         }
@@ -60,7 +60,7 @@ pub(super) fn parse_program(
     };
     for (k, l) in loops.iter_mut().enumerate().take(n) {
         // SAFETY: inside the loops header checked above.
-        *l = mailbox::loops::decode(unsafe { l1_read32((at + 4 * (1 + k as u32)) as u64) });
+        *l = mailbox::loops::decode(unsafe { l1_read32(u64::from(at + 4 * (1 + k as u32))) });
         if l.0 + l.1 > code_len {
             return Err(());
         }
@@ -91,7 +91,7 @@ pub(super) fn parse_program(
     let mut np = 0usize;
     for k in 0..p_count {
         // SAFETY: inside the params header checked above.
-        let raw = unsafe { l1_read32((p_at + 4 * k as u32) as u64) };
+        let raw = unsafe { l1_read32(u64::from(p_at + 4 * k as u32)) };
         let (kind, arg_idx, shift16, target) = mailbox::params::decode(raw).ok_or(())?;
         let val = args[arg_idx as usize];
         match kind {
@@ -117,12 +117,12 @@ pub(super) fn parse_program(
                     return Err(());
                 }
                 // SAFETY: `target < code_len`.
-                let old = unsafe { l1_read32((code + 4 * target) as u64) };
+                let old = unsafe { l1_read32(u64::from(code + 4 * target)) };
                 let half = if shift16 { val >> 16 } else { val & 0xffff };
                 patches[np] = (target, (old & !0xffff) | half);
                 np += 1;
             }
         }
     }
-    Ok((code as u64, code_len, n, np))
+    Ok((u64::from(code), code_len, n, np))
 }

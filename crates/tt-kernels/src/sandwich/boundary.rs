@@ -214,7 +214,7 @@ impl<'a> Cut<'a> {
         let (rt, ct, widest) = (rows.div_ceil(32), cols / 32, part_tiles(rows, cols));
         let parts = ct.div_ceil(widest);
         let groups = deal(rt, parts, tiles.len())?;
-        let most = groups.iter().map(|g| g.len()).max().unwrap_or(0);
+        let most = groups.iter().map(ExactSizeIterator::len).max().unwrap_or(0);
         Some(Cut {
             rows,
             cols,
@@ -239,7 +239,7 @@ impl<'a> Cut<'a> {
     }
 
     /// The part that is the hub of a `half` for a norm, where the sums are sent.
-    fn half_hub(&self, norm: usize, half: usize) -> usize {
+    fn half_hub(norm: usize, half: usize) -> usize {
         HALVES * norm + half
     }
 
@@ -632,7 +632,7 @@ impl Unit<'_> {
 
     /// Whether it is the hub of `half` for a norm.
     fn has_half(&self, norm: usize, half: usize) -> bool {
-        self.cut.half_hub(norm, half) == self.p
+        Cut::half_hub(norm, half) == self.p
     }
 
     /// Every row's sum of the two parts, its squares' sum sent to that row's hub.
@@ -718,7 +718,7 @@ impl Unit<'_> {
         // Every half's write before the credits, each of which waits for them all.
         let (mut writes, mut credits) = (Vec::new(), Vec::new());
         for half in 0..self.halves().len() {
-            let hub = self.tile(cut.half_hub(norm, half));
+            let hub = self.tile(Cut::half_hub(norm, half));
             if norm == 0 && !self.has_half(norm, half) {
                 let [open, _] = half_words(half);
                 writes.push(open.wait(1));

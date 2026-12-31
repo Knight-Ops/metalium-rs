@@ -248,7 +248,7 @@ fn an_entry_read_by_name_and_written_again_is_the_same() {
 
 /// The words the decoded `entry` came from, by its fields.
 fn spelled_again(entry: Entry, w: &[u32; 8]) -> [u32; 8] {
-    let xy = |x: u8, y: u8| (x as u32, y as u32);
+    let xy = |x: u8, y: u8| (u32::from(x), u32::from(y));
     match entry {
         Entry::Move {
             descriptor: d,
@@ -259,8 +259,8 @@ fn spelled_again(entry: Entry, w: &[u32; 8]) -> [u32; 8] {
                 (Transform::BroadcastCol0, _) => MoveOp::ReadBroadcastCol,
                 (Transform::None, op) => MoveOp::of(op).expect("a move's op"),
             },
-            channel: d.range.channel().index() as u32,
-            port: d.port as u32,
+            channel: u32::from(d.range.channel().index()),
+            port: u32::from(d.port),
             offset: d.range.offset() as u32,
             l1: d.l1,
             len: d.range.len() as u32,
@@ -390,11 +390,11 @@ fn spelled_again(entry: Entry, w: &[u32; 8]) -> [u32; 8] {
         } => Buffer {
             stream,
             action,
-            capacity: capacity as u32,
+            capacity: u32::from(capacity),
         }
         .encode(),
         Entry::Released { target, which } => Released {
-            target: target as u32,
+            target: u32::from(target),
             which,
         }
         .encode(),
@@ -409,7 +409,7 @@ fn spelled_again(entry: Entry, w: &[u32; 8]) -> [u32; 8] {
             write_channel: writer[0],
             write_offset: writer[1],
             write_count: writer[2],
-            capacity: capacity as u32,
+            capacity: u32::from(capacity),
         }
         .encode(),
         Entry::Kernel {
@@ -736,7 +736,8 @@ fn no_words_make_a_decoder_panic() {
         let _ = Compact::decode(w);
         let _ = packet_length(w);
         assert!(entry_span(w) >= 1);
-        if let Some(loops) = Loop::of(&w).or(Loop::of(&[op::LOOP, w[1], w[2], w[3], w[4], 0, 0, 0]))
+        if let Some(loops) =
+            Loop::of(&w).or_else(|| Loop::of(&[op::LOOP, w[1], w[2], w[3], w[4], 0, 0, 0]))
         {
             let mut block = list.clone();
             block[0] = loops.encode();

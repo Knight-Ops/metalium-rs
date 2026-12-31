@@ -224,7 +224,7 @@ impl Args {
         let model = self.model;
         let layout = self.layout.clone();
         let layout = layout.unwrap_or_else(|| model.default_layout());
-        let max_len = self.context.unwrap_or(model.default_max_len());
+        let max_len = self.context.unwrap_or_else(|| model.default_max_len());
         let chunks = self.chunks.clone();
         let usual = model.blocks().first().copied();
         EngineConfig {
@@ -234,7 +234,7 @@ impl Args {
             max_len,
             experts: self.experts,
             quantized: self.quantized.clone(),
-            slots: self.slots.unwrap_or(model.default_slots()),
+            slots: self.slots.unwrap_or_else(|| model.default_slots()),
             policy: self.decode_share,
             keep: self.keep,
             keep_host: self.keep_host,
@@ -261,7 +261,9 @@ impl Args {
 fn main() {
     // What is wrong with them ends the program with `service::NOT_STARTED`, clap's own status for it.
     let (args, engine) = Args::read(std::env::args().skip(1)).unwrap_or_else(|e| e.exit());
-    let asked = args.context.unwrap_or(engine.model.default_max_len());
+    let asked = args
+        .context
+        .unwrap_or_else(|| engine.model.default_max_len());
     if engine.max_len != asked {
         eprintln!(
             "tt-serve: a context of {asked} rounded up to {} tokens, whole prompt chunks",

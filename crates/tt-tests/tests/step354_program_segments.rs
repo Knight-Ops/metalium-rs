@@ -600,7 +600,10 @@ fn with_segments_off_the_capture_is_refused_as_crowded() {
                 assert!(why.contains("the capture in progress holds"), "{why}");
                 assert!(why.contains("other traces"), "{why}");
             }
-            other => panic!("not refused as crowded: {:?}", other.map(|id| id.raw())),
+            other => panic!(
+                "not refused as crowded: {:?}",
+                other.map(tt_kernels::trace::TraceId::raw)
+            ),
         }
     })
     .unwrap_or_else(|e| panic!("{e}"));
@@ -736,7 +739,7 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
         assert!(
             scattered(&first),
             "not scattered: {:?}",
-            first.map(|id| id.raw())
+            first.map(tt_kernels::trace::TraceId::raw)
         );
 
         probe_unrepaired(UNREPAIRED_SCATTERED);
@@ -746,7 +749,7 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
         assert!(
             scattered(&again),
             "the control passed: {:?}",
-            again.map(|id| id.raw())
+            again.map(tt_kernels::trace::TraceId::raw)
         );
         probe_unrepaired(0);
 
@@ -854,7 +857,7 @@ fn a_scattered_capture_moves_no_program_on_a_unit_that_had_room() {
                     Err(TensorError::Trace(TraceError::ProgramsScattered(_)))
                 ),
                 "not scattered: {:?}",
-                refused.map(|id| id.raw())
+                refused.map(tt_kernels::trace::TraceId::raw)
             );
             match alone {
                 true => assert!(s.clear_scattered_programs().unwrap(), "no unit was named"),

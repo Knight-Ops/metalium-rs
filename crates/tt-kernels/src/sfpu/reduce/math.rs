@@ -148,7 +148,7 @@ pub(super) fn accumulate_with(
             // What the lane index in `L6` must stay below for the lane to
             // hold data in this row group and half.
             let t = match axis {
-                Axis::Cols => v - (o & 2 != 0) as i32 - 16 * ((g / 4) % 2) as i32,
+                Axis::Cols => v - i32::from(o & 2 != 0) - 16 * ((g / 4) % 2) as i32,
                 Axis::Rows => v - 4 * (g % 4) as i32 - 16 * (g / 8) as i32,
             };
             if t <= 0 {
@@ -315,7 +315,7 @@ pub(super) fn lane_counter_set(lane: u32) -> Vec<Instruction> {
 /// [`probe_products_lane_zero`] on: every column then broadcasts its run's first.
 pub(super) fn lane_counter_step() -> Vec<Instruction> {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
-    if !PRODUCTS_LANE_ZERO.with(|r| r.get()) {
+    if !PRODUCTS_LANE_ZERO.with(std::cell::Cell::get) {
         p.load(LReg::L7, Format::Int32, LANE_COUNTER);
         p.iadd_imm(LReg::L7, 2, LReg::L7);
         p.store(LReg::L7, Format::Int32, LANE_COUNTER);
@@ -347,7 +347,7 @@ fn products_of(first: bool, last: bool, valid: u32, column: ColumnOf) -> Vec<Ins
         // `held` = `2 (lane & 7) - 2 lane` (or its negation): zero only in the held lane.
         let held = match column {
             ColumnOf::Fixed(col) => {
-                let lane = match PRODUCTS_LANE_ZERO.with(|r| r.get()) {
+                let lane = match PRODUCTS_LANE_ZERO.with(std::cell::Cell::get) {
                     true => 0,
                     false => (col % 16 / 2) as i32,
                 };
@@ -387,7 +387,7 @@ fn products_of(first: bool, last: bool, valid: u32, column: ColumnOf) -> Vec<Ins
     if first {
         p.for_each_row_group(64, |p, o| p.store(LReg::ZERO, Format::Fp32, acc(o)));
     }
-    let reversed = PRODUCTS_REVERSED.with(|r| r.get());
+    let reversed = PRODUCTS_REVERSED.with(std::cell::Cell::get);
     for g in 0..8u32 {
         let rows = valid.saturating_sub(4 * g).min(4);
         if rows == 0 {

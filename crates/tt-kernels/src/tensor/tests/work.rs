@@ -13,7 +13,7 @@ fn runs_cover_every_item_once_evenly_and_within_the_limit() {
                 let r = runs(len, units, max);
                 let items: Vec<usize> = r.iter().cloned().flatten().collect();
                 assert_eq!(items, (0..len).collect::<Vec<_>>(), "{len} {units} {max}");
-                let sizes: Vec<usize> = r.iter().map(|x| x.len()).collect();
+                let sizes: Vec<usize> = r.iter().map(ExactSizeIterator::len).collect();
                 assert!(sizes.iter().all(|&n| n <= max), "{sizes:?}");
                 let (lo, hi) = (sizes.iter().min(), sizes.iter().max());
                 if let (Some(lo), Some(hi)) = (lo, hi) {

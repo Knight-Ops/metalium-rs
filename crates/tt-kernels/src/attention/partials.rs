@@ -71,7 +71,7 @@ fn partials_rows(m: usize) -> usize {
     match LiveRows::for_rows(m) {
         LiveRows::Eight => 8,
         LiveRows::Sixteen => 16,
-        _ => 32,
+        LiveRows::All => 32,
     }
 }
 
@@ -95,7 +95,7 @@ fn rebased_ref(
     if x.col_tiles != 0 {
         return Err(shape_error(format!("{what}: laid by column")));
     }
-    let n = x.n as u32;
+    let n = u32::from(x.n);
     let ct = x.ct;
     let row_start = x.first - x.first % ct.max(1);
     let slot = match x.slot {

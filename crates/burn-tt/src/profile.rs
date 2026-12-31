@@ -149,13 +149,16 @@ impl Profile {
                 let card = self
                     .device
                     .replay_wall_us(id)
-                    .map_or("-".to_string(), |us| format!("{:.3}", us / 1e3));
-                let drain = self.device.traces.get(&id).map_or("-".to_string(), |t| {
-                    let mut v: Vec<f64> = t.replay_records.iter().map(|r| r.drain_us).collect();
-                    v.sort_by(f64::total_cmp);
-                    v.get(v.len() / 2)
-                        .map_or("-".to_string(), |us| format!("{:.3}", us / 1e3))
-                });
+                    .map_or_else(|| "-".to_string(), |us| format!("{:.3}", us / 1e3));
+                let drain = self.device.traces.get(&id).map_or_else(
+                    || "-".to_string(),
+                    |t| {
+                        let mut v: Vec<f64> = t.replay_records.iter().map(|r| r.drain_us).collect();
+                        v.sort_by(f64::total_cmp);
+                        v.get(v.len() / 2)
+                            .map_or_else(|| "-".to_string(), |us| format!("{:.3}", us / 1e3))
+                    },
+                );
                 let _ = writeln!(
                     out,
                     "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {card} | {drain} |",
@@ -425,7 +428,9 @@ pub(crate) fn current_section() -> &'static str {
     if !sections_on() {
         return "";
     }
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+    *CURRENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Make `name` the section of the ops `B` queues from here on, in order with them: under
@@ -433,7 +438,11 @@ pub(crate) fn current_section() -> &'static str {
 /// `TtBackend`, set it here; on any other backend, nothing (no burn-tt records to name).
 fn publish<B: burn_backend::Backend>(device: &B::Device, name: &'static str) {
     use std::any::{Any, TypeId};
-    let set = move || *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    let set = move || {
+        *CURRENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+    };
     let Some(device) = (device as &dyn Any).downcast_ref::<TtDevice>() else {
         return;
     };

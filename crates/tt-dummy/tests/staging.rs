@@ -70,7 +70,7 @@ impl Transport for WatchedCard {
         Ok(Box::new(WatchedMemory(self.0.host_memory(len)?, freed)))
     }
     fn tick(&mut self, n: u32) {
-        self.0.tick(n)
+        self.0.tick(n);
     }
     fn is_simulated(&self) -> bool {
         self.0.is_simulated()

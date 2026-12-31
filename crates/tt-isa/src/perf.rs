@@ -260,7 +260,7 @@ mod tests {
     fn nothing_but_the_counters_may_be_touched() {
         let block = 0xFFB1_2000..0xFFB1_3000u64;
         assert_eq!(block.clone().filter(|&a| may_write(a)).count(), 5 * 3 + 1);
-        assert_eq!(block.clone().filter(|&a| may_read(a)).count(), 5 * 5 + 4);
+        assert_eq!(block.filter(|&a| may_read(a)).count(), 5 * 5 + 4);
         for addr in [
             crate::tensix::SOFT_RESET_0,
             crate::tensix::DISABLE_RESET,

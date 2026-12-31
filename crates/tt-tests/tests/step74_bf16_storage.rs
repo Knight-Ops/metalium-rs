@@ -14,7 +14,7 @@ fn reference(bits: u32) -> u16 {
         return (bits >> 16) as u16;
     }
     let sign = (bits >> 16) as u16 & 0x8000;
-    let value = f32::from_bits(bits).abs() as f64;
+    let value = f64::from(f32::from_bits(bits).abs());
     let exponent = ((bits >> 23) & 255) as i32 - 127;
     let quantum = 2f64.powi(exponent.max(-126) - 7);
     let rounded = (value / quantum).round_ties_even() * quantum;
@@ -85,7 +85,7 @@ fn physically_packed_bf16_rounds_even_and_widens_on_tensix() {
         for (i, (&got, value)) in got.iter().zip(&values).enumerate() {
             assert_eq!(
                 got.to_bits(),
-                (reference(value.to_bits()) as u32) << 16,
+                u32::from(reference(value.to_bits())) << 16,
                 "widen datum {i}"
             );
         }

@@ -139,7 +139,7 @@ impl Trace {
         }
         let ops = self
             .ops
-            .map_or("an unrecorded number of".into(), |n| n.to_string());
+            .map_or_else(|| "an unrecorded number of".into(), |n| n.to_string());
         let mut s = format!(
             "{}: {} of {ops} ops timed, {} ",
             self.name,

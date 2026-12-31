@@ -128,7 +128,7 @@ fn row_and_column_broadcasts_match_flex() {
                     kind_sfpu::DIV,
                     &row,
                     &rowv,
-                    values(fa.clone() / frow.clone()),
+                    values(fa.clone() / frow),
                 ),
                 (
                     "add col",
@@ -151,13 +151,7 @@ fn row_and_column_broadcasts_match_flex() {
                     &colv,
                     values(fa.clone() * fcol.clone()),
                 ),
-                (
-                    "div col",
-                    kind_sfpu::DIV,
-                    &col,
-                    &colv,
-                    values(fa.clone() / fcol.clone()),
-                ),
+                ("div col", kind_sfpu::DIV, &col, &colv, values(fa / fcol)),
             ];
             for (name, k, b, bv, want) in cases {
                 let out = s
@@ -188,7 +182,7 @@ fn row_and_column_broadcasts_match_flex() {
                         && *w != 0.0
                         && w.abs() >= f32::MIN_POSITIVE
                     {
-                        let d = (m.to_bits() as i64 - w.to_bits() as i64).unsigned_abs();
+                        let d = (i64::from(m.to_bits()) - i64::from(w.to_bits())).unsigned_abs();
                         assert!(d <= 1, "[{r}, {c}] {name}: element {i}: {m:e} vs {w:e}");
                     } else if k == kind_sfpu::DIV && w.abs() < f32::MIN_POSITIVE {
                         assert_eq!(

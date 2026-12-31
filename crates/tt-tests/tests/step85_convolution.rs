@@ -511,8 +511,9 @@ fn permuted_fractional_convolution_matches_flex_with_derived_bound() {
                                 let ir = (r * 2 + kr) as isize - 1;
                                 let jc = (c + kc * 2) as isize - 1;
                                 if (0..5).contains(&ir) && (0..7).contains(&jc) {
-                                    let a = base[(ic * 7 + jc as usize) * 5 + ir as usize] as f64;
-                                    let b = weights[((oc * 2 + ic) * 2 + kr) * 3 + kc] as f64;
+                                    let a =
+                                        f64::from(base[(ic * 7 + jc as usize) * 5 + ir as usize]);
+                                    let b = f64::from(weights[((oc * 2 + ic) * 2 + kr) * 3 + kc]);
                                     magnitude += (a * b).abs();
                                 }
                             }
@@ -521,7 +522,7 @@ fn permuted_fractional_convolution_matches_flex_with_derived_bound() {
                     let at = (oc * ys[2] + r) * ys[3] + c;
                     let bound = (2f64.powi(-9) + (1.0 + 2f64.powi(-9)) * dg + fg) * magnitude;
                     assert!(
-                        (got[at] as f64 - expected[at] as f64).abs() <= bound,
+                        (f64::from(got[at]) - f64::from(expected[at])).abs() <= bound,
                         "output {at}: {} vs {}, bound {bound}",
                         got[at],
                         expected[at]

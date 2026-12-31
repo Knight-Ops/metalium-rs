@@ -270,7 +270,7 @@ impl Backend for TtBackend {
     }
 
     fn seed(device: &Self::Device, seed: u64) {
-        crate::random::seed(*device, seed)
+        crate::random::seed(*device, seed);
     }
 
     /// The `/dev/tenstorrent/{n}` nodes, and the devices attached some other

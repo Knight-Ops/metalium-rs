@@ -129,7 +129,7 @@ impl Analysis {
             .collect();
         if let Some(f) = self.floor_of[k] {
             let floor = &self.floors[f as usize];
-            for (&u, d) in out.iter_mut() {
+            for (&u, d) in &mut out {
                 for (p, j) in latest_of(floor).filter(|&(p, _)| p != u) {
                     let e = d.entry(p).or_insert(j);
                     *e = (*e).max(j);
@@ -165,7 +165,7 @@ impl Analysis {
                 Some(Class::Sparse) => "sparse",
                 Some(Class::Full) => "full",
             };
-            let units: Vec<String> = units.iter().map(|u| u.to_string()).collect();
+            let units: Vec<String> = units.iter().map(ToString::to_string).collect();
             let deps: Vec<String> = deps
                 .iter()
                 .map(|(u, d)| {
@@ -178,7 +178,7 @@ impl Analysis {
                 .get(k)
                 .into_iter()
                 .flatten()
-                .map(|(u, &free)| format!("{u}:{}", free as u8))
+                .map(|(u, &free)| format!("{u}:{}", u8::from(free)))
                 .collect();
             let _ = writeln!(
                 out,
@@ -243,7 +243,9 @@ static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Ve
 /// Process-wide; empty turns it off. Never for real work.
 #[doc(hidden)]
 pub fn probe_unorder(labels: &[&'static str]) {
-    *UNORDERED.lock().unwrap_or_else(|e| e.into_inner()) = labels.to_vec();
+    *UNORDERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = labels.to_vec();
 }
 
 static IGNORE_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

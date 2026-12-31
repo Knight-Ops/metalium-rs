@@ -235,7 +235,10 @@ fn reordered_bound(
             let seen: Vec<usize> = (0..l).filter(|&j| !hidden[i * l + j]).collect();
             let s_abs = |j: usize| -> f64 {
                 (0..d)
-                    .map(|c| (q[(h * t + i) * d + c] as f64 * k[(kh * l + j) * d + c] as f64).abs())
+                    .map(|c| {
+                        (f64::from(q[(h * t + i) * d + c]) * f64::from(k[(kh * l + j) * d + c]))
+                            .abs()
+                    })
                     .sum()
             };
             let s_max = seen.iter().map(|&j| s_abs(j)).fold(0f64, f64::max);
@@ -247,7 +250,7 @@ fn reordered_bound(
             for c in 0..d {
                 let a = seen
                     .iter()
-                    .map(|&j| (v[(kh * l + j) * d + c] as f64).abs())
+                    .map(|&j| f64::from(v[(kh * l + j) * d + c]).abs())
                     .fold(0f64, f64::max);
                 bound[(h * t + i) * d + c] = a
                     * (spread * (1.0 + g) + 2.0 * g + 2.0 * gamma(l))
@@ -295,9 +298,10 @@ fn a_grouped_fold_is_the_repeated_attention() {
         let want = repeated.into_data().to_vec::<f32>().unwrap();
         let parted = parted_attention(q.clone(), k.clone(), v.clone(), m.clone(), scale, 3);
         let got = [folded, parted].map(|x| x.into_data().to_vec::<f32>().unwrap());
-        let hidden = m.clone().map_or(vec![false; t * l], |m| {
-            m.into_data().to_vec::<bool>().unwrap()
-        });
+        let hidden = m.clone().map_or_else(
+            || vec![false; t * l],
+            |m| m.into_data().to_vec::<bool>().unwrap(),
+        );
         let bound = reordered_bound(
             &q.clone().into_data().to_vec::<f32>().unwrap(),
             &k.clone().into_data().to_vec::<f32>().unwrap(),
@@ -315,7 +319,7 @@ fn a_grouped_fold_is_the_repeated_attention() {
                 .collect::<Vec<_>>()
         };
         for ((a, b), limit) in got.iter().flat_map(|g| of(g)) {
-            let diff = (a as f64 - b as f64).abs();
+            let diff = (f64::from(a) - f64::from(b)).abs();
             assert!(diff <= limit, "{heads} over {kv_heads}: {diff} > {limit}");
             worst = (worst.0.max(diff), worst.1.max(diff / limit));
         }
@@ -338,7 +342,7 @@ fn a_grouped_fold_is_the_repeated_attention() {
             eprintln!(
                 "{heads} over {kv_heads}, groups interleaved: {moved:e} (bound at most {largest:e})"
             );
-            assert!(moved as f64 > 100.0 * largest, "{moved}");
+            assert!(f64::from(moved) > 100.0 * largest, "{moved}");
         }
     }
 }

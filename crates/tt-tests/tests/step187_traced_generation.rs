@@ -393,7 +393,7 @@ impl<B: Backend> FixedShapeCache<B> for GptCache<B> {
         self.kv.state()
     }
     fn set_state(&mut self, state: Vec<Tensor<B, 4>>) {
-        self.kv.set_state(state)
+        self.kv.set_state(state);
     }
     fn running(&self) -> Vec<usize> {
         Vec::new()

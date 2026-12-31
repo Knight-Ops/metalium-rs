@@ -126,7 +126,8 @@ fn landed(mirror: &[Vec<u8>], list: &[[u32; 8]]) -> Vec<u8> {
             |_| 0,
             |e| {
                 assert_eq!(e[0], op::READ, "a plain read");
-                let (c, off, l1, len) = (e[1] as usize, e[3] as u64, e[4] as usize, e[5] as usize);
+                let (c, off, l1, len) =
+                    (e[1] as usize, u64::from(e[3]), e[4] as usize, e[5] as usize);
                 let from = (off - DRAM_AT) as usize;
                 want[l1 - B_AT as usize..][..len].copy_from_slice(&mirror[c][from..from + len]);
                 Ok(())
@@ -185,7 +186,8 @@ fn run_gathers(
 ) -> Run {
     let t = m.tile();
     let span = (KT * COLS) as usize * TILE_SLOT as usize + 2 * SNAP_SLOTS as usize * 4096;
-    d.l1_write(w, t, B_AT as u64, &vec![POISON; span]).unwrap();
+    d.l1_write(w, t, u64::from(B_AT), &vec![POISON; span])
+        .unwrap();
     let before_at = SNAP_AT;
     let after_at = SNAP_AT + SNAP_SLOTS * 4096;
     // What every draining entry does: wait for the mover's own ID. (A read of its own before it
@@ -198,7 +200,7 @@ fn run_gathers(
     }
     m.run_list(d, w, &list).unwrap();
     let mut all = vec![0u8; span];
-    d.l1_read(w, t, B_AT as u64, &mut all).unwrap();
+    d.l1_read(w, t, u64::from(B_AT), &mut all).unwrap();
     let slots_len = (KT * COLS) as usize * TILE_SLOT as usize;
     let snap = SNAP_SLOTS as usize * 4096;
     Run {
@@ -244,7 +246,7 @@ fn with_b(f: impl FnOnce(&mut Dev<'_>, &Window, DataMover<Noc0>, &[Vec<u8>])) {
             .channels()
             .take(CHANNELS)
             .map(|ch| {
-                let p = pattern(per, 0x9F + ch.index() as u64);
+                let p = pattern(per, 0x9F + u64::from(ch.index()));
                 d.dram_write(&w4, ch.range(DRAM_AT, per as u64).unwrap(), &p)
                     .unwrap();
                 p

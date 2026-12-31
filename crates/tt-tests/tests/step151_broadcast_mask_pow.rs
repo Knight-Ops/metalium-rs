@@ -71,7 +71,7 @@ fn bits<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> V
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 
@@ -173,8 +173,8 @@ fn powf_case<const D: usize>(d: &TtDevice, xs: [usize; D], ys: [usize; D]) {
     let want = fx.powf(fy).into_data().to_vec::<f32>().unwrap();
     let got = out.into_data().to_vec::<f32>().unwrap();
     for i in 0..got.len() {
-        let rel = (got[i] as f64 - want[i] as f64).abs()
-            / (want[i] as f64).abs().max(f32::MIN_POSITIVE as f64);
+        let rel = (f64::from(got[i]) - f64::from(want[i])).abs()
+            / f64::from(want[i]).abs().max(f64::from(f32::MIN_POSITIVE));
         let bound = pow_bound(ex[i], ey[i]);
         assert!(
             rel <= bound || got[i] == want[i] || (got[i].is_nan() && want[i].is_nan()),

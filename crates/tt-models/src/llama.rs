@@ -157,7 +157,7 @@ impl<B: Backend> Llama<B> {
                 None => {
                     for (p, w, u) in [(&a.q_proj, q, qu), (&a.k_proj, kv, ku), (&a.v_proj, kv, ku)]
                     {
-                        by(part(p), &[(w, u)])?;
+                        by(part(p.as_ref()), &[(w, u)])?;
                     }
                 }
             }
@@ -166,8 +166,8 @@ impl<B: Backend> Llama<B> {
             match &m.gate_up {
                 Some(gu) => split(gu, &[c.ff, c.ff])?,
                 None => {
-                    split(part(&m.gate_proj), &[c.ff])?;
-                    split(part(&m.up_proj), &[c.ff])?;
+                    split(part(m.gate_proj.as_ref()), &[c.ff])?;
+                    split(part(m.up_proj.as_ref()), &[c.ff])?;
                 }
             }
             rows(&m.down_proj, &[(c.ff, 32)])?;

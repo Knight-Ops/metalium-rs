@@ -266,7 +266,7 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
             tensor(v.clone(), [rows, k], &d),
             burn::tensor::IndexingUpdateOp::Add,
         ));
-        let mut want = x.clone();
+        let mut want = x;
         for (i, &c) in idx.iter().enumerate() {
             want[(i / k) * cols + c as usize] += v[i];
         }
@@ -293,7 +293,6 @@ fn an_index_outside_the_row_is_domain() {
             let x = tensor(floats(3, 4 * 10, false), [4, 10], &d);
             let idx = ints(vec![1, bad, 2, 3], [4, 1], &d);
             let err = x
-                .clone()
                 .gather(1, idx)
                 .try_into_data()
                 .expect_err("a gather past the row")

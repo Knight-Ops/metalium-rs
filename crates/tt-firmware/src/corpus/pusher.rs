@@ -106,7 +106,7 @@ where
             }
             if clean {
                 while i + 16 <= hi {
-                    let at = self.program + (i as u64) * 4;
+                    let at = self.program + u64::from(i) * 4;
                     // SAFETY: sixteen words inside the staged program, whose length
                     // was checked by the caller.
                     let w: [u32; 16] =
@@ -123,7 +123,7 @@ where
             // SAFETY: the word is inside the staged program, whose length was
             // checked; `Riscv` may push to `Thread`, which the type system
             // checked; the backend is out of reset.
-            let mut word = unsafe { l1_read32(self.program + (i as u64) * 4) };
+            let mut word = unsafe { l1_read32(self.program + u64::from(i) * 4) };
             for &(idx, val) in self.patches {
                 if idx == i {
                     word = val;

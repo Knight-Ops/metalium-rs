@@ -30,7 +30,7 @@ static FUSED: Mutex<Option<HashMap<&'static str, usize>>> = Mutex::new(None);
 fn count(name: &'static str) {
     *FUSED
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_with(HashMap::new)
         .entry(name)
         .or_default() += 1;
@@ -41,7 +41,7 @@ fn count(name: &'static str) {
 pub fn fused_count(name: &str) -> usize {
     FUSED
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .and_then(|m| m.get(name).copied())
         .unwrap_or(0)
@@ -51,7 +51,7 @@ pub fn fused_count(name: &str) -> usize {
 pub fn fused_counts() -> Vec<(&'static str, usize)> {
     let mut all: Vec<_> = FUSED
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .map(|m| m.iter().map(|(&n, &c)| (n, c)).collect())
         .unwrap_or_default();
@@ -71,7 +71,9 @@ pub fn fused_relu_count() -> usize {
 
 /// Reset fusion execution counters.
 pub fn reset_fusion_counters() {
-    *FUSED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *FUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// Resolve a fused float tensor primitive to an underlying device `TtTensor`.
@@ -141,8 +143,9 @@ pub enum TtOptimization {
 impl NumOperations for TtOptimization {
     fn len(&self) -> usize {
         match self {
-            TtOptimization::AddRelu { num_ops, .. } => *num_ops,
-            TtOptimization::Relu { num_ops, .. } => *num_ops,
+            TtOptimization::AddRelu { num_ops, .. } | TtOptimization::Relu { num_ops, .. } => {
+                *num_ops
+            }
             TtOptimization::Chain(m) => m.num_ops,
             TtOptimization::Dag(m) => m.num_ops,
         }
@@ -169,7 +172,7 @@ impl Optimization<TtFusionRuntime> for TtOptimization {
             // `relu(x)` is `mask_fill(x, x <= 0, 0)`; `thresholded_relu(x, alpha)` and
             // `mask_fill(x, x <= t, v)` have the same shape with other scalars.
             Self::AddRelu { zeros, .. } | Self::Relu { zeros, .. } if !run.all_zero(zeros) => {
-                run.as_recorded(0..len)
+                run.as_recorded(0..len);
             }
             Self::AddRelu { lhs, rhs, out, .. } => run.add_relu(lhs, rhs, out),
             Self::Relu { input, out, .. } => run.relu(input, out),

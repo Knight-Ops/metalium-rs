@@ -149,8 +149,8 @@ impl Feed {
                 let rows = int(&inputs[0]);
                 let n = rows.dims()[0];
                 let mut columns = set.batch(&rows).into_iter();
-                let x = columns.next().and_then(|c| c.float());
-                let y = columns.next().and_then(|c| c.int());
+                let x = columns.next().and_then(burn_tt::resident::Column::float);
+                let y = columns.next().and_then(burn_tt::resident::Column::int);
                 let x = x.expect("the set's first column is the images");
                 let y = y.expect("the set's second column is the labels");
                 (Tensor::from_inner(x), Tensor::from_inner(y.reshape([n])))

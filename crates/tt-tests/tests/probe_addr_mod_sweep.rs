@@ -615,7 +615,7 @@ fn simulator_checks_the_diagnostics_host_side() {
             assert_eq!(label(row, &src), "-", "row {r} without an advance");
         }
         // The decoder names a mis-ordered image as such.
-        let mut swapped = dst.clone();
+        let mut swapped = dst;
         swapped.swap(0, 1);
         assert_eq!(label(&swapped[0], &src), "s1");
     });

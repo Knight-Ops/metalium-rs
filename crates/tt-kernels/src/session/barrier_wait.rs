@@ -222,11 +222,11 @@ impl<T: Transport> Session<T> {
         let c = self.units[0].tile;
         words::Barrier {
             target,
-            x: c.x() as u32,
-            y: c.y() as u32,
+            x: u32::from(c.x()),
+            y: u32::from(c.y()),
             wait_only: 1,
             stands_for: 0,
-            release: self.releasing() as u32,
+            release: u32::from(self.releasing()),
         }
     }
 
@@ -239,7 +239,7 @@ impl<T: Transport> Session<T> {
         let Some(w) = units
             .first()
             .and_then(|u| u.resident.as_ref())
-            .map(|r| r.window())
+            .map(crate::runtime::Resident::window)
         else {
             return Ok((Vec::new(), self.barriers.arrivals));
         };
@@ -260,7 +260,7 @@ impl<T: Transport> Session<T> {
         let Some(w) = units
             .first()
             .and_then(|u| u.resident.as_ref())
-            .map(|r| r.window())
+            .map(crate::runtime::Resident::window)
         else {
             return Ok(());
         };
@@ -317,7 +317,7 @@ impl<T: Transport> Session<T> {
             if let Some(w) = units
                 .first()
                 .and_then(|u| u.resident.as_ref())
-                .map(|r| r.window())
+                .map(crate::runtime::Resident::window)
             {
                 for unit in units.iter() {
                     dev.write32(w, unit.tile, tt_isa::dm::BARRIER_RELEASE, count)?;
@@ -378,7 +378,7 @@ impl<T: Transport> Session<T> {
         let Some(w) = units
             .first()
             .and_then(|u| u.resident.as_ref())
-            .map(|r| r.window())
+            .map(crate::runtime::Resident::window)
         else {
             return Ok(());
         };

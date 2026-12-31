@@ -101,7 +101,7 @@ pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u3
         } else {
             words::MoveOp::Write
         },
-        channel: range.channel().index() as u32,
+        channel: u32::from(range.channel().index()),
         port: 0,
         offset: (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
         l1: (l1 + if read { 0 } else { TILE_DATA }) as u32,
@@ -531,7 +531,7 @@ fn repack_tiles(
             vec![
                 words::Fill {
                     op: words::FillOp::Halfwords,
-                    value: padding as u32,
+                    value: u32::from(padding),
                     valid: 1 | (1 << 8),
                     dst: constant as u32,
                 }

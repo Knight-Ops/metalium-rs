@@ -213,7 +213,7 @@ fn built() -> Left {
             contents: next(),
         },
         traces: next(),
-        outputs: r.all(|r| r.words()).unwrap(),
+        outputs: r.all(tt_kernels::codec::Reader::words).unwrap(),
     }
 }
 

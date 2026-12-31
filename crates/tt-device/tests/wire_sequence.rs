@@ -33,36 +33,38 @@ fn byte_at(offset: u64) -> u8 {
 }
 
 impl Recorder {
-    fn read(&mut self, path: Path, bar: Bar, offset: u64, dst: &mut [u8]) -> Result<()> {
+    fn read(&mut self, path: Path, bar: Bar, offset: u64, dst: &mut [u8]) {
         self.log.push(Access::Read(path, bar, offset, dst.len()));
         for (at, b) in (offset..).zip(dst) {
             *b = byte_at(at);
         }
-        Ok(())
     }
 
-    fn write(&mut self, path: Path, bar: Bar, offset: u64, src: &[u8]) -> Result<()> {
+    fn write(&mut self, path: Path, bar: Bar, offset: u64, src: &[u8]) {
         self.log
             .push(Access::Write(path, bar, offset, src.to_vec()));
-        Ok(())
     }
 }
 
 impl Transport for Recorder {
     fn bar_read(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.read(Path::Register, bar, offset, dst)
+        self.read(Path::Register, bar, offset, dst);
+        Ok(())
     }
 
     fn bar_write(&mut self, bar: Bar, offset: u64, src: &[u8]) -> Result<()> {
-        self.write(Path::Register, bar, offset, src)
+        self.write(Path::Register, bar, offset, src);
+        Ok(())
     }
 
     fn bar_read_bulk(&mut self, bar: Bar, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.read(Path::Bulk, bar, offset, dst)
+        self.read(Path::Bulk, bar, offset, dst);
+        Ok(())
     }
 
     fn bar_write_bulk(&mut self, bar: Bar, offset: u64, src: &[u8]) -> Result<()> {
-        self.write(Path::Bulk, bar, offset, src)
+        self.write(Path::Bulk, bar, offset, src);
+        Ok(())
     }
 
     fn config_read32(&mut self, _offset: ConfigOffset) -> Result<u32> {

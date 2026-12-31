@@ -842,7 +842,12 @@ fn a_failed_stream_role_invalidates_traces_and_recovers() {
             )
             .unwrap();
         device
-            .write32(&window, tile, address as u64, tt_isa::dataflow::VERSION + 1)
+            .write32(
+                &window,
+                tile,
+                u64::from(address),
+                tt_isa::dataflow::VERSION + 1,
+            )
             .unwrap();
         session.replay(trace).unwrap();
         assert!(session.sync().is_err());
@@ -883,7 +888,12 @@ fn releasing_a_stale_trace_leaves_a_newer_traces_programs_held() {
             )
             .unwrap();
         device
-            .write32(&window, tile, address as u64, tt_isa::dataflow::VERSION + 1)
+            .write32(
+                &window,
+                tile,
+                u64::from(address),
+                tt_isa::dataflow::VERSION + 1,
+            )
             .unwrap();
         session.replay(stale).unwrap();
         assert!(session.sync().is_err());
@@ -1098,7 +1108,9 @@ fn streaming_collects_profile_events_without_affecting_results() {
             match profile.to_chrome_trace() {
                 Ok(exported) => assert!(exported.contains("buffer credit")),
                 Err(error) => {
-                    eprintln!("MEASURE dataflow timestamp_export=false roles={roles} error={error}")
+                    eprintln!(
+                        "MEASURE dataflow timestamp_export=false roles={roles} error={error}"
+                    );
                 }
             }
             assert_eq!(

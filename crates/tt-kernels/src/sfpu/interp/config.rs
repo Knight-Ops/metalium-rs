@@ -21,7 +21,7 @@ impl Vector {
                 // field's word is written whole, and anything else in it set
                 // would be a mode this model does not have.
                 let entry = (0..8).find(|&e| {
-                    crate::datapath::addr_mod_entry(e).dst_incr.addr32() as u32 == index
+                    u32::from(crate::datapath::addr_mod_entry(e).dst_incr.addr32()) == index
                 });
                 match entry {
                     Some(e) if value & !0x3ff == 0 => self.dst_incr[e] = value,

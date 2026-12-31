@@ -472,7 +472,7 @@ impl<T: Transport> Session<T> {
                                 batches: b,
                             }
                         }
-                        other => other.clone(),
+                        other @ Step::Kernel { .. } => other.clone(),
                     });
                 }
                 rewritten.push(Some(out));

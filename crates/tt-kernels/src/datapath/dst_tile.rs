@@ -72,7 +72,7 @@ pub fn unpack_datums_to_dst(l1: u64, first: u32, count: u32, row: u32) -> Vec<In
     emit::built(words.set_all(&[
         (
             thcon::THCON_SEC0_REG3_Base_address,
-            tile_base_units(l1 + 4 * first as u64),
+            tile_base_units(l1 + 4 * u64::from(first)),
         ),
         (thcon::THCON_SEC0_REG5_Dest_cntx0_address, dst_address(row)),
     ]));

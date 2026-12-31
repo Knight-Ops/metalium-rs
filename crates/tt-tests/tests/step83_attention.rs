@@ -10,7 +10,7 @@ use tt_tests::burn_device::{assert_native_model, with_device, Config};
 fn resident(t: Tensor<TtBackend, 4>) -> bool {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t.computed_on_device(),
-        _ => false,
+        TensorPrimitive::QFloat(_) => false,
     }
 }
 
@@ -290,24 +290,29 @@ fn attention_custom_scale_softcap_and_bias_follow_pinned_order() {
         };
         let (out, report) = burn_tt::with_report(|| attention(q, k, v, None, Some(bias), opts));
         assert_native_model(&report);
-        let flex = attention(
-            Tensor::<burn_flex::Flex, 4>::from_data([[[[1.0]]]], &burn_flex::FlexDevice),
-            Tensor::<burn_flex::Flex, 4>::from_data([[[[-1.0], [1.0]]]], &burn_flex::FlexDevice),
-            Tensor::<burn_flex::Flex, 4>::from_data([[[[2.0], [6.0]]]], &burn_flex::FlexDevice),
-            None,
-            Some(Tensor::<burn_flex::Flex, 4>::from_data(
-                [[[[0.25, -0.25]]]],
-                &burn_flex::FlexDevice,
-            )),
-            AttentionModuleOptions {
-                scale: Some(0.5),
-                softcap: Some(1.0),
-                is_causal: false,
-            },
-        )
-        .into_data()
-        .to_vec::<f32>()
-        .unwrap()[0] as f64;
+        let flex = f64::from(
+            attention(
+                Tensor::<burn_flex::Flex, 4>::from_data([[[[1.0]]]], &burn_flex::FlexDevice),
+                Tensor::<burn_flex::Flex, 4>::from_data(
+                    [[[[-1.0], [1.0]]]],
+                    &burn_flex::FlexDevice,
+                ),
+                Tensor::<burn_flex::Flex, 4>::from_data([[[[2.0], [6.0]]]], &burn_flex::FlexDevice),
+                None,
+                Some(Tensor::<burn_flex::Flex, 4>::from_data(
+                    [[[[0.25, -0.25]]]],
+                    &burn_flex::FlexDevice,
+                )),
+                AttentionModuleOptions {
+                    scale: Some(0.5),
+                    softcap: Some(1.0),
+                    is_causal: false,
+                },
+            )
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()[0],
+        );
         let logit = 0.5f64.tanh() - 0.25;
         let p = logit.exp() / (logit.exp() + (-logit).exp());
         let want = 2.0 * (1.0 - p) + 6.0 * p;
@@ -319,8 +324,8 @@ fn attention_custom_scale_softcap_and_bias_follow_pinned_order() {
             * (1.0 / 1024.0
                 + tt_kernels::sfpu::ops::TANH_BOUND
                 + 2.0 * tt_kernels::sfpu::ops::EXP_BOUND
-                + 4.0 * f32::EPSILON as f64);
-        let got = out.into_data().to_vec::<f32>().unwrap()[0] as f64;
+                + 4.0 * f64::from(f32::EPSILON));
+        let got = f64::from(out.into_data().to_vec::<f32>().unwrap()[0]);
         assert!(
             (got - want).abs() <= bound,
             "{got} vs {want}, bound={bound}"
@@ -492,9 +497,9 @@ fn attention_large_k_permuted_views_and_masked_rows_match_analytic_bound() {
                         let bound = maximum
                             * (2.0 * tt_kernels::sfpu::ops::EXP_BOUND
                                 + 1.0 / 1024.0
-                                + 16.0 * f32::EPSILON as f64);
+                                + 16.0 * f64::from(f32::EPSILON));
                         assert!(
-                            (got[(h * 3 + row) * 35 + c] as f64 - expected).abs() <= bound,
+                            (f64::from(got[(h * 3 + row) * 35 + c]) - expected).abs() <= bound,
                             "head {h},row {row},column {c}: {} vs {expected},bound {bound}",
                             got[(h * 3 + row) * 35 + c]
                         );

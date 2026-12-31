@@ -285,7 +285,7 @@ pub fn unit_work(
                         .map_or(0, |(from, _)| from.wrapping_sub(r.released).into()),
                     sums: r.sums.map(u64::from),
                     stamped: events.map(|e| stamped(e, r.released, r.arrived)),
-                    clocks: events.map_or(Clocks::default(), |e| Clocks::of(e, r)),
+                    clocks: events.map_or_else(Clocks::default, |e| Clocks::of(e, r)),
                 },
             )),
             (None, true) => {}

@@ -194,5 +194,5 @@ fn refused(direction: Option<&str>) {
             "{why}"
         );
         assert!(took < Duration::from_secs(5), "refused after {took:?}");
-    })
+    });
 }

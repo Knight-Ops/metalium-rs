@@ -235,7 +235,7 @@ fn bf16_of(x: &[f32]) -> (Vec<u16>, Vec<f32>) {
     let bits: Vec<u16> = x.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
     let vals = bits
         .iter()
-        .map(|&b| f32::from_bits((b as u32) << 16))
+        .map(|&b| f32::from_bits(u32::from(b) << 16))
         .collect();
     (bits, vals)
 }

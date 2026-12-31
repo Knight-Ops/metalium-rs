@@ -271,7 +271,7 @@ mod tests {
                 let lz = mag.leading_zeros();
                 let mag = mag.wrapping_shl(lz);
                 let exp = exp_bits.wrapping_sub(lz as u8);
-                ((sign as u16) << 15) | ((exp as u16) << 7) | ((mag & 0x7e) as u16)
+                (u16::from(sign) << 15) | (u16::from(exp) << 7) | u16::from(mag & 0x7e)
             }
         }
 

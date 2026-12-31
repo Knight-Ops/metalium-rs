@@ -45,13 +45,13 @@ fn dealt_runs_cover_every_column_once_by_weight() {
     // rest over 96 own units at `nc` 2.
     let deal: Vec<usize> = (0..120).collect();
     let runs = dealt_runs(48..512, 2, 96, &deal, &[]).unwrap();
-    let mut cover: Vec<usize> = runs.iter().flatten().flat_map(|r| r.clone()).collect();
+    let mut cover: Vec<usize> = runs.iter().flatten().flat_map(Clone::clone).collect();
     cover.sort_unstable();
     assert_eq!(cover, (48..512).collect::<Vec<_>>());
     assert!(runs.iter().flatten().all(|r| !r.is_empty() && r.len() <= 2));
     // Own units: their first job of 2, then 272 in-span columns over 120: 2 each, 32 left to
     // the last 32 (units 88..120), so 88 own units read 2 in span and 8 own units 3.
-    let held = |d: usize| runs[d].iter().map(|r| r.len()).sum::<usize>();
+    let held = |d: usize| runs[d].iter().map(ExactSizeIterator::len).sum::<usize>();
     assert!(runs[..96].iter().all(|r| r[0].len() == 2));
     assert_eq!((held(0), held(87), held(88), held(95)), (4, 4, 5, 5));
     assert_eq!((held(96), held(119)), (3, 3));
@@ -236,7 +236,7 @@ fn thin_runs_give_no_unit_more_than_its_share() {
                     next = r.end;
                 }
                 assert_eq!(next, nt);
-                let thin = load(&mut runs.iter().map(|r| r.len()), units);
+                let thin = load(&mut runs.iter().map(ExactSizeIterator::len), units);
                 assert_eq!(thin, nt.div_ceil(units), "nt {nt} units {units} nc {nc}");
                 let [_, bn] = blocks([1, nt], [1, nc], units);
                 let whole = load(&mut (0..nt).step_by(bn).map(|j| bn.min(nt - j)), units);

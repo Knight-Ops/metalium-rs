@@ -214,7 +214,7 @@ fn place(stored: &str) -> Result<(usize, &str), String> {
         let (l, kind) = path.split_once('.')?;
         Some((l.parse().ok()?, kind.trim_end_matches(".weight")))
     });
-    place.ok_or(format!("{stored}: not a layer's matrix"))
+    place.ok_or_else(|| format!("{stored}: not a layer's matrix"))
 }
 
 /// Mixes measured whole on a sharded model, against the original's logits.
@@ -559,7 +559,7 @@ mod tests {
             v.iter_mut().for_each(|v| *v /= size);
         };
         for row in x.chunks(k) {
-            let mut v = row.iter().map(|&v| v as f64).collect();
+            let mut v = row.iter().map(|&v| f64::from(v)).collect();
             clear(&mut v, &basis);
             basis.push(v);
         }

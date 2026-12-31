@@ -26,14 +26,14 @@ type T4 = Tensor<TtBackend, 4>;
 fn float2(t: T2) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("a float tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
     }
 }
 
 fn float4(t: T4) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("a float tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
     }
 }
 

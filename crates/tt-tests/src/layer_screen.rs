@@ -60,7 +60,7 @@ impl LayerScreen {
             );
         }
         Self {
-            prefixes: n.map_or(vec![otherwise], |n| prefixes(&kinds[..n])),
+            prefixes: n.map_or_else(|| vec![otherwise], |n| prefixes(&kinds[..n])),
             on: n.is_some(),
             kinds,
             whole,
@@ -129,7 +129,7 @@ impl LayerScreen {
             self.prefixes
         );
         let row = |key: String, ms: f64| {
-            crate::bench::report(&key, "ms", "derived", crate::bench::Stats::of([ms]))
+            crate::bench::report(&key, "ms", "derived", crate::bench::Stats::of([ms]));
         };
         for (what, split) in self.splits() {
             let Some(s) = split else {
@@ -149,7 +149,7 @@ impl LayerScreen {
                     ms,
                 ),
                 None => {
-                    eprintln!("{what}: the whole model has kinds of layer this screen did not run")
+                    eprintln!("{what}: the whole model has kinds of layer this screen did not run");
                 }
             }
         }

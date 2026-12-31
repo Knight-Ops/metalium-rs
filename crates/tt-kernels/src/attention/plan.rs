@@ -59,17 +59,16 @@ pub(super) fn bytes_needed(
     kv_slot: u64,
     softmax: Softmax,
 ) -> u64 {
-    if let Softmax::Online { .. } = softmax {
-        // A head's queries, two score runs, maximum and sum, `o_b`, the state's two parities of
-        // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
-        // block of keys and values for every head.
-        return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
-            + (kt * nt + nt * dvt) as u64 * kv_slot;
-    }
     let extra = match softmax {
+        Softmax::Online { .. } => {
+            // A head's queries, two score runs, maximum and sum, `o_b`, the state's two parities of
+            // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
+            // block of keys and values for every head.
+            return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
+                + (kt * nt + nt * dvt) as u64 * kv_slot;
+        }
         Softmax::Clamped => 0,
         Softmax::BiasSink | Softmax::BiasPartials { .. } => g * (nt + 4),
-        Softmax::Online { .. } => 0,
     };
     (g * (kt + 2 * nt + 2 + dvt) + nt + extra) as u64 * TILE_SLOT
         + (g * (kt * nt + nt * dvt)) as u64 * kv_slot

@@ -334,8 +334,8 @@ mod tests {
                     let angle = (p + off) as f64 * theta.powf(-(2.0 * pair as f64) / d as f64);
                     let sign = if i < d / 2 { -1.0 } else { 1.0 };
                     worst = worst
-                        .max((cos[r * d + i] as f64 - angle.cos()).abs())
-                        .max((sin[r * d + i] as f64 - sign * angle.sin()).abs());
+                        .max((f64::from(cos[r * d + i]) - angle.cos()).abs())
+                        .max((f64::from(sin[r * d + i]) - sign * angle.sin()).abs());
                 }
             }
             worst

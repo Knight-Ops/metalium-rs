@@ -43,7 +43,7 @@ const TILES: usize = 4;
 type S<'a> = Session<LibTtsim<'a>>;
 
 fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
-    with_mesh_on(TILES, f)
+    with_mesh_on(TILES, f);
 }
 
 fn with_mesh_on(tiles: usize, f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
@@ -865,7 +865,7 @@ fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
             tt_kernels::barriers::probe_mesh_words_local(true);
             tt_kernels::barriers::probe_ignore_declared(true);
             a_traced_chain_of_gathers_replays_lagged(mesh, sp, None);
-        })
+        });
     });
     assert!(
         unordered.is_err(),
@@ -936,7 +936,7 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
                 Err(MeshError::Stopped { why }) => assert!(why.contains("sent nothing"), "{why}"),
                 other => panic!("a replay after a failed stream: {other:?}"),
             }
-        })
+        });
     };
     run(0);
     run(200_000);
@@ -962,7 +962,7 @@ fn a_replay_one_card_does_not_issue_releases_the_other() {
         mesh.card(1).release_trace(trace.on(1).unwrap()).unwrap();
         match mesh.replay(&trace) {
             Err(MeshError::Tensor { card: 1, error }) => {
-                assert!(error.to_string().contains("trace"), "{error}")
+                assert!(error.to_string().contains("trace"), "{error}");
             }
             other => panic!("a replay of a released trace: {other:?}"),
         }
@@ -1013,7 +1013,7 @@ impl Transport for Deafened<'_> {
     }
 
     fn tick(&mut self, n: u32) {
-        self.card.tick(n)
+        self.card.tick(n);
     }
 
     fn is_simulated(&self) -> bool {

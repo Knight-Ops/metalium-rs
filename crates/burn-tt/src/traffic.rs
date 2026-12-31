@@ -66,20 +66,25 @@ static LOG: std::sync::Mutex<Option<Vec<Transfer>>> = std::sync::Mutex::new(None
 /// wants to say *which* tensors crossed rather than how many bytes did.
 /// Off by default, so a long run does not grow it.
 pub fn record_transfers(on: bool) {
-    *LOG.lock().unwrap_or_else(|p| p.into_inner()) = on.then(Vec::new);
+    *LOG.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = on.then(Vec::new);
 }
 
 /// The transfers logged since the last call (empty if no log is kept).
 pub fn take_transfers() -> Vec<Transfer> {
     LOG.lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
         .map(std::mem::take)
         .unwrap_or_default()
 }
 
 fn log(direction: Direction, rows: usize, cols: usize) {
-    if let Some(l) = LOG.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+    if let Some(l) = LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
         l.push(Transfer {
             direction,
             shape: [rows, cols],
@@ -119,7 +124,7 @@ pub fn device_time() -> Vec<(&'static str, u64, std::time::Duration)> {
     crate::report::start_reporting();
     TIMES
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|(k, (n, d))| (*k, *n, *d))
         .collect()
@@ -137,7 +142,9 @@ pub(crate) fn timed<R>(kind: &'static str, f: impl FnOnce() -> R) -> R {
     let t0 = std::time::Instant::now();
     let r = f();
     let d = t0.elapsed();
-    let mut t = TIMES.lock().unwrap_or_else(|p| p.into_inner());
+    let mut t = TIMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let e = t.entry(kind).or_default();
     e.0 += 1;
     e.1 += d;

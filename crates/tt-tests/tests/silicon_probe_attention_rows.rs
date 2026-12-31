@@ -426,15 +426,17 @@ fn attention_rows_batched() {
 fn attention_rows_read_ahead_bound() {
     use tt_kernels::attention::{probe_skip_gathers, probe_skip_mask};
     let card = device_index();
-    let counts: Vec<usize> = std::env::var("TT_ATTENTION_ITEMS").map_or(vec![1024, 256], |v| {
-        v.split(',').map(|x| x.trim().parse().unwrap()).collect()
-    });
+    let counts: Vec<usize> = std::env::var("TT_ATTENTION_ITEMS").map_or_else(
+        |_| vec![1024, 256],
+        |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+    );
     // B's own reads' cap, as `DataMover` sets it (`TT_IN_FLIGHT_CAP`, a development knob).
     let cap = std::env::var("TT_IN_FLIGHT_CAP")
         .unwrap_or_else(|_| tt_isa::dm::TILE_IN_FLIGHT_CAP.to_string());
-    let lengths: Vec<usize> = std::env::var("TT_ATTENTION_LENGTHS").map_or(vec![256, 512], |v| {
-        v.split(',').map(|x| x.trim().parse().unwrap()).collect()
-    });
+    let lengths: Vec<usize> = std::env::var("TT_ATTENTION_LENGTHS").map_or_else(
+        |_| vec![256, 512],
+        |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+    );
     let capture_arena = std::env::var("TT_ATTENTION_ARENA").is_ok_and(|v| v == "capture");
     let metered = std::env::var("TT_ATTENTION_PIPELINE").is_ok_and(|v| v == "1");
     if let Err(e) = fork_scope(|| {
@@ -693,7 +695,8 @@ fn attention_rows_split_in_half() {
             let split = time(&mut s, &halves, l / 2, 2 * heads);
             let one_rate = time(&mut s, &halves[..heads], l / 2, heads);
             let mb = (2 * l * heads * d * 4) as f64 / 1e6;
-            let show = |t: Option<f64>| t.map_or("does not fit".into(), |t| format!("{t:.1} us"));
+            let show =
+                |t: Option<f64>| t.map_or_else(|| "does not fit".into(), |t| format!("{t:.1} us"));
             println!(
                 "MEASURE attention-split l {l} ({mb:.2} MB): today {} on {heads} units, \
                  halves {} on {} units, one half a head on {heads} units {}",

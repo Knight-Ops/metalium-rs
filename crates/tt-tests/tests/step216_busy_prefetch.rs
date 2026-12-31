@@ -270,7 +270,7 @@ fn a_few_rows_products_read_two_chunks_of_their_b_under_the_ops_before_it() {
             for t in w.into_iter().chain([x]) {
                 s.free(t).unwrap();
             }
-        })
+        });
     };
     run(Reuse::Off);
     run(pull);

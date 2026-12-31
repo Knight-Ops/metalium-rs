@@ -67,11 +67,11 @@ impl Graph {
                     c,
                     from,
                     to,
-                    channel.producer.tokens as u64,
-                    consumer.tokens as u64,
-                    channel.depth as u64,
+                    u64::from(channel.producer.tokens),
+                    u64::from(consumer.tokens),
+                    u64::from(channel.depth),
                 ));
-                initial.push(channel.initial as u64);
+                initial.push(u64::from(channel.initial));
             }
         }
         // Each process's edges in, out, and either way (in edge order, a self-loop once).

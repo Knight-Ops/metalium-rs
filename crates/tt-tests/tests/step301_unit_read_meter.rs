@@ -45,7 +45,7 @@ fn lands(s: &UnitStream, t: usize, ring: &[u8], data: &[Vec<u8>]) -> bool {
 
 fn ring(d: &mut Dev<'_>, w: &tt_device::Window, m: &DataMover<Noc0>) -> Vec<u8> {
     let mut back = vec![0u8; L1_SPAN as usize];
-    d.l1_read(w, m.tile(), L1 as u64, &mut back).unwrap();
+    d.l1_read(w, m.tile(), u64::from(L1), &mut back).unwrap();
     back
 }
 
@@ -94,7 +94,7 @@ fn the_unit_read_meters_lists_land_and_its_check_means_something() {
             for cap in [1u32, 2, 8] {
                 for (t, m) in movers.iter_mut().enumerate().take(s.units) {
                     m.set_in_flight_cap(d, &w, cap).unwrap();
-                    d.l1_write(&w, m.tile(), L1 as u64, &zero).unwrap();
+                    d.l1_write(&w, m.tile(), u64::from(L1), &zero).unwrap();
                     let reads = s.reads(t, &numbers);
                     assert_eq!(reads.len() as u32, s.entries);
                     m.check_list(&reads)

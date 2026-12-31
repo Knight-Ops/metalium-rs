@@ -31,22 +31,23 @@ impl Descriptor {
         if len == 0 {
             return Err(error::LENGTH);
         }
-        if port >= crate::dram::PORTS as u32 {
+        if port >= u32::from(crate::dram::PORTS) {
             return Err(error::PORT);
         }
         let dram = Dram::from_usable_mask(usable as u8);
         let range = u8::try_from(channel)
             .ok()
             .and_then(|c| dram.channel(c))
-            .and_then(|c| c.range(offset as u64, len as u64))
+            .and_then(|c| c.range(u64::from(offset), u64::from(len)))
             .ok_or(error::RANGE)?;
         let modulus = if op == op::READ {
             crate::dram::ALIGN
         } else {
             16
         };
-        let l1_end = l1 as u64 + len as u64;
-        if (offset as u64) % modulus != (l1 as u64) % modulus || l1_end > crate::tensix::L1_SIZE {
+        let l1_end = u64::from(l1) + u64::from(len);
+        if u64::from(offset) % modulus != u64::from(l1) % modulus || l1_end > crate::tensix::L1_SIZE
+        {
             return Err(error::ALIGNMENT);
         }
         Ok(Descriptor {

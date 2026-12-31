@@ -144,9 +144,7 @@ fn a_replay_after_poisoned_tokens_is_the_eager_layer() {
             vec![burn_tt::resolve_float_tensor(&y.into_primitive().tensor())]
         })
         .unwrap();
-        let got = trace
-            .run(vec![burn_tt::InputPayload::F32(x.clone())])
-            .unwrap();
+        let got = trace.run(vec![burn_tt::InputPayload::F32(x)]).unwrap();
         assert_eq!(bits(got[0].as_f32().unwrap()), want, "the replay");
         set_grouped_rows(usize::MAX);
     });

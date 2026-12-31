@@ -485,8 +485,15 @@ fn route_pages_cost() {
                     (
                         o.what,
                         o.entries.iter().filter(|r| !r.is_empty()).count(),
-                        o.entries.iter().map(|r| r.len()).sum(),
-                        o.entries.iter().map(|r| r.len()).max().unwrap_or(0),
+                        o.entries
+                            .iter()
+                            .map(std::iter::ExactSizeIterator::len)
+                            .sum(),
+                        o.entries
+                            .iter()
+                            .map(std::iter::ExactSizeIterator::len)
+                            .max()
+                            .unwrap_or(0),
                     )
                 })
                 .collect();

@@ -224,7 +224,11 @@ impl TtTensor {
 
     /// Drop what was derived from this tensor and kept beside it ([`TtTensor::derived`]).
     pub(crate) fn forget_derived(&self) {
-        let mut kept = self.cell.derived.lock().unwrap_or_else(|p| p.into_inner());
+        let mut kept = self
+            .cell
+            .derived
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         kept.clear();
         if let Some(d) = self.cell.dram.get() {
             d.forget_plain();
@@ -260,12 +264,16 @@ impl TtTensor {
             self.cell
                 .derived
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             return make(self);
         }
         {
-            let kept = self.cell.derived.lock().unwrap_or_else(|p| p.into_inner());
+            let kept = self
+                .cell
+                .derived
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((_, t)) = kept.iter().find(|(k, _)| *k == key) {
                 return t.clone();
             }
@@ -285,7 +293,7 @@ impl TtTensor {
         self.cell
             .derived
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((key, t.clone()));
         KEPT_DERIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         t

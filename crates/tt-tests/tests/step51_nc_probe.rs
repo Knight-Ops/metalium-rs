@@ -49,7 +49,7 @@ fn nc_runs_from_its_stub_and_moves_data_on_both_nocs() {
             .unwrap();
         d.write32(&w, t, nc::MAILBOX_BASE + offset::HEARTBEAT, 0)
             .unwrap();
-        d.write32(&w, t, at(dm::USABLE), dram.usable_mask() as u32)
+        d.write32(&w, t, at(dm::USABLE), u32::from(dram.usable_mask()))
             .unwrap();
         let (core, image, base) = tt_firmware_images::NC_PROBE;
         assert_eq!(core, Core::NC);
@@ -89,11 +89,11 @@ fn nc_runs_from_its_stub_and_moves_data_on_both_nocs() {
         // A write through NoC #1, read back through NoC #0, every channel.
         for (k, ch) in dram.channels().enumerate() {
             let data = pattern(LEN as usize, k as u32 + 9);
-            d.l1_write(&w, t, L1_AT as u64, &data).unwrap();
-            d.l1_write(&w, t, (L1_AT + LEN) as u64, &vec![0u8; LEN as usize])
+            d.l1_write(&w, t, u64::from(L1_AT), &data).unwrap();
+            d.l1_write(&w, t, u64::from(L1_AT + LEN), &vec![0u8; LEN as usize])
                 .unwrap();
             for (word, v) in [
-                (dm::CHANNEL, ch.index() as u32),
+                (dm::CHANNEL, u32::from(ch.index())),
                 (dm::DRAM_OFFSET, DRAM_AT),
                 (dm::L1_ADDR, L1_AT),
                 (dm::LEN, LEN),
@@ -116,7 +116,7 @@ fn nc_runs_from_its_stub_and_moves_data_on_both_nocs() {
             let mut back = vec![0u8; LEN as usize];
             d.dram_read(
                 &w4,
-                ch.range(DRAM_AT as u64, LEN as u64).unwrap(),
+                ch.range(u64::from(DRAM_AT), u64::from(LEN)).unwrap(),
                 &mut back,
             )
             .unwrap();
@@ -125,7 +125,7 @@ fn nc_runs_from_its_stub_and_moves_data_on_both_nocs() {
                 "channel {}: NoC #1's write did not land",
                 ch.index()
             );
-            d.l1_read(&w, t, (L1_AT + LEN) as u64, &mut back).unwrap();
+            d.l1_read(&w, t, u64::from(L1_AT + LEN), &mut back).unwrap();
             assert!(
                 back == data,
                 "channel {}: NoC #0's read did not land",

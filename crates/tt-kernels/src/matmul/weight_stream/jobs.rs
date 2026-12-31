@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::roles::{chunk_programs, ChunkCode, Sems};
+use super::roles::{chunk_programs, ChunkCode, Sems, Start};
 use super::{even, Feed, Probe, Shape, BUILT, HELD, MISROUTE, PARTS, PROBE, ROWS, WIDTH};
 use crate::between_units::{copy_to, multicast, At, CreditSlot, Rect};
 use crate::code::Programs;
@@ -88,7 +88,7 @@ fn column_reads(b: &DramTensor, chunk: &Chunk, at: u64, slot: u64) -> Vec<Entry>
             reads.push(
                 words::Move {
                     op: words::MoveOp::Read,
-                    channel: from.channel().index() as u32,
+                    channel: u32::from(from.channel().index()),
                     port: (j + k / most) as u32 % 2,
                     offset: from.offset() as u32,
                     l1: (at + (j * chunk.count + k) as u64 * slot) as u32,
@@ -578,7 +578,10 @@ impl Unit<'_> {
             laid: chunk.count,
             b_by_column: self.of.b_by_column,
             setup: chunk.q == 0 || !probe.no_setup,
-            first: (chunk.q == 0).then_some((self.p > 0).then_some(at.partial)),
+            first: (chunk.q == 0).then_some(match self.p {
+                0 => Start::Zero,
+                _ => Start::Partial(at.partial),
+            }),
             last: (chunk.q + 1 == cut.chunks).then_some((out, at.out)),
         }
     }
@@ -760,7 +763,7 @@ impl Unit<'_> {
                 let to = self.of.c.tile(i0 + t / cols, chunk.j0 + t % cols);
                 words::Move {
                     op: words::MoveOp::Write,
-                    channel: to.channel().index() as u32,
+                    channel: u32::from(to.channel().index()),
                     port: 0,
                     offset: (to.offset() + tile.data_offset()) as u32,
                     l1: (slot(from, t) + tile.data_offset()) as u32,

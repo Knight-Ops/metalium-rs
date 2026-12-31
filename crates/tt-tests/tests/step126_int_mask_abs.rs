@@ -187,7 +187,7 @@ fn int_mask_fill_and_where_broadcast() {
             .map(|i| if mrow[i % cols] { 16_777_217 } else { data[i] })
             .collect();
         check_ints(out, &want, rows, cols, "row-broadcast mask");
-        let out = wrap(TtBackend::int_mask_fill(x.clone(), col, value));
+        let out = wrap(TtBackend::int_mask_fill(x, col, value));
         let want: Vec<i32> = (0..rows * cols)
             .map(|i| if mcol[i / cols] { 16_777_217 } else { data[i] })
             .collect();
@@ -338,7 +338,7 @@ fn int_abs_wraps_and_feeds_reductions() {
         // i32::MIN alone, and a parent view: |permute|.
         let data = [i32::MIN; 40 * 33];
         let x = int_tensor(&d, &data, [40, 33]);
-        assert!(ints_of(x.clone().abs()).iter().all(|&v| v == i32::MIN));
+        assert!(ints_of(x.abs()).iter().all(|&v| v == i32::MIN));
         let data = ints(3 * 33 * 65, 71);
         let x = int_tensor(&d, &data, [3, 33, 65]);
         let out = x.permute([2, 0, 1]).abs();
@@ -442,20 +442,17 @@ fn the_new_ops_match_flex() {
         vec![
             flat(x.clone().mask_fill(mask.clone(), 16_777_217)),
             flat(x.clone().mask_fill(mask.clone(), i32::MIN)),
-            flat(x.clone().mask_where(mask.clone(), v.clone())),
+            flat(x.clone().mask_where(mask.clone(), v)),
             flat(x.clone().abs()),
             flat(x.clone().sign()),
             flat(x.clone().clamp(-1000, 1_000_000)),
             flat(x.clone().clamp_min(-5)),
             flat(x.clone().clamp_max(16_777_217)),
             flat(x.clone().flip([0isize, 1])),
-            flat(x.clone().permute([1, 0])),
+            flat(x.permute([1, 0])),
             bits(mask.clone().mask_fill(mask.clone().bool_not(), true)),
             bits(mask.clone().mask_fill(mask.clone().bool_not(), false)),
-            bits(
-                mask.clone()
-                    .mask_where(mask.clone().bool_not(), mask.clone()),
-            ),
+            bits(mask.clone().mask_where(mask.clone().bool_not(), mask)),
         ]
     }
     with_device(Config::default(), |d| {
@@ -496,7 +493,11 @@ fn int_cast_is_identity_for_i32_and_refuses_other_widths_by_name() {
             let message = payload
                 .downcast_ref::<String>()
                 .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(std::string::ToString::to_string)
+                })
                 .expect("a refusal carries a message");
             assert!(
                 message.contains("unsupported operation int_cast")

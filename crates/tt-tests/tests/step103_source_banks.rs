@@ -271,7 +271,7 @@ fn encodings_ranges_and_physical_ownership_model() {
                 let (i, _) = b.shiftxb(Bits::new(row).unwrap(), Bits::new(modifier).unwrap(), mode);
                 assert_eq!(
                     i.word() & 0xffffff,
-                    (modifier << 14) | ((mode == ShiftBMode::ZeroFill) as u32 * (1 << 10)) | row
+                    (modifier << 14) | (u32::from(mode == ShiftBMode::ZeroFill) * (1 << 10)) | row
                 );
             }
         }

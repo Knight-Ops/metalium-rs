@@ -183,28 +183,28 @@ fn float_sorts_are_stable_total_order_sorts_on_every_axis() {
         // Rank 1, 2, 3; axes up to the values-only bound of 64 (with
         // indices, 32).
         for descending in [false, true] {
-            let bits = words(Elem::F32, 29, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 29, u64::from(lcg_word(&mut seed)));
             float_case(&d, [29], 0, &bits, descending);
-            let bits = words(Elem::F32, 7 * 20, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 7 * 20, u64::from(lcg_word(&mut seed)));
             float_case(&d, [7, 20], 0, &bits, descending);
             float_case(&d, [7, 20], 1, &bits, descending);
-            let bits = words(Elem::F32, 35 * 9, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 35 * 9, u64::from(lcg_word(&mut seed)));
             float_case(&d, [35, 9], 0, &bits, descending);
             float_case(&d, [35, 9], 1, &bits, descending);
-            let bits = words(Elem::F32, 3 * 4 * 19, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 3 * 4 * 19, u64::from(lcg_word(&mut seed)));
             float_case(&d, [3, 4, 19], 0, &bits, descending);
             float_case(&d, [3, 4, 19], 1, &bits, descending);
             float_case(&d, [3, 4, 19], 2, &bits, descending);
-            let bits = words(Elem::F32, 2 * 64 * 3, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 2 * 64 * 3, u64::from(lcg_word(&mut seed)));
             float_case(&d, [2, 64, 3], 1, &bits, descending);
-            let bits = words(Elem::F32, 2 * 32 * 3, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 2 * 32 * 3, u64::from(lcg_word(&mut seed)));
             float_case(&d, [2, 32, 3], 1, &bits, descending);
             // Several tiles of axis: a padded power of two of four, and 1024.
-            let bits = words(Elem::F32, 2 * 100 * 3, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 2 * 100 * 3, u64::from(lcg_word(&mut seed)));
             float_case(&d, [2, 100, 3], 1, &bits, descending);
-            let bits = words(Elem::F32, 130, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 130, u64::from(lcg_word(&mut seed)));
             float_case(&d, [130], 0, &bits, descending);
-            let bits = words(Elem::F32, 1024 * 2, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::F32, 1024 * 2, u64::from(lcg_word(&mut seed)));
             float_case(&d, [1024, 2], 0, &bits, descending);
         }
         // A single element and a unit axis.
@@ -278,22 +278,22 @@ fn int_sorts_are_stable_two_complement_sorts_on_every_axis() {
     with_device(Config::default(), |d| {
         let mut seed = 137;
         for descending in [false, true] {
-            let bits = words(Elem::I32, 31, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::I32, 31, u64::from(lcg_word(&mut seed)));
             int_case(&d, [31], 0, &bits, descending);
-            let bits = words(Elem::I32, 6 * 21, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::I32, 6 * 21, u64::from(lcg_word(&mut seed)));
             int_case(&d, [6, 21], 0, &bits, descending);
             int_case(&d, [6, 21], 1, &bits, descending);
-            let bits = words(Elem::I32, 40 * 5, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::I32, 40 * 5, u64::from(lcg_word(&mut seed)));
             int_case(&d, [40, 5], 0, &bits, descending);
             int_case(&d, [40, 5], 1, &bits, descending);
-            let bits = words(Elem::I32, 3 * 5 * 17, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::I32, 3 * 5 * 17, u64::from(lcg_word(&mut seed)));
             int_case(&d, [3, 5, 17], 0, &bits, descending);
             int_case(&d, [3, 5, 17], 1, &bits, descending);
             int_case(&d, [3, 5, 17], 2, &bits, descending);
             // Several tiles of axis.
-            let bits = words(Elem::I32, 64 * 2, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::I32, 64 * 2, u64::from(lcg_word(&mut seed)));
             int_case(&d, [64, 2], 0, &bits, descending);
-            let bits = words(Elem::I32, 3 * 77, lcg_word(&mut seed) as u64);
+            let bits = words(Elem::I32, 3 * 77, u64::from(lcg_word(&mut seed)));
             int_case(&d, [3, 77], 1, &bits, descending);
         }
     });
@@ -638,7 +638,7 @@ mod residency {
                     .expect_err("must refuse");
                 e.downcast_ref::<String>()
                     .cloned()
-                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .or_else(|| e.downcast_ref::<&str>().map(ToString::to_string))
                     .unwrap()
             };
             let long = Tensor::<TtBackend, 2>::from_data(
@@ -677,9 +677,8 @@ mod residency {
             // Index dtypes other than the device's I32.
             let small = Tensor::<TtBackend, 1>::from_data([3.0, 1.0, 2.0], &d);
             let m = refused(Box::new(move || {
-                let p = match small.into_primitive() {
-                    TensorPrimitive::Float(p) => p,
-                    _ => unreachable!(),
+                let TensorPrimitive::Float(p) = small.into_primitive() else {
+                    unreachable!()
                 };
                 let _ = <TtBackend as burn::tensor::ops::FloatTensorOps<TtBackend>>::float_argsort(
                     p,
@@ -756,7 +755,7 @@ mod traces {
     fn float(t: T2) -> TtTensor {
         match t.into_primitive() {
             TensorPrimitive::Float(p) => p,
-            _ => unreachable!("a float tensor"),
+            TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
         }
     }
 
@@ -1042,7 +1041,7 @@ mod long_axes {
                         &d,
                     );
                     let flex = Tensor::<Flex, 3>::from_data(
-                        TensorData::new(values.clone(), [shape[0], shape[1], shape[2]]),
+                        TensorData::new(values, [shape[0], shape[1], shape[2]]),
                         &FlexDevice,
                     );
                     assert_eq!(
@@ -1089,7 +1088,7 @@ mod long_axes {
                 .unwrap();
             for r in 0..rows {
                 let lane: Vec<u32> = (0..cols)
-                    .map(|c| (words[r * cols + c] as u32) << 16)
+                    .map(|c| u32::from(words[r * cols + c]) << 16)
                     .collect();
                 let (_, want_i) = reference(Elem::F32, &lane, false);
                 let gi: Vec<u32> = (0..cols).map(|c| idx[r * cols + c] as u32).collect();
@@ -1114,7 +1113,7 @@ mod long_axes {
             let idx = i.into_data().to_vec::<i32>().unwrap();
             for r in 0..rows {
                 let lane: Vec<u32> = (0..cols)
-                    .map(|c| (words[r * cols + c] as u32) << 16)
+                    .map(|c| u32::from(words[r * cols + c]) << 16)
                     .collect();
                 let (want_v, want_i) = reference(Elem::F32, &lane, false);
                 // The F32 -> BF16 narrowing flushes BF16 subnormals to signed zero
@@ -1131,7 +1130,7 @@ mod long_axes {
                     })
                     .collect();
                 let g: Vec<u32> = (0..cols)
-                    .map(|c| (got[r * cols + c] as u32) << 16)
+                    .map(|c| u32::from(got[r * cols + c]) << 16)
                     .collect();
                 assert_eq!(g, want_v, "row {r} values");
                 let gi: Vec<u32> = (0..cols).map(|c| idx[r * cols + c] as u32).collect();

@@ -60,7 +60,7 @@ fn parse(args: &Args) -> Result<Opts, String> {
         Some(0) => Err(args.wrong(&format!("{name} 0: expected a positive number"))),
         n => Ok(n),
     };
-    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     Ok(Opts {
         filters: args.all("--filter").map(String::from).collect(),
         packages: args.all("--package").map(String::from).collect(),

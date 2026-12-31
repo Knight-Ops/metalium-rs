@@ -446,9 +446,9 @@ impl<T: Transport> Session<T> {
 pub fn reference(elem: Elem, bits: &[u32], descending: bool) -> (Vec<u32>, Vec<u32>) {
     let key = |x: u32| -> i64 {
         match elem {
-            Elem::I32 => x as i32 as i64,
+            Elem::I32 => i64::from(x as i32),
             // The orderable integer of `total_cmp`.
-            _ => (x ^ (((x as i32) >> 31) as u32 >> 1)) as i32 as i64,
+            _ => i64::from((x ^ (((x as i32) >> 31) as u32 >> 1)) as i32),
         }
     };
     let mut order: Vec<usize> = (0..bits.len()).collect();

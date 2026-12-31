@@ -31,13 +31,15 @@ use tt_kernels::tile_op::reuse::AUTO_HOLDERS;
 use tt_tests::harness::BUDGET;
 
 fn shapes() -> Vec<[usize; 3]> {
-    std::env::var("TT_PAIR_SHAPES").map_or(
-        vec![
-            [2048, 2048, 16384],
-            [1024, 2048, 8192],
-            [1024, 8192, 2048],
-            [2048, 8192, 2048],
-        ],
+    std::env::var("TT_PAIR_SHAPES").map_or_else(
+        |_| {
+            vec![
+                [2048, 2048, 16384],
+                [1024, 2048, 8192],
+                [1024, 8192, 2048],
+                [2048, 8192, 2048],
+            ]
+        },
         |v| {
             v.split(';')
                 .map(|s| {
@@ -66,10 +68,12 @@ const NBS: [usize; 15] = [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 14, 16, 18, 20, 24];
 /// `TT_SWEEP_FORMATS` (`fp32,bf16,bfp8,bfp4,bfp2`, any of them; default all): the `B` formats a
 /// run sweeps, so one format a run stays inside a bench's time limit.
 fn formats() -> Vec<String> {
-    std::env::var("TT_SWEEP_FORMATS").map_or(
-        ["FP32", "BF16", "BFP8", "BFP4", "BFP2"]
-            .map(String::from)
-            .to_vec(),
+    std::env::var("TT_SWEEP_FORMATS").map_or_else(
+        |_| {
+            ["FP32", "BF16", "BFP8", "BFP4", "BFP2"]
+                .map(String::from)
+                .to_vec()
+        },
         |v| v.split(',').map(|f| f.trim().to_uppercase()).collect(),
     )
 }
@@ -480,7 +484,7 @@ fn block_measured() {
                 s.release_trace(id).unwrap();
                 s.probe_block_scores(None);
                 let choice = tensor::measured_choice(&q)
-                    .flatten()
+                    .choice()
                     .expect("a measured choice");
                 check(
                     &mut s,

@@ -159,8 +159,7 @@ fn assert_bits(got: &[u32], want: &[u32], what: &str) {
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         assert_eq!(
             g, w,
-            "{what}: datum {i} ({} of a row of the output): {g:#010x} vs {w:#010x}",
-            i
+            "{what}: datum {i} ({i} of a row of the output): {g:#010x} vs {w:#010x}"
         );
     }
 }

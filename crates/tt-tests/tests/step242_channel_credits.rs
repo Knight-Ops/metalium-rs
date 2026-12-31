@@ -193,12 +193,12 @@ fn rig(d: &mut Dev<'_>, w: &Window, r: &Ring, sent: u32) -> Rig {
         let t = tile(d, c.0, c.1);
         channel::prepare(d, w, t, &[r.received]).unwrap();
         poison(d, w, c, window().start, 2 * page_bytes as usize);
-        poison(d, w, c, OUT as u64, (count * page_bytes) as usize);
+        poison(d, w, c, u64::from(OUT), (count * page_bytes) as usize);
     }
     let t = tile(d, PRODUCER.0, PRODUCER.1);
     channel::prepare(d, w, t, &[r.freed]).unwrap();
     let source = pattern((sent.min(SOURCES) * page_bytes) as usize, 0x242 + sent);
-    d.l1_write(w, t, SRC as u64, &source).unwrap();
+    d.l1_write(w, t, u64::from(SRC), &source).unwrap();
     Rig {
         producer,
         consumers,
@@ -269,7 +269,7 @@ fn hand_over(d: &mut Dev<'_>, w: &Window, r: &Ring) {
         .flat_map(|k| page(&rig.source, k, page_bytes).to_vec())
         .collect();
     for &c in &r.consumers {
-        let got = read(d, w, c, OUT as u64, bytes);
+        let got = read(d, w, c, u64::from(OUT), bytes);
         let wrong = got.iter().zip(&want).position(|(a, b)| a != b);
         assert!(
             wrong.is_none(),
@@ -278,11 +278,11 @@ fn hand_over(d: &mut Dev<'_>, w: &Window, r: &Ring) {
             wrong.map(|at| at / page_bytes as usize)
         );
         let t = tile(d, c.0, c.1);
-        assert_eq!(d.read32(w, t, r.received as u64).unwrap(), count);
+        assert_eq!(d.read32(w, t, u64::from(r.received)).unwrap(), count);
     }
     let t = tile(d, PRODUCER.0, PRODUCER.1);
     assert_eq!(
-        d.read32(w, t, r.freed as u64).unwrap(),
+        d.read32(w, t, u64::from(r.freed)).unwrap(),
         count * r.consumers.len() as u32
     );
     stop(d, w, rig);
@@ -358,7 +358,7 @@ fn one_credit_too_few_stalls_and_never_races() {
             "the consumer finished"
         );
         let bytes = (sent * page_bytes) as usize;
-        let got = read(d, &w, CONSUMER, OUT as u64, bytes + page_bytes as usize);
+        let got = read(d, &w, CONSUMER, u64::from(OUT), bytes + page_bytes as usize);
         let want: Vec<u8> = (0..sent)
             .flat_map(|k| page(&rig.source, k, page_bytes).to_vec())
             .collect();
@@ -384,7 +384,7 @@ fn a_malformed_credit_is_refused() {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let r = ring(vec![CONSUMER], None);
         let mut rig = rig(d, &w, &r, 1);
-        let (x, y) = (CONSUMER.0 as u32, CONSUMER.1 as u32);
+        let (x, y) = (u32::from(CONSUMER.0), u32::from(CONSUMER.1));
         // The host: a credit to a tile its session does not name, or outside its window.
         let not_ours = [op::CREDIT, x + 3, y, received(), 1, 0, 0, 0];
         let outside = [op::CREDIT, x, y, window().start as u32 - 16, 1, 0, 0, 0];
@@ -449,7 +449,7 @@ fn a_malformed_credit_is_refused() {
             m.stop(d, &w).unwrap();
         }
         let t = tile(d, CONSUMER.0, CONSUMER.1);
-        assert_eq!(d.read32(&w, t, received() as u64).unwrap(), 0);
+        assert_eq!(d.read32(&w, t, u64::from(received())).unwrap(), 0);
         for m in consumers.into_iter().chain(others) {
             m.stop(d, &w).unwrap();
         }

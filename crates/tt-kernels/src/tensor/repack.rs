@@ -296,9 +296,12 @@ pub(crate) struct WordCopy {
 impl WordCopy {
     /// The source bytes it reads, as a range from the slot's data.
     pub(crate) fn src_span(&self) -> [u64; 2] {
-        let last = (self.reps - 1) as u64 * self.src_rep as u64
-            + (self.count - 1) as u64 * self.src_stride as u64;
-        [self.src as u64, self.src as u64 + last + self.width as u64]
+        let last = u64::from(self.reps - 1) * u64::from(self.src_rep)
+            + u64::from(self.count - 1) * u64::from(self.src_stride);
+        [
+            u64::from(self.src),
+            u64::from(self.src) + last + u64::from(self.width),
+        ]
     }
 
     /// Its entry, from the source slot's data at `src` to the output slot's at `dst`.

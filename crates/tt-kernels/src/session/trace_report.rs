@@ -60,8 +60,12 @@ impl<T: Transport> Session<T> {
             .units
             .iter()
             .map(|u| {
-                u.as_ref()
-                    .map(|u| u.stream.iter().filter_map(|p| p.region()).collect())
+                u.as_ref().map(|u| {
+                    u.stream
+                        .iter()
+                        .filter_map(crate::tensor::Slots::region)
+                        .collect()
+                })
             })
             .collect();
         let Session { dev, dram, .. } = self;
@@ -80,7 +84,7 @@ impl<T: Transport> Session<T> {
                         bytes.extend(b);
                     }
                     let first = pieces.first().expect("a stored stream");
-                    Ok((first.channel().index() as u32, first.offset(), bytes))
+                    Ok((u32::from(first.channel().index()), first.offset(), bytes))
                 })
                 .transpose()
             })
@@ -145,8 +149,8 @@ impl<T: Transport> Session<T> {
                     program_store_bytes: ut
                         .program_store
                         .iter()
-                        .filter_map(|p| p.region())
-                        .map(|r| r.len())
+                        .filter_map(crate::tensor::Slots::region)
+                        .map(tt_isa::dram::DramRange::len)
                         .sum(),
                     programs: match ut.stream_programs.is_empty() {
                         true => ut.programs.len() as u32,
@@ -171,7 +175,7 @@ impl<T: Transport> Session<T> {
                             .map(|(_, words, _)| words.len() as u64 * 4)
                             .sum()
                     },
-                    store_by_hash_bytes: by_hash.iter().map(|&(_, b)| b as u64).sum(),
+                    store_by_hash_bytes: by_hash.iter().map(|&(_, b)| u64::from(b)).sum(),
                     store_hashes: by_hash,
                     cache_held_bytes: unit.programs.held_bytes(),
                     cache_bytes: region.end - region.base,

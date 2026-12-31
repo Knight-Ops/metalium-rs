@@ -335,7 +335,10 @@ fn what_does_not_fit_is_refused_by_name() {
                 .expect_err("expected a refusal");
             e.downcast_ref::<String>()
                 .cloned()
-                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| {
+                    e.downcast_ref::<&str>()
+                        .map(std::string::ToString::to_string)
+                })
                 .unwrap_or_default()
         };
         let ones = |r: usize, c: usize| t2(&d, &vec![1.0; r * c], r, c);

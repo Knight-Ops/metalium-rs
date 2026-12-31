@@ -61,7 +61,9 @@ pub fn probe_free(labels: &[&'static str]) {
             "probe_free: `{bad}` makes or feeds indices; a garbage index addresses out of bounds"
         );
     }
-    *FREE.write().unwrap_or_else(|p| p.into_inner()) = labels.to_vec();
+    *FREE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = labels.to_vec();
     ON.store(!labels.is_empty(), Ordering::SeqCst);
     FREED.store(0, Ordering::SeqCst);
     tt_kernels::session::probe_norm_tail(labels.contains(&NORM_TAIL));
@@ -85,7 +87,11 @@ pub(crate) fn freed(
         return None;
     }
     let op = crate::report::outermost()?;
-    if !FREE.read().unwrap_or_else(|p| p.into_inner()).contains(&op) {
+    if !FREE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&op)
+    {
         return None;
     }
     let fits = |t: &&&TtTensor| t.shape() == *shape && t.dtype() == dtype && t.device == device;
@@ -98,7 +104,9 @@ pub(crate) fn freed(
 }
 
 fn stand_in(shape: &burn_backend::Shape, dtype: DType, device: TtDevice) -> Option<TtTensor> {
-    let mut held = STAND_INS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut held = STAND_INS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((.., t)) = held
         .iter()
         .find(|(d, s, e, _)| *d == device && s == shape && *e == dtype)

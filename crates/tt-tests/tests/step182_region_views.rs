@@ -187,8 +187,8 @@ fn every_consumer_reads_a_view_correctly() {
         read(fv.clone().sum_dim(1), tv.clone().sum_dim(1), "sum_dim(1)");
         read(fv.clone().sum_dim(2), tv.clone().sum_dim(2), "sum_dim(2)");
         read(
-            fv.clone().matmul(fw.clone().unsqueeze()),
-            tv.clone().matmul(tw.clone().unsqueeze()),
+            fv.clone().matmul(fw.unsqueeze()),
+            tv.clone().matmul(tw.unsqueeze()),
             "matmul",
         );
         read(
@@ -197,8 +197,8 @@ fn every_consumer_reads_a_view_correctly() {
             "cat",
         );
         read(
-            f.clone().slice_assign(&region, fv.clone().mul_scalar(-1.0)),
-            t.clone().slice_assign(&region, tv.clone().mul_scalar(-1.0)),
+            f.slice_assign(&region, fv.clone().mul_scalar(-1.0)),
+            t.slice_assign(&region, tv.clone().mul_scalar(-1.0)),
             "slice_assign",
         );
         read(
@@ -207,7 +207,7 @@ fn every_consumer_reads_a_view_correctly() {
             "swaps",
         );
         read(
-            fv.clone().reshape([1, 17, 64]),
+            fv.reshape([1, 17, 64]),
             tv.clone().reshape([1, 17, 64]),
             "reshape",
         );

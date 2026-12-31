@@ -60,7 +60,7 @@ fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
 fn primitive<const D: usize>(t: Tensor<TtBackend, D>) -> burn_tt::TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("an F32 tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("an F32 tensor"),
     }
 }
 
@@ -107,17 +107,17 @@ fn check<const D: usize>(device: &TtDevice, shape: [usize; D], values: Vec<f32>)
     // Flex's order contributes the same bound. Division adds its one-ulp
     // error and Flex's half-ulp rounding (conservatively 4u together).
     let gamma = (n - 1) as f64 * U / (1.0 - (n - 1) as f64 * U);
-    let abs_sum: f64 = values.iter().map(|x| (*x as f64).abs()).sum();
+    let abs_sum: f64 = values.iter().map(|x| f64::from(*x).abs()).sum();
     let sum_bound = 2.0 * gamma * abs_sum;
     let fs = floats(f.clone().sum())[0];
     let fm = floats(f.mean())[0];
     assert!(
-        (sum[0] as f64 - fs as f64).abs() <= sum_bound,
+        (f64::from(sum[0]) - f64::from(fs)).abs() <= sum_bound,
         "{shape:?}: full sum"
     );
     let mean_bound = sum_bound / n as f64 + 4.0 * U * abs_sum / n as f64;
     assert!(
-        (mean[0] as f64 - fm as f64).abs() <= mean_bound,
+        (f64::from(mean[0]) - f64::from(fm)).abs() <= mean_bound,
         "{shape:?}: full mean"
     );
 }

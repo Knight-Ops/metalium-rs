@@ -78,7 +78,7 @@ static TRAINING: std::sync::Mutex<Vec<TtDevice>> = std::sync::Mutex::new(Vec::ne
 pub(crate) fn capturing_training(device: TtDevice) -> bool {
     TRAINING
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(&device)
 }
 
@@ -87,7 +87,7 @@ impl Capturing {
         if training {
             TRAINING
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(device);
         }
         Capturing {
@@ -110,7 +110,9 @@ impl Capturing {
 impl Drop for Capturing {
     fn drop(&mut self) {
         if self.training {
-            let mut c = TRAINING.lock().unwrap_or_else(|p| p.into_inner());
+            let mut c = TRAINING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(i) = c.iter().position(|&d| d == self.device) {
                 c.swap_remove(i);
             }

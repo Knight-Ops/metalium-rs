@@ -51,8 +51,8 @@ fn the_mover_tilizes_and_untilizes_a_ragged_band() {
                 band[at..at + 4].copy_from_slice(&values[r * COLS + c].to_le_bytes());
             }
         }
-        d.l1_write(&w, t, BAND as u64, &band).unwrap();
-        d.l1_write(&w, t, SLOTS as u64, &vec![0xEEu8; 3 * 4096])
+        d.l1_write(&w, t, u64::from(BAND), &band).unwrap();
+        d.l1_write(&w, t, u64::from(SLOTS), &vec![0xEEu8; 3 * 4096])
             .unwrap();
         let tilize: Vec<_> = (0..3)
             .map(|j| {
@@ -69,13 +69,13 @@ fn the_mover_tilizes_and_untilizes_a_ragged_band() {
         let want = matmul::tilize_f32_fp32(&values, ROWS, COLS);
         for j in 0..3 {
             let mut got = vec![0u8; 4096];
-            d.l1_read(&w, t, SLOTS as u64 + 4096 * j as u64, &mut got)
+            d.l1_read(&w, t, u64::from(SLOTS) + 4096 * j as u64, &mut got)
                 .unwrap();
             let image = &want[j * matmul::TILE_IMAGE_BYTES + 16..][..4096];
             assert!(got == image, "tile {j}: not the host tilizer's datums");
         }
         // Back, into a band of sentinels: valid datums only.
-        d.l1_write(&w, t, BACK as u64, &vec![0x5Au8; 32 * STRIDE as usize])
+        d.l1_write(&w, t, u64::from(BACK), &vec![0x5Au8; 32 * STRIDE as usize])
             .unwrap();
         let untilize: Vec<_> = (0..3)
             .map(|j| {
@@ -90,7 +90,7 @@ fn the_mover_tilizes_and_untilizes_a_ragged_band() {
         let n = m.enqueue(d, &w, &untilize).unwrap();
         m.wait_for(d, &w, n).unwrap();
         let mut back = vec![0u8; 32 * STRIDE as usize];
-        d.l1_read(&w, t, BACK as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(BACK), &mut back).unwrap();
         for r in 0..32 {
             for b in 0..STRIDE as usize {
                 let at = r * STRIDE as usize + b;

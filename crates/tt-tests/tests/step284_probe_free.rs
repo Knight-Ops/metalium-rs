@@ -61,7 +61,7 @@ fn adds_left_out<B: burn::tensor::backend::Backend>(d: &B::Device, what: &str) {
 
     burn_tt::probe_free(&["float_add"]);
     assert_eq!(
-        bits(x.clone() + y.clone()),
+        bits(x.clone() + y),
         y_bits,
         "{what}: a free add is its operand"
     );
@@ -98,7 +98,7 @@ fn adds_left_out<B: burn::tensor::backend::Backend>(d: &B::Device, what: &str) {
     );
 
     burn_tt::probe_free(&["float_cast"]);
-    let cast = x.clone().cast(DType::BF16);
+    let cast = x.cast(DType::BF16);
     assert_eq!(cast.dtype(), DType::BF16, "{what}: the stand-in's dtype");
     assert!(
         bits(cast).iter().all(|&b| b == 0),

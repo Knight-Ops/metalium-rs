@@ -16,7 +16,7 @@ use burn_tt::{tensor_traffic, TtBackend};
 fn computed_on_device(t: &Tensor<TtBackend, 2>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 use tt_tests::burn_device::{with_device, Config};
@@ -88,10 +88,10 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 (
                     "mul",
                     Box::new({
-                        let (a, b) = (a.clone(), b.clone());
+                        let (a, b) = (a.clone(), b);
                         move || a.clone() * b.clone()
                     }),
-                    bits(fa.clone() * fb.clone()),
+                    bits(fa.clone() * fb),
                 ),
                 (
                     "add a row",
@@ -112,10 +112,10 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 (
                     "a row times (on the left)",
                     Box::new({
-                        let (a, row) = (a.clone(), row.clone());
+                        let (a, row) = (a.clone(), row);
                         move || row.clone() * a.clone()
                     }),
-                    bits(frow.clone() * fa.clone()),
+                    bits(frow * fa.clone()),
                 ),
                 (
                     "subtract a column",
@@ -128,10 +128,10 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 (
                     "a column plus (on the left)",
                     Box::new({
-                        let (a, col) = (a.clone(), col.clone());
+                        let (a, col) = (a.clone(), col);
                         move || col.clone() + a.clone()
                     }),
-                    bits(fcol.clone() + fa.clone()),
+                    bits(fcol + fa.clone()),
                 ),
                 (
                     "mul_scalar",
@@ -159,11 +159,8 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 ),
                 (
                     "relu",
-                    Box::new({
-                        let a = a.clone();
-                        move || activation::relu(a.clone())
-                    }),
-                    bits(activation::relu(fa.clone())),
+                    Box::new(move || activation::relu(a.clone())),
+                    bits(activation::relu(fa)),
                 ),
             ];
             for (name, op, want) in cases {
@@ -222,10 +219,10 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
             (
                 "div",
                 Box::new({
-                    let (a, b) = (a.clone(), b.clone());
+                    let (a, b) = (a.clone(), b);
                     move || a.clone() / b.clone()
                 }),
-                bits(fa.clone() / fb.clone()),
+                bits(fa.clone() / fb),
             ),
             (
                 "recip",
@@ -243,21 +240,14 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                 }),
                 bits(fa.clone() / 0.3),
             ),
-            (
-                "exp",
-                Box::new({
-                    let a = a.clone();
-                    move || a.clone().exp()
-                }),
-                bits(fa.clone().exp()),
-            ),
+            ("exp", Box::new(move || a.clone().exp()), bits(fa.exp())),
             (
                 "log",
                 Box::new({
-                    let p = pos.clone();
+                    let p = pos;
                     move || p.clone().log()
                 }),
-                bits(fpos.clone().log()),
+                bits(fpos.log()),
             ),
         ];
         for (name, op, want) in cases {
@@ -294,13 +284,13 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                     } else {
                         tt_kernels::sfpu::ops::LOG_BOUND
                     };
-                    let rel = (gf as f64 - wf as f64).abs() / (wf as f64).abs();
+                    let rel = (f64::from(gf) - f64::from(wf)).abs() / f64::from(wf).abs();
                     assert!(
                         rel <= bound + 1.2e-7,
                         "{name}: element {i}: {gf:e} vs {wf:e}"
                     );
                 } else {
-                    let ulps = (*g as i64 - *w as i64).unsigned_abs();
+                    let ulps = (i64::from(*g) - i64::from(*w)).unsigned_abs();
                     assert!(
                         ulps <= 1,
                         "{name}: element {i}: {gf:e} vs {wf:e}, {ulps} ulps"

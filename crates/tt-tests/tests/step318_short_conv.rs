@@ -195,7 +195,7 @@ fn step<B: Backend>(
                 Probe::Model => short_conv::advance(state, &w, t),
                 Probe::Short => {
                     *state = burn_tt::conv_state_shift(state, &w, t - 1)
-                        .unwrap_or_else(|| w.clone().narrow(1, t - 1, kernel - 1))
+                        .unwrap_or_else(|| w.clone().narrow(1, t - 1, kernel - 1));
                 }
                 Probe::Skip => {}
             }
@@ -414,7 +414,8 @@ fn the_state_shifted_in_place_is_flex_s_and_the_composition_s_bit_for_bit() {
         for (i, (case, taps, xs, flex)) in plans.iter().enumerate() {
             let case = *case;
             let zeros = vec![0u32; case.state_len()];
-            let scope = |on: bool, probe: u64| 318 << 16 | (i as u64) << 8 | probe << 1 | on as u64;
+            let scope =
+                |on: bool, probe: u64| 318 << 16 | (i as u64) << 8 | probe << 1 | u64::from(on);
             burn_tt::set_conv_one_op(true);
             let on = traced::<TtBackend>(case, Probe::Model, &d, taps, &zeros, xs, scope(true, 0));
             burn_tt::set_conv_one_op(false);
@@ -800,7 +801,7 @@ fn toy_blocks_take_fewer_runs_bit_for_bit() {
                 .collect();
             for fused in [false, true] {
                 let scope = |on: bool| {
-                    318 << 16 | 0x200 | (b as u64) << 4 | (fused as u64) << 1 | on as u64
+                    318 << 16 | 0x200 | (b as u64) << 4 | u64::from(fused) << 1 | u64::from(on)
                 };
                 let run = |on: bool| {
                     burn_tt::set_conv_one_op(on);

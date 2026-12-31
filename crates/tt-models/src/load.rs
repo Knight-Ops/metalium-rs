@@ -200,7 +200,7 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
         let result = model
             .load_from(&mut store)
             .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
-        problems.extend(result.errors.iter().map(|e| e.to_string()));
+        problems.extend(result.errors.iter().map(std::string::ToString::to_string));
         applied.extend(result.applied);
         missing.extend(result.missing);
         unused.extend(result.unused);
@@ -424,7 +424,7 @@ impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
             u16::from_le_bytes([bytes[at], bytes[at + 1]])
         };
         let data = if width == 2 && widened {
-            let wide = |k| f32::from_bits((half(k) as u32) << 16);
+            let wide = |k| f32::from_bits(u32::from(half(k)) << 16);
             TensorData::new(decode_par(bytes.len() / 2, r.max(1), wide), want)
         } else if width == 2 {
             let kept = |k| burn::tensor::bf16::from_bits(half(k));

@@ -168,7 +168,7 @@ fn matrix(h: usize, w: usize, size: [usize; 2], o: &InterpolateOptions) -> Vec<f
     let mut a = vec![0f64; s * n];
     for i in 0..n {
         for p in 0..s {
-            a[p * n + i] = y[i * s + p] as f64;
+            a[p * n + i] = f64::from(y[i * s + p]);
         }
     }
     a
@@ -197,10 +197,10 @@ fn forward_bound(
             for (i, &w) in a[p * n_in..(p + 1) * n_in].iter().enumerate() {
                 if w != 0.0 {
                     n += 1;
-                    s += (w * x[j * n_in + i] as f64).abs();
+                    s += (w * f64::from(x[j * n_in + i])).abs();
                 }
             }
-            let y = want[j * s_out + p] as f64;
+            let y = f64::from(want[j * s_out + p]);
             let mut b = card_error(factors(mode), n, s) + 2f64.powi(-48) * s + U * y.abs();
             if matches!(mode, InterpolateMode::Bilinear) {
                 b *= 2.0; // Flex evaluates bilinear in f32, as the card does
@@ -218,7 +218,7 @@ fn within(got: &[f32], want: &[f32], bound: &[f64]) -> Option<usize> {
         } else if want[i].is_infinite() {
             got[i] != want[i]
         } else {
-            (got[i] as f64 - want[i] as f64).abs() > bound[i]
+            (f64::from(got[i]) - f64::from(want[i])).abs() > bound[i]
         }
     })
 }
@@ -231,7 +231,7 @@ fn assert_within(what: &str, got: &[f32], want: &[f32], bound: &[f64]) {
             "{what}: element {i}: {} against {}, |difference| {:e} over the bound {:e}",
             got[i],
             want[i],
-            (got[i] as f64 - want[i] as f64).abs(),
+            (f64::from(got[i]) - f64::from(want[i])).abs(),
             bound[i]
         );
     }
@@ -340,7 +340,7 @@ fn adjoint(a: &[f64], n_in: usize, g: &[f32]) -> (Vec<f64>, Vec<f64>, Vec<usize>
     );
     for j in 0..planes {
         for p in 0..s_out {
-            let gp = g[j * s_out + p] as f64;
+            let gp = f64::from(g[j * s_out + p]);
             for i in 0..n_in {
                 let w = a[p * n_in + i];
                 if w != 0.0 {
@@ -381,7 +381,7 @@ fn check_backward(mode: InterpolateMode) {
                 // Against the exact adjoint (an f64 value, so measured in f64).
                 for i in 0..got.len() {
                     assert!(
-                        (got[i] as f64 - reference[i]).abs() <= bound[i],
+                        (f64::from(got[i]) - reference[i]).abs() <= bound[i],
                         "{name}: element {i}: {} against {}, bound {:e}",
                         got[i],
                         reference[i],
@@ -397,7 +397,7 @@ fn check_backward(mode: InterpolateMode) {
                 for wrong in wrongs {
                     if (0..got.len()).any(|i| (wrong[i] - reference[i]).abs() > bound[i]) {
                         assert!(
-                            (0..got.len()).any(|i| (got[i] as f64 - wrong[i]).abs() > bound[i]),
+                            (0..got.len()).any(|i| (f64::from(got[i]) - wrong[i]).abs() > bound[i]),
                             "{name}: control"
                         );
                         controls += 1;
@@ -407,7 +407,7 @@ fn check_backward(mode: InterpolateMode) {
                 // else within both implementations' errors (Flex's bicubic rounds each f64 tap
                 // product to f32 before its f32 sum: `u` a term and `γ_{n-1}` the sum).
                 if !matches!(mode, InterpolateMode::Lanczos3) {
-                    let want = host(gradient(flex(&x, dims), flex(&g, gdims), size, o.clone()));
+                    let want = host(gradient(flex(&x, dims), flex(&g, gdims), size, o));
                     let both: Vec<f64> = (0..got.len())
                         .map(|i| match mode {
                             InterpolateMode::Bicubic => {
@@ -561,7 +561,7 @@ fn lanczos3_forward_matches_the_image_crate_where_their_filters_coincide() {
                         if wt != 0.0 {
                             nz += 1;
                             r += wt.abs();
-                            s += (wt * plane[i] as f64).abs();
+                            s += (wt * f64::from(plane[i])).abs();
                         }
                     }
                     worst_r = worst_r.max(r);
@@ -569,15 +569,15 @@ fn lanczos3_forward_matches_the_image_crate_where_their_filters_coincide() {
                     // and `image` against it.
                     let bound =
                         card_error(1, nz, s) + (2f64.powi(-48) + U) * s + image_error(r, xmax);
-                    let got = got[j * s_out + p] as f64;
-                    let diff = (got - theirs[p] as f64).abs();
+                    let got = f64::from(got[j * s_out + p]);
+                    let diff = (got - f64::from(theirs[p])).abs();
                     assert!(
                         diff <= bound,
                         "{dims:?} -> {size:?} plane {j} output {p}: {got} against {}",
                         theirs[p]
                     );
                     worst = worst.max(diff / bound);
-                    rejected |= (got - wrong[p] as f64).abs() > bound;
+                    rejected |= (got - f64::from(wrong[p])).abs() > bound;
                 }
                 // Control: another filter's resize must not satisfy the bound. (Not where every
                 // normalized filter agrees: the same size, which copies, or a single input pixel.)
@@ -706,7 +706,7 @@ fn views_of_the_input_interpolate_like_their_contents() {
             let want = host(interpolate(
                 flex(&big, [n, c, h + 2, w + 3]).slice([0..n, 0..c, 1..h + 1, 2..w + 2]),
                 size,
-                o.clone(),
+                o,
             ));
             let mut cropped = Vec::new();
             for plane in 0..n * c {
@@ -773,7 +773,9 @@ fn a_resized_result_feeds_ragged_reductions_and_matmuls() {
             let want = host(interpolate(flex(&x, dims), size, o).sum_dim(3));
             let bound: Vec<f64> = y
                 .chunks(ow)
-                .map(|row| 2.0 * gamma(ow - 1) * row.iter().map(|v| v.abs() as f64).sum::<f64>())
+                .map(|row| {
+                    2.0 * gamma(ow - 1) * row.iter().map(|v| f64::from(v.abs())).sum::<f64>()
+                })
                 .collect();
             assert_within(&format!("{dims:?} bilinear row sums"), &got, &want, &bound);
         }
@@ -925,7 +927,7 @@ fn bf16_widens_computes_in_f32_and_rounds_once() {
                     forward_bound(&mode, &a, h * w, &quantized, &want)
                         .iter()
                         .zip(&want)
-                        .map(|(b, y)| b + 2f64.powi(-8) * (*y as f64).abs())
+                        .map(|(b, y)| b + 2f64.powi(-8) * f64::from(*y).abs())
                         .collect()
                 };
                 assert_within(&format!("bf16 {name}"), &got, &want, &bound);
@@ -951,7 +953,7 @@ fn bf16_widens_computes_in_f32_and_rounds_once() {
                                 0.0
                             } else {
                                 2.0 * card_error(factors(&mode), counts[i], sums[i])
-                                    + 2f64.powi(-7) * (want[i] as f64).abs()
+                                    + 2f64.powi(-7) * f64::from(want[i]).abs()
                             }
                         })
                         .collect();

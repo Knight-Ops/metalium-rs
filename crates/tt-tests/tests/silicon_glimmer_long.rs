@@ -84,9 +84,10 @@ fn glimmer_reads_a_prompt_that_fills_its_caches() {
             policy: Default::default(),
             keep: None,
             keep_host: None,
-            guess: std::env::var("TT_GEN_DRAFT").map_or(m.blocks().first().copied(), |v| {
-                Some(v.parse().unwrap()).filter(|&n| n > 0)
-            }),
+            guess: std::env::var("TT_GEN_DRAFT").map_or_else(
+                |_| m.blocks().first().copied(),
+                |v| Some(v.parse().unwrap()).filter(|&n| n > 0),
+            ),
         };
         let text = Text::open(&m.dir(), m.family()).unwrap();
         with_decoder(&config, |g, ready| {

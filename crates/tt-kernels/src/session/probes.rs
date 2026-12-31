@@ -38,11 +38,15 @@ pub enum ProbeWrites {
 /// Set [`ProbeBackground`] (or none), process-wide. Dev-facing: a timing probe, never a result.
 #[doc(hidden)]
 pub fn probe_background_stream(background: Option<ProbeBackground>) {
-    *PROBE_BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()) = background;
+    *PROBE_BACKGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = background;
 }
 
 pub(super) fn probing_background() -> Option<ProbeBackground> {
-    *PROBE_BACKGROUND.lock().unwrap_or_else(|e| e.into_inner())
+    *PROBE_BACKGROUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) static PROBE_NORM_TAIL: std::sync::atomic::AtomicBool =

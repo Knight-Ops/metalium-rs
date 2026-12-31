@@ -58,7 +58,8 @@ pub fn load_chw(name: &str, size: u32, mean: [f32; 3], std: [f32; 3]) -> Result<
     let mut out = vec![0f32; 3 * plane];
     for (x, y, px) in cropped.enumerate_pixels() {
         for c in 0..3 {
-            out[c * plane + (y * size + x) as usize] = (px[c] as f32 / 255.0 - mean[c]) / std[c];
+            out[c * plane + (y * size + x) as usize] =
+                (f32::from(px[c]) / 255.0 - mean[c]) / std[c];
         }
     }
     Ok(out)

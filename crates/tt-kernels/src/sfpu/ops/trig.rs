@@ -20,7 +20,7 @@ pub(super) const TWO_OVER_PI: [u32; 9] = [
 /// (`b_k` of `2/pi = sum b_k 2^-k`, `b_k = 0` for `k <= 0`).
 fn two_over_pi_limb(n: u32) -> u32 {
     (23 * n..23 * n + 23).fold(0, |v, t| {
-        let k = t as i64 - 25;
+        let k = i64::from(t) - 25;
         let b = if k < 1 {
             0
         } else {
@@ -166,7 +166,7 @@ pub fn trig_reduce(p: &mut Program, spill: u32) {
     // `r = (hi + lo) (ph + pl)`: `ph hi` exactly as `r_hi + e` (Dekker,
     // negated: `L6 = r_hi - hi ph`), then `lo ph + hi pl - L6`.
     let ph = std::f32::consts::FRAC_PI_2;
-    let pl = (std::f64::consts::FRAC_PI_2 - ph as f64) as f32;
+    let pl = (std::f64::consts::FRAC_PI_2 - f64::from(ph)) as f32;
     let (phh, phl) = split12_host(ph);
     p.loadi(R::L7, 4097.0);
     split12(p, hi, R::L1, R::L2, R::L7);
@@ -229,7 +229,7 @@ fn sin_cos_cores(p: &mut Program, spill: u32) {
     let taylor: Vec<f32> = (0..=12)
         .map(|n| {
             if n > 0 {
-                fact *= n as f64;
+                fact *= f64::from(n);
             }
             let sign = if (n / 2) % 2 == 0 { 1.0 } else { -1.0 };
             (sign / fact) as f32
@@ -419,7 +419,7 @@ fn asin_core(p: &mut Program, spill: u32) {
 fn from_constant(p: &mut Program, c: f64) {
     use LReg as R;
     let hi = c as f32;
-    let lo = (c - hi as f64) as f32;
+    let lo = (c - f64::from(hi)) as f32;
     p.loadi(R::L5, hi);
     p.sub(R::L5, R::L7, R::L7);
     p.loadi(R::L5, lo);
@@ -456,7 +456,7 @@ pub fn atan_program(p: &mut Program, spill: u32) {
     p.loadi_bits(R::L4, 0x7fff_ffff);
     p.and(R::L0, R::L4, R::L1);
     p.if_(Cond::Less(R::ONE, R::L1), |p| {
-        from_constant(p, std::f64::consts::FRAC_PI_2)
+        from_constant(p, std::f64::consts::FRAC_PI_2);
     });
     p.copy_sign(R::L7, R::L0, R::L4);
     p.mov(R::L4, R::L7);
@@ -464,7 +464,7 @@ pub fn atan_program(p: &mut Program, spill: u32) {
     p.if_(Cond::Less(R::L1, R::L5), |p| p.mov(R::L0, R::L7));
     p.loadi_bits(R::L5, 0x7f80_0000);
     p.if_(Cond::Less(R::L5, R::L1), |p| {
-        p.loadi_bits(R::L7, 0x7fc0_0000)
+        p.loadi_bits(R::L7, 0x7fc0_0000);
     });
 }
 
@@ -520,7 +520,7 @@ pub fn atan2_program(p: &mut Program, spill: u32) {
     odd_core(p, spill, ATAN_FIT);
     mags(p, ay, ax);
     p.if_(Cond::Less(ax, ay), |p| {
-        from_constant(p, std::f64::consts::FRAC_PI_2)
+        from_constant(p, std::f64::consts::FRAC_PI_2);
     });
     p.if_(Cond::Lt0(R::L1), |p| from_constant(p, std::f64::consts::PI));
     p.copy_sign(R::L7, R::L0, R::L4);

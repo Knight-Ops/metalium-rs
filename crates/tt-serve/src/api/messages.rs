@@ -299,7 +299,7 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings), ApiError>
                     ))
                 }
             };
-            settings.tools = all.clone();
+            settings.tools.clone_from(&all);
             declared
         }
     };

@@ -40,7 +40,7 @@ fn read(chip: usize, x: u8, addr: u64, dir: &std::path::Path) -> Option<u32> {
 }
 
 fn show(v: Option<u32>) -> String {
-    v.map_or("  (fatal) ".into(), |v| format!("{v:#010x}"))
+    v.map_or_else(|| "  (fatal) ".into(), |v| format!("{v:#010x}"))
 }
 
 const BOOT_RESULTS: u64 = 0x7_CC00;
@@ -50,8 +50,9 @@ const RXQ: u64 = 0xFFB9_4000;
 #[test]
 #[ignore = "exploratory -- forks per register"]
 fn survey_ethernet_tiles() {
-    let dir = PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or("/tmp".into()))
-        .join("eth-survey");
+    let dir =
+        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+            .join("eth-survey");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -88,8 +89,9 @@ fn survey_ethernet_tiles() {
 #[test]
 #[ignore = "exploratory -- forks per register"]
 fn survey_txq_config_on_live_links() {
-    let dir = PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or("/tmp".into()))
-        .join("eth-txq");
+    let dir =
+        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+            .join("eth-txq");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let mut regs: Vec<(String, u64)> = [
@@ -247,8 +249,9 @@ fn bh_x4_link_map() {
 #[test]
 #[ignore = "exploratory"]
 fn rxq_counters_on_ttsim() {
-    let dir = PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or("/tmp".into()))
-        .join("eth-rxq");
+    let dir =
+        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+            .join("eth-rxq");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     for (n, o) in [

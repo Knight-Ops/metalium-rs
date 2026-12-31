@@ -103,8 +103,8 @@ pub(crate) fn part_reads(t: &DramTensor, at: usize, n: usize, to: u64) -> Entrie
         let tile = t.placement.slot(at + k);
         words::Move {
             op: words::MoveOp::Read,
-            channel: tile.channel().index() as u32,
-            port: k as u32 % tt_isa::dram::PORTS as u32,
+            channel: u32::from(tile.channel().index()),
+            port: k as u32 % u32::from(tt_isa::dram::PORTS),
             offset: tile.offset() as u32,
             l1: (to + k as u64 * TILE_SLOT) as u32,
             len: tile.len() as u32,

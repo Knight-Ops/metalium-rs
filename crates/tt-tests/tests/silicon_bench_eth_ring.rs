@@ -387,8 +387,9 @@ fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
         "MEASURE Z1 meter, {label}: page: sender pickup, reads done, data issued, record issued, ack seen | \
          receiver record seen, landed, written out, ack issued (us, each end's own counter)"
     );
-    let f =
-        |v: Option<u32>, base: u32| v.map_or("-".to_string(), |c| format!("{:.2}", us(c, base)));
+    let f = |v: Option<u32>, base: u32| {
+        v.map_or_else(|| "-".to_string(), |c| format!("{:.2}", us(c, base)))
+    };
     for k in 0..n {
         let q = done + k + 1;
         println!(

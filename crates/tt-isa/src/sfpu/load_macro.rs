@@ -857,10 +857,11 @@ impl MacroConfig {
                 Source::Nop => "SFPNOP",
                 Source::Store => "SFPSTORE",
                 Source::Template(t) => {
-                    let tpl = self.template[t as usize].ok_or(MacroError::TemplateMissing {
-                        macro_index: m,
-                        template: t as u32,
-                    })?;
+                    let tpl =
+                        self.template[t as usize].ok_or_else(|| MacroError::TemplateMissing {
+                            macro_index: m,
+                            template: u32::from(t),
+                        })?;
                     tpl.def()?.mnemonic()
                 }
             };

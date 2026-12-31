@@ -121,7 +121,7 @@ mod tests {
     fn error(a: &[f32], b: &[f32]) -> f64 {
         a.iter()
             .zip(b)
-            .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+            .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
             .sum()
     }
 
@@ -171,9 +171,9 @@ mod tests {
                         let step = 2f64.powi(e - 127 - (bits - 1));
                         t.iter()
                             .map(|&x| {
-                                let m = (x.abs() as f64 / step).round();
-                                let m = m.min(((1 << bits) - 1) as f64);
-                                (x.abs() as f64 - m * step).powi(2)
+                                let m = (f64::from(x.abs()) / step).round();
+                                let m = m.min(f64::from((1 << bits) - 1));
+                                (f64::from(x.abs()) - m * step).powi(2)
                             })
                             .sum::<f64>()
                     })

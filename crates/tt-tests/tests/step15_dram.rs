@@ -71,14 +71,14 @@ fn b_patterns_round_trip_in_every_channel() {
         let offsets = [0x0, 0x8000_0000, CHANNEL_BYTES - LEN as u64];
         for &off in &offsets {
             for ch in d.channels() {
-                let data = pattern(LEN, (off as u32) ^ (ch.index() as u32 * 0x9E37));
+                let data = pattern(LEN, (off as u32) ^ (u32::from(ch.index()) * 0x9E37));
                 dev.dram_write(&w, ch.range(off, LEN as u64).unwrap(), &data)
                     .unwrap();
             }
             // Read only after every channel was written, so a write landing in
             // the wrong channel is caught as a mismatch there.
             for ch in d.channels() {
-                let data = pattern(LEN, (off as u32) ^ (ch.index() as u32 * 0x9E37));
+                let data = pattern(LEN, (off as u32) ^ (u32::from(ch.index()) * 0x9E37));
                 let mut back = vec![0u8; LEN];
                 dev.dram_read(&w, ch.range(off, LEN as u64).unwrap(), &mut back)
                     .unwrap();
@@ -103,7 +103,7 @@ fn c_the_three_endpoints_of_a_channel_alias() {
                 let Some(e) = ch.endpoint(Niu::Noc0, p) else {
                     continue;
                 };
-                let tag = 0xA11A_0000 | (ch.index() as u32) << 8 | p as u32;
+                let tag = 0xA11A_0000 | u32::from(ch.index()) << 8 | u32::from(p);
                 dev.write32(&w, e, AT, tag).unwrap();
                 // Every other channel's last value is untouched, and every port
                 // of this one sees the write.
@@ -118,7 +118,7 @@ fn c_the_three_endpoints_of_a_channel_alias() {
                         } else if other.index() < ch.index() {
                             assert_eq!(
                                 v >> 8 & 0xFF,
-                                other.index() as u32,
+                                u32::from(other.index()),
                                 "ch{} disturbed",
                                 other.index()
                             );

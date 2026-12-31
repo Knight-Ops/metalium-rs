@@ -138,9 +138,9 @@ fn split_reductions_are_their_models_on_any_number_of_units() {
                 }
                 for (r, got) in split.iter().enumerate() {
                     let row = &plain[r * cols..(r + 1) * cols];
-                    let exact: f64 = row.iter().map(|&v| v as f64).sum();
+                    let exact: f64 = row.iter().map(|&v| f64::from(v)).sum();
                     let bound = split_depth(cols) as f64 * f64::powi(2.0, -24) * exact;
-                    assert!((*got as f64 - exact).abs() <= bound, "row {r}");
+                    assert!((f64::from(*got) - exact).abs() <= bound, "row {r}");
                 }
                 // A softmax's clamps, one below every result and one above.
                 for min in [f32::MIN_POSITIVE, 1e6] {
@@ -246,7 +246,7 @@ fn a_captured_attention_splits_its_softmax_as_its_contract_allows() {
                 + 6.0 * KEYS as f64 * f64::powi(2.0, -24);
             let mut worst = 0.0f64;
             for (g, w) in got.iter().zip(&want) {
-                worst = worst.max((*g as f64 - *w as f64).abs());
+                worst = worst.max((f64::from(*g) - f64::from(*w)).abs());
             }
             println!("MEASURE {numerics:?}: worst {worst:e} of {bound:e} against burn-flex");
             assert!(worst <= bound, "{numerics:?}: {worst:e} > {bound:e}");

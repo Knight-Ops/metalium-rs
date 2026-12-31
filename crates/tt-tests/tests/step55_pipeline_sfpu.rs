@@ -121,7 +121,7 @@ fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
                 .upload_bits(
                     &floats(3, r * c)
                         .iter()
-                        .map(|&x| (x > 0.0) as u32)
+                        .map(|&x| u32::from(x > 0.0))
                         .collect::<Vec<_>>(),
                     r,
                     c,

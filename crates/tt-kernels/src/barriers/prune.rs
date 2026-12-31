@@ -17,7 +17,10 @@ use super::{Analysis, Class, PRUNE_ALL, UNORDERED};
 /// [`probe_prune_every_barrier`]: super::probe_prune_every_barrier
 pub(crate) fn keep_from(a: &Analysis) -> Vec<bool> {
     let all = PRUNE_ALL.load(std::sync::atomic::Ordering::Relaxed);
-    let unordered = UNORDERED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let unordered = UNORDERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let free = |k: usize| a.ops.get(k).is_some_and(|op| unordered.contains(&op.0));
     let n = a.ops.len();
     (0..n)
@@ -60,7 +63,7 @@ fn op_arrivals(c: &Capture) -> Result<Vec<Vec<usize>>, String> {
 
 /// A barrier its unit arrives at, not one it only waits for (word 4, [`op::BARRIER`]).
 fn is_arrival(e: &[u32; 8]) -> bool {
-    words::Barrier::of(e).is_some_and(|b| b.arrives())
+    words::Barrier::of(e).is_some_and(tt_isa::dm::words::Barrier::arrives)
 }
 
 /// The running sums of `counts`: each barrier's cumulative target.
@@ -101,7 +104,7 @@ impl<'a> Runs<'a> {
         let mut runs = 0usize;
         for &kept in keep {
             of.push(runs);
-            runs += kept as usize;
+            runs += usize::from(kept);
         }
         let mut units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); runs];
         let mut last = BTreeMap::new();
@@ -289,7 +292,7 @@ fn stand_for(
                 continue;
             }
             words::Barrier::edit(&mut stream[mark.at], |b| {
-                b.stands_for = (h + 1 - accounted) as u32
+                b.stands_for = (h + 1 - accounted) as u32;
             });
         }
         accounted = h + 1;
@@ -333,7 +336,7 @@ pub(crate) fn prune(c: &mut Capture, keep: &[bool]) -> Result<Pruned, String> {
     };
     c.ops = merged_ops(&c.ops, &runs, &units);
     for (uc, unit) in c.units.iter_mut().zip(units) {
-        for p in uc.pair_calls.iter_mut() {
+        for p in &mut uc.pair_calls {
             *p = unit.map[*p];
         }
         uc.stream = unit.stream;
@@ -353,10 +356,10 @@ fn merged_ops(ops: &[OpRecord], runs: &Runs<'_>, units: &[Rewritten]) -> Vec<OpR
         for (r, unit) in o.entries.iter_mut().zip(units) {
             *r = unit.remap(r);
         }
-        for (u, r) in o.ahead.iter_mut() {
+        for (u, r) in &mut o.ahead {
             *r = units[*u].remap(r);
         }
-        for (_, t) in o.ahead_waits.iter_mut() {
+        for (_, t) in &mut o.ahead_waits {
             if let Some(run) = runs.op_at(*t).and_then(|k| runs.kept_by(k)) {
                 *t = runs.targets[run];
             }

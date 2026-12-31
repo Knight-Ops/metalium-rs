@@ -257,7 +257,7 @@ impl Ratchet {
                 continue;
             }
             // The blank line before a table that is gone.
-            if raw.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
+            if raw.is_empty() && out.last().is_none_or(std::string::String::is_empty) {
                 continue;
             }
             match (

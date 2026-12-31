@@ -64,7 +64,7 @@ pub fn advance_past<B: Backend>(
         }
         None => {
             let padded = window(state, x);
-            advance(state, &padded, t)
+            advance(state, &padded, t);
         }
         Some(rows) => {
             if let Some(next) = burn_tt::window_rows(state, &x, rows) {
@@ -141,7 +141,7 @@ pub fn residual<B: Backend>(
             *state = padded
                 .reshape([past + t, c])
                 .select(0, rows.rows.clone())
-                .reshape([n, past, c])
+                .reshape([n, past, c]);
         }
     }
     y
@@ -223,7 +223,7 @@ pub fn silu<B: Backend>(
             *state = padded
                 .reshape([past + t, c])
                 .select(0, rows.rows.clone())
-                .reshape([n, past, c])
+                .reshape([n, past, c]);
         }
     }
     y

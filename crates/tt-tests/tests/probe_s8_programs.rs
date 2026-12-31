@@ -43,7 +43,7 @@ fn programs_placed(
                 .into_iter()
                 .filter_map(|e| match e {
                     Event::Place { hash, words, .. } => {
-                        Some((hash, (words as u64 * 4).next_multiple_of(16)))
+                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
                     }
                     _ => None,
                 })

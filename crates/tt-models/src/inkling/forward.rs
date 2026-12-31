@@ -49,8 +49,8 @@ impl<B: Backend> Beside<'_, B> {
 }
 
 /// A norm of the layer's kind, full or sliding.
-fn norm_of<B: Backend>(norm: &Option<Norm<B>>) -> &Norm<B> {
-    norm.as_ref().expect("a layer has its kind's input norms")
+fn norm_of<B: Backend>(norm: Option<&Norm<B>>) -> &Norm<B> {
+    norm.expect("a layer has its kind's input norms")
 }
 
 impl<B: Backend> Layer<B> {
@@ -99,9 +99,9 @@ impl<B: Backend> Layer<B> {
                 None => [q, k, v],
             };
             return [
-                norm_of(&self.q_input_norm).forward(q),
-                norm_of(&self.k_input_norm).forward(k),
-                norm_of(&self.v_input_norm).forward(v),
+                norm_of(self.q_input_norm.as_ref()).forward(q),
+                norm_of(self.k_input_norm.as_ref()).forward(k),
+                norm_of(self.v_input_norm.as_ref()).forward(v),
             ];
         }
         let h = match &self.attn_query {
@@ -111,7 +111,7 @@ impl<B: Backend> Layer<B> {
                 attention_residual(query.val().unsqueeze::<2>(), &states).remove(0)
             }
         };
-        let norm = norm_of(&self.attn_norm);
+        let norm = norm_of(self.attn_norm.as_ref());
         match gated {
             Some((g, m)) => {
                 let uh = u(&h);

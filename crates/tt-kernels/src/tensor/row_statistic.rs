@@ -284,7 +284,7 @@ pub fn sfpu_rms_packed(
             what: "rms gather",
             entries: gather.to_vec(),
         },
-        Step::kernel(programs, layout.init.clone(), None),
+        Step::kernel(programs, layout.init, None),
         Step::List {
             what: "rms scatter",
             entries: scatter.to_vec(),

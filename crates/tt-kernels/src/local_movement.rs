@@ -224,7 +224,7 @@ fn transfer(range: tt_isa::dram::DramRange, read: bool, l1: u64, bytes: u32) -> 
         } else {
             words::MoveOp::Write
         },
-        channel: range.channel().index() as u32,
+        channel: u32::from(range.channel().index()),
         port: 0,
         offset: (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
         l1: (l1 + if read { 0 } else { TILE_DATA }) as u32,
@@ -422,7 +422,8 @@ mod tests {
                         let r = data + b / 4;
                         let shift = b % 4 * 8;
                         if load {
-                            g[r] = (g[r] & !(255 << shift)) | ((memory[addr + b] as u32) << shift);
+                            g[r] =
+                                (g[r] & !(255 << shift)) | (u32::from(memory[addr + b]) << shift);
                         } else {
                             memory[addr + b] = (g[r] >> shift) as u8;
                         }

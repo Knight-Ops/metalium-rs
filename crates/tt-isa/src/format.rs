@@ -187,7 +187,7 @@ impl TileFormat {
             (F::Fp32 | F::Tf32, S::Bf16) => Some(7),
             (F::Bf16, S::Tf32 | S::Bf16) => Some(7),
             (F::Bfp8, S::Tf32 | S::Bf16) | (F::Bfp8a, S::Fp16) => Some(6),
-            (F::Bfp4, S::Tf32 | S::Bf16) | (F::Bfp4a, S::Fp16) | (F::Fp8, S::Fp16) => Some(2),
+            (F::Bfp4, S::Tf32 | S::Bf16) | (F::Bfp4a | F::Fp8, S::Fp16) => Some(2),
             (F::Bfp2, S::Tf32 | S::Bf16) | (F::Bfp2a, S::Fp16) => Some(0),
             (F::Fp16, S::Fp16) => Some(10),
             (F::Int8 | F::Uint8, S::Int8) => Some(0),

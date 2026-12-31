@@ -74,7 +74,7 @@ fn cases(n: usize) -> Vec<(String, Vec<f32>)> {
 }
 
 fn chosen(t: Tensor<TtBackend, 2, Int>) -> i64 {
-    t.into_data().to_vec::<i32>().unwrap()[0] as i64
+    i64::from(t.into_data().to_vec::<i32>().unwrap()[0])
 }
 
 fn config() -> Config {

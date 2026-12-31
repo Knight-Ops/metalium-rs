@@ -351,10 +351,10 @@ impl<B: Backend> FixedCache<B> {
             // order the new keys and values reshape to: built once a step, not once a layer.
             (_, Some(blocks)) => {
                 let n = blocks.dims()[0];
-                (blocks.clone() + position.clone().expand([n])).reshape([n, 1])
+                (blocks.clone() + position.expand([n])).reshape([n, 1])
             }
             (CacheLayout::PositionMajor { .. } | CacheLayout::Blocks { .. }, None) => {
-                position.clone().reshape([1, 1])
+                position.reshape([1, 1])
             }
             // Each head's row of the cache's rows, built here once rather than in each layer.
             (CacheLayout::HeadMajor { kv_heads, .. }, None) => (self
@@ -362,7 +362,7 @@ impl<B: Backend> FixedCache<B> {
                 .clone()
                 .narrow(0, 0, kv_heads)
                 .mul_scalar(max_len as i64)
-                + position.clone().expand([kv_heads]))
+                + position.expand([kv_heads]))
             .reshape([kv_heads, 1]),
         };
         FixedWrite::Masked {
@@ -481,12 +481,11 @@ impl<B: Backend> FixedCache<B> {
             // (head-major) reshape of the new keys gives them.
             (_, Some(blocks)) => {
                 let n = blocks.dims()[0];
-                (blocks.clone().reshape([n, 1]).expand([n, c])
-                    + own.clone().reshape([1, c]).expand([n, c]))
-                .reshape([n * c, 1])
+                (blocks.clone().reshape([n, 1]).expand([n, c]) + own.reshape([1, c]).expand([n, c]))
+                    .reshape([n * c, 1])
             }
             (CacheLayout::PositionMajor { .. } | CacheLayout::Blocks { .. }, None) => {
-                own.clone().reshape([c, 1])
+                own.reshape([c, 1])
             }
             // Head `h`'s token `i` at `h max_len + own[i]`, in the order a `[kv_heads, c]`
             // reshape of the new keys gives them.
@@ -495,7 +494,7 @@ impl<B: Backend> FixedCache<B> {
                 .mul_scalar(max_len as i64)
                 .reshape([kv_heads, 1])
                 .expand([kv_heads, c])
-                + own.clone().reshape([1, c]).expand([kv_heads, c]))
+                + own.reshape([1, c]).expand([kv_heads, c]))
             .reshape([kv_heads * c, 1]),
         };
         FixedWrite::Masked {
@@ -683,7 +682,7 @@ mod tests {
             let s = Tensor::<B, 1, Int>::from_data([start], &d);
             let (attend, own) = kv.chunk_write_within(s.clone(), c, len);
             let (built, _) = keys.chunk_write_within(s.clone(), c, len);
-            let shared = keys.chunk_write_sharing(s.clone(), c, len, attend.later());
+            let shared = keys.chunk_write_sharing(s, c, len, attend.later());
             let (
                 FixedWrite::Masked {
                     rows: r0,
@@ -701,7 +700,7 @@ mod tests {
                 .assert_eq(&r1.clone().into_data(), true);
             let (l0, l1) = (l0.clone().unwrap(), l1.clone().unwrap());
             l0.clone().into_data().assert_eq(&l1.into_data(), true);
-            let counted = l0.clone().bool_not().int().sum_dim(3).reshape([c]);
+            let counted = l0.bool_not().int().sum_dim(3).reshape([c]);
             let visible = own.add_scalar(1).clamp_max(len as i64);
             counted.into_data().assert_eq(&visible.into_data(), true);
         }

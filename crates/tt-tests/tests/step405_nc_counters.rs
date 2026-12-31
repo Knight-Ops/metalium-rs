@@ -505,7 +505,8 @@ fn counters_at_the_default_detail() {
         assert_eq!(units, pipe_units, "the same units, op by op");
         assert_eq!(pairs, pipe_pairs, "as many pairs, op by op");
         assert!(
-            none.iter().all(|u| u.is_empty()) && none_pairs.iter().all(|&p| p == 0),
+            none.iter().all(std::collections::BTreeSet::is_empty)
+                && none_pairs.iter().all(|&p| p == 0),
             "no table, nothing sampled"
         );
     });

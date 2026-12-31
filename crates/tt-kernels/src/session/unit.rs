@@ -109,10 +109,10 @@ impl Unit {
 
 /// A unit's roles alone ([`Unit::started`]), its other fields left free to borrow.
 pub(super) fn running(
-    resident: &Option<Resident<Noc0>>,
+    resident: Option<&Resident<Noc0>>,
     tile: NocCoord<Noc0>,
 ) -> Result<&Resident<Noc0>, TensorError> {
-    resident.as_ref().ok_or_else(|| stopped(tile))
+    resident.ok_or_else(|| stopped(tile))
 }
 
 /// What a unit answers whose roles or mover a failure stopped, and nothing started since.

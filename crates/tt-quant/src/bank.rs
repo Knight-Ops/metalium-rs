@@ -123,7 +123,7 @@ impl Held {
         let at = self.at + 2 * (row * n + from);
         let words = self.map[at..at + 2 * out.len()].chunks_exact(2);
         for (o, w) in out.iter_mut().zip(words) {
-            *o = f32::from_bits((u16::from_le_bytes([w[0], w[1]]) as u32) << 16);
+            *o = f32::from_bits(u32::from(u16::from_le_bytes([w[0], w[1]])) << 16);
         }
     }
 }
@@ -209,7 +209,8 @@ impl Bank {
             let sites: std::collections::BTreeSet<&str> = here.iter().map(|m| m.site).collect();
             for site in sites {
                 let moment = moments.remove(site);
-                let moment = moment.ok_or(format!("layer {layer} has no moment of '{site}'"))?;
+                let moment =
+                    moment.ok_or_else(|| format!("layer {layer} has no moment of '{site}'"))?;
                 let factor = Factor::new(&moment.sum, moment.width)
                     .map_err(|e| format!("layer {layer} {site}: {e}"))?;
                 drop(moment);
@@ -287,7 +288,7 @@ impl Bank {
     /// `[inputs, outputs]` of matrix `m`, held in any format.
     pub fn dims(&self, m: &Matrix) -> Result<[usize; 2], String> {
         let format = FORMATS.into_iter().find(|f| self.has(m, &[*f]));
-        let format = format.ok_or(format!("the bank has no {}", m.name))?;
+        let format = format.ok_or_else(|| format!("the bank has no {}", m.name))?;
         Ok(self.held(m, format)?.dims)
     }
 
@@ -336,6 +337,6 @@ pub fn bf16(values: &[f32]) -> Vec<u8> {
 fn widen(bytes: &[u8]) -> Vec<f32> {
     bytes
         .par_chunks_exact(2)
-        .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
         .collect()
 }

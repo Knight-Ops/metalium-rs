@@ -9,8 +9,8 @@ const QWEN4: &[usize] = &[0, 1];
 /// Inkling 2 Mini, whose middle layers run three times (`docs/guide/multi-card.md`).
 const LOOPED: &[usize] = &[0, 0, 1, 0, 1, 0, 1, 1];
 
-fn visit(chunk: usize, stage: usize) -> Option<Visit> {
-    Some(Visit { chunk, stage })
+fn visit(chunk: usize, stage: usize) -> Visit {
+    Visit { chunk, stage }
 }
 
 #[test]
@@ -19,10 +19,10 @@ fn two_stages_overlap_by_one_chunk() {
     assert_eq!(
         s.slots,
         [
-            vec![visit(0, 0), None],
-            vec![visit(1, 0), visit(0, 1)],
-            vec![visit(2, 0), visit(1, 1)],
-            vec![None, visit(2, 1)],
+            vec![Some(visit(0, 0)), None],
+            vec![Some(visit(1, 0)), Some(visit(0, 1))],
+            vec![Some(visit(2, 0)), Some(visit(1, 1))],
+            vec![None, Some(visit(2, 1))],
         ]
     );
     assert_eq!(Schedule::new(QWEN4, 16).slots.len(), 17);
@@ -45,7 +45,7 @@ fn four_stages_overlap_by_three_chunks() {
     for (k, slot) in s.slots.iter().enumerate() {
         for (stage, v) in slot.iter().enumerate() {
             let chunk = k.checked_sub(stage).filter(|&c| c < 5);
-            assert_eq!(*v, chunk.and_then(|c| visit(c, stage)), "slot {k}");
+            assert_eq!(*v, chunk.map(|c| visit(c, stage)), "slot {k}");
         }
     }
     assert_eq!(Schedule::new(&[0], 5).slots.len(), 5);
@@ -142,7 +142,7 @@ fn a_visit_moved_by_one_slot_is_refused() {
     // Chunk 0's second stage held back while chunk 1's first overwrites its input.
     assert_eq!(
         faults(&|s| {
-            s.slots.insert(2, vec![None, visit(0, 1)]);
+            s.slots.insert(2, vec![None, Some(visit(0, 1))]);
             s.slots[1][1] = None;
         }),
         Err(Fault::InputOverwritten(Visit { chunk: 0, stage: 1 }))
@@ -150,10 +150,10 @@ fn a_visit_moved_by_one_slot_is_refused() {
     // The second stage of chunks 0 and 1 in the wrong order.
     assert_eq!(
         faults(&|s| {
-            s.slots[2][1] = visit(1, 1);
+            s.slots[2][1] = Some(visit(1, 1));
             s.slots[1][1] = None;
-            s.slots[3][1] = visit(0, 1);
-            s.slots.push(vec![None, visit(2, 1)]);
+            s.slots[3][1] = Some(visit(0, 1));
+            s.slots.push(vec![None, Some(visit(2, 1))]);
         }),
         Err(Fault::InputOverwritten(Visit { chunk: 0, stage: 1 }))
     );

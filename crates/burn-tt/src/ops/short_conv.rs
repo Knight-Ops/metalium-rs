@@ -84,7 +84,7 @@ pub(crate) fn shift_tt(state: &TtTensor, window: &TtTensor, from: usize) -> Opti
         };
     crate::report::made(true);
     Some(TtTensor::on_device(
-        DramRef::of(s.buffer.clone(), false, generation),
+        DramRef::of(s.buffer, false, generation),
         state.shape(),
         state.dtype(),
         state.device,

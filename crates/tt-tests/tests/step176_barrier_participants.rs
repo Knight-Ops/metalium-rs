@@ -74,7 +74,7 @@ fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
         for j in 0..n {
             let mut acc = 0.0f64;
             for kk in 0..k {
-                acc += a[i * k + kk] as f64 * b[kk * n + j] as f64;
+                acc += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
             }
             c[i * n + j] = acc as f32;
         }

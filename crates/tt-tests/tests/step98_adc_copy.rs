@@ -553,7 +553,7 @@ fn burn_slices_keep_native_repack_and_preserve_bits() {
                 .collect::<Vec<_>>(),
             want
         );
-        let transposed = input.clone().transpose();
+        let transposed = input.transpose();
         let (out, report) = burn_tt::with_report(|| transposed.slice([16..32, 16..48]));
         assert_native_model(&report);
         assert_eq!(report.moved(), 0);

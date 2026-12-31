@@ -222,7 +222,7 @@ impl<T: Transport> Session<T> {
         if self.settings.tilize == Tilize::Card && t.rows * stride <= HOST_DMA_STAGING {
             // Row-major into the pinned memory; the card makes the tiles.
             let base = self.fill_staging(t.rows * stride, &mut |buf| {
-                copy_rows(values.bytes(), t.rows, t.cols * 4, buf, stride)
+                copy_rows(values.bytes(), t.rows, t.cols * 4, buf, stride);
             })?;
             let units = self.spread_for(tiles);
             let jobs =
@@ -241,7 +241,7 @@ impl<T: Transport> Session<T> {
             let base = self.fill_staging(n * slot, &mut |buf| {
                 let span = crate::startup::span(crate::startup::Stage::Tilize);
                 span.bytes((n * slot) as u64);
-                values.tilize(t, first..first + n, buf, slot)
+                values.tilize(t, first..first + n, buf, slot);
             })?;
             let units = self.spread_for(n);
             let jobs = tensor::host_dma_jobs(t.tensor_ref(), first..first + n, true, base, units);
@@ -366,7 +366,7 @@ impl<T: Transport> Session<T> {
             // SAFETY: `out` is `rows * cols` plain f32s, whose bytes any
             // pattern is.
             let bytes = unsafe {
-                std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 4)
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4)
             };
             self.read_staging(
                 t.rows * stride,
@@ -396,7 +396,7 @@ impl<T: Transport> Session<T> {
                 &mut |buf| {
                     let skip = tt_isa::dm::TILE_DATA as usize;
                     let tiles = first..first + n;
-                    crate::matmul::detilize_from(buf, slot, skip, t.rows, t.cols, tiles, &mut out)
+                    crate::matmul::detilize_from(buf, slot, skip, t.rows, t.cols, tiles, &mut out);
                 },
             )?;
         }

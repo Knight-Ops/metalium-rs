@@ -227,7 +227,7 @@ mod tests {
                 b.iter().map(|&b| u32::from(b != 0)).collect::<Vec<_>>()
             );
             for (i, got) in v.tile(kernel::OUT_ROW as usize).into_iter().enumerate() {
-                let (a, b) = (a[i] as i32 as i64, b[i] as i32 as i64);
+                let (a, b) = (i64::from(a[i] as i32), i64::from(b[i] as i32));
                 if b != 0 {
                     let want = if kind == ops::kind_sfpu::INT_DIV {
                         a / b

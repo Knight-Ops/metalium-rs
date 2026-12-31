@@ -288,7 +288,7 @@ fn attach_mesh_group(
         let err = |e: &dyn std::fmt::Display| TtError::Device(e.to_string());
         let mut sim = tt_ttsim::Simulator::open_path(lib).map_err(|e| err(&e))?;
         let t = crate::harness::tensix_tile();
-        let tiles = config.tiles.unwrap_or(match numbers.len() {
+        let tiles = config.tiles.unwrap_or_else(|| match numbers.len() {
             2 => tt_kernels::session::TileChoice::Exactly(t.x(), t.y()),
             // A card between two others needs a tile a neighbour.
             _ => tt_kernels::session::TileChoice::Count(2),
@@ -485,7 +485,7 @@ fn sim_chips_factory(
                 tt_firmware_images::ROLES,
                 config
                     .tiles
-                    .unwrap_or(tt_kernels::session::TileChoice::Exactly(t.x(), t.y())),
+                    .unwrap_or_else(|| tt_kernels::session::TileChoice::Exactly(t.x(), t.y())),
                 |_, _| Ok(None),
             )
             .map_err(|e| TtError::Device(e.to_string()))?;

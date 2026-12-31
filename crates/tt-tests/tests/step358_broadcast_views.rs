@@ -157,7 +157,7 @@ fn a_broadcast_the_op_reads_as_its_own_is_never_copied() {
             !case(&d, Op::Sub, [1, t, h], [1, t, 1], false, 9),
             "column, subtraction"
         );
-    })
+    });
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn a_column_view_expanded_is_read_as_a_column() {
                 }
             }
         }
-    })
+    });
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn a_broadcast_the_op_cannot_read_is_copied_as_before() {
                 .matmul(flex(&b, [2, k, n])),
         );
         assert_eq!(got, want, "a broadcast read by a product");
-    })
+    });
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn a_flash_combines_weights_are_read_as_columns() {
                 assert_eq!(got, want, "against burn-flex");
             }
         }
-    })
+    });
 }
 
 /// The broadcast's row-gather jobs `f` ran.
@@ -339,7 +339,7 @@ fn an_integer_compares_mask_expanded_is_read_as_a_block() {
                 assert_eq!(got, want, "{what}: against burn-flex");
             }
         }
-    })
+    });
 }
 
 /// A cache's causal mask over a chunk (`kv_cache::chunk_write_within`'s `later`): the attended
@@ -394,5 +394,5 @@ fn a_ragged_compare_of_two_integer_views_copies_one() {
             "row counts against burn-flex"
         );
         assert_eq!(got, int_values(later), "the mask against burn-flex");
-    })
+    });
 }

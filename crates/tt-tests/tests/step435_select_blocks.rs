@@ -87,7 +87,7 @@ fn check(tiles: TileChoice) {
                 assert_eq!((out.elem, out.pad()), (elem, table.pad()));
                 let got = if elem == Elem::BF16 {
                     let high = s.download_bf16(&out.as_bf16().unwrap()).unwrap();
-                    high.iter().map(|&h| (h as u32) << 16).collect()
+                    high.iter().map(|&h| u32::from(h) << 16).collect()
                 } else {
                     s.download_bits(&out).unwrap()
                 };

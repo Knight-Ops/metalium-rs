@@ -473,7 +473,8 @@ impl<T: Transport> Fabric<T> {
                     // so no chip is left running behind the error.
                     for chip in queued {
                         if let Err(e) = self.chips[chip].session().sync() {
-                            failure.get_or_insert(session_error(chip, "failed a replay", e));
+                            failure
+                                .get_or_insert_with(|| session_error(chip, "failed a replay", e));
                         }
                     }
                     if let Some(e) = failure {

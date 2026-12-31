@@ -263,7 +263,7 @@ fn the_ple_layer_is_its_formula_and_carries_its_convolution() {
                 }
             }
             let want = us[tok][c] + acc * sig(acc);
-            let got = whole[tok * 8 + c] as f64;
+            let got = f64::from(whole[tok * 8 + c]);
             assert!(
                 (got - want).abs() <= 1e-5 * (1.0 + want.abs()),
                 "{tok} {c}: {got} vs {want}"

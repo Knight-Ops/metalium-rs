@@ -134,7 +134,7 @@ fn every_kind_matches_flex_bit_for_bit() {
                 let cases: Vec<(&str, SfpuOp, f32, bool, Vec<u32>)> = vec![
                     ("add", kind::ADD, 0.0, false, bits(fa.clone() + fb.clone())),
                     ("sub", kind::SUB, 0.0, false, bits(fa.clone() - fb.clone())),
-                    ("mul", kind::MUL, 0.0, false, bits(fa.clone() * fb.clone())),
+                    ("mul", kind::MUL, 0.0, false, bits(fa.clone() * fb)),
                     (
                         "mul 0.5",
                         kind::MUL_SCALAR,
@@ -186,7 +186,7 @@ fn every_kind_matches_flex_bit_for_bit() {
                         kind::ADD_ROW,
                         0.0,
                         true,
-                        bits(fa.clone() + flex(&row, 1, c)),
+                        bits(fa + flex(&row, 1, c)),
                     ),
                 ];
                 for (label, k, scalar, use_row, want) in cases {
@@ -412,7 +412,7 @@ fn the_longest_runs_fit_and_match_flex() {
                     scalar: 0.0,
                 },
                 Some(&a),
-                bits(fa.clone() + fa.clone()),
+                bits(fa.clone() + fa),
             ),
         ] {
             let out = s

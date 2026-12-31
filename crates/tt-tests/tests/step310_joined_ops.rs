@@ -653,7 +653,7 @@ fn moe_visit(
     let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
     let float = |x: Tensor<B, 2>| match x.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("a float tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
     };
     let layer = |x: Tensor<B, 2>| {
         let routing = Routing {
@@ -663,7 +663,7 @@ fn moe_visit(
         };
         moe_experts(cfg, model.moe(0), None, x, &routing)
     };
-    let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
+    let x = Tensor::<B, 2>::from_data(TensorData::new(x_host, [t, cfg.hidden]), d);
     let (eager, report) =
         burn_tt::with_report(|| bits(&layer(x.clone()).into_data().to_vec::<f32>().unwrap()));
     let routed_calls = report.op("matmul_routed").map_or(0, |s| s.calls);
@@ -671,7 +671,7 @@ fn moe_visit(
     let mut set = burn_tt::SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
     // The two forms' graphs differ: each its own residency plan.
     set.set_plan_scope(u64::from(joined));
-    let input = float(x.clone());
+    let input = float(x);
     let before = burn_tt::probe_captures(*d).unwrap();
     let out = set
         .capture(t, &[&input], || {
@@ -686,7 +686,11 @@ fn moe_visit(
     let captures = burn_tt::probe_captures(*d).unwrap() - before;
     let traced = bits(out[0].as_f32().unwrap());
     let ops = set.get(t).unwrap().ops().unwrap();
-    let entries = ops.iter().flat_map(|o| &o.entries).map(|r| r.len()).sum();
+    let entries = ops
+        .iter()
+        .flat_map(|o| &o.entries)
+        .map(ExactSizeIterator::len)
+        .sum();
     tt_models::moe::probe::set_joined(true);
     Visit {
         eager,

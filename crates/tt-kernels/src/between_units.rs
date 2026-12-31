@@ -37,8 +37,8 @@ impl CreditSlot {
     /// `n` more in `unit`'s word, once everything this list wrote or read before has landed.
     pub(crate) fn add(self, (x, y): At, n: u32) -> Entry {
         words::Credit {
-            x: x as u32,
-            y: y as u32,
+            x: u32::from(x),
+            y: u32::from(y),
             addr: self.address(),
             value: n,
         }
@@ -93,8 +93,8 @@ pub(crate) fn copy_from((x, y): At, from: u32, to: u32, bytes: u32) -> impl Iter
     requests(bytes).map(move |(off, len)| {
         let (from, to) = (from + off, to + off);
         words::L1Read {
-            x: x as u32,
-            y: y as u32,
+            x: u32::from(x),
+            y: u32::from(y),
             from,
             to,
             len,
@@ -108,8 +108,8 @@ pub(crate) fn copy_to((x, y): At, from: u32, to: u32, bytes: u32) -> impl Iterat
     requests(bytes).map(move |(off, len)| {
         let (from, to) = (from + off, to + off);
         words::L1Write {
-            x: x as u32,
-            y: y as u32,
+            x: u32::from(x),
+            y: u32::from(y),
             to,
             from,
             len,

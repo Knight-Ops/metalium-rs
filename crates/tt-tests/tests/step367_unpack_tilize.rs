@@ -172,7 +172,7 @@ fn image_f32(pitch: u32, cols: usize, m: &[u32]) -> Vec<u8> {
         4,
         pitch,
         cols,
-        &m.iter().map(|&d| d as u64).collect::<Vec<_>>(),
+        &m.iter().map(|&d| u64::from(d)).collect::<Vec<_>>(),
     )
 }
 
@@ -181,7 +181,7 @@ fn image_bf16(pitch: u32, cols: usize, m: &[u16]) -> Vec<u8> {
         2,
         pitch,
         cols,
-        &m.iter().map(|&d| d as u64).collect::<Vec<_>>(),
+        &m.iter().map(|&d| u64::from(d)).collect::<Vec<_>>(),
     )
 }
 
@@ -985,8 +985,8 @@ fn silicon_measure_tileize_rate() {
             let mut out = vec![0u8; 64 * slot];
             let n = 64 * BLOCK;
             let raw: Vec<u64> = match format {
-                L1Format::Fp32 => rows_f32(1, n).iter().map(|&d| d as u64).collect(),
-                _ => rows_bf16(1, n).iter().map(|&d| d as u64).collect(),
+                L1Format::Fp32 => rows_f32(1, n).iter().map(|&d| u64::from(d)).collect(),
+                _ => rows_bf16(1, n).iter().map(|&d| u64::from(d)).collect(),
             };
             for (i, d) in raw.iter().enumerate() {
                 let at = (i / BLOCK) * slot + 16 + (i % BLOCK) * bytes;

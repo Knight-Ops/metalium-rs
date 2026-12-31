@@ -269,7 +269,12 @@ fn the_even_deal_puts_in_span_columns_on_the_prefetching_units_bit_for_bit() {
                 .unwrap()
                 .iter()
                 .filter(|op| op.what.contains("matmul"))
-                .map(|op| op.entries[4..8].iter().map(|r| r.len()).sum::<usize>())
+                .map(|op| {
+                    op.entries[4..8]
+                        .iter()
+                        .map(std::iter::ExactSizeIterator::len)
+                        .sum::<usize>()
+                })
                 .sum();
             let mut replays = vec![s.download(&y).unwrap()];
             for round in 0..2u64 {
@@ -363,7 +368,7 @@ fn ops_after_a_streaming_product_keep_off_the_prefetch_s_units() {
         let ops = s.trace_ops(id).unwrap();
         for op in ops.iter().filter(|op| op.what.contains("sfpu")) {
             assert!(
-                op.entries[4..8].iter().all(|r| r.is_empty()),
+                op.entries[4..8].iter().all(std::ops::Range::is_empty),
                 "{}: on units 4-7",
                 op.what
             );

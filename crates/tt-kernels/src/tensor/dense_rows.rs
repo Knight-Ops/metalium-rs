@@ -124,7 +124,7 @@ fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Resu
             read.push(
                 words::Move {
                     op: words::MoveOp::Read,
-                    channel: src.channel().index() as u32,
+                    channel: u32::from(src.channel().index()),
                     port: (kk % tt_isa::dram::PORTS as usize) as u32,
                     offset: (src.offset() + TILE_DATA + h * 1024 + first as u64 * 64) as u32,
                     l1: (at + h * piece as u64) as u32,
@@ -138,7 +138,7 @@ fn dense_pack_steps(t: &DramTensor, dense: &DramTensor, tiles: &[usize]) -> Resu
         write.push(
             words::Move {
                 op: words::MoveOp::Write,
-                channel: dst.channel().index() as u32,
+                channel: u32::from(dst.channel().index()),
                 port: 0,
                 offset: (dst.offset() + off) as u32,
                 l1: at as u32,
@@ -173,7 +173,7 @@ pub fn tile_writers(jobs: &[Job], t: &DramTensor) -> Option<Vec<usize>> {
     let at: Vec<(u32, u64)> = (0..nt)
         .map(|kk| {
             let s = t.tile(0, kk);
-            (s.channel().index() as u32, s.offset() + TILE_DATA)
+            (u32::from(s.channel().index()), s.offset() + TILE_DATA)
         })
         .collect();
     let mut writer: Vec<Option<usize>> = vec![None; nt];
@@ -278,7 +278,7 @@ pub fn rows_from_dense_jobs(
                 read.push(
                     words::Move {
                         op: words::MoveOp::Read,
-                        channel: src.channel().index() as u32,
+                        channel: u32::from(src.channel().index()),
                         port: (kk % tt_isa::dram::PORTS as usize) as u32,
                         offset: (src.offset() + off + skew) as u32,
                         l1: at as u32,
@@ -291,7 +291,7 @@ pub fn rows_from_dense_jobs(
                     write.push(
                         words::Move {
                             op: words::MoveOp::Write,
-                            channel: dst.channel().index() as u32,
+                            channel: u32::from(dst.channel().index()),
                             port: 0,
                             offset: (dst.offset() + TILE_DATA + h * 1024) as u32,
                             l1: (at + h * piece as u64) as u32,

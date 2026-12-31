@@ -380,7 +380,7 @@ fn positions_in_another_order_give_other_bits() {
             q: c.q.clone(),
             k: c.k.clone().select(2, order.clone()),
             v: c.v.clone().select(2, order.clone()),
-            mask: c.mask.clone().select(3, order),
+            mask: c.mask.select(3, order),
         };
         let (other, _, _) = run(&permuted, false);
         let differing = fused.iter().zip(&other).filter(|(a, b)| a != b).count();

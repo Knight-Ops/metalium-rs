@@ -41,7 +41,7 @@ fn the_first_op_opens_the_card_and_matches_flex() {
     let c = a.matmul(b);
     match c.clone().into_primitive() {
         TensorPrimitive::Float(t) => assert!(t.computed_on_device(), "computed on the card"),
-        _ => panic!("unexpected quantized tensor"),
+        TensorPrimitive::QFloat(_) => panic!("unexpected quantized tensor"),
     }
     let want = Tensor::<Flex, 2>::from_data(ints(&[64, 96], 1), &FlexDevice)
         .matmul(Tensor::<Flex, 2>::from_data(

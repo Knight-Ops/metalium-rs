@@ -52,7 +52,7 @@ where
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         if let Some(parts) = self.one_part(table) {
             let whole = match self.placed.get(&values) {
-                Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => {
+                Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) => {
                     let t = self.bufs[0].operand(ids[0])?;
                     [t.rows, t.cols]
                 }

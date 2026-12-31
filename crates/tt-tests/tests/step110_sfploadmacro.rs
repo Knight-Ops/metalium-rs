@@ -1142,7 +1142,7 @@ fn teardown_restores_zero_and_a_macro_is_then_a_plain_load() {
     assert_eq!(m.state().0, Some(0));
     assert_eq!(m.state().1, [Some(0); 4]);
     // Templates are untouched: an idle sequence never reads them.
-    assert!(m.state().2.iter().all(|t| t.is_some()));
+    assert!(m.state().2.iter().all(std::option::Option::is_some));
     // A zero sequence: the macro is its load half only.
     let mut p = loadf(0, 9.0);
     p.push(mload(0, 0, addr(0)));

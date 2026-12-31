@@ -881,16 +881,16 @@ mod tests {
                     let ex = &bank[j];
                     for f in 0..ff {
                         let g: f64 = (0..h)
-                            .map(|c| xv[i * h + c] * ex.gate[c * ff + f] as f64)
+                            .map(|c| xv[i * h + c] * f64::from(ex.gate[c * ff + f]))
                             .sum();
                         let u: f64 = (0..h)
-                            .map(|c| xv[i * h + c] * ex.up[c * ff + f] as f64)
+                            .map(|c| xv[i * h + c] * f64::from(ex.up[c * ff + f]))
                             .sum();
                         let a = g / (1.0 + (-g).exp()) * u;
-                        want += w * a * ex.down[f * h + o] as f64;
+                        want += w * a * f64::from(ex.down[f * h + o]);
                     }
                 }
-                let got = out[i * h + o] as f64;
+                let got = f64::from(out[i * h + o]);
                 assert!(
                     (got - want).abs() <= 1e-5 * (1.0 + want.abs()),
                     "{i} {o}: {got} vs {want}"

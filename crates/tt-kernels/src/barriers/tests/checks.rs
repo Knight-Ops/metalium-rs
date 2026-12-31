@@ -401,10 +401,7 @@ fn a_joined_op_s_declared_parts_name_their_dependency() {
     );
     // Joined one at a time, the same parts.
     assert_eq!(a.clone().join(b.clone()).parts, joined.parts);
-    assert_eq!(
-        a.clone().join(b.clone()).join(writes_1.clone()).parts.len(),
-        3
-    );
+    assert_eq!(a.clone().join(b).join(writes_1.clone()).parts.len(), 3);
     assert_eq!(OpDesc::ordered("j", [a.clone()]).part_conflict(), None);
     assert_eq!(
         OpDesc::ordered("j", [a, writes_1])

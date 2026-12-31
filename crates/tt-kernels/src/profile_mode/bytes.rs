@@ -387,7 +387,8 @@ impl OpBytes {
                 op::COPY_WORDS | op::COPY_HALFWORDS => self.copies += 1,
                 op::KERNEL | op::LAUNCH => self.launches += 1,
                 op::CB => {
-                    let begins = words::Buffer::of(&head).is_some_and(|b| b.begins_batch());
+                    let begins = words::Buffer::of(&head)
+                        .is_some_and(tt_isa::dm::words::Buffer::begins_batch);
                     self.batches += u32::from(begins);
                 }
                 _ => {}
@@ -415,11 +416,14 @@ impl OpBytes {
                 let by_index = crate::trace::placed_by_index(head[0]);
                 let a_slots = gather.map(|g| {
                     let word = g.word;
-                    let (a_at, rows, kt) = (g.a_at as u64, g.rows as u64, word.kt() as u64);
+                    let (a_at, rows, kt) =
+                        (u64::from(g.a_at), u64::from(g.rows), u64::from(word.kt()));
                     if word.contains(record::GatherFlags::A_RESIDENT) {
                         return 0..0;
                     }
-                    let slot = word.a_format().map_or(TILE_SLOT, |f| f.slot_bytes());
+                    let slot = word
+                        .a_format()
+                        .map_or(TILE_SLOT, tt_isa::format::TileFormat::slot_bytes);
                     a_at..a_at + rows * kt * slot
                 });
                 let read = match head[0] {

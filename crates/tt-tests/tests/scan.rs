@@ -24,8 +24,9 @@ use tt_ttsim::{fork_scope, Simulator};
 #[test]
 #[ignore = "exploratory, prints the topology"]
 fn find_addressable_l1() {
-    let dir = PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or("/tmp".into()))
-        .join("l1-scan");
+    let dir =
+        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+            .join("l1-scan");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -64,7 +65,8 @@ fn find_addressable_l1() {
     for y in 0..12u8 {
         let mut row = String::new();
         for x in 0..17u8 {
-            let cell = fs::read_to_string(dir.join(format!("{x}-{y}"))).unwrap_or("FATAL".into());
+            let cell =
+                fs::read_to_string(dir.join(format!("{x}-{y}"))).unwrap_or_else(|_| "FATAL".into());
             row.push_str(&format!("{:>7}", cell.chars().take(6).collect::<String>()));
         }
         println!("y={y:2}  {row}");

@@ -100,7 +100,7 @@ fn words(
     if out.len + n > out.cap {
         return None;
     }
-    let src = (code + 4 * lo as u64) as *const u32;
+    let src = (code + 4 * u64::from(lo)) as *const u32;
     // SAFETY: `n` words fit the buffer (checked above), which the caller owns.
     let dst = unsafe { (out.base as *mut u32).add(out.len) };
     for k in 0..n {

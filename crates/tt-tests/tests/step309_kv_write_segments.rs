@@ -113,7 +113,7 @@ fn device_bits(t: &TtTensor) -> Vec<u32> {
 fn primitive<const D: usize>(t: Tensor<TtBackend, D>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -218,7 +218,7 @@ fn traced(
     set.set_plan_scope(309 << 8 | u64::from(burn_tt::kv_write_fused()) << 4 | lie as u64);
     let pp = position(positions[0], d);
     let p = pp.clone();
-    let st = state.clone();
+    let st = state;
     let (cache_ref, tables_ref) = (&cache, &tables);
     let captures = burn_tt::probe_captures(*d).unwrap();
     set.capture(0, &[&pp], || {

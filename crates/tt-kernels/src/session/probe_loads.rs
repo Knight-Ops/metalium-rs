@@ -309,7 +309,7 @@ impl<T: Transport> Session<T> {
             );
         }
         let runs = tensor::runs(rows, producers.len(), usize::MAX);
-        let most = runs.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
+        let most = runs.iter().map(ExactSizeIterator::len).max().unwrap_or(0) as u64;
         let bytes = rt as u64 * TILE_SLOT;
         let data = tt_isa::l1::DATA;
         let region = data.end - bytes;
@@ -336,7 +336,7 @@ impl<T: Transport> Session<T> {
             RowScheme::Relay => holders(&reading, 1),
             _ => (reading.clone(), reading.iter().map(|&r| (r, r)).collect()),
         };
-        let xy = |(x, y): (u8, u8)| (x as u32, y as u32);
+        let xy = |(x, y): (u8, u8)| (u32::from(x), u32::from(y));
         // A producer's writes, a batch a `TRANSFER_SIDE_MAX` of entries.
         let producer = |k: usize, u: usize| -> Vec<[u32; 8]> {
             let (first, count) = (runs[k].start, runs[k].len());
@@ -433,14 +433,14 @@ impl<T: Transport> Session<T> {
                 .map(|&r| all[r])
                 .collect();
             let mut writes = Vec::new();
-            let max = tt_isa::noc::niu::MAX_REQUEST_BYTES as u64;
+            let max = u64::from(tt_isa::noc::niu::MAX_REQUEST_BYTES);
             for off in (0..bytes).step_by(max as usize) {
                 let (a, len) = ((region + off) as u32, (bytes - off).min(max) as u32);
                 for (s, e) in rectangles(&others) {
                     writes.push(match s == e {
                         true => words::L1Write {
-                            x: s.0 as u32,
-                            y: s.1 as u32,
+                            x: u32::from(s.0),
+                            y: u32::from(s.1),
                             to: a,
                             from: a,
                             len,
@@ -491,7 +491,7 @@ impl<T: Transport> Session<T> {
                 from = reading[(k + 1) % reading.len()];
             }
             let (x, y) = xy(all[from]);
-            let max = tt_isa::noc::niu::MAX_REQUEST_BYTES as u64;
+            let max = u64::from(tt_isa::noc::niu::MAX_REQUEST_BYTES);
             (0..bytes)
                 .step_by(max as usize)
                 .map(|off| {
@@ -570,7 +570,7 @@ impl<T: Transport> Session<T> {
             );
         }
         let data = tt_isa::l1::DATA;
-        let region = (data.end - bytes as u64) & !63;
+        let region = (data.end - u64::from(bytes)) & !63;
         if region < data.base {
             return refuse(format!("{bytes} bytes past `DATA`"));
         }
@@ -616,8 +616,8 @@ impl<T: Transport> Session<T> {
                 match writes {
                     ProbeWrites::Unicast => list.extend(to.iter().map(|&(x, y)| {
                         words::L1Write {
-                            x: x as u32,
-                            y: y as u32,
+                            x: u32::from(x),
+                            y: u32::from(y),
                             to: at,
                             from: at,
                             len: piece,

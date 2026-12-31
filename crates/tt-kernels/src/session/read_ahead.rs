@@ -178,7 +178,7 @@ fn early_start(
     let Some(ring) = crate::barriers::landing(list) else {
         return to;
     };
-    if crate::barriers::others_touch_l1(capture, k, u, ring.clone(), coords) {
+    if crate::barriers::others_touch_l1(capture, k, u, ring, coords) {
         return to;
     }
     at

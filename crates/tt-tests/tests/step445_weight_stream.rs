@@ -85,7 +85,7 @@ fn zeroed<T: tt_device::Transport>(s: &mut Session<T>) {
     for t in tiles {
         for i in 0..CREDIT_WORDS {
             assert_eq!(
-                d.read32(&w, t, credit_word(i) as u64).unwrap(),
+                d.read32(&w, t, u64::from(credit_word(i))).unwrap(),
                 0,
                 "{t:?} word {i}"
             );

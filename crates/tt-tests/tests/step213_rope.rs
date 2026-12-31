@@ -231,7 +231,7 @@ fn rope_is_the_composition_bit_for_bit_on_tt_backend() {
         let ((), report) = burn_tt::with_report(|| {
             cases::<TtBackend>(&d);
             batched_cases::<TtBackend>(&d);
-            batched_chunk_cases::<TtBackend>(&d)
+            batched_chunk_cases::<TtBackend>(&d);
         });
         assert_native_model(&report);
     });
@@ -242,6 +242,6 @@ fn rope_is_the_composition_bit_for_bit_on_tt() {
     with_device(Config::default(), |d| {
         cases::<Tt>(&d);
         batched_cases::<Tt>(&d);
-        batched_chunk_cases::<Tt>(&d)
+        batched_chunk_cases::<Tt>(&d);
     });
 }

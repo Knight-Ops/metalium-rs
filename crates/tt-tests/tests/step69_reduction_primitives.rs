@@ -100,10 +100,10 @@ fn products_match_the_program_on_long_axes_and_special_values() {
         let data: Vec<_> = (0..n)
             .map(|i| if i % 3 == 0 { -1.003f32 } else { 0.999 })
             .collect();
-        let exact = data.iter().fold(1.0f64, |p, &x| p * x as f64);
-        let gamma = (n - 1) as f64 * 2f64.powi(-24) / (1.0 - (n - 1) as f64 * 2f64.powi(-24));
+        let exact = data.iter().fold(1.0f64, |p, &x| p * f64::from(x));
+        let gamma = f64::from(n - 1) * 2f64.powi(-24) / (1.0 - f64::from(n - 1) * 2f64.powi(-24));
         let t = Tensor::<TtBackend, 1>::from_data(TensorData::new(data, [n]), &d);
-        let got = t.prod().into_scalar() as f64;
+        let got = f64::from(t.prod().into_scalar());
         assert!((got - exact).abs() <= 2.0 * gamma * exact.abs());
     });
 }

@@ -250,7 +250,7 @@ impl<T: Transport> Session<T> {
     pub fn movers_found(&self) -> Vec<Option<[u32; 7]>> {
         self.units
             .iter()
-            .map(|u| u.mover.as_ref().map(|m| m.found_at_start()))
+            .map(|u| u.mover.as_ref().map(super::dm::DataMover::found_at_start))
             .collect()
     }
 

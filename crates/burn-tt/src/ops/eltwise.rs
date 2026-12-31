@@ -101,7 +101,13 @@ fn unbroadcast_operands(
         broadcast_shape(&x.shape().to_vec(), other).is_some_and(|s| s == shape)
     };
     let ub = ub.filter(|u| keeps(u, &sa));
-    let ua = ua.filter(|u| keeps(u, &ub.as_ref().map_or(sb.clone(), |u| u.shape().to_vec())));
+    let ua = ua.filter(|u| {
+        keeps(
+            u,
+            &ub.as_ref()
+                .map_or_else(|| sb.clone(), |u| u.shape().to_vec()),
+        )
+    });
     if ua.is_none() && ub.is_none() {
         return None;
     }
@@ -205,7 +211,7 @@ pub(crate) fn device_op_as(
         let shape = operands().try_fold(a.shape().to_vec(), |s, t| broadcast_shape(&s, &t.shape()));
         if let Some(shape) = shape {
             let all: Vec<&TtTensor> = operands().collect();
-            let dtype = out.unwrap_or(a.dtype());
+            let dtype = out.unwrap_or_else(|| a.dtype());
             if let Some(t) = crate::probe::freed(&all, &shape.into(), dtype, device) {
                 return Some(t);
             }

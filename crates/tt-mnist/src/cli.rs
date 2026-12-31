@@ -194,7 +194,10 @@ impl Flags {
     fn read(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut f = Self::default();
         while let Some(arg) = args.next() {
-            let mut value = || args.next().ok_or(format!("{arg} needs a value\n\n{USAGE}"));
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| format!("{arg} needs a value\n\n{USAGE}"))
+            };
             let number = |v: String| {
                 v.parse::<usize>()
                     .map_err(|_| format!("{arg} {v}: not a number"))
@@ -207,7 +210,7 @@ impl Flags {
                 }
                 "--cards" => f.topology = Topology::parse(&value()?).map_err(|e| e.to_string())?,
                 "--tiles" => {
-                    f.tiles = Some(burn_tt::parse_tiles(&value()?).map_err(|e| e.to_string())?)
+                    f.tiles = Some(burn_tt::parse_tiles(&value()?).map_err(|e| e.to_string())?);
                 }
                 "--epochs" => f.epochs = number(value()?)?,
                 "--steps" => f.steps = Some(number(value()?)?),
@@ -227,9 +230,9 @@ impl Flags {
                 "--passes" => f.passes = number(value()?)?,
                 "--activation" => {
                     let v = value()?;
-                    f.activation = Act::named(&v).ok_or(format!(
-                        "--activation {v}: not one of the choices\n\n{USAGE}"
-                    ))?;
+                    f.activation = Act::named(&v).ok_or_else(|| {
+                        format!("--activation {v}: not one of the choices\n\n{USAGE}")
+                    })?;
                 }
                 "--model" => {
                     f.model = match value()?.as_str() {

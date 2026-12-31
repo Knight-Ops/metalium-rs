@@ -186,7 +186,7 @@ enum Expect {
 }
 
 fn expect(op: &Op, x: f32) -> Expect {
-    let xd = x as f64;
+    let xd = f64::from(x);
     if x.is_nan() {
         return Expect::Nan;
     }
@@ -219,7 +219,10 @@ fn expect(op: &Op, x: f32) -> Expect {
         "gelu" => {
             let want = 0.5 * xd * libm::erfc(-xd / std::f64::consts::SQRT_2);
             // The result may flush (a denormal's half): one `f32::MIN_POSITIVE`.
-            Expect::Abs(want, gelu_approx_bound(xd, want) + f32::MIN_POSITIVE as f64)
+            Expect::Abs(
+                want,
+                gelu_approx_bound(xd, want) + f64::from(f32::MIN_POSITIVE),
+            )
         }
         _ => unreachable!(),
     }
@@ -234,9 +237,9 @@ fn holds(want: &Expect, got: f32) -> Result<(), String> {
         Expect::Exact(e) => Err(format!("{got:e} is not {e:e}")),
         // At the bottom of the normal range a result within a few ulps of
         // `2^-126` may land below it, and the store flushes it to zero.
-        Expect::Rel(w, _) if got == 0.0 && w.abs() < 4.0 * f32::MIN_POSITIVE as f64 => Ok(()),
+        Expect::Rel(w, _) if got == 0.0 && w.abs() < 4.0 * f64::from(f32::MIN_POSITIVE) => Ok(()),
         Expect::Rel(w, b) => {
-            let e = (got as f64 - w).abs() / w.abs();
+            let e = (f64::from(got) - w).abs() / w.abs();
             if e <= b {
                 Ok(())
             } else {
@@ -244,7 +247,7 @@ fn holds(want: &Expect, got: f32) -> Result<(), String> {
             }
         }
         Expect::Abs(w, b) => {
-            let e = (got as f64 - w).abs();
+            let e = (f64::from(got) - w).abs();
             if e <= b {
                 Ok(())
             } else {
@@ -318,7 +321,7 @@ fn hold_mode<T: tt_device::Transport>(s: &mut Session<T>, mode: MathMode, shapes
 #[test]
 fn approx_programs_are_the_interpreter_and_within_their_bounds() {
     with_session(open, |s| {
-        hold_mode(s, MathMode::Approx, &[[37, 70], [64, 128]])
+        hold_mode(s, MathMode::Approx, &[[37, 70], [64, 128]]);
     });
 }
 
@@ -400,7 +403,7 @@ fn approx_breaks_the_precise_bound_where_precise_holds_it() {
                 .collect();
             let a = s.upload(&av, r, c).unwrap();
             let want = |x: f32| -> f64 {
-                let x = x as f64;
+                let x = f64::from(x);
                 match op.name {
                     "exp" => x.exp(),
                     "log" => x.ln(),
@@ -420,7 +423,7 @@ fn approx_breaks_the_precise_bound_where_precise_holds_it() {
                 for (x, g) in av.iter().zip(&got) {
                     let w = want(*x);
                     if w != 0.0 {
-                        worst[k] = worst[k].max((*g as f64 - w).abs() / w.abs());
+                        worst[k] = worst[k].max((f64::from(*g) - w).abs() / w.abs());
                     }
                 }
             }
@@ -553,12 +556,12 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
             let got = s.download(&sums).unwrap();
             for i in 0..r {
                 let row = &host[i * c..(i + 1) * c];
-                let exact: f64 = row.iter().map(|&v| v as f64).sum();
-                let abs: f64 = row.iter().map(|&v| (v as f64).abs()).sum();
+                let exact: f64 = row.iter().map(|&v| f64::from(v)).sum();
+                let abs: f64 = row.iter().map(|&v| f64::from(v).abs()).sum();
                 // FP32 accumulation of `c` terms in any order: `c u` of `sum |a|`.
                 let tol = c as f64 * (1.0 / 16_777_216.0) * abs + 1e-30;
                 assert!(
-                    (got[i] as f64 - exact).abs() <= tol,
+                    (f64::from(got[i]) - exact).abs() <= tol,
                     "{} row {i}: sum {} vs {exact}",
                     op.name,
                     got[i]
@@ -600,13 +603,13 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
                 for j in 0..n {
                     let (mut exact, mut abs) = (0.0f64, 0.0f64);
                     for k in 0..c {
-                        let t = host[i * c + k] as f64 * wv[k * n + j] as f64;
+                        let t = f64::from(host[i * c + k]) * f64::from(wv[k * n + j]);
                         exact += t;
                         abs += t.abs();
                     }
                     let tol = (2.0 / 1024.0 + c as f64 / 16_777_216.0) * abs + 1e-30;
                     assert!(
-                        (prod[i * n + j] as f64 - exact).abs() <= tol,
+                        (f64::from(prod[i * n + j]) - exact).abs() <= tol,
                         "{} [{i}, {j}]: {} vs {exact}",
                         op.name,
                         prod[i * n + j]
@@ -624,7 +627,7 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
         assert_eq!(y.pad(), Pad::Undefined, "exp(0) != 0");
         y.set_pad(Pad::Zero);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pad_is_honest(s, &y, "forged exp")
+            pad_is_honest(s, &y, "forged exp");
         }));
         assert!(caught.is_err(), "a false zero-padding claim went unnoticed");
         y.set_pad(Pad::Undefined);

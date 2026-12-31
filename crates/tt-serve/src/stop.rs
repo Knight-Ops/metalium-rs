@@ -50,7 +50,7 @@ impl Stop {
         let mut rx = self.0.clone();
         if rx.wait_for(|p| *p >= phase).await.is_err() {
             // Nobody is left to stop it.
-            std::future::pending().await
+            std::future::pending::<()>().await;
         }
     }
 
@@ -83,7 +83,7 @@ impl Stop {
                     },
                     grace,
                     &tx,
-                ))
+                ));
             })
             .map_err(failed)?;
         Ok(stop)
@@ -126,7 +126,7 @@ mod tests {
         let (tx, rx) = watch::channel(Phase::Serving);
         let signal = async move || {
             if taken.recv().await.is_none() {
-                std::future::pending::<()>().await
+                std::future::pending::<()>().await;
             }
         };
         let follows = tokio::spawn(async move { follow(signal, GRACE, &tx).await });

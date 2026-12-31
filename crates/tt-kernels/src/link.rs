@@ -319,7 +319,7 @@ impl Mover {
                 });
             }
             d.tick(CYCLES_PER_POLL);
-            ticks += CYCLES_PER_POLL as u64;
+            ticks += u64::from(CYCLES_PER_POLL);
         }
     }
 
@@ -372,7 +372,7 @@ impl Mover {
                 return Err(LinkError::TimedOut { seq, acked });
             }
             d.tick(CYCLES_PER_POLL);
-            ticks += CYCLES_PER_POLL as u64;
+            ticks += u64::from(CYCLES_PER_POLL);
         }
     }
 }

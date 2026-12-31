@@ -117,7 +117,11 @@ fn a_withheld_gather_is_reported_not_hung() {
                 let why = panic
                     .downcast_ref::<String>()
                     .cloned()
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .or_else(|| {
+                        panic
+                            .downcast_ref::<&str>()
+                            .map(std::string::ToString::to_string)
+                    })
                     .unwrap_or_default();
                 println!("MEASURE tp withheld gather: raised: {why}");
                 true

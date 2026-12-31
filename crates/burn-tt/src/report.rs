@@ -118,7 +118,7 @@ impl fmt::Display for Report {
                 0 => "-".into(),
                 b if b < 1 << 10 => format!("{b} B"),
                 b if b < 1 << 20 => format!("{:.1} KiB", b as f64 / 1024.0),
-                b => format!("{:.1} MiB", b as f64 / (1 << 20) as f64),
+                b => format!("{:.1} MiB", b as f64 / f64::from(1 << 20)),
             }
         }
         writeln!(
@@ -209,7 +209,7 @@ fn bump(op: &'static str, hand_written: Option<bool>, f: impl Fn(&mut OpStat)) {
         apply(
             GLOBAL
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_or_insert_with(HashMap::new),
         );
     }
@@ -243,7 +243,7 @@ pub fn enter(op: &'static str, hand_written: bool) -> OpGuard {
             op,
             part: None,
             made_on_device: None,
-        })
+        });
     });
     bump(op, Some(hand_written), |s| s.calls += 1);
     OpGuard { op }
@@ -262,7 +262,7 @@ impl Drop for OpGuard {
 
 pub(crate) fn matrix_eltwise() {
     bump(current().unwrap_or(OUTSIDE), None, |s| {
-        s.matrix_eltwise += 1
+        s.matrix_eltwise += 1;
     });
 }
 
@@ -305,22 +305,33 @@ fn is_readback(op: &str) -> bool {
 /// row of their own instead of the op's, so the parts sum to what the op alone
 /// counted. Calls and where the result was made stay the op's.
 pub(crate) fn part(name: &'static str) -> PartGuard {
-    let previous = STACK.with(|s| s.borrow_mut().last_mut().map(|f| f.part.replace(name)));
-    PartGuard { previous }
+    let enclosing = STACK.with(|s| match s.borrow_mut().last_mut() {
+        Some(op) => Enclosing::Op(op.part.replace(name)),
+        None => Enclosing::Nothing,
+    });
+    PartGuard { enclosing }
 }
 
 /// Restores the enclosing part ([`part`]) when dropped.
 #[must_use]
 pub(crate) struct PartGuard {
-    previous: Option<Option<&'static str>>,
+    enclosing: Enclosing,
+}
+
+/// Where a part began.
+enum Enclosing {
+    /// Outside every op: nothing is charged to it.
+    Nothing,
+    /// In an op, and in this part of it if in one.
+    Op(Option<&'static str>),
 }
 
 impl Drop for PartGuard {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous {
+        if let Enclosing::Op(part) = self.enclosing {
             STACK.with(|s| {
                 if let Some(f) = s.borrow_mut().last_mut() {
-                    f.part = previous;
+                    f.part = part;
                 }
             });
         }
@@ -397,7 +408,9 @@ pub(crate) const FREE: &str = "(free)";
 
 /// A server thread finished a job that `op` queued, after `time`.
 pub(crate) fn served(op: &'static str, time: Duration) {
-    let mut m = SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    let mut m = SERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let s = m
         .get_or_insert_with(HashMap::new)
         .entry(op)
@@ -415,7 +428,9 @@ pub(crate) fn served(op: &'static str, time: Duration) {
 /// nothing asked before (the module's docs).
 pub fn server_report() -> Vec<ServerStat> {
     start_reporting();
-    let m = SERVER.lock().unwrap_or_else(|p| p.into_inner());
+    let m = SERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut v: Vec<ServerStat> = m.iter().flat_map(|m| m.values().cloned()).collect();
     v.sort_by(|a, b| (b.time, a.op).cmp(&(a.time, b.op)));
     v
@@ -424,7 +439,9 @@ pub fn server_report() -> Vec<ServerStat> {
 /// Forget the server-thread times counted so far, and count from here on.
 pub fn server_report_reset() {
     start_reporting();
-    *SERVER.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *SERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// A tensor of stored `[rows, cols]` was downloaded.
@@ -440,14 +457,13 @@ pub(crate) fn downloaded_width(rows: usize, cols: usize, width: usize) {
         s.downloaded += bytes;
         s.first_download.get_or_insert([rows, cols]);
     });
-    if refuses() && !is_readback(op) {
-        panic!(
-            "burn-tt strict mode: `{op}` downloaded a [{rows}, {cols}] device tensor to \
-             run on the host. Bring the op to the device, or wrap intended host work \
-             in burn_tt::host_ok(..)\n{}",
-            report_of_thread()
-        );
-    }
+    assert!(
+        !(refuses() && !is_readback(op)),
+        "burn-tt strict mode: `{op}` downloaded a [{rows}, {cols}] device tensor to \
+         run on the host. Bring the op to the device, or wrap intended host work \
+         in burn_tt::host_ok(..)\n{}",
+        report_of_thread()
+    );
 }
 
 /// A tensor of stored `[rows, cols]` was uploaded.
@@ -474,9 +490,7 @@ pub(crate) fn staged_reduce([rows, cols]: [usize; 2]) {
     // Input, column-reduction readback and reupload, scalar readback.
     let bytes = ((rows * cols + 2 * rows + 1) * 4) as u64;
     bump(op, None, |s| s.staged += bytes);
-    if refuses() {
-        panic!("burn-tt strict mode: `{op}` staged a native full reduction through the host (engine has no resident tensor storage)");
-    }
+    assert!(!refuses(), "burn-tt strict mode: `{op}` staged a native full reduction through the host (engine has no resident tensor storage)");
 }
 
 /// A matmul staged its operands through the host: `bytes` up and back.
@@ -485,13 +499,12 @@ pub(crate) fn staged(mkn: [usize; 3]) {
     let [m, k, n] = mkn;
     let bytes = ((m * k + k * n + m * n) * 4) as u64;
     bump(op, None, |s| s.staged += bytes);
-    if refuses() {
-        panic!(
-            "burn-tt strict mode: `{op}` staged a [{m}, {k}] @ [{k}, {n}] matmul through \
-             the host (operands not resident as matrices). Wrap intended host work in \
-             burn_tt::host_ok(..)"
-        );
-    }
+    assert!(
+        !refuses(),
+        "burn-tt strict mode: `{op}` staged a [{m}, {k}] @ [{k}, {n}] matmul through \
+         the host (operands not resident as matrices). Wrap intended host work in \
+         burn_tt::host_ok(..)"
+    );
 }
 
 /// Everything every thread has done since the first call, if nothing asked before (the module's
@@ -501,7 +514,7 @@ pub fn report() -> Report {
     Report::from_map(
         GLOBAL
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(HashMap::new),
     )
 }
@@ -514,7 +527,9 @@ fn report_of_thread() -> Report {
 /// this thread's, and count from here on.
 pub fn report_reset() {
     start_reporting();
-    *GLOBAL.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *GLOBAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     LOCAL.with(|l| l.borrow_mut().clear());
 }
 

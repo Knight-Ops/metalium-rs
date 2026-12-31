@@ -143,7 +143,7 @@ fn transfer(range: DramRange, read: bool, offset: u64, l1: u64, bytes: u32) -> [
         } else {
             words::MoveOp::Write
         },
-        channel: range.channel().index() as u32,
+        channel: u32::from(range.channel().index()),
         port: 0,
         offset: (range.offset() + offset) as u32,
         l1: l1 as u32,
@@ -312,7 +312,7 @@ pub(crate) fn expand(alloc: &mut DramAlloc, input: &BfpTensor) -> Result<Work> {
         for chunk in 0..8u64 {
             let offset = values
                 + input.format.tile_image().exponent_section_bytes() as u64
-                + chunk * chunk_bytes as u64;
+                + chunk * u64::from(chunk_bytes);
             // NoC reads require congruent GDDR/L1 low six address bits.
             // Read into declared scratch, then byte-preserving halfword copy
             // to the compact unpack image. Exponents remain live at +16..80.

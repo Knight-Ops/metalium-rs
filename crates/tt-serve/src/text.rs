@@ -197,7 +197,7 @@ impl Text {
             match g.get("eos_token_id") {
                 Some(Json::Number(n)) => stops.extend(n.as_u64().map(|n| n as u32)),
                 Some(Json::Array(a)) => {
-                    stops.extend(a.iter().filter_map(Json::as_u64).map(|n| n as u32))
+                    stops.extend(a.iter().filter_map(Json::as_u64).map(|n| n as u32));
                 }
                 _ => {}
             }

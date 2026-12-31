@@ -171,7 +171,7 @@ fn write_native(cache: &TtTensor, positions: &TtTensor, new: &TtTensor) -> Optio
     if c.buffer.parent.is_none() && crate::server::donated_since(c.buffer.id).is_some() {
         let generation = crate::server::write_blocks_into(device, ids, heads, d)
             .unwrap_or_else(|e| crate::unsupported::fail("write_block_cache", e));
-        let own = DramRef::of(c.buffer.clone(), false, generation);
+        let own = DramRef::of(c.buffer, false, generation);
         crate::report::made(true);
         return Some(TtTensor::on_device(own, shape, dtype, device));
     }

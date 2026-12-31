@@ -311,8 +311,11 @@ impl<N: NocId> DataMover<N> {
     ) -> Result<()> {
         let words = [
             (self.mover.at(dm::OP), op),
-            (self.mover.at(dm::CHANNEL), range.channel().index() as u32),
-            (self.mover.at(dm::PORT), port as u32),
+            (
+                self.mover.at(dm::CHANNEL),
+                u32::from(range.channel().index()),
+            ),
+            (self.mover.at(dm::PORT), u32::from(port)),
             (self.mover.at(dm::DRAM_OFFSET), range.offset() as u32),
             (self.mover.at(dm::L1_ADDR), l1),
             (self.mover.at(dm::LEN), range.len() as u32),
@@ -322,7 +325,7 @@ impl<N: NocId> DataMover<N> {
         if !self.mover.permits(o) {
             return Err(DmError::Invalid(MoverError::DIRECTION));
         }
-        Descriptor::decode(self.usable as u32, o, c, p, off, a, n)
+        Descriptor::decode(u32::from(self.usable), o, c, p, off, a, n)
             .map_err(|word| DmError::Invalid(MoverError::from_word(word)))?;
         for (at, v) in words {
             d.write32(w, self.tile, at, v)?;
@@ -359,7 +362,7 @@ impl<N: NocId> DataMover<N> {
                 });
             }
             d.tick(CYCLES_PER_POLL);
-            ticks += CYCLES_PER_POLL as u64;
+            ticks += u64::from(CYCLES_PER_POLL);
         }
     }
 

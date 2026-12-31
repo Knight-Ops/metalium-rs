@@ -64,7 +64,7 @@ fn e1_counts_cycles_through_a_traced_send() {
             );
         }
         // The counter's rate: the two pickups against the host's two sends.
-        let cycles = sent[4].cycles.wrapping_sub(sent[0].cycles) as f64;
+        let cycles = f64::from(sent[4].cycles.wrapping_sub(sent[0].cycles));
         let us = (host[1] - host[0]).as_secs_f64() * 1e6;
         let mhz = cycles / us;
         report("E1 cycle counter rate", "MHz", "host", Stats::of([mhz]));

@@ -127,7 +127,10 @@ pub(super) fn each_stage<T: Send, E: Send>(
         });
         let threads: Vec<_> = threads.collect();
         // Every one joined before any panic goes on.
-        let ended: Vec<_> = threads.into_iter().map(|t| t.join()).collect();
+        let ended: Vec<_> = threads
+            .into_iter()
+            .map(std::thread::ScopedJoinHandle::join)
+            .collect();
         let ended = ended.into_iter();
         ended
             .map(|t| t.unwrap_or_else(|p| std::panic::resume_unwind(p)))
@@ -137,8 +140,8 @@ pub(super) fn each_stage<T: Send, E: Send>(
 }
 
 /// One index, as a trace's input.
-pub(super) fn one(x: usize) -> Option<InputPayload> {
-    Some(InputPayload::Bits(vec![x as u32]))
+pub(super) fn one(x: usize) -> InputPayload {
+    InputPayload::Bits(vec![x as u32])
 }
 
 /// The rows a pass of `key` enters a stage with, `None` for a step's one; a round's are `held`.

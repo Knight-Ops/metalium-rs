@@ -74,11 +74,11 @@ pub fn tanh_program(p: &mut Program, spill: u32) {
     p.if_(Cond::Less(R::L1, R::L5), |p| p.mov(x, R::L7));
     p.loadi(R::L5, 9.01);
     p.if_(Cond::LessEq(R::L5, R::L1), |p| {
-        p.copy_sign(R::ONE, x, R::L7)
+        p.copy_sign(R::ONE, x, R::L7);
     });
     p.loadi_bits(R::L5, 0x7f80_0000);
     p.if_(Cond::Less(R::L5, R::L1), |p| {
-        p.loadi_bits(R::L7, 0x7fc0_0000)
+        p.loadi_bits(R::L7, 0x7fc0_0000);
     });
 }
 
@@ -330,6 +330,6 @@ pub fn log_sigmoid_program(p: &mut Program, spill: u32) {
     p.and(x, R::L5, R::L1);
     p.loadi_bits(R::L5, 0x7f80_0000);
     p.if_(Cond::Less(R::L5, R::L1), |p| {
-        p.loadi_bits(R::L7, 0x7fc0_0000)
+        p.loadi_bits(R::L7, 0x7fc0_0000);
     });
 }

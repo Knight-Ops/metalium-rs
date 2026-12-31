@@ -339,7 +339,7 @@ fn glimmer_drafts_its_transcripts() {
                 println!(
                     "ROUNDS {name}: {:.2} tokens a round of {rows} ({} in {rounds}), \
                      {same} of {} as written a token at a time",
-                    (got.len() - 1) as f64 / rounds as f64,
+                    (got.len() - 1) as f64 / f64::from(rounds),
                     got.len() - 1,
                     want.len()
                 );
@@ -362,7 +362,7 @@ fn glimmer_drafts_its_transcripts() {
         if let (0, Ok(path)) = (rows, std::env::var("TT_TRANSCRIPTS_OUT")) {
             std::fs::write(path, Value::from(fresh).to_string()).unwrap();
         }
-        let kept = written as f64 / passes as f64;
+        let kept = written as f64 / f64::from(passes);
         println!("ROUNDS all: {kept:.2} tokens a round of {rows}");
         let key = format!("glimmer on two cards, {slots} slots, round of {rows} tokens a slot");
         report(&key, "ms", "host", Stats::of(times));

@@ -48,10 +48,10 @@ fn a_split_maximum_is_the_row_s_and_a_split_sum_keeps_its_bound() {
         let split = reference_split(ReduceOp::Sum, &plain, rows, cols);
         for (r, s) in split.iter().enumerate() {
             let row = &plain[r * cols..(r + 1) * cols];
-            let exact: f64 = row.iter().map(|&v| v as f64).sum();
+            let exact: f64 = row.iter().map(|&v| f64::from(v)).sum();
             let bound = split_depth(cols) as f64 * f64::powi(2.0, -24) * exact;
             assert!(
-                (*s as f64 - exact).abs() <= bound,
+                (f64::from(*s) - exact).abs() <= bound,
                 "row {r}: {s:e} vs {exact:e}"
             );
         }

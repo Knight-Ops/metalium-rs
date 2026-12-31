@@ -119,7 +119,7 @@ fn writes_to(t: EthTile, src: &[u8], skew: u32, from0: u32) -> (Vec<[u32; 8]>, V
     let (mut from, mut to) = (from0 + skew, ring::TX_SLOTS as u32 + skew);
     for len in LENS {
         list.push([op::WRITE_L1, x, y, to, from, len, 0, 0]);
-        let at = (to as u64 - ring::TX_SLOTS) as usize;
+        let at = (u64::from(to) - ring::TX_SLOTS) as usize;
         let s = (from - SRC) as usize;
         want[at..at + len as usize].copy_from_slice(&src[s..s + len as usize]);
         from += len.next_multiple_of(64);
@@ -171,7 +171,7 @@ fn nc_writes_and_credits_an_ethernet_tiles_ring_on_noc1() {
         nc.set_eth_writes(EthWrites::of(&[a, b]).unwrap()).unwrap();
         let src = pattern(64 << 10, 0x292);
         let gate = nc.tile();
-        d.l1_write(&w, gate, SRC as u64, &src).unwrap();
+        d.l1_write(&w, gate, u64::from(SRC), &src).unwrap();
         for (round, skew) in [0u32, 16, 48].into_iter().enumerate() {
             prepare(d, &w, &[a, b, bystander]);
             let (mut list, want_a) = writes_to(a, &src, skew, SRC);
@@ -414,7 +414,7 @@ fn a_long_list_of_writes_and_credits_into_a_parked_e1_finishes() {
         nc.set_write_noc(d, &w, WriteNoc::Noc1).unwrap();
         nc.set_eth_writes(EthWrites::of(&[a]).unwrap()).unwrap();
         let gate = nc.tile();
-        d.l1_write(&w, gate, SRC as u64, &pattern(16384, 0x297))
+        d.l1_write(&w, gate, u64::from(SRC), &pattern(16384, 0x297))
             .unwrap();
         let (x, y) = xy(a);
         let mut list = Vec::new();
@@ -445,7 +445,7 @@ fn a_list_behind_a_held_list_that_does_not_fit_is_refused_by_name() {
         d.write_fenced(&w, gate, u64::from(word), &[0; 16]).unwrap();
         // 400 entries held at the gate (credits of a local word: no peer).
         let mut held = vec![[op::WAIT_CREDIT, word, 1, 0, 0, 0, 0, 0]];
-        let me = (gate.x() as u32, gate.y() as u32);
+        let me = (u32::from(gate.x()), u32::from(gate.y()));
         nc.set_l1_writes(tt_kernels::dm::L1Writes {
             tiles: vec![(gate.x(), gate.y())],
             ..Default::default()

@@ -526,8 +526,8 @@ fn a_units_first_job_reads_its_b_ahead_where_the_ops_before_plan_below_it() {
         assert_eq!(gather.last().unwrap()[..2], [op::WAIT, WAIT_PREFETCH]);
         assert!(gather.iter().all(|e| e[0] != record::GATHER));
         // `B`'s ring ends at the arena's end.
-        let [kt, cols] = [k as u64 / 32, early[0][7] as u64];
-        assert_eq!(early[0][3] as u64 + kt * cols * TILE_SLOT, data.end);
+        let [kt, cols] = [k as u64 / 32, u64::from(early[0][7])];
+        assert_eq!(u64::from(early[0][3]) + kt * cols * TILE_SLOT, data.end);
     }
     // Where an op before planned up into `B`'s ring, or is not known, or `B` is read
     // transposed by the mover: no unit reads ahead.

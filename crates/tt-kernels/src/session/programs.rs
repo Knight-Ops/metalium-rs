@@ -107,7 +107,9 @@ fn note_stored(hash: u64, id: u64, label: &'static str) {
     // Where the words are forgotten, a later copy of them is not counted: well past what a process of
     // any model stores.
     const WORDS_MOST: usize = 1 << 16;
-    let mut stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let mut stored = STORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stored = stored.get_or_insert_default();
     if stored.newest.len() >= WORDS_MOST {
         stored.newest.clear();
@@ -124,7 +126,9 @@ fn note_stored(hash: u64, id: u64, label: &'static str) {
 /// key holds something its programs do not depend on. Two ops that share a program, or one under two
 /// keys, add theirs once. Counted where a program is encoded, never where it is found.
 pub fn rebuilt_programs() -> Vec<(&'static str, u64)> {
-    let stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let stored = STORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rebuilt = stored.iter().flat_map(|s| &s.rebuilt);
     rebuilt.map(|(&op, &n)| (op, n)).collect()
 }
@@ -200,7 +204,7 @@ pub(super) fn place_programs<T: Transport>(
     use crate::program_cache::{CacheError, Placed};
     let in_flight = !unit.queued.is_empty();
     let tile = unit.tile;
-    let roles = running(&unit.resident, tile).map_err(PlaceError::Failed)?;
+    let roles = running(unit.resident.as_ref(), tile).map_err(PlaceError::Failed)?;
     let window = roles.window();
     let cache = &mut unit.programs;
     let use_map = seg.programs.len() > 8;
@@ -528,7 +532,7 @@ impl<T: Transport> Session<T> {
         for attempt in 0..3 {
             let Session { dev, units, .. } = self;
             let unit = &mut units[u];
-            let w = running(&unit.resident, unit.tile)?.window();
+            let w = running(unit.resident.as_ref(), unit.tile)?.window();
             // Drained, a trace's programs may make room (a replay restores them).
             let at = match unit
                 .programs
@@ -657,7 +661,7 @@ impl<T: Transport> Session<T> {
         let unit = &mut units[u];
         let filler = vec![tag; words];
         if let Ok(crate::program_cache::Placed::Upload(at)) = unit.programs.place(&filler) {
-            let w = running(&unit.resident, unit.tile)?.window();
+            let w = running(unit.resident.as_ref(), unit.tile)?.window();
             let bytes: Vec<u8> = filler.iter().flat_map(|w| w.to_le_bytes()).collect();
             dev.l1_write(w, unit.tile, at, &bytes)?;
         }

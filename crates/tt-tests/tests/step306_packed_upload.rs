@@ -192,7 +192,7 @@ fn burn_storage_of_a_host_tensor_is_packed_on_the_host() {
             assert!(moved < (rows * cols * 4) as u64, "{f:?}");
             assert_native_model(&report);
             assert_eq!(host.storage_format(), f);
-            let card = source.clone().mul_scalar(1.0).with_storage(f);
+            let card = source.mul_scalar(1.0).with_storage(f);
             let (h, c) = (
                 host.into_data().to_vec::<f32>().unwrap(),
                 card.into_data().to_vec::<f32>().unwrap(),

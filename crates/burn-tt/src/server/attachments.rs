@@ -115,7 +115,7 @@ fn note_forks() {
 static ATTACHED: Mutex<Option<HashMap<TtDevice, Attached>>> = Mutex::new(None);
 
 pub(super) fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) fn with_attached<R>(f: impl FnOnce(&mut HashMap<TtDevice, Attached>) -> R) -> R {
@@ -165,7 +165,7 @@ fn failures<R>(f: impl FnOnce(&mut HashMap<TtDevice, TtError>) -> R) -> R {
 
 /// Forget every remembered attach failure: the registry changed.
 pub(crate) fn forget_failures() {
-    failures(|f| f.clear());
+    failures(burn_backend::HashMap::clear);
 }
 
 /// Make sure `device` has an engine, attaching it through the registry
@@ -277,12 +277,10 @@ impl Drop for AttachGuard {
             let _ = t.join();
         }
         // `Arc::into_inner` is `Some` for exactly one guard: the last.
-        if let Some(t) = self
-            .shared
-            .take()
-            .and_then(Arc::into_inner)
-            .and_then(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()))
-        {
+        if let Some(t) = self.shared.take().and_then(Arc::into_inner).and_then(|m| {
+            m.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }) {
             let _ = t.join();
         }
     }
@@ -304,7 +302,10 @@ where
     let mut serves = Vec::with_capacity(devices.len());
     let mut readies = Vec::with_capacity(devices.len());
     let refused = with_attached(|a| {
-        if let Some(d) = devices.iter().find(|d| a.get(d).is_some_and(|x| x.live())) {
+        if let Some(d) = devices
+            .iter()
+            .find(|d| a.get(d).is_some_and(Attached::live))
+        {
             return Some(TtError::AlreadyAttached {
                 device: *d,
                 auto: a[d].auto(),
@@ -336,7 +337,7 @@ where
         .name(
             devices
                 .first()
-                .map_or("burn-tt".into(), |d| format!("burn-tt {d}")),
+                .map_or_else(|| "burn-tt".into(), |d| format!("burn-tt {d}")),
         )
         .spawn(move || {
             let e = not_serving(factory(serves));

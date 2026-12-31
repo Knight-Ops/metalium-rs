@@ -76,7 +76,7 @@ fn train<M: AutodiffModule<AD>, const D: usize>(
     name: &str,
 ) {
     let d = images.device();
-    let initial = weight(&model).clone().into_data().to_vec::<f32>().unwrap();
+    let initial = weight(&model).into_data().to_vec::<f32>().unwrap();
     let loss_fn = CrossEntropyLossConfig::new().init(&d);
     let mut optimizer = SgdConfig::new().init();
     let before = burn_tt::tensor_traffic();
@@ -87,7 +87,7 @@ fn train<M: AutodiffModule<AD>, const D: usize>(
             // F32 bias already promotes logits; make the sensitive loss
             // boundary explicit in the example regardless of policy changes.
             let loss = loss_fn.forward(logits.with_storage(S::F32), labels.clone());
-            let grads = loss.clone().backward();
+            let grads = loss.backward();
             let gradient = weight(&model).grad(&grads).unwrap();
             assert_eq!(gradient.storage_format(), S::F32);
             let grad = GradientsParams::from_grads(grads, &model);
@@ -131,7 +131,7 @@ fn train<M: AutodiffModule<AD>, const D: usize>(
     })
     .unwrap();
     assert_eq!(first, logits);
-    let mut changed = images.clone().into_data().to_vec::<f32>().unwrap();
+    let mut changed = images.into_data().to_vec::<f32>().unwrap();
     changed.reverse();
     let replay = trace.run(changed.clone()).unwrap();
     let fresh = forward(
@@ -155,7 +155,7 @@ fn inputs(split: &mnist::Split, d: &burn_tt::TtDevice) -> (Tensor<AD, 2>, Tensor
             TensorData::new(
                 split.labels[..4]
                     .iter()
-                    .map(|&v| v as i32)
+                    .map(|&v| i32::from(v))
                     .collect::<Vec<_>>(),
                 [4],
             ),
@@ -186,7 +186,7 @@ fn mnist_mlp_policies_keep_f32_training_state_and_replay() {
                 x,
                 y,
                 NativeStoragePolicy(policy),
-                |m, x, p| m.forward(x, p),
+                tt_mnist::precision::Mlp::forward,
                 |m| m.hidden.weight.val(),
                 name,
             );
@@ -215,7 +215,7 @@ fn mnist_cnn_policies_keep_f32_training_state_and_replay() {
                 x,
                 y,
                 NativeStoragePolicy(policy),
-                |m, x, p| m.forward_with_precision(x, p),
+                tt_mnist::cnn::Cnn::forward_with_precision,
                 |m| m.conv.weight.val(),
                 name,
             );

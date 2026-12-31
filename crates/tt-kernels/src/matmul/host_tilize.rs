@@ -96,8 +96,8 @@ pub fn pack_bfp_into<'a>(
     stride: usize,
 ) {
     over_tiles(tiles, out, stride, &|run, out| {
-        tt_layout::bfp::pack_tiles(row, rows, cols, run, format, out, stride)
-    })
+        tt_layout::bfp::pack_tiles(row, rows, cols, run, format, out, stride);
+    });
 }
 
 /// [`pack_bfp_into`] of a matrix given by the block, decoded by the threads that pack it.
@@ -109,8 +109,8 @@ pub fn pack_source_into(
     stride: usize,
 ) {
     over_tiles(tiles, out, stride, &|run, out| {
-        tt_layout::bfp::pack_source(source, run, format, out, stride)
-    })
+        tt_layout::bfp::pack_source(source, run, format, out, stride);
+    });
 }
 
 /// `pack` over `tiles`, each `stride` bytes of `out`, in runs over the host's threads.

@@ -74,7 +74,7 @@ fn bits<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<u32>
         s.download_bf16(&t.as_bf16().unwrap())
             .unwrap()
             .iter()
-            .map(|&x| (x as u32) << 16)
+            .map(|&x| u32::from(x) << 16)
             .collect()
     } else {
         s.download_bits(t).unwrap()

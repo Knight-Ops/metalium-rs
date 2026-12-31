@@ -276,7 +276,7 @@ impl Capture {
             }
         };
         let uc = &mut self.units[u];
-        for p in uc.pair_calls.iter_mut() {
+        for p in &mut uc.pair_calls {
             *p = at(*p);
         }
         if earlier {

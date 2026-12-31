@@ -33,6 +33,14 @@ const OUT: Gpr = Gpr::R28;
 const OUT_STEP: Gpr = Gpr::R29;
 const DST: Gpr = Gpr::R30;
 
+/// What a subblock's sums start from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Start {
+    Zero,
+    /// The partial at this address.
+    Partial(u64),
+}
+
 /// One chunk of a subblock, as its programs need it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ChunkCode {
@@ -48,8 +56,8 @@ pub(super) struct ChunkCode {
     pub(super) b_by_column: bool,
     /// The roles' setup written: not where [`Probe::no_setup`] leaves the last kernel's.
     pub(super) setup: bool,
-    /// The subblock's first chunk: `Dst` cleared, or loaded with the partial at this address.
-    pub(super) first: Option<Option<u64>>,
+    /// The subblock's first chunk: what `Dst` starts from.
+    pub(super) first: Option<Start>,
     /// Its last: packed as this at this address.
     pub(super) last: Option<(Out, u64)>,
 }
@@ -181,7 +189,7 @@ impl Chunk<'_> {
         }
         set(p, A_STEP, units(self.slots.a));
         set(p, B_STEP, units(down as u64 * self.slots.b));
-        if let Some(Some(partial)) = c.first {
+        if let Some(Start::Partial(partial)) = c.first {
             set(p, SLOT, units(TILE_SLOT));
             set(p, PARTIAL, units(partial) - units(TILE_SLOT));
             let priors = PriorLoad::new(&self.pair.words, &self.pair.adc, partial);
@@ -250,11 +258,11 @@ impl Chunk<'_> {
         assert_eq!(clear, crate::datapath::CLEAR_DST);
         setup.extend(&self.pair.math_mods);
         let mut code = Code::plain(self.setup(setup));
-        if let Some(partial) = c.first {
+        if let Some(start) = c.first {
             code.ins
                 .extend(sync::take(self.sems.pack.free, Before::MATRIX));
             code.ins.push(clear);
-            if partial.is_some() {
+            if let Start::Partial(_) = start {
                 let reload = self.sems.reload;
                 code.ins
                     .extend(sync::post_after(Unit::Matrix, reload.cleared));

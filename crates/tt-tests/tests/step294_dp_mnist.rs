@@ -239,7 +239,7 @@ fn one_card_step0<B: AutodiffBackend>(
     let n = RANKS * SHARD;
     let x = images::<B>(split, 0, n, device).to_device(device);
     let logits = model.forward(x.clone());
-    let hidden = values(model.hidden(x.clone()));
+    let hidden = values(model.hidden(x));
     let loss = CrossEntropyLossConfig::new()
         .init(device)
         .forward(logits.clone(), labels::<B>(split, 0, n, device));
@@ -587,8 +587,15 @@ fn train_dp_traced_from(
                 .position(|d| *d == idx.device())
                 .expect("a rank's device");
             let mut cols = sets[r].batch(&idx).into_iter();
-            let x = cols.next().and_then(|c| c.float()).unwrap();
-            let y = cols.next().and_then(|c| c.int()).unwrap().reshape([SHARD]);
+            let x = cols
+                .next()
+                .and_then(burn_tt::resident::Column::float)
+                .unwrap();
+            let y = cols
+                .next()
+                .and_then(burn_tt::resident::Column::int)
+                .unwrap()
+                .reshape([SHARD]);
             (
                 Tensor::<Ad, 2>::from_inner(x),
                 Tensor::<Ad, 1, Int>::from_inner(y),

@@ -100,14 +100,14 @@ pub fn damped(h: &[f32], order: &[usize], damp: f64) -> Vec<f64> {
     use rayon::prelude::*;
     let k = order.len();
     assert_eq!(h.len(), k * k);
-    let mean = (0..k).map(|i| h[i * k + i] as f64).sum::<f64>() / k as f64;
+    let mean = (0..k).map(|i| f64::from(h[i * k + i])).sum::<f64>() / k as f64;
     // An input never seen active (all zero) has no opinion: the identity.
     let add = if mean > 0.0 { damp * mean } else { 1.0 };
     let mut a = vec![0f64; k * k];
     a.par_chunks_mut(k).enumerate().for_each(|(i, row)| {
         for (j, v) in row.iter_mut().enumerate().take(i + 1) {
             let (p, q) = (order[i].max(order[j]), order[i].min(order[j]));
-            *v = h[p * k + q] as f64;
+            *v = f64::from(h[p * k + q]);
         }
         row[i] += add;
     });
@@ -206,7 +206,7 @@ mod tests {
         let want = damped(&h, &order, 0.01);
         let direct = |i: usize, j: usize| -> f64 {
             (0..m)
-                .map(|r| x[r * k + order[i]] as f64 * x[r * k + order[j]] as f64)
+                .map(|r| f64::from(x[r * k + order[i]]) * f64::from(x[r * k + order[j]]))
                 .sum()
         };
         assert!((want[5 * k + 3] - direct(5, 3)).abs() < 1e-3);

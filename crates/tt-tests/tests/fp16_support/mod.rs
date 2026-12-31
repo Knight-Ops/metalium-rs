@@ -15,7 +15,7 @@ pub fn oracle_to_f16(bits: u32) -> u16 {
     if x.is_infinite() {
         return sign | 0x7c00;
     }
-    let a = (x.abs()) as f64;
+    let a = f64::from(x.abs());
     if a == 0.0 {
         return sign;
     }
@@ -36,9 +36,9 @@ pub fn oracle_to_f16(bits: u32) -> u16 {
 
 /// FP32 bits of an IEEE binary16, from the value formula.
 pub fn oracle_to_f32(h: u16) -> u32 {
-    let sign = (h as u32 & 0x8000) << 16;
-    let e = ((h >> 10) & 0x1f) as i32;
-    let m = (h & 0x3ff) as u32;
+    let sign = (u32::from(h) & 0x8000) << 16;
+    let e = i32::from((h >> 10) & 0x1f);
+    let m = u32::from(h & 0x3ff);
     if e == 31 {
         return if m == 0 {
             sign | 0x7f80_0000
@@ -47,9 +47,9 @@ pub fn oracle_to_f32(h: u16) -> u32 {
         };
     }
     let value = if e == 0 {
-        m as f64 * 2f64.powi(-24)
+        f64::from(m) * 2f64.powi(-24)
     } else {
-        (1.0 + m as f64 / 1024.0) * 2f64.powi(e - 15)
+        (1.0 + f64::from(m) / 1024.0) * 2f64.powi(e - 15)
     };
     sign | (value as f32).to_bits()
 }

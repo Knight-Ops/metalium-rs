@@ -161,7 +161,7 @@ fn read_config_word(
     tile: NocCoord<Noc0>,
     field: ConfigField,
 ) -> u32 {
-    dev.write32(w, tile, tensix::CFGREG_RD_CNTL, field.addr32() as u32)
+    dev.write32(w, tile, tensix::CFGREG_RD_CNTL, u32::from(field.addr32()))
         .unwrap();
     // "a few cycles later" (`BackendConfiguration.md`).
     advance(dev, 64);
@@ -259,7 +259,7 @@ fn search_for_the_cfgreg_debug_registers() {
                     w,
                     tile,
                     cntl,
-                    alu::RISC_DEST_ACCESS_CTRL_SEC1_fmt.addr32() as u32,
+                    u32::from(alu::RISC_DEST_ACCESS_CTRL_SEC1_fmt.addr32()),
                 )
                 .unwrap();
                 dev.tick(64);

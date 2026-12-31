@@ -131,15 +131,17 @@ impl Case {
                     let s: Vec<f64> = keys
                         .iter()
                         .map(|&at| {
-                            let dot: f64 = (0..x.d).map(|c| q[c] as f64 * d.k[at + c] as f64).sum();
-                            dot * x.scale as f64
+                            let dot: f64 = (0..x.d)
+                                .map(|c| f64::from(q[c]) * f64::from(d.k[at + c]))
+                                .sum();
+                            dot * f64::from(x.scale)
                         })
                         .collect();
                     let top = s.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
                     let w: Vec<f64> = s.iter().map(|s| (s - top).exp()).collect();
                     let sum: f64 = w.iter().sum();
                     for c in 0..x.d {
-                        let at = |i: usize| d.v[keys[i] + c] as f64;
+                        let at = |i: usize| f64::from(d.v[keys[i] + c]);
                         let o: f64 = (0..keys.len()).map(|i| w[i] * at(i)).sum::<f64>() / sum;
                         let a: f64 = (0..keys.len()).map(|i| w[i] * at(i).abs()).sum::<f64>() / sum;
                         out.push(o);
@@ -195,7 +197,7 @@ fn cache<T: tt_device::Transport>(
 fn outside(got: &[f32], (want, bound): &(Vec<f64>, Vec<f64>)) -> (usize, f64) {
     let ratio = got.iter().zip(want).zip(bound).map(|((&g, w), b)| {
         if g.is_finite() {
-            (g as f64 - w).abs() / b
+            (f64::from(g) - w).abs() / b
         } else {
             f64::INFINITY
         }

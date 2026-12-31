@@ -54,7 +54,7 @@ impl Applied {
             let guard = self
                 .checked_allocs
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.len > 0
                 && guard.len <= allocs.len()
                 && k > guard.last_k
@@ -76,7 +76,7 @@ impl Applied {
             let mut guard = self
                 .checked_allocs
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let (Some(first), Some(last)) = (allocs.first(), allocs.last()) {
                 *guard = CheckedAllocs {
                     first_serial: first.serial(),
@@ -161,15 +161,18 @@ impl Applied {
             format!("{} tiles on {} units", tiles.len(), m.len())
         };
         let of = |u: Option<&Use>| {
-            u.map_or("not at all".into(), |u| {
-                format!(
-                    "reads {}, writes {}, {:?} bytes, kinds {:#b}",
-                    count(&u.reads),
-                    count(&u.writes),
-                    u.bytes,
-                    u.kinds.bits()
-                )
-            })
+            u.map_or_else(
+                || "not at all".into(),
+                |u| {
+                    format!(
+                        "reads {}, writes {}, {:?} bytes, kinds {:#b}",
+                        count(&u.reads),
+                        count(&u.writes),
+                        u.bytes,
+                        u.kinds.bits()
+                    )
+                },
+            )
         };
         let all: BTreeSet<usize> = want.iter().copied().chain(uses.keys().copied()).collect();
         for t in all {

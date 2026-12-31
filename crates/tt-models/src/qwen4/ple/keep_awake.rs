@@ -75,7 +75,7 @@ impl KeepAwake {
         self.shared
             .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last = Some(std::time::Instant::now());
         // Wakes the thread if it waits; nothing if it is already reading.
         self.shared.wake.notify_one();
@@ -120,14 +120,22 @@ impl Awake {
         let pages = ((offset + len).saturating_sub(first) / PAGE).max(1);
         let mut i = 0u64;
         loop {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.stop {
                     break;
                 }
                 match state.last {
                     Some(t) if t.elapsed() < window => break,
-                    _ => state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner()),
+                    _ => {
+                        state = self
+                            .wake
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
                 }
             }
             if state.stop {
@@ -157,7 +165,7 @@ impl Drop for KeepAwake {
         self.shared
             .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stop = true;
         self.shared.wake.notify_one();
         if let Some(thread) = self.thread.take() {

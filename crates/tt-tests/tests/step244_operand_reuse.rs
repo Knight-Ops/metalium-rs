@@ -143,7 +143,9 @@ fn credit_words<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<[u32; CREDIT
     let w = d.alloc_window(WindowKind::TwoMib).unwrap();
     let words = tiles
         .iter()
-        .map(|&t| std::array::from_fn(|i| d.read32(&w, t, credit_word(i as u32) as u64).unwrap()))
+        .map(|&t| {
+            std::array::from_fn(|i| d.read32(&w, t, u64::from(credit_word(i as u32))).unwrap())
+        })
         .collect();
     d.free_window(w);
     words
@@ -639,7 +641,7 @@ fn every_tile_h1_product_is_the_unshared_one() {
                     })
                     .collect();
                 let words: Vec<u32> = (0..CREDIT_WORDS)
-                    .map(|i| d.read32(&w, t, credit_word(i) as u64).unwrap())
+                    .map(|i| d.read32(&w, t, u64::from(credit_word(i))).unwrap())
                     .collect();
                 seen.entry(format!("reasons {reasons:?} words {words:?}"))
                     .or_default()

@@ -487,7 +487,7 @@ fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
             .chunks(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        words.chunks(cfg.hidden).map(|c| c.to_vec()).collect()
+        words.chunks(cfg.hidden).map(<[u32]>::to_vec).collect()
     };
     let config = tt_tests::burn_device::Config {
         tiles: Some(TileChoice::Count(12)),
@@ -612,7 +612,7 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
             use burn::tensor::TensorPrimitive;
             let float = |t: Tensor<B, 2>| match t.into_primitive() {
                 TensorPrimitive::Float(p) => p,
-                _ => unreachable!("a float tensor"),
+                TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
             };
             let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [t, cfg.hidden]), d);
             let flat: Vec<i32> = CHOSEN.iter().flatten().copied().collect();
@@ -626,7 +626,11 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
             })
             .unwrap();
             let ops = trace.ops().unwrap();
-            let entries = ops.iter().flat_map(|o| &o.entries).map(|r| r.len()).sum();
+            let entries = ops
+                .iter()
+                .flat_map(|o| &o.entries)
+                .map(ExactSizeIterator::len)
+                .sum();
             let got = bits(out[0].as_f32().unwrap());
             (ops.len(), entries, got)
         };

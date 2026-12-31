@@ -254,8 +254,7 @@ pub(super) const CUT_ROUNDS: u32 = 13;
 pub fn math(cols: usize, k: usize) -> Code {
     assert!(
         cols > 0 && tiles(cols) <= MAX_TILES,
-        "a row of {cols} columns: at most {} tiles in Dst",
-        MAX_TILES
+        "a row of {cols} columns: at most {MAX_TILES} tiles in Dst"
     );
     assert!((1..2048).contains(&k), "{k} kept: 1 to 2,047");
     let at = At::of(tiles(cols));
@@ -278,7 +277,7 @@ pub fn math(cols: usize, k: usize) -> Code {
         |p| {
             p.and(LReg::L0, LReg::L3, LReg::L0);
             p.if_(Cond::LessEq(LReg::L5, LReg::L1), |p| {
-                p.mov(LReg::L4, LReg::L0)
+                p.mov(LReg::L4, LReg::L0);
             });
         },
     );
@@ -300,7 +299,7 @@ pub fn math(cols: usize, k: usize) -> Code {
                 p.if_(Cond::LessEq(LReg::L0, LReg::L4), |p| {
                     p.mov(LReg::L1, LReg::L2);
                     p.if_(Cond::Less(LReg::L5, LReg::L0), |p| {
-                        p.neg(LReg::L1, LReg::L2)
+                        p.neg(LReg::L1, LReg::L2);
                     });
                 });
             });

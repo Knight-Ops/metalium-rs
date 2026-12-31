@@ -284,9 +284,9 @@ fn erf_taylor(p: &mut Program, d: LReg) {
     let coeff: Vec<f32> = (0..=8)
         .map(|n| {
             if n > 0 {
-                fact *= n as f64;
+                fact *= f64::from(n);
             }
-            (two_rtpi * if n % 2 == 0 { 1.0 } else { -1.0 } / (fact * (2 * n + 1) as f64)) as f32
+            (two_rtpi * if n % 2 == 0 { 1.0 } else { -1.0 } / (fact * f64::from(2 * n + 1))) as f32
         })
         .collect();
     p.loadi(d, coeff[8]);
@@ -340,11 +340,11 @@ pub fn erf_program(p: &mut Program, spill: u32) {
     p.if_(Cond::Less(R::L2, R::L1), |p| p.mov(R::L6, R::L7));
     p.loadi(R::L1, ERFC_HI as f32);
     p.if_(Cond::LessEq(R::L1, R::L2), |p| {
-        p.copy_sign(R::ONE, R::L0, R::L7)
+        p.copy_sign(R::ONE, R::L0, R::L7);
     });
     p.loadi_bits(R::L1, 0x7f80_0000);
     p.if_(Cond::Less(R::L1, R::L2), |p| {
-        p.loadi_bits(R::L7, 0x7fc0_0000)
+        p.loadi_bits(R::L7, 0x7fc0_0000);
     });
 }
 
@@ -359,7 +359,7 @@ pub const GELU_BOUND: f64 = 12.5 / 16_777_216.0;
 /// product's rounding.
 pub fn gelu_backward_bound(x: f32, g: f32) -> f64 {
     let u = 1.0 / 16_777_216.0;
-    let (x, g) = (x as f64, (g as f64).abs());
+    let (x, g) = (f64::from(x), f64::from(g).abs());
     let phi = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
     let cdf = 0.5 * libm::erfc(-x / std::f64::consts::SQRT_2);
     let d = cdf + x * phi;
@@ -388,7 +388,7 @@ pub fn gelu_exp_program(p: &mut Program, spill: u32) {
     use LReg as R;
     let (s_a, s_lo, s_x2, s_x) = (spill, spill + 64, spill + 128, spill + 192);
     let c = std::f32::consts::FRAC_1_SQRT_2;
-    let c_tail = (std::f64::consts::FRAC_1_SQRT_2 - c as f64) as f32;
+    let c_tail = (std::f64::consts::FRAC_1_SQRT_2 - f64::from(c)) as f32;
     let (c_hi, c_lo) = split12_host(c);
     p.store(R::L0, Format::Int32, s_x);
     // Dekker's product `x c = v_hi + err`, `x` split (`x_hi`, `x_lo`), `c`'s
@@ -434,7 +434,7 @@ pub fn gelu_exp_program(p: &mut Program, spill: u32) {
     // A NaN sorts above 9.3 too: it stays one.
     p.loadi_bits(R::L2, 0x7f80_0000);
     p.if_(Cond::Less(R::L2, R::L1), |p| {
-        p.loadi_bits(R::L7, 0x7fc0_0000)
+        p.loadi_bits(R::L7, 0x7fc0_0000);
     });
 }
 
@@ -458,7 +458,7 @@ pub fn gelu_program(p: &mut Program, spill: u32, grad: Option<u32>) {
     clenshaw(p, ERFC_TAIL, R::L6);
     p.loadi(R::L1, ERFC_MID.hi as f32);
     p.if_(Cond::Less(R::L0, R::L1), |p| {
-        p.load(R::L6, Format::Int32, s_q)
+        p.load(R::L6, Format::Int32, s_q);
     });
     // `Q` waits in its slot, `E` in `L7` (and its slot).
     p.store(R::L6, Format::Int32, s_q);
@@ -479,11 +479,11 @@ pub fn gelu_program(p: &mut Program, spill: u32, grad: Option<u32>) {
             p.mul(R::L7, R::L5, R::L2);
             p.loadi(R::L3, 2.0);
             p.sub(R::L3, R::L2, R::L6);
-        })
+        });
     });
     p.loadi(R::L3, ERFC_MID.hi as f32);
     p.if_(Cond::LessEq(R::L3, R::L4), |p| {
-        p.if_(Cond::Gte0(R::L0), |p| p.loadi(R::L6, 2.0))
+        p.if_(Cond::Gte0(R::L0), |p| p.loadi(R::L6, 2.0));
     });
     // `x` into `L0`, the branches' flag `a >= 1/2 and v < 0` kept as `L4`
     // (`a`) and `L1` (`v`'s sign, from `x`).
@@ -493,13 +493,13 @@ pub fn gelu_program(p: &mut Program, spill: u32, grad: Option<u32>) {
     let negative_far = |p: &mut Program, then: &dyn Fn(&mut Program)| {
         p.loadi(R::L3, ERFC_MID.lo as f32);
         p.if_(Cond::LessEq(R::L3, R::L4), |p| {
-            p.if_(Cond::Lt0(R::L0), then)
+            p.if_(Cond::Lt0(R::L0), then);
         });
     };
     let beyond = |p: &mut Program, then: &dyn Fn(&mut Program)| {
         p.loadi(R::L3, ERFC_TAIL.hi as f32);
         p.if_(Cond::LessEq(R::L3, R::L4), |p| {
-            p.if_(Cond::Lt0(R::L0), then)
+            p.if_(Cond::Lt0(R::L0), then);
         });
     };
     match grad {
@@ -535,7 +535,7 @@ pub fn gelu_program(p: &mut Program, spill: u32, grad: Option<u32>) {
             p.and(R::L0, R::L3, R::L4);
             p.loadi_bits(R::L3, 0x7f80_0000);
             p.if_(Cond::LessEq(R::L3, R::L4), |p| {
-                p.loadi_bits(R::L6, 0x7fc0_0000)
+                p.loadi_bits(R::L6, 0x7fc0_0000);
             });
             p.load(R::L1, Format::Fp32, g);
             p.mul(R::L1, R::L6, R::L7);

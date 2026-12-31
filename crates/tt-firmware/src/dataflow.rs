@@ -124,10 +124,10 @@ pub fn buffer(
     // Its own side's counter, which nobody else moves: no wait.
     match action {
         Action::Push if dataflow::room(received, consumed, capacity, 1) => {
-            write(channel.address, received.wrapping_add(1) as u32);
+            write(channel.address, u32::from(received.wrapping_add(1)));
         }
         Action::Pop if dataflow::ready(received, consumed, 1) => {
-            write(channel.address + 4, consumed.wrapping_add(1) as u32);
+            write(channel.address + 4, u32::from(consumed.wrapping_add(1)));
         }
         Action::Push | Action::Pop => return Err(dm::error::LENGTH),
         Action::Reserve | Action::Wait => {
@@ -138,7 +138,7 @@ pub fn buffer(
             if over((received, consumed)) {
                 return Ok(());
             }
-            let reason = dataflow::WAIT_REASON + actor as u64 * 4;
+            let reason = dataflow::WAIT_REASON + u64::from(actor) * 4;
             write(reason, dataflow::stream_wait(stream, action));
             let mut poll = Poll::new();
             loop {
@@ -203,7 +203,7 @@ pub fn credit_with(
     if over() {
         return Ok(());
     }
-    let reason = dataflow::WAIT_REASON + actor as u64 * 4;
+    let reason = dataflow::WAIT_REASON + u64::from(actor) * 4;
     write(reason, dataflow::CREDIT_WAIT);
     let mut poll = Poll::new();
     loop {
@@ -259,7 +259,7 @@ impl Turns {
 
     #[inline(always)]
     fn reason(&self) -> u64 {
-        dataflow::WAIT_REASON + (self.role as u64 + 1) * 4
+        dataflow::WAIT_REASON + (u64::from(self.role) + 1) * 4
     }
 
     /// `role`'s turns of a run over a ring of `capacity` slots. The counters go on from the region's
@@ -314,7 +314,7 @@ impl Turns {
         if let Some((own, _)) = self.counters() {
             publish();
             self.own = self.own.wrapping_add(1);
-            write(own, self.own as u32);
+            write(own, u32::from(self.own));
         }
     }
 
@@ -322,7 +322,7 @@ impl Turns {
     #[inline(always)]
     pub fn meet(&mut self, batch: u32) -> Result<(), u32> {
         write(self.reason(), dataflow::RETIRE_WAIT);
-        write(dataflow::ROLE_PROGRESS + self.role as u64 * 4, batch);
+        write(dataflow::ROLE_PROGRESS + u64::from(self.role) * 4, batch);
         let mut poll = Poll::new();
         loop {
             publish();
@@ -347,7 +347,7 @@ impl Turns {
     /// mover's `KERNEL_WAIT` joins the roles.
     #[inline(always)]
     pub fn leave(&self, batch: u32) {
-        write(dataflow::ROLE_PROGRESS + self.role as u64 * 4, batch);
+        write(dataflow::ROLE_PROGRESS + u64::from(self.role) * 4, batch);
         publish();
     }
 }

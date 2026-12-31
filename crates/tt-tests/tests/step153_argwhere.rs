@@ -105,7 +105,11 @@ fn the_sorts_limit_is_the_masks_and_past_it_the_refusal_names_the_op() {
         let text = panic
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| {
+                panic
+                    .downcast_ref::<&str>()
+                    .map(std::string::ToString::to_string)
+            })
             .unwrap_or_default();
         assert!(
             text.contains("bool_argwhere") && text.contains("limit"),

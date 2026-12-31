@@ -58,7 +58,7 @@ impl DrawnField {
     }
 
     pub fn last_bit(&self) -> u32 {
-        self.first_bit as u32 + self.width as u32 - 1
+        u32::from(self.first_bit) + u32::from(self.width) - 1
     }
 }
 

@@ -303,7 +303,7 @@ fn transfers_are_kernelless_packets_that_pass_the_ownership_rules() {
         let packet = &segments[0];
         assert!(packet.streaming && packet.kernels.is_empty() && packet.programs.is_empty());
         assert_eq!(packet.steps, 2);
-        assert_eq!(packet.entries[0][3], depth as u32);
+        assert_eq!(packet.entries[0][3], u32::from(depth));
         assert_eq!(
             tt_isa::dataflow::packet_length(packet.entries[0]),
             Ok(packet.entries.len())
@@ -458,8 +458,8 @@ fn a_reader_holding_an_output_credit_is_refused() {
 #[test]
 fn a_credit_at_another_capacity_than_the_header_is_refused() {
     let (packet, writer) = packet();
-    for section in [1..writer, writer..packet.len()] {
-        let at = section.clone().find(|&i| packet[i][0] == op::CB).unwrap();
+    for mut section in [1..writer, writer..packet.len()] {
+        let at = section.find(|&i| packet[i][0] == op::CB).unwrap();
         for capacity in [1, 3, 0x7fff] {
             let mut changed = packet.clone();
             words::Buffer::edit(&mut changed[at], |b| b.capacity = capacity);

@@ -65,7 +65,7 @@ fn a_claimed_window_is_never_handed_to_another_process() {
         let r = other.allocate_tlb(WindowKind::TwoMib.size()).unwrap();
         assert_ne!(
             r.index,
-            w.index() as u32,
+            u32::from(w.index()),
             "the driver gave a held window to another handle"
         );
         other
@@ -98,7 +98,7 @@ impl Transport for Unarbitrated {
         self.0.host_memory(len)
     }
     fn tick(&mut self, n: u32) {
-        self.0.tick(n)
+        self.0.tick(n);
     }
     fn is_simulated(&self) -> bool {
         self.0.is_simulated()
@@ -119,7 +119,7 @@ fn an_unclaimed_window_is_retargeted_under_its_shadow() {
     let hit = (0..32).find_map(|_| {
         let r = other.allocate_tlb(WindowKind::TwoMib.size()).unwrap();
         given.push(r.index);
-        (r.index == w.index() as u32).then_some(r.index)
+        (r.index == u32::from(w.index())).then_some(r.index)
     });
     let index = hit.unwrap_or_else(|| {
         panic!(

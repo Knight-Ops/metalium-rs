@@ -304,7 +304,7 @@ impl RoutedProduct<'_> {
                 let cut: Vec<_> = (runs.into_iter())
                     .flat_map(|run| cut_at_blocks(run, block))
                     .collect();
-                let width = cut.iter().map(|r| r.len()).max().unwrap_or(1);
+                let width = cut.iter().map(ExactSizeIterator::len).max().unwrap_or(1);
                 Ok(Schedule::Blocks {
                     block: [1, width],
                     cols: Some(cut),

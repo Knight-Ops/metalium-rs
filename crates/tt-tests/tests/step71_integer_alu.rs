@@ -45,7 +45,7 @@ fn full_width_integer_alu_and_broadcasts_are_native() {
         let before = tensor_traffic();
         let sum = x.clone() + y.clone();
         let sub = x.clone() - y.clone();
-        let mul = x.clone() * y.clone();
+        let mul = x.clone() * y;
         for t in [&sum, &sub, &mul] {
             assert!(t.clone().into_primitive().computed_on_device());
         }

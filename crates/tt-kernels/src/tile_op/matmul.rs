@@ -314,7 +314,7 @@ struct Mma {
 }
 
 /// The columns `cols` deals, or every `every`.
-fn cols_of(cols: &Option<Vec<Range<usize>>>, every: usize) -> Cols<'_> {
+fn cols_of(cols: Option<&[Range<usize>]>, every: usize) -> Cols<'_> {
     match cols {
         Some(runs) => Cols::Runs(runs),
         None => Cols::Every(every),
@@ -514,7 +514,7 @@ impl Microkernel for Mma {
                     .filter(|_| !tensor::probing_channel_runs_unpermuted());
                 if let Some(n) = runs {
                     let run = tiles[1] / n;
-                    for out in outputs.iter_mut() {
+                    for out in &mut outputs {
                         for (kk, pair) in out.pairs.iter_mut().enumerate() {
                             pair.1 = b_at + ((kk % n) * run + kk / n) as u64 * slots.b;
                         }
@@ -624,7 +624,7 @@ impl Microkernel for Mma {
                 ..
             } => Blocks {
                 rows: block[0],
-                cols: cols_of(cols, block[1]),
+                cols: cols_of(cols.as_deref(), block[1]),
                 pipelined: *staging == Staging::SlotsHalf,
             },
             Schedule::KBlocks { .. } => Blocks {
@@ -634,7 +634,7 @@ impl Microkernel for Mma {
             },
             Schedule::Stream { cols, .. } => Blocks {
                 rows: 1,
-                cols: cols_of(cols, 1),
+                cols: cols_of(cols.as_deref(), 1),
                 pipelined: false,
             },
         })
@@ -743,7 +743,7 @@ impl Plan {
             // A column a job: the plan's runs' columns, in order, or every column.
             let cols = self.col_runs.as_ref().map(|runs| {
                 runs.iter()
-                    .flat_map(|r| r.clone())
+                    .flat_map(Clone::clone)
                     .map(|j| j..j + 1)
                     .collect()
             });
@@ -785,14 +785,14 @@ impl Plan {
         };
         let mut op = product.cut(schedule)?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
-        op.ahead = self.busy.clone();
+        op.ahead.clone_from(&self.busy);
         if self.share.is_some() {
             if !jobs.is_empty() {
                 return Err(TensorError::Shape(
                     "a shared product's jobs come first: its deal names units by position".into(),
                 ));
             }
-            op.share = self.share.clone();
+            op.share.clone_from(&self.share);
         }
         let (more, tile) = op.jobs_described(self.units, Overlap::Off, jobs.len())?;
         jobs.extend(more);

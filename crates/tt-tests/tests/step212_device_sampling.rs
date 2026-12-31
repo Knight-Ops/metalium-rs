@@ -133,7 +133,10 @@ fn oracle(x: &[f32], s: &Sampler, g: &[f32], widen: f64, p_shift: f64) -> (usize
     else {
         unreachable!("the oracle samples")
     };
-    let y: Vec<f64> = x.iter().map(|&v| v as f64 / temperature as f64).collect();
+    let y: Vec<f64> = x
+        .iter()
+        .map(|&v| f64::from(v) / f64::from(temperature))
+        .collect();
     let mut kept: Vec<usize> = (0..y.len()).collect();
     if let Some(k) = top_k.filter(|&k| k < y.len()) {
         let mut sorted = y.clone();
@@ -150,7 +153,7 @@ fn oracle(x: &[f32], s: &Sampler, g: &[f32], widen: f64, p_shift: f64) -> (usize
         for &i in &order {
             edge = y[i];
             mass += (y[i] - top).exp() / z;
-            if mass >= p as f64 + p_shift {
+            if mass >= f64::from(p) + p_shift {
                 break;
             }
         }
@@ -158,7 +161,7 @@ fn oracle(x: &[f32], s: &Sampler, g: &[f32], widen: f64, p_shift: f64) -> (usize
     }
     let mut best = (kept[0], f64::MIN, f64::MIN);
     for &i in &kept {
-        let score = y[i] + g[i] as f64;
+        let score = y[i] + f64::from(g[i]);
         if score > best.1 {
             best = (i, score, best.1);
         } else if score > best.2 {
@@ -197,7 +200,7 @@ fn sampled_tokens_are_burn_flex_s() {
             let mut sorted: Vec<usize> = (0..n).collect();
             sorted.sort_by(|&a, &b| v[b].total_cmp(&v[a]));
             let mut draws = Draws::new(seed);
-            let res = tt_models::generate::CUT_RESOLUTION as f64 * 2.0;
+            let res = f64::from(tt_models::generate::CUT_RESOLUTION) * 2.0;
             for _ in 0..if n > 10_000 { 3 } else { 12 } {
                 let g = draws.gumbel(n);
                 for s in &samplers {

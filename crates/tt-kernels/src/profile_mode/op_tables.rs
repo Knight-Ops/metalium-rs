@@ -114,9 +114,9 @@ impl ProfileReport {
         for (o, m) in &covered {
             all.add(o, m);
             if o.bytes.b > 0 {
-                products.add(o, m)
+                products.add(o, m);
             } else {
-                rest.add(o, m)
+                rest.add(o, m);
             }
         }
         let floor = |bytes: u64| bytes as f64 / CARD_READ_GBPS / 1e3;
@@ -436,7 +436,7 @@ impl ProfileReport {
                 self.us(p.work),
                 self.us(p.push),
                 words(&p),
-                rate(&p).map_or("-".into(), |r| format!("{r:.1}")),
+                rate(&p).map_or_else(|| "-".into(), |r| format!("{r:.1}")),
                 self.us(p.bound),
                 saved(&p),
                 self.us(p.drain),
@@ -558,14 +558,14 @@ impl ProfileReport {
                     acc[1] += w;
                     *n += 1;
                 }
-                acc[2] += w * free as f64 / of as f64;
+                acc[2] += w * f64::from(free) / f64::from(of);
             }
         };
         for (k, (o, m)) in t.ops.iter().zip(medians).enumerate() {
             let Some(m) = m else { continue };
             ops += 1;
             span += m.span;
-            known += !o.writes_unread.is_empty() as usize;
+            known += usize::from(!o.writes_unread.is_empty());
             add(&mut zero, m.writer, o.writes_unread(0), &mut free_ops[0]);
             if let Some(l) = units.get(k).and_then(|us| us.iter().min_by_key(|u| u.wait)) {
                 add(

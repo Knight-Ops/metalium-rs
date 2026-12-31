@@ -950,7 +950,7 @@ pub fn write_plan(
         let record = stored
             .iter()
             .find(|r| !r.thread.starts_with("mesh card"))
-            .or(stored.first())
+            .or_else(|| stored.first())
             .copied();
         let cards: Vec<serde_json::Value> = stored
             .iter()

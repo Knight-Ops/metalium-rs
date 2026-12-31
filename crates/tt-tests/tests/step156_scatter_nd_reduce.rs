@@ -386,10 +386,7 @@ fn run_float<const D: usize, const M: usize, const DV: usize>(
                 &FlexDevice,
             )
             .scatter_nd::<M, DV>(
-                Tensor::<Flex, M, Int>::from_data(
-                    TensorData::new(tup.clone(), idx_shape),
-                    &FlexDevice,
-                ),
+                Tensor::<Flex, M, Int>::from_data(TensorData::new(tup, idx_shape), &FlexDevice),
                 Tensor::<Flex, DV>::from_data(
                     TensorData::new(float_data(&vbits), vshape),
                     &FlexDevice,
@@ -452,15 +449,19 @@ fn run_int<const D: usize, const M: usize, const DV: usize>(
         let got = y.into_data().to_vec::<i32>().unwrap();
         assert_eq!(got, want, "int {op:?} {shape:?} small={small}");
         if small || !matches!(op, Op::Mul) {
-            let flex = Tensor::<Flex, D, Int>::from_data(
-                TensorData::new(values.clone(), shape),
-                &FlexDevice,
-            )
-            .scatter_nd::<M, DV>(
-                Tensor::<Flex, M, Int>::from_data(TensorData::new(tup, idx_shape), &FlexDevice),
-                Tensor::<Flex, DV, Int>::from_data(TensorData::new(vv, vshape), &FlexDevice),
-                op.burn(),
-            );
+            let flex =
+                Tensor::<Flex, D, Int>::from_data(TensorData::new(values, shape), &FlexDevice)
+                    .scatter_nd::<M, DV>(
+                        Tensor::<Flex, M, Int>::from_data(
+                            TensorData::new(tup, idx_shape),
+                            &FlexDevice,
+                        ),
+                        Tensor::<Flex, DV, Int>::from_data(
+                            TensorData::new(vv, vshape),
+                            &FlexDevice,
+                        ),
+                        op.burn(),
+                    );
             assert_eq!(
                 flex.into_data().convert::<i32>().to_vec::<i32>().unwrap(),
                 got,

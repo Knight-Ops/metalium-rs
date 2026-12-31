@@ -690,7 +690,7 @@ impl<N: NocId> Resident<N> {
         dev: &mut Device<T>,
         images: &RoleImages<'_>,
     ) -> Result<(), RunError> {
-        for (core, _, _) in images.iter() {
+        for (core, _, _) in images {
             dev.set_core_reset(&self.window, self.tile, *core, true)?;
         }
         Ok(())

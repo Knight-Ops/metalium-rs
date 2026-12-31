@@ -338,7 +338,7 @@ fn a_slot_reused_before_its_last_reader_gives_other_bits() {
             );
             moved = Some((a, b));
         }));
-        eprintln!("tensor {:?} moved onto the other", moved);
+        eprintln!("tensor {moved:?} moved onto the other");
         assert!(s.begin_trace_planned().unwrap());
         let planned_out = chain(s, &x, &a, &gamma);
         let planned = s.end_trace().unwrap();
@@ -1082,7 +1082,7 @@ fn a_plan_kept_by_name_is_applied_by_a_later_process() {
     let dir = std::env::temp_dir().join(format!("tt-step219-plans-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = PlanStore::new(&dir);
-    let files = || std::fs::read_dir(&dir).map_or(0, |d| d.count());
+    let files = || std::fs::read_dir(&dir).map_or(0, std::iter::Iterator::count);
     let seeds = [70u64, 71];
     // The first process: a plan pass, then the capture that applies its plan and keeps it.
     let kept = store.clone();
@@ -1152,7 +1152,7 @@ fn a_plan_kept_by_name_is_applied_by_a_later_process() {
     });
     assert_eq!(files(), 1, "read, not written again");
     // A process whose graph is another's.
-    let kept = store.clone();
+    let kept = store;
     with_session(move |s| {
         s.set_plan_store(Some(kept.clone()));
         s.set_residency(RESIDENCY_REGION);

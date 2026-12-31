@@ -54,14 +54,15 @@ fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
 /// The source written and the destination poisoned.
 fn prepare(d: &mut Dev<'_>, w: &Window, source: &[u8]) {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    d.l1_write(w, t, SRC as u64, source).unwrap();
-    d.l1_write(w, t, DST as u64, &[POISON; DST_LEN]).unwrap();
+    d.l1_write(w, t, u64::from(SRC), source).unwrap();
+    d.l1_write(w, t, u64::from(DST), &[POISON; DST_LEN])
+        .unwrap();
 }
 
 fn destination(d: &mut Dev<'_>, w: &Window) -> Vec<u8> {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
     let mut back = vec![0u8; DST_LEN];
-    d.l1_read(w, t, DST as u64, &mut back).unwrap();
+    d.l1_read(w, t, u64::from(DST), &mut back).unwrap();
     back
 }
 

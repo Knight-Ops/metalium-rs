@@ -795,7 +795,7 @@ fn a_plan_may_name_a_file_only_where_it_says_that_it_is_new() {
 fn a_plan_item_whose_files_all_exist_is_pointed_out() {
     let plan = "docs/plans/p.md".to_string();
     let docs = Texts::from([(
-        plan.clone(),
+        plan,
         "`a.rs` → `a/{mod,b}.rs`\n\n`a.rs` → `a/{mod,c}.rs`\n".to_string(),
     )]);
     let files = ["a.rs", "a/mod.rs", "a/b.rs"].map(String::from);

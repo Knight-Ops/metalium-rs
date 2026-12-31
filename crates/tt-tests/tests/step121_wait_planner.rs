@@ -280,7 +280,7 @@ fn every_builder_program_has_every_wait_its_hazards_need() {
                 );
                 let e = bad_groups
                     .entry(key)
-                    .or_insert((0, p.label.clone(), f.index));
+                    .or_insert_with(|| (0, p.label.clone(), f.index));
                 e.0 += 1;
             } else {
                 // Group by program family (the label up to the first digit run
@@ -294,7 +294,9 @@ fn every_builder_program_has_every_wait_its_hazards_need() {
                     .next()
                     .unwrap()
                     .to_string();
-                let e = redundant.entry(family).or_insert((0, p.label.clone()));
+                let e = redundant
+                    .entry(family)
+                    .or_insert_with(|| (0, p.label.clone()));
                 e.0 += 1;
             }
         }
@@ -434,7 +436,7 @@ fn misses(stream: &[Instruction]) -> Vec<Finding> {
     let mut f = Vec::new();
     hazard::check(stream.iter().copied(), true, |x| {
         if x.kind.is_miss() {
-            f.push(x)
+            f.push(x);
         }
     });
     f
@@ -539,7 +541,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     // redundant after the last `post_after` (which already drained), so dropping
     // it alone passes; dropping the last tile's whole announcement and the
     // closing drain leaves its `PACR`s in flight.
-    let mut m = pack.clone();
+    let mut m = pack;
     let last = m.pop().unwrap();
     assert!(is_wait(&last, every, Until::PACKER_BUSY));
     assert!(misses(&m).is_empty(), "closing drain is redundant here");
@@ -603,7 +605,7 @@ fn an_unpacker_write_read_by_sfpload_in_one_thread_needs_its_wait() {
         let mut v = Vec::new();
         hazard::check(s.iter().copied(), false, |x| {
             if x.kind.is_miss() {
-                v.push(x)
+                v.push(x);
             }
         });
         v

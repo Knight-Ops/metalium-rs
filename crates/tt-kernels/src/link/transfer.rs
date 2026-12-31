@@ -156,7 +156,7 @@ impl Encoded {
 /// `(x, y, addr)` of a send's source on the sending chip, as the mover takes it.
 pub(super) fn source_words(src: Source, len: u32, niu: Niu) -> Result<(u32, u32, u32)> {
     Ok(match src {
-        Source::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
+        Source::Tensix(c, addr) => (u32::from(c.x()), u32::from(c.y()), addr),
         Source::Dram(range) => {
             if range.len() != u64::from(len) || range.offset() % 64 != 0 {
                 return Err(LinkError::Invalid("DRAM source length/alignment"));
@@ -170,7 +170,7 @@ pub(super) fn source_words(src: Source, len: u32, niu: Niu) -> Result<(u32, u32,
 /// `(x, y, addr)` of a send's destination on the receiving chip.
 pub(super) fn dest_words(dst: Dest, len: u32, niu: Niu) -> Result<(u32, u32, u32)> {
     Ok(match dst {
-        Dest::Tensix(c, addr) => (c.x() as u32, c.y() as u32, addr),
+        Dest::Tensix(c, addr) => (u32::from(c.x()), u32::from(c.y()), addr),
         Dest::Dram(range) => {
             if range.len() != u64::from(len) {
                 return Err(LinkError::Invalid("DRAM destination length"));
@@ -188,7 +188,7 @@ fn dram_words(range: tt_isa::dram::DramRange, niu: Niu) -> (u32, u32, u32) {
     let c = (0..tt_isa::dram::PORTS)
         .find_map(|port| range.channel().endpoint(niu, port))
         .expect("an endpoint the NoC owns");
-    (c.x() as u32, c.y() as u32, range.offset() as u32)
+    (u32::from(c.x()), u32::from(c.y()), range.offset() as u32)
 }
 
 pub(super) fn check_lengths(len: u32, sa: u32, da: u32) -> Result<()> {

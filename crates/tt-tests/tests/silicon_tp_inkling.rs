@@ -76,7 +76,7 @@ fn run<
         t0.elapsed().as_secs_f64()
     );
     let mut rows = Vec::new();
-    for c in CASES.iter() {
+    for c in &CASES {
         let n = c.continuation.len();
         let mut r = vec![g.prefill(c.prompt).map_err(|e| e.to_string())?];
         for i in 0..n - 1 {
@@ -383,14 +383,14 @@ fn probe_context_capacity_on_two_cards() {
                 .footprint()
                 .map(|f| {
                     f.iter()
-                        .map(|s| s.cache_held_bytes())
+                        .map(burn_tt::SetFootprint::cache_held_bytes)
                         .max()
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();
             let trace_gddr: u64 = g
                 .footprint()
-                .map(|f| f.iter().map(|s| s.gddr_bytes()).sum())
+                .map(|f| f.iter().map(burn_tt::SetFootprint::gddr_bytes).sum())
                 .unwrap_or_default();
             let (_, free) = burn_tt::gddr_free_bytes(d).unwrap();
             println!(
@@ -473,7 +473,7 @@ fn probe_context_capacity_on_two_cards() {
                     Err(e) => {
                         println!(
                             "MEASURE inkling context: max_len {max_len}: {n}-token prompt: {e}"
-                        )
+                        );
                     }
                 }
             }

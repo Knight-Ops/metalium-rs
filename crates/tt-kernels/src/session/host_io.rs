@@ -83,8 +83,8 @@ impl Src<'_> {
         // SAFETY: plain 4-byte values; x86's and RISC-V's byte order alike.
         unsafe {
             match *self {
-                Src::F32(v) => std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4),
-                Src::Bits(v) => std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4),
+                Src::F32(v) => std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4),
+                Src::Bits(v) => std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4),
             }
         }
     }

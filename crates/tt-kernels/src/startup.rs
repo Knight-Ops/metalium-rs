@@ -328,17 +328,23 @@ static NOTES: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 /// Keep `r` for the report, its thread this one.
 pub fn trace_record(mut r: TraceRecord) {
     r.thread = thread_name();
-    TRACES.lock().unwrap_or_else(|p| p.into_inner()).push(r);
+    TRACES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(r);
 }
 
 /// Keep a named event for the report, on this thread.
 pub fn note(label: impl Into<String>, time: Duration, detail: impl Into<String>) {
-    NOTES.lock().unwrap_or_else(|p| p.into_inner()).push(Note {
-        thread: thread_name(),
-        label: label.into(),
-        time,
-        detail: detail.into(),
-    });
+    NOTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(Note {
+            thread: thread_name(),
+            label: label.into(),
+            time,
+            detail: detail.into(),
+        });
 }
 
 /// Whether stored traces are digested ([`TraceRecord::digest`]): `TT_PROBE_TRACE_DIGEST=1`, a
@@ -454,7 +460,9 @@ fn thread_name() -> String {
 
 fn record(stage: Stage, exclusive: Duration, inclusive: Duration, bytes: u64) {
     let thread = thread_name();
-    let mut totals = TOTALS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut totals = TOTALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let t = totals.entry(thread).or_default().entry(stage).or_default();
     t.count += 1;
     t.exclusive += exclusive;
@@ -465,18 +473,36 @@ fn record(stage: Stage, exclusive: Duration, inclusive: Duration, bytes: u64) {
 /// Every stage's totals so far.
 pub fn report() -> Report {
     Report {
-        stages: TOTALS.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-        traces: TRACES.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-        notes: NOTES.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        stages: TOTALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        traces: TRACES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        notes: NOTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
         block_cache: crate::tensor::block_cache(),
     }
 }
 
 /// Forget the totals, traces and notes so far (spans still open record when they close).
 pub fn reset() {
-    TOTALS.lock().unwrap_or_else(|p| p.into_inner()).clear();
-    TRACES.lock().unwrap_or_else(|p| p.into_inner()).clear();
-    NOTES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    TOTALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    TRACES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    NOTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 #[cfg(test)]

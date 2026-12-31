@@ -72,7 +72,7 @@ pub(crate) fn refusal(
         (Some(failed), Some(lost)) if stale && !failed.contains(&lost) => {
             Some(format!("{failed}; on the card: {lost}"))
         }
-        (failed, lost) => failed.or(lost.filter(|_| stale)),
+        (failed, lost) => failed.or_else(|| lost.filter(|_| stale)),
     };
     let error = match why {
         None if !stale => return None,

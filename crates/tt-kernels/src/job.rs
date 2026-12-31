@@ -168,7 +168,7 @@ pub(crate) fn write_bytes(from: u64, tile: DramRange, part: Range<u64>, turn: us
 fn move_bytes(op: words::MoveOp, tile: DramRange, part: Range<u64>, turn: usize, l1: u64) -> Entry {
     words::Move {
         op,
-        channel: tile.channel().index() as u32,
+        channel: u32::from(tile.channel().index()),
         port: (turn % tt_isa::dram::PORTS as usize) as u32,
         offset: (tile.offset() + part.start) as u32,
         l1: l1 as u32,
@@ -270,7 +270,7 @@ impl GatherB {
 
 /// The word of a gather of a product's operands as `route` takes them: their formats alone.
 pub(crate) fn gather_formats(route: SrcRoute) -> GatherWord {
-    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, |f| f.l1());
+    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, TileFormat::l1);
     GatherWord::default()
         .with_a_format(l1(route.packed_a()))
         .and_then(|word| word.with_b_format(l1(route.packed_b())))

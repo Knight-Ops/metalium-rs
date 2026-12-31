@@ -41,7 +41,7 @@ fn a_deal_gives_every_row_to_one_group_and_no_unit_too_many() {
     }
     // A chunk's rows on a whole card: three or four a unit.
     let chunk = deal(30, 15, 120).unwrap();
-    assert_eq!(chunk.iter().map(|g| g.len()).max(), Some(4));
+    assert_eq!(chunk.iter().map(ExactSizeIterator::len).max(), Some(4));
     assert_eq!(chunk.len(), 8);
 }
 

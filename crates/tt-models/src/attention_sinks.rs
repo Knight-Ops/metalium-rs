@@ -267,7 +267,7 @@ fn flash<B: Backend>(x: SinkAttention<B>, blocks: Option<Tensor<B, 2, Int>>) -> 
         .collect();
     let den = (1..nb).fold(w[0].clone() * slice(&lb, 0), |a, j| {
         a + w[j].clone() * slice(&lb, j)
-    }) + (sink - top.clone()).exp();
+    }) + (sink - top).exp();
     let part = |j: usize| slice(&o, j) * w[j].clone();
     let o = (1..nb).fold(part(0), |a, j| a + part(j));
     (o / den).reshape([b, h, t, dv])
@@ -352,7 +352,7 @@ mod tests {
             mask: Tensor::from_data(TensorData::new(mask, [1, 1, t, l]), &dev),
             bias: f(&bias, [1, h, t, l]),
             sink: f(&sink, [1, h, t, 1]),
-            scale: scale as f64,
+            scale: f64::from(scale),
         })
         .into_data()
         .to_vec::<f32>()

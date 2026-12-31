@@ -63,7 +63,8 @@ fn host_dma_bandwidth() {
                                     .map(|e| {
                                         let host = base
                                             + u as u64 * SHARE
-                                            + (l as u64 * ENTRIES as u64 + e as u64) * ENTRY as u64;
+                                            + (l as u64 * u64::from(ENTRIES) + u64::from(e))
+                                                * u64::from(ENTRY);
                                         [
                                             kind,
                                             host as u32,
@@ -107,9 +108,9 @@ fn host_dma_bandwidth() {
                 if kind == op::HOST_READ {
                     // The last list's 512 KiB, in tile 0's L1.
                     let mut back = vec![0u8; (ENTRY * ENTRIES) as usize];
-                    d.l1_read(&w, movers[0].tile(), L1_AT as u64, &mut back)
+                    d.l1_read(&w, movers[0].tile(), u64::from(L1_AT), &mut back)
                         .unwrap();
-                    let from = ((LISTS - 1) as u64 * (ENTRY * ENTRIES) as u64) as usize;
+                    let from = ((LISTS - 1) as u64 * u64::from(ENTRY * ENTRIES)) as usize;
                     assert!(
                         back == pattern[from..from + back.len()],
                         "{n} tiles: read corrupt"
@@ -122,23 +123,30 @@ fn host_dma_bandwidth() {
         let data = vec![0x5Au8; 2 << 20];
         let us = Stats::of((0..REPS).map(|_| {
             let t0 = Instant::now();
-            d.l1_write(&w, t, L1_AT as u64, &data[..512 << 10]).unwrap();
+            d.l1_write(&w, t, u64::from(L1_AT), &data[..512 << 10])
+                .unwrap();
             t0.elapsed().as_secs_f64() * 1e6
         }));
         report_rate(
             "host BAR write 1 tile",
             "host",
-            (512 << 10) as f64,
+            f64::from(512 << 10),
             us,
             None,
         );
         let us = Stats::of((0..REPS).map(|_| {
             let mut back = vec![0u8; 512 << 10];
             let t0 = Instant::now();
-            d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+            d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
             t0.elapsed().as_secs_f64() * 1e6
         }));
-        report_rate("host BAR read 1 tile", "host", (512 << 10) as f64, us, None);
+        report_rate(
+            "host BAR read 1 tile",
+            "host",
+            f64::from(512 << 10),
+            us,
+            None,
+        );
         for m in movers {
             m.stop(d, &w).unwrap();
         }

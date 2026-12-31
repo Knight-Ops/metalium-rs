@@ -105,7 +105,7 @@ fn reductions_are_the_programs_and_match_flex() {
                     "max over rows",
                     ReduceOp::Max,
                     Axis::Rows,
-                    values(fa.clone().max_dim(0)),
+                    values(fa.max_dim(0)),
                 ),
             ];
             for (name, op, axis, want) in cases {
@@ -126,10 +126,10 @@ fn reductions_are_the_programs_and_match_flex() {
                     if op == ReduceOp::Max {
                         assert!(m == w, "[{r}, {c}] {name}: {i}: {m:e} vs {w:e}");
                     } else {
-                        let line: f64 = (0..c).map(|j| av[i * c + j].abs() as f64).sum();
+                        let line: f64 = (0..c).map(|j| f64::from(av[i * c + j].abs())).sum();
                         let bound = 2.0 * (c as f64 - 1.0) * f64::powi(2.0, -24) * line;
                         assert!(
-                            (*m as f64 - *w as f64).abs() <= bound,
+                            (f64::from(*m) - f64::from(*w)).abs() <= bound,
                             "[{r}, {c}] {name}: {i}: {m:e} vs {w:e}, bound {bound:e}"
                         );
                     }

@@ -80,13 +80,13 @@ impl TensorRef {
     pub fn encode(&self) -> [[u32; 8]; 2] {
         let mut packed = 0u32;
         for (i, c) in self.channels.iter().enumerate() {
-            packed |= ((*c as u32) & 0xF) << (4 * i);
+            packed |= (u32::from(*c) & 0xF) << (4 * i);
         }
         let mut marks = RefMarks::empty();
         marks.set(RefMarks::BY_COLUMN, self.col_tiles != 0);
         [
             [
-                self.n as u32,
+                u32::from(self.n),
                 packed,
                 self.first,
                 self.ct,
@@ -167,10 +167,10 @@ impl TensorRef {
             return Err(MoverError::RANGE);
         }
         let t = self.first + i * self.ct + j;
-        let (s, c) = (t / self.n as u32, t % self.n as u32);
-        let offset = (self.base[c as usize] as u64) + s as u64 * slot;
+        let (s, c) = (t / u32::from(self.n), t % u32::from(self.n));
+        let offset = u64::from(self.base[c as usize]) + u64::from(s) * slot;
         let offset = u32::try_from(offset).map_err(|_| MoverError::RANGE)?;
-        Ok((self.channels[c as usize] as u32, offset))
+        Ok((u32::from(self.channels[c as usize]), offset))
     }
 }
 
@@ -192,7 +192,7 @@ impl TensorRef {
             return Err(MoverError::RANGE);
         }
         let t = self.first + i * self.ct + j;
-        let (slot, c) = (t / self.n as u32, t % self.n as u32);
+        let (slot, c) = (t / u32::from(self.n), t % u32::from(self.n));
         Ok(Cursor { x: self, slot, c })
     }
 }
@@ -202,11 +202,11 @@ impl Cursor<'_> {
     #[inline(always)]
     pub fn next_with_slot(&mut self, stride: u64) -> Result<(u32, u32), MoverError> {
         let c = self.c as usize;
-        let offset = (self.x.base[c] as u64) + self.slot as u64 * stride;
+        let offset = u64::from(self.x.base[c]) + u64::from(self.slot) * stride;
         let offset = u32::try_from(offset).map_err(|_| MoverError::RANGE)?;
-        let at = (self.x.channels[c] as u32, offset);
+        let at = (u32::from(self.x.channels[c]), offset);
         self.c += 1;
-        if self.c == self.x.n as u32 {
+        if self.c == u32::from(self.x.n) {
             self.c = 0;
             self.slot += 1;
         }

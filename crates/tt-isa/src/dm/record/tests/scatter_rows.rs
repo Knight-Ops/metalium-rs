@@ -17,11 +17,11 @@ fn scattered(x: &TensorRef, values: &[u32], j0: u32, cols: u32) -> Vec<[u32; 8]>
         for j in 0..cols {
             let (ch, off) = x.tile(v / 32, j0 + j).unwrap();
             for h in 0..2usize {
-                let to = off as u64
+                let to = u64::from(off)
                     + TILE_DATA
                     + 4 * crate::dm::face_index((v % 32) as usize, 16 * h) as u64;
-                let from = STAGE as u64
-                    + j as u64 * TILE_SLOT
+                let from = u64::from(STAGE)
+                    + u64::from(j) * TILE_SLOT
                     + TILE_DATA
                     + 4 * crate::dm::face_index(r, 16 * h) as u64;
                 let n = want.len() as u32;
@@ -152,11 +152,11 @@ fn scatter_rows_writes_a_repeated_row_once_from_its_last_index() {
         for j in 0..2 {
             let (ch, off) = x.tile(v / 32, j).unwrap();
             for h in 0..2usize {
-                let to = off as u64
+                let to = u64::from(off)
                     + TILE_DATA
                     + 4 * crate::dm::face_index((v % 32) as usize, 16 * h) as u64;
-                let from = STAGE as u64
-                    + j as u64 * TILE_SLOT
+                let from = u64::from(STAGE)
+                    + u64::from(j) * TILE_SLOT
                     + TILE_DATA
                     + 4 * crate::dm::face_index(r, 16 * h) as u64;
                 want.push((ch, to as u32, from as u32));
@@ -225,7 +225,7 @@ fn check_scatter_bytes(
 ) -> Result<(), std::string::String> {
     let (elem, slot) = match x.slot {
         0 => (4u32, TILE_SLOT),
-        s => (2, s as u64),
+        s => (2, u64::from(s)),
     };
     let staged = |at: u32| (at.wrapping_mul(2_654_435_761) >> 11) as u8;
     let mut gddr = std::collections::HashMap::<(u32, u32), u8>::new();

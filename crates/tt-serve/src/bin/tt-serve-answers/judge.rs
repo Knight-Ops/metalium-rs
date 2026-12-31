@@ -79,7 +79,7 @@ fn code(reply: &str, head: &str) -> String {
     // A reply cut off in its code.
     blocks.extend(open.map(|b| b.join("\n")));
     let with = blocks.iter().rev().find(|b| b.contains(head));
-    with.or(blocks.last())
+    with.or_else(|| blocks.last())
         .cloned()
         .unwrap_or_else(|| reply.to_owned())
 }

@@ -283,11 +283,13 @@ fn burn_large_k_stays_resident_within_the_derived_bound() {
             let flex_gamma = k as f64 * 2f64.powi(-24) / (1. - k as f64 * 2f64.powi(-24));
             for index in 0..m * n {
                 let abs: f64 = (0..k)
-                    .map(|q| (av[index / n * k + q] as f64 * bv[q * n + index % n] as f64).abs())
+                    .map(|q| {
+                        (f64::from(av[index / n * k + q]) * f64::from(bv[q * n + index % n])).abs()
+                    })
                     .sum();
                 let bound =
                     (2f64.powi(-9) + (1. + 2f64.powi(-9)) * device_gamma + flex_gamma) * abs;
-                assert!((got[index] as f64 - want[index] as f64).abs() <= bound);
+                assert!((f64::from(got[index]) - f64::from(want[index])).abs() <= bound);
             }
         },
     );

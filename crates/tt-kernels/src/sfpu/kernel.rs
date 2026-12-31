@@ -535,7 +535,7 @@ fn roles_looped(
     }
     let s = layout.sems;
     let stride = crate::datapath::tile_base_units(TILE_SLOT);
-    debug_assert_eq!(stride as u64 * 16, TILE_SLOT);
+    debug_assert_eq!(u64::from(stride) * 16, TILE_SLOT);
     // Each stepped GPR starts a slot before its first tile: the block adds first.
     let back = |units: u32| units.checked_sub(stride).expect("a slot below the arena");
     let input = formats.input;
@@ -583,10 +583,10 @@ fn roles_looped(
         match (operands, layout.b_at) {
             // `step38_gpr_add`, as a tile's base steps.
             (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => {
-                unpack.push(backend::add_gprs(B_GPR, UNPACK_STRIDE_GPR, B_GPR))
+                unpack.push(backend::add_gprs(B_GPR, UNPACK_STRIDE_GPR, B_GPR));
             }
             (Operands::Binary | Operands::ColBroadcast, Some(b)) => {
-                set(&mut unpack, B_GPR, back(base(b)))
+                set(&mut unpack, B_GPR, back(base(b)));
             }
             (Operands::RowBroadcast, Some(b)) => {
                 set(&mut unpack, B_GPR, back(base(b)));
@@ -831,7 +831,7 @@ fn roles_unrolled(
                 for c in 0..input.pieces().0 {
                     unpack.extend(sync::take(s.free, Before::UNPACKER));
                     unpack.extend(crate::datapath::unpack_src_chunk(
-                        input.tile().image_at(at) + c as u64 * CHUNK_BYTES,
+                        input.tile().image_at(at) + u64::from(c) * CHUNK_BYTES,
                         input.pieces().1,
                         piece(input, 0).0,
                     ));
@@ -1108,7 +1108,7 @@ mod tests {
                 if items > 1 {
                     let plain = Layout {
                         b_per: None,
-                        ..layout.clone()
+                        ..layout
                     };
                     let (code, loops) = roles_unrolled(&plain, operands, &math, false, formats);
                     let got = evaluate(&expand(&code[0], &loops[0])).0;

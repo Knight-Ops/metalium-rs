@@ -67,7 +67,7 @@ fn a_gathers_reads_are_counted_by_channel_and_endpoint() {
     for (c, ports) in got.endpoint.iter().enumerate() {
         assert_eq!(
             ports.iter().sum::<u64>(),
-            2 * kt as u64 * tile,
+            2 * u64::from(kt) * tile,
             "channel {c}"
         );
         assert_eq!(

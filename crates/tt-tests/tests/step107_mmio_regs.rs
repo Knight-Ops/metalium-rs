@@ -356,15 +356,19 @@ mod simulator {
             dev.write32(
                 &w,
                 harness::tensix_tile(),
-                Scratch::Irq31.address() as u64,
+                u64::from(Scratch::Irq31.address()),
                 1,
             )
             .unwrap();
         }));
         assert!(!harness::survives(|dev| {
             let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
-            dev.read32(&w, harness::tensix_tile(), Scratch::Irq31.address() as u64)
-                .unwrap();
+            dev.read32(
+                &w,
+                harness::tensix_tile(),
+                u64::from(Scratch::Irq31.address()),
+            )
+            .unwrap();
         }));
     }
 }
@@ -447,26 +451,30 @@ mod silicon {
             harness::assert_on_silicon();
             let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
             let tile = harness::tensix_tile();
-            let b = dev.read32(&w, tile, mmio::BRISC_SW_INT_EN as u64).unwrap();
-            let nc = dev.read32(&w, tile, mmio::NCRISC_SW_INT_EN as u64).unwrap();
+            let b = dev
+                .read32(&w, tile, u64::from(mmio::BRISC_SW_INT_EN))
+                .unwrap();
+            let nc = dev
+                .read32(&w, tile, u64::from(mmio::NCRISC_SW_INT_EN))
+                .unwrap();
             for t in Scratch::ALL {
                 t.require_irq_disabled(b, nc).unwrap();
             }
             let mut saved = vec![];
             for a in WATCHED {
-                saved.push((a, dev.read32(&w, tile, a as u64).unwrap()));
+                saved.push((a, dev.read32(&w, tile, u64::from(a)).unwrap()));
             }
             Self { dev, w, saved }
         }
         fn read(&mut self, a: u32) -> u32 {
             self.dev
-                .read32(&self.w, harness::tensix_tile(), a as u64)
+                .read32(&self.w, harness::tensix_tile(), u64::from(a))
                 .unwrap()
         }
         fn write(&mut self, a: u32, v: u32) {
             assert!(WATCHED.contains(&a) && !is_guard(a));
             self.dev
-                .write32(&self.w, harness::tensix_tile(), a as u64, v)
+                .write32(&self.w, harness::tensix_tile(), u64::from(a), v)
                 .unwrap();
         }
         fn snapshot(&mut self) -> Vec<(u32, u32)> {

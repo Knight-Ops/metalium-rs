@@ -118,7 +118,7 @@ fn a_decode_step_reads_each_weight_once() {
                     let per_layer = if fused { 4 } else { 7 };
                     assert_eq!(products.len(), per_layer * layers + 1, "{what} {key}");
                     for (i, o) in ops.iter().enumerate() {
-                        if o.entries.iter().any(|r| r.len() > o.barrier as usize) {
+                        if o.entries.iter().any(|r| r.len() > usize::from(o.barrier)) {
                             assert!(
                                 o.bytes.read + o.bytes.write > 0,
                                 "{what} {key}: op {i} ({}, {}) moved nothing",

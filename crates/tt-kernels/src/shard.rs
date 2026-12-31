@@ -137,7 +137,9 @@ impl<T: Transport> Chip<T> {
     pub fn session(&mut self) -> &mut Session<T> {
         match &mut self.owner {
             Owner::Session(session) => session,
-            _ => panic!("a chip's session before `enable_resident`, or after it failed"),
+            Owner::Device(_) => {
+                panic!("a chip's session before `enable_resident`, or after it failed")
+            }
         }
     }
 }
@@ -605,7 +607,7 @@ impl<T: Transport> Fabric<T> {
             dev.read(
                 window,
                 relay,
-                RELAY_AT as u64,
+                u64::from(RELAY_AT),
                 &mut out[off..off + n as usize],
             )?;
         }

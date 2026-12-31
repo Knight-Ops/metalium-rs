@@ -237,7 +237,7 @@ pub fn parse_page(path: &str, source: &str, describes: Chips) -> Result<Option<P
                 let (named, _) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
                 syntaxes.push(Syntax {
                     calls: parse_block(path, &block)?,
-                    chips: named.unwrap_or(chips(&heads)),
+                    chips: named.unwrap_or_else(|| chips(&heads)),
                     section: section(&heads),
                     explicit: named.is_some(),
                 });
@@ -268,7 +268,7 @@ pub fn parse_page(path: &str, source: &str, describes: Chips) -> Result<Option<P
             let (named, also) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
             diagrams.push(Embedded {
                 key: key.to_string(),
-                chips: named.unwrap_or(chips(&heads)),
+                chips: named.unwrap_or_else(|| chips(&heads)),
                 also,
                 rewidths: rewidths(&intro),
                 section: section(&heads),
@@ -422,7 +422,10 @@ fn chip_list(text: &str) -> Option<(Chips, &str)> {
 /// "On Blackhole, …": the chips, and the rest of the sentence.
 fn on(text: &str) -> Option<(Chips, &str)> {
     let (chips, rest) = chip_list(text.strip_prefix("On ")?)?;
-    Some((chips, rest.strip_prefix(", ").unwrap_or(rest.trim_start())))
+    Some((
+        chips,
+        rest.strip_prefix(", ").unwrap_or_else(|| rest.trim_start()),
+    ))
 }
 
 /// The chips an introduction gives a diagram or syntax block to, and whether as a further
@@ -729,13 +732,13 @@ fn strip_parens(s: &str) -> &str {
     s
 }
 
-fn is_identifier(s: &str) -> bool {
+pub(super) fn is_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn parse_u32(s: &str) -> Option<u32> {
+pub(super) fn parse_u32(s: &str) -> Option<u32> {
     let s = s.trim();
     match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         Some(hex) if !hex.is_empty() => u32::from_str_radix(hex, 16).ok(),

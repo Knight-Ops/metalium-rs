@@ -207,7 +207,7 @@ impl Checkpoint {
 }
 
 fn widen(words: &[u8], i: usize) -> f32 {
-    f32::from_bits((u16::from_le_bytes([words[2 * i], words[2 * i + 1]]) as u32) << 16)
+    f32::from_bits(u32::from(u16::from_le_bytes([words[2 * i], words[2 * i + 1]])) << 16)
 }
 
 /// A part of [`Joined`]: the `outputs` of one tensor of the file.
@@ -325,7 +325,7 @@ mod tests {
             formats: HashMap::new(),
             entries: entries.into_iter().collect(),
         };
-        let value = |t: usize, i: usize| f32::from_bits((word(t, i) as u32) << 16);
+        let value = |t: usize, i: usize| f32::from_bits(u32::from(word(t, i)) << 16);
         let joined = checkpoint.joined(&[("a", 1..3), ("b", 0..4), ("embed_tokens", 2..5)], 2..7);
         // `[inputs, outputs]`: input `i` of output `o` is a projection's word `o * 8 + i`.
         let want = |r: usize, c: usize| {

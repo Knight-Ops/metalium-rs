@@ -740,7 +740,7 @@ mod silicon_gates {
                         p.extend(backend::set_gpr(Gpr::new(r).unwrap(), seed_value(r)));
                     }
                     p.push(
-                        tt_isa::isa::generated::encode::atswap(single, mask as u32, reg, ADDR)
+                        tt_isa::isa::generated::encode::atswap(single, u32::from(mask), reg, ADDR)
                             .unwrap(),
                     );
                     p.push(atomic::consume());
@@ -930,7 +930,11 @@ mod silicon_gates {
             let text = payload
                 .downcast_ref::<String>()
                 .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(std::string::ToString::to_string)
+                })
                 .unwrap_or_else(|| "(non-text panic)".into());
             panic!("[{label}] {text}");
         }

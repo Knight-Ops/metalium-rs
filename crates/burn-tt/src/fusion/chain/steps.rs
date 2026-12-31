@@ -18,24 +18,20 @@ pub(super) struct Taken<'a> {
 
 impl<'a> Taken<'a> {
     /// An operation on the chain alone.
-    fn unary(input: &'a TensorIr, out: &'a TensorIr) -> Option<Self> {
-        Some(Self {
+    fn unary(input: &'a TensorIr, out: &'a TensorIr) -> Self {
+        Self {
             reads: [Some((Arg::Chain, input)), None],
             scalar: None,
             out,
-        })
+        }
     }
 
-    fn binary(
-        first: (Arg, &'a TensorIr),
-        second: (Arg, &'a TensorIr),
-        out: &'a TensorIr,
-    ) -> Option<Self> {
-        Some(Self {
+    fn binary(first: (Arg, &'a TensorIr), second: (Arg, &'a TensorIr), out: &'a TensorIr) -> Self {
+        Self {
             reads: [Some(first), Some(second)],
             scalar: None,
             out,
-        })
+        }
     }
 
     fn with(mut self, scalar: &'a ScalarIr, expect: Expect) -> Self {
@@ -46,7 +42,7 @@ impl<'a> Taken<'a> {
     /// A reduction of the chain over its last dimension.
     fn over_last(op: &'a ReduceDimOpIr) -> Option<Self> {
         match op.axis + 1 == op.input.shape.rank() {
-            true => Self::unary(&op.input, &op.out),
+            true => Some(Self::unary(&op.input, &op.out)),
             false => None,
         }
     }
@@ -69,19 +65,23 @@ impl Step {
             (Step::CastF32, BaseOperationIr::Cast(op))
                 if op.input.dtype.is_float() && op.out.dtype == DType::F32 =>
             {
-                Taken::unary(&op.input, &op.out)
+                Some(Taken::unary(&op.input, &op.out))
             }
             (Step::CastBack, BaseOperationIr::Cast(op)) if first == Some(op.out.dtype) => {
-                Taken::unary(&op.input, &op.out)
+                Some(Taken::unary(&op.input, &op.out))
             }
             (Step::MaskFill(tensor, mask, expect), BaseOperationIr::MaskFill(op)) => {
-                let filled = Taken::binary((tensor, &op.tensor), (mask, &op.mask), &op.out)?;
+                let filled = Taken::binary((tensor, &op.tensor), (mask, &op.mask), &op.out);
                 Some(filled.with(&op.value, expect))
             }
             (Step::Gather(tensor, indices), BaseOperationIr::Gather(op))
                 if op.dim + 1 == op.tensor.shape.rank() =>
             {
-                Taken::binary((tensor, &op.tensor), (indices, &op.indices), &op.out)
+                Some(Taken::binary(
+                    (tensor, &op.tensor),
+                    (indices, &op.indices),
+                    &op.out,
+                ))
             }
             _ => None,
         }
@@ -93,18 +93,20 @@ impl Step {
             (Step::MulScalar(expect), Op::MulScalar(op))
             | (Step::AddScalar(expect), Op::AddScalar(op))
             | (Step::GreaterElem(expect), Op::GreaterElem(op)) => {
-                Some(Taken::unary(&op.lhs, &op.out)?.with(&op.rhs, expect))
+                Some(Taken::unary(&op.lhs, &op.out).with(&op.rhs, expect))
             }
             (Step::SumLast, Op::SumDim(op))
             | (Step::MaxLast, Op::MaxDim(op))
             | (Step::MeanLast, Op::MeanDim(op)) => Taken::over_last(op),
             (Step::SumRows, Op::SumDim(op)) if op.input.shape.rank() == 2 && op.axis == 0 => {
-                Taken::unary(&op.input, &op.out)
+                Some(Taken::unary(&op.input, &op.out))
             }
             (Step::Mul(a, b), Op::Mul(op))
             | (Step::Add(a, b), Op::Add(op))
             | (Step::Sub(a, b), Op::Sub(op))
-            | (Step::Div(a, b), Op::Div(op)) => Taken::binary((a, &op.lhs), (b, &op.rhs), &op.out),
+            | (Step::Div(a, b), Op::Div(op)) => {
+                Some(Taken::binary((a, &op.lhs), (b, &op.rhs), &op.out))
+            }
             _ => None,
         }
     }
@@ -115,7 +117,7 @@ impl Step {
             (Step::Recip, Op::Recip(op))
             | (Step::Exp, Op::Exp(op))
             | (Step::Log, Op::Log(op))
-            | (Step::Sqrt, Op::Sqrt(op)) => Taken::unary(&op.input, &op.out),
+            | (Step::Sqrt, Op::Sqrt(op)) => Some(Taken::unary(&op.input, &op.out)),
             _ => None,
         }
     }

@@ -59,7 +59,7 @@ pub fn structure(diagrams: &[Diagram]) -> Result<(), String> {
 
     for d in diagrams {
         for (i, f) in d.fields.iter().enumerate() {
-            if f.last_bit() >= d.nbits as u32 {
+            if f.last_bit() >= u32::from(d.nbits) {
                 return Err(format!(
                     "line {}: `{}` field at bits {}..={} runs past the {}-bit word",
                     f.line,
@@ -440,7 +440,7 @@ fn compare(
         slot_bases
             .entry(*slot)
             .or_default()
-            .insert(field.first_bit as i32 - shift as i32);
+            .insert(i32::from(field.first_bit) - i32::from(shift));
     }
 
     // The check worth having: within one macro argument, every term's shift must

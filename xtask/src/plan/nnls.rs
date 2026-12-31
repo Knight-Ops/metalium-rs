@@ -116,7 +116,7 @@ mod tests {
         // y = 2 a + 0 b + 3 c, with b anti-correlated so plain least squares would go negative.
         let rows: Vec<Vec<f64>> = (0..40)
             .map(|i| {
-                let i = i as f64;
+                let i = f64::from(i);
                 vec![i, 1.0 + (i * 0.7).sin(), (i * 0.3).cos() + 2.0]
             })
             .collect();
@@ -135,8 +135,10 @@ mod tests {
     fn nnls_ends_on_collinear_columns() {
         // Two equal columns (a class whose entries and mover entries rise together) and an
         // intercept: the fit still ends, and fits.
-        let rows: Vec<Vec<f64>> = (0..20).map(|i| vec![1.0, i as f64, i as f64]).collect();
-        let b: Vec<f64> = (0..20).map(|i| 5.0 + 3.0 * i as f64).collect();
+        let rows: Vec<Vec<f64>> = (0..20)
+            .map(|i| vec![1.0, f64::from(i), f64::from(i)])
+            .collect();
+        let b: Vec<f64> = (0..20).map(|i| 5.0 + 3.0 * f64::from(i)).collect();
         let x = nnls(&rows, &b, 3);
         assert!(
             (x[0] - 5.0).abs() < 1e-6 && (x[1] + x[2] - 3.0).abs() < 1e-6,

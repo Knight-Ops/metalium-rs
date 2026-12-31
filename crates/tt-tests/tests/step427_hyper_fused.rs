@@ -623,7 +623,7 @@ fn hyper_write_and_read_on_tt_eager_and_traced() {
                 Tensor::<B, 3>::from_data(TensorData::new(wv, [1, T, S]), &dev),
             )
         };
-        let (x1, y1, w1) = mk(x1_d.clone(), y1_d.clone(), w1_d.clone());
+        let (x1, y1, w1) = mk(x1_d, y1_d, w1_d);
         let (x2, y2, w2) = mk(x2_d.clone(), y2_d.clone(), w2_d.clone());
 
         // Compare `write_and_read` eager against separate `write` + `read`.

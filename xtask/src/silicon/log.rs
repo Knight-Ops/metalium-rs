@@ -28,8 +28,7 @@ impl Log {
 
 pub(crate) fn boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".into())
+        .map_or_else(|_| "unknown".into(), |s| s.trim().to_string())
 }
 
 /// A run ID no other run has: the clock, bumped past any `<stamp>.log` that already exists. The

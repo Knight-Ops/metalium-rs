@@ -207,7 +207,7 @@ fn view_pieces_are_read_where_they_lie() {
         // A transposed rank-2 view, along both dimensions.
         let fb = Tensor::<Flex, 2>::from_data(TensorData::new(b.clone(), [7, 5]), &FlexDevice);
         let tb = on_card(Tensor::<TtBackend, 2>::from_data(
-            TensorData::new(b.clone(), [7, 5]),
+            TensorData::new(b, [7, 5]),
             &d,
         ));
         for dim in 0..2 {
@@ -243,14 +243,12 @@ fn int_bool_and_repeat_dim_are_burn_flex_exactly() {
             TensorData::new(ints.clone(), [2, 3, 33]),
             &FlexDevice,
         );
-        let ti =
-            Tensor::<TtBackend, 3, Int>::from_data(TensorData::new(ints.clone(), [2, 3, 33]), &d);
+        let ti = Tensor::<TtBackend, 3, Int>::from_data(TensorData::new(ints, [2, 3, 33]), &d);
         let fbool = Tensor::<Flex, 3, Bool>::from_data(
             TensorData::new(bools.clone(), [2, 3, 33]),
             &FlexDevice,
         );
-        let tbool =
-            Tensor::<TtBackend, 3, Bool>::from_data(TensorData::new(bools.clone(), [2, 3, 33]), &d);
+        let tbool = Tensor::<TtBackend, 3, Bool>::from_data(TensorData::new(bools, [2, 3, 33]), &d);
         let ff = Tensor::<Flex, 3>::from_data(
             TensorData::new(raw_bits(31, 2 * 3 * 33), [2, 3, 33]),
             &FlexDevice,
@@ -355,7 +353,7 @@ fn half_precision_cats_keep_every_bit() {
                 let got = Tensor::<TtBackend, 3>::cat(
                     vec![
                         Tensor::from_data(data(a.clone(), [2, 3, 40]), (&d, dtype)),
-                        Tensor::from_data(data(b.clone(), shape_b), (&d, dtype)),
+                        Tensor::from_data(data(b, shape_b), (&d, dtype)),
                     ],
                     dim,
                 )
@@ -455,19 +453,13 @@ fn a_trace_of_cats_replays_changed_inputs() {
         };
         let forward = |x: Tensor<TtBackend, 3>| {
             let rows = Tensor::cat(vec![x.clone(), x.clone().mul_scalar(2.0)], 1);
-            let halves = Tensor::cat(
-                vec![x.clone().narrow(2, 32, 32), x.clone().narrow(2, 0, 32)],
-                2,
-            );
+            let halves = Tensor::cat(vec![x.clone().narrow(2, 32, 32), x.narrow(2, 0, 32)], 2);
             Tensor::cat(vec![rows, halves], 1)
         };
         let host = |v: &[f32]| -> Vec<u32> {
             let fx = Tensor::<Flex, 3>::from_data(TensorData::new(v.to_vec(), shape), &FlexDevice);
             let rows = Tensor::cat(vec![fx.clone(), fx.clone().mul_scalar(2.0)], 1);
-            let halves = Tensor::cat(
-                vec![fx.clone().narrow(2, 32, 32), fx.clone().narrow(2, 0, 32)],
-                2,
-            );
+            let halves = Tensor::cat(vec![fx.clone().narrow(2, 32, 32), fx.narrow(2, 0, 32)], 2);
             bits(
                 &Tensor::cat(vec![rows, halves], 1)
                     .into_data()

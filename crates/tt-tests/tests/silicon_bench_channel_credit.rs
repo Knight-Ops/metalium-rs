@@ -145,7 +145,7 @@ fn timed(
     let began = Instant::now();
     for at in [PRODUCER, CONSUMER] {
         let t = tile(d, at.0, at.1);
-        d.write32(w, t, start_word() as u64, 1).unwrap();
+        d.write32(w, t, u64::from(start_word()), 1).unwrap();
     }
     for (m, n) in movers.into_iter().zip(last) {
         m.wait_for(d, w, n).unwrap();
@@ -185,7 +185,7 @@ fn barriers(d: &mut Dev<'_>, w: &Window, p: &mut Pair, release: bool) -> Duratio
     let leader = tile(d, PRODUCER.0, PRODUCER.1);
     d.write32(w, leader, dm::BARRIER_COUNTER, 0).unwrap();
     let rect = tt_isa::noc::multicast::corners_hi(CONSUMER, CONSUMER, Niu::Noc0);
-    d.write32(w, leader, dm::BARRIER_RECTS, release as u32)
+    d.write32(w, leader, dm::BARRIER_RECTS, u32::from(release))
         .unwrap();
     d.write32(w, leader, dm::BARRIER_RECTS + 4, rect).unwrap();
     d.write32(w, leader, dm::BARRIER_RECTS + 8, 1).unwrap();
@@ -198,11 +198,11 @@ fn barriers(d: &mut Dev<'_>, w: &Window, p: &mut Pair, release: bool) -> Duratio
             [
                 op::BARRIER,
                 2 * i,
-                PRODUCER.0 as u32,
-                PRODUCER.1 as u32,
+                u32::from(PRODUCER.0),
+                u32::from(PRODUCER.1),
                 0,
                 0,
-                release as u32,
+                u32::from(release),
                 0,
             ]
         })
@@ -211,7 +211,7 @@ fn barriers(d: &mut Dev<'_>, w: &Window, p: &mut Pair, release: bool) -> Duratio
 }
 
 fn us_per(t: Duration, n: u32) -> f64 {
-    t.as_secs_f64() * 1e6 / n as f64
+    t.as_secs_f64() * 1e6 / f64::from(n)
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn credit_handoff_against_the_barrier() {
         let mut p = pair(d, &w);
         let t = tile(d, PRODUCER.0, PRODUCER.1);
         let source = pattern(8 * 4096, 0x8);
-        d.l1_write(&w, t, SRC as u64, &source).unwrap();
+        d.l1_write(&w, t, u64::from(SRC), &source).unwrap();
         let mut pingpong = Vec::new();
         let mut stream = Vec::new();
         let mut polled = Vec::new();
@@ -245,7 +245,7 @@ fn credit_handoff_against_the_barrier() {
         // The stream's last eight pages, copied out, are the source's.
         let mut back = vec![0u8; 8 * 4096];
         let c = tile(d, CONSUMER.0, CONSUMER.1);
-        d.l1_read(&w, c, OUT as u64, &mut back).unwrap();
+        d.l1_read(&w, c, u64::from(OUT), &mut back).unwrap();
         assert!(back == source, "the stream's pages differ from the source");
         let timed = "host, release to both done";
         report("credit_handoff_64B", "us", timed, Stats::of(pingpong));

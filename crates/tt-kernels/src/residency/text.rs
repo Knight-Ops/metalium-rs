@@ -44,7 +44,7 @@ impl Graph {
         let tiles = |m: &BTreeMap<usize, BTreeSet<u32>>| -> String {
             m.iter()
                 .map(|(u, t)| {
-                    let list: Vec<String> = t.iter().map(|x| x.to_string()).collect();
+                    let list: Vec<String> = t.iter().map(ToString::to_string).collect();
                     format!("{u}:{}", list.join(","))
                 })
                 .collect::<Vec<_>>()
@@ -57,7 +57,7 @@ impl Graph {
             rows_text(rows)
         )?;
         for o in &self.ops {
-            let ts: Vec<String> = o.tensors.iter().map(|t| t.to_string()).collect();
+            let ts: Vec<String> = o.tensors.iter().map(ToString::to_string).collect();
             writeln!(
                 w,
                 "op\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",

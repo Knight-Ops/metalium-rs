@@ -185,7 +185,7 @@ fn a_capture_crowding_unit_0_is_refused_typed_and_fits_spread_bit_for_bit() {
         s.set_program_segments(false);
         match captured(s, &w, &x, &z, false, &inputs) {
             Err(TensorError::Trace(TraceError::ProgramsCrowded(why))) => {
-                println!("dealt from unit 0 in {limit} bytes: refused, {why}")
+                println!("dealt from unit 0 in {limit} bytes: refused, {why}");
             }
             other => panic!("dealt from unit 0 in {limit} bytes, expected crowded: {other:?}"),
         }

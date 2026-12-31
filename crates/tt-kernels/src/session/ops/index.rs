@@ -170,10 +170,7 @@ impl<T: Transport> Session<T> {
         let desc = crate::graph::OpDesc::new("select_dense", [slots, indices], [&out]);
         let jobs = crate::index::select_dense_jobs(slots, table.rows, indices, &out, units);
         self.submit_jobs_on(jobs?, desc, units, RESET_BUDGET)?;
-        out.set_pad(match table.pad {
-            tensor::Pad::Zero => tensor::Pad::Zero,
-            _ => tensor::Pad::Undefined,
-        });
+        out.set_pad(table.pad);
         Ok(out)
     }
 
@@ -213,10 +210,7 @@ impl<T: Transport> Session<T> {
         );
         let jobs = tensor::combine_dense_jobs(slots, table.rows, picks, zero.as_ref(), &out, units);
         self.submit_jobs_on(jobs?, desc, units, RESET_BUDGET)?;
-        out.set_pad(match table.pad {
-            tensor::Pad::Zero => tensor::Pad::Zero,
-            _ => tensor::Pad::Undefined,
-        });
+        out.set_pad(table.pad);
         Ok(out)
     }
 

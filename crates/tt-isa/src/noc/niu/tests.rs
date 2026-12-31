@@ -180,7 +180,7 @@ fn a_dram_write_needs_c16_a_port_and_one_request() {
         );
     }
     assert_eq!(
-        wr(MAX_REQUEST_BYTES as u64 + 16, 0, 0x2_0000).registers((3, 4), T, Niu::Noc0),
+        wr(u64::from(MAX_REQUEST_BYTES) + 16, 0, 0x2_0000).registers((3, 4), T, Niu::Noc0),
         Err(RequestError::Length)
     );
     assert_eq!(
@@ -194,7 +194,7 @@ fn a_dram_write_needs_c16_a_port_and_one_request() {
 #[test]
 fn a_long_dram_move_is_its_requests() {
     let ch = crate::dram::Dram::FULL.channel(6).unwrap();
-    let len = 2 * MAX_REQUEST_BYTES as u64 + 96;
+    let len = 2 * u64::from(MAX_REQUEST_BYTES) + 96;
     for write in [false, true] {
         let range = ch.range(0x20_0040, len).unwrap();
         let port = ch.port_for(Niu::Noc0, 0);
@@ -205,8 +205,8 @@ fn a_long_dram_move_is_its_requests() {
         };
         assert!(mv.requests().nth(3).is_none());
         for (k, regs) in got.iter().enumerate() {
-            let done = k as u64 * MAX_REQUEST_BYTES as u64;
-            let n = (len - done).min(MAX_REQUEST_BYTES as u64);
+            let done = k as u64 * u64::from(MAX_REQUEST_BYTES);
+            let n = (len - done).min(u64::from(MAX_REQUEST_BYTES));
             let part = ch.range(range.offset() + done, n).unwrap();
             let l1 = 0x4_0040 + done as u32;
             let cmd = if write {

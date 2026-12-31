@@ -74,7 +74,10 @@ where
         let i1: Vec<&DramTensor> = into1.iter().collect();
         if PARK_AT.load(Relaxed) == self.exchanges + 1 {
             self.mesh.park_receiver(1)?;
-            *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            *PARKED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
         }
         // The exchange op labelled by what made the result, on both cards: the profile mode
         // times it apart from the op that read the result, and the meter names it.

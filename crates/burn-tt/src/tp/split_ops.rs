@@ -538,7 +538,7 @@ where
         let rows = whole[0].rows;
         if whole[0].elem != Elem::F32
             || !(1..=32).contains(&rows)
-            || p.cols.iter().any(|c| c.is_empty())
+            || p.cols.iter().any(std::vec::Vec::is_empty)
         {
             return Ok(None);
         }

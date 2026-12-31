@@ -194,8 +194,8 @@ impl Entry {
             // Into an Ethernet tile's ring TX slots only
             // (`crate::eth::tensix_may_write`); only NC on NoC #1 sends it.
             if from % 16 != to % 16
-                || !crate::l1::LISTED.contains(from as u64, len as u64)
-                || !crate::eth::tensix_may_write(to as u64, len as u64)
+                || !crate::l1::LISTED.contains(u64::from(from), u64::from(len))
+                || !crate::eth::tensix_may_write(u64::from(to), u64::from(len))
             {
                 return Err(MoverError::ALIGNMENT);
             }
@@ -211,8 +211,8 @@ impl Entry {
             return Err(MoverError::RANGE);
         }
         if from % 16 != to % 16
-            || !crate::l1::LISTED.contains(from as u64, len as u64)
-            || !crate::l1::LISTED.contains(to as u64, len as u64)
+            || !crate::l1::LISTED.contains(u64::from(from), u64::from(len))
+            || !crate::l1::LISTED.contains(u64::from(to), u64::from(len))
         {
             return Err(MoverError::ALIGNMENT);
         }
@@ -297,8 +297,8 @@ impl Entry {
             return Err(MoverError::OP);
         }
         if slot % 16 != 0
-            || (slot as u64) < crate::l1::LISTED.base
-            || slot as u64 + TILE_SLOT > crate::l1::LISTED.end
+            || u64::from(slot) < crate::l1::LISTED.base
+            || u64::from(slot) + TILE_SLOT > crate::l1::LISTED.end
         {
             return Err(MoverError::ALIGNMENT);
         }
@@ -317,21 +317,24 @@ impl Entry {
         if L1Copy::count(&w) == 0 || L1Copy::count(&w) > 1024 {
             return Err(MoverError::LENGTH);
         }
-        let (src_rep, dst_rep) = (L1Copy::steps(&w).src as u32, L1Copy::steps(&w).dst as u32);
+        let (src_rep, dst_rep) = (
+            u32::from(L1Copy::steps(&w).src),
+            u32::from(L1Copy::steps(&w).dst),
+        );
         let width = if w[0] == op::COPY_HALFWORDS { 2 } else { 4 };
         for (at, stride, step) in [
             (L1Copy::src(&w), L1Copy::src_stride(&w), src_rep),
             (L1Copy::dst(&w), L1Copy::dst_stride(&w), dst_rep),
         ] {
-            let end = (at as u64)
-                .checked_add(((reps - 1) as u64) * (step as u64))
-                .and_then(|v| v.checked_add(((L1Copy::count(&w) - 1) as u64) * (stride as u64)))
-                .and_then(|v| v.checked_add(width as u64));
+            let end = u64::from(at)
+                .checked_add(u64::from(reps - 1) * u64::from(step))
+                .and_then(|v| v.checked_add(u64::from(L1Copy::count(&w) - 1) * u64::from(stride)))
+                .and_then(|v| v.checked_add(u64::from(width)));
             let Some(end) = end else {
                 return Err(MoverError::ALIGNMENT);
             };
             if (at | stride | step) % width != 0
-                || (at as u64) < crate::l1::LISTED.base
+                || u64::from(at) < crate::l1::LISTED.base
                 || end > crate::l1::LISTED.end
             {
                 return Err(MoverError::ALIGNMENT);
@@ -386,10 +389,12 @@ impl Entry {
         // Or one op-level credit word's 16 bytes to another's ([`CREDITS`]): a sender's count
         // set in its readers' ready words (`tt_kernels::tile_op::multicast`).
         let credit = |a: u32| {
-            a as u64 >= CREDITS && a as u64 + 16 <= CREDITS_END && (a as u64 - CREDITS) % 16 == 0
+            u64::from(a) >= CREDITS
+                && u64::from(a) + 16 <= CREDITS_END
+                && (u64::from(a) - CREDITS) % 16 == 0
         };
-        let listed = crate::l1::LISTED.contains(from as u64, len as u64)
-            && crate::l1::LISTED.contains(to as u64, len as u64);
+        let listed = crate::l1::LISTED.contains(u64::from(from), u64::from(len))
+            && crate::l1::LISTED.contains(u64::from(to), u64::from(len));
         if from % 16 != to % 16 || !(listed || (len == 16 && credit(from) && credit(to))) {
             return Err(MoverError::ALIGNMENT);
         }
@@ -418,7 +423,7 @@ impl Entry {
         if x <= 0x3f && y <= 0x3f && crate::noc::grid::is_ethernet_translated(x as u8, y as u8) {
             // An Ethernet tile's ring doorbell, its one creditable word
             // (`crate::eth::tensix_may_credit`); only NC on NoC #1 sends it.
-            if !crate::eth::tensix_may_credit(addr as u64) {
+            if !crate::eth::tensix_may_credit(u64::from(addr)) {
                 return Err(MoverError::ALIGNMENT);
             }
             return Ok(Entry::Credit {
@@ -485,12 +490,12 @@ impl Entry {
         };
         for (at, len) in [
             (Pick::indices(&w), TILE_SLOT),
-            (Pick::source(&w), slot * tiles as u64),
+            (Pick::source(&w), slot * u64::from(tiles)),
             (Pick::output(&w), slot),
         ] {
             if at % 64 != 0
-                || (at as u64) < crate::l1::LISTED.base
-                || at as u64 + len > crate::l1::LISTED.end
+                || u64::from(at) < crate::l1::LISTED.base
+                || u64::from(at) + len > crate::l1::LISTED.end
             {
                 return Err(MoverError::ALIGNMENT);
             }
@@ -512,7 +517,7 @@ impl Entry {
     #[inline(always)]
     fn decode_released(w: [u32; 8]) -> Result<Self, MoverError> {
         let Released { target, which } = Released::of(&w).ok_or(MoverError::OP)?;
-        if target > u16::MAX as u32 || w[3..].iter().any(|&word| word != 0) {
+        if target > u32::from(u16::MAX) || w[3..].iter().any(|&word| word != 0) {
             return Err(MoverError::OP);
         }
         Ok(Entry::Released {
@@ -546,8 +551,8 @@ impl Entry {
             return Err(MoverError::OP);
         }
         for stream in PairCall::sections(&w) {
-            let stream_end = stream[1] as u64 + stream[2] as u64 * ENTRY_BYTES;
-            if stream[0] >= crate::dram::CHANNELS as u32
+            let stream_end = u64::from(stream[1]) + u64::from(stream[2]) * ENTRY_BYTES;
+            if stream[0] >= u32::from(crate::dram::CHANNELS)
                 || usable & (1 << stream[0]) == 0
                 || stream[1] % ENTRY_BYTES as u32 != 0
                 || stream[2] == 0
@@ -575,7 +580,7 @@ impl Entry {
     /// L1 slot inside L1.
     #[inline(always)]
     fn decode_transforming_read(usable: u32, w: [u32; 8]) -> Result<Self, MoverError> {
-        if Move::len(&w) as u64 != TILE_SLOT || Move::l1(&w) % 16 != 0 {
+        if u64::from(Move::len(&w)) != TILE_SLOT || Move::l1(&w) % 16 != 0 {
             return Err(MoverError::LENGTH);
         }
         // The NoC half lands in the scratch slot, 64-aligned; check it so.
@@ -589,7 +594,7 @@ impl Entry {
             Move::len(&w),
         )
         .map_err(MoverError::from_word)?;
-        if Move::l1(&w) as u64 + TILE_SLOT > crate::tensix::L1_SIZE {
+        if u64::from(Move::l1(&w)) + TILE_SLOT > crate::tensix::L1_SIZE {
             return Err(MoverError::ALIGNMENT);
         }
         Ok(Entry::Move {
@@ -639,10 +644,10 @@ impl Entry {
             // header leads the program), which the runner reads; the
             // bounds are the words'.
             let words = len & crate::dataflow::LENGTH_MASK;
-            let bytes = words as u64 * 4;
+            let bytes = u64::from(words) * 4;
             if at % 16 != 0
                 || words > crate::mailbox::PROGRAM_MAX
-                || !cache.contains(at as u64, bytes)
+                || !cache.contains(u64::from(at), bytes)
             {
                 return Err(MoverError::PROGRAM);
             }
@@ -696,7 +701,7 @@ impl Entry {
         {
             return Err(MoverError::OP);
         }
-        if Call::channel(&w) >= crate::dram::CHANNELS as u32
+        if Call::channel(&w) >= u32::from(crate::dram::CHANNELS)
             || usable & (1 << Call::channel(&w)) == 0
         {
             return Err(MoverError::RANGE);
@@ -731,7 +736,7 @@ impl Entry {
         if w[3..].iter().any(|&v| v != 0) {
             return Err(MoverError::OP);
         }
-        if at % 4 != 0 || !crate::l1::LISTED.contains(at as u64, 4) {
+        if at % 4 != 0 || !crate::l1::LISTED.contains(u64::from(at), 4) {
             return Err(MoverError::ALIGNMENT);
         }
         Ok(Entry::SkipIf { at, bound })
@@ -750,16 +755,16 @@ impl Entry {
         else {
             return Err(MoverError::OP);
         };
-        let host = (host_hi as u64) << 32 | host_lo as u64;
+        let host = u64::from(host_hi) << 32 | u64::from(host_lo);
         if w[3] != 0 || w[6] != 0 || w[7] != 0 || !host_window(host) {
             return Err(MoverError::OP);
         }
         if len == 0 {
             return Err(MoverError::LENGTH);
         }
-        let in_l1 = (l1 as u64 + len as u64) <= crate::tensix::L1_SIZE;
-        let one_word = (host_lo as u64) + len as u64 <= 1 << 32;
-        if host % crate::dram::ALIGN != l1 as u64 % crate::dram::ALIGN || !in_l1 || !one_word {
+        let in_l1 = (u64::from(l1) + u64::from(len)) <= crate::tensix::L1_SIZE;
+        let one_word = u64::from(host_lo) + u64::from(len) <= 1 << 32;
+        if host % crate::dram::ALIGN != u64::from(l1) % crate::dram::ALIGN || !in_l1 || !one_word {
             return Err(MoverError::ALIGNMENT);
         }
         Ok(Entry::Host {
@@ -790,16 +795,16 @@ impl Entry {
         let l1 = crate::tensix::L1_SIZE;
         // What it touches of the block: its valid rows' valid columns.
         let (rows, cols) = (
-            fill::extent(valid & 0xff) as u64,
-            fill::extent(valid >> 8) as u64,
+            u64::from(fill::extent(valid & 0xff)),
+            u64::from(fill::extent(valid >> 8)),
         );
-        let block_end = block as u64 + (rows - 1) * stride as u64 + 4 * cols;
+        let block_end = u64::from(block) + (rows - 1) * u64::from(stride) + 4 * cols;
         if block % 4 != 0
             || stride % 4 != 0
-            || (stride as u64) < 4 * cols
+            || u64::from(stride) < 4 * cols
             || slot % 16 != 0
             || block_end > l1
-            || slot as u64 + 4096 > l1
+            || u64::from(slot) + 4096 > l1
         {
             return Err(MoverError::ALIGNMENT);
         }
@@ -815,7 +820,7 @@ impl Entry {
     /// [`op::FILL`] or [`op::FILL_HALFWORDS`].
     #[inline(always)]
     fn decode_fill(w: [u32; 8]) -> Result<Self, MoverError> {
-        if w[0] == op::FILL_HALFWORDS && Fill::value(&w) > u16::MAX as u32 {
+        if w[0] == op::FILL_HALFWORDS && Fill::value(&w) > u32::from(u16::MAX) {
             return Err(MoverError::OP);
         }
         let bytes = if w[0] == op::FILL_HALFWORDS {
@@ -823,7 +828,7 @@ impl Entry {
         } else {
             TILE_SLOT
         };
-        let slot = |at: u32| at % 16 == 0 && at as u64 + bytes <= crate::tensix::L1_SIZE;
+        let slot = |at: u32| at % 16 == 0 && u64::from(at) + bytes <= crate::tensix::L1_SIZE;
         if !slot(Fill::dst(&w)) {
             return Err(MoverError::ALIGNMENT);
         }

@@ -175,7 +175,7 @@ fn side_by_side(set: &[Hidden]) -> Result<(Vec<f32>, [usize; 3]), String> {
 fn floats(o: OutputPayload) -> Result<Vec<f32>, String> {
     match o {
         OutputPayload::F32(v) => Ok(v),
-        other => Err(format!("an output as {other:?}")),
+        other @ OutputPayload::Bits(_) => Err(format!("an output as {other:?}")),
     }
 }
 

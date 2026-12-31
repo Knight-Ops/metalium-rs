@@ -31,7 +31,7 @@ fn captured(d: &burn_tt::TtDevice) -> Vec<(String, String, u32)> {
     type B = burn_tt::TtBackend;
     let float = |x: Tensor<B, 2>| match x.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("a float tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
     };
     let state = float(Tensor::<B, 2>::zeros([1, 32], d));
     let mut set = burn_tt::SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
@@ -91,8 +91,10 @@ fn a_capture_charges_each_op_to_the_section_it_was_queued_in() {
         let section_of = |label: &str| {
             ops.iter()
                 .find(|(l, ..)| l.split(" + ").any(|p| p == label))
-                .map(|(_, s, c)| (s.as_str(), *c))
-                .unwrap_or_else(|| panic!("an op labelled {label}: {ops:?}"))
+                .map_or_else(
+                    || panic!("an op labelled {label}: {ops:?}"),
+                    |(_, s, c)| (s.as_str(), *c),
+                )
         };
         // Each op's own section, or the first of a merged run's, with the crossing counted.
         let (s, c) = section_of("float_mul_scalar");

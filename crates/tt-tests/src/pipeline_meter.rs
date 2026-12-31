@@ -107,7 +107,7 @@ pub fn pipeline<T: Transport>(
                 for t in 0..3 {
                     let cw = r
                         .cycles_a_word(t)
-                        .map_or("-".to_string(), |c| format!("{c:.2}"));
+                        .map_or_else(|| "-".to_string(), |c| format!("{c:.2}"));
                     roles += &format!(
                         " T{t} {cw} c/w ({:.0} words), push {:.0} us, drain {:.0}, wait {:.0}, \
                          retire {:.0};",
@@ -182,9 +182,10 @@ pub fn pipeline<T: Transport>(
                             unit: b.unit,
                             at: tile.map_or((0, 0), |t| (t.x(), t.y())),
                             stats: b.stats(),
-                            channels: info
-                                .unit_bytes(b.unit)
-                                .map_or([0; CHANNELS], |b| b.span_channels()),
+                            channels: info.unit_bytes(b.unit).map_or(
+                                [0; CHANNELS],
+                                tt_kernels::profile_mode::OpBytes::span_channels,
+                            ),
                         }
                     })
                     .collect();

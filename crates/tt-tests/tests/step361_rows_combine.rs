@@ -330,7 +330,7 @@ fn the_dense_combine_is_today_s() {
         assert_eq!(s.rows_write(), RowsWrite::FaceRows, "ttsim's own writer");
         #[cfg(feature = "silicon")]
         assert_eq!(s.rows_write(), RowsWrite::Untilize, "the card's own writer");
-        is_today_s(s, 1, None)
+        is_today_s(s, 1, None);
     });
 }
 

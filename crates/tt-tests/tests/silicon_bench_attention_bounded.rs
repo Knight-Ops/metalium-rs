@@ -43,7 +43,7 @@ const BUDGET: u64 = 20_000_000_000;
 const STARTS: &str = "tiles,0";
 
 fn list(name: &str, default: &str) -> Vec<String> {
-    let v = std::env::var(name).unwrap_or(default.into());
+    let v = std::env::var(name).unwrap_or_else(|_| default.into());
     v.split(',').map(|x| x.trim().to_string()).collect()
 }
 

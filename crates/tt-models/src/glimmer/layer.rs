@@ -155,7 +155,7 @@ pub(super) fn parted_attention<B: Backend>(
             s.spawn(move || grouped_attention(q, k, v, mask, scale))
         };
         let running: Vec<_> = (0..t).step_by(rows).map(part).collect();
-        let done = running.into_iter().map(|r| r.join());
+        let done = running.into_iter().map(std::thread::ScopedJoinHandle::join);
         // A part's panic goes on as its caller's, in its own words.
         done.map(|part| part.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
             .collect::<Vec<_>>()

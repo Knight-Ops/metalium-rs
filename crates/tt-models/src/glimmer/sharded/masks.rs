@@ -63,7 +63,7 @@ impl<B: Backend> ShardedCache<B> {
     fn held(&self, last: Tensor<B, 2, Int>, rows: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
         let held = last.clone() - (last - rows).remainder_scalar(self.ring as i64);
         let unwritten = held.clone().lower_elem(0);
-        held.mask_fill(unwritten, i32::MAX as i64)
+        held.mask_fill(unwritten, i64::from(i32::MAX))
     }
 
     /// `(last - row) mod ring` for the ring's rows `rows` (`[ring, m]`) and positions `last`

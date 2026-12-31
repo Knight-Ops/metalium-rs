@@ -131,7 +131,7 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
             }
             _ => {}
         }
-        let value = rest.next().ok_or(format!("{flag} takes a value"))?;
+        let value = rest.next().ok_or_else(|| format!("{flag} takes a value"))?;
         let bad = |e: String| format!("{flag} {value}: {e}");
         let number = || value.parse::<f64>().map_err(|e| bad(e.to_string()));
         let share = || match number()? {
@@ -145,7 +145,8 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
             "--out" => a.out = Some(PathBuf::from(value)),
             "--checkpoint" => a.checkpoint = Some(PathBuf::from(value)),
             "--model" => {
-                a.model = Model::named(&value).ok_or(format!("no model {value}\n\n{USAGE}"))?
+                a.model =
+                    Model::named(&value).ok_or_else(|| format!("no model {value}\n\n{USAGE}"))?;
             }
             "--layers" => a.layers = Some(count()?),
             "--only" => a.only = Some(value),
@@ -157,10 +158,10 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
             "--fold" => a.fold = Some(count()?),
             "--card" => a.card = Some(value.parse::<u16>().map_err(|e| bad(e.to_string()))?),
             "--tune" => a.tune = count()?,
-            "--all" => a.all = Some(named(&value).ok_or(bad("no such format".into()))?),
+            "--all" => a.all = Some(named(&value).ok_or_else(|| bad("no such format".into()))?),
             "--formats" => {
                 let formats: Option<Vec<_>> = value.split(',').map(named).collect();
-                a.formats = formats.ok_or(bad("no such format".into()))?;
+                a.formats = formats.ok_or_else(|| bad("no such format".into()))?;
             }
             "--minutes" => a.minutes = Some(number()?),
             "--min-pcc" => goal(&mut a).pcc = share()?,
@@ -179,7 +180,7 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
     if a.prompts && held_out.is_some() {
         return Err("--prompts scores the prompt set, --held-out other texts: one of them".into());
     }
-    a.held_out = held_out.unwrap_or(a.model.held_out());
+    a.held_out = held_out.unwrap_or_else(|| a.model.held_out());
     Ok(a)
 }
 

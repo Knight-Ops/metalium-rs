@@ -658,10 +658,10 @@ fn a_bf16_b_reads_its_own_slots_whole() {
             } else {
                 b.first + kk * b.ct + j0 + j
             };
-            let (slot, c) = (tile / b.n as u32, (tile % b.n as u32) as usize);
+            let (slot, c) = (tile / u32::from(b.n), (tile % u32::from(b.n)) as usize);
             let want = [
                 op::READ,
-                b.channels[c] as u32,
+                u32::from(b.channels[c]),
                 was[2],
                 b.base[c] + slot * BF16_TILE_SLOT as u32,
                 0x6_0000 + (kk * cols + j) * BF16_TILE_SLOT as u32,

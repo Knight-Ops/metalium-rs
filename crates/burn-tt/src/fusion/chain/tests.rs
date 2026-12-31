@@ -84,7 +84,7 @@ fn burns_sigmoid_matches_with_its_scalars() {
     let f = run(&sigmoid(RW, F32, false));
     assert!(f.properties().ready);
     assert_eq!(f.len(), 8);
-    let m = f.best.clone().unwrap();
+    let m = f.best.unwrap();
     assert_eq!(m.kind, ChainKind::Sigmoid);
     assert_eq!(m.inputs[0].id, TensorId::new(1));
     assert_eq!(m.out.id, TensorId::new(18));
@@ -149,7 +149,7 @@ fn a_sum_of_two_products_is_mul_add() {
         ]
     };
     let f = fuse(&rope(RW, false));
-    let m = f.best.clone().unwrap();
+    let m = f.best.unwrap();
     assert_eq!((m.kind, m.num_ops), (ChainKind::MulAdd, 3));
     assert_eq!(
         m.inputs.iter().map(|t| t.id.value()).collect::<Vec<_>>(),
@@ -174,8 +174,8 @@ fn an_intermediate_read_after_the_chain_is_not_fused() {
     let mut ops = sigmoid(RW, F32, true);
     ops.insert(4, OperationIr::Drop(t(12, RW, F32)));
     let f = run(&ops);
-    let m = f.best.clone().unwrap();
-    assert_eq!((m.num_ops, m.drops.clone()), (9, vec![4]));
+    let m = f.best.unwrap();
+    assert_eq!((m.num_ops, m.drops), (9, vec![4]));
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn an_l2_clip_is_one_match() {
         f
     };
     let f = fuse(&l2_clip(RW));
-    let m = f.best.clone().unwrap();
+    let m = f.best.unwrap();
     assert_eq!((m.kind, m.num_ops), (ChainKind::L2Clip, 9));
     assert_eq!(
         m.inputs.iter().map(|t| t.id.value()).collect::<Vec<_>>(),

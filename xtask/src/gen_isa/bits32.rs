@@ -37,6 +37,7 @@
 //! upstream cannot be discarded along with the cosmetics.
 
 use super::model::{Diagram, DrawnField, Label};
+use super::syntax::{is_identifier, parse_u32};
 
 const TABLE_OPEN: &str = "DIAGRAMS = {";
 
@@ -320,20 +321,4 @@ fn parse_label(text: &str, line: usize) -> Result<Label, String> {
          number, nor `0xNN + Name`, and SPECIAL_LABELS has no entry for it, so what \
          it encodes has to be decided rather than guessed."
     ))
-}
-
-fn is_identifier(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn parse_u32(s: &str) -> Option<u32> {
-    let s = s.trim();
-    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        Some(hex) if !hex.is_empty() => u32::from_str_radix(hex, 16).ok(),
-        Some(_) => None,
-        None if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() => s.parse().ok(),
-        None => None,
-    }
 }

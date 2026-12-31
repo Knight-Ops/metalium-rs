@@ -403,7 +403,7 @@ fn exp_code(scope: Scope) -> Code {
         Some(bits(EXP_COEFFS[2])),
         |p| {
             use LReg as R;
-            exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true)
+            exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true);
         },
     )
 }
@@ -856,10 +856,10 @@ mod tests {
     /// 0.399`), so the grid's maximum plus `0.4e-6` bounds the supremum.
     #[test]
     fn gelu_fit_error_is_the_supremum() {
-        let (c1, c3) = (GELU_C1 as f32 as f64, GELU_C3 as f32 as f64);
+        let (c1, c3) = (f64::from(GELU_C1 as f32), f64::from(GELU_C3 as f32));
         let mut worst = 0.0f64;
         for i in 0..=8_000_000u32 {
-            let x = i as f64 * 1e-6;
+            let x = f64::from(i) * 1e-6;
             let fit = 1.0 / (1.0 + (-(c1 * x + c3 * x * x * x)).exp());
             let phi = 0.5 * libm::erfc(-x / std::f64::consts::SQRT_2);
             worst = worst.max((fit - phi).abs());
@@ -870,7 +870,7 @@ mod tests {
     }
 
     fn rel(got: f32, want: f64) -> f64 {
-        (got as f64 - want).abs() / want.abs()
+        (f64::from(got) - want).abs() / want.abs()
     }
 
     /// Hold `kind` to `want` within `bound` (relative) on every input where `want`
@@ -879,8 +879,8 @@ mod tests {
         let got = run(kind, xs);
         let mut worst = (0.0f64, 0.0f32);
         for (&x, &g) in xs.iter().zip(&got) {
-            let w = want(x as f64);
-            if !(w.is_finite() && w.abs() >= f32::MIN_POSITIVE as f64) {
+            let w = want(f64::from(x));
+            if !(w.is_finite() && w.abs() >= f64::from(f32::MIN_POSITIVE)) {
                 continue;
             }
             let e = rel(g, w);
@@ -1046,10 +1046,10 @@ mod tests {
         let got = run(kind::GELU, &xs);
         let mut worst = 0.0f64;
         for (&x, &g) in xs.iter().zip(&got) {
-            let x = x as f64;
+            let x = f64::from(x);
             let want = 0.5 * x * libm::erfc(-x / std::f64::consts::SQRT_2);
             let bound = gelu_approx_bound(x, want);
-            let e = (g as f64 - want).abs();
+            let e = (f64::from(g) - want).abs();
             assert!(
                 e <= bound,
                 "gelu({x:e}) = {g:e} vs {want:e}: {e:e} > {bound:e}"
@@ -1161,7 +1161,7 @@ mod tests {
                 xs.iter()
                     .zip(got)
                     .map(|(&x, &g)| {
-                        let w = want(x as f64);
+                        let w = want(f64::from(x));
                         if w == 0.0 {
                             0.0
                         } else {

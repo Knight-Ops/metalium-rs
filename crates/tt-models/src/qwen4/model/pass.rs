@@ -127,7 +127,10 @@ impl<B: Backend> Qwen4<B> {
         let gathers = keys_only || self.gathers(&at, len, cache, &dev);
         let (at_all, recurrent) = cache.hybrid.fixed_at(&cfg.mixer, &at, t, len, !gathers);
         let mut ngram = Ngram::of(&at, cache);
-        let kv = cache.hybrid.kv().map_or_else(Vec::new, |kv| kv.state());
+        let kv = cache
+            .hybrid
+            .kv()
+            .map_or_else(Vec::new, crate::kv_cache::FixedCache::state);
         let index = self.index(&at, t, len, cache, &at_all, [gathers, keys_only]);
         drop(positions);
         let pass = Pass {

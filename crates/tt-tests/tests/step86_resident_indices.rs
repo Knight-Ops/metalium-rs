@@ -48,7 +48,7 @@ fn arbitrary_axis_gather_preserves_raw_payloads_and_resident_indices() {
                 data.to_vec::<u16>()
                     .unwrap()
                     .into_iter()
-                    .map(|b| (b as u32) << 16)
+                    .map(|b| u32::from(b) << 16)
                     .collect()
             } else {
                 data.to_vec::<f32>()

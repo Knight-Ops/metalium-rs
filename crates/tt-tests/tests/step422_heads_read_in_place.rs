@@ -87,7 +87,8 @@ fn bits<const D: usize>(t: Tensor<TtBackend, D>) -> Vec<u32> {
 fn copied_norm(x: Tensor<TtBackend, 4>, gamma_full: &Tensor<TtBackend, 1>) -> Vec<u32> {
     let [n, t, heads, w] = x.dims();
     let copy = x.reshape([n, t, heads * w]);
-    let y = burn_tt::rms_norm_grouped(&copy, gamma_full, w, EPS as f64).expect("the copy's norm");
+    let y =
+        burn_tt::rms_norm_grouped(&copy, gamma_full, w, f64::from(EPS)).expect("the copy's norm");
     bits(y)
 }
 
@@ -111,10 +112,10 @@ fn flex_norm(x: &[f32], heads: usize, w: usize, gamma: &[f32]) -> Vec<f32> {
 fn within(got: &[u32], flex: &[f32], w: usize, what: &str) {
     let (dev, host) = (device_bound(w), host_bound(w));
     for (i, (&g, &f)) in got.iter().zip(flex).enumerate() {
-        let g = f32::from_bits(g) as f64;
-        let limit = (dev + host) * (f as f64).abs() / (1.0 - host);
+        let g = f64::from(f32::from_bits(g));
+        let limit = (dev + host) * f64::from(f).abs() / (1.0 - host);
         assert!(
-            (g - f as f64).abs() <= limit,
+            (g - f64::from(f)).abs() <= limit,
             "{what}: {i}: {g} against burn-flex's {f}"
         );
     }
@@ -135,7 +136,8 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
         let gamma = Tensor::<TtBackend, 1>::from_data(TensorData::new(gamma_v.clone(), [dd]), &d);
         let q = qg.clone().slice([0..1, 0..t, 0..heads, 0..dd]);
         let before = burn_tt::rms_norm_heads_count();
-        let (y, report) = burn_tt::with_report(|| burn_tt::rms_norm_heads(&q, &gamma, EPS as f64));
+        let (y, report) =
+            burn_tt::with_report(|| burn_tt::rms_norm_heads(&q, &gamma, f64::from(EPS)));
         let y = y.expect("the q heads are tile-aligned blocks");
         assert_eq!(
             burn_tt::rms_norm_heads_count() - before,
@@ -145,8 +147,7 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
         assert!(report.op("float_reshape").is_none(), "a reshape's copy ran");
         let got = bits(y);
         let full: Vec<f32> = (0..heads).flat_map(|_| gamma_v.iter().copied()).collect();
-        let gamma_full =
-            Tensor::<TtBackend, 1>::from_data(TensorData::new(full.clone(), [heads * dd]), &d);
+        let gamma_full = Tensor::<TtBackend, 1>::from_data(TensorData::new(full, [heads * dd]), &d);
         assert_eq!(
             got,
             copied_norm(q.clone(), &gamma_full),
@@ -154,7 +155,7 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
         );
         // And the path it replaces at the model's site (`CenteredNorm::forward`): the copy's
         // `burn_tt::rms_norm`, else its composition `rms(x) * scale`.
-        let old = burn_tt::rms_norm(&q, &gamma, EPS as f64).unwrap_or_else(|| {
+        let old = burn_tt::rms_norm(&q, &gamma, f64::from(EPS)).unwrap_or_else(|| {
             let rms = (q.clone() * q.clone()).mean_dim(3).add_scalar(EPS).sqrt();
             q.clone() / rms * gamma.clone().reshape([1, 1, 1, dd])
         });
@@ -172,8 +173,9 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
             "q heads",
         );
         // Negative control: each head's other half, `d..2 d` (a mis-addressed view), differs.
-        let other = qg.clone().slice([0..1, 0..t, 0..heads, dd..2 * dd]);
-        let wrong = bits(burn_tt::rms_norm_heads(&other, &gamma, EPS as f64).expect("also blocks"));
+        let other = qg.slice([0..1, 0..t, 0..heads, dd..2 * dd]);
+        let wrong =
+            bits(burn_tt::rms_norm_heads(&other, &gamma, f64::from(EPS)).expect("also blocks"));
         assert_ne!(wrong, got, "a mis-addressed view gave the same norm");
 
         // The delta rule's head-major output read token-major: `[1, heads, t, w]` swapped.
@@ -188,15 +190,11 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
         let gfull =
             Tensor::<TtBackend, 1>::from_data(TensorData::new(gfull_v.clone(), [heads * w]), &d);
         let before = burn_tt::rms_norm_heads_count();
-        let y =
-            burn_tt::rms_norm_heads(&x, &gfull, EPS as f64).expect("head-major heads are blocks");
+        let y = burn_tt::rms_norm_heads(&x, &gfull, f64::from(EPS))
+            .expect("head-major heads are blocks");
         assert_eq!(burn_tt::rms_norm_heads_count() - before, 1);
         let got = bits(y);
-        assert_eq!(
-            got,
-            copied_norm(x.clone(), &gfull),
-            "head-major: the copy's norm"
-        );
+        assert_eq!(got, copied_norm(x, &gfull), "head-major: the copy's norm");
         let tm_host: Vec<f32> = (0..t)
             .flat_map(|r| (0..heads).flat_map(move |h| (0..w).map(move |c| (h, r, c))))
             .map(|(h, r, c)| hm_v[(h * t + r) * w + c])
@@ -216,7 +214,7 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
         .reshape([1, 40, 3, 128])
         .slice([0..1, 0..40, 0..3, 0..64]);
         assert!(
-            burn_tt::rms_norm_heads(&ragged, &gamma, EPS as f64).is_none(),
+            burn_tt::rms_norm_heads(&ragged, &gamma, f64::from(EPS)).is_none(),
             "ragged rows"
         );
         let narrow = resident(Tensor::<TtBackend, 3>::from_data(
@@ -227,7 +225,7 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
         .slice([0..1, 0..64, 0..3, 0..48]);
         let g48 = Tensor::<TtBackend, 1>::from_data(TensorData::new(values(7, 48), [48]), &d);
         assert!(
-            burn_tt::rms_norm_heads(&narrow, &g48, EPS as f64).is_none(),
+            burn_tt::rms_norm_heads(&narrow, &g48, f64::from(EPS)).is_none(),
             "heads of 48 columns"
         );
     });
@@ -261,12 +259,12 @@ fn on_heads<B: Backend>(device: &B::Device) -> Vec<(&'static str, Vec<u32>, [u64
     // The caller's norm: in place, else as `CenteredNorm::forward` and `GatedNorm::forward_grouped`
     // go on.
     let norm = |x: Tensor<B, 4>, gamma: &Tensor<B, 1>| {
-        burn_tt::rms_norm_heads(&x, gamma, EPS as f64).unwrap_or_else(|| {
+        burn_tt::rms_norm_heads(&x, gamma, f64::from(EPS)).unwrap_or_else(|| {
             if gamma.dims()[0] == d {
-                return burn_tt::rms_norm(&x, gamma, EPS as f64).expect("a norm of rows");
+                return burn_tt::rms_norm(&x, gamma, f64::from(EPS)).expect("a norm of rows");
             }
             let rows = x.reshape([1, t, heads * d]);
-            burn_tt::rms_norm_grouped(&rows, gamma, d, EPS as f64)
+            burn_tt::rms_norm_grouped(&rows, gamma, d, f64::from(EPS))
                 .expect("a grouped norm")
                 .reshape([1, t, heads, d])
         })
@@ -323,7 +321,7 @@ fn on_tt_the_heads_are_normed_in_place_and_then_rotated_as_one_op() {
             let x = Tensor::<burn_tt::Tt, 4>::ones([1, t, 3, w], &d);
             let g = Tensor::<burn_tt::Tt, 1>::ones([w], &d);
             assert!(
-                burn_tt::rms_norm_heads(&x, &g, EPS as f64).is_none(),
+                burn_tt::rms_norm_heads(&x, &g, f64::from(EPS)).is_none(),
                 "{t} rows of {w} columns a head"
             );
         }

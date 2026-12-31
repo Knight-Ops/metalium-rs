@@ -42,7 +42,7 @@ pub(crate) fn fnv(words: impl IntoIterator<Item = u32>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for w in words {
         for b in w.to_le_bytes() {
-            h ^= b as u64;
+            h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
@@ -147,7 +147,7 @@ fn case(out: &mut String, name: &str, work: Result<Option<Work>, tensor::TensorE
             planned.top,
             planned.need
         )
-        .unwrap()
+        .unwrap();
     });
     writeln!(out, "case {name}").unwrap();
     match work {
@@ -207,7 +207,7 @@ fn compact(full: &str) -> String {
 
 fn fnv_bytes(mut h: u64, line: &str) -> u64 {
     for b in line.bytes().chain(*b"\n") {
-        h ^= b as u64;
+        h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
@@ -267,7 +267,7 @@ fn pinned_twice(client: &str, cases: impl Fn(&mut String)) {
         NOTES.with(|n| n.borrow_mut().clear());
         let mut out = String::new();
         cases(&mut out);
-        (out, NOTES.with(|n| n.take()))
+        (out, NOTES.with(std::cell::RefCell::take))
     };
     let (jobs, notes) = build();
     let (again, renoted) = build();
@@ -297,7 +297,9 @@ fn defaults() -> (std::sync::MutexGuard<'static, ()>, Own<PairOrder>) {
             "{var} is set: the job goldens are the builders' defaults"
         );
     }
-    let held = tensor::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let held = tensor::SWITCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     (held, own(&ORDER_HERE, PairOrder::Auto))
 }
 
@@ -344,7 +346,7 @@ fn eltwise_case(
         .iter()
         .enumerate()
         .map(|(i, &s)| {
-            let elem = sig.inputs.get(i).or(sig.inputs.last()).copied();
+            let elem = sig.inputs.get(i).or_else(|| sig.inputs.last()).copied();
             operand(&mut alloc, s, elem.unwrap_or(Elem::F32))
         })
         .collect();
@@ -661,7 +663,7 @@ impl Product {
             if self.a_transposed { "^T" } else { "" },
             self.b,
             if self.b_transposed { "^T" } else { "" },
-            self.formats.map(|f| f.l1()),
+            self.formats.map(TileFormat::l1),
             self.units,
             self.spread,
             self.pipeline,
@@ -700,11 +702,11 @@ impl Product {
 fn reads_label(r: &Reads<'_>) -> String {
     format!(
         "thin {} resident {} unpack_b {} stream_k {} stream_prefetch {} prefetch_units {:?} block {:?}",
-        r.thin as u8,
-        r.resident_a as u8,
-        r.unpack_b as u8,
-        r.stream_k as u8,
-        r.stream_prefetch as u8,
+        u8::from(r.thin),
+        u8::from(r.resident_a),
+        u8::from(r.unpack_b),
+        u8::from(r.stream_k),
+        u8::from(r.stream_prefetch),
         r.prefetch_units,
         r.block_stream,
     )
@@ -1000,7 +1002,7 @@ fn batched_jobs_are_pinned() {
                 }
             }
             // `K` transposed by the mover rather than the unpacker.
-            let mut p = Batched::new([s, heads * dk], [s, heads * dk], qk.clone(), [s, dk, s]);
+            let mut p = Batched::new([s, heads * dk], [s, heads * dk], qk, [s, dk, s]);
             p.unpack_b = false;
             p.run(out);
         }

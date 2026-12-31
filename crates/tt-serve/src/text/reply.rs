@@ -220,7 +220,7 @@ impl Reply<'_> {
                 } else {
                     s
                 };
-                d.content.push_str(&s)
+                d.content.push_str(&s);
             }
             Channel::Reasoning => d.reasoning.push_str(&s),
             Channel::Call => self.call.push_str(&s),

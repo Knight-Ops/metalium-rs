@@ -81,8 +81,8 @@ impl<B: Backend> Qwen4<B> {
         }
         let dense = self.layers.iter().any(|l| !l.mlp.dense.is_empty());
         let mut target = Qwen4::<B2>::skeleton(&self.config, span, dense, device);
-        target.bank = self.bank.clone();
-        target.table = self.table.clone();
+        target.bank.clone_from(&self.bank);
+        target.table.clone_from(&self.table);
         target.zeros = self.zeros;
         target.numerics = self.numerics;
         target.delta_blocks = self.delta_blocks;

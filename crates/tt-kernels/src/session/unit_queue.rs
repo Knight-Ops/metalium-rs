@@ -88,7 +88,12 @@ impl<T: Transport> Session<T> {
             // The op-level credit words start at zero, as every op that counts in one leaves it
             // (`tt_isa::dm::CREDITS`): L1 keeps what an earlier session or a failed op left.
             for i in 0..tt_isa::dm::CREDIT_WORDS {
-                dev.write32(r.window(), unit.tile, tt_isa::dm::credit_word(i) as u64, 0)?;
+                dev.write32(
+                    r.window(),
+                    unit.tile,
+                    u64::from(tt_isa::dm::credit_word(i)),
+                    0,
+                )?;
             }
             if profiling.streams.is_some() {
                 clear_nc_log(dev, r.window(), unit.tile)?;
@@ -423,7 +428,7 @@ impl<T: Transport> Session<T> {
             .as_ref()
             .ok_or_else(|| TensorError::Shape("GDDR is not enabled".into()))?;
         let unit = &mut units[u];
-        let roles = running(&unit.resident, unit.tile)?;
+        let roles = running(unit.resident.as_ref(), unit.tile)?;
         let window = roles.window();
         let mut nc = DataMover::start_on(
             dev,

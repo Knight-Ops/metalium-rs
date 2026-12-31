@@ -224,9 +224,9 @@ fn sfpu_forward(x: &TtTensor, g: &Geometry, kind: PoolKind) -> (TtTensor, Option
             // backward path. SFPU's total-order max differs for negative NaNs.
             let local = maximum.then(|| float::float_argmax(packed.clone(), 1, IntDType::I32));
             let out = if let Some(local) = &local {
-                float::float_gather_bits(1, packed.clone(), local.clone())
+                float::float_gather_bits(1, packed, local.clone())
             } else {
-                let sum = float::float_sum_dim(packed.clone(), 1);
+                let sum = float::float_sum_dim(packed, 1);
                 let count = constant(
                     x.device,
                     ids.iter().map(|&i| g.divisors[i] as f32).collect(),

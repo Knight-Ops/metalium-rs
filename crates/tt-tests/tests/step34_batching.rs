@@ -16,7 +16,7 @@ use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
 fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f)
+    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
 }
 
 #[cfg(not(feature = "silicon"))]
@@ -35,7 +35,7 @@ fn with_tiles(choice: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim
 
 #[cfg(feature = "silicon")]
 fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f)
+    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
 }
 
 #[cfg(feature = "silicon")]

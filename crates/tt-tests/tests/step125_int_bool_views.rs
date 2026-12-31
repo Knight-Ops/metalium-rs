@@ -273,7 +273,7 @@ fn int_views_of_rank_four_and_two_and_repeated_use() {
         let data = ints(210, 3);
         let x = int_tensor(&d, &data, shape);
         let axes = [3usize, 1, 0, 2];
-        let got = x.clone().permute(axes).flip([0isize, 2]);
+        let got = x.permute(axes).flip([0isize, 2]);
         assert!(resident(&got));
         let (p, out) = permute_host(&data, &shape, &axes);
         assert_eq!(read_ints(got), flip_host(&p, &out, &[0, 2]));
@@ -410,7 +410,7 @@ fn bool_views_preserve_canonical_words_and_feed_reductions() {
                 );
             }
             let (want, out) = unfold_host(&data, &shape, 2, shape[2].min(7), 2);
-            let got = x.clone().unfold::<4, _>(2, shape[2].min(7), 2);
+            let got = x.unfold::<4, _>(2, shape[2].min(7), 2);
             assert!(resident_bool(&got));
             assert_eq!(got.dims().to_vec(), out);
             assert_eq!(got.clone().into_data().to_vec::<bool>().unwrap(), want);

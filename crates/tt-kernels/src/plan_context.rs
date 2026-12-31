@@ -121,7 +121,7 @@ pub(crate) fn decision_for(layout: u64) -> Result<Option<Decision>, StaleDecisio
         };
         let at = (p.op, p.tile);
         p.tile += 1;
-        p.decisions.get(at, layout).map(|d| d.cloned())
+        p.decisions.get(at, layout).map(Option::<&_>::cloned)
     })
 }
 
@@ -322,7 +322,7 @@ mod tests {
             session.install(CapturePlan {
                 place: Some(Place::at_op(mark(at), 0)),
                 ..CapturePlan::NONE
-            })
+            });
         };
         assert_eq!(decision_for(7), Ok(None), "outside a planned capture");
         assert!(session.take());

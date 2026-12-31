@@ -39,7 +39,7 @@ fn floats<B: burn::tensor::backend::Backend>(t: Tensor<B, 2>) -> Vec<f32> {
 fn resident(t: &Tensor<TtBackend, 2>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 
@@ -52,7 +52,7 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
             let v = values((r * c) as u64, r * c);
             let t = Tensor::<TtBackend, 2>::from_data(TensorData::new(v.clone(), [r, c]), &d)
                 .to_device(&d);
-            let f = Tensor::<Flex, 2>::from_data(TensorData::new(v.clone(), [r, c]), &FlexDevice);
+            let f = Tensor::<Flex, 2>::from_data(TensorData::new(v, [r, c]), &FlexDevice);
             for dim in [0usize, 1] {
                 let n = if dim == 1 { c } else { r } as f64;
                 let before = tensor_traffic();
@@ -87,7 +87,7 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                 };
                 for (s, w) in floats(sum).iter().zip(floats(f.clone().sum_dim(dim))) {
                     assert!(
-                        (*s as f64 - w as f64).abs() <= sum_bound,
+                        (f64::from(*s) - f64::from(w)).abs() <= sum_bound,
                         "[{r}, {c}] dim {dim} sum: {s} vs {w}"
                     );
                 }
@@ -98,8 +98,8 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                     .iter()
                     .zip(floats(activation::softmax(f.clone(), dim)))
                 {
-                    let rel = (*s as f64 - w as f64).abs()
-                        / (w as f64).abs().max(f32::MIN_POSITIVE as f64);
+                    let rel = (f64::from(*s) - f64::from(w)).abs()
+                        / f64::from(w).abs().max(f64::from(f32::MIN_POSITIVE));
                     worst = worst.max(rel);
                     assert!(
                         rel <= sm_bound || (*s == 0.0 && w.abs() < f32::MIN_POSITIVE * 4.0),
@@ -112,8 +112,8 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                     .iter()
                     .zip(floats(activation::softmin(f.clone(), dim)))
                 {
-                    let rel = (*s as f64 - w as f64).abs()
-                        / (w as f64).abs().max(f32::MIN_POSITIVE as f64);
+                    let rel = (f64::from(*s) - f64::from(w)).abs()
+                        / f64::from(w).abs().max(f64::from(f32::MIN_POSITIVE));
                     assert!(
                         rel <= sm_bound || (*s == 0.0 && w.abs() < f32::MIN_POSITIVE * 4.0),
                         "[{r}, {c}] dim {dim} softmin: {s:e} vs {w:e}, {rel:e} > {sm_bound:e}"
@@ -128,8 +128,8 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                     // the result on each side.
                     let bound = LOG_BOUND * n.ln().max(1.0)
                         + 2.0 * ((n - 1.0) * U + EXP_BOUND)
-                        + 2.0 * U * (*w as f64).abs().max(1.0) * 2.0;
-                    let diff = (*s as f64 - *w as f64).abs();
+                        + 2.0 * U * f64::from(*w).abs().max(1.0) * 2.0;
+                    let diff = (f64::from(*s) - f64::from(*w)).abs();
                     worst_ls = worst_ls.max(diff / bound);
                     assert!(
                         diff <= bound,

@@ -297,14 +297,14 @@ impl Profiler {
                 };
                 t.replays += 1;
                 if bare || lead_bare {
-                    let unit0 = units.first().map(Vec::as_slice).unwrap_or(&[]);
+                    let unit0 = units.first().map_or(&[][..], Vec::as_slice);
                     t.bare_strays += bare_strays(unit0, bare);
                 }
                 if spans_only {
                     t.overflowed += 1;
                     t.spans_only += 1;
                 }
-                let unit0 = units.first().map(Vec::as_slice).unwrap_or(&[]);
+                let unit0 = units.first().map_or(&[][..], Vec::as_slice);
                 // With `lo == 0` the attribution starts at op 0, timed from the replay's start: a
                 // window that starts timing at op 1 leaves it out.
                 let lead = usize::from(lo == 0 && first > 0);

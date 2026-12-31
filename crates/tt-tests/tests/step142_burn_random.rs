@@ -274,7 +274,10 @@ fn panic_text(f: impl FnOnce()) -> String {
     let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("must fail");
     p.downcast_ref::<String>()
         .cloned()
-        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .or_else(|| {
+            p.downcast_ref::<&str>()
+                .map(std::string::ToString::to_string)
+        })
         .unwrap_or_default()
 }
 
@@ -325,7 +328,7 @@ fn an_unsupported_dtype_fails_naming_shape_and_dtype() {
                 Distribution::Default,
                 &d,
                 burn::tensor::FloatDType::F64,
-            ))
+            ));
         });
         assert!(
             message.contains("float_random") && message.contains("F64"),

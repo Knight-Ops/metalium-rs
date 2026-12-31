@@ -484,7 +484,7 @@ pub fn pipelined_runs(
     let r: Vec<_> = (0..parts)
         .map(|p| p * len / parts..(p + 1) * len / parts)
         .collect();
-    let shortest = r.iter().map(|r| r.len()).min()?;
+    let shortest = r.iter().map(ExactSizeIterator::len).min()?;
     (shortest * weight >= MIN_PIPELINED_RUN).then_some(r)
 }
 
@@ -551,7 +551,12 @@ pub fn row_runs(
     let busiest = |runs: usize, longest: usize, per_tile: usize, extra: usize| {
         runs.div_ceil(units) * (longest * per_tile + extra + RUN_FIXED_TRANSFERS)
     };
-    let now = busiest(old.len(), old.iter().map(|r| r.len()).max()?, per_old, 0);
+    let now = busiest(
+        old.len(),
+        old.iter().map(ExactSizeIterator::len).max()?,
+        per_old,
+        0,
+    );
     let (cost, s) = (least..=most)
         .filter(|&s| !pipelined || rt * s >= 2 * units)
         // On a tie, more units reading (up to one run each), then fewer runs.

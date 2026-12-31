@@ -654,7 +654,7 @@ mod tests {
                 .chain(def.fixed().iter().map(|(f, _)| *f));
             for f in all_fields {
                 assert!(
-                    f.first_bit() as u32 + f.width() as u32 <= 32,
+                    u32::from(f.first_bit()) + u32::from(f.width()) <= 32,
                     "{}: {} runs past the word",
                     def.key(),
                     f.name()
@@ -867,7 +867,7 @@ mod tests {
         for layout in ALL_LAYOUTS {
             for f in layout.fields() {
                 assert!(
-                    f.first_bit() as u32 + f.width() as u32 <= layout.nbits() as u32,
+                    u32::from(f.first_bit()) + u32::from(f.width()) <= u32::from(layout.nbits()),
                     "{}: {} runs past a {}-bit datum",
                     layout.key(),
                     f.name(),

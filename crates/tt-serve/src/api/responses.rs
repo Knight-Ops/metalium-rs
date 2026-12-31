@@ -561,7 +561,7 @@ mod tests {
             id: "resp".into(),
             model: "m".into(),
             created: 0,
-            namespaces: namespaces.iter().map(|n| n.to_string()).collect(),
+            namespaces: namespaces.iter().map(ToString::to_string).collect(),
             sealed: true,
             ids: Vec::new(),
             sequence: 0,

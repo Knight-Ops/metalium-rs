@@ -185,7 +185,7 @@ fn a_graph_missing_a_read_or_a_write_disagrees_with_the_oracle() {
         no_read.nodes[2].reads.remove(&t);
         let d = check_against(&no_read, &oracle).unwrap_err();
         assert!(d.to_string().contains("op 2 "), "{d}");
-        let mut no_write = g.clone();
+        let mut no_write = g;
         no_write.nodes[1].writes.clear();
         let d = check_against(&no_write, &oracle).unwrap_err();
         assert!(d.to_string().contains("op 1 "), "{d}");

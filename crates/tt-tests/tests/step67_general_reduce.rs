@@ -9,7 +9,7 @@ use tt_tests::burn_device::{with_device, Config};
 fn resident<const D: usize>(t: Tensor<TtBackend, D>) -> bool {
     match t.into_primitive() {
         TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        TensorPrimitive::QFloat(_) => false,
     }
 }
 fn same(got: &[f32], want: &[f32]) {
@@ -69,11 +69,11 @@ fn every_axis_of_ragged_rank_n_and_permuted_views_is_native() {
                         .unwrap();
                     for (g, w) in got.iter().zip(want) {
                         assert!(
-                            (*g as f64 - w as f64).abs()
+                            (f64::from(*g) - f64::from(w)).abs()
                                 <= ((3.0 + 1.0 / 16_777_216.0)
                                     / 16_777_216.0
                                     / (1.0 - 1.0 / 16_777_216.0))
-                                    * (w as f64).abs()
+                                    * f64::from(w).abs()
                         );
                     }
                 }

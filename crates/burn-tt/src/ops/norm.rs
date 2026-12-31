@@ -131,7 +131,7 @@ fn rms_norm_composed(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     let normed = float::float_rms_norm(&x, eps).unwrap_or_else(|| {
         let squares = TtBackend::float_mul(x.clone(), x.clone());
         let mean = TtBackend::float_mean_dim(squares, rank - 1);
-        let shifted = TtBackend::float_add_scalar(mean, (eps as f64).into());
+        let shifted = TtBackend::float_add_scalar(mean, f64::from(eps).into());
         let rms = TtBackend::float_sqrt(shifted);
         TtBackend::float_div(x, rms)
     });
@@ -158,13 +158,13 @@ fn rms_norm_bf16(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     let stat = if one_op {
         let d = plain_dram(&wide);
         let (id, dims) = crate::server::rms_stat(wide.device, d.buffer.id, eps);
-        let mut at = shape.clone();
+        let mut at = shape;
         at[rank - 1] = 1;
         device_result_shaped(wide.device, id, dims, at.into(), DType::F32)
     } else {
         let squares = TtBackend::float_mul(wide.clone(), wide);
         let mean = TtBackend::float_mean_dim(squares, rank - 1);
-        let shifted = TtBackend::float_add_scalar(mean, (eps as f64).into());
+        let shifted = TtBackend::float_add_scalar(mean, f64::from(eps).into());
         TtBackend::float_sqrt(shifted)
     };
     let rms = crate::ops::cast_native(stat, DType::BF16);
@@ -325,14 +325,19 @@ static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 /// refusal said; a model can lose much of its time to the composition's copies. Dev-facing.
 #[doc(hidden)]
 pub fn rms_norm_grouped_refusals() -> Vec<String> {
-    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Says once that the grouped norm of `shape` in groups of `group` is composed, and why: `here`
 /// where burn-tt composes it (with reshape copies), else the caller does.
 fn refused(shape: &[usize], group: usize, why: &str, here: bool) {
     let line = format!("rms_norm_grouped of {shape:?} in groups of {group}: {why}");
-    let mut said = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !said.contains(&line) {
         let then = if here {
             "burn-tt composes it of Burn ops instead, with reshape copies"
@@ -357,7 +362,7 @@ fn rms_norm_grouped_composed(x: TtTensor, gamma: TtTensor, group: usize, eps: f3
     let grouped = TtBackend::float_reshape(x, [rows, cols / group, group].into());
     let squares = TtBackend::float_mul(grouped.clone(), grouped.clone());
     let mean = TtBackend::float_mean_dim(squares, 2);
-    let shifted = TtBackend::float_add_scalar(mean, (eps as f64).into());
+    let shifted = TtBackend::float_add_scalar(mean, f64::from(eps).into());
     let rms = TtBackend::float_sqrt(shifted);
     let normed = TtBackend::float_div(grouped, rms);
     let normed = TtBackend::float_reshape(normed, shape.into());

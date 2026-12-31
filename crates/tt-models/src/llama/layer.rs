@@ -95,9 +95,8 @@ fn fuse<B: Backend>(parts: &mut [&mut Option<Linear<B>>]) -> Option<Linear<B>> {
 
 /// A projection of an unfused layer: present unless [`Llama::fused`] replaced it, and a fused
 /// layer reads its fused matrix instead.
-pub(super) fn part<B: Backend>(p: &Option<Linear<B>>) -> &Linear<B> {
-    p.as_ref()
-        .expect("a projection fused away is read only through its fused matrix")
+pub(super) fn part<B: Backend>(p: Option<&Linear<B>>) -> &Linear<B> {
+    p.expect("a projection fused away is read only through its fused matrix")
 }
 
 /// `x @ W` for the fused `whole`, split back into the parts' outputs, `widths` columns each, the
@@ -239,9 +238,9 @@ impl<B: Backend> Layer<B> {
         let [q, k, v] = match &a.qkv {
             Some(qkv) => project_split(h, qkv, [qw, kvw, kvw], stream),
             None => [
-                project_into(h.clone(), part(&a.q_proj), stream),
-                project_into(h.clone(), part(&a.k_proj), stream),
-                project_into(h, part(&a.v_proj), stream),
+                project_into(h.clone(), part(a.q_proj.as_ref()), stream),
+                project_into(h.clone(), part(a.k_proj.as_ref()), stream),
+                project_into(h, part(a.v_proj.as_ref()), stream),
             ],
         };
         let q = rope.apply(heads(q, cfg.heads));
@@ -315,8 +314,8 @@ impl<B: Backend> Layer<B> {
         let [gate, up] = match &m.gate_up {
             Some(gate_up) => project_split(h, gate_up, [cfg.ff, cfg.ff], stream),
             None => [
-                project_into(h.clone(), part(&m.gate_proj), stream),
-                project_into(h, part(&m.up_proj), stream),
+                project_into(h.clone(), part(m.gate_proj.as_ref()), stream),
+                project_into(h, part(m.up_proj.as_ref()), stream),
             ],
         };
         let hidden = match operand {

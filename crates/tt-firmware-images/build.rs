@@ -251,7 +251,7 @@ fn check_instruction_set(objdump: &Path, elf: &Path, name: &str) {
             }
             from = hi;
         }
-        checked += judge(Some((from, u32::MAX as u64 + 1)));
+        checked += judge(Some((from, u64::from(u32::MAX) + 1)));
     }
 
     // A parser that matches nothing passes everything. This check exists because

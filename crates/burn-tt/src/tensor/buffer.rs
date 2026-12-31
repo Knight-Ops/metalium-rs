@@ -91,7 +91,11 @@ impl Buffer {
 impl DramRef {
     /// Drop the plain transpose kept beside the buffer ([`DramRef::plain_for_matmul`]).
     pub(super) fn forget_plain(&self) {
-        *self.buffer.plain.lock().unwrap_or_else(|p| p.into_inner()) = PlainTranspose::default();
+        *self
+            .buffer
+            .plain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = PlainTranspose::default();
     }
 
     /// A handle over `buffer` (`transposed` as it is read) that names `generation` of its
@@ -115,14 +119,15 @@ impl DramRef {
         let root = self.buffer.root();
         if let Some(base) = server::donated_since(root.id) {
             let now = server::write_generation(root.id);
-            if self.generation.max(base) < now {
-                panic!(
-                    "burn-tt: a read of buffer {} ([{}, {}]) after this capture wrote it in place: \
-                     a state tensor (a cache) read after its own write, or a view of it taken \
-                     before the write. Read the tensor the write returned.",
-                    root.id, root.rows, root.cols
-                );
-            }
+            assert!(
+                self.generation.max(base) >= now,
+                "burn-tt: a read of buffer {} ([{}, {}]) after this capture wrote it in place: \
+                 a state tensor (a cache) read after its own write, or a view of it taken \
+                 before the write. Read the tensor the write returned.",
+                root.id,
+                root.rows,
+                root.cols
+            );
         }
         self
     }
@@ -137,7 +142,10 @@ impl DramRef {
         if !self.transposed || b.parent.is_some() || b.storage != StorageFormat::F32 {
             return self.clone();
         }
-        let mut plain = b.plain.lock().unwrap_or_else(|p| p.into_inner());
+        let mut plain = b
+            .plain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if server::is_written_in_place(b.id) || crate::trace::capturing_training(b.device) {
             *plain = PlainTranspose::default();
             return self.clone();

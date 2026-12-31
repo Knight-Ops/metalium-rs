@@ -51,7 +51,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print!("{USAGE}");
             return Ok(());
         }
-        let v = args.next().ok_or(format!("{a} needs a value\n\n{USAGE}"))?;
+        let v = args
+            .next()
+            .ok_or_else(|| format!("{a} needs a value\n\n{USAGE}"))?;
         let bad = || format!("{a} {v}: not a value it takes\n\n{USAGE}");
         match a.as_str() {
             "--models" => models = Some(Config::models(v.as_ref())?),
@@ -66,7 +68,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unknown argument {a}\n\n{USAGE}").into()),
         }
     }
-    let models = models.ok_or(format!("--models is required\n\n{USAGE}"))?;
+    let models = models.ok_or_else(|| format!("--models is required\n\n{USAGE}"))?;
     let beside = || std::env::current_exe().map(|p| p.with_file_name("tt-serve"));
     let server = match server {
         Some(s) => s,

@@ -363,7 +363,7 @@ impl<T: Transport> Session<T> {
         // A page's expert: how many experts' pages end at or before it (expert `e`'s end is
         // expert `e + 1`'s first page), up to `E`; an unused page counts them all.
         let ends = self.eltwise(
-            op(kind_sfpu::INT_MASK_FILL, int(i32::MAX as i64)),
+            op(kind_sfpu::INT_MASK_FILL, int(i64::from(i32::MAX))),
             &starts,
             Some(&plan.uncounted),
         )?;

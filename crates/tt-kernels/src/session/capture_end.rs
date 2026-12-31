@@ -174,7 +174,7 @@ impl<T: Transport> Session<T> {
         for u in 0..capture.units.len() {
             relocate_probe_background(capture, u);
         }
-        for uc in capture.units.iter_mut() {
+        for uc in &mut capture.units {
             if !uc.stream.is_empty() && uc.barriers_accounted != ops {
                 let mut wait = self.barrier_wait(last);
                 wait.stands_for = ops - uc.barriers_accounted;
@@ -286,7 +286,7 @@ impl<T: Transport> Session<T> {
             for (op, unread) in capture.ops.iter_mut().zip(&found.unread) {
                 op.writes_unread = unread
                     .iter()
-                    .map(|(&u, &free)| (u, [free as u16, 1]))
+                    .map(|(&u, &free)| (u, [u16::from(free), 1]))
                     .collect();
             }
         }

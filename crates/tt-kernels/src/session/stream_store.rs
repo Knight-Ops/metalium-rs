@@ -34,7 +34,7 @@ impl Piece {
     }
 
     pub(super) fn channel(&self) -> u32 {
-        self.range.channel().index() as u32
+        u32::from(self.range.channel().index())
     }
 
     /// Its share of the stored region's `bytes` in `out`, then zeros.
@@ -191,7 +191,7 @@ impl<T: Transport> Session<T> {
         for t in self.traces.iter().filter_map(|t| t.units[u].as_ref()) {
             for p in t.stream.iter().chain(&t.borrowed) {
                 let r = p.region().expect("a one-channel placement");
-                regions.insert((r.channel().index() as u32, r.offset()), p);
+                regions.insert((u32::from(r.channel().index()), r.offset()), p);
             }
         }
         let mut found = std::collections::BTreeMap::new();
@@ -241,7 +241,7 @@ impl<T: Transport> Session<T> {
         // Each unit's on its own channel where it fits, so the movers' reads of their streams
         // spread out; else in pieces (`place_pieces`): the stream cut between chunks, a section
         // never cut.
-        let chunk_bytes = tt_isa::dm::TRACE_CHUNK_ENTRIES as u64 * ENTRY_BYTES;
+        let chunk_bytes = u64::from(tt_isa::dm::TRACE_CHUNK_ENTRIES) * ENTRY_BYTES;
         let stream_bytes = top as u64 * ENTRY_BYTES;
         let mut cuts: Vec<u64> = (1..)
             .map(|k| k * chunk_bytes)

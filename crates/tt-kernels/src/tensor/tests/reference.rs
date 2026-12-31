@@ -44,8 +44,8 @@ pub fn matmul_dram(alloc: &mut DramAlloc, product: Product<'_>, units: usize) ->
         let ch = slot.channel();
         words::Move {
             op,
-            channel: ch.index() as u32,
-            port: (i + j) as u32 % tt_isa::dram::PORTS as u32,
+            channel: u32::from(ch.index()),
+            port: (i + j) as u32 % u32::from(tt_isa::dram::PORTS),
             offset: slot.offset() as u32,
             l1: to as u32,
             len: TILE_SLOT as u32,
@@ -111,8 +111,8 @@ pub fn matmul_dram(alloc: &mut DramAlloc, product: Product<'_>, units: usize) ->
                     back.push(
                         words::Move {
                             op: words::MoveOp::Write,
-                            channel: data.channel().index() as u32,
-                            port: (i + j) as u32 % tt_isa::dram::PORTS as u32,
+                            channel: u32::from(data.channel().index()),
+                            port: (i + j) as u32 % u32::from(tt_isa::dram::PORTS),
                             offset: data.offset() as u32,
                             l1: out as u32,
                             len: 4096,

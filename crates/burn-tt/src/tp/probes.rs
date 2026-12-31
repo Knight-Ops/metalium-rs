@@ -81,7 +81,9 @@ pub fn probe_perturb_next_split() {
 #[doc(hidden)]
 pub fn probe_park_receiver_at(n: u64) {
     PARK_AT.store(n, Relaxed);
-    *PARKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 pub(super) static PARKED: std::sync::Mutex<Option<std::time::Instant>> =
@@ -91,7 +93,9 @@ pub(super) static PARKED: std::sync::Mutex<Option<std::time::Instant>> =
 /// gather took to be reported is measured from here, not from the model's load.
 #[doc(hidden)]
 pub fn probe_parked_at() -> Option<std::time::Instant> {
-    *PARKED.lock().unwrap_or_else(|e| e.into_inner())
+    *PARKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) static ONE_TILE_OFF: Switch = Switch::off();

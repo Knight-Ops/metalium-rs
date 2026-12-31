@@ -434,7 +434,7 @@ impl Microkernel for Sfpu {
             stride: 0,
             resident: None,
             mop: [None; 3],
-            init: layout.init.clone(),
+            init: layout.init,
             programs,
         })
     }
@@ -562,7 +562,7 @@ impl Microkernel for Cast {
             stride: 0,
             resident: None,
             mop: [None; 3],
-            init: layout.init.clone(),
+            init: layout.init,
             programs,
         })
     }

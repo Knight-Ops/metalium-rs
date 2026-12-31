@@ -295,7 +295,7 @@ pub fn a_traced_chain_of_gathers_replays<T: Transport>(mesh: &mut Mesh<T>, sp: S
 where
     Session<T>: Send,
 {
-    a_traced_chain_of_gathers_replays_lagged(mesh, sp, None)
+    a_traced_chain_of_gathers_replays_lagged(mesh, sp, None);
 }
 
 /// [`a_traced_chain_of_gathers_replays`] with card `lag` (if any) given a long product to run

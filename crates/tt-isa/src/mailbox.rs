@@ -817,7 +817,7 @@ mod tests {
     fn mailbox_clears_every_default_reset_pc() {
         for core in crate::tensix::Core::ALL {
             assert!(
-                (core.default_reset_pc() as u64) < MAILBOX_BASE,
+                u64::from(core.default_reset_pc()) < MAILBOX_BASE,
                 "{} starts at {:#x}, which collides with the mailbox",
                 core.name(),
                 core.default_reset_pc()

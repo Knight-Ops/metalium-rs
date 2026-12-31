@@ -349,7 +349,7 @@ fn a_view_narrows_in_one_job_and_keeps_its_layout() {
         )
         .to_device(&d);
         let heads = |x: Tensor<TtBackend, 3>| x.reshape([1, 1, kv, dim]).swap_dims(1, 2);
-        let v = heads(row.clone().slice([0..1, 0..1, 2 * kv * dim..3 * kv * dim]));
+        let v = heads(row.slice([0..1, 0..1, 2 * kv * dim..3 * kv * dim]));
         let (narrow, report) = burn_tt::with_report(|| v.clone().cast(DType::BF16));
         assert_native_model(&report);
         let queued: u64 = report.0.iter().map(|s| s.jobs).sum();

@@ -39,14 +39,14 @@ pub fn whole(source: &dyn burn_tt::storage::RowSource) -> Vec<f32> {
 pub fn e4m3(b: u8) -> f32 {
     let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
     let e = (b >> 3) & 0xf;
-    let m = (b & 7) as f32;
+    let m = f32::from(b & 7);
     if e == 15 && b & 7 == 7 {
         return f32::NAN;
     }
     if e == 0 {
         sign * m / 8.0 * 2f32.powi(-6)
     } else {
-        sign * (1.0 + m / 8.0) * 2f32.powi(e as i32 - 7)
+        sign * (1.0 + m / 8.0) * 2f32.powi(i32::from(e) - 7)
     }
 }
 
@@ -181,7 +181,7 @@ fn e4m3_branchless(b: u8) -> f32 {
 
 /// A BF16 bit pattern's value.
 pub fn bf16(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
+    f32::from_bits(u32::from(bits) << 16)
 }
 
 /// `e4m3(b) * bf16(scale)` rounded to BF16 (to nearest, ties to even), as torch computes a BF16

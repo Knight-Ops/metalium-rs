@@ -155,7 +155,7 @@ fn measure(key: &str, mut forward: impl FnMut() -> Vec<f32>) -> Vec<f32> {
 fn trace_shape(key: &str, trace: &burn_tt::TracedInference) {
     let ops = trace.ops().unwrap();
     let ran = |o: &tt_kernels::trace::OpRecord| {
-        let fixed = o.barrier as usize;
+        let fixed = usize::from(o.barrier);
         o.entries.iter().filter(|r| r.len() > fixed).count()
     };
     let barriers = ops.iter().filter(|o| o.barrier).count();
@@ -193,7 +193,7 @@ fn trace_shape(key: &str, trace: &burn_tt::TracedInference) {
         let r = by.entry(o.label).or_default();
         r.0 += 1;
         r.1 += ran(o);
-        r.2 += o.entries.iter().map(|e| e.len()).sum::<usize>();
+        r.2 += o.entries.iter().map(ExactSizeIterator::len).sum::<usize>();
     }
     let mut rows: Vec<_> = by.into_iter().collect();
     rows.sort_by_key(|&(label, (n, _, _))| (std::cmp::Reverse(n), label));
@@ -363,12 +363,15 @@ fn traced_image_forward(
 /// (`tt_kernels::tensor::measured`): its choice, and `Auto`'s time against the choice's.
 fn print_measured(key: &str) {
     for (q, choice, times) in tt_kernels::tensor::measured() {
-        let times = times.map_or("not timed".into(), |[auto, chosen]| {
-            format!(
-                "Auto {auto:.1} us, chosen {chosen:.1} us ({:.3}x)",
-                auto / chosen
-            )
-        });
+        let times = times.map_or_else(
+            || "not timed".into(),
+            |[auto, chosen]| {
+                format!(
+                    "Auto {auto:.1} us, chosen {chosen:.1} us ({:.3}x)",
+                    auto / chosen
+                )
+            },
+        );
         println!(
             "MEASURE {key}: measured {:?} {:?} on {}: {choice:?}; {times}",
             q.tiles, q.transposed, q.units
@@ -635,7 +638,7 @@ fn smollm2_decode_traced() {
         pp.ensure_resident();
         let float = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
             TensorPrimitive::Float(t) => t,
-            _ => unreachable!(),
+            TensorPrimitive::QFloat(_) => unreachable!(),
         };
         let old: Vec<TtTensor> = cache.state().into_iter().map(float).collect();
         let captured = TracedInference::capture_with_state(&[&xp, &pp], || {
@@ -665,7 +668,7 @@ fn smollm2_decode_traced() {
         };
         let logits = |o: &[OutputPayload]| match &o[0] {
             OutputPayload::F32(v) => v.clone(),
-            other => panic!("logits as {other:?}"),
+            other @ OutputPayload::Bits(_) => panic!("logits as {other:?}"),
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&logits(&first)), bits(&eager[1]), "the capture's run");
@@ -711,7 +714,7 @@ fn report_by_bucket(name: &str, steps: &[usize], start: usize, runs: usize, time
         let len = *steps
             .iter()
             .find(|&&l| l > pos)
-            .unwrap_or(steps.last().unwrap());
+            .unwrap_or_else(|| steps.last().unwrap());
         by.entry(len).or_default().push(t);
     }
     for (len, v) in by {
@@ -774,11 +777,11 @@ fn smollm2_prefill_chunk_sweep() {
         };
         let float = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
             TensorPrimitive::Float(t) => t,
-            _ => unreachable!(),
+            TensorPrimitive::QFloat(_) => unreachable!(),
         };
         let logits = |o: &[OutputPayload]| match &o[0] {
             OutputPayload::F32(v) => v.clone(),
-            other => panic!("logits as {other:?}"),
+            other @ OutputPayload::Bits(_) => panic!("logits as {other:?}"),
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for c in PREFILL_CHUNKS {
@@ -966,9 +969,7 @@ fn smollm2_decode_with_the_embedding_lookup() {
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
 fn traced_generation() {
-    let max_len: usize = std::env::var("TT_GEN_MAX_LEN")
-        .map(|v| v.parse().unwrap())
-        .unwrap_or(512);
+    let max_len: usize = std::env::var("TT_GEN_MAX_LEN").map_or(512, |v| v.parse().unwrap());
     // The model (`TT_GEN_MODEL`): its preset and the weights `cargo xtask fetch-weights` puts in
     // place. burn-flex's baseline takes `TT_GEN_FLEX_SAMPLES` samples (SmolLM2-1.7B on the host
     // takes about a minute a sample; 0 leaves the baseline out), and each generation `TT_GEN_NEW`
@@ -1039,9 +1040,10 @@ fn traced_generation() {
     }
     // The chunk sizes a prompt is fed in (`TT_GEN_BUCKETS`; default the cache's,
     // `Shapes::for_cache`).
-    let buckets: Vec<usize> = std::env::var("TT_GEN_BUCKETS")
-        .map(|v| v.split(',').map(|b| b.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|_| tt_models::generate::Shapes::for_cache(max_len).chunks);
+    let buckets: Vec<usize> = std::env::var("TT_GEN_BUCKETS").map_or_else(
+        |_| tt_models::generate::Shapes::for_cache(max_len).chunks,
+        |v| v.split(',').map(|b| b.trim().parse().unwrap()).collect(),
+    );
     let run = GenRun {
         name,
         config,
@@ -1119,11 +1121,14 @@ fn traced_batched_generation() {
     };
     // Long prompts (W3: decode at 4K and 8K positions, where each step reads every sequence's
     // cache): `TT_GEN_PROMPTS`, and fewer passes with `TT_GEN_SAMPLES`.
-    let lengths: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or(GEN_PROMPTS.to_vec(), |v| {
-        v.split(',')
-            .map(|n| n.trim().parse().expect("TT_GEN_PROMPTS: a list of lengths"))
-            .collect()
-    });
+    let lengths: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or_else(
+        |_| GEN_PROMPTS.to_vec(),
+        |v| {
+            v.split(',')
+                .map(|n| n.trim().parse().expect("TT_GEN_PROMPTS: a list of lengths"))
+                .collect()
+        },
+    );
     let samples = env("TT_GEN_SAMPLES", SAMPLES);
     assert!(
         lengths.iter().all(|&l| l + new <= max_len),
@@ -1216,7 +1221,7 @@ fn traced_batched_generation() {
                     match &first {
                         None => first = Some(ids),
                         Some(f) if !skip_a => {
-                            assert_eq!(f, &ids, "batch {batch}: a prefill's tokens")
+                            assert_eq!(f, &ids, "batch {batch}: a prefill's tokens");
                         }
                         Some(_) => {}
                     }
@@ -1256,7 +1261,7 @@ fn traced_batched_generation() {
                     match &chosen {
                         None => chosen = Some(tokens),
                         Some(c) if !skip_a => {
-                            assert_eq!(c, &tokens, "batch {batch}: a pass's tokens")
+                            assert_eq!(c, &tokens, "batch {batch}: a pass's tokens");
                         }
                         Some(_) => {}
                     }
@@ -1370,21 +1375,29 @@ fn decode_ms(g: &tt_models::generate::Generation) -> f64 {
     d[d.len() / 2]
 }
 
+/// How [`weight_storage_probe`] has a model's weights lie.
+#[derive(Clone, Copy)]
+enum WeightStorage {
+    /// As they are made.
+    F32,
+    In(tt_models::quant::Format),
+}
+
 /// `TT_WEIGHT_STORAGE`: a probe outside the numeric contracts, every weight but the embedding
 /// table stored in one format (`Llama::with_stored_weights`) and the model made for no contract:
 /// `bf16` (the SmolLM2 checkpoints are BF16, so the logits are the F32 model's bit for bit,
 /// `step234`), `bfp8`, `bfp4`, `bfp2` (block floating point, which rounds the weights: the logits
 /// are those of the F32 model holding the rounded values, `step240`), or `f32` (kept F32). Unset:
 /// the contract decides ([`bench_contract`]).
-fn weight_storage_probe() -> Option<Option<tt_models::quant::Format>> {
+fn weight_storage_probe() -> Option<WeightStorage> {
     use tt_models::quant::Format;
     let v = std::env::var("TT_WEIGHT_STORAGE").ok()?;
     Some(match v.as_str() {
-        "bf16" => Some(Format::Bf16Stored),
-        "bfp8" => Some(Format::Bfp8),
-        "bfp4" => Some(Format::Bfp4),
-        "bfp2" => Some(Format::Bfp2),
-        "f32" => None,
+        "bf16" => WeightStorage::In(Format::Bf16Stored),
+        "bfp8" => WeightStorage::In(Format::Bfp8),
+        "bfp4" => WeightStorage::In(Format::Bfp4),
+        "bfp2" => WeightStorage::In(Format::Bfp2),
+        "f32" => WeightStorage::F32,
         other => panic!("TT_WEIGHT_STORAGE={other}: bf16, bfp8, bfp4, bfp2 or f32"),
     })
 }
@@ -1503,8 +1516,8 @@ fn bench_plan() -> tt_models::quant::Plan {
             });
     }
     match weight_storage_probe() {
-        Some(Some(format)) => Plan::stored_weights(format),
-        Some(None) => Plan::new(),
+        Some(WeightStorage::In(format)) => Plan::stored_weights(format),
+        Some(WeightStorage::F32) => Plan::new(),
         None => {
             let (numerics, options) = bench_contract();
             Plan::for_numerics(numerics, options)
@@ -1517,15 +1530,18 @@ fn bench_plan() -> tt_models::quant::Plan {
 /// for no contract. `for_inference` fuses, so an unfused model is a probe's.
 fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) -> Llama<B> {
     let probe = weight_storage_probe();
-    if let Some(format) = probe.or_else(|| (!fused).then(bench_plan_format)) {
+    if let Some(storage) = probe.or_else(|| (!fused).then(unfused_storage)) {
+        let name = match storage {
+            WeightStorage::F32 => "f32".into(),
+            WeightStorage::In(format) => format!("{format:?}"),
+        };
         println!(
-            "BENCH {{\"kind\":\"conditions\",\"numerics\":\"none\",\"weight_storage\":\"{}\"}}",
-            format.map_or("f32".into(), |f| format!("{f:?}"))
+            "BENCH {{\"kind\":\"conditions\",\"numerics\":\"none\",\"weight_storage\":\"{name}\"}}"
         );
         let m = if fused { m.fused() } else { m };
-        return match format {
-            Some(format) => m.with_stored_weights(format),
-            None => m,
+        return match storage {
+            WeightStorage::In(format) => m.with_stored_weights(format),
+            WeightStorage::F32 => m,
         };
     }
     let (numerics, options) = bench_contract();
@@ -1548,10 +1564,12 @@ fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) ->
     m.for_inference(numerics, options).unwrap()
 }
 
-/// The one format of an unfused bench under the contract: the reference's BF16, else a probe.
-fn bench_plan_format() -> Option<tt_models::quant::Format> {
+/// The weights' storage of an unfused bench under the contract: the reference's BF16, else a probe.
+fn unfused_storage() -> WeightStorage {
     match bench_contract() {
-        (burn_tt::Numerics::Reference, _) => Some(tt_models::quant::Format::Bf16Stored),
+        (burn_tt::Numerics::Reference, _) => {
+            WeightStorage::In(tt_models::quant::Format::Bf16Stored)
+        }
         _ => panic!("an unfused model (TT_GEN_FUSED=0) is a probe: set TT_WEIGHT_STORAGE"),
     }
 }
@@ -1585,7 +1603,7 @@ fn weight_bytes<B: burn::tensor::backend::Backend>(m: &Llama<B>) -> f64 {
                 Format::Bfp2 => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / f64::from(TileFormat::TILE_DATUMS);
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1619,7 +1637,7 @@ fn qwen_step_bytes<B: burn::tensor::backend::Backend>(
                 (2, Format::Bfp2) => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / f64::from(TileFormat::TILE_DATUMS);
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1651,7 +1669,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
     let prompt = |len: usize| gen_prompt(len, config.vocab);
     {
         let d = *d;
-        let weights = quantized().map_or(name.to_string(), |(dir, _)| dir);
+        let weights = quantized().map_or_else(|| name.to_string(), |(dir, _)| dir);
         let (m, _) = Llama::<B>::pretrained(config, &weights, Precision::F32, &d).unwrap();
         // What a decode step reads at least: every parameter once, in its stored format (counted
         // before fusing).
@@ -1712,13 +1730,13 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
                 let real: u64 = units
                     .iter()
                     .flatten()
-                    .map(|u| u.stream.entries as u64 * 32)
+                    .map(|u| u64::from(u.stream.entries) * 32)
                     .sum();
                 let sections: u64 = units
                     .iter()
                     .flatten()
                     .map(|u| {
-                        2 * *u.stream.heads.get(&tt_isa::dm::op::PAIR_CALL).unwrap_or(&0) as u64
+                        2 * u64::from(*u.stream.heads.get(&tt_isa::dm::op::PAIR_CALL).unwrap_or(&0))
                     })
                     .sum();
                 let unit_traces = units.iter().flatten().count();
@@ -1961,11 +1979,11 @@ fn report_nc_waits(waits: &[[u32; 8]], len: usize, new: usize) {
     line += &format!(
         " B pump turns max {} a step, longest {:.1} us;",
         turns as usize / new,
-        longest as f64 / 1350.0
+        f64::from(longest) / 1350.0
     );
     for (k, name) in names.iter().enumerate() {
-        let sum: f64 = busy.iter().map(|w| w[k] as f64).sum();
-        let max = busy.iter().map(|w| w[k]).max().unwrap_or(0) as f64;
+        let sum: f64 = busy.iter().map(|w| f64::from(w[k])).sum();
+        let max = f64::from(busy.iter().map(|w| w[k]).max().unwrap_or(0));
         line += &format!(
             " {name} mean {:.1} max {:.1};",
             us(sum / busy.len().max(1) as f64),
@@ -2292,7 +2310,7 @@ fn traced_generation_stream_ceiling() {
             std::env::var("TT_IN_FLIGHT_CAP").unwrap_or_default(),
             std::env::var("TT_STREAM_CAP_BF16").unwrap_or_default(),
         );
-        let weights = quantized().map_or(name.clone(), |(dir, _)| dir);
+        let weights = quantized().map_or_else(|| name.clone(), |(dir, _)| dir);
         let (m, _) =
             Llama::<burn_tt::Tt>::pretrained(&config, &weights, Precision::F32, &d).unwrap();
         let m = bench_model(m, true);
@@ -2379,9 +2397,10 @@ fn traced_generation_stream_ceiling() {
         let g = build("second");
         // Which block each product question chose in the builds (roadmap Track 2 follow-up 1, H14).
         print_measured(&format!("{name} stream ceiling ({tag})"));
-        let prompts: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or(vec![32, 256], |v| {
-            v.split(',').map(|n| n.trim().parse().unwrap()).collect()
-        });
+        let prompts: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or_else(
+            |_| vec![32, 256],
+            |v| v.split(',').map(|n| n.trim().parse().unwrap()).collect(),
+        );
         // A long prompt's prefill takes tens of seconds a sample: `TT_GEN_SAMPLES` takes fewer.
         let samples = env("TT_GEN_SAMPLES", SAMPLES);
         for len in prompts {
@@ -2408,7 +2427,7 @@ fn traced_generation_stream_ceiling() {
                 match &first {
                     None => first = Some(out.tokens.clone()),
                     Some(t) if free_ops.is_empty() && !no_exchanges => {
-                        assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}")
+                        assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}");
                     }
                     Some(_) => {}
                 }
@@ -2772,12 +2791,15 @@ fn inkling_traced_generation() {
             // the cache's): `TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_STEPS` and `TT_GEN_PREFIXES`
             // (comma lists; the cache's length is added to the last two), for long prompts.
             let list = |k: &str, default: &[usize]| -> Vec<usize> {
-                std::env::var(k).map_or(default.to_vec(), |v| {
-                    v.split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.parse().unwrap())
-                        .collect()
-                })
+                std::env::var(k).map_or_else(
+                    |_| default.to_vec(),
+                    |v| {
+                        v.split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.parse().unwrap())
+                            .collect()
+                    },
+                )
             };
             let max_len: usize = std::env::var("TT_GEN_MAX_LEN").map_or(64, |v| v.parse().unwrap());
             let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS", &[8]))
@@ -2962,9 +2984,9 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
         }
         one("load", t0.elapsed());
         let max_len = number("TT_GEN_MAX_LEN", 64);
-        let chunks = list("TT_GEN_CHUNKS").unwrap_or(vec![8, 16]);
+        let chunks = list("TT_GEN_CHUNKS").unwrap_or_else(|| vec![8, 16]);
         let mut shapes = Shapes::new(max_len, &chunks);
-        if let Some(v) = list("TT_GEN_PREFIXES").or((max_len == 64).then(Vec::new)) {
+        if let Some(v) = list("TT_GEN_PREFIXES").or_else(|| (max_len == 64).then(Vec::new)) {
             shapes = shapes.with_prefixes(&v);
         }
         if let Some(v) = list("TT_GEN_STEPS") {
@@ -2983,7 +3005,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
                 all as f64 / 1e9
             );
         }
-        for n in list("TT_GEN_PREFILL_LEN").unwrap_or(vec![56]) {
+        for n in list("TT_GEN_PREFILL_LEN").unwrap_or_else(|| vec![56]) {
             let prefills = number("TT_GEN_PREFILLS", 0);
             if prefills == 0 {
                 break;

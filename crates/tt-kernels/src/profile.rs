@@ -146,10 +146,10 @@ impl Event {
                     ev::ROLE_DRAIN => RoleTotal::Drain,
                     _ => RoleTotal::Words,
                 },
-                amount: (detail as u64) << ev::PUSH_UNIT_SHIFT,
+                amount: u64::from(detail) << ev::PUSH_UNIT_SHIFT,
             },
             (ev::MOVER, ev::READ_BYTES) => Event::ReadBytes {
-                bytes: (detail as u64) << ev::READ_UNIT_SHIFT,
+                bytes: u64::from(detail) << ev::READ_UNIT_SHIFT,
             },
             (ev::MOVER, ev::BATCH_BASE) => Event::BatchBase {
                 record: detail & !ev::BATCH_LOG_FULL,
@@ -162,7 +162,7 @@ impl Event {
             },
             (ev::MOVER, ev::BATCH_TIME) => Event::BatchTime,
             (ev::MOVER, ev::BATCH_TOTAL) => Event::BatchTotal {
-                amount: (detail as u64) << ev::PUSH_UNIT_SHIFT,
+                amount: u64::from(detail) << ev::PUSH_UNIT_SHIFT,
             },
             (ev::MOVER, ev::NC_RECORD) => Event::NcRecord { tag: detail },
             (ev::MOVER, ev::NC_LOST) => Event::NcLost { records: detail },
@@ -172,7 +172,7 @@ impl Event {
             },
             (ev::MOVER, ev::RELEASE) => Event::Release {
                 phase: detail & ev::release::MASK,
-                cycles: (detail >> ev::RELEASE_CYCLES_SHIFT) as u64,
+                cycles: u64::from(detail >> ev::RELEASE_CYCLES_SHIFT),
             },
             (ev::MOVER, ev::BATCH_REPEAT) => Event::BatchRepeat,
             (ev::MOVER, ev::KICK | ev::ROLES_DONE) => Event::Kick {
@@ -352,7 +352,7 @@ impl UnitProfile {
                 Event::Throttle { cycles } => out.push(Span {
                     name: "throttle",
                     track: "mover",
-                    begin: e.cycles.saturating_sub(cycles as u64),
+                    begin: e.cycles.saturating_sub(u64::from(cycles)),
                     end: e.cycles,
                 }),
                 // Totals, not moments: the profile mode attributes them.
@@ -537,11 +537,11 @@ mod tests {
             e(m, ev::ENTRY_BEGIN, op::KERNEL, 21),
         ];
         for t in 0..3 {
-            v.push(e(t, ev::START, 0, 30 + t as u64));
+            v.push(e(t, ev::START, 0, 30 + u64::from(t)));
         }
         for t in 0..3 {
-            v.push(e(t, ev::PUSHED, 0, 40 + t as u64));
-            v.push(e(t, ev::RETIRED, 0, 50 + t as u64));
+            v.push(e(t, ev::PUSHED, 0, 40 + u64::from(t)));
+            v.push(e(t, ev::RETIRED, 0, 50 + u64::from(t)));
         }
         v.extend([
             e(m, ev::ENTRY_END, op::KERNEL, 60),
@@ -575,11 +575,11 @@ mod tests {
             e(m, ev::KICK, 7, 12),
         ];
         for t in 0..3 {
-            v.push(e(t, ev::WOKE, 0, 20 + t as u64));
-            v.push(e(t, ev::START, 0, 30 + t as u64));
-            v.push(e(t, ev::PUSHED, 0, 40 + t as u64));
-            v.push(e(t, ev::RETIRED, 0, 50 + t as u64));
-            v.push(e(t, ev::ACKED, 0, 55 + t as u64));
+            v.push(e(t, ev::WOKE, 0, 20 + u64::from(t)));
+            v.push(e(t, ev::START, 0, 30 + u64::from(t)));
+            v.push(e(t, ev::PUSHED, 0, 40 + u64::from(t)));
+            v.push(e(t, ev::RETIRED, 0, 50 + u64::from(t)));
+            v.push(e(t, ev::ACKED, 0, 55 + u64::from(t)));
         }
         v.extend([
             e(m, ev::ROLES_DONE, 7, 60),

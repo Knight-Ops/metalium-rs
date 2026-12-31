@@ -195,7 +195,7 @@ fn ragged_arg_extremes_feed_reductions_and_replay_a_trace_on_new_inputs() {
                 // An index vector into an integer reduction, and the picked values
                 // into another.
                 let (v, i) = x.clone().max_dim_with_indices(0);
-                (i.clone().sum_dim(1), v.sum_dim(1), x.argmin(1).max_dim(0))
+                (i.sum_dim(1), v.sum_dim(1), x.argmin(1).max_dim(0))
             };
             let want = |values: &[i32]| -> [Vec<i32>; 3] {
                 let imax = arg_along(values, &[rows, cols], 0, false);

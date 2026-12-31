@@ -111,7 +111,7 @@ fn pump_reads(most: u32, all: bool) -> u32 {
             return reads;
         }
         // SAFETY: a cursor's step is `tt_isa`'s, which knows of no cell.
-        let step = unsafe { PUMP.with(|c| c.as_mut().and_then(|c| c.next())) };
+        let step = unsafe { PUMP.with(|c| c.as_mut().and_then(Iterator::next)) };
         let e = match step {
             None => {
                 read_mark(in_window());
@@ -171,7 +171,7 @@ fn fetch_ahead(me: (u8, u8), usable: u32, after: Option<u32>) {
     };
     let mut i = SCANNED.get();
     while i < n {
-        let a = at + i as u64 * dm::ENTRY_BYTES;
+        let a = at + u64::from(i) * dm::ENTRY_BYTES;
         let head = rd(a);
         let step = if head == op::LOOP {
             let body = rd(a + 8);

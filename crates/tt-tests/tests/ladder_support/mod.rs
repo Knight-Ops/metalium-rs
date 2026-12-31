@@ -125,7 +125,7 @@ pub fn flex_then_device<H: EagerDecoder<Flex>, T: EagerDecoder<TtBackend>>(
                 g.times[0],
                 g.times[1..]
                     .iter()
-                    .map(|t| format!("{:.0?}", t))
+                    .map(|t| format!("{t:.0?}"))
                     .collect::<Vec<_>>()
             );
         }

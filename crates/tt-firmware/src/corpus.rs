@@ -61,7 +61,7 @@ pub mod experiment {
 
     pub(super) fn after_retire() {
         if let Some(f) = AFTER_RETIRE.get() {
-            f()
+            f();
         }
     }
 }
@@ -128,7 +128,7 @@ fn trace(on: bool, thread: u32, event: u32) {
             l1_write32(
                 tt_isa::tensix::timestamper::TIMESTAMP,
                 tt_isa::tensix::timestamper::event_128(mailbox::trace::token(thread, event)),
-            )
+            );
         };
     }
 }
@@ -235,7 +235,7 @@ where
         Thread::INDEX,
     );
     let mut push_window = read(mb.push_window());
-    let program_addr = read(mb.program_addr()) as u64;
+    let program_addr = u64::from(read(mb.program_addr()));
     if read(mb.unwedge()) != 0 {
         unwedge();
     }
@@ -274,7 +274,7 @@ where
         mb.program()
     } else {
         if program_addr % 16 != 0
-            || !tt_isa::l1::PROGRAM_CACHE.contains(program_addr, program_len as u64 * 4)
+            || !tt_isa::l1::PROGRAM_CACHE.contains(program_addr, u64::from(program_len) * 4)
         {
             fail_in(mb, panic_code::EXPLICIT);
         }
@@ -496,7 +496,7 @@ where
         let since = totals.now();
         // SAFETY: the host validated the code and ran it against the program's expansion
         // (`tt_isa::ttinsn`); `run_stream` checked it lies in the program cache, aligned.
-        unsafe { crate::fused::call(address as u64, args) };
+        unsafe { crate::fused::call(u64::from(address), args) };
         let since = totals.pushed(since);
         trace(last_traced, Thread::INDEX, mailbox::trace::PUSHED);
         wait_for_coprocessor();
@@ -508,7 +508,7 @@ where
     let since = totals.now();
     if !paramed && !looped {
         let mut push = Pusher::<Riscv, Thread> {
-            program: address as u64,
+            program: u64::from(address),
             push_window,
             until_drain: push_window,
             pushed: 0,
@@ -565,7 +565,7 @@ where
     // peer in it.
     let mut fused = 0;
     for index in 0..count {
-        let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
+        let offset = 4 + u64::from(index) * u64::from(dataflow::STEP_WORDS);
         let (address, length) = (read(offset), read(offset + 1));
         if !(address == 0 && length == 0 || dataflow::program(address, length))
             || read(offset + 2) != 0
@@ -584,7 +584,7 @@ where
         // Once a run, before any of its fused code: the host wrote it before the run's
         // generation, and nothing writes the program cache while a run uses it.
         // SAFETY: an aligned word of a checked program in the cache; this core's own bit.
-        unsafe { crate::fused::invalidate_icache(fused as u64, 1 << (1 + Thread::INDEX)) };
+        unsafe { crate::fused::invalidate_icache(u64::from(fused), 1 << (1 + Thread::INDEX)) };
     }
     let capacity = capacity as u16;
     // A role that starts a kernel its peers have refused waits in the coprocessor, where nothing
@@ -600,7 +600,7 @@ where
             totals.waited(since);
         }
         batches.record(index, 1);
-        let offset = 4 + index as u64 * dataflow::STEP_WORDS as u64;
+        let offset = 4 + u64::from(index) * u64::from(dataflow::STEP_WORDS);
         push_body::<Riscv, Thread>(
             mb,
             read(offset),

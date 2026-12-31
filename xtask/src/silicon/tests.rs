@@ -204,7 +204,10 @@ fn filters_order_the_selection_and_must_each_match() {
             .to_vec()
     };
     let order = |filters: &[&str]| {
-        let filters: Vec<String> = filters.iter().map(|f| f.to_string()).collect();
+        let filters: Vec<String> = filters
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         in_filter_order(tests(), &filters)
             .map(|s| s.into_iter().map(|s| s.test).collect::<Vec<_>>())
     };

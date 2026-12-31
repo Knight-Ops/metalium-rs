@@ -42,7 +42,7 @@ impl Page {
     pub fn bytes(self) -> Option<u64> {
         match self {
             Page::Batch => None,
-            Page::Tiles { format, tiles } => Some(format.slot_bytes() * tiles as u64),
+            Page::Tiles { format, tiles } => Some(format.slot_bytes() * u64::from(tiles)),
         }
     }
 }
@@ -127,7 +127,7 @@ impl Channel {
         words::Buffer {
             stream,
             action,
-            capacity: self.depth as u32,
+            capacity: u32::from(self.depth),
         }
         .encode()
     }
@@ -292,13 +292,13 @@ impl Ring {
             Slots::L1 { base } => base,
             Slots::Gddr { offset, .. } => offset,
         };
-        base + (page % self.depth as u32) * self.page_bytes
+        base + (page % u32::from(self.depth)) * self.page_bytes
     }
 
     fn credit_entry(at: (u8, u8), word: u32, value: u32) -> [u32; 8] {
         words::Credit {
-            x: at.0 as u32,
-            y: at.1 as u32,
+            x: u32::from(at.0),
+            y: u32::from(at.1),
             addr: word,
             value,
         }
@@ -316,10 +316,10 @@ impl Ring {
         self.validate()?;
         let mut out = Vec::new();
         let consumers = self.consumers.len() as u32;
-        if page >= self.depth as u32 {
+        if page >= u32::from(self.depth) {
             out.push(Self::wait_entry(
                 self.freed,
-                (page + 1 - self.depth as u32) * consumers,
+                (page + 1 - u32::from(self.depth)) * consumers,
             ));
         }
         let slot = self.slot(page);
@@ -338,8 +338,8 @@ impl Ring {
                 }
                 .encode(),
                 (Slots::L1 { .. }, [one]) => words::L1Write {
-                    x: one.0 as u32,
-                    y: one.1 as u32,
+                    x: u32::from(one.0),
+                    y: u32::from(one.1),
                     to,
                     from,
                     len,
@@ -373,15 +373,18 @@ impl Ring {
     /// `silicon_bench_eth_ring`). `n` at most the depth.
     pub fn send_batch(&self, first: u32, n: u32, from: u32) -> Result<Vec<[u32; 8]>, ChannelError> {
         self.validate()?;
-        if self.consumers.len() != 1 || n == 0 || n > self.depth as u32 {
+        if self.consumers.len() != 1 || n == 0 || n > u32::from(self.depth) {
             return Err(ChannelError::Invalid(
                 "a batch is 1..=depth pages of a one-consumer ring".into(),
             ));
         }
         let last = first + n - 1;
         let mut out = Vec::new();
-        if last >= self.depth as u32 {
-            out.push(Self::wait_entry(self.freed, last + 1 - self.depth as u32));
+        if last >= u32::from(self.depth) {
+            out.push(Self::wait_entry(
+                self.freed,
+                last + 1 - u32::from(self.depth),
+            ));
         }
         for j in 0..n {
             let mut page = self.send(first + j, from + j * self.page_bytes)?;
@@ -439,10 +442,10 @@ impl Ring {
     pub fn check_send(&self, entries: &[[u32; 8]]) -> Result<(), ChannelError> {
         self.validate()?;
         let consumers = self.consumers.len() as u32;
-        let depth = self.depth as u32;
+        let depth = u32::from(self.depth);
         let ring = {
-            let base = self.slot(0) as u64;
-            base..base + depth as u64 * self.page_bytes as u64
+            let base = u64::from(self.slot(0));
+            base..base + u64::from(depth) * u64::from(self.page_bytes)
         };
         // The page being written: the first not yet credited to every consumer.
         let mut page = 0u32;
@@ -471,9 +474,9 @@ impl Ring {
                 if at + len <= ring.start || at >= ring.end {
                     continue;
                 }
-                let bytes = self.page_bytes as u64;
+                let bytes = u64::from(self.page_bytes);
                 let index = ((at.max(ring.start) - ring.start) / bytes) as u32;
-                let slot = ring.start + index as u64 * bytes;
+                let slot = ring.start + u64::from(index) * bytes;
                 if at < slot || at + len > slot + bytes {
                     return Err(ChannelError::OutsideSlot { page, entry });
                 }
@@ -514,11 +517,11 @@ impl Ring {
             }
             let sent = words::Credit::of(e).filter(|c| c.addr == self.received && ours(c.x, c.y));
             if let Some(words::Credit { value: pages, .. }) = sent {
-                if written < self.page_bytes as u64 {
+                if written < u64::from(self.page_bytes) {
                     return Err(ChannelError::Unwritten {
                         page,
                         written,
-                        bytes: self.page_bytes as u64,
+                        bytes: u64::from(self.page_bytes),
                         entry,
                     });
                 }
@@ -526,11 +529,11 @@ impl Ring {
                     // A credit for several pages: each of the next ones whole too.
                     for j in 0..(pages - 1) as usize {
                         let bytes = ahead.get(j).copied().unwrap_or(0);
-                        if bytes < self.page_bytes as u64 {
+                        if bytes < u64::from(self.page_bytes) {
                             return Err(ChannelError::Unwritten {
                                 page: page + 1 + j as u32,
                                 written: bytes,
-                                bytes: self.page_bytes as u64,
+                                bytes: u64::from(self.page_bytes),
                                 entry,
                             });
                         }
@@ -577,7 +580,7 @@ pub fn stalled<T: tt_device::Transport, N: tt_isa::noc::NocId>(
 
     let actor = if mover == tt_isa::dm::Mover::B { 0 } else { 4 };
     let reason = d.read32(w, tile, WAIT_REASON + actor * 4)?;
-    let have = d.read32(w, tile, wait.addr as u64)?;
+    let have = d.read32(w, tile, u64::from(wait.addr))?;
     let reached = (have.wrapping_sub(wait.target) as i32) >= 0;
     Ok((reason == CREDIT_WAIT && !reached).then_some(Stall {
         word: wait.addr,
@@ -596,7 +599,7 @@ pub fn prepare<T: tt_device::Transport, N: tt_isa::noc::NocId>(
     words: &[u32],
 ) -> Result<(), tt_device::TransportError> {
     for &word in words {
-        d.write32(w, tile, word as u64, 0)?;
+        d.write32(w, tile, u64::from(word), 0)?;
     }
     d.write32(w, tile, tt_isa::dataflow::ABORT, 0)
 }

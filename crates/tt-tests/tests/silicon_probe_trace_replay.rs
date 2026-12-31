@@ -148,9 +148,10 @@ fn dump(profile: &DeviceProfile, unit: usize) {
 #[ignore = "benchmark"]
 fn replay_dump() {
     let card = device_index();
-    let tiles: Vec<usize> = std::env::var("SWEEP_TILES")
-        .map(|s| s.split(',').map(|n| n.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|_| vec![1]);
+    let tiles: Vec<usize> = std::env::var("SWEEP_TILES").map_or_else(
+        |_| vec![1],
+        |s| s.split(',').map(|n| n.trim().parse().unwrap()).collect(),
+    );
     for tiles in tiles {
         fork_scope(|| {
             let mut s =
@@ -428,9 +429,10 @@ fn breakdown(s: &mut Card, name: &str, tiles: usize, trace: TraceId, reps: usize
 #[ignore = "benchmark"]
 fn replay_breakdown() {
     let card = device_index();
-    let tiles: Vec<usize> = std::env::var("SWEEP_TILES")
-        .map(|s| s.split(',').map(|n| n.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|_| vec![1, 8]);
+    let tiles: Vec<usize> = std::env::var("SWEEP_TILES").map_or_else(
+        |_| vec![1, 8],
+        |s| s.split(',').map(|n| n.trim().parse().unwrap()).collect(),
+    );
     for tiles in tiles {
         fork_scope(|| {
             let mut s =

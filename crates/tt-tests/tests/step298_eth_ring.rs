@@ -379,7 +379,7 @@ fn a_record_out_of_order_stops_the_receiver() {
                 .unwrap();
             match m.wait_ring((a, wa), (b, wb), Dir::AToB, 1) {
                 Err(LinkError::Mover { code }) => {
-                    assert_eq!(code, mover::error::RING_ORDER, "{what}")
+                    assert_eq!(code, mover::error::RING_ORDER, "{what}");
                 }
                 other => panic!("{what}: {other:?}"),
             }

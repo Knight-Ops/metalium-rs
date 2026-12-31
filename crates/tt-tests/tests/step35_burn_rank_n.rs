@@ -57,7 +57,7 @@ fn same(got: Vec<u32>, want: Vec<u32>) -> bool {
 fn computed_on_device<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 
@@ -94,10 +94,10 @@ fn tensors_of_any_rank_stay_on_the_device() {
             Tensor::<TtBackend, 1>::from_data(TensorData::new(pv.clone(), [n]), &d).to_device(&d);
         let g =
             Tensor::<TtBackend, 1>::from_data(TensorData::new(gv.clone(), [n]), &d).to_device(&d);
-        let fp = Tensor::<Flex, 1>::from_data(TensorData::new(pv.clone(), [n]), &FlexDevice);
-        let fg = Tensor::<Flex, 1>::from_data(TensorData::new(gv.clone(), [n]), &FlexDevice);
+        let fp = Tensor::<Flex, 1>::from_data(TensorData::new(pv, [n]), &FlexDevice);
+        let fg = Tensor::<Flex, 1>::from_data(TensorData::new(gv, [n]), &FlexDevice);
         let before = tensor_traffic();
-        let step = p.clone() - g.clone().mul_scalar(0.1);
+        let step = p.clone() - g.mul_scalar(0.1);
         let during = tensor_traffic() - before;
         assert!(
             computed_on_device(&step),
@@ -105,19 +105,15 @@ fn tensors_of_any_rank_stay_on_the_device() {
         );
         assert_eq!(during.downloads, 0, "an SGD step on a bias: {during:?}");
         assert_eq!(step.dims(), [n]);
-        assert!(same(
-            bits(step),
-            bits(fp.clone() - fg.clone().mul_scalar(0.1))
-        ));
+        assert!(same(bits(step), bits(fp.clone() - fg.mul_scalar(0.1))));
 
         // Reshapes that keep the stored matrix are views: [1, n] <-> [n].
         let before = tensor_traffic();
-        let row: Tensor<TtBackend, 2> = p.clone().reshape([1, n]);
-        let back: Tensor<TtBackend, 1> = (row.clone() + row.clone()).reshape([n]);
+        let row: Tensor<TtBackend, 2> = p.reshape([1, n]);
+        let back: Tensor<TtBackend, 1> = (row.clone() + row).reshape([n]);
         assert!(computed_on_device(&back), "a row added and reshaped back");
         assert_eq!((tensor_traffic() - before).downloads, 0);
-        let fback: Tensor<Flex, 1> =
-            (fp.clone().reshape([1, n]) + fp.clone().reshape([1, n])).reshape([n]);
+        let fback: Tensor<Flex, 1> = (fp.clone().reshape([1, n]) + fp.reshape([1, n])).reshape([n]);
         assert!(same(bits(back), bits(fback)));
 
         // Uploaded at their own shape: a reshape on the way would change the
@@ -245,7 +241,7 @@ fn sums_over_leading_dimensions_are_flex_s_bits_on_the_device() {
             let before = tensor_traffic();
             // Over dim 0, then dim 1 of the result: what Burn's broadcast
             // backward does for a `[1, 1, d]` operand.
-            let s0 = tt.clone().sum_dim(0);
+            let s0 = tt.sum_dim(0);
             let s01 = s0.clone().sum_dim(1);
             let moved = tensor_traffic() - before;
             assert_eq!(
@@ -257,7 +253,7 @@ fn sums_over_leading_dimensions_are_flex_s_bits_on_the_device() {
                 computed_on_device(&s0) && computed_on_device(&s01),
                 "{shape:?}"
             );
-            let f0 = fx.clone().sum_dim(0);
+            let f0 = fx.sum_dim(0);
             assert!(same(bits(s0), bits(f0.clone())), "{shape:?}: over dim 0");
             assert!(
                 same(bits(s01), bits(f0.sum_dim(1))),

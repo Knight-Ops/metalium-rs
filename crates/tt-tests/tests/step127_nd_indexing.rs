@@ -443,10 +443,7 @@ fn scatter_float_add<const D: usize, const M: usize, const DV: usize>(
                 &FlexDevice,
             )
             .scatter_nd::<M, DV>(
-                Tensor::<Flex, M, Int>::from_data(
-                    TensorData::new(tup.clone(), idx_shape),
-                    &FlexDevice,
-                ),
+                Tensor::<Flex, M, Int>::from_data(TensorData::new(tup, idx_shape), &FlexDevice),
                 Tensor::<Flex, DV>::from_data(
                     TensorData::new(float_data(&vbits), vshape),
                     &FlexDevice,

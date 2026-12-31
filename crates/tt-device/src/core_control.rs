@@ -189,7 +189,7 @@ impl<T: Transport> Device<T> {
         else {
             return Err(TransportError::Misaligned {
                 bar: crate::Bar::Bar0,
-                offset: address as u64,
+                offset: u64::from(address),
                 len: 0,
                 reason: "RISCV B has no reset-PC override; its entry point is fixed at L1 offset 0",
             });
@@ -245,7 +245,7 @@ impl<T: Transport> Device<T> {
         load_address: u64,
     ) -> Result<()> {
         let core = Core::NC;
-        let stub_at = core.default_reset_pc() as u64;
+        let stub_at = u64::from(core.default_reset_pc());
         refuse_outside_l1(load_address, image.len())?;
         if load_address < tt_isa::dm::LIST {
             return Err(TransportError::OutOfBounds {
@@ -322,7 +322,7 @@ impl<T: Transport> Device<T> {
         // start rather than relying on the image happening to sit at the default.
         if core.reset_pc_register().is_some() {
             self.set_reset_pc(window, tile, core, load_address as u32)?;
-        } else if load_address != core.default_reset_pc() as u64 {
+        } else if load_address != u64::from(core.default_reset_pc()) {
             return Err(TransportError::Misaligned {
                 bar: crate::Bar::Bar0,
                 offset: load_address,
@@ -614,7 +614,7 @@ impl<T: Transport> Device<T> {
                 }));
             }
             self.tick(CYCLES_PER_POLL);
-            waited += CYCLES_PER_POLL as u64;
+            waited += u64::from(CYCLES_PER_POLL);
         }
     }
 

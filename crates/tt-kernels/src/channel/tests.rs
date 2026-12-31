@@ -14,7 +14,7 @@ fn a_local_credit_is_the_streams_cb_entry_and_passes_its_ownership_rule() {
                     words::Buffer {
                         stream,
                         action,
-                        capacity: depth as u32
+                        capacity: u32::from(depth)
                     }
                     .encode()
                 );
@@ -254,8 +254,8 @@ fn a_producer_that_breaks_the_protocol_is_refused() {
         assert!(
             matches!(
                 r.check_send(&late),
-                Err(ChannelError::Unwritten { page: 0, .. })
-                    | Err(ChannelError::WriteAfterCredit { page: 0, .. })
+                Err(ChannelError::Unwritten { page: 0, .. }
+                    | ChannelError::WriteAfterCredit { page: 0, .. })
             ),
             "{:?}",
             r.check_send(&late)

@@ -383,7 +383,7 @@ fn m07_unpacker_address_base_registers() {
         let w = dev
             .alloc_window(tt_device::tlb::WindowKind::TwoMib)
             .unwrap();
-        dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, field.addr32() as u32)
+        dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, u32::from(field.addr32()))
             .unwrap();
         harness::advance(dev, 64);
         let word = dev.read32(&w, tile, tensix::CFGREG_RDDATA).unwrap();
@@ -1057,7 +1057,7 @@ fn m19_config_words_land_as_written() {
                 .unwrap();
             let mut wrong = Vec::new();
             for &(addr32, want) in &intended {
-                dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, addr32 as u32)
+                dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, u32::from(addr32))
                     .unwrap();
                 harness::advance(dev, 64);
                 let got = dev.read32(&w, tile, tensix::CFGREG_RDDATA).unwrap();
@@ -1249,7 +1249,7 @@ fn m22_zero_flags_cleared_before_the_move() {
                 }
                 match unpacker {
                     Unpacker::SrcA => {
-                        math.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap())
+                        math.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
                     }
                     Unpacker::SrcB => {
                         for r in 0..2 {

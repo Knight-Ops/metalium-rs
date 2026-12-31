@@ -218,7 +218,7 @@ impl Plan {
                             .iter()
                             .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
                             .sum();
-                        (spared as u128, class_bytes(g, m).max(1) as u128)
+                        (u128::from(spared), u128::from(class_bytes(g, m).max(1)))
                     };
                     let (worst, _) = classes
                         .iter()
@@ -468,7 +468,7 @@ impl Plan {
                     // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
                     let of = |m: &Vec<usize>| -> (u128, u128) {
                         let spared: u64 = m.iter().map(|&t| gd[t]).sum();
-                        (spared as u128, cb(m).max(1) as u128)
+                        (u128::from(spared), u128::from(cb(m).max(1)))
                     };
                     let (worst, _) = classes
                         .iter()

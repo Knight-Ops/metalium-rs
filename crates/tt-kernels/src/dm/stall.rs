@@ -106,7 +106,7 @@ impl<N: NocId> DataMover<N> {
                 });
             }
             d.tick(CYCLES_PER_POLL);
-            ticks += CYCLES_PER_POLL as u64;
+            ticks += u64::from(CYCLES_PER_POLL);
         }
     }
 
@@ -122,7 +122,7 @@ impl<N: NocId> DataMover<N> {
         let shown = n.min(6);
         let mut entries = Vec::new();
         for e in 0..shown {
-            let at = self.mover.list + (first + e) as u64 * dm::ENTRY_BYTES;
+            let at = self.mover.list + u64::from(first + e) * dm::ENTRY_BYTES;
             let words = std::array::from_fn(|k| {
                 let word = d.read32(w, self.tile, at + 4 * k as u64);
                 word.unwrap_or(u32::MAX)
@@ -131,7 +131,7 @@ impl<N: NocId> DataMover<N> {
         }
         let credits: Vec<String> = (0..dm::CREDIT_WORDS)
             .map(
-                |i| match d.read32(w, self.tile, dm::credit_word(i) as u64) {
+                |i| match d.read32(w, self.tile, u64::from(dm::credit_word(i))) {
                     Ok(v) => format!("{v:#x}"),
                     Err(_) => "?".into(),
                 },

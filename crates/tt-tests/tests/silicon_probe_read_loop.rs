@@ -53,14 +53,14 @@ fn interpreter_cap_sweep() {
         let chans: Vec<_> = dram.channels().collect();
         let base = 64u64 << 20;
         let data = pattern(TOTAL as usize, 7);
-        d.dram_write(&w4, chans[0].range(base, TOTAL as u64).unwrap(), &data)
+        d.dram_write(&w4, chans[0].range(base, u64::from(TOTAL)).unwrap(), &data)
             .unwrap();
         let list = |len: u32| -> Vec<[u32; 8]> {
             (0..ENTRIES)
                 .map(|i| {
                     [
                         op::READ,
-                        chans[0].index() as u32,
+                        u32::from(chans[0].index()),
                         0,
                         (base as u32) + i * len,
                         L1 + (i * len) % L1_SPAN,
@@ -98,7 +98,7 @@ fn interpreter_cap_sweep() {
                 );
                 // The bytes arrived: what the last 256 KiB of destinations hold.
                 let mut back = vec![0u8; L1_SPAN as usize];
-                d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
+                d.l1_read(&w, t, u64::from(L1), &mut back).unwrap();
                 let span = (reads.len() as u32 * len).min(L1_SPAN);
                 let from = (reads.len() as u32 * len - span) as usize;
                 let tail = &data[from..from + span as usize];
@@ -143,14 +143,16 @@ fn bare_loop_against_interpreter() {
         let chans: Vec<_> = dram.channels().collect();
         let base = 64u64 << 20;
         let data = pattern(TOTAL as usize, 7);
-        d.dram_write(&w4, chans[0].range(base, TOTAL as u64).unwrap(), &data)
+        d.dram_write(&w4, chans[0].range(base, u64::from(TOTAL)).unwrap(), &data)
             .unwrap();
         // The mover's own ID for B (`TXN` in mover.rs), and the coordinate it reads as.
         let txn = TxnId::new(2).unwrap();
         let me = (t.x() as u8, t.y() as u8);
         let request = |len: u32, i: u32| {
             let off = i * len;
-            let range = chans[0].range(base + off as u64, len as u64).unwrap();
+            let range = chans[0]
+                .range(base + u64::from(off), u64::from(len))
+                .unwrap();
             let port = range.channel().port_for(Niu::Noc0, 0);
             DramMove::new(range, port, L1 + off % L1_SPAN, false, me, txn, Niu::Noc0)
                 .unwrap()
@@ -166,7 +168,7 @@ fn bare_loop_against_interpreter() {
         // `m`, at `cap`. Returns each repetition's cycles and window checksum, and how
         // many requests waited for room. The core is held in reset afterwards.
         let launch = |d: &mut Dev<'_>, m: u32, len: u32, cap: u32, count: u32| {
-            d.l1_write(&w, t, L1 as u64, &vec![0xA5u8; L1_SPAN as usize])
+            d.l1_write(&w, t, u64::from(L1), &vec![0xA5u8; L1_SPAN as usize])
                 .unwrap();
             for (at, v) in [
                 (rl::SEQ, 0),
@@ -183,10 +185,10 @@ fn bare_loop_against_interpreter() {
             for (k, v) in words(request(len, 0)).into_iter().enumerate() {
                 d.write32(&w, t, rl::REQUEST + 4 * k as u64, v).unwrap();
             }
-            d.write32(&w, t, rl::USABLE, dram.usable_mask() as u32)
+            d.write32(&w, t, rl::USABLE, u32::from(dram.usable_mask()))
                 .unwrap();
-            d.write32(&w, t, rl::ME_X, t.x() as u32).unwrap();
-            d.write32(&w, t, rl::ME_Y, t.y() as u32).unwrap();
+            d.write32(&w, t, rl::ME_X, u32::from(t.x())).unwrap();
+            d.write32(&w, t, rl::ME_Y, u32::from(t.y())).unwrap();
             if m == mode::TABLE || m == mode::DECODED {
                 let mut table = Vec::new();
                 for i in 0..count {
@@ -197,7 +199,7 @@ fn bare_loop_against_interpreter() {
                     } else {
                         [
                             op::READ,
-                            chans[0].index() as u32,
+                            u32::from(chans[0].index()),
                             0,
                             (base as u32) + i * len,
                             L1 + (i * len) % L1_SPAN,
@@ -227,7 +229,7 @@ fn bare_loop_against_interpreter() {
                 );
             }
             let cycles: Vec<f64> = (0..REPS as u64)
-                .map(|r| d.read32(&w, t, rl::CYCLES + 4 * r).unwrap() as f64)
+                .map(|r| f64::from(d.read32(&w, t, rl::CYCLES + 4 * r).unwrap()))
                 .collect();
             let checks: Vec<u32> = (0..REPS as u64)
                 .map(|r| d.read32(&w, t, rl::CHECKS + 4 * r).unwrap())
@@ -262,7 +264,7 @@ fn bare_loop_against_interpreter() {
                         );
                     }
                     let mut back = vec![0u8; L1_SPAN as usize];
-                    d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
+                    d.l1_read(&w, t, u64::from(L1), &mut back).unwrap();
                     assert!(
                         back == expected,
                         "{} {len} B reads at cap {cap} did not land",
@@ -280,7 +282,7 @@ fn bare_loop_against_interpreter() {
                         ),
                         "cycles",
                         "device",
-                        Stats::of(cycles.iter().map(|c| c / ENTRIES as f64)),
+                        Stats::of(cycles.iter().map(|c| c / f64::from(ENTRIES))),
                     );
                 }
             }
@@ -309,7 +311,7 @@ fn bare_loop_against_interpreter() {
                 .map(|i| {
                     [
                         op::READ,
-                        chans[0].index() as u32,
+                        u32::from(chans[0].index()),
                         0,
                         (base as u32) + i * len,
                         L1 + (i * len) % L1_SPAN,
@@ -376,7 +378,7 @@ fn records_against_entries() {
         for (c, ch) in chans.iter().enumerate() {
             d.dram_write(
                 &w4,
-                ch.range(base as u64, per_channel as u64).unwrap(),
+                ch.range(u64::from(base), u64::from(per_channel)).unwrap(),
                 &data[c],
             )
             .unwrap();
@@ -400,7 +402,7 @@ fn records_against_entries() {
                 .map(|k| {
                     [
                         op::READ,
-                        chans[(k % 8) as usize].index() as u32,
+                        u32::from(chans[(k % 8) as usize].index()),
                         0,
                         base + (k / 8) * SLOT,
                         L1 + (k % 64) * SLOT,
@@ -472,12 +474,13 @@ fn records_against_entries() {
                 rerun(d);
                 let samples: Vec<f64> = (0..REPS)
                     .map(|_| {
-                        d.l1_write(&w, t, L1 as u64, &vec![0xA5u8; window]).unwrap();
+                        d.l1_write(&w, t, u64::from(L1), &vec![0xA5u8; window])
+                            .unwrap();
                         let dt = rerun(d).saturating_sub(empty);
                         let mut back = vec![0u8; window];
-                        d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
+                        d.l1_read(&w, t, u64::from(L1), &mut back).unwrap();
                         assert!(back == expected, "{name} N={n}: the tiles did not land");
-                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / n as f64
+                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / f64::from(n)
                     })
                     .collect();
                 // The list the card ran is the form under test.
@@ -522,7 +525,7 @@ fn what_bounds_one_tiles_read_rate() {
         let base = 64u64 << 20;
         let data: Vec<Vec<u8>> = (0..8).map(|c| pattern(TOTAL as usize, 40 + c)).collect();
         for (c, ch) in chans.iter().enumerate() {
-            d.dram_write(&w4, ch.range(base, TOTAL as u64).unwrap(), &data[c])
+            d.dram_write(&w4, ch.range(base, u64::from(TOTAL)).unwrap(), &data[c])
                 .unwrap();
         }
         let (_, image, _) = tt_firmware_images::DM_B;
@@ -541,7 +544,7 @@ fn what_bounds_one_tiles_read_rate() {
                     let (c, off) = at(i);
                     [
                         op::READ,
-                        chans[c].index() as u32,
+                        u32::from(chans[c].index()),
                         0,
                         base as u32 + off,
                         L1 + (i * LEN) % L1_SPAN,
@@ -597,14 +600,14 @@ fn what_bounds_one_tiles_read_rate() {
                 let mut gbps = Vec::new();
                 let samples: Vec<f64> = (0..REPS)
                     .map(|_| {
-                        d.l1_write(&w, t, L1 as u64, &vec![0xA5u8; L1_SPAN as usize])
+                        d.l1_write(&w, t, u64::from(L1), &vec![0xA5u8; L1_SPAN as usize])
                             .unwrap();
                         let dt = rerun(d).saturating_sub(empty);
                         let mut back = vec![0u8; L1_SPAN as usize];
-                        d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
+                        d.l1_read(&w, t, u64::from(L1), &mut back).unwrap();
                         assert!(back == expected, "{pname}: the reads did not land");
-                        gbps.push((ENTRIES * LEN) as f64 / dt.as_secs_f64() / 1e9);
-                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / ENTRIES as f64
+                        gbps.push(f64::from(ENTRIES * LEN) / dt.as_secs_f64() / 1e9);
+                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / f64::from(ENTRIES)
                     })
                     .collect();
                 let label = format!("{pname}, {}", if traced { "traced" } else { "untraced" });

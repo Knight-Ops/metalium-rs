@@ -434,7 +434,7 @@ impl<'a> Call<'a> {
                 if names_backend(ty) || ty == "TensorData" {
                     format!("format!(\"{n}={{}}\", crate::unsupported::context(&{n}))")
                 } else {
-                    format!("format!(\"{n}={{:?}}\", {n})")
+                    format!("format!(\"{n}={{{n}:?}}\")")
                 }
             })
             .collect();

@@ -436,8 +436,7 @@ fn gates(
 pub fn gate_exists(root: &Path) -> impl Fn(&str, &str) -> bool + '_ {
     move |file, name| {
         std::fs::read_to_string(root.join(file))
-            .map(|text| text.contains(&format!("fn {name}(")))
-            .unwrap_or(false)
+            .is_ok_and(|text| text.contains(&format!("fn {name}(")))
     }
 }
 
@@ -529,9 +528,17 @@ pub fn apply(
             (
                 Provenance::Measured {
                     evidence,
-                    moved: m.moved.iter().map(|s| s.to_string()).collect(),
+                    moved: m
+                        .moved
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect(),
                     dropped: m.dropped.iter().map(|(s, _)| s.to_string()).collect(),
-                    widened: m.widened.iter().map(|s| s.to_string()).collect(),
+                    widened: m
+                        .widened
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect(),
                     worded,
                 },
                 page,
@@ -634,7 +641,10 @@ fn compare_fixed(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), S
             return Err(format!("`{}` replaces an absent fixed field", m.key));
         };
         let (first, width, value) = after;
-        if width == 0 || width >= 32 || first as u32 + width as u32 > 32 || value >= (1u32 << width)
+        if width == 0
+            || width >= 32
+            || u32::from(first) + u32::from(width) > 32
+            || value >= (1u32 << width)
         {
             return Err(format!(
                 "`{}` has an invalid replacement fixed field",
@@ -652,7 +662,10 @@ fn compare_fixed(measured: &Diagram, wh: &Diagram, m: &Measured) -> Result<(), S
         expected_fixed[index] = after;
     }
     for &(first, width, value) in m.added_fixed {
-        if width == 0 || width >= 32 || first as u32 + width as u32 > 32 || value >= (1u32 << width)
+        if width == 0
+            || width >= 32
+            || u32::from(first) + u32::from(width) > 32
+            || value >= (1u32 << width)
         {
             return Err(format!("`{}` has an invalid added fixed field", m.key));
         }

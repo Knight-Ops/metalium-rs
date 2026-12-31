@@ -18,7 +18,7 @@ fn reference(values: &[f32], image: TileImage) -> Vec<u8> {
     for (group, row) in values.chunks_exact(16).enumerate() {
         let exponent = row.iter().map(|v| (v.to_bits() >> 23) as u8).max().unwrap();
         result[image.header_bytes() + group] = exponent;
-        let quantum = 2.0f64.powi(exponent as i32 - 127 - 6);
+        let quantum = 2.0f64.powi(i32::from(exponent) - 127 - 6);
         for (col, value) in row.iter().enumerate() {
             let bits = value.to_bits() & 0xffff0000;
             let scaled = if bits & 0x7f800000 == 0 {
@@ -26,9 +26,9 @@ fn reference(values: &[f32], image: TileImage) -> Vec<u8> {
             } else if bits & 0x7f800000 == 0x7f800000 {
                 // Interpret the exponent-255 significand directly; IEEE f64
                 // arithmetic cannot represent the packer's NaN magnitude.
-                64.0 + ((bits >> 16) & 127) as f64 / 2.0
+                64.0 + f64::from((bits >> 16) & 127) / 2.0
             } else {
-                f32::from_bits(bits).abs() as f64 / quantum
+                f64::from(f32::from_bits(bits).abs()) / quantum
             };
             let magnitude = scaled.round().min(127.0) as u8;
             let width = image.format().datum_bits();
@@ -169,12 +169,12 @@ fn pack_block_formats() {
                 let decoded = if bits & 0x7f80 == 0 {
                     0.0
                 } else {
-                    f32::from_bits((bits as u32) << 16)
+                    f32::from_bits(u32::from(bits) << 16)
                 };
-                let quantum = 2.0f64.powi(exp as i32 - 127 - (width as i32 - 2));
-                let bound = (value as f64).abs() / 128.0 + quantum + 2.0f64.powi(-126);
+                let quantum = 2.0f64.powi(i32::from(exp) - 127 - (width as i32 - 2));
+                let bound = f64::from(value).abs() / 128.0 + quantum + 2.0f64.powi(-126);
                 assert!(
-                    (decoded as f64 - value as f64).abs() <= bound,
+                    (f64::from(decoded) - f64::from(value)).abs() <= bound,
                     "{format:?} datum {i}: compression bound {bound}"
                 );
             }
@@ -241,7 +241,7 @@ fn unpack_raw_block_formats() {
                     expected.push(if value & 0x7f80 == 0 {
                         0
                     } else {
-                        (value as u32) << 16
+                        u32::from(value) << 16
                     });
                 }
                 let mut up = datapath::src_thread_config();
