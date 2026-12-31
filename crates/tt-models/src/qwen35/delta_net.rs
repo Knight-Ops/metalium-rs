@@ -386,11 +386,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         let [n, t, _] = mixed.dims();
         let keys = |x: Tensor<B, 3>| x.reshape([n, t, cfg.linear_k_heads, cfg.linear_k_dim]);
         let (q, k) = (keys(updates.q), keys(updates.k));
-        let (from, to) = (2 * cfg.key_dim(), 2 * cfg.key_dim() + cfg.value_dim());
-        let v = mixed.clone().slice([0..n, 0..t, from..to]);
-        let v = v
-            .reshape([n, t, cfg.linear_v_heads, cfg.linear_v_dim])
-            .cast(DType::F32);
+        let v = (updates.v).reshape([n, t, cfg.linear_v_heads, cfg.linear_v_dim]);
         let (g, beta) = (updates.g, updates.beta);
         let out = if let Rows::Held = rows {
             // The other forms write the next state over `s` where a capture owns it.
