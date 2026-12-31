@@ -654,7 +654,13 @@ fn halves_product(s: &mut S, hv: Halves, ta: &DramTensor, b: &[f32]) -> Vec<u32>
         hv.n,
     );
     let out = s
-        .matmul_dram_halves_as(ta, [&lo, &hi], ROUTE, Fidelity::HiFi4, BUDGET, Elem::F32)
+        .matmul_dram_halves_as(
+            ta,
+            [&lo, &hi],
+            (ROUTE, Fidelity::HiFi4).into(),
+            BUDGET,
+            Elem::F32,
+        )
         .unwrap();
     let bits = read(s, &out);
     for t in [out, lo, hi] {
@@ -845,8 +851,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             .matmul_dram_halves_as(
                 &tall,
                 [&halves[0], &halves[1]],
-                ROUTE,
-                Fidelity::HiFi4,
+                (ROUTE, Fidelity::HiFi4).into(),
                 BUDGET,
                 Elem::F32,
             )
@@ -858,8 +863,7 @@ fn a_k_half_off_by_a_tile_is_caught_and_refusals_are_named() {
             .matmul_dram_halves_as(
                 &ta,
                 [&halves[0], &narrow],
-                ROUTE,
-                Fidelity::HiFi4,
+                (ROUTE, Fidelity::HiFi4).into(),
                 BUDGET,
                 Elem::F32,
             )

@@ -119,8 +119,7 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
                 &dkk,
                 &items,
                 [seq, dk, seq],
-                ROUTE,
-                Fidelity::HiFi4,
+                (ROUTE, Fidelity::HiFi4).into(),
                 BUDGET,
             )
             .unwrap();
@@ -169,8 +168,7 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
                 &dkk,
                 &p_items,
                 [seq, seq, dk],
-                ROUTE,
-                Fidelity::HiFi4,
+                (ROUTE, Fidelity::HiFi4).into(),
                 BUDGET,
             )
             .unwrap();
@@ -229,8 +227,7 @@ fn ragged_blocks_only_at_the_edge() {
                     &db,
                     &item(c0),
                     [rows, 40, 50],
-                    ROUTE,
-                    Fidelity::HiFi4,
+                    (ROUTE, Fidelity::HiFi4).into(),
                     BUDGET,
                 )
                 .unwrap_err();
@@ -239,7 +236,14 @@ fn ragged_blocks_only_at_the_edge() {
         // Two `[35, 32]` blocks end inside A and are not whole rows of it.
         let two = [item(0)[0], item(0)[0]];
         let e = s
-            .matmul_dram_batched(&da, &db, &two, [35, 32, 50], ROUTE, Fidelity::HiFi4, BUDGET)
+            .matmul_dram_batched(
+                &da,
+                &db,
+                &two,
+                [35, 32, 50],
+                (ROUTE, Fidelity::HiFi4).into(),
+                BUDGET,
+            )
             .unwrap_err();
         assert!(e.to_string().contains("not whole tiles"), "{e}");
 
@@ -253,8 +257,7 @@ fn ragged_blocks_only_at_the_edge() {
                 &db,
                 &item(32),
                 [rows, 64, 50],
-                ROUTE,
-                Fidelity::HiFi4,
+                (ROUTE, Fidelity::HiFi4).into(),
                 BUDGET,
             )
             .unwrap();

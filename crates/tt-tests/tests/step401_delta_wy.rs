@@ -510,8 +510,7 @@ fn a_head_s_slices_are_the_whole_head_bit_for_bit() {
                     items,
                     [vh * tp, vd],
                     [kd, width],
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                     1 << 40,
                 )
                 .unwrap();

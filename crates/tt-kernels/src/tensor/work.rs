@@ -54,6 +54,26 @@ pub enum Step {
 }
 
 impl Step {
+    /// The list `what`.
+    pub(crate) fn list(what: &'static str, entries: impl Into<Vec<[u32; 8]>>) -> Step {
+        let entries = entries.into();
+        Step::List { what, entries }
+    }
+
+    /// The transfer `what` of one batch: `read` fills the slots that `write` writes out.
+    pub(super) fn transfer(
+        what: &'static str,
+        read: Vec<[u32; 8]>,
+        write: impl Into<Vec<[u32; 8]>>,
+    ) -> Step {
+        let write = write.into();
+        Step::Transfer {
+            what,
+            depth: 1,
+            batches: vec![TransferBatch { read, write }],
+        }
+    }
+
     /// `programs` as a kernel started from `init`, with no `MOP` configured: one of its own, or staged
     /// in `half` of a double-buffered pair.
     pub(crate) fn kernel(
@@ -118,6 +138,14 @@ pub fn runs(len: usize, units: usize, max: usize) -> Vec<std::ops::Range<usize>>
     (0..parts)
         .map(|p| p * len / parts..(p + 1) * len / parts)
         .collect()
+}
+
+/// The rows (or columns) that the last tile of `len` of them holds.
+pub(super) fn last_tile(len: usize) -> u32 {
+    match len % 32 {
+        0 => 32,
+        n => n as u32,
+    }
 }
 
 /// `[mc, nc]` output tiles per block, shrunk from the one-tile plan's until
@@ -192,9 +220,6 @@ pub fn pipelining_pays(
     count >= 2 * units.max(1) && half <= 2 * full
 }
 
-/// `slots` tile slots of scratch for the mover's own use, planned in the data
-/// arena (`crate::l1`): where an element-wise run or a column sum stages its
-/// tiles.
 /// `want` staging slots, or as many as the arena holds ([`crate::l1::arena`]) where fewer: an even
 /// number, at least two, so batches can alternate halves.
 pub(super) fn arena_group(want: usize) -> usize {
@@ -202,13 +227,60 @@ pub(super) fn arena_group(want: usize) -> usize {
     want.min(slots / 2 * 2).max(2)
 }
 
+/// `slots` tile slots of scratch for the mover's own use, planned in the data
+/// arena (`crate::l1`): where an element-wise run or a column sum stages its
+/// tiles.
 pub(super) fn staging(name: &'static str, slots: usize) -> Result<u64> {
+    let [at] = scratch(crate::l1::arena(), [(name, slots)])?;
+    Ok(at)
+}
+
+/// Where a job has each of `runs` of tile slots, all held for the whole job and planned in `arena`.
+pub(super) fn scratch<const N: usize>(
+    arena: tt_isa::l1::Region,
+    runs: [(&'static str, usize); N],
+) -> Result<[u64; N]> {
     let mut req = crate::l1::Requirements::new(1);
-    let b = req.scratch(name, slots as u64 * TILE_SLOT, tt_isa::dram::ALIGN, 0..1);
+    let held = runs.map(|(name, slots)| {
+        req.scratch(name, slots as u64 * TILE_SLOT, tt_isa::dram::ALIGN, 0..1)
+    });
     let plan = req
-        .plan(crate::l1::arena())
+        .plan(arena)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    Ok(plan.addr(b))
+    Ok(held.map(|b| plan.addr(b)))
+}
+
+/// A job of several kernels, one after another over tiles that stay in L1.
+pub(super) struct Chain(Job);
+
+impl Chain {
+    /// After the list `what`, which reads the tiles.
+    pub(super) fn after(what: &'static str, entries: Vec<[u32; 8]>) -> Self {
+        Chain(vec![Step::list(what, entries)])
+    }
+
+    /// `kernel` next, the empty lists before it called `what` ([`Chain::then_between`]).
+    pub(super) fn then(&mut self, what: &'static str, kernel: Step) {
+        self.then_between([what; 2], kernel);
+    }
+
+    /// `kernel` next. A block is a list, a kernel and a list (`execution_groups`), so two empty lists lie
+    /// between two kernels: the one that closes a block and the one that opens the next, called
+    /// `between`.
+    pub(super) fn then_between(&mut self, between: [&'static str; 2], kernel: Step) {
+        if self.0.len() > 1 {
+            self.0.extend(between.map(|what| Step::list(what, [])));
+        }
+        self.0.push(kernel);
+    }
+
+    /// The job, ended by the list `what`, its kernels started from the same semaphores
+    /// ([`share_semaphore_init`]).
+    pub(super) fn written_by(mut self, what: &'static str, entries: Vec<[u32; 8]>) -> Job {
+        self.0.push(Step::list(what, entries));
+        share_semaphore_init(&mut self.0);
+        self.0
+    }
 }
 
 /// One semaphore initialisation for every kernel of `job`, where their plans agree on each

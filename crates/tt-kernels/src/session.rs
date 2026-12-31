@@ -63,6 +63,7 @@ use unit::{QueuedList, Unit};
 mod barrier_wait;
 mod bringup;
 mod capture;
+mod capture_end;
 mod claim;
 mod clears;
 mod counters;

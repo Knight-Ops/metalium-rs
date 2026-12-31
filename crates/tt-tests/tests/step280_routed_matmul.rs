@@ -27,7 +27,7 @@ use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed};
+use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes};
 use tt_ttsim::fork_scope;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -166,10 +166,13 @@ fn a_routed_product_s_column_blocks_are_the_dense_product_s_chosen_blocks() {
                         .matmul_routed(
                             &a,
                             &b,
-                            &di,
-                            [row, 3],
-                            block,
-                            Routed::Columns,
+                            &Routes {
+                                ids: &di,
+                                row,
+                                k: 3,
+                                block,
+                                mode: Routed::Columns,
+                            },
                             fidelity,
                             Elem::F32,
                         )
@@ -223,10 +226,13 @@ fn a_routed_product_s_row_blocks_are_the_dense_product_with_zeros_elsewhere() {
                         .matmul_routed(
                             &a,
                             &b,
-                            &di,
-                            [row, k],
-                            block,
-                            Routed::Rows,
+                            &Routes {
+                                ids: &di,
+                                row,
+                                k,
+                                block,
+                                mode: Routed::Rows,
+                            },
                             fidelity,
                             Elem::F32,
                         )
@@ -409,7 +415,19 @@ fn rows_and_alone<T: tt_device::Transport>(
     let kdim = av.len() / t;
     let product = |s: &mut Session<T>, a: &DramTensor, row: usize| -> Vec<u32> {
         let c = s
-            .matmul_routed(a, b, di, [row, 3], block, mode, Fidelity::HiFi4, Elem::F32)
+            .matmul_routed(
+                a,
+                b,
+                &Routes {
+                    ids: di,
+                    row,
+                    k: 3,
+                    block,
+                    mode,
+                },
+                Fidelity::HiFi4,
+                Elem::F32,
+            )
             .unwrap();
         assert_eq!(c.rows, a.rows, "{mode:?}: the result's rows");
         let v = s.download_bits(&c).unwrap();
@@ -534,10 +552,13 @@ fn several_rows_into_a_few_columns_are_each_rows_product_alone_bit_for_bit() {
             s.matmul_routed(
                 &a,
                 &narrow,
-                &di,
-                [0, 3],
-                block,
-                Routed::Columns,
+                &Routes {
+                    ids: &di,
+                    row: 0,
+                    k: 3,
+                    block,
+                    mode: Routed::Columns
+                },
                 Fidelity::HiFi4,
                 Elem::F32
             )
@@ -605,8 +626,20 @@ fn routed_layer<T: tt_device::Transport>(
         scalar2: 0.0,
     };
     let routed = |s: &mut Session<T>, a: &DramTensor, b: &DramTensor, mode| {
-        s.matmul_routed(a, b, di, [0, 3], block, mode, Fidelity::HiFi4, Elem::F32)
-            .unwrap()
+        s.matmul_routed(
+            a,
+            b,
+            &Routes {
+                ids: di,
+                row: 0,
+                k: 3,
+                block,
+                mode,
+            },
+            Fidelity::HiFi4,
+            Elem::F32,
+        )
+        .unwrap()
     };
     let g = routed(s, x, gate, Routed::Columns);
     let u = routed(s, x, up, Routed::Columns);

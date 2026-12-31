@@ -50,6 +50,63 @@ pub enum TileChoice {
     Rect { cols: usize, rows: usize },
 }
 
+/// The tiles a [`TileChoice`] is made from.
+struct AskedTiles {
+    /// In the order they are tried.
+    candidates: Vec<(u8, u8)>,
+    /// How many to keep, at most.
+    want: usize,
+    /// Is a wedged one an error (a tile named exactly, a rectangle's), or skipped with a warning?
+    strict: bool,
+}
+
+/// The tiles of `grid` that `choice` asks for, all of which it has.
+fn asked_tiles(grid: &Tensix, choice: TileChoice) -> Result<AskedTiles, SessionError> {
+    let all = || grid.tiles::<Noc0>().map(|t| (t.x(), t.y()));
+    let have = grid.tile_count();
+    let (candidates, want, strict): (Vec<(u8, u8)>, usize, bool) = match choice {
+        TileChoice::Exactly(x, y) if !grid.contains(x, y) => {
+            return Err(SessionError::NoSuchTile {
+                x,
+                y,
+                columns: grid.columns().collect(),
+            });
+        }
+        TileChoice::Exactly(x, y) => (vec![(x, y)], 1, true),
+        TileChoice::First => {
+            let mut all: Vec<_> = all().collect();
+            all.sort_unstable();
+            (all, 1, false)
+        }
+        TileChoice::Count(n) if n == 0 || n > have => {
+            return Err(SessionError::TooFewTiles { asked: n, have })
+        }
+        TileChoice::Count(n) => (all().collect(), n, false),
+        TileChoice::All => (all().collect(), usize::MAX, false),
+        TileChoice::Rect { cols, rows } => {
+            let mut ys: Vec<u8> = all().map(|t| t.1).collect();
+            ys.dedup();
+            let picked: Vec<(u8, u8)> = ys
+                .iter()
+                .take(rows)
+                .flat_map(|&y| all().filter(move |t| t.1 == y).take(cols))
+                .collect();
+            if cols == 0 || rows == 0 || picked.len() != cols * rows {
+                return Err(SessionError::TooFewTiles {
+                    asked: cols * rows,
+                    have: picked.len(),
+                });
+            }
+            (picked, cols * rows, true)
+        }
+    };
+    Ok(AskedTiles {
+        candidates,
+        want,
+        strict,
+    })
+}
+
 /// Try `candidates` in order until `want` of them pass `probe`, returning
 /// those that passed and those that did not. `probe` says whether a tile came
 /// out of reset (`Ok(false)`: wedged, skipped); its error ends the search.
@@ -141,66 +198,77 @@ impl<T: Transport> Session<T> {
     ) -> Result<Self, SessionError> {
         let config = KernelConfig::from_env()?;
         let grid = tensix_grid(&mut dev)?;
-        let have = grid.tile_count();
-        // The tiles to try, in order, how many to keep, and whether a wedged
-        // one is an error (a tile named exactly) or skipped with a warning.
-        let (candidates, want, strict): (Vec<(u8, u8)>, usize, bool) = match choice {
-            TileChoice::Exactly(x, y) => (vec![(x, y)], 1, true),
-            TileChoice::First => {
-                let mut all: Vec<(u8, u8)> = grid.tiles::<Noc0>().map(|t| (t.x(), t.y())).collect();
-                all.sort_unstable();
-                (all, 1, false)
-            }
-            TileChoice::Count(n) if n == 0 || n > have => {
-                return Err(SessionError::TooFewTiles { asked: n, have })
-            }
-            TileChoice::Count(n) => (
-                grid.tiles::<Noc0>().map(|t| (t.x(), t.y())).collect(),
-                n,
-                false,
-            ),
-            TileChoice::All => (
-                grid.tiles::<Noc0>().map(|t| (t.x(), t.y())).collect(),
-                usize::MAX,
-                false,
-            ),
-            TileChoice::Rect { cols, rows } => {
-                let all: Vec<(u8, u8)> = grid.tiles::<Noc0>().map(|t| (t.x(), t.y())).collect();
-                let mut ys: Vec<u8> = all.iter().map(|t| t.1).collect();
-                ys.dedup();
-                let picked: Vec<(u8, u8)> = ys
-                    .iter()
-                    .take(rows)
-                    .flat_map(|&y| all.iter().filter(move |t| t.1 == y).take(cols))
-                    .copied()
-                    .collect();
-                if cols == 0 || rows == 0 || picked.len() != cols * rows {
-                    return Err(SessionError::TooFewTiles {
-                        asked: cols * rows,
-                        have: picked.len(),
-                    });
-                }
-                (picked, cols * rows, true)
-            }
-        };
-        for &(x, y) in &candidates {
-            if !grid.contains(x, y) {
-                return Err(SessionError::NoSuchTile {
-                    x,
-                    y,
-                    columns: grid.columns().collect(),
-                });
-            }
-        }
+        let asked = asked_tiles(&grid, choice)?;
         let math = crate::sfpu::approx::MathMode::from_env().map_err(SessionError::Math)?;
-        let mut session = Session {
+        let mut session = Self::without_units(dev, images, grid, Settings::new(&config, math));
+        let (_, wedged) = healthy_tiles(&asked.candidates, asked.want, |(x, y)| {
+            let tile = NocCoord::new(x, y).expect("a grid tile is a NoC coordinate");
+            session
+                ._cleanup
+                .extend(register_cleanup(session.dev.transport(), tile)?);
+            session.units.push(Unit {
+                tile,
+                resident: None,
+                mover: None,
+                steps: 0,
+                lists: 0,
+                programs: ProgramCache::new(tt_isa::l1::PROGRAM_CACHE),
+                queued: Default::default(),
+                nc: None,
+                barrier_seen: 0,
+                recovered: false,
+            });
+            match session.prepare_unit(session.units.len() - 1) {
+                Ok(()) => Ok(true),
+                Err(e @ RunError::Wedged { .. }) if !asked.strict => {
+                    eprintln!("session: {e}; skipped");
+                    session.units.pop();
+                    Ok(false)
+                }
+                Err(e) => Err(SessionError::Reset(e)),
+            }
+        })?;
+        let tiles: Vec<(u8, u8)> = session
+            .units
+            .iter()
+            .map(|u| (u.tile.x(), u.tile.y()))
+            .collect();
+        session.barriers.release_rects = release_rects(&session.grid, &tiles);
+        let least = match choice {
+            TileChoice::All => 1,
+            _ => asked.want,
+        };
+        if session.units.len() < least {
+            return Err(SessionError::TooFewHealthy {
+                asked: least,
+                healthy: session.units.len(),
+                wedged,
+            });
+        }
+        // Host state only until a mover starts (`ensure_unit` hands it the window).
+        if config.reuse != tensor::Reuse::Off {
+            session
+                .set_operand_reuse(config.reuse)
+                .expect("no mover has started, so the window is the host's alone");
+        }
+        Ok(session)
+    }
+
+    /// A session that computes on no tile yet.
+    fn without_units(
+        dev: Device<T>,
+        images: RoleImages<'static>,
+        grid: Tensix,
+        settings: Settings,
+    ) -> Self {
+        Session {
             dataflow: DataflowStats::default(),
             dev,
             units: Vec::new(),
             grid,
             images,
             profiling: Default::default(),
-            settings: Settings::new(&config, math),
+            settings,
             twins: Default::default(),
             barriers: Default::default(),
             next_op: Default::default(),
@@ -223,55 +291,7 @@ impl<T: Transport> Session<T> {
             capture: None,
             health: Default::default(),
             _cleanup: Vec::new(),
-        };
-        let (_, wedged) = healthy_tiles(&candidates, want, |(x, y)| {
-            let tile = NocCoord::new(x, y).expect("a grid tile is a NoC coordinate");
-            session
-                ._cleanup
-                .extend(register_cleanup(session.dev.transport(), tile)?);
-            session.units.push(Unit {
-                tile,
-                resident: None,
-                mover: None,
-                steps: 0,
-                lists: 0,
-                programs: ProgramCache::new(tt_isa::l1::PROGRAM_CACHE),
-                queued: Default::default(),
-                nc: None,
-                barrier_seen: 0,
-                recovered: false,
-            });
-            match session.prepare_unit(session.units.len() - 1) {
-                Ok(()) => Ok(true),
-                Err(e @ RunError::Wedged { .. }) if !strict => {
-                    eprintln!("session: {e}; skipped");
-                    session.units.pop();
-                    Ok(false)
-                }
-                Err(e) => Err(SessionError::Reset(e)),
-            }
-        })?;
-        let tiles: Vec<(u8, u8)> = session
-            .units
-            .iter()
-            .map(|u| (u.tile.x(), u.tile.y()))
-            .collect();
-        session.barriers.release_rects = release_rects(&session.grid, &tiles);
-        let asked = if want == usize::MAX { 1 } else { want };
-        if session.units.len() < asked {
-            return Err(SessionError::TooFewHealthy {
-                asked,
-                healthy: session.units.len(),
-                wedged,
-            });
         }
-        // Host state only until a mover starts (`ensure_unit` hands it the window).
-        if config.reuse != tensor::Reuse::Off {
-            session
-                .set_operand_reuse(config.reuse)
-                .expect("no mover has started, so the window is the host's alone");
-        }
-        Ok(session)
     }
 
     /// Put every tile back to a known state: step 4 again, then the role

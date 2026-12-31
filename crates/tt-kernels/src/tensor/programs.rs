@@ -5,6 +5,7 @@ use tt_isa::dm::TILE_SLOT;
 use super::eltwise::Eltwise;
 use super::error::{Result, TensorError};
 use super::reduce::{finishing, ReduceThen};
+use super::work::Step;
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, MemoCache, Scalar, MOST};
 
@@ -314,6 +315,32 @@ pub(crate) struct RowsOp {
     pub rows: u32,
 }
 
+impl RowsOp {
+    /// `kind` over whole tiles, each with its own of the other operands'.
+    pub(crate) fn whole(kind: u32) -> Self {
+        RowsOp {
+            kind,
+            scalar: 0.0,
+            bcast: crate::sfpu::ops::Broadcast::None,
+            rows: 32,
+        }
+    }
+
+    /// Most tiles a run of it takes ([`sfpu_group`]), whatever its rows.
+    pub(crate) fn most_tiles(
+        self,
+        operands: crate::sfpu::kernel::Operands,
+        formats: crate::sfpu::kernel::Formats,
+    ) -> usize {
+        let op = Eltwise {
+            kind: self.kind,
+            scalar: self.scalar,
+            scalar2: 0.0,
+        };
+        sfpu_group(op, self.bcast, operands, false, formats)
+    }
+}
+
 /// Where the caller placed a run's operands and result.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RunSlots {
@@ -326,12 +353,52 @@ pub(crate) struct RunSlots {
     pub out_at: u64,
 }
 
-/// `op` over a run placed by hand, one kernel of an op that has several: its layout and programs.
+impl RunSlots {
+    /// `tiles` tiles from `a_at`, their results from `out_at`.
+    pub(crate) fn unary(tiles: usize, a_at: u64, out_at: u64) -> Self {
+        RunSlots {
+            tiles,
+            a_at,
+            b_at: None,
+            b_once: false,
+            c_at: None,
+            out_at,
+        }
+    }
+
+    /// Each tile with its own of `B`'s, from `b_at`.
+    pub(crate) fn by(self, b_at: u64) -> Self {
+        RunSlots {
+            b_at: Some(b_at),
+            b_once: false,
+            ..self
+        }
+    }
+
+    /// Every tile with the one of `B` at `b_at`: a column.
+    pub(crate) fn by_column(self, b_at: u64) -> Self {
+        RunSlots {
+            b_at: Some(b_at),
+            b_once: true,
+            ..self
+        }
+    }
+
+    /// And each tile with its own of `C`'s, from `c_at`.
+    pub(crate) fn and(self, c_at: u64) -> Self {
+        RunSlots {
+            c_at: Some(c_at),
+            ..self
+        }
+    }
+}
+
+/// `op` over a run placed by hand: one kernel of a job that has several.
 pub(crate) fn placed_run(
     op: RowsOp,
     slots: RunSlots,
     formats: crate::sfpu::kernel::Formats,
-) -> Result<SfpuPrograms> {
+) -> Result<Step> {
     use crate::sfpu::kernel::{plan_layout, roles_code_as, Formats, Layout};
     use crate::sfpu::ops::{code_for_rows_as, Broadcast};
     #[derive(PartialEq, Eq, Hash)]
@@ -352,7 +419,7 @@ pub(crate) fn placed_run(
         slots,
         formats,
     };
-    KEPT.get_or_try_build(key, (), |keep, k, ()| {
+    let (layout, programs) = KEPT.get_or_try_build(key, (), |keep, k, ()| {
         let (quantized, slots) = (k.formats.out.quantized(), k.slots);
         let (operands, math) =
             code_for_rows_as(k.kind, [k.scalar.get(), 0.0], k.bcast, k.rows, quantized)
@@ -376,8 +443,9 @@ pub(crate) fn placed_run(
             init: planned.init,
         };
         let roles = roles_code_as(&layout, operands, &math, k.formats);
-        Ok((layout, keep.programs(roles)))
-    })
+        Ok::<_, TensorError>((layout, keep.programs(roles)))
+    })?;
+    Ok(Step::kernel(programs, layout.init, None))
 }
 
 /// One output of `op` over the columns of `per` tiles at `in_at`, the last one's first `valid`
@@ -387,7 +455,7 @@ pub(crate) fn placed_reduction(
     per: usize,
     valid: u32,
     [in_at, out_at]: [u64; 2],
-) -> Result<ReducePrograms> {
+) -> Result<Step> {
     use crate::sfpu::reduce::{math_programs, plan_layout, roles_code, Axis, Layout, ReduceOp};
     #[derive(PartialEq, Eq, Hash)]
     struct Key {
@@ -403,7 +471,7 @@ pub(crate) fn placed_reduction(
         valid,
         at: [in_at, out_at],
     };
-    KEPT.get_or_try_build(key, (), |keep, k, ()| {
+    let (layout, programs) = KEPT.get_or_try_build(key, (), |keep, k, ()| {
         let (inputs, _) = math_programs(k.op, Axis::Cols, k.per, k.valid);
         let fin = finishing(k.op, Axis::Cols, None)
             .ok_or_else(|| TensorError::Shape(format!("{:?} has no plain fold", k.op)))?;
@@ -414,6 +482,7 @@ pub(crate) fn placed_reduction(
             ..planned
         };
         let roles = roles_code(&layout, &inputs, &fin);
-        Ok((layout, keep.programs(roles)))
-    })
+        Ok::<_, TensorError>((layout, keep.programs(roles)))
+    })?;
+    Ok(Step::kernel(programs, layout.init, None))
 }

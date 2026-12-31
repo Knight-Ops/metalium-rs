@@ -2,7 +2,7 @@
 
 use tt_device::Transport;
 
-use crate::matmul::{Fidelity, SrcRoute};
+use crate::matmul::Arithmetic;
 use crate::session::Session;
 use crate::tensor::{self, DramTensor, TensorError};
 
@@ -20,28 +20,22 @@ impl<T: Transport> Session<T> {
         items: &[crate::delta_rule::Item],
         out_dims: [usize; 2],
         dims: [usize; 2],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         let [kd, vd] = dims;
         let work = items.len() * 3 * (kd / 32) * (vd / 32);
         let units = self.spread_for(work).min(items.len()).max(1);
         let (work, fresh) = self.dram_state().and_then(|s| {
-            crate::delta_rule::delta_rule(
-                &mut s.alloc,
-                operands,
-                s_out,
-                items,
-                out_dims,
-                dims,
-                (route, fidelity).into(),
-            )
+            crate::delta_rule::delta_rule(&mut s.alloc, operands, s_out, items, out_dims, dims, how)
         })?;
         let units = units.min(work.jobs.len()).max(1);
         // Three products a token and head, `k S`, `q S` and `k^T d`: `2 kd vd` each.
         let tokens: usize = items.iter().map(|it| it.tokens.len()).sum();
-        self.note_flops(6 * tokens as u64 * kd as u64 * vd as u64, Some(fidelity));
+        self.note_flops(
+            6 * tokens as u64 * kd as u64 * vd as u64,
+            Some(how.fidelity),
+        );
         let out = self.execute_on(work, units, budget)?;
         out.set_pad(tensor::Pad::Undefined);
         if let Some(t) = &fresh {
@@ -66,8 +60,7 @@ impl<T: Transport> Session<T> {
         items: &[crate::delta_blocks::Item],
         out_dims: [usize; 2],
         dims: [usize; 2],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         let [kd, vd] = dims;
@@ -85,7 +78,7 @@ impl<T: Transport> Session<T> {
                 items,
                 out_dims,
                 dims,
-                (route, fidelity).into(),
+                how,
             )
         })?;
         let units = units.min(work.jobs.len()).max(1);
@@ -95,7 +88,10 @@ impl<T: Transport> Session<T> {
         let blocks: usize = items.iter().map(|it| it.blocks.len()).sum();
         let b = crate::delta_blocks::BLOCK as u64;
         let (kd, jvd) = (kd as u64, dims[1] as u64);
-        self.note_flops(blocks as u64 * 2 * b * jvd * (3 * kd + b), Some(fidelity));
+        self.note_flops(
+            blocks as u64 * 2 * b * jvd * (3 * kd + b),
+            Some(how.fidelity),
+        );
         self.note_flops(blocks as u64 * b * (b - 1) * (kd + jvd), None);
         let out = self.execute_on(work, units, budget)?;
         out.set_pad(tensor::Pad::Undefined);
@@ -109,14 +105,12 @@ impl<T: Transport> Session<T> {
     /// `[s, q, k, v, g, beta]` and writing token-major `[T, vh * vd_full]`
     /// ([`crate::delta_blocks::delta_blocks_raw`]). `T` need not be whole blocks: the last block's
     /// missing rows are rows of zeros, bit for bit (`step428_delta_wy_raw`).
-    #[allow(clippy::too_many_arguments)]
     pub fn delta_blocks_raw_with(
         &mut self,
         operands: [&DramTensor; 6],
         s_out: Option<&DramTensor>,
         dims: [usize; 4],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         budget: u64,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
         let [kh, vh, kd, vd] = dims;
@@ -155,7 +149,7 @@ impl<T: Transport> Session<T> {
                         0 => operands[0],
                         _ => &v[i - 1],
                     });
-                    self.delta_blocks_raw_with(met, s_out, dims, route, fidelity, budget)
+                    self.delta_blocks_raw_with(met, s_out, dims, how, budget)
                 });
             for t in copies.into_iter().flatten() {
                 self.free(t)?;
@@ -169,17 +163,10 @@ impl<T: Transport> Session<T> {
         if crate::delta_blocks::split_pays(nb, vh * split, spread)
             && crate::delta_blocks::fits_split([kd, vd], job_vd)
         {
-            return self.delta_blocks_split(operands, s_out, dims, route, fidelity, spread, budget);
+            return self.delta_blocks_split(operands, s_out, dims, how, spread, budget);
         }
         let (work, fresh) = self.dram_state().and_then(|s| {
-            crate::delta_blocks::delta_blocks_raw(
-                &mut s.alloc,
-                operands,
-                s_out,
-                dims,
-                (route, fidelity).into(),
-                spread,
-            )
+            crate::delta_blocks::delta_blocks_raw(&mut s.alloc, operands, s_out, dims, how, spread)
         })?;
         let units = spread.min(work.jobs.len()).max(1);
         let b = crate::delta_blocks::BLOCK as u64;
@@ -187,7 +174,7 @@ impl<T: Transport> Session<T> {
         let jobs = (vh * split) as u64;
         self.note_flops(
             jobs * nb as u64 * 2 * b * (jvd * (3 * kd_u + b) + b * kd_u),
-            Some(fidelity),
+            Some(how.fidelity),
         );
         self.note_flops(jobs * nb as u64 * b * (b - 1) * (kd_u + jvd), None);
         let out = self.execute_on(work, units, budget)?;
@@ -200,14 +187,12 @@ impl<T: Transport> Session<T> {
 
     /// [`Session::delta_blocks_raw_with`] as two ops, bit for bit
     /// ([`crate::delta_blocks::delta_blocks_split`]).
-    #[allow(clippy::too_many_arguments)]
     fn delta_blocks_split(
         &mut self,
         operands: [&DramTensor; 6],
         s_out: Option<&DramTensor>,
         dims: [usize; 4],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        how: Arithmetic,
         spread: usize,
         budget: u64,
     ) -> Result<(DramTensor, Option<DramTensor>), TensorError> {
@@ -224,7 +209,7 @@ impl<T: Transport> Session<T> {
                 operands,
                 s_out,
                 dims,
-                (route, fidelity).into(),
+                how,
                 spread,
             )
         })?;
@@ -232,11 +217,11 @@ impl<T: Transport> Session<T> {
         let b = crate::delta_blocks::BLOCK as u64;
         let blocks = vh * operands[1].rows as u64 / b;
         // `A` and `P`; then `W S`, the outputs and `Kd^T V'`.
-        self.note_flops(blocks * 2 * b * (2 * b * kd), Some(fidelity));
+        self.note_flops(blocks * 2 * b * (2 * b * kd), Some(how.fidelity));
         self.note_flops(blocks * b * (b - 1) * (kd + vd), None);
         let units = wide.len();
         let first = self.submit_jobs_on(wide, wide_desc, units, budget);
-        self.note_flops(blocks * 2 * b * vd * (3 * kd + b), Some(fidelity));
+        self.note_flops(blocks * 2 * b * vd * (3 * kd + b), Some(how.fidelity));
         let units = spread.min(recurrence.jobs.len()).max(1);
         first?;
         crate::l1::note_planned(recurrence_planned);

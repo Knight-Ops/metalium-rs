@@ -1,18 +1,80 @@
 //! The measured choices kept on disk across processes.
 
-use super::measured::BlockChoice;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+
+use super::measured::{choices, BlockAnswer, BlockChoice};
 use super::reads::Reuse;
 use super::thin::ThinChoice;
 
 /// The measured choices kept on disk across processes ([`use_block_cache`]), keyed by each
 /// question's `Debug` form: a question whose fields change is another question.
-pub(super) struct DiskChoices {
-    path: std::path::PathBuf,
-    pub(super) blocks: std::collections::HashMap<String, (Option<BlockChoice>, Option<[f64; 2]>)>,
-    pub(super) thin: std::collections::HashMap<String, Option<ThinChoice>>,
+pub(in crate::tensor) struct ChoicesFile {
+    pub(super) path: PathBuf,
+    pub(in crate::tensor) blocks: HashMap<String, BlockAnswer>,
+    pub(in crate::tensor) thin: HashMap<String, Option<ThinChoice>>,
     /// Lines read from earlier processes, and appended by this one.
     read: usize,
     kept: usize,
+}
+
+impl ChoicesFile {
+    /// What `path` holds: nothing where there is no such file yet. A line that does not parse is
+    /// skipped.
+    pub(in crate::tensor) fn open(path: PathBuf) -> Self {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut file = ChoicesFile {
+            path,
+            blocks: HashMap::new(),
+            thin: HashMap::new(),
+            read: 0,
+            kept: 0,
+        };
+        file.read = text.lines().filter_map(|line| file.take(line)).count();
+        file
+    }
+
+    /// The choice of `line`, one of [`block_line`] or [`thin_line`], if it parses.
+    fn take(&mut self, line: &str) -> Option<()> {
+        match *line.split('\t').collect::<Vec<_>>() {
+            ["B", q, choice, times] => {
+                let answer = (decode_choice(choice)?, decode_times(times)?);
+                self.blocks.insert(q.to_string(), answer);
+            }
+            ["T", q, choice] => {
+                self.thin.insert(q.to_string(), decode_thin(choice)?);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// Append `line`.
+    pub(in crate::tensor) fn append(&mut self, line: &str) -> std::io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        // One write a line, so lines from processes appending at once do not interleave.
+        f.write_all(format!("{line}\n").as_bytes())?;
+        self.kept += 1;
+        Ok(())
+    }
+}
+
+/// The line of a blocked product's choice, `question` its question's `Debug` form.
+pub(in crate::tensor) fn block_line(question: &str, (choice, times): BlockAnswer) -> String {
+    let (choice, times) = (encode_choice(choice), encode_times(times));
+    format!("B\t{question}\t{choice}\t{times}")
+}
+
+/// The line of a one-tile-row product's choice.
+pub(in crate::tensor) fn thin_line(question: &str, choice: Option<ThinChoice>) -> String {
+    format!("T\t{question}\t{}", encode_thin(choice))
 }
 
 /// The measured-choice file in use ([`use_block_cache`]): what a measurement printed beside it
@@ -23,7 +85,7 @@ pub struct BlockCache {
     pub fingerprint: String,
     /// Pinned by `TT_BLOCK_CHOICES`, not chosen by this build's fingerprint.
     pub pinned: bool,
-    pub path: std::path::PathBuf,
+    pub path: PathBuf,
     /// Choices read from earlier processes, and measured and kept by this one.
     pub read: usize,
     pub kept: usize,
@@ -31,24 +93,17 @@ pub struct BlockCache {
 
 /// The measured-choice file in use, if any (none on the simulator, or with `TT_CACHE=0`).
 pub fn block_cache() -> Option<BlockCache> {
-    let disk = disk_choices();
-    let d = disk.as_ref()?;
+    let choices = choices();
+    let file = choices.file.as_ref()?;
     Some(BlockCache {
-        fingerprint: d
-            .path
-            .file_stem()
+        fingerprint: (file.path.file_stem())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        path: d.path.clone(),
+        path: file.path.clone(),
         pinned: crate::config::block_choices().is_some(),
-        read: d.read,
-        kept: d.kept,
+        read: file.read,
+        kept: file.kept,
     })
-}
-
-pub(super) fn disk_choices() -> std::sync::MutexGuard<'static, Option<DiskChoices>> {
-    static DISK: std::sync::Mutex<Option<DiskChoices>> = std::sync::Mutex::new(None);
-    DISK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Read and keep the measured choices ([`BlockStream::Measured`]) that earlier processes made
@@ -57,86 +112,24 @@ pub(super) fn disk_choices() -> std::sync::MutexGuard<'static, Option<DiskChoice
 /// next build. Every choice is among bit-equivalent schedules (ADR 0005) and is checked to fit
 /// where it is asked, so a stale one costs speed, never bits. `Session` calls this on silicon
 /// when GDDR is enabled; nothing is read or written with caches off (`TT_CACHE=0`). Returns the
-/// file, or `None` without one. A line that does not parse is skipped.
+/// file, or `None` without one.
 ///
 /// `TT_BLOCK_CHOICES=<file>` pins the file instead, whatever the fingerprint: an A/B of a code
 /// change compares trace words made with the same choices (measuring again picks among near-ties
 /// anew: 3 of Qwen4's 18 one-row choices moved between two measurements by one build, runs
 /// `1796695350` and `1796695590`). A pinned file may be another build's; the startup report says so.
-pub fn use_block_cache(fingerprint: crate::cache::Fingerprint) -> Option<std::path::PathBuf> {
+pub fn use_block_cache(fingerprint: crate::cache::Fingerprint) -> Option<PathBuf> {
     let path = match crate::config::block_choices() {
-        Some(pinned) => std::path::PathBuf::from(pinned),
+        Some(pinned) => PathBuf::from(pinned),
         None => crate::cache::root()?
             .join("blocks")
             .join(format!("{}.tsv", fingerprint.hex())),
     };
-    let mut disk = disk_choices();
-    if disk.as_ref().is_some_and(|d| d.path == path) {
-        return Some(path);
+    let mut choices = choices();
+    if choices.file.as_ref().is_none_or(|file| file.path != path) {
+        choices.file = Some(ChoicesFile::open(path.clone()));
     }
-    let mut d = DiskChoices {
-        path: path.clone(),
-        blocks: Default::default(),
-        thin: Default::default(),
-        read: 0,
-        kept: 0,
-    };
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        for line in text.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            match f.as_slice() {
-                ["B", q, c, t] => {
-                    if let (Some(c), Some(t)) = (decode_choice(c), decode_times(t)) {
-                        d.blocks.insert(q.to_string(), (c, t));
-                        d.read += 1;
-                    }
-                }
-                ["T", q, c] => {
-                    if let Some(c) = decode_thin(c) {
-                        d.thin.insert(q.to_string(), c);
-                        d.read += 1;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    *disk = Some(d);
     Some(path)
-}
-
-/// Append `line` to the choices' file and keep it in memory with `keep`, if a file is in use.
-/// A write that fails is reported once and the cache dropped: the process measures as without it.
-pub(super) fn persist(line: String, keep: impl FnOnce(&mut DiskChoices)) {
-    let mut disk = disk_choices();
-    let Some(d) = disk.as_mut() else {
-        return;
-    };
-    let written = (|| {
-        use std::io::Write;
-        if let Some(dir) = d.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&d.path)?;
-        // One write a line, so lines from processes appending at once do not interleave.
-        f.write_all(format!("{line}\n").as_bytes())
-    })();
-    match written {
-        Ok(()) => {
-            d.kept += 1;
-            keep(d)
-        }
-        Err(e) => {
-            eprintln!(
-                "tt-kernels: measured choices not kept in {} ({e}); this process goes on without",
-                d.path.display()
-            );
-            *disk = None;
-        }
-    }
 }
 
 pub(in crate::tensor) fn encode_reuse(r: Reuse) -> String {

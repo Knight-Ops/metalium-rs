@@ -1,18 +1,14 @@
-//! Capturing a trace: beginning one, recording what the units are sent, and ending it.
-
-use std::sync::atomic::Ordering;
+//! Capturing a trace: beginning one, and recording what the units are sent.
 
 use tt_device::Transport;
 
-use super::probes::{
-    probing_background, probing_space, relocate_probe_background, PROBE_SHARE_OUTPUTS,
-};
+use super::probes::{probing_background, probing_space};
 use super::program_bytes::program_meter_reset;
 use super::programs::stored_program;
 use super::segments::{capture_commands, Segment};
 use super::Session;
 use crate::tensor::{self, TensorError};
-use crate::trace::{self, TraceError, TraceId};
+use crate::trace::{self, TraceError};
 
 impl<T: Transport> Session<T> {
     /// Add a segment about to be enqueued on unit `u` to the capture, as a
@@ -35,7 +31,7 @@ impl<T: Transport> Session<T> {
         let mut setup = None;
         if let Some(kernel) = seg.kernel() {
             let Session { dev, units, .. } = self;
-            let r = units[u].resident.as_mut().unwrap();
+            let (r, _) = units[u].started()?;
             let mut d = Vec::with_capacity(3);
             for t in 0..3 {
                 d.push(r.queued_descriptor(dev, &kernel, t)?);
@@ -54,7 +50,7 @@ impl<T: Transport> Session<T> {
             }
             _ => None,
         };
-        let mut out = std::mem::take(&mut self.capture.as_mut().unwrap().units[u]);
+        let mut out = std::mem::take(&mut self.capture_mut()?.units[u]);
         let base = out.generation_base;
         // Where this segment's entries begin: a program segment's copies go there.
         let first = out.stream.len();
@@ -171,8 +167,14 @@ impl<T: Transport> Session<T> {
                 .extend(held.iter().map(|&(_, at)| (at, label, what)));
         }
         out.held_programs.extend(held);
-        self.capture.as_mut().unwrap().units[u] = out;
+        self.capture_mut()?.units[u] = out;
         result
+    }
+
+    /// The capture in progress, for what only a capture does.
+    pub(super) fn capture_mut(&mut self) -> Result<&mut trace::Capture, TensorError> {
+        let capture = self.capture.as_mut();
+        capture.ok_or_else(|| TraceError::NotCapturing.into())
     }
 
     pub(super) fn refuse_while_capturing(&self, what: &'static str) -> Result<(), TensorError> {
@@ -259,16 +261,16 @@ impl<T: Transport> Session<T> {
             .units
             .iter_mut()
             .map(|unit| {
-                let r = unit.resident.as_mut().expect("started above");
+                let (r, _) = unit.started()?;
                 r.forget_tile_state();
                 // A setup run before the capture is not the capture's.
                 let _ = r.take_setup_run();
-                trace::UnitCapture {
+                Ok(trace::UnitCapture {
                     generation_base: r.generation(),
                     ..Default::default()
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, TensorError>>()?;
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
         program_meter_reset();
@@ -354,373 +356,6 @@ impl<T: Transport> Session<T> {
             }
         }
         Ok(())
-    }
-
-    /// End the capture: wait for its ops, and store each unit's stream in
-    /// GDDR. On any failure nothing is kept, and what the capture held is
-    /// given back. Either way its programs are held as any trace's are from here
-    /// on, no longer protected ([`ProgramCache::protect`]).
-    ///
-    /// [`ProgramCache::protect`]: crate::program_cache::ProgramCache::protect
-    pub fn end_trace(&mut self) -> Result<TraceId, TensorError> {
-        let result = self.end_trace_inner();
-        self.clears.end_capture(result.is_ok());
-        for (u, unit) in self.units.iter_mut().enumerate() {
-            unit.programs.unprotect_all();
-            self.paused.protect(u, &mut unit.programs);
-        }
-        result
-    }
-
-    fn end_trace_inner(&mut self) -> Result<TraceId, TensorError> {
-        self.claim_thread();
-        crate::graph::leave_planned();
-        // What was dropped in the capture is given back in it.
-        self.reclaim()?;
-        let Some(mut capture) = self.capture.take() else {
-            return Err(TraceError::NotCapturing.into());
-        };
-        let allocs = self
-            .dram
-            .as_mut()
-            .map(|d| d.alloc.take_log())
-            .unwrap_or_default();
-        capture.pool = self
-            .dram
-            .as_mut()
-            .map(|d| d.alloc.take_pool())
-            .unwrap_or_default();
-        let within = capture.within;
-        let outlived = capture.pool.outlived.clone();
-        // Not the allocator's to take back, whoever frees them.
-        self.sharing.leave(outlived.iter().filter_map(|o| o.0));
-        // Ops after the capture plan in the whole arena again, their lists in `DATA`, and what the
-        // capture's own run left in the program slots is not what the eager runtime last wrote there.
-        crate::l1::set_arena_end(tt_isa::l1::DATA.end);
-        crate::l1::set_ring_end(None);
-        self.set_mover_arena(tt_isa::l1::DATA)?;
-        for unit in &mut self.units {
-            if let Some(r) = unit.resident.as_mut() {
-                r.forget_program_slots();
-            }
-        }
-        // For the startup meter.
-        let pass = if capture.plan_pass {
-            "plan pass"
-        } else if capture.planned {
-            "planned"
-        } else {
-            "plain"
-        };
-        let captured_ops = capture.ops.len();
-        let mut analysed = std::time::Duration::ZERO;
-        // A unit that sat out the trace's last ops waits for its last barrier at the end of
-        // its stream, so a replay leaves every unit it ran on past all of its barriers.
-        let last = self.barriers.arrivals.wrapping_sub(capture.barriers_base);
-        let ops = capture.barrier_ops;
-        for u in 0..capture.units.len() {
-            relocate_probe_background(&mut capture, u);
-        }
-        for uc in capture.units.iter_mut() {
-            if !uc.stream.is_empty() && uc.barriers_accounted != ops {
-                let mut wait = self.barrier_wait(last);
-                wait[tt_isa::dm::BARRIER_STANDS_FOR] = ops - uc.barriers_accounted;
-                uc.barriers_accounted = ops;
-                uc.stream.push(wait);
-                uc.closing += 1;
-            }
-        }
-        let held: Vec<Vec<(u64, u64)>> = capture
-            .units
-            .iter()
-            .map(|u| u.held_programs.clone())
-            .collect();
-        if probing_space() {
-            self.space_report(&capture);
-        }
-        // With residency on, the plan reported is the one made below, which the capture applies.
-        if crate::residency::probing() && self.settings.residency_region == 0 {
-            crate::residency::probe(&capture, &allocs);
-        }
-        // The L2 graph (G0): a plan pass's, kept for the passes that decide over it; with
-        // `graph::probe` on, every unplanned capture's, beside the residency graph of the same
-        // capture (the oracle). A planned capture's moves are rewritten into L1, which the oracle
-        // does not read.
-        let checking = crate::graph::checking();
-        // A capture that failed is refused below: its ops are not what a replay would run.
-        if !capture.planned
-            && capture.failed.is_none()
-            && (capture.plan_pass || crate::graph::probing() || checking)
-        {
-            let at = std::time::Instant::now();
-            let g = crate::startup::timed(crate::startup::Stage::Analyse, || {
-                crate::startup::timed(crate::startup::Stage::Graph, || {
-                    crate::graph::Graph::from_records(&capture.ops, &allocs)
-                })
-            });
-            analysed += at.elapsed();
-            if crate::graph::probing() || checking {
-                let oracle = crate::residency::Graph::from_capture_by_owner(&capture, &allocs);
-                if checking {
-                    if let Err(d) = crate::graph::check_against(&g, &oracle) {
-                        let path = crate::graph::dump("probe", &g, &d);
-                        panic!(
-                            "TT_PROBE_L2_GRAPH: the graph disagrees ({}):\n{d}",
-                            path.display()
-                        );
-                    }
-                }
-                if crate::graph::probing() {
-                    crate::graph::keep(g.clone(), oracle);
-                }
-            }
-            if capture.plan_pass {
-                self.plans.graph = Some(std::sync::Arc::new(g));
-            }
-        }
-        // A planned capture is its plan's or refused; a plain one, with residency on, plans the
-        // next ([`Session::begin_trace_planned`]).
-        let refused = match capture.applied.clone() {
-            Some(applied) if capture.planned => {
-                if capture.failed.is_none() {
-                    crate::startup::timed(crate::startup::Stage::Plan, || {
-                        applied.verify(&capture, &allocs).err()
-                    })
-                } else {
-                    None
-                }
-            }
-            None if capture.planned => Some(
-                capture
-                    .plan_mismatch
-                    .clone()
-                    .unwrap_or_else(|| "the plan stopped applying".into()),
-            ),
-            _ => {
-                if capture.plan_pass {
-                    self.plans.last = if capture.failed.is_none() {
-                        let _span = crate::startup::span(crate::startup::Stage::Plan);
-                        self.plan_of(&capture, &allocs)
-                    } else {
-                        None
-                    };
-                }
-                None
-            }
-        };
-        // A joined op's parts held to its moves: parts that race across units refuse the trace
-        // (`crate::barriers::check_parts`).
-        let coords_parts: Vec<(u8, u8)> = self
-            .units
-            .iter()
-            .map(|u| (u.tile.x(), u.tile.y()))
-            .collect();
-        let unordered = match capture.failed.is_none() && refused.is_none() {
-            true => {
-                let found = crate::barriers::check_parts(&capture, &coords_parts);
-                (!found.is_empty()).then(|| found.join("\n"))
-            }
-            false => None,
-        };
-        if capture.planned {
-            // Its write window ends with it; what the session's movers may read (operand reuse)
-            // does not.
-            self.set_l1_writes(crate::dm::L1Writes {
-                window: 0..0,
-                ..self.bounds.writes.clone()
-            })?;
-        }
-        let planned_base = capture
-            .planned
-            .then(|| capture.applied.as_ref().map(|a| a.region_base))
-            .flatten();
-        // A planned capture's plan, cached under its key while its captures are its own.
-        let cached = capture.plan_key.map(|key| {
-            (
-                key,
-                capture
-                    .applied
-                    .clone()
-                    .filter(|_| refused.is_none() && unordered.is_none()),
-            )
-        });
-        // A failed, refused, or unordered capture is never stored: skip barrier analysis,
-        // pruning, digesting, stamps, traffic accounting, and GDDR writes.
-        let refuse = !outlived.is_empty() && PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) != 2;
-        let discarding =
-            capture.failed.is_some() || refused.is_some() || unordered.is_some() || refuse;
-        // A plan pass whose trace is wanted only if it plans nothing, its plan made: neither
-        // analysed nor stored ([`Session::begin_trace_planning`]).
-        let park = capture.discard_if_planned && !discarding && self.plans.last.is_some();
-        // Which of its barriers its data needs (`crate::barriers`): written out for
-        // `TT_PROBE_BARRIERS`, and the rest dropped from its streams unless pruning is off.
-        let prune = self.settings.barrier_prune
-            && !park
-            && !discarding
-            && self.units.len() > 1
-            && capture.ops.len() > 1;
-        let coords: Vec<(u8, u8)> = self
-            .units
-            .iter()
-            .map(|u| (u.tile.x(), u.tile.y()))
-            .collect();
-        let profiled = self.profiling.mode.is_some();
-        // A planned capture's resident (and dropped) tensors are moved in L1, not GDDR: their
-        // declarations are not checked against the moves (the L1 half, roadmap).
-        let in_l1: std::collections::BTreeSet<crate::graph::TensorId> = match &capture.applied {
-            Some(applied) if capture.planned && !discarding => applied
-                .plan
-                .resident()
-                .chain(applied.plan.dropped.iter().copied())
-                .filter_map(|t| allocs.get(t))
-                .map(crate::graph::TensorId::of)
-                .collect(),
-            _ => Default::default(),
-        };
-        let at = std::time::Instant::now();
-        let barriers = (!discarding
-            && (prune
-                || (profiled && !park)
-                || checking
-                || crate::barriers::probe_dir().is_some()))
-        .then(|| {
-            crate::startup::timed(crate::startup::Stage::Analyse, || {
-                crate::startup::timed(crate::startup::Stage::Barriers, || {
-                    crate::barriers::analyse(&capture, &coords, &in_l1)
-                })
-            })
-        });
-        analysed += at.elapsed();
-        // Under `TT_PROBE_L2_GRAPH=1`, an op whose declared tensor none of its moves reaches, and
-        // which names no agent that moves it, is a declaration or a footprint the analysis gets
-        // wrong: its barriers are kept, which is safe but costs a replay what pruning saves. A
-        // refused planned capture is not checked: its plan stopped applying partway, so the ops
-        // before that moved its tensors into L1 and nothing names them, and it is discarded.
-        if let (true, Some(a)) = (checking && !discarding, &barriers) {
-            let wrong: Vec<String> = a
-                .unseen
-                .iter()
-                .filter(|(k, _)| capture.ops[*k].desc.agent.is_none())
-                .map(|(k, t)| {
-                    let op = &capture.ops[*k];
-                    format!("op {k} `{}` ({}): {t:?}", op.label, op.desc.name)
-                })
-                .collect();
-            assert!(
-                wrong.is_empty(),
-                "TT_PROBE_L2_GRAPH: declared tensors no move reaches:\n{}",
-                wrong.join("\n")
-            );
-        }
-        // In the profile mode, which writes the next op leaves alone (F3's ceiling): set before
-        // pruning, which sums them over the ops it merges.
-        if let (true, Some(a)) = (profiled, &barriers) {
-            for (op, unread) in capture.ops.iter_mut().zip(&a.unread) {
-                op.writes_unread = unread
-                    .iter()
-                    .map(|(&u, &free)| (u, [free as u16, 1]))
-                    .collect();
-            }
-        }
-        self.barriers.last_prune = None;
-        if let (true, Some(a)) = (prune, &barriers) {
-            let at = std::time::Instant::now();
-            let _span = crate::startup::span(crate::startup::Stage::Analyse);
-            let _prune = crate::startup::span(crate::startup::Stage::Prune);
-            let keep = crate::barriers::keep_from(a);
-            if keep.iter().any(|&k| !k) {
-                self.barriers.last_prune = Some(crate::barriers::prune(&mut capture, &keep));
-            }
-            analysed += at.elapsed();
-        }
-        // What the startup meter keeps of it: the words as captured (each unit's stream and
-        // sections before their GDDR addresses are filled in) digested under the probe.
-        let streams_digest = (crate::startup::digesting() && !park && !discarding).then(|| {
-            let _span = crate::startup::span(crate::startup::Stage::Digest);
-            let mut d = crate::startup::Digest::default();
-            for (u, uc) in capture.units.iter().enumerate() {
-                if uc.stream.is_empty() {
-                    continue;
-                }
-                d.word(u as u32);
-                d.words(uc.stream.as_flattened());
-                for section in &uc.pending_sections {
-                    d.words(section.as_flattened());
-                }
-            }
-            d
-        });
-        let reject = refused
-            .clone()
-            .map(TraceError::Planned)
-            .or_else(|| unordered.clone().map(TraceError::UnorderedParts))
-            .or_else(|| refuse.then_some(TraceError::Outlived(outlived.len())));
-        let at = std::time::Instant::now();
-        let measured = capture.measured;
-        let result = crate::startup::timed(crate::startup::Stage::Store, || {
-            self.store_trace(capture, park, reject)
-        });
-        let stored_in = at.elapsed();
-        if let Ok(id) = &result {
-            let pass = if park { "plan pass, unstored" } else { pass };
-            self.record_trace(
-                *id,
-                pass,
-                captured_ops,
-                [analysed, stored_in],
-                measured,
-                streams_digest,
-            );
-        }
-        if let (Some(a), Ok(id)) = (&barriers, &result) {
-            crate::barriers::write_probe(id.0, a);
-        }
-        if let Some((key, applied)) = cached {
-            match (applied, &result) {
-                (Some(applied), Ok(_)) => {
-                    if self.plans.keep(key, applied.clone()) {
-                        if let Some((store, name)) = self.stored_plan(key) {
-                            store.write(&name, &applied, self.settings.spread_capture);
-                        }
-                    }
-                }
-                // The plan holds: the same capture again, some of its tensors elsewhere.
-                (Some(applied), Err(TensorError::Trace(TraceError::Outlived(_)))) => {
-                    self.plans.keep(key, applied);
-                }
-                _ => {
-                    self.drop_plan(key);
-                    // Another graph's: the next process should not try it either. A capture
-                    // refused for room says nothing against its plan.
-                    if refused.is_some() {
-                        if let Some((store, name)) = self.stored_plan(key) {
-                            store.forget(&name);
-                        }
-                    }
-                }
-            }
-        }
-        if let (Some(base), Ok(_), None) = (planned_base, &result, &refused) {
-            self.plans.base = Some(base);
-        }
-        if !within {
-            match &result {
-                // Taken again, it keeps these apart as well.
-                Err(TensorError::Trace(TraceError::Outlived(_))) => {
-                    self.sharing.refused(outlived.iter().map(|o| o.1));
-                }
-                _ => self.sharing.held(),
-            }
-            self.end_sharing();
-        }
-        if result.is_err() {
-            for (u, held) in held.iter().enumerate() {
-                for &(generation, at) in held {
-                    self.units[u].programs.release_held(generation, at);
-                }
-            }
-        }
-        result
     }
 
     /// Is a capture open?

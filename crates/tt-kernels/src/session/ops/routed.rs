@@ -8,8 +8,8 @@ use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
     /// A routed product: `a` (`[1, K]` or `[1, k block 32]`) against the blocks of `b` (a whole
-    /// matrix of `block`-tile column or row blocks, `mode`) that `ids` names on the card, row
-    /// `row`, its first `k` (`tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
+    /// matrix of column or row blocks) that `routes` names on the card
+    /// (`tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
     /// `docs/guide/mixture-of-experts.md`): a mixture-of-experts layer's `gate` or `up` (`[1, k block 32]`,
     /// block `r` from `b`'s block `ids[r]`) or its `down` (`[1, N]`, `a`'s block `r` against `b`'s
     /// block `ids[r]`), reading only the chosen blocks' weights. Each output tile's `K` chain is
@@ -23,20 +23,15 @@ impl<T: Transport> Session<T> {
     /// product of that row makes, so bit for bit `t` one-row products; one op (and one op packing
     /// the rows, `tensor::pack_rows`) rather than `t` (`tensor::matmul_routed_rows`;
     /// `docs/guide/mixture-of-experts.md`).
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed(
         &mut self,
         a: &DramTensor,
         b: &DramTensor,
-        ids: &DramTensor,
-        rk: [usize; 2],
-        block: usize,
-        mode: tensor::Routed,
+        routes: &tensor::Routes<'_>,
         fidelity: Fidelity,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
-        let mut outs =
-            self.matmul_routed_inner(a, &[b], ids, rk, block, mode, fidelity, out_elem)?;
+        let mut outs = self.matmul_routed_many(a, &[b], routes, fidelity, out_elem)?;
         Ok(outs.pop().expect("one product's result"))
     }
 
@@ -47,212 +42,11 @@ impl<T: Transport> Session<T> {
     /// result a matrix, in `bs`' order. The products are the op's ordered parts
     /// (`graph::OpDesc::parts`): none touches another's result, so they share one launch and one
     /// barrier, and one read of `a`'s packed row. Several rows as [`Session::matmul_routed`].
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_routed_many(
         &mut self,
         a: &DramTensor,
         bs: &[&DramTensor],
-        ids: &DramTensor,
-        rk: [usize; 2],
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-    ) -> Result<Vec<DramTensor>, TensorError> {
-        self.matmul_routed_inner(a, bs, ids, rk, block, mode, fidelity, out_elem)
-    }
-
-    /// A grouped product (`tensor::matmul_grouped`): `a`'s tile rows are pages of tokens,
-    /// page `p` multiplied by the block of `b` that row `p` of `pid` (I32 `[pages, 1]`) names on
-    /// the card. `Columns`: a mixture-of-experts layer's `gate` or `up`, `[pages 32, block 32]`;
-    /// `Rows`: its `down`, `[pages 32, N]`. Each page streams its expert's block once for its up
-    /// to 32 tokens. Under the performance contract (ADR 0008); its padding is undefined.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_grouped(
-        &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        pid: &DramTensor,
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-    ) -> Result<DramTensor, TensorError> {
-        self.matmul_grouped_skipping(a, b, pid, block, mode, fidelity, out_elem, None)
-    }
-
-    /// [`Session::matmul_grouped`] with the pages that name block `skip` or past it taken to hold
-    /// no tokens (`docs/guide/mixture-of-experts.md`): they read nothing and their rows are
-    /// undefined, but the last page's (the slot a pick not on the card reads).
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_grouped_skipping(
-        &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        pid: &DramTensor,
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-        skip: Option<usize>,
-    ) -> Result<DramTensor, TensorError> {
-        let (tensor::Work { out: c, jobs, desc }, units, _) =
-            self.grouped_work(a, b, pid, block, mode, fidelity, out_elem, skip, None)?;
-        // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
-        // and `N` the result's in both modes.
-        self.note_flops(
-            2 * a.rows as u64 * a.cols as u64 * c.cols as u64,
-            Some(fidelity),
-        );
-        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
-        c.set_pad(tensor::Pad::Undefined);
-        Ok(c)
-    }
-
-    /// What [`Session::matmul_grouped_skipping`] would read and write, unit by unit, were the pages'
-    /// ids `pid_values` (one a page, as the card finds them): its jobs built and not run, each
-    /// indexed gather resolved by its page's id (`tensor::grouped_bytes`). The host's count of
-    /// `docs/guide/mixture-of-experts.md`; a capture's own (`profile_mode::OpBytes`) reads
-    /// every id as 0.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_grouped_bytes(
-        &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        pid: &DramTensor,
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        skip: Option<usize>,
-        pid_values: &[u32],
-    ) -> Result<Vec<crate::profile_mode::OpBytes>, TensorError> {
-        let (work, units, slot) = self.grouped_work(
-            a,
-            b,
-            pid,
-            block,
-            mode,
-            fidelity,
-            tensor::Elem::F32,
-            skip,
-            None,
-        )?;
-        let bytes = tensor::grouped_bytes(&work.jobs, units, pid_values, slot);
-        Ok(bytes)
-    }
-
-    /// [`Session::matmul_grouped_skipping`] of an FP32 result written as its **rows laid dense**
-    /// (`tensor::matmul_grouped`'s `dense`; `docs/guide/storage-formats.md`): the slots
-    /// [`Session::select_dense`] picks rows from with no copy, each pick one read of its datums
-    /// where the tiles' face rows took two 64-byte reads a tile column. The same reads and the same
-    /// datums as the tiled product, so a row picked from it is bit for bit the row picked from
-    /// that ([`Session::select_rows`]); only the pack and the writes differ, as
-    /// [`Session::rows_write`] says (face rows also narrow the runs: the same datums). `K` must
-    /// stay whole in `Dst` (refused otherwise).
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_grouped_dense(
-        &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        pid: &DramTensor,
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        skip: Option<usize>,
-    ) -> Result<crate::index::DenseRows, TensorError> {
-        let how = self.rows_write();
-        let (tensor::Work { out: c, jobs, desc }, units, _) = self.grouped_work(
-            a,
-            b,
-            pid,
-            block,
-            mode,
-            fidelity,
-            tensor::Elem::F32,
-            skip,
-            Some(how),
-        )?;
-        let (rows, cols) = match mode {
-            tensor::Routed::Columns => (a.rows, block * 32),
-            tensor::Routed::Rows => (a.rows, b.cols),
-        };
-        self.note_flops(
-            2 * a.rows as u64 * a.cols as u64 * cols as u64,
-            Some(fidelity),
-        );
-        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
-        c.set_pad(tensor::Pad::Undefined);
-        // Whole tile columns: a row has no datums past `cols` for a select's padding to take.
-        crate::index::DenseRows::new(c, rows, cols, tensor::Pad::Zero)
-    }
-
-    /// A grouped product's work, its units and the indices' slot, not submitted: its result tiles,
-    /// or with `dense` its rows laid dense, written as that says.
-    #[allow(clippy::too_many_arguments)]
-    fn grouped_work(
-        &mut self,
-        a: &DramTensor,
-        b: &DramTensor,
-        pid: &DramTensor,
-        block: usize,
-        mode: tensor::Routed,
-        fidelity: Fidelity,
-        out_elem: tensor::Elem,
-        skip: Option<usize>,
-        dense: Option<tensor::RowsWrite>,
-    ) -> Result<(tensor::Work, usize, u64), TensorError> {
-        let out = match out_elem {
-            tensor::Elem::F32 => crate::matmul::Out::Fp32,
-            tensor::Elem::BF16 => tensor::bf16_result(),
-            other => {
-                return Err(TensorError::Elem {
-                    op: "a grouped matmul's result".into(),
-                    got: other,
-                    wants: tensor::Elem::F32,
-                })
-            }
-        };
-        let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
-            TensorError::Shape(format!(
-                "a grouped product of {:?} and {:?} operands: no gather reads them",
-                a.format(),
-                b.format()
-            ))
-        })?;
-        let fidelity = self.arithmetic(route, fidelity).fidelity;
-        let units = self.units.len().max(1);
-        // The indices' slot is the kept one, as a routed product's.
-        let (slot, work) = crate::l1::keeping_a_slot(|slot| {
-            self.dram_state().and_then(|d| {
-                tensor::matmul_grouped(
-                    &mut d.alloc,
-                    a,
-                    b,
-                    pid,
-                    block,
-                    mode,
-                    route,
-                    fidelity,
-                    units,
-                    slot,
-                    out,
-                    skip,
-                    dense,
-                )
-            })
-        });
-        Ok((work?, units, slot))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn matmul_routed_inner(
-        &mut self,
-        a: &DramTensor,
-        bs: &[&DramTensor],
-        ids: &DramTensor,
-        [row, k]: [usize; 2],
-        block: usize,
-        mode: tensor::Routed,
+        routes: &tensor::Routes<'_>,
         fidelity: Fidelity,
         out_elem: tensor::Elem,
     ) -> Result<Vec<DramTensor>, TensorError> {
@@ -277,7 +71,7 @@ impl<T: Transport> Session<T> {
                 b.format()
             ))
         })?;
-        let fidelity = self.arithmetic(route, fidelity).fidelity;
+        let how = self.arithmetic(route, fidelity);
         if !matches!(
             route.packed_a(),
             None | Some(tt_isa::format::TileFormat::BF16)
@@ -287,9 +81,10 @@ impl<T: Transport> Session<T> {
                 a.format()
             )));
         }
-        let (kt, nt) = match mode {
-            tensor::Routed::Columns => (a.cols.div_ceil(32), k * block),
-            tensor::Routed::Rows => (k * block, b.cols.div_ceil(32)),
+        let chosen = routes.k * routes.block;
+        let (kt, nt) = match routes.mode {
+            tensor::Routed::Columns => (a.cols.div_ceil(32), chosen),
+            tensor::Routed::Rows => (chosen, b.cols.div_ceil(32)),
         };
         let units = self
             .spread_for_product(nt * kt)
@@ -321,55 +116,19 @@ impl<T: Transport> Session<T> {
         };
         // The kept slot is the indices'.
         let (_, work) = crate::l1::keeping_a_slot(|slot| {
+            let on = tensor::IndexedJobs {
+                how,
+                out,
+                units,
+                slot,
+            };
             self.dram_state().and_then(|d| match (bs.len(), a.rows) {
                 // One product of one row as it always was.
-                (1, 1) => tensor::matmul_routed(
-                    &mut d.alloc,
-                    a,
-                    &packed,
-                    b,
-                    ids,
-                    [row, k],
-                    block,
-                    mode,
-                    route,
-                    fidelity,
-                    units,
-                    slot,
-                    out,
-                )
-                .map(tensor::JoinedWork::of),
-                (1, _) => tensor::matmul_routed_rows(
-                    &mut d.alloc,
-                    a,
-                    &packed,
-                    b,
-                    ids,
-                    [row, k],
-                    block,
-                    mode,
-                    route,
-                    fidelity,
-                    units,
-                    slot,
-                    out,
-                )
-                .map(tensor::JoinedWork::of),
-                _ => tensor::matmul_routed_joined(
-                    &mut d.alloc,
-                    a,
-                    &packed,
-                    bs,
-                    ids,
-                    [row, k],
-                    block,
-                    mode,
-                    route,
-                    fidelity,
-                    units,
-                    slot,
-                    out,
-                ),
+                (1, 1) => tensor::matmul_routed(&mut d.alloc, a, &packed, b, routes, on)
+                    .map(tensor::JoinedWork::of),
+                (1, _) => tensor::matmul_routed_rows(&mut d.alloc, a, &packed, b, routes, on)
+                    .map(tensor::JoinedWork::of),
+                _ => tensor::matmul_routed_joined(&mut d.alloc, a, &packed, bs, routes, on),
             })
         });
         let result = work.and_then(|work| {
@@ -383,5 +142,120 @@ impl<T: Transport> Session<T> {
             c.set_pad(tensor::Pad::Undefined);
         }
         Ok(outs)
+    }
+
+    /// A grouped product (`tensor::matmul_grouped`): `a`'s tile rows are pages of tokens,
+    /// page `p` multiplied by the block of `b` that row `p` of `pid` (I32 `[pages, 1]`) names on
+    /// the card. `Columns`: a mixture-of-experts layer's `gate` or `up`, `[pages 32, block 32]`;
+    /// `Rows`: its `down`, `[pages 32, N]`. Each page streams its expert's block once for its up
+    /// to 32 tokens; the pages `skip` names stream none (`docs/guide/mixture-of-experts.md`). Under
+    /// the performance contract (ADR 0008); its padding is undefined.
+    pub fn matmul_grouped(
+        &mut self,
+        of: &tensor::Grouped<'_>,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let (tensor::Work { out: c, jobs, desc }, units, _) =
+            self.grouped_work(of, fidelity, out_elem, None)?;
+        // Every page as run, padding tokens included: `[32, K] @ [K, N]` a page, `K` `A`'s columns
+        // and `N` the result's in both modes.
+        self.note_flops(
+            2 * of.a.rows as u64 * of.a.cols as u64 * c.cols as u64,
+            Some(fidelity),
+        );
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        c.set_pad(tensor::Pad::Undefined);
+        Ok(c)
+    }
+
+    /// What [`Session::matmul_grouped`] would read and write, unit by unit, were the pages'
+    /// ids `pid_values` (one a page, as the card finds them): its jobs built and not run, each
+    /// indexed gather resolved by its page's id (`tensor::grouped_bytes`). The host's count of
+    /// `docs/guide/mixture-of-experts.md`; a capture's own (`profile_mode::OpBytes`) reads
+    /// every id as 0.
+    pub fn matmul_grouped_bytes(
+        &mut self,
+        of: &tensor::Grouped<'_>,
+        fidelity: Fidelity,
+        pid_values: &[u32],
+    ) -> Result<Vec<crate::profile_mode::OpBytes>, TensorError> {
+        let (work, units, slot) = self.grouped_work(of, fidelity, tensor::Elem::F32, None)?;
+        let bytes = tensor::grouped_bytes(&work.jobs, units, pid_values, slot);
+        Ok(bytes)
+    }
+
+    /// [`Session::matmul_grouped`] of an FP32 result written as its **rows laid dense**
+    /// (`tensor::matmul_grouped`'s `dense`; `docs/guide/storage-formats.md`): the slots
+    /// [`Session::select_dense`] picks rows from with no copy, each pick one read of its datums
+    /// where the tiles' face rows took two 64-byte reads a tile column. The same reads and the same
+    /// datums as the tiled product, so a row picked from it is bit for bit the row picked from
+    /// that ([`Session::select_rows`]); only the pack and the writes differ, as
+    /// [`Session::rows_write`] says (face rows also narrow the runs: the same datums). `K` must
+    /// stay whole in `Dst` (refused otherwise).
+    pub fn matmul_grouped_dense(
+        &mut self,
+        of: &tensor::Grouped<'_>,
+        fidelity: Fidelity,
+    ) -> Result<crate::index::DenseRows, TensorError> {
+        let how = self.rows_write();
+        let (tensor::Work { out: c, jobs, desc }, units, _) =
+            self.grouped_work(of, fidelity, tensor::Elem::F32, Some(how))?;
+        let rows = of.a.rows;
+        let cols = match of.mode {
+            tensor::Routed::Columns => of.block * 32,
+            tensor::Routed::Rows => of.b.cols,
+        };
+        self.note_flops(
+            2 * rows as u64 * of.a.cols as u64 * cols as u64,
+            Some(fidelity),
+        );
+        self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+        c.set_pad(tensor::Pad::Undefined);
+        // Whole tile columns: a row has no datums past `cols` for a select's padding to take.
+        crate::index::DenseRows::new(c, rows, cols, tensor::Pad::Zero)
+    }
+
+    /// A grouped product's work, its units and the indices' slot, not submitted: its result tiles,
+    /// or with `dense` its rows laid dense, written as that says.
+    fn grouped_work(
+        &mut self,
+        of: &tensor::Grouped<'_>,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        dense: Option<tensor::RowsWrite>,
+    ) -> Result<(tensor::Work, usize, u64), TensorError> {
+        let out = match out_elem {
+            tensor::Elem::F32 => crate::matmul::Out::Fp32,
+            tensor::Elem::BF16 => tensor::bf16_result(),
+            other => {
+                return Err(TensorError::Elem {
+                    op: "a grouped matmul's result".into(),
+                    got: other,
+                    wants: tensor::Elem::F32,
+                })
+            }
+        };
+        let route = SrcRoute::edges(of.a.format(), of.b.format()).ok_or_else(|| {
+            TensorError::Shape(format!(
+                "a grouped product of {:?} and {:?} operands: no gather reads them",
+                of.a.format(),
+                of.b.format()
+            ))
+        })?;
+        let how = self.arithmetic(route, fidelity);
+        let units = self.units.len().max(1);
+        // The indices' slot is the kept one, as a routed product's.
+        let (slot, work) = crate::l1::keeping_a_slot(|slot| {
+            let on = tensor::IndexedJobs {
+                how,
+                out,
+                units,
+                slot,
+            };
+            self.dram_state()
+                .and_then(|d| tensor::matmul_grouped(&mut d.alloc, of, on, dense))
+        });
+        Ok((work?, units, slot))
     }
 }
