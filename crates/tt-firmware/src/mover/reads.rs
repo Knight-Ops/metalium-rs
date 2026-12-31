@@ -129,7 +129,7 @@ impl record::Sink for PlannedReads {
     #[inline(always)]
     fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
         #[cfg(feature = "profile")]
-        if crate::GATHER_PROBE && !self.probe.is_empty() {
+        if crate::GATHER_PROBE && self.probe != dm::probe_gather::Skip::empty() {
             return self.probed(channel, port, offset, to, len);
         }
         match self
@@ -155,7 +155,7 @@ impl record::Sink for PlannedReads {
     ) -> Result<(), u32> {
         // The gather probe takes the tiles one at a time, as before the row's own path.
         #[cfg(feature = "profile")]
-        if crate::GATHER_PROBE && !self.probe.is_empty() {
+        if crate::GATHER_PROBE && self.probe != dm::probe_gather::Skip::empty() {
             const PORTS: u32 = tt_isa::dram::PORTS as u32;
             let mut port = port0 % PORTS;
             for k in 0..count {

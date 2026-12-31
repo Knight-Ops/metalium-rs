@@ -234,10 +234,11 @@ impl GatherWord {
     /// Whether this names a transposed packed `B` that a [`GATHER`] refuses: one is read only as
     /// BF16, as it lies, for the kernel's unpacker to transpose ([`GatherFlags::B_UNPACK_TRANSPOSE`]; a
     /// BF16 face is moved to `SrcA` as is and transposed there as an FP32 one is).
+    // The bits are tested here, not by `contains`: `run_record` is laid out anew by the latter.
     pub(super) const fn b_transpose_refused(self) -> bool {
         self.b_packed()
-            && self.contains(GatherFlags::B_TRANSPOSED)
-            && (!self.contains(GatherFlags::B_UNPACK_TRANSPOSE)
+            && self.0 & GatherFlags::B_TRANSPOSED.bits() != 0
+            && (self.0 & GatherFlags::B_UNPACK_TRANSPOSE.bits() == 0
                 || self.0 & Self::B_FORMAT.mask() != BF16_CODE << Self::B_FORMAT.shift)
     }
 
@@ -258,7 +259,7 @@ impl GatherWord {
             Ok(format) => {
                 let slot = format.slot_bytes();
                 if self.a_packed()
-                    && (self.contains(GatherFlags::A_TRANSPOSED)
+                    && (self.0 & GatherFlags::A_TRANSPOSED.bits() != 0
                         || (thin && slot != BF16_TILE_SLOT))
                 {
                     return Err(MoverError::RANGE);

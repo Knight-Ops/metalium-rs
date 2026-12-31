@@ -64,7 +64,7 @@ bitflags! {
 
 /// A [`SELECT_ROWS`]'s word 7: its [`SelectRowsFlags`], a block's rows, and one of an aside region or
 /// a dense table's column, packed and unpacked here alone. A bit that no field of the record's form
-/// holds is refused ([`Self::decode`]), never passed over.
+/// holds is refused ([`Self::refused`]), never passed over.
 ///
 /// | Bits | |
 /// |---|---|
@@ -74,18 +74,6 @@ bitflags! {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct SelectRowsWord(u32);
-
-/// What a [`SelectRowsWord`] says, taken apart.
-pub(super) struct Selected {
-    /// 1 for BF16 datums, 0 for 32-bit ones: how far a length of 32-bit datums is shifted down.
-    pub(super) half: u32,
-    pub(super) dense: bool,
-    /// Whether an index names a block of `2^block` rows.
-    pub(super) blocks: bool,
-    pub(super) block: u32,
-    /// A dense table's first column of 32 datums in its slot.
-    pub(super) at: u32,
-}
 
 impl SelectRowsWord {
     const BLOCK_SHIFT: u32 = 4;
@@ -144,37 +132,53 @@ impl SelectRowsWord {
     }
 
     /// Whether these are rows laid dense: its upper bits a column, not an aside region.
-    const fn is_dense(self) -> bool {
+    pub(super) const fn is_dense(self) -> bool {
         self.0 & ((1 << Self::ASIDE_SHIFT) - 1) & !SelectRowsFlags::BF16.bits()
             == SelectRowsFlags::DENSE.bits()
     }
 
-    /// The word taken apart, or a refusal for a bit that means nothing in the record's form.
+    /// 1 for a table of BF16 slots, 0 for one of 32-bit datums: how far a length of 32-bit datums is
+    /// shifted down.
     #[inline(always)]
-    pub(super) fn decode(self) -> Result<Selected, MoverError> {
-        let word = self.0;
-        let half = word & SelectRowsFlags::BF16.bits();
-        let dense = self.is_dense();
-        // An index names a block of `2^block` rows; `block` is then the word's last field.
-        let blocks = word & Self::BLOCK != 0;
-        let block = if blocks { word >> Self::BLOCK_SHIFT } else { 0 };
-        // Its low bits then, or a table's without a block, are none but the datums' size (an
-        // F32 one has no aside region either).
+    pub(super) const fn half(self) -> u32 {
+        self.0 & SelectRowsFlags::BF16.bits()
+    }
+
+    /// The word's last field: a dense row's column, or the aside region in 64-byte units.
+    #[inline(always)]
+    pub(super) const fn at(self) -> u32 {
+        self.0 >> Self::ASIDE_SHIFT
+    }
+
+    /// Whether an index names a block of rows, and the base-2 logarithm of how many. The block is
+    /// then the word's last field.
+    #[inline(always)]
+    pub(super) const fn block(self) -> (bool, u32) {
+        let blocks = self.0 & Self::BLOCK != 0;
+        let block = if blocks {
+            self.0 >> Self::BLOCK_SHIFT
+        } else {
+            0
+        };
+        (blocks, block)
+    }
+
+    /// Whether the word holds a bit that means nothing in the record's form.
+    #[inline(always)]
+    pub(super) const fn refused(
+        self,
+        half: u32,
+        dense: bool,
+        (blocks, block): (bool, u32),
+    ) -> bool {
+        // The low bits of a block's word, or of a table's without a block, are none but the datums'
+        // size (an F32 one has no aside region either).
         let low = match (blocks, half) {
             (true, _) => (1 << Self::BLOCK_SHIFT) - 1,
             (_, 0) => u32::MAX,
             _ => (1 << Self::ASIDE_SHIFT) - 1,
         };
-        if block > 4 || (!dense && word & low != half) {
-            return Err(MoverError::RANGE);
-        }
-        Ok(Selected {
-            half,
-            dense,
-            blocks,
-            block,
-            at: word >> Self::ASIDE_SHIFT,
-        })
+        block > 4 || (!dense && self.0 & low != half)
     }
 }
 

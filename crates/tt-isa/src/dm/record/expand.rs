@@ -382,18 +382,19 @@ fn expand_for<const READS: bool, const WRITES: bool>(
         SELECT_ROWS => {
             let [_, idx_at, count, bound, j0, cols, stage_at, word] = h;
             // A BF16 table names its slots; an FP32 one none.
-            let Selected {
-                half,
-                dense,
-                blocks,
-                block,
-                at,
-            } = SelectRowsWord::from_bits(word).decode()?;
+            let word = SelectRowsWord::from_bits(word);
+            let half = word.half();
+            let dense = word.is_dense();
+            let (blocks, block) = word.block();
+            if word.refused(half, dense, (blocks, block)) {
+                return Err(super::error::RANGE);
+            }
             if count > 32 || bound > i32::MAX as u32 >> block {
                 return Err(super::error::LENGTH);
             }
             // A dense table's row is a tile row of its own, and its columns lie in slot `j0`
             // from column `at`.
+            let at = word.at();
             if dense && at + extent(cols)? > 32 {
                 return Err(super::error::RANGE);
             }
@@ -416,7 +417,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 return select_bf16_rows(
                     &table,
                     index,
-                    [idx_at, count, j0, cols, stage_at, word],
+                    [idx_at, count, j0, cols, stage_at, word.bits()],
                     &mut |e| sink.entry(e),
                 );
             }
