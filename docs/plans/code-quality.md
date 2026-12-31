@@ -140,7 +140,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.C` — `sfpu/`: its negative controls
 - **Owned files:** `crates/tt-kernels/src/sfpu/**`.
 - **Scope:**
-  - `sort.rs` and `choose_ids.rs` each write one entry as words: take `tt_isa::dm::words::{Wait, Fill}`.
   - The two negative controls in `sfpu/reduce/math.rs` (`probe_*`) are `thread_local!` flags that `step324_route` sets around a `Session` call: make each a program of its own, as the unit-lower solve's wrong lane is.
 - **Gate:** `cargo test -p tt-kernels` + SFPU simulator gates.
 
