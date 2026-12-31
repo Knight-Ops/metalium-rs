@@ -90,6 +90,7 @@ fn picks(mode: Routed) -> RoutedProduct {
         k: K,
         block: BLOCK,
         mode,
+        host: None,
     }
 }
 

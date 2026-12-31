@@ -113,6 +113,10 @@ impl BfpTensor {
     pub fn slot(&self, tile: usize) -> DramRange {
         self.placement.slot(tile)
     }
+    /// Its placement (a view's borrows its parent's tiles).
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
     /// Shares whole tile rows and their original exponent groups. Freeing the
     /// view does not free its parent; the parent must remain live while used.
     pub fn rows_view(&self, first: usize, rows: usize) -> Result<Self> {
@@ -132,6 +136,22 @@ impl BfpTensor {
             placement: self
                 .placement
                 .borrowed_tiles(first / 32 * ct, rows.div_ceil(32) * ct),
+        })
+    }
+    /// Shares `tiles` consecutive tiles of the placement from tile `first` on: unlike a
+    /// row view, not a matrix shape — one run of a column block of an interleaved tensor
+    /// is one such view per tile row. The `rows`/`cols` stay the parent's; only the
+    /// placement names what a transfer touches.
+    pub fn tiles_view(&self, first: usize, tiles: usize) -> Result<Self> {
+        let end = first
+            .checked_add(tiles)
+            .ok_or_else(|| TensorError::Shape("BFP tile view overflow".into()))?;
+        if tiles == 0 || end > self.tile_count() {
+            return Err(TensorError::Shape("BFP tile view out of range".into()));
+        }
+        Ok(Self {
+            placement: self.placement.borrowed_tiles(first, tiles),
+            ..self.clone()
         })
     }
 }

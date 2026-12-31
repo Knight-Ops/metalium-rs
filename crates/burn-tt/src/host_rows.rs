@@ -105,3 +105,78 @@ pub fn rows_from_host(groups: &[Vec<TileRows>], from: Vec<Arc<Vec<u8>>>) -> Resu
         })
     })?
 }
+
+/// `tiles` consecutive tiles of one packed tensor's placement, from tile `first` on —
+/// one run of a column block of an interleaved tensor per tile row, which must outlive
+/// their use.
+#[derive(Clone, Copy, Debug)]
+pub struct TileRun {
+    device: TtDevice,
+    id: BufferName,
+    first: usize,
+    tiles: usize,
+    bytes: u64,
+}
+
+impl TileRun {
+    /// `tiles` consecutive tiles of packed `t` from tile `first` on.
+    pub fn of(t: &TtTensor, first: usize, tiles: usize) -> Result<Self, TtError> {
+        t.ensure_resident();
+        let d = t.to_dram();
+        let Some(format) = d.buffer.storage.packed() else {
+            return Err(TtError::Device(format!(
+                "tile runs of {:?} are for a packed tensor",
+                t.shape()
+            )));
+        };
+        let all = d.buffer.rows.div_ceil(32) * d.buffer.cols.div_ceil(32);
+        if d.transposed || !t.is_storable() || tiles == 0 || first + tiles > all {
+            return Err(TtError::Device(format!(
+                "tiles {first}..{} of {:?} are not within a tensor as it lies",
+                first + tiles,
+                t.shape()
+            )));
+        }
+        Ok(Self {
+            device: t.device,
+            id: d.buffer.id,
+            first,
+            tiles,
+            bytes: tiles as u64 * format.slot_bytes(),
+        })
+    }
+}
+
+/// What [`tile_runs_from_host`] writes of the same runs' bytes, into each of `groups`: queued on
+/// the card once this returns. A group's runs take their bytes one after another, in order.
+pub fn tile_runs_from_host(
+    groups: &[Vec<TileRun>],
+    from: Vec<Arc<Vec<u8>>>,
+) -> Result<(), TtError> {
+    let mut all = groups.iter().flatten();
+    let Some(device) = all.next().map(|r| r.device) else {
+        return Ok(());
+    };
+    if all.any(|r| r.device != device) {
+        return Err(TtError::Device(
+            "tile runs of tensors on several cards".into(),
+        ));
+    }
+    let of: Vec<Vec<(BufferName, usize, usize)>> = groups
+        .iter()
+        .map(|g| g.iter().map(|r| (r.id, r.first, r.tiles)).collect())
+        .collect();
+    for r in groups.iter().flatten() {
+        crate::traffic::uploaded_bytes(r.tiles, 1, r.bytes);
+        // What is kept on the host from what was there is stale.
+        server::written_in_place(r.id);
+    }
+    crate::traffic::timed("tile_runs_from_host", || {
+        server::try_run(device, move |engine, ids| {
+            ids.healthy()?;
+            let of = server::resolved(ids, &of)?;
+            let from: Vec<&[u8]> = from.iter().map(|b| &b[..]).collect();
+            engine.tile_runs_from_host(&of, &from)
+        })
+    })?
+}

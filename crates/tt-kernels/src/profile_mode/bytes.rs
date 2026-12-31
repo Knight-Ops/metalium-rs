@@ -428,7 +428,7 @@ impl OpBytes {
                 });
                 let read = match head[0] {
                     record::SELECT_ROWS => mover::Move::Select,
-                    record::GATHER_INDEXED => mover::Move::Indexed,
+                    record::GATHER_INDEXED | record::GATHER_HOST => mover::Move::Indexed,
                     _ => mover::Move::Gather,
                 };
                 let emit = |e: [u32; 8]| {

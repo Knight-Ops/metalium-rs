@@ -22,6 +22,19 @@ pub trait MoeOps {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A routed product whose `B` expert blocks are in read-only host memory
+    /// (`tt_kernels::session::Session::matmul_routed_host`,
+    /// `tt_kernels::tensor::HostWeight`), at `fidelity` or the engine's own.
+    fn matmul_routed_host(
+        &mut self,
+        _a: BufferId,
+        _b: BufferId,
+        _ids: BufferId,
+        _of: RoutedProduct,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Routed products of `a` against several matrices `bs` of one shape as one joined op, a
     /// result each in `bs`' order (`tt_kernels::session::Session::matmul_routed_many`;
     /// `docs/guide/mixture-of-experts.md`), at `fidelity` or the engine's own.
@@ -166,6 +179,18 @@ impl<E: SessionBacked> MoeOps for E {
         let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.matmul_routed(session, a, b, ids, of, f)
+    }
+    fn matmul_routed_host(
+        &mut self,
+        a: BufferId,
+        b: BufferId,
+        ids: BufferId,
+        of: RoutedProduct,
+        fidelity: Option<Fidelity>,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let f = fidelity.unwrap_or(self.fidelity());
+        let (bufs, session) = self.resident();
+        bufs.matmul_routed_host(session, a, b, ids, of, f)
     }
     fn matmul_routed_many(
         &mut self,

@@ -118,8 +118,7 @@ impl<T: Transport> Session<T> {
             ))
         })?;
         let (ri, rb) = (ids.tensor_ref().encode(), b.tensor_ref().encode());
-        let q = row % 32;
-        let idx_at = idx_slot as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
+        let idx_at = idx_slot as u32;
         let mut entries = vec![
             record::ReadRun {
                 first: ((row / 32) * ids.grid()[1]) as u32,
@@ -166,6 +165,131 @@ impl<T: Transport> Session<T> {
         }];
         let desc = crate::graph::OpDesc::new("probe gather indexed", [ids, b], []);
         self.submit_jobs_on(vec![job], desc, 1, RESET_BUDGET)
+    }
+
+    /// A development probe of `record::GATHER_HOST`: one unit reads `ids`'
+    /// tile into a slot at the top of `DATA`, then one `GATHER_HOST` reads
+    /// `cols` tiles of the chosen expert's `B` block from host memory (at
+    /// `host + id * stride`, tile `t` at `t * b_slot`) into the slot below it,
+    /// without any `A` read ([`record::GATHER_A_RESIDENT`]). `b` gives only
+    /// `B`'s geometry and format; its GDDR bytes are never read. `block` is the
+    /// expert block's size in tiles along the mode's direction (tile columns
+    /// for [`tensor::Routed::Columns`], tile rows for [`tensor::Routed::Rows`]).
+    /// Returns the L1 address the chosen block's first tile went to.
+    #[doc(hidden)]
+    pub fn probe_host_gather(
+        &mut self,
+        b: &DramTensor,
+        ids: &DramTensor,
+        block: usize,
+        cols: usize,
+        mode: tensor::Routed,
+        host: tensor::HostWeight,
+    ) -> Result<u64, TensorError> {
+        use tt_isa::dm::{record, TILE_SLOT};
+        let bc = b.grid()[1];
+        let bound = host.experts;
+        let bad = |why: &str| {
+            TensorError::Shape(format!(
+                "probe_host_gather: {why} ({block} tiles a block, {cols} columns, bound {bound})"
+            ))
+        };
+        if block == 0 || bound == 0 || cols == 0 {
+            return Err(bad("bad geometry"));
+        }
+        if ids.rows == 0 {
+            return Err(bad("no ids"));
+        }
+        match mode {
+            tensor::Routed::Columns if cols > block => return Err(bad("columns past the block")),
+            tensor::Routed::Rows if cols > bc => return Err(bad("columns past B")),
+            _ => {}
+        }
+        ids.expect("probe_host_gather's ids", tensor::Elem::I32)?;
+        let word = record::GatherWord::new(1).with(record::GatherFlags::A_RESIDENT);
+        let word = word
+            .with_b_format(b.format().l1())
+            .ok_or_else(|| bad("no gather reads B's format"))?;
+        let slot = b.format().slot_bytes() as u32;
+        let idx_slot = tt_isa::l1::DATA.end - TILE_SLOT;
+        let span = (cols as u64 * slot as u64).next_multiple_of(64);
+        if tt_isa::l1::DATA.base + span + TILE_SLOT > idx_slot {
+            return Err(bad("slots do not fit under the index slot"));
+        }
+        let b_at = idx_slot - span;
+        let (ri, rb) = (ids.tensor_ref().encode(), b.tensor_ref().encode());
+        let idx_at = idx_slot as u32;
+        let mut entries = vec![
+            record::ReadRun {
+                first: 0,
+                count: 1,
+                at: idx_slot as u32,
+                flags: record::ReadRunFlags::empty(),
+                ct: ids.grid()[1] as u32,
+                rt: 0,
+            }
+            .encode(),
+            ri[0],
+            ri[1],
+            [
+                record::GATHER_HOST,
+                word.bits(),
+                b_at as u32,
+                b_at as u32,
+                0,
+                1,
+                0,
+                cols as u32,
+            ],
+        ];
+        entries.extend(ri);
+        entries.extend(rb);
+        entries.push(
+            record::IndexedBy {
+                idx_at,
+                r: 0,
+                block: block as u32,
+                bound: bound as u32,
+                mode: match mode {
+                    tensor::Routed::Columns => record::GATHER_INDEXED_COLUMNS,
+                    tensor::Routed::Rows => record::GATHER_INDEXED_ROWS,
+                },
+                skip: 0,
+            }
+            .encode(),
+        );
+        entries.push([
+            host.base as u32,
+            (host.base >> 32) as u32,
+            host.stride,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        let job = vec![Step::List {
+            what: "probe host gather",
+            entries,
+        }];
+        let desc = crate::graph::OpDesc::new("probe host gather", [ids, b], []);
+        self.submit_jobs_on(vec![job], desc, 1, RESET_BUDGET)?;
+        Ok(b_at)
+    }
+
+    /// Read `dst.len()` bytes of `unit`'s L1 at `at` through the BAR, once everything queued
+    /// is done. A development probe's way to check what a mover left in L1.
+    #[doc(hidden)]
+    pub fn probe_l1(&mut self, unit: usize, at: u64, dst: &mut [u8]) -> Result<(), TensorError> {
+        self.sync()?;
+        let tile = self
+            .units
+            .get(unit)
+            .ok_or_else(|| TensorError::Shape(format!("no unit {unit}")))?
+            .tile;
+        let w = self.dev.alloc_window(tt_device::tlb::WindowKind::TwoMib)?;
+        self.dev.l1_read(&w, tile, at, dst)?;
+        Ok(())
     }
 
     /// A development probe (`docs/guide/matmul.md`, the read ceiling): every

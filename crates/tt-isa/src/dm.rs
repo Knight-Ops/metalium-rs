@@ -307,6 +307,7 @@ pub const fn skippable(op: u32) -> bool {
             | op::INDEX_PICK
             | record::GATHER
             | record::GATHER_INDEXED
+            | record::GATHER_HOST
             | record::READ_RUN
             | record::SELECT_ROWS
     )

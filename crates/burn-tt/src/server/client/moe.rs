@@ -30,6 +30,29 @@ pub(crate) fn matmul_routed(
     )
 }
 
+/// [`matmul_routed`] with `B`'s blocks in read-only host memory (`MoeOps::matmul_routed_host`).
+pub(crate) fn matmul_routed_host(
+    device: TtDevice,
+    a: BufferName,
+    b: BufferName,
+    ids: BufferName,
+    of: RoutedProduct,
+) -> (BufferName, [usize; 2]) {
+    let n = of.cols(|| dims_of(b)[1]);
+    submit(
+        "matmul_routed_host",
+        device,
+        [dims_of(a)[0], n],
+        move || format!("routed matmul from host ({:?})", of.mode),
+        {
+            let fidelity = crate::matmul_mode::fidelity_override();
+            move |engine, i| {
+                engine.matmul_routed_host(i.get(a)?, i.get(b)?, i.get(ids)?, of, fidelity)
+            }
+        },
+    )
+}
+
 /// A chunk's route table on the device, without waiting (`MoeOps::route_pages`): four results.
 pub(crate) fn route_pages(
     device: TtDevice,

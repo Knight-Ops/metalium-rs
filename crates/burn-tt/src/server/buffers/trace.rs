@@ -160,6 +160,29 @@ impl DramBuffers {
         Ok(s.slots_from_host(&self.row_placements(groups)?, from)?)
     }
 
+    /// Where the tiles each group's runs lie: `(buffer, first tile, tile count)` of packed
+    /// tensors.
+    fn tile_run_placements(
+        &self,
+        groups: &[RowGroup],
+    ) -> Result<Vec<Vec<tt_kernels::tensor::Placement>>, TtError> {
+        let one = |&(id, first, tiles): &(BufferId, usize, usize)| {
+            Ok(self.bfp(id)?.tiles_view(first, tiles)?.placement().clone())
+        };
+        let of = groups.iter().map(|g| g.iter().map(one).collect());
+        of.collect()
+    }
+
+    /// [`StateOps::tile_runs_from_host`].
+    pub fn tile_runs_from_host<T: tt_device::Transport>(
+        &self,
+        s: &mut Session<T>,
+        groups: &[RowGroup],
+        from: &[&[u8]],
+    ) -> Result<(), TtError> {
+        Ok(s.slots_from_host(&self.tile_run_placements(groups)?, from)?)
+    }
+
     pub fn copy_into<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,

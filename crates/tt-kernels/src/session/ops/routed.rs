@@ -49,6 +49,36 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         out_elem: tensor::Elem,
     ) -> Result<Vec<DramTensor>, TensorError> {
+        self.matmul_routed_many_with_host(a, bs, routes, fidelity, out_elem, None)
+    }
+
+    /// [`Session::matmul_routed`] with `B`'s expert blocks in read-only host memory,
+    /// pinned for the card (`tt_isa::dm::record::GATHER_HOST`, `tensor::HostWeight`):
+    /// the card selects each expert by `routes.ids` and reads its tiles from `host`.
+    /// `b` supplies geometry and format only; its GDDR bytes are never read.
+    pub fn matmul_routed_host(
+        &mut self,
+        a: &DramTensor,
+        b: &DramTensor,
+        routes: &tensor::Routes<'_>,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        host: tensor::HostWeight,
+    ) -> Result<DramTensor, TensorError> {
+        let mut outs =
+            self.matmul_routed_many_with_host(a, &[b], routes, fidelity, out_elem, Some(host))?;
+        Ok(outs.pop().expect("one product's result"))
+    }
+
+    fn matmul_routed_many_with_host(
+        &mut self,
+        a: &DramTensor,
+        bs: &[&DramTensor],
+        routes: &tensor::Routes<'_>,
+        fidelity: Fidelity,
+        out_elem: tensor::Elem,
+        host: Option<tensor::HostWeight>,
+    ) -> Result<Vec<DramTensor>, TensorError> {
         let b = *bs
             .first()
             .ok_or_else(|| TensorError::Shape("a routed op of no products".into()))?;
@@ -116,6 +146,7 @@ impl<T: Transport> Session<T> {
                 packed: &packed,
                 routes,
                 on,
+                host,
             };
             self.dram_state()
                 .and_then(|d| product.against(&mut d.alloc, bs))

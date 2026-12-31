@@ -41,7 +41,7 @@ pub use card::{CardEngine, KmdEngine, SessionBox, SessionSlot};
 pub use donation::copy_into;
 pub use engine::{Engine, SessionBacked};
 pub use mesh::MeshEngine;
-pub use query::{device_traffic, mesh_execution};
+pub use query::{device_traffic, gddr_free_probe, mesh_execution};
 pub use serve::Serve;
 pub use tt_kernels::tensor::Elem;
 

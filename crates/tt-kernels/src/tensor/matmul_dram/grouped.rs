@@ -257,6 +257,7 @@ impl GroupedProduct<'_> {
             slot: self.on.slot,
             mode: self.of.mode,
             tiles: self.of.block,
+            host: None,
         };
         blocks.route(&mut jobs, named)?;
         Ok((jobs, access))

@@ -334,7 +334,7 @@ pub(super) fn indexed(rec: &[[u32; 8]], placed: Placed, out: &mut Vec<Access>) {
     let tile_rows = bound.div_ceil(a_row);
     let edge = EDGE_TILE_ROWS;
     let sampled = match rec[0][0] {
-        record::GATHER_INDEXED => 0..tile_rows,
+        record::GATHER_INDEXED | record::GATHER_HOST => 0..tile_rows,
         _ if tile_rows <= 2 * edge => 0..tile_rows,
         _ => 0..2 * edge,
     };
@@ -359,7 +359,10 @@ pub(super) fn indexed(rec: &[[u32; 8]], placed: Placed, out: &mut Vec<Access>) {
             }
             Ok(())
         };
-        let r = if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
+        let r = if matches!(
+            rec[0][0],
+            record::SELECT_ROWS | record::GATHER_INDEXED | record::GATHER_HOST
+        ) {
             record::expand_reads(rec, |_| v, &mut emit)
         } else {
             record::expand_writes(rec, |_| v, &mut emit)

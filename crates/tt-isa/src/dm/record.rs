@@ -45,7 +45,9 @@ use crate::l1::{SLOT_BYTES, SLOT_DATA};
 /// does)? `None` for a plain entry.
 pub const fn direction(op: u32) -> Option<Direction> {
     match op {
-        GATHER | GATHER_INDEXED | READ_RUN | FILL_PAD | SELECT_ROWS => Some(Direction::Read),
+        GATHER | GATHER_INDEXED | GATHER_HOST | READ_RUN | FILL_PAD | SELECT_ROWS => {
+            Some(Direction::Read)
+        }
         SCATTER | WRITE_RUN | PAD_WRITE | SCATTER_ROWS => Some(Direction::Write),
         _ => None,
     }
@@ -77,6 +79,7 @@ pub const fn len(op: u32) -> usize {
     match op {
         GATHER => 5,
         GATHER_INDEXED => 6,
+        GATHER_HOST => 7,
         SCATTER | FILL_PAD | PAD_WRITE | READ_RUN | WRITE_RUN | SELECT_ROWS | SCATTER_ROWS => 3,
         POKE_RUN => 2,
         _ => 1,

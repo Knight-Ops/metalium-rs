@@ -70,7 +70,7 @@ pub const fn of_entry(op: u32) -> Option<What> {
     Some(match op {
         record::GATHER => What::Gather,
         record::SELECT_ROWS => What::Select,
-        record::GATHER_INDEXED => What::Indexed,
+        record::GATHER_INDEXED | record::GATHER_HOST => What::Indexed,
         op::PAIR_CALL | op::PAIR | op::WAIT | op::CALL => return None,
         op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL => What::Reads,
         op::READ_L1 | op::WRITE_L1 | op::WRITE_L1_MCAST => What::L1,

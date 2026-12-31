@@ -1,7 +1,7 @@
 //! What a mixture of experts' products are asked for beside their operands.
 
 use crate::server::BufferId;
-use tt_kernels::tensor::{DramTensor, Elem, Grouped, Routed, Routes};
+use tt_kernels::tensor::{DramTensor, Elem, Grouped, HostWeight, Routed, Routes};
 
 /// Which of the blocks of `block` tiles of a matrix of experts a routed product multiplies each row
 /// by: those that its row of ids names, the first `k` from row `row` on
@@ -12,6 +12,9 @@ pub struct RoutedProduct {
     pub k: usize,
     pub block: usize,
     pub mode: Routed,
+    /// When set, `B`'s expert blocks are read from read-only host memory
+    /// (`tt_kernels::tensor::HostWeight`) instead of GDDR.
+    pub host: Option<HostWeight>,
 }
 
 impl RoutedProduct {

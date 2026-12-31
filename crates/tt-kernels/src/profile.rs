@@ -238,6 +238,7 @@ pub fn op_name(op: u32) -> &'static str {
         record::POKE_RUN => "poke run",
         record::SELECT_ROWS => "select rows",
         record::GATHER_INDEXED => "gather indexed",
+        record::GATHER_HOST => "gather host",
         record::SCATTER_ROWS => "scatter rows",
         _ => "entry",
     }

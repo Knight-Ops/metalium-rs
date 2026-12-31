@@ -33,6 +33,19 @@ pub enum Routed {
     Rows,
 }
 
+/// A weight matrix whose expert blocks live in host memory pinned read-only for the card
+/// (`Transport::host_memory_read_only`), gathered by [`record::GATHER_HOST`]: expert `v`'s
+/// block begins at `base + v * stride`, and there are `experts` of them.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct HostWeight {
+    /// Host address of expert 0's first tile (a pinned segment's IOVA / NoC host address).
+    pub base: u64,
+    /// Bytes of one expert's block (`tiles_per_block * slot_bytes`).
+    pub stride: u32,
+    /// Experts the segment holds (index values `0..experts` are valid).
+    pub experts: usize,
+}
+
 /// The blocks of `B` a routed product multiplies by: blocks of `block` tiles (columns or rows,
 /// `mode`), the ones `ids[row, 0..k]` (an I32 tensor) names on the card. A product of several rows
 /// takes those of the rows of `ids` from `row` on.
@@ -67,6 +80,9 @@ pub(crate) struct ChosenBlocks<'a> {
     pub mode: Routed,
     /// Tiles of a block, along `mode`.
     pub tiles: usize,
+    /// When set, `B`'s blocks are read from read-only host memory ([`HostWeight`])
+    /// instead of GDDR.
+    pub host: Option<HostWeight>,
 }
 
 /// Rows of `A`, each against the blocks of a matrix that its own indices choose
@@ -83,6 +99,9 @@ pub(crate) struct RoutedProduct<'a> {
     /// Row `i` of `a` takes the blocks `ids[row + i, 0..k]`.
     pub routes: &'a Routes<'a>,
     pub on: IndexedJobs,
+    /// When set, `B`'s expert blocks are read from read-only host memory
+    /// ([`HostWeight`]) instead of GDDR; `b` supplies geometry and format only.
+    pub host: Option<HostWeight>,
 }
 
 /// The most rows a [`RoutedProduct`] takes: one tile row of `A` and of the result.
@@ -210,6 +229,15 @@ impl RoutedProduct<'_> {
         if k > bound {
             return refuse(format!("{k} of {bound} blocks"));
         }
+        if let Some(hw) = self.host {
+            if hw.experts == 0
+                || hw.experts > record::MAX_EXTENT as usize
+                || hw.stride == 0
+                || !tt_isa::dm::host_window(hw.base)
+            {
+                return refuse("names an unusable host weight segment".into());
+            }
+        }
         let packed_row = packed_rows_slots(a.cols / 32);
         let packed = self.packed.placement.tiles();
         if a.rows > 1 && packed < a.rows * packed_row {
@@ -253,11 +281,23 @@ impl RoutedProduct<'_> {
             elem: Elem::of_operand(packed),
             live_rows: false,
         };
-        let (a, b) = (whole(self.a, route.packed_a()), whole(b, route.packed_b()));
+        // A host-resident B is laid row-major by tile (its GDDR tensor is geometry only), so
+        // the plan must read it interleaved into L1.
+        let mut b_at = b.tensor_ref();
+        if self.host.is_some() {
+            b_at.col_tiles = 0;
+        }
+        let b_side = Side {
+            at: b_at,
+            transposed: false,
+            elem: Elem::of_operand(route.packed_b()),
+            live_rows: false,
+        };
+        let a = whole(self.a, route.packed_a());
         let product = TileProduct {
             packed_a: Some(packed),
             out: self.on.out,
-            ..TileProduct::new(a, b, [1, kt * 32, nt * 32], self.on.how)
+            ..TileProduct::new(a, b_side, [1, kt * 32, nt * 32], self.on.how)
         };
         let mut op = product.cut(self.schedule([kt, nt])?)?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
@@ -267,7 +307,9 @@ impl RoutedProduct<'_> {
             slot: self.on.slot,
             mode: self.routes.mode,
             tiles: self.routes.block,
+            host: self.host,
         };
+
         chosen.route(
             &mut jobs,
             NamedBy {
@@ -382,8 +424,10 @@ pub fn probe_joined_parts_aliased(on: bool) {
 /// into its slot once, before the blocks that use it.
 pub(crate) fn holds_a(job: &Job) -> bool {
     let holds = |r: &[Entry]| {
-        matches!(r[0][0], record::GATHER | record::GATHER_INDEXED)
-            && GatherWord::from_bits(r[0][1]).contains(GatherFlags::A_RESIDENT)
+        matches!(
+            r[0][0],
+            record::GATHER | record::GATHER_INDEXED | record::GATHER_HOST
+        ) && GatherWord::from_bits(r[0][1]).contains(GatherFlags::A_RESIDENT)
     };
     job.iter().any(|step| match step {
         Step::List { entries, .. } => records(entries).any(holds),
@@ -503,11 +547,23 @@ impl ChosenBlocks<'_> {
                     idx_at,
                     r: rank,
                     block: self.tiles as u32,
-                    bound: by.bound as u32,
+                    bound: self.host.map_or(by.bound as u32, |hw| hw.experts as u32),
                     mode: along,
                     skip,
                 };
                 out.push(by.encode());
+                if let Some(hw) = self.host {
+                    out.push([
+                        hw.base as u32,
+                        (hw.base >> 32) as u32,
+                        hw.stride,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                }
                 Ok(())
             })?;
         }
@@ -530,7 +586,6 @@ impl ChosenBlocks<'_> {
         }
         head.op = record::GatherOp::Indexed;
         let mut placed = gather.to_vec();
-
         let rank = match self.mode {
             Routed::Columns => {
                 let j0 = head.j0;
@@ -554,6 +609,9 @@ impl ChosenBlocks<'_> {
             }
         };
         placed[0] = head.encode();
+        if self.host.is_some() {
+            placed[0][0] = record::GATHER_HOST;
+        }
         Ok((rank, placed))
     }
 }

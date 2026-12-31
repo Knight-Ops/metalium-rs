@@ -435,6 +435,9 @@ noted!(MoeOps {
     matmul_routed(
         a: BufferId, b: BufferId, ids: BufferId, of: RoutedProduct, fidelity: Option<Fidelity>,
     ) -> Made;
+    matmul_routed_host(
+        a: BufferId, b: BufferId, ids: BufferId, of: RoutedProduct, fidelity: Option<Fidelity>,
+    ) -> Made;
     matmul_routed_many(
         a: BufferId, bs: &[BufferId], ids: BufferId, of: RoutedProduct, fidelity: Option<Fidelity>,
     ) -> Vec<Made>;

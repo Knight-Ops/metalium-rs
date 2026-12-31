@@ -65,7 +65,10 @@ pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result
         )
     } else {
         let mut n = n;
-        if matches!(rec[0][0], record::SELECT_ROWS | record::GATHER_INDEXED) {
+        if matches!(
+            rec[0][0],
+            record::SELECT_ROWS | record::GATHER_INDEXED | record::GATHER_HOST
+        ) {
             // Its indices were read into L1 by entries before it: they have
             // landed, and are visible to this core, before the first is read
             // (as `INDEX_PICK`'s).

@@ -65,6 +65,7 @@ impl Kinds {
             record::SELECT_ROWS
             | record::SCATTER_ROWS
             | record::GATHER_INDEXED
+            | record::GATHER_HOST
             | record::POKE_RUN => Self::ROWS,
             _ => Self::OTHER,
         }
