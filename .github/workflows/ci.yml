@@ -90,6 +90,13 @@ jobs:
       - name: Clippy (firmware, profile build)
         run: cargo clippy --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf --bins --lib --features profile -- -D warnings
 
+      - name: Documentation links (firmware)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: >
+          cargo doc --manifest-path crates/tt-firmware/Cargo.toml --target riscv32im-unknown-none-elf
+          --no-deps --document-private-items
+
       # Building tt-firmware-images runs its build.rs, which verifies that all
       # compiled firmware binaries obey the Blackhole instruction blacklist.
       - name: Instruction set blacklist gate
@@ -153,6 +160,12 @@ jobs:
       # The shipped crates without the gates' features, and features that no step above builds.
       - name: Clippy (feature sets)
         run: cargo xtask check-features
+
+      # A link in a doc comment that leads nowhere. The private items are in, as most of the comments are theirs.
+      - name: Documentation links
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --document-private-items
 
       # Clippy has checked the same code. What only a build can find is a constant that fails in one instance of a
       # generic, or a symbol that does not link: rare, and seven minutes, so not on a pull request.

@@ -82,6 +82,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask sim                       # every test, on the simulator; --filter for part of them
 cargo test --doc --workspace
+RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --document-private-items   # links in doc comments
 cargo test --workspace --features tt-tests/silicon --no-run
 cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings
 cargo xtask check-features            # clippy on the builds --workspace does not make; a new feature gets a line
