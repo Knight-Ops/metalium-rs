@@ -170,7 +170,9 @@ impl ProfileReport {
         if !by_label.is_empty() {
             let _ = writeln!(
                 out,
-                "\nWhere the products read in their spans (by channel and NoC #0 endpoint;                  busiest against an even share, 1.00 even):\n\n                 | label | us | span MB | busiest channel | its share | busiest endpoint | its share |\n\
+                "\nWhere the products read in their spans (by channel and NoC #0 endpoint; \
+                 busiest against an even share, 1.00 even):\n\n\
+                 | label | us | span MB | busiest channel | its share | busiest endpoint | its share |\n\
                  |---|--:|--:|--:|--:|--:|--:|"
             );
             for (label, (span, b)) in &by_label {
