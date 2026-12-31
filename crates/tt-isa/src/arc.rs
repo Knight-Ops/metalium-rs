@@ -106,6 +106,9 @@ pub mod queue {
 }
 
 /// ARC message codes (`types/blackhole_arc.hpp`, `ArcMessageType`).
+///
+/// Numbers, not an enum: the firmware's list is longer and grows without this crate, and a code goes
+/// from here into one argument that takes nothing else (`Device::arc_message`).
 pub mod msg {
     /// Raise AICLK (and the voltage with it) to the busy operating point.
     pub const AICLK_GO_BUSY: u32 = 0x52;
@@ -131,6 +134,9 @@ pub const TELEMETRY_MAX_MAJOR_VERSION: u32 = 1;
 /// harvesting question: `tt_telemetry_probe` builds its address cache only for
 /// tags backing a sysfs or hwmon attribute (`telemetry.c:42-77`), so a lookup of
 /// any other tag returns `TELEM_ADDR_INVALID`.
+///
+/// Numbers, not a type: the directory is the firmware's, which publishes tags that no name here has,
+/// and a dump of it reads each back by its number. A reader takes one tag and no other number.
 pub mod tag {
     /// Core voltage in mV (UMD `TelemetryTag::VCORE`).
     pub const VCORE: u16 = 6;
