@@ -102,7 +102,7 @@ impl Vector {
                 mod1,
             } => {
                 if mod1 > 7 || mod1 == 4 || mod1 == 6 {
-                    return Err(site.unmodelled(format!("SFPSHFT with reserved Mod1 {mod1}")));
+                    return Err(site.reserved(mod1));
                 }
                 let c = self.read(site, vc)?;
                 let b = self.read(site, vd)?;
@@ -140,9 +140,6 @@ impl Vector {
                 self.write(vd, v, false);
             }
             Integer::LeadingZeros { vc, vd, mod1 } => {
-                if mod1 & 1 != 0 {
-                    return Err(site.unmodelled("SFPLZ with its reserved Mod1 bit"));
-                }
                 let c = self
                     .read(site, vc)?
                     .map(|c| if mod1 & 4 != 0 { c & 0x7fff_ffff } else { c });

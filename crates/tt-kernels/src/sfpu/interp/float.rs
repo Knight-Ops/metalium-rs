@@ -2,7 +2,7 @@
 
 use tt_isa::numerics::fma_bh;
 use tt_isa::numerics::sfpu::{
-    arecip, cast_sm32_to_fp32_rne, lut, lut_index, lutfp32, lutfp32_mod1,
+    arecip, arecip_mod1, cast_sm32_to_fp32_rne, lut, lut_index, lutfp32, lutfp32_mod1,
 };
 use tt_isa::numerics::stochastic::{self, Precision, Rounding};
 
@@ -135,6 +135,9 @@ impl Vector {
             Float::Arecip { vb, vc, vd, mod1 } => {
                 if vd >= 8 {
                     return Err(site.unmodelled(format!("SFPARECIP into LReg[{vd}]")));
+                }
+                if mod1 > arecip_mod1::EXP {
+                    return Err(site.reserved(mod1));
                 }
                 let c = self.read(site, vc)?;
                 let b = if mod1 == 1 {

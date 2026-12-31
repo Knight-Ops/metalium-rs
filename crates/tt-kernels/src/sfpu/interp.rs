@@ -96,6 +96,22 @@ impl Site {
         InterpError::Undefined { at: self.at, what }
     }
 
+    /// `Mod1` as it is, or the refusal of one with a bit outside `defined`: the page reserves those
+    /// (`NonContractualBehavior`), and says only what silicon happens to do with them now.
+    fn modifier(self, mod1: u32, defined: u32) -> Result<u32, InterpError> {
+        if mod1 & !defined != 0 {
+            return Err(self.reserved(mod1));
+        }
+        Ok(mod1)
+    }
+
+    fn reserved(self, mod1: u32) -> InterpError {
+        self.unmodelled(format!(
+            "{} with reserved Mod1 {mod1} (NonContractualBehavior)",
+            self.mnemonic
+        ))
+    }
+
     /// Refuse an `ins` with `VD >= 12`. While `LaneConfig.DISABLE_BACKDOOR_LOAD` is clear, as it
     /// is here, a device runs no such instruction but writes its word to
     /// `LoadMacroConfig.InstructionTemplate[VD - 12]` (`SFPCONFIG.md`, `LaneConfig`), which this
@@ -411,6 +427,39 @@ mod tests {
             refused += 1;
         }
         assert!(refused > 30, "only {refused} instructions have a VD");
+    }
+
+    /// A `Mod1` with a bit its page reserves is refused, one without is not.
+    #[test]
+    fn a_reserved_modifier_is_refused() {
+        for (def, defined) in [
+            (&defs::SFPMOV, 0b0011),
+            (&defs::SFPMULI, 0b0010),
+            (&defs::SFPADDI, 0b0010),
+            (&defs::SFPABS, 0b0001),
+            (&defs::SFPSETSGN, 0b0001),
+            (&defs::SFPEXEXP, 0b1011),
+            (&defs::SFPSETEXP, 0b0011),
+            (&defs::SFPDIVP2, 0b0001),
+            (&defs::SFPEXMAN, 0b0001),
+            (&defs::SFPSETMAN, 0b0001),
+            (&defs::SFPMUL24, 0b0001),
+            (&defs::SFPAND, 0b0001),
+            (&defs::SFPOR, 0b0001),
+            (&defs::SFPLZ, 0b1110),
+            (&defs::SFPENCC, 0b1011),
+        ] {
+            let field = def.field("Mod1").unwrap();
+            for bit in (0..4).map(|k| 1 << k) {
+                let ins = Instruction::new(def.skeleton() | field.place(bit), def);
+                let ran = Vector::new().run(&[ins]);
+                assert_eq!(ran.is_ok(), defined & bit != 0, "{ins:?}: {ran:?}");
+            }
+        }
+        for mod1 in 0..16 {
+            let ran = Vector::new().run(&[encode::sfparecip(0, 0, 0, mod1).unwrap()]);
+            assert_eq!(ran.is_ok(), mod1 <= 2, "SFPARECIP with Mod1 {mod1}");
+        }
     }
 
     /// `LReg[8..12]` are constants: the pages drop a write to them, which is not an error.
