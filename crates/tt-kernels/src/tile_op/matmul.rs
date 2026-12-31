@@ -111,7 +111,7 @@ impl TileProduct {
     }
 
     /// The product cut as `schedule` says. [`Schedule::KBlocks`], whose partials go through the result
-    /// in GDDR, is refused a result that is not FP32.
+    /// in GDDR, is refused a result that is not FP32 ([`TensorError::NarrowKBlocks`]).
     pub fn cut(self, schedule: Schedule) -> Result<TileOp> {
         let TileProduct {
             a,
@@ -124,7 +124,7 @@ impl TileProduct {
             pack,
         } = self;
         if out != matmul::Out::Fp32 && matches!(schedule, Schedule::KBlocks { .. }) {
-            return Err(TensorError::Shape(format!(
+            return Err(TensorError::NarrowKBlocks(format!(
                 "a product with a {out:?} result has no K-blocked schedule: its partials would \
                  pass through the result ([{m}, {k}] @ [{k}, {n}])"
             )));
