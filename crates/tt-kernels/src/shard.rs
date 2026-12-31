@@ -1,12 +1,12 @@
 //! A matmul split across chips, with data moving between them only over
 //! Ethernet.
 //!
-//! **Data plane.** Operands enter through chip 0 and the result leaves through
-//! chip 0. Every other chip receives its operands and returns its result over
-//! [`crate::link`]'s movers, relayed through intermediate chips when it is not
-//! adjacent to chip 0. **Control plane.** The host loads programs, starts runs
-//! and writes mover descriptors on every chip over that chip's own PCIe link:
-//! small MMIO writes, none of them tensor data.
+//! **Data plane.** The operands lie in chip 0's GDDR, and so does the result
+//! ([`Fabric::matmul_resident`]). Every other chip receives its operands and
+//! returns its result over [`crate::link`]'s movers, relayed through
+//! intermediate chips when it is not adjacent to chip 0. **Control plane.** The
+//! host queues work and writes mover descriptors on every chip over that chip's
+//! own PCIe link: small MMIO writes, none of them tensor data.
 //!
 //! **Why along `N`.** Each chip computes whole output columns with `K` kept
 //! whole, so every output element is accumulated in the same order it would be
@@ -18,41 +18,30 @@
 use std::collections::VecDeque;
 
 use tt_device::{Device, Transport, TransportError, Window};
-use tt_isa::l1::SLOT_DATA;
 use tt_isa::noc::{Noc0, NocCoord};
 
-use crate::job::slot;
 use crate::link::{Dest, Dir, Link, LinkError, Mover, Source};
-use crate::matmul::{self, Arithmetic, HostProduct, MATMUL_OUT, MATMUL_STAGE};
-use crate::runtime::{self, Kernel, RoleImages, RunError, Schedule};
-use crate::session::{reset_thread_state, reset_tile, Session, TileChoice};
+use crate::runtime::RoleImages;
+use crate::session::{Session, TileChoice};
 use crate::tensor::{Operand, Product};
 
 /// Why a sharded matmul failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ShardError {
     #[error("{0}")]
-    Run(#[from] RunError),
+    Transport(#[from] TransportError),
     #[error("{0}")]
     Link(#[from] LinkError),
     /// A chip with no route to chip 0.
     #[error("chip {0} has no Ethernet route to chip 0")]
     Unreachable(usize),
-    /// A request the fabric refuses: operands of the wrong length, a staged native operation that
-    /// does not fit the tile's L1 arena, links that join no two of its chips, a host-staged kernel
-    /// where the chips hold sessions.
+    /// A request the fabric refuses: links that join no two of its chips, a session that does not open.
     #[error("{0}")]
     Shape(String),
 }
 
-impl From<TransportError> for ShardError {
-    fn from(e: TransportError) -> Self {
-        ShardError::Run(RunError::Transport(e))
-    }
-}
-
 /// Where a relayed piece (at most `mover::MAX_LEN`) waits on an intermediate
-/// chip, in its relay tile; and where returning pieces land on chip 0.
+/// chip, in its relay tile.
 pub const RELAY_AT: u32 = 0x2_0000;
 
 /// How a fabric chip holds its device.
@@ -67,8 +56,8 @@ pub struct Chip<T: Transport> {
     window: Window,
     /// Where this chip computes.
     pub compute: NocCoord<Noc0>,
-    /// Scratch for relaying, and on chip 0 the inbox for returning results.
-    /// Distinct from `compute`, whose staging region a relay would overwrite.
+    /// Scratch for relaying. Distinct from `compute`, whose data arena a relay
+    /// would overwrite.
     pub relay: NocCoord<Noc0>,
 }
 
@@ -273,19 +262,6 @@ impl<T: Transport> Fabric<T> {
                 "chip {c} of the fabric has no session (Fabric::enable_resident)"
             ))),
         }
-    }
-
-    /// Refused unless every chip holds its bare device, which a host-staged kernel resets.
-    /// `instead` is what a resident fabric is asked for.
-    fn host_staged(&self, instead: &str) -> Result<(), ShardError> {
-        for chip in &self.chips {
-            if matches!(chip.owner, Owner::Session(_)) {
-                return Err(ShardError::Shape(format!(
-                    "resident fabric: use {instead}; legacy kernels would reset resident state"
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// Copy slots over Ethernet, including intermediate L1 relays. No tensor
@@ -534,272 +510,11 @@ impl<T: Transport> Fabric<T> {
         len: u32,
     ) -> Result<(), ShardError> {
         let (mover, dir) = Self::mover(&mut self.hops, p, q);
-        if let Source::Staged = src {
-            unreachable!("staging goes through `send`")
-        }
         let (dev, window) = self.chips[p].parts();
         mover.send(dev, window, dir, src, dst, len)?;
         self.execution.acknowledged_ethernet_packets += 1;
         self.execution.acknowledged_ethernet_bytes += u64::from(len);
         Ok(())
-    }
-
-    /// Carry `data` from the host, entering at chip 0, to `addr` in `chip`'s
-    /// compute tile, over Ethernet only. `chip` must not be 0.
-    fn deliver(&mut self, chip: usize, addr: u32, data: &[u8]) -> Result<(), ShardError> {
-        let route = self.routes[chip]
-            .clone()
-            .ok_or(ShardError::Unreachable(chip))?;
-        let max = tt_isa::eth::mover::MAX_LEN as usize;
-        for (i, piece) in data.chunks(max).enumerate() {
-            let at = addr + (i * max) as u32;
-            let len = piece.len() as u32;
-            // Enter at chip 0: the host writes the first hop's staging buffer.
-            let (p0, q0) = (route[0], route[1]);
-            let last = route.len() - 1;
-            let dst = |fab: &Self, q: usize, is_last: bool| {
-                if is_last {
-                    Dest::Tensix(fab.chips[q].compute, at)
-                } else {
-                    Dest::Tensix(fab.chips[q].relay, RELAY_AT)
-                }
-            };
-            {
-                let d = dst(self, q0, last == 1);
-                let (mover, dir) = Self::mover(&mut self.hops, p0, q0);
-                let (dev, window) = self.chips[p0].parts();
-                mover.stage(dev, window, dir, piece)?;
-                mover.send(dev, window, dir, Source::Staged, d, len)?;
-            }
-            for k in 1..last {
-                let (p, q) = (route[k], route[k + 1]);
-                let src = Source::Tensix(self.chips[p].relay, RELAY_AT);
-                let d = dst(self, q, k + 1 == last);
-                self.hop(p, q, src, d, len)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Carry `len` bytes at `addr` in `chip`'s compute tile back to chip 0's
-    /// relay tile at [`RELAY_AT`], over Ethernet only, and read them there.
-    fn collect(&mut self, chip: usize, addr: u32, len: usize) -> Result<Vec<u8>, ShardError> {
-        let mut route = self.routes[chip]
-            .clone()
-            .ok_or(ShardError::Unreachable(chip))?;
-        route.reverse();
-        let max = tt_isa::eth::mover::MAX_LEN as usize;
-        let mut out = vec![0u8; len];
-        for off in (0..len).step_by(max) {
-            let n = max.min(len - off) as u32;
-            let last = route.len() - 1;
-            for k in 0..last {
-                let (p, q) = (route[k], route[k + 1]);
-                let src = if k == 0 {
-                    Source::Tensix(self.chips[p].compute, addr + off as u32)
-                } else {
-                    Source::Tensix(self.chips[p].relay, RELAY_AT)
-                };
-                // Intermediate relays and chip 0's inbox are both relay tiles.
-                self.hop(p, q, src, Dest::Tensix(self.chips[q].relay, RELAY_AT), n)?;
-            }
-            let c = &mut self.chips[0];
-            let relay = c.relay;
-            let (dev, window) = c.parts();
-            dev.read(
-                window,
-                relay,
-                u64::from(RELAY_AT),
-                &mut out[off..off + n as usize],
-            )?;
-        }
-        Ok(out)
-    }
-
-    /// One chunk (fitting one run) on `chip`.
-    fn run_on(
-        &mut self,
-        chip: usize,
-        chunk: HostProduct<'_>,
-        budget: u64,
-    ) -> Result<Vec<f32>, ShardError> {
-        let images = self.images;
-        let tile = self.chips[chip].compute;
-        {
-            let dev = self.chips[chip].device();
-            reset_tile(dev, tile)?;
-            reset_thread_state(dev, tile, &images)?;
-        }
-        if chip == 0 {
-            let c = &mut self.chips[0];
-            return Ok(matmul::matmul(c.device(), tile, &images, chunk, budget)?);
-        }
-        let HostProduct { a, b, mkn, how } = chunk;
-        let (in_fmt, out_fmt) = how.route.formats();
-        let staged = matmul::stage_matmul(a, b, mkn, (in_fmt, in_fmt))?;
-        self.deliver(chip, MATMUL_STAGE as u32, &staged.a)?;
-        self.deliver(chip, staged.b_at, &staged.b)?;
-        let [unpack, math, pack] =
-            matmul::matmul_roles(&staged.outputs, staged.sems, in_fmt, out_fmt, how.fidelity);
-        let kernel = Kernel::new([&unpack, &math, &pack], Schedule::Concurrent(&staged.init));
-        runtime::run(self.chips[chip].device(), tile, &images, &kernel, budget)?;
-        let packed = self.collect(chip, MATMUL_OUT as u32, staged.out_bytes())?;
-        Ok(matmul::detilize_packed(&packed, staged.m, staged.n))
-    }
-
-    /// `A[m, k] @ B[k, n]`, row-major, with `B`'s columns split across every
-    /// reachable chip in 32-column tiles, and each chip's share run in as many
-    /// chunks as [`matmul::plan`] says. Bit-identical to the single-chip
-    /// [`crate::session::matmul_on`] whenever `plan` keeps `K` whole for both,
-    /// which it does for every shape a chip's share has if it does for the whole.
-    pub fn matmul(
-        &mut self,
-        a: &[f32],
-        b: &[f32],
-        [m, k, n]: [usize; 3],
-        how: impl Into<Arithmetic>,
-        budget: u64,
-    ) -> Result<Vec<f32>, ShardError> {
-        self.host_staged("matmul_resident")?;
-        if self.is_empty() {
-            return Err(ShardError::Unreachable(0));
-        }
-        if (a.len(), b.len()) != (m * k, k * n) {
-            return Err(ShardError::Shape(format!(
-                "[{m}, {k}] @ [{k}, {n}] of {} and {} values",
-                a.len(),
-                b.len()
-            )));
-        }
-        let how: Arithmetic = how.into();
-        let chips: Vec<usize> = (0..self.len())
-            .filter(|&c| self.routes[c].is_some())
-            .collect();
-        let tiles = n.div_ceil(32).max(1);
-        let per = tiles.div_ceil(chips.len());
-        let mut c = vec![0f32; m * n];
-        for (s, &chip) in chips.iter().enumerate() {
-            let (j0, j1) = ((s * per * 32).min(n), ((s + 1) * per * 32).min(n));
-            if j0 == j1 {
-                continue;
-            }
-            let w = j1 - j0;
-            let bj: Vec<f32> = (0..k)
-                .flat_map(|r| b[r * n + j0..r * n + j1].iter().copied())
-                .collect();
-            let share = HostProduct {
-                a,
-                b: &bj,
-                mkn: [m, k, w],
-                how,
-            };
-            let cj = matmul::matmul_chunked(share, |chunk| self.run_on(chip, chunk, budget))?;
-            for r in 0..m {
-                c[r * n + j0..r * n + j1].copy_from_slice(&cj[r * w..(r + 1) * w]);
-            }
-        }
-        Ok(c)
-    }
-
-    /// Full F32 sum/mean for legacy fabrics without resident sessions.
-    /// Input and intermediate tiles are staged through L1 on chip 0.
-    /// Both reduction passes must fit the L1 arena and role program slots;
-    /// unsupported shapes return an error instead of using host arithmetic.
-    pub fn full_reduce(
-        &mut self,
-        values: &[f32],
-        [rows, cols]: [usize; 2],
-        mean: bool,
-        budget: u64,
-    ) -> Result<f32, ShardError> {
-        self.host_staged("session reductions")?;
-        use crate::sfpu::reduce::Axis;
-        if rows == 0 || cols == 0 || values.len() != rows * cols {
-            return Err(ShardError::Shape(
-                "native full reduction needs a nonempty matrix".into(),
-            ));
-        }
-        if self.is_empty() {
-            return Err(ShardError::Unreachable(0));
-        }
-        let column = self.reduce_staged(values, [rows, cols], Axis::Cols, None, budget)?;
-        let sum = self.reduce_staged(
-            &column,
-            [rows, 1],
-            Axis::Rows,
-            mean.then_some((rows * cols) as f32),
-            budget,
-        )?;
-        Ok(sum[0])
-    }
-
-    fn reduce_staged(
-        &mut self,
-        values: &[f32],
-        [rows, cols]: [usize; 2],
-        axis: crate::sfpu::reduce::Axis,
-        divisor: Option<f32>,
-        budget: u64,
-    ) -> Result<Vec<f32>, ShardError> {
-        use crate::sfpu::kernel::{A_ROW, OUT_ROW};
-        use crate::sfpu::ops::{kind_sfpu, program};
-        use crate::sfpu::reduce::{math_programs, plan_layout, roles, Axis, ReduceOp};
-        use crate::sfpu::{Format, LReg, LoopPolicy, Program};
-
-        let [rt, ct] = [rows.div_ceil(32), cols.div_ceil(32)];
-        let (outputs, per, last, dims) = match axis {
-            Axis::Cols => (rt, ct, cols, [rows, 1]),
-            Axis::Rows => (ct, rt, rows, [1, cols]),
-        };
-        let valid = ((last - 1) % 32 + 1) as u32;
-        let layout = plan_layout(outputs, per).map_err(|e| ShardError::Shape(e.to_string()))?;
-        let (inputs, mut finish) = math_programs(ReduceOp::Sum, axis, per, valid);
-        if let Some(divisor) = divisor {
-            // The division program reads A and writes OUT. Copy the sum
-            // within Dst before running it; no scalar arithmetic on the host.
-            let mut copy = Program::with_policy(LoopPolicy::Unrolled);
-            for offset in (0..64).step_by(2) {
-                copy.load(LReg::L0, Format::Fp32, OUT_ROW + offset);
-                copy.store(LReg::L0, Format::Fp32, A_ROW + offset);
-            }
-            finish.extend(copy.finish());
-            finish.extend(
-                program(kind_sfpu::DIV_SCALAR, divisor)
-                    .expect("SFPU division")
-                    .1,
-            );
-        }
-        let code = roles(&layout, &inputs, &finish);
-        let tiled = matmul::tilize_f32_fp32(values, rows, cols);
-        let mut stages = Vec::with_capacity(outputs * per);
-        for k in 0..outputs {
-            for n in 0..per {
-                let tile = match axis {
-                    Axis::Cols => k * ct + n,
-                    Axis::Rows => n * ct + k,
-                };
-                stages.push((
-                    slot(layout.in_at, k * per + n).into(),
-                    &tiled[tile * matmul::TILE_IMAGE_BYTES..(tile + 1) * matmul::TILE_IMAGE_BYTES],
-                ));
-            }
-        }
-        let reads: Vec<_> = (0..outputs)
-            .map(|k| (u64::from(slot(layout.out_at, k) + SLOT_DATA), 4096))
-            .collect();
-        let mut kernel = Kernel::new(
-            [&code[0], &code[1], &code[2]],
-            Schedule::Concurrent(&layout.init),
-        );
-        kernel.stage = &stages;
-        kernel.read_back = &reads;
-        let tile = self.chips[0].compute;
-        let dev = self.chips[0].device();
-        reset_tile(dev, tile)?;
-        reset_thread_state(dev, tile, &self.images)?;
-        let outcome = runtime::run(dev, tile, &self.images, &kernel, budget)?;
-        let packed: Vec<_> = outcome.l1.into_iter().flatten().collect();
-        Ok(matmul::detilize_packed(&packed, dims[0], dims[1]))
     }
 }
 

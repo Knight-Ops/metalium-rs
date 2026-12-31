@@ -139,7 +139,6 @@ pub use programs::{
 pub(crate) use recovery::RESET_BUDGET;
 pub use recovery::{reset_thread_state, reset_tile, restart_roles, unwedge_tile};
 pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};
-pub use submit::matmul_on;
 pub use trace_report::TraceCalls;
 pub use trace_store::StoredRegion;
 pub use tuning::{

@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use tt_device::Device;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{Link, Mover};
-use tt_kernels::matmul::{Fidelity, HostProduct, SrcRoute};
-use tt_kernels::session::matmul_on;
+use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::shard::{Chip, Fabric};
+use tt_kernels::tensor::Product;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 const BUDGET: u64 = 4_000_000;
@@ -79,24 +79,21 @@ fn sharded_equals_single(
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let [m, k, n] = mkn;
-        let (a, b) = (floats(m * k, 11), floats(k * n, 23));
-        let (route, fidelity) = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
-        let sharded = fab
-            .matmul(&a, &b, mkn, (route, fidelity), BUDGET)
+        fab.enable_resident(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
             .unwrap_or_else(|e| panic!("{e}"));
-        let single = matmul_on(
-            fab.chips[0].device(),
-            at(1, 2),
-            &tt_firmware_images::ROLES,
-            HostProduct {
-                a: &a,
-                b: &b,
-                mkn,
-                how: (route, fidelity).into(),
-            },
-            BUDGET,
-        )
-        .unwrap();
+        let (a, b) = (floats(m * k, 11), floats(k * n, 23));
+        let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+        let first = fab.chips[0].session();
+        let (a, b) = (
+            first.upload(&a, m, k).unwrap(),
+            first.upload(&b, k, n).unwrap(),
+        );
+        let single = first.matmul_dram(&a, &b, how, BUDGET).unwrap();
+        let single = first.download(&single).unwrap();
+        let sharded = fab
+            .matmul_resident(Product::new(&a, &b, how), BUDGET)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let sharded = fab.chips[0].session().download(&sharded).unwrap();
         let (s, o) = (bits(&sharded), bits(&single));
         let diff = s.iter().zip(&o).filter(|(x, y)| x != y).count();
         assert_eq!(
@@ -105,15 +102,11 @@ fn sharded_equals_single(
             "{diff} of {} elements differ from the single-chip product",
             s.len()
         );
-        // Not vacuous: the product is not all zeros, and the shards were not all
-        // computed on chip 0.
+        // Not vacuous: the product is not all zeros, and every chip computed a share of it.
         assert!(single.iter().any(|&v| v != 0.0));
-        println!(
-            "routes: {:?}",
-            (0..fab.len())
-                .map(|c| fab.route(c).map(<[usize]>::to_vec))
-                .collect::<Vec<_>>()
-        );
+        let done = fab.execution();
+        assert_eq!(done.completed_matmuls, vec![1; fab.len()]);
+        assert!(done.acknowledged_ethernet_bytes > 0);
     });
     if let Err(e) = r {
         panic!("{e}");
