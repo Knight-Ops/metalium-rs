@@ -23,8 +23,8 @@ use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{probe_column_shift, DramTensor, Layout};
+use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 /// Values from an odd seed (`seed | 1`: seeds 2k and 2k + 1 give the same values).
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -39,43 +39,14 @@ fn floats(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    use tt_tests::backend::GATE_TILE;
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 /// Every tile of the card: products dealt over many units, prefetching units among them.
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    let tiles = if ON_SILICON {
+        TileChoice::All
+    } else {
+        TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
+    };
+    tt_tests::backend::with_session(tiles, f);
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {

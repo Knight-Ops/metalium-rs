@@ -18,7 +18,6 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::bfp8::round_trip;
-use tt_ttsim::fork_scope;
 
 const EPS: [f32; 2] = [1e-5, 1e-6];
 
@@ -283,22 +282,9 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize; 2], bool
 /// On `n` simulated tiles.
 #[cfg(not(feature = "silicon"))]
 fn simulated(n: usize, cases: &[([usize; 2], bool)]) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        check(&mut s, cases);
-    }) {
-        panic!("{e}");
-    }
+    tt_tests::backend::with_tiles(n, |s| {
+        check(s, cases);
+    });
 }
 
 /// Too few units for a wide row's parts, so the passes; and a narrow stream's rows, two a unit,
@@ -328,15 +314,7 @@ fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
 #[cfg(feature = "silicon")]
 #[test]
 fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    tt_tests::backend::with_session(TileChoice::All, |s| {
         // A step's rows, two tile rows, ten (some units two rows, some one) and a chunk's, four rows
         // a unit.
         let one = [
@@ -347,10 +325,8 @@ fn a_stream_s_sum_and_norms_are_its_programs_bit_for_bit() {
             [96, 2048],
             [1, 64],
         ];
-        check(&mut s, &one.map(|shape| (shape, true)));
-    }) {
-        panic!("{e}");
-    }
+        check(s, &one.map(|shape| (shape, true)));
+    });
 }
 
 /// `burn_tt::sum_norm_add` on `Tt`: the session's bits, eager and replayed on other inputs; under

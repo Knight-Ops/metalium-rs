@@ -28,8 +28,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::program_cache::{Event, Outcome};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{BlockStream, DramTensor, Reuse};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const UNITS: usize = 8;
 /// The unit whose cache is cut.
@@ -41,23 +41,8 @@ const BLOCK: [usize; 3] = [2, 2, 3];
 /// The capture's own products ahead of it.
 const INSIDE: [[usize; 3]; 3] = [[2, 4, 4], [2, 5, 2], [2, 2, 2]];
 
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            tt_kernels::session::TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, f);
 }
 
 fn values(n: usize, seed: usize) -> Vec<f32> {

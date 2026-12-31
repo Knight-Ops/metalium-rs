@@ -8,56 +8,14 @@
 //! kinds, so room is made over and over while lists are queued; the result is
 //! the chain run on the host by the interpreter, bit for bit.
 
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::tensor::Eltwise;
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
-}
-
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(choice: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, choice, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(choice: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            choice,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::{with_gate_tile, with_tiles};
 
 #[test]
 fn a_full_program_cache_never_evicts_what_queued_lists_run() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (r, c) = (32, 32);
         let kinds = [
             (kind_sfpu::RECIP, 0.0),
@@ -156,7 +114,7 @@ fn several_lists_per_unit_queued_are_the_unbatched_bits() {
         values(3, 128),
         values(4, 128 * 10),
     );
-    with_tiles(TileChoice::Count(4), |s| {
+    with_tiles(4, |s| {
         let forward = |s: &mut Session<_>, batching: bool| {
             s.set_batching(batching).unwrap();
             let t = |s: &mut Session<_>, v: &[f32], r, c| s.upload(v, r, c).unwrap();
@@ -240,7 +198,7 @@ fn an_upload_lands_before_the_queued_op_that_reads_it() {
     let w: Vec<f32> = (0..k * n)
         .map(|i| ((i * 104_729) % 997) as f32 / 997.0 - 0.5)
         .collect();
-    with_tiles(TileChoice::Count(4), |s| {
+    with_tiles(4, |s| {
         let mm = |s: &mut Session<_>, a: &_, b: &_| {
             s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
                 .unwrap()
@@ -289,7 +247,7 @@ fn an_upload_lands_before_the_queued_op_that_reads_it() {
 fn barriers_count_from_zero_whatever_an_earlier_session_left() {
     use tt_device::tlb::WindowKind;
     use tt_kernels::kind;
-    with_tiles(TileChoice::Count(4), |s| {
+    with_tiles(4, |s| {
         s.set_batching(true).unwrap();
         let coordinator = s.tile();
         let stale = 0x00DE_AD00;

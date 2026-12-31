@@ -23,51 +23,23 @@ use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::kind;
 use tt_kernels::lease::Restored;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, Snapshot, TileChoice};
+use tt_kernels::session::Snapshot;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Placement};
 use tt_kernels::trace::TraceId;
+use tt_tests::backend::Sess;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-fn with_tiles(count: usize, test: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut session = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut session = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
+    tt_tests::backend::with_tiles(count, |session| {
         // The simulator's blocks on the card too: what a card measures as fastest makes lists too short
         // to be shared.
         session.set_block_stream(tt_kernels::tensor::BlockStream::Auto);
-        test(&mut session);
-    })
-    .unwrap();
+        test(session);
+    });
 }
 
-type S<'a> = Session<Transport<'a>>;
+type S<'a> = Sess<'a>;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;

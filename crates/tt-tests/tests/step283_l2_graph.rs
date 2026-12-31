@@ -26,13 +26,12 @@
 use tt_kernels::graph::{self, check_against, Graph, Tensor};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{BlockOperand, DramTensor, Elem, Eltwise};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const UNITS: usize = 4;
 const K: usize = 256;
@@ -57,50 +56,12 @@ fn op(kind: SfpuOp) -> Eltwise {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-type S<'a> = Session<tt_ttsim::LibTtsim<'a>>;
-#[cfg(feature = "silicon")]
-type S<'a> = Session<tt_kmd::Kmd>;
-
-#[cfg(feature = "silicon")]
-fn open(f: impl FnOnce(&mut S<'_>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(not(feature = "silicon"))]
-fn open(f: impl FnOnce(&mut S<'_>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn open(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, f);
 }
 
 /// The one graph `body`'s capture kept, checked against its oracle.
-fn captured(s: &mut S<'_>, name: &str, body: impl FnOnce(&mut S<'_>)) -> Graph {
+fn captured(s: &mut Sess<'_>, name: &str, body: impl FnOnce(&mut Sess<'_>)) -> Graph {
     graph::probe(true);
     s.begin_trace().unwrap();
     body(s);
@@ -121,7 +82,7 @@ fn captured(s: &mut S<'_>, name: &str, body: impl FnOnce(&mut S<'_>)) -> Graph {
 }
 
 /// `x`'s chain, each intermediate freed once its last reader is queued (step228's).
-fn chain(s: &mut S<'_>, x: &DramTensor) -> DramTensor {
+fn chain(s: &mut Sess<'_>, x: &DramTensor) -> DramTensor {
     let e = s.eltwise(op(kind_sfpu::EXP), x, None).unwrap();
     let r = s.eltwise(op(kind_sfpu::RECIP), &e, None).unwrap();
     s.free(e).unwrap();
@@ -132,7 +93,7 @@ fn chain(s: &mut S<'_>, x: &DramTensor) -> DramTensor {
     a
 }
 
-fn chain_graph(s: &mut S<'_>) -> (Graph, tt_kernels::residency::Graph) {
+fn chain_graph(s: &mut Sess<'_>) -> (Graph, tt_kernels::residency::Graph) {
     let x = s.upload(&values(1, 32 * K), 32, K).unwrap();
     s.set_capture_reuse(true);
     graph::probe(true);

@@ -1,44 +1,11 @@
 //! K blocking continues the same Matrix Unit product sequence.
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::Operand;
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(2, f);
 }
 
 fn values(n: usize, seed: usize) -> Vec<f32> {

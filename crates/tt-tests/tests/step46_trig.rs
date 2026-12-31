@@ -12,52 +12,14 @@
 
 use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::ops::{
     kind_sfpu::*, reference_op, Broadcast, ACOS_BOUND, ASIN_BOUND, ATAN2_BOUND, ATAN_BOUND,
     COS_BOUND, SIN_BOUND, TAN_BOUND,
 };
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::with_gate_tile;
 
 /// The floats nearest a multiple of `pi/2` (every float scanned:
 /// `ops::tests::transcendental::no_float_reduces_closer_than_the_hardest`).
@@ -192,7 +154,7 @@ fn run<T: tt_device::Transport>(
 
 #[test]
 fn sin_cos_and_tan_are_their_programs_within_their_bounds() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 128)] {
             let av = values(1, r * c);
             let a = s.upload(&av, r, c).unwrap();
@@ -229,7 +191,7 @@ fn atan_and_atan2_are_their_programs_within_their_bounds() {
             x
         }
     };
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 128)] {
             let (yv, xv) = (values(2, r * c), values(3, r * c));
             let (y, x) = (s.upload(&yv, r, c).unwrap(), s.upload(&xv, r, c).unwrap());
@@ -276,7 +238,7 @@ fn atan_and_atan2_are_their_programs_within_their_bounds() {
 
 #[test]
 fn asin_and_acos_are_their_programs_within_their_bounds() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 128)] {
             // `values` folded into the domain, but for its specials and every
             // tenth value, which stay beyond it.

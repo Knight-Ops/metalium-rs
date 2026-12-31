@@ -3,8 +3,7 @@
 #![cfg(feature = "silicon")]
 
 use tt_device::tlb::WindowKind;
-use tt_kernels::session::{Session, TileChoice};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::with_tiles;
 
 fn reference(bits: u32) -> u16 {
     if f32::from_bits(bits).is_nan() {
@@ -28,15 +27,7 @@ fn reference(bits: u32) -> u16 {
 
 #[test]
 fn physically_packed_bf16_rounds_even_and_widens_on_tensix() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_tiles(2, |s| {
         let (rows, cols) = (37, 70);
         let specials = [
             0, 0x80000000, 0x00010000, 0x80010000, 1, 0x80000001, 0x007fffff, 0x807fffff,
@@ -122,7 +113,5 @@ fn physically_packed_bf16_rounds_even_and_widens_on_tensix() {
         }
         s.free_bf16(packed).unwrap();
         s.free(input).unwrap();
-    }) {
-        panic!("{e}");
-    }
+    });
 }

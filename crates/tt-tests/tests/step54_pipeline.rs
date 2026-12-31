@@ -14,11 +14,11 @@
 //! The plain path's own accuracy is `step18_dram_matmul`'s.
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
-use tt_ttsim::fork_scope;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
+use tt_tests::backend::Sess;
 use tt_tests::harness::BUDGET;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -33,47 +33,13 @@ fn floats(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-            |_, _| Ok(None),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_tiles(n: usize, f: impl FnOnce(&mut Sess<'_>)) {
+    tt_tests::backend::with_tiles(n, |s| {
         // The other paths' gate: products of several tile rows would otherwise run blocked
         // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{n} tiles: {e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/guide/matmul.md`; `step229` gates those).
-        s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{n} tiles: {e}");
-    }
+        f(s);
+    });
 }
 
 #[test]

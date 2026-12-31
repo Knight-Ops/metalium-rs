@@ -9,9 +9,9 @@
 //! The control stores a weight with mantissa bits below BF16's, which the storage rounds away.
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, Spread, TileChoice};
+use tt_kernels::session::{Session, Spread};
 use tt_kernels::tensor::{BlockStream, DramTensor, Eltwise};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_tiles, Sess};
 
 /// Values in about [-1, 1] with every FP32 mantissa bit live.
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -45,43 +45,11 @@ fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(8, |s| {
         s.set_batching(true).unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        s.set_batching(true).unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+        f(s);
+    });
 }
 
 /// `w` (BF16-valued) stored BF16: converted on the card on silicon ([`Session::store_bf16`]),

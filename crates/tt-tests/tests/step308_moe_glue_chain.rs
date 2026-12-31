@@ -44,6 +44,7 @@ use tt_kernels::sfpu::ops::{self, kind_sfpu, Broadcast};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::tp::fractions;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -86,23 +87,8 @@ fn op(kind: SfpuOp) -> Eltwise {
     }
 }
 
-fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open().unwrap();
-        let dev = Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(4),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(4, f);
 }
 
 #[test]

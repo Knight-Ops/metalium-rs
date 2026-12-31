@@ -9,43 +9,8 @@
 //!   target around a view keep their bytes.
 //! - A group of other sizes is refused, and so is a capture.
 
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Placement;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-fn with_tiles(count: usize, test: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut session = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut session = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut session);
-    })
-    .unwrap();
-}
+use tt_tests::backend::{with_tiles, Sess};
 
 /// Distinct bits for each datum, whole FP32 words.
 fn words(seed: u32, n: usize) -> Vec<f32> {
@@ -76,7 +41,7 @@ fn tiles_go_to_the_host_and_back_as_they_lie() {
                 narrow[t].rows_view(at, rows).unwrap().placement().clone(),
             ]
         };
-        let raw = |s: &mut Session<Transport<'_>>, of: &[Placement]| -> Vec<u8> {
+        let raw = |s: &mut Sess<'_>, of: &[Placement]| -> Vec<u8> {
             let slots = of.iter().flat_map(|p| (0..p.tiles()).map(|t| p.slot(t)));
             slots.flat_map(|slot| s.probe_dram(slot).unwrap()).collect()
         };
@@ -119,15 +84,7 @@ fn tiles_go_to_the_host_and_back_as_they_lie() {
 #[cfg(feature = "silicon")]
 #[test]
 fn what_tiles_to_the_host_and_back_cost() {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    tt_tests::backend::with_session(tt_kernels::session::TileChoice::All, |s| {
         // 32 groups of 16 tensors of 1,024 rows of 1,024: 32 MiB of datums a group.
         let bits = halves(1, 1024 * 1024);
         let groups: Vec<Vec<Placement>> = (0..32)
@@ -153,6 +110,5 @@ fn what_tiles_to_the_host_and_back_cost() {
                 gb / back
             );
         }
-    })
-    .unwrap();
+    });
 }

@@ -13,50 +13,12 @@
 //!   and their padding claims against the raw tiles.
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Elem, Eltwise, Pad, TensorError};
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::with_gate_tile;
 
 /// Integers of every size and sign, the extremes and the ones whose bits are
 /// FP32 denormals and NaNs.
@@ -94,7 +56,7 @@ const SHAPES: [(usize, usize); 4] = [(37, 70), (64, 128), (1, 5), (33, 1)];
 
 #[test]
 fn integers_and_booleans_round_trip_bit_for_bit() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in SHAPES {
             for (elem, v) in [(Elem::I32, ints(3, r * c)), (Elem::Bool, bools(5, r * c))] {
                 let t = s.upload_bits(&v, r, c, elem).unwrap();
@@ -115,7 +77,7 @@ fn integers_and_booleans_round_trip_bit_for_bit() {
 
 #[test]
 fn ops_that_compute_in_fp32_refuse_integers_and_booleans() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let i = s.upload_bits(&ints(1, 37 * 70), 37, 70, Elem::I32).unwrap();
         let b = s
             .upload_bits(&bools(1, 37 * 70), 37, 70, Elem::Bool)
@@ -178,7 +140,7 @@ fn ops_that_compute_in_fp32_refuse_integers_and_booleans() {
 
 #[test]
 fn the_logic_ops_are_the_truth_tables_with_broadcasts() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 96)] {
             let (av, bv) = (bools(11, r * c), bools(13, r * c));
             let (row, col) = (bools(17, c), bools(19, r));

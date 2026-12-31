@@ -12,11 +12,11 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_tests::backend::with_tiles;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 /// Integers in `-7..=7`: the 512-term products stay under 2^15, exact in TF32
 /// and FP32 alike.
@@ -34,43 +34,6 @@ fn flex_chain(a: &[f32], b: &[f32], [m, k, n]: [usize; 3]) -> [Vec<f32>; 3] {
     let product = tensor(a, m, k).matmul(tensor(b, k, n));
     let doubled = product.clone() * 2.0;
     [product, doubled.clone(), doubled.max_dim(0)].map(|t| t.into_data().to_vec::<f32>().unwrap())
-}
-
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-            |_, _| Ok(None),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{n} tiles: {e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{n} tiles: {e}");
-    }
 }
 
 /// A matmul, an add of its product and a max over its rows, queued back to

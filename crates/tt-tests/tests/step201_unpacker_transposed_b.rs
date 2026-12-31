@@ -20,46 +20,21 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{Block, DramTensor};
+use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        use tt_tests::backend::GATE_TILE;
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let tiles = TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1);
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    let tiles = if ON_SILICON {
+        TileChoice::Count(4)
+    } else {
+        TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
+    };
+    tt_tests::backend::with_session(tiles, |s| {
         // The other paths' gate: products of several tile rows would otherwise run blocked
         // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(4),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/guide/matmul.md`; `step229` gates those).
-        s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+        f(s);
+    });
 }
 
 /// Ordinary values of several magnitudes, with every special value among them.

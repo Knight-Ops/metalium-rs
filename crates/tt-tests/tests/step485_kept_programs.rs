@@ -23,57 +23,21 @@ use tt_kernels::fpu::PoolOp;
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::{MatrixEltwiseOp, SrcPrecision};
-use tt_kernels::session::{PowExponent, Session, TileChoice};
+use tt_kernels::session::{PowExponent, Session};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::scan::ScanOp;
 use tt_kernels::sfpu::sort::Spec;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{BlockOperand, DramTensor, Elem, Eltwise, Number, Operand, TensorError};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::harness::BUDGET;
 use tt_tests::kept::{runs_again, stored_again};
-use tt_ttsim::fork_scope;
 
 const UNITS: usize = 4;
 
-#[cfg(not(feature = "silicon"))]
-type Card<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Card<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(test: impl FnOnce(&mut Session<Card<'_>>)) {
-    fork_scope(|| {
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        let mut s = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(test: impl FnOnce(&mut Session<Card<'_>>)) {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut s);
-    })
-    .unwrap();
+fn with_session(test: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, test);
 }
 
 type Made = Result<Vec<DramTensor>, TensorError>;
@@ -105,7 +69,7 @@ struct Of {
 }
 
 impl Of {
-    fn new(s: &mut Session<Card<'_>>) -> Self {
+    fn new(s: &mut Sess<'_>) -> Self {
         let mut seed = 0usize;
         let mut up = |s: &mut Session<_>, r: usize, c: usize| {
             seed += 1;
@@ -150,13 +114,10 @@ impl Of {
 }
 
 /// One op of a session.
-type Op<'a> = (
-    &'static str,
-    Box<dyn Fn(&mut Session<Card<'_>>) -> Made + 'a>,
-);
+type Op<'a> = (&'static str, Box<dyn Fn(&mut Sess<'_>) -> Made + 'a>);
 
 /// The bits of `t`, whatever holds them.
-fn bits(s: &mut Session<Card<'_>>, t: &DramTensor) -> Vec<u32> {
+fn bits(s: &mut Sess<'_>, t: &DramTensor) -> Vec<u32> {
     match t.elem {
         Elem::BF16 => {
             let wide = s.bf16_to_f32(&t.as_bf16().unwrap()).unwrap();
@@ -182,7 +143,7 @@ fn apply(kind: SfpuOp, scalar: f32) -> Eltwise {
 
 macro_rules! ops {
     ($($what:literal: |$s:ident| $made:expr),* $(,)?) => {
-        vec![$(($what, Box::new(move |$s: &mut Session<Card<'_>>| -> Made { Ok(vec![$made]) }))),*]
+        vec![$(($what, Box::new(move |$s: &mut Sess<'_>| -> Made { Ok(vec![$made]) }))),*]
     };
 }
 

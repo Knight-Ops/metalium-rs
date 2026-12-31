@@ -12,39 +12,7 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::TraceError;
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(choice: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, choice, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(choice: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            choice,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::{with_session, GATE_TILE};
 
 fn gate_tile() -> TileChoice {
     TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
@@ -135,7 +103,7 @@ fn trace_error(e: TensorError) -> TraceError {
 /// Capture, then replay over new inputs, each replay checked against the ops
 /// run fresh; and what a replay sends the card, against what the capture did.
 fn replays_are_the_fresh_ops(choice: TileChoice, m: usize) {
-    with_tiles(choice, |s| {
+    with_session(choice, |s| {
         let layer = Layer::upload(s);
         let x = s.upload(&values(1, m * 784), m, 784).unwrap();
         // Warm: the programs resident, so the capture's traffic is the ops'.
@@ -204,7 +172,7 @@ fn a_replay_is_the_ops_run_fresh_on_two_tiles() {
 /// handed to the next allocation, so a replay still reads the weights.
 #[test]
 fn a_trace_holds_what_it_reads_until_released() {
-    with_tiles(gate_tile(), |s| {
+    with_session(gate_tile(), |s| {
         let layer = Layer::upload(s);
         let x = s.upload(&values(1, 32 * 784), 32, 784).unwrap();
         s.begin_trace().unwrap();
@@ -249,7 +217,7 @@ fn a_trace_holds_what_it_reads_until_released() {
 /// Each refusal, provoked.
 #[test]
 fn what_a_replay_could_not_repeat_is_refused() {
-    with_tiles(gate_tile(), |s| {
+    with_session(gate_tile(), |s| {
         let a = s.upload(&values(1, 32 * 32), 32, 32).unwrap();
         let relu = |s: &mut Session<_>, a| {
             s.eltwise(

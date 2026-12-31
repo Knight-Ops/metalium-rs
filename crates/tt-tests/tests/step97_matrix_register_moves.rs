@@ -1,42 +1,6 @@
 //! Ownership-safe matrix register moves and resident two-stage matrix chains.
-use tt_kernels::{
-    matmul::Fidelity,
-    session::{Session, TileChoice},
-};
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-fn with_session(tiles: usize, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_kernels::matmul::Fidelity;
+use tt_tests::backend::with_tiles;
 
 #[test]
 fn resident_chains_all_operations_precisions_fidelities() {
@@ -45,7 +9,7 @@ fn resident_chains_all_operations_precisions_fidelities() {
     };
 
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             for (rows, cols) in [(32, 32), (37, 65)] {
                 let a: Vec<_> = (0..rows * cols)
                     .map(|i| 1.0 + (i % 13) as f32 / 8.0)
@@ -539,7 +503,7 @@ fn changed_input_traces_hold_freed_operands_and_preserve_padding() {
         tensor::Pad,
     };
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let dims = [37, 65];
             let a = s
                 .upload(&vec![2.0; dims[0] * dims[1]], dims[0], dims[1])
@@ -587,7 +551,7 @@ fn poisoned_padding_downstream_matmul_and_reduction() {
         matrix_eltwise::{MatrixChainTail as Tail, MatrixEltwiseOp as Op, SrcPrecision},
         tensor::Pad,
     };
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let (rows, cols) = (37usize, 65usize);
         let a = s.upload(&vec![2.0; rows * cols], rows, cols).unwrap();
         let b = s.upload(&vec![3.0; rows * cols], rows, cols).unwrap();
@@ -808,7 +772,7 @@ fn parent_view_and_alternating_precision_keep_state_and_padding() {
     use tt_kernels::matrix_eltwise::{
         MatrixChainTail as Tail, MatrixEltwiseOp as Op, SrcPrecision,
     };
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let parent = s.upload(&vec![2.0; 69 * 65], 69, 65).unwrap();
         let view = parent.rows_view(32, 37).unwrap();
         let b = s.upload(&vec![3.0; 37 * 65], 37, 65).unwrap();
@@ -920,7 +884,7 @@ fn chain_vs_separate_matrix_calls_release_baseline() {
     assert!(release, "benchmarks require --release");
     // End libtest's test-name line so every BENCH record has its own line.
     println!("\nMEASURE resident matrix chains versus separate calls");
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         for (rows, cols) in [(64, 64), (65, 70)] {
             let a = s.upload(&vec![2.0; rows * cols], rows, cols).unwrap();
             let b = s.upload(&vec![3.0; rows * cols], rows, cols).unwrap();
@@ -1048,7 +1012,7 @@ fn finite_error_bounds_include_both_stages_and_intermediate_conversion() {
             u * (a_max + b_max) + 2.0 * q
         }
     }
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let a: Vec<_> = (0usize..37 * 65)
             .map(|i| (1.0 + (i % 31) as f32 / 32.0) * 2f32.powi((i % 17) as i32 - 8))
             .collect();

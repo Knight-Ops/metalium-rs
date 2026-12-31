@@ -24,47 +24,9 @@
 //! of its index tile (every tap reads tap 0's indices, or tap 32's), and with
 //! the second index tile read into the first's slot.
 
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::{Elem, Eltwise, Pad};
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::with_gate_tile;
 
 /// `n` datums of raw bits: every fifth one of a pattern a copy must not touch,
 /// the rest anything at all.
@@ -138,7 +100,7 @@ fn assert_bits(got: &[u32], want: &[u32], what: &str) {
 
 #[test]
 fn tapped_rows_are_the_host_s_indexing_bit_for_bit() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         // (rows, cols, taps, n): one tap and two; a 3x3 window's 9 over two
         // tile columns (18 tiles a row, one batch); 25 over one column (a
         // batch of 24 and a batch of 1); 49 (a 7x7 window) over a ragged
@@ -183,7 +145,7 @@ fn tapped_rows_are_the_host_s_indexing_bit_for_bit() {
 /// into a zeroed one a row longer.
 #[test]
 fn the_zero_row_is_the_first_padding_row_made_zero() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for rows in [50, 64] {
             zero_row_case(s, rows);
         }
@@ -256,7 +218,7 @@ fn an_index_past_the_bound_is_domain() {
         (50, u32::MAX, true),
         (64, 65, true),
     ] {
-        with_session(|s| {
+        with_gate_tile(|s| {
             let bits = raw_bits(5, rows * 40);
             let table = s.upload_bits(&bits, rows, 40, Elem::F32).unwrap();
             let mut idx = indices(rows, 9, 20);

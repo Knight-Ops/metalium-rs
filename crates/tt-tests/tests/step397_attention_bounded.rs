@@ -36,12 +36,12 @@ use tt_kernels::attention_bounded::{
     MASKED,
 };
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem};
+use tt_tests::backend::with_tiles;
 use tt_tests::burn_device::{with_device, Config};
 use tt_tests::kept::runs_again;
-use tt_ttsim::fork_scope;
 
 const D: usize = 64;
 const DV: usize = 96;
@@ -553,78 +553,36 @@ fn check_rows_together<T: tt_device::Transport>(s: &mut Session<T>, [pieces, lb]
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-type Card<'a> = Session<tt_ttsim::LibTtsim<'a>>;
-#[cfg(feature = "silicon")]
-type Card = Session<tt_kmd::Kmd>;
-
-#[cfg(not(feature = "silicon"))]
-fn on(units: usize, check: impl FnOnce(&mut Card<'_>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        check(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn on(units: usize, check: impl FnOnce(&mut Card)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        check(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 #[test]
 fn whole_chains_are_their_model_bit_for_bit() {
-    on(2, |s| check(s, [1, 128], ExpOn::Pack));
+    with_tiles(2, |s| check(s, [1, 128], ExpOn::Pack));
 }
 
 #[test]
 fn chains_in_pieces_are_their_model_bit_for_bit() {
-    on(6, |s| check(s, [3, 128], ExpOn::Pack));
+    with_tiles(6, |s| check(s, [3, 128], ExpOn::Pack));
     // The longest block a caller's shape takes, no power of two.
-    on(6, |s| check(s, [3, 288], ExpOn::Pack));
+    with_tiles(6, |s| check(s, [3, 288], ExpOn::Pack));
 }
 
 /// More pieces than are added in turn: side by side and accumulated, in one level and in two.
 #[test]
 fn chains_in_many_pieces_are_their_model_bit_for_bit() {
-    on(12, |s| check(s, [6, 128], ExpOn::Math));
-    on(40, |s| check(s, [20, 32], ExpOn::Math));
+    with_tiles(12, |s| check(s, [6, 128], ExpOn::Math));
+    with_tiles(40, |s| check(s, [20, 32], ExpOn::Math));
 }
 
 #[test]
 fn tile_rows_behind_one_mask_are_one_chain_s_items() {
     // A block a piece, their sums added in one level and in two.
-    on(12, |s| check_rows_together(s, [6, 128]));
-    on(40, |s| check_rows_together(s, [20, 32]));
+    with_tiles(12, |s| check_rows_together(s, [6, 128]));
+    with_tiles(40, |s| check_rows_together(s, [20, 32]));
 }
 
 #[test]
 fn units_in_groups_of_four_are_the_model_and_a_bad_copy_is_not() {
     for one in [APART, TOGETHER] {
-        on(12, |s| check_groups(s, one));
+        with_tiles(12, |s| check_groups(s, one));
     }
 }
 
@@ -632,8 +590,8 @@ fn units_in_groups_of_four_are_the_model_and_a_bad_copy_is_not() {
 fn a_planned_trace_shares_and_replays_the_eager_bits() {
     // Whole chains, the quotient in their lists; pieces and their merge, in groups of four.
     for one in [APART, TOGETHER] {
-        on(2, |s| check_planned(s, HEADS, one));
-        on(12, |s| check_planned(s, 1, one));
+        with_tiles(2, |s| check_planned(s, HEADS, one));
+        with_tiles(12, |s| check_planned(s, 1, one));
     }
 }
 
@@ -643,7 +601,7 @@ fn a_planned_trace_shares_and_replays_the_eager_bits() {
 fn blocks_too_long_for_a_captures_arena_are_cut_shorter() {
     /// What a chain of three heads needs with blocks of 128 keys, and not with 160.
     const LEFT: u64 = 250_000;
-    on(6, |s| {
+    with_tiles(6, |s| {
         let x = operands();
         let [short, long] = [128, 256].map(|lb| bits(&run(s, &x, Elem::BF16, lb)));
         assert_ne!(short, long, "blocks of either length give other bits");

@@ -24,11 +24,10 @@ use tt_device::tlb::WindowKind;
 use tt_isa::l1::{CAPTURE_ONLY, FIXED, MAILBOXES};
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const K: usize = 512;
 const N: usize = 256;
@@ -217,7 +216,7 @@ fn the_gaps_of_the_l1_map_are_what_fixed_does_not_hold() {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn nothing_writes_the_mailboxes_outside_their_fixed_blocks() {
-    if let Err(e) = fork_scope(|| {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let mut dev = tt_device::Device::open(sim.transport()).unwrap();
         let grid = tt_kernels::session::tensix_grid(&mut dev).unwrap();
@@ -226,7 +225,7 @@ fn nothing_writes_the_mailboxes_outside_their_fixed_blocks() {
         let mut s = Session::open(
             dev,
             tt_firmware_images::ROLES,
-            TileChoice::Count(8),
+            tt_kernels::session::TileChoice::Count(8),
             |_, _| Ok(None),
         )
         .unwrap();
@@ -241,27 +240,17 @@ fn nothing_writes_the_mailboxes_outside_their_fixed_blocks() {
 #[cfg(feature = "silicon")]
 #[test]
 fn nothing_writes_the_mailboxes_outside_their_fixed_blocks() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    tt_tests::backend::with_tiles(8, |s| {
         let tiles = s.tiles();
         poison(s.device(), &tiles);
-        check_gaps(&mut s, &tiles);
-    }) {
-        panic!("{e}");
-    }
+        check_gaps(s, &tiles);
+    });
 }
 
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn a_session_opened_on_another_sessions_l1_computes_as_the_first() {
-    if let Err(e) = fork_scope(|| {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let mut dev = tt_device::Device::open(sim.transport()).unwrap();
         let mut first = Vec::new();
@@ -269,7 +258,7 @@ fn a_session_opened_on_another_sessions_l1_computes_as_the_first() {
             let mut s = Session::open(
                 dev,
                 tt_firmware_images::ROLES,
-                TileChoice::Count(8),
+                tt_kernels::session::TileChoice::Count(8),
                 |_, _| Ok(None),
             )
             .unwrap();

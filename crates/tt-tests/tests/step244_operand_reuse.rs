@@ -34,49 +34,12 @@ use tt_isa::dm::{credit_word, CREDIT_WORDS};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Pad, Reuse};
 use tt_kernels::tile_op::reuse;
+use tt_tests::backend::with_tiles;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
 
 /// Values whose sums round, so a product's terms and order show in its bits, with the special
 /// values sprinkled in.
@@ -161,7 +124,7 @@ fn case(
     holders: usize,
     b_holders: Option<usize>,
 ) {
-    with_session(units, |s| {
+    with_tiles(units, |s| {
         s.set_block_stream(BlockStream::Fixed(block));
         for (at, bt, fidelity) in [
             (false, false, Fidelity::HiFi4),
@@ -226,7 +189,7 @@ fn a_ragged_product_sharing_both_operands_is_the_unshared_one_bit_for_bit() {
 /// one bit for bit.
 #[test]
 fn auto_unmeasured_shares_nothing_and_gives_the_same_bits() {
-    with_session(8, |s| {
+    with_tiles(8, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 1]));
         let [m, k, n] = [64, 256, 416];
         let a = s.upload(&values(m * k, 1), m, k).unwrap();
@@ -269,7 +232,7 @@ fn a_planned_capture_shares_and_leaves_the_session_sharing() {
         s.free(y).unwrap();
         z
     }
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let [m, k, n] = [96, 256, 320];
         let a = s.upload(&values(m * k, 1), m, k).unwrap();
@@ -328,7 +291,7 @@ fn a_planned_capture_shares_and_leaves_the_session_sharing() {
 /// shared product is the unshared one bit for bit.
 #[test]
 fn a_shared_product_refused_on_one_unit_queues_nothing() {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let a = s.upload(&values(96 * 256, 5), 96, 256).unwrap();
         let b = s.upload(&values(256 * 320, 6), 256, 320).unwrap();
@@ -414,7 +377,7 @@ fn a_product_sharing_both_operands_replays_as_its_eager_product() {
 }
 
 fn replays(reuse_: Reuse) {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let a = s.upload(&values(96 * 256, 3), 96, 256).unwrap();
         let b = s.upload(&values(256 * 320, 4), 256, 320).unwrap();
@@ -461,7 +424,7 @@ fn a_misrouted_copy_of_b_changes_the_product() {
 }
 
 fn misrouted(b_holders: Option<usize>, operand: reuse::Operand) {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let a = s.upload(&values(96 * 256, 5), 96, 256).unwrap();
         let b = s.upload(&values(256 * 320, 6), 256, 320).unwrap();
@@ -498,7 +461,7 @@ fn misrouted(b_holders: Option<usize>, operand: reuse::Operand) {
 #[cfg(feature = "silicon")]
 #[test]
 fn a_stalled_shared_product_leaves_the_session_usable() {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let a = s.upload(&values(96 * 256, 9), 96, 256).unwrap();
         let b = s.upload(&values(256 * 320, 10), 256, 320).unwrap();
@@ -537,7 +500,7 @@ fn a_stalled_shared_product_leaves_the_session_usable() {
 #[cfg(feature = "silicon")]
 #[test]
 fn a_stalled_shared_product_then_an_upload() {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let a = s.upload(&values(96 * 256, 9), 96, 256).unwrap();
         let b = s.upload(&values(256 * 320, 10), 256, 320).unwrap();
@@ -591,22 +554,14 @@ fn a_stalled_shared_product_then_an_upload() {
 #[test]
 #[ignore = "a probe: cargo xtask silicon --filter step244_operand_reuse::every_tile"]
 fn every_tile_h1_product_is_the_unshared_one() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    tt_tests::backend::with_session(tt_kernels::session::TileChoice::All, |s| {
         let [m, k, n] = std::env::var("TT_REUSE_SHAPE").map_or([2048, 2048, 16384], |v| {
             let d: Vec<usize> = v.split(',').map(|x| x.trim().parse().unwrap()).collect();
             [d[0], d[1], d[2]]
         });
         let a = s.upload(&values(m * k, 7), m, k).unwrap();
         let b = s.upload(&values(k * n, 8), k, n).unwrap();
-        let (plain, _) = product(&mut s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
+        let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let holders = std::env::var("TT_REUSE_HOLDERS").map_or(1, |v| v.parse().unwrap());
         let b_holders = std::env::var("TT_REUSE_B_HOLDERS")
             .ok()
@@ -654,9 +609,7 @@ fn every_tile_h1_product_is_the_unshared_one() {
         }
         let out = out.unwrap();
         same(&plain, &s.download(&out).unwrap(), "every tile");
-    }) {
-        panic!("{e}");
-    }
+    });
 }
 
 /// `vals` as an activation in `format` (FP32, or BF16 rounded to nearest even and zero-padded,
@@ -734,7 +687,7 @@ fn thin_case(
     b_format: TileFormat,
     rows: &[usize],
 ) {
-    with_session(units, |s| {
+    with_tiles(units, |s| {
         s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
         let what = format!(
             "[{m},{k}]@[{k},{n}] K block {k_block:?} on {units}, {holders} holders, A {a_format:?} \
@@ -865,7 +818,7 @@ fn a_thin_product_with_k_blocked_shares_a_bit_for_bit() {
 /// strip changes the product.
 #[test]
 fn a_thin_product_s_misrouted_copy_changes_it() {
-    with_session(8, |s| {
+    with_tiles(8, |s| {
         let [m, k, n] = [32, 512, 1024];
         let a = activation(s, TileFormat::BF16, &values(m * k, 1), m, k);
         let b = weight(s, TileFormat::BFP8, &values(k * n, 2), k, n);
@@ -910,7 +863,7 @@ fn thin_block_case(
     b_format: TileFormat,
     rows: &[usize],
 ) {
-    with_session(units, |s| {
+    with_tiles(units, |s| {
         let what = format!(
             "[{m},{k}]@[{k},{n}] as {block:?} on {units} (today's K block {k_block:?}), \
              A {a_format:?} B {b_format:?}"

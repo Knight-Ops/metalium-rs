@@ -3,48 +3,11 @@
 //! is bit for bit the other paths: every output tile's `K` chain is the same, in the same order.
 //! The negative control accumulates the chunks last first and must differ.
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, BlockStream};
+use tt_tests::backend::with_tiles;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
 
 /// Values whose sums round: the order of a chain shows in the bits.
 fn values(n: usize, seed: usize) -> Vec<f32> {
@@ -129,7 +92,7 @@ fn shapes(tiles: [usize; 3], units: usize) -> Vec<[usize; 3]> {
 
 #[test]
 fn blocked_products_are_the_other_paths_bit_for_bit() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         // Ragged in every dimension: 4 x 7 x 5 tiles.
         let (m, k, n) = (100, 200, 130);
         let units = 2;
@@ -168,7 +131,7 @@ fn blocked_products_are_the_other_paths_bit_for_bit() {
 
 #[test]
 fn looped_blocks_are_the_other_paths_bit_for_bit() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         // Each output's block stored once and repeated by the runner, its addresses in GPRs
         // (`matmul::block_stream_kernel_looped`): rows of one and of several, columns of one and of
         // several, an 8 x 8 block whose unrolled programs do not fit.
@@ -227,7 +190,7 @@ fn looped_blocks_are_the_other_paths_bit_for_bit() {
 /// block's chunk of one `K` tile and of several, `A` transposed or not.
 #[test]
 fn weights_laid_by_column_in_blocks_are_the_other_paths_bit_for_bit() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let (m, k, n) = (100, 200, 256);
         let bv = specials(k * n, 23);
         let bits: Vec<u16> = bv.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
@@ -289,7 +252,7 @@ fn weights_laid_by_column_in_blocks_are_the_other_paths_bit_for_bit() {
 
 #[test]
 fn blocked_products_are_exact_where_the_arithmetic_is() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         // Small integers: every product and sum is exact in TF32 and F32, so the host's sum is the
         // product whatever the order, an oracle independent of the kernel.
         let (m, k, n) = (70, 160, 96);
@@ -332,7 +295,7 @@ fn blocked_products_are_exact_where_the_arithmetic_is() {
 #[test]
 fn pair_orders_are_the_faces_order_bit_for_bit() {
     use tt_kernels::matmul::{set_pair_order, PairOrder};
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let (m, k, n) = (100, 200, 130);
         let av = specials(m * k, 4);
         let bv = specials(k * n, 17);
@@ -411,7 +374,7 @@ fn the_planners_blocks_over_more_units_are_the_other_paths_bit_for_bit() {
     // `auto`'s own shapes on three and four units (rounds that do not divide evenly, a unit
     // left idle), MNIST's and ragged products among them.
     for units in [3, 4] {
-        with_session(units, |s| {
+        with_tiles(units, |s| {
             for (m, k, n) in [
                 (64, 784, 128),
                 (96, 320, 288),
@@ -439,7 +402,7 @@ fn the_planners_blocks_over_more_units_are_the_other_paths_bit_for_bit() {
 
 #[test]
 fn chunks_accumulated_out_of_order_are_caught() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let (m, k, n) = (64, 256, 64);
         let a = s.upload(&values(m * k, 3), m, k).unwrap();
         let b = s.upload(&values(k * n, 5), k, n).unwrap();
@@ -477,7 +440,7 @@ fn chunks_accumulated_out_of_order_are_caught() {
 #[test]
 fn batched_products_in_blocks_are_the_other_paths_bit_for_bit() {
     use tt_kernels::tensor::Block;
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         let heads = 3;
         // `P V`: each head's `P` `[96, 256]` stacked by rows, its `V` `[256, 64]` side by side.
         let (m, k, n) = (96, 256, 64);

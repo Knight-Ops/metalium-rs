@@ -10,12 +10,10 @@
 use burn::tensor::{activation, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
+use tt_tests::backend::with_gate_tile;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -82,46 +80,9 @@ fn assert_same(got: &[f32], want: &[u32], what: &str) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 #[test]
 fn every_kind_matches_flex_bit_for_bit() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         {
             // Ragged, more tiles than one mover list holds, and MNIST's own.
             for [r, c] in [[37, 70], [64, 128], [784, 128]] {
@@ -215,7 +176,7 @@ fn every_kind_matches_flex_bit_for_bit() {
 /// Flex keeps it (`BabyRISCV/InstructionSet.md`).
 #[test]
 fn a_denormal_result_is_flushed() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let tiny = f32::MIN_POSITIVE; // 2^-126, normal
         let a = s.upload(&[tiny], 1, 1).unwrap();
         let op = Eltwise {
@@ -235,7 +196,7 @@ fn a_denormal_result_is_flushed() {
 /// than one mover list (MNIST's 60 000 rows are 1875 tiles) is included.
 #[test]
 fn the_sum_over_rows_matches_flex_bit_for_bit() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for [r, c] in [[37, 70], [64, 128], [7000, 40]] {
             let v = edgy(r as u64 * 3, r * c);
             let want = bits(flex(&v, r, c).sum_dim(0));
@@ -257,7 +218,7 @@ fn the_sum_over_rows_matches_flex_bit_for_bit() {
 /// and works as a matmul operand.
 #[test]
 fn a_row_view_is_the_rows_it_names() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let [r, c] = [200, 70];
         let v = floats(77, r * c);
         let a = s.upload(&v, r, c).unwrap();
@@ -327,7 +288,7 @@ fn ints(seed: usize, n: usize) -> Vec<f32> {
 /// A whole number of tile rows is the control: it has no padding to leak.
 #[test]
 fn padding_rows_stay_out_of_a_later_accumulation() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let c = 40;
         for r in [64, 50] {
             let (xv, bv) = (ints(1, r * c), ints(2, c));
@@ -387,7 +348,7 @@ fn padding_rows_stay_out_of_a_later_accumulation() {
 /// which the gates' shapes were too small to reach.
 #[test]
 fn the_longest_runs_fit_and_match_flex() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (r, c) = (2048, 96);
         let (av, row) = (edgy(11, r * c), edgy(12, c));
         let a = s.upload(&av, r, c).unwrap();

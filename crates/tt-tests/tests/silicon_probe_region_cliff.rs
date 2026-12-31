@@ -30,9 +30,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute, Staging};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
 use tt_kernels::trace::TraceId;
-use tt_tests::backend::device_index;
+use tt_tests::backend::with_session;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -134,12 +133,7 @@ fn measure(s: &mut Card, x: &DramTensor, w: &DramTensor) -> Point {
 #[test]
 #[ignore = "benchmark"]
 fn region_cliff_of_the_one_row_products() {
-    let card = device_index();
-    fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         // The region alone: no residency plan, which would size its own.
         s.set_residency(0);
         s.set_count_trace_bytes(true);
@@ -162,11 +156,11 @@ fn region_cliff_of_the_one_row_products() {
         ] {
             let x = s.upload(&floats(1, k), 1, k).unwrap();
             let w = s.upload(&floats(2, k * n), k, n).unwrap();
-            let reference = product(&mut s, &x, &w);
+            let reference = product(s, &x, &w);
             let want = bits(&s.download(&reference).unwrap());
             s.free(reference).unwrap();
             s.set_l1_region(0);
-            let base = measure(&mut s, &x, &w);
+            let base = measure(s, &x, &w);
             assert_eq!(base.bits, want, "{name}: no region");
             let limit = (DATA.end - base.need) / 64 * 64;
             let mut regions: Vec<u64> = [0u64, 32 << 10, 64 << 10, 96 << 10, 128 << 10]
@@ -185,7 +179,7 @@ fn region_cliff_of_the_one_row_products() {
                         ..base
                     }
                 } else {
-                    measure(&mut s, &x, &w)
+                    measure(s, &x, &w)
                 };
                 assert_eq!(p.bits, want, "{name} under a region of {region}: a replay");
                 let (chunk, _) = tt_kernels::matmul::probe_plan_at(
@@ -211,6 +205,5 @@ fn region_cliff_of_the_one_row_products() {
             s.free(w).unwrap();
             s.free(x).unwrap();
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }

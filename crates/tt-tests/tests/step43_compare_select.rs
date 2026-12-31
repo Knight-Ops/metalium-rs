@@ -11,49 +11,11 @@
 
 use burn::tensor::{activation, Bool, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::ops::{kind_sfpu::*, reference_op, Broadcast};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::with_gate_tile;
 
 /// Every special of either sign often, so each pair of them meets in some
 /// lane: both zeros, infinities, NaNs with payloads, denormals, extremes, and
@@ -225,7 +187,7 @@ fn op(kind: SfpuOp, scalar: f32, scalar2: f32) -> Eltwise {
 
 #[test]
 fn the_unary_ops_are_flex_s() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 128)] {
             let av = values(1, r * c);
             let a = s
@@ -361,7 +323,7 @@ fn the_unary_ops_are_flex_s() {
 
 #[test]
 fn comparisons_and_masks_are_flex_s_with_broadcasts() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 96)] {
             let (av, bv, rowv, colv, vv) = (
                 values(2, r * c),

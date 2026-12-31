@@ -13,40 +13,10 @@
 //!
 //! Negative control: keeping one more gives another result on every row that leaves any out.
 
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::sfpu::choose;
 use tt_kernels::tensor::Elem;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let index = tt_tests::backend::device_index();
-        let mut s = Session::open_card(index, tt_firmware_images::ROLES, tiles).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
+use tt_tests::backend::{with_session, Sess};
 
 fn scores(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -103,7 +73,7 @@ fn rows(n: usize, k: usize) -> Vec<(&'static str, Vec<f32>, usize)> {
 
 /// Row-major values of a dense result's `rows` rows.
 fn left_out(
-    s: &mut Session<Transport<'_>>,
+    s: &mut Sess<'_>,
     t: &tt_kernels::tensor::DramTensor,
     rows: usize,
     n: usize,
@@ -116,7 +86,7 @@ fn left_out(
 }
 
 fn check(tiles: TileChoice) {
-    open(tiles, |s| {
+    with_session(tiles, |s| {
         for (n, k) in [(2176, 512), (1024, 100)] {
             let cases = rows(n, k);
             let flat: Vec<f32> = cases.iter().flat_map(|c| c.1.clone()).collect();
@@ -172,7 +142,7 @@ fn many(t: usize, n: usize, k: usize) -> (Vec<f32>, Vec<u32>, Vec<u32>) {
 /// the last one part full. Control: the same rows with their limits one row out of place.
 #[test]
 fn the_mask_s_rows_are_put_back_where_the_scores_rows_were() {
-    open(TileChoice::Count(4), |s| {
+    with_session(TileChoice::Count(4), |s| {
         for (t, n, k) in [(1, 2176, 512), (45, 1024, 100), (64, 64, 7)] {
             let (flat, limits, want) = many(t, n, k);
             let x = s.upload(&flat, t, n).unwrap();
@@ -256,7 +226,7 @@ fn burn_s_op_is_the_same_mask_eagerly_and_fused() {
 fn how_long_a_choice_takes() {
     let (n, k) = (2176, 512);
     for (units, rows) in [(1, 1), (1, 3), (120, 1), (120, 32)] {
-        open(TileChoice::Count(units), |s| {
+        with_session(TileChoice::Count(units), |s| {
             let flat: Vec<f32> = (0..rows).flat_map(|r| scores(r as u64 + 1, n)).collect();
             let x = s.upload(&flat, rows, n).unwrap();
             let limits = vec![n as u32; rows];

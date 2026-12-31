@@ -19,48 +19,17 @@ use tt_isa::dm::TILE_SLOT;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::route::{RouteShape, Unused};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::sort::Spec;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad, TensorError};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const UNITS: usize = 4;
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    fork_scope(|| {
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        let mut s = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut s);
-    })
-    .unwrap();
+fn with_session(test: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, test);
 }
 
 /// Small integers by a hash: every sum below is exact in F32.

@@ -25,6 +25,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
+use tt_tests::backend::Sess;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 
@@ -71,47 +72,13 @@ fn flex_values(t: Tensor<Flex, 2>) -> Vec<f32> {
     t.into_data().to_vec::<f32>().unwrap()
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-            |_, _| Ok(None),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_tiles(n: usize, f: impl FnOnce(&mut Sess<'_>)) {
+    tt_tests::backend::with_tiles(n, |s| {
         // The other paths' deal gives every unit a block (`every_tile_worked`); a 2-D blocked
         // product may leave one idle where its model rates it as fast (`step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{n} tiles: {e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        // The other paths' deal gives every unit a block (`every_tile_worked`); a 2-D blocked
-        // product may leave one idle where its model rates it as fast (`step229` gates those).
-        s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{n} tiles: {e}");
-    }
+        f(s);
+    });
 }
 
 /// Every unit completed at least one step since `before`.

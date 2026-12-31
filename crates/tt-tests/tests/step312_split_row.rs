@@ -32,14 +32,13 @@
 #![cfg(not(feature = "silicon"))]
 
 use burn::tensor::{Tensor, TensorData};
-use tt_device::Device;
+use tt_kernels::session::TileChoice;
 use tt_kernels::session::PACKED_A_K_TILES;
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{
     probe_split_row, probe_twin_row_shift, DramTensor, Elem, Pad, RowSplit, SplitRowProbe,
 };
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::tp::fractions;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 /// Raw F32 patterns: specials every few datums, the rest varied.
 fn words(seed: u64, n: usize) -> Vec<u32> {
@@ -68,23 +67,8 @@ fn words(seed: u64, n: usize) -> Vec<u32> {
         .collect()
 }
 
-fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open().unwrap();
-        let dev = Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(12),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(12, f);
 }
 
 /// `(source rows, source cols, row, first column, output rows, w, stride)`.

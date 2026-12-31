@@ -35,45 +35,10 @@
 use tt_kernels::{
     causal_conv::{carry_index, Cols, Epilogue},
     kind,
-    session::{Session, TileChoice},
     sfpu::ops::{kind_sfpu, reference},
     tensor::{Elem, Pad},
 };
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-fn with_session(tiles: usize, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::{with_tiles, Sess};
 
 /// Raw FP32 patterns: the specials every few datums, distinct normals of both signs elsewhere.
 fn data(seed: u64, n: usize, specials: bool) -> Vec<u32> {
@@ -168,13 +133,7 @@ fn inputs(case: Case, specials: bool) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     )
 }
 
-fn device(
-    s: &mut Session<Transport<'_>>,
-    case: Case,
-    x: &[u32],
-    st: &[u32],
-    w: &[u32],
-) -> Vec<u32> {
+fn device(s: &mut Sess<'_>, case: Case, x: &[u32], st: &[u32], w: &[u32]) -> Vec<u32> {
     let Case {
         t,
         c,
@@ -302,7 +261,7 @@ const CASES: [Case; 10] = [
 
 #[test]
 fn every_shape_is_the_composition_bit_for_bit() {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         for case in CASES {
             let (x, st, w) = inputs(case, true);
             let got = device(s, case, &x, &st, &w);
@@ -319,7 +278,7 @@ fn every_shape_is_the_composition_bit_for_bit() {
 /// each was right.
 #[test]
 fn wrong_taps_shifts_and_states_are_caught() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         for case in [CASES[3], CASES[2]] {
             let (x, st, w) = inputs(case, false);
             let got = device(s, case, &x, &st, &w);
@@ -354,7 +313,7 @@ fn wrong_taps_shifts_and_states_are_caught() {
 #[test]
 fn a_ragged_output_chains_into_a_sum() {
     use tt_kernels::sfpu::reduce::{self, Axis, ReduceOp};
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let case = CASES[4];
         let (x, st, w) = inputs(case, false);
         let (t, c) = (case.t, case.c);
@@ -380,7 +339,7 @@ fn a_ragged_output_chains_into_a_sum() {
 
 #[test]
 fn shapes_the_op_does_not_take_are_refused() {
-    with_session(1, |s| {
+    with_tiles(1, |s| {
         let x = s.upload(&vec![1.0; 64 * 32], 64, 32).unwrap();
         let st3 = s.upload(&vec![1.0; 3 * 32], 3, 32).unwrap();
         let st4 = s.upload(&vec![1.0; 4 * 32], 4, 32).unwrap();
@@ -609,7 +568,7 @@ fn columns(x: &[u32], width: usize, first: usize, c: usize) -> Vec<u32> {
 /// is not (the window is where it says).
 #[test]
 fn a_column_window_is_read_where_it_lies() {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         for (case, width, first) in [
             (CASES[5], 160, 64),
             (CASES[3], 134, 64),
@@ -683,7 +642,7 @@ fn window_rows(rows: &[i64], x: &[u32], st: &[u32], c: usize) -> Vec<u32> {
 /// Rows one on, or every row from `x`, give another state; indices of the wrong shape are refused.
 #[test]
 fn the_carry_is_the_windows_rows_bit_for_bit() {
-    with_session(4, |s| {
+    with_tiles(4, |s| {
         // `(t, c, past, last, x's width and window's first column)`.
         for (t, c, past, last, wide) in [
             (64, 64, 3, 63, None),

@@ -49,27 +49,13 @@ use tt_kernels::sfpu::ops::{kind_sfpu, EXP_BOUND};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Eltwise, Pad};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 const UNITS: usize = 8;
 
-fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, f);
 }
 
 fn bits(v: &[f32]) -> Vec<u32> {

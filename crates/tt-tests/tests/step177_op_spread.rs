@@ -10,52 +10,15 @@
 
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, Spread, TileChoice};
+use tt_kernels::session::{Session, Spread};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_tests::backend::with_tiles;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const UNITS: usize = 4;
-
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    fork_scope(|| {
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        let mut session = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut session);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    fork_scope(|| {
-        let mut session = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut session);
-    })
-    .unwrap();
-}
 
 /// Integers in `-3..=3`.
 fn ints(count: usize, seed: usize) -> Vec<f32> {

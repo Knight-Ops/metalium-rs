@@ -23,9 +23,8 @@ use tt_kernels::attention_bounded::{shape, shape_of_rows, Bias, Block, Chain, Se
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad, Reuse};
-use tt_tests::backend::device_index;
+use tt_tests::backend::with_session;
 use tt_tests::bench::{report as record, trace_slope_us, Stats};
-use tt_ttsim::fork_scope;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -401,11 +400,7 @@ fn step(s: &mut Card, form: &str, keys: usize, [slots, rows]: [usize; 2]) {
 #[test]
 #[ignore = "benchmark"]
 fn attention_bounded_at_a_model_s_shapes() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(device_index(), tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         let numbers = |name: &str, default: &str| -> Vec<usize> {
             let all = list(name, default);
@@ -414,7 +409,7 @@ fn attention_bounded_at_a_model_s_shapes() {
         for form in list("TT_ATTN_FORMS", "chunk,step,round") {
             for keys in numbers("TT_ATTN_KEYS", "4800,17280,66240,263040") {
                 if form == "chunk" {
-                    chunk(&mut s, keys);
+                    chunk(s, keys);
                     continue;
                 }
                 let rows = match form.as_str() {
@@ -424,12 +419,10 @@ fn attention_bounded_at_a_model_s_shapes() {
                 };
                 for slots in numbers("TT_ATTN_SLOTS", "4") {
                     for &rows in &rows {
-                        step(&mut s, &form, keys, [slots, rows]);
+                        step(s, &form, keys, [slots, rows]);
                     }
                 }
             }
         }
-    }) {
-        panic!("{e}");
-    }
+    });
 }

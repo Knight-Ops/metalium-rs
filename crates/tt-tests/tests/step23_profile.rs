@@ -19,9 +19,9 @@
     allow(dead_code, unused_imports)
 )]
 
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Eltwise;
-use tt_ttsim::fork_scope;
+#[cfg(feature = "silicon")]
+use tt_tests::backend::with_tiles;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -38,19 +38,7 @@ fn floats(seed: u64, n: usize) -> Vec<f32> {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn profiling_is_refused_on_the_simulator_and_the_session_carries_on() {
-    use tt_tests::backend::GATE_TILE;
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    tt_tests::backend::with_gate_tile(|s| {
         let err = s.profile_start().expect_err("ttsim has no event stream");
         assert!(err.to_string().contains("row 54"), "{err}");
         assert!(s.profile_stop().is_err(), "nothing was started");
@@ -66,26 +54,7 @@ fn profiling_is_refused_on_the_simulator_and_the_session_carries_on() {
         let b = s.eltwise(k, &a, None).unwrap();
         let got = s.download(&b).unwrap();
         assert!(got.iter().zip(&v).all(|(g, x)| *g == 2.0 * x));
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(n: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(n),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+    });
 }
 
 /// Without the `profile` feature the firmware cannot stamp (its stamping code is compiled out, so

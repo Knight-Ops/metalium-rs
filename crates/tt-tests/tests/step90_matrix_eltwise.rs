@@ -1,46 +1,10 @@
 //! Matrix-unit elementwise arithmetic, resident lifetimes and Burn opt-in.
-use tt_kernels::{
-    matmul::Fidelity,
-    session::{Session, TileChoice},
-};
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-fn with_session(tiles: usize, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_kernels::{matmul::Fidelity, session::TileChoice};
+use tt_tests::backend::with_tiles;
 
 #[test]
 fn resident_matrix_arithmetic_and_rhs_broadcasts() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         use tt_kernels::matrix_eltwise::{MatrixEltwiseOp as Op, SrcPrecision};
         for (rows, cols) in [(16, 16), (32, 32), (37, 65)] {
             let a: Vec<_> = (0..rows * cols).map(|i| (i % 13 + 1) as f32).collect();
@@ -103,7 +67,7 @@ fn resident_matrix_arithmetic_and_rhs_broadcasts() {
 fn packed_bf16_and_fidelity_phases_match_an_independent_oracle() {
     use tt_isa::numerics::{elw_reference, MatrixEltwiseOp as Op};
     use tt_kernels::matrix_eltwise::{SrcBroadcast, SrcPrecision};
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let (rows, cols) = (37, 65);
         let a: Vec<_> = (0..rows * cols)
             .map(|i| 1.03125 + (i % 3) as f32 / 8.0)
@@ -168,7 +132,7 @@ fn changed_input_traces_hold_freed_operands_and_preserve_padding() {
         tensor::Pad,
     };
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let dims = [37, 65];
             let a = s
                 .upload(&vec![2.0; dims[0] * dims[1]], dims[0], dims[1])
@@ -317,7 +281,7 @@ fn matrix_special_value_characterization() {
         (0x00800000, 0x3f000000),
         (0x00800000, 0x00800000),
     ];
-    with_session(1, |s| {
+    with_tiles(1, |s| {
         let a: Vec<_> = pairs.iter().map(|p| f32::from_bits(p.0)).collect();
         let b: Vec<_> = pairs.iter().map(|p| f32::from_bits(p.1)).collect();
         let ta = s.upload(&a, 1, a.len()).unwrap();
@@ -375,7 +339,7 @@ fn matrix_special_value_characterization() {
 #[test]
 fn finite_precision_bounds_hold_across_exponents() {
     use tt_kernels::matrix_eltwise::{MatrixEltwiseOp as Op, SrcPrecision};
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let n: usize = 37 * 65;
         let a: Vec<_> = (0..n)
             .map(|i| {
@@ -467,7 +431,7 @@ fn matrix_vs_sfpu_release_baseline() {
     };
     use tt_tests::bench::{report, Stats};
     let release = !cfg!(debug_assertions);
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         println!("BENCH {{\"kind\":\"conditions\",\"git\":\"{}\",\"release\":{release},\"tiles\":2,\"warmups\":2,\"samples\":7,\"timing\":\"host dispatch through sync, validation outside timing\",\"fidelity\":\"HiFi4\"}}",tt_tests::bench::git_sha());
         for (rows, cols) in [(64, 64), (65, 70)] {
             let a = vec![2.0; rows * cols];
@@ -595,7 +559,7 @@ fn matrix_vs_sfpu_release_baseline() {
 #[test]
 fn addition_alignment_quantum_probe() {
     use tt_kernels::matrix_eltwise::{MatrixEltwiseOp as Op, SrcPrecision};
-    with_session(1, |s| {
+    with_tiles(1, |s| {
         for precision in [SrcPrecision::Tf32, SrcPrecision::Bf16] {
             let a: Vec<_> = (0..41)
                 .map(|i| (1.0 + 1.0 / 1024.0) * 2f32.powi(i - 20))
@@ -726,7 +690,7 @@ fn bf16_copy_into_of(rows: usize, cols: usize) {
         })
         .collect();
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let dst = s
                 .upload_bf16(&vec![0x1234; rows * cols], rows, cols)
                 .unwrap();
@@ -747,7 +711,7 @@ fn bf16_copy_into_of(rows: usize, cols: usize) {
 fn packed_changed_input_trace_and_deferred_frees() {
     use tt_kernels::matrix_eltwise::MatrixEltwiseOp as Op;
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let a = s.upload_bf16(&vec![0x4000; 37 * 65], 37, 65).unwrap();
             let b = s.upload_bf16(&[0x4040; 65], 1, 65).unwrap();
             s.begin_trace().unwrap();
@@ -778,7 +742,7 @@ fn poisoned_ragged_lanes_never_modify_parent_storage_or_claims() {
         matrix_eltwise::{MatrixEltwiseOp as Op, SrcPrecision},
         tensor::Pad,
     };
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let (rows, cols) = (37, 65);
         for dims in [[rows, cols], [1, cols], [rows, 1], [1, 1]] {
             let a = s.upload(&vec![2.0; rows * cols], rows, cols).unwrap();
@@ -893,7 +857,7 @@ fn poisoned_ragged_lanes_never_modify_parent_storage_or_claims() {
 fn broadcast_traces_read_changed_rhs_without_materialization() {
     use tt_kernels::matrix_eltwise::{MatrixEltwiseOp as Op, SrcPrecision};
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let (rows, cols) = (37, 65);
             let a = s.upload(&vec![32.0; rows * cols], rows, cols).unwrap();
             let pa = s

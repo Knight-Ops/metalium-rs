@@ -12,7 +12,7 @@
 
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::norm::{reference, reference_split, Statistic};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_session, ON_SILICON};
 
 const COLS: usize = 6656;
 const EPS: f32 = 1e-5;
@@ -69,41 +69,14 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>) {
     );
 }
 
-#[cfg(not(feature = "silicon"))]
 #[test]
 fn a_wide_row_s_statistic_is_its_programs_bit_for_bit() {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        check(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-#[test]
-fn a_wide_row_s_statistic_is_its_programs_bit_for_bit() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        check(&mut s);
-    }) {
-        panic!("{e}");
-    }
+    let tiles = if ON_SILICON {
+        TileChoice::All
+    } else {
+        TileChoice::Count(8)
+    };
+    with_session(tiles, |s| {
+        check(s);
+    });
 }

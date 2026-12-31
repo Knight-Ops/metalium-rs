@@ -29,10 +29,10 @@
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes, TensorError};
 use tt_kernels::trace::TraceError;
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_tiles, Sess};
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -46,43 +46,11 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(8, |s| {
         s.set_batching(true).unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        s.set_batching(true).unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+        f(s);
+    });
 }
 
 /// `[rows, cols]` from `seed` stored in `format`, laid as `layout`.
@@ -734,7 +702,7 @@ fn the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bi
     let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("step310_moe_{}.bin", std::process::id()));
     let config = tt_tests::burn_device::Config {
-        tiles: Some(TileChoice::Count(12)),
+        tiles: Some(tt_kernels::session::TileChoice::Count(12)),
         budget: 1 << 40,
         ..Default::default()
     };
@@ -796,7 +764,7 @@ fn the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bi
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     let _ = std::fs::remove_file(&file);
-    if let Err(e) = fork_scope(|| {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
         let _guard = attach_tp();
         burn_tt::set_residency(d, tt_kernels::session::RESIDENCY_REGION).unwrap();
@@ -837,7 +805,7 @@ fn attach_tp() -> burn_tt::AttachGuard {
                 let mut s = Session::open(
                     tt_device::Device::open(t).unwrap(),
                     tt_firmware_images::ROLES,
-                    TileChoice::Count(12),
+                    tt_kernels::session::TileChoice::Count(12),
                     |_, _| Ok(None),
                 )
                 .unwrap();
@@ -912,7 +880,7 @@ fn in_the_fusion_stream_the_joined_layer_is_the_unjoined_layer_bit_for_bit() {
     .prelude(1);
     let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
     let config = tt_tests::burn_device::Config {
-        tiles: Some(TileChoice::Count(12)),
+        tiles: Some(tt_kernels::session::TileChoice::Count(12)),
         budget: 1 << 40,
         ..Default::default()
     };

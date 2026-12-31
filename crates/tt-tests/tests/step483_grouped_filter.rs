@@ -18,7 +18,6 @@ use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::bfp8::round_trip;
 use tt_tests::kept::runs_again;
-use tt_ttsim::fork_scope;
 
 fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut s = seed | 1;
@@ -286,18 +285,7 @@ fn check<T: tt_device::Transport>(s: &mut Session<T>, cases: &[([usize; 2], usiz
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn a_filter_is_its_programs_bit_for_bit() {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(5),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    tt_tests::backend::with_tiles(5, |s| {
         // Eight tiles a job, four, and one.
         let cases = [
             ([32, 1024], 8),
@@ -306,24 +294,14 @@ fn a_filter_is_its_programs_bit_for_bit() {
             ([12, 512], 4),
             ([48, 512], 16),
         ];
-        check(&mut s, &cases);
-    }) {
-        panic!("{e}");
-    }
+        check(s, &cases);
+    });
 }
 
 #[cfg(feature = "silicon")]
 #[test]
 fn a_filter_is_its_programs_bit_for_bit() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    tt_tests::backend::with_session(TileChoice::All, |s| {
         // A drafted block of one sequence and of four, of two rows, and two tile rows.
         let cases = [
             ([8, 6656], 8),
@@ -331,10 +309,8 @@ fn a_filter_is_its_programs_bit_for_bit() {
             ([2, 512], 2),
             ([64, 6656], 16),
         ];
-        check(&mut s, &cases);
-    }) {
-        panic!("{e}");
-    }
+        check(s, &cases);
+    });
 }
 
 /// `burn_tt::grouped_filter` on `Tt`: the programs' bits, eager and replayed on other inputs, with

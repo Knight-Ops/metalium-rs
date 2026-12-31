@@ -25,11 +25,10 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_gate_tile, Sess};
 
 fn ints(seed: usize, n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i * 7 + seed) % 9) as f32 - 4.0).collect()
@@ -55,47 +54,13 @@ fn assert_same(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_gate_tile(|s| {
         // The refill rules of whole-tile reads: a thin read of a ragged `A` leaves its output's
         // padding undefined by design, and `step190` gates what follows one.
         s.set_thin_matmul_reads(false);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        // The refill rules of whole-tile reads: a thin read of a ragged `A` leaves its output's
-        // padding undefined by design, and `step190` gates what follows one.
-        s.set_thin_matmul_reads(false);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+        f(s);
+    });
 }
 
 /// What `t`'s raw tiles hold past its last row or column, as `(row, col,

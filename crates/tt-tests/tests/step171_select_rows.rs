@@ -22,85 +22,9 @@
 //! mod 31, and with `bound` one too large (the last two caught by the
 //! `tt_isa::dm::record` unit tests as well).
 
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-/// A session on `units` Tensix units (the select deals its tile groups between them).
-#[cfg(not(feature = "silicon"))]
-fn with_units(units: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_units(units: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::{with_gate_tile, with_tiles};
 
 /// `n` datums of raw bits: every fifth one of a pattern a copy must not touch,
 /// the rest anything at all.
@@ -166,7 +90,7 @@ fn assert_bits(got: &[u32], want: &[u32], what: &str) {
 
 #[test]
 fn selected_rows_are_the_host_s_indexing_bit_for_bit() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         // (rows, cols): ragged both ways, exact tiles, one row, and 25 tile
         // columns, which a batch's staging (24) splits in two.
         for (rows, cols) in [(100, 70), (64, 64), (33, 32), (1, 5), (40, 800), (97, 33)] {
@@ -200,7 +124,7 @@ fn selected_rows_are_the_host_s_indexing_bit_for_bit() {
 /// 33 (two output tile rows).
 #[test]
 fn a_select_over_many_units_is_the_host_s_indexing_with_zero_padding() {
-    with_units(16, |s| {
+    with_tiles(16, |s| {
         for (rows, cols) in [(300usize, 2048usize), (100, 576), (97, 70)] {
             let bits = raw_bits(rows as u64 * 7 + cols as u64, rows * cols);
             let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
@@ -285,14 +209,14 @@ fn a_bf16_table_selects_its_rows_bit_for_bit() {
         );
         s.free(table).unwrap();
     }
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (rows, cols) in [(100, 70), (64, 64), (33, 32), (1, 5), (40, 800)] {
             for n in [1usize, 31, 33, 70] {
                 check(s, rows, cols, n);
             }
         }
     });
-    with_units(16, |s| {
+    with_tiles(16, |s| {
         for n in [1usize, 9, 33] {
             check(s, 300, 2048, n);
         }
@@ -301,7 +225,7 @@ fn a_bf16_table_selects_its_rows_bit_for_bit() {
 
 #[test]
 fn integer_and_bool_tables_select_as_raw_words() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let ints: Vec<u32> = (0..70 * 9)
             .map(|i| match i % 7 {
                 0 => i32::MIN as u32,
@@ -332,7 +256,7 @@ fn integer_and_bool_tables_select_as_raw_words() {
 /// on a tile row, and one that ends ragged at the parent's last row.
 #[test]
 fn a_view_selects_its_own_rows() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (rows, cols) = (150, 70);
         let bits = raw_bits(77, rows * cols);
         let parent = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
@@ -362,7 +286,7 @@ fn a_view_selects_its_own_rows() {
 #[test]
 fn an_index_outside_the_table_is_domain_before_any_copy() {
     for invalid in [100u32, u32::MAX, 0x8000_0000] {
-        with_session(|s| {
+        with_gate_tile(|s| {
             let bits = raw_bits(5, 100 * 40);
             let table = s.upload_bits(&bits, 100, 40, Elem::F32).unwrap();
             let valid = s.upload_bits(&[0, 17, 99], 1, 3, Elem::I32).unwrap();
@@ -385,7 +309,7 @@ fn an_index_outside_the_table_is_domain_before_any_copy() {
 
 #[test]
 fn shapes_the_select_does_not_take_are_refused_by_name() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let table = s
             .upload_bits(&raw_bits(1, 64 * 8), 64, 8, Elem::F32)
             .unwrap();

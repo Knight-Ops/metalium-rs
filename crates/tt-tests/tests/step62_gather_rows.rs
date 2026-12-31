@@ -8,9 +8,7 @@
 //! exist refused before anything runs. Watched failing with the face halves
 //! swapped.
 
-use tt_kernels::session::{Session, TileChoice};
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_gate_tile, with_tiles};
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -31,46 +29,9 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 #[test]
 fn gathered_rows_are_the_host_s_selection() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (vocab, cols, n) in [(64, 64, 128), (100, 70, 37), (40, 32, 96)] {
             let w = floats(vocab as u64, vocab * cols);
             let z = floats(1, 3 * cols);
@@ -115,7 +76,7 @@ fn gathered_rows_are_the_host_s_selection() {
 /// the rounds' occurrences reversed.
 #[test]
 fn rows_added_by_index_are_the_host_s_sequential_sums() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (vocab, cols, n) in [(64, 64, 128), (100, 70, 37)] {
             let t = floats(vocab as u64 + 1, vocab * cols);
             let v = floats(n as u64 + 2, n * cols);
@@ -148,43 +109,6 @@ fn rows_added_by_index_are_the_host_s_sequential_sums() {
     });
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_units(units: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_units(units: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 /// On 16 units, a gather of fewer output tiles than units is dealt by rows (a stacked product's
 /// `[heads, n]` output, `tensor::GATHER_DEAL_ROWS` a unit at least): each row one read of its two
 /// face rows and two writes into place. Bit for bit the host's selection, over an output first
@@ -194,7 +118,7 @@ fn with_units(units: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
 /// Watched failing with the read landing at the source row's place, not the output row's.
 #[test]
 fn rows_dealt_over_units_are_the_host_s_selection() {
-    with_units(16, |s| {
+    with_tiles(16, |s| {
         for (vocab, cols, n, stacked) in [
             (1024usize, 64usize, 32usize, true),
             (1024, 70, 9, true),

@@ -24,7 +24,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{try_session, Sess};
 
 const N: usize = 4096;
 
@@ -58,41 +58,11 @@ fn op(kind: SfpuOp) -> Eltwise {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open<R>(f: impl FnOnce(&mut Session<Transport<'_>>) -> R) -> Result<(), String> {
-    fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, TileChoice::First, |_, _| {
-            Ok(None)
-        })
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .map_err(|e| e.to_string())
-}
-
-#[cfg(feature = "silicon")]
-fn open<R>(f: impl FnOnce(&mut Session<Transport<'_>>) -> R) -> Result<(), String> {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::First,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .map_err(|e| e.to_string())
+fn open<R>(f: impl FnOnce(&mut Sess<'_>) -> R) -> Result<(), String> {
+    let ran = try_session(TileChoice::First, |s| {
+        f(s);
+    });
+    ran.map_err(|e| e.to_string())
 }
 
 /// Trace `a`'s ops: `x / exp(x)`'s reciprocal form, `recip(exp(x)) * x`.

@@ -10,11 +10,9 @@
 use tt_device::tlb::WindowKind;
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
-use tt_tests::backend::GATE_TILE;
+use tt_tests::backend::with_gate_tile;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 
@@ -47,46 +45,9 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 #[test]
 fn tensors_round_trip_through_gddr() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (i, [r, c]) in [[1, 1], [32, 32], [70, 50], [64, 784], [784, 128]]
             .into_iter()
             .enumerate()
@@ -111,7 +72,7 @@ fn tensors_round_trip_through_gddr() {
 /// where autodiff transposes it, against the host path on host-transposed data.
 #[test]
 fn gddr_matmuls_are_bit_identical_to_host_staged_ones() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         // (label, A stored [r, c], op(A) transposed?, B stored, op(B) transposed?)
         let cases = [
             ("x@W1", [64, 784], false, [784, 128], false),
@@ -171,7 +132,7 @@ fn gddr_matmuls_are_bit_identical_to_host_staged_ones() {
 /// mover write output datums only (`tensor::matmul_dram`).
 #[test]
 fn a_tile_headers_contents_do_not_matter() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (av, bv) = (floats(31, 64 * 96), floats(32, 96 * 64));
         let want = s
             .matmul(&av, &bv, [64, 96, 64], ROUTE, Fidelity::HiFi4, BUDGET)

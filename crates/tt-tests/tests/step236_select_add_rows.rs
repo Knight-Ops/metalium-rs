@@ -24,45 +24,11 @@
 //!   nothing, and equals the host's loop.
 //! - **In a trace,** captured and replayed over other indices, it is the op run fresh.
 
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem};
-use tt_ttsim::fork_scope;
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(4),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(4),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(4, f);
 }
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -285,6 +251,7 @@ fn a_captured_select_add_replays_with_the_indices_it_finds() {
 
 use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData};
 use burn_tt::{device_time, tensor_traffic, TtBackend};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
 
 fn ran(kind: &str) -> u64 {

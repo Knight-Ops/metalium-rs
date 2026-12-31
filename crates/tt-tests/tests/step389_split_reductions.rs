@@ -23,54 +23,16 @@
 use burn::tensor::{module, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{with_numerics, Numerics, Tt, TtBackend};
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{kind_sfpu, EXP_BOUND};
 use tt_kernels::sfpu::reduce::{
     reference, reference_split, split_depth, Axis, ReduceOp, ROW_CHUNK,
 };
 use tt_kernels::tensor::reduce_splits;
+use tt_tests::backend::with_tiles;
 use tt_tests::burn_device::{with_device, Config};
-use tt_ttsim::fork_scope;
 
 /// Columns of a row too long for one run, its last tile ragged.
 const LONG: usize = 32 * 230 + 5;
-
-#[cfg(not(feature = "silicon"))]
-fn with_units(count: usize, test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    fork_scope(|| {
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        let mut session = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut session);
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
-}
-
-#[cfg(feature = "silicon")]
-fn with_units(count: usize, test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    fork_scope(|| {
-        let mut session = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut session);
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
-}
 
 /// Values in [0, 1), as a softmax's exponentials.
 fn fractions(seed: u64, n: usize) -> Vec<f32> {
@@ -92,7 +54,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 #[test]
 fn split_reductions_are_their_models_on_any_number_of_units() {
     for units in [1, 4] {
-        with_units(units, |s| {
+        with_tiles(units, |s| {
             for (rows, cols) in [(1, LONG), (16, 32 * 272), (40, LONG)] {
                 assert!(reduce_splits(ReduceOp::Max, [rows, cols], None));
                 let plain = fractions((rows * cols) as u64, rows * cols);
@@ -171,7 +133,7 @@ fn split_reductions_are_their_models_on_any_number_of_units() {
 /// The largest value in each chunk in turn, and in the row's last column.
 #[test]
 fn every_chunk_reaches_the_result() {
-    with_units(4, |s| {
+    with_tiles(4, |s| {
         let plain = fractions(3, LONG);
         for at in (5..LONG).step_by(32 * ROW_CHUNK).chain([LONG - 1]) {
             let mut v = plain.clone();

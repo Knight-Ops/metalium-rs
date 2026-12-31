@@ -12,38 +12,8 @@
 
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
+use tt_tests::backend::with_session;
 use tt_tests::kept::runs_again;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let index = tt_tests::backend::device_index();
-        let mut s = Session::open_card(index, tt_firmware_images::ROLES, tiles).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
 
 /// Head `h`'s value at position `p`, column `c`: distinct, exact in BF16.
 fn value(elem: Elem, h: usize, p: usize, c: usize) -> u32 {
@@ -92,7 +62,7 @@ fn place(block: usize, d: usize, h: usize, p: usize, c: usize) -> (usize, usize)
 }
 
 fn writes(tiles: TileChoice, elem: Elem) {
-    open(tiles, |s| {
+    with_session(tiles, |s| {
         let mut n = 0;
         for (kv, block) in [(2usize, 4usize), (1, 8), (2, 16)] {
             let (d, blocks) = (1024 / block, 24usize);
@@ -170,7 +140,7 @@ fn writes(tiles: TileChoice, elem: Elem) {
 }
 
 fn takes(tiles: TileChoice, elem: Elem, sizes: &[usize]) {
-    open(tiles, |s| {
+    with_session(tiles, |s| {
         for (kv, block) in [(2usize, 4usize), (1, 8), (2, 16)] {
             let (d, blocks) = (1024 / block, 40usize);
             let mut m = vec![0u32; blocks * 32 * kv * 32];
@@ -228,7 +198,7 @@ fn a_take_is_the_named_blocks_rows() {
 /// A position past the cache stops the mover before it writes.
 #[test]
 fn a_position_past_the_cache_is_refused() {
-    open(TileChoice::Count(1), |s| {
+    with_session(TileChoice::Count(1), |s| {
         let cache = upload(s, &vec![0; 8 * 32 * 32], 32, Elem::F32);
         let v = upload(s, &vec![0; 256], 256, Elem::F32);
         let at = s.upload_bits(&[32], 1, 1, Elem::I32).unwrap();
@@ -267,7 +237,7 @@ fn how_long_they_take() {
         }
         [us[0], us[us.len() / 2]]
     }
-    open(TileChoice::All, |s| {
+    with_session(TileChoice::All, |s| {
         let (kv, d, blocks) = (2usize, 256usize, 32_768usize);
         let cache = upload(s, &vec![0; blocks * 32 * kv * 32], kv * 32, Elem::BF16);
         for t in [1usize, 256, 1024] {

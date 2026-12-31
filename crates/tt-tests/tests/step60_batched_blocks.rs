@@ -12,12 +12,10 @@
 //! the refs.
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{Block, BlockMove};
-use tt_tests::backend::GATE_TILE;
+use tt_tests::backend::with_gate_tile;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 
@@ -47,49 +45,12 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 /// Attention's two products over heads, `Q K^T` and `P V`, each head's
 /// operands blocks of one `[b s, h dk]` projection (`P` a stack of `[s, s]`
 /// blocks), against each head's product computed alone.
 #[test]
 fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (batch, seq, heads, dk) = (2, 64, 2, 32);
         let width = heads * dk;
         let q = floats(1, batch * seq * width);
@@ -199,7 +160,7 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
 /// rows of it is refused (whole rows are gathered: `step184`).
 #[test]
 fn ragged_blocks_only_at_the_edge() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (rows, cols) = (70, 96);
         let a = floats(3, rows * cols);
         let b = floats(4, 40 * 50);
@@ -281,7 +242,7 @@ fn ragged_blocks_only_at_the_edge() {
 /// incomplete moves are refused.
 #[test]
 fn block_copies_move_heads_into_rows_and_back() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (batch, seq, heads, dk) = (2, 64, 2, 32);
         let width = heads * dk;
         let x = floats(6, batch * seq * width);
@@ -341,7 +302,7 @@ fn block_copies_move_heads_into_rows_and_back() {
 /// tiles read untransposed.
 #[test]
 fn a_block_copy_transposes_whole_tiles() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (batch, seq, heads, dk) = (2, 64, 2, 32);
         let width = heads * dk;
         let x = floats(7, batch * seq * width);

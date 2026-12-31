@@ -32,39 +32,15 @@ use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::softmax::Mode;
 use tt_kernels::tensor::{Elem, Eltwise};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        use tt_tests::backend::GATE_TILE;
-        let tiles = TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1);
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    let tiles = if ON_SILICON {
+        TileChoice::All
+    } else {
+        TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
+    };
+    tt_tests::backend::with_session(tiles, f);
 }
 
 /// Scores with every special a softmax meets among ordinary ones.

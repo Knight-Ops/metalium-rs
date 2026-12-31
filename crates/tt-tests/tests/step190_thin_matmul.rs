@@ -30,9 +30,9 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
-use tt_tests::backend::GATE_TILE;
+use tt_tests::backend::{Sess, GATE_TILE};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::{fork_scope, outside_fork};
+use tt_ttsim::outside_fork;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const FIDELITY: Fidelity = Fidelity::HiFi4;
@@ -56,51 +56,17 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
-}
-
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_session(tiles: TileChoice, f: impl FnOnce(&mut Sess<'_>)) {
+    tt_tests::backend::with_session(tiles, |s| {
         // The other paths' gate: products of several tile rows would otherwise run blocked
         // (`docs/guide/matmul.md`; `step229` gates those).
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+        f(s);
+    });
 }
 
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            tiles,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/guide/matmul.md`; `step229` gates those).
-        s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn gate_tile() -> TileChoice {
+    TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
 }
 
 /// The datums of `t`'s last tile row past its `rows`, as stored in GDDR.
@@ -231,7 +197,7 @@ const CASES: &[Case] = &[
 /// Claims one and two, case by case.
 #[test]
 fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
-    with_session(|s| {
+    with_session(gate_tile(), |s| {
         let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
         for (i, c) in CASES.iter().enumerate() {
             let &Case {
@@ -323,7 +289,7 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
 #[test]
 fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
     use tt_isa::format::TileFormat;
-    with_session(|s| {
+    with_session(gate_tile(), |s| {
         let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
         let operand = |s: &mut Session<_>, seed: u64, m: usize, k: usize| -> DramTensor {
             let bits: Vec<u16> = floats(seed, m * k)
@@ -407,7 +373,7 @@ fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
 /// rows sees nothing of them, and claiming them zero is what would let them in.
 #[test]
 fn ops_after_a_thin_product_ignore_its_padding_rows() {
-    with_session(|s| {
+    with_session(gate_tile(), |s| {
         let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
         let (m, k, n) = (15, 64, 64);
         let a = s.upload(&floats(1, m * k), m, k).unwrap();
@@ -499,7 +465,7 @@ fn columns_dealt_evenly_equal_one_units_product() {
     );
     assert_eq!(runs, [0..2, 2..4, 4..5, 5..6]);
     assert_eq!(blocks, [1, 2]);
-    with_tiles(TileChoice::Count(2), |s| {
+    with_session(TileChoice::Count(2), |s| {
         let (av, bv) = (floats(7, m * k), floats(8, k * n));
         let a = s.upload(&av, m, k).unwrap();
         let b = s.upload(&bv, k, n).unwrap();

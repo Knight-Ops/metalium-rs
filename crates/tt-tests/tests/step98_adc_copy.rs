@@ -1,43 +1,7 @@
 //! XY-counter copies: independent raw-bit indexing oracle and resident execution.
 use tt_isa::isa::Bits;
-use tt_kernels::{
-    matmul::Fidelity,
-    session::{Session, TileChoice},
-};
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-fn with_session(tiles: usize, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_kernels::matmul::Fidelity;
+use tt_tests::backend::with_tiles;
 
 fn values(rows: usize, cols: usize) -> Vec<f32> {
     let specials = [
@@ -62,7 +26,7 @@ fn expected(a: &[f32], cols: usize, origin: [usize; 2], dims: [usize; 2]) -> Vec
 #[test]
 fn rectangles_preserve_all_f32_bits_across_faces_and_tiles() {
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let a = values(97, 99);
             let ta = s.upload(&a, 97, 99).unwrap();
             ta.set_pad(tt_kernels::tensor::Pad::Undefined);
@@ -110,7 +74,7 @@ fn rectangles_preserve_all_f32_bits_across_faces_and_tiles() {
 }
 #[test]
 fn invalid_geometry_is_rejected_before_execution() {
-    with_session(1, |s| {
+    with_tiles(1, |s| {
         let ta = s.upload(&vec![1.0; 32 * 48], 32, 48).unwrap();
         for (origin, dims) in [
             ([0, 0], [0, 16]),
@@ -440,7 +404,7 @@ fn large_live_row_increments_match_documented_addressing() {
 #[test]
 fn changed_input_traces_padding_and_deferred_frees() {
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let input = s.upload(&vec![2.0; 97 * 99], 97, 99).unwrap();
             let parent_pad = input.pad();
             // Populate counter/configuration state with an ordinary matmul.
@@ -606,7 +570,7 @@ fn benchmark_adc_rectangle_vs_native_repack() {
     let release = !cfg!(debug_assertions);
     assert!(release, "benchmarks require --release");
     println!("\nMEASURE ADC rectangle versus native repack");
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let input: Vec<_> = (0..128 * 128).map(|i| (i % 37) as f32).collect();
         let a = s.upload(&input, 128, 128).unwrap();
         for (origin, dims) in [

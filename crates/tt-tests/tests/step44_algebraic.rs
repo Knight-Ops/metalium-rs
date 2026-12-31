@@ -15,51 +15,13 @@
 
 use burn::tensor::{Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use tt_kernels::session::{PowExponent, Session, TileChoice};
+use tt_kernels::session::{PowExponent, Session};
 use tt_kernels::sfpu::ops::{
     kind_sfpu::*, pow_bound, pow_reference, reference_op, Broadcast, LOG1P_BOUND, RSQRT_BOUND,
 };
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::backend::with_gate_tile;
 
 /// Positive values of every magnitude, values around 1 and 0, negatives, and
 /// the specials.
@@ -150,7 +112,7 @@ fn unary<T: tt_device::Transport>(s: &mut Session<T>, kind: SfpuOp, a: &DramTens
 
 #[test]
 fn sqrt_rsqrt_and_log1p_are_their_programs_within_their_bounds() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 128)] {
             let av: Vec<f32> = values(1, r * c)
                 .iter()
@@ -194,7 +156,7 @@ fn sqrt_rsqrt_and_log1p_are_their_programs_within_their_bounds() {
 
 #[test]
 fn pow_is_its_program_within_its_bound() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for (r, c) in [(37, 70), (64, 64)] {
             let n = r * c;
             // Bases of every sign and size; exponents integral (odd and even),
@@ -282,7 +244,7 @@ fn pow_is_its_program_within_its_bound() {
 
 #[test]
 fn the_integer_cast_is_as_f32() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let mut st = 0x1234_5678u32;
         let mut iv: Vec<i32> = vec![
             0,
@@ -330,7 +292,7 @@ fn the_integer_cast_is_as_f32() {
 
 #[test]
 fn recip_and_division_hold_in_every_binade() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         // Every binade, positive and negative, as the reciprocal's input and
         // as a divisor of `1` and of large and small dividends.
         let bv: Vec<f32> = (0..64 * 64)

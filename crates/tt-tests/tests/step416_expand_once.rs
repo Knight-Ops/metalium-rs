@@ -27,33 +27,19 @@
 use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{TtBackend, TtDevice};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Pad, GATHER_HOLE};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+use tt_ttsim::LibTtsim;
 
 const UNITS: usize = 8;
 
 /// Two sources' rows.
 const SOURCE_ROWS: usize = 96;
 
-fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, f);
 }
 
 /// `n` datums of raw bits, with the values a copy must not touch among them.

@@ -44,8 +44,8 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::chain::{self, Chain, Link, Src};
 use tt_kernels::tensor::{self, DramTensor, Eltwise};
 use tt_kernels::trace::OpRecord;
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::tp::fractions;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 const K: usize = 2304;
 
@@ -69,23 +69,8 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(8, f);
 }
 
 fn download<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<u32> {

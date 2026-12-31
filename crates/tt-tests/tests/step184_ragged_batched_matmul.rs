@@ -25,11 +25,10 @@
 //! and the Matrix Unit gave a zero even against an infinity there, so that case alone cannot see it.
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::Block;
-use tt_tests::backend::GATE_TILE;
+use tt_tests::backend::with_gate_tile;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 
@@ -63,43 +62,6 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
         assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
     }
 }
 
@@ -189,7 +151,7 @@ fn transposed(at: [usize; 2]) -> Block {
 /// they lie, ragged at its edge), then `P_h V_h` with `P` the stacked scores (whole rows, gathered).
 #[test]
 fn ragged_products_over_blocks_read_in_place() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (tokens, heads, dk) = (197, 3, 64);
         let width = heads * dk;
         let q = floats(1, tokens * width);
@@ -226,7 +188,7 @@ fn ragged_products_over_blocks_read_in_place() {
 /// cache lengths around a tile.
 #[test]
 fn stacked_heads_over_ragged_sequences() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (heads, dk) = (9, 64);
         for m in [1, 5] {
             for t in [1, 31, 32, 33, 70] {
@@ -276,7 +238,7 @@ fn stacked_heads_over_ragged_sequences() {
 /// operand stacked by rows, whose rows are the product's `K`.
 #[test]
 fn shared_blocks_and_a_transposed_k_side() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let (heads, groups, dk, t) = (9, 3, 64, 33);
         let q = floats(40, heads * dk);
         let k = floats(41, groups * t * dk);
@@ -321,7 +283,7 @@ fn shared_blocks_and_a_transposed_k_side() {
 fn padding_off_k_is_used_as_it_is() {
     use tt_kernels::kind;
     use tt_kernels::tensor::{Eltwise, Pad};
-    with_session(|s| {
+    with_gate_tile(|s| {
         let add_row = Eltwise {
             kind: kind::ADD_ROW,
             scalar: 0.0,

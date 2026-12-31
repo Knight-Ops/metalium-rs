@@ -21,46 +21,14 @@ use tt_kernels::delta_blocks::{fits_raw, probe_delta_split, probe_delta_wy_raw};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_models::qwen35::{delta_wy_wide, DeltaTokens};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::kept::runs_again;
-use tt_ttsim::fork_scope;
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_session(units: usize, f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(units, |s| {
         s.set_batching(true).unwrap();
-        f(&mut s);
-    }) {
-        panic!("ttsim fork failed: {e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(units: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        s.set_batching(true).unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+        f(s);
+    });
 }
 
 fn rand_vec(seed: u64, n: usize, scale: f32) -> Vec<f32> {

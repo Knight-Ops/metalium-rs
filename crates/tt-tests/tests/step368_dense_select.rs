@@ -35,40 +35,9 @@
 
 use tt_device::Transport;
 use tt_kernels::index::{probe_dense_rows, DenseBuild, DenseRowsProbe};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::tensor::{Elem, Pad};
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Link<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Link<'a> = tt_kmd::Kmd;
-
-fn with_units(units: usize, f: impl FnOnce(&mut Session<Link<'_>>)) {
-    fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            tt_device::Device::open(sim.transport()).unwrap(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
+use tt_tests::backend::with_tiles;
 
 /// `n` datums of raw bits, every fifth one of a pattern a copy must not touch.
 fn raw_bits(seed: u64, n: usize) -> Vec<u32> {
@@ -161,18 +130,18 @@ fn picks_are_the_host_s<T: Transport>(s: &mut Session<T>, units: usize) {
 
 #[test]
 fn dense_picks_are_the_host_s_indexing_bit_for_bit() {
-    with_units(1, |s| picks_are_the_host_s(s, 1));
+    with_tiles(1, |s| picks_are_the_host_s(s, 1));
 }
 
 #[test]
 fn dense_picks_over_many_units_are_the_host_s_indexing() {
-    with_units(16, |s| picks_are_the_host_s(s, 16));
+    with_tiles(16, |s| picks_are_the_host_s(s, 16));
 }
 
 /// The capture runs the copy and the gather; each replay finds another table and other indices.
 #[test]
 fn a_trace_replays_dense_picks_with_what_it_finds() {
-    with_units(4, |s| {
+    with_tiles(4, |s| {
         let (rows, cols, n) = (5, 200, 64);
         let first = raw_bits(1, rows * cols);
         let table = s.upload_bits(&first, rows, cols, Elem::F32).unwrap();
@@ -200,7 +169,7 @@ fn a_trace_replays_dense_picks_with_what_it_finds() {
 #[test]
 fn an_index_outside_the_table_is_domain() {
     for invalid in [5u32, u32::MAX] {
-        with_units(1, |s| {
+        with_tiles(1, |s| {
             let table = s
                 .upload_bits(&raw_bits(5, 5 * 40), 5, 40, Elem::F32)
                 .unwrap();
@@ -218,7 +187,7 @@ fn an_index_outside_the_table_is_domain() {
 /// whole budget (`DataMover::drain_watching`). The session goes on.
 #[test]
 fn an_index_outside_the_table_over_units_is_domain() {
-    with_units(8, |s| {
+    with_tiles(8, |s| {
         let (rows, cols, n) = (40, 2048, 256);
         let bits = raw_bits(5, rows * cols);
         let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
@@ -249,7 +218,7 @@ fn an_index_outside_the_table_over_units_is_domain() {
     ignore = "a timing: the simulator's clock says nothing"
 )]
 fn how_long_a_dispatch_takes() {
-    with_units(120, |s| {
+    with_tiles(120, |s| {
         for t in [256usize, 512, 1024] {
             let cols = 2048;
             let bits = raw_bits(t as u64, t * cols);
@@ -377,7 +346,7 @@ fn the_dense_table_is_today_s_layout() {
         counts.push(120);
     }
     for units in counts {
-        with_units(units, |s| {
+        with_tiles(units, |s| {
             let own = s.dense_build();
             let want = if s.is_simulated() {
                 DenseBuild::Mover
@@ -401,7 +370,7 @@ fn the_dense_table_is_today_s_layout() {
             --include-ignored --filter step368_dense_select::silicon_both_builds_are_today_s_table"]
 fn silicon_both_builds_are_today_s_table() {
     for how in [DenseBuild::Mover, DenseBuild::Packer] {
-        with_units(120, |s| {
+        with_tiles(120, |s| {
             for (rows, cols) in table_shapes() {
                 let misses = dense_table_misses(s, rows, cols, Some(how));
                 assert_eq!(misses, 0, "[{rows}, {cols}] by {how:?}");
@@ -426,7 +395,7 @@ fn a_shifted_column_mismatches() {
         &[DenseBuild::Mover]
     };
     for &how in builds {
-        with_units(4, |s| {
+        with_tiles(4, |s| {
             probe_dense_rows(DenseRowsProbe::ColumnShifted);
             let misses = dense_table_misses(s, 33, 1100, Some(how));
             probe_dense_rows(DenseRowsProbe::Off);
@@ -447,7 +416,7 @@ fn a_shifted_column_mismatches() {
 #[ignore = "UNVERIFIED on silicon: cargo xtask silicon --release --profile --device 0 \
             --include-ignored --filter step368_dense_select::silicon_probe_dense_rows_packer_isolated"]
 fn silicon_probe_dense_rows_packer_isolated() {
-    with_units(1, |s| {
+    with_tiles(1, |s| {
         let table = s
             .upload_bits(&raw_bits(3, 33 * 64), 33, 64, Elem::F32)
             .unwrap();
@@ -474,7 +443,7 @@ fn silicon_probe_dense_rows_packer_isolated() {
 fn inkling_s_dispatch_is_the_host_s_indexing() {
     let (t, h, k, experts) = (128usize, 2304usize, 8usize, 128usize);
     let slots = 32 * ((t * k).div_ceil(32) + experts);
-    with_units(16, |s| {
+    with_tiles(16, |s| {
         // `x`'s rows, each token's picks in turn.
         let bits = raw_bits(11, t * h);
         let table = s.upload_bits(&bits, t, h, Elem::F32).unwrap();
@@ -520,7 +489,7 @@ fn inkling_s_dispatch_is_the_host_s_indexing() {
     ignore = "a timing: the simulator's clock says nothing"
 )]
 fn how_long_a_gather_from_dense_rows_takes() {
-    with_units(120, |s| {
+    with_tiles(120, |s| {
         for t in [256usize, 1024] {
             let cols = 2048;
             let bits = raw_bits(t as u64 + 7, t * cols);
@@ -592,13 +561,13 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
     // Stale: what a stopped queue and a finished descriptor leave, past anything a session
     // would number.
     let planted = [3u32, 2, 10, 7, 5, 10, 0];
-    fork_scope(|| {
+    tt_ttsim::fork_scope(|| {
         let mut sim = tt_ttsim::Simulator::open().unwrap();
         let open = |dev, units| {
             let mut s = Session::open(
                 dev,
                 tt_firmware_images::ROLES,
-                TileChoice::Count(units),
+                tt_kernels::session::TileChoice::Count(units),
                 |_, _| Ok(None),
             )
             .unwrap();
@@ -606,7 +575,7 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
                 .unwrap();
             s
         };
-        let select = |s: &mut Session<Link<'_>>, idx: &[u32]| {
+        let select = |s: &mut tt_tests::backend::Sess<'_>, idx: &[u32]| {
             let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
             let di = s.upload_bits(idx, 1, n, Elem::I32).unwrap();
             let out = s.select_rows_dense(&table, &di);
@@ -686,7 +655,7 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
 #[ignore = "a probe: cargo xtask silicon --release --profile --device 0 --include-ignored \
             --filter step368_dense_select::silicon_probe_what_a_session_finds"]
 fn silicon_probe_what_a_session_finds() {
-    with_units(8, |s| {
+    with_tiles(8, |s| {
         let (rows, cols, n) = (40, 256, 64);
         let bits = raw_bits(5, rows * cols);
         let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();

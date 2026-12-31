@@ -12,44 +12,10 @@
 //!
 //! Negative control: BFP8 at one phase, below what its `SrcA` operand needs, must differ.
 use tt_isa::format::{SrcType, TileFormat};
-use tt_kernels::{
-    bfp::BfpFormat,
-    matmul::Fidelity,
-    session::{Session, TileChoice},
-};
-use tt_ttsim::fork_scope;
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-fn with_session(f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+use tt_kernels::{bfp::BfpFormat, matmul::Fidelity};
+use tt_tests::backend::{with_tiles, Sess};
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(2, f);
 }
 
 /// A deterministic spread of values: random signs and significands, magnitudes from 2^-6
@@ -85,7 +51,7 @@ fn spread_rows(b: &mut [f32], k: usize, n: usize) {
 }
 
 fn product(
-    s: &mut Session<Transport<'_>>,
+    s: &mut Sess<'_>,
     a: &tt_kernels::bfp::BfpTensor,
     b: &tt_kernels::bfp::BfpTensor,
     fidelity: Fidelity,

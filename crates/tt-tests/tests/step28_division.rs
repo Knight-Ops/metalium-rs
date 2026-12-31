@@ -13,11 +13,9 @@
 
 use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::tensor::Eltwise;
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
+use tt_tests::backend::with_gate_tile;
 
 fn operands(seed: u64, n: usize) -> Vec<f32> {
     let specials = [
@@ -54,43 +52,6 @@ fn values(t: Tensor<Flex, 2>) -> Vec<f32> {
     t.into_data().to_vec::<f32>().unwrap()
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 /// `got` within `ulps` of `want` (a zero of either sign for a flushed
 /// denormal), NaN by class, infinities and zeros exactly.
 fn close(got: f32, want: f32, ulps: u32, what: &str) {
@@ -114,7 +75,7 @@ fn close(got: f32, want: f32, ulps: u32, what: &str) {
 
 #[test]
 fn reciprocal_and_division_are_the_program_and_within_one_ulp_of_flex() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         for [r, c] in [[37, 70], [96, 128]] {
             let (av, bv) = (operands(r as u64, r * c), operands(c as u64 + 5, r * c));
             let a = s.upload(&av, r, c).unwrap();

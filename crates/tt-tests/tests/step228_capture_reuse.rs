@@ -30,11 +30,10 @@
 //! last op's capture is refused (`mover error 1`).
 
 use tt_kernels::kind;
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_tiles, Sess};
 
 /// A `[32, N]` tensor: a few tiles a unit.
 const N: usize = 1024;
@@ -70,49 +69,11 @@ fn op(kind: SfpuOp) -> Eltwise {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open(f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn open(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, f);
 }
 
-#[cfg(feature = "silicon")]
-fn open(f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-type S<'a> = Session<Transport<'a>>;
+type S<'a> = Sess<'a>;
 
 /// `x`'s chain, each intermediate freed once its last reader is queued: `exp`, `recip`, times
 /// `x`, `abs`, `log`, divided by `x`, times `x` again. Seven tensors a run, one kept.

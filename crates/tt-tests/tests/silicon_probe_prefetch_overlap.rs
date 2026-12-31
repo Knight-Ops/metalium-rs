@@ -30,8 +30,7 @@ use tt_isa::dm::TILE_SLOT;
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise};
-use tt_tests::backend::device_index;
-use tt_ttsim::fork_scope;
+use tt_tests::backend::with_session;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -94,12 +93,7 @@ fn landed(s: &mut Card, w: &DramTensor, u: usize, k: usize, at: u64, per_unit: u
 #[test]
 #[ignore = "benchmark"]
 fn weights_stream_into_idle_units_under_small_ops() {
-    let card = device_index();
-    fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         // Queued without a host wait per op, as a replay's ops are: otherwise each submission
         // syncs, and the stream ends before the chain starts.
         s.set_batching(true).unwrap();
@@ -116,7 +110,7 @@ fn weights_stream_into_idle_units_under_small_ops() {
             let bytes = (tiles as u64 * TILE_SLOT) as f64;
             for ops in [8usize, 32] {
                 let mut times = [Vec::new(), Vec::new(), Vec::new()];
-                let reference = chain(&mut s, &x, ops);
+                let reference = chain(s, &x, ops);
                 let want = s.download(&reference).unwrap();
                 s.free(reference).unwrap();
                 for i in 0..WARMUPS + SAMPLES {
@@ -129,7 +123,7 @@ fn weights_stream_into_idle_units_under_small_ops() {
                         if stream {
                             s.probe_prefetch(&w, idle.clone(), at, per_unit).unwrap();
                         }
-                        let y = small.then(|| chain(&mut s, &x, ops));
+                        let y = small.then(|| chain(s, &x, ops));
                         s.sync().unwrap();
                         let dt = t0.elapsed();
                         if i >= WARMUPS {
@@ -145,8 +139,8 @@ fn weights_stream_into_idle_units_under_small_ops() {
                             assert!(same, "the chain's result moved under the stream");
                         }
                         if stream && i == 0 {
-                            landed(&mut s, &w, idle.start, 0, at, per_unit);
-                            landed(&mut s, &w, idle.end - 1, idle.len() - 1, at, per_unit);
+                            landed(s, &w, idle.start, 0, at, per_unit);
+                            landed(s, &w, idle.end - 1, idle.len() - 1, at, per_unit);
                         }
                     }
                 }
@@ -168,7 +162,7 @@ fn weights_stream_into_idle_units_under_small_ops() {
                 // Whether the chain's calls return before its work is done.
                 s.sync().unwrap();
                 let t0 = Instant::now();
-                let y = chain(&mut s, &x, ops);
+                let y = chain(s, &x, ops);
                 let queued = t0.elapsed();
                 s.sync().unwrap();
                 let done = t0.elapsed();
@@ -198,6 +192,5 @@ fn weights_stream_into_idle_units_under_small_ops() {
             s.free(w).unwrap();
         }
         s.free(x).unwrap();
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }

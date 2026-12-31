@@ -8,44 +8,10 @@
 //! The oracle is the card's own conversion (`bfp::compress`, measured against an independent f64
 //! model in `step92_bfp_formats` and `step94_bfp_storage`). The negative control packs with a
 //! truncating rounding and must differ.
-use tt_kernels::{
-    bfp::BfpFormat,
-    session::{Session, TileChoice},
-    tensor::Layout,
-};
-use tt_ttsim::fork_scope;
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-fn with_session(f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+use tt_kernels::{bfp::BfpFormat, tensor::Layout};
+use tt_tests::backend::{with_tiles, Sess};
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(2, f);
 }
 
 /// Values over many binades, both signs, zeros, subnormals and exact ties, so rounding and the
@@ -77,7 +43,7 @@ const FORMATS: [BfpFormat; 3] = [BfpFormat::Bfp8, BfpFormat::Bfp4, BfpFormat::Bf
 
 /// Each tile's exponents and datums (the header is no one's: the card's conversion does not
 /// write it).
-fn slots(s: &mut Session<Transport<'_>>, t: &tt_kernels::bfp::BfpTensor) -> Vec<Vec<u8>> {
+fn slots(s: &mut Sess<'_>, t: &tt_kernels::bfp::BfpTensor) -> Vec<Vec<u8>> {
     s.download_bfp_raw(t)
         .unwrap()
         .into_iter()

@@ -30,8 +30,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_tests::backend::with_session;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const K: usize = 1024;
 const N: usize = 512;
@@ -60,37 +60,6 @@ fn op(kind: SfpuOp) -> Eltwise {
         kind,
         scalar: 0.0,
         scalar2: 0.0,
-    }
-}
-
-#[cfg(not(feature = "silicon"))]
-fn with_session<R>(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>) -> R) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session<R>(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>) -> R) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            tiles,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
     }
 }
 

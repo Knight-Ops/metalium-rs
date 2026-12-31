@@ -13,39 +13,11 @@
 //!
 //! The control: every source has bits of its own, so a piece from the wrong pair or tile is seen.
 
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_session, Sess};
 
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-type S<'a> = Session<Transport<'a>>;
-
-fn with_tiles(tiles: TileChoice, test: impl FnOnce(&mut S<'_>)) {
-    fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut session =
-            Session::open(device, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        #[cfg(feature = "silicon")]
-        let mut session = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            tiles,
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut session);
-    })
-    .unwrap();
-}
+type S<'a> = Sess<'a>;
 
 /// Bits no other `(seed, i)` has for 256 seeds in a row, infinities, NaNs and subnormals among them.
 fn words(seed: usize, n: usize) -> Vec<f32> {
@@ -77,7 +49,7 @@ fn copies(s: &S<'_>, id: tt_kernels::trace::TraceId) -> usize {
 
 #[test]
 fn each_destination_holds_its_own_source() {
-    with_tiles(TileChoice::Count(4), |s| {
+    with_session(TileChoice::Count(4), |s| {
         // More tiles than four units hold in one share each, in tensors a share ends inside of.
         let shapes = [
             [32, 32],
@@ -136,7 +108,7 @@ fn each_destination_holds_its_own_source() {
 /// Sources with a scalar in their padding (`x + 0.5` writes it there), of every kind of ragged edge.
 #[test]
 fn garbage_in_the_padding_is_not_copied() {
-    with_tiles(TileChoice::Count(4), |s| {
+    with_session(TileChoice::Count(4), |s| {
         let shapes = [[1, 10], [3, 1000], [40, 8], [33, 65], [640, 70], [64, 64]];
         let half = Eltwise {
             kind: tt_kernels::kind::ADD_SCALAR,
@@ -185,7 +157,7 @@ fn garbage_in_the_padding_is_not_copied() {
 /// 200 tensors of a tile on one unit: more pieces than a batch's entries hold.
 #[test]
 fn more_tensors_than_a_batch_holds() {
-    with_tiles(TileChoice::Count(1), |s| {
+    with_session(TileChoice::Count(1), |s| {
         let shapes = [[32, 32]; 200];
         let (from, to) = (made(s, 1, &shapes), made(s, 201, &shapes));
         s.copy_all_into(&from.iter().zip(&to).collect::<Vec<_>>())
@@ -201,7 +173,7 @@ fn more_tensors_than_a_batch_holds() {
 #[cfg(feature = "silicon")]
 #[test]
 fn what_keeping_a_state_costs() {
-    with_tiles(TileChoice::All, |s| {
+    with_session(TileChoice::All, |s| {
         let shapes: Vec<_> = [[3, 8192], [4096, 128]]
             .into_iter()
             .cycle()

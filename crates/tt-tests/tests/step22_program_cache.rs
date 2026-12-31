@@ -11,10 +11,9 @@
 //!   correctly when it is needed again.
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
-use tt_tests::backend::GATE_TILE;
+use tt_kernels::session::Session;
+use tt_tests::backend::{with_gate_tile, Sess};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 
@@ -37,53 +36,16 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_gate_tile(|s| {
         // These gates count programs and bytes for the plain path's block
         // shapes; a pipelined matmul (the default) stages each shape twice,
         // once per half (`step54_pipeline`), and a blocked product of several tile rows
         // (`step229`) is other programs again.
         s.set_pipeline(false);
         s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        // These gates count programs and bytes for the plain path's block
-        // shapes; a pipelined matmul (the default) stages each shape twice,
-        // once per half (`step54_pipeline`), and a blocked product of several tile rows
-        // (`step229`) is other programs again.
-        s.set_pipeline(false);
-        s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+        f(s);
+    });
 }
 
 /// `A @ B` in GDDR against the host-staged path, with the lists, cache

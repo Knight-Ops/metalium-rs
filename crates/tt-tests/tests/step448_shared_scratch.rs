@@ -18,12 +18,12 @@
 //! The control: an output kept in other traces' scratch is written over by their replays.
 
 use tt_kernels::kind;
-use tt_kernels::session::{probe_share_outputs, Session, TileChoice};
+use tt_kernels::session::probe_share_outputs;
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::{TraceError, TraceId};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_tiles, Sess};
 
 const UNITS: usize = 4;
 /// Each trace's input: its chain is too large for L1 residency, so its replays write their scratch, of three
@@ -62,49 +62,11 @@ fn op(kind: SfpuOp) -> Eltwise {
     }
 }
 
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open(f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn open(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, f);
 }
 
-#[cfg(feature = "silicon")]
-fn open(f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-type S<'a> = Session<Transport<'a>>;
+type S<'a> = Sess<'a>;
 
 /// [`chain`] over `x`, and over `w` for nothing but a plan.
 fn chains(s: &mut S<'_>, x: &DramTensor, w: &DramTensor) -> DramTensor {
@@ -614,14 +576,18 @@ fn what_a_last_exchange_sends_is_kept_out_of_shared_scratch() {
     use tt_isa::eth::Ethernet;
     use tt_kernels::mesh::Begin;
     use tt_kernels::{link::Link, mesh::Mesh};
-    type M<'a> = Mesh<Transport<'a>>;
+    type M<'a> = Mesh<tt_ttsim::LibTtsim<'a>>;
     let open_two = |f: &mut dyn FnMut(&mut M<'_>)| {
-        let run = fork_scope(|| {
+        let run = tt_ttsim::fork_scope(|| {
             let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
             let sessions = sim.transports().into_iter().map(|t| {
                 let dev = tt_device::Device::open(t).unwrap();
-                let (roles, tiles) = (tt_firmware_images::ROLES, TileChoice::Count(UNITS));
-                let mut s = Session::open(dev, roles, tiles, |_, _| Ok(None)).unwrap();
+                let (roles, tiles) = (
+                    tt_firmware_images::ROLES,
+                    tt_kernels::session::TileChoice::Count(UNITS),
+                );
+                let mut s =
+                    tt_kernels::session::Session::open(dev, roles, tiles, |_, _| Ok(None)).unwrap();
                 s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
                     .unwrap();
                 s

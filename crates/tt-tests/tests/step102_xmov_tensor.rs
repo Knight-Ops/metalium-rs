@@ -2,24 +2,10 @@
 //! instruction probes/models remain in step101 and local_movement unit tests.
 #![cfg(feature = "silicon")]
 use tt_kernels::{
-    session::{Session, TileChoice},
+    session::Session,
     tensor::{DramTensor, Elem, Pad},
 };
-use tt_ttsim::fork_scope;
-fn with_session(tiles: usize, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
+use tt_tests::backend::with_tiles;
 fn bits(n: usize, elem: Elem) -> Vec<u32> {
     let special = [
         0,
@@ -112,7 +98,7 @@ fn poison_padding(s: &mut Session<tt_kmd::Kmd>, t: &DramTensor) {
 #[test]
 fn exceptional_bits_ragged_padding_views_and_resident_traffic() {
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             for dims in [[1, 1], [1, 17], [17, 31], [32, 32], [33, 65], [97, 99]] {
                 for elem in [Elem::F32, Elem::I32, Elem::Bool] {
                     let values = bits(dims[0] * dims[1], elem);
@@ -167,7 +153,7 @@ fn exceptional_bits_ragged_padding_views_and_resident_traffic() {
 }
 #[test]
 fn raw_bf16_bits_zeros_and_row_views() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let special = [
             0, 0x8000, 1, 0x8001, 0x007f, 0x807f, 0x7f80, 0xff80, 0x7fc1, 0xffc5, 0x7f81, 0xff81,
             0x7f7f, 0xff7f,
@@ -206,7 +192,7 @@ fn raw_bf16_bits_zeros_and_row_views() {
 fn downstream_consumers_changed_input_traces_and_deferred_frees() {
     for tiles in [1, 2] {
         for ownership in [false, true] {
-            with_session(tiles, |s| {
+            with_tiles(tiles, |s| {
                 s.set_pipeline(ownership);
                 s.set_batching(ownership).unwrap();
                 let input = s.upload(&vec![2.0; 33 * 65], 33, 65).unwrap();
@@ -252,7 +238,7 @@ fn downstream_consumers_changed_input_traces_and_deferred_frees() {
 }
 #[test]
 fn invalid_shapes_and_failed_construction_leave_session_usable() {
-    with_session(1, |s| {
+    with_tiles(1, |s| {
         for dims in [[0, 1], [1, 0], [usize::MAX, 2], [usize::MAX, usize::MAX]] {
             assert!(s.zeros_xmov(dims, Elem::F32).is_err());
             assert!(s.zeros_bf16_xmov(dims).is_err());
@@ -300,7 +286,7 @@ fn benchmark_copy_zero_against_native() {
     let release = !cfg!(debug_assertions);
     assert!(release, "benchmarks require --release");
     println!("\nMEASURE XMOV end-to-end versus native copy and metadata zero");
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         for dims in [[32, 32], [256, 256], [97, 99]] {
             let input = bits(dims[0] * dims[1], Elem::F32);
             let source = s.upload_bits(&input, dims[0], dims[1], Elem::F32).unwrap();
@@ -343,7 +329,7 @@ fn benchmark_copy_zero_against_native() {
 #[test]
 fn bf16_changed_input_traces_and_packed_matmul() {
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             let a = s.upload_bf16(&vec![0x4000; 33 * 17], 33, 17).unwrap();
             let b = s.upload_bf16(&vec![0x3f80; 17 * 32], 17, 32).unwrap();
             let copy = s.copy_bf16_xmov(&a).unwrap();

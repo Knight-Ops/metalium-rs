@@ -16,37 +16,7 @@
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::choose_ids::{reference, SEGMENT};
 use tt_kernels::tensor::{DramTensor, Elem};
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let index = tt_tests::backend::device_index();
-        let mut s = Session::open_card(index, tt_firmware_images::ROLES, tiles).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
+use tt_tests::backend::with_session;
 
 const FILL: u32 = 9;
 
@@ -102,7 +72,7 @@ fn want(rows: &[(&'static str, Vec<f32>, usize)], limits: &[usize], k: usize) ->
 }
 
 fn check(tiles: TileChoice, n: usize, k: usize) {
-    open(tiles, |s| {
+    with_session(tiles, |s| {
         let rows = cases(n, k);
         let flat: Vec<f32> = rows.iter().flat_map(|r| r.1.clone()).collect();
         let own: Vec<usize> = rows.iter().map(|r| r.2).collect();
@@ -233,7 +203,7 @@ fn traced_us<T: tt_device::Transport>(
     ignore = "a timing: the simulator's clock says nothing"
 )]
 fn how_long_a_choice_takes() {
-    open(TileChoice::Count(110), |s| {
+    with_session(TileChoice::Count(110), |s| {
         for n in [2304, 6144, 8192, 32_768, 65_536, 262_144] {
             let row = scores(3, n);
             let x = s.upload(&row, 1, n).unwrap();
@@ -261,7 +231,7 @@ fn how_long_a_choice_takes() {
     ignore = "a timing: the simulator's clock says nothing"
 )]
 fn how_long_a_chunk_s_choice_takes() {
-    open(TileChoice::Count(110), |s| {
+    with_session(TileChoice::Count(110), |s| {
         for n in [9216 / 4, 32_768 / 4, 131_072 / 4] {
             let rows = 1024;
             let x: Vec<f32> = (0..rows as u64).flat_map(|r| scores(r, n)).collect();

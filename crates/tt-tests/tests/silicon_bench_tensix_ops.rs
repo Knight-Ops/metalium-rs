@@ -7,6 +7,7 @@ use burn::tensor::{
 };
 use burn_tt::TtBackend;
 use std::time::Instant;
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::{
     bench::{report, Stats},
     burn_device::{with_device, Config},
@@ -167,20 +168,8 @@ fn bf16_and_mesh_operation_baselines() {
 // P2: K-blocked matmul, forced block lengths against the planner's own choice.
 // ---------------------------------------------------------------------------
 
-fn k_block_session(f: impl FnOnce(&mut tt_kernels::session::Session<tt_kmd::Kmd>)) {
-    if let Err(e) = tt_ttsim::fork_scope(|| {
-        let mut s = tt_kernels::session::Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            tt_kernels::session::TileChoice::Count(2),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn k_block_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(2, f);
 }
 
 fn same_bits(a: &[f32], b: &[f32], what: &str) {

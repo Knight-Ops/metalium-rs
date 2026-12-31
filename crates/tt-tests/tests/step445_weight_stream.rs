@@ -21,37 +21,9 @@ use tt_kernels::matmul::weight_stream::{self, Feed, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
+use tt_tests::backend::with_session;
 use tt_tests::harness::BUDGET;
 use tt_tests::kept::runs_again;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let index = tt_tests::backend::device_index();
-        let mut s = Session::open_card(index, tt_firmware_images::ROLES, tiles)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
 
 /// Values whose sums round, so a product's terms and order show in its bits, with the special
 /// values sprinkled in.
@@ -257,7 +229,7 @@ fn operands<T: tt_device::Transport>(
 /// `case` over a BF16 `A` and a stored block-float `B`, as a model holds them.
 #[test]
 fn packed_operands_give_the_blocked_products_bits() {
-    open(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
+    with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
         s.set_column_weights(true).unwrap();
         for case @ ([m, k, n], ..) in CASES {
             // ttsim refuses a BFP2 operand (`docs/learnings/ttsim-divergence.md`, row 121).
@@ -278,7 +250,7 @@ fn packed_operands_give_the_blocked_products_bits() {
 
 #[test]
 fn the_partials_kept_in_dst_give_the_blocked_products_bits() {
-    open(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
+    with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
         for case @ ([m, k, n], ..) in CASES {
             for special in [false, true] {
                 let (a, b) = (
@@ -299,7 +271,7 @@ fn the_partials_kept_in_dst_give_the_blocked_products_bits() {
 
 #[test]
 fn a_misrouted_chunk_changes_the_product() {
-    open(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
+    with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
         let ([m, k, n], shape, feed) = CASES[4];
         assert_eq!(feed, Feed::Stream);
         let a = values(m * k * 1024, 3, false);
@@ -362,7 +334,7 @@ fn a_captured_product_of_a_narrower_weight_streams_and_replays_bit_for_bit() {
 
 #[cfg(feature = "silicon")]
 fn captured(cases: &[([usize; 3], Elem, TileFormat)]) {
-    open(TileChoice::All, |s| {
+    with_session(TileChoice::All, |s| {
         // Every replay of the trace reads and writes the same slots again.
         const REPLAYS: usize = 20;
         for &([m, k, n], out, stored) in cases {
@@ -434,7 +406,7 @@ fn captured(cases: &[([usize; 3], Elem, TileFormat)]) {
 #[test]
 fn a_bfp8_result_is_the_f32_products_values_packed() {
     use tt_tests::bfp8::round_trip;
-    open(TileChoice::All, |s| {
+    with_session(TileChoice::All, |s| {
         const REPLAYS: usize = 20;
         // `(tiles, rows, weight, streamed)`: whole tile rows, one of them ragged, and a step's few.
         for ([k, n], rows, weight, streamed) in [
@@ -518,7 +490,7 @@ fn a_bfp8_result_is_the_f32_products_values_packed() {
 #[test]
 fn streams_among_ops_without_barriers_between_them_replay_bit_for_bit() {
     use tt_kernels::{kind, tensor::Eltwise};
-    open(TileChoice::All, |s| {
+    with_session(TileChoice::All, |s| {
         const REPLAYS: usize = 20;
         let [m, k, n] = [30, 64, 208];
         let bfp8 = BfpFormat::of(TileFormat::BFP8).unwrap();
@@ -638,7 +610,7 @@ fn a_stream_with_work_left_out_still_ends() {
         .into_iter()
         .chain(right.map(|p| (Feed::Stream, p, true)));
     let arms: Vec<_> = arms.collect();
-    open(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
+    with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
         s.set_column_weights(true).unwrap();
         for (tiles, shape, _) in CASES.into_iter().filter(|c| c.2 == Feed::Stream) {
             let (a, b) = operands(s, tiles, TileFormat::BFP8);

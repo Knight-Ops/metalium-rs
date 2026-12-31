@@ -127,50 +127,11 @@ mod products {
     //! ttsim, over NaNs, infinities, signed zeros, subnormals and overflow, at the router's shape
     //! and a ragged one.
 
-    use tt_kernels::session::{Session, TileChoice};
     use tt_kernels::tensor::Eltwise;
-    use tt_ttsim::fork_scope;
+    use tt_tests::backend::{with_tiles, Sess};
 
-    #[cfg(not(feature = "silicon"))]
-    pub(super) type Card<'a> = tt_ttsim::LibTtsim<'a>;
-    #[cfg(feature = "silicon")]
-    pub(super) type Card<'a> = tt_kmd::Kmd;
-
-    #[cfg(not(feature = "silicon"))]
-    pub(super) fn with_session(f: impl FnOnce(&mut Session<Card<'_>>)) {
-        if let Err(e) = fork_scope(|| {
-            let mut sim = tt_ttsim::Simulator::open().unwrap();
-            let dev = tt_device::Device::open(sim.transport()).unwrap();
-            let mut s = Session::open(
-                dev,
-                tt_firmware_images::ROLES,
-                TileChoice::Count(8),
-                |_, _| Ok(None),
-            )
-            .unwrap();
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
-            f(&mut s);
-        }) {
-            panic!("{e}");
-        }
-    }
-
-    #[cfg(feature = "silicon")]
-    pub(super) fn with_session(f: impl FnOnce(&mut Session<Card<'_>>)) {
-        if let Err(e) = fork_scope(|| {
-            let mut s = Session::open_card(
-                tt_tests::backend::device_index(),
-                tt_firmware_images::ROLES,
-                TileChoice::Count(8),
-            )
-            .unwrap();
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
-            f(&mut s);
-        }) {
-            panic!("{e}");
-        }
+    pub(super) fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+        with_tiles(8, f);
     }
 
     pub(super) fn lcg(s: &mut u64) -> u64 {
@@ -214,7 +175,7 @@ mod products {
     /// `W [rows, cols]` and `x [rows, 1]` of the patterns, the composition's bits and the one
     /// op's.
     fn both(
-        s: &mut Session<Card<'_>>,
+        s: &mut Sess<'_>,
         rows: usize,
         cols: usize,
         wp: usize,
@@ -292,7 +253,7 @@ mod products {
     /// the composition's sums (`x`'s column alone, `MUL` then `sum_rows`), and the many-column op's
     /// result whole (`[32 n, cols]`, or `[1, cols]` for one column).
     fn columns(
-        s: &mut Session<Card<'_>>,
+        s: &mut Sess<'_>,
         rows: usize,
         cols: usize,
         n: usize,
@@ -422,7 +383,7 @@ mod products {
                 scalar: 0.0,
                 scalar2: 0.0,
             };
-            let median = |s: &mut Session<Card<'_>>, joined: bool| {
+            let median = |s: &mut Sess<'_>, joined: bool| {
                 let mut t: Vec<f64> = (0..30)
                     .map(|_| {
                         let start = std::time::Instant::now();
@@ -688,8 +649,8 @@ mod tail {
     //! bias) and a softmax router's (`select` is `source`), over ties, NaNs, infinities and signed
     //! zeros; the pick's reordering (C2u's scale first) caught.
 
-    use super::products::{bits, lcg, with_session, Card};
-    use tt_kernels::session::Session;
+    use super::products::{bits, lcg, with_session};
+    use tt_tests::backend::Sess;
 
     /// `[rows, cols]` scores of `pattern`: fractions (0), ties in steps of 1/8 (1), a NaN and
     /// both infinities among fractions (2), signed zeros and subnormals among fractions (3).
@@ -716,7 +677,7 @@ mod tail {
     /// The composition's and the one op's `(ids, weights)` bits.
     #[allow(clippy::too_many_arguments)]
     fn both(
-        s: &mut Session<Card<'_>>,
+        s: &mut Sess<'_>,
         rows: usize,
         cols: usize,
         k: usize,

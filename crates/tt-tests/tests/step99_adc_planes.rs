@@ -1,43 +1,7 @@
 //! Z/W counters and resident planes: independent state/address and raw-bit oracles.
 use tt_isa::isa::Bits;
-use tt_kernels::{
-    matmul::Fidelity,
-    session::{Session, TileChoice},
-};
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-fn with_session(tiles: usize, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(tiles),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_kernels::matmul::Fidelity;
+use tt_tests::backend::with_tiles;
 
 fn values(rows: usize, cols: usize) -> Vec<f32> {
     let specials = [
@@ -69,7 +33,7 @@ fn oracle(a: &[f32], shape: [usize; 4], origin: [usize; 2], dims: [usize; 2]) ->
 #[test]
 fn planes_preserve_raw_bits_and_ragged_boundaries() {
     for tiles in [1, 2] {
-        with_session(tiles, |s| {
+        with_tiles(tiles, |s| {
             for y in [1, 17, 33] {
                 for x in [1, 17, 33] {
                     let shape = [3, 9, y, x];
@@ -133,7 +97,7 @@ fn planes_preserve_raw_bits_and_ragged_boundaries() {
 }
 #[test]
 fn changed_input_trace_padding_and_deferred_free() {
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let source = s.upload(&vec![2.0; 6 * 17 * 33], 6 * 17, 33).unwrap();
         let a = s.upload(&vec![1.0; 33 * 17], 33, 17).unwrap();
         for _ in 0..2 {
@@ -707,7 +671,7 @@ fn zw_mutations_are_local_to_the_issuing_thread() {
 
 #[test]
 fn invalid_geometry_and_dtype_are_rejected() {
-    with_session(1, |s| {
+    with_tiles(1, |s| {
         let source = s.upload(&vec![1.0; 6 * 17 * 33], 6 * 17, 33).unwrap();
         for (shape, origin, dims) in [
             ([2, 3, 17, 33], [0, 0], [0, 1]),
@@ -941,7 +905,7 @@ fn benchmark_adc_planes_vs_native_repack() {
     let release = !cfg!(debug_assertions);
     assert!(release, "benchmarks require --release");
     println!("\nMEASURE ADC planes versus native repack");
-    with_session(2, |s| {
+    with_tiles(2, |s| {
         let input: Vec<_> = (0..6 * 33 * 33).map(|i| (i % 37) as f32).collect();
         let a = s.upload(&input, 6 * 33, 33).unwrap();
         for dims in [[1, 1], [1, 2], [2, 2]] {

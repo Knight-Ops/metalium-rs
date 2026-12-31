@@ -22,38 +22,8 @@ use tt_kernels::chosen_attention::{Operands, Shape};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
+use tt_tests::backend::with_session;
 use tt_tests::kept::runs_again;
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let index = tt_tests::backend::device_index();
-        let mut s = Session::open_card(index, tt_firmware_images::ROLES, tiles).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
 
 /// A deterministic stream: splitmix64.
 struct Rng(u64);
@@ -208,7 +178,7 @@ fn outside(got: &[f32], (want, bound): &(Vec<f64>, Vec<f64>)) -> (usize, f64) {
 }
 
 fn check(tiles: TileChoice, kv: Elem, cases: &[Case]) {
-    open(tiles, |s| {
+    with_session(tiles, |s| {
         for c in cases {
             let (d, x) = (c.data(), c.x);
             let heads = x.kv * x.per;
@@ -342,7 +312,7 @@ fn every_row_attends_its_own_blocks_from_bf16_caches() {
 #[test]
 #[cfg_attr(not(feature = "silicon"), ignore = "a card's time")]
 fn how_long_a_chunk_takes() {
-    open(TileChoice::All, |s| {
+    with_session(TileChoice::All, |s| {
         let x = shape(2, 8, 4);
         let (t, n) = (1024usize, 520usize);
         for blocks in [2304usize, 32768] {

@@ -18,9 +18,9 @@ use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
+use tt_tests::backend::with_session;
 use tt_tests::bench::trace_slope_us;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 /// Values in about [-1, 1] with every mantissa bit live.
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -55,15 +55,7 @@ fn weight_stream_products() {
         Ok(other) => panic!("TT_WS_B: bfp8, bfp4 or bfp2, not {other}"),
     };
     let base = std::env::var("TT_WS_BASE").as_deref() != Ok("0");
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         // The copies timed do not depend on each other: pruned, a copy's start would run under the
         // last one's end, which in a model it follows.
@@ -81,8 +73,16 @@ fn weight_stream_products() {
             let auto = parts[1] == "auto";
             let cut = if auto { vec![0; 5] } else { numbers(parts[1]) };
             let [m, k, n] = dims[..] else { panic!("m,k,n") };
-            let [rows, kq, kparts, groups, ring] = cut[..] else { panic!("rows,kq,parts,groups,ring") };
-            let shape = Shape { rows, kq, parts: kparts, groups, ring };
+            let [rows, kq, kparts, groups, ring] = cut[..] else {
+                panic!("rows,kq,parts,groups,ring")
+            };
+            let shape = Shape {
+                rows,
+                kq,
+                parts: kparts,
+                groups,
+                ring,
+            };
             let tflops = |us: f64| 2.0 * (m * k * n) as f64 / us / 1e6;
             if held.as_ref().is_none_or(|h| h.0 != [m, k, n]) {
                 if let Some((_, a, b, _)) = held.take() {
@@ -98,18 +98,27 @@ fn weight_stream_products() {
                 let b = s.store_bfp(&w, BfpFormat::of(stored).unwrap()).unwrap();
                 s.free(w).unwrap();
                 let product = |s: &mut Session<tt_kmd::Kmd>| {
-                    s.matmul_dram_as(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi2), BUDGET, Elem::F32)
-                        .unwrap()
+                    s.matmul_dram_as(
+                        &a,
+                        &b,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
+                        BUDGET,
+                        Elem::F32,
+                    )
+                    .unwrap()
                 };
-                let c = product(&mut s);
+                let c = product(s);
                 let want = s.download(&c).unwrap();
                 s.free(c).unwrap();
                 if base {
-                    let us = trace_slope_us(&mut s, 3, 2, 7, |s| {
+                    let us = trace_slope_us(s, 3, 2, 7, |s| {
                         let c = product(s);
                         s.free(c).unwrap();
                     });
-                    println!("MEASURE [{m},{k}]@[{k},{n}] the session's: {us:.1} us, {:.1} TFLOPS", tflops(us));
+                    println!(
+                        "MEASURE [{m},{k}]@[{k},{n}] the session's: {us:.1} us, {:.1} TFLOPS",
+                        tflops(us)
+                    );
                 }
                 held = Some(([m, k, n], a, b, want));
             }
@@ -123,7 +132,7 @@ fn weight_stream_products() {
                 s.set_weight_stream(true);
                 let built = weight_stream::built();
                 s.begin_trace().unwrap();
-                let c = run(&mut s);
+                let c = run(s);
                 let id = s.end_trace().unwrap();
                 let streams = weight_stream::built() > built;
                 for _ in 0..3 {
@@ -138,14 +147,20 @@ fn weight_stream_products() {
                     .zip(want)
                     .filter(|(x, y)| x.to_bits() != y.to_bits())
                     .count();
-                assert!(wrong == 0, "[{m},{k}]@[{k},{n}]: a replay differs in {wrong}");
-                let us = trace_slope_us(&mut s, 3, 2, 7, |s| {
+                assert!(
+                    wrong == 0,
+                    "[{m},{k}]@[{k},{n}]: a replay differs in {wrong}"
+                );
+                let us = trace_slope_us(s, 3, 2, 7, |s| {
                     let c = run(s);
                     s.free(c).unwrap();
                 });
                 s.set_weight_stream(false);
                 let what = if streams { "a stream" } else { "blocked" };
-                println!("MEASURE [{m},{k}]@[{k},{n}] chosen, {what}: {us:.1} us, {:.1} TFLOPS", tflops(us));
+                println!(
+                    "MEASURE [{m},{k}]@[{k},{n}] chosen, {what}: {us:.1} us, {:.1} TFLOPS",
+                    tflops(us)
+                );
                 continue;
             }
             for name in parts[2].split('/') {
@@ -161,7 +176,7 @@ fn weight_stream_products() {
                     };
                     s.matmul_weight_stream(product, BUDGET)
                 };
-                let c = match run(&mut s) {
+                let c = match run(s) {
                     Ok(c) => c,
                     Err(e) => {
                         println!("MEASURE [{m},{k}]@[{k},{n}] {shape:?} {name}: refused: {e}");
@@ -170,11 +185,19 @@ fn weight_stream_products() {
                 };
                 let got = s.download(&c).unwrap();
                 s.free(c).unwrap();
-                let wrong = got.iter().zip(want).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-                assert!(wrong == 0, "{shape:?} {name}: {wrong} of {} differ", want.len());
+                let wrong = got
+                    .iter()
+                    .zip(want)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+                assert!(
+                    wrong == 0,
+                    "{shape:?} {name}: {wrong} of {} differ",
+                    want.len()
+                );
                 // What is timed is a replay: its result is checked too, the third of three.
                 s.begin_trace().unwrap();
-                let c = run(&mut s).unwrap();
+                let c = run(s).unwrap();
                 let id = s.end_trace().unwrap();
                 for _ in 0..3 {
                     s.replay(id).unwrap();
@@ -183,9 +206,16 @@ fn weight_stream_products() {
                 let got = s.download(&c).unwrap();
                 s.release_trace(id).unwrap();
                 s.free(c).unwrap();
-                let replayed = got.iter().zip(want).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-                assert!(replayed == 0, "{shape:?} {name}: a replay differs in {replayed}");
-                let us = trace_slope_us(&mut s, 3, 2, 7, |s| {
+                let replayed = got
+                    .iter()
+                    .zip(want)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+                assert!(
+                    replayed == 0,
+                    "{shape:?} {name}: a replay differs in {replayed}"
+                );
+                let us = trace_slope_us(s, 3, 2, 7, |s| {
                     let c = run(s).unwrap();
                     s.free(c).unwrap();
                 });
@@ -195,8 +225,7 @@ fn weight_stream_products() {
                 );
             }
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }
 
 /// An arm of [`what_bounds_a_stream`]: `+` between what it does.
@@ -247,15 +276,7 @@ fn what_bounds_a_stream() {
         .map(|(shape, arms)| format!("{shape}:{arms}"))
         .join(";")
     });
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         s.set_barrier_prune(false);
         s.set_weight_stream(false);
@@ -323,7 +344,7 @@ fn what_bounds_a_stream() {
             for (name, way) in there.chain(arms.iter().rev().map(|a| (*a, "back"))) {
                 let (feed, probe) = arm(name);
                 weight_stream::probe(probe);
-                let c = match run(&mut s, feed) {
+                let c = match run(s, feed) {
                     Ok(c) => c,
                     Err(e) => {
                         println!("MEASURE [{m},{k}]@[{k},{n}] {shape:?} {name}: refused: {e}");
@@ -339,7 +360,7 @@ fn what_bounds_a_stream() {
                     .count();
                 let right = !probe.no_read && !probe.no_data;
                 assert_eq!(wrong == 0, right, "{shape:?} {name}: {wrong} values differ");
-                let us = trace_slope_us(&mut s, 3, 2, 7, |s| {
+                let us = trace_slope_us(s, 3, 2, 7, |s| {
                     let c = run(s, feed).unwrap();
                     s.free(c).unwrap();
                 });
@@ -351,6 +372,5 @@ fn what_bounds_a_stream() {
             }
             weight_stream::probe(Probe::default());
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }

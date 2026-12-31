@@ -20,54 +20,18 @@
 //! number as a factor.
 
 use tt_kernels::kind;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::sfpu::ops::{self, kind_sfpu};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, BlockOperand, DramTensor, Elem, Eltwise, Number, TensorError};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_tiles, Sess};
 
 /// More units than a number has tiles, so that some read the same one.
 const UNITS: usize = 10;
 
-#[cfg(not(feature = "silicon"))]
-type Card<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Card<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(test: impl FnOnce(&mut Session<Card<'_>>)) {
-    fork_scope(|| {
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        let mut s = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(test: impl FnOnce(&mut Session<Card<'_>>)) {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(UNITS),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        test(&mut s);
-    })
-    .unwrap();
+fn with_session(test: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(UNITS, test);
 }
 
 /// The ops that take a number either way.
@@ -230,7 +194,7 @@ struct Numbers {
 }
 
 impl Update {
-    fn built_in(&self, s: &mut Session<Card<'_>>, n: Numbers) -> DramTensor {
+    fn built_in(&self, s: &mut Sess<'_>, n: Numbers) -> DramTensor {
         let by = |s: &mut Session<_>, kind, n, a: &DramTensor| {
             s.eltwise(built_in(kind, n), a, None).unwrap()
         };
@@ -240,7 +204,7 @@ impl Update {
         by(s, kind::ADD_SCALAR, n.d, &y.unwrap())
     }
 
-    fn read(&self, s: &mut Session<Card<'_>>, [c, r, d]: &[Number; 3]) -> DramTensor {
+    fn read(&self, s: &mut Sess<'_>, [c, r, d]: &[Number; 3]) -> DramTensor {
         let by = |s: &mut Session<_>, kind, n: &Number, a: &DramTensor| {
             s.eltwise_with_number(kind, BlockOperand::whole(a), n, None)
                 .unwrap()

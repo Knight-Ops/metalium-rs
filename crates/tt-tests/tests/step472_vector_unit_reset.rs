@@ -183,20 +183,11 @@ fn the_flag_stack_is_emptied_from_every_depth() {
 
 #[cfg(feature = "silicon")]
 fn with_session(f: impl FnOnce(&mut tt_kernels::session::Session<tt_kmd::Kmd>)) {
-    use tt_kernels::session::{Session, TileChoice};
+    use tt_kernels::session::TileChoice;
     harness::assert_on_silicon();
-    tt_ttsim::fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(2, 3),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    tt_tests::backend::with_session(TileChoice::Exactly(2, 3), |s| {
+        f(s);
+    });
 }
 
 /// Run `program` as the session's math role.
@@ -325,11 +316,10 @@ fn a_session_does_not_inherit_the_random_state_of_the_last() {
 #[cfg(feature = "silicon")]
 #[test]
 fn a_session_does_not_inherit_the_vector_unit_of_the_last() {
-    use tt_kernels::session::Session;
     let (rows, cols) = (32, 64);
     let x: Vec<f32> = (0..rows * cols).map(|i| i as f32 - 700.0).collect();
     let want: Vec<f32> = x.iter().map(|x| x + x).collect();
-    let sum = |s: &mut Session<tt_kmd::Kmd>| {
+    let sum = |s: &mut tt_kernels::session::Session<tt_kmd::Kmd>| {
         let a = s.upload(&x, rows, cols).unwrap();
         let add = tt_kernels::tensor::Eltwise {
             kind: tt_kernels::kind::ADD,

@@ -15,11 +15,9 @@
 //! - **An honest claim:** the output's padding rows are whatever `Dst` held, claimed
 //!   `Pad::Undefined`.
 
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::norm;
 use tt_kernels::tensor::Pad;
-use tt_tests::backend::GATE_TILE;
-use tt_ttsim::fork_scope;
+use tt_tests::backend::with_gate_tile;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -34,41 +32,9 @@ fn floats(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let tiles = TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1);
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
 #[test]
 fn row_limited_statistic_is_the_models_bit_for_bit_over_primed_l1() {
-    with_session(|s| {
+    with_gate_tile(|s| {
         let eps = 1e-5f32;
         for cols in [2048, 576, 70] {
             let nan = s.upload(&vec![f32::NAN; 32 * cols], 32, cols).unwrap();
@@ -115,7 +81,7 @@ fn a_decode_row_s_statistic_reads_it_packed() {
         0x7fc1_2345,
         0xffa0_0001,
     ];
-    with_session(|s| {
+    with_gate_tile(|s| {
         let eps = 1e-5f32;
         for cols in [1024usize, 1056, 2048, 4096, 8192] {
             let plain = floats(cols as u64, cols);

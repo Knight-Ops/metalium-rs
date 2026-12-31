@@ -46,42 +46,17 @@
 
 use tt_device::Transport;
 use tt_kernels::index::DenseRows;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::interp::Vector;
 use tt_kernels::sfpu::{kernel, ops};
 use tt_kernels::tensor::{probe_combine_dense, CombineProbe, DramTensor, Elem, Eltwise, Pad};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_tiles, Sess};
 
-#[cfg(not(feature = "silicon"))]
-type Link<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Link<'a> = tt_kmd::Kmd;
-
-fn with_units(units: usize, f: impl FnOnce(&mut Session<Link<'_>>)) {
-    fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut s = Session::open(
-            tt_device::Device::open(sim.transport()).unwrap(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(units),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_units(units: usize, f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(units, |s| {
         s.set_batching(true).unwrap();
-        f(&mut s);
-    })
-    .unwrap();
+        f(s);
+    });
 }
 
 const ADD: Eltwise = Eltwise {

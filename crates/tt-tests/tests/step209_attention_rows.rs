@@ -34,6 +34,7 @@
 use burn::tensor::{module::attention, Bool, Tensor, TensorData};
 use burn_tensor::ops::AttentionModuleOptions;
 use burn_tt::{TileChoice, TtBackend};
+use tt_tests::backend::with_session;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 /// Full-mantissa values in about `[-2, 2]`, with a few signed zeros and subnormals, and with
@@ -406,17 +407,9 @@ fn positions_in_another_order_give_other_bits() {
 fn a_captured_job_records_the_l1_its_slots_reach() {
     use tt_kernels::attention::Item;
     use tt_kernels::matmul::{Fidelity, SrcRoute};
-    use tt_kernels::session::{Session, TileChoice as Tiles};
+    use tt_kernels::session::TileChoice as Tiles;
     use tt_kernels::tensor::Elem;
-    tt_ttsim::fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, Tiles::Count(2), |_, _| {
-            Ok(None)
-        })
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(Tiles::Count(2), |s| {
         let (heads, d) = (2usize, 64usize);
         for l in [64usize, 512] {
             let q = s.upload(&values(1, heads * d, false), heads, d).unwrap();
@@ -471,8 +464,7 @@ fn a_captured_job_records_the_l1_its_slots_reach() {
                 s.free(t).unwrap();
             }
         }
-    })
-    .unwrap();
+    });
 }
 
 /// A batch's operands as `Llama`'s batched step lays them: `q` the `[batch, heads dim]` rows RoPE
@@ -674,15 +666,7 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
     use tt_kernels::matmul::{Fidelity, SrcRoute};
     use tt_kernels::session::{Session, TileChoice as Tiles};
     use tt_kernels::tensor::Elem;
-    tt_ttsim::fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, Tiles::Count(4), |_, _| {
-            Ok(None)
-        })
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(Tiles::Count(4), |s| {
         let (batch, heads, d, l) = (3usize, 2usize, 64usize, 64usize);
         let qv = values(61, batch * heads * d, false);
         let q = s.upload(&qv, batch, heads * d).unwrap();
@@ -738,7 +722,7 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
             o_step: [1, 0],
             out: [batch, heads * d],
         };
-        let out = tt_tests::kept::runs_again(&mut s, "attention over rows", |s| {
+        let out = tt_tests::kept::runs_again(s, "attention over rows", |s| {
             op(s, &q, &placed, place).unwrap()
         });
         let got: Vec<u32> = s
@@ -756,7 +740,7 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
             let items: Vec<Item> = (0..heads)
                 .map(|h| Item::stacked(h, 1, d, [0, h * d], [b * l, h * d], [b * l, h * d]))
                 .collect();
-            let out = op(&mut s, &qb, &items, Placement::stacked(heads, 1, d)).unwrap();
+            let out = op(s, &qb, &items, Placement::stacked(heads, 1, d)).unwrap();
             own.extend(s.download(&out).unwrap().iter().map(|x| x.to_bits()));
             s.free(out).unwrap();
             s.free(qb).unwrap();
@@ -769,7 +753,7 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
         let mut swapped = placed.clone();
         swapped[0].o = [1, 0];
         swapped[heads].o = [0, 0];
-        let out = op(&mut s, &q, &swapped, place).unwrap();
+        let out = op(s, &q, &swapped, place).unwrap();
         let wrong: Vec<u32> = s
             .download(&out)
             .unwrap()
@@ -784,12 +768,11 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
         let mut overlapping = placed.clone();
         overlapping[1].o = [0, 32];
         assert!(
-            op(&mut s, &q, &overlapping, place).is_err(),
+            op(s, &q, &overlapping, place).is_err(),
             "overlapping rows taken"
         );
         for t in [q, k, v, mask] {
             s.free(t).unwrap();
         }
-    })
-    .unwrap();
+    });
 }

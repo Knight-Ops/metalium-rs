@@ -14,9 +14,8 @@
 //! Prints `MCAST <target> <kind> <piece>: <us> us a strip, <GB/s> a receiver`.
 #![cfg(feature = "silicon")]
 
-use tt_kernels::session::{ProbeWrites, Session, TileChoice};
-use tt_tests::backend::device_index;
-use tt_ttsim::fork_scope;
+use tt_kernels::session::{ProbeWrites, TileChoice};
+use tt_tests::backend::with_session;
 
 const STRIP: u32 = 128 << 10;
 const REPEATS: u32 = 64;
@@ -33,15 +32,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_multicast_rate"]
 fn multicast_rate_by_sender_end() {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Rect { cols: 12, rows: 10 },
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::Rect { cols: 12, rows: 10 }, |s| {
         let tiles = s.tiles();
         let t0 = tiles[0];
         let row: Vec<usize> = (0..tiles.len())
@@ -60,10 +51,14 @@ fn multicast_rate_by_sender_end() {
         };
         let x = |u: usize| tiles[u].x();
         let y = |u: usize| tiles[u].y();
-        for (what, units, key) in [("row", &row, &x as &dyn Fn(usize) -> u8), ("column", &column, &y)] {
+        for (what, units, key) in [
+            ("row", &row, &x as &dyn Fn(usize) -> u8),
+            ("column", &column, &y),
+        ] {
             for high in [false, true] {
                 let sender = end(units, key, high);
-                let receivers: Vec<usize> = units.iter().copied().filter(|&u| u != sender).collect();
+                let receivers: Vec<usize> =
+                    units.iter().copied().filter(|&u| u != sender).collect();
                 let mut us = Vec::new();
                 for _ in 0..SAMPLES {
                     let mut time = |repeats| {
@@ -93,22 +88,13 @@ fn multicast_rate_by_sender_end() {
                 );
             }
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }
 
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_multicast_rate"]
 fn multicast_rate() {
-    fork_scope(|| {
-        let mut s = Session::open_card(
-            device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Rect { cols: 12, rows: 10 },
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::Rect { cols: 12, rows: 10 }, |s| {
         let tiles = s.tiles();
         let t0 = tiles[0];
         let row: Vec<usize> = (1..tiles.len())
@@ -167,6 +153,5 @@ fn multicast_rate() {
                 }
             }
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }

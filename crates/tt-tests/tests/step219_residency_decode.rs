@@ -42,10 +42,10 @@
 //! the native RoPE, attention as one op, a packed `A`), attention's operands are resident -- RoPE's
 //! query, attention's context twin, the step's mask, RoPE's tables -- and its unread rows dropped.
 
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{with_tiles, Sess};
 
 const K: usize = 2048;
 const EPS: f32 = 1e-5;
@@ -66,41 +66,8 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(8, f);
 }
 
 fn op(kind: SfpuOp) -> Eltwise {
@@ -827,7 +794,7 @@ fn the_region_is_sized_by_its_plan_and_never_past_its_cap() {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was() {
-    if let Err(e) = fork_scope(|| {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
         const N: usize = 1024;
         let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
         let sessions: Vec<_> = sim
@@ -838,7 +805,7 @@ fn a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was() {
                 let mut s = Session::open(
                     tt_device::Device::open(t).unwrap(),
                     tt_firmware_images::ROLES,
-                    TileChoice::Count(8),
+                    tt_kernels::session::TileChoice::Count(8),
                     |_, _| Ok(None),
                 )
                 .unwrap();

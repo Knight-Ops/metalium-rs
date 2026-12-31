@@ -30,45 +30,20 @@
 #![allow(clippy::needless_range_loop)]
 
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
-use tt_ttsim::fork_scope;
+use tt_tests::backend::{Sess as S, ON_SILICON};
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const BUDGET: u64 = 1 << 40;
 
-#[cfg(not(feature = "silicon"))]
-type S = Session<tt_ttsim::LibTtsim<'static>>;
-#[cfg(feature = "silicon")]
-type S = Session<tt_kmd::Kmd>;
-
-fn with_session(f: impl FnOnce(&mut S)) {
-    if let Err(e) = fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut s = {
-            let sim = Box::leak(Box::new(tt_ttsim::Simulator::open().unwrap()));
-            let dev = tt_device::Device::open(sim.transport()).unwrap();
-            Session::open(
-                dev,
-                tt_firmware_images::ROLES,
-                TileChoice::Count(4),
-                |_, _| Ok(None),
-            )
-            .unwrap()
-        };
-        #[cfg(feature = "silicon")]
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut S<'_>)) {
+    let tiles = if ON_SILICON {
+        TileChoice::All
+    } else {
+        TileChoice::Count(4)
+    };
+    tt_tests::backend::with_session(tiles, f);
 }
 
 fn fractions(seed: u64, n: usize) -> Vec<f32> {
@@ -139,7 +114,7 @@ struct Case {
     packed: bool,
 }
 
-fn operand_a(s: &mut S, case: Case, a: &[f32]) -> DramTensor {
+fn operand_a(s: &mut S<'_>, case: Case, a: &[f32]) -> DramTensor {
     if case.packed {
         let b: Vec<u16> = a.iter().map(|&v| bf16(v)).collect();
         DramTensor::from_bf16(s.upload_bf16(&b, case.m, case.k).unwrap(), Pad::Zero)
@@ -149,7 +124,7 @@ fn operand_a(s: &mut S, case: Case, a: &[f32]) -> DramTensor {
 }
 
 /// `B`'s columns `c0..c0 + w`, as the case stores them.
-fn operand_b(s: &mut S, case: Case, b: &[f32], c0: usize, w: usize) -> DramTensor {
+fn operand_b(s: &mut S<'_>, case: Case, b: &[f32], c0: usize, w: usize) -> DramTensor {
     let part = cols(b, case.n, c0, w);
     let t = s.upload(&part, case.k, w).unwrap();
     if case.packed {
@@ -161,18 +136,18 @@ fn operand_b(s: &mut S, case: Case, b: &[f32], c0: usize, w: usize) -> DramTenso
     }
 }
 
-fn product(s: &mut S, a: &DramTensor, b: &DramTensor, out: Elem) -> DramTensor {
+fn product(s: &mut S<'_>, a: &DramTensor, b: &DramTensor, out: Elem) -> DramTensor {
     s.matmul_dram_as(a, b, (ROUTE, Fidelity::HiFi4), BUDGET, out)
         .unwrap()
 }
 
-fn into(s: &mut S, a: &DramTensor, b: &DramTensor, view: &DramTensor) {
+fn into(s: &mut S<'_>, a: &DramTensor, b: &DramTensor, view: &DramTensor) {
     s.matmul_dram_into(a, b, (ROUTE, Fidelity::HiFi4), BUDGET, view)
         .unwrap();
 }
 
 /// Any tensor's datums as bits: a BF16 one's widened to the high half.
-fn read(s: &mut S, t: &DramTensor) -> Vec<u32> {
+fn read(s: &mut S<'_>, t: &DramTensor) -> Vec<u32> {
     match t.as_bf16() {
         Some(b) => s
             .download_bf16(&b)
@@ -188,7 +163,7 @@ fn read(s: &mut S, t: &DramTensor) -> Vec<u32> {
 /// its view of one tensor (filled with a sentinel first): returns `[whole, joined]` and the
 /// joined tensor's bits after the first half alone.
 fn whole_and_halves(
-    s: &mut S,
+    s: &mut S<'_>,
     case: Case,
     a: &[f32],
     b: &[f32],
@@ -636,7 +611,7 @@ impl Halves {
 }
 
 /// `A`'s columns and `B`'s rows of half `c`, each a tensor of its own as the case stores them.
-fn half_operands(s: &mut S, hv: Halves, a: &[f32], b: &[f32], c: usize) -> [DramTensor; 2] {
+fn half_operands(s: &mut S<'_>, hv: Halves, a: &[f32], b: &[f32], c: usize) -> [DramTensor; 2] {
     let (k0, kc) = [(0, hv.h), (hv.h, hv.k - hv.h)][c];
     let ta = operand_a(s, hv.case(kc, hv.n), &cols(a, hv.k, k0, kc));
     let tb = operand_b(s, hv.case(kc, hv.n), &rows(b, hv.n, k0, kc), 0, hv.n);
@@ -644,7 +619,7 @@ fn half_operands(s: &mut S, hv: Halves, a: &[f32], b: &[f32], c: usize) -> [Dram
 }
 
 /// The oracle's product: `A` whole, `B` as its two row blocks.
-fn halves_product(s: &mut S, hv: Halves, ta: &DramTensor, b: &[f32]) -> Vec<u32> {
+fn halves_product(s: &mut S<'_>, hv: Halves, ta: &DramTensor, b: &[f32]) -> Vec<u32> {
     let lo = operand_b(s, hv.case(hv.h, hv.n), &rows(b, hv.n, 0, hv.h), 0, hv.n);
     let hi = operand_b(
         s,
@@ -949,7 +924,7 @@ fn a_partials_dense_form_is_the_hosts_and_round_trips() {
                     );
                 }
             }
-            let back = |s: &mut S| {
+            let back = |s: &mut S<'_>| {
                 let shaped = s.upload(&vec![-5.0f32; m * n], m, n).unwrap();
                 s.rows_from_dense(&dense, &shaped).unwrap();
                 let bits = s.download_bits(&shaped).unwrap();
@@ -1052,7 +1027,7 @@ fn a_halfs_rows_packed_by_its_writers_share_its_op() {
             let rows = s.empty(m, np, Elem::F32).unwrap();
             let into = rows.run_view(0, m, n).unwrap();
             let d = s.empty(32, 32 * t, Elem::F32).unwrap();
-            let product = |s: &mut S| {
+            let product = |s: &mut S<'_>| {
                 s.matmul_dram_half_dense(
                     &ta,
                     k0,
@@ -1073,7 +1048,7 @@ fn a_halfs_rows_packed_by_its_writers_share_its_op() {
                 "{what}: eager dense"
             );
             // Captured, then replayed with new inputs: both forms each round.
-            let captured = |s: &mut S| {
+            let captured = |s: &mut S<'_>| {
                 s.sync().unwrap();
                 s.begin_trace().unwrap();
                 product(s);

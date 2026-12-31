@@ -10,37 +10,7 @@
 
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
-use tt_ttsim::fork_scope;
-
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-#[cfg(not(feature = "silicon"))]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None)).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn open(tiles: TileChoice, f: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        let index = tt_tests::backend::device_index();
-        let mut s = Session::open_card(index, tt_firmware_images::ROLES, tiles).unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    })
-    .unwrap();
-}
+use tt_tests::backend::with_session;
 
 /// Row `r`, column `c`'s datum: distinct bits in every place, none a NaN.
 fn datum(elem: Elem, r: usize, c: usize) -> u32 {
@@ -53,7 +23,7 @@ fn datum(elem: Elem, r: usize, c: usize) -> u32 {
 }
 
 fn check(tiles: TileChoice) {
-    open(tiles, |s| {
+    with_session(tiles, |s| {
         for (elem, rows, cols) in [
             (Elem::BF16, 416, 96),
             (Elem::F32, 416, 40),
@@ -116,7 +86,7 @@ fn each_id_s_rows_are_the_host_s_gather_on_four_units() {
 #[test]
 fn an_id_past_the_whole_blocks_is_refused() {
     for (id, fine) in [(24u32, true), (25, false)] {
-        open(TileChoice::First, |s| {
+        with_session(TileChoice::First, |s| {
             let table = s.upload_bits(&[1; 3200], 100, 32, Elem::I32).unwrap();
             let at = s.upload_bits(&[0, id], 1, 2, Elem::I32).unwrap();
             let got = s
@@ -192,7 +162,7 @@ fn traced_us<T: tt_device::Transport>(
     ignore = "a timing: the simulator's clock says nothing"
 )]
 fn how_long_a_gather_takes() {
-    open(TileChoice::Count(110), |s| {
+    with_session(TileChoice::Count(110), |s| {
         for rows in [8192usize, 131_072] {
             let bits: Vec<u16> = (0..rows * 512).map(|i| 0x3f80 + (i % 97) as u16).collect();
             let table = s.upload_bf16(&bits, rows, 512).unwrap();
