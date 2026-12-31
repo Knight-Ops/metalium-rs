@@ -166,7 +166,7 @@ pub(crate) fn analyse(
     coords: &[(u8, u8)],
     in_l1: &BTreeSet<crate::graph::TensorId>,
 ) -> Reference {
-    let check_declared = !super::IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
+    let check_declared = !super::IGNORE_DECLARED.on();
     let mut unseen = Vec::new();
     // Each (op, unit)'s footprint.
     let mut feet: Vec<BTreeMap<u16, Vec<Access>>> = Vec::with_capacity(c.ops.len());

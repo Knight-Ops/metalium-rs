@@ -12,6 +12,7 @@ use super::work::{Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, Scalar};
+use crate::probe::{Probe, Switch};
 use crate::sfpu::op_kind::SfpuOp;
 use crate::tile_op::distribute::Overlap;
 
@@ -207,13 +208,8 @@ pub(crate) fn f32_result_formats(op: &str, out: Elem) -> Result<crate::sfpu::ker
 /// How a result asked for as BF16 is made: [`Out::Bf16`](crate::sfpu::kernel::Out::Bf16), or
 /// what [`probe_bf16_result`] names for a gate.
 pub(crate) fn bf16_result() -> crate::sfpu::kernel::Out {
-    use crate::sfpu::kernel::Out;
-    match PROBE_BF16_RESULT.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => Out::Bf16AsFp32,
-        2 => Out::Fp32,
-        3 => Out::Bf16Unrounded,
-        _ => Out::Bf16,
-    }
+    let out = PROBE_BF16_RESULT.get();
+    out.unwrap_or(crate::sfpu::kernel::Out::Bf16)
 }
 
 /// The element type of `kind`'s result held as `formats` says.
@@ -226,20 +222,21 @@ pub(crate) fn result_elem(kind: SfpuOp, formats: crate::sfpu::kernel::Formats) -
     }
 }
 
-static PROBE_BF16_RESULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBE_BF16_RESULT: Probe<crate::sfpu::kernel::Out> = Probe::unset();
 
-static PROBE_TILE_CASTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROBE_TILE_CASTS: Switch = Switch::off();
 
 /// The F32 <-> BF16 conversions a job a tile (`bf16::expand`, `bf16::compress`) instead of the
 /// SFPU kernel's runs (`tile_op::cast`): the oracle `step270_native_bf16` holds the runs to.
 /// Gates only.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_tile_casts(on: bool) {
-    PROBE_TILE_CASTS.store(on, std::sync::atomic::Ordering::Relaxed);
+    PROBE_TILE_CASTS.set(on);
 }
 
 pub(crate) fn probing_tile_casts() -> bool {
-    PROBE_TILE_CASTS.load(std::sync::atomic::Ordering::Relaxed)
+    PROBE_TILE_CASTS.on()
 }
 
 /// What an element-wise op on BF16 operands makes of an F32 kind's result, and a product asked
@@ -248,16 +245,11 @@ pub(crate) fn probing_tile_casts() -> bool {
 /// pack (`PACR` mode 0x105); and the negative controls `Fp32` (not rounded) and `Bf16Unrounded`
 /// (packed as BF16 without the quantize, which the packer truncates).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_bf16_result(out: crate::sfpu::kernel::Out) {
     use crate::sfpu::kernel::Out;
-    let v = match out {
-        Out::Bf16 => 0,
-        Out::Bf16AsFp32 => 1,
-        Out::Fp32 => 2,
-        Out::Bf16Unrounded => 3,
-        Out::Bfp8 => panic!("BFP8 is no way to make a BF16 result"),
-    };
-    PROBE_BF16_RESULT.store(v, std::sync::atomic::Ordering::Relaxed);
+    assert_ne!(out, Out::Bfp8, "no way to make a BF16 result");
+    PROBE_BF16_RESULT.set(out);
 }
 
 /// Element-wise `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` -- over whole tensors in GDDR,

@@ -77,6 +77,7 @@ pub fn set_residency(device: TtDevice, bytes: u64) -> Result<(), TtError> {
 /// How many captures `device`'s session has begun, refused ones included
 /// (`Session::probe_captures`): a gate counting what a build captured. Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_captures(device: TtDevice) -> Result<u64, TtError> {
     server::run(device, |e, _| e.probe_captures())
 }
@@ -86,6 +87,7 @@ pub fn probe_captures(device: TtDevice) -> Result<u64, TtError> {
 /// together. The host's writes (`Session::restored_bytes`, the card idle meanwhile), then the B
 /// movers' copies from GDDR (`Session::mover_restored_bytes`). Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_restored_bytes(device: TtDevice) -> Result<(u64, u64), TtError> {
     server::run(device, |e, _| e.probe_restored_bytes())
 }
@@ -94,6 +96,7 @@ pub fn probe_restored_bytes(device: TtDevice) -> Result<(u64, u64), TtError> {
 /// logging on or off from here (`tt_kernels::program_cache::Event`): what a failed build's
 /// program caches did. Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_program_log(
     device: TtDevice,
     on: bool,
@@ -105,6 +108,7 @@ pub fn probe_program_log(
 /// its writer core are made of (`tt_kernels::session::Session::probe_nc_waits`; counted only by
 /// firmware built with the profile feature). Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_nc_waits(device: TtDevice) -> Result<Vec<[u32; 8]>, TtError> {
     server::run(device, |e, _| e.probe_nc_waits())
 }

@@ -4,6 +4,7 @@ use tt_isa::noc::{Noc0, NocCoord};
 
 use super::exchange::arrived_at;
 use crate::link::{Dest, Entry, Piece, Source};
+use crate::probe::Probe;
 use crate::tensor::DramTensor;
 
 #[cfg(doc)]
@@ -136,19 +137,16 @@ pub(super) fn list_bytes((entries, pieces): (u32, u32)) -> u64 {
 }
 
 /// The most pieces a mesh trace's sender list may hold, for gates of a capture refused by its
-/// exchanges ([`probe_list_pieces`]); `u32::MAX`: only the descriptors' room.
-pub(super) static PROBE_LIST_PIECES: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(u32::MAX);
+/// exchanges ([`probe_list_pieces`]); unset: only the descriptors' room.
+pub(super) static PROBE_LIST_PIECES: Probe<u32> = Probe::unset();
 
 /// A probe: refuse a capture's exchange once a sender's list would hold more than `max` pieces,
 /// as the descriptors' room refuses it (`None`: the room alone). Process-wide; for gates of the
 /// refusal's path on the simulator, whose captures are too small to meet the room.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_list_pieces(max: Option<u32>) {
-    PROBE_LIST_PIECES.store(
-        max.unwrap_or(u32::MAX),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    PROBE_LIST_PIECES.set(max);
 }
 
 /// The least a range is cut to fill the rest of a transfer: a shorter tail

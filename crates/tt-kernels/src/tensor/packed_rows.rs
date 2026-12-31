@@ -1,6 +1,7 @@
 //! Rows packed into whole tiles: one row, several, stacks of them, and a row split into tiles.
 
 use crate::job::{read_bytes, read_part, slot, write_bytes};
+use crate::probe::{Probe, Switch};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
@@ -221,12 +222,13 @@ pub fn stacks_read() -> u64 {
     STACKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static PROBE_STACK_SHIFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROBE_STACK_SHIFT: Switch = Switch::off();
 
 /// A gate's negative control, never a result: each tile's rows stacked from its second row on.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_stack_shift(on: bool) {
-    PROBE_STACK_SHIFT.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_STACK_SHIFT.set(on);
 }
 
 /// The tensor `kt` tiles' first `rows` rows are stacked in ([`stack_rows`], a producer's twin): one
@@ -256,7 +258,7 @@ pub(crate) fn stack_writes(
 ) -> Vec<[u32; 8]> {
     let line = packed_row_bytes(TileFormat::BF16);
     let face = 16 * line;
-    let shift = match PROBE_STACK_SHIFT.load(std::sync::atomic::Ordering::Relaxed) {
+    let shift = match PROBE_STACK_SHIFT.on() {
         true => line,
         false => 0,
     };
@@ -381,25 +383,26 @@ pub(crate) fn face_row_jobs(
 
 /// [`split_row`]'s negative controls (`step312_split_row`). Process-wide; a gate's control,
 /// never a result.
-static PROBE_SPLIT_ROW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBE_SPLIT_ROW: Probe<SplitRowProbe> = Probe::unset();
 
 /// A [`split_row`] control ([`probe_split_row`]).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitRowProbe {
     /// The move as built.
-    Off = 0,
+    Off,
     /// Each face row lands one output row further on (a head off by one), the last row's in the
     /// first.
-    RowShifted = 1,
+    RowShifted,
     /// Each source tile's two face rows land in each other's place.
-    HalvesSwapped = 2,
+    HalvesSwapped,
 }
 
 /// Turn a [`split_row`] control on, or off with [`SplitRowProbe::Off`].
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_split_row(p: SplitRowProbe) {
-    PROBE_SPLIT_ROW.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SPLIT_ROW.set(p);
 }
 
 /// One source row's runs of `w` values laid out as the rows of a `[rows, w]` tensor
@@ -517,9 +520,9 @@ pub fn split_row(
     }
     let face = 16 * row_bytes;
     let out = DramTensor::alloc_elem(alloc, rows, w, t.elem)?;
-    let probe = PROBE_SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed);
+    let probe = PROBE_SPLIT_ROW.get().unwrap_or(SplitRowProbe::Off);
     // The twin's control ([`probe_twin_row_shift`]): each face row one twin row on, in its face.
-    let shift = usize::from(PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed));
+    let shift = usize::from(PROBE_TWIN_ROW_SHIFT.on());
     // The source tiles that hold a value it takes (with a stride wider than `w`, a head's other
     // columns may fill whole tiles).
     let tiles = s.tiles();
@@ -541,13 +544,13 @@ pub fn split_row(
         tiles.len(),
         |q| (r, c0 / 32 + tiles[q]),
         |q, half| {
-            let half = match probe == SplitRowProbe::HalvesSwapped as u8 {
+            let half = match probe == SplitRowProbe::HalvesSwapped {
                 true => 1 - half,
                 false => half,
             };
             // The source face row's first datum, counted from `c0`: its output row and column.
             let (mut j, y) = s.place(32 * tiles[q] + 16 * half as usize)?;
-            if probe == SplitRowProbe::RowShifted as u8 {
+            if probe == SplitRowProbe::RowShifted {
                 j = (j + 1) % rows;
             }
             let f = 2 * ((j % 32) / 16) + (y % 32) / 16;

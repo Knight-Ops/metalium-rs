@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 
 use tt_isa::format::TileFormat;
 
+use crate::probe::Switch;
 use crate::tensor::{DramTensor, Placement, Slots};
 use crate::tile_op::distribute::Deal;
 use crate::tile_op::{Iter, TileMap};
@@ -419,20 +420,21 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-static PARTS_UNDECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PARTS_UNDECLARED: Switch = Switch::off();
 
 /// A negative control for [`OpDesc::part_conflict`]: a joined op whose parts declare a dependency
 /// is submitted as one op all the same, left to the capture's check of the moves
 /// (`crate::barriers::check_parts`). **Results may be wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_parts_undeclared(on: bool) {
-    PARTS_UNDECLARED.store(on, std::sync::atomic::Ordering::Relaxed);
+    PARTS_UNDECLARED.set(on);
 }
 
 /// Why `desc`'s parts cannot be submitted as one op ([`OpDesc::part_conflict`]), unless the probe
 /// [`probe_parts_undeclared`] is on.
 pub(crate) fn submitted_conflict(desc: &OpDesc) -> Option<PartConflict> {
-    match PARTS_UNDECLARED.load(std::sync::atomic::Ordering::Relaxed) {
+    match PARTS_UNDECLARED.on() {
         true => None,
         false => desc.part_conflict(),
     }
@@ -687,7 +689,8 @@ impl std::fmt::Display for StaleDecision {
     }
 }
 
-static PROBE: Mutex<Option<Vec<(Graph, crate::residency::Graph)>>> = Mutex::new(None);
+static KEEP: Switch = Switch::off();
+static KEPT: Mutex<Vec<(Graph, crate::residency::Graph)>> = Mutex::new(Vec::new());
 
 /// A development probe: `TT_PROBE_L2_GRAPH=1` checks every unplanned capture's graph against its
 /// oracle as the capture ends and panics on a disagreement, naming the op (the diff in
@@ -698,28 +701,32 @@ pub(crate) fn checking() -> bool {
 
 /// A development probe: with it on, every capture that ends keeps its L2 graph beside its
 /// residency graph (the oracle) for [`take_graphs`].
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe(on: bool) {
-    *PROBE.lock().unwrap() = on.then(Vec::new);
+    kept().clear();
+    KEEP.set(on);
+}
+
+fn kept() -> std::sync::MutexGuard<'static, Vec<(Graph, crate::residency::Graph)>> {
+    KEPT.lock().expect("nothing panics while it is held")
 }
 
 pub(crate) fn probing() -> bool {
-    PROBE.lock().unwrap().is_some()
+    KEEP.on()
 }
 
 pub(crate) fn keep(g: Graph, oracle: crate::residency::Graph) {
-    if let Some(v) = PROBE.lock().unwrap().as_mut() {
-        v.push((g, oracle));
+    if probing() {
+        kept().push((g, oracle));
     }
 }
 
 /// The graphs [`probe`] kept since the last call, with their oracles, oldest first.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn take_graphs() -> Vec<(Graph, crate::residency::Graph)> {
-    PROBE
-        .lock()
-        .unwrap()
-        .as_mut()
-        .map(std::mem::take)
-        .unwrap_or_default()
+    std::mem::take(&mut *kept())
 }
 
 /// [`Diff`] written out for a gate: `target/l2_graph/<name>.txt`, returned as its path.

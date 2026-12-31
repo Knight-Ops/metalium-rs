@@ -34,7 +34,7 @@
 //! keeps its terms, groups and order (S2): the product is bit for bit the unshared one.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use tt_isa::dm::record::{Gather as Header, GatherFlags, GatherOp, GatherWord};
 use tt_isa::dm::{record, MoverError};
@@ -43,6 +43,7 @@ use super::distribute::Shared;
 use super::Share;
 use crate::between_units::{copy_from, At, CreditSlot};
 use crate::job::{flag_gather, Entry};
+use crate::probe::Switch;
 use crate::tensor::{Job, Result, Reuse, Step, TensorError};
 
 /// The credit word in which a reader counts the strips of `A` its holder has gathered for it.
@@ -69,19 +70,20 @@ pub fn copies() -> u64 {
 }
 
 /// A gate's switch for each operand.
-pub(super) struct ByOperand([AtomicBool; 2]);
+pub(super) struct ByOperand([Switch; 2]);
 
 impl ByOperand {
     pub(super) const fn off() -> Self {
-        ByOperand([AtomicBool::new(false), AtomicBool::new(false)])
+        ByOperand([Switch::off(), Switch::off()])
     }
 
+    #[cfg(any(test, feature = "test-probes"))]
     pub(super) fn set(&self, operand: Operand, on: bool) {
-        self.0[operand as usize].store(on, Ordering::Relaxed);
+        self.0[operand as usize].set(on);
     }
 
     pub(super) fn of(&self, operand: Operand) -> bool {
-        self.0[operand as usize].load(Ordering::Relaxed)
+        self.0[operand as usize].on()
     }
 }
 
@@ -91,18 +93,20 @@ static MISROUTE: ByOperand = ByOperand::off();
 
 /// Whether [`pull`]'s copies of `operand` read 16 bytes past their strip (a gate's negative control:
 /// the product must then differ).
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_misroute(operand: Operand, on: bool) {
     MISROUTE.set(operand, on);
 }
 
 /// A gate's negative control: each reader's last wait asks for one credit more than its holder
 /// sends, so the op stalls until its deadline.
-static OVERWAIT: AtomicBool = AtomicBool::new(false);
+static OVERWAIT: Switch = Switch::off();
 
 /// Whether [`pull`]'s readers wait, at their last copy, for a credit that never comes (a gate's
 /// negative control: the op must fail, and the session must recover from it).
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_overwait(on: bool) {
-    OVERWAIT.store(on, Ordering::Relaxed);
+    OVERWAIT.set(on);
 }
 
 /// Holders a group when a measured choice pulls `A` ([`Reuse::Auto`],
@@ -535,7 +539,7 @@ fn pull_operand(
         let (gathers, holder) = (&shares.gathers[r], seats.tile(h));
         for (n, (g, &i)) in gathers.iter().zip(&shares.held[r]).enumerate() {
             let edit = rewrite.edit(g.at);
-            let over = n + 1 == gathers.len() && OVERWAIT.load(Ordering::Relaxed);
+            let over = n + 1 == gathers.len() && OVERWAIT.on();
             let slots = g.strip.slots;
             let copy = if early {
                 &mut edit.after

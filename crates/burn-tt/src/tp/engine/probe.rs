@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::ProbeOps;
-use crate::tp::{TpEngine, TraceMeter};
+use crate::tp::TpEngine;
 use tt_device::Transport;
 use tt_kernels::session::Session;
 
@@ -44,12 +44,15 @@ where
         }
         Ok(())
     }
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_captures(&mut self) -> Result<u64, TtError> {
         Ok(self.mesh.card(0).probe_captures())
     }
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_nc_waits(&mut self) -> Result<Vec<[u32; 8]>, TtError> {
         Ok(self.mesh.card(0).probe_nc_waits()?)
     }
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_restored_bytes(&mut self) -> Result<(u64, u64), TtError> {
         let s = self.mesh.card(0);
         Ok((s.restored_bytes(), s.mover_restored_bytes()))
@@ -71,7 +74,8 @@ where
             })
             .collect())
     }
-    fn probe_exchange_meter(&mut self, on: bool) -> Result<Vec<TraceMeter>, TtError> {
+    #[cfg(any(test, feature = "test-probes"))]
+    fn probe_exchange_meter(&mut self, on: bool) -> Result<Vec<crate::tp::TraceMeter>, TtError> {
         let was = match on {
             true => self.metered.replace(Default::default()),
             false => self.metered.take(),
@@ -79,7 +83,7 @@ where
         Ok(was
             .unwrap_or_default()
             .into_iter()
-            .map(|(trace, (replays, last))| TraceMeter {
+            .map(|(trace, (replays, last))| crate::tp::TraceMeter {
                 trace,
                 replays,
                 last,

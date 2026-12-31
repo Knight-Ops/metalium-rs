@@ -48,7 +48,7 @@
 //! Each unit leaves its words at zero, in its last list (`Rewrite::apply` of [`super::reuse`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tt_isa::dataflow::{Action, Stream};
 use tt_isa::dm::{record, words, MCAST_LEN_MAX};
@@ -58,6 +58,7 @@ use super::reuse::{ByOperand, Operand, Place, Rewrite, Seats, Shares, Words};
 use crate::between_units::multicast_in_run;
 use crate::channel::Channel;
 use crate::job::Entry;
+use crate::probe::Switch;
 use crate::tensor::{Job, Result, Step, TensorError};
 
 /// Strips this process has multicast: what a gate reads to know an op shared.
@@ -74,6 +75,7 @@ static MISROUTE: ByOperand = ByOperand::off();
 /// Whether [`push`]'s multicasts of `operand` land 16 bytes past their readers' slots (a gate's
 /// negative control: the product must then differ). Read as an op is built.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_misroute(operand: Operand, on: bool) {
     MISROUTE.set(operand, on);
 }
@@ -87,19 +89,21 @@ static SKIP_SENDER_READS: ByOperand = ByOperand::off();
 /// Whether [`push`]'s senders of `operand` skip their strips' GDDR reads, sending whatever their slots
 /// hold ([`SKIP_SENDER_READS`]). Read as an op is built. Dev-facing: a timing bound, never a result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_sender_reads(operand: Operand, on: bool) {
     SKIP_SENDER_READS.set(operand, on);
 }
 
 /// A gate's negative control: each reader's last wait asks for one credit more than its sender
 /// sends, so the op stalls until its deadline.
-static OVERWAIT: AtomicBool = AtomicBool::new(false);
+static OVERWAIT: Switch = Switch::off();
 
 /// Whether [`push`]'s readers wait, at their last strip, for a credit that never comes (a gate's
 /// negative control: the op must fail, and the session must recover). Read as an op is built.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_overwait(on: bool) {
-    OVERWAIT.store(on, Ordering::Relaxed);
+    OVERWAIT.set(on);
 }
 
 /// The transfer stream's credit `action`, two deep: a block-stream product's packet's capacity
@@ -302,7 +306,7 @@ impl Push<'_> {
         }
         let mut last = 0;
         for (n, ((g, &i), &block)) in gathers.iter().zip(held).zip(&blocks).enumerate() {
-            let over = n + 1 == gathers.len() && OVERWAIT.load(Ordering::Relaxed);
+            let over = n + 1 == gathers.len() && OVERWAIT.on();
             last = sent.ranks[i];
             let edit = self.rewrite.edit(g.at);
             edit.before

@@ -38,7 +38,7 @@ pub fn packed_a_pairs_from(
     k0: usize,
     row_bytes: u32,
 ) -> Vec<OutputTile> {
-    let row_bytes = match PROBE_FP32_ROW_STRIDES.load(std::sync::atomic::Ordering::Relaxed) {
+    let row_bytes = match PROBE_FP32_ROW_STRIDES.on() {
         true => 64,
         false => row_bytes,
     };

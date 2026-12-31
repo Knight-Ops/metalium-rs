@@ -474,6 +474,7 @@ impl<T: Transport> Session<T> {
 
     /// How many times units were recovered after a failed queue (`Session::recover`). Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_recoveries(&self) -> u64 {
         self.counters.recoveries
     }

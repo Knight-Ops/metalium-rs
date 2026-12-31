@@ -1,6 +1,6 @@
 //! Programs in the units' caches: a segment's stored form, its fused form, and its place there.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tt_device::{Device, Transport};
@@ -15,7 +15,7 @@ use super::unit::running;
 use super::{program_meter, Session, Unit};
 use crate::code::Programs;
 use crate::memo::MemoCache;
-use crate::runtime::RunError;
+use crate::probe::{Meter, Switch};
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
@@ -51,7 +51,7 @@ pub(super) fn stored_program(
     const MOST: usize = 3 * 2048;
     static MEMO: MemoCache<Key, Arc<StoredProgram>> = MemoCache::bounded("stored programs", MOST);
     // 0 pushed, 1 fused, 2 fused and mutated ([`probe_fuse_mutation`]).
-    let fuse = match (fuse && t == 1, PROBE_FUSE_MUTATION.load(Ordering::Relaxed)) {
+    let fuse = match (fuse && t == 1, PROBE_FUSE_MUTATION.on()) {
         (false, _) => 0u8,
         (true, false) => 1,
         (true, true) => 2,
@@ -148,15 +148,16 @@ pub fn fused_placements() -> u64 {
 }
 
 /// Where the last fused program was placed, on whichever unit placed it last.
-static LAST_FUSED_AT: AtomicU64 = AtomicU64::new(0);
+static LAST_FUSED_AT: Meter = Meter::zero();
 
 /// [`LAST_FUSED_AT`]: a gate's evidence that two fused programs ran from one address.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_last_fused_at() -> u64 {
-    LAST_FUSED_AT.load(Ordering::Relaxed)
+    LAST_FUSED_AT.count()
 }
 
-static PROBE_FUSE_MUTATION: AtomicBool = AtomicBool::new(false);
+static PROBE_FUSE_MUTATION: Switch = Switch::off();
 
 /// A gate's negative control, never for use: fused code built from now on has the immediate of
 /// every `SFPLOADI` (the constants its program loads) changed in its lowest bit, after the host's
@@ -165,8 +166,9 @@ static PROBE_FUSE_MUTATION: AtomicBool = AtomicBool::new(false);
 /// gate's outputs.) A gate that compares fused against pushed results must then see them differ, which
 /// shows the card ran the fused code. The kernel's synchronisation is left as it was.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_fuse_mutation(on: bool) {
-    PROBE_FUSE_MUTATION.store(on, Ordering::Relaxed);
+    PROBE_FUSE_MUTATION.set(on);
 }
 
 /// [`probe_fuse_mutation`]'s change.
@@ -268,7 +270,7 @@ pub(super) fn place_programs<T: Transport>(
                 };
                 if len_word & tt_isa::ttinsn::FUSED != 0 {
                     FUSED_PLACED.fetch_add(1, Ordering::Relaxed);
-                    LAST_FUSED_AT.store(at, Ordering::Relaxed);
+                    LAST_FUSED_AT.note(at);
                 }
                 p[t] = (crate::l1::address(at), len_word);
             }
@@ -496,7 +498,7 @@ impl<T: Transport> Session<T> {
                 .encode(),
             );
         }
-        if copies.is_empty() || PROBE_SKIP_STREAM_RESTORE.load(Ordering::Relaxed) {
+        if copies.is_empty() || PROBE_SKIP_STREAM_RESTORE.on() {
             return;
         }
         let n = copies.len();
@@ -590,7 +592,8 @@ impl<T: Transport> Session<T> {
     /// program run at an address another one's code was run from (`docs/guide/kernel-fusion.md`:
     /// the runner invalidates its instruction cache first).
     #[doc(hidden)]
-    pub fn probe_forget_programs(&mut self) -> Result<(), RunError> {
+    #[cfg(any(test, feature = "test-probes"))]
+    pub fn probe_forget_programs(&mut self) -> Result<(), crate::runtime::RunError> {
         self.sync_run()?;
         for unit in &mut self.units {
             unit.programs.unpin_all();
@@ -650,6 +653,7 @@ impl<T: Transport> Session<T> {
     /// nothing: a gate's way to have a capture's programs lie apart, as what a measurement or an
     /// eager op leaves between them does.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_place_filler(
         &mut self,
         u: usize,

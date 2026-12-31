@@ -1,34 +1,12 @@
 //! Negative controls and meters of the tensor-parallel engine, for gates: each a process-wide switch
-//! that makes one rule wrong, or a count of what ran. Always built: a relaxed load an op, against a
-//! second build of this crate and all above it for the gates that set them.
+//! that makes one rule wrong, or a count of what ran ([`tt_kernels::probe`]).
 //!
 //! A comment here that names the module docs means [`super`]'s.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use tt_kernels::probe::{Meter, Probe, Switch};
 
+#[cfg(any(test, feature = "test-probes"))]
 use crate::error::TtError;
-
-/// Whether a rule is to be broken, or a meter to run.
-pub(super) struct Switch(AtomicBool);
-
-impl Switch {
-    const fn off() -> Self {
-        Self(AtomicBool::new(false))
-    }
-
-    pub(super) fn set(&self, on: bool) {
-        self.0.store(on, Relaxed);
-    }
-
-    pub(super) fn on(&self) -> bool {
-        self.0.load(Relaxed)
-    }
-
-    /// Whether it is on, and off from here.
-    pub(super) fn take(&self) -> bool {
-        self.0.swap(false, Relaxed)
-    }
-}
 
 pub(super) static WHOLE: Switch = Switch::off();
 pub(super) static REUSE_AT_ONCE: Switch = Switch::off();
@@ -37,6 +15,7 @@ pub(super) static REUSE_AT_ONCE: Switch = Switch::off();
 /// built: a split weight is then refused): the single card's step on each card, the reference a
 /// split product is compared with. Process-wide; for gates.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_whole_products(on: bool) {
     WHOLE.set(on);
 }
@@ -44,13 +23,14 @@ pub fn probe_whole_products(on: bool) {
 /// A negative control: a freed gather destination is free again at once, not two exchanges on
 /// (module docs). **The results can be wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_reuse_at_once(on: bool) {
     REUSE_AT_ONCE.set(on);
 }
 
 pub(super) static NO_EXCHANGES: Switch = Switch::off();
 
-/// A meter (`docs/guide/multi-card.md`): every gather from here on is the
+/// The meter `TT_TP_EXCHANGES=none` is (`docs/guide/multi-card.md`), for a gate: every gather from here on is the
 /// exchange's op alone, its entries met at once (`Mesh::null_exchange`): no E1 transfer and no
 /// wait for the other card, the op and its barrier kept. Captured that way, a trace replays the
 /// step's compute with the exchanges taken out in place, so `step - step(no exchanges)` is what
@@ -58,12 +38,13 @@ pub(super) static NO_EXCHANGES: Switch = Switch::off();
 /// token is an id the embedding's bound check takes). **Results wrong, never for real work:**
 /// each card keeps whatever its destinations held in the other card's columns. Process-wide.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_no_exchanges(on: bool) {
     NO_EXCHANGES.set(on);
 }
 
 pub(super) static PERTURB: Switch = Switch::off();
-pub(super) static PARK_AT: AtomicU64 = AtomicU64::new(0);
+pub(super) static PARK_AT: Probe<u64> = Probe::unset();
 
 /// A negative control: the next weight dealt over the cards has card 1's first part doubled --
 /// one card's half of it corrupted. A power of two, so the corruption survives whatever format the
@@ -71,6 +52,7 @@ pub(super) static PARK_AT: AtomicU64 = AtomicU64::new(0);
 /// mantissas unchanged): `1 + 2^-8` rounded away in BFP8's 7-bit mantissas, and silicon's
 /// control saw nothing (run `1795986110`). Once; process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_perturb_next_split() {
     PERTURB.set(true);
 }
@@ -79,8 +61,9 @@ pub fn probe_perturb_next_split() {
 /// engine's start; 0 off), so that gather never arrives: the wait must be reported, not hung.
 /// Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_park_receiver_at(n: u64) {
-    PARK_AT.store(n, Relaxed);
+    PARK_AT.set((n != 0).then_some(n));
     *PARKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -92,6 +75,7 @@ pub(super) static PARKED: std::sync::Mutex<Option<std::time::Instant>> =
 /// When [`probe_park_receiver_at`]'s receiver was parked, if it has been: how long the withheld
 /// gather took to be reported is measured from here, not from the model's load.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_parked_at() -> Option<std::time::Instant> {
     *PARKED
         .lock()
@@ -105,6 +89,7 @@ pub(super) static ONE_TILE_OFF: Switch = Switch::off();
 /// **The results are wrong** wherever a card holds more than one part. Process-wide; never for
 /// real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_parts_one_tile_off(on: bool) {
     ONE_TILE_OFF.set(on);
 }
@@ -115,6 +100,7 @@ pub(super) static PICK_LOCAL: Switch = Switch::off();
 /// wrong** wherever card 1's best wins, and a tie across the halves can go to card 1.
 /// Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_split_pick_local(on: bool) {
     PICK_LOCAL.set(on);
 }
@@ -125,6 +111,7 @@ pub(super) static HEADS_AT_START: Switch = Switch::off();
 /// chunk's batched products). **The results are wrong** wherever a card holds more than one
 /// head. Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_heads_at_part_start(on: bool) {
     HEADS_AT_START.set(on);
 }
@@ -136,24 +123,27 @@ pub(super) static NO_ROW_OPS: Switch = Switch::off();
 /// were built (silicon run `1795995621`: the composed softmax's `SCALE_MASK_FILL`). Process-wide;
 /// for gates.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_no_row_ops(on: bool) {
     NO_ROW_OPS.set(on);
 }
 
 pub(super) static K_HALF_OFF: Switch = Switch::off();
 pub(super) static SUM_ONE_BLOCK: Switch = Switch::off();
-pub(super) static FUSED_ADDS: AtomicU64 = AtomicU64::new(0);
+pub(super) static FUSED_ADDS: Meter = Meter::zero();
 
 /// How many residual adds took a held sum ([`TpEngine`]'s `ADD_ADD`) in this
 /// process: what a gate reads to see a model's route fuse them. For gates.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_fused_adds() -> u64 {
-    FUSED_ADDS.load(Relaxed)
+    FUSED_ADDS.count()
 }
 
 /// A negative control for the fused sum: the residual's add reads card 0's half
 /// twice (`x + (p0 + p0)`). **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_fused_sum_one_block(on: bool) {
     SUM_ONE_BLOCK.set(on);
 }
@@ -166,6 +156,7 @@ pub(super) static EXPERT_IDS_OFF: Switch = Switch::off();
 /// the next one down: `id - held + 1`), so a routed product over experts dealt by expert reads
 /// the wrong blocks on card 1.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_expert_ids_one_off(on: bool) {
     EXPERT_IDS_OFF.set(on);
 }
@@ -174,6 +165,7 @@ pub fn probe_expert_ids_one_off(on: bool) {
 /// tile column early (its rows of `B` against `A`'s columns one tile off). **The results are
 /// wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_k_half_one_tile_off(on: bool) {
     K_HALF_OFF.set(on);
 }
@@ -183,11 +175,14 @@ pub fn probe_k_half_one_tile_off(on: bool) {
 /// order of two halves cannot change a bit, and this probe is a check that the device's add is
 /// that, not a control (the fixed order binds from three parts on). Process-wide; for gates.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_halves_card1_first(on: bool) {
     HALVES_SWAPPED.set(on);
 }
 
 /// One trace's replays under the exchange meter ([`probe_exchange_meter`]).
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 #[derive(Clone, Debug)]
 pub struct TraceMeter {
     /// Its name (`Step(512)`, `Chunk { .. }`: `SharedStateTraces`' keys), or `#<number>`.
@@ -206,6 +201,7 @@ pub struct TraceMeter {
 /// reads: arm it around a generation that is not timed. Refused by a device that is not
 /// tensor-parallel.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_exchange_meter(device: crate::TtDevice, on: bool) -> Result<Vec<TraceMeter>, TtError> {
     crate::server::run(device, move |e, _| e.probe_exchange_meter(on))
 }

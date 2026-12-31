@@ -93,6 +93,7 @@ impl<T: Transport> Session<T> {
 
     /// `range`'s bytes through the BAR, once everything queued is done.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_dram(&mut self, range: tt_isa::dram::DramRange) -> Result<Vec<u8>, TensorError> {
         self.sync()?;
         let Session { dev, dram, .. } = self;

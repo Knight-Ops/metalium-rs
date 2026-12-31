@@ -83,6 +83,7 @@ mod ops;
 mod packed_io;
 mod paused;
 mod plan;
+#[cfg(any(test, feature = "test-probes"))]
 mod probe_loads;
 mod probes;
 mod profiling;
@@ -110,7 +111,10 @@ mod unit_queue;
 
 pub use crate::config::refuse_retired_settings;
 pub use bringup::{tensix_grid, OpenFailed, TileChoice, ALL_BABIES_HELD};
-pub use dataflow::{BatchTable, DataflowProgress, DataflowStats};
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub use dataflow::BatchTable;
+pub use dataflow::{DataflowProgress, DataflowStats};
 pub use error::SessionError;
 pub use host_io::Tilize;
 pub use host_times::{HostStage, HostStageTotal, HostTimes};
@@ -121,32 +125,40 @@ pub use measure::{
 };
 pub use ops::batched::BatchedLayout;
 pub use ops::eltwise::PowExponent;
-pub use probe_loads::RowLayout;
+#[cfg(any(test, feature = "test-probes"))]
+pub use probe_loads::{ProbeWrites, RowLayout, StreamOrder};
 pub(crate) use probes::probing_row_stat;
+#[doc(hidden)]
 pub use probes::{
-    check_replay_records, probe_background_stream, probe_busy_ignore_tops,
-    probe_corrupt_program_store, probe_flip_staged_store, probe_norm_tail, probe_norm_tail_count,
-    probe_pause_unrebased, probe_profiled_measurement, probe_repair_views_in_place,
-    probe_row_misroute, probe_row_stat_apply, probe_share_outputs, probe_skip_restore,
-    probe_skip_stream_restore, probe_space_report, probe_stale_b, probe_unfenced_store,
-    probe_unrepaired, probe_verify_aside, probe_wrong_replay_records, ProbeBackground, ProbeWrites,
-    RowStatProbe, UNREPAIRED_ROOM, UNREPAIRED_SCATTERED, UNREPAIRED_SEGMENTS,
+    check_replay_records, ProbeBackground, RowStatProbe, UNREPAIRED_ROOM, UNREPAIRED_SCATTERED,
+    UNREPAIRED_SEGMENTS,
+};
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub use probes::{
+    probe_background_stream, probe_busy_ignore_tops, probe_corrupt_program_store,
+    probe_flip_staged_store, probe_norm_tail, probe_norm_tail_count, probe_pause_unrebased,
+    probe_profiled_measurement, probe_repair_views_in_place, probe_row_misroute,
+    probe_row_stat_apply, probe_share_outputs, probe_skip_restore, probe_skip_stream_restore,
+    probe_space_report, probe_stale_b, probe_unfenced_store, probe_unrepaired, probe_verify_aside,
+    probe_wrong_replay_records,
 };
 pub use program_bytes::{program_meter, program_meter_busiest};
-pub use programs::{
-    fused_placements, probe_fuse_mutation, probe_last_fused_at, rebuilt_programs, FUSE_MIN_WORDS,
-};
+pub use programs::{fused_placements, rebuilt_programs, FUSE_MIN_WORDS};
+#[cfg(any(test, feature = "test-probes"))]
+pub use programs::{probe_fuse_mutation, probe_last_fused_at};
 pub(crate) use recovery::RESET_BUDGET;
 pub use recovery::{reset_thread_state, reset_tile, restart_roles, unwedge_tile};
 pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};
 pub use submit::matmul_on;
-pub use trace_report::TraceCalls;
-pub use trace_store::StoredRegion;
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub use trace_report::{StoredRegion, TraceCalls};
 pub use tuning::{
-    row_stat_apply, row_stat_apply_fits, set_row_stat_apply, PrefetchAnchor, Spread, StreamOrder,
-    ARGMAX_UNITS, PACKED_A_K_TILES, PREFETCH_UNITS, RESIDENCY_REGION, RMS_DIVIDE_TILES,
-    ROW_STAT_APPLY_TILES, THIN_STREAM_K_TILES, THIN_STREAM_UNITS, THIN_STREAM_UNITS_BF16,
-    TRACE_PIECE_BYTES, WEIGHT_LAYOUT_PREFETCH_CAP,
+    row_stat_apply, row_stat_apply_fits, set_row_stat_apply, PrefetchAnchor, Spread, ARGMAX_UNITS,
+    PACKED_A_K_TILES, PREFETCH_UNITS, RESIDENCY_REGION, RMS_DIVIDE_TILES, ROW_STAT_APPLY_TILES,
+    THIN_STREAM_K_TILES, THIN_STREAM_UNITS, THIN_STREAM_UNITS_BF16, TRACE_PIECE_BYTES,
+    WEIGHT_LAYOUT_PREFETCH_CAP,
 };
 
 /// A chip opened for compute on one or more Tensix tiles, in the order the

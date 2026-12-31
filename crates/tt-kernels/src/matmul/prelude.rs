@@ -6,6 +6,7 @@ use crate::datapath::{
     Unpacker, CLEAR_DST,
 };
 use crate::emit;
+use crate::probe::Probe;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{alu, thread};
 use tt_isa::constant;
@@ -81,17 +82,16 @@ pub fn unpack_prelude(op: Operands) -> Vec<Instruction> {
     p
 }
 
-static PROBE_LATE_MATH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static PROBE_CLEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LATE_MATH: Probe<LateMath> = Probe::unset();
 
 /// `nops` ahead of the math role of the one-tile conversions (`bfp`, `bf16`, `fp16`): a math thread
 /// that starts late, as one does on the card now and then. With `clear`, those whose tile is
 /// unpacked to `Dst` clear it as they start, as they once did: the gate's control. Gates only
 /// (`step94_bfp_storage`).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_late_math(nops: u32, clear: bool) {
-    PROBE_LATE_MATH.store(nops, std::sync::atomic::Ordering::Relaxed);
-    PROBE_CLEAR.store(clear, std::sync::atomic::Ordering::Relaxed);
+    LATE_MATH.set(LateMath { nops, clear });
 }
 
 /// What [`probe_late_math`] asks of a conversion's math role: a part of the key of its programs.
@@ -103,10 +103,7 @@ pub(crate) struct LateMath {
 
 /// What [`probe_late_math`] last asked.
 pub(crate) fn late_math() -> LateMath {
-    LateMath {
-        nops: PROBE_LATE_MATH.load(std::sync::atomic::Ordering::Relaxed),
-        clear: PROBE_CLEAR.load(std::sync::atomic::Ordering::Relaxed),
-    }
+    LATE_MATH.get().unwrap_or_default()
 }
 
 /// The start of a one-tile conversion's math role: [`math_prelude`], or, where the unpacker writes

@@ -65,6 +65,8 @@ mod parallel;
 mod plan_context;
 pub mod plan_store;
 pub mod prng;
+#[doc(hidden)]
+pub mod probe;
 pub mod profile;
 pub mod profile_mode;
 pub mod program_cache;

@@ -2,12 +2,18 @@
 
 use tt_device::Transport;
 
-use super::{Session, StoredRegion};
+use super::Session;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceId};
 
+/// A stored trace region as [`Session::probe_trace_regions`] reads it back: its channel, its
+/// offset and its bytes.
+#[cfg(any(test, feature = "test-probes"))]
+pub type StoredRegion = (u32, u64, Vec<u8>);
+
 /// Each unit's `CALL`s of a trace (channel, offset, entries) and its program store's piece count
 /// (`Session::probe_trace_calls`).
+#[cfg(any(test, feature = "test-probes"))]
 pub type TraceCalls = Vec<Option<(Vec<[u32; 3]>, usize)>>;
 
 impl<T: Transport> Session<T> {
@@ -49,6 +55,7 @@ impl<T: Transport> Session<T> {
     /// has run, each unit's stream region (`None` for a unit it does not use) as its channel, its
     /// offset and its bytes read back through the BAR.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_trace_regions(
         &mut self,
         id: TraceId,
@@ -95,6 +102,7 @@ impl<T: Transport> Session<T> {
     /// is in pieces, `Session::place_pieces`) and how many pieces its program store is in.
     /// Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_trace_calls(&self, id: TraceId) -> Result<TraceCalls, TensorError> {
         let t = self.traces.find(id)?;
         Ok(t.units
@@ -187,8 +195,7 @@ impl<T: Transport> Session<T> {
     /// Every unit with lists the host has not seen finish, from the host's record alone (no device
     /// access): its tile, its oldest such list (number and name: the last seen finished is the one
     /// before), how many, and the newest issued. What a failure's report names first, on both cards.
-    #[doc(hidden)]
-    pub fn probe_unfinished(&self) -> Vec<String> {
+    pub(crate) fn unfinished_lists(&self) -> Vec<String> {
         self.units
             .iter()
             .filter_map(|unit| {
@@ -209,8 +216,7 @@ impl<T: Transport> Session<T> {
 
     /// Unit `u`'s lists still queued on the host's record, number and name, oldest first: what a
     /// failure's report names first, with no device access.
-    #[doc(hidden)]
-    pub fn probe_queued(&self, u: usize) -> Vec<(u32, &'static str)> {
+    pub(crate) fn queued_lists(&self, u: usize) -> Vec<(u32, &'static str)> {
         self.units
             .get(u)
             .map(|unit| unit.queued.iter().map(|q| (q.number, q.what)).collect())
@@ -219,8 +225,7 @@ impl<T: Transport> Session<T> {
 
     /// Unit `u`'s last list queued and last finished, for a failure's report (`None`: its mover
     /// is not running). Two reads; never on the normal path.
-    #[doc(hidden)]
-    pub fn probe_unit_queue(&mut self, u: usize) -> Option<(u32, u32)> {
+    pub(crate) fn queue_ends(&mut self, u: usize) -> Option<(u32, u32)> {
         let Session { dev, units, .. } = self;
         let unit = units.get(u)?;
         let (r, m) = (unit.resident.as_ref()?, unit.mover.as_ref()?);

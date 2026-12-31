@@ -31,8 +31,7 @@ impl<T: Transport> Session<T> {
             return self.zero_packed_padding(t, format).map(Some);
         }
         let units = self.spread_for(tiles_of(t));
-        let owned =
-            t.placement.owned() || REPAIR_VIEWS_IN_PLACE.load(std::sync::atomic::Ordering::Relaxed);
+        let owned = t.placement.owned() || REPAIR_VIEWS_IN_PLACE.on();
         if owned && !t.placement.padding().is_spoiled() {
             // A write in place like any other: a packed twin is dropped.
             self.drop_twin(t)?;

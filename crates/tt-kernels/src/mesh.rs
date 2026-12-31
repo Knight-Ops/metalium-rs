@@ -57,11 +57,16 @@ pub use exchange::Move;
 pub use in_turns::InTurns;
 use lane::{dir, Lane};
 pub use meter::{E1Rings, ExchangeRecord, ExchangeSpans, MeteredReplay, Stages};
-pub use proof::{probe_link_proof, LinkProof, ProofFault, LINK_PROOF_BOUND, LINK_PROOF_BYTES};
+#[cfg(any(test, feature = "test-probes"))]
+pub use proof::probe_link_proof;
+pub use proof::{LinkProof, ProofFault, LINK_PROOF_BOUND, LINK_PROOF_BYTES};
 pub use ring::RingTopology;
-pub use stream::{probe_stream, STREAM_ABORT};
+#[cfg(any(test, feature = "test-probes"))]
+pub use stream::probe_stream;
+pub use stream::STREAM_ABORT;
 use trace::Captured;
 pub use trace::{Begin, MeshTrace};
+#[cfg(any(test, feature = "test-probes"))]
 pub use transfers::probe_list_pieces;
 use transfers::LINK_WINDOW;
 use workers::{fan, Worker};

@@ -207,7 +207,7 @@ pub(crate) fn device_op_as(
     let operands = || [Some(a), b, c].into_iter().flatten();
     // The free-op probe (`crate::probe`) before any path the op could take: a kind that keeps its
     // element type, its result the operands' broadcast shape in the asked-for (or `a`'s) dtype.
-    if sig.inputs.first() == Some(&sig.out) {
+    if crate::probe::any_free() && sig.inputs.first() == Some(&sig.out) {
         let shape = operands().try_fold(a.shape().to_vec(), |s, t| broadcast_shape(&s, &t.shape()));
         if let Some(shape) = shape {
             let all: Vec<&TtTensor> = operands().collect();

@@ -11,6 +11,7 @@ use super::{DramTensor, Elem};
 use crate::job::{
     face_row, read_bytes, read_face_row, read_part, slot, write_face_row, write_part, Entry,
 };
+use crate::probe::Switch;
 
 /// [`gather_rows`]'s source for a row it leaves as its slot held it (nothing read).
 pub const GATHER_HOLE: usize = usize::MAX;
@@ -33,14 +34,15 @@ pub fn set_gather_pad_zero(on: bool) {
 
 static GATHER_PAD_ZERO: AtomicBool = AtomicBool::new(true);
 
-static PROBE_GATHER_PAD_SKIP: AtomicBool = AtomicBool::new(false);
+static PROBE_GATHER_PAD_SKIP: Switch = Switch::off();
 
 /// A negative control for gates: [`gather_rows`] reads no zeros into its padding rows, though the
 /// session still declares them zero ([`gather_pad_zero`]), so a product over the gathered rows
 /// sums what the slot held. **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_gather_pad_skip(on: bool) {
-    PROBE_GATHER_PAD_SKIP.store(on, Ordering::Relaxed);
+    PROBE_GATHER_PAD_SKIP.set(on);
 }
 
 /// The padding of a tile whose first `rows` rows are data (`0 < rows < 32`), as bytes of its slot: a
@@ -192,7 +194,7 @@ struct Padding<'a> {
 impl<'a> Padding<'a> {
     /// That of `rows` rows, if any are padding (and the negative control does not skip them).
     fn of(rows: usize, zero: &'a DramTensor) -> Option<Self> {
-        let skipped = PROBE_GATHER_PAD_SKIP.load(Ordering::Relaxed);
+        let skipped = PROBE_GATHER_PAD_SKIP.on();
         (rows % 32 != 0 && !skipped).then(|| Padding {
             zero,
             parts: pad_row_ranges(rows % 32),

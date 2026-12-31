@@ -15,21 +15,26 @@ pub trait ProbeOps {
     }
     /// How many captures the session has begun (`Session::probe_captures`).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_captures(&mut self) -> Result<u64, TtError> {
         Err(no_traces())
     }
     /// Every unit's NC waits since last taken, zeroed (`Session::probe_nc_waits`).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_nc_waits(&mut self) -> Result<Vec<[u32; 8]>, TtError> {
         Err(no_traces())
     }
     /// Program bytes replays have put back in the units' caches: the host's
     /// (`Session::restored_bytes`) and the B movers' (`Session::mover_restored_bytes`).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_restored_bytes(&mut self) -> Result<(u64, u64), TtError> {
         Err(no_traces())
     }
     /// What every unit's program cache recorded since the last call, then logging on or off.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_program_log(
         &mut self,
         _on: bool,
@@ -38,6 +43,7 @@ pub trait ProbeOps {
     }
     /// The tensor-parallel exchange meter (`crate::tp::probe_exchange_meter`).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_exchange_meter(&mut self, _on: bool) -> Result<Vec<crate::tp::TraceMeter>, TtError> {
         Err(TtError::unsupported(
             "the exchange meter is a tensor-parallel device's (`TT_TOPOLOGY=tp:<a>,<b>`)",

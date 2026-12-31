@@ -34,8 +34,7 @@ impl Settled {
 
     /// For a gate: the same with its last used program's use forgotten and its fences dropped, as a
     /// wrong record would have it.
-    #[doc(hidden)]
-    pub fn probe_wrong(&mut self) {
+    pub(crate) fn probe_wrong(&mut self) {
         if let Some((_, u)) = self.uses.iter_mut().rev().find(|(_, u)| u.is_some()) {
             *u = None;
         }
@@ -76,8 +75,7 @@ impl Transition {
 
     /// For a gate: the same with the last program the walk used forgotten, as a wrong record would
     /// have it.
-    #[doc(hidden)]
-    pub fn probe_wrong(&mut self) {
+    pub(crate) fn probe_wrong(&mut self) {
         let start = self.start;
         if let Some(r) = (self.end.resident.iter_mut())
             .filter(|r| r.last_use > start)

@@ -210,7 +210,7 @@ pub(crate) fn check_parts(c: &Capture, coords: &[(u8, u8)]) -> Vec<String> {
         .filter(|(_, r)| r.desc.parts.len() >= 2 && r.desc.agent.is_none())
         .map(|(k, _)| k)
         .collect();
-    if joined.is_empty() || UNCHECKED_PARTS.load(std::sync::atomic::Ordering::Relaxed) {
+    if joined.is_empty() || UNCHECKED_PARTS.on() {
         return Vec::new();
     }
     let pairs: Vec<crate::trace::CallIndex> =
