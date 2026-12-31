@@ -126,7 +126,7 @@ pub use measure::{
 pub use ops::batched::BatchedLayout;
 pub use ops::eltwise::PowExponent;
 #[cfg(any(test, feature = "test-probes"))]
-pub use probe_loads::{ProbeWrites, RowLayout, StreamOrder};
+pub use probe_loads::{RowLayout, StreamOrder};
 pub(crate) use probes::probing_row_stat;
 #[doc(hidden)]
 pub use probes::{

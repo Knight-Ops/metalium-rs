@@ -17559,3 +17559,10 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   runs of three each, `1798714659`, `1798714705`, `1798714740`; medians): 784-512-256-10 0.81, 0.80 and 0.80 ms a step, burn-flex 3.79, 3.77 and
   3.83; 784-128-10 0.65, 0.64 and 0.63, burn-flex 0.49, 0.48 and 0.49; the transformer 2.86, 2.87 and 2.86, burn-flex 3.84, 3.85 and 3.84. The
   rows this replaces had 1.14-1.15 and 3.75 on the card. burn-flex took 2.28-2.62 ms for the larger MLP on 2026-11-29; why it takes longer now was not looked into.
+- **Which product of the blocked delta rule loses the accuracy** (2026-12-31, on the host in f64, one class of product at a time as the
+  Matrix Unit computes it; 128 rows, 4 seeds; the median output error, then the state's). The largest share is the products of the part
+  taken in order, for every kind of keys: with keys alike 0.8, all products on the card give 3.20e-3 and 3.94e-3, and with one class
+  exact 2.30e-3 and 3.30e-3 (the in-order part), 2.58e-3 and 3.94e-3 (`P = Q K^T`), 2.83e-3 and 3.67e-3 (`W`, `U`), 2.86e-3 and
+  2.82e-3 (`T`), 3.14e-3 and 4.17e-3 (`A`). `T` matters to the state, and more the more alike the keys: 5.49e-3 to 3.66e-3 with keys alike
+  0.95, where merging it from leaves of 8 costs 6.21e-2. The fused op, which solves in F32, gives 2.38e-3 and 2.11e-3, and 1.29e-3 and
+  7.63e-4 with the in-order part exact. A refinement step on `T` or blocks of 16 change little.

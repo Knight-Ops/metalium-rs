@@ -10,7 +10,7 @@
 //! (the same finite logits and the same top-1 as burn-flex).
 //!
 //! `smollm2_decode_without_the_embedding_lookup` feeds the model a precomputed embedding row. The
-//! lookup cost 15 s a token when it was measured (`probe_embedding_cost`, 2026-10-12: `select`
+//! lookup cost 15 s a token when it was measured (2026-10-12: `select`
 //! staged the whole table for every element), and the point was to see what the other three
 //! thousand operations of a decoded token cost. `smollm2_decode_with_the_embedding_lookup` is the
 //! whole step from a token id, which the row select (`step171_select_rows`) made affordable.

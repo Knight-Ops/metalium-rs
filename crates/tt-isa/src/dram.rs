@@ -13,15 +13,14 @@ use crate::noc::{Noc0, NocCoord};
 pub const CHANNELS: u8 = 8;
 
 /// NoC endpoints per channel (UMD `NUM_NOC_PORTS_PER_DRAM_BANK`). All three
-/// reach the same memory: `MEASURED` on ttsim
-/// (`probe_dram::which_endpoints_alias_one_channel`), and in UMD's grouping.
+/// reach the same memory, in UMD's grouping: `MEASURED` on ttsim and silicon
+/// (`step15_dram`, divergence row L).
 pub const PORTS: u8 = 3;
 
 /// Bytes of a channel this workspace addresses.
 ///
 /// The specification and UMD say 4 GiB (`DRAM_BANK_SIZE`). ttsim stops at
-/// `0xFF00_0000` and kills the process above it (`probe_niu`, and
-/// `probe_dram::a_four_gib_window_reaches_the_whole_channel`: "DRAM write
+/// `0xFF00_0000` and kills the process above it (`probe_niu`: "DRAM write
 /// overrun"). The top 16 MiB are therefore given up rather than probed on
 /// silicon, where an access the NoC cannot complete takes the host down
 /// (divergence row 35). 8 x 4080 MiB is still 31.9 GiB.
@@ -31,8 +30,7 @@ pub const CHANNEL_BYTES: u64 = 0xFF00_0000;
 ///
 /// `WormholeB0/NoC/Alignment.md`, which covers both chips, says so ("On Blackhole,
 /// they must be congruent mod 64"; Wormhole's rule is 32). ttsim refuses a read congruent mod 32 but not 64 as `UndefinedBehavior`
-/// (`probe_dram::which_congruence_ttsim_demands_of_a_dram_read`, divergence row
-/// 64). L1-to-DRAM writes need C16.
+/// (divergence row 64). L1-to-DRAM writes need C16.
 pub const ALIGN: u64 = 64;
 
 /// One channel's training state, two bits of `GDDR_STATUS` (ARC tag 22).
@@ -100,7 +98,7 @@ pub struct Dram {
 
 impl Dram {
     /// ttsim's chips: every channel present. ttsim publishes no GDDR telemetry;
-    /// all 24 endpoints answer and alias in threes (`probe_dram`).
+    /// all 24 endpoints answer and alias in threes (`step15_dram`).
     pub const FULL: Dram = Dram { usable: 0xFF };
 
     /// From `ENABLED_GDDR` and `GDDR_STATUS`. A channel that is enabled but has
@@ -247,8 +245,8 @@ impl DramChannel {
     /// nothing, and a NoC access that nothing answers is a hung host (row 35).
     /// The numbering is UMD's for an unharvested chip
     /// (`blackhole_coordinate_manager.cpp:303-346`): channels 0-3 at X 17, 4-7
-    /// at X 18, three consecutive Y each from 12. `MEASURED` on ttsim against
-    /// the raw endpoints (`probe_dram::does_ttsim_answer_at_translated_dram_coordinates`).
+    /// at X 18, three consecutive Y each from 12. `MEASURED` on ttsim and
+    /// silicon (`step15_dram`, divergence row L).
     ///
     /// Only for the NIU that owns the port ([`DramChannel::owns`]): `None` for
     /// any other, as for a port past the three.
