@@ -175,20 +175,12 @@ fn multi_card_tests(src: &str) -> Vec<String> {
 /// through a function of its file. A new two-card test cannot run under `tt-lock.sh 0|1` unseen.
 #[test]
 fn every_test_that_opens_two_cards_is_classified_so() {
-    let dir = workspace_root().join("crates/tt-tests/tests");
     let mut found = Vec::new();
     let mut missed = Vec::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
-        .collect();
-    files.sort();
-    for path in files {
-        let bin = path.file_stem().unwrap().to_string_lossy().to_string();
-        let src = std::fs::read_to_string(&path).unwrap();
+    for gate in crate::testrun::gates(&workspace_root().join("crates/tt-tests")) {
+        let src = std::fs::read_to_string(&gate.path).unwrap();
         for name in multi_card_tests(&src) {
-            let full = format!("{bin}::{name}");
+            let full = format!("{}::{name}", gate.name);
             if !two_card(&full) {
                 missed.push(full.clone());
             }
@@ -281,6 +273,7 @@ fn the_card_lock_refuses_what_it_does_not_cover() {
             name: name.into(),
             exe: PathBuf::new(),
             dir: Path::new("crates").join(package),
+            of_gates: false,
         };
         lock(Some(held), None).covers_tests(&[Selected::new(&bin, test.into())])
     };

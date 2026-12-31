@@ -162,6 +162,7 @@ fn a_run_is_held_against_the_list() {
         name: "tensor".into(),
         exe: PathBuf::new(),
         dir: PathBuf::new(),
+        of_gates: false,
     };
     let every = ["a", "b", "c", "d", "s", "left_out"].map(|t| format!("tensor::{t}"));
     let compare = |groups: &[Group], ran: &[Ran]| {
