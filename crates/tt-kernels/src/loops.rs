@@ -242,6 +242,48 @@ fn inline_long(items: &[Item], notes: &mut Vec<LoopForm>, top: bool) -> Vec<Item
     out
 }
 
+/// A shared block: its key, its body, and its slot in the replay buffer if it has one.
+type SharedBlock = (u32, Vec<Instruction>, Option<u32>);
+
+/// The shared blocks of `items`, which take slots from the top of the buffer, in order of first
+/// appearance, as long as they fit; and the slots left below them, from 0, that loops record into.
+fn shared_slots(items: &[Item]) -> (Vec<SharedBlock>, usize) {
+    let mut shared: Vec<SharedBlock> = Vec::new();
+    let mut top = REPLAY_BUFFER as usize;
+    for it in items {
+        if let Item::Shared { key, body } = it {
+            if shared.iter().any(|(k, ..)| k == key) {
+                continue;
+            }
+            let slot = (!body.is_empty() && body.len() <= top).then(|| {
+                top -= body.len();
+                top as u32
+            });
+            shared.push((*key, body.clone(), slot));
+        }
+    }
+    (shared, top)
+}
+
+/// The body of the loop of `items` the MOP configuration saves the most words on, if any, of those
+/// that fit `room` slots.
+fn mop_loop(items: &[Item], room: usize) -> Option<Vec<Instruction>> {
+    let mut best: Option<(Vec<Instruction>, usize)> = None; // (body, words saved)
+    for it in items {
+        let Item::Repeat { times, body } = it else {
+            continue;
+        };
+        let Some(b) = flat_body(body).filter(|b| *times > 1 && b.len() <= room) else {
+            continue;
+        };
+        let saved = words_replayed(*times, b.len()).saturating_sub(words_mop(*times, b.len()));
+        if saved > 0 && best.as_ref().is_none_or(|(_, s)| saved > *s) {
+            best = Some((b, saved));
+        }
+    }
+    best.map(|(body, _)| body)
+}
+
 fn lower_flat(items: &[Item], allow_mop: bool) -> Lowered {
     let has_own = |b: &[Instruction]| b.iter().any(is_expander_insn);
     let own_replay = items.iter().any(|i| match i {
@@ -249,42 +291,14 @@ fn lower_flat(items: &[Item], allow_mop: bool) -> Lowered {
         Item::Repeat { body, .. } => has_own(&Item::unrolled(body)),
         Item::Shared { body, .. } => has_own(body),
     });
-    // Shared blocks take slots from the top of the buffer, in order of first
-    // appearance, as long as they fit; loops record from slot 0 below them.
-    let mut shared: Vec<(u32, Vec<Instruction>, Option<u32>)> = Vec::new(); // key, body, slot
-    let mut top = REPLAY_BUFFER as usize;
-    if !own_replay {
-        for it in items {
-            if let Item::Shared { key, body } = it {
-                if shared.iter().any(|(k, ..)| k == key) {
-                    continue;
-                }
-                let slot = (!body.is_empty() && body.len() <= top).then(|| {
-                    top -= body.len();
-                    top as u32
-                });
-                shared.push((*key, body.clone(), slot));
-            }
-        }
-    }
-    let loop_room = top;
-    // The loop the MOP configuration saves the most on, if any.
-    let mut best: Option<(usize, usize)> = None; // (item index, words saved)
-    if !own_replay && allow_mop {
-        for (k, it) in items.iter().enumerate() {
-            if let Item::Repeat { times, body } = it {
-                if let Some(b) = flat_body(body) {
-                    if *times > 1 && b.len() <= loop_room {
-                        let saved = words_replayed(*times, b.len())
-                            .saturating_sub(words_mop(*times, b.len()));
-                        if saved > 0 && best.is_none_or(|(_, s)| saved > s) {
-                            best = Some((k, saved));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (shared, loop_room) = match own_replay {
+        true => (Vec::new(), REPLAY_BUFFER as usize),
+        false => shared_slots(items),
+    };
+    let mop_body = match !own_replay && allow_mop {
+        true => mop_loop(items, loop_room),
+        false => None,
+    };
     let mut out = Lowered {
         words: Vec::new(),
         mop: None,
@@ -383,10 +397,6 @@ fn lower_flat(items: &[Item], allow_mop: bool) -> Lowered {
         let rest = if resident { times } else { times - 1 };
         // The chosen loop, and every other loop with the same body: one MOP
         // configuration serves them all.
-        let mop_body = best.and_then(|(at, _)| match &items[at] {
-            Item::Repeat { body, .. } => flat_body(body),
-            _ => None,
-        });
         if mop_body.as_ref() == Some(&b) {
             out.mop = Some(MopConfig::Template0(Template0 {
                 a0: replay,

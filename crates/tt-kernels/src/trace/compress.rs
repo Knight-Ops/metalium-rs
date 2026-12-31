@@ -46,6 +46,48 @@ fn generation(e: &[u32; 8]) -> Option<u32> {
     kernel.or_else(|| words::KernelWait::of(e).map(|w| w.generation))
 }
 
+/// What the generation of every kernel entry of `items`, a loop's body, moves by from `iter0` to
+/// `iter1`, its first two turns: 0 unless all move by the same.
+fn generation_step(items: &[Item], iter0: &[[u32; 8]], iter1: &[[u32; 8]]) -> u32 {
+    let mut step = None;
+    let mut at = 0usize;
+    for &(_, span) in items {
+        if let (Some(from), Some(to)) = (generation(&iter0[at]), generation(&iter1[at])) {
+            let moved = to.wrapping_sub(from);
+            if moved == 0 || *step.get_or_insert(moved) != moved {
+                return 0;
+            }
+        }
+        at += span;
+    }
+    step.unwrap_or(0)
+}
+
+/// How many times the first `k` of `items` run on, the second time included: while every word of a
+/// turn is the first turn's and its step in `steps` a turn.
+fn repeats(entries: &[[u32; 8]], items: &[Item], k: usize, steps: &[[u32; 8]]) -> usize {
+    let first = &entries[items[0].0..items[0].0 + steps.len()];
+    let mut reps = 2usize;
+    while reps < dm::record::MAX_EXTENT as usize && (reps + 1) * k <= items.len() {
+        let turn = &items[reps * k..];
+        // The spans first: with them alike, the turn is as long as the first and lies in `entries`.
+        if (0..k).any(|j| items[j].1 != turn[j].1) {
+            break;
+        }
+        let here = &entries[turn[0].0..turn[0].0 + steps.len()];
+        let steady = |(e, (from, step)): (&[u32; 8], (&[u32; 8], &[u32; 8]))| {
+            e[0] == from[0]
+                && (1..8)
+                    .all(|wi| e[wi] == from[wi].wrapping_add((reps as u32).wrapping_mul(step[wi])))
+        };
+        if !here.iter().zip(first.iter().zip(steps)).all(steady) {
+            break;
+        }
+        reps += 1;
+    }
+    reps
+}
+
 /// The best loop that begins at the first of `items`, if one saves enough.
 fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
     // A bounded attention's body is two blocks, its halves in turn: 20 items of 44 entries on a unit
@@ -83,36 +125,13 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
         if (0..body_len).any(|ei| iter0[ei][0] != iter1[ei][0]) {
             continue;
         }
-        // Detect whether all top-level KERNEL/LAUNCH/KERNEL_WAIT items share one non-zero gen_step.
-        let mut gen_step_opt: Option<u32> = None;
-        let mut gen_ok = true;
-        let mut rel_ei = 0usize;
-        for &(_, span) in &items[..k] {
-            if let (Some(from), Some(to)) = (generation(&iter0[rel_ei]), generation(&iter1[rel_ei]))
-            {
-                let dg = to.wrapping_sub(from);
-                if dg == 0 {
-                    gen_ok = false;
-                    break;
-                }
-                match gen_step_opt {
-                    None => gen_step_opt = Some(dg),
-                    Some(prev) if prev != dg => {
-                        gen_ok = false;
-                        break;
-                    }
-                    Some(_) => {}
-                }
-            }
-            rel_ei += span;
-        }
-        let gen_step = if gen_ok { gen_step_opt.unwrap_or(0) } else { 0 };
+        let gen_step = generation_step(&items[..k], iter0, iter1);
 
         // Collect per-(entry, word) deltas; `eff_steps` includes `gen_step` for matching.
         let mut eff_steps = [[0u32; 8]; MAX_BODY_ENTRIES];
         let mut deltas: Vec<(u32, u32)> = Vec::new();
         let mut too_many = false;
-        rel_ei = 0;
+        let mut rel_ei = 0usize;
         'collect: for &(_, span) in &items[..k] {
             let top_gen = gen_step != 0 && is_gen_op(iter0[rel_ei][0]);
             for ei in rel_ei..rel_ei + span {
@@ -138,35 +157,7 @@ fn best_fold(entries: &[[u32; 8]], items: &[Item]) -> Option<Fold> {
         if total > max_block {
             continue;
         }
-        // Extend repetition count while every word matches its linear progression.
-        let mut reps = 2usize;
-        while reps < dm::record::MAX_EXTENT as usize && (reps + 1) * k <= items.len() {
-            let r_start = items[reps * k].0;
-            let ok_spans = (0..k).all(|j| items[j].1 == items[reps * k + j].1);
-            if !ok_spans {
-                break;
-            }
-            let r_entries = &entries[r_start..r_start + body_len];
-            let r_u32 = reps as u32;
-            let mut matches = true;
-            'chk: for ei in 0..body_len {
-                if r_entries[ei][0] != iter0[ei][0] {
-                    matches = false;
-                    break;
-                }
-                for wi in 1..8 {
-                    let want = iter0[ei][wi].wrapping_add(r_u32.wrapping_mul(eff_steps[ei][wi]));
-                    if r_entries[ei][wi] != want {
-                        matches = false;
-                        break 'chk;
-                    }
-                }
-            }
-            if !matches {
-                break;
-            }
-            reps += 1;
-        }
+        let reps = repeats(entries, items, k, &eff_steps[..body_len]);
         let flat = reps * body_len;
         if total + 16 > flat {
             continue;
