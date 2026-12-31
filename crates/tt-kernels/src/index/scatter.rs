@@ -6,7 +6,7 @@ use tt_isa::dm::record::{ScatterRowsFlags, ScatterRowsWord};
 use tt_isa::dm::{fill, record, words, TILE_SLOT};
 use tt_isa::l1::SLOT_DATA;
 
-use crate::job::{read_tile, slot, Entry};
+use crate::job::{read_part, read_tile, slot, transfer_scratch, Entry};
 use crate::tensor::{DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
 
 /// Tile columns a [`scatter_rows_jobs`] batch stages, as [`SELECT_TILES`].
@@ -196,7 +196,16 @@ impl<'a> RowScatter<'a> {
             _ => ScatterRowsFlags::empty(),
         };
         flags.set(ScatterRowsFlags::COLUMN, column);
-        let [idx, stage] = scatter_slots()?;
+        let [idx, stage] = transfer_scratch(
+            "the row scatter's",
+            [
+                ("row scatter index tiles", 2 * TILE_SLOT),
+                (
+                    "row scatter staged tiles",
+                    2 * SCATTER_TILES as u64 * TILE_SLOT,
+                ),
+            ],
+        )?;
         Ok(RowScatter {
             dst,
             indices,
@@ -266,42 +275,46 @@ impl<'a> RowScatter<'a> {
         } else {
             self.indices.tile(0, b)
         };
-        let mut read = read_tile(tile, at, 0);
-        if count <= 16 {
-            read[3] = tile.offset32() + SLOT_DATA;
-            read[4] = at + SLOT_DATA;
-            read[5] = if self.column { count as u32 * 64 } else { 64 };
+        if count > 16 {
+            return read_tile(tile, at, 0);
         }
-        read
+        let bytes = if self.column { count as u32 * 64 } else { 64 };
+        read_part(tile, SLOT_DATA..SLOT_DATA + bytes, 0, at)
     }
-}
-
-/// Where [`scatter_rows_jobs`] stages: two index tiles, and two batches' tiles.
-fn scatter_slots() -> Result<[u32; 2]> {
-    let tiles = 2 * SCATTER_TILES as u64 * TILE_SLOT;
-    let mut req = crate::l1::Requirements::new(1);
-    let idx = req.scratch("row scatter index tiles", 2 * TILE_SLOT, 64, 0..1);
-    let slots = req.scratch("row scatter staged tiles", tiles, 64, 0..1);
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
-    // The mover does not check that `SCATTER_ROWS`'s slots are in the data
-    // arena (`record::SCATTER_ROWS`); they come from this plan, and this is
-    // the check that says so.
-    if !tt_isa::l1::DATA.contains(idx.into(), 2 * TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(stage.into(), tiles)
-    {
-        return Err(TensorError::Shape(
-            "the row scatter's slots are outside the data arena".into(),
-        ));
-    }
-    Ok([idx, stage])
 }
 
 /// The tile columns of a segment a [`scatter_row_segments_jobs`] job takes, to deal its jobs by.
 pub(crate) fn scatter_row_segments_work(values: crate::tensor::BlockOperand<'_>) -> usize {
     values.dims[1].div_ceil(32)
+}
+
+/// The one index of `indices` read to the slot at `idx`, as the first `words` of it. Its first face-row
+/// is read (64 bytes, the index in word 0), then copied into words `1..words` of the slot as
+/// `SCATTER_ROWS` reads them (`(0, r)`: words `0..16`, then `16..32` a face on).
+fn read_repeated_index(indices: &DramTensor, words: usize, idx: u32) -> Vec<Entry> {
+    let first = idx + SLOT_DATA;
+    let copy = |dst: u32, count: usize| {
+        words::L1Copy {
+            op: words::CopyOp::Words,
+            src: first,
+            dst,
+            count: count as u32,
+            src_stride: 0,
+            dst_stride: 4,
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode()
+    };
+    let row = SLOT_DATA..SLOT_DATA + 64;
+    let mut read = vec![read_part(indices.tile(0, 0), row, 0, idx)];
+    if words > 1 {
+        read.push(copy(first + 4, words.min(16) - 1));
+    }
+    if words > 16 {
+        read.push(copy(first + 1024, words - 16));
+    }
+    read
 }
 
 /// One row of `dst` written in place from values that lie as `g` stored rows, side by side:
@@ -375,72 +388,21 @@ pub(crate) fn scatter_row_segments_jobs(
         _ => ScatterRowsFlags::empty(),
     };
     let word = ScatterRowsWord::default().with(half);
-    let mut req = crate::l1::Requirements::new(1);
-    let idx = req.scratch("segment scatter index tile", TILE_SLOT, 64, 0..1);
-    let slots = req.scratch(
-        "segment scatter staged tiles",
-        SCATTER_TILES as u64 * TILE_SLOT,
-        64,
-        0..1,
-    );
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
-    // As `scatter_rows_jobs`: the mover does not check `SCATTER_ROWS`'s slots are in the data
-    // arena; this plan placed them, and this is the check that says so.
-    if !tt_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(stage.into(), SCATTER_TILES as u64 * TILE_SLOT)
-    {
-        return Err(TensorError::Shape(
-            "the segment scatter's slots are outside the data arena".into(),
-        ));
-    }
+    let [idx, stage] = transfer_scratch(
+        "the segment scatter's",
+        [
+            ("segment scatter index tile", TILE_SLOT),
+            (
+                "segment scatter staged tiles",
+                SCATTER_TILES as u64 * TILE_SLOT,
+            ),
+        ],
+    )?;
     let ct = width / 32;
     let (tr, c0) = (a0 / 32, a1 / 32);
     let per_job = ct.div_ceil(units.max(1)).clamp(1, SCATTER_TILES);
     let dst_ref = dst.tensor_ref().encode();
-    // The index: its first face-row (64 bytes, the step's one index in word 0), then copied into
-    // words `1..=r` of the slot as `SCATTER_ROWS` reads them (`(0, r)`: words `0..16`, then
-    // `16..32` a face on).
-    let index_tile = indices.tile(0, 0);
-    let mut index_read = read_tile(index_tile, idx, 0);
-    index_read[3] = index_tile.offset32() + SLOT_DATA;
-    index_read[4] = idx + SLOT_DATA;
-    index_read[5] = 64;
-    let words = (r0 + g) as u32;
-    let word0 = idx + SLOT_DATA;
-    let mut index_side = vec![index_read];
-    if words > 1 {
-        index_side.push(
-            words::L1Copy {
-                op: words::CopyOp::Words,
-                src: word0,
-                dst: word0 + 4,
-                count: words.min(16) - 1,
-                src_stride: 0,
-                dst_stride: 4,
-                reps: 0,
-                steps: words::RepSteps::NONE,
-            }
-            .encode(),
-        );
-    }
-    if words > 16 {
-        index_side.push(
-            words::L1Copy {
-                op: words::CopyOp::Words,
-                src: word0,
-                dst: word0 + 1024,
-                count: words - 16,
-                src_stride: 0,
-                dst_stride: 4,
-                reps: 0,
-                steps: words::RepSteps::NONE,
-            }
-            .encode(),
-        );
-    }
+    let index_side = read_repeated_index(indices, r0 + g, idx);
     let jobs = (0..ct)
         .step_by(per_job)
         .map(|j0| {

@@ -5,7 +5,7 @@ use tt_isa::l1::SLOT_DATA;
 
 use super::select::SELECT_BATCHES;
 use crate::code::Programs;
-use crate::job::{slot, write_bytes};
+use crate::job::{slot, transfer_scratch, write_bytes};
 use crate::memo::KeptPrograms;
 use crate::tensor::{runs, DramTensor, Elem, Job, Pad, Result, Step, TensorError, TransferBatch};
 
@@ -517,30 +517,19 @@ pub(crate) fn select_dense_jobs(
         ));
     }
     let block = DENSE_TILES as u64 * 32 * 128;
-    let mut req = crate::l1::Requirements::new(1);
-    let idx = req.scratch("row select index tile", TILE_SLOT, 64, 0..1);
-    let rows_at = req.scratch("row select dense rows", block + 64, 64, 0..1);
-    let slots = req.scratch(
-        "row select staged tiles",
-        2 * DENSE_TILES as u64 * TILE_SLOT,
-        64,
-        0..1,
-    );
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, stage) = (layout.addr(idx), layout.addr(slots));
+    let [idx, rows_at, stage] = transfer_scratch(
+        "the row select's",
+        [
+            ("row select index tile", TILE_SLOT),
+            ("row select dense rows", block + 64),
+            (
+                "row select staged tiles",
+                2 * DENSE_TILES as u64 * TILE_SLOT,
+            ),
+        ],
+    )?;
     // A GDDR read's two ends are congruent mod 64, and a slot's datums start at `TILE_DATA`.
-    let rows_at = layout.addr(rows_at) + SLOT_DATA;
-    // The mover does not check the record's slots against the data arena: this does.
-    if !tt_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(rows_at.into(), block)
-        || !tt_isa::l1::DATA.contains(stage.into(), 2 * DENSE_TILES as u64 * TILE_SLOT)
-    {
-        return Err(TensorError::Shape(
-            "the row select's slots are outside the data arena".into(),
-        ));
-    }
+    let rows_at = rows_at + SLOT_DATA;
     // As wide as leaves every unit a batch, a power of two so that none is in two slots.
     let width = ct
         .div_ceil((units.max(1) / ort.max(1)).max(1))

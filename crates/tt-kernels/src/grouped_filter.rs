@@ -280,6 +280,9 @@ struct Plan {
     n: usize,
 }
 
+/// A job's kernels, by the live rows of its tile row and its first coefficient tile.
+type ByTile = BTreeMap<(u32, usize), Vec<Programs>>;
+
 impl Plan {
     fn new(n: usize) -> Result<Self> {
         let mut req = Requirements::new(1);
@@ -363,53 +366,157 @@ impl Plan {
         let layout = self.layout(1 + self.n, a_at, self.fixed(tap, 0), c_at, self.result(0));
         programs(Kernel::Tap { of, tap, first }, self.n, rows, &layout)
     }
+
+    /// The programs of every job of `rows` rows, by the live rows of its tile row and its first
+    /// coefficient tile; `None` where one outgrows its slot. `sum` is the parts' form, where there are
+    /// two to add.
+    fn programs(&self, sum: Option<Input>, shape: Shape, rows: usize) -> Option<ByTile> {
+        let mut made = ByTile::new();
+        for row in 0..rows.div_ceil(32) {
+            let live = (rows - 32 * row).min(32) as u32;
+            for first in (0..TILES_A_COEFFICIENT_TILE).step_by(self.n) {
+                if made.contains_key(&(live, first)) {
+                    continue;
+                }
+                let kernels = [
+                    sum.map(|input| self.sum(input, live)),
+                    Some(self.tap(shape, 0, first, live)),
+                    Some(self.tap(shape, 1, first, live)),
+                ];
+                made.insert(
+                    (live, first),
+                    kernels.into_iter().flatten().collect::<Option<_>>()?,
+                );
+            }
+        }
+        Some(made)
+    }
+
+    /// The job of the tiles of `x` from column `col` of tile row `row` on.
+    fn job(
+        &self,
+        x: &Filter<'_>,
+        out: &DramTensor,
+        [row, col]: [usize; 2],
+        kernels: &[Programs],
+    ) -> Job {
+        let (n, [_, ct]) = (self.n, out.grid());
+        let read = |t: &DramTensor, at: usize, n: usize, slot: u32| {
+            read_run(&t.tensor_ref(), at..at + n, t.grid()[1], slot)
+        };
+        let init = self.l1.semaphore_init();
+        let at = row * ct + col;
+        let mut reads: Vec<Vec<[u32; 8]>> = Vec::new();
+        let mut first = crate::sandwich::part_reads(x.parts[0], at, n, self.rows(1));
+        if let [_, b] = x.parts {
+            let part = self.l1.addr("filter part");
+            first.extend(crate::sandwich::part_reads(b, at, n, part));
+            reads.push(std::mem::take(&mut first));
+        }
+        for tap in 0..2 {
+            let mut list = std::mem::take(&mut first);
+            let tile = x.taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
+            let tile = row * x.projected.grid()[1] + tile;
+            list.extend(read(x.projected, tile, 1, self.fixed(tap, 0)));
+            list.extend(read(x.fixed[tap], col, n, self.fixed(tap, 1)));
+            if let Some(z) = x.add.filter(|_| tap == 0) {
+                list.extend(read(z, at, n, self.result(1)));
+            }
+            reads.push(list);
+        }
+        let mut writes = write_run(self.result(1), &out.tensor_ref(), at..at + n).to_vec();
+        if let (Some(stack), Some(height)) = (x.stack, tensor::stack_height(out.rows)) {
+            let from = self.result(1) + SLOT_DATA;
+            writes.extend(tensor::stack_writes(
+                stack,
+                height,
+                col..col + n,
+                from,
+                SLOT_BYTES,
+            ));
+        }
+        let last = kernels.len() - 1;
+        let mut job: Job = Vec::new();
+        for (k, (programs, entries)) in kernels.iter().zip(reads).enumerate() {
+            job.extend([
+                Step::List {
+                    what: "filter gather",
+                    entries,
+                },
+                Step::kernel(programs.clone(), init.clone(), Some((k % 2) as u8)),
+                Step::List {
+                    what: "filter scatter",
+                    entries: match k == last {
+                        true => std::mem::take(&mut writes),
+                        false => Vec::new(),
+                    },
+                },
+            ]);
+        }
+        job
+    }
+}
+
+impl Filter<'_> {
+    /// How the rows' parts come and what the result is, or why the filter is refused.
+    fn check(&self) -> Result<(Input, Elem)> {
+        let Some((&a, rest)) = self.parts.split_first() else {
+            return Err(error("no rows"));
+        };
+        let (rows, cols) = (a.rows, a.cols);
+        let shape = |t: &DramTensor| [t.rows, t.cols];
+        let stream = |t: &DramTensor| shape(t) == [rows, cols];
+        let sound = rows > 0
+            && takes(cols, self.block)
+            && rows % self.block == 0
+            && rest.len() < 2
+            && rest.iter().all(|t| stream(t))
+            && self.add.is_none_or(stream)
+            && self.fixed.iter().all(|f| shape(f) == [32, cols])
+            && self.projected.rows == rows
+            && self
+                .taps
+                .iter()
+                .all(|t| t % 32 == 0 && t + cols / GROUP <= self.projected.cols);
+        if !sound {
+            return Err(error(format!(
+                "[{rows}, {cols}] in blocks of {} by coefficients {:?} from {:?} and {:?}",
+                self.block,
+                shape(self.projected),
+                self.taps,
+                self.fixed.map(shape)
+            )));
+        }
+        let input = match a.elem {
+            Elem::BF16 if !rest.is_empty() => Input::Bf16,
+            Elem::BFP8 if !rest.is_empty() => Input::Bfp8,
+            Elem::F32 => Input::Fp32,
+            other => return Err(error(format!("{} parts of {other:?}", self.parts.len()))),
+        };
+        for t in rest {
+            t.expect("a filter's part", a.elem)?;
+        }
+        for t in self
+            .fixed
+            .into_iter()
+            .chain(self.add)
+            .chain([self.projected])
+        {
+            t.expect("a filter's operand", Elem::F32)?;
+        }
+        let elem = match (self.out, tensor::bf16_result()) {
+            (Elem::BF16, Out::Bf16 | Out::Bf16Unrounded) => Elem::BF16,
+            (Elem::F32 | Elem::BF16, _) => Elem::F32,
+            (other, _) => return Err(error(format!("a result of {other:?}"))),
+        };
+        Ok((input, elem))
+    }
 }
 
 /// The filter's jobs for `units` units: each a tile row's few tiles.
 pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work> {
-    let Some((&a, rest)) = x.parts.split_first() else {
-        return Err(error("no rows"));
-    };
-    let (rows, cols) = (a.rows, a.cols);
-    let shape = |t: &DramTensor| [t.rows, t.cols];
-    let stream = |t: &DramTensor| shape(t) == [rows, cols];
-    let sound = rows > 0
-        && takes(cols, x.block)
-        && rows % x.block == 0
-        && rest.len() < 2
-        && rest.iter().all(|t| stream(t))
-        && x.add.is_none_or(stream)
-        && x.fixed.iter().all(|f| shape(f) == [32, cols])
-        && x.projected.rows == rows
-        && x.taps
-            .iter()
-            .all(|t| t % 32 == 0 && t + cols / GROUP <= x.projected.cols);
-    if !sound {
-        return Err(error(format!(
-            "[{rows}, {cols}] in blocks of {} by coefficients {:?} from {:?} and {:?}",
-            x.block,
-            shape(x.projected),
-            x.taps,
-            x.fixed.map(shape)
-        )));
-    }
-    let input = match a.elem {
-        Elem::BF16 if !rest.is_empty() => Input::Bf16,
-        Elem::BFP8 if !rest.is_empty() => Input::Bfp8,
-        Elem::F32 => Input::Fp32,
-        other => return Err(error(format!("{} parts of {other:?}", x.parts.len()))),
-    };
-    for t in rest {
-        t.expect("a filter's part", a.elem)?;
-    }
-    for t in x.fixed.into_iter().chain(x.add).chain([x.projected]) {
-        t.expect("a filter's operand", Elem::F32)?;
-    }
-    let elem = match (x.out, tensor::bf16_result()) {
-        (Elem::BF16, Out::Bf16 | Out::Bf16Unrounded) => Elem::BF16,
-        (Elem::F32 | Elem::BF16, _) => Elem::F32,
-        (other, _) => return Err(error(format!("a result of {other:?}"))),
-    };
+    let (input, elem) = x.check()?;
+    let (rows, cols) = (x.parts[0].rows, x.parts[0].cols);
     let shape = Shape {
         block: x.block as u32,
         add: x.add.is_some(),
@@ -423,32 +530,7 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
     // A job's programs hold one for every tile: fewer tiles where they outgrow their slots.
     let (plan, programs) = loop {
         let plan = Plan::new(n)?;
-        let mut programs: BTreeMap<(u32, usize), Vec<Programs>> = BTreeMap::new();
-        let mut fits = true;
-        for row in 0..rt {
-            let live = (rows - 32 * row).min(32) as u32;
-            for first in (0..TILES_A_COEFFICIENT_TILE).step_by(n) {
-                if programs.contains_key(&(live, first)) {
-                    continue;
-                }
-                let all: Option<Vec<Programs>> = [
-                    (!rest.is_empty()).then(|| plan.sum(input, live)),
-                    Some(plan.tap(shape, 0, first, live)),
-                    Some(plan.tap(shape, 1, first, live)),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                match all {
-                    Some(all) => programs.insert((live, first), all),
-                    None => {
-                        fits = false;
-                        None
-                    }
-                };
-            }
-        }
-        if fits {
+        if let Some(programs) = plan.programs((x.parts.len() > 1).then_some(input), shape, rows) {
             break (plan, programs);
         }
         if n == JOB_TILES[0] {
@@ -458,64 +540,12 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
     };
 
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
-    let read = |t: &DramTensor, at: usize, n: usize, slot: u32| {
-        read_run(&t.tensor_ref(), at..at + n, t.grid()[1], slot)
-    };
-    let init = plan.l1.semaphore_init();
     let mut jobs: Vec<Job> = Vec::with_capacity(rt * ct / n);
     for row in 0..rt {
         let live = (rows - 32 * row).min(32) as u32;
         for col in (0..ct).step_by(n) {
-            let at = row * ct + col;
-            let mut reads: Vec<Vec<[u32; 8]>> = Vec::new();
-            let mut first = crate::sandwich::part_reads(a, at, n, plan.rows(1));
-            if let [b] = rest {
-                let part = plan.l1.addr("filter part");
-                first.extend(crate::sandwich::part_reads(b, at, n, part));
-                reads.push(std::mem::take(&mut first));
-            }
-            for tap in 0..2 {
-                let mut list = std::mem::take(&mut first);
-                let tile = x.taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
-                let tile = row * x.projected.grid()[1] + tile;
-                list.extend(read(x.projected, tile, 1, plan.fixed(tap, 0)));
-                list.extend(read(x.fixed[tap], col, n, plan.fixed(tap, 1)));
-                if let Some(z) = x.add.filter(|_| tap == 0) {
-                    list.extend(read(z, at, n, plan.result(1)));
-                }
-                reads.push(list);
-            }
-            let mut writes = write_run(plan.result(1), &out.tensor_ref(), at..at + n).to_vec();
-            if let (Some(stack), Some(height)) = (x.stack, tensor::stack_height(rows)) {
-                let from = plan.result(1) + SLOT_DATA;
-                writes.extend(tensor::stack_writes(
-                    stack,
-                    height,
-                    col..col + n,
-                    from,
-                    SLOT_BYTES,
-                ));
-            }
             let kernels = &programs[&(live, col % TILES_A_COEFFICIENT_TILE)];
-            let last = kernels.len() - 1;
-            let mut job: Job = Vec::new();
-            for (k, (programs, entries)) in kernels.iter().zip(reads).enumerate() {
-                job.extend([
-                    Step::List {
-                        what: "filter gather",
-                        entries,
-                    },
-                    Step::kernel(programs.clone(), init.clone(), Some((k % 2) as u8)),
-                    Step::List {
-                        what: "filter scatter",
-                        entries: match k == last {
-                            true => std::mem::take(&mut writes),
-                            false => Vec::new(),
-                        },
-                    },
-                ]);
-            }
-            jobs.push(job);
+            jobs.push(plan.job(x, &out, [row, col], kernels));
         }
     }
     let reads = x.parts.iter().copied().chain(x.fixed).chain([x.projected]);

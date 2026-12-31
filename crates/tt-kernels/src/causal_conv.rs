@@ -34,7 +34,7 @@ use tt_isa::{
     sync::{self, Unit},
 };
 
-use crate::job::slot;
+use crate::job::{read_tile, slot, transfer_scratch, write_part};
 use crate::{
     code::{Code, Loop, Programs},
     datapath::{
@@ -794,48 +794,25 @@ pub fn build_carry(
     let ct = c.div_ceil(32);
     let width = ct.div_ceil(units.max(1)).clamp(1, CARRY_TILES);
     let groups = ct.div_ceil(width);
-    let mut req = Requirements::new(1);
-    let align = tt_isa::dram::ALIGN;
-    let idx = req.scratch("carry index tile", TILE_SLOT, align, 0..1);
-    let staged = req.scratch(
-        "carry staged tiles",
-        2 * 2 * CARRY_TILES as u64 * TILE_SLOT,
-        align,
-        0..1,
-    );
-    let layout = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let (idx, staged) = (layout.addr(idx), layout.addr(staged));
-    // The mover does not check `SELECT_ROWS`'s slots against the data arena: this does.
-    if !tt_isa::l1::DATA.contains(idx.into(), TILE_SLOT)
-        || !tt_isa::l1::DATA.contains(staged.into(), 4 * CARRY_TILES as u64 * TILE_SLOT)
-    {
-        return Err(TensorError::Shape(
-            "the carry's slots are outside the data arena".into(),
-        ));
-    }
+    let [idx, staged] = transfer_scratch(
+        "the carry's",
+        [
+            ("carry index tile", TILE_SLOT),
+            ("carry staged tiles", 4 * CARRY_TILES as u64 * TILE_SLOT),
+        ],
+    )?;
     let out = DramTensor::alloc_elem(alloc, past, c, Elem::F32)?;
     out.set_pad(Pad::Undefined);
     // Row `q` of the index slot, read as a `[1, n]` tile's row 0.
     let row = |q: usize| idx + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
     let (rx, rs) = (x.tensor_ref().encode(), state.tensor_ref().encode());
-    let index_tile = index.tile(0, 0);
     let batch = |b: usize, g: usize| {
         let j0 = g * width;
         let w = width.min(ct - j0);
         // This batch's `x` tiles, then the state's, the other half of the staging every batch.
         let xs = slot(staged, b % 2 * 2 * CARRY_TILES);
         let ss = slot(xs, CARRY_TILES);
-        let mut read = vec![words::Move {
-            op: words::MoveOp::Read,
-            channel: u32::from(index_tile.channel().index()),
-            port: 0,
-            offset: index_tile.offset32(),
-            l1: idx,
-            len: index_tile.len32(),
-        }
-        .encode()];
+        let mut read = vec![read_tile(index.tile(0, 0), idx, 0)];
         for (at, bound, first, to, r) in [
             (row(past), x.rows, x0 + j0, xs, rx),
             (row(past + 1), past, j0, ss, rs),
@@ -869,16 +846,8 @@ pub fn build_carry(
                     }
                     .encode(),
                 );
-                let to = out.tile(0, j0 + k);
-                words::Move {
-                    op: words::MoveOp::Write,
-                    channel: u32::from(to.channel().index()),
-                    port: k as u32 % u32::from(tt_isa::dram::PORTS),
-                    offset: to.offset32() + SLOT_DATA,
-                    l1: xk + SLOT_DATA,
-                    len: 4096,
-                }
-                .encode()
+                let values = SLOT_DATA..SLOT_DATA + 4096;
+                write_part(xk, out.tile(0, j0 + k), values, k)
             })
             .collect::<Vec<_>>();
         crate::tensor::TransferBatch { read, write }
