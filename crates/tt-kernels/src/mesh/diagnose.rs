@@ -143,9 +143,10 @@ impl<T: Transport> Mesh<T> {
                 let queue = session.probe_unit_queue(u);
                 say(format!(
                     "card {s}'s unit {u} lists queued/finished {}",
-                    queue.map_or("(mover not running)".to_string(), |(q, f)| format!(
-                        "{q:#x}/{f:#x}"
-                    ))
+                    queue.map_or_else(
+                        || "(mover not running)".to_string(),
+                        |(q, f)| format!("{q:#x}/{f:#x}")
+                    )
                 ));
                 say(format!(
                     "reading card {s}'s unit {u} credit words BELL and ARRIVED"

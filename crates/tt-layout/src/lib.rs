@@ -43,7 +43,7 @@ pub fn tilize(src: &TensorView<'_>, layout: &Layout) -> Result<Vec<u8>, LayoutEr
     let images = out.chunks_exact_mut(layout.image().total_bytes());
     for (tile, image) in images.enumerate() {
         layout.for_each_datum(tile, |datum, element| {
-            let bits = element.map_or(layout.pad_bits(), |at| src.element(at));
+            let bits = element.map_or_else(|| layout.pad_bits(), |at| src.element(at));
             layout.write_datum(image, datum, bits)
         })?;
     }

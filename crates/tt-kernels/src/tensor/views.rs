@@ -12,7 +12,7 @@ impl DramTensor {
     pub fn retyped(&self, elem: Elem) -> Result<Self> {
         if !matches!(
             (self.elem, elem),
-            (Elem::Bool, Elem::I32) | (Elem::I32, Elem::I32) | (Elem::Bool, Elem::Bool)
+            (Elem::Bool | Elem::I32, Elem::I32) | (Elem::Bool, Elem::Bool)
         ) {
             return Err(TensorError::Elem {
                 op: format!("a {:?} tensor read as {elem:?}", self.elem),

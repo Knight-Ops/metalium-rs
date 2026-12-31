@@ -138,7 +138,7 @@ impl Moments {
         };
         let read = read(&path)?.into_iter().map(whole);
         read.collect::<Option<_>>()
-            .ok_or(format!("{}: not a file of moments", path.display()))
+            .ok_or_else(|| format!("{}: not a file of moments", path.display()))
     }
 }
 

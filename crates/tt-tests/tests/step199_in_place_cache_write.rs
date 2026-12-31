@@ -39,7 +39,7 @@ const DIM: usize = 32;
 fn float2(t: Tensor<TtBackend, 2>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -60,7 +60,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 fn payload(out: &[OutputPayload], i: usize) -> Vec<f32> {
     match &out[i] {
         OutputPayload::F32(v) => v.clone(),
-        other => panic!("output {i} as {other:?}"),
+        other @ OutputPayload::Bits(_) => panic!("output {i} as {other:?}"),
     }
 }
 
@@ -275,10 +275,7 @@ fn refused(
         Err(e) => e
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| {
-                e.downcast_ref::<&str>()
-                    .map(std::string::ToString::to_string)
-            })
+            .or_else(|| e.downcast_ref::<&str>().map(ToString::to_string))
             .unwrap_or_default(),
     };
     assert!(
@@ -541,7 +538,7 @@ fn f32_state(seed: u32, dims: [usize; 4], d: &TtDevice) -> TtTensor {
             t.ensure_resident();
             t
         }
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -570,7 +567,7 @@ fn bf16_state(bits: Vec<u16>, dims: [usize; 4], d: &TtDevice) -> TtTensor {
             t.ensure_resident();
             t
         }
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 
@@ -588,7 +585,7 @@ fn blocks_written(fd: [usize; 4], bd: [usize; 4], d: &TtDevice) {
     let (fs, bs) = (f, b);
     let out = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     };
     set.capture(0, &[&pp], || {
         let f = Tensor::<TtBackend, 4>::from_primitive(TensorPrimitive::Float(fs.clone()));
@@ -840,7 +837,7 @@ fn a_batch_s_chunks_write_each_sequence_s_block_in_place() {
 fn float4(t: Tensor<TtBackend, 4>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 

@@ -379,11 +379,10 @@ impl ProfileReport {
             "\nTails (each op's eighths: GB/s of its own units, the units that ran a share of it, and \
              of units reading ahead for later ops; its own units still at work, a mean an op; and the \
              card's capacity at {CARD_READ_GBPS} GB/s left unused in the eighths after its first unit \
-             arrived): **{:.1} us unused in tails a replay**, an upper bound on what reading ahead \
+             arrived): **{slack:.1} us unused in tails a replay**, an upper bound on what reading ahead \
              from freed units could save.\n\n\
              | label | ops | tail slack us | own GB/s by eighth | ahead GB/s by eighth | \
-             own units at work by eighth |\n|---|--:|--:|---|---|---|",
-            slack
+             own units at work by eighth |\n|---|--:|--:|---|---|---|"
         );
         let mut labels: Vec<_> = labels.into_iter().collect();
         labels.sort_by(|a, b| b.1.slack.total_cmp(&a.1.slack));

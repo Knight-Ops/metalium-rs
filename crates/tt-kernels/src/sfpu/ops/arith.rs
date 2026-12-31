@@ -98,7 +98,7 @@ pub(super) fn relu(g_row: Option<u32>, scope: Scope) -> Code {
         };
         p.mov(LReg::ZERO, LReg::L2);
         p.if_(Cond::Less(LReg::ZERO, LReg::L0), |p| {
-            p.if_(Cond::Less(LReg::L0, LReg::L5), |p| p.mov(kept, LReg::L2))
+            p.if_(Cond::Less(LReg::L0, LReg::L5), |p| p.mov(kept, LReg::L2));
         });
         p.store(LReg::L2, Format::Fp32, OUT_ROW + o);
     });

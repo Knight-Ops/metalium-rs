@@ -16,7 +16,7 @@ use burn_tt::{tensor_traffic, TtBackend};
 fn computed_on_device(t: &Tensor<TtBackend, 2>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 use tt_tests::burn_device::{with_device, Config};

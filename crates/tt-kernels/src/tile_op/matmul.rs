@@ -514,7 +514,7 @@ impl Microkernel for Mma {
                     .filter(|_| !tensor::probing_channel_runs_unpermuted());
                 if let Some(n) = runs {
                     let run = tiles[1] / n;
-                    for out in outputs.iter_mut() {
+                    for out in &mut outputs {
                         for (kk, pair) in out.pairs.iter_mut().enumerate() {
                             pair.1 = b_at + ((kk % n) * run + kk / n) as u64 * slots.b;
                         }
@@ -785,14 +785,14 @@ impl Plan {
         };
         let mut op = product.cut(schedule)?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(rc);
-        op.ahead = self.busy.clone();
+        op.ahead.clone_from(&self.busy);
         if self.share.is_some() {
             if !jobs.is_empty() {
                 return Err(TensorError::Shape(
                     "a shared product's jobs come first: its deal names units by position".into(),
                 ));
             }
-            op.share = self.share.clone();
+            op.share.clone_from(&self.share);
         }
         let (more, tile) = op.jobs_described(self.units, Overlap::Off, jobs.len())?;
         jobs.extend(more);

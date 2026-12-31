@@ -428,7 +428,10 @@ impl ProfileReport {
         for (_, i, one, even) in held.into_iter().take(25) {
             let o = &t.ops[i];
             let (channel, bytes, reads) = busiest_channel(&o.bytes);
-            let us = parts[i].map_or("not sampled".into(), |b| format!("{:.1}", self.us(b.span)));
+            let us = parts[i].map_or_else(
+                || "not sampled".into(),
+                |b| format!("{:.1}", self.us(b.span)),
+            );
             let _ = writeln!(
                 out,
                 "| {i} | {} | {} | {us} | {channel} | {bytes:.0} | {reads:.0} | {} | {:.0} | {} \
@@ -519,7 +522,7 @@ impl ProfileReport {
              times over |\n|--:|---|---|--:|--:|--:|--:|--:|--:|"
         );
         let times = |moved, distinct| {
-            times_over(moved, distinct).map_or("-".to_string(), |t| format!("{t:.1}"))
+            times_over(moved, distinct).map_or_else(|| "-".to_string(), |t| format!("{t:.1}"))
         };
         for (i, o) in ops.into_iter().take(25) {
             let [read, write] = o.bytes.placed();

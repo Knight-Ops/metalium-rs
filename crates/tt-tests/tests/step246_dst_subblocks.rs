@@ -437,7 +437,7 @@ fn probe_wrong_tiles() {
             .unwrap();
         let w = DramTensor::from_bfp(p);
         let shape: Vec<usize> = std::env::var("TT_PROBE_SHAPE")
-            .unwrap_or("2,4,8".into())
+            .unwrap_or_else(|_| "2,4,8".into())
             .split(',')
             .map(|x| x.parse().unwrap())
             .collect();

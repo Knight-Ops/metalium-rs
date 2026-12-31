@@ -42,7 +42,9 @@ fn ints(shape: &[usize], seed: usize) -> TensorData {
 /// time, so no fork happens while another test is attaching.
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     static TURN: Mutex<()> = Mutex::new(());
-    let turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    let turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_default_engine();
     turn
 }
@@ -62,7 +64,7 @@ fn product(device: &TtDevice) -> (TensorData, bool) {
     let c = a.matmul(b);
     let resident = match c.clone().into_primitive() {
         burn_tensor::TensorPrimitive::Float(t) => t.computed_on_device(),
-        _ => panic!("unexpected quantized tensor"),
+        burn_tensor::TensorPrimitive::QFloat(_) => panic!("unexpected quantized tensor"),
     };
     (c.into_data(), resident)
 }

@@ -174,7 +174,7 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
                     len: bytes,
                 }
                 .encode(),
-            )
+            );
         };
         if last {
             // Sixteen ids a face row, each into row `r`.

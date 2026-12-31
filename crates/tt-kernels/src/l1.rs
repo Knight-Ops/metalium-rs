@@ -898,7 +898,7 @@ mod tests {
         assert!(init.contains(&(p.semaphore(b), 1, tt_isa::sync::MAX_VALUE)));
         check(&r, &p, DATA).unwrap();
         // And the checker refuses a plan that shares them anyway.
-        let mut bad = p.clone();
+        let mut bad = p;
         bad.sems[1] = bad.sems[0];
         assert!(check(&r, &bad, DATA).unwrap_err().contains("start at"));
     }

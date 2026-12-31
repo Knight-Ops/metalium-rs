@@ -209,7 +209,8 @@ impl Bank {
             let sites: std::collections::BTreeSet<&str> = here.iter().map(|m| m.site).collect();
             for site in sites {
                 let moment = moments.remove(site);
-                let moment = moment.ok_or(format!("layer {layer} has no moment of '{site}'"))?;
+                let moment =
+                    moment.ok_or_else(|| format!("layer {layer} has no moment of '{site}'"))?;
                 let factor = Factor::new(&moment.sum, moment.width)
                     .map_err(|e| format!("layer {layer} {site}: {e}"))?;
                 drop(moment);
@@ -287,7 +288,7 @@ impl Bank {
     /// `[inputs, outputs]` of matrix `m`, held in any format.
     pub fn dims(&self, m: &Matrix) -> Result<[usize; 2], String> {
         let format = FORMATS.into_iter().find(|f| self.has(m, &[*f]));
-        let format = format.ok_or(format!("the bank has no {}", m.name))?;
+        let format = format.ok_or_else(|| format!("the bank has no {}", m.name))?;
         Ok(self.held(m, format)?.dims)
     }
 

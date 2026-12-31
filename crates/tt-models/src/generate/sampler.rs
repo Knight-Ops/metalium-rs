@@ -283,7 +283,7 @@ fn draw(mut kept: Vec<(usize, f64)>, sampler: &Sampler, u: f64) -> Option<usize>
         left -= w.1;
         left < 0.0
     });
-    drawn.or(kept.last()).map(|w| w.0)
+    drawn.or_else(|| kept.last()).map(|w| w.0)
 }
 
 /// How far below the largest logit (after temperature) a token can still be drawn: a Gumbel draw

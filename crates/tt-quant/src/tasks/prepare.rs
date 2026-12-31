@@ -57,7 +57,7 @@ fn on_model(a: &Args, task: Task) -> Result<(), String> {
 
 /// Layers asked for, of those there are.
 fn layers<M: Stages>(a: &Args, model: &M) -> usize {
-    a.layers.unwrap_or(model.depth()).min(model.depth())
+    a.layers.unwrap_or_else(|| model.depth()).min(model.depth())
 }
 
 /// The calibration set and its moments kept so far.

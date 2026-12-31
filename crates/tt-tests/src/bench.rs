@@ -217,7 +217,7 @@ impl Conditions {
 }
 
 fn opt(v: Option<u32>) -> String {
-    v.map_or("null".into(), |v| v.to_string())
+    v.map_or_else(|| "null".into(), |v| v.to_string())
 }
 
 fn escape(s: &str) -> String {

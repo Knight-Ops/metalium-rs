@@ -67,7 +67,7 @@ impl Transport for FakeTransport {
                     && i != KERNEL_RESERVED_WINDOW
                     && !taken.contains(&i)
             })
-            .ok_or(TransportError::OutOfBounds {
+            .ok_or_else(|| TransportError::OutOfBounds {
                 bar: kind.bar(),
                 offset: 0,
                 len: 0,

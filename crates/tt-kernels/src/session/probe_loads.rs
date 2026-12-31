@@ -309,7 +309,7 @@ impl<T: Transport> Session<T> {
             );
         }
         let runs = tensor::runs(rows, producers.len(), usize::MAX);
-        let most = runs.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
+        let most = runs.iter().map(ExactSizeIterator::len).max().unwrap_or(0) as u64;
         let bytes = rt as u64 * TILE_SLOT;
         let data = tt_isa::l1::DATA;
         let region = data.end - bytes;

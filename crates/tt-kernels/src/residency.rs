@@ -95,7 +95,11 @@ pub(crate) fn probing() -> bool {
 /// The graphs and plans [`probe_residency_plan`] made since the last call, in capture order.
 #[doc(hidden)]
 pub fn take_plans() -> Vec<(Graph, Plan)> {
-    std::mem::take(&mut *PLANS.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(
+        &mut *PLANS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
 }
 
 /// Plan capture `c`, ending ([`probe_residency_plan`]), print it and keep it.
@@ -110,7 +114,7 @@ pub(crate) fn keep(g: Graph, plan: Plan) {
     eprint!("{}", plan.report(&g));
     PLANS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((g, plan));
 }
 
@@ -224,7 +228,12 @@ impl Tensor {
     /// What one unit holds of it in L1 to serve every op that reads it: the most tiles any one
     /// unit reads, over all its readers, in slots of its own size.
     pub fn bytes_a_unit(&self) -> u64 {
-        let tiles = self.read_by().values().map(|s| s.len()).max().unwrap_or(0) as u64;
+        let tiles = self
+            .read_by()
+            .values()
+            .map(BTreeSet::len)
+            .max()
+            .unwrap_or(0) as u64;
         (tiles * self.slot_bytes).div_ceil(ALIGN) * ALIGN
     }
 

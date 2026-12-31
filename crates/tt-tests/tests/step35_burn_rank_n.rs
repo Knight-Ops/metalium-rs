@@ -57,7 +57,7 @@ fn same(got: Vec<u32>, want: Vec<u32>) -> bool {
 fn computed_on_device<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 

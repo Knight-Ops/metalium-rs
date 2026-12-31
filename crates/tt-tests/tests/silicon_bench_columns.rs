@@ -40,9 +40,10 @@ fn floats(seed: u64, n: usize) -> Vec<f32> {
 #[test]
 #[ignore = "benchmark: cargo xtask bench --filter silicon_bench_columns"]
 fn eager_products_over_a_weight_laid_by_column() {
-    let rows: Vec<usize> = std::env::var("TT_COLUMNS_ROWS").map_or(vec![1, 64, 256, 512], |v| {
-        v.split(',').map(|x| x.trim().parse().unwrap()).collect()
-    });
+    let rows: Vec<usize> = std::env::var("TT_COLUMNS_ROWS").map_or_else(
+        |_| vec![1, 64, 256, 512],
+        |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
+    );
     println!(
         "BENCH {{\"kind\":\"conditions\",\"git\":\"{}\",\"release\":{},\"card\":{},\"tiles\":\"all\",\"warmups\":{WARMUPS},\"samples\":{SAMPLES},\"weights\":\"bf16\",\"timing\":\"host dispatch through sync, ABBA interleaved/by column/by column/interleaved; validation outside timing\"}}",
         tt_tests::bench::git_sha(),

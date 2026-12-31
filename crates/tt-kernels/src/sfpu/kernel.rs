@@ -583,10 +583,10 @@ fn roles_looped(
         match (operands, layout.b_at) {
             // `step38_gpr_add`, as a tile's base steps.
             (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => {
-                unpack.push(backend::add_gprs(B_GPR, UNPACK_STRIDE_GPR, B_GPR))
+                unpack.push(backend::add_gprs(B_GPR, UNPACK_STRIDE_GPR, B_GPR));
             }
             (Operands::Binary | Operands::ColBroadcast, Some(b)) => {
-                set(&mut unpack, B_GPR, back(base(b)))
+                set(&mut unpack, B_GPR, back(base(b)));
             }
             (Operands::RowBroadcast, Some(b)) => {
                 set(&mut unpack, B_GPR, back(base(b)));
@@ -1108,7 +1108,7 @@ mod tests {
                 if items > 1 {
                     let plain = Layout {
                         b_per: None,
-                        ..layout.clone()
+                        ..layout
                     };
                     let (code, loops) = roles_unrolled(&plain, operands, &math, false, formats);
                     let got = evaluate(&expand(&code[0], &loops[0])).0;

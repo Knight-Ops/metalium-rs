@@ -43,7 +43,8 @@ fn translated(channel: usize, port: usize) -> (u8, u8) {
 
 fn scratch(name: &str) -> PathBuf {
     let dir =
-        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or("/tmp".into())).join(name);
+        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+            .join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

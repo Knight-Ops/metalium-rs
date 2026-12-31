@@ -247,7 +247,7 @@ fn k_block_matmul_baselines() {
                     continue;
                 }
                 s.set_matmul_k_block_limit(limit.and_then(NonZeroUsize::new));
-                let label = limit.map_or("unsplit".to_string(), |l| format!("k_block={l}"));
+                let label = limit.map_or_else(|| "unsplit".to_string(), |l| format!("k_block={l}"));
                 let before = s.dataflow_stats().clone();
                 let mut samples = Vec::new();
                 for repetition in 0..9 {
@@ -750,13 +750,15 @@ fn matmul_throughput() {
             burn_tt::set_count_trace_bytes(d, true).unwrap();
             // `TT_MATMUL_SHAPES` (`m,k,n;m,k,n;...`) replaces the default shapes: a prefill chunk's
             // own products, say.
-            let shapes: Vec<(usize, usize, usize)> = std::env::var("TT_MATMUL_SHAPES").map_or(
-                vec![
-                    (256, 2048, 2048),
-                    (256, 2048, 8192),
-                    (1024, 2048, 2048),
-                    (1024, 2048, 8192),
-                ],
+            let shapes: Vec<(usize, usize, usize)> = std::env::var("TT_MATMUL_SHAPES").map_or_else(
+                |_| {
+                    vec![
+                        (256, 2048, 2048),
+                        (256, 2048, 8192),
+                        (1024, 2048, 2048),
+                        (1024, 2048, 8192),
+                    ]
+                },
                 |v| {
                     v.split(';')
                         .map(|s| {
@@ -874,7 +876,7 @@ fn matmul_throughput() {
                 .unwrap_or_else(|e| panic!("{key}: capture: {e}"));
                 let out = |o: &[OutputPayload]| match &o[0] {
                     OutputPayload::F32(v) => v.clone(),
-                    other => panic!("{key}: output as {other:?}"),
+                    other @ OutputPayload::Bits(_) => panic!("{key}: output as {other:?}"),
                 };
                 assert_eq!(bits(&out(&first)), bits(&want), "{key}: the capture's run");
                 let mut replay = Vec::new();
@@ -993,7 +995,7 @@ fn qwen4_masked_attention_by_length() {
                 Tensor::<TtBackend, 4>::from_data(TensorData::new(qv.clone(), [1, kv, m, dd]), &d);
             let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {
                 TensorPrimitive::Float(x) => x,
-                _ => unreachable!("a float tensor"),
+                TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
             };
             let qp = prim(q.clone());
             qp.ensure_resident();
@@ -1096,13 +1098,13 @@ fn qwen4_attention_core_at_a_chunk() {
             let scale = 1.0 / (dd as f64).sqrt();
             let prim = |x: Tensor<TtBackend, 4>| match x.into_primitive() {
                 TensorPrimitive::Float(x) => x,
-                _ => unreachable!("a float tensor"),
+                TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
             };
             let qp = prim(q.clone());
             qp.ensure_resident();
             let floats = |o: &OutputPayload| match o {
                 OutputPayload::F32(v) => v.clone(),
-                other => panic!("an output as {other:?}"),
+                other @ OutputPayload::Bits(_) => panic!("an output as {other:?}"),
             };
             // A small corner of each result, so that a replay's read is small.
             let corner = |x: Tensor<TtBackend, 4>| {

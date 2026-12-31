@@ -184,7 +184,7 @@ fn measuring<T: tt_device::Transport>(
     s.probe_block_scores(Some(score));
     let q = s.block_question_of(a, b, Fidelity::HiFi4).unwrap()?;
     let listed = tensor::block_stream_candidates(&q, Some(pulled()));
-    *LISTED.lock().unwrap() = listed.clone();
+    (*LISTED.lock().unwrap()).clone_from(&listed);
     Some((q, listed))
 }
 

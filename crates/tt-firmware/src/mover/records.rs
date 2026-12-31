@@ -160,16 +160,15 @@ fn poke_run(rec: &[[u32; 8]]) -> Result<(), u32> {
     let first = rec[0][1];
     // The run is at most 48 bytes and the mailboxes are 0x4000 apart, so first and
     // last inside a mailbox puts every word of it in that one.
-    let last = match first.checked_add(4 * (count - 1)) {
-        Some(last) => last,
-        None => return Err(dm::error::RANGE),
+    let Some(last) = first.checked_add(4 * (count - 1)) else {
+        return Err(dm::error::RANGE);
     };
     if !dm::is_role_mailbox_word(first) || !dm::is_role_mailbox_word(last) {
         return Err(dm::error::OP);
     }
     for k in 0..count {
         wr(
-            (first + 4 * k) as u64,
+            u64::from(first + 4 * k),
             record::poke_run_word(rec, k as usize),
         );
     }

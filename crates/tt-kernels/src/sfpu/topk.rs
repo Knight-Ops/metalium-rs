@@ -95,7 +95,7 @@ pub(super) fn canonical(p: &mut Program) {
     p.and(LReg::L0, LReg::L4, LReg::L5);
     p.loadi_bits(LReg::L4, 0x7f80_0000);
     p.if_(Cond::Less(LReg::L4, LReg::L5), |p| {
-        p.loadi_bits(LReg::L0, 0x7fc0_0000)
+        p.loadi_bits(LReg::L0, 0x7fc0_0000);
     });
     p.if_(Cond::Eq0(LReg::L5), |p| p.loadi_bits(LReg::L0, 0));
 }
@@ -151,7 +151,7 @@ pub fn accumulate(g: usize, last: usize, k: usize) -> Vec<Instruction> {
         // Past the row's end: the smallest key, below every column's.
         p.loadi(LReg::L7, last as f32);
         p.if_(Cond::Less(LReg::L7, LReg::L6), |p| {
-            p.loadi_bits(LReg::L0, NONE)
+            p.loadi_bits(LReg::L0, NONE);
         });
         // Down the list: where the carried pair `(L0, L6)` is better than the entry, they trade.
         for s in 0..k {
@@ -189,7 +189,7 @@ pub fn accumulate_pairs(g: usize, k: usize) -> Vec<Instruction> {
         lane_column_in(&mut p, o, LReg::L7);
         p.loadi(LReg::L5, (k - 1) as f32);
         p.if_(Cond::Less(LReg::L5, LReg::L7), |p| {
-            p.loadi_bits(LReg::L0, NONE)
+            p.loadi_bits(LReg::L0, NONE);
         });
         for s in 0..k {
             p.load(LReg::L2, Format::Int32, key_at(s));
@@ -237,7 +237,7 @@ fn partial_round(g: usize, k: usize) -> Vec<Instruction> {
         p.sub(LReg::L6, LReg::L1, LReg::L7);
         let value = if n < 2 { LReg::L0 } else { LReg::L2 };
         p.if_(Cond::Eq0(LReg::L7), |p| {
-            p.store(value, Format::Int32, OUT_ROW + o)
+            p.store(value, Format::Int32, OUT_ROW + o);
         });
     }
     p.loadi(LReg::L3, 1.0);
@@ -288,7 +288,7 @@ fn key_round(k: usize) -> Vec<Instruction> {
         p.load(LReg::L5, Format::Int32, index_at(s));
         // Worse than the last round's: the last is better than it.
         if_better(&mut p, [LReg::L2, LReg::L3], [LReg::L4, LReg::L5], |p| {
-            take_better(p, [LReg::L0, LReg::L1], [LReg::L4, LReg::L5])
+            take_better(p, [LReg::L0, LReg::L1], [LReg::L4, LReg::L5]);
         });
     }
     // Across the eight lanes of the lane row: each lane meets the other seven.
@@ -329,15 +329,15 @@ fn index_round(g: usize, k: usize) -> Vec<Instruction> {
         let past_last_and_smaller = |p: &mut Program| {
             p.if_(Cond::Less(LReg::L1, LReg::L5), |p| {
                 p.if_(Cond::Less(LReg::L5, LReg::L0), |p| {
-                    p.mov(LReg::L5, LReg::L0)
-                })
-            })
+                    p.mov(LReg::L5, LReg::L0);
+                });
+            });
         };
         // Chosen: `T` is not better than it, so it is `T` or better: a larger key, or an equal
         // key at an index no larger.
         p.if_else(Cond::Less(LReg::L2, LReg::L4), past_last_and_smaller, |p| {
             p.if_(Cond::LessEq(LReg::L2, LReg::L4), |p| {
-                p.if_(Cond::LessEq(LReg::L5, LReg::L3), past_last_and_smaller)
+                p.if_(Cond::LessEq(LReg::L5, LReg::L3), past_last_and_smaller);
             });
         });
     }
@@ -345,7 +345,7 @@ fn index_round(g: usize, k: usize) -> Vec<Instruction> {
     for _ in 0..7 {
         p.rotate_row(LReg::L4, LReg::L4);
         p.if_(Cond::Less(LReg::L4, LReg::L0), |p| {
-            p.mov(LReg::L4, LReg::L0)
+            p.mov(LReg::L4, LReg::L0);
         });
     }
     p.store(LReg::L0, Format::Int32, LAST);
@@ -359,7 +359,7 @@ fn index_round(g: usize, k: usize) -> Vec<Instruction> {
         lane_column(&mut p, o);
         p.sub(LReg::L6, LReg::L1, LReg::L7);
         p.if_(Cond::Eq0(LReg::L7), |p| {
-            p.store(LReg::L2, Format::Int32, OUT_ROW + o)
+            p.store(LReg::L2, Format::Int32, OUT_ROW + o);
         });
     }
     p.loadi(LReg::L3, 1.0);

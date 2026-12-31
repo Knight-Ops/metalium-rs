@@ -399,7 +399,7 @@ mod tests {
                     Change::Open(i, _) => format!("{i}("),
                     Change::More(i, _, s) => format!("{i}{s}"),
                     Change::Close(i, _) => format!("{i})"),
-                })
+                });
             });
         }
         parts.close(&mut |_| told.push("end".into()));
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn texts_are_joined_a_line_each() {
-        let of = |t: &[&str]| lines(t.iter().map(|s| s.to_string()));
+        let of = |t: &[&str]| lines(t.iter().map(ToString::to_string));
         assert_eq!(of(&["a", "b\n", "c", ""]), "a\nb\nc");
         assert_eq!(of(&[]), "");
     }

@@ -220,7 +220,7 @@ pub(super) fn op_stamps(
                 count[2] += 2;
                 count[3] += 2;
             }
-            if words::Buffer::of(&entries[i]).is_some_and(|b| b.begins_batch()) {
+            if words::Buffer::of(&entries[i]).is_some_and(tt_isa::dm::words::Buffer::begins_batch) {
                 log_words += tt_isa::mailbox::BATCH_TIME_WORDS * 2;
             }
             if matches!(head, tt_isa::dm::op::KERNEL | tt_isa::dm::op::KERNEL_WAIT) {
@@ -548,8 +548,7 @@ impl<T: Transport> Session<T> {
         let (ops, unit_barriers) = self
             .traces
             .get(&id.0)
-            .map(|t| (&t.ops[..], &t.unit_barriers[..]))
-            .unwrap_or((&[], &[]));
+            .map_or((&[][..], &[][..]), |t| (&t.ops, &t.unit_barriers));
         let Some(p) = self.profiling.mode.as_mut() else {
             return 0;
         };

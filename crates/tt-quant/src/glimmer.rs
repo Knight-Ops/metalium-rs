@@ -214,7 +214,7 @@ fn place(stored: &str) -> Result<(usize, &str), String> {
         let (l, kind) = path.split_once('.')?;
         Some((l.parse().ok()?, kind.trim_end_matches(".weight")))
     });
-    place.ok_or(format!("{stored}: not a layer's matrix"))
+    place.ok_or_else(|| format!("{stored}: not a layer's matrix"))
 }
 
 /// Mixes measured whole on a sharded model, against the original's logits.

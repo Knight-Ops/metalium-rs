@@ -282,10 +282,10 @@ impl ProfileReport {
         let parts = t.breakdowns();
         for (i, o) in ops.into_iter().take(25) {
             let e = &o.load;
-            let span = parts
-                .get(i)
-                .and_then(Option::as_ref)
-                .map_or("not sampled".into(), |b| format!("{:.1}", self.us(b.span)));
+            let span = parts.get(i).and_then(Option::as_ref).map_or_else(
+                || "not sampled".into(),
+                |b| format!("{:.1}", self.us(b.span)),
+            );
             let _ = writeln!(
                 out,
                 "| {i} | {} | {} | {} | {} | {:.0} | {} | {} | {} | {} | {} | {span} |",

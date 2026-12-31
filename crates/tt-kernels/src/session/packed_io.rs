@@ -174,7 +174,7 @@ impl<T: Transport> Session<T> {
         let host = format.host();
         let row = |r: usize| &values[r * stride + col0..][..cols];
         self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
-            crate::matmul::pack_bfp_into(&row, rows, cols, tiles, host, out, slot)
+            crate::matmul::pack_bfp_into(&row, rows, cols, tiles, host, out, slot);
         })
     }
 
@@ -189,7 +189,7 @@ impl<T: Transport> Session<T> {
         let layout = self.stored_layout([rows.div_ceil(32), cols.div_ceil(32)])?;
         let host = format.host();
         let t = self.upload_packed(rows, cols, format, layout, &|tiles, out, slot| {
-            crate::matmul::pack_source_into(source, tiles, host, out, slot)
+            crate::matmul::pack_source_into(source, tiles, host, out, slot);
         })?;
         Ok(DramTensor::from_bfp(t))
     }
@@ -244,7 +244,7 @@ impl<T: Transport> Session<T> {
                 let base = self.fill_staging(n * slot, &mut |buf| {
                     let span = crate::startup::span(crate::startup::Stage::Tilize);
                     span.bytes(n as u64 * data);
-                    pack(first..first + n, &mut buf[values as usize..], slot)
+                    pack(first..first + n, &mut buf[values as usize..], slot);
                 })?;
                 let units = self.spread_for(n);
                 let jobs = tensor::host_packed_upload_jobs(

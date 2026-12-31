@@ -117,7 +117,7 @@ mod model {
             self.inner.config_read32(offset)
         }
         fn tick(&mut self, n: u32) {
-            self.inner.tick(n)
+            self.inner.tick(n);
         }
         fn is_simulated(&self) -> bool {
             self.inner.is_simulated()

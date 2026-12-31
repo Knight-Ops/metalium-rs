@@ -172,7 +172,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
     publish();
     let start = noc::wr_acks();
     let mut acks = 0u32;
-    for i in 0..n as u64 {
+    for i in 0..u64::from(n) {
         let hi = rd(dm::BARRIER_RECTS + 4 + 8 * i);
         if acks != 0 && noc::wr_acks().wrapping_sub(start) < acks {
             wait_acks(Niu::Noc0, start, acks)?;

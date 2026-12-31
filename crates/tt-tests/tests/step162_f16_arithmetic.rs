@@ -117,7 +117,7 @@ fn check<const R: usize>(
     );
     match half.clone().into_primitive() {
         TensorPrimitive::Float(t) => assert!(t.computed_on_device(), "{name}: on the device"),
-        _ => panic!("{name}: unexpected quantized tensor"),
+        TensorPrimitive::QFloat(_) => panic!("{name}: unexpected quantized tensor"),
     }
     assert_eq!(
         tensor_traffic().downloads,

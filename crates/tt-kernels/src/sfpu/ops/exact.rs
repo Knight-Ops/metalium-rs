@@ -50,7 +50,7 @@ pub(super) fn compare_body(p: &mut Program, cmp: Comparison, rhs: Rhs) {
     p.mov(unordered, out);
     let ordered = move |p: &mut Program| match cmp {
         Comparison::Eq | Comparison::Ne => p.if_(Cond::LessEq(x, y), |p| {
-            p.if_(Cond::LessEq(y, x), |p| p.mov(holds, out))
+            p.if_(Cond::LessEq(y, x), |p| p.mov(holds, out));
         }),
         Comparison::Gt => p.if_(Cond::Less(y, x), |p| p.mov(holds, out)),
         Comparison::Ge => p.if_(Cond::LessEq(y, x), |p| p.mov(holds, out)),
@@ -127,7 +127,7 @@ fn code_at(
             p.load(x, fmt, in_row + o);
             lanes(p);
             p.store(out, Format::Int32, out_row + o);
-        })
+        });
     };
     let each = |p: &mut Program, lanes: &dyn Fn(&mut Program)| each_as(p, Format::Int32, lanes);
     let mut p = Program::over(scope);
@@ -165,9 +165,9 @@ fn code_at(
                                 Cond::Lt0(x),
                                 |p| p.mov(LReg::L7, out),
                                 |p| p.mov(LReg::L6, out),
-                            )
+                            );
                         },
-                    )
+                    );
                 });
             });
         }
@@ -212,7 +212,7 @@ fn code_at(
                 p.if_(Cond::LessEq(ax, inf), |p| {
                     p.if_(Cond::Less(LReg::L6, LReg::L7), |p| p.mov(LReg::L1, out));
                     p.if_(Cond::Less(ConfigLReg::L12.lreg(), LReg::L6), |p| {
-                        p.mov(ConfigLReg::L11.lreg(), out)
+                        p.mov(ConfigLReg::L11.lreg(), out);
                     });
                 });
             });
@@ -227,7 +227,7 @@ fn code_at(
                 p.mul(x, LReg::L6, out);
                 p.and(x, mask, ax);
                 p.if_(Cond::Gte0(x), |p| {
-                    p.if_(Cond::LessEq(ax, inf), |p| p.mov(x, out))
+                    p.if_(Cond::LessEq(ax, inf), |p| p.mov(x, out));
                 });
                 p.if_(Cond::Eq0(ax), |p| p.mov(x, out));
             });
@@ -246,7 +246,7 @@ fn code_at(
                 p.and(out, mask, ax);
                 p.if_(Cond::LessEq(ax, inf), |p| {
                     p.if_(Cond::Lt0(out), |p| {
-                        p.if_(Cond::Ne0(ax), |p| p.mov(LReg::ZERO, out))
+                        p.if_(Cond::Ne0(ax), |p| p.mov(LReg::ZERO, out));
                     });
                     p.if_(Cond::Less(LReg::L1, out), |p| p.mov(LReg::L1, out));
                 });
@@ -284,7 +284,7 @@ fn code_at(
                 p.mov(LReg::ZERO, out);
                 p.and(x, mask, ax);
                 p.if_(Cond::LessEq(inf, ax), |p| {
-                    p.if_(Cond::LessEq(ax, inf), |p| p.mov(LReg::L6, out))
+                    p.if_(Cond::LessEq(ax, inf), |p| p.mov(LReg::L6, out));
                 });
             });
         }

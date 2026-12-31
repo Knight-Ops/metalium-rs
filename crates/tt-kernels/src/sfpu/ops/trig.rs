@@ -456,7 +456,7 @@ pub fn atan_program(p: &mut Program, spill: u32) {
     p.loadi_bits(R::L4, 0x7fff_ffff);
     p.and(R::L0, R::L4, R::L1);
     p.if_(Cond::Less(R::ONE, R::L1), |p| {
-        from_constant(p, std::f64::consts::FRAC_PI_2)
+        from_constant(p, std::f64::consts::FRAC_PI_2);
     });
     p.copy_sign(R::L7, R::L0, R::L4);
     p.mov(R::L4, R::L7);
@@ -464,7 +464,7 @@ pub fn atan_program(p: &mut Program, spill: u32) {
     p.if_(Cond::Less(R::L1, R::L5), |p| p.mov(R::L0, R::L7));
     p.loadi_bits(R::L5, 0x7f80_0000);
     p.if_(Cond::Less(R::L5, R::L1), |p| {
-        p.loadi_bits(R::L7, 0x7fc0_0000)
+        p.loadi_bits(R::L7, 0x7fc0_0000);
     });
 }
 
@@ -520,7 +520,7 @@ pub fn atan2_program(p: &mut Program, spill: u32) {
     odd_core(p, spill, ATAN_FIT);
     mags(p, ay, ax);
     p.if_(Cond::Less(ax, ay), |p| {
-        from_constant(p, std::f64::consts::FRAC_PI_2)
+        from_constant(p, std::f64::consts::FRAC_PI_2);
     });
     p.if_(Cond::Lt0(R::L1), |p| from_constant(p, std::f64::consts::PI));
     p.copy_sign(R::L7, R::L0, R::L4);

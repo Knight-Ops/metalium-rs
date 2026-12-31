@@ -40,7 +40,7 @@ fn name(head: u32) -> String {
         (record::WRITE_RUN, "WRITE_RUN record"),
     ];
     let found = known.iter().find(|k| k.0 == head);
-    found.map_or(format!("{head:#x}"), |k| k.1.into())
+    found.map_or_else(|| format!("{head:#x}"), |k| k.1.into())
 }
 
 #[test]

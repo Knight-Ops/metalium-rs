@@ -89,7 +89,7 @@ fn chosen_plainly(logits: &[f32], sampler: &super::Sampler, u: f64) -> usize {
         left -= w.1;
         left < 0.0
     });
-    drawn.or(kept.last()).map_or(best, |w| w.0)
+    drawn.or_else(|| kept.last()).map_or(best, |w| w.0)
 }
 
 #[test]

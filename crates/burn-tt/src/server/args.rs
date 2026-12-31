@@ -104,19 +104,19 @@ impl OutputPayload {
     pub fn as_f32(&self) -> Option<&[f32]> {
         match self {
             OutputPayload::F32(v) => Some(v),
-            _ => None,
+            OutputPayload::Bits(_) => None,
         }
     }
     pub fn as_bits(&self) -> Option<&[u32]> {
         match self {
             OutputPayload::Bits(v) => Some(v),
-            _ => None,
+            OutputPayload::F32(_) => None,
         }
     }
     pub fn into_f32(self) -> Option<Vec<f32>> {
         match self {
             OutputPayload::F32(v) => Some(v),
-            _ => None,
+            OutputPayload::Bits(_) => None,
         }
     }
 }

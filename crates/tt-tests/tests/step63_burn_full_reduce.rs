@@ -60,7 +60,7 @@ fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
 fn primitive<const D: usize>(t: Tensor<TtBackend, D>) -> burn_tt::TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("an F32 tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("an F32 tensor"),
     }
 }
 

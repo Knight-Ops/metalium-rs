@@ -371,7 +371,9 @@ mod tests {
     static PROBES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn probes() -> std::sync::MutexGuard<'static, ()> {
-        PROBES.lock().unwrap_or_else(|e| e.into_inner())
+        PROBES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// `[m, k, n]` on `units` tiles in rows of `width`, blocks `[mb, kq, nb]`, shared with
@@ -906,7 +908,7 @@ mod tests {
         let freed: Vec<u32> = words
             .iter()
             .flat_map(|w| w.freed)
-            .map(|w| w.address())
+            .map(crate::between_units::CreditSlot::address)
             .collect();
         let ready = words.map(|w| w.ready.address());
         // Each guard alone, on an operand multicast without the other (with both, each sender

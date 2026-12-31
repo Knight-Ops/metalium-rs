@@ -638,10 +638,7 @@ mod residency {
                     .expect_err("must refuse");
                 e.downcast_ref::<String>()
                     .cloned()
-                    .or_else(|| {
-                        e.downcast_ref::<&str>()
-                            .map(std::string::ToString::to_string)
-                    })
+                    .or_else(|| e.downcast_ref::<&str>().map(ToString::to_string))
                     .unwrap()
             };
             let long = Tensor::<TtBackend, 2>::from_data(
@@ -680,9 +677,8 @@ mod residency {
             // Index dtypes other than the device's I32.
             let small = Tensor::<TtBackend, 1>::from_data([3.0, 1.0, 2.0], &d);
             let m = refused(Box::new(move || {
-                let p = match small.into_primitive() {
-                    TensorPrimitive::Float(p) => p,
-                    _ => unreachable!(),
+                let TensorPrimitive::Float(p) = small.into_primitive() else {
+                    unreachable!()
                 };
                 let _ = <TtBackend as burn::tensor::ops::FloatTensorOps<TtBackend>>::float_argsort(
                     p,
@@ -759,7 +755,7 @@ mod traces {
     fn float(t: T2) -> TtTensor {
         match t.into_primitive() {
             TensorPrimitive::Float(p) => p,
-            _ => unreachable!("a float tensor"),
+            TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
         }
     }
 

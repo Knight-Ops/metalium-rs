@@ -357,7 +357,7 @@ fn burn_cummin_cummax_match_flex_on_every_axis_and_rank() {
 fn primitive<const D: usize>(t: Tensor<TtBackend, D>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(p) => p,
-        _ => unreachable!("a float tensor"),
+        TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
     }
 }
 

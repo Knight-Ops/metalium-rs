@@ -197,7 +197,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         let done = rd(M.at(dm::QUEUE_DONE));
         if done != rd(M.at(dm::QUEUE_HEAD)) && rd(M.at(dm::QUEUE_ERROR)) == dm::error::NONE {
             list_settings();
-            let slot = rd(M.at(dm::QUEUE_SLOTS) + (done % dm::QUEUE_LEN) as u64 * 4);
+            let slot = rd(M.at(dm::QUEUE_SLOTS) + u64::from(done % dm::QUEUE_LEN) * 4);
             let result = settle_end(me, run_list_at(me, usable, slot & 0xffff, slot >> 16));
             // A list is done when everything it read has landed, prefetches too.
             let pumped = finish_prefetch();
@@ -221,14 +221,14 @@ pub extern "Rust" fn firmware_main() -> ! {
         }
         list_settings();
         let result = if nc_shared_taken() {
-            let address = rd(M.at(dm::L1_ADDR)) as u64;
+            let address = u64::from(rd(M.at(dm::L1_ADDR)));
             let count = rd(M.at(dm::LEN));
             if count == 0
                 || count > dm::LIST_MAX
                 || address % dm::ENTRY_BYTES != 0
                 || address < dm::LIST
-                || address + count as u64 * dm::ENTRY_BYTES
-                    > dm::LIST + dm::LIST_MAX as u64 * dm::ENTRY_BYTES
+                || address + u64::from(count) * dm::ENTRY_BYTES
+                    > dm::LIST + u64::from(dm::LIST_MAX) * dm::ENTRY_BYTES
             {
                 Err(dm::error::RANGE)
             } else {

@@ -19,7 +19,7 @@ pub(in crate::tensor) fn packed_k_block(
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> Result<usize> {
-    let limit = limit.map_or(kt, |l| l.get());
+    let limit = limit.map_or(kt, std::num::NonZero::get);
     for blocks in 2..=kt {
         let kc = kt.div_ceil(blocks);
         if kc > limit {

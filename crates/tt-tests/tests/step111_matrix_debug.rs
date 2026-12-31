@@ -712,7 +712,7 @@ fn simulator_gatesrcrst_probe() {
                     matrix_debug::src_b_cache_probe(banks, arm)
                         .unwrap()
                         .as_slice(),
-                )
+                );
             }),
         )
     };

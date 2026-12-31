@@ -145,7 +145,7 @@ fn check_budgets(lines: &[BudgetLine], plans: &BTreeMap<String, Json>) -> (Strin
                 ok &= pass;
                 out += &format!(
                     "| {config} | {trace} | {metric} | {} | {limit} | {} |\n",
-                    v.map_or("missing".into(), |v| format!("{v}")),
+                    v.map_or_else(|| "missing".into(), |v| format!("{v}")),
                     match (pass, v) {
                         (false, _) => "**over**".to_string(),
                         (true, Some(v)) if v < 0.8 * limit => "under by 20%+: tighten".into(),
@@ -174,7 +174,7 @@ fn check_budgets(lines: &[BudgetLine], plans: &BTreeMap<String, Json>) -> (Strin
                 ok &= pass;
                 out += &format!(
                     "| {b} / {a} | {trace} | {metric} | {} | {ratio} | {} |\n",
-                    r.map_or("missing".into(), |r| format!("{r:.3}x")),
+                    r.map_or_else(|| "missing".into(), |r| format!("{r:.3}x")),
                     if pass { "ok" } else { "**grows**" }
                 );
             }

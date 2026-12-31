@@ -16,7 +16,7 @@ fn rectangles_cover_exactly_the_tiles() {
         [((7, 2), (7, 2)), ((10, 2), (10, 2))]
     );
     // A ragged last row: the full rows, then the rest.
-    let mut ragged = two_rows.clone();
+    let mut ragged = two_rows;
     ragged.push((1, 4));
     let r = rectangles(&ragged);
     let covered: BTreeSet<(u8, u8)> = r
@@ -397,7 +397,7 @@ fn a_never_read_tensor_s_writes_are_dropped() {
     let why = a.rewrite(&index, 1, 3, &read).unwrap_err();
     assert!(why.contains("dropped"), "{why}");
     // The negative control: the plan drops the twin, which is read.
-    let mut bad = plan.clone();
+    let mut bad = plan;
     bad.dropped.insert(0);
     assert_eq!(bad.check(&g), Err(Hazard::ReadDropped { tensor: 0 }));
 }

@@ -113,7 +113,7 @@ fn step(p: &mut Program, op: ScanOp, reg: LReg) {
                 // `a <= +inf` excludes a `+NaN` accumulator; a `-NaN` one is
                 // below every non-NaN `reg` in the total order already.
                 p.if_(Cond::LessEq(a, t), |p| {
-                    p.if_(Cond::Less(r, a), |p| p.mov(reg, L4))
+                    p.if_(Cond::Less(r, a), |p| p.mov(reg, L4));
                 });
             }
             // A `-NaN` replaces the accumulator.
@@ -123,7 +123,7 @@ fn step(p: &mut Program, op: ScanOp, reg: LReg) {
                 // `-inf <= a` excludes a `-NaN` accumulator; a `+NaN` one is
                 // above every non-NaN `reg` already.
                 p.if_(Cond::LessEq(t, a), |p| {
-                    p.if_(Cond::Less(a, r), |p| p.mov(reg, L4))
+                    p.if_(Cond::Less(a, r), |p| p.mov(reg, L4));
                 });
             }
         }

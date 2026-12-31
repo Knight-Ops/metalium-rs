@@ -147,7 +147,7 @@ impl Applied {
         *self
             .checked_allocs
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = CheckedAllocs::default();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CheckedAllocs::default();
     }
 
     /// Whether tensor `t` is resident.

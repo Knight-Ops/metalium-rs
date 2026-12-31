@@ -176,7 +176,7 @@ impl Model {
             Model::Fitted(_, classes) => {
                 let c = classes
                     .get(op_class(op["what"].str()))
-                    .unwrap_or(&classes["*"]);
+                    .unwrap_or_else(|| &classes["*"]);
                 class_features(op).iter().zip(c).map(|(f, c)| f * c).sum()
             }
             Model::Prior(c) if !c.contains_key("entry_us") => {
@@ -480,12 +480,13 @@ fn misses_table(misses: &[Miss], now: &BTreeMap<String, f64>) -> String {
             format!("{lo:+.1} to {hi:+.1}")
         };
         let off = m.off(m.predicted);
-        let new = now
-            .get(&m.name)
-            .map_or("no plans named | | ".to_string(), |&p| {
+        let new = now.get(&m.name).map_or_else(
+            || "no plans named | | ".to_string(),
+            |&p| {
                 let o = m.off([p, p]);
                 format!("{p:+.1} | {o:.1} | {}", if o < off { "yes" } else { "NO" })
-            });
+            },
+        );
         s += &format!(
             "| {} ({}) | {} | {:+.1} | {then} | {off:.1} | {new} |\n",
             m.name, m.what, m.unit, m.measured

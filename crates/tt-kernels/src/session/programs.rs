@@ -107,7 +107,9 @@ fn note_stored(hash: u64, id: u64, label: &'static str) {
     // Where the words are forgotten, a later copy of them is not counted: well past what a process of
     // any model stores.
     const WORDS_MOST: usize = 1 << 16;
-    let mut stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let mut stored = STORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stored = stored.get_or_insert_default();
     if stored.newest.len() >= WORDS_MOST {
         stored.newest.clear();
@@ -124,7 +126,9 @@ fn note_stored(hash: u64, id: u64, label: &'static str) {
 /// key holds something its programs do not depend on. Two ops that share a program, or one under two
 /// keys, add theirs once. Counted where a program is encoded, never where it is found.
 pub fn rebuilt_programs() -> Vec<(&'static str, u64)> {
-    let stored = STORED.lock().unwrap_or_else(|p| p.into_inner());
+    let stored = STORED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rebuilt = stored.iter().flat_map(|s| &s.rebuilt);
     rebuilt.map(|(&op, &n)| (op, n)).collect()
 }

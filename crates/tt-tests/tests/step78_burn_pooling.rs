@@ -7,7 +7,7 @@ use tt_tests::burn_device::{assert_native_model, with_device, Config};
 fn resident<const D: usize>(x: &Tensor<TtBackend, D>) {
     match x.clone().into_primitive() {
         TensorPrimitive::Float(t) => assert!(t.computed_on_device()),
-        _ => panic!("unexpected quantized output"),
+        TensorPrimitive::QFloat(_) => panic!("unexpected quantized output"),
     }
 }
 

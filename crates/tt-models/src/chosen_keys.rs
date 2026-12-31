@@ -400,7 +400,9 @@ mod tests {
                             let empty = Tensor::zeros(layout.shape(max_len), &D);
                             burn_tt::write_block_cache(empty, &at.reshape([max_len, 1]), cache)
                         }
-                        _ => cache.swap_dims(1, 2).reshape([1, 1, max_len, kv * d]),
+                        CacheLayout::PositionMajor { .. } => {
+                            cache.swap_dims(1, 2).reshape([1, 1, max_len, kv * d])
+                        }
                     };
                     let got = step.gather(layout, cache, &ids);
                     assert_eq!(got.dims(), [1, kv, step.rows(), d]);

@@ -10,7 +10,7 @@ use tt_tests::burn_device::{assert_native_model, with_device, Config};
 fn resident(t: Tensor<TtBackend, 4>) -> bool {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t.computed_on_device(),
-        _ => false,
+        TensorPrimitive::QFloat(_) => false,
     }
 }
 

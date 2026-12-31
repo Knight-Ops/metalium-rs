@@ -114,9 +114,9 @@ impl ProfileReport {
         for (o, m) in &covered {
             all.add(o, m);
             if o.bytes.b > 0 {
-                products.add(o, m)
+                products.add(o, m);
             } else {
-                rest.add(o, m)
+                rest.add(o, m);
             }
         }
         let floor = |bytes: u64| bytes as f64 / CARD_READ_GBPS / 1e3;
@@ -436,7 +436,7 @@ impl ProfileReport {
                 self.us(p.work),
                 self.us(p.push),
                 words(&p),
-                rate(&p).map_or("-".into(), |r| format!("{r:.1}")),
+                rate(&p).map_or_else(|| "-".into(), |r| format!("{r:.1}")),
                 self.us(p.bound),
                 saved(&p),
                 self.us(p.drain),

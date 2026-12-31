@@ -1033,16 +1033,16 @@ fn survives_body(body: Body) -> bool {
 fn ttsim_implements_no_dotpv_shiftxb_or_movdbga2d() {
     // A body that runs, so the refusals below are the instructions' own.
     assert!(survives_body(Box::new(|_banks, p| {
-        p.push(encode::Elwadd::ZERO.encode().unwrap())
+        p.push(encode::Elwadd::ZERO.encode().unwrap());
     })));
     assert!(!survives_body(Box::new(|_banks, p| {
-        p.push(encode::dotpv(0, 0, 0, 0).unwrap())
+        p.push(encode::dotpv(0, 0, 0, 0).unwrap());
     })));
     assert!(!survives_body(Box::new(|_banks, p| {
-        p.push(encode::shiftxb(0, 0, 0).unwrap())
+        p.push(encode::shiftxb(0, 0, 0).unwrap());
     })));
     assert!(!survives_body(Box::new(|_banks, p| {
-        p.push(encode::Movdbga2D::ZERO.move8_rows(1).encode().unwrap())
+        p.push(encode::Movdbga2D::ZERO.move8_rows(1).encode().unwrap());
     })));
 }
 

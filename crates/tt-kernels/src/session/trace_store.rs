@@ -306,7 +306,7 @@ impl<T: Transport> Session<T> {
             };
             let given_back = freed
                 .iter()
-                .flat_map(|p| p.extents())
+                .flat_map(crate::tensor::Slots::extents)
                 .map(|(c, at, len)| (u64::from(c) << 40 | at, len))
                 .chain(
                     (scratch.iter().chain(pool.exchanged.iter().copied()))

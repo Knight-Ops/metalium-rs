@@ -137,7 +137,9 @@ impl<T: Transport> Session<T> {
                 crate::l1::note_planned(tail.planned);
                 queued = self.submit_jobs_on(tail.jobs, tail.desc, active, RESET_BUDGET);
             }
-            queued = queued.and(self.free(tail.stats));
+            // Freed also where the tail was not queued.
+            let freed = self.free(tail.stats);
+            queued = queued.and(freed);
         }
         queued?;
         for t in x_next.iter().chain([&xn]) {

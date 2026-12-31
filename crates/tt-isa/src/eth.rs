@@ -128,9 +128,8 @@ pub const FIRMWARE_L1: [core::ops::Range<u64>; 2] = [0x6000..0x7000, 0x7_2000..L
 
 /// Is `[addr, addr + len)` clear of every firmware-owned range?
 pub const fn is_customer_l1(addr: u64, len: u64) -> bool {
-    let end = match addr.checked_add(len) {
-        Some(e) => e,
-        None => return false,
+    let Some(end) = addr.checked_add(len) else {
+        return false;
     };
     if end > L1_SIZE {
         return false;

@@ -99,7 +99,7 @@ fn planned_row(
     const PORTS: u32 = tt_isa::dram::PORTS as u32;
     let mut port = port0 % PORTS;
     for k in 0..count {
-        let (ch, off) = cursor.next_with_slot(len as u64)?;
+        let (ch, off) = cursor.next_with_slot(u64::from(len))?;
         let at = to + k * len;
         match sink.plan.read_from(sink.table, ch, port, off, at, len)? {
             Some(r) => noc::issue_dram_read(r, sink.txn),
@@ -159,7 +159,7 @@ impl record::Sink for PlannedReads {
             const PORTS: u32 = tt_isa::dram::PORTS as u32;
             let mut port = port0 % PORTS;
             for k in 0..count {
-                let (ch, off) = cursor.next_with_slot(len as u64)?;
+                let (ch, off) = cursor.next_with_slot(u64::from(len))?;
                 record::Sink::read(self, ch, port, off, to + k * len, len)?;
                 port = if port + 1 == PORTS { 0 } else { port + 1 };
             }

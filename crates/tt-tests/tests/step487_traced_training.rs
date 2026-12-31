@@ -490,7 +490,7 @@ fn a_step_that_cannot_be_replayed_is_refused() {
                 learn(s, &[primitive_float(x), i[1].clone()], at(MOVING, step))
             });
             let failed = (0..STEPS).find_map(|step| run.step(payloads(step)).err());
-            let failed = failed.map_or("no error".into(), |e| e.to_string());
+            let failed = failed.map_or_else(|| "no error".into(), |e| e.to_string());
             assert!(
                 failed.contains(why),
                 "{failed}\n  where this was expected: {why}"

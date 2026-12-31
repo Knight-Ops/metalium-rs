@@ -189,9 +189,8 @@ fn the_proof_runs_before_the_first_exchange() {
 /// long it took.
 fn refused(fault: ProofFault, want: &[&str]) {
     with_new(Some(fault), |mesh, took| {
-        let err = match mesh {
-            Ok(_) => panic!("{fault:?}: Mesh::new passed a lost direction"),
-            Err(e) => e,
+        let Err(err) = mesh else {
+            panic!("{fault:?}: Mesh::new passed a lost direction")
         };
         let why = err.to_string();
         eprintln!("{fault:?}: refused after {took:?}: {why}");

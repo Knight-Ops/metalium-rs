@@ -34,7 +34,7 @@ const N: usize = 4;
 type T = Tensor<TtBackend, 2>;
 
 fn four(f: impl FnOnce(&[TtDevice])) {
-    on_tiles(4, f)
+    on_tiles(4, f);
 }
 
 fn on_tiles(tiles: usize, f: impl FnOnce(&[TtDevice])) {

@@ -117,7 +117,7 @@ fn issue_write(me: (u8, u8), d: Descriptor) -> Result<(), u32> {
                 } else {
                     Niu::Noc0
                 }
-            })
+            });
         };
     }
     if w.niu == Niu::Noc1 {
@@ -237,7 +237,7 @@ pub(super) fn multicast_l1(
     // The NIU leaves its own tile out of its broadcast (`NOC_CMD_BRCST_SRC_INCLUDE` clear), so a
     // rectangle holding it acknowledges once fewer; one of nothing else is refused.
     let inside = (start.0..=end.0).contains(&me.0) && (start.1..=end.1).contains(&me.1);
-    let acks = (end.0 - start.0 + 1) as u32 * (end.1 - start.1 + 1) as u32 - inside as u32;
+    let acks = u32::from(end.0 - start.0 + 1) * u32::from(end.1 - start.1 + 1) - u32::from(inside);
     if acks == 0 {
         return Err(dm::error::RANGE);
     }

@@ -530,7 +530,7 @@ pub fn run<T: Transport, N: NocId>(
             .map(|_| ()))
     };
     let hold_all = |dev: &mut Device<T>| -> Result<(), RunError> {
-        for (core, _, _) in images.iter() {
+        for (core, _, _) in images {
             dev.set_core_reset(&w, tile, *core, true)?;
         }
         Ok(())

@@ -337,7 +337,7 @@ where
         .name(
             devices
                 .first()
-                .map_or("burn-tt".into(), |d| format!("burn-tt {d}")),
+                .map_or_else(|| "burn-tt".into(), |d| format!("burn-tt {d}")),
         )
         .spawn(move || {
             let e = not_serving(factory(serves));

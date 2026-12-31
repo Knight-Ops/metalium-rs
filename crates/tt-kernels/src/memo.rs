@@ -80,7 +80,9 @@ impl<K: Eq + Hash + Send, V: Clone + Send> MemoCache<K, V> {
             registry().push(self);
             Mutex::default()
         });
-        entries.lock().unwrap_or_else(|p| p.into_inner())
+        entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -365,7 +367,7 @@ pub fn probe_check_kept(on: bool) {
 #[doc(hidden)]
 pub fn probe_forget_kept() {
     let used = registry().clone();
-    used.into_iter().for_each(|c| c.forget());
+    used.into_iter().for_each(Counted::forget);
 }
 
 /// A cache's name and how many entries it holds.
@@ -387,14 +389,15 @@ impl<K: Eq + Hash + Send, V: Clone + Send> Counted for MemoCache<K, V> {
 /// Every cache used so far.
 fn registry() -> MutexGuard<'static, Vec<&'static dyn Counted>> {
     static USED: Mutex<Vec<&'static dyn Counted>> = Mutex::new(Vec::new());
-    USED.lock().unwrap_or_else(|p| p.into_inner())
+    USED.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The entries of each cache used so far, by name: whether a long run's caches settle. Only one that
 /// keeps growing needs a bound.
 pub fn counts() -> Vec<(&'static str, usize)> {
     let used = registry().clone();
-    let mut counts: Vec<_> = used.into_iter().map(|c| c.count()).collect();
+    let mut counts: Vec<_> = used.into_iter().map(Counted::count).collect();
     counts.sort_unstable();
     counts
 }

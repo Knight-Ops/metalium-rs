@@ -272,7 +272,7 @@ impl Client {
         }
         Ok(Timed {
             reply: out,
-            first: first.unwrap_or(t0.elapsed()),
+            first: first.unwrap_or_else(|| t0.elapsed()),
             gaps,
         })
     }
@@ -564,7 +564,7 @@ impl Soak {
         let rss = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
         format!(
             "; the server holds {}",
-            rss.map_or("nothing: gone".into(), |s| s.trim().to_string())
+            rss.map_or_else(|| "nothing: gone".into(), |s| s.trim().to_string())
         )
     }
 }

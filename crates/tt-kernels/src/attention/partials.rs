@@ -71,7 +71,7 @@ fn partials_rows(m: usize) -> usize {
     match LiveRows::for_rows(m) {
         LiveRows::Eight => 8,
         LiveRows::Sixteen => 16,
-        _ => 32,
+        LiveRows::All => 32,
     }
 }
 

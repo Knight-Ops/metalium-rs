@@ -26,14 +26,17 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
 
 fn shapes() -> Vec<[usize; 3]> {
-    std::env::var("TT_PAIR_SHAPES").map_or(vec![[1024, 2048, 8192], [1024, 8192, 2048]], |v| {
-        v.split(';')
-            .map(|s| {
-                let d: Vec<usize> = s.split(',').map(|x| x.trim().parse().unwrap()).collect();
-                [d[0], d[1], d[2]]
-            })
-            .collect()
-    })
+    std::env::var("TT_PAIR_SHAPES").map_or_else(
+        |_| vec![[1024, 2048, 8192], [1024, 8192, 2048]],
+        |v| {
+            v.split(';')
+                .map(|s| {
+                    let d: Vec<usize> = s.split(',').map(|x| x.trim().parse().unwrap()).collect();
+                    [d[0], d[1], d[2]]
+                })
+                .collect()
+        },
+    )
 }
 
 /// Integers whose products and sums are exact: the products may be checked against each other.
@@ -140,7 +143,7 @@ fn run_orders(throttle: [u32; 2], orders: &[Option<tt_kernels::matmul::PairOrder
             );
             // `TT_PAIR_FIDELITIES` (`lo,hifi2,hifi3,hifi4`; default LoFi and HiFi4).
             let fidelities: Vec<(&str, Fidelity)> = std::env::var("TT_PAIR_FIDELITIES")
-                .map_or(vec![("HiFi4", Fidelity::HiFi4), ("LoFi", Fidelity::Lo)], |v| {
+                .map_or_else(|_| vec![("HiFi4", Fidelity::HiFi4), ("LoFi", Fidelity::Lo)], |v| {
                     v.split(',')
                         .map(|f| match f.trim() {
                             "lo" => ("LoFi", Fidelity::Lo),

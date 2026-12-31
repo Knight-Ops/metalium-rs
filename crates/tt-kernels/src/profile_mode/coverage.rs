@@ -237,7 +237,7 @@ impl ProfileReport {
                                 !r.overflowed.is_empty()
                                     && (r.lo as usize..r.hi as usize).contains(&i)
                             })
-                            .flat_map(|r| r.overflowed.iter().map(|u| u.to_string()))
+                            .flat_map(|r| r.overflowed.iter().map(ToString::to_string))
                             .collect();
                         format!(
                             "{i} `{}` ({}, {} stamps est.{})",

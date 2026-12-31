@@ -62,7 +62,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print!("{USAGE}");
             return Ok(());
         }
-        let v = args.next().ok_or(format!("{a} needs a value\n\n{USAGE}"))?;
+        let v = args
+            .next()
+            .ok_or_else(|| format!("{a} needs a value\n\n{USAGE}"))?;
         let bad = || format!("{a} {v}: not a value it takes\n\n{USAGE}");
         let speed = || v.parse().ok().filter(|&n: &f64| n > 0.0).ok_or_else(bad);
         match a.as_str() {

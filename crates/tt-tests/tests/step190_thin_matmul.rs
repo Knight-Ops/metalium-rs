@@ -58,7 +58,7 @@ fn assert_bits(got: &[f32], want: &[f32], what: &str) {
 
 #[cfg(not(feature = "silicon"))]
 fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f)
+    with_tiles(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
 }
 
 #[cfg(not(feature = "silicon"))]

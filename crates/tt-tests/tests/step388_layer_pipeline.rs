@@ -1125,7 +1125,7 @@ fn what_a_slot_costs_the_host() {
         eprintln!("HOST both over the slower alone{w}: {:.2}", both / a.max(b));
     }
     time("the hop, 8 MiB", &mut || {
-        send_into(&handed, &taken).unwrap()
+        send_into(&handed, &taken).unwrap();
     });
 }
 

@@ -45,7 +45,7 @@ use tt_isa::noc::{NocCoord, NocId};
 fn last_word(window: &Window, address: u64, len: usize) -> Result<Option<u64>> {
     let end = address
         .checked_add(len as u64)
-        .ok_or(TransportError::OutOfBounds {
+        .ok_or_else(|| TransportError::OutOfBounds {
             bar: window.kind().bar(),
             offset: address,
             len: len as u64,

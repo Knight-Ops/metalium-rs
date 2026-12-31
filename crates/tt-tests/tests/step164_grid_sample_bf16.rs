@@ -159,7 +159,7 @@ fn reflection_case_from_burns_suite_rounds_once_and_the_default_composition_does
             .grid_sample_2d(grid.clone(), options(GridSamplePaddingMode::Reflection));
         match got.clone().into_primitive() {
             TensorPrimitive::Float(t) => assert!(t.computed_on_device()),
-            _ => panic!("unexpected quantized tensor"),
+            TensorPrimitive::QFloat(_) => panic!("unexpected quantized tensor"),
         }
         assert_eq!(
             tensor_traffic().downloads,

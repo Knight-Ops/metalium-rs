@@ -137,7 +137,7 @@ impl TtConfig {
         let base = self
             .topology
             .clone()
-            .unwrap_or(Topology::single(device.chip));
+            .unwrap_or_else(|| Topology::single(device.chip));
         match self.tiles {
             Some(tiles) => base.on_tiles(tiles),
             None => Ok(base),

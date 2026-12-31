@@ -337,7 +337,10 @@ impl<T: Transport> Session<T> {
             caches.push(unit.programs.read_from(r, &programs).ok_or_else(whole)?);
         }
         let epoch = self.health.epoch;
-        let generations: Vec<u64> = caches.iter().map(|c| c.generation()).collect();
+        let generations: Vec<u64> = caches
+            .iter()
+            .map(super::super::program_cache::ProgramCache::generation)
+            .collect();
         let traces = r
             .all(|r| read_trace(r, of, &programs, &generations, epoch))
             .filter(|_| r.0.is_empty())
@@ -645,7 +648,7 @@ impl<T: Transport> Session<T> {
         for trip in trips(&slots) {
             let bytes = trip.iter().map(|s| s.len()).sum::<u64>() as usize;
             let base = self.fill_staging(bytes, &mut |b| {
-                copy_rows(&from[at..at + bytes], bytes / 64, 64, b, 64)
+                copy_rows(&from[at..at + bytes], bytes / 64, 64, b, 64);
             })?;
             let units = self.spread_for(trip.len());
             let jobs = tensor::host_slot_jobs(trip, true, base, units);
@@ -700,7 +703,7 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
     w.all(&t.program_store, |w, p| p.write_to(w));
     entries(w, &t.restore_reads);
     w.all(&t.restore_calls, |w, c| {
-        c.iter().for_each(|&x| w.u64(x.into()))
+        c.iter().for_each(|&x| w.u64(x.into()));
     });
     for list in [&t.programs, &t.stream_programs] {
         w.all(list, |w, (at, words, hash)| {

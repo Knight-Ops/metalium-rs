@@ -109,7 +109,7 @@ pub fn wait_for_coprocessor() {
             addr = in(reg) tensix::COPROCESSOR_DONE_CHECK as u32,
             tmp = out(reg) _,
             options(nostack),
-        )
+        );
     }
 }
 
@@ -128,7 +128,7 @@ pub fn wait_for_mop_expander() {
             addr = in(reg) tensix::MOP_EXPANDER_DONE_CHECK as u32,
             tmp = out(reg) _,
             options(nostack),
-        )
+        );
     }
 }
 

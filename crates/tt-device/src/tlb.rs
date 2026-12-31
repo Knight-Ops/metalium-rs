@@ -291,7 +291,7 @@ pub fn write_config<T: Transport, N: NocId>(
     index: u16,
     config: &TlbConfig<N>,
 ) -> crate::Result<()> {
-    let kind = window_kind(index).ok_or(TransportError::OutOfBounds {
+    let kind = window_kind(index).ok_or_else(|| TransportError::OutOfBounds {
         bar: Bar::Bar0,
         offset: u64::from(index),
         len: 0,

@@ -587,32 +587,38 @@ fn pipeline(s: &mut Card, what: &str, op: impl Fn(&mut Card) -> DramTensor) {
 }
 
 fn prefill_shapes() -> Vec<[usize; 3]> {
-    std::env::var("TT_CONTRACT_PREFILL").map_or(PREFILL_SHAPES.to_vec(), |v| {
-        v.split(';')
-            .map(|s| {
-                let d: Vec<usize> = s.split(',').map(|x| x.trim().parse().unwrap()).collect();
-                [d[0], d[1], d[2]]
-            })
-            .collect()
-    })
+    std::env::var("TT_CONTRACT_PREFILL").map_or_else(
+        |_| PREFILL_SHAPES.to_vec(),
+        |v| {
+            v.split(';')
+                .map(|s| {
+                    let d: Vec<usize> = s.split(',').map(|x| x.trim().parse().unwrap()).collect();
+                    [d[0], d[1], d[2]]
+                })
+                .collect()
+        },
+    )
 }
 
 /// `TT_CONTRACT_PREFILL_CONFIGS` (`a:b:fidelity,...`, e.g. `fp32:bfp8:hifi4,bf16:bfp8:hifi4`), or
 /// `PREFILL_CONFIGS`.
 fn prefill_configs() -> Vec<(TileFormat, TileFormat, Fidelity)> {
-    std::env::var("TT_CONTRACT_PREFILL_CONFIGS").map_or(PREFILL_CONFIGS.to_vec(), |v| {
-        v.split(',')
-            .map(|c| {
-                let p: Vec<&str> = c.trim().split(':').collect();
-                assert_eq!(
-                    p.len(),
-                    3,
-                    "TT_CONTRACT_PREFILL_CONFIGS: a:b:fidelity, not {c}"
-                );
-                (format_named(p[0]), format_named(p[1]), fidelity_named(p[2]))
-            })
-            .collect()
-    })
+    std::env::var("TT_CONTRACT_PREFILL_CONFIGS").map_or_else(
+        |_| PREFILL_CONFIGS.to_vec(),
+        |v| {
+            v.split(',')
+                .map(|c| {
+                    let p: Vec<&str> = c.trim().split(':').collect();
+                    assert_eq!(
+                        p.len(),
+                        3,
+                        "TT_CONTRACT_PREFILL_CONFIGS: a:b:fidelity, not {c}"
+                    );
+                    (format_named(p[0]), format_named(p[1]), fidelity_named(p[2]))
+                })
+                .collect()
+        },
+    )
 }
 
 fn prefill(skip_reload: bool) {
@@ -1094,9 +1100,10 @@ fn prefill_map() {
                         Skip::None.set();
                         let slope =
                             slope.map_or_else(|e| format!("({e})"), |us| format!("{us:.1}"));
-                        let spans = spans.map_or("(no profile)".to_string(), |(f, l)| {
-                            format!("first {f:.1} later {l:.1}")
-                        });
+                        let spans = spans.map_or_else(
+                            || "(no profile)".to_string(),
+                            |(f, l)| format!("first {f:.1} later {l:.1}"),
+                        );
                         println!(
                             "MAP {what} {tag} {:?} {:?} {units}u {label}: slope {slope} us, \
                              {spans} us, A {read_a:.1} MB, B {read_b:.1} MB",

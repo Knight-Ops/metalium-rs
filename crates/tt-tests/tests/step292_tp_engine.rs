@@ -591,7 +591,7 @@ fn traced_split_products_replay_as_fresh_runs() {
                 .into_iter()
                 .map(|o| match o {
                     OutputPayload::F32(v) => v,
-                    _ => panic!("F32 outputs"),
+                    OutputPayload::Bits(_) => panic!("F32 outputs"),
                 })
                 .collect();
             assert_eq!(
@@ -698,7 +698,7 @@ fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
         // Control: card 0's plan with every resident tensor at one offset, each written onto
         // others still to be read.
         assert!(e.mesh().card(0).probe_mutate_plan(|g, plan| {
-            for place in plan.place.iter_mut() {
+            for place in &mut plan.place {
                 if let Place::Resident { offset, .. } = place {
                     *offset = 0;
                 }
@@ -879,7 +879,7 @@ fn a_freed_destination_waits_two_exchanges() {
         with_engine(12, 1024, |e| {
             burn_tt::tp::probe_reuse_at_once(true);
             assert!(consumer_reads_intact(e), "reused at once");
-        })
+        });
     });
     assert!(
         control.is_err(),
@@ -1123,7 +1123,7 @@ fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> 
             },
             None,
             &RowsAttention {
-                items: items.clone(),
+                items,
                 place,
                 dims: [g, hd, a.len, hd],
                 scale: 0.125,
@@ -1254,7 +1254,7 @@ fn decode_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
             .into_iter()
             .map(|o| match o {
                 OutputPayload::F32(v) => bits(&v),
-                _ => panic!("F32 outputs"),
+                OutputPayload::Bits(_) => panic!("F32 outputs"),
             })
             .collect();
         same &= outs[0] == outs[1];
@@ -1945,7 +1945,7 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
             );
             let got = match &run.outputs[0] {
                 OutputPayload::Bits(b) => b[0],
-                _ => panic!("the id's bits"),
+                OutputPayload::F32(_) => panic!("the id's bits"),
             };
             let xr = e.upload(&a, 1, h).unwrap();
             let (want, logits) = one_card(e, xr);
@@ -2124,7 +2124,7 @@ fn the_models_route_by_head_controls_bite() {
             Err(p) => p
                 .downcast_ref::<String>()
                 .cloned()
-                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| p.downcast_ref::<&str>().map(ToString::to_string))
                 .unwrap_or_default(),
         };
         assert!(

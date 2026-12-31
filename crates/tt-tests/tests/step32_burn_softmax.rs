@@ -39,7 +39,7 @@ fn floats<B: burn::tensor::backend::Backend>(t: Tensor<B, 2>) -> Vec<f32> {
 fn resident(t: &Tensor<TtBackend, 2>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 

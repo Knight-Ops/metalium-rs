@@ -13,7 +13,7 @@ use std::thread::ScopedJoinHandle;
 /// every call, ~40 us.
 pub(crate) fn cores() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
 }
 
 /// The fewest of a capture's ops that a thread of its own is worth.
@@ -127,7 +127,7 @@ mod tests {
                     i * i
                 };
                 assert_eq!(par_queue(&items, threads, unlike), expected, "{what}");
-                let shares = par_shares(n, threads, |s| s.collect::<Vec<_>>());
+                let shares = par_shares(n, threads, Iterator::collect::<Vec<_>>);
                 assert_eq!(shares.len(), threads.max(1), "{what}");
                 assert_eq!(shares.concat(), items, "{what}");
                 let sizes = shares.iter().map(Vec::len);

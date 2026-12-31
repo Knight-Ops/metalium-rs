@@ -739,7 +739,7 @@ fn a_trace_reads_the_weight_written_over_its_own() {
     let native = |t: &Tensor<TtBackend, 2>| -> TtTensor {
         match t.clone().into_primitive() {
             TensorPrimitive::Float(t) => t,
-            _ => unreachable!("a float tensor"),
+            TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
         }
     };
     tt_tests::burn_device::with_device(Default::default(), |d| {

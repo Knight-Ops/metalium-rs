@@ -9,7 +9,7 @@ use tt_tests::burn_device::{with_device, Config};
 fn resident<const D: usize>(t: Tensor<TtBackend, D>) -> bool {
     match t.into_primitive() {
         TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        TensorPrimitive::QFloat(_) => false,
     }
 }
 fn same(got: &[f32], want: &[f32]) {

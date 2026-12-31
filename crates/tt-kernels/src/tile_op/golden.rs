@@ -147,7 +147,7 @@ fn case(out: &mut String, name: &str, work: Result<Option<Work>, tensor::TensorE
             planned.top,
             planned.need
         )
-        .unwrap()
+        .unwrap();
     });
     writeln!(out, "case {name}").unwrap();
     match work {
@@ -267,7 +267,7 @@ fn pinned_twice(client: &str, cases: impl Fn(&mut String)) {
         NOTES.with(|n| n.borrow_mut().clear());
         let mut out = String::new();
         cases(&mut out);
-        (out, NOTES.with(|n| n.take()))
+        (out, NOTES.with(std::cell::RefCell::take))
     };
     let (jobs, notes) = build();
     let (again, renoted) = build();
@@ -297,7 +297,9 @@ fn defaults() -> (std::sync::MutexGuard<'static, ()>, Own<PairOrder>) {
             "{var} is set: the job goldens are the builders' defaults"
         );
     }
-    let held = tensor::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    let held = tensor::SWITCHES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     (held, own(&ORDER_HERE, PairOrder::Auto))
 }
 
@@ -344,7 +346,7 @@ fn eltwise_case(
         .iter()
         .enumerate()
         .map(|(i, &s)| {
-            let elem = sig.inputs.get(i).or(sig.inputs.last()).copied();
+            let elem = sig.inputs.get(i).or_else(|| sig.inputs.last()).copied();
             operand(&mut alloc, s, elem.unwrap_or(Elem::F32))
         })
         .collect();
@@ -661,7 +663,7 @@ impl Product {
             if self.a_transposed { "^T" } else { "" },
             self.b,
             if self.b_transposed { "^T" } else { "" },
-            self.formats.map(|f| f.l1()),
+            self.formats.map(TileFormat::l1),
             self.units,
             self.spread,
             self.pipeline,
@@ -1000,7 +1002,7 @@ fn batched_jobs_are_pinned() {
                 }
             }
             // `K` transposed by the mover rather than the unpacker.
-            let mut p = Batched::new([s, heads * dk], [s, heads * dk], qk.clone(), [s, dk, s]);
+            let mut p = Batched::new([s, heads * dk], [s, heads * dk], qk, [s, dk, s]);
             p.unpack_b = false;
             p.run(out);
         }

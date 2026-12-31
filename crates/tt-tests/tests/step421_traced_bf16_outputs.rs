@@ -35,7 +35,7 @@ fn bits_of(t: Tensor<TtBackend, 2>) -> Vec<u32> {
 fn payload_bits(o: &[OutputPayload]) -> Vec<u32> {
     match &o[0] {
         OutputPayload::F32(v) => v.iter().map(|x| x.to_bits()).collect(),
-        other => panic!("output as {other:?}"),
+        other @ OutputPayload::Bits(_) => panic!("output as {other:?}"),
     }
 }
 

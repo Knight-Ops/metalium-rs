@@ -213,7 +213,10 @@ fn what_a_ring_cannot_do_is_refused_by_name() {
         refused(pair, "a mesh of 4 cards");
         // None of them queued anything: the ring still exchanges.
         let parts: Vec<[&DramTensor; 1]> = x.iter().map(|t| [t]).collect();
-        let parts: Vec<&[&DramTensor]> = parts.iter().map(|p| p.as_slice()).collect();
+        let parts: Vec<&[&DramTensor]> = parts
+            .iter()
+            .map(<[&tt_kernels::tensor::DramTensor; 1]>::as_slice)
+            .collect();
         mesh.all_gather(&[0, 1, 2, 3], &parts).unwrap();
         mesh.sync().unwrap();
     });
@@ -262,7 +265,10 @@ fn traced_steps(mesh: M<'_, '_>, behind: Option<usize>) {
     let mut sums = Vec::new();
     for step in 0..STEPS {
         let parts: Vec<[&DramTensor; 1]> = cur.iter().map(|t| [t]).collect();
-        let parts: Vec<&[&DramTensor]> = parts.iter().map(|p| p.as_slice()).collect();
+        let parts: Vec<&[&DramTensor]> = parts
+            .iter()
+            .map(<[&tt_kernels::tensor::DramTensor; 1]>::as_slice)
+            .collect();
         let got = mesh.all_gather(&[0, 1, 2, 3], &parts).unwrap();
         run_long(mesh);
         let mut next = Vec::new();

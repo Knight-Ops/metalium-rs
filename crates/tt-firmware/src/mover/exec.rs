@@ -121,7 +121,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             // The slot's next user waits for the compute cores, or for NC.
             let packed = matches!(which, tt_isa::dataflow::Release::Packed);
             spent_at(
-                dm::b_totals::What::Written as usize + packed as usize,
+                dm::b_totals::What::Written as usize + usize::from(packed),
                 since,
             );
         }
@@ -223,13 +223,13 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             reader_only()?;
             // The roles read the word only once a later `KERNEL` posts their
             // generation.
-            wr(address as u64, value);
+            wr(u64::from(address), value);
             publish();
         }
         Entry::SkipIf { at, bound } => {
             reader_only()?;
             // The word landed before its batch's `CB` push, an earlier batch's: nothing to wait for.
-            let dead = tt_isa::dataflow::dead(rd(at as u64), bound);
+            let dead = tt_isa::dataflow::dead(rd(u64::from(at)), bound);
             DEAD.set(dead);
         }
         Entry::CheckFlags { slot, rows, cols } => {
@@ -245,7 +245,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             // As `CHECK_FLAGS`: the packed flags are visible first, and the slid datums before
             // the writes that follow read them.
             publish();
-            c.run(|at| rd(at as u64), |at, v| wr(at as u64, v))?;
+            c.run(|at| rd(u64::from(at)), |at, v| wr(u64::from(at), v))?;
             publish();
         }
         // Only as a list of its own, which `run_list_at` runs (B's).
@@ -266,7 +266,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
         }
         Entry::KernelWait { generation } => {
             reader_only()?;
-            await_roles(generation)?
+            await_roles(generation)?;
         }
         Entry::Host {
             write,
@@ -276,7 +276,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             len,
         } => {
             reader_only()?;
-            host_move(me, write, host_lo, host_hi, l1, len)
+            host_move(me, write, host_lo, host_hi, l1, len);
         }
         Entry::Tilize {
             tilize,
@@ -290,7 +290,13 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             land();
             publish();
             let since = since_now();
-            tile_layout(tilize, block as u64, stride as usize, slot as u64, valid);
+            tile_layout(
+                tilize,
+                u64::from(block),
+                stride as usize,
+                u64::from(slot),
+                valid,
+            );
             // Visible in L1 before anything else reads it.
             publish();
             spent_at(dm::b_totals::What::Loops as usize, since);
@@ -306,7 +312,7 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), u32> {
             land();
             publish();
             let since = since_now();
-            fill(value, param, dst as u64, halfwords);
+            fill(value, param, u64::from(dst), halfwords);
             spent_at(dm::b_totals::What::Loops as usize, since);
         }
     }
@@ -335,7 +341,7 @@ fn index_pick(pick: dm::IndexPick) -> Result<(), u32> {
     for c in 0..columns {
         for r in 0..rows {
             let at = dm::face_index(r as usize, c as usize) as u64;
-            let index = rd(indices as u64 + dm::TILE_DATA + at * 4);
+            let index = rd(u64::from(indices) + dm::TILE_DATA + at * 4);
             if index >= bound {
                 return Err(dm::error::DOMAIN);
             }
@@ -349,14 +355,15 @@ fn index_pick(pick: dm::IndexPick) -> Result<(), u32> {
     for c in 0..columns {
         for r in 0..rows {
             let dst = dm::face_index(r as usize, c as usize) as u64;
-            let index = rd(indices as u64 + dm::TILE_DATA + dst * 4);
+            let index = rd(u64::from(indices) + dm::TILE_DATA + dst * 4);
             if index < first || index - first >= 32 * tiles {
                 continue;
             }
             let (t, j) = ((index - first) / 32, (index - first) % 32);
             let src = dm::face_index(r as usize, j as usize) as u64;
-            let from = source as u64 + t as u64 * slot + dm::TILE_DATA + src * bytes as u64;
-            let to = output as u64 + dm::TILE_DATA + dst * bytes as u64;
+            let from =
+                u64::from(source) + u64::from(t) * slot + dm::TILE_DATA + src * u64::from(bytes);
+            let to = u64::from(output) + dm::TILE_DATA + dst * u64::from(bytes);
             // SAFETY: decode bounds/alignment cover whole slots (the source's `tiles`
             // of them); r, c < 32 and the checked tile-relative column < 32 bound both
             // face indices.
@@ -417,9 +424,9 @@ fn read_rearranged(me: (u8, u8), descriptor: Descriptor, transform: Transform) -
     )?;
     publish();
     if transform == Transform::Transpose {
-        transpose_from_scratch(descriptor.l1 as u64);
+        transpose_from_scratch(u64::from(descriptor.l1));
     } else {
-        broadcast_col0_from_scratch(descriptor.l1 as u64);
+        broadcast_col0_from_scratch(u64::from(descriptor.l1));
     }
     // Visible in L1 before anything else reads the slot.
     publish();
@@ -433,8 +440,8 @@ fn wait_credit(addr: u32, target: u32) -> Result<(), u32> {
     let since = nc_clock();
     let began = since_now();
     // B issues its queued prefetch while it waits, as at a barrier (`pump` is nothing on NC).
-    tt_firmware::dataflow::credit_with(addr as u64, target, if IS_NC { 4 } else { 0 }, || {
-        pump(PUMP_TURN)
+    tt_firmware::dataflow::credit_with(u64::from(addr), target, if IS_NC { 4 } else { 0 }, || {
+        pump(PUMP_TURN);
     })?;
     nc_waited(tt_isa::dataflow::NcWait::Credits, since);
     spent_at(dm::b_totals::What::Credits as usize, began);
@@ -472,7 +479,7 @@ fn check_flags(slot: u32, rows: u32, cols: u32) -> Result<(), u32> {
     for r in 0..rows {
         for c in 0..cols {
             let index = dm::face_index(r as usize, c as usize);
-            if rd(slot as u64 + dm::TILE_DATA + index as u64 * 4) != 1 {
+            if rd(u64::from(slot) + dm::TILE_DATA + index as u64 * 4) != 1 {
                 return Err(dm::error::DOMAIN);
             }
         }

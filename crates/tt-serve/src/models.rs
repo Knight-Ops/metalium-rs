@@ -183,7 +183,8 @@ impl Model {
     /// The checkpoint's directory: `vendor/weights/<name>/`.
     pub fn dir(self) -> PathBuf {
         let file = tt_models::load::weights_path(self.name());
-        file.parent().map_or(file.clone(), |d| d.to_path_buf())
+        file.parent()
+            .map_or_else(|| file.clone(), std::path::Path::to_path_buf)
     }
 }
 

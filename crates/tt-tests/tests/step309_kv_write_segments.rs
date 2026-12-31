@@ -113,7 +113,7 @@ fn device_bits(t: &TtTensor) -> Vec<u32> {
 fn primitive<const D: usize>(t: Tensor<TtBackend, D>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 

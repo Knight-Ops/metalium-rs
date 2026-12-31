@@ -71,7 +71,7 @@ fn bits<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> V
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 

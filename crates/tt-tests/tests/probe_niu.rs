@@ -35,9 +35,7 @@ fn probe_top(x: u8, y: u8, dir: &std::path::Path) -> Option<u64> {
                 && dev.read32(&w, coord, addr).is_ok_and(|v| v == 0xA5A5_A5A5);
             fs::write(&verdict, if ok { "1" } else { "0" }).unwrap();
         });
-        fs::read_to_string(&verdict)
-            .map(|s| s == "1")
-            .unwrap_or(false)
+        fs::read_to_string(&verdict).is_ok_and(|s| s == "1")
     };
 
     if !trial(0x1000) {
@@ -69,8 +67,9 @@ fn probe_top(x: u8, y: u8, dir: &std::path::Path) -> Option<u64> {
 #[test]
 #[ignore = "exploratory, slow -- forks per bisection step"]
 fn measure_tile_memory_sizes() {
-    let dir = PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or("/tmp".into()))
-        .join("size-scan");
+    let dir =
+        PathBuf::from(std::env::var_os("CARGO_TARGET_TMPDIR").unwrap_or_else(|| "/tmp".into()))
+            .join("size-scan");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 

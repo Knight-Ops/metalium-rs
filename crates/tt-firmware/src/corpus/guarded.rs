@@ -152,9 +152,9 @@ pub(super) fn guard_begin(
     } else {
         // A post left over from an earlier run would read as this program's
         // completion: take every one down first (an odd store is a `SEMGET`).
-        let at = tt_isa::tensix::SEMAPHORE_ACCESS + 4 * run.complete as u64;
+        let at = tt_isa::tensix::SEMAPHORE_ACCESS + 4 * u64::from(run.complete);
         for _ in 0..16 {
-            if semaphore_load(run.complete as u64) == 0 {
+            if semaphore_load(u64::from(run.complete)) == 0 {
                 break;
             }
             // SAFETY: the semaphore window of this core.
@@ -202,7 +202,7 @@ pub(super) fn guard_wait(mb: Mailbox, run: &GuardRun) {
     use tt_isa::tensix::SEMAPHORE_ACCESS;
     let g = Guard::of(mb);
     crumb(g, stage::POLL_ENTERED);
-    let complete = run.complete as u64;
+    let complete = u64::from(run.complete);
     let (mut total, mut polls, mut blocked, mut released) = (0u32, 0u32, false, 0u32);
     let (mut shown, mut finishing) = (u32::MAX, false);
     loop {
@@ -256,11 +256,11 @@ pub(super) fn guard_wait(mb: Mailbox, run: &GuardRun) {
                 // firmware, a mailbox or a program.
                 // SAFETY: fixed aligned words of the guard block.
                 let (at, value) = unsafe { (l1_read32(g.poke_addr()), l1_read32(g.poke_value())) };
-                if at % 4 != 0 || !tt_isa::l1::DATA.contains(at as u64, 4) {
+                if at % 4 != 0 || !tt_isa::l1::DATA.contains(u64::from(at), 4) {
                     fail_in(mb, guard::REFUSED);
                 }
                 // SAFETY: inside the data arena, checked above.
-                unsafe { l1_write32(at as u64, value) };
+                unsafe { l1_write32(u64::from(at), value) };
                 publish();
             }
             for i in 0..8u64 {

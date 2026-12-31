@@ -280,7 +280,7 @@ fn every_builder_program_has_every_wait_its_hazards_need() {
                 );
                 let e = bad_groups
                     .entry(key)
-                    .or_insert((0, p.label.clone(), f.index));
+                    .or_insert_with(|| (0, p.label.clone(), f.index));
                 e.0 += 1;
             } else {
                 // Group by program family (the label up to the first digit run
@@ -294,7 +294,9 @@ fn every_builder_program_has_every_wait_its_hazards_need() {
                     .next()
                     .unwrap()
                     .to_string();
-                let e = redundant.entry(family).or_insert((0, p.label.clone()));
+                let e = redundant
+                    .entry(family)
+                    .or_insert_with(|| (0, p.label.clone()));
                 e.0 += 1;
             }
         }

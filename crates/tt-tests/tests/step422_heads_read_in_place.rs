@@ -147,8 +147,7 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
         assert!(report.op("float_reshape").is_none(), "a reshape's copy ran");
         let got = bits(y);
         let full: Vec<f32> = (0..heads).flat_map(|_| gamma_v.iter().copied()).collect();
-        let gamma_full =
-            Tensor::<TtBackend, 1>::from_data(TensorData::new(full.clone(), [heads * dd]), &d);
+        let gamma_full = Tensor::<TtBackend, 1>::from_data(TensorData::new(full, [heads * dd]), &d);
         assert_eq!(
             got,
             copied_norm(q.clone(), &gamma_full),
@@ -174,7 +173,7 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
             "q heads",
         );
         // Negative control: each head's other half, `d..2 d` (a mis-addressed view), differs.
-        let other = qg.clone().slice([0..1, 0..t, 0..heads, dd..2 * dd]);
+        let other = qg.slice([0..1, 0..t, 0..heads, dd..2 * dd]);
         let wrong =
             bits(burn_tt::rms_norm_heads(&other, &gamma, f64::from(EPS)).expect("also blocks"));
         assert_ne!(wrong, got, "a mis-addressed view gave the same norm");
@@ -195,11 +194,7 @@ fn heads_are_normed_where_they_lie_bit_for_bit_the_copys_norm() {
             .expect("head-major heads are blocks");
         assert_eq!(burn_tt::rms_norm_heads_count() - before, 1);
         let got = bits(y);
-        assert_eq!(
-            got,
-            copied_norm(x.clone(), &gfull),
-            "head-major: the copy's norm"
-        );
+        assert_eq!(got, copied_norm(x, &gfull), "head-major: the copy's norm");
         let tm_host: Vec<f32> = (0..t)
             .flat_map(|r| (0..heads).flat_map(move |h| (0..w).map(move |c| (h, r, c))))
             .map(|(h, r, c)| hm_v[(h * t + r) * w + c])

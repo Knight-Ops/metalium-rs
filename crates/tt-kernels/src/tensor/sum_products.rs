@@ -133,7 +133,11 @@ pub fn sum_products_columns(
         v => v,
     };
     let chunks = products_chunks(rt);
-    let kq = chunks.iter().map(|c| c.len()).max().unwrap_or(rt);
+    let kq = chunks
+        .iter()
+        .map(ExactSizeIterator::len)
+        .max()
+        .unwrap_or(rt);
     let req = Arc::new(products_requirements(kq));
     let plan = req
         .plan(crate::l1::arena())
@@ -218,7 +222,11 @@ fn sum_products_lanes(
         v => v,
     };
     let chunks = products_chunks(rt);
-    let kq = chunks.iter().map(|c| c.len()).max().unwrap_or(rt);
+    let kq = chunks
+        .iter()
+        .map(ExactSizeIterator::len)
+        .max()
+        .unwrap_or(rt);
     let groups = n.div_ceil(32);
     // Columns a job: the most (up to `PRODUCTS_LANES`, dividing 32) that still give every unit a job.
     let mut lanes = PRODUCTS_LANES;
@@ -451,7 +459,7 @@ pub fn sum_products_fits(rows: usize, cols: usize) -> bool {
     let rt = rows.div_ceil(32);
     let kq = products_chunks(rt)
         .iter()
-        .map(|c| c.len())
+        .map(ExactSizeIterator::len)
         .max()
         .unwrap_or(0);
     rows > 0

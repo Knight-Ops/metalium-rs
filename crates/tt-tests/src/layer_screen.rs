@@ -60,7 +60,7 @@ impl LayerScreen {
             );
         }
         Self {
-            prefixes: n.map_or(vec![otherwise], |n| prefixes(&kinds[..n])),
+            prefixes: n.map_or_else(|| vec![otherwise], |n| prefixes(&kinds[..n])),
             on: n.is_some(),
             kinds,
             whole,

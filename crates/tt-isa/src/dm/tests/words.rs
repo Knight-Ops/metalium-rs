@@ -736,7 +736,8 @@ fn no_words_make_a_decoder_panic() {
         let _ = Compact::decode(w);
         let _ = packet_length(w);
         assert!(entry_span(w) >= 1);
-        if let Some(loops) = Loop::of(&w).or(Loop::of(&[op::LOOP, w[1], w[2], w[3], w[4], 0, 0, 0]))
+        if let Some(loops) =
+            Loop::of(&w).or_else(|| Loop::of(&[op::LOOP, w[1], w[2], w[3], w[4], 0, 0, 0]))
         {
             let mut block = list.clone();
             block[0] = loops.encode();

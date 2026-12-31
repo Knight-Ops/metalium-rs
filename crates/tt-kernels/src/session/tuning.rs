@@ -169,7 +169,7 @@ pub const WEIGHT_LAYOUT_PREFETCH_CAP: u32 = 1;
 pub(super) fn prefetch_cap(large_pieces: bool) -> Option<u32> {
     crate::config::mover_caps()
         .prefetch
-        .or(large_pieces.then_some(WEIGHT_LAYOUT_PREFETCH_CAP))
+        .or_else(|| large_pieces.then_some(WEIGHT_LAYOUT_PREFETCH_CAP))
 }
 
 /// The longest piece of a stored trace cut into pieces (`Session::place_pieces`): 8 MiB, so a

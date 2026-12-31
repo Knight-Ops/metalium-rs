@@ -143,7 +143,7 @@ impl Vector {
                 let c = self
                     .read(site, vc)?
                     .map(|c| if mod1 & 4 != 0 { c & 0x7fff_ffff } else { c });
-                self.write(vd, c.map(|c| c.leading_zeros()), false);
+                self.write(vd, c.map(u32::leading_zeros), false);
                 if vd < 8 {
                     let nonzero = (mod1 & 2 != 0).then(|| c.map(|c| c != 0));
                     self.set_flags(nonzero, mod1 & 8 != 0);

@@ -95,7 +95,7 @@ fn args() -> Fallible<Args> {
     };
     let mut given = std::env::args().skip(1);
     while let Some(flag) = given.next() {
-        let mut value = || given.next().ok_or(format!("{flag} takes a value"));
+        let mut value = || given.next().ok_or_else(|| format!("{flag} takes a value"));
         match flag.as_str() {
             "--transcripts" => {
                 let path = value()?;
@@ -321,7 +321,7 @@ fn estimate(of: &[(Round, f64)]) -> Option<f64> {
 }
 
 fn show(x: Option<f64>) -> String {
-    x.map_or("-".into(), |x| format!("{x:.2}"))
+    x.map_or_else(|| "-".into(), |x| format!("{x:.2}"))
 }
 
 fn table(
@@ -362,7 +362,7 @@ fn table(
                 c.continuation.len(),
                 show(greedy),
                 all.iter().filter(|r| r.whole).count(),
-                sampled.unwrap_or("-".into()),
+                sampled.unwrap_or_else(|| "-".into()),
                 histogram(&all, block - 1),
             );
             if m.foreign > 0 {

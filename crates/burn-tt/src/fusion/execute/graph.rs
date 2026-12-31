@@ -255,7 +255,7 @@ impl Values<'_> {
 fn renumbered(chain: &Chain, to: impl Fn(usize) -> usize) -> Option<SfpuOp> {
     let operand = |a: &Src| match *a {
         Src::Input(k) => Src::Input(to(k)),
-        link => link,
+        link @ Src::Link(_) => link,
     };
     let links = chain.links().iter().map(|l| Link {
         op: l.op,

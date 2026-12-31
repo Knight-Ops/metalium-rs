@@ -319,7 +319,7 @@ impl<T: Transport> Session<T> {
             }
             _ => None,
         };
-        let failed = named.or(unit.queued.front());
+        let failed = named.or_else(|| unit.queued.front());
         let (what, number) = failed.map_or(("", 0), |q| (q.what, q.number));
         let operation = dev
             .read32(
@@ -453,7 +453,7 @@ impl<T: Transport> Session<T> {
                 // (and waits on, or once the barrier words are reset runs past, what the failed
                 // region queued) under the next `DataMover::start`, in this process or the next.
                 let unit = &mut self.units[u];
-                let window = unit.resident.as_ref().map(|r| r.window());
+                let window = unit.resident.as_ref().map(Resident::window);
                 let mut loose = None;
                 for m in [unit.mover.take(), unit.nc.take()].into_iter().flatten() {
                     let held = match window {

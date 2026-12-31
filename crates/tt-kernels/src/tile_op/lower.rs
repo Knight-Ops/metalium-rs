@@ -299,7 +299,7 @@ impl<'a> Walk<'a> {
                             wrap: None,
                         },
                     ) if iter == *outer && c == *inner => {
-                        push(run_record(first, len, at, ReadRunFlags::empty(), ct, 0))
+                        push(run_record(first, len, at, ReadRunFlags::empty(), ct, 0));
                     }
                     (
                         Dim::Fixed,
@@ -316,7 +316,7 @@ impl<'a> Walk<'a> {
                         0,
                     )),
                     (Dim::Fixed, Dim::AnyOf { of }) if held && of > 0 => {
-                        push(run_record(turn % of, 1, at, ReadRunFlags::empty(), of, 0))
+                        push(run_record(turn % of, 1, at, ReadRunFlags::empty(), of, 0));
                     }
                     // A column-block operand: item `t` (row-major over the domain) reads tile row
                     // `t / by` of the operand's one tile column, the column broadcast's count over a
@@ -338,7 +338,7 @@ impl<'a> Walk<'a> {
                             ReadRunFlags::COL_AS_IT_LIES,
                             ct,
                             0,
-                        ))
+                        ));
                     }
                     (
                         Dim::Iter {
@@ -431,7 +431,7 @@ fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 
             out.extend(write_run(at, t, run.clone()));
         }
         Layout::PackedRow(twin) => {
-            out.extend(tensor::packed_twin_writes(twin, run.start, run.len(), at))
+            out.extend(tensor::packed_twin_writes(twin, run.start, run.len(), at));
         }
         Layout::StackedRows { stack, rows } => out.extend(tensor::stack_writes(
             stack,

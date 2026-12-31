@@ -60,8 +60,12 @@ impl<T: Transport> Session<T> {
             .units
             .iter()
             .map(|u| {
-                u.as_ref()
-                    .map(|u| u.stream.iter().filter_map(|p| p.region()).collect())
+                u.as_ref().map(|u| {
+                    u.stream
+                        .iter()
+                        .filter_map(crate::tensor::Slots::region)
+                        .collect()
+                })
             })
             .collect();
         let Session { dev, dram, .. } = self;
@@ -145,8 +149,8 @@ impl<T: Transport> Session<T> {
                     program_store_bytes: ut
                         .program_store
                         .iter()
-                        .filter_map(|p| p.region())
-                        .map(|r| r.len())
+                        .filter_map(crate::tensor::Slots::region)
+                        .map(tt_isa::dram::DramRange::len)
                         .sum(),
                     programs: match ut.stream_programs.is_empty() {
                         true => ut.programs.len() as u32,

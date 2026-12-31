@@ -189,7 +189,9 @@ fn rounds_choose_as_when_given(
             let mut draws = Draws::new(11);
             let mut choose = |logits: &[f32]| match sampler {
                 Sampler::Greedy => ladder_support::argmax(logits) as i32,
-                _ => choose_on_host(&[logits], sampler, draws.uniform()) as i32,
+                Sampler::Sample { .. } => {
+                    choose_on_host(&[logits], sampler, draws.uniform()) as i32
+                }
             };
             let (all, vocab) = ([p, got].concat(), cfg.mixer.vocab as i32);
             let mut want = vec![choose(&g.prefill(p).unwrap())];

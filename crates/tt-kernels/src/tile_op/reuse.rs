@@ -194,7 +194,7 @@ impl Operand {
             Operand::A => word.a_format(),
             Operand::B => word.b_format(),
         };
-        format.map(|f| f.slot_bytes())
+        format.map(tt_isa::format::TileFormat::slot_bytes)
     }
 }
 

@@ -358,7 +358,7 @@ fn a_second_post_before_its_acknowledgement_is_refused() {
                 assert!(
                     why.contains("waits for the last one's acknowledgement"),
                     "{why}"
-                )
+                );
             }
             other => panic!("a second post went: {other:?}"),
         }
@@ -990,7 +990,7 @@ fn an_ack_anomaly_the_partner_is_not_told_of_still_ends_its_exchange_named() {
                 assert!(
                     why.contains("its unit 0's waits cancelled (ANOMALY_ABORT)"),
                     "{why}"
-                )
+                );
             }
             other => panic!("card 1's exchange after its sender stopped: {other:?}"),
         }

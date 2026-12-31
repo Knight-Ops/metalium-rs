@@ -172,7 +172,9 @@ impl LayoutSpec {
             let cards = list(cards)?;
             let n = cards.len();
             of(cards, n, 1)
-        } else if let Some(cards) = (text.strip_prefix("pipeline:")).or(text.strip_prefix("pp:")) {
+        } else if let Some(cards) =
+            (text.strip_prefix("pipeline:")).or_else(|| text.strip_prefix("pp:"))
+        {
             let cards = list(cards)?;
             let n = cards.len();
             of(cards, 1, n)

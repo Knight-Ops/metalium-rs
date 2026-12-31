@@ -73,7 +73,7 @@ fn every_tile() -> Config {
 fn float(t: Tensor<TtBackend, 2>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
-        _ => unreachable!(),
+        TensorPrimitive::QFloat(_) => unreachable!(),
     }
 }
 

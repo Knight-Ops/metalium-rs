@@ -178,7 +178,7 @@ fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u64> {
     let ok = match t.elem {
         Elem::F32 | Elem::BF16 => true,
         Elem::I32 | Elem::Bool => [SPLIT_ROW, UNPACK_ROWS].contains(&what),
-        _ => false,
+        Elem::Packed(_) => false,
     };
     if !ok {
         return Err(TensorError::Elem {

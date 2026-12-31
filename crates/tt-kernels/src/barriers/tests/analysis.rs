@@ -15,7 +15,9 @@ use crate::trace::Capture;
 /// `1795981347`).
 #[test]
 fn a_mesh_exchange_keeps_the_barriers_on_both_sides() {
-    let _probes = PROBES.write().unwrap_or_else(|e| e.into_inner());
+    let _probes = PROBES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use Class::*;
     let x = 0x40_0000;
     let (bell, arrived) = (
@@ -768,10 +770,10 @@ fn barrier_analysis_fragmented_gddr_benchmark() {
 fn barrier_analysis_by_capture_length() {
     use crate::startup::Stage;
     const UNITS: usize = 120;
-    let lengths: Vec<usize> = std::env::var("TT_SWEEP_OPS")
-        .ok()
-        .map(|v| v.split(',').map(|n| n.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|| vec![500, 1000, 2000, 4000]);
+    let lengths: Vec<usize> = std::env::var("TT_SWEEP_OPS").ok().map_or_else(
+        || vec![500, 1000, 2000, 4000],
+        |v| v.split(',').map(|n| n.trim().parse().unwrap()).collect(),
+    );
     let stages = [
         Stage::Footprints,
         Stage::Segments,

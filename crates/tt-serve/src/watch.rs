@@ -118,7 +118,9 @@ pub struct Watch {
 
 fn lock(counts: &Mutex<Counts>) -> MutexGuard<'_, Counts> {
     // Counts are whole whatever a holder did.
-    counts.lock().unwrap_or_else(|e| e.into_inner())
+    counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Watch {

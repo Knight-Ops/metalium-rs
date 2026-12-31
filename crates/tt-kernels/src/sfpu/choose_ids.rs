@@ -110,10 +110,10 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
                 p.and(LReg::L0, LReg::L3, LReg::L2);
                 p.if_(Cond::Eq0(LReg::L2), |p| p.mov(LReg::ZERO, LReg::L0));
                 p.if_(Cond::Less(LReg::L4, LReg::L2), |p| {
-                    p.mov(LReg::L3, LReg::L0)
+                    p.mov(LReg::L3, LReg::L0);
                 });
                 p.if_(Cond::LessEq(LReg::L5, LReg::L1), |p| {
-                    p.not(LReg::ZERO, LReg::L0)
+                    p.not(LReg::ZERO, LReg::L0);
                 });
             },
         ));
@@ -137,11 +137,11 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
             p.if_(Cond::LessEq(LReg::L5, LReg::L0), |p| {
                 p.mov(LReg::L1, LReg::L2);
                 p.if_(Cond::Less(LReg::L5, LReg::L0), |p| {
-                    p.neg(LReg::L1, LReg::L2)
+                    p.neg(LReg::L1, LReg::L2);
                 });
             });
             p.if_(Cond::LessEq(LReg::L0, LReg::L4), |p| {
-                p.mov(LReg::L3, LReg::L2)
+                p.mov(LReg::L3, LReg::L2);
             });
             p.mov(LReg::L2, LReg::L0);
         },

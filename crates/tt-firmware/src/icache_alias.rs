@@ -116,7 +116,7 @@ pub extern "Rust" fn firmware_main() -> ! {
                 } else {
                     0
                 };
-                put(footprint | (down as u32) << 31, step, cycles);
+                put(footprint | u32::from(down) << 31, step, cycles);
             }
         }
     }

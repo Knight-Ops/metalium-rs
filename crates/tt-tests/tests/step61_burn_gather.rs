@@ -56,7 +56,7 @@ fn same(got: &[f32], want: &[f32], zero_sign: bool) -> bool {
 fn on_device<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        burn::tensor::TensorPrimitive::QFloat(_) => false,
     }
 }
 

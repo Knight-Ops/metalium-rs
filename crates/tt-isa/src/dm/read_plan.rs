@@ -84,9 +84,8 @@ impl ReadPlan {
         }
         // `DramMove::new`'s, on the port B's NoC owns: the endpoint always exists, and both
         // ends lie below `MMIO_START` (a channel's bytes and L1 both do).
-        let at = match channel.endpoint(Niu::Noc0, channel.port_for(Niu::Noc0, port as u8)) {
-            Some(at) => at,
-            None => return Err(MoverError::ALIGNMENT),
+        let Some(at) = channel.endpoint(Niu::Noc0, channel.port_for(Niu::Noc0, port as u8)) else {
+            return Err(MoverError::ALIGNMENT);
         };
         Ok(Some(niu::DramRequest {
             targ: offset,

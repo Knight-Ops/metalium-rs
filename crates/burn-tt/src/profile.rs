@@ -149,13 +149,16 @@ impl Profile {
                 let card = self
                     .device
                     .replay_wall_us(id)
-                    .map_or("-".to_string(), |us| format!("{:.3}", us / 1e3));
-                let drain = self.device.traces.get(&id).map_or("-".to_string(), |t| {
-                    let mut v: Vec<f64> = t.replay_records.iter().map(|r| r.drain_us).collect();
-                    v.sort_by(f64::total_cmp);
-                    v.get(v.len() / 2)
-                        .map_or("-".to_string(), |us| format!("{:.3}", us / 1e3))
-                });
+                    .map_or_else(|| "-".to_string(), |us| format!("{:.3}", us / 1e3));
+                let drain = self.device.traces.get(&id).map_or_else(
+                    || "-".to_string(),
+                    |t| {
+                        let mut v: Vec<f64> = t.replay_records.iter().map(|r| r.drain_us).collect();
+                        v.sort_by(f64::total_cmp);
+                        v.get(v.len() / 2)
+                            .map_or_else(|| "-".to_string(), |us| format!("{:.3}", us / 1e3))
+                    },
+                );
                 let _ = writeln!(
                     out,
                     "| {} | {} | {:.3} | {:.3} | {:.3} | {:.3} | {card} | {drain} |",
@@ -438,7 +441,7 @@ fn publish<B: burn_backend::Backend>(device: &B::Device, name: &'static str) {
     let set = move || {
         *CURRENT
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = name
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
     };
     let Some(device) = (device as &dyn Any).downcast_ref::<TtDevice>() else {
         return;

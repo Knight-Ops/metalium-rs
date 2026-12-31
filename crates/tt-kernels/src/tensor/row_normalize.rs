@@ -343,7 +343,7 @@ pub fn row_statistic_apply_from(
     let applied = Applied::new(kind, rows, gamma.map(|_| scale_bcast), last);
     let tiles = width.div_ceil(32);
     let runs = runs(tiles, units, longest_run(&applied, tiles)?);
-    let longest = runs.iter().map(|r| r.len()).max().unwrap_or(1);
+    let longest = runs.iter().map(ExactSizeIterator::len).max().unwrap_or(1);
     let (tiles_at, at) = plan_slots(tiles, longest, gamma.is_some())?;
     let result = DramTensor::alloc_elem(alloc, rows, cols, result_elem(kind, last))?;
     let op = RowsApplied {

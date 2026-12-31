@@ -32,7 +32,9 @@ pub fn probe_seq_start(starts: Option<[u32; 2]>) {
     if let Some(s) = starts {
         assert!(s.iter().all(|&s| s != 0), "a start is never 0");
     }
-    *PROBE_SEQ_START.lock().unwrap_or_else(|e| e.into_inner()) = starts;
+    *PROBE_SEQ_START
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = starts;
 }
 
 /// Each direction's start for a new session of a mover: random and nonzero, so
@@ -41,7 +43,10 @@ pub fn probe_seq_start(starts: Option<[u32; 2]>) {
 /// The host's clock, the process, a count of this process's starts and a
 /// stack address, spread by SplitMix64.
 fn session_starts() -> [u32; 2] {
-    if let Some(s) = *PROBE_SEQ_START.lock().unwrap_or_else(|e| e.into_inner()) {
+    if let Some(s) = *PROBE_SEQ_START
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return s;
     }
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -69,7 +74,9 @@ fn session_starts() -> [u32; 2] {
 /// [`session_starts`] for a window, whose numbers do not skip 0: in the lower half, since a session
 /// that passed 0 in its first lap would take a place still empty for that record.
 fn window_starts() -> [u32; 2] {
-    let probe = *PROBE_SEQ_START.lock().unwrap_or_else(|e| e.into_inner());
+    let probe = *PROBE_SEQ_START
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     probe.unwrap_or_else(|| session_starts().map(|s| (s >> 1).max(1)))
 }
 

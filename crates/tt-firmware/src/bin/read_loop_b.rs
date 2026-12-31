@@ -43,8 +43,8 @@ fn wall_clock() -> u32 {
 #[inline(never)]
 fn window_sum(start: u32, end: u32) -> u32 {
     let mut sum = 0u32;
-    let mut at = start as u64;
-    while at < end as u64 {
+    let mut at = u64::from(start);
+    while at < u64::from(end) {
         sum = sum.wrapping_add(rd(at));
         at += 4;
     }
@@ -53,8 +53,8 @@ fn window_sum(start: u32, end: u32) -> u32 {
 
 #[inline(never)]
 fn poison(start: u32, end: u32) {
-    let mut at = start as u64;
-    while at < end as u64 {
+    let mut at = u64::from(start);
+    while at < u64::from(end) {
         wr(at, rl::POISON);
         at += 4;
     }
@@ -82,7 +82,7 @@ fn repetition(m: u32, count: u32, txn: TxnId) {
         mode::DECODED => {
             let usable = rd(rl::USABLE);
             let me = (rd(rl::ME_X) as u8, rd(rl::ME_Y) as u8);
-            for i in 0..count as u64 {
+            for i in 0..u64::from(count) {
                 let at = rl::TABLE + i * rl::TABLE_STRIDE;
                 let w: [u32; 8] = core::array::from_fn(|k| rd(at + 4 * k as u64));
                 let Ok(Entry::Move { descriptor: d, .. }) = Entry::decode(usable, w) else {
@@ -108,7 +108,7 @@ fn repetition(m: u32, count: u32, txn: TxnId) {
                 1
             };
             for _ in 0..passes {
-                for i in 0..count as u64 {
+                for i in 0..u64::from(count) {
                     let at = rl::TABLE + i * rl::TABLE_STRIDE;
                     noc::issue_dram_on::<false>(
                         rd(at),
@@ -167,10 +167,10 @@ pub extern "Rust" fn firmware_main() -> ! {
             let t0 = wall_clock();
             repetition(m, count, txn);
             let dt = wall_clock().wrapping_sub(t0);
-            wr(rl::CYCLES + 4 * r as u64, dt);
+            wr(rl::CYCLES + 4 * u64::from(r), dt);
             // Outside the timing: what landed, then clean for the next one (the
             // last is left for the host to compare byte for byte).
-            wr(rl::CHECKS + 4 * r as u64, window_sum(start, end));
+            wr(rl::CHECKS + 4 * u64::from(r), window_sum(start, end));
             if r + 1 < reps {
                 poison(start, end);
             }

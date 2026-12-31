@@ -331,7 +331,7 @@ fn a_segment_scatter_needs_its_counts_and_its_index_copies() {
             let Step::Transfer { batches, .. } = &mut job[0] else {
                 unreachable!()
             };
-            for e in batches[0].write.iter_mut() {
+            for e in &mut batches[0].write {
                 record::ScatterRows::edit(e, |s| {
                     s.count = 8;
                     // Its flags alone, without the range.

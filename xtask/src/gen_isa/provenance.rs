@@ -70,7 +70,7 @@ pub fn classify(pages: &[Page]) -> Result<BTreeMap<String, (Provenance, String)>
                 (true, true) => Provenance::SharedWithWormhole,
                 (true, false) => {
                     let same = format!("{}_BH", d.key);
-                    match own.iter().find(|k| **k == same).or(own.first()) {
+                    match own.iter().find(|k| **k == same).or_else(|| own.first()) {
                         Some(by) => Provenance::SupersededOnBlackhole { by: by.to_string() },
                         None => Provenance::WormholeOnly,
                     }

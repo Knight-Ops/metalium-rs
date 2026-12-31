@@ -233,7 +233,7 @@ pub fn log1p_program(p: &mut Program, x: LReg, d: LReg, spill: u32) {
     // `+inf`: `+inf` (the quotient `inf/inf` would be NaN).
     p.loadi_bits(y, 0x7f80_0000);
     p.if_(Cond::LessEq(y, x), |p| {
-        p.if_(Cond::LessEq(x, y), |p| p.mov(y, d))
+        p.if_(Cond::LessEq(x, y), |p| p.mov(y, d));
     });
 }
 

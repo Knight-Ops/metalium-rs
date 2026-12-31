@@ -123,7 +123,7 @@ impl<N: NocId> DataMover<N> {
                     .held
                     .first()
                     .copied()
-                    .or(self.in_flight.front().map(|f| f.0))
+                    .or_else(|| self.in_flight.front().map(|f| f.0))
                     .unwrap_or(0),
             });
         }

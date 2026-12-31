@@ -32,7 +32,7 @@ impl burn_ir::BackendIr for crate::TtBackend {
     ) -> burn_backend::tensor::FloatTensor<Self> {
         match handle.handle {
             TtHandle::Tensor(t) => t.reshaped(handle.shape),
-            _ => panic!("expected float tensor handle"),
+            TtHandle::Quantized(_) => panic!("expected float tensor handle"),
         }
     }
 
@@ -41,7 +41,7 @@ impl burn_ir::BackendIr for crate::TtBackend {
     ) -> burn_backend::tensor::IntTensor<Self> {
         match handle.handle {
             TtHandle::Tensor(t) => t.reshaped(handle.shape),
-            _ => panic!("expected int tensor handle"),
+            TtHandle::Quantized(_) => panic!("expected int tensor handle"),
         }
     }
 
@@ -50,7 +50,7 @@ impl burn_ir::BackendIr for crate::TtBackend {
     ) -> burn_backend::tensor::BoolTensor<Self> {
         match handle.handle {
             TtHandle::Tensor(t) => t.reshaped(handle.shape),
-            _ => panic!("expected bool tensor handle"),
+            TtHandle::Quantized(_) => panic!("expected bool tensor handle"),
         }
     }
 
@@ -59,7 +59,7 @@ impl burn_ir::BackendIr for crate::TtBackend {
     ) -> burn_backend::tensor::QuantizedTensor<Self> {
         match handle.handle {
             TtHandle::Quantized(q) => q.reshaped(handle.shape),
-            _ => panic!("expected quantized tensor handle"),
+            TtHandle::Tensor(_) => panic!("expected quantized tensor handle"),
         }
     }
 

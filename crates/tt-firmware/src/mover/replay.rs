@@ -109,7 +109,7 @@ pub(super) fn pair_shared(
     wr(peer.at(dm::OP), op::SHARED);
     wr(
         peer.at(dm::L1_ADDR),
-        (reader + reader_count as u64 * dm::ENTRY_BYTES) as u32,
+        (reader + u64::from(reader_count) * dm::ENTRY_BYTES) as u32,
     );
     wr(peer.at(dm::LEN), writer_count);
     publish();

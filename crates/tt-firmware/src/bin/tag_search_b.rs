@@ -65,9 +65,9 @@ fn disarm(blind: bool, shadow: &mut [u32; ts::WORD_COUNT]) {
         // released the backend before starting this image.
         unsafe {
             if blind {
-                apply_blind(shadow, s)
+                apply_blind(shadow, s);
             } else {
-                apply(s)
+                apply(s);
             }
         };
     }
@@ -148,9 +148,9 @@ pub extern "Rust" fn firmware_main() -> ! {
             // SAFETY: as in `disarm`, and `word` was range-checked above.
             unsafe {
                 if blind {
-                    apply_blind(&mut shadow, write)
+                    apply_blind(&mut shadow, write);
                 } else {
-                    apply(write)
+                    apply(write);
                 }
             };
         }

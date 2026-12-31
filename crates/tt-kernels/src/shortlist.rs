@@ -44,7 +44,9 @@ struct Lists {
 
 fn lists() -> MutexGuard<'static, Option<Lists>> {
     static LISTS: Mutex<Option<Lists>> = Mutex::new(None);
-    LISTS.lock().unwrap_or_else(|p| p.into_inner())
+    LISTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Read the lists kept under `key` ([`crate::cache::product`] with the firmware images), and
@@ -251,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_search_among_other_candidates_is_another() {
-        let of = |c: &[&str]| among(c.iter().map(|c| c.to_string()));
+        let of = |c: &[&str]| among(c.iter().map(ToString::to_string));
         assert_eq!(of(&["a", "b"]), of(&["a", "b"]));
         assert_ne!(of(&["a", "b"]), of(&["b", "a"]));
         assert_ne!(of(&["a", "b"]), of(&["a"]));

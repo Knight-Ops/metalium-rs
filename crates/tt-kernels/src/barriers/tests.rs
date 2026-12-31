@@ -20,7 +20,9 @@ use crate::trace::{OpRecord, UnitCapture};
 static PROBES: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 fn probes_read() -> std::sync::RwLockReadGuard<'static, ()> {
-    PROBES.read().unwrap_or_else(|e| e.into_inner())
+    PROBES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The units' coordinates: unit `u` at `(u + 1, 2)`.

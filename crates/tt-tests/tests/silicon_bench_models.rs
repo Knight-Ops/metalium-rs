@@ -363,12 +363,15 @@ fn traced_image_forward(
 /// (`tt_kernels::tensor::measured`): its choice, and `Auto`'s time against the choice's.
 fn print_measured(key: &str) {
     for (q, choice, times) in tt_kernels::tensor::measured() {
-        let times = times.map_or("not timed".into(), |[auto, chosen]| {
-            format!(
-                "Auto {auto:.1} us, chosen {chosen:.1} us ({:.3}x)",
-                auto / chosen
-            )
-        });
+        let times = times.map_or_else(
+            || "not timed".into(),
+            |[auto, chosen]| {
+                format!(
+                    "Auto {auto:.1} us, chosen {chosen:.1} us ({:.3}x)",
+                    auto / chosen
+                )
+            },
+        );
         println!(
             "MEASURE {key}: measured {:?} {:?} on {}: {choice:?}; {times}",
             q.tiles, q.transposed, q.units
@@ -635,7 +638,7 @@ fn smollm2_decode_traced() {
         pp.ensure_resident();
         let float = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
             TensorPrimitive::Float(t) => t,
-            _ => unreachable!(),
+            TensorPrimitive::QFloat(_) => unreachable!(),
         };
         let old: Vec<TtTensor> = cache.state().into_iter().map(float).collect();
         let captured = TracedInference::capture_with_state(&[&xp, &pp], || {
@@ -665,7 +668,7 @@ fn smollm2_decode_traced() {
         };
         let logits = |o: &[OutputPayload]| match &o[0] {
             OutputPayload::F32(v) => v.clone(),
-            other => panic!("logits as {other:?}"),
+            other @ OutputPayload::Bits(_) => panic!("logits as {other:?}"),
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&logits(&first)), bits(&eager[1]), "the capture's run");
@@ -711,7 +714,7 @@ fn report_by_bucket(name: &str, steps: &[usize], start: usize, runs: usize, time
         let len = *steps
             .iter()
             .find(|&&l| l > pos)
-            .unwrap_or(steps.last().unwrap());
+            .unwrap_or_else(|| steps.last().unwrap());
         by.entry(len).or_default().push(t);
     }
     for (len, v) in by {
@@ -774,11 +777,11 @@ fn smollm2_prefill_chunk_sweep() {
         };
         let float = |t: Tensor<TtBackend, 4>| match t.into_primitive() {
             TensorPrimitive::Float(t) => t,
-            _ => unreachable!(),
+            TensorPrimitive::QFloat(_) => unreachable!(),
         };
         let logits = |o: &[OutputPayload]| match &o[0] {
             OutputPayload::F32(v) => v.clone(),
-            other => panic!("logits as {other:?}"),
+            other @ OutputPayload::Bits(_) => panic!("logits as {other:?}"),
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for c in PREFILL_CHUNKS {
@@ -1118,11 +1121,14 @@ fn traced_batched_generation() {
     };
     // Long prompts (W3: decode at 4K and 8K positions, where each step reads every sequence's
     // cache): `TT_GEN_PROMPTS`, and fewer passes with `TT_GEN_SAMPLES`.
-    let lengths: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or(GEN_PROMPTS.to_vec(), |v| {
-        v.split(',')
-            .map(|n| n.trim().parse().expect("TT_GEN_PROMPTS: a list of lengths"))
-            .collect()
-    });
+    let lengths: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or_else(
+        |_| GEN_PROMPTS.to_vec(),
+        |v| {
+            v.split(',')
+                .map(|n| n.trim().parse().expect("TT_GEN_PROMPTS: a list of lengths"))
+                .collect()
+        },
+    );
     let samples = env("TT_GEN_SAMPLES", SAMPLES);
     assert!(
         lengths.iter().all(|&l| l + new <= max_len),
@@ -1369,12 +1375,6 @@ fn decode_ms(g: &tt_models::generate::Generation) -> f64 {
     d[d.len() / 2]
 }
 
-/// `TT_WEIGHT_STORAGE`: a probe outside the numeric contracts, every weight but the embedding
-/// table stored in one format (`Llama::with_stored_weights`) and the model made for no contract:
-/// `bf16` (the SmolLM2 checkpoints are BF16, so the logits are the F32 model's bit for bit,
-/// `step234`), `bfp8`, `bfp4`, `bfp2` (block floating point, which rounds the weights: the logits
-/// are those of the F32 model holding the rounded values, `step240`), or `f32` (kept F32). Unset:
-/// the contract decides ([`bench_contract`]).
 /// How [`weight_storage_probe`] has a model's weights lie.
 #[derive(Clone, Copy)]
 enum WeightStorage {
@@ -1383,6 +1383,12 @@ enum WeightStorage {
     In(tt_models::quant::Format),
 }
 
+/// `TT_WEIGHT_STORAGE`: a probe outside the numeric contracts, every weight but the embedding
+/// table stored in one format (`Llama::with_stored_weights`) and the model made for no contract:
+/// `bf16` (the SmolLM2 checkpoints are BF16, so the logits are the F32 model's bit for bit,
+/// `step234`), `bfp8`, `bfp4`, `bfp2` (block floating point, which rounds the weights: the logits
+/// are those of the F32 model holding the rounded values, `step240`), or `f32` (kept F32). Unset:
+/// the contract decides ([`bench_contract`]).
 fn weight_storage_probe() -> Option<WeightStorage> {
     use tt_models::quant::Format;
     let v = std::env::var("TT_WEIGHT_STORAGE").ok()?;
@@ -1663,7 +1669,7 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
     let prompt = |len: usize| gen_prompt(len, config.vocab);
     {
         let d = *d;
-        let weights = quantized().map_or(name.to_string(), |(dir, _)| dir);
+        let weights = quantized().map_or_else(|| name.to_string(), |(dir, _)| dir);
         let (m, _) = Llama::<B>::pretrained(config, &weights, Precision::F32, &d).unwrap();
         // What a decode step reads at least: every parameter once, in its stored format (counted
         // before fusing).
@@ -2304,7 +2310,7 @@ fn traced_generation_stream_ceiling() {
             std::env::var("TT_IN_FLIGHT_CAP").unwrap_or_default(),
             std::env::var("TT_STREAM_CAP_BF16").unwrap_or_default(),
         );
-        let weights = quantized().map_or(name.clone(), |(dir, _)| dir);
+        let weights = quantized().map_or_else(|| name.clone(), |(dir, _)| dir);
         let (m, _) =
             Llama::<burn_tt::Tt>::pretrained(&config, &weights, Precision::F32, &d).unwrap();
         let m = bench_model(m, true);
@@ -2391,9 +2397,10 @@ fn traced_generation_stream_ceiling() {
         let g = build("second");
         // Which block each product question chose in the builds (roadmap Track 2 follow-up 1, H14).
         print_measured(&format!("{name} stream ceiling ({tag})"));
-        let prompts: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or(vec![32, 256], |v| {
-            v.split(',').map(|n| n.trim().parse().unwrap()).collect()
-        });
+        let prompts: Vec<usize> = std::env::var("TT_GEN_PROMPTS").map_or_else(
+            |_| vec![32, 256],
+            |v| v.split(',').map(|n| n.trim().parse().unwrap()).collect(),
+        );
         // A long prompt's prefill takes tens of seconds a sample: `TT_GEN_SAMPLES` takes fewer.
         let samples = env("TT_GEN_SAMPLES", SAMPLES);
         for len in prompts {
@@ -2784,12 +2791,15 @@ fn inkling_traced_generation() {
             // the cache's): `TT_GEN_MAX_LEN`, `TT_GEN_CHUNKS`, `TT_GEN_STEPS` and `TT_GEN_PREFIXES`
             // (comma lists; the cache's length is added to the last two), for long prompts.
             let list = |k: &str, default: &[usize]| -> Vec<usize> {
-                std::env::var(k).map_or(default.to_vec(), |v| {
-                    v.split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.parse().unwrap())
-                        .collect()
-                })
+                std::env::var(k).map_or_else(
+                    |_| default.to_vec(),
+                    |v| {
+                        v.split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.parse().unwrap())
+                            .collect()
+                    },
+                )
             };
             let max_len: usize = std::env::var("TT_GEN_MAX_LEN").map_or(64, |v| v.parse().unwrap());
             let mut shapes = Shapes::new(max_len, &list("TT_GEN_CHUNKS", &[8]))
@@ -2974,9 +2984,9 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
         }
         one("load", t0.elapsed());
         let max_len = number("TT_GEN_MAX_LEN", 64);
-        let chunks = list("TT_GEN_CHUNKS").unwrap_or(vec![8, 16]);
+        let chunks = list("TT_GEN_CHUNKS").unwrap_or_else(|| vec![8, 16]);
         let mut shapes = Shapes::new(max_len, &chunks);
-        if let Some(v) = list("TT_GEN_PREFIXES").or((max_len == 64).then(Vec::new)) {
+        if let Some(v) = list("TT_GEN_PREFIXES").or_else(|| (max_len == 64).then(Vec::new)) {
             shapes = shapes.with_prefixes(&v);
         }
         if let Some(v) = list("TT_GEN_STEPS") {
@@ -2995,7 +3005,7 @@ fn qwen4_pipeline_generation_on_cards_on<B: tt_models::generate::TracedBackend>(
                 all as f64 / 1e9
             );
         }
-        for n in list("TT_GEN_PREFILL_LEN").unwrap_or(vec![56]) {
+        for n in list("TT_GEN_PREFILL_LEN").unwrap_or_else(|| vec![56]) {
             let prefills = number("TT_GEN_PREFILLS", 0);
             if prefills == 0 {
                 break;

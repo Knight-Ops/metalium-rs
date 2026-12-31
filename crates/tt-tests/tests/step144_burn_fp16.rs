@@ -38,7 +38,7 @@ fn bits16(data: TensorData, dtype: DType) -> Vec<u16> {
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) {
     match t.clone().into_primitive() {
         TensorPrimitive::Float(t) => assert!(t.computed_on_device()),
-        _ => panic!("unexpected quantized tensor"),
+        TensorPrimitive::QFloat(_) => panic!("unexpected quantized tensor"),
     }
 }
 
@@ -305,11 +305,7 @@ fn unsupported_cases_fail_explicitly_naming_the_operation_and_dtype() {
                 Err(payload) => payload
                     .downcast_ref::<String>()
                     .cloned()
-                    .or_else(|| {
-                        payload
-                            .downcast_ref::<&str>()
-                            .map(std::string::ToString::to_string)
-                    })
+                    .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
                     .unwrap_or_default(),
             }
         };

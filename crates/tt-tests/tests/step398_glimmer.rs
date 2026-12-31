@@ -528,7 +528,7 @@ fn checks_drafted_tokens(model: &ShardedGlimmer<Tt>, prompt: &[i32], want: &[Vec
         let rows = g.check_logits(&tokens, &[0, prompt.len() + from]).unwrap();
         got.extend_from_slice(&rows[ROWS..ROWS + right]);
         if from == 0 {
-            refused = rows[ROWS + right].clone();
+            refused.clone_from(&rows[ROWS + right]);
         }
     }
     let least = least("checked eight at a time", &got, want);

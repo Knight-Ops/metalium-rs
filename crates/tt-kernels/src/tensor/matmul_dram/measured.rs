@@ -130,7 +130,9 @@ static ANSWERED: Condvar = Condvar::new();
 
 /// The process's choices. A thread that panicked while it held them left none half written.
 pub(in crate::tensor) fn choices() -> MutexGuard<'static, BlockChoices> {
-    CHOICES.lock().unwrap_or_else(|p| p.into_inner())
+    CHOICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl BlockChoices {
@@ -271,7 +273,9 @@ pub(crate) struct Asking(Question);
 pub(crate) fn ask(q: Question) -> Asking {
     let mut choices = choices();
     while choices.asked.contains(&q) {
-        choices = ANSWERED.wait(choices).unwrap_or_else(|p| p.into_inner());
+        choices = ANSWERED
+            .wait(choices)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     choices.asked.push(q);
     Asking(q)

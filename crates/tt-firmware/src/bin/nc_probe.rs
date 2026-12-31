@@ -82,7 +82,7 @@ fn run() -> Result<(), u32> {
         .ok_or(dm::error::RANGE)?;
     let len = rd(at(dm::LEN));
     let range = ch
-        .range(rd(at(dm::DRAM_OFFSET)) as u64, len as u64)
+        .range(u64::from(rd(at(dm::DRAM_OFFSET))), u64::from(len))
         .ok_or(dm::error::RANGE)?;
     let l1 = rd(at(dm::L1_ADDR));
     let me0 = noc::me(Niu::Noc0);
@@ -112,7 +112,7 @@ fn run() -> Result<(), u32> {
 
 #[no_mangle]
 pub extern "Rust" fn firmware_main() -> ! {
-    let pack = |m: (u8, u8)| m.0 as u32 | (m.1 as u32) << 6;
+    let pack = |m: (u8, u8)| u32::from(m.0) | u32::from(m.1) << 6;
     wr(at(dm::MY_X), pack(noc::me(Niu::Noc0)));
     wr(at(dm::MY_Y), pack(noc::me(Niu::Noc1)));
     publish();

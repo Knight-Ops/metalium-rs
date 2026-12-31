@@ -213,7 +213,7 @@ fn made(request: &Value) -> Vec<(String, Value)> {
             let name = text(&m["name"]);
             let name = m["namespace"]
                 .as_str()
-                .map_or(name.into(), |n| format!("{n}.{name}"));
+                .map_or_else(|| name.into(), |n| format!("{n}.{name}"));
             calls.push((name, arguments(text(&m["arguments"]))));
         }
         if !calls.is_empty() {

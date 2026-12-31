@@ -133,7 +133,7 @@ impl MopConfig {
     fn slots(&self) -> [Instruction; 7] {
         match *self {
             MopConfig::Template0(t) => {
-                let [a1, a2, a3] = t.a123.unwrap_or([nop(); 3]);
+                let [a1, a2, a3] = t.a123.unwrap_or_else(|| [nop(); 3]);
                 [
                     t.b.unwrap_or_else(nop),
                     t.a0,
@@ -147,7 +147,7 @@ impl MopConfig {
             MopConfig::Template1(t) => {
                 let (e0, e1) = t
                     .end
-                    .map_or((nop(), nop()), |(e0, e1)| (e0, e1.unwrap_or_else(nop)));
+                    .map_or_else(|| (nop(), nop()), |(e0, e1)| (e0, e1.unwrap_or_else(nop)));
                 [
                     t.start.unwrap_or_else(nop),
                     e0,

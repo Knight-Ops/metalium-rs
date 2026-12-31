@@ -28,7 +28,7 @@ const UNITS: usize = 16;
 
 #[cfg(not(feature = "silicon"))]
 fn with_units(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    with_tiles(TileChoice::Count(UNITS), f)
+    with_tiles(TileChoice::Count(UNITS), f);
 }
 
 #[cfg(not(feature = "silicon"))]

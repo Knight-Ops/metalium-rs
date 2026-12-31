@@ -684,7 +684,7 @@ impl<T: Transport> Mesh<T> {
 /// The jobs of a card's exchange op: `entries[p]` on its neighbour `p`'s unit; none where the card
 /// neither sends nor receives. A neighbour with nothing to do past the last with something has none.
 fn signal_jobs(what: &'static str, mut entries: Vec<Vec<[u32; 8]>>) -> Vec<Vec<Step>> {
-    while entries.last().is_some_and(|e| e.is_empty()) {
+    while entries.last().is_some_and(Vec::is_empty) {
         entries.pop();
     }
     let job = |entries: Vec<[u32; 8]>| match entries.is_empty() {

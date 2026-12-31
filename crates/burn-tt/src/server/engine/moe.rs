@@ -163,7 +163,7 @@ impl<E: SessionBacked> MoeOps for E {
         of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let f = fidelity.unwrap_or(self.fidelity());
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.matmul_routed(session, a, b, ids, of, f)
     }
@@ -175,7 +175,7 @@ impl<E: SessionBacked> MoeOps for E {
         of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let f = fidelity.unwrap_or(self.fidelity());
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.matmul_routed_many(session, a, bs, ids, of, f)
     }
@@ -187,7 +187,7 @@ impl<E: SessionBacked> MoeOps for E {
         of: GroupedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let f = fidelity.unwrap_or(self.fidelity());
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.matmul_grouped(session, a, b, pid, of, f)
     }
@@ -199,7 +199,7 @@ impl<E: SessionBacked> MoeOps for E {
         of: GroupedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let f = fidelity.unwrap_or(self.fidelity());
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.matmul_grouped_dense(session, a, b, pid, of, f)
     }
@@ -226,7 +226,7 @@ impl<E: SessionBacked> MoeOps for E {
         of: GroupedMoe,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let f = fidelity.unwrap_or(self.fidelity());
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.moe_grouped_fused(session, of, f)
     }
@@ -264,7 +264,7 @@ impl<E: SessionBacked> MoeOps for E {
         streams: usize,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let f = fidelity.unwrap_or(self.fidelity());
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.hyper_read_mix(session, m_low, w_up, xn, streams, f)
     }

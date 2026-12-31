@@ -270,7 +270,7 @@ impl GatherB {
 
 /// The word of a gather of a product's operands as `route` takes them: their formats alone.
 pub(crate) fn gather_formats(route: SrcRoute) -> GatherWord {
-    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, |f| f.l1());
+    let l1 = |packed: Option<TileFormat>| packed.map_or(L1Format::Fp32, TileFormat::l1);
     GatherWord::default()
         .with_a_format(l1(route.packed_a()))
         .and_then(|word| word.with_b_format(l1(route.packed_b())))

@@ -491,7 +491,7 @@ pub fn start<T: Transport, N: NocId>(
         |s| s == status::DONE,
     )?;
     if let Err(e) = done {
-        for (core, _, _) in images.iter() {
+        for (core, _, _) in images {
             dev.set_core_reset(&w, tile, *core, true)?;
         }
         return Err(AtomicsError::Setup(e));

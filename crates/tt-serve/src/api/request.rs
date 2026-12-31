@@ -302,9 +302,13 @@ impl Settings {
         };
         let (asked, s) = (self.asked, state.text.suggested(prompt));
         let all = Suggested {
-            temperature: asked.temperature.or(s.temperature.filter(|&v| v > 0.0)),
-            top_p: asked.top_p.or(s.top_p.filter(|&v| v > 0.0 && v < 1.0)),
-            top_k: asked.top_k.or(s.top_k.filter(|&v| v > 0)),
+            temperature: asked
+                .temperature
+                .or_else(|| s.temperature.filter(|&v| v > 0.0)),
+            top_p: asked
+                .top_p
+                .or_else(|| s.top_p.filter(|&v| v > 0.0 && v < 1.0)),
+            top_k: asked.top_k.or_else(|| s.top_k.filter(|&v| v > 0)),
         };
         self.sampler = sampler(all, seed);
     }

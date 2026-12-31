@@ -134,7 +134,7 @@ impl PowY {
         match self {
             PowY::Row(r) => PowY::Row(r + o),
             PowY::IntRow(r) => PowY::IntRow(r + o),
-            s => s,
+            s @ PowY::Scalar(_) => s,
         }
     }
 
@@ -198,7 +198,7 @@ pub fn pow_fix(p: &mut Program) {
                 p.loadi_bits(c, 1);
                 p.and(t, c, c);
                 p.if_(Cond::Ne0(c), |p| p.loadi_bits(flags, 3));
-            })
+            });
         });
     });
     p.loadi_bits(c, 0x4b00_0000);
@@ -222,37 +222,37 @@ pub fn pow_fix(p: &mut Program) {
             // Not an integer: NaN, unless the base is `-0` or `-inf`.
             |p| {
                 p.if_(Cond::Ne0(ax), |p| {
-                    p.if_(Cond::Less(ax, c), |p| p.loadi_bits(res, 0x7fc0_0000))
-                })
+                    p.if_(Cond::Less(ax, c), |p| p.loadi_bits(res, 0x7fc0_0000));
+                });
             },
             |p| {
                 p.loadi_bits(t, 2);
                 p.and(flags, t, t);
                 p.if_(Cond::Ne0(t), |p| p.neg(res, res));
             },
-        )
+        );
     });
     // `y = ±inf`.
     p.if_(Cond::LessEq(c, ay), |p| {
         p.if_(Cond::LessEq(ay, c), |p| {
             p.mov(R::ZERO, res);
             p.if_(Cond::Lt0(y), |p| {
-                p.if_(Cond::Less(ax, R::ONE), |p| p.mov(c, res))
+                p.if_(Cond::Less(ax, R::ONE), |p| p.mov(c, res));
             });
             p.if_(Cond::Gte0(y), |p| {
-                p.if_(Cond::Less(R::ONE, ax), |p| p.mov(c, res))
+                p.if_(Cond::Less(R::ONE, ax), |p| p.mov(c, res));
             });
             p.if_(Cond::LessEq(ax, R::ONE), |p| {
-                p.if_(Cond::LessEq(R::ONE, ax), |p| p.mov(R::ONE, res))
+                p.if_(Cond::LessEq(R::ONE, ax), |p| p.mov(R::ONE, res));
             });
-        })
+        });
     });
     // NaNs.
     p.if_(Cond::Less(c, ax), |p| p.loadi_bits(res, 0x7fc0_0000));
     p.if_(Cond::Less(c, ay), |p| p.loadi_bits(res, 0x7fc0_0000));
     // `1^y` and `x^0`.
     p.if_(Cond::LessEq(x, R::ONE), |p| {
-        p.if_(Cond::LessEq(R::ONE, x), |p| p.mov(R::ONE, res))
+        p.if_(Cond::LessEq(R::ONE, x), |p| p.mov(R::ONE, res));
     });
     p.if_(Cond::Eq0(ay), |p| p.mov(R::ONE, res));
 }

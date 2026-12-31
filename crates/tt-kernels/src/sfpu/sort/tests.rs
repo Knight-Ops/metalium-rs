@@ -384,7 +384,7 @@ fn a_missing_pass_exchange_or_tie_break_is_caught() {
                 })
                 .map(|(i, _)| i)
                 .collect();
-            for &drop in [of_kind[0], of_kind[of_kind.len() - 1]].iter() {
+            for &drop in &[of_kind[0], of_kind[of_kind.len() - 1]] {
                 let passes: Vec<Pass> = all
                     .iter()
                     .enumerate()

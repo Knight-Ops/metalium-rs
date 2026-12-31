@@ -45,7 +45,7 @@ fn floats<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
     match t.clone().into_primitive() {
         TensorPrimitive::Float(p) => p.computed_on_device(),
-        _ => false,
+        TensorPrimitive::QFloat(_) => false,
     }
 }
 

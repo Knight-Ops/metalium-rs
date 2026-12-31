@@ -320,13 +320,17 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                 // A resident `A` is not written: its slots hold what an earlier gather read.
                 // A packed operand's tiles are slots of its format in L1.
                 if !word.contains(record::GatherFlags::A_RESIDENT) {
-                    let a = word.a_format().map_or(TILE_SLOT, |f| f.slot_bytes());
+                    let a = word
+                        .a_format()
+                        .map_or(TILE_SLOT, tt_isa::format::TileFormat::slot_bytes);
                     let at = u64::from(g.a_at);
                     ranges.push(at..at + u64::from(g.rows) * kt * a);
                 }
                 // A resident `B` likewise (`record::GatherFlags::B_RESIDENT`: copied there).
                 if !word.contains(record::GatherFlags::B_RESIDENT) {
-                    let b = word.b_format().map_or(TILE_SLOT, |f| f.slot_bytes());
+                    let b = word
+                        .b_format()
+                        .map_or(TILE_SLOT, tt_isa::format::TileFormat::slot_bytes);
                     let at = u64::from(g.b_at);
                     ranges.push(at..at + kt * u64::from(g.cols) * b);
                 }
@@ -353,14 +357,14 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                 // A copy from another tile lands where a read would (`tile_op::reuse`); a credit
                 // and its wait touch one word of the credit words or a channel's, no slot.
                 Entry::L1Read { to, len, .. } if gather => {
-                    ranges.push(u64::from(to)..u64::from(to) + u64::from(len))
+                    ranges.push(u64::from(to)..u64::from(to) + u64::from(len));
                 }
                 Entry::Credit { .. } | Entry::WaitCredit { .. } => {}
                 // A stream's credit touches its counters, no slot; a multicast sender's writes
                 // read its own slots (`tile_op::multicast`).
                 Entry::Buffer { .. } => {}
                 Entry::L1Multicast { from, len, .. } if !gather => {
-                    ranges.push(u64::from(from)..u64::from(from) + u64::from(len))
+                    ranges.push(u64::from(from)..u64::from(from) + u64::from(len));
                 }
                 _ => return None,
             }
@@ -473,7 +477,11 @@ impl BatchTouch {
             })
         };
         Self {
-            gather: split(gather, first.or(gather.map(Vec::len)).unwrap_or(0), true),
+            gather: split(
+                gather,
+                first.or_else(|| gather.map(Vec::len)).unwrap_or(0),
+                true,
+            ),
             scatter: split(scatter, scatter.map_or(0, |s| ahead(s)), false),
             popped: first.map_or(0, |_| (reserved + 1).saturating_sub(reserve[3] as usize)),
             sent: sent + scatter.map_or(0, |s| transfer_credits(s, tt_isa::dataflow::Action::Pop)),

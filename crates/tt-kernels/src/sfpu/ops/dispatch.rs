@@ -87,7 +87,7 @@ pub fn code_for_rows_as(
 pub(crate) fn add_code_at(a_at: u32, b_at: u32, out_at: u32) -> Code {
     let mut p = Program::new();
     p.for_each_row_group(64, |p, o| {
-        binary_body(p, BinaryOp::Add, a_at + o, b_at + o, out_at + o)
+        binary_body(p, BinaryOp::Add, a_at + o, b_at + o, out_at + o);
     });
     p.finish_code()
 }
@@ -225,10 +225,10 @@ impl SfpuOp {
             Op::LogSigmoidBackward => arith::log_sigmoid_backward(scope),
 
             Op::Sqrt => lanewise(scope, Fp32, |p, _| {
-                sqrt_program(p, R::L0, R::L7, Root::Square)
+                sqrt_program(p, R::L0, R::L7, Root::Square);
             }),
             Op::Rsqrt => lanewise(scope, Fp32, |p, _| {
-                sqrt_program(p, R::L0, R::L7, Root::InverseSquare)
+                sqrt_program(p, R::L0, R::L7, Root::InverseSquare);
             }),
             Op::Pow => pow(PowY::Row(B_ROW), scope),
             Op::PowInt => pow(PowY::IntRow(B_ROW), scope),
@@ -237,7 +237,7 @@ impl SfpuOp {
             Op::Expm1 => lanewise(scope, Fp32, |p, _| expm1_program(p, R::L0, R::L7)),
             Op::Log => lanewise(scope, Fp32, |p, _| log_program(p, R::L0, R::L7)),
             Op::Log1p => lanewise(scope, Int32, |p, o| {
-                log1p_program(p, R::L0, R::L7, SPILL_ROW + o)
+                log1p_program(p, R::L0, R::L7, SPILL_ROW + o);
             }),
 
             Op::Sigmoid => lanewise(scope, Fp32, |p, o| sigmoid_program(p, SPILL_ROW + o)),
@@ -254,30 +254,30 @@ impl SfpuOp {
             }),
 
             Op::Sinh => lanewise(scope, Int32, |p, o| {
-                sinh_cosh_program(p, SPILL_ROW + o, Hyperbolic::Sinh)
+                sinh_cosh_program(p, SPILL_ROW + o, Hyperbolic::Sinh);
             }),
             Op::Cosh => lanewise(scope, Int32, |p, o| {
-                sinh_cosh_program(p, SPILL_ROW + o, Hyperbolic::Cosh)
+                sinh_cosh_program(p, SPILL_ROW + o, Hyperbolic::Cosh);
             }),
             Op::Asinh => lanewise(scope, Int32, |p, o| {
-                asinh_acosh_program(p, SPILL_ROW + o, AreaHyperbolic::Asinh)
+                asinh_acosh_program(p, SPILL_ROW + o, AreaHyperbolic::Asinh);
             }),
             Op::Acosh => lanewise(scope, Int32, |p, o| {
-                asinh_acosh_program(p, SPILL_ROW + o, AreaHyperbolic::Acosh)
+                asinh_acosh_program(p, SPILL_ROW + o, AreaHyperbolic::Acosh);
             }),
             Op::Atanh => lanewise(scope, Int32, |p, o| atanh_program(p, SPILL_ROW + o)),
             Op::Sin => lanewise(scope, Int32, |p, o| {
-                sin_cos_program(p, SPILL_ROW + o, Circular::Sin)
+                sin_cos_program(p, SPILL_ROW + o, Circular::Sin);
             }),
             Op::Cos => lanewise(scope, Int32, |p, o| {
-                sin_cos_program(p, SPILL_ROW + o, Circular::Cos)
+                sin_cos_program(p, SPILL_ROW + o, Circular::Cos);
             }),
             Op::Tan => lanewise(scope, Int32, |p, o| tan_program(p, SPILL_ROW + o)),
             Op::Asin => lanewise(scope, Int32, |p, o| {
-                asin_acos_program(p, SPILL_ROW + o, ArcCircular::Asin)
+                asin_acos_program(p, SPILL_ROW + o, ArcCircular::Asin);
             }),
             Op::Acos => lanewise(scope, Int32, |p, o| {
-                asin_acos_program(p, SPILL_ROW + o, ArcCircular::Acos)
+                asin_acos_program(p, SPILL_ROW + o, ArcCircular::Acos);
             }),
             Op::Atan => lanewise(scope, Int32, |p, o| atan_program(p, SPILL_ROW + o)),
             Op::Atan2 => lanewise(scope, Int32, |p, o| {

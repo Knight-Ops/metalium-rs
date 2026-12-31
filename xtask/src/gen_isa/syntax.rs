@@ -237,7 +237,7 @@ pub fn parse_page(path: &str, source: &str, describes: Chips) -> Result<Option<P
                 let (named, _) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
                 syntaxes.push(Syntax {
                     calls: parse_block(path, &block)?,
-                    chips: named.unwrap_or(chips(&heads)),
+                    chips: named.unwrap_or_else(|| chips(&heads)),
                     section: section(&heads),
                     explicit: named.is_some(),
                 });
@@ -268,7 +268,7 @@ pub fn parse_page(path: &str, source: &str, describes: Chips) -> Result<Option<P
             let (named, also) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
             diagrams.push(Embedded {
                 key: key.to_string(),
-                chips: named.unwrap_or(chips(&heads)),
+                chips: named.unwrap_or_else(|| chips(&heads)),
                 also,
                 rewidths: rewidths(&intro),
                 section: section(&heads),
@@ -422,7 +422,10 @@ fn chip_list(text: &str) -> Option<(Chips, &str)> {
 /// "On Blackhole, …": the chips, and the rest of the sentence.
 fn on(text: &str) -> Option<(Chips, &str)> {
     let (chips, rest) = chip_list(text.strip_prefix("On ")?)?;
-    Some((chips, rest.strip_prefix(", ").unwrap_or(rest.trim_start())))
+    Some((
+        chips,
+        rest.strip_prefix(", ").unwrap_or_else(|| rest.trim_start()),
+    ))
 }
 
 /// The chips an introduction gives a diagram or syntax block to, and whether as a further

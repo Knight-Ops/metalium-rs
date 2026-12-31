@@ -105,7 +105,7 @@ fn random_placements_never_overlap() {
     for step in 0..3000 {
         let p = prog(next(40) as u32, 1 + next(600) as usize);
         match c.place(&p) {
-            Ok(Placed::Hit(at)) | Ok(Placed::Upload(at)) => {
+            Ok(Placed::Hit(at) | Placed::Upload(at)) => {
                 assert!(at % ALIGN == 0 && c.region.contains(at, p.len() as u64 * 4));
                 seen.push((at, p));
             }

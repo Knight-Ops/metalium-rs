@@ -30,7 +30,7 @@ pub(super) fn f32_to_i32(scope: Scope) -> Code {
 
 pub(super) fn hardware_round(precision: Precision, rounding: Rounding, scope: Scope) -> Code {
     raw(scope, |p| {
-        p.hardware_round(LReg::L0, LReg::L2, precision, rounding)
+        p.hardware_round(LReg::L0, LReg::L2, precision, rounding);
     })
 }
 
@@ -53,7 +53,7 @@ pub(super) fn pow2_floor_inv(scope: Scope) -> Code {
         p.isub_from(LReg::L4, LReg::L2);
         // `e >= 254` would make the field 0 or negative: 2^-126 instead.
         p.if_(Cond::LessEq(LReg::L4, LReg::L1), |p| {
-            p.loadi_bits(LReg::L2, 0x0080_0000)
+            p.loadi_bits(LReg::L2, 0x0080_0000);
         });
     })
 }

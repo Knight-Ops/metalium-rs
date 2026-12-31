@@ -21,7 +21,7 @@ fn bits(data: TensorData) -> Vec<u16> {
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) {
     match t.clone().into_primitive() {
         TensorPrimitive::Float(t) => assert!(t.computed_on_device()),
-        _ => panic!("unexpected quantized tensor"),
+        TensorPrimitive::QFloat(_) => panic!("unexpected quantized tensor"),
     }
 }
 

@@ -298,9 +298,10 @@ fn a_grouped_fold_is_the_repeated_attention() {
         let want = repeated.into_data().to_vec::<f32>().unwrap();
         let parted = parted_attention(q.clone(), k.clone(), v.clone(), m.clone(), scale, 3);
         let got = [folded, parted].map(|x| x.into_data().to_vec::<f32>().unwrap());
-        let hidden = m.clone().map_or(vec![false; t * l], |m| {
-            m.into_data().to_vec::<bool>().unwrap()
-        });
+        let hidden = m.clone().map_or_else(
+            || vec![false; t * l],
+            |m| m.into_data().to_vec::<bool>().unwrap(),
+        );
         let bound = reordered_bound(
             &q.clone().into_data().to_vec::<f32>().unwrap(),
             &k.clone().into_data().to_vec::<f32>().unwrap(),

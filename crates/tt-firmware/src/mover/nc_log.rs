@@ -148,12 +148,12 @@ fn nc_log(tag: u32) {
     if !begin && !late && tag == last_tag && l::coalesces(tag) {
         return;
     }
-    let mut at = nc_log_take(1 + begin as u32 + 2 * late as u32);
+    let mut at = nc_log_take(1 + u32::from(begin) + 2 * u32::from(late));
     if at == 0 {
         return;
     }
     if begin || late {
-        nc_log_clock(at, l::tag(l::ANCHOR, late as u32), now);
+        nc_log_clock(at, l::tag(l::ANCHOR, u32::from(late)), now);
         at += 8;
     }
     if !begin {

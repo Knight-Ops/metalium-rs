@@ -232,7 +232,11 @@ fn a_narrow_grid_on_every_channel_would_hold_its_bytes_many_times() {
 fn narrow_grids_rotate_over_the_channels_and_come_back_whole() {
     let mut a = DramAlloc::new(&Dram::from_usable_mask(0xFF));
     let n = a.channel_count();
-    let before: Vec<u64> = a.free.iter().map(|f| f.total()).collect();
+    let before: Vec<u64> = a
+        .free
+        .iter()
+        .map(crate::free_list::IntervalFreeList::total)
+        .collect();
     let mut taken = Vec::new();
     let mut used = vec![0usize; n];
     for cols in [2usize, 2, 3, 4, 1, 5] {
@@ -253,20 +257,32 @@ fn narrow_grids_rotate_over_the_channels_and_come_back_whole() {
     for p in &taken {
         a.free(p);
     }
-    let after: Vec<u64> = a.free.iter().map(|f| f.total()).collect();
+    let after: Vec<u64> = a
+        .free
+        .iter()
+        .map(crate::free_list::IntervalFreeList::total)
+        .collect();
     assert_eq!(after, before, "every region back on its own channel");
     // Fill one channel: a narrow grid that would take it is refused and keeps nothing.
     let at = a.narrow_next;
     let last = (at + 1) % n;
     let room = a.free[last].total();
     let filler = a.alloc_on(last, room).unwrap();
-    let before: Vec<u64> = a.free.iter().map(|f| f.total()).collect();
+    let before: Vec<u64> = a
+        .free
+        .iter()
+        .map(crate::free_list::IntervalFreeList::total)
+        .collect();
     let refused = a.alloc_laid([10, 2], 1088, Layout::ByColumn);
     assert!(
         matches!(refused, Err(TensorError::OutOfMemory { .. })),
         "{refused:?}"
     );
-    let after: Vec<u64> = a.free.iter().map(|f| f.total()).collect();
+    let after: Vec<u64> = a
+        .free
+        .iter()
+        .map(crate::free_list::IntervalFreeList::total)
+        .collect();
     assert_eq!(after, before, "the refused grid gave back its first column");
     assert_eq!(a.narrow_next, at, "a refused grid moves no start");
     a.free(&filler);

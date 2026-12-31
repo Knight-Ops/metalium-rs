@@ -160,7 +160,7 @@ pub fn set_cap_in_flight(txn: TxnId, cap: u32) {
 
 /// `txn`'s in-flight cap on NoC #0.
 pub fn cap(txn: TxnId) -> u32 {
-    in_flight(Niu::Noc0, txn).get().cap() as u32
+    u32::from(in_flight(Niu::Noc0, txn).get().cap())
 }
 
 /// Whether `txn` has room under its cap on NoC #0 for one more request now: what a caller
@@ -592,7 +592,7 @@ unsafe fn until_free(command: *mut u32, txn: TxnId) {
                 out("t3") _,
                 out("t4") _,
                 options(nostack),
-            )
+            );
         };
     }
 }

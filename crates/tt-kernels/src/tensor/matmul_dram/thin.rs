@@ -172,11 +172,16 @@ static PROBE_DEAL: std::sync::Mutex<Option<Vec<u32>>> = std::sync::Mutex::new(No
 /// Turn [`PROBE_DEAL`] on with these per-unit weights (empty: even), or off, process-wide.
 #[doc(hidden)]
 pub fn probe_deal(weights: Option<Vec<u32>>) {
-    *PROBE_DEAL.lock().unwrap_or_else(|e| e.into_inner()) = weights;
+    *PROBE_DEAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = weights;
 }
 
 pub(crate) fn probing_deal() -> Option<Vec<u32>> {
-    PROBE_DEAL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    PROBE_DEAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// `total` cut in proportion to `weights` (all zero counts as all one), in whole parts summing

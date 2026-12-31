@@ -200,10 +200,10 @@ fn a_fingerprint_is_the_contents_not_the_path() {
         ("held", |c| c.resident[0].held += 1),
         ("pinned", |c| c.resident[0].pinned = !c.resident[0].pinned),
         ("protected", |c| {
-            c.resident[0].protected = !c.resident[0].protected
+            c.resident[0].protected = !c.resident[0].protected;
         }),
         ("reserved", |c| {
-            c.resident[0].reserved = !c.resident[0].reserved
+            c.resident[0].reserved = !c.resident[0].reserved;
         }),
         ("order of last uses", |c| {
             let (x, y) = (c.resident[0].last_use, c.resident[1].last_use);

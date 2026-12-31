@@ -387,7 +387,8 @@ impl OpBytes {
                 op::COPY_WORDS | op::COPY_HALFWORDS => self.copies += 1,
                 op::KERNEL | op::LAUNCH => self.launches += 1,
                 op::CB => {
-                    let begins = words::Buffer::of(&head).is_some_and(|b| b.begins_batch());
+                    let begins = words::Buffer::of(&head)
+                        .is_some_and(tt_isa::dm::words::Buffer::begins_batch);
                     self.batches += u32::from(begins);
                 }
                 _ => {}
@@ -420,7 +421,9 @@ impl OpBytes {
                     if word.contains(record::GatherFlags::A_RESIDENT) {
                         return 0..0;
                     }
-                    let slot = word.a_format().map_or(TILE_SLOT, |f| f.slot_bytes());
+                    let slot = word
+                        .a_format()
+                        .map_or(TILE_SLOT, tt_isa::format::TileFormat::slot_bytes);
                     a_at..a_at + rows * kt * slot
                 });
                 let read = match head[0] {

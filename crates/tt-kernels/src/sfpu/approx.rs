@@ -403,7 +403,7 @@ fn exp_code(scope: Scope) -> Code {
         Some(bits(EXP_COEFFS[2])),
         |p| {
             use LReg as R;
-            exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true)
+            exp_body(p, R::L0, R::L7, [R::L1, R::L2, R::L3, R::L4, R::L5], true);
         },
     )
 }

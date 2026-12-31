@@ -134,7 +134,7 @@ impl Awake {
                         state = self
                             .wake
                             .wait(state)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
                 }
             }

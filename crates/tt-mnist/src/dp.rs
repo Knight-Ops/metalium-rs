@@ -447,7 +447,9 @@ impl<M: AutodiffModule<Ad>> TracedDp<M> {
                     .enumerate()
                     .map(|(i, o)| match o {
                         burn_tt::OutputPayload::F32(v) => Ok(Some(v)),
-                        _ => Err(TtError::Device(format!("rank {q}'s output {i} is not F32"))),
+                        burn_tt::OutputPayload::Bits(_) => {
+                            Err(TtError::Device(format!("rank {q}'s output {i} is not F32")))
+                        }
                     })
                     .collect::<Result<Vec<_>, _>>()
             })

@@ -186,7 +186,7 @@ where
             match ended[c].take().flatten().expect("each card once") {
                 Ok(t) => traces.push((c, t)),
                 Err(e) => {
-                    failed.get_or_insert(on(c)(e));
+                    failed.get_or_insert_with(|| on(c)(e));
                 }
             }
         }
@@ -304,7 +304,7 @@ where
         let issued = self.each_card(|c, s| part(c).map_or(Ok(()), |t| s.replay(t)));
         // Refilled while the cards run, before any sync a card's session deferred: a sync
         // would wait for exchanges whose transfers are not yet written.
-        let all_issued = issued.iter().all(|r| r.is_ok());
+        let all_issued = issued.iter().all(std::result::Result::is_ok);
         let exchanged = if all_issued {
             self.stream(&mut streams)
         } else if lists.iter().any(Option::is_some) {

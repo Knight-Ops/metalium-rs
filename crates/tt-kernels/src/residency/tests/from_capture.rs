@@ -933,7 +933,7 @@ fn check_op_incremental_allocs_and_reuse_across_captures() {
     assert_eq!(err, "op 0: tensor 0 is not the plan's");
 
     // Cloning resets the cached prefix.
-    let cloned = applied.clone();
+    let cloned = applied;
     assert_eq!(
         cloned
             .check_op(&bad_idx0, &bad_first, 0, &step(vec![w0]))

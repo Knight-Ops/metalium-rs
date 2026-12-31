@@ -216,11 +216,7 @@ fn labelled(label: impl std::fmt::Display, f: impl FnOnce(&mut harness::Dev<'_>)
         let text = payload
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| {
-                payload
-                    .downcast_ref::<&str>()
-                    .map(std::string::ToString::to_string)
-            })
+            .or_else(|| payload.downcast_ref::<&str>().map(ToString::to_string))
             .unwrap_or_else(|| "(non-text panic)".into());
         panic!("[{label}] {text}");
     }
@@ -892,7 +888,7 @@ fn an_unreleased_role_gives_up_after_the_grace_period() {
         });
         match seen {
             Err(atomics::AtomicsError::Panicked { thread: 0, code }) => {
-                assert_eq!(code, guard::ABANDONED)
+                assert_eq!(code, guard::ABANDONED);
             }
             other => panic!("expected the role to be abandoned, got {other:?}"),
         }
@@ -1016,7 +1012,7 @@ fn a_guarded_program_on_the_production_role_images_is_refused() {
             budget(),
         ) {
             Err(atomics::AtomicsError::Refused(why)) => {
-                assert!(why.contains("GUARDED_ROLES"), "{why}")
+                assert!(why.contains("GUARDED_ROLES"), "{why}");
             }
             Err(e) => panic!("expected a refusal by name, got {e}"),
             Ok(_) => panic!("a guarded program ran on the production role images"),
@@ -1068,7 +1064,7 @@ fn the_runner_refuses_a_poke_outside_the_data_arena() {
         });
         match seen {
             Err(atomics::AtomicsError::Panicked { thread: 1, code }) => {
-                assert_eq!(code, guard::REFUSED)
+                assert_eq!(code, guard::REFUSED);
             }
             other => panic!("expected the runner to refuse, got {other:?}"),
         }

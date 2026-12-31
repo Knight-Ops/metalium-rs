@@ -55,13 +55,13 @@ fn py_json(
             match j.as_f64() {
                 // Python writes a float's integral value with its `.0`.
                 Some(f) if j.is_f64() && f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 => {
-                    out.push_str(&format!("{f:.1}"))
+                    out.push_str(&format!("{f:.1}"));
                 }
                 _ => out.push_str(&j.to_string()),
             }
         }
         ValueKind::String => {
-            out.push_str(&Json::String(v.as_str().unwrap_or("").into()).to_string())
+            out.push_str(&Json::String(v.as_str().unwrap_or("").into()).to_string());
         }
         ValueKind::Seq | ValueKind::Iterable => {
             let items: Vec<Value> = v.try_iter()?.collect();
@@ -81,7 +81,7 @@ fn py_json(
         ValueKind::Map => {
             let mut keys: Vec<Value> = v.try_iter()?.collect();
             if sort_keys {
-                keys.sort_by_key(|k| k.to_string());
+                keys.sort_by_key(ToString::to_string);
             }
             out.push('{');
             for (i, k) in keys.iter().enumerate() {

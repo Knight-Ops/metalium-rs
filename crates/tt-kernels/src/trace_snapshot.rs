@@ -113,11 +113,15 @@ fn in_memory(bytes: u64, available: Option<u64>) -> Result<(), String> {
 static OURS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn ours() -> Vec<PathBuf> {
-    OURS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    OURS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn is_ours(path: &Path) {
-    let mut ours = OURS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut ours = OURS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !ours.iter().any(|p| p == path) {
         ours.push(path.into());
     }
@@ -324,7 +328,10 @@ impl SnapshotFile {
         let whole = std::thread::scope(|scope| {
             let readers = (0..READERS).map(|_| {
                 scope.spawn(|| loop {
-                    let next = queue.lock().unwrap_or_else(|p| p.into_inner()).next();
+                    let next = queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next();
                     let Some((i, (piece, &want))) = next else {
                         return true;
                     };
@@ -356,7 +363,7 @@ impl SnapshotFile {
     fn make_room(&self, bytes: u64, limit: Limit, drive: Option<Drive>) -> std::io::Result<()> {
         let refused = |why: String| Err(std::io::Error::other(why));
         let gb = |n: u64| n as f64 / 1e9;
-        let dir = self.path.parent().unwrap_or(Path::new("."));
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let mut keep = ours();
         keep.push(self.path.clone());
         let folder = Folder::read(dir, &keep);
@@ -422,10 +429,12 @@ impl SnapshotFile {
             let (sums, held): (Vec<u64>, Vec<Vec<bool>>) = pieces.into_iter().unzip();
             let held = held.concat();
             let blocks = held.iter().filter(|&&h| h).count() * BLOCK;
-            let dir = self.path.parent().unwrap_or(Path::new("."));
+            let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
             // One at a time, so that a pipeline's second file finds its first.
             static WRITING: Mutex<()> = Mutex::new(());
-            let _writing = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+            let _writing = WRITING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.make_room((blocks + stored.head.len()) as u64, limit(), drive(dir))?;
             let mut head = Writer::default();
             head.text(key);
