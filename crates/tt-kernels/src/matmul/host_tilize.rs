@@ -1,6 +1,9 @@
 //! Tilize and detilize on the host for the matmul paths, over the host's threads.
 
 use tt_isa::tile::L1Format;
+use tt_layout::fp32::{self, Datum, Tiles, DATUM_BYTES};
+
+pub use tt_layout::fp32::TILE_IMAGE_BYTES;
 
 /// A row-major `[rows, cols]` matrix as `tt_metal_32x32` tile images in
 /// `format`, and the layout that describes them.
@@ -18,41 +21,13 @@ pub fn tilize_f32(
     (tilize(&view, &layout).unwrap(), layout)
 }
 
-/// Bytes in one FP32 `tt_metal_32x32` tile image: the 16-byte header, then
-/// 1024 datums.
-pub const TILE_IMAGE_BYTES: usize = 16 + 1024 * 4;
-
-/// [`tilize_f32`] for FP32 tiles, as one copy pattern: each 32x32 tile, in
-/// row-major tile order, its 16-byte header then four 16x16 faces (top left,
-/// top right, bottom left, bottom right), each row-major; zeros past `rows`
-/// and `cols`. `tt_layout`'s tilizer handles every format element by element,
-/// ~18 us a tile on the host -- more than the card's DMA takes to move it
-/// (`silicon_bench_host_dma::session_transfers`). Checked against it
-/// (`fast_tilize_is_tt_layouts`).
+/// [`tilize_f32`] for FP32 tiles, a face row at a time ([`tt_layout::fp32`]).
 pub fn tilize_f32_fp32(values: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     assert_eq!(values.len(), rows * cols);
     let tiles = rows.div_ceil(32).max(1) * cols.div_ceil(32).max(1);
     let mut out = vec![0u8; tiles * TILE_IMAGE_BYTES];
     tilize_into(values, rows, cols, 0..tiles, &mut out, TILE_IMAGE_BYTES);
     out
-}
-
-/// A 32-bit value the host tilizes: moved as its bits, whatever they mean.
-pub trait Datum: Copy + Sync {
-    /// Its bytes as a tile holds them.
-    fn tile_bytes(self) -> [u8; 4];
-}
-
-impl Datum for f32 {
-    fn tile_bytes(self) -> [u8; 4] {
-        self.to_le_bytes()
-    }
-}
-
-impl Datum for u32 {
-    fn tile_bytes(self) -> [u8; 4] {
-        self.to_le_bytes()
-    }
 }
 
 /// Tiles `tiles` of a row-major `[rows, cols]` matrix, as [`tilize_f32_fp32`]
@@ -66,19 +41,9 @@ pub fn tilize_into<D: Datum>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let n = tiles.len();
-    let threads = copy_threads(n);
-    if threads <= 1 {
-        return tilize_serial(values, rows, cols, tiles, out, stride);
-    }
-    // Contiguous runs of tiles, each thread its own run of `out`.
-    let per = n.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (k, chunk) in out[..n * stride].chunks_mut(per * stride).enumerate() {
-            let first = tiles.start + k * per;
-            let run = first..(first + per).min(tiles.end);
-            scope.spawn(move || tilize_serial(values, rows, cols, run, chunk, stride));
-        }
+    let threads = copy_threads(tiles.len());
+    over_tiles(threads, tiles, out, stride, &|run, out| {
+        fp32::tilize_tiles(values, rows, cols, run, out, stride);
     });
 }
 
@@ -95,7 +60,8 @@ pub fn pack_bfp_into<'a>(
     out: &mut [u8],
     stride: usize,
 ) {
-    over_tiles(tiles, out, stride, &|run, out| {
+    let threads = host_threads(tiles.len());
+    over_tiles(threads, tiles, out, stride, &|run, out| {
         tt_layout::bfp::pack_tiles(row, rows, cols, run, format, out, stride);
     });
 }
@@ -108,24 +74,24 @@ pub fn pack_source_into(
     out: &mut [u8],
     stride: usize,
 ) {
-    over_tiles(tiles, out, stride, &|run, out| {
+    let threads = host_threads(tiles.len());
+    over_tiles(threads, tiles, out, stride, &|run, out| {
         tt_layout::bfp::pack_source(source, run, format, out, stride);
     });
 }
 
-/// `pack` over `tiles`, each `stride` bytes of `out`, in runs over the host's threads.
+/// `pack` over `tiles`, each `stride` bytes of `out`, in runs over `threads` threads.
 fn over_tiles(
+    threads: usize,
     tiles: std::ops::Range<usize>,
     out: &mut [u8],
     stride: usize,
     pack: &(impl Fn(std::ops::Range<usize>, &mut [u8]) + Sync),
 ) {
-    let n = tiles.len();
-    let threads = host_threads(n);
     if threads <= 1 {
         return pack(tiles, out);
     }
-    let per = n.div_ceil(threads);
+    let per = tiles.len().div_ceil(threads);
     std::thread::scope(|scope| {
         let mut rest = out;
         let mut first = tiles.start;
@@ -169,87 +135,17 @@ fn host_threads(tiles: usize) -> usize {
 /// Fewest tiles a thread of host tile conversion is given.
 const HOST_TILES_PER_THREAD: usize = 256;
 
-fn tilize_serial<D: Datum>(
-    values: &[D],
-    rows: usize,
-    cols: usize,
-    tiles: std::ops::Range<usize>,
-    out: &mut [u8],
-    stride: usize,
-) {
-    let ct = cols.div_ceil(32).max(1);
-    let header = fp32_tile_header();
-    for (n, t) in tiles.enumerate() {
-        let image = &mut out[n * stride..][..TILE_IMAGE_BYTES];
-        let (i, j) = (t / ct, t % ct);
-        image[..16].copy_from_slice(&header);
-        for face in 0..4 {
-            let (fr, fc) = (face / 2, face % 2);
-            let col0 = 32 * j + 16 * fc;
-            let n = cols.saturating_sub(col0).min(16);
-            for r in 0..16 {
-                let row = 32 * i + 16 * fr + r;
-                let at = 16 + (face * 256 + r * 16) * 4;
-                let dst = &mut image[at..at + 64];
-                if row >= rows || n == 0 {
-                    dst.fill(0);
-                    continue;
-                }
-                put_face_row(&values[row * cols + col0..][..n], dst);
-            }
-        }
-    }
-}
-
-/// `src`, at most 16 datums, as a face row's 64 bytes; zeros past them.
-#[inline(always)]
-fn put_face_row<D: Datum>(src: &[D], dst: &mut [u8]) {
-    let mut row = [[0u8; 4]; 16];
-    match src.first_chunk::<16>() {
-        Some(src) => row = src.map(D::tile_bytes),
-        None => {
-            for (b, v) in row.iter_mut().zip(src) {
-                *b = v.tile_bytes();
-            }
-        }
-    }
-    dst.copy_from_slice(row.as_flattened());
-}
-
-/// The first of a face row's 16 datums at `src`'s start, as many as `dst` holds.
-#[inline(always)]
-fn take_face_row(src: &[u8], dst: &mut [f32]) {
-    let src: &[u8; 64] = src.first_chunk().expect("a face row's bytes");
-    // Read whole before the first is stored: else the compiler, which cannot tell that the two do not
-    // overlap, moves one datum at a time.
-    let row: [f32; 16] = std::array::from_fn(|k| {
-        let b = &src[4 * k..4 * k + 4];
-        f32::from_le_bytes([b[0], b[1], b[2], b[3]])
-    });
-    match dst.first_chunk_mut::<16>() {
-        Some(dst) => *dst = row,
-        None => dst.copy_from_slice(&row[..dst.len()]),
-    }
-}
-
-/// The header `tt_layout` gives every FP32 tile.
-fn fp32_tile_header() -> [u8; 16] {
-    use std::sync::OnceLock;
-    static HEADER: OnceLock<[u8; 16]> = OnceLock::new();
-    *HEADER.get_or_init(|| {
-        let (image, _) = tilize_f32(&[0.0; 1024], 32, 32, L1Format::Fp32);
-        image[..16].try_into().unwrap()
-    })
-}
-
 /// Row-major `[rows, cols]` FP32 values from packed output tiles: each tile's
 /// 1024 datums as [`tile_roles`] packs them, with no header, one after another
 /// in row-major tile order -- [`tilize_f32_fp32`]'s faces, read back.
 pub fn detilize_packed(packed: &[u8], rows: usize, cols: usize) -> Vec<f32> {
     let tiles = rows.div_ceil(32).max(1) * cols.div_ceil(32).max(1);
-    assert!(packed.len() >= tiles * 4096, "not enough packed tiles");
+    assert!(
+        packed.len() >= tiles * DATUM_BYTES,
+        "not enough packed tiles"
+    );
     let mut out = vec![0f32; rows * cols];
-    detilize_from(packed, 4096, 0, rows, cols, 0..tiles, &mut out);
+    detilize_from(packed, DATUM_BYTES, 0, rows, cols, 0..tiles, &mut out);
     out
 }
 
@@ -286,7 +182,7 @@ pub fn detilize_from(
                 .chunks_exact_mut(cols)
                 .map(|row| &mut row[left..right])
                 .collect();
-            detilize_band(from, i, j, &mut pieces);
+            fp32::detilize_rows(from, i, j, &mut pieces);
             t = next;
         }
         return;
@@ -312,7 +208,8 @@ pub fn detilize_from(
                 }
             }
             for (c, mut rows) in columns.into_iter().enumerate() {
-                let mut run = move || detilize_band(from, r0 + k * down, c * across, &mut rows);
+                let mut run =
+                    move || fp32::detilize_rows(from, r0 + k * down, c * across, &mut rows);
                 if threads <= 1 {
                     run();
                 } else {
@@ -321,36 +218,6 @@ pub fn detilize_from(
             }
         }
     });
-}
-
-/// Tile images one after another, of a matrix `across` tiles wide: tile `first + n`'s datums at
-/// `n * stride + skip` of `src`.
-#[derive(Copy, Clone)]
-struct Tiles<'a> {
-    src: &'a [u8],
-    stride: usize,
-    skip: usize,
-    first: usize,
-    across: usize,
-}
-
-/// The tiles from tile row `i0` and tile column `j0` on into `rows`, each a piece of one matrix row that
-/// starts at that column.
-fn detilize_band(from: Tiles<'_>, i0: usize, j0: usize, rows: &mut [&mut [f32]]) {
-    let width = rows.first().map_or(0, |row| row.len());
-    for (i, rows) in rows.chunks_mut(32).enumerate() {
-        for j in 0..width.div_ceil(32) {
-            let n = (i0 + i) * from.across + j0 + j - from.first;
-            let tile = &from.src[n * from.stride + from.skip..][..4096];
-            for (r, row) in rows.iter_mut().enumerate() {
-                // The row's two halves lie in the tile's left and right face.
-                let left = ((r / 16) * 2 * 256 + (r % 16) * 16) * 4;
-                for (half, piece) in row[32 * j..].chunks_mut(16).take(2).enumerate() {
-                    take_face_row(&tile[left + half * 1024..], piece);
-                }
-            }
-        }
-    }
 }
 
 /// [`detilize_packed`] through `tt_layout`'s detilizer: the oracle the fast
