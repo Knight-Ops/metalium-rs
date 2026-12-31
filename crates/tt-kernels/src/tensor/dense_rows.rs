@@ -5,6 +5,7 @@ use tt_isa::dm::{record, TILE_DATA, TILE_SLOT};
 use super::error::{Result, TensorError};
 use super::work::{runs, staging, Job, Step, TransferBatch};
 use super::{DramTensor, Elem};
+use crate::job::records;
 
 /// The most live rows a dense form carries ([`rows_to_dense`]):
 /// at 16 a tile's rows 0..16 of faces 0 and 1 are already half its bytes,
@@ -185,20 +186,16 @@ pub fn tile_writers(jobs: &[Job], t: &DramTensor) -> Option<Vec<usize>> {
         for step in job {
             match step {
                 Step::List { entries, .. } => {
-                    let mut i = 0;
-                    while i < entries.len() {
-                        let n = record::len(entries[i][0]).max(1);
-                        if record::is_record(entries[i][0]) {
-                            let rec = entries.get(i..i + n)?;
-                            record::expand(rec, |w| {
+                    for r in records(entries) {
+                        if record::is_record(r[0][0]) {
+                            record::expand(r, |w| {
                                 note(w);
                                 Ok(())
                             })
                             .ok()?;
                         } else {
-                            note(entries[i]);
+                            note(r[0]);
                         }
-                        i += n;
                     }
                 }
                 Step::Transfer { batches, .. } => {

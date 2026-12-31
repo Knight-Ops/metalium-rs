@@ -55,10 +55,7 @@ impl Unit {
     ) -> Result<(&mut Resident<Noc0>, &mut DataMover<Noc0>), TensorError> {
         match (self.resident.as_mut(), self.mover.as_mut()) {
             (Some(r), Some(m)) => Ok((r, m)),
-            _ => Err(TensorError::Shape(format!(
-                "the cores of {:?} do not run",
-                self.tile
-            ))),
+            _ => Err(stopped(self.tile)),
         }
     }
 
@@ -90,6 +87,15 @@ impl Unit {
         Ok(())
     }
 
+    /// Check `reads`, which a trace keeps to put programs back in its cache, as its mover will before
+    /// it queues them ([`Unit::queue_restore`]), however many lists they take.
+    pub(super) fn check_restore(&mut self, reads: &[[u32; 8]]) -> Result<(), TensorError> {
+        for list in reads.chunks(tt_isa::dm::LIST_MAX as usize) {
+            self.started()?.1.check_program_restore(list)?;
+        }
+        Ok(())
+    }
+
     fn note_queued(&mut self, number: u32, what: &'static str, roles: bool) {
         self.queued.push_back(QueuedList {
             roles,
@@ -99,6 +105,19 @@ impl Unit {
         });
         self.lists += 1;
     }
+}
+
+/// A unit's roles alone ([`Unit::started`]), its other fields left free to borrow.
+pub(super) fn running(
+    resident: &Option<Resident<Noc0>>,
+    tile: NocCoord<Noc0>,
+) -> Result<&Resident<Noc0>, TensorError> {
+    resident.as_ref().ok_or_else(|| stopped(tile))
+}
+
+/// What a unit answers whose roles or mover a failure stopped, and nothing started since.
+fn stopped(tile: NocCoord<Noc0>) -> TensorError {
+    TensorError::Shape(format!("the cores of {tile:?} do not run"))
 }
 
 /// A list on a mover's queue: its number, whether it reserved kernels (to

@@ -1,5 +1,7 @@
 //! Storing a finished capture as a trace, with what each of its ops did.
 
+use std::ops::Range;
+
 use tt_device::Transport;
 
 use super::barrier_wait::unit_barriers;
@@ -7,6 +9,7 @@ use super::profiling::op_stamps;
 use super::stream_store::PendingStore;
 use super::Session;
 use crate::parallel;
+use crate::profile_mode;
 use crate::tensor::{self, TensorError};
 use crate::trace::{self, TraceError, TraceId};
 
@@ -14,38 +17,163 @@ use crate::trace::{self, TraceError, TraceId};
 /// offset and its bytes.
 pub type StoredRegion = (u32, u64, Vec<u8>);
 
-/// Add what unit stream `uc`'s entries `range` move through GDDR to `bytes`: for a `PAIR_CALL`, both
-/// its sections (B runs the reader's, NC the writer's).
-fn op_bytes(
-    uc: &trace::UnitCapture,
-    calls: &trace::CallIndex,
-    range: core::ops::Range<usize>,
-    on: (u32, u32),
-    touched: &mut crate::profile_mode::Touched,
-    bytes: &mut crate::profile_mode::OpBytes,
-) {
-    use crate::profile_mode::entries::Core;
-    let mut i = range.start;
-    while i < range.end.min(uc.stream.len()) {
-        let head = uc.stream[i][0];
-        let n = (tt_isa::dm::record::len(head) as usize).max(1);
-        if head == tt_isa::dm::op::PAIR_CALL {
-            bytes.count_on(&uc.stream[i..i + 1], Some(on), Core::B, None);
-            if let Some(k) = calls.get(i) {
-                let sections = uc.pending_sections.iter().skip(2 * k);
-                for (section, core) in sections.zip(Core::ALL) {
-                    bytes.count_on(section, Some(on), core, Some(touched));
+/// A capture's streams, for what their ops move through GDDR to be counted.
+struct Streams<'a> {
+    units: &'a [trace::UnitCapture],
+    calls: &'a [trace::CallIndex],
+    /// Each unit's tile.
+    tiles: Vec<(u32, u32)>,
+}
+
+impl Streams<'_> {
+    /// Add what unit `u`'s entries `range` move through GDDR to `bytes`: for a `PAIR_CALL`, both its
+    /// sections (B runs the reader's, NC the writer's).
+    fn count(
+        &self,
+        u: usize,
+        range: Range<usize>,
+        touched: &mut profile_mode::Touched,
+        bytes: &mut profile_mode::OpBytes,
+    ) {
+        use profile_mode::entries::Core;
+        let (uc, on) = (&self.units[u], Some(self.tiles[u]));
+        let end = range.end.min(uc.stream.len());
+        let mut i = range.start;
+        while i < end {
+            let head = uc.stream[i][0];
+            let n = (tt_isa::dm::record::len(head) as usize).max(1);
+            if head == tt_isa::dm::op::PAIR_CALL {
+                bytes.count_on(&uc.stream[i..i + 1], on, Core::B, None);
+                if let Some(k) = self.calls[u].get(i) {
+                    let sections = uc.pending_sections.iter().skip(2 * k);
+                    for (section, core) in sections.zip(Core::ALL) {
+                        bytes.count_on(section, on, core, Some(touched));
+                    }
+                }
+            } else {
+                let record = &uc.stream[i..(i + n).min(uc.stream.len())];
+                bytes.count_on(record, on, Core::B, Some(touched));
+            }
+            i += n;
+        }
+    }
+
+    /// What op `k` moves on each unit: its entries, but for the lists of other ops that lie among them
+    /// (`moved`: an op, a unit and its entries there), then the lists it read ahead.
+    fn op_bytes(
+        &self,
+        k: usize,
+        op: &trace::OpRecord,
+        moved: &[(usize, usize, Range<usize>)],
+        touched: &mut profile_mode::Touched,
+    ) -> Vec<profile_mode::OpBytes> {
+        let mut per_unit = vec![profile_mode::OpBytes::default(); self.units.len()];
+        for (u, (range, own)) in op.entries.iter().zip(&mut per_unit).enumerate() {
+            touched.unit = u;
+            let mut holes: Vec<&Range<usize>> = moved
+                .iter()
+                .filter(|(j, v, r)| *j != k && *v == u && lies_in(r, range))
+                .map(|(.., r)| r)
+                .collect();
+            holes.sort_by_key(|r| r.start);
+            let mut from = range.start;
+            for r in holes {
+                self.count(u, from..r.start, touched, own);
+                from = r.end;
+            }
+            self.count(u, from..range.end, touched, own);
+        }
+        // What its lists read ahead is its own too: counted again only where a list
+        // lies outside its entries (moved to before the ops it runs under).
+        for (u, r) in &op.ahead {
+            let mut ahead = profile_mode::OpBytes::default();
+            // A list inside its entries has been seen with them.
+            let inside = lies_in(r, &op.entries[*u]);
+            let mut seen = profile_mode::Touched::default();
+            touched.unit = *u;
+            let touched = if inside { &mut seen } else { &mut *touched };
+            self.count(*u, r.clone(), touched, &mut ahead);
+            let own = &mut per_unit[*u];
+            if !inside {
+                own.add(&ahead);
+            }
+            own.ahead += ahead.read;
+            own.ahead_reads += ahead.reads;
+            for (o, a) in own.ahead_channel_reads.iter_mut().zip(ahead.channel_reads) {
+                *o += a;
+            }
+            for (o, a) in own.ahead_endpoint.iter_mut().zip(&ahead.endpoint) {
+                for (o, a) in o.iter_mut().zip(a) {
+                    *o += a;
                 }
             }
-        } else {
-            bytes.count_on(
-                &uc.stream[i..(i + n).min(uc.stream.len())],
-                Some(on),
-                Core::B,
-                Some(touched),
-            );
         }
-        i += n;
+        per_unit
+    }
+}
+
+fn lies_in(inner: &Range<usize>, outer: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+/// What each op moves through GDDR, its records expanded on the host as the movers expand them, and
+/// which ops made what it reads. `given_back`: the GDDR free again by the capture's end.
+fn count_traffic(ops: &mut [trace::OpRecord], streams: &Streams<'_>, given_back: Vec<(u64, u64)>) {
+    // Lists read ahead that lie inside another op's entries (a list moved to before a
+    // unit's arrival, `Session::set_read_ahead_early`): their op's, not the holder's.
+    let moved: Vec<(usize, usize, Range<usize>)> = ops
+        .iter()
+        .enumerate()
+        .flat_map(|(k, op)| {
+            let outside = |(u, r): &&(usize, Range<usize>)| !lies_in(r, &op.entries[*u]);
+            let ahead = op.ahead.iter().filter(outside);
+            ahead.map(move |(u, r)| (k, *u, r.clone()))
+        })
+        .collect();
+    let mut sources = profile_mode::traffic::Sources::default();
+    for (k, op) in ops.iter_mut().enumerate() {
+        let mut touched = profile_mode::Touched::default();
+        let per_unit = streams.op_bytes(k, op, &moved, &mut touched);
+        for (u, b) in per_unit.into_iter().enumerate() {
+            op.bytes.add(&b);
+            if b != profile_mode::OpBytes::default() {
+                op.unit_bytes.push((u as u16, b));
+            }
+        }
+        op.reuse = touched.reuse();
+        sources.op(&touched, &op.bytes);
+        op.distinct = touched.distinct();
+    }
+    let made_by = sources.made_by();
+    for ((op, traffic), made_by) in ops.iter_mut().zip(sources.finish(given_back)).zip(made_by) {
+        op.traffic = traffic;
+        op.made_by = made_by;
+    }
+}
+
+/// What each op could stamp in each detail of the profile mode, on its busiest unit: what sizes a
+/// profiled replay's window (`profile_mode`).
+fn stamp_ops(
+    ops: &mut [trace::OpRecord],
+    units: &[trace::UnitCapture],
+    calls: &[trace::CallIndex],
+) {
+    // Each op's alone, so in parallel.
+    let threads = parallel::threads_for(ops.len(), parallel::OPS_A_THREAD);
+    let stamps = parallel::par_map(ops, threads, |op| {
+        let mut most = [0u32; profile_mode::DETAILS];
+        let mut over = [0u32; profile_mode::DETAILS];
+        for ((uc, calls), range) in units.iter().zip(calls).zip(&op.entries) {
+            let s = op_stamps(uc, calls, range.clone());
+            most = core::array::from_fn(|d| most[d].max(s[d]));
+            over =
+                core::array::from_fn(|d| over[d] + u32::from(profile_mode::outruns_a_window(s[d])));
+        }
+        (most, over)
+    });
+    for (op, (most, over)) in ops.iter_mut().zip(stamps) {
+        op.stamps = most;
+        op.stamps_over = over;
     }
 }
 
@@ -124,105 +252,40 @@ impl<T: Transport> Session<T> {
     /// made, [`Session::begin_trace_planning`]) is checked as any, then kept unstored: it holds
     /// what a stored trace holds (its programs, its deferred frees, its pool) until released, as
     /// the stored trace did, so what is captured after its release is laid out as before. If
-    /// `reject` is `Some`, the capture's preconditions are still checked in exact precedence order
-    /// (`sync`, `Stale`, `failed`, `IntoRegion`, `Empty`) and then `reject` is returned without
-    /// computing stamps, traffic, or writing to GDDR.
+    /// `reject` is `Some`, the capture's own refusals still come first
+    /// ([`Session::check_capture`]), and then `reject` is returned without computing stamps,
+    /// traffic, or writing to GDDR.
     pub(super) fn store_trace(
         &mut self,
         capture: trace::Capture,
         park: bool,
         reject: Option<TraceError>,
     ) -> Result<TraceId, TensorError> {
-        let synced = crate::startup::timed(crate::startup::Stage::Drain, || self.sync());
+        let checked = crate::startup::timed(crate::startup::Stage::Drain, || self.sync())
+            .and_then(|()| self.check_capture(&capture))
+            .and_then(|()| reject.map_or(Ok(()), |e| Err(e.into())));
         let trace::Capture {
             epoch,
             barriers,
             units,
             freed,
             mut ops,
-            failed,
-            scattered,
-            crowded,
-            region_base,
             pool,
             within,
             ..
         } = capture;
+        if let Err(e) = checked {
+            self.give_back(freed, &pool);
+            return Err(e);
+        }
         let mut scratch = pool.own.clone();
         pool.used.iter().for_each(|r| scratch.add(r));
-        // What the capture deferred is the session's to give back now.
-        let give_back = |s: &mut Self, freed: Vec<tensor::Slots>| {
-            for p in freed {
-                let _ = s.free_slots(p);
-            }
-            if let Ok(d) = s.dram_state() {
-                let pool = pool.own.iter().chain(pool.exchanged.iter().copied());
-                d.alloc.free_ranges(pool);
-            }
-        };
-        if let Err(e) = synced {
-            give_back(self, freed);
-            return Err(e);
-        }
-        let lost = self.health.lost.as_ref().filter(|(at, _)| *at >= epoch);
-        let lost = lost.map(|(_, why)| why.clone());
-        let stale = epoch != self.health.epoch;
-        if let Some(e) = trace::refusal(stale, lost, failed, [scattered, crowded]) {
-            give_back(self, freed);
-            return Err(e);
-        }
-        // With a persistent region, every op planned below it: what a replay leaves there
-        // survives the op.
-        if let Some(base) = region_base {
-            let over = ops
-                .iter()
-                .enumerate()
-                .find(|(_, op)| op.l1_top == 0 || op.l1_top > base);
-            if let Some((k, op)) = over {
-                let e = TraceError::IntoRegion {
-                    op: k,
-                    label: op.label,
-                    what: op.what,
-                    top: op.l1_top,
-                    base,
-                };
-                give_back(self, freed);
-                return Err(e.into());
-            }
-        }
-        if units.iter().all(|u| u.stream.is_empty()) {
-            give_back(self, freed);
-            return Err(TraceError::Empty.into());
-        }
-        if let Some(err) = reject {
-            give_back(self, freed);
-            return Err(err.into());
-        }
         let _encode = crate::startup::span(crate::startup::Stage::Encode);
-        // What each op could stamp in each detail of the profile mode, on its busiest unit: what
-        // sizes a profiled replay's window (`profile_mode`).
         // Each unit's calls found by halves, not by a scan of them all a call
         // (with Qwen4's chunks that scan was most of the store's 11 s of host work a card).
         let calls: Vec<trace::CallIndex> = units.iter().map(trace::CallIndex::of).collect();
-        // Each op's alone, so in parallel.
         if !park {
-            let threads = parallel::threads_for(ops.len(), parallel::OPS_A_THREAD);
-            let stamps = parallel::par_map(&ops, threads, |op| {
-                let mut most = [0u32; crate::profile_mode::DETAILS];
-                let mut over = [0u32; crate::profile_mode::DETAILS];
-                for ((uc, calls), range) in units.iter().zip(&calls).zip(&op.entries) {
-                    let s = op_stamps(uc, calls, range.clone());
-                    most = core::array::from_fn(|d| most[d].max(s[d]));
-                    over = core::array::from_fn(|d| {
-                        over[d] + u32::from(crate::profile_mode::outruns_a_window(s[d]))
-                    });
-                }
-                (most, over)
-            });
-            for (op, (most, over)) in ops.iter_mut().zip(stamps) {
-                op.stamps = most;
-                op.stamps_over = over;
-            }
+            stamp_ops(&mut ops, &units, &calls);
         }
         // In the profile mode, each unit's barriers in the order it runs them, so its stamps can be
         // told apart op by op.
@@ -234,98 +297,8 @@ impl<T: Transport> Session<T> {
                 .collect(),
             None => Vec::new(),
         };
-        // In the profile mode, what each op moves through GDDR: its records expanded on the host,
-        // as the movers expand them. The streams are not kept once stored.
+        // The streams are not kept once stored.
         if self.profiling.mode.is_some() || self.settings.count_trace_bytes {
-            let tiles: Vec<(u32, u32)> = self
-                .units
-                .iter()
-                .map(|u| (u32::from(u.tile.x()), u32::from(u.tile.y())))
-                .collect();
-            // Lists read ahead that lie inside another op's entries (a list moved to before a
-            // unit's arrival, `Session::set_read_ahead_early`): their op's, not the holder's.
-            let moved: Vec<(usize, usize, core::ops::Range<usize>)> = ops
-                .iter()
-                .enumerate()
-                .flat_map(|(k, op)| {
-                    op.ahead
-                        .iter()
-                        .filter(|(u, r)| {
-                            let own = &op.entries[*u];
-                            !(own.start <= r.start && r.end <= own.end)
-                        })
-                        .map(move |(u, r)| (k, *u, r.clone()))
-                })
-                .collect();
-            let mut sources = crate::profile_mode::traffic::Sources::default();
-            for (k, op) in ops.iter_mut().enumerate() {
-                let mut per_unit = vec![crate::profile_mode::OpBytes::default(); units.len()];
-                let mut touched = crate::profile_mode::Touched::default();
-                for (u, ((uc, range), own)) in
-                    units.iter().zip(&op.entries).zip(&mut per_unit).enumerate()
-                {
-                    touched.unit = u;
-                    let mut holes: Vec<&core::ops::Range<usize>> = moved
-                        .iter()
-                        .filter(|(j, v, r)| {
-                            *j != k && *v == u && range.start <= r.start && r.end <= range.end
-                        })
-                        .map(|(.., r)| r)
-                        .collect();
-                    holes.sort_by_key(|r| r.start);
-                    let mut from = range.start;
-                    for r in holes {
-                        op_bytes(uc, &calls[u], from..r.start, tiles[u], &mut touched, own);
-                        from = r.end;
-                    }
-                    op_bytes(uc, &calls[u], from..range.end, tiles[u], &mut touched, own);
-                }
-                // What its lists read ahead is its own too: counted again only where a list
-                // lies outside its entries (moved to before the ops it runs under).
-                for (u, r) in &op.ahead {
-                    let mut ahead = crate::profile_mode::OpBytes::default();
-                    // A list inside its entries has been seen with them.
-                    let own = &op.entries[*u];
-                    let inside = own.start <= r.start && r.end <= own.end;
-                    let mut seen = crate::profile_mode::Touched::default();
-                    touched.unit = *u;
-                    op_bytes(
-                        &units[*u],
-                        &calls[*u],
-                        r.clone(),
-                        tiles[*u],
-                        if inside { &mut seen } else { &mut touched },
-                        &mut ahead,
-                    );
-                    if !inside {
-                        per_unit[*u].add(&ahead);
-                    }
-                    per_unit[*u].ahead += ahead.read;
-                    per_unit[*u].ahead_reads += ahead.reads;
-                    for (o, a) in per_unit[*u]
-                        .ahead_channel_reads
-                        .iter_mut()
-                        .zip(ahead.channel_reads)
-                    {
-                        *o += a;
-                    }
-                    let own = &mut per_unit[*u].ahead_endpoint;
-                    for (o, a) in own.iter_mut().zip(&ahead.endpoint) {
-                        for (o, a) in o.iter_mut().zip(a) {
-                            *o += a;
-                        }
-                    }
-                }
-                for (u, b) in per_unit.into_iter().enumerate() {
-                    op.bytes.add(&b);
-                    if b != crate::profile_mode::OpBytes::default() {
-                        op.unit_bytes.push((u as u16, b));
-                    }
-                }
-                op.reuse = touched.reuse();
-                sources.op(&touched, &op.bytes);
-                op.distinct = touched.distinct();
-            }
             // What was given back by the end of the capture: freed, or in its pool.
             let channels: Vec<u64> = match self.dram_state() {
                 Ok(d) => d.alloc.channel_indices().map(u64::from).collect(),
@@ -341,118 +314,34 @@ impl<T: Transport> Session<T> {
                 )
                 .map(|(at, len)| (at, at + len))
                 .collect();
-            let made_by = sources.made_by();
-            for ((op, traffic), made_by) in
-                ops.iter_mut().zip(sources.finish(given_back)).zip(made_by)
-            {
-                op.traffic = traffic;
-                op.made_by = made_by;
-            }
+            let streams = Streams {
+                units: &units,
+                calls: &calls,
+                tiles: self
+                    .units
+                    .iter()
+                    .map(|u| (u32::from(u.tile.x()), u32::from(u.tile.y())))
+                    .collect(),
+            };
+            count_traffic(&mut ops, &streams, given_back);
         }
-        if park {
-            let held = units.into_iter().map(|u| u.held_programs).collect();
-            let free_at_end = self.dram_state()?.alloc.snapshot();
-            return Ok(self.traces.keep(trace::Trace {
-                epoch,
-                units: (0..self.units.len()).map(|_| None).collect(),
-                barriers,
-                free_at_end,
-                freed,
-                scratch,
-                exchanged: pool.exchanged,
-                within,
-                ops,
-                unit_barriers,
-                unstored: Some(held),
-                store_landed: true,
-            }));
-        }
-        let mut stored: Vec<Option<trace::UnitTrace>> = Vec::with_capacity(units.len());
-        let mut failure = None;
-        // Each unit's kernel generations in the capture, taken before its regions' uploads are
-        // queued.
-        let generations: Vec<u32> = units
-            .iter()
-            .enumerate()
-            .map(|(u, uc)| match self.units[u].resident.as_ref() {
-                Some(r) if !uc.stream.is_empty() => r.generation().wrapping_sub(uc.generation_base),
-                _ => 0,
-            })
-            .collect();
-        let mut pending = PendingStore::default();
-        for (u, uc) in units.into_iter().enumerate() {
-            if uc.stream.is_empty() {
-                stored.push(None);
-                continue;
+        let (units, unstored) = match park {
+            true => {
+                let held = units.into_iter().map(|u| u.held_programs).collect();
+                (self.units.iter().map(|_| None).collect(), Some(held))
             }
-            if uc.program_segments > 0 {
-                match self.store_segmented(u, uc, generations[u], &mut pending) {
-                    Ok(t) => stored.push(Some(t)),
-                    Err(e) => {
-                        failure = Some(e);
-                        break;
-                    }
-                }
-                continue;
-            }
-            match self.store_stream(u, uc, generations[u], &mut pending) {
-                Ok(mut t) => {
-                    // The words of every program it holds, resident now (protected since the
-                    // capture took them): what a replay restores.
-                    let cache = &self.units[u].programs;
-                    let mut seen = std::collections::BTreeSet::new();
-                    for &(generation, at) in &t.held_programs {
-                        if generation == cache.generation() && seen.insert(at) {
-                            let (words, hash) = cache
-                                .resident_at(at)
-                                .expect("a capture's programs stay until it ends");
-                            t.programs.push((at, words, hash));
-                        }
-                    }
-                    t.restored = Some((cache.generation(), cache.changes()));
-                    if let Err(e) = self.store_programs(u, &mut t, &mut pending) {
-                        if self.staging.busy {
-                            let _ = self.sync();
-                        }
-                        if let Ok(d) = self.dram_state() {
-                            for p in &t.stream {
-                                d.alloc.free(p);
-                            }
-                        }
-                        failure = Some(e);
-                        break;
-                    }
-                    stored.push(Some(t))
-                }
+            false => match self.store_units(units) {
+                Ok(stored) => (stored, None),
                 Err(e) => {
-                    failure = Some(e);
-                    break;
+                    self.give_back(freed, &pool);
+                    return Err(e);
                 }
-            }
-        }
-        if failure.is_none() {
-            if let Err(e) = self.flush_trace_writes(&mut pending) {
-                failure = Some(e);
-            }
-        }
-        if let Some(e) = failure {
-            if self.staging.busy {
-                let _ = self.sync();
-            }
-            for t in stored.into_iter().flatten() {
-                if let Ok(d) = self.dram_state() {
-                    for p in t.stream.iter().chain(&t.program_store) {
-                        d.alloc.free(p);
-                    }
-                }
-            }
-            give_back(self, freed);
-            return Err(e);
-        }
+            },
+        };
         let free_at_end = self.dram_state()?.alloc.snapshot();
         Ok(self.traces.keep(trace::Trace {
             epoch,
-            units: stored,
+            units,
             barriers,
             free_at_end,
             freed,
@@ -461,8 +350,116 @@ impl<T: Transport> Session<T> {
             within,
             ops,
             unit_barriers,
-            unstored: None,
-            store_landed: false,
+            unstored,
+            store_landed: park,
         }))
+    }
+
+    /// Why a finished capture whose run was waited for is no trace, if it is none: an op or its run
+    /// failed, an op's L1 reaches the persistent region (what a replay leaves there must survive
+    /// every op), or it holds nothing.
+    fn check_capture(&self, capture: &trace::Capture) -> Result<(), TensorError> {
+        let epoch = capture.epoch;
+        let lost = self.health.lost.as_ref().filter(|(at, _)| *at >= epoch);
+        let lost = lost.map(|(_, why)| why.clone());
+        let stale = epoch != self.health.epoch;
+        let failed = [capture.scattered, capture.crowded];
+        if let Some(e) = trace::refusal(stale, lost, capture.failed.clone(), failed) {
+            return Err(e);
+        }
+        if let Some(base) = capture.region_base {
+            let mut ops = capture.ops.iter().enumerate();
+            if let Some((k, op)) = ops.find(|(_, op)| op.l1_top == 0 || op.l1_top > base) {
+                return Err(TraceError::IntoRegion {
+                    op: k,
+                    label: op.label,
+                    what: op.what,
+                    top: op.l1_top,
+                    base,
+                }
+                .into());
+            }
+        }
+        match capture.units.iter().all(|u| u.stream.is_empty()) {
+            true => Err(TraceError::Empty.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// What a refused capture deferred the free of, and its pool, are the session's again.
+    fn give_back(&mut self, freed: Vec<tensor::Slots>, pool: &tensor::Pooled) {
+        for p in freed {
+            let _ = self.free_slots(p);
+        }
+        if let Ok(d) = self.dram_state() {
+            let pool = pool.own.iter().chain(pool.exchanged.iter().copied());
+            d.alloc.free_ranges(pool);
+        }
+    }
+
+    /// Each unit's stream and programs in GDDR; `None` for a unit the capture did not run on. Where
+    /// one cannot be stored, those before it are given back.
+    fn store_units(
+        &mut self,
+        units: Vec<trace::UnitCapture>,
+    ) -> Result<Vec<Option<trace::UnitTrace>>, TensorError> {
+        // Each unit's kernel generations in the capture, taken before its regions' uploads are
+        // queued.
+        let generations: Vec<u32> = units
+            .iter()
+            .zip(&self.units)
+            .map(|(uc, unit)| match unit.resident.as_ref() {
+                Some(r) if !uc.stream.is_empty() => r.generation().wrapping_sub(uc.generation_base),
+                _ => 0,
+            })
+            .collect();
+        let mut pending = PendingStore::default();
+        let mut stored = Vec::with_capacity(units.len());
+        let mut each = units.into_iter().zip(generations).enumerate();
+        let all = each.try_for_each(|(u, (uc, generations))| {
+            stored.push(match uc.stream.is_empty() {
+                true => None,
+                false => Some(self.store_unit(u, uc, generations, &mut pending)?),
+            });
+            Ok(())
+        });
+        if let Err(e) = all.and_then(|()| self.flush_trace_writes(&mut pending)) {
+            let stored = stored.iter().flatten();
+            self.undo_store(stored.flat_map(|t| t.stream.iter().chain(&t.program_store)));
+            return Err(e);
+        }
+        Ok(stored)
+    }
+
+    /// Unit `u`'s stream and the programs a replay puts back.
+    fn store_unit(
+        &mut self,
+        u: usize,
+        uc: trace::UnitCapture,
+        generations: u32,
+        pending: &mut PendingStore,
+    ) -> Result<trace::UnitTrace, TensorError> {
+        if uc.program_segments > 0 {
+            return self.store_segmented(u, uc, generations, pending);
+        }
+        let mut t = self.store_stream(u, uc, generations, pending)?;
+        // The words of every program it holds, resident now (protected since the
+        // capture took them): what a replay restores.
+        let cache = &self.units[u].programs;
+        let mut seen = std::collections::BTreeSet::new();
+        for &(generation, at) in &t.held_programs {
+            if generation == cache.generation() && seen.insert(at) {
+                let (words, hash) = cache
+                    .resident_at(at)
+                    .expect("a capture's programs stay until it ends");
+                t.programs.push((at, words, hash));
+            }
+        }
+        t.restored = Some((cache.generation(), cache.changes()));
+        if let Err(e) = self.store_programs(u, &mut t, pending) {
+            self.undo_store(&t.stream);
+            return Err(e);
+        }
+        Ok(t)
     }
 }

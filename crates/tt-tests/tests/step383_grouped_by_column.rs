@@ -16,7 +16,7 @@
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::TileChoice;
-use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed};
+use tt_kernels::tensor::{DramTensor, Elem, Grouped, Layout, Routed};
 use tt_tests::backend::{with_session, Sess};
 use tt_tests::grouped::{bytes, poison, product, values, Shape};
 
@@ -109,7 +109,18 @@ fn check(mode: Routed, block: usize, other: usize) {
         s.begin_trace().unwrap();
         let (f, out) = (Fidelity::HiFi2, Elem::F32);
         let c = s
-            .matmul_grouped(&at, &columns, &ids, block, mode, f, out)
+            .matmul_grouped(
+                &Grouped {
+                    a: &at,
+                    b: &columns,
+                    pid: &ids,
+                    block,
+                    mode,
+                    skip: None,
+                },
+                f,
+                out,
+            )
             .unwrap();
         let trace = s.end_trace().unwrap();
         poison(s, shape, pages);

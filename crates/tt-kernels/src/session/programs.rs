@@ -10,6 +10,7 @@ use super::host_dma::with_words_le_bytes;
 use super::probes::PROBE_SKIP_STREAM_RESTORE;
 use super::program_bytes::{op_programs_charge, program_meter_charge};
 use super::segments::Segment;
+use super::unit::running;
 use super::{program_meter, Session, Unit};
 use crate::code::Programs;
 use crate::memo::MemoCache;
@@ -198,7 +199,8 @@ pub(super) fn place_programs<T: Transport>(
     use crate::program_cache::{CacheError, Placed};
     let in_flight = !unit.queued.is_empty();
     let tile = unit.tile;
-    let window = unit.resident.as_ref().unwrap().window();
+    let roles = running(&unit.resident, tile).map_err(PlaceError::Failed)?;
+    let window = roles.window();
     let cache = &mut unit.programs;
     let use_map = seg.programs.len() > 8;
     for attempt in 0..2 {
@@ -524,7 +526,7 @@ impl<T: Transport> Session<T> {
         for attempt in 0..3 {
             let Session { dev, units, .. } = self;
             let unit = &mut units[u];
-            let w = unit.resident.as_ref().unwrap().window();
+            let w = running(&unit.resident, unit.tile)?.window();
             // Drained, a trace's programs may make room (a replay restores them).
             let at = match unit
                 .programs
@@ -653,7 +655,7 @@ impl<T: Transport> Session<T> {
         let unit = &mut units[u];
         let filler = vec![tag; words];
         if let Ok(crate::program_cache::Placed::Upload(at)) = unit.programs.place(&filler) {
-            let w = unit.resident.as_ref().unwrap().window();
+            let w = running(&unit.resident, unit.tile)?.window();
             let bytes: Vec<u8> = filler.iter().flat_map(|w| w.to_le_bytes()).collect();
             dev.l1_write(w, unit.tile, at, &bytes)?;
         }

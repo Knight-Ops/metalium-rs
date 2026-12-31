@@ -2,6 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::{BoundedSegment, BufferId, DramBuffers};
+use tt_kernels::attention::{OnlineHeads, Operands, Partials, Rows};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 
@@ -31,8 +32,7 @@ impl DramBuffers {
                 items,
                 out,
                 dims,
-                route,
-                fidelity,
+                (route, fidelity).into(),
                 budget,
             )
             .map_err(TtError::from)?;
@@ -66,8 +66,7 @@ impl DramBuffers {
                 items,
                 out,
                 dims,
-                route,
-                fidelity,
+                (route, fidelity).into(),
                 budget,
             )
             .map_err(TtError::from)?;
@@ -97,8 +96,7 @@ impl DramBuffers {
                 refs,
                 in_place.then_some(&t[0]),
                 dims,
-                route,
-                fidelity,
+                (route, fidelity).into(),
                 budget,
             )
             .map_err(TtError::from)?;
@@ -129,21 +127,24 @@ impl DramBuffers {
             None => None,
         };
         let c = s
-            .attention_rows_with(
-                &tq,
-                &tk,
-                &tv,
-                &tm,
-                items,
-                place,
-                dims,
-                scale,
-                route,
-                fidelity,
+            .attention_rows(
+                &Rows {
+                    of: Operands {
+                        q: &tq,
+                        k: &tk,
+                        v: &tv,
+                        mask: &tm,
+                    },
+                    items,
+                    place,
+                    dims,
+                    scale,
+                    how: (route, fidelity).into(),
+                    sinks: extra
+                        .as_ref()
+                        .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
+                },
                 budget,
-                extra
-                    .as_ref()
-                    .map(|(bias, sink)| tt_kernels::attention::Sinks { bias, sink }),
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -237,7 +238,20 @@ impl DramBuffers {
         let (tk, tv) = (self.operand(k)?, self.operand(v)?);
         let c = s
             .attention_online(
-                &tq, &tk, &tv, &tm, chains, dims, rows, scale, fidelity, budget,
+                Operands {
+                    q: &tq,
+                    k: &tk,
+                    v: &tv,
+                    mask: &tm,
+                },
+                chains,
+                rows,
+                &OnlineHeads {
+                    dims,
+                    scale,
+                    fidelity,
+                },
+                budget,
             )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
@@ -308,18 +322,22 @@ impl DramBuffers {
         let (tk, tv) = (self.operand(k)?, self.operand(v)?);
         let c = s
             .attention_partials(
-                &tq,
-                &tk,
-                &tv,
-                &tm,
-                &tb,
-                items,
-                ix.as_ref().map(|(t, b)| (t, *b)),
-                dims,
-                layout,
-                rows,
-                scale,
-                fidelity,
+                &Partials {
+                    of: Operands {
+                        q: &tq,
+                        k: &tk,
+                        v: &tv,
+                        mask: &tm,
+                    },
+                    bias: &tb,
+                    items,
+                    index: ix.as_ref().map(|(t, b)| (t, *b)),
+                    dims,
+                    heads: layout,
+                    rows,
+                    scale,
+                    fidelity,
+                },
                 budget,
             )
             .map_err(TtError::from)?;

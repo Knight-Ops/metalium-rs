@@ -270,7 +270,7 @@ impl<T: Transport> Session<T> {
         };
         self.set_l1_writes(writes)?;
         crate::graph::enter_planned(applied.decisions.clone());
-        let c = self.capture.as_mut().expect("begun above");
+        let c = self.capture_mut()?;
         c.applied = Some(applied);
         c.planned = true;
         c.plan_key = key;
@@ -478,7 +478,6 @@ impl<T: Transport> Session<T> {
             }
             Ok(())
         })();
-        let c = self.capture.as_mut().expect("checked above");
         c.index = index;
         match result {
             Ok(()) => {

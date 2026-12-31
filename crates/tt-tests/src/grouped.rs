@@ -8,7 +8,7 @@ use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{DramTensor, Elem, Routed};
+use tt_kernels::tensor::{DramTensor, Elem, Grouped, Routed};
 
 /// `n` reproducible values in `[-1, 1)`.
 pub fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -104,7 +104,18 @@ pub fn product<T: Transport>(
     let (block, mode) = (shape.block, shape.mode);
     let f = Fidelity::HiFi2;
     let c = s
-        .matmul_grouped_skipping(a, b, &ids, block, mode, f, Elem::F32, skip)
+        .matmul_grouped(
+            &Grouped {
+                a,
+                b,
+                pid: &ids,
+                block,
+                mode,
+                skip,
+            },
+            f,
+            Elem::F32,
+        )
         .map_err(|e| e.to_string())?;
     let got = s.download(&c).map_err(|e| e.to_string())?;
     s.free(c).unwrap();
@@ -125,7 +136,18 @@ pub fn bytes<T: Transport>(
     let (block, mode) = (shape.block, shape.mode);
     let f = Fidelity::HiFi2;
     let n = s
-        .matmul_grouped_bytes(a, b, &ids, block, mode, f, skip, pid)
+        .matmul_grouped_bytes(
+            &Grouped {
+                a,
+                b,
+                pid: &ids,
+                block,
+                mode,
+                skip,
+            },
+            f,
+            pid,
+        )
         .unwrap();
     s.free(ids).unwrap();
     n

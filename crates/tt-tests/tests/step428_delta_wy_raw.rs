@@ -207,8 +207,7 @@ fn check_raw_vs_unfused(
                 [&sd, &qd, &kd_t, &vd_t, &gd, &bd],
                 None,
                 [kh, vh, kd, vd],
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                 1 << 40,
             )
             .unwrap()
@@ -231,8 +230,7 @@ fn check_raw_vs_unfused(
                 &items,
                 [vh * t, vd],
                 [kd, vd],
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                 1 << 40,
             )
             .unwrap()
@@ -363,8 +361,7 @@ fn check_split(dims: [usize; 5], pad_from: usize, units: usize, skip_decay: bool
                         [&state, q, k, v, g, beta],
                         Some(&state),
                         [kh, vh, kd, vd],
-                        SrcRoute::Tf32FromFp32,
-                        Fidelity::HiFi4,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                         1 << 40,
                     )
                     .unwrap();
@@ -409,7 +406,7 @@ fn check_split(dims: [usize; 5], pad_from: usize, units: usize, skip_decay: bool
             probe_delta_split(Some(true));
             let of = [&up[0], q, k, v, g, beta];
             let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
-            let y = s.delta_blocks_raw_with(of, None, [kh, vh, kd, vd], how.0, how.1, 1 << 40);
+            let y = s.delta_blocks_raw_with(of, None, [kh, vh, kd, vd], how.into(), 1 << 40);
             probe_delta_split(None);
             y.unwrap()
         });
@@ -477,8 +474,7 @@ fn check_short(dims: [usize; 5], units: usize, lie: bool) {
                     std::array::from_fn(|i| &tensors[i]),
                     None,
                     [kh, vh, kd, vd],
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                     1 << 40,
                 )
                 .unwrap();
@@ -542,8 +538,7 @@ fn delta_wy_raw_negative_control_and_overflow() {
                 [&sd, &qd, &kd, &vd, &gd, &bd],
                 None,
                 [2, 4, 64, 64],
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                 1 << 40,
             )
             .expect_err("operands of unlike rows must refuse");
@@ -794,8 +789,7 @@ fn probe_delta_split_times() {
                             [state, q, k, v, g, beta],
                             Some(state),
                             [16, 32, 128, 128],
-                            SrcRoute::Tf32FromFp32,
-                            Fidelity::HiFi4,
+                            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                             1 << 40,
                         )
                         .unwrap();
@@ -858,8 +852,7 @@ fn the_raw_rule_is_captured_below_a_region() {
                     [state, q, k, v, g, beta],
                     None,
                     [kh, vh, kd, vd],
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                     1 << 40,
                 )
                 .unwrap();

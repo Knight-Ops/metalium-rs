@@ -194,8 +194,7 @@ fn a_batched_product_with_b_transposed_is_the_movers_bit_for_bit() {
                     &kk,
                     &items,
                     [m, k, n],
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                     BUDGET,
                 )
                 .unwrap();

@@ -127,8 +127,7 @@ fn large_k_and_batched_products_are_native() {
                 &b,
                 &items,
                 [m, k, n],
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
                 BUDGET * 80,
             )
             .unwrap();

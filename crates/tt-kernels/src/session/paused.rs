@@ -9,6 +9,7 @@ use super::probes::{
     PROGRAMS_VERIFIED,
 };
 use super::program_bytes::{program_meters_put, program_meters_take};
+use super::unit::running;
 use super::{Session, UNREPAIRED_ROOM};
 use crate::program_cache::ProgramCache;
 use crate::tensor::{Slots, TensorError};
@@ -191,7 +192,7 @@ impl<T: Transport> Session<T> {
                     ))
                 })?;
                 if let crate::program_cache::Placed::Upload(at) = placed {
-                    let w = unit.resident.as_ref().unwrap().window();
+                    let w = running(&unit.resident, unit.tile)?.window();
                     let bytes: Vec<u8> = p.words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     dev.l1_write(w, unit.tile, at, &bytes)?;
                 }
@@ -202,7 +203,7 @@ impl<T: Transport> Session<T> {
             let mut wrong = (!same).then_some("the cache's list of them");
             if verify && same {
                 for p in programs {
-                    let w = unit.resident.as_ref().unwrap().window();
+                    let w = running(&unit.resident, unit.tile)?.window();
                     let mut bytes = vec![0u8; p.words.len() * 4];
                     dev.l1_read(w, unit.tile, p.at, &mut bytes)?;
                     let words = bytes
@@ -253,15 +254,16 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::paused`] with the programs set aside ([`Session::programs_aside`]), `measured`
-    /// what is. If they could not be put back the capture is refused at its end, by name.
+    /// what is, unprofiled ([`Session::unprofiled`]). If they could not be put back the capture is
+    /// refused at its end, by name.
     pub(super) fn paused_to_measure<R>(
         &mut self,
         measured: &str,
-        f: impl FnOnce(&mut Self) -> R,
+        f: impl FnOnce(&mut Self) -> Result<R, TensorError>,
     ) -> Result<R, TensorError> {
         let mut lost = None;
         let out = self.paused(|s| {
-            s.programs_aside(f)
+            s.programs_aside(|s| s.unprofiled(f))
                 .inspect_err(|e| lost = Some(e.to_string()))
         });
         if let (Some(why), Some(c)) = (lost, self.capture.as_mut()) {
@@ -269,7 +271,7 @@ impl<T: Transport> Session<T> {
                 format!("measuring {measured}: {why}; capture again, or pin the block choices")
             });
         }
-        out.and_then(|r| r)
+        out???
     }
 
     pub(super) fn paused_as<R>(

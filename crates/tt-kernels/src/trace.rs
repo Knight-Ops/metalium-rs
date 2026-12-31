@@ -66,7 +66,7 @@ pub(crate) use error::refusal;
 pub use error::TraceError;
 pub(crate) use op_record::op_name;
 pub use op_record::{Composition, OpCost, OpRecord, UnitFootprint};
-pub(crate) use sections::{lay_sections, KeptSection, LaidSections, SectionAt, SectionKey};
+pub(crate) use sections::{lay_sections, KeptSection, SectionAt, SectionKey};
 
 /// A trace, by number.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

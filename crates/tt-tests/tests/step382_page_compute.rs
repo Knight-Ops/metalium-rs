@@ -25,7 +25,7 @@ use tt_isa::format::TileFormat;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::TileChoice;
-use tt_kernels::tensor::{probe_skip_block_gathers, DramTensor, Elem, Pad, Routed};
+use tt_kernels::tensor::{probe_skip_block_gathers, DramTensor, Elem, Grouped, Pad, Routed};
 use tt_tests::backend::{with_session, Sess};
 use tt_tests::bench::{replay_us, report, Stats};
 use tt_tests::grouped::{bfp8_slot, values, weight, Shape};
@@ -138,8 +138,19 @@ fn product(
 ) -> DramTensor {
     let skip = ids(form, 1).1;
     run(form, || {
-        s.matmul_grouped_skipping(a, b, pid, shape.block, shape.mode, f, Elem::F32, skip)
-            .unwrap()
+        s.matmul_grouped(
+            &Grouped {
+                a,
+                b,
+                pid,
+                block: shape.block,
+                mode: shape.mode,
+                skip,
+            },
+            f,
+            Elem::F32,
+        )
+        .unwrap()
     })
 }
 
@@ -164,8 +175,19 @@ fn bytes(s: &mut Sess<'_>, o: &Operands, f: Fidelity, form: Form, pages: usize) 
     let held = s.upload_bits(&pid, pages, 1, Elem::I32).unwrap();
     let a = o.a(pages);
     let units = run(form, || {
-        s.matmul_grouped_bytes(a, &o.b, &held, o.shape.block, o.shape.mode, f, skip, &pid)
-            .unwrap()
+        s.matmul_grouped_bytes(
+            &Grouped {
+                a,
+                b: &o.b,
+                pid: &held,
+                block: o.shape.block,
+                mode: o.shape.mode,
+                skip,
+            },
+            f,
+            &pid,
+        )
+        .unwrap()
     });
     s.free(held).unwrap();
     assert_eq!(units.len(), 1, "one unit");

@@ -57,7 +57,7 @@ impl DramBuffers {
                 return Err(self.halves_refused(b));
             }
             let c = s
-                .matmul_dram_halves_as(&ta, [&lo, &hi], route, fidelity, budget, out)
+                .matmul_dram_halves_as(&ta, [&lo, &hi], (route, fidelity).into(), budget, out)
                 .map_err(TtError::from)?;
             return Ok(self.insert_any(c));
         }
@@ -111,7 +111,15 @@ impl DramBuffers {
         // A BF16 `B` (a BF16 KV cache) is read as it lies, its edge picking the route.
         let (ta, tb) = (self.get(a)?.clone(), self.operand(b)?);
         let c = s
-            .matmul_dram_batched_with(&ta, &tb, items, mkn, route, fidelity, budget, layout)
+            .matmul_dram_batched_with(
+                &ta,
+                &tb,
+                items,
+                mkn,
+                (route, fidelity).into(),
+                budget,
+                layout,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }

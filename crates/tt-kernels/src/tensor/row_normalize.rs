@@ -1,19 +1,90 @@
 //! Rows divided by, or otherwise given, their own statistic in one op.
 
-use std::sync::Arc;
+use std::ops::Range;
 
 use tt_isa::dm::record::TensorRef;
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 
 use super::alloc::DramAlloc;
-use super::eltwise::{bf16_result, eltwise_rows, result_elem, Eltwise};
+use super::eltwise::{eltwise_rows, f32_result_formats, result_elem};
 use super::error::{Result, TensorError};
 use super::matmul_dram::batched::block_ref;
-use super::programs::{placed_run, sfpu_group, RowsOp, RunSlots};
+use super::programs::{placed_run, RowsOp, RunSlots};
 use super::row_statistic::{packed_statistic_programs, row_programs};
 use super::row_twins::packed_twin_writes;
-use super::work::{runs, share_semaphore_init, Step, Work};
+use super::work::{last_tile, runs, scratch, Chain, Job, Step, Work};
 use super::{DramTensor, Elem};
+use crate::code::Programs;
+use crate::job::{read_run, slot, write_run, Entry};
+use crate::session::RowStatProbe;
+use crate::sfpu::kernel::{Formats, Operands};
+use crate::sfpu::norm::{self, Statistic};
+use crate::sfpu::ops::{kind_sfpu, Broadcast};
+use crate::sfpu::reduce;
+
+/// The element-wise kernels after a statistic's: a run of a row's tiles by the statistic, then the
+/// products by a scale if there is one.
+struct Applied {
+    by_statistic: RowsOp,
+    by_scale: Option<RowsOp>,
+    /// The last kernel's; every value before it stays FP32.
+    last: Formats,
+}
+
+/// Where a run's tiles are: `a`'s, the statistic's, the results, and with a scale its tiles and the
+/// products.
+struct AppliedAt {
+    a: u64,
+    statistic: u64,
+    applied: u64,
+    scale: Option<[u64; 2]>,
+}
+
+impl AppliedAt {
+    /// The op's results.
+    fn result(&self) -> u64 {
+        self.scale.map_or(self.applied, |[_, products]| products)
+    }
+}
+
+impl Applied {
+    /// `kind` of `rows` rows by their column, and with `scale` (how its tiles meet the rows'), the
+    /// products by it.
+    fn new(kind: u32, rows: usize, scale: Option<Broadcast>, last: Formats) -> Self {
+        let over_rows = |kind: u32, bcast: Broadcast| RowsOp {
+            bcast,
+            rows: eltwise_rows(kind, rows),
+            ..RowsOp::whole(kind)
+        };
+        Applied {
+            by_statistic: over_rows(kind, Broadcast::Col),
+            by_scale: scale.map(|bcast| over_rows(crate::kind::MUL, bcast)),
+            last,
+        }
+    }
+
+    /// The statistic's op's formats.
+    fn formats(&self) -> Formats {
+        match self.by_scale {
+            Some(_) => Formats::FP32,
+            None => self.last,
+        }
+    }
+
+    /// The kernels over `tiles` tiles.
+    fn kernels(&self, tiles: usize, at: &AppliedAt) -> Result<(Step, Option<Step>)> {
+        let slots = RunSlots::unary(tiles, at.a, at.applied).by_column(at.statistic);
+        let applied = placed_run(self.by_statistic, slots, self.formats())?;
+        let scaled = match (self.by_scale, at.scale) {
+            (Some(op), Some([scale, products])) => {
+                let slots = RunSlots::unary(tiles, at.applied, products).by(scale);
+                Some(placed_run(op, slots, self.last)?)
+            }
+            _ => None,
+        };
+        Ok((applied, scaled))
+    }
+}
 
 /// `a / sqrt(mean(a a) + eps)` for a decode row `a` (`[1, K]`) whose packed row (`[K / 32, 32]`,
 /// [`pack_row`]) is `packed`: RMSNorm up to its scale, as one op. Each job takes a run of `a`'s
@@ -37,32 +108,12 @@ pub fn rms_divide(
     twin: Option<&DramTensor>,
     out: Elem,
 ) -> Result<Work> {
-    use crate::sfpu::kernel::{Formats, Operands};
-    use crate::sfpu::ops::{kind_sfpu, Broadcast};
-    use crate::sfpu::reduce;
     a.expect("an RMS division", Elem::F32)?;
-    let last = match out {
-        Elem::F32 => Formats::FP32,
-        Elem::BF16 => Formats {
-            input: crate::sfpu::kernel::Input::Fp32,
-            out: bf16_result(),
-        },
-        other => {
-            return Err(TensorError::Elem {
-                op: "an RMS norm's result".into(),
-                got: other,
-                wants: Elem::F32,
-            })
-        }
-    };
+    let last = f32_result_formats("an RMS norm's result", out)?;
+    let elem = result_elem(kind_sfpu::DIV, last);
     if let Some(t) = twin {
-        t.expect(
-            "an RMS norm's packed twin",
-            result_elem(kind_sfpu::DIV, last),
-        )?;
+        t.expect("an RMS norm's packed twin", elem)?;
     }
-    // The quotient's formats: the last kernel's without a scale, else FP32.
-    let quotient = if gamma.is_some() { Formats::FP32 } else { last };
     packed.expect("a packed RMS statistic", Elem::F32)?;
     let cols = a.cols;
     if a.rows != 1 || cols % 32 != 0 || (packed.rows, packed.cols) != (cols / 32, 32) {
@@ -82,153 +133,59 @@ pub fn rms_divide(
     }
     let [pt, _] = packed.grid();
     let ct = a.grid()[1];
-    let div = Eltwise {
-        kind: kind_sfpu::DIV,
-        scalar: 0.0,
-        scalar2: 0.0,
-    };
+    let applied = Applied::new(kind_sfpu::DIV, 1, gamma.map(|_| Broadcast::None), last);
     // A run's slots: the packed row, the statistic, its tiles of `a` and of the quotient, and
     // with a scale its tiles of `gamma` and of the product.
     let per_tile = if gamma.is_some() { 4 } else { 2 };
     let by_slots =
         ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(pt + 1) / per_tile;
-    let group = sfpu_group(
-        div,
-        Broadcast::Col,
-        Operands::ColBroadcast,
-        false,
-        crate::sfpu::kernel::Formats::FP32,
-    )
-    .min(by_slots);
+    let group = (applied.by_statistic)
+        .most_tiles(Operands::ColBroadcast, Formats::FP32)
+        .min(by_slots);
     if group == 0 {
         return Err(TensorError::Shape(format!(
             "an RMS division's packed row of {pt} tiles leaves no slots"
         )));
     }
-    let stat_layout = reduce::plan_layout(1, pt).map_err(|e| TensorError::Shape(e.to_string()))?;
+    let packed_at = tt_isa::l1::DATA.base;
     let stat_layout = reduce::Layout {
-        in_at: tt_isa::l1::DATA.base,
-        out_at: tt_isa::l1::DATA.base + pt as u64 * TILE_SLOT,
-        ..stat_layout
+        in_at: packed_at,
+        out_at: slot(packed_at, pt),
+        ..reduce::plan_layout(1, pt).map_err(|e| TensorError::Shape(e.to_string()))?
     };
-    let a_at = stat_layout.out_at + TILE_SLOT;
     let statistic = packed_statistic_programs(cols, eps, &stat_layout);
-    let divide = RowsOp {
-        kind: div.kind,
-        scalar: 0.0,
-        bcast: Broadcast::Col,
-        rows: eltwise_rows(div.kind, 1),
-    };
-    let scale = RowsOp {
-        kind: crate::kind::MUL,
-        scalar: 0.0,
-        bcast: Broadcast::None,
-        rows: eltwise_rows(crate::kind::MUL, 1),
-    };
-    let out = DramTensor::alloc_elem(alloc, 1, cols, result_elem(kind_sfpu::DIV, last))?;
-    let (rp, ra, ro) = (packed.tensor_ref(), a.tensor_ref(), out.tensor_ref());
-    let rg = gamma.map(|g| g.tensor_ref());
+    let out = DramTensor::alloc_elem(alloc, 1, cols, elem)?;
     let mut jobs = Vec::new();
     for run in runs(ct, units, group) {
         let len = run.len();
-        // The product by the scale: `gamma`'s tiles after the quotient's, the product's after
-        // those.
-        let slots = len as u64 * TILE_SLOT;
-        let quotient_at = a_at + slots;
-        let g_at = quotient_at + slots;
-        let result_at = quotient_at + if gamma.is_some() { 2 * slots } else { 0 };
-        crate::l1::note_planned_top(result_at + slots);
-        let divided = RunSlots {
-            tiles: len,
-            a_at,
-            b_at: Some(stat_layout.out_at),
-            b_once: true,
-            c_at: None,
-            out_at: quotient_at,
+        // One after another: `a`'s tiles, the quotient's, `gamma`'s, the product's.
+        let [a_at, quotient, scale, products] =
+            [0, 1, 2, 3].map(|n| slot(stat_layout.out_at, 1 + n * len));
+        let at = AppliedAt {
+            a: a_at,
+            statistic: stat_layout.out_at,
+            applied: quotient,
+            scale: gamma.map(|_| [scale, products]),
         };
-        let (layout, programs) = placed_run(divide, divided, quotient)?;
-        let read = |x: &TensorRef, start: usize, n: usize, at: u64, grid_ct: usize| {
-            [
-                [
-                    record::READ_RUN,
-                    start as u32,
-                    n as u32,
-                    at as u32,
-                    0,
-                    grid_ct as u32,
-                    0,
-                    0,
-                ],
-                x.encode()[0],
-                x.encode()[1],
-            ]
-        };
-        let mut gather = read(&rp, 0, pt, stat_layout.in_at, 1).to_vec();
-        gather.extend(read(&ra, run.start, len, a_at, ct));
-        if let Some(rg) = &rg {
-            gather.extend(read(rg, run.start, len, g_at, ct));
+        crate::l1::note_planned_top(slot(at.result(), len));
+        let (divided, scaled) = applied.kernels(len, &at)?;
+        let mut gather = read_run(&packed.tensor_ref(), 0..pt, 1, packed_at).to_vec();
+        gather.extend(read_run(&a.tensor_ref(), run.clone(), ct, at.a));
+        if let Some(g) = gamma {
+            gather.extend(read_run(&g.tensor_ref(), run.clone(), ct, scale));
         }
-        let mut scatter = vec![
-            [
-                record::WRITE_RUN,
-                run.start as u32,
-                len as u32,
-                result_at as u32,
-                0,
-                0,
-                0,
-                0,
-            ],
-            ro.encode()[0],
-            ro.encode()[1],
-        ];
+        let mut scatter = write_run(at.result(), &out.tensor_ref(), run.clone()).to_vec();
         if let Some(twin) = twin {
-            scatter.extend(packed_twin_writes(twin, run.start, len, result_at));
+            scatter.extend(packed_twin_writes(twin, run.start, len, at.result()));
         }
-        let mut job = vec![
-            Step::List {
-                what: "rms divide gather",
-                entries: gather,
-            },
-            Step::kernel(statistic.clone(), stat_layout.init.clone(), None),
-            Step::List {
-                what: "rms divide statistic",
-                entries: Vec::new(),
-            },
-            Step::List {
-                what: "rms divide",
-                entries: Vec::new(),
-            },
-            Step::kernel(programs, layout.init, None),
-        ];
-        if gamma.is_some() {
-            let product = RunSlots {
-                tiles: len,
-                a_at: quotient_at,
-                b_at: Some(g_at),
-                b_once: false,
-                c_at: None,
-                out_at: result_at,
-            };
-            let (layout, programs) = placed_run(scale, product, last)?;
-            job.extend([
-                Step::List {
-                    what: "rms divide quotient",
-                    entries: Vec::new(),
-                },
-                Step::List {
-                    what: "rms divide scale",
-                    entries: Vec::new(),
-                },
-                Step::kernel(programs, layout.init, None),
-            ]);
+        let mut job = Chain::after("rms divide gather", gather);
+        let statistic = Step::kernel(statistic.clone(), stat_layout.init.clone(), None);
+        job.then("rms divide statistic", statistic);
+        job.then_between(["rms divide statistic", "rms divide"], divided);
+        if let Some(scaled) = scaled {
+            job.then_between(["rms divide quotient", "rms divide scale"], scaled);
         }
-        job.push(Step::List {
-            what: "rms divide scatter",
-            entries: scatter,
-        });
-        jobs.push(job);
-        share_semaphore_init(jobs.last_mut().expect("just pushed"));
+        jobs.push(job.written_by("rms divide scatter", scatter));
     }
     let desc = crate::graph::OpDesc::new(
         "rms_divide",
@@ -263,7 +220,7 @@ pub fn rms_divide(
 pub fn row_statistic_apply(
     alloc: &mut DramAlloc,
     a: &DramTensor,
-    stat: crate::sfpu::norm::Statistic,
+    stat: Statistic,
     gamma: Option<&DramTensor>,
     units: usize,
     out: Elem,
@@ -285,7 +242,7 @@ pub fn row_statistic_apply(
 pub fn row_statistic_apply_grouped(
     alloc: &mut DramAlloc,
     a: &DramTensor,
-    stat: crate::sfpu::norm::Statistic,
+    stat: Statistic,
     gamma: Option<&DramTensor>,
     groups: usize,
     units: usize,
@@ -336,311 +293,65 @@ impl RowSource<'_> {
 pub fn row_statistic_apply_from(
     alloc: &mut DramAlloc,
     source: &RowSource<'_>,
-    stat: crate::sfpu::norm::Statistic,
+    stat: Statistic,
     gamma: Option<&DramTensor>,
     groups: usize,
     units: usize,
     out: Elem,
 ) -> Result<Work> {
     let a = source.tensor();
-    let [a_rows, a_cols] = source.dims();
-    use crate::session::RowStatProbe;
-    use crate::sfpu::kernel::{Formats, Operands};
-    use crate::sfpu::norm::{self, Statistic};
-    use crate::sfpu::ops::{kind_sfpu, Broadcast};
-    use crate::sfpu::reduce;
+    let [rows, cols] = source.dims();
     let probe = crate::session::probing_row_stat();
     let gamma = gamma.filter(|_| probe != RowStatProbe::SkipGamma);
     a.expect("a row statistic's apply", Elem::F32)?;
-    if let RowSource::Blocks { at, width, .. } = source {
-        if at.len() != groups || width % 32 != 0 {
-            return Err(TensorError::Shape(format!(
-                "a row statistic over {} blocks of {width} columns in {groups} groups: one whole \
-                 number of tiles a group",
-                at.len()
-            )));
-        }
-    }
-    if (groups == 1 && !norm::fits(a_cols)) || a_cols < 2 {
-        return Err(TensorError::Shape(format!(
-            "a row statistic applied to rows of {} columns: one job takes 2 to {}",
-            a_cols,
-            32 * norm::MAX_TILES
-        )));
-    }
-    if groups == 0 || a_cols % groups != 0 {
-        return Err(TensorError::Shape(format!(
-            "{} columns in {groups} groups: not a whole number of columns a group",
-            a_cols
-        )));
-    }
-    let width = a_cols / groups;
-    if groups > 1 && (width % 32 != 0 || !norm::fits(width)) {
-        return Err(TensorError::Shape(format!(
-            "groups of {width} columns: a grouped statistic takes whole tiles a group, 32 to {}",
-            32 * norm::MAX_TILES
-        )));
-    }
-    let last = match out {
-        Elem::F32 => Formats::FP32,
-        Elem::BF16 => Formats {
-            input: crate::sfpu::kernel::Input::Fp32,
-            out: bf16_result(),
-        },
-        other => {
-            return Err(TensorError::Elem {
-                op: "a row statistic's apply".into(),
-                got: other,
-                wants: Elem::F32,
-            })
-        }
-    };
-    let apply = Eltwise {
-        kind: match stat {
-            Statistic::Rms { .. } => kind_sfpu::DIV,
-            Statistic::L2Clip { .. } => crate::kind::MUL,
-        },
-        scalar: 0.0,
-        scalar2: 0.0,
-    };
-    // The applied op's formats: the last kernel's without a scale, else FP32.
-    let applied = if gamma.is_some() { Formats::FP32 } else { last };
+    let width = group_width(source, groups)?;
+    let last = f32_result_formats("a row statistic's apply", out)?;
     if let Some(g) = gamma {
-        g.expect("a row statistic's scale", Elem::F32)?;
-        let shared = matches!(source, RowSource::Blocks { width, .. } if g.cols == *width);
-        if g.rows != 1 || (g.cols != a_cols && !shared) {
-            return Err(TensorError::Shape(format!(
-                "a row statistic of [{}, {}] scaled by [{}, {}]",
-                a_rows, a_cols, g.rows, g.cols
-            )));
-        }
+        check_scale(source, g)?;
     }
-    let [rt, per] = [a_rows.div_ceil(32), a_cols.div_ceil(32)];
-    // The tiles of a group: all of them for one group.
-    let tpg = per / groups;
+    let kind = match stat {
+        Statistic::Rms { .. } => kind_sfpu::DIV,
+        Statistic::L2Clip { .. } => crate::kind::MUL,
+    };
     // The programs the separate ops run (`tile_op::eltwise_as`): the column broadcast of the
     // statistic, then `gamma` as `broadcast_of` meets it -- the same shape for one row, a row
     // broadcast for more -- each over the rows `eltwise_rows` gives `a`'s.
-    let applying = RowsOp {
-        kind: apply.kind,
-        scalar: 0.0,
-        bcast: Broadcast::Col,
-        rows: eltwise_rows(apply.kind, a_rows),
-    };
-    let mul = Eltwise {
-        kind: crate::kind::MUL,
-        scalar: 0.0,
-        scalar2: 0.0,
-    };
-    let (scale_bcast, scale_operands) = if a_rows == 1 {
-        (Broadcast::None, Operands::Binary)
+    let scale_bcast = if rows == 1 {
+        Broadcast::None
     } else {
-        (Broadcast::Row, Operands::RowBroadcast)
+        Broadcast::Row
     };
-    let scaling = RowsOp {
-        kind: mul.kind,
-        scalar: 0.0,
-        bcast: scale_bcast,
-        rows: eltwise_rows(mul.kind, a_rows),
-    };
-    // A run's slots beside the tile row's and the statistic's: its results, and with a scale its
-    // tiles of `gamma` and of the product.
-    let per_tile = if gamma.is_some() { 3 } else { 1 };
-    let by_slots =
-        ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(tpg + 1) / per_tile;
-    let mut group = sfpu_group(
-        apply,
-        Broadcast::Col,
-        Operands::ColBroadcast,
-        false,
-        applied,
-    )
-    .min(by_slots);
-    if gamma.is_some() {
-        group = group.min(sfpu_group(mul, scale_bcast, scale_operands, false, last));
-    }
-    if group == 0 {
-        return Err(TensorError::Shape(format!(
-            "a row statistic's group of {tpg} tiles leaves no slots"
-        )));
-    }
-    let runs = runs(tpg, units, group);
+    let applied = Applied::new(kind, rows, gamma.map(|_| scale_bcast), last);
+    let tiles = width.div_ceil(32);
+    let runs = runs(tiles, units, longest_run(&applied, tiles)?);
     let longest = runs.iter().map(|r| r.len()).max().unwrap_or(1);
-    let req = {
-        let mut req = crate::l1::Requirements::new(1);
-        let align = tt_isa::dram::ALIGN;
-        let slots = |n: usize| n as u64 * TILE_SLOT;
-        req.scratch("row tiles", slots(tpg), align, 0..1);
-        req.scratch("row statistic", slots(1), align, 0..1);
-        req.scratch("row applied", slots(longest), align, 0..1);
-        if gamma.is_some() {
-            req.scratch("row scale", slots(longest), align, 0..1);
-            req.scratch("row scaled", slots(longest), align, 0..1);
-        }
-        Arc::new(req)
+    let (tiles_at, at) = plan_slots(tiles, longest, gamma.is_some())?;
+    let result = DramTensor::alloc_elem(alloc, rows, cols, result_elem(kind, last))?;
+    let op = RowsApplied {
+        rows: rows.div_ceil(32),
+        tiles,
+        across: cols.div_ceil(32),
+        read: GroupRefs::of(source)?,
+        // A scale `[1, width]` every group shares: read from its own first tile for each group.
+        scale: gamma.map(|g| match g.cols == cols {
+            true => Scale::Whole(g.tensor_ref()),
+            false => Scale::Shared(g.tensor_ref()),
+        }),
+        statistic: StatisticKernels::new(stat, [rows, width], [tiles_at, at.statistic], probe)?,
+        applied,
+        tiles_at,
+        at,
+        gather: match stat {
+            Statistic::Rms { .. } => "rms apply gather",
+            Statistic::L2Clip { .. } => "l2 clip gather",
+        },
+        first_group_only: probe == RowStatProbe::FirstGroup,
     };
-    let plan = req
-        .plan(crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    let l1 = crate::l1::Placed::new(req, plan, 0);
-    let (tiles_at, stat_at, applied_at) = (
-        l1.addr("row tiles"),
-        l1.addr("row statistic"),
-        l1.addr("row applied"),
-    );
-    let scale_at = gamma.map(|_| (l1.addr("row scale"), l1.addr("row scaled")));
-    // The statistic's kernel reads the tile row where the gather put it, and packs where the
-    // applied kernel reads its column.
-    let stat_layout = reduce::Layout {
-        in_at: tiles_at,
-        out_at: stat_at,
-        ..reduce::plan_layout(1, tpg).map_err(|e| TensorError::Shape(e.to_string()))?
-    };
-    // A group's columns: a whole row's, its last tile ragged, for one group; whole tiles else.
-    let valid = match width % 32 {
-        0 => 32,
-        v => v as u32,
-    };
-    let (whole, last_programs) = match probe {
-        RowStatProbe::FirstRows => {
-            let (_, one_row) = row_programs(1, tpg, valid, stat, &stat_layout);
-            (Some(one_row.clone()), one_row)
-        }
-        _ => row_programs(a_rows, tpg, valid, stat, &stat_layout),
-    };
-    let result = DramTensor::alloc_elem(alloc, a_rows, a_cols, result_elem(apply.kind, last))?;
-    let (ra, ro) = (a.tensor_ref(), result.tensor_ref());
-    // Where group `s` of tile row `k` is read: the tensor's row at the group's columns, or the
-    // group's block at its tile row.
-    let group_refs: Option<Vec<TensorRef>> = match source {
-        RowSource::Whole(_) => None,
-        RowSource::Blocks {
-            tensor,
-            rows,
-            width,
-            at,
-        } => Some(
-            at.iter()
-                .map(|&o| block_ref(tensor, o, [*rows, *width], "a row statistic's group"))
-                .collect::<Result<_>>()?,
-        ),
-    };
-    // A scale `[1, width]` every group shares: read from its own first tile for each group.
-    let gamma_shared = gamma.is_some_and(|g| g.cols != a_cols);
-    let rg = gamma.map(|g| g.tensor_ref());
-    let read = |x: &TensorRef, start: usize, n: usize, at: u64, grid_ct: usize| {
-        [
-            [
-                record::READ_RUN,
-                start as u32,
-                n as u32,
-                at as u32,
-                0,
-                grid_ct as u32,
-                0,
-                0,
-            ],
-            x.encode()[0],
-            x.encode()[1],
-        ]
-    };
-    let gather_what = match stat {
-        Statistic::Rms { .. } => "rms apply gather",
-        Statistic::L2Clip { .. } => "l2 clip gather",
-    };
-    let mut jobs = Vec::new();
-    for (k, s) in (0..rt).flat_map(|k| (0..groups).map(move |s| (k, s))) {
-        let statistic = match &whole {
-            Some(w) if k + 1 < rt => w,
-            _ => &last_programs,
-        };
-        // The group's first tile in the row; the probe reads group 0's tiles for every group.
-        let (first, read_first) = match probe {
-            RowStatProbe::FirstGroup => (s * tpg, 0),
-            _ => (s * tpg, s * tpg),
-        };
+    let to = result.tensor_ref();
+    let mut jobs = Vec::with_capacity(op.rows * groups * runs.len());
+    for (k, group) in (0..op.rows).flat_map(|k| (0..groups).map(move |s| (k, s))) {
         for run in &runs {
-            let len = run.len();
-            let slots = RunSlots {
-                tiles: len,
-                a_at: tiles_at + run.start as u64 * TILE_SLOT,
-                b_at: Some(stat_at),
-                b_once: true,
-                c_at: None,
-                out_at: applied_at,
-            };
-            let (layout, programs) = placed_run(applying, slots, applied)?;
-            let result_at = scale_at.map_or(applied_at, |(_, scaled_at)| scaled_at);
-            let mut gather = match &group_refs {
-                None => read(&ra, k * per + read_first, tpg, tiles_at, per).to_vec(),
-                Some(refs) => read(&refs[read_first / tpg], k * tpg, tpg, tiles_at, tpg).to_vec(),
-            };
-            if let (Some(rg), Some((g_at, _))) = (&rg, scale_at) {
-                let (at, grid) = if gamma_shared {
-                    (run.start, tpg)
-                } else {
-                    (first + run.start, per)
-                };
-                gather.extend(read(rg, at, len, g_at, grid));
-            }
-            let scatter = vec![
-                [
-                    record::WRITE_RUN,
-                    (k * per + first + run.start) as u32,
-                    len as u32,
-                    result_at as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                ro.encode()[0],
-                ro.encode()[1],
-            ];
-            let mut job = vec![
-                Step::List {
-                    what: gather_what,
-                    entries: gather,
-                },
-                Step::kernel(statistic.clone(), stat_layout.init.clone(), None),
-                Step::List {
-                    what: "row statistic",
-                    entries: Vec::new(),
-                },
-                Step::List {
-                    what: "row statistic apply",
-                    entries: Vec::new(),
-                },
-                Step::kernel(programs, layout.init, None),
-            ];
-            if let Some((g_at, scaled_at)) = scale_at {
-                let slots = RunSlots {
-                    tiles: len,
-                    a_at: applied_at,
-                    b_at: Some(g_at),
-                    b_once: false,
-                    c_at: None,
-                    out_at: scaled_at,
-                };
-                let (layout, programs) = placed_run(scaling, slots, last)?;
-                job.extend([
-                    Step::List {
-                        what: "row statistic applied",
-                        entries: Vec::new(),
-                    },
-                    Step::List {
-                        what: "row statistic scale",
-                        entries: Vec::new(),
-                    },
-                    Step::kernel(programs, layout.init, None),
-                ]);
-            }
-            job.push(Step::List {
-                what: "row statistic scatter",
-                entries: scatter,
-            });
-            share_semaphore_init(&mut job);
-            jobs.push(job);
+            jobs.push(op.job(k, group, run.clone(), &to)?);
         }
     }
     let desc = crate::graph::OpDesc::new(
@@ -656,4 +367,249 @@ pub fn row_statistic_apply_from(
         jobs,
         desc,
     })
+}
+
+/// The columns of each of `groups` groups of `source`'s rows, where a statistic of one is one job's.
+fn group_width(source: &RowSource<'_>, groups: usize) -> Result<usize> {
+    let cols = source.dims()[1];
+    if let RowSource::Blocks { at, width, .. } = source {
+        if at.len() != groups || width % 32 != 0 {
+            return Err(TensorError::Shape(format!(
+                "a row statistic over {} blocks of {width} columns in {groups} groups: one whole \
+                 number of tiles a group",
+                at.len()
+            )));
+        }
+    }
+    if (groups == 1 && !norm::fits(cols)) || cols < 2 {
+        return Err(TensorError::Shape(format!(
+            "a row statistic applied to rows of {cols} columns: one job takes 2 to {}",
+            32 * norm::MAX_TILES
+        )));
+    }
+    if groups == 0 || cols % groups != 0 {
+        return Err(TensorError::Shape(format!(
+            "{cols} columns in {groups} groups: not a whole number of columns a group"
+        )));
+    }
+    let width = cols / groups;
+    if groups > 1 && (width % 32 != 0 || !norm::fits(width)) {
+        return Err(TensorError::Shape(format!(
+            "groups of {width} columns: a grouped statistic takes whole tiles a group, 32 to {}",
+            32 * norm::MAX_TILES
+        )));
+    }
+    Ok(width)
+}
+
+/// Refuse a scale that is not a row of `source`'s columns, or of each of its blocks'.
+fn check_scale(source: &RowSource<'_>, g: &DramTensor) -> Result<()> {
+    g.expect("a row statistic's scale", Elem::F32)?;
+    let [rows, cols] = source.dims();
+    let shared = matches!(source, RowSource::Blocks { width, .. } if g.cols == *width);
+    if g.rows != 1 || (g.cols != cols && !shared) {
+        return Err(TensorError::Shape(format!(
+            "a row statistic of [{rows}, {cols}] scaled by [{}, {}]",
+            g.rows, g.cols
+        )));
+    }
+    Ok(())
+}
+
+/// The most of a group's `tiles` tiles one job applies the statistic to.
+fn longest_run(applied: &Applied, tiles: usize) -> Result<usize> {
+    // A run's slots beside the tile row's and the statistic's: its results, and with a scale its
+    // tiles of `gamma` and of the product.
+    let per_tile = if applied.by_scale.is_some() { 3 } else { 1 };
+    let by_slots =
+        ((crate::l1::arena().len() / TILE_SLOT) as usize).saturating_sub(tiles + 1) / per_tile;
+    let mut most = (applied.by_statistic)
+        .most_tiles(Operands::ColBroadcast, applied.formats())
+        .min(by_slots);
+    if let Some(scale) = applied.by_scale {
+        let operands = match scale.bcast {
+            Broadcast::Row => Operands::RowBroadcast,
+            _ => Operands::Binary,
+        };
+        most = most.min(scale.most_tiles(operands, applied.last));
+    }
+    if most == 0 {
+        return Err(TensorError::Shape(format!(
+            "a row statistic's group of {tiles} tiles leaves no slots"
+        )));
+    }
+    Ok(most)
+}
+
+/// Where a job has its group's `tiles` tiles, and those of a run of at most `longest` of them, which
+/// starts at the group's first.
+fn plan_slots(tiles: usize, longest: usize, scaled: bool) -> Result<(u64, AppliedAt)> {
+    let arena = crate::l1::arena();
+    let group = ("row tiles", tiles);
+    let statistic = ("row statistic", 1);
+    let applied = ("row applied", longest);
+    let ([a, statistic, applied], scale) = if scaled {
+        let runs = [
+            group,
+            statistic,
+            applied,
+            ("row scale", longest),
+            ("row scaled", longest),
+        ];
+        let [a, statistic, applied, scale, products] = scratch(arena, runs)?;
+        ([a, statistic, applied], Some([scale, products]))
+    } else {
+        (scratch(arena, [group, statistic, applied])?, None)
+    };
+    let at = AppliedAt {
+        a,
+        statistic,
+        applied,
+        scale,
+    };
+    Ok((a, at))
+}
+
+/// The statistic's kernel for each tile row.
+struct StatisticKernels {
+    /// The tile rows' of 32 rows, where the last is not one of them.
+    whole: Option<Programs>,
+    last: Programs,
+    layout: reduce::Layout,
+}
+
+impl StatisticKernels {
+    /// `stat` of `rows` rows of `width` columns, read where the gather puts them (`from`) and packed
+    /// where the kernel after it reads its column (`to`).
+    fn new(
+        stat: Statistic,
+        [rows, width]: [usize; 2],
+        [from, to]: [u64; 2],
+        probe: RowStatProbe,
+    ) -> Result<Self> {
+        let tiles = width.div_ceil(32);
+        let layout = reduce::Layout {
+            in_at: from,
+            out_at: to,
+            ..reduce::plan_layout(1, tiles).map_err(|e| TensorError::Shape(e.to_string()))?
+        };
+        // A group's columns: a whole row's, its last tile ragged, for one group; whole tiles else.
+        let valid = last_tile(width);
+        let (whole, last) = match probe {
+            RowStatProbe::FirstRows => {
+                let (_, one_row) = row_programs(1, tiles, valid, stat, &layout);
+                (Some(one_row.clone()), one_row)
+            }
+            _ => row_programs(rows, tiles, valid, stat, &layout),
+        };
+        Ok(StatisticKernels {
+            whole,
+            last,
+            layout,
+        })
+    }
+
+    fn of_row(&self, last: bool) -> Step {
+        let programs = match &self.whole {
+            Some(whole) if !last => whole,
+            _ => &self.last,
+        };
+        Step::kernel(programs.clone(), self.layout.init.clone(), None)
+    }
+}
+
+/// Where the groups' tiles are read.
+enum GroupRefs {
+    /// Side by side in one tensor.
+    Whole(TensorRef),
+    /// Each in a block of its own.
+    Blocks(Vec<TensorRef>),
+}
+
+impl GroupRefs {
+    fn of(source: &RowSource<'_>) -> Result<Self> {
+        Ok(match source {
+            RowSource::Whole(t) => GroupRefs::Whole(t.tensor_ref()),
+            RowSource::Blocks {
+                tensor,
+                rows,
+                width,
+                at,
+            } => GroupRefs::Blocks(
+                at.iter()
+                    .map(|&o| block_ref(tensor, o, [*rows, *width], "a row statistic's group"))
+                    .collect::<Result<_>>()?,
+            ),
+        })
+    }
+}
+
+/// The scale each group's columns are multiplied by.
+enum Scale {
+    /// Each group its own columns of it.
+    Whole(TensorRef),
+    /// Every group the same.
+    Shared(TensorRef),
+}
+
+/// One [`row_statistic_apply_from`].
+struct RowsApplied {
+    /// Tile rows.
+    rows: usize,
+    /// Tiles of a group.
+    tiles: usize,
+    /// Tiles of a row.
+    across: usize,
+    read: GroupRefs,
+    scale: Option<Scale>,
+    statistic: StatisticKernels,
+    applied: Applied,
+    /// The group's tiles.
+    tiles_at: u64,
+    /// The first run's.
+    at: AppliedAt,
+    /// What the list that reads them is called.
+    gather: &'static str,
+    /// The negative control: every group reads the first one's tiles.
+    first_group_only: bool,
+}
+
+impl RowsApplied {
+    /// The job of group `group` of tile row `k` that applies the statistic to `run` of its tiles.
+    fn job(&self, k: usize, group: usize, run: Range<usize>, to: &TensorRef) -> Result<Job> {
+        let at = AppliedAt {
+            a: slot(self.tiles_at, run.start),
+            ..self.at
+        };
+        let (applied, scaled) = self.applied.kernels(run.len(), &at)?;
+        // The run in a row of the groups side by side.
+        let of_row = |g: usize| g * self.tiles + run.start..g * self.tiles + run.end;
+        let mut gather = self.read_group(k, if self.first_group_only { 0 } else { group });
+        if let (Some(scale), Some([scale_at, _])) = (&self.scale, at.scale) {
+            gather.extend(match scale {
+                Scale::Whole(g) => read_run(g, of_row(group), self.across, scale_at),
+                Scale::Shared(g) => read_run(g, run.clone(), self.tiles, scale_at),
+            });
+        }
+        let written = of_row(group);
+        let row = k * self.across;
+        let scatter = write_run(at.result(), to, row + written.start..row + written.end);
+        let mut job = Chain::after(self.gather, gather);
+        job.then("row statistic", self.statistic.of_row(k + 1 == self.rows));
+        job.then_between(["row statistic", "row statistic apply"], applied);
+        if let Some(scaled) = scaled {
+            job.then_between(["row statistic applied", "row statistic scale"], scaled);
+        }
+        Ok(job.written_by("row statistic scatter", scatter.to_vec()))
+    }
+
+    /// The tiles of group `group` of tile row `k`.
+    fn read_group(&self, k: usize, group: usize) -> Vec<Entry> {
+        let n = self.tiles;
+        let (from, first, ct) = match &self.read {
+            GroupRefs::Whole(t) => (t, k * self.across + group * n, self.across),
+            GroupRefs::Blocks(blocks) => (&blocks[group], k * n, n),
+        };
+        read_run(from, first..first + n, ct, self.tiles_at).to_vec()
+    }
 }
