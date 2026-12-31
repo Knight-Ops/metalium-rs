@@ -189,6 +189,29 @@ jobs:
       - name: Doc tests
         run: cargo test --doc --workspace
 
+  miri:
+    name: Unsafe code under Miri
+    runs-on: ubuntu-24.04
+    env:
+      # Warnings are the pinned compiler's to give: Miri's is a nightly, with lints of its own.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      # The workspace's builds xtask, and the firmware that `burn-tt` embeds.
+      - name: Install toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Install Miri's toolchain
+        run: >
+          rustup toolchain install "$(cargo xtask miri --print-toolchain)"
+          --profile minimal --component miri,rust-src --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Miri
+        run: cargo xtask miri
+
   simulator-smoke:
     name: Simulator smoke suite
     runs-on: ubuntu-24.04

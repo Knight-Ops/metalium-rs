@@ -109,6 +109,9 @@ pub const BURN_TESTS_TAG: &str = "v0.21.0";
 pub const BURN_TESTS_CONTENT_SHA256: &str =
     "45c5b2f9c8903944bbfe0af1e31ef929377e2ec5e705000204a57acacfff9d16";
 
+/// The nightly toolchain that has the Miri `cargo xtask miri` runs, and is used for nothing else.
+pub const MIRI_TOOLCHAIN: &str = "nightly-2026-12-30";
+
 /// One pretrained-weights file of the model ladder (`PINS.toml`, `[weights]`).
 /// Fetched by `cargo xtask fetch-weights` into `vendor/weights/<model>/<file>`.
 pub struct WeightFile {

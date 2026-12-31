@@ -259,6 +259,16 @@ fn the_card_lock_refuses_what_it_does_not_cover() {
     assert!(lock(Some("all"), Some("tp:0,1"))
         .covers(&[0, 1], true)
         .is_ok());
+    // A split run: under every card's lock alone, and with no topology.
+    assert!(lock(Some("all"), None).covers_split().is_ok());
+    for held in [None, Some("0"), Some("1")] {
+        let e = lock(held, None).covers_split().unwrap_err();
+        assert!(e.contains("tt-lock.sh all"), "{e}");
+    }
+    let e = lock(Some("all"), Some("tp:0,1"))
+        .covers_split()
+        .unwrap_err();
+    assert!(e.contains("TT_TOPOLOGY"), "{e}");
     // Two-card tests under a single-card lock: refused by binary or by name.
     let covers = |held: &str, package: &str, full: &str| {
         let (name, test) = full.split_once("::").unwrap();

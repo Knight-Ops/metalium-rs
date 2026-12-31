@@ -70,6 +70,7 @@ once, makes the code worse. `cargo xtask check-quality` holds what is mechanical
 
 - **Forbid `unsafe` where unneeded.** Place `#![forbid(unsafe_code)]` at crate root for every crate that does not touch FFI, MMIO, DMA, or bare-metal hardware.
 - **Document every proof.** Enforce `unsafe_op_in_unsafe_fn`; every `unsafe` block and `unsafe impl` requires an adjacent `// SAFETY:` comment stating the exact invariant and why it holds.
+- **Prove kept pointers.** New `unsafe` code that keeps a pointer past the expression that made it needs a unit test that `cargo xtask miri` runs (`PROVED` in `xtask/src/miri.rs`).
 - **Sound public APIs.** Never expose a safe function that can trigger UB (e.g., `&mut` from `&self`, aliasing `&'static mut` from `static mut`, safe slice borrows over active DMA buffers). On single-core firmware, wrap globals in `LocalCell<T>` (`UnsafeCell` with `get`/`set`/`with`) instead of `static mut`.
 - **Poisoning discipline.** Do not blindly call `into_inner()` on a poisoned `Mutex` guarding multi-field invariants without validating or resetting state.
 - **Centralized config.** Parse and validate every `TT_*` env var once at startup into a typed `Config` struct per layer. Never re-read `std::env::var` in hot loops. Never pass settings across async or fusion worker threads via `thread_local!`.

@@ -140,6 +140,8 @@ mod worker {
 
     #[test]
     fn the_parts_run_at_once_on_kept_threads() {
+        // Under Miri this checks the borrows a job is sent with, which takes no more.
+        const CALLS: u32 = if cfg!(miri) { 5 } else { 1000 };
         for n in 1..=4 {
             let w = workers(n);
             let mut items = vec![vec![0u32]; n];
@@ -161,7 +163,7 @@ mod worker {
                 assert_eq!(v, &[0, c as u32]);
             }
             // The same threads every call.
-            for _ in 0..1000 {
+            for _ in 0..CALLS {
                 let mut items = vec![0u32; n];
                 let again = fan(&w, &mut items.iter_mut().collect::<Vec<_>>(), &|_, _| {
                     std::thread::current().id()
