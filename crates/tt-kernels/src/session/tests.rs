@@ -101,14 +101,14 @@ fn a_product_is_timed_again_until_its_time_resolves() {
 /// 130 bytes for 130) is not placed.
 #[test]
 fn a_staging_region_is_aligned_or_wraps() {
-    use super::host_dma::{ring_region, HOST_DMA_STAGING as END};
-    assert_eq!(ring_region(0, END), Some(0));
-    assert_eq!(ring_region(1, 64), Some(64));
-    assert_eq!(ring_region(64, 100), Some(64));
-    assert_eq!(ring_region(END - 128, 128), Some(END - 128));
-    assert_eq!(ring_region(END - 130, 130), None);
-    assert_eq!(ring_region(END, 0), Some(END));
-    assert_eq!(ring_region(0, END + 1), None);
+    use super::host_dma::{ring_region_in, HOST_DMA_STAGING as END};
+    assert_eq!(ring_region_in(0, END, END), Some(0));
+    assert_eq!(ring_region_in(1, 64, END), Some(64));
+    assert_eq!(ring_region_in(64, 100, END), Some(64));
+    assert_eq!(ring_region_in(END - 128, 128, END), Some(END - 128));
+    assert_eq!(ring_region_in(END - 130, 130, END), None);
+    assert_eq!(ring_region_in(END, 0, END), Some(END));
+    assert_eq!(ring_region_in(0, END + 1, END), None);
 }
 
 #[test]

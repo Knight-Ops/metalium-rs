@@ -346,6 +346,18 @@ impl Transport for DummyTransport {
         }))
     }
 
+    fn host_memory_read_only(
+        &mut self,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> tt_device::Result<Box<dyn HostMemory>> {
+        let mut host = VecHostMemory {
+            bytes: vec![0; len],
+        };
+        fill(&mut host.bytes);
+        Ok(Box::new(host))
+    }
+
     fn chip(&self) -> ChipId {
         ChipId(self.card.card)
     }

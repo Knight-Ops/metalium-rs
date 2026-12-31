@@ -139,8 +139,9 @@ pub type Result<T> = std::result::Result<T, TransportError>;
 /// Host memory the card reaches by DMA ([`Transport::host_memory`]). The card
 /// moves its bytes whenever what is queued on it gets there, which no borrow of
 /// the host's can see: so the one way to them is `unsafe`, by the range, and
-/// its caller shows that the card is not at them.
-pub trait HostMemory: Send {
+/// its caller shows that the card is not at them. Shared too, so a read-only
+/// segment can be held across the parallel stages that pack or gather it.
+pub trait HostMemory: Send + Sync {
     /// The NoC address of its first byte at the host-connected PCIe tile.
     fn noc_address(&self) -> u64;
     fn len(&self) -> usize;
@@ -222,6 +223,26 @@ pub trait Transport {
         Err(TransportError::Unsupported(
             "this transport has no host memory for the card to reach",
         ))
+    }
+
+    /// `len` bytes of host memory the card only reads, pinned read-only for it
+    /// by the host IOMMU directly (no reserved hugepage, no outbound iATU
+    /// window): the backing for large read-only tables such as expert weights.
+    /// The host fills the bytes through `fill` **before** the driver maps them
+    /// for the card, so the mapping is made after the writes (and the driver
+    /// does whatever cache maintenance the host needs). The card may only
+    /// `HOST_READ` it; a card write faults. A transport that has no such
+    /// distinction can return [`Transport::host_memory`]'s memory.
+    fn host_memory_read_only(
+        &mut self,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<Box<dyn HostMemory>> {
+        let _ = (len, fill);
+        Err(TransportError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this transport has no read-only host memory for the card to reach",
+        )))
     }
 
     /// Does something outside this process hand out TLB windows -- the driver, on silicon -- so that a

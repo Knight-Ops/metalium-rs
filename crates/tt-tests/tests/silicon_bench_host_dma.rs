@@ -153,6 +153,116 @@ fn host_dma_bandwidth() {
     });
 }
 
+/// Sustained card reads of host memory, from ordinary anonymous read-only
+/// memory through the host IOMMU (`Transport::host_memory_read_only`) and
+/// from a reserved hugepage through the outbound iATU (`Transport::host_memory`).
+/// Each tile runs a `LOOP` of 64 repetitions of 32 16 KiB `HOST_READ`s over
+/// its own 512 KiB slice, so one list write is timed against 32 MiB read:
+/// the issue and PCIe path, not the host's list submission.
+#[test]
+#[ignore = "benchmark"]
+fn read_only_host_dma_bandwidth() {
+    on_card(|d| {
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let dram = d.dram_grid(&w).unwrap();
+        let grid = tensix_grid(d);
+        let coords: Vec<_> = grid.tiles::<Noc0>().take(32).collect();
+        let mut movers: Vec<DataMover<Noc0>> = coords
+            .iter()
+            .map(|c| {
+                let t = tile(d, c.x(), c.y());
+                DataMover::start(d, &w, t, &dram, tt_firmware_images::DM_B.1).unwrap()
+            })
+            .collect();
+        let slice = (ENTRY * ENTRIES) as u64;
+        let reps = 64u32;
+        let bytes_per_tile = slice * reps as u64;
+        // Each tile's 512 KiB slice a distinct pattern, for the last
+        // repetition's integrity check.
+        let pattern: Vec<u8> = (0..(slice as usize * movers.len()))
+            .map(|i| (i * 13 + i / 4096) as u8)
+            .collect();
+        let run = |d: &mut tt_tests::harness::Dev<'_>,
+                   movers: &mut [DataMover<Noc0>],
+                   host: &dyn tt_device::HostMemory,
+                   label: &str| {
+            let base = host.noc_address();
+            println!("MEASURE {label}: host memory at NoC address {base:#x}");
+            for n in [1usize, 2, 4, 8, 16, 32] {
+                let lists: Vec<Vec<[u32; 8]>> = (0..n)
+                    .map(|u| {
+                        let body: Vec<[u32; 8]> = (0..ENTRIES)
+                            .map(|e| {
+                                let h = base + u as u64 * slice + e as u64 * ENTRY as u64;
+                                [
+                                    op::HOST_READ,
+                                    h as u32,
+                                    (h >> 32) as u32,
+                                    0,
+                                    L1_AT + e * ENTRY,
+                                    ENTRY,
+                                    0,
+                                    0,
+                                ]
+                            })
+                            .collect();
+                        let mut list = vec![tt_isa::dm::loop_header(reps, ENTRIES, 0, 0)];
+                        list.extend(body);
+                        list
+                    })
+                    .collect();
+                let mut run_once = || {
+                    let t0 = Instant::now();
+                    let mut last = vec![0u32; n];
+                    for ((m, list), at) in movers.iter_mut().zip(&lists).zip(&mut last) {
+                        *at = m.enqueue(d, &w, list).unwrap();
+                    }
+                    for (m, &at) in movers.iter_mut().zip(&last) {
+                        m.wait_for(d, &w, at).unwrap();
+                    }
+                    t0.elapsed().as_secs_f64() * 1e6
+                };
+                run_once();
+                let us = Stats::of((0..REPS).map(|_| run_once()));
+                report_rate(
+                    &format!("{label} {n:>2} tiles"),
+                    "host",
+                    (n as u64 * bytes_per_tile) as f64,
+                    us,
+                    None,
+                );
+                // The last repetition's 512 KiB in tile 0's L1 is tile 0's slice.
+                let mut back = vec![0u8; slice as usize];
+                d.l1_read(&w, movers[0].tile(), L1_AT as u64, &mut back)
+                    .unwrap();
+                assert!(
+                    back == pattern[..slice as usize],
+                    "{label}: {n} tiles: read corrupt"
+                );
+            }
+        };
+        let read_only = d
+            .transport()
+            .host_memory_read_only(512 << 20, &mut |buf| {
+                let n = pattern.len().min(buf.len());
+                buf[..n].copy_from_slice(&pattern[..n]);
+            })
+            .unwrap();
+        run(d, &mut movers, read_only.as_ref(), "read-only host");
+        drop(read_only);
+        let mut hugepage = d.transport().host_memory(512 << 20).unwrap();
+        // SAFETY: the card is idle before the benchmark starts.
+        unsafe {
+            hugepage.with_bytes(0..pattern.len(), &mut |buf| buf.copy_from_slice(&pattern));
+        }
+        run(d, &mut movers, hugepage.as_ref(), "hugepage host");
+        drop(hugepage);
+        for m in movers {
+            m.stop(d, &w).unwrap();
+        }
+    });
+}
+
 /// Where a `Session` upload's and download's time goes, by size, with the
 /// card's DMA (`Session::set_host_dma`) and through the BAR.
 #[test]

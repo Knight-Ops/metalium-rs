@@ -16,9 +16,9 @@ pub(super) const HOST_SLOTS_TRIP: usize = HOST_DMA_STAGING / 4;
 
 /// Where `bytes` of the staging ring go from `at` on, on the 64-byte boundary a card's host move needs
 /// (`tt_isa::dm::op::HOST_READ`: host and L1 congruent mod 64): `None` if they would wrap.
-pub(super) fn ring_region(at: usize, bytes: usize) -> Option<usize> {
+pub(super) fn ring_region_in(at: usize, bytes: usize, capacity: usize) -> Option<usize> {
     let at = at.next_multiple_of(tt_isa::dram::ALIGN as usize);
-    (at + bytes <= HOST_DMA_STAGING).then_some(at)
+    (at + bytes <= capacity).then_some(at)
 }
 
 /// Where the ring stands once each of `pieces`, in order, lies in it from `at` on.
@@ -136,15 +136,24 @@ pub(super) struct Staging {
 }
 
 impl Staging {
+    /// The pinned ring's actual size: the hugepage it landed in (at most
+    /// [`HOST_DMA_STAGING`]), or `HOST_DMA_STAGING` before anything is pinned.
+    pub(super) fn len(&self) -> usize {
+        self.memory
+            .as_ref()
+            .and_then(|s| s.as_ref().ok().map(|b| b.len()))
+            .unwrap_or(HOST_DMA_STAGING)
+    }
+
     /// Whether `bytes` more do not fit before the ring's end: [`Session::staging_region`] then
     /// starts again at its beginning.
     pub(super) fn wraps(&self, bytes: usize) -> bool {
-        ring_region(self.at, bytes).is_none()
+        ring_region_in(self.at, bytes, self.len()).is_none()
     }
 
     /// [`Staging::wraps`] of `pieces` one after another.
     pub(super) fn wraps_among(&self, pieces: impl Iterator<Item = usize>) -> bool {
-        ring_end(self.at, pieces) > HOST_DMA_STAGING
+        ring_end(self.at, pieces) > self.len()
     }
 
     /// Everything queued has run: nothing uses the memory any more.
@@ -164,6 +173,18 @@ impl<T: Transport> Session<T> {
     /// said once.
     pub fn set_host_dma(&mut self, on: bool) {
         self.settings.host_dma = on;
+    }
+
+    /// `len` bytes of host memory the card only reads, filled by `fill` and pinned
+    /// read-only for it through the host IOMMU
+    /// ([`Transport::host_memory_read_only`]): the backing for card-side expert
+    /// weight tables and the like.
+    pub fn host_memory_read_only(
+        &mut self,
+        len: usize,
+        fill: &mut dyn FnMut(&mut [u8]),
+    ) -> std::result::Result<Box<dyn tt_device::HostMemory>, TensorError> {
+        Ok(self.dev.transport().host_memory_read_only(len, fill)?)
     }
 
     /// The pinned staging buffer, pinned on first use; `None` (said once) if
@@ -219,7 +240,7 @@ impl<T: Transport> Session<T> {
             return Ok(None);
         }
         let stride = tensor::row_major_stride(t.cols);
-        if self.settings.tilize == Tilize::Card && t.rows * stride <= HOST_DMA_STAGING {
+        if self.settings.tilize == Tilize::Card && t.rows * stride <= self.staging.len() {
             // Row-major into the pinned memory; the card makes the tiles.
             let base = self.fill_staging(t.rows * stride, &mut |buf| {
                 copy_rows(values.bytes(), t.rows, t.cols * 4, buf, stride);
@@ -234,7 +255,7 @@ impl<T: Transport> Session<T> {
             return Ok(Some(()));
         }
         let slot = tt_isa::dm::TILE_SLOT as usize;
-        let per = HOST_DMA_STAGING / slot;
+        let per = self.staging.len() / slot;
         for first in (0..tiles).step_by(per) {
             let n = (tiles - first).min(per);
             // Tilized straight into the pinned memory the card reads.
@@ -256,14 +277,14 @@ impl<T: Transport> Session<T> {
     /// `bytes` of the staging ring from its next free byte on, syncing first if they would wrap onto
     /// memory a queued transfer may still use: bytes nothing queued names.
     pub(super) fn staging_region(&mut self, bytes: usize) -> Result<usize, TensorError> {
-        let at = match ring_region(self.staging.at, bytes) {
+        let capacity = self.staging.len();
+        let at = match ring_region_in(self.staging.at, bytes, capacity) {
             Some(at) => at,
             None => {
                 self.restart_staging()?;
-                ring_region(0, bytes).ok_or_else(|| {
+                ring_region_in(0, bytes, capacity).ok_or_else(|| {
                     TensorError::Shape(format!(
-                        "{bytes} bytes in one transfer: the host memory for them holds \
-                         {HOST_DMA_STAGING}"
+                        "{bytes} bytes in one transfer: the host memory for them holds {capacity}"
                     ))
                 })?
             }
@@ -356,7 +377,7 @@ impl<T: Transport> Session<T> {
         // 49,152 (0.9 against 0.7) (`silicon_bench_host_dma::wide_downloads`).
         let mostly_padding = 4 * t.rows <= 32 * rt;
         if (self.settings.tilize == Tilize::Card || mostly_padding)
-            && t.rows * stride <= HOST_DMA_STAGING
+            && t.rows * stride <= self.staging.len()
         {
             // The card untilizes; the rows come back as they are. A unit for every 96
             // tiles: each unit is a list and a drain for the host, so past that more of
@@ -382,7 +403,7 @@ impl<T: Transport> Session<T> {
             return Ok(Some(out));
         }
         let slot = tt_isa::dm::TILE_SLOT as usize;
-        let per = HOST_DMA_STAGING / slot;
+        let per = self.staging.len() / slot;
         for first in (0..tiles).step_by(per) {
             let n = (tiles - first).min(per);
             let units = self.spread_for(n);
@@ -411,7 +432,7 @@ impl<T: Transport> Session<T> {
         groups: &[Vec<tensor::Placement>],
     ) -> Result<Vec<Vec<u8>>, TensorError> {
         self.may_move_slots()?;
-        let (trips, sizes) = slot_trips(groups, HOST_SLOTS_TRIP);
+        let (trips, sizes) = slot_trips(groups, self.staging.len() / 4);
         let mut out: Vec<Vec<u8>> = sizes
             .into_iter()
             .map(|n| {
@@ -450,7 +471,7 @@ impl<T: Transport> Session<T> {
         from: &[&[u8]],
     ) -> Result<(), TensorError> {
         self.may_move_slots()?;
-        let (trips, sizes) = slot_trips(groups, HOST_SLOTS_TRIP);
+        let (trips, sizes) = slot_trips(groups, self.staging.len() / 4);
         let given: Vec<usize> = from.iter().map(|b| b.len()).collect();
         if sizes != given {
             return Err(TensorError::Shape(format!(

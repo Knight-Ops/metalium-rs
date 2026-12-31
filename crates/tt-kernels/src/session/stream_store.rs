@@ -6,7 +6,7 @@ use tt_device::Transport;
 use tt_isa::dram::DramRange;
 
 use super::barrier_wait::barrier_entries;
-use super::host_dma::{ring_end, HOST_DMA_STAGING};
+use super::host_dma::ring_end;
 use super::probes::PROBE_FLIP_STAGED;
 use super::{Session, RESET_BUDGET, TRACE_PIECE_BYTES};
 use crate::parallel;
@@ -305,7 +305,8 @@ impl<T: Transport> Session<T> {
     ) -> Result<(), TensorError> {
         let lens = || pieces.iter().map(|p| p.range.len() as usize);
         let host = self.staging().map(|host| host.noc_address());
-        let Some(host) = host.filter(|_| ring_end(0, lens()) <= HOST_DMA_STAGING) else {
+        let capacity = self.staging.len();
+        let Some(host) = host.filter(|_| ring_end(0, lens()) <= capacity) else {
             let written = crate::startup::span(crate::startup::Stage::StreamWrite);
             let mut bytes = vec![0u8; pieces.last().map_or(0, |p| p.holds.end as usize)];
             written.bytes(bytes.len() as u64);
@@ -343,7 +344,7 @@ impl<T: Transport> Session<T> {
         pending: &mut PendingStore,
     ) -> Result<(), TensorError> {
         let len = piece.range.len() as usize;
-        if len <= HOST_DMA_STAGING && self.staging().is_some() {
+        if self.staging().is_some() && len <= self.staging.len() {
             if self.staging.wraps(len) {
                 // What is encoded in the ring goes first.
                 self.flush_trace_writes(pending)?;
