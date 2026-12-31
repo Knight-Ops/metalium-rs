@@ -24,6 +24,7 @@ use burn::tensor::{Bool, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits_of;
 
 /// `n` floats in `[-scale, scale)`, integers if `whole`.
 fn floats(seed: u64, n: usize, scale: f32, whole: bool) -> Vec<f32> {
@@ -47,15 +48,6 @@ fn bools(seed: u64, n: usize) -> Vec<bool> {
     floats(seed, n, 1.0, false)
         .into_iter()
         .map(|x| x > 0.2)
-        .collect()
-}
-
-fn bits<B: burn::tensor::backend::Backend>(t: Tensor<B, 4>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
         .collect()
 }
 
@@ -99,29 +91,29 @@ fn a_grouped_query_mask_is_read_as_a_block_with_the_same_bits() {
                 let fill = -1.0e9;
 
                 let (got, gathered) = expands(|| {
-                    bits(tt(x.clone(), full, &d).mask_fill(tt_mask(m.clone(), block, &d), fill))
+                    bits_of(tt(x.clone(), full, &d).mask_fill(tt_mask(m.clone(), block, &d), fill))
                 });
                 assert!(!gathered, "{what}: mask_fill gathered its mask");
-                let want = bits(
+                let want = bits_of(
                     tt(x.clone(), full, &d)
                         .mask_fill(tt_mask(m.clone(), block, &d).expand(full), fill),
                 );
                 assert_eq!(got, want, "{what}: mask_fill against the expanded mask");
 
                 let (sum, gathered) =
-                    expands(|| bits(tt(x.clone(), full, &d) + tt(y.clone(), block, &d)));
+                    expands(|| bits_of(tt(x.clone(), full, &d) + tt(y.clone(), block, &d)));
                 assert!(!gathered, "{what}: the addition gathered its operand");
                 let expanded =
-                    bits(tt(x.clone(), full, &d) + tt(y.clone(), block, &d).expand(full));
+                    bits_of(tt(x.clone(), full, &d) + tt(y.clone(), block, &d).expand(full));
                 assert_eq!(
                     sum, expanded,
                     "{what}: addition against the expanded operand"
                 );
 
                 if whole {
-                    let host = bits(flex(x.clone(), full).mask_fill(flex_mask(m, block), fill));
+                    let host = bits_of(flex(x.clone(), full).mask_fill(flex_mask(m, block), fill));
                     assert_eq!(got, host, "{what}: mask_fill against burn-flex");
-                    let host = bits(flex(x, full) + flex(y, block));
+                    let host = bits_of(flex(x, full) + flex(y, block));
                     assert_eq!(sum, host, "{what}: addition against burn-flex");
                 }
             }
@@ -139,7 +131,7 @@ fn a_grouped_query_mask_is_read_as_a_block_with_the_same_bits() {
                 is_causal: false,
             };
             let run = |mask: Tensor<TtBackend, 4, Bool>| {
-                bits(attention(
+                bits_of(attention(
                     tt(q.clone(), [1, kv, r, d_head], &d),
                     tt(k.clone(), [1, kv, c, d_head], &d),
                     tt(v.clone(), [1, kv, c, d_head], &d),
@@ -199,10 +191,10 @@ fn operands_that_are_not_blocks_are_still_expanded() {
             let x = x[..full.iter().product::<usize>()].to_vec();
             let m = bools(9, shape.iter().product());
             let (got, gathered) = expands(|| {
-                bits(tt(x.clone(), full, &d).mask_fill(tt_mask(m.clone(), shape, &d), fill))
+                bits_of(tt(x.clone(), full, &d).mask_fill(tt_mask(m.clone(), shape, &d), fill))
             });
             assert!(gathered, "{what}: read without the gather");
-            let host = bits(flex(x, full).mask_fill(flex_mask(m, shape), fill));
+            let host = bits_of(flex(x, full).mask_fill(flex_mask(m, shape), fill));
             assert_eq!(got, host, "{what}: against burn-flex");
         }
     });
@@ -230,15 +222,15 @@ fn a_mask_made_on_the_device_fills_a_view_of_columns() {
                 // Computed, so its rows lie on the device, then seen a column a head.
                 (t + 1.0).permute([0, 3, 1, 2])
             }
-            let filled = bits(
+            let filled = bits_of(
                 view(tt(x.clone(), table, &d))
                     .mask_fill(tt(y.clone(), one, &d).greater_equal_elem(5.0), 0.0),
             );
-            let summed = bits(view(tt(x.clone(), table, &d)) + (tt(y.clone(), one, &d) + 2.0));
+            let summed = bits_of(view(tt(x.clone(), table, &d)) + (tt(y.clone(), one, &d) + 2.0));
             let (hx, hy) = (view(flex(x, table)), flex(y, one));
             assert_eq!(
                 filled,
-                bits(
+                bits_of(
                     hx.clone()
                         .mask_fill(hy.clone().greater_equal_elem(5.0), 0.0)
                 ),
@@ -246,7 +238,7 @@ fn a_mask_made_on_the_device_fills_a_view_of_columns() {
             );
             assert_eq!(
                 summed,
-                bits(hx + (hy + 2.0)),
+                bits_of(hx + (hy + 2.0)),
                 "{what}: addition against burn-flex"
             );
         }

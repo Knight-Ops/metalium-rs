@@ -286,7 +286,7 @@ fn what_a_round_refuses_leaves_no_trace() {
             got
         };
         let all_bits = |g: &[Vec<f32>]| -> Vec<Vec<u32>> {
-            g.iter().map(|v| ladder_support::bits(v)).collect()
+            g.iter().map(|v| tt_tests::compare::bits(v)).collect()
         };
         for rounds in [
             vec![1, 1, 1, 1, 1],

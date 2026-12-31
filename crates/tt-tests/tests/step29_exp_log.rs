@@ -12,6 +12,7 @@ use burn_flex::{Flex, FlexDevice};
 use tt_kernels::sfpu::ops::{kind_sfpu, reference, EXP_BOUND, LOG_BOUND};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::values_of;
 
 fn operands(seed: u64, n: usize) -> Vec<f32> {
     let specials = [
@@ -49,10 +50,6 @@ fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
-fn values(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 /// `got` within `rel` of `want`, relative; a NaN by class; an infinity, a zero
 /// and a flushed denormal exactly.
 fn close(got: f32, want: f32, rel: f64, what: &str) {
@@ -81,8 +78,13 @@ fn exp_and_log_are_the_program_and_within_the_bound_of_flex() {
             let fa = flex(&av, r, c);
             let flex_error = 1.0 / 8_388_608.0;
             let cases = [
-                ("exp", kind_sfpu::EXP, values(fa.clone().exp()), EXP_BOUND),
-                ("log", kind_sfpu::LOG, values(fa.log()), LOG_BOUND),
+                (
+                    "exp",
+                    kind_sfpu::EXP,
+                    values_of(fa.clone().exp()),
+                    EXP_BOUND,
+                ),
+                ("log", kind_sfpu::LOG, values_of(fa.log()), LOG_BOUND),
             ];
             for (name, kind, want, bound) in cases {
                 let out = s

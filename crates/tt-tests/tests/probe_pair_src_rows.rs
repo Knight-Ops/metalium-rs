@@ -26,17 +26,11 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Pad};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::assert_same_bits;
 use tt_tests::harness::BUDGET;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(1, f);
-}
-
-fn same(a: &[f32], b: &[f32], what: &str) {
-    assert_eq!(a.len(), b.len());
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert_eq!(x.to_bits(), y.to_bits(), "{what}: element {i}: {x} vs {y}");
-    }
 }
 
 fn product<T: tt_device::Transport>(
@@ -112,7 +106,7 @@ fn probe<T: tt_device::Transport>(s: &mut Session<T>, order: PairOrder) {
                     set_pair_order(order);
                     let got = product(s, x, xt, y, yt, fidelity);
                     let what = format!("{order:?}, {what}, {mode:?}, {fidelity:?}");
-                    same(&got, &want, &what);
+                    assert_same_bits(&got, &want, &what);
                     if exact && fidelity == Fidelity::HiFi4 && what.contains("A B,") {
                         for i in 0..rows {
                             for j in 0..n {
@@ -230,7 +224,7 @@ fn packed_probe<T: tt_device::Transport>(s: &mut Session<T>, order: PairOrder) {
                         set_pair_order(order);
                         let got = product(s, x, false, y, yt, fidelity);
                         let what = format!("{order:?}, {kind:?}, {what}, {mode:?}, {fidelity:?}");
-                        same(&got, &want, &what);
+                        assert_same_bits(&got, &want, &what);
                         if exact && fidelity == Fidelity::HiFi4 && what.contains("A B,") {
                             for i in 0..rows {
                                 for j in 0..n {
@@ -284,7 +278,7 @@ fn packed_bf16_row_probe<T: tt_device::Transport>(s: &mut Session<T>, order: Pai
                 s.set_packed_thin_a(true);
                 let got = product(s, &a, false, y, false, fidelity);
                 let what = format!("{order:?}, K {k}, {what}, {fidelity:?}");
-                same(&got, &want, &what);
+                assert_same_bits(&got, &want, &what);
                 if fidelity == Fidelity::HiFi4 && what.ends_with("B, HiFi4") {
                     for j in 0..n {
                         let sum: f32 = (0..k).map(|q| av[q] * bv[q * n + j]).sum();

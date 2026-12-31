@@ -36,6 +36,7 @@ use tt_isa::noc::Noc0;
 use tt_kernels::channel::{self, Ring, Slots, Stall};
 use tt_kernels::dm::{DataMover, DmError, L1Writes};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev, ON_SILICON};
 
 const POISON: u8 = 0xA5;
@@ -86,18 +87,6 @@ const _: () = assert!(OUT as u64 + 24 * (20 << 10) <= tt_isa::l1::DATA.end - WIN
 fn page(source: &[u8], k: u32, page_bytes: u32) -> &[u8] {
     let at = ((k % SOURCES) * page_bytes) as usize;
     &source[at..at + page_bytes as usize]
-}
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
 }
 
 fn start(d: &mut Dev<'_>, w: &Window, at: (u8, u8), mover: Mover) -> DataMover<Noc0> {

@@ -29,6 +29,7 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::{with_gate_tile, Sess};
+use tt_tests::compare::values_of;
 
 fn ints(seed: usize, n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i * 7 + seed) % 9) as f32 - 4.0).collect()
@@ -36,10 +37,6 @@ fn ints(seed: usize, n: usize) -> Vec<f32> {
 
 fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-fn values(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
 }
 
 /// NaNs compare by class: the hardware's NaN payload is its own.
@@ -171,7 +168,7 @@ fn dirty_padding_never_reaches_an_accumulation() {
                 let sum = s.sum_rows(t).unwrap();
                 assert_same(
                     &s.download(&sum).unwrap(),
-                    &values(ft.clone().sum_dim(0)),
+                    &values_of(ft.clone().sum_dim(0)),
                     &format!("[{r}, {c}]: ({what}).sum_dim(0)"),
                 );
                 pad_is_honest(s, &sum, "the sum");
@@ -228,7 +225,7 @@ fn dirty_padding_never_reaches_an_accumulation() {
                 let p = mm(s, a, ta, bb, tb);
                 assert_same(
                     &s.download(&p).unwrap(),
-                    &values(want),
+                    &values_of(want),
                     &format!("[{r}, {c}]: {what}"),
                 );
                 assert_eq!(p.pad(), Pad::Zero);
@@ -277,7 +274,11 @@ fn a_view_is_filled_through_a_copy() {
         let fxb = flex(&xv, r, c) + flex(&bv, 1, c);
         let fy = flex(&yv, 18, 24) + flex(&dv, 1, 24);
         let want = fxb.slice([32..50, 0..40]).transpose().matmul(fy);
-        assert_same(&s.download(&p).unwrap(), &values(want), "view^T @ (y + d)");
+        assert_same(
+            &s.download(&p).unwrap(),
+            &values_of(want),
+            "view^T @ (y + d)",
+        );
         assert_eq!(xb.pad(), Pad::Undefined, "the parent's claim is unchanged");
         assert_eq!(padding(s, &xb), before, "and so are its tiles");
         for t in [x, b, y0, d, y, p, xb] {
@@ -344,7 +345,7 @@ fn padding_off_k_is_used_as_it_is() {
         let (clean, alone) = queued(s, &x, false, &w, false);
         assert_same(
             &s.download(&clean).unwrap(),
-            &values(fx.clone().matmul(fw.clone())),
+            &values_of(fx.clone().matmul(fw.clone())),
             "x @ w",
         );
         assert_eq!(clean.pad(), Pad::Zero, "clean operands, clean output");
@@ -369,7 +370,7 @@ fn padding_off_k_is_used_as_it_is() {
         for (a, bb, tb, want, what) in cases {
             let (p, ops) = queued(s, a, false, bb, tb);
             assert_eq!(ops, alone, "{what}: no refill queued");
-            assert_same(&s.download(&p).unwrap(), &values(want.clone()), what);
+            assert_same(&s.download(&p).unwrap(), &values_of(want.clone()), what);
             assert_eq!(
                 p.pad(),
                 Pad::Undefined,
@@ -380,7 +381,7 @@ fn padding_off_k_is_used_as_it_is() {
             let pt = mm(s, &p, true, &y, false);
             assert_same(
                 &s.download(&pt).unwrap(),
-                &values(want.transpose().matmul(fy.clone())),
+                &values_of(want.transpose().matmul(fy.clone())),
                 &format!("({what})^T @ y"),
             );
             pad_is_honest(s, &pt, what);
@@ -449,7 +450,7 @@ fn padding_written_in_place_by_a_replay_reaches_no_product() {
                     }
                 };
                 let of = flex(of, rows, cols);
-                let want = values(of.clone().matmul(of.transpose()));
+                let want = values_of(of.clone().matmul(of.transpose()));
                 assert_same(&got.unwrap(), &want, &what);
                 pad_is_honest(s, &state, &what);
             }

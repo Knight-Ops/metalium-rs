@@ -26,6 +26,7 @@ use tt_kernels::sfpu::ops::{self, kind_sfpu};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, BlockOperand, DramTensor, Elem, Eltwise, Number, TensorError};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
 
 /// More units than a number has tiles, so that some read the same one.
 const UNITS: usize = 10;
@@ -85,10 +86,6 @@ fn kept() -> usize {
     of("SFPU programs")
 }
 
-fn bits_of(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
-}
-
 #[test]
 fn a_number_read_gives_the_bits_and_the_programs_of_one_built_in() {
     with_session(|s| {
@@ -120,9 +117,9 @@ fn a_number_read_gives_the_bits_and_the_programs_of_one_built_in() {
                     let y = s.eltwise(built_in(kind, n), &a, None).unwrap();
                     assert!(*got == s.download_bits(&y).unwrap(), "{what}: built in");
                     let model = ops::reference(kind, n, &x, None, rows, cols);
-                    assert!(*got == bits_of(&model), "{what}: the model");
+                    assert!(*got == bits(&model), "{what}: the model");
                     let next = ops::reference(kind, n.next_up(), &x, None, rows, cols);
-                    told_apart += usize::from(*got != bits_of(&next));
+                    told_apart += usize::from(*got != bits(&next));
                 }
                 assert!(
                     kept() >= programs + NUMBERS.len(),

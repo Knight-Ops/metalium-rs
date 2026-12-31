@@ -29,24 +29,8 @@ use burn::tensor::{module::attention, Bool, DType, IndexingUpdateOp, Int, Tensor
 use burn_tensor::ops::AttentionModuleOptions;
 use burn_tt::{device_time, TileChoice, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-/// Full-mantissa F32 values in about `[-2, 2]`, with signed zeros and a subnormal.
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match i % 97 {
-                5 => -0.0,
-                11 => 0.0,
-                23 => f32::from_bits(0x0000_1234),
-                _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
-            }
-        })
-        .collect()
-}
+use tt_tests::compare::bits_of;
+use tt_tests::data::attention_floats;
 
 /// `x` rounded to BF16 (nearest, ties to even; no NaN among them).
 fn to_bf16(x: f32) -> u16 {
@@ -69,15 +53,6 @@ fn bf16_bits(data: TensorData) -> Vec<u16> {
     let mut data = data;
     data.dtype = DType::U16;
     data.to_vec().unwrap()
-}
-
-fn f32_bits(t: Tensor<TtBackend, 4>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 /// How many times the server ran a kind of op in this process so far.
@@ -119,7 +94,10 @@ fn case(
 ) -> Case {
     let groups = heads / kv;
     let row = Tensor::<TtBackend, 3>::from_data(
-        TensorData::new(values(seed, t * heads * dim), [1, t, heads * dim]),
+        TensorData::new(
+            attention_floats(seed, t * heads * dim, false),
+            [1, t, heads * dim],
+        ),
         d,
     )
     .to_device(d);
@@ -132,7 +110,7 @@ fn case(
     // Position-major caches `[1, len, kv dim]`, each head a column block; past `pos`, NaN,
     // infinities and the largest finite BF16, which only the mask keeps out.
     let cache = |s: u64| {
-        let wide = values(s, len * kv * dim);
+        let wide = attention_floats(s, len * kv * dim, false);
         let bits: Vec<u16> = wide
             .iter()
             .enumerate()
@@ -202,7 +180,7 @@ fn run(c: &Case, which: usize, rows: bool) -> (Vec<u32>, [u64; 3]) {
         )
     };
     // A first call makes the query's view plain, once.
-    let _ = f32_bits(call());
+    let _ = bits_of(call());
     let (out, report) = burn_tt::with_report(call);
     burn_tt::set_attention_rows(true);
     assert_native_model(&report);
@@ -213,7 +191,7 @@ fn run(c: &Case, which: usize, rows: bool) -> (Vec<u32>, [u64; 3]) {
         .map(|p| jobs(p))
         .sum();
     (
-        f32_bits(out),
+        bits_of(out),
         [jobs("attention/rows"), composed, jobs("attention/widen")],
     )
 }
@@ -344,7 +322,10 @@ fn a_view_narrows_in_one_job_and_keeps_its_layout() {
         let (kv, dim) = (4usize, 64usize);
         // A `q|k|v` projection row: `v` its last column block.
         let row = Tensor::<TtBackend, 3>::from_data(
-            TensorData::new(values(41, 3 * kv * dim), [1, 1, 3 * kv * dim]),
+            TensorData::new(
+                attention_floats(41, 3 * kv * dim, false),
+                [1, 1, 3 * kv * dim],
+            ),
             &d,
         )
         .to_device(&d);
@@ -386,7 +367,10 @@ fn rope_rounds_its_own_result_in_one_job() {
         let at = Tensor::<TtBackend, 1, Int>::from_data([37], &d);
         let rope = Rope::<TtBackend>::table(max_len, dim, 10_000.0, DType::F32, &d).at(at);
         let row = Tensor::<TtBackend, 3>::from_data(
-            TensorData::new(values(43, 3 * kv * dim), [1, 1, 3 * kv * dim]),
+            TensorData::new(
+                attention_floats(43, 3 * kv * dim, false),
+                [1, 1, 3 * kv * dim],
+            ),
             &d,
         )
         .to_device(&d);
@@ -394,7 +378,7 @@ fn rope_rounds_its_own_result_in_one_job() {
             .slice([0..1, 0..1, kv * dim..2 * kv * dim])
             .reshape([1, 1, kv, dim])
             .swap_dims(1, 2);
-        let _ = f32_bits(rope.apply(k.clone()));
+        let _ = bits_of(rope.apply(k.clone()));
         let (narrow, report) = burn_tt::with_report(|| rope.apply_as(k.clone(), DType::BF16));
         assert_native_model(&report);
         let queued: u64 = report.0.iter().map(|s| s.jobs).sum();

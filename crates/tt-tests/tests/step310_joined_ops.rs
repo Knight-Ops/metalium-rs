@@ -33,18 +33,8 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_tests::backend::{with_tiles, Sess};
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -62,7 +52,7 @@ fn weight<T: tt_device::Transport>(
     layout: Layout,
 ) -> DramTensor {
     s.set_column_weights(layout == Layout::ByColumn).unwrap();
-    let v = values(seed, rows * cols);
+    let v = unit_floats(seed, rows * cols);
     let w = if format == TileFormat::FP32 {
         s.upload(&v, rows, cols).unwrap()
     } else if format == TileFormat::BF16 {
@@ -78,10 +68,6 @@ fn weight<T: tt_device::Transport>(
     };
     s.set_column_weights(false).unwrap();
     w
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Each row's three chosen experts of eight (rows repeat, share experts, and differ).
@@ -214,7 +200,9 @@ fn a_joined_op_s_parts_are_each_product_alone_bit_for_bit() {
                 for t in [1usize, 5] {
                     let what = format!("{format:?} {mode:?} K {kdim}, {t} rows");
                     let di = s.upload_bits(&ids_rows(2, t), t, 3, Elem::I32).unwrap();
-                    let a = s.upload(&values(40 + t as u64, t * kdim), t, kdim).unwrap();
+                    let a = s
+                        .upload(&unit_floats(40 + t as u64, t * kdim), t, kdim)
+                        .unwrap();
                     let product = |s: &mut Session<_>, b: &DramTensor| {
                         let c = s
                             .matmul_routed(
@@ -368,7 +356,7 @@ fn a_planned_trace_with_a_joined_op_replays_as_the_layer_runs_unjoined() {
         for t in [1usize, 8] {
             let inputs: Vec<(Vec<f32>, Vec<u32>)> = [0usize, 3, 1, 4]
                 .iter()
-                .map(|&r| (values(70 + r as u64, t * hidden), ids_rows(r, t)))
+                .map(|&r| (unit_floats(70 + r as u64, t * hidden), ids_rows(r, t)))
                 .collect();
             let x = s.upload(&inputs[0].0, t, hidden).unwrap();
             let di = s.upload_bits(&inputs[0].1, t, 3, Elem::I32).unwrap();
@@ -455,7 +443,7 @@ fn a_joined_op_whose_parts_depend_is_refused_or_caught() {
             TileFormat::BFP8,
             Layout::ByColumn,
         );
-        let x = s.upload(&values(5, hidden), 1, hidden).unwrap();
+        let x = s.upload(&unit_floats(5, hidden), 1, hidden).unwrap();
         let di = s.upload_bits(&ids_rows(0, 1), 1, 3, Elem::I32).unwrap();
         let joined = |s: &mut Session<_>| {
             s.matmul_routed_many(
@@ -616,8 +604,8 @@ fn moe_visit(
     use tt_models::inkling::{moe_experts, Routing};
     type B = burn_tt::TtBackend;
     tt_models::moe::probe::set_joined(joined);
-    let x_host = tt_tests::tp::fractions(23, t * cfg.hidden);
-    let w_host = tt_tests::tp::fractions(24, t * 2);
+    let x_host = tt_tests::data::unit_floats(23, t * cfg.hidden);
+    let w_host = tt_tests::data::unit_floats(24, t * 2);
     let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
     let float = |x: Tensor<B, 2>| match x.into_primitive() {
         TensorPrimitive::Float(p) => p,
@@ -853,14 +841,17 @@ fn in_the_fusion_stream_the_joined_layer_is_the_unjoined_layer_bit_for_bit() {
     ) -> Vec<u32> {
         tt_models::moe::probe::set_joined(joined);
         let x = Tensor::<B, 2>::from_data(
-            TensorData::new(tt_tests::tp::fractions(23, t * cfg.hidden), [t, cfg.hidden]),
+            TensorData::new(
+                tt_tests::data::unit_floats(23, t * cfg.hidden),
+                [t, cfg.hidden],
+            ),
             d,
         );
         let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
         let routing = Routing {
             ids: Tensor::<B, 2, Int>::from_data(TensorData::new(flat, [t, 2]), d),
             weights: Tensor::<B, 2>::from_data(
-                TensorData::new(tt_tests::tp::fractions(24, t * 2), [t, 2]),
+                TensorData::new(tt_tests::data::unit_floats(24, t * 2), [t, 2]),
                 d,
             ),
             experts: cfg.experts,

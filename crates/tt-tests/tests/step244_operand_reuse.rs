@@ -39,38 +39,9 @@ use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Pad, Reuse};
 use tt_kernels::tile_op::reuse;
 use tt_tests::backend::with_tiles;
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::special_floats;
 use tt_tests::harness::BUDGET;
-
-/// Values whose sums round, so a product's terms and order show in its bits, with the special
-/// values sprinkled in.
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    let mut v: Vec<f32> = (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0 + ((i * 7 + seed) % 5) as f32 * 1e-3)
-        .collect();
-    let special = [
-        0.0,
-        -0.0,
-        f32::from_bits(1),
-        -f32::from_bits(0x007f_ffff),
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        f32::MAX,
-        -f32::MAX,
-        f32::MIN_POSITIVE,
-    ];
-    for (i, s) in special.into_iter().enumerate() {
-        v[(i * 977 + seed * 31) % n] = s;
-    }
-    v
-}
-
-fn same(a: &[f32], b: &[f32], what: &str) {
-    assert_eq!(a.len(), b.len());
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert_eq!(x.to_bits(), y.to_bits(), "{what}: element {i}: {x} vs {y}");
-    }
-}
 
 /// `op(A) @ op(B)` under `reuse`, and how many strips it copied.
 #[allow(clippy::too_many_arguments)]
@@ -134,14 +105,14 @@ fn case(
             let what = format!("[{m},{k}]@[{k},{n}] {block:?} on {units}, holders {holders}, {b_holders:?}, A^T {at}, B^T {bt}, {fidelity:?}");
             let (ar, ac) = if at { (k, m) } else { (m, k) };
             let (br, bc) = if bt { (n, k) } else { (k, n) };
-            let a = s.upload(&values(ar * ac, 1), ar, ac).unwrap();
-            let b = s.upload(&values(br * bc, 2), br, bc).unwrap();
+            let a = s.upload(&special_floats(ar * ac, 1), ar, ac).unwrap();
+            let b = s.upload(&special_floats(br * bc, 2), br, bc).unwrap();
             let (plain, none) = product(s, &a, at, &b, bt, fidelity, Reuse::Off);
             assert_eq!(none, 0, "{what}: unshared copies nothing");
             let reuse_ = Reuse::Pull { holders, b_holders };
             let (shared, copies) = product(s, &a, at, &b, bt, fidelity, reuse_);
             assert!(copies > 0, "{what}: nothing was shared");
-            same(&plain, &shared, &what);
+            assert_same_bits(&plain, &shared, &what);
             assert!(
                 credit_words(s).iter().all(|w| w.iter().all(|&x| x == 0)),
                 "{what}: a credit word left counted"
@@ -192,12 +163,12 @@ fn auto_unmeasured_shares_nothing_and_gives_the_same_bits() {
     with_tiles(8, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 1]));
         let [m, k, n] = [64, 256, 416];
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, 2), k, n).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let (auto, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Auto);
         assert_eq!(copies, 0, "Auto unmeasured pulled");
-        same(&plain, &auto, "Auto");
+        assert_same_bits(&plain, &auto, "Auto");
     });
 }
 
@@ -235,8 +206,8 @@ fn a_planned_capture_shares_and_leaves_the_session_sharing() {
     with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
         let [m, k, n] = [96, 256, 320];
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, 2), k, n).unwrap();
         s.set_operand_reuse(Reuse::Off).unwrap();
         let z = chain(s, &a, &b);
         let plain = s.download(&z).unwrap();
@@ -261,7 +232,7 @@ fn a_planned_capture_shares_and_leaves_the_session_sharing() {
         );
         for i in 0..2 {
             s.replay(id).unwrap();
-            same(
+            assert_same_bits(
                 &plain,
                 &s.download(&z).unwrap(),
                 &format!("planned replay {i}"),
@@ -279,7 +250,7 @@ fn a_planned_capture_shares_and_leaves_the_session_sharing() {
             copies > 0,
             "the product after the planned capture shared nothing"
         );
-        same(&plain, &after, "after the planned capture");
+        assert_same_bits(&plain, &after, "after the planned capture");
     });
 }
 
@@ -293,8 +264,8 @@ fn a_planned_capture_shares_and_leaves_the_session_sharing() {
 fn a_shared_product_refused_on_one_unit_queues_nothing() {
     with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
-        let a = s.upload(&values(96 * 256, 5), 96, 256).unwrap();
-        let b = s.upload(&values(256 * 320, 6), 256, 320).unwrap();
+        let a = s.upload(&special_floats(96 * 256, 5), 96, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 320, 6), 256, 320).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         s.begin_trace().unwrap();
         let kept = s
@@ -337,12 +308,12 @@ fn a_shared_product_refused_on_one_unit_queues_nothing() {
             .unwrap();
         s.set_operand_reuse(Reuse::Off).unwrap();
         s.replay(id).unwrap();
-        same(&plain, &s.download(&kept).unwrap(), "the earlier trace");
+        assert_same_bits(&plain, &s.download(&kept).unwrap(), "the earlier trace");
         s.free(kept).unwrap();
         s.release_trace(id).unwrap();
         let (after, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
         assert!(copies > 0, "the product after the refusal shared nothing");
-        same(&plain, &after, "after the refusal");
+        assert_same_bits(&plain, &after, "after the refusal");
         assert!(
             credit_words(s).iter().all(|w| w.iter().all(|&x| x == 0)),
             "a credit word left counted"
@@ -379,8 +350,8 @@ fn a_product_sharing_both_operands_replays_as_its_eager_product() {
 fn replays(reuse_: Reuse) {
     with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
-        let a = s.upload(&values(96 * 256, 3), 96, 256).unwrap();
-        let b = s.upload(&values(256 * 320, 4), 256, 320).unwrap();
+        let a = s.upload(&special_floats(96 * 256, 3), 96, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 320, 4), 256, 320).unwrap();
         let (eager, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, reuse_);
         assert!(copies > 0);
         s.begin_trace().unwrap();
@@ -396,7 +367,7 @@ fn replays(reuse_: Reuse) {
         for replay in 0..3 {
             s.replay(id).unwrap();
             s.sync().unwrap();
-            same(
+            assert_same_bits(
                 &eager,
                 &s.download(&c).unwrap(),
                 &format!("replay {replay}"),
@@ -426,8 +397,8 @@ fn a_misrouted_copy_of_b_changes_the_product() {
 fn misrouted(b_holders: Option<usize>, operand: reuse::Operand) {
     with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
-        let a = s.upload(&values(96 * 256, 5), 96, 256).unwrap();
-        let b = s.upload(&values(256 * 320, 6), 256, 320).unwrap();
+        let a = s.upload(&special_floats(96 * 256, 5), 96, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 320, 6), 256, 320).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         reuse::probe_misroute(operand, true);
         let (shared, copies) = product(
@@ -463,8 +434,8 @@ fn misrouted(b_holders: Option<usize>, operand: reuse::Operand) {
 fn a_stalled_shared_product_leaves_the_session_usable() {
     with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
-        let a = s.upload(&values(96 * 256, 9), 96, 256).unwrap();
-        let b = s.upload(&values(256 * 320, 10), 256, 320).unwrap();
+        let a = s.upload(&special_floats(96 * 256, 9), 96, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 320, 10), 256, 320).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let both = Reuse::Pull {
             holders: 1,
@@ -484,7 +455,7 @@ fn a_stalled_shared_product_leaves_the_session_usable() {
         assert!(stalled.is_err(), "a reader waiting past its credits stalls");
         let (shared, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
         assert!(copies > 0);
-        same(&plain, &shared, "after a stalled shared product");
+        assert_same_bits(&plain, &shared, "after a stalled shared product");
         assert!(
             credit_words(s).iter().all(|w| w.iter().all(|&x| x == 0)),
             "a credit word left counted after recovery"
@@ -502,8 +473,8 @@ fn a_stalled_shared_product_leaves_the_session_usable() {
 fn a_stalled_shared_product_then_an_upload() {
     with_tiles(4, |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 3]));
-        let a = s.upload(&values(96 * 256, 9), 96, 256).unwrap();
-        let b = s.upload(&values(256 * 320, 10), 256, 320).unwrap();
+        let a = s.upload(&special_floats(96 * 256, 9), 96, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 320, 10), 256, 320).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let both = Reuse::Pull {
             holders: 1,
@@ -522,7 +493,7 @@ fn a_stalled_shared_product_then_an_upload() {
         reuse::probe_overwait(false);
         assert!(stalled.is_err(), "a reader waiting past its credits stalls");
         let t = std::time::Instant::now();
-        let probe = values(64 * 64, 11);
+        let probe = special_floats(64 * 64, 11);
         let round = s.upload(&probe, 64, 64).and_then(|x| s.download(&x));
         // Bit for bit: the probe holds NaN, which `==` never matches (run `1797928907` read a
         // right round trip as wrong data that way).
@@ -539,9 +510,9 @@ fn a_stalled_shared_product_then_an_upload() {
             },
             t.elapsed().as_secs_f64()
         );
-        same(&round.unwrap(), &probe, "the round trip after a stall");
+        assert_same_bits(&round.unwrap(), &probe, "the round trip after a stall");
         let (shared, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
-        same(
+        assert_same_bits(
             &plain,
             &shared,
             "after a stalled shared product and an upload",
@@ -559,8 +530,8 @@ fn every_tile_h1_product_is_the_unshared_one() {
             let d: Vec<usize> = v.split(',').map(|x| x.trim().parse().unwrap()).collect();
             [d[0], d[1], d[2]]
         });
-        let a = s.upload(&values(m * k, 7), m, k).unwrap();
-        let b = s.upload(&values(k * n, 8), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, 7), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, 8), k, n).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let holders = std::env::var("TT_REUSE_HOLDERS").map_or(1, |v| v.parse().unwrap());
         let b_holders = std::env::var("TT_REUSE_B_HOLDERS")
@@ -608,7 +579,7 @@ fn every_tile_h1_product_is_the_unshared_one() {
             }
         }
         let out = out.unwrap();
-        same(&plain, &s.download(&out).unwrap(), "every tile");
+        assert_same_bits(&plain, &s.download(&out).unwrap(), "every tile");
     });
 }
 
@@ -693,9 +664,9 @@ fn thin_case(
             "[{m},{k}]@[{k},{n}] K block {k_block:?} on {units}, {holders} holders, A {a_format:?} \
              B {b_format:?}"
         );
-        let av = values(m * k, 1);
+        let av = special_floats(m * k, 1);
         let a = activation(s, a_format, &av, m, k);
-        let b = weight(s, b_format, &values(k * n, 2), k, n);
+        let b = weight(s, b_format, &special_floats(k * n, 2), k, n);
         let (plain, none) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         assert_eq!(none, 0, "{what}: unshared copies nothing");
         let pull = Reuse::Pull {
@@ -704,7 +675,7 @@ fn thin_case(
         };
         let (shared, copies) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
         assert!(copies > 0, "{what}: nothing was shared");
-        same(&plain, &shared, &what);
+        assert_same_bits(&plain, &shared, &what);
         assert!(
             credit_words(s).iter().all(|w| w.iter().all(|&x| x == 0)),
             "{what}: a credit word left counted"
@@ -712,7 +683,7 @@ fn thin_case(
         for &r in rows {
             let row = activation(s, a_format, &av[r * k..(r + 1) * k], 1, k);
             let (alone, _) = product(s, &row, false, &b, false, Fidelity::HiFi4, pull);
-            same(
+            assert_same_bits(
                 &shared[r * n..(r + 1) * n],
                 &alone,
                 &format!("{what}: row {r} against its one-row product"),
@@ -732,7 +703,7 @@ fn thin_case(
         let id = s.end_trace().unwrap();
         for i in 0..2 {
             s.replay(id).unwrap();
-            same(
+            assert_same_bits(
                 &plain,
                 &s.download(&c).unwrap(),
                 &format!("{what}: replay {i}"),
@@ -820,8 +791,8 @@ fn a_thin_product_with_k_blocked_shares_a_bit_for_bit() {
 fn a_thin_product_s_misrouted_copy_changes_it() {
     with_tiles(8, |s| {
         let [m, k, n] = [32, 512, 1024];
-        let a = activation(s, TileFormat::BF16, &values(m * k, 1), m, k);
-        let b = weight(s, TileFormat::BFP8, &values(k * n, 2), k, n);
+        let a = activation(s, TileFormat::BF16, &special_floats(m * k, 1), m, k);
+        let b = weight(s, TileFormat::BFP8, &special_floats(k * n, 2), k, n);
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let pull = Reuse::Pull {
             holders: 3,
@@ -839,7 +810,7 @@ fn a_thin_product_s_misrouted_copy_changes_it() {
             "a misrouted copy left the product unchanged"
         );
         let (right, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, pull);
-        same(&plain, &right, "after the misroute");
+        assert_same_bits(&plain, &right, "after the misroute");
     });
 }
 
@@ -868,16 +839,16 @@ fn thin_block_case(
             "[{m},{k}]@[{k},{n}] as {block:?} on {units} (today's K block {k_block:?}), \
              A {a_format:?} B {b_format:?}"
         );
-        let av = values(m * k, 3);
+        let av = special_floats(m * k, 3);
         let a = activation(s, a_format, &av, m, k);
-        let b = weight(s, b_format, &values(k * n, 4), k, n);
+        let b = weight(s, b_format, &special_floats(k * n, 4), k, n);
         s.set_block_stream(BlockStream::Off);
         s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
         let (today, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         s.set_matmul_k_block_limit(None);
         s.set_block_stream(BlockStream::Fixed(block));
         let (blocked, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
-        same(&today, &blocked, &what);
+        assert_same_bits(&today, &blocked, &what);
         tt_kernels::tensor::probe_reverse_chunks(true);
         let (reversed, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         tt_kernels::tensor::probe_reverse_chunks(false);
@@ -891,7 +862,7 @@ fn thin_block_case(
         for &r in rows {
             let row = activation(s, a_format, &av[r * k..(r + 1) * k], 1, k);
             let (alone, _) = product(s, &row, false, &b, false, Fidelity::HiFi4, Reuse::Off);
-            same(
+            assert_same_bits(
                 &blocked[r * n..(r + 1) * n],
                 &alone,
                 &format!("{what}: row {r} against its one-row product"),
@@ -910,7 +881,7 @@ fn thin_block_case(
         let id = s.end_trace().unwrap();
         for i in 0..2 {
             s.replay(id).unwrap();
-            same(
+            assert_same_bits(
                 &today,
                 &s.download(&c).unwrap(),
                 &format!("{what}: replay {i}"),

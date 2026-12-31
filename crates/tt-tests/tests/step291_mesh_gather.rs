@@ -31,6 +31,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -79,22 +81,10 @@ fn open_mesh<T: Transport>(transports: impl IntoIterator<Item = T>, tiles: usize
     Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap()
 }
 
-fn fractions(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 /// Integers in -2..=2: every product here (`K` <= 256), and a product of a
 /// product's output (`K` 64, outputs within TF32's 11 bits), is exact.
 fn integers(seed: u64, n: usize) -> Vec<f32> {
-    fractions(seed, n)
+    unit_floats(seed, n)
         .into_iter()
         .map(|v| (v * 2.0).round())
         .collect()
@@ -119,10 +109,6 @@ fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
         }
     }
     c
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn product(s: &mut S<'_>, a: &DramTensor, b: &DramTensor) -> DramTensor {
@@ -187,7 +173,7 @@ fn an_n_split_product_joined_by_an_exchange_is_the_single_card_product() {
     with_mesh(|mesh| {
         let [m, k, n] = [32, 256, 128];
         // Fractions: bit for bit against card 0 computing the whole product.
-        let (a, b) = (fractions(1, m * k), fractions(2, k * n));
+        let (a, b) = (unit_floats(1, m * k), unit_floats(2, k * n));
         let one = {
             let s = mesh.card(0);
             let (ta, tb) = (s.upload(&a, m, k).unwrap(), s.upload(&b, k, n).unwrap());
@@ -346,7 +332,7 @@ fn a_trace_of_chained_exchanges_replays() {
     with_mesh(|mesh| {
         const CHAIN: usize = 6;
         for cols in [512usize, 2048] {
-            let x = [fractions(40, cols), fractions(41, cols)];
+            let x = [unit_floats(40, cols), unit_floats(41, cols)];
             let start: Vec<DramTensor> = (0..2)
                 .map(|c| mesh.card(c).upload(&x[c], 1, cols).unwrap())
                 .collect();
@@ -380,7 +366,7 @@ fn a_traced_chain_into_preallocated_buffers_replays() {
     with_mesh(|mesh| {
         const CHAIN: usize = 6;
         for cols in [32usize, 512] {
-            let x = [fractions(50, cols), fractions(51, cols)];
+            let x = [unit_floats(50, cols), unit_floats(51, cols)];
             let mut bufs = Vec::new();
             for c in 0..2 {
                 let s = mesh.card(c);
@@ -428,7 +414,7 @@ fn exchanges_past_a_links_window_arrive_bit_for_bit() {
     with_mesh(|mesh| {
         // 640 KiB a card: eleven transfers of a 64-KiB slot.
         let (rows, cols) = (160usize, 1024usize);
-        let x = [fractions(60, rows * cols), fractions(61, rows * cols)];
+        let x = [unit_floats(60, rows * cols), unit_floats(61, rows * cols)];
         let mut bufs = Vec::new();
         for (c, x) in x.iter().enumerate() {
             let s = mesh.card(c);
@@ -483,7 +469,7 @@ fn several_tensors_go_in_one_exchange() {
             shapes
                 .iter()
                 .enumerate()
-                .map(|(i, &(r, c))| fractions(seed + i as u64, r * c))
+                .map(|(i, &(r, c))| unit_floats(seed + i as u64, r * c))
                 .collect()
         };
         let mut held: Vec<Vec<DramTensor>> = Vec::new();
@@ -565,7 +551,7 @@ fn the_decomposition_benchs_traces_capture_and_replay() {
         }
         mesh.release(ops).unwrap();
         // The arrival words are back at zero: a real exchange still works.
-        let x = [fractions(70, 32), fractions(71, 32)];
+        let x = [unit_floats(70, 32), unit_floats(71, 32)];
         let t: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 32).unwrap())
             .collect();
@@ -595,8 +581,8 @@ fn a_folded_chain_of_exchanges_keeps_its_order() {
     with_mesh(|mesh| {
         for chain in [6usize, 7] {
             let x = [
-                fractions(80 + chain as u64, 512),
-                fractions(90 + chain as u64, 512),
+                unit_floats(80 + chain as u64, 512),
+                unit_floats(90 + chain as u64, 512),
             ];
             let mut bufs = Vec::new();
             for c in 0..2 {
@@ -649,11 +635,11 @@ fn replays_reuse_each_senders_list_and_reload_only_on_a_change() {
         for c in 0..2 {
             let s = mesh.card(c);
             p.push([
-                s.upload(&fractions(70 + c as u64, 32), 1, 32).unwrap(),
+                s.upload(&unit_floats(70 + c as u64, 32), 1, 32).unwrap(),
                 s.empty(1, 32, Elem::F32).unwrap(),
             ]);
             q.push([
-                s.upload(&fractions(72 + c as u64, 512), 1, 512).unwrap(),
+                s.upload(&unit_floats(72 + c as u64, 512), 1, 512).unwrap(),
                 s.empty(1, 512, Elem::F32).unwrap(),
                 s.empty(1, 512, Elem::F32).unwrap(),
             ]);
@@ -676,8 +662,8 @@ fn replays_reuse_each_senders_list_and_reload_only_on_a_change() {
         for (round, what) in plan.iter().enumerate() {
             let seed = 200 + 10 * round as u64;
             let (small, wide) = (
-                [fractions(seed, 32), fractions(seed + 1, 32)],
-                [fractions(seed + 2, 512), fractions(seed + 3, 512)],
+                [unit_floats(seed, 32), unit_floats(seed + 1, 32)],
+                [unit_floats(seed + 2, 512), unit_floats(seed + 3, 512)],
             );
             for c in 0..2 {
                 mesh.card(c).write(&p[c][0], &small[c]).unwrap();
@@ -731,7 +717,7 @@ fn replays_reuse_each_senders_list_and_reload_only_on_a_change() {
 #[test]
 fn an_exchange_between_unbatched_sessions_issues_both_halves_first() {
     with_mesh(|mesh| {
-        let x = [fractions(90, 512), fractions(91, 512)];
+        let x = [unit_floats(90, 512), unit_floats(91, 512)];
         let sent: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap())
             .collect();
@@ -759,7 +745,7 @@ fn each_card_runs_on_both_cards_in_card_order() {
         assert_eq!(got[0].0, 0);
         assert_eq!(got[1].0, 1);
         assert!(got[0].2 && got[1].2);
-        let x = [fractions(95, 64), fractions(96, 64)];
+        let x = [unit_floats(95, 64), unit_floats(96, 64)];
         let ups = mesh.each_card(|c, s| s.upload(&x[c], 1, 64).unwrap());
         for c in 0..2 {
             let back = mesh.card(c).download(&ups[c]).unwrap();
@@ -887,7 +873,7 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
     const COLS: usize = 2048;
     let run = |delay: u32| {
         with_mesh(|mesh| {
-            let x = [fractions(60, COLS), fractions(61, COLS)];
+            let x = [unit_floats(60, COLS), unit_floats(61, COLS)];
             let start: Vec<DramTensor> = (0..2)
                 .map(|c| mesh.card(c).upload(&x[c], 1, COLS).unwrap())
                 .collect();
@@ -949,7 +935,7 @@ fn a_streamed_trace_replays_and_a_stalled_stream_fails_by_name() {
 fn a_replay_one_card_does_not_issue_releases_the_other() {
     use tt_kernels::mesh::MeshError;
     with_mesh(|mesh| {
-        let x = [fractions(70, 512), fractions(71, 512)];
+        let x = [unit_floats(70, 512), unit_floats(71, 512)];
         let sent: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap())
             .collect();
@@ -1043,7 +1029,7 @@ fn an_exchange_one_card_does_not_issue_releases_the_other() {
             stage: stage.clone(),
         });
         let mut mesh = open_mesh(cards, TILES);
-        let x = [fractions(72, 512), fractions(73, 512)];
+        let x = [unit_floats(72, 512), unit_floats(73, 512)];
         let sent = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());
         let into = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());
         let exchange = |mesh: &mut Mesh<Deafened<'_>>| {

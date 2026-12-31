@@ -20,22 +20,11 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Layout};
 use tt_tests::backend::with_session;
 use tt_tests::bench::{report, Stats};
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const WARMUPS: usize = 2;
 const SAMPLES: usize = 7;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 #[test]
 #[ignore = "benchmark: cargo xtask bench --filter silicon_bench_columns"]
@@ -58,7 +47,7 @@ fn eager_products_over_a_weight_laid_by_column() {
             ("gate|up", 2048, 16384),
             ("down", 8192, 2048),
         ] {
-            let half: Vec<u16> = floats(n as u64, k * n)
+            let half: Vec<u16> = unit_floats(n as u64, k * n)
                 .iter()
                 .map(|x| (x.to_bits() >> 16) as u16)
                 .collect();
@@ -82,7 +71,7 @@ fn eager_products_over_a_weight_laid_by_column() {
             }
             let weights: [&DramTensor; 2] = [&flat, &cols];
             for &m in &rows {
-                let a = s.upload(&floats((m * k) as u64, m * k), m, k).unwrap();
+                let a = s.upload(&unit_floats((m * k) as u64, m * k), m, k).unwrap();
                 let run = |s: &mut Session<tt_kmd::Kmd>, b: &DramTensor| {
                     let start = Instant::now();
                     let c = s

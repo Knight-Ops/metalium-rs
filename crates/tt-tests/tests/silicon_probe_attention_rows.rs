@@ -22,6 +22,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_kernels::trace::TraceId;
 use tt_tests::backend::with_session;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 type Card = Session<tt_kmd::Kmd>;
@@ -30,18 +31,6 @@ const WARMUPS: usize = 2;
 const SAMPLES: usize = 9;
 const REPS: usize = 8;
 const KERNELS: [&str; 7] = ["qk", "scale+mask", "max", "sub_exp", "sum", "div", "pv"];
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn replay_us(s: &mut Card, trace: TraceId) -> f64 {
     let mut v: Vec<f64> = (0..WARMUPS + SAMPLES)
@@ -99,9 +88,13 @@ fn attention_rows_kernel_by_kernel() {
     with_session(TileChoice::All, |s| {
         let (heads, d) = (32usize, 64usize);
         for l in [64usize, 512] {
-            let q = s.upload(&floats(1, heads * d), heads, d).unwrap();
-            let k = s.upload(&floats(2, l * heads * d), l, heads * d).unwrap();
-            let v = s.upload(&floats(3, l * heads * d), l, heads * d).unwrap();
+            let q = s.upload(&unit_floats(1, heads * d), heads, d).unwrap();
+            let k = s
+                .upload(&unit_floats(2, l * heads * d), l, heads * d)
+                .unwrap();
+            let v = s
+                .upload(&unit_floats(3, l * heads * d), l, heads * d)
+                .unwrap();
             let later: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
             let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
             let items: Vec<Item> = (0..heads)
@@ -175,7 +168,7 @@ fn attention_rows_kernel_by_kernel() {
             // The same kinds as ordinary element-wise ops on one unit: `[1, l]` by a `[1, 1]`
             // column, row-limited, as RMSNorm's `DIV` runs.
             s.set_spread(tt_kernels::session::Spread::Fixed(1));
-            let row = s.upload(&floats(4, l), 1, l).unwrap();
+            let row = s.upload(&unit_floats(4, l), 1, l).unwrap();
             let col = s.upload(&[3.0], 1, 1).unwrap();
             for (name, kind) in [
                 ("mul", tt_kernels::kind::MUL),
@@ -242,11 +235,13 @@ impl Batch32 {
         use tt_kernels::tensor::Pad;
         let (batch, heads, d, max_len) = (32usize, 32usize, 64usize, 512usize);
         let width = heads * d;
-        let q = s.upload(&floats(1, batch * width), batch, width).unwrap();
+        let q = s
+            .upload(&unit_floats(1, batch * width), batch, width)
+            .unwrap();
         let bf16 = |s: &mut Card, seed: u64| {
             let wide = s
                 .upload(
-                    &floats(seed, batch * max_len * width),
+                    &unit_floats(seed, batch * max_len * width),
                     batch * max_len,
                     width,
                 )
@@ -574,7 +569,7 @@ fn rms_norm_one_op_against_two() {
     with_session(TileChoice::All, |s| {
         s.set_spread(tt_kernels::session::Spread::Fixed(64));
         let k = 2048;
-        let raw = s.upload(&floats(5, k), 1, k).unwrap();
+        let raw = s.upload(&unit_floats(5, k), 1, k).unwrap();
         let one = tt_kernels::tensor::Eltwise {
             kind: tt_kernels::kind::MUL_SCALAR,
             scalar: 1.0,
@@ -612,9 +607,13 @@ fn attention_rows_split_in_half() {
     with_session(TileChoice::All, |s| {
         let (heads, d) = (32usize, 64usize);
         for l in [128usize, 256, 512, 1024, 2048] {
-            let q = s.upload(&floats(1, heads * d), heads, d).unwrap();
-            let k = s.upload(&floats(2, l * heads * d), l, heads * d).unwrap();
-            let v = s.upload(&floats(3, l * heads * d), l, heads * d).unwrap();
+            let q = s.upload(&unit_floats(1, heads * d), heads, d).unwrap();
+            let k = s
+                .upload(&unit_floats(2, l * heads * d), l, heads * d)
+                .unwrap();
+            let v = s
+                .upload(&unit_floats(3, l * heads * d), l, heads * d)
+                .unwrap();
             let time = |s: &mut Card, items: &[Item], len: usize, units: usize| {
                 let later: Vec<u32> = (0..len).map(|p| u32::from(p + 1 == len)).collect();
                 let mask = s.upload_bits(&later, 1, len, Elem::Bool).unwrap();

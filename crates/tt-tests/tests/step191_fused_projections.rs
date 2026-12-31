@@ -188,8 +188,8 @@ fn a_fused_model_computes_with_the_fused_matrix() {
         );
         let unfused_scaled = scaled(model, "v_proj").generate(&p, STEPS, Precision::F32, &d);
         assert_ne!(
-            ladder_support::bits(&unfused_scaled.logits[0]),
-            ladder_support::bits(&want.logits[0]),
+            tt_tests::compare::bits(&unfused_scaled.logits[0]),
+            tt_tests::compare::bits(&want.logits[0]),
             "control: scaling v_proj changes the unfused model"
         );
         assert_same(

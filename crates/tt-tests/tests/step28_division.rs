@@ -16,6 +16,7 @@ use burn_flex::{Flex, FlexDevice};
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::tensor::Eltwise;
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::values_of;
 
 fn operands(seed: u64, n: usize) -> Vec<f32> {
     let specials = [
@@ -46,10 +47,6 @@ fn operands(seed: u64, n: usize) -> Vec<f32> {
 
 fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-fn values(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
 }
 
 /// `got` within `ulps` of `want` (a zero of either sign for a flushed
@@ -87,21 +84,21 @@ fn reciprocal_and_division_are_the_program_and_within_one_ulp_of_flex() {
                     kind_sfpu::RECIP,
                     0.0,
                     None,
-                    values(fa.clone().recip()),
+                    values_of(fa.clone().recip()),
                 ),
                 (
                     "div",
                     kind_sfpu::DIV,
                     0.0,
                     Some(&b),
-                    values(fa.clone() / fb),
+                    values_of(fa.clone() / fb),
                 ),
                 (
                     "div 3.7",
                     kind_sfpu::DIV_SCALAR,
                     3.7,
                     None,
-                    values(fa / 3.7),
+                    values_of(fa / 3.7),
                 ),
             ];
             for (name, kind, scalar, other, want) in cases {

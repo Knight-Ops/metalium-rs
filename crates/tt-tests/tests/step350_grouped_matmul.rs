@@ -19,19 +19,9 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Grouped, Routed};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::kept::runs_again;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -56,10 +46,6 @@ fn stored<T: tt_device::Transport>(
         .unwrap();
     s.free(f).unwrap();
     w
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Rows `r0..r0 + r`, columns `c0..c0 + c` of the row-major `[_, cols]` `v`.
@@ -128,8 +114,8 @@ fn check_shape(mode: Routed, format: TileFormat, pid: &[u32], [block, k, n]: [us
             Routed::Columns => (k, [k, EXPERTS * block * 32]),
             Routed::Rows => (block * 32, [EXPERTS * block * 32, n]),
         };
-        let a = values(11, pages * 32 * acols);
-        let w = values(23, wr * wc);
+        let a = unit_floats(11, pages * 32 * acols);
+        let w = unit_floats(23, wr * wc);
         let at = s.upload(&a, pages * 32, acols).unwrap();
         let wt = stored(s, &w, [wr, wc], format);
         let ids = s.upload_bits(&pid, pages, 1, Elem::I32).unwrap();

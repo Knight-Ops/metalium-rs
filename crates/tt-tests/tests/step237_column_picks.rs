@@ -31,6 +31,7 @@
 use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{device_time, TtBackend};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::{bits, values_of};
 
 fn floats(seed: u64, n: usize, specials: bool) -> Vec<f32> {
     let mut s = seed | 1;
@@ -68,10 +69,6 @@ fn first_diff(got: &[f32], want: &[f32]) -> Option<(usize, u32, u32)> {
         .map(|i| (i, got[i].to_bits(), want[i].to_bits()))
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 fn ran(kind: &str) -> u64 {
     device_time()
         .iter()
@@ -99,7 +96,7 @@ fn host_scatter_add(x: &[f32], cols: usize, idx: &[i32], sum: &[f32]) -> Vec<f32
 
 /// `x + v` (`v` one a row, broadcast along it) by the device's element-wise `ADD`.
 fn device_sum(x: &[f32], v: &[f32], rows: usize, cols: usize, d: &burn_tt::TtDevice) -> Vec<f32> {
-    data(tensor(x.to_vec(), [rows, cols], d) + tensor(v.to_vec(), [rows, 1], d))
+    values_of(tensor(x.to_vec(), [rows, cols], d) + tensor(v.to_vec(), [rows, 1], d))
 }
 
 fn tensor<const D: usize>(
@@ -118,10 +115,6 @@ fn ints<const D: usize>(
     Tensor::<TtBackend, D, Int>::from_data(TensorData::new(v, shape), d).add_scalar(0)
 }
 
-fn data<const D: usize>(t: Tensor<TtBackend, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 #[test]
 fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
     with_device(Config::default(), |d| {
@@ -131,7 +124,7 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
             let v = floats((rows + cols) as u64, rows, true);
             let idx = picks(rows, cols);
             let (gathers, picks_before) = (ran("gather_indexed"), ran("pick_columns"));
-            let got = data(
+            let got = values_of(
                 tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, 1], &d)),
             );
             assert_eq!(
@@ -141,7 +134,7 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
             );
             assert_eq!(ran("pick_columns"), picks_before + 1, "{what}: one pick");
             assert_eq!(ran("gather_indexed"), gathers, "{what}: no staged gather");
-            let got = data(tensor(x.clone(), [rows, cols], &d).scatter(
+            let got = values_of(tensor(x.clone(), [rows, cols], &d).scatter(
                 1,
                 ints(idx.clone(), [rows, 1], &d),
                 tensor(v.clone(), [rows, 1], &d),
@@ -166,13 +159,13 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
         let v = floats(10, b * t, true);
         let idx = picks(b * t, c);
         let got =
-            data(tensor(x.clone(), [b, t, c], &d).gather(2, ints(idx.clone(), [b, t, 1], &d)));
+            values_of(tensor(x.clone(), [b, t, c], &d).gather(2, ints(idx.clone(), [b, t, 1], &d)));
         assert_eq!(
             bits(&got),
             bits(&host_gather(&x, c, &idx)),
             "rank 3: gather"
         );
-        let got = data(tensor(x.clone(), [b, t, c], &d).scatter(
+        let got = values_of(tensor(x.clone(), [b, t, c], &d).scatter(
             2,
             ints(idx.clone(), [b, t, 1], &d),
             tensor(v.clone(), [b, t, 1], &d),
@@ -233,7 +226,7 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
             let x = floats((rows * 100 + cols + k) as u64, rows * cols, true);
             let idx = picks_k(rows, cols, k);
             let (gathers, picks_before) = (ran("gather_indexed"), ran("pick_columns"));
-            let got = data(
+            let got = values_of(
                 tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)),
             );
             if let Some((i, g, w)) = first_diff(&got, &host_gather_k(&x, cols, &idx, k)) {
@@ -252,7 +245,7 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
         let x = floats(11, b * t * c, true);
         let idx = picks_k(b * t, c, k);
         let got =
-            data(tensor(x.clone(), [b, t, c], &d).gather(2, ints(idx.clone(), [b, t, k], &d)));
+            values_of(tensor(x.clone(), [b, t, c], &d).gather(2, ints(idx.clone(), [b, t, k], &d)));
         assert_eq!(bits(&got), bits(&host_gather_k(&x, c, &idx, k)), "rank 3");
         // A scatter-add of several indices a row is not the one-index path's (Burn's loop over
         // the indices, each added in turn): the host's sums, in index order.
@@ -260,7 +253,7 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
         let x = floats(13, rows * cols, false);
         let v = floats(14, rows * k, false);
         let idx = picks_k(rows, cols, k);
-        let got = data(tensor(x.clone(), [rows, cols], &d).scatter(
+        let got = values_of(tensor(x.clone(), [rows, cols], &d).scatter(
             1,
             ints(idx.clone(), [rows, k], &d),
             tensor(v.clone(), [rows, k], &d),
@@ -278,8 +271,9 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
         let x = floats(12, rows * cols, false);
         let idx = picks_k(rows, cols, k);
         let (gathers, lookups) = (ran("gather_indexed"), ran("select_rows"));
-        let got =
-            data(tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)));
+        let got = values_of(
+            tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, k], &d)),
+        );
         assert_eq!(bits(&got), bits(&host_gather_k(&x, cols, &idx, k)), "wide");
         assert_eq!(ran("gather_indexed"), gathers, "wide: no staged gather");
         assert!(ran("select_rows") > lookups, "wide: row lookups");

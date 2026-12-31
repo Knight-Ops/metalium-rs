@@ -17,6 +17,7 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits_of;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -31,15 +32,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
                 _ => ((s >> 40) as f32 / (1u64 << 24) as f32) * 8.0 - 4.0,
             }
         })
-        .collect()
-}
-
-fn bits<const D: usize, B: burn::tensor::backend::Backend>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|x| x.to_bits())
         .collect()
 }
 
@@ -81,7 +73,7 @@ fn check<const D: usize>(
     }
     let want = g();
     assert_eq!(got.dims(), want.dims(), "{what}: shape");
-    assert!(same(bits(got), bits(want)), "{what}: not Flex's bits");
+    assert!(same(bits_of(got), bits_of(want)), "{what}: not Flex's bits");
 }
 
 #[test]
@@ -105,7 +97,10 @@ fn tensors_of_any_rank_stay_on_the_device() {
         );
         assert_eq!(during.downloads, 0, "an SGD step on a bias: {during:?}");
         assert_eq!(step.dims(), [n]);
-        assert!(same(bits(step), bits(fp.clone() - fg.mul_scalar(0.1))));
+        assert!(same(
+            bits_of(step),
+            bits_of(fp.clone() - fg.mul_scalar(0.1))
+        ));
 
         // Reshapes that keep the stored matrix are views: [1, n] <-> [n].
         let before = tensor_traffic();
@@ -114,7 +109,7 @@ fn tensors_of_any_rank_stay_on_the_device() {
         assert!(computed_on_device(&back), "a row added and reshaped back");
         assert_eq!((tensor_traffic() - before).downloads, 0);
         let fback: Tensor<Flex, 1> = (fp.clone().reshape([1, n]) + fp.reshape([1, n])).reshape([n]);
-        assert!(same(bits(back), bits(fback)));
+        assert!(same(bits_of(back), bits_of(fback)));
 
         // Uploaded at their own shape: a reshape on the way would change the
         // stored matrix, which is the host's job.
@@ -212,12 +207,12 @@ fn a_bias_reshaped_every_pass_is_uploaded_once() {
         let bias = Tensor::<TtBackend, 1>::from_data(TensorData::new(bv.clone(), [c]), &d);
         let fx = Tensor::<Flex, 2>::from_data(TensorData::new(xv, [r, c]), &FlexDevice);
         let fb = Tensor::<Flex, 1>::from_data(TensorData::new(bv, [c]), &FlexDevice);
-        let want = bits(fx + fb.reshape([1, c]));
+        let want = bits_of(fx + fb.reshape([1, c]));
         let before = tensor_traffic();
         for pass in 0..10 {
             let y = x.clone() + bias.clone().reshape([1, c]);
             assert!(computed_on_device(&y), "pass {pass}: on the device");
-            assert!(same(bits(y), want.clone()), "pass {pass}: Flex's bits");
+            assert!(same(bits_of(y), want.clone()), "pass {pass}: Flex's bits");
         }
         let during = tensor_traffic() - before;
         assert_eq!(during.uploads, 1, "the bias, once: {during:?}");
@@ -254,9 +249,12 @@ fn sums_over_leading_dimensions_are_flex_s_bits_on_the_device() {
                 "{shape:?}"
             );
             let f0 = fx.sum_dim(0);
-            assert!(same(bits(s0), bits(f0.clone())), "{shape:?}: over dim 0");
             assert!(
-                same(bits(s01), bits(f0.sum_dim(1))),
+                same(bits_of(s0), bits_of(f0.clone())),
+                "{shape:?}: over dim 0"
+            );
+            assert!(
+                same(bits_of(s01), bits_of(f0.sum_dim(1))),
                 "{shape:?}: over dims 0, 1"
             );
         }

@@ -23,18 +23,7 @@ use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_tests::backend::with_tiles;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::data::unit_floats;
 
 /// `op` run plain and then pipelined: the same bits, and how many runs
 /// overlapped.
@@ -78,11 +67,11 @@ fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
             // Two: 32 x 32, 512 a unit (a fresh op asks 228), two runs or more
             // each.
             let (r, c) = if units == 1 { (512, 512) } else { (1024, 1024) };
-            let a = s.upload(&floats(1, r * c), r, c).unwrap();
-            let b = s.upload(&floats(2, r * c), r, c).unwrap();
+            let a = s.upload(&unit_floats(1, r * c), r, c).unwrap();
+            let b = s.upload(&unit_floats(2, r * c), r, c).unwrap();
             let mask = s
                 .upload_bits(
-                    &floats(3, r * c)
+                    &unit_floats(3, r * c)
                         .iter()
                         .map(|&x| u32::from(x > 0.0))
                         .collect::<Vec<_>>(),
@@ -91,7 +80,7 @@ fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
                     Elem::Bool,
                 )
                 .unwrap();
-            let bias = s.upload(&floats(4, c), 1, c).unwrap();
+            let bias = s.upload(&unit_floats(4, c), 1, c).unwrap();
             let tiles = (r / 32) * (c / 32);
             let mut overlapped = 0;
             overlapped += both(s, &format!("{units} tiles, add"), |s| {
@@ -114,7 +103,7 @@ fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
                 "{units} tiles: {overlapped} runs overlapped over {tiles} tiles x 4 ops"
             );
             // 32 x 32 tiles: on two tiles, 512 a unit.
-            let big = s.upload(&floats(5, 1024 * 1024), 1024, 1024).unwrap();
+            let big = s.upload(&unit_floats(5, 1024 * 1024), 1024, 1024).unwrap();
             let mut reduced = 0;
             for (op, axis) in [
                 (ReduceOp::Sum, Axis::Rows),
@@ -138,7 +127,7 @@ fn pipelined_element_wise_ops_and_reductions_are_the_plain_paths_bits() {
 #[test]
 fn a_short_op_runs_plain() {
     with_tiles(3, |s| {
-        let a = s.upload(&floats(1, 64 * 64), 64, 64).unwrap();
+        let a = s.upload(&unit_floats(1, 64 * 64), 64, 64).unwrap();
         let n = both(s, "add, 4 tiles on 3", |s| {
             s.eltwise(ew(kind::ADD), &a, Some(&a)).unwrap()
         });
@@ -153,8 +142,8 @@ fn a_short_op_runs_plain() {
 #[test]
 fn a_captured_op_overlaps_where_a_fresh_one_does_not() {
     with_tiles(2, |s| {
-        let a = s.upload(&floats(1, 512 * 512), 512, 512).unwrap();
-        let b = s.upload(&floats(2, 512 * 512), 512, 512).unwrap();
+        let a = s.upload(&unit_floats(1, 512 * 512), 512, 512).unwrap();
+        let b = s.upload(&unit_floats(2, 512 * 512), 512, 512).unwrap();
         let add = |s: &mut Session<_>| s.eltwise(ew(kind::ADD), &a, Some(&b)).unwrap();
         s.set_pipeline(false);
         let plain = add(s);

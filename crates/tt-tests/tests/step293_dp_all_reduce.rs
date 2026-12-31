@@ -24,6 +24,7 @@ use burn_tensor::{Tensor, TensorData, TensorMetadata, TensorPrimitive};
 use burn_tt::distributed::{all_reduce, all_reduce_with, HostStaged, ReduceOp, Transport};
 use burn_tt::{TtBackend, TtDevice, TtError, TtTensor};
 use tt_tests::burn_device::{with_devices, Config};
+use tt_tests::compare::bits;
 
 /// `n` ordinary normals, both signs, magnitudes 1e-3 to ~30, from a fixed generator.
 fn normals(n: usize, seed: u64) -> Vec<f32> {
@@ -82,10 +83,6 @@ fn host_fold(parts: &[Vec<f32>], op: ReduceOp) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// `got` equals `want` bit for bit, but any NaN equals any NaN (payloads are not part of the

@@ -25,6 +25,7 @@ use tt_kernels::sfpu::ops::{
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::{assert_same_bits, values_of};
 
 /// Values across the activations' whole ranges, both tails, near zero, and
 /// the specials (NaNs of both signs, both zeros, infinities).
@@ -73,20 +74,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
 
 fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-fn host(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
-fn same(got: &[f32], model: &[f32], what: &str) {
-    for (i, (g, m)) in got.iter().zip(model).enumerate() {
-        assert_eq!(
-            g.to_bits(),
-            m.to_bits(),
-            "{what}: element {i}: device {g:e}, program {m:e}"
-        );
-    }
 }
 
 /// `got` within `rel` (relative) plus `abs` of Flex's `want`, plus Flex's ulp;
@@ -146,23 +133,28 @@ fn the_unary_kinds_are_their_programs_within_their_bounds() {
             let fa = flex(&av, r, c);
             let none = Broadcast::None;
             for (kind, want, rel, what) in [
-                (EXPM1, host(fa.clone().exp() - 1.0), EXPM1_BOUND, "expm1"),
+                (
+                    EXPM1,
+                    values_of(fa.clone().exp() - 1.0),
+                    EXPM1_BOUND,
+                    "expm1",
+                ),
                 (
                     SIGMOID,
-                    host(activation::sigmoid(fa.clone())),
+                    values_of(activation::sigmoid(fa.clone())),
                     SIGMOID_BOUND,
                     "sigmoid",
                 ),
-                (TANH, host(fa.clone().tanh()), TANH_BOUND, "tanh"),
-                (ERF, host(fa.clone().erf()), ERF_BOUND, "erf"),
-                (SINH, host(fa.clone().sinh()), SINH_BOUND, "sinh"),
-                (COSH, host(fa.clone().cosh()), COSH_BOUND, "cosh"),
-                (ASINH, host(fa.clone().asinh()), ASINH_BOUND, "asinh"),
-                (ACOSH, host(fa.clone().acosh()), ACOSH_BOUND, "acosh"),
-                (ATANH, host(fa.clone().atanh()), ATANH_BOUND, "atanh"),
+                (TANH, values_of(fa.clone().tanh()), TANH_BOUND, "tanh"),
+                (ERF, values_of(fa.clone().erf()), ERF_BOUND, "erf"),
+                (SINH, values_of(fa.clone().sinh()), SINH_BOUND, "sinh"),
+                (COSH, values_of(fa.clone().cosh()), COSH_BOUND, "cosh"),
+                (ASINH, values_of(fa.clone().asinh()), ASINH_BOUND, "asinh"),
+                (ACOSH, values_of(fa.clone().acosh()), ACOSH_BOUND, "acosh"),
+                (ATANH, values_of(fa.clone().atanh()), ATANH_BOUND, "atanh"),
                 (
                     LOG_SIGMOID,
-                    host(activation::log_sigmoid(fa)),
+                    values_of(activation::log_sigmoid(fa)),
                     LOG_SIGMOID_BOUND,
                     "log_sigmoid",
                 ),
@@ -171,7 +163,7 @@ fn the_unary_kinds_are_their_programs_within_their_bounds() {
                 let got = s.download(&out).unwrap();
                 s.free(out).unwrap();
                 let model = reference_op(kind, [0.0; 2], none, &[&av], r, c);
-                same(&got, &model, what);
+                assert_same_bits(&got, &model, what);
                 for i in 0..r * c {
                     // Flex's `exp(x) - 1` cancels near zero (the device's does
                     // not): its error there is an ulp of 1.
@@ -213,8 +205,8 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
             let (fx, fg) = (flex(&xv, r, c), flex(&gv, r, c));
             let out = run(s, GELU, &[&x]);
             let got = s.download(&out).unwrap();
-            same(&got, &gelu_reference(&xv, None, r, c), "gelu");
-            let want = host(activation::gelu(fx.clone()));
+            assert_same_bits(&got, &gelu_reference(&xv, None, r, c), "gelu");
+            let want = values_of(activation::gelu(fx.clone()));
             for i in 0..r * c {
                 let abs = f64::from(xv[i]).abs() / 16_777_216.0;
                 close(
@@ -228,8 +220,8 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
             s.free(out).unwrap();
             let out = run(s, GELU_BACKWARD, &[&x, &g]);
             let got = s.download(&out).unwrap();
-            same(&got, &gelu_reference(&xv, Some(&gv), r, c), "gelu_backward");
-            let want = host(Tensor::from_primitive(
+            assert_same_bits(&got, &gelu_reference(&xv, Some(&gv), r, c), "gelu_backward");
+            let want = values_of(Tensor::<Flex, 2>::from_primitive(
                 burn::tensor::TensorPrimitive::Float(<Flex as ActivationOps<Flex>>::gelu_backward(
                     fx.clone().into_primitive().tensor(),
                     fg.clone().into_primitive().tensor(),
@@ -251,7 +243,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
             let out = run(s, LOG_SIGMOID_BACKWARD, &[&x, &g]);
             let got = s.download(&out).unwrap();
             s.free(out).unwrap();
-            same(
+            assert_same_bits(
                 &got,
                 &reference_op(
                     LOG_SIGMOID_BACKWARD,
@@ -263,7 +255,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 ),
                 "log_sigmoid_backward",
             );
-            let want = host(Tensor::from_primitive(
+            let want = values_of(Tensor::<Flex, 2>::from_primitive(
                 burn::tensor::TensorPrimitive::Float(
                     <Flex as ActivationOps<Flex>>::log_sigmoid_backward(
                         fx.clone().into_primitive().tensor(),
@@ -283,11 +275,11 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 );
             }
             // `sigmoid_backward`, exact: Flex's `g * s * (1 - s)`.
-            let sv = host(activation::sigmoid(fx));
+            let sv = values_of(activation::sigmoid(fx));
             let sd = s.upload(&sv, r, c).unwrap();
             let out = run(s, SIGMOID_BACKWARD, &[&sd, &g]);
             let got = s.download(&out).unwrap();
-            same(
+            assert_same_bits(
                 &got,
                 &reference_op(
                     SIGMOID_BACKWARD,
@@ -299,7 +291,7 @@ fn gelu_and_the_backwards_are_their_programs_within_their_bounds() {
                 ),
                 "sigmoid_backward",
             );
-            let want = host(Tensor::from_primitive(
+            let want = values_of(Tensor::<Flex, 2>::from_primitive(
                 burn::tensor::TensorPrimitive::Float(
                     <Flex as ActivationOps<Flex>>::sigmoid_backward(
                         flex(&sv, r, c).into_primitive().tensor(),

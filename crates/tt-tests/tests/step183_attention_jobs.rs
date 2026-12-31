@@ -22,6 +22,7 @@ use burn::tensor::{module::attention, Tensor, TensorData};
 use burn_tensor::ops::AttentionModuleOptions;
 use burn_tt::TtBackend;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::small_integers;
 
 const PARTS: [&str; 7] = [
     "attention/widen",
@@ -33,20 +34,13 @@ const PARTS: [&str; 7] = [
     "attention/narrow",
 ];
 
-/// Small integers, so every product is exact.
-fn ints(seed: u64, n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i as u64 * seed + 3) % 9) as f32 - 4.0)
-        .collect()
-}
-
 fn tensor<const D: usize>(
     d: &burn_tt::TtDevice,
     shape: [usize; D],
     seed: u64,
 ) -> Tensor<TtBackend, D> {
     let x = Tensor::<TtBackend, D>::from_data(
-        TensorData::new(ints(seed, shape.iter().product()), shape),
+        TensorData::new(small_integers(seed, shape.iter().product()), shape),
         d,
     );
     // Resident before the count starts.

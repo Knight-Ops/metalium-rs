@@ -35,34 +35,6 @@
 use tt_kernels::tensor::Elem;
 use tt_tests::backend::{with_gate_tile, with_tiles};
 
-/// `n` datums of raw bits: every fifth one of a pattern a copy must not touch,
-/// the rest anything at all.
-fn raw_bits(seed: u64, n: usize) -> Vec<u32> {
-    const SPECIAL: [u32; 8] = [
-        0x8000_0000, // -0.0
-        0x0000_0001, // the least subnormal
-        0x7fc1_2345, // a quiet NaN with a payload
-        0xff81_0000, // a negative signalling NaN
-        0x7f80_0000, // +inf
-        0xff80_0000, // -inf
-        0x7f7f_ffff, // f32::MAX
-        0x007f_ffff, // the greatest subnormal
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            if i % 5 == 0 {
-                SPECIAL[(i / 5) % SPECIAL.len()]
-            } else {
-                (s >> 32) as u32
-            }
-        })
-        .collect()
-}
-
 /// `n` indices into `rows` rows: the first and last row, a row repeated within
 /// a batch and (past 32) across batches, and a scramble that crosses tile rows.
 fn indices(rows: usize, n: usize) -> Vec<u32> {
@@ -87,24 +59,17 @@ fn expected(table: &[u32], cols: usize, indices: &[u32], values: &[u32]) -> Vec<
     out
 }
 
-fn assert_bits(got: &[u32], want: &[u32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g, w, "{what}: datum {i}: {g:#010x} vs {w:#010x}");
-    }
-}
-
 #[test]
 fn scattered_rows_are_the_host_s_writes_bit_for_bit() {
     with_gate_tile(|s| {
         // (rows, cols): ragged both ways, exact tiles, and 25 tile columns,
         // which a batch's staging (24) splits in two.
         for (rows, cols) in [(100, 70), (64, 64), (33, 32), (40, 800), (97, 33)] {
-            let bits = raw_bits(rows as u64 * 1000 + cols as u64, rows * cols);
+            let bits = raw_words(rows as u64 * 1000 + cols as u64, rows * cols);
             let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
             for n in [1usize, 16, 17, 31, 32, 33, 70] {
                 let idx = indices(rows, n);
-                let values = raw_bits(n as u64 * 7 + 3, n * cols);
+                let values = raw_words(n as u64 * 7 + 3, n * cols);
                 let dv = s.upload_bits(&values, n, cols, Elem::F32).unwrap();
                 let want = expected(&bits, cols, &idx, &values);
                 for column in [false, true] {
@@ -112,7 +77,7 @@ fn scattered_rows_are_the_host_s_writes_bit_for_bit() {
                     let di = s.upload_bits(&idx, shape.0, shape.1, Elem::I32).unwrap();
                     let out = s.scatter_rows(&table, &di, &dv, column).unwrap();
                     assert_eq!([out.rows, out.cols], [rows, cols]);
-                    assert_bits(
+                    assert_same_words(
                         &s.download_bits(&out).unwrap(),
                         &want,
                         &format!("{n} rows into [{rows}, {cols}], column {column}"),
@@ -123,7 +88,7 @@ fn scattered_rows_are_the_host_s_writes_bit_for_bit() {
                 s.free(dv).unwrap();
             }
             // The table is unchanged: the scatter wrote a copy.
-            assert_bits(&s.download_bits(&table).unwrap(), &bits, "the table");
+            assert_same_words(&s.download_bits(&table).unwrap(), &bits, "the table");
             s.free(table).unwrap();
         }
     });
@@ -150,7 +115,7 @@ fn integer_and_bool_tables_scatter_as_raw_words() {
             let di = s.upload_bits(&idx, 45, 1, Elem::I32).unwrap();
             let out = s.scatter_rows(&table, &di, &dv, true).unwrap();
             assert_eq!(out.elem, elem);
-            assert_bits(
+            assert_same_words(
                 &s.download_bits(&out).unwrap(),
                 &expected(bits, 9, &idx, &values),
                 &format!("{elem:?}"),
@@ -166,10 +131,10 @@ fn integer_and_bool_tables_scatter_as_raw_words() {
 fn scattering_in_place_writes_only_the_named_rows() {
     with_gate_tile(|s| {
         let (rows, cols) = (96, 64);
-        let bits = raw_bits(9, rows * cols);
+        let bits = raw_words(9, rows * cols);
         let t = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
         let (a, b) = (vec![5u32, 40, 95], vec![40u32, 0]);
-        let (va, vb) = (raw_bits(1, 3 * cols), raw_bits(2, 2 * cols));
+        let (va, vb) = (raw_words(1, 3 * cols), raw_words(2, 2 * cols));
         let da = s.upload_bits(&a, 3, 1, Elem::I32).unwrap();
         let db = s.upload_bits(&b, 2, 1, Elem::I32).unwrap();
         let dva = s.upload_bits(&va, 3, cols, Elem::F32).unwrap();
@@ -177,7 +142,7 @@ fn scattering_in_place_writes_only_the_named_rows() {
         s.scatter_rows_into(&t, &da, &dva, true).unwrap();
         s.scatter_rows_into(&t, &db, &dvb, true).unwrap();
         let want = expected(&expected(&bits, cols, &a, &va), cols, &b, &vb);
-        assert_bits(
+        assert_same_words(
             &s.download_bits(&t).unwrap(),
             &want,
             "two scatters in place",
@@ -197,7 +162,7 @@ fn one_batch_split_between_units_writes_each_row_once_from_its_last_index() {
     with_tiles(16, |s| {
         for cols in [64usize, 96] {
             let rows = 32 * 40;
-            let bits = raw_bits(cols as u64, rows * cols);
+            let bits = raw_words(cols as u64, rows * cols);
             let t = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
             let mut want = bits.clone();
             let mut idx32: Vec<u32> = (0..32).map(|h| h * 40 + 7).collect();
@@ -213,7 +178,7 @@ fn one_batch_split_between_units_writes_each_row_once_from_its_last_index() {
             ];
             for (k, (what, idx)) in cases.into_iter().enumerate() {
                 let n = idx.len();
-                let values = raw_bits(100 + k as u64, n * cols);
+                let values = raw_words(100 + k as u64, n * cols);
                 let column = k % 2 == 0;
                 let di = if column {
                     s.upload_bits(&idx, n, 1, Elem::I32).unwrap()
@@ -223,7 +188,7 @@ fn one_batch_split_between_units_writes_each_row_once_from_its_last_index() {
                 let dv = s.upload_bits(&values, n, cols, Elem::F32).unwrap();
                 s.scatter_rows_into(&t, &di, &dv, column).unwrap();
                 want = expected(&want, cols, &idx, &values);
-                assert_bits(
+                assert_same_words(
                     &s.download_bits(&t).unwrap(),
                     &want,
                     &format!("{what}, {cols} columns"),
@@ -245,11 +210,11 @@ fn batches_one_after_another_leave_the_last_row() {
     with_tiles(8, |s| {
         for (cols, n) in [(64usize, 128usize), (32, 256), (40, 33), (64, 100)] {
             let rows = 32 * 40;
-            let bits = raw_bits(cols as u64 + 9, rows * cols);
+            let bits = raw_words(cols as u64 + 9, rows * cols);
             let t = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
             let mut idx: Vec<u32> = (0..n as u32).map(|i| (i * 37 + 11) % 1280).collect();
             idx[n - 1] = idx[2];
-            let values = raw_bits(n as u64, n * cols);
+            let values = raw_words(n as u64, n * cols);
             let di = s.upload_bits(&idx, n, 1, Elem::I32).unwrap();
             let dv = s.upload_bits(&values, n, cols, Elem::F32).unwrap();
             let want = expected(&bits, cols, &idx, &values);
@@ -263,7 +228,7 @@ fn batches_one_after_another_leave_the_last_row() {
             let before = s.lists_per_tile();
             s.scatter_rows_into(&t, &di, &dv, true).unwrap();
             let what = format!("{n} rows of {cols} columns");
-            assert_bits(&s.download_bits(&t).unwrap(), &want, &what);
+            assert_same_words(&s.download_bits(&t).unwrap(), &want, &what);
             let after = s.lists_per_tile();
             let ran = after.iter().zip(&before).filter(|(a, b)| a > b).count();
             assert!(ran > cols.div_ceil(32), "{what}: on {ran} units");
@@ -280,13 +245,13 @@ fn batches_one_after_another_leave_the_last_row() {
 fn an_index_outside_the_table_is_domain() {
     for invalid in [100u32, u32::MAX, 0x8000_0000] {
         with_gate_tile(|s| {
-            let bits = raw_bits(5, 100 * 40);
+            let bits = raw_words(5, 100 * 40);
             let table = s.upload_bits(&bits, 100, 40, Elem::F32).unwrap();
-            let values = raw_bits(6, 3 * 40);
+            let values = raw_words(6, 3 * 40);
             let dv = s.upload_bits(&values, 3, 40, Elem::F32).unwrap();
             let valid = s.upload_bits(&[0, 17, 99], 3, 1, Elem::I32).unwrap();
             let out = s.scatter_rows(&table, &valid, &dv, true).unwrap();
-            assert_bits(
+            assert_same_words(
                 &s.download_bits(&out).unwrap(),
                 &expected(&bits, 40, &[0, 17, 99], &values),
                 "the valid indices",
@@ -306,14 +271,18 @@ fn an_index_outside_the_table_is_domain() {
 fn shapes_the_scatter_does_not_take_are_refused_by_name() {
     with_gate_tile(|s| {
         let table = s
-            .upload_bits(&raw_bits(1, 64 * 8), 64, 8, Elem::F32)
+            .upload_bits(&raw_words(1, 64 * 8), 64, 8, Elem::F32)
             .unwrap();
-        let values = s.upload_bits(&raw_bits(2, 3 * 8), 3, 8, Elem::F32).unwrap();
+        let values = s
+            .upload_bits(&raw_words(2, 3 * 8), 3, 8, Elem::F32)
+            .unwrap();
         let idx = s.upload_bits(&[1, 2, 3], 3, 1, Elem::I32).unwrap();
         // A column of indices read as a row: three of them, not one.
         assert!(s.scatter_rows(&table, &idx, &values, false).is_err());
         // Values of another width.
-        let narrow = s.upload_bits(&raw_bits(3, 3 * 7), 3, 7, Elem::F32).unwrap();
+        let narrow = s
+            .upload_bits(&raw_words(3, 3 * 7), 3, 7, Elem::F32)
+            .unwrap();
         assert!(s.scatter_rows(&table, &idx, &narrow, true).is_err());
         // Float indices.
         let float = s.upload_bits(&[1, 2, 3], 3, 1, Elem::F32).unwrap();
@@ -331,6 +300,8 @@ fn shapes_the_scatter_does_not_take_are_refused_by_name() {
 use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{device_time, tensor_traffic, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::{assert_same_words, bits_of};
+use tt_tests::data::raw_words;
 
 /// How many times the server ran a kind of op in this process so far
 /// (`burn_tt::device_time`): each gate's fork is its own process.
@@ -343,15 +314,6 @@ fn ran(kind: &str) -> u64 {
 
 fn floats_of(bits: &[u32]) -> Vec<f32> {
     bits.iter().copied().map(f32::from_bits).collect()
-}
-
-fn bits_of<const D: usize>(t: Tensor<TtBackend, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 /// `scatter_nd(.., Assign)` with one coordinate is the row scatter, once, and
@@ -369,7 +331,7 @@ fn scatter_nd_assign_is_one_row_scatter_and_the_host_s_writes() {
             },
             |d| {
                 for (rows, cols, n) in [(100usize, 70usize, 33usize), (40, 800, 70), (7, 3, 5)] {
-                    let bits = raw_bits(rows as u64 * 31 + n as u64, rows * cols);
+                    let bits = raw_words(rows as u64 * 31 + n as u64, rows * cols);
                     let data = Tensor::<TtBackend, 2>::from_data(
                         TensorData::new(floats_of(&bits), [rows, cols]),
                         &d,
@@ -381,7 +343,7 @@ fn scatter_nd_assign_is_one_row_scatter_and_the_host_s_writes() {
                         &d,
                     )
                     .add_scalar(0);
-                    let values = raw_bits(n as u64, n * cols);
+                    let values = raw_words(n as u64, n * cols);
                     let v = Tensor::<TtBackend, 2>::from_data(
                         TensorData::new(floats_of(&values), [n, cols]),
                         &d,
@@ -406,12 +368,12 @@ fn scatter_nd_assign_is_one_row_scatter_and_the_host_s_writes() {
                         unreachable!()
                     };
                     assert!(p.computed_on_device());
-                    assert_bits(
+                    assert_same_words(
                         &bits_of(out),
                         &expected(&bits, cols, &idx, &values),
                         &format!("{n} rows into [{rows}, {cols}] on {tiles} tiles"),
                     );
-                    assert_bits(&bits_of(data), &bits, "the data");
+                    assert_same_words(&bits_of(data), &bits, "the data");
                 }
             },
         );
@@ -425,13 +387,13 @@ fn scatter_nd_assign_is_one_row_scatter_and_the_host_s_writes() {
 fn a_cache_write_lands_on_each_head_s_row() {
     with_device(Config::default(), |d| {
         let (heads, len, dim, position) = (5usize, 64usize, 48usize, 37usize);
-        let bits = raw_bits(11, heads * len * dim);
+        let bits = raw_words(11, heads * len * dim);
         let cache = Tensor::<TtBackend, 4>::from_data(
             TensorData::new(floats_of(&bits), [1, heads, len, dim]),
             &d,
         )
         .to_device(&d);
-        let new_bits = raw_bits(12, heads * dim);
+        let new_bits = raw_words(12, heads * dim);
         let new = Tensor::<TtBackend, 4>::from_data(
             TensorData::new(floats_of(&new_bits), [1, heads, 1, dim]),
             &d,
@@ -453,7 +415,7 @@ fn a_cache_write_lands_on_each_head_s_row() {
             .reshape([1, heads, len, dim]);
         let idx: Vec<u32> = (0..heads).map(|h| (h * len + position) as u32).collect();
         let want = expected(&bits, dim, &idx, &new_bits);
-        assert_bits(&bits_of(written), &want, "the cache write");
+        assert_same_words(&bits_of(written), &want, "the cache write");
         // As `[heads, len]` coordinates: the same rows.
         let coords = Tensor::cat(
             vec![
@@ -467,7 +429,7 @@ fn a_cache_write_lands_on_each_head_s_row() {
             new.reshape([heads, dim]),
             IndexingUpdateOp::Assign,
         );
-        assert_bits(&bits_of(by_coords), &want, "the cache write by coordinates");
+        assert_same_words(&bits_of(by_coords), &want, "the cache write by coordinates");
     });
 }
 
@@ -552,7 +514,7 @@ fn a_chunk_s_rows_land_whole_at_any_start_a_replay_finds() {
                 // Values whose BF16 rounding is exact (low halves zero), so both kinds compare
                 // as F32 bits after the widening the trace's output takes.
                 let exact = |seed: u64, len: usize| -> Vec<f32> {
-                    raw_bits(seed, len)
+                    raw_words(seed, len)
                         .into_iter()
                         .map(|b| f32::from_bits(if half { b & 0xffff_0000 } else { b }))
                         .collect()
@@ -618,7 +580,7 @@ fn a_chunk_s_rows_land_whole_at_any_start_a_replay_finds() {
                         .into_iter()
                         .map(f32::to_bits)
                         .collect();
-                    assert_bits(
+                    assert_same_words(
                         &got,
                         &want,
                         &format!("{n} rows from {} ({dtype:?}, {tiles} tiles)", k * step),

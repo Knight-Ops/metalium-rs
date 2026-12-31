@@ -25,6 +25,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::{Begin, Mesh, MeshTrace, Move, RingTopology};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -56,22 +58,6 @@ fn with_ring(tiles: usize, f: impl FnOnce(M<'_, '_>)) {
     }
 }
 
-fn fractions(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 const ADD: Eltwise = Eltwise {
     kind: tt_kernels::kind::ADD,
     scalar: 0.0,
@@ -98,7 +84,7 @@ fn a_gather_brings_every_part_to_every_card_bit_for_bit() {
         let shape = |c: usize, i: usize| [(32 * (c + 1), 40), (1, 64)][i];
         let data: Vec<Vec<Vec<f32>>> = (0..N)
             .map(|c| {
-                let of = |i| fractions((10 * c + i) as u64 + 5, shape(c, i).0 * shape(c, i).1);
+                let of = |i| unit_floats((10 * c + i) as u64 + 5, shape(c, i).0 * shape(c, i).1);
                 (0..2).map(of).collect()
             })
             .collect();
@@ -153,7 +139,7 @@ fn a_gather_brings_every_part_to_every_card_bit_for_bit() {
 fn a_sent_tensor_dropped_at_once_is_held_until_it_is_across() {
     with_ring(2, |mesh| {
         let (rows, cols) = (256, 256);
-        let values = fractions(3, rows * cols);
+        let values = unit_floats(3, rows * cols);
         let free = |mesh: M<'_, '_>| {
             [0, 1].map(|c| {
                 mesh.card(c).sync().unwrap();
@@ -235,7 +221,7 @@ fn traced_steps(mesh: M<'_, '_>, behind: Option<usize>) {
         kind: tt_kernels::kind::MUL,
         ..ADD
     };
-    let weights: Vec<Vec<f32>> = (0..N).map(|c| fractions(90 + c as u64, len)).collect();
+    let weights: Vec<Vec<f32>> = (0..N).map(|c| unit_floats(90 + c as u64, len)).collect();
     let up = |mesh: M<'_, '_>, c: usize, v: &[f32]| mesh.card(c).upload(v, rows, cols).unwrap();
     let x: Vec<_> = (0..N).map(|c| up(mesh, c, &vec![0.0; len])).collect();
     let w: Vec<_> = (0..N).map(|c| up(mesh, c, &weights[c])).collect();
@@ -244,8 +230,8 @@ fn traced_steps(mesh: M<'_, '_>, behind: Option<usize>) {
     let ws: Vec<_> = (0..N).map(|c| up(mesh, 0, &weights[c])).collect();
     let long = behind.map(|c| {
         let s = mesh.card(c);
-        let a = s.upload(&fractions(7, 64 * 1024), 64, 1024).unwrap();
-        let b = s.upload(&fractions(8, 1024 * 256), 1024, 256).unwrap();
+        let a = s.upload(&unit_floats(7, 64 * 1024), 64, 1024).unwrap();
+        let b = s.upload(&unit_floats(8, 1024 * 256), 1024, 256).unwrap();
         (a, b)
     });
     let run_long = |mesh: M<'_, '_>| {
@@ -297,7 +283,7 @@ fn traced_steps(mesh: M<'_, '_>, behind: Option<usize>) {
     mesh.sync().unwrap();
     for round in 0..3u64 {
         let input: Vec<Vec<f32>> = (0..N)
-            .map(|c| fractions(200 + 10 * round + c as u64, len))
+            .map(|c| unit_floats(200 + 10 * round + c as u64, len))
             .collect();
         for c in 0..N {
             mesh.card(c).write(&x[c], &input[c]).unwrap();
@@ -352,7 +338,7 @@ fn pair_steps(
     };
     let up = |mesh: M<'_, '_>, c: usize, v: &[f32]| mesh.card(c).upload(v, 64, 96).unwrap();
     let x = cards.map(|c| up(mesh, c, &[0.0; 64 * 96]));
-    let w = cards.map(|c| up(mesh, c, &fractions(90 + c as u64, 64 * 96)));
+    let w = cards.map(|c| up(mesh, c, &unit_floats(90 + c as u64, 64 * 96)));
     mesh.sync().unwrap();
     assert!(mesh.begin_trace_as(&cards, Begin::Plain).unwrap());
     let (mut cur, mut sums) = (x.clone(), x.clone());
@@ -390,8 +376,8 @@ fn traces_of_two_cards_each_replay_at_once_and_apart() {
         assert_eq!(made[0].0.on(2), None);
         let long = [0, 1, 2, 3].map(|c| {
             let s = mesh.card(c);
-            let a = s.upload(&fractions(7, 64 * 1024), 64, 1024).unwrap();
-            let b = s.upload(&fractions(8, 1024 * 256), 1024, 256).unwrap();
+            let a = s.upload(&unit_floats(7, 64 * 1024), 64, 1024).unwrap();
+            let b = s.upload(&unit_floats(8, 1024 * 256), 1024, 256).unwrap();
             (a, b)
         });
         let rounds: [(&[usize], Option<usize>); 9] = [
@@ -410,13 +396,13 @@ fn traces_of_two_cards_each_replay_at_once_and_apart() {
         for (round, (which, behind)) in rounds.into_iter().enumerate() {
             for &p in which {
                 let ((cards, steps), (_, x, _)) = (pairs[p], &made[p]);
-                let input = cards.map(|c| fractions(200 + 10 * round as u64 + c as u64, 64 * 96));
+                let input = cards.map(|c| unit_floats(200 + 10 * round as u64 + c as u64, 64 * 96));
                 for i in 0..2 {
                     mesh.card(cards[i]).write(&x[i], &input[i]).unwrap();
                 }
                 let s = mesh.card(0);
                 let mut one = [0, 1].map(|i| s.upload(&input[i], 64, 96).unwrap());
-                let w = cards.map(|c| fractions(90 + c as u64, 64 * 96));
+                let w = cards.map(|c| unit_floats(90 + c as u64, 64 * 96));
                 let w = w.map(|w| s.upload(&w, 64, 96).unwrap());
                 for _ in 0..steps {
                     let total = sum(s, &[&one[0], &one[1]]);
@@ -474,7 +460,7 @@ fn traces_of_two_cards_each_replay_at_once_and_apart() {
 #[test]
 fn a_card_that_receives_nothing_is_reported_not_hung() {
     with_ring(2, |mesh| {
-        let data: Vec<Vec<f32>> = (0..N).map(|c| fractions(40 + c as u64, 64)).collect();
+        let data: Vec<Vec<f32>> = (0..N).map(|c| unit_floats(40 + c as u64, 64)).collect();
         let x: Vec<DramTensor> = (0..N)
             .map(|c| mesh.card(c).upload(&data[c], 1, 64).unwrap())
             .collect();
@@ -513,7 +499,7 @@ fn a_record_out_of_sequence_cancels_the_unit_that_faces_its_sender() {
     use tt_device::tlb::WindowKind;
     use tt_isa::eth::mover::{self, queue, ring, ANOMALY_ABORT};
     with_ring(2, |mesh| {
-        let data: Vec<Vec<f32>> = (0..N).map(|c| fractions(60 + c as u64, 64)).collect();
+        let data: Vec<Vec<f32>> = (0..N).map(|c| unit_floats(60 + c as u64, 64)).collect();
         let x: Vec<DramTensor> = (0..N)
             .map(|c| mesh.card(c).upload(&data[c], 1, 64).unwrap())
             .collect();

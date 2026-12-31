@@ -29,6 +29,7 @@ use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, TracedInference, TtBackend, TtTensor};
 use tt_models::llama::{Llama, Precision, SMOLLM2_135M};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
 
 /// "The capital of France is Paris", tokenised with the model's own tokenizer.
 const TOKENS: [i32; 6] = [504, 3575, 282, 4649, 314, 7042];
@@ -41,10 +42,6 @@ fn layers() -> usize {
     } else {
         SMALL_LAYERS
     }
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn float(t: Tensor<TtBackend, 4>) -> TtTensor {

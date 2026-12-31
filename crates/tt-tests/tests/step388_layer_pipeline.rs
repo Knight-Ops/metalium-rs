@@ -38,6 +38,7 @@ use tt_models::generate::{
 use tt_models::kv_cache::{CacheLayout, FixedCache, FixedWrite};
 use tt_models::pipeline::{Enter, Schedule, StagedDecoder, TracedPipeline};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
+use tt_tests::compare::bits;
 
 type T2 = Tensor<TtBackend, 2>;
 
@@ -62,12 +63,8 @@ fn native(t: T2) -> TtTensor {
 }
 
 /// What the card holds: a tensor made from host values would read back those.
-fn bits(t: TtTensor) -> Vec<u32> {
-    word(&t.download_device().to_vec::<f32>().unwrap())
-}
-
-fn word(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
+fn on_card(t: TtTensor) -> Vec<u32> {
+    bits(&t.download_device().to_vec::<f32>().unwrap())
 }
 
 #[test]
@@ -85,21 +82,21 @@ fn a_hop_copies_each_tensor_into_the_other_cards_buffers() {
             send_into(&sent, &into).unwrap_or_else(|e| panic!("from card {from}: {e}"));
             for i in 0..2 {
                 assert_eq!(
-                    bits(into[i].clone()),
-                    word(&v[i]),
+                    on_card(into[i].clone()),
+                    bits(&v[i]),
                     "from {from}, tensor {i}"
                 );
                 assert_eq!(
-                    bits(sent[i].clone()),
-                    word(&v[i]),
+                    on_card(sent[i].clone()),
+                    bits(&v[i]),
                     "the source is unchanged"
                 );
             }
             // The control: into the buffers in the other order.
             let swapped = [into[1].clone(), into[0].clone()];
             send_into(&sent, &swapped).unwrap();
-            assert_ne!(bits(into[0].clone()), word(&v[0]));
-            assert_eq!(bits(into[0].clone()), word(&v[1]));
+            assert_ne!(on_card(into[0].clone()), bits(&v[0]));
+            assert_eq!(on_card(into[0].clone()), bits(&v[1]));
         }
         // Refused by name: one card to itself, and lists of two lengths.
         let t = native(on(&values(n, 1), shape, &d[0]));
@@ -122,7 +119,7 @@ fn a_hop_brings_a_trace_no_padding() {
         let step = || vec![native(square(&x))];
         let (trace, _) = TracedInference::capture(&[&input], step).unwrap();
         let sent = on(&v, shape, &d[0]).add_scalar(0.5);
-        let want = word(&square(&sent).into_data().to_vec::<f32>().unwrap());
+        let want = bits(&square(&sent).into_data().to_vec::<f32>().unwrap());
         let sent = on(&v, shape, &d[0]).add_scalar(0.5);
         send_into(&[native(sent)], &[input]).unwrap();
         let slot = Slot {
@@ -132,7 +129,7 @@ fn a_hop_brings_a_trace_no_padding() {
         };
         let [_, run] = run_slot([d[0], d[1]], [None, Some(slot)]).unwrap();
         let run = run.expect("card 1 ran");
-        assert_eq!(word(run.outputs[0].as_f32().unwrap()), want);
+        assert_eq!(bits(run.outputs[0].as_f32().unwrap()), want);
     });
 }
 
@@ -251,13 +248,13 @@ fn overlapped(d: [TtDevice; 2], chunks: &[Vec<f32>], fault: Fault) -> Vec<Vec<u3
             let [OutputPayload::F32(y)] = &run.outputs[..] else {
                 panic!("one F32 output: {run:?}");
             };
-            out[v.chunk] = word(y);
+            out[v.chunk] = bits(y);
         }
         if slot[0].is_some_and(|v| !(fault == Fault::NoHop && v.chunk == 1)) {
             send_into(&handed, &taken).unwrap();
         }
     }
-    out.extend(states.map(|s| bits(native(s))));
+    out.extend(states.map(|s| on_card(native(s))));
     out
 }
 
@@ -277,9 +274,9 @@ fn overlapped_stages_are_the_stages_in_turn_bit_for_bit() {
                 x = y;
                 states[s] = new;
             }
-            want.push(bits(native(x)));
+            want.push(on_card(native(x)));
         }
-        want.extend(states.map(|s| bits(native(s))));
+        want.extend(states.map(|s| on_card(native(s))));
 
         assert!(overlapped(d, &chunks, Fault::None) == want, "overlapped");
         for fault in [Fault::NoHop, Fault::Swapped] {
@@ -684,7 +681,7 @@ fn goes_on_as_the_whole_prompt(g: &dyn Reads) {
     // What each prompt read from 0 gives, and a step after it, which reads the state left.
     let alone = |p: &[i32]| {
         let logits = g.whole(p);
-        (greedy(&logits), word(&g.fed(33, p.len())))
+        (greedy(&logits), bits(&g.fed(33, p.len())))
     };
     let want = [&second, &third].map(|p| alone(p));
     // The control: the same new tokens after another beginning.
@@ -702,7 +699,7 @@ fn goes_on_as_the_whole_prompt(g: &dyn Reads) {
     }
     let start = g.from(19);
     assert_eq!(g.on(&second[start..], start).unwrap(), want[0].0);
-    assert_eq!(word(&g.fed(33, second.len())), want[0].1, "the second turn");
+    assert_eq!(bits(&g.fed(33, second.len())), want[0].1, "the second turn");
     // Now the boundaries at 16 and 24 are kept, and the one at 8 is not.
     assert_eq!([15, 16, 28].map(|n| g.from(n)), [0, 16, 24]);
     assert!(g.on(&third[8..], 8).is_err(), "a state that is not kept");
@@ -710,7 +707,7 @@ fn goes_on_as_the_whole_prompt(g: &dyn Reads) {
     let start = g.from(28);
     g.on(&third[start..32], start).unwrap();
     assert_eq!(g.on(&third[32..], 32).unwrap(), want[1].0);
-    assert_eq!(word(&g.fed(33, third.len())), want[1].1, "the third turn");
+    assert_eq!(bits(&g.fed(33, third.len())), want[1].1, "the third turn");
     // A prompt from 0 forgets them all but its own.
     g.whole(&first[..5]);
     assert_eq!(g.from(5), 0);
@@ -870,7 +867,7 @@ fn turns_go_on_from_their_own(g: &dyn Reads, keep: &dyn Fn(u64) -> usize) {
     let greedy = |l: &[f32]| (0..VOCAB).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as i32;
     let want: Vec<(i32, Vec<u32>)> = second
         .iter()
-        .map(|p| (greedy(&g.whole(p)), word(&g.fed(33, p.len()))))
+        .map(|p| (greedy(&g.whole(p)), bits(&g.fed(33, p.len()))))
         .collect();
     assert_eq!(g.kept(&second[0]), 0, "nothing is kept unasked");
     // A page is 32 rows of two tensors in F32, twice that where a head's half tile is padded.
@@ -891,7 +888,7 @@ fn turns_go_on_from_their_own(g: &dyn Reads, keep: &dyn Fn(u64) -> usize) {
     // The control: the first's new tokens, over what the third left.
     let read = |i: usize, at: usize| {
         let picked = g.on(&second[i][at..], at).unwrap();
-        (picked, word(&g.fed(33, second[i].len())))
+        (picked, bits(&g.fed(33, second[i].len())))
     };
     assert_ne!(read(0, 96).1, want[0].1, "the third's rows and state");
     for turn in 0..2 {
@@ -965,7 +962,7 @@ fn what_a_pipeline_s_cards_give_up_comes_back_from_the_host_s_memory() {
         let next = [&first[0][..], &ids(9, 40)].concat();
         let read = |p: &[i32], at: usize| {
             let picked = g.on(&p[at..], at).unwrap();
-            (picked, word(&g.fed(33, p.len())))
+            (picked, bits(&g.fed(33, p.len())))
         };
         let want = read(&next, 0);
         let page = (2 * 32 * WIDTH * 4) as u64;
@@ -1003,7 +1000,7 @@ fn a_pipeline_s_prompt_that_is_left_is_gone_on_from_where_it_was_left() {
         let over: Vec<i32> = (0..130).map(|i| ((i * 5 + 2) % VOCAB) as i32).collect();
         let greedy = |tokens: &[i32], start: usize| {
             let next = g.prefill_on(tokens, start, Some((&Sampler::Greedy, &mut Draws::new(0))));
-            (next.unwrap(), word(&g.decode(33, prompt.len()).unwrap()))
+            (next.unwrap(), bits(&g.decode(33, prompt.len()).unwrap()))
         };
         let want = greedy(&prompt, 0);
         assert_ne!(greedy(&[&over[..], &prompt[130..]].concat(), 0).1, want.1);
@@ -1404,15 +1401,15 @@ fn decoded_apart(
         let prompt: Vec<i32> = (0..75)
             .map(|i| (i * i * 7 + i * 3) % VOCAB as i32)
             .collect();
-        let mut words = word(&g.whole(&prompt));
+        let mut words = bits(&g.whole(&prompt));
         for (i, t) in [4, 40, 17].into_iter().enumerate() {
-            words.extend(word(&g.fed(t, prompt.len() + i)));
+            words.extend(bits(&g.fed(t, prompt.len() + i)));
         }
         // Goes on from a boundary that was kept.
         let start = g.from(70);
         assert_eq!(start, 64);
         words.push(g.on(&prompt[start..70], start).unwrap() as u32);
-        words.extend(word(&g.fed(9, 70)));
+        words.extend(bits(&g.fed(9, 70)));
         words.extend(g.sampled(&prompt[..40]).into_iter().map(|t| t as u32));
         snapshot::wait();
         words.push(snapshot::restored() as u32);

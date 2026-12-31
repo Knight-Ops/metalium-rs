@@ -12,21 +12,11 @@ use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn transpose(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut t = vec![0f32; v.len()];
@@ -38,13 +28,6 @@ fn transpose(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     t
 }
 
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
-
 #[test]
 fn tensors_round_trip_through_gddr() {
     with_gate_tile(|s| {
@@ -52,14 +35,14 @@ fn tensors_round_trip_through_gddr() {
             .into_iter()
             .enumerate()
         {
-            let v = floats(i as u64, r * c);
+            let v = unit_floats(i as u64, r * c);
             let t = s.upload(&v, r, c).unwrap();
-            assert_bits(&s.download(&t).unwrap(), &v, &format!("[{r}, {c}]"));
+            assert_same_bits(&s.download(&t).unwrap(), &v, &format!("[{r}, {c}]"));
             s.free(t).unwrap();
         }
         // Everything freed coalesces back into one region per channel.
         let before = s.dram_free_bytes();
-        let t = s.upload(&floats(9, 64 * 64), 64, 64).unwrap();
+        let t = s.upload(&unit_floats(9, 64 * 64), 64, 64).unwrap();
         assert!(s.dram_free_bytes() < before);
         s.free(t).unwrap();
         // The upload is queued, so the free waits for the next sync.
@@ -84,8 +67,8 @@ fn gddr_matmuls_are_bit_identical_to_host_staged_ones() {
         ];
         for (i, (label, [ar, ac], ta, [br, bc], tb)) in cases.into_iter().enumerate() {
             let (av, bv) = (
-                floats(10 + i as u64, ar * ac),
-                floats(20 + i as u64, br * bc),
+                unit_floats(10 + i as u64, ar * ac),
+                unit_floats(20 + i as u64, br * bc),
             );
             let (a_op, [m, k]) = if ta {
                 (transpose(&av, ar, ac), [ac, ar])
@@ -114,7 +97,7 @@ fn gddr_matmuls_are_bit_identical_to_host_staged_ones() {
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             let moved = s.device().traffic() - before;
             let got = s.download(&c).unwrap();
-            assert_bits(&got, &want, label);
+            assert_same_bits(&got, &want, label);
             let operands = ((ar * ac + br * bc) * 4) as u64;
             println!(
                 "MEASURE dram matmul {label}: {} B written, {} B read over PCIe ({} B of operands)",
@@ -133,7 +116,7 @@ fn gddr_matmuls_are_bit_identical_to_host_staged_ones() {
 #[test]
 fn a_tile_headers_contents_do_not_matter() {
     with_gate_tile(|s| {
-        let (av, bv) = (floats(31, 64 * 96), floats(32, 96 * 64));
+        let (av, bv) = (unit_floats(31, 64 * 96), unit_floats(32, 96 * 64));
         let want = s
             .matmul(&av, &bv, [64, 96, 64], ROUTE, Fidelity::HiFi4, BUDGET)
             .unwrap();
@@ -152,6 +135,6 @@ fn a_tile_headers_contents_do_not_matter() {
         let c = s
             .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
-        assert_bits(&s.download(&c).unwrap(), &want, "junk headers");
+        assert_same_bits(&s.download(&c).unwrap(), &want, "junk headers");
     });
 }

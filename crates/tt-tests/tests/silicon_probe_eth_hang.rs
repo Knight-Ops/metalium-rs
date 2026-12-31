@@ -45,7 +45,8 @@ use tt_isa::eth::{mover, EthTile};
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
-use tt_tests::bench::{pattern, with_cards};
+use tt_tests::bench::with_cards;
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 const SIZES: [u32; 2] = [4 << 10, 64 << 10];

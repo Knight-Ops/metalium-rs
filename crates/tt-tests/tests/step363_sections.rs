@@ -10,19 +10,8 @@
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 #[cfg(not(feature = "silicon"))]
 use tt_kernels::session::TileChoice;
-
 #[cfg(not(feature = "silicon"))]
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::data::unit_floats;
 
 /// The captured ops of `x * 2` in section `outer`, its product with `x` in `outer.inner`, then
 /// `exp` and `+ 1` outside both: each op's (label, section, sections crossed).
@@ -35,7 +24,7 @@ fn captured(d: &burn_tt::TtDevice) -> Vec<(String, String, u32)> {
     };
     let state = float(Tensor::<B, 2>::zeros([1, 32], d));
     let mut set = burn_tt::SharedStateTraces::<usize>::new(vec![state.clone()]).unwrap();
-    let x = Tensor::<B, 2>::from_data(TensorData::new(values(7, 64 * 64), [64, 64]), d);
+    let x = Tensor::<B, 2>::from_data(TensorData::new(unit_floats(7, 64 * 64), [64, 64]), d);
     let input = float(x);
     set.capture(1, &[&input], || {
         let x = Tensor::<B, 2>::from_primitive(TensorPrimitive::Float(input.clone()));
@@ -118,7 +107,7 @@ fn a_capture_charges_each_op_to_the_section_it_was_queued_in() {
         println!("MEASURE crossings {crossings} ({c}, {c2}, {c3})");
         // On the fusion stream: the model's own path (eager, the fusion thread queueing the
         // jobs) runs and its sections' drains leave the result as `TtBackend`'s.
-        let host = values(9, 64 * 64);
+        let host = unit_floats(9, 64 * 64);
         let run = |dev: &burn_tt::TtDevice| {
             let x =
                 Tensor::<burn_tt::Tt, 2>::from_data(TensorData::new(host.clone(), [64, 64]), dev);

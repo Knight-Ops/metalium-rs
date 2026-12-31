@@ -15,6 +15,7 @@ use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Pad;
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::values_of;
 
 fn operands(seed: u64, n: usize) -> Vec<f32> {
     let specials = [
@@ -47,10 +48,6 @@ fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
-fn values(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 #[test]
 fn row_and_column_broadcasts_match_flex() {
     with_gate_tile(|s| {
@@ -68,51 +65,51 @@ fn row_and_column_broadcasts_match_flex() {
                     kind::ADD,
                     &row,
                     &rowv,
-                    values(fa.clone() + frow.clone()),
+                    values_of(fa.clone() + frow.clone()),
                 ),
                 (
                     "sub row",
                     kind::SUB,
                     &row,
                     &rowv,
-                    values(fa.clone() - frow.clone()),
+                    values_of(fa.clone() - frow.clone()),
                 ),
                 (
                     "mul row",
                     kind::MUL,
                     &row,
                     &rowv,
-                    values(fa.clone() * frow.clone()),
+                    values_of(fa.clone() * frow.clone()),
                 ),
                 (
                     "div row",
                     kind_sfpu::DIV,
                     &row,
                     &rowv,
-                    values(fa.clone() / frow),
+                    values_of(fa.clone() / frow),
                 ),
                 (
                     "add col",
                     kind::ADD,
                     &col,
                     &colv,
-                    values(fa.clone() + fcol.clone()),
+                    values_of(fa.clone() + fcol.clone()),
                 ),
                 (
                     "sub col",
                     kind::SUB,
                     &col,
                     &colv,
-                    values(fa.clone() - fcol.clone()),
+                    values_of(fa.clone() - fcol.clone()),
                 ),
                 (
                     "mul col",
                     kind::MUL,
                     &col,
                     &colv,
-                    values(fa.clone() * fcol.clone()),
+                    values_of(fa.clone() * fcol.clone()),
                 ),
-                ("div col", kind_sfpu::DIV, &col, &colv, values(fa / fcol)),
+                ("div col", kind_sfpu::DIV, &col, &colv, values_of(fa / fcol)),
             ];
             for (name, k, b, bv, want) in cases {
                 let out = s

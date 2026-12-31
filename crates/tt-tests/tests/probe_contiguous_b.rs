@@ -17,19 +17,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{probe_contiguous_b, probe_contiguous_b_bytes};
 use tt_tests::backend::with_gate_tile;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// `[1, k] @ [k, n]`, `K` streamed or whole, its output downloaded.
 fn product<T: tt_device::Transport>(
@@ -38,8 +27,8 @@ fn product<T: tt_device::Transport>(
     n: usize,
     streamed: bool,
 ) -> Vec<f32> {
-    let a = s.upload(&floats(k as u64, k), 1, k).unwrap();
-    let b = s.upload(&floats(n as u64, k * n), k, n).unwrap();
+    let a = s.upload(&unit_floats(k as u64, k), 1, k).unwrap();
+    let b = s.upload(&unit_floats(n as u64, k * n), k, n).unwrap();
     s.set_streamed_k(streamed);
     let out = s
         .matmul_dram(&a, &b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)

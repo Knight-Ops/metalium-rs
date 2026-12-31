@@ -53,27 +53,10 @@ use tt_kernels::session::{PrefetchAnchor, Session, Spread};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 
 const K: usize = 1024;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -89,7 +72,7 @@ struct Chain {
 impl Chain {
     fn upload<T: tt_device::Transport>(s: &mut Session<T>) -> Self {
         let w = [(1, K), (2, K), (3, 256)]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
         Chain { w }
     }
 
@@ -151,13 +134,13 @@ fn prefetched_products_replay_as_the_ops_run_fresh() {
     with_session(|s| {
         s.set_spread(Spread::Fixed(4));
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = chain.forward(s, &x, Spread::Fixed(4));
         s.free(warm).unwrap();
         let mut runs = Vec::new();
         for prefetch in [false, true] {
             // The capture's own run on the first input (the last pass's replays wrote others).
-            s.write(&x, &values(10, K)).unwrap();
+            s.write(&x, &unit_floats(10, K)).unwrap();
             s.set_weight_prefetch(prefetch);
             s.begin_trace().unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
@@ -167,7 +150,7 @@ fn prefetched_products_replay_as_the_ops_run_fresh() {
             let first = s.download(&y).unwrap();
             let mut replays = vec![first];
             for round in 0..2u64 {
-                s.write(&x, &values(20 + round, K)).unwrap();
+                s.write(&x, &unit_floats(20 + round, K)).unwrap();
                 s.replay(id).unwrap();
                 s.sync().unwrap();
                 replays.push(s.download(&y).unwrap());
@@ -179,7 +162,7 @@ fn prefetched_products_replay_as_the_ops_run_fresh() {
         // The ops run fresh on each input, no capture and so no prefetch.
         let mut fresh = Vec::new();
         for seed in [10, 20, 21] {
-            s.write(&x, &values(seed, K)).unwrap();
+            s.write(&x, &unit_floats(seed, K)).unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
             fresh.push(s.download(&y).unwrap());
             s.free(y).unwrap();
@@ -196,8 +179,8 @@ fn prefetched_products_replay_as_the_ops_run_fresh() {
             "the second and third products prefetch on units 4-7"
         );
         for (i, want) in fresh.iter().enumerate() {
-            assert_bits(&format!("unprefetched, run {i}"), &off.1[i], want);
-            assert_bits(&format!("prefetched, run {i}"), &on.1[i], want);
+            assert_same_bits(&off.1[i], want, &format!("unprefetched, run {i}"));
+            assert_same_bits(&on.1[i], want, &format!("prefetched, run {i}"));
         }
         for t in chain.w.into_iter().chain([x]) {
             s.free(t).unwrap();
@@ -215,7 +198,7 @@ fn the_even_deal_puts_in_span_columns_on_the_prefetching_units_bit_for_bit() {
     with_session(|s| {
         s.set_spread(Spread::Fixed(4));
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = chain.forward(s, &x, Spread::Fixed(4));
         s.free(warm).unwrap();
         let mut runs = Vec::new();
@@ -227,7 +210,7 @@ fn the_even_deal_puts_in_span_columns_on_the_prefetching_units_bit_for_bit() {
         ] {
             s.set_even_deal(even);
             tt_kernels::tensor::probe_deal(deal);
-            s.write(&x, &values(10, K)).unwrap();
+            s.write(&x, &unit_floats(10, K)).unwrap();
             s.begin_trace().unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
             let id = s.end_trace().unwrap();
@@ -246,7 +229,7 @@ fn the_even_deal_puts_in_span_columns_on_the_prefetching_units_bit_for_bit() {
                 .sum();
             let mut replays = vec![s.download(&y).unwrap()];
             for round in 0..2u64 {
-                s.write(&x, &values(20 + round, K)).unwrap();
+                s.write(&x, &unit_floats(20 + round, K)).unwrap();
                 s.replay(id).unwrap();
                 s.sync().unwrap();
                 replays.push(s.download(&y).unwrap());
@@ -259,7 +242,7 @@ fn the_even_deal_puts_in_span_columns_on_the_prefetching_units_bit_for_bit() {
         s.set_even_deal(true);
         let mut fresh = Vec::new();
         for seed in [10, 20, 21] {
-            s.write(&x, &values(seed, K)).unwrap();
+            s.write(&x, &unit_floats(seed, K)).unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
             fresh.push(s.download(&y).unwrap());
             s.free(y).unwrap();
@@ -273,7 +256,7 @@ fn the_even_deal_puts_in_span_columns_on_the_prefetching_units_bit_for_bit() {
         );
         for (name, (_, replays)) in ["off", "even", "weighted"].iter().zip(&runs) {
             for (i, want) in fresh.iter().enumerate() {
-                assert_bits(&format!("{name}, run {i}"), &replays[i], want);
+                assert_same_bits(&replays[i], want, &format!("{name}, run {i}"));
             }
         }
         for t in chain.w.into_iter().chain([x]) {
@@ -288,7 +271,7 @@ fn a_unit_that_ran_an_op_since_the_last_product_does_not_prefetch() {
     with_session(|s| {
         s.set_spread(Spread::Fixed(4));
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = chain.forward(s, &x, Spread::Fixed(4));
         let want = s.download(&warm).unwrap();
         s.free(warm).unwrap();
@@ -298,10 +281,10 @@ fn a_unit_that_ran_an_op_since_the_last_product_does_not_prefetch() {
         let y = chain.forward(s, &x, Spread::All);
         s.set_prefetch_keeps_units(true);
         let id = s.end_trace().unwrap();
-        assert_bits("the capture's own run", &s.download(&y).unwrap(), &want);
+        assert_same_bits(&s.download(&y).unwrap(), &want, "the capture's own run");
         s.replay(id).unwrap();
         s.sync().unwrap();
-        assert_bits("the replay", &s.download(&y).unwrap(), &want);
+        assert_same_bits(&s.download(&y).unwrap(), &want, "the replay");
         assert_eq!(
             on_idle_units(s, id),
             [false, false, false],
@@ -322,17 +305,17 @@ fn ops_after_a_streaming_product_keep_off_the_prefetch_s_units() {
     with_session(|s| {
         s.set_spread(Spread::Fixed(4));
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = chain.forward(s, &x, Spread::Fixed(4));
         let want = s.download(&warm).unwrap();
         s.free(warm).unwrap();
         s.begin_trace().unwrap();
         let y = chain.forward(s, &x, Spread::All);
         let id = s.end_trace().unwrap();
-        assert_bits("the capture's own run", &s.download(&y).unwrap(), &want);
+        assert_same_bits(&s.download(&y).unwrap(), &want, "the capture's own run");
         s.replay(id).unwrap();
         s.sync().unwrap();
-        assert_bits("the replay", &s.download(&y).unwrap(), &want);
+        assert_same_bits(&s.download(&y).unwrap(), &want, "the replay");
         let ops = s.trace_ops(id).unwrap();
         for op in ops.iter().filter(|op| op.what.contains("sfpu")) {
             assert!(
@@ -377,7 +360,7 @@ fn the_prefetch_and_the_stream_take_the_session_s_unit_counts() {
         s.set_spread(Spread::Fixed(4));
         s.set_prefetch_anchor(PrefetchAnchor::Last);
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = chain.forward(s, &x, Spread::Fixed(4));
         let want = s.download(&warm).unwrap();
         s.free(warm).unwrap();
@@ -392,10 +375,10 @@ fn the_prefetch_and_the_stream_take_the_session_s_unit_counts() {
             let id = s.end_trace().unwrap();
             s.set_prefetch_units(tt_kernels::session::PREFETCH_UNITS);
             s.set_thin_stream_count(tt_kernels::session::THIN_STREAM_UNITS);
-            assert_bits("the capture's own run", &s.download(&y).unwrap(), &want);
+            assert_same_bits(&s.download(&y).unwrap(), &want, "the capture's own run");
             s.replay(id).unwrap();
             s.sync().unwrap();
-            assert_bits("the replay", &s.download(&y).unwrap(), &want);
+            assert_same_bits(&s.download(&y).unwrap(), &want, "the replay");
             seen.push(units_of_products(s, id));
             s.release_trace(id).unwrap();
             s.free(y).unwrap();
@@ -433,12 +416,12 @@ fn streamed_products_prefetch_their_first_chunks_and_replay_as_the_ops_run_fresh
         s.set_matmul_k_block_limit(std::num::NonZeroUsize::new(8));
         s.set_pipeline(false);
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = chain.forward(s, &x, Spread::Fixed(4));
         s.free(warm).unwrap();
         let mut runs = Vec::new();
         for on in [false, true] {
-            s.write(&x, &values(10, K)).unwrap();
+            s.write(&x, &unit_floats(10, K)).unwrap();
             s.set_stream_prefetch(on);
             s.begin_trace().unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
@@ -455,7 +438,7 @@ fn streamed_products_prefetch_their_first_chunks_and_replay_as_the_ops_run_fresh
             let used = on_idle_units(s, id);
             let mut replays = vec![s.download(&y).unwrap()];
             for round in 0..2u64 {
-                s.write(&x, &values(20 + round, K)).unwrap();
+                s.write(&x, &unit_floats(20 + round, K)).unwrap();
                 s.replay(id).unwrap();
                 s.sync().unwrap();
                 replays.push(s.download(&y).unwrap());
@@ -466,7 +449,7 @@ fn streamed_products_prefetch_their_first_chunks_and_replay_as_the_ops_run_fresh
         }
         let mut fresh = Vec::new();
         for seed in [10, 20, 21] {
-            s.write(&x, &values(seed, K)).unwrap();
+            s.write(&x, &unit_floats(seed, K)).unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
             fresh.push(s.download(&y).unwrap());
             s.free(y).unwrap();
@@ -485,8 +468,8 @@ fn streamed_products_prefetch_their_first_chunks_and_replay_as_the_ops_run_fresh
             "the second and third products prefetch on units 4-7"
         );
         for (i, want) in fresh.iter().enumerate() {
-            assert_bits(&format!("unprefetched, run {i}"), &off.1[i], want);
-            assert_bits(&format!("prefetched, run {i}"), &on.1[i], want);
+            assert_same_bits(&off.1[i], want, &format!("unprefetched, run {i}"));
+            assert_same_bits(&on.1[i], want, &format!("prefetched, run {i}"));
         }
         for t in chain.w.into_iter().chain([x]) {
             s.free(t).unwrap();
@@ -539,10 +522,10 @@ fn own_anchors_start_a_prefetch_under_the_products_its_units_sat_out() {
     with_session(|s| {
         s.set_spread(Spread::Fixed(4));
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let mut fresh = Vec::new();
         for seed in [10, 20, 21] {
-            s.write(&x, &values(seed, K)).unwrap();
+            s.write(&x, &unit_floats(seed, K)).unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
             fresh.push(s.download(&y).unwrap());
             s.free(y).unwrap();
@@ -556,19 +539,19 @@ fn own_anchors_start_a_prefetch_under_the_products_its_units_sat_out() {
         let mut seen = Vec::new();
         for mode in modes {
             s.set_prefetch_anchor(mode);
-            s.write(&x, &values(10, K)).unwrap();
+            s.write(&x, &unit_floats(10, K)).unwrap();
             s.begin_trace().unwrap();
             let y = chain.forward(s, &x, Spread::Fixed(4));
             let id = s.end_trace().unwrap();
             let mut runs = vec![s.download(&y).unwrap()];
             for round in 0..2u64 {
-                s.write(&x, &values(20 + round, K)).unwrap();
+                s.write(&x, &unit_floats(20 + round, K)).unwrap();
                 s.replay(id).unwrap();
                 s.sync().unwrap();
                 runs.push(s.download(&y).unwrap());
             }
             for (i, want) in fresh.iter().enumerate() {
-                assert_bits(&format!("{mode:?}, run {i}"), &runs[i], want);
+                assert_same_bits(&runs[i], want, &format!("{mode:?}, run {i}"));
             }
             let idle: Vec<Vec<bool>> = units_of_products(s, id)
                 .iter()
@@ -654,11 +637,11 @@ fn a_b_the_capture_makes_is_not_read_ahead() {
         s.set_spread(Spread::Fixed(4));
         s.set_prefetch_units(2);
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
-        let src = s.upload(&values(30, K * 256), K, 256).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
+        let src = s.upload(&unit_floats(30, K * 256), K, 256).unwrap();
         let mut fresh = Vec::new();
         for seed in [30, 40, 41] {
-            s.write(&src, &values(seed, K * 256)).unwrap();
+            s.write(&src, &unit_floats(seed, K * 256)).unwrap();
             let y = forward_made_b(s, &chain, &x, &src);
             fresh.push(s.download(&y).unwrap());
             s.free(y).unwrap();
@@ -671,19 +654,20 @@ fn a_b_the_capture_makes_is_not_read_ahead() {
         ] {
             s.set_prefetch_anchor(mode);
             tt_kernels::session::probe_stale_b(stale);
-            s.write(&src, &values(30, K * 256)).unwrap();
+            s.write(&src, &unit_floats(30, K * 256)).unwrap();
             s.begin_trace().unwrap();
             let y = forward_made_b(s, &chain, &x, &src);
             let id = s.end_trace().unwrap();
             tt_kernels::session::probe_stale_b(false);
-            assert_bits(
-                &format!("{mode:?}, stale {stale}: the capture's own run"),
+            assert_same_bits(
                 &s.download(&y).unwrap(),
                 &fresh[0],
+                &format!("{mode:?}, stale {stale}: the capture's own run"),
             );
             let mut same = true;
             for round in 0..2usize {
-                s.write(&src, &values(40 + round as u64, K * 256)).unwrap();
+                s.write(&src, &unit_floats(40 + round as u64, K * 256))
+                    .unwrap();
                 s.replay(id).unwrap();
                 s.sync().unwrap();
                 let got = s.download(&y).unwrap();
@@ -763,8 +747,8 @@ fn a_busy_unit_reads_ahead_from_its_own_anchor_but_not_across_an_op_in_its_ring(
         s.set_spread(Spread::Fixed(4));
         s.set_weight_prefetch(false);
         let chain = Chain::upload(s);
-        let x = s.upload(&values(10, K), 1, K).unwrap();
-        let x64 = s.upload(&values(50, 64 * K), 64, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
+        let x64 = s.upload(&unit_floats(50, 64 * K), 64, K).unwrap();
         let (y, wide) = forward_skip(s, &chain, &x, Some(&x64));
         let want = [
             s.download(&y).unwrap(),
@@ -874,7 +858,7 @@ fn bf16_rows_prefetch_as_fp32_rows_do() {
             let chain = Chain::upload(s);
             let xs: Vec<DramTensor> = (0..3)
                 .map(|i| {
-                    let bits: Vec<u16> = values(40 + i, K)
+                    let bits: Vec<u16> = unit_floats(40 + i, K)
                         .iter()
                         .map(|v| (v.to_bits() >> 16) as u16)
                         .collect();
@@ -931,7 +915,7 @@ fn bf16_rows_prefetch_as_fp32_rows_do() {
                 for (r, run) in runs.iter().enumerate() {
                     for (o, (got, want)) in run.iter().zip(&fresh).enumerate() {
                         let label = format!("{what}, prefetch {prefetch}, run {r}, output {o}");
-                        assert_bits(&label, got, want);
+                        assert_same_bits(got, want, &label);
                     }
                 }
                 for t in out {

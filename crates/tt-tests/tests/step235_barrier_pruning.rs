@@ -25,19 +25,13 @@ use tt_kernels::session::Session;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::Sess;
+use tt_tests::data::zeros_and_ones;
 use tt_tests::harness::BUDGET;
 
 const UNITS: usize = 8;
 
 fn with_tiles(test: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(UNITS, test);
-}
-
-/// 0 or 1 by a hash: every sum and product below is an integer under 2^15, exact.
-fn bits(count: usize, seed: usize) -> Vec<f32> {
-    (0..count)
-        .map(|i| ((i.wrapping_mul(2_654_435_761) ^ seed.wrapping_mul(40_503)) >> 7 & 1) as f32)
-        .collect()
 }
 
 fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -117,9 +111,9 @@ fn capture<T: tt_device::Transport>(
     (DramTensor, DramTensor, Vec<DramTensor>),
 ) {
     s.set_barrier_prune(on);
-    let x = s.upload(&bits(M * K, 1), M, K).unwrap();
-    let y = s.upload(&bits(M * K, 2), M, K).unwrap();
-    let w = s.upload(&bits(K * N, 3), K, N).unwrap();
+    let x = s.upload(&zeros_and_ones(M * K, 1), M, K).unwrap();
+    let y = s.upload(&zeros_and_ones(M * K, 2), M, K).unwrap();
+    let w = s.upload(&zeros_and_ones(K * N, 3), K, N).unwrap();
     s.sync().unwrap();
     s.begin_trace().unwrap();
     let out = ops(s, &x, &y, &w);
@@ -172,9 +166,9 @@ fn a_same_deal_chain_is_pruned_and_replays_bit_for_bit() {
         assert_eq!(s.trace_arrivals(id).unwrap(), 2 * UNITS as u32);
         for seed in 1..4 {
             let (hx, hy, hw) = (
-                bits(M * K, 10 + seed),
-                bits(M * K, 20 + seed),
-                bits(K * N, 30 + seed),
+                zeros_and_ones(M * K, 10 + seed),
+                zeros_and_ones(M * K, 20 + seed),
+                zeros_and_ones(K * N, 30 + seed),
             );
             // The eager run first, on the same operands.
             s.write(&x, &hx).unwrap();
@@ -229,9 +223,9 @@ const READER: (usize, usize) = (256, 32);
 fn pruning_a_needed_barrier_gives_other_bits() {
     with_tiles(|s| {
         let ((m1, k1, n1), (m2, k2)) = (SLOW, READER);
-        let x = s.upload(&bits(m1 * k1, 10), m1, k1).unwrap();
-        let wt = s.upload(&bits(k1 * n1, 20), k1, n1).unwrap();
-        let z = s.upload(&bits(m2 * k2, 30), m2, k2).unwrap();
+        let x = s.upload(&zeros_and_ones(m1 * k1, 10), m1, k1).unwrap();
+        let wt = s.upload(&zeros_and_ones(k1 * n1, 20), k1, n1).unwrap();
+        let z = s.upload(&zeros_and_ones(m2 * k2, 30), m2, k2).unwrap();
         s.sync().unwrap();
         let run = |s: &mut Session<_>, every: bool| {
             tt_kernels::barriers::probe_prune_every_barrier(every);
@@ -245,9 +239,9 @@ fn pruning_a_needed_barrier_gives_other_bits() {
             let mut wrong = 0;
             for seed in 1..9 {
                 let (a1, b1, a2) = (
-                    bits(m1 * k1, 10 + seed),
-                    bits(k1 * n1, 20 + seed),
-                    bits(m2 * k2, 30 + seed),
+                    zeros_and_ones(m1 * k1, 10 + seed),
+                    zeros_and_ones(k1 * n1, 20 + seed),
+                    zeros_and_ones(m2 * k2, 30 + seed),
                 );
                 s.write(&x, &a1).unwrap();
                 s.write(&wt, &b1).unwrap();

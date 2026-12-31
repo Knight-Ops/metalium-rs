@@ -554,7 +554,7 @@ fn benchmark_local_copy_zero() {
             let program=mover_program(bytes,zero,0,false);
             let start=program.iter().position(|i|i.def().mnemonic()=="XMOV").unwrap();
             let loops=[Loop{start:start as u32,len:2,count:128}];
-            let input=tt_tests::bench::pattern(4096,19);
+            let input=tt_tests::data::pattern(4096,19);
             let guard=vec![0xa5;4160];
             let mut setup=Kernel::new([&[],&[],&[]],Schedule::InOrder);
             let staged=[(SRC,input.as_slice()),(DST,guard.as_slice())];setup.stage=&staged;s.run(&setup,4_000_000).unwrap();
@@ -587,7 +587,7 @@ fn benchmark_local_b_core_baseline() {
         let mut mover =
             tt_kernels::dm::DataMover::start(dev, &w, tile, &dram, tt_firmware_images::DM_B.1)
                 .unwrap();
-        let input = tt_tests::bench::pattern(4096, 19);
+        let input = tt_tests::data::pattern(4096, 19);
         for (bytes, zero) in [(16, false), (128, false), (4096, false), (4096, true)] {
             let dest = if zero { DST + 16 } else { DST + 32 };
             let entry = if zero {

@@ -97,7 +97,9 @@ use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
-use tt_tests::tp::{fractions, host_matmul, integers};
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
+use tt_tests::tp::{host_matmul, integers};
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 /// `bh_x2`'s two links, card 0 at `a` (`step291`).
@@ -148,10 +150,6 @@ fn tiles(widths: &[usize]) -> Vec<(usize, usize)> {
     widths.iter().map(|&w| (w, 32)).collect()
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 /// A weight uploaded twice: replicated (one card's product) and dealt over `segments`.
 fn weight(e: &mut E<'_>, w: &[f32], k: usize, segments: &[usize]) -> (BufferId, BufferId) {
     let n: usize = segments.iter().sum();
@@ -181,7 +179,7 @@ fn split_products_are_the_replicated_product() {
             // Fractions against the replicated weight; integers against the host too.
             for exact in [false, true] {
                 let (a, w) = match exact {
-                    false => (fractions(1, m * k), fractions(2, k * n)),
+                    false => (unit_floats(1, m * k), unit_floats(2, k * n)),
                     true => (integers(3, m * k), integers(4, k * n)),
                 };
                 let x = e.upload(&a, m, k).unwrap();
@@ -223,7 +221,7 @@ fn a_corrupted_half_changes_the_product_in_every_stored_format() {
     with_engine(12, 1024, |e| {
         let (m, k, segments) = (1usize, 256usize, vec![128usize, 64, 64]);
         let n: usize = segments.iter().sum();
-        let (a, w) = (fractions(5, m * k), fractions(6, k * n));
+        let (a, w) = (unit_floats(5, m * k), unit_floats(6, k * n));
         let x = e.upload(&a, m, k).unwrap();
         let (rep, good) = weight(e, &w, k, &segments);
         burn_tt::tp::probe_perturb_next_split();
@@ -271,9 +269,9 @@ fn silu_times_up_on_alike_splits_stays_split() {
             scalar2: 0.0,
         };
         let (a, w1, w2) = (
-            fractions(7, m * k),
-            fractions(8, k * 2 * ff),
-            fractions(9, ff * k),
+            unit_floats(7, m * k),
+            unit_floats(8, k * 2 * ff),
+            unit_floats(9, ff * k),
         );
         let x = e.upload(&a, m, k).unwrap();
         let (gu_rep, gu) = weight(e, &w1, k, &[ff, ff]);
@@ -407,9 +405,9 @@ fn element_wise_chains_on_alike_splits_stay_split() {
     );
     with_engine(12, 1024, |e| {
         let (m, k, n) = (32usize, 256usize, 192usize);
-        let (rep, split) = weight(e, &fractions(1, k * 2 * n), k, &[n, n]);
+        let (rep, split) = weight(e, &unit_floats(1, k * 2 * n), k, &[n, n]);
         let xs: Vec<BufferId> = (0..3)
-            .map(|s| e.upload(&fractions(10 + s, m * k), m, k).unwrap())
+            .map(|s| e.upload(&unit_floats(10 + s, m * k), m, k).unwrap())
             .collect();
         let products = |e: &mut E<'_>, w: BufferId| -> Vec<BufferId> {
             xs.iter()
@@ -476,8 +474,8 @@ fn element_wise_chains_on_alike_splits_stay_split() {
 fn a_tied_head_is_dealt_by_row_views() {
     with_engine(12, 1024, |e| {
         let (v, h) = (burn_tt::tp::TRANSPOSED_SPLIT_MIN + 96, 256);
-        let table = e.upload(&fractions(10, v * h), v, h).unwrap();
-        let x = e.upload(&fractions(11, h), 1, h).unwrap();
+        let table = e.upload(&unit_floats(10, v * h), v, h).unwrap();
+        let x = e.upload(&unit_floats(11, h), 1, h).unwrap();
         let before = e.exchanges();
         let (c, dims) = e
             .matmul_dram(x.into(), MatmulArg::transpose_of(table))
@@ -509,7 +507,7 @@ fn a_tied_head_is_dealt_by_row_views() {
 fn a_split_weight_is_read_by_a_product_alone() {
     with_engine(4, 16, |e| {
         let (k, n) = (64, 128);
-        let w = e.upload(&fractions(20, k * n), k, n).unwrap();
+        let w = e.upload(&unit_floats(20, k * n), k, n).unwrap();
         e.place_split(w, 1, &[(n, 32)]).unwrap();
         let named = |r: Result<(BufferId, [usize; 2]), burn_tt::TtError>, what: &str| {
             let err = r.err().unwrap_or_else(|| panic!("{what}: not refused"));
@@ -525,7 +523,7 @@ fn a_split_weight_is_read_by_a_product_alone() {
         named(e.sum_rows(w), "a reduction");
         assert!(e.download(w).is_err(), "a download");
         assert!(e.place_split(w, 1, &[(n, 32)]).is_err(), "a second split");
-        let other = e.upload(&fractions(21, k * n), k, n).unwrap();
+        let other = e.upload(&unit_floats(21, k * n), k, n).unwrap();
         assert!(
             e.place_split(other, 1, &[(64, 32), (32, 32)]).is_err(),
             "segments short of the columns"
@@ -534,16 +532,16 @@ fn a_split_weight_is_read_by_a_product_alone() {
             e.place_split(other, 2, &[(k, 32)]).is_err(),
             "along a third dimension"
         );
-        let x = e.upload(&fractions(22, k), 1, k).unwrap();
+        let x = e.upload(&unit_floats(22, k), 1, k).unwrap();
         named(e.matmul_dram(w.into(), x.into()), "a split `A`");
         assert!(
             e.matmul_dram(x.into(), MatmulArg::transpose_of(w)).is_err(),
             "a split weight transposed"
         );
-        let tall = e.upload(&fractions(23, 33 * k), 33, k).unwrap();
+        let tall = e.upload(&unit_floats(23, 33 * k), 33, k).unwrap();
         assert!(e.matmul_dram(tall.into(), w.into()).is_err(), "33 rows");
         // A gather wider than the reserve's step (16 tiles) grows it.
-        let wide = e.upload(&fractions(24, k * 1024), k, 1024).unwrap();
+        let wide = e.upload(&unit_floats(24, k * 1024), k, 1024).unwrap();
         e.place_split(wide, 1, &[(1024, 32)]).unwrap();
         let (g, dims) = e.matmul_dram(x.into(), wide.into()).unwrap();
         assert_eq!(dims, [1, 1024]);
@@ -840,8 +838,8 @@ fn consumer_reads_intact(e: &mut E<'_>) -> bool {
     let s = e.mesh().card(0);
     // A long `K` over few columns: few lists to enqueue (the host does not wait for room), much
     // to compute.
-    let la = s.upload(&fractions(53, 16384), 1, 16384).unwrap();
-    let lb = s.upload(&fractions(54, 16384 * 384), 16384, 384).unwrap();
+    let la = s.upload(&unit_floats(53, 16384), 1, 16384).unwrap();
+    let lb = s.upload(&unit_floats(54, 16384 * 384), 16384, 384).unwrap();
     let long = s
         .matmul_dram(&la, &lb, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), 1 << 40)
         .unwrap();
@@ -931,8 +929,8 @@ struct Layer {
 /// chain) or placed by heads: `qkv` by `(q, groups hd)`, `(k, hd)`, `(v, hd)`, `o` by tile
 /// columns, the cache by heads (`place_heads`).
 fn layer(e: &mut E<'_>, a: Attn, split: bool) -> Layer {
-    let wq = fractions(60, a.hidden * a.width());
-    let wo = fractions(61, a.qw() * a.hidden);
+    let wq = unit_floats(60, a.hidden * a.width());
+    let wo = unit_floats(61, a.qw() * a.hidden);
     let qkv = e.upload(&wq, a.hidden, a.width()).unwrap();
     let o = e.upload(&wo, a.qw(), a.hidden).unwrap();
     let zeros = vec![0.0f32; a.len * a.kvw()];
@@ -968,7 +966,7 @@ struct Inputs {
 }
 
 fn inputs_data(a: Attn, t: usize, start: usize, seed: u64) -> Vec<(Vec<u32>, [usize; 2])> {
-    let x = fractions(seed, t * a.hidden);
+    let x = unit_floats(seed, t * a.hidden);
     let rows: Vec<u32> = (0..t).map(|i| (start + i) as u32).collect();
     let mask: Vec<u32> = (0..t)
         .flat_map(|i| (0..a.len).map(move |p| u32::from(p > start + i)))
@@ -1622,7 +1620,7 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
         let caches = |e: &mut E<'_>, split: bool| -> [BufferId; 2] {
             [120u64, 121].map(|s| {
                 let c = e
-                    .upload_bf16(&bf16(fractions(s, a.len * kvw)), a.len, kvw)
+                    .upload_bf16(&bf16(unit_floats(s, a.len * kvw)), a.len, kvw)
                     .unwrap();
                 if split {
                     e.place_heads(c, hd).unwrap();
@@ -1646,11 +1644,11 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
             o_step: [0, hd],
             out: [1, qw],
         };
-        let qs = e.upload(&fractions(122, qw), 1, qw).unwrap();
+        let qs = e.upload(&unit_floats(122, qw), 1, qw).unwrap();
         for p in 0..3usize {
             let i = upload_inputs(e, a, 1, p, 130 + p as u64);
             let kv: [BufferId; 2] = [140u64, 141].map(|s| {
-                e.upload_bf16(&bf16(fractions(s + p as u64, kvw)), 1, kvw)
+                e.upload_bf16(&bf16(unit_floats(s + p as u64, kvw)), 1, kvw)
                     .unwrap()
             });
             let mut outs = Vec::new();
@@ -1705,7 +1703,7 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
 /// The greedy pick's crafted rows over `cols` columns (`h` card 0's, `burn_tt::tp::deal`'s):
 /// `(what, row)`.
 fn pick_rows(cols: usize, h: usize, seed: u64) -> Vec<(&'static str, Vec<f32>)> {
-    let base = |s: u64| -> Vec<f32> { fractions(s, cols).iter().map(|v| v - 4.0).collect() };
+    let base = |s: u64| -> Vec<f32> { unit_floats(s, cols).iter().map(|v| v - 4.0).collect() };
     let with = |s: u64, at: &[(usize, f32)]| {
         let mut r = base(s);
         for &(i, v) in at {
@@ -1780,7 +1778,7 @@ fn pick_rows(cols: usize, h: usize, seed: u64) -> Vec<(&'static str, Vec<f32>)> 
     all_nan_0[..h].iter_mut().for_each(|v| *v = nan);
     rows.push(("card 0's half all NaN", all_nan_0));
     for s in 0..4 {
-        rows.push(("random fractions", fractions(seed + 20 + s, cols)));
+        rows.push(("random fractions", unit_floats(seed + 20 + s, cols)));
         rows.push(("random integers (ties)", integers(seed + 30 + s, cols)));
     }
     rows
@@ -1892,10 +1890,10 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
     with_engine(12, 64, |e| {
         // A ragged vocabulary: card 1's last tile part filled.
         let (v, h) = (burn_tt::tp::TRANSPOSED_SPLIT_MIN + 96 + 17, 64);
-        let table = e.upload(&fractions(80, v * h), v, h).unwrap();
+        let table = e.upload(&unit_floats(80, v * h), v, h).unwrap();
         let one_card = |e: &mut E<'_>, x| one_cards_head(e, x, table);
         // Eager, the logits freed after the pick: one small exchange and no logits gather.
-        let x = e.upload(&fractions(81, h), 1, h).unwrap();
+        let x = e.upload(&unit_floats(81, h), 1, h).unwrap();
         let before = e.exchanges();
         let (c, _) = e
             .matmul_dram(x.into(), MatmulArg::transpose_of(table))
@@ -1927,7 +1925,7 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
         let trace = e.end_trace().unwrap();
         assert_eq!(e.exchanges(), before + 1, "the capture gathers no logits");
         for round in 0..4u64 {
-            let a = fractions(90 + round, h);
+            let a = unit_floats(90 + round, h);
             // Rounds 0 and 2 read the logits (gathered after the replay), 1 and 3 the id alone.
             let read_logits = round % 2 == 0;
             let mut outputs = vec![(id, OutputKind::Bits)];
@@ -2442,7 +2440,7 @@ fn row_oracle(e: &mut E<'_>, rc: RowCase, a: &[f32], w: &[f32], bfp8: bool) -> V
 /// sums carry ~11 significant bits, so `Dst`'s F32 adds round only across a wide range; on a
 /// model's random weights the two orders are mostly the same bits: TINY's logits are).
 fn skewed(seed: u64, m: usize, k: usize, h: usize) -> Vec<f32> {
-    fractions(seed, m * k)
+    unit_floats(seed, m * k)
         .into_iter()
         .enumerate()
         .map(|(i, v)| v * if i % k < h { 256.0 } else { 1.0 / 64.0 })
@@ -2491,7 +2489,7 @@ fn row_parallel_products_are_the_one_card_oracle() {
                 for bfp8 in [false, true] {
                     let what = format!("{rc:?}, exact {exact}, BFP8 {bfp8}");
                     let (a, w) = match exact {
-                        false => (skewed(60, m, k, rc.h()), fractions(61, k * n)),
+                        false => (skewed(60, m, k, rc.h()), unit_floats(61, k * n)),
                         true => (integers(62, m * k), integers(63, k * n)),
                     };
                     let x = e.upload(&a, m, k).unwrap();
@@ -2517,7 +2515,7 @@ fn row_parallel_products_are_the_one_card_oracle() {
                     // `K`'s units.
                     let k0 = 64;
                     let (a0, wc) = match exact {
-                        false => (fractions(64, m * k0), fractions(65, k0 * k)),
+                        false => (unit_floats(64, m * k0), unit_floats(65, k0 * k)),
                         true => (integers(66, m * k0), integers(67, k0 * k)),
                     };
                     let x0 = e.upload(&a0, m, k0).unwrap();
@@ -2578,7 +2576,7 @@ fn row_parallel_controls_bite() {
             exact,
             "a K half one tile off, and the product was exact"
         );
-        let (af, wf) = (fractions(72, m * k), fractions(73, k * n));
+        let (af, wf) = (unit_floats(72, m * k), unit_floats(73, k * n));
         let xf = e.upload(&af, m, k).unwrap();
         let bf = row_weight(e, rc, &wf, false);
         let want = row_oracle(e, rc, &af, &wf, false);
@@ -2622,7 +2620,7 @@ fn row_parallel_controls_bite() {
             n: 64,
             unit: 64,
         };
-        let (a1, w1) = (fractions(74, 64), fractions(75, 64 * 64));
+        let (a1, w1) = (unit_floats(74, 64), unit_floats(75, 64 * 64));
         let x1 = e.upload(&a1, 1, 64).unwrap();
         let b1 = e.upload(&w1, 64, 64).unwrap();
         e.place_split(b1, 0, &[(one.k, one.unit)]).unwrap();
@@ -2648,7 +2646,7 @@ fn row_parallel_controls_bite() {
 fn a_row_parallel_weight_is_read_by_a_product_alone() {
     with_engine(4, 64, |e| {
         let (k, n) = (128, 64);
-        let w = e.upload(&fractions(80, k * n), k, n).unwrap();
+        let w = e.upload(&unit_floats(80, k * n), k, n).unwrap();
         e.place_split(w, 0, &[(k, 32)]).unwrap();
         let named = |r: Result<(BufferId, [usize; 2]), burn_tt::TtError>, what: &str| {
             let err = r.err().unwrap_or_else(|| panic!("{what}: not refused"));
@@ -2661,20 +2659,20 @@ fn a_row_parallel_weight_is_read_by_a_product_alone() {
         named(e.sum_rows(w), "a reduction");
         let err = e.download(w).unwrap_err().to_string();
         assert!(err.contains("by its rows"), "a download: {err}");
-        let x = e.upload(&fractions(81, k), 1, k).unwrap();
+        let x = e.upload(&unit_floats(81, k), 1, k).unwrap();
         named(
             e.matmul_dram(x.into(), MatmulArg::transpose_of(w)),
             "transposed",
         );
-        let xt = e.upload(&fractions(82, n), 1, n).unwrap();
+        let xt = e.upload(&unit_floats(82, n), 1, n).unwrap();
         named(
             e.matmul_dram(MatmulArg::transpose_of(w), xt.into()),
             "as `A`",
         );
-        let tall = e.upload(&fractions(83, 33 * k), 33, k).unwrap();
+        let tall = e.upload(&unit_floats(83, 33 * k), 33, k).unwrap();
         named(e.matmul_dram(tall.into(), w.into()), "33 rows");
         assert!(e.place_split(w, 0, &[(k, 32)]).is_err(), "a second split");
-        let other = e.upload(&fractions(84, k * n), k, n).unwrap();
+        let other = e.upload(&unit_floats(84, k * n), k, n).unwrap();
         let err = e
             .place_split(other, 0, &[(64, 32), (64, 32)])
             .unwrap_err()
@@ -2907,8 +2905,8 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
         let RowCase { m, k, n, .. } = rc;
         let (a, w, x) = (
             skewed(100, m, k, rc.h()),
-            fractions(101, k * n),
-            fractions(102, m * n),
+            unit_floats(101, k * n),
+            unit_floats(102, m * n),
         );
         let b = row_weight(e, rc, &w, false);
         let xa = e.upload(&a, m, k).unwrap();
@@ -3085,9 +3083,9 @@ fn refused_on_one_card(
 fn an_op_one_card_refuses_keeps_nothing_on_either() {
     with_engine(12, 64, |e| {
         let (k, n) = (256usize, 1024usize);
-        let x = e.upload(&fractions(1, 32 * n), 32, n).unwrap();
-        let a = e.upload(&fractions(2, k), 1, k).unwrap();
-        let w = e.upload(&fractions(3, k * n), k, n).unwrap();
+        let x = e.upload(&unit_floats(1, 32 * n), 32, n).unwrap();
+        let a = e.upload(&unit_floats(2, k), 1, k).unwrap();
+        let w = e.upload(&unit_floats(3, k * n), k, n).unwrap();
         for full in [0, 1] {
             let sum = refused_on_one_card(e, full, "a sum", |e| {
                 let (y, _) = e.eltwise(tt_kernels::kind::ADD, 0.0, x, Some(x))?;
@@ -3124,13 +3122,13 @@ fn an_op_one_card_refuses_keeps_nothing_on_either() {
 fn a_cast_one_card_refuses_keeps_nothing_on_either() {
     with_engine(12, 64, |e| {
         let (k, n) = (256usize, 1024usize);
-        let weight = |e: &mut E<'_>, seed| e.upload(&fractions(seed, k * n), k, n).unwrap();
+        let weight = |e: &mut E<'_>, seed| e.upload(&unit_floats(seed, k * n), k, n).unwrap();
         let columns = weight(e, 1);
         e.place_split(columns, 1, &[(n, 32)]).unwrap();
         let rows = weight(e, 2);
         e.place_split(rows, 0, &[(k, 32)]).unwrap();
         // Six experts of a tile row each, a block of zeros after each three.
-        let mut blocks = fractions(3, k * n);
+        let mut blocks = unit_floats(3, k * n);
         blocks[3 * 32 * n..4 * 32 * n].fill(0.0);
         blocks[7 * 32 * n..].fill(0.0);
         let experts = e.upload(&blocks, k, n).unwrap();

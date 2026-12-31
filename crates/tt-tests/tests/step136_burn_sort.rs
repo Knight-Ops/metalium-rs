@@ -13,6 +13,7 @@ use burn_tt::TtBackend;
 use tt_kernels::sfpu::sort::reference;
 use tt_kernels::tensor::Elem;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits_of;
 use tt_tests::data::lcg_word;
 
 const F32_SPECIALS: [u32; 22] = [
@@ -102,15 +103,6 @@ fn f32_tensor<const D: usize>(
 ) -> Tensor<TtBackend, D> {
     let v: Vec<f32> = bits.iter().copied().map(f32::from_bits).collect();
     Tensor::from_data(TensorData::new(v, shape), d)
-}
-
-fn bits_of<const D: usize>(t: Tensor<TtBackend, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 fn ints_of<const D: usize>(t: Tensor<TtBackend, D, Int>) -> Vec<u32> {
@@ -359,10 +351,7 @@ mod residency {
     use tt_kernels::sfpu::sort::reference;
     use tt_kernels::tensor::Elem;
     use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-    fn float_bits(t: Vec<f32>) -> Vec<u32> {
-        t.into_iter().map(f32::to_bits).collect()
-    }
+    use tt_tests::compare::bits_of;
 
     fn lane_oracle(
         elem: Elem,
@@ -447,7 +436,7 @@ mod residency {
                 resident(&vp);
                 resident(&i.clone().into_primitive());
                 let (want_v, want_i) = lane_oracle(Elem::F32, rows, cols, &held, dim, false);
-                assert_eq!(float_bits(v.into_data().to_vec::<f32>().unwrap()), want_v);
+                assert_eq!(bits_of(v), want_v);
                 assert_eq!(
                     i.into_data()
                         .to_vec::<i32>()
@@ -478,7 +467,7 @@ mod residency {
     /// What the device holds after `add_scalar(0.0)`: read back, once, outside
     /// any measured region.
     fn bits_after_add(t: &Tensor<TtBackend, 2>) -> Vec<u32> {
-        float_bits(t.clone().into_data().to_vec::<f32>().unwrap())
+        bits_of(t.clone())
     }
 
     #[test]
@@ -525,11 +514,7 @@ mod residency {
                         "k={k} dim={dim}"
                     );
                     assert_native_model(&report);
-                    assert_eq!(
-                        float_bits(top.into_data().to_vec::<f32>().unwrap()),
-                        take(&want_v),
-                        "topk values k={k} dim={dim}"
-                    );
+                    assert_eq!(bits_of(top), take(&want_v), "topk values k={k} dim={dim}");
                     assert_eq!(
                         idx.into_data()
                             .to_vec::<i32>()
@@ -555,11 +540,7 @@ mod residency {
                     );
                     let (plain, report) = burn_tt::with_report(|| x.clone().topk(k, dim));
                     assert_native_model(&report);
-                    assert_eq!(
-                        float_bits(plain.into_data().to_vec::<f32>().unwrap()),
-                        take(&want_v),
-                        "topk k={k} dim={dim}"
-                    );
+                    assert_eq!(bits_of(plain), take(&want_v), "topk k={k} dim={dim}");
                 }
             }
             // Integer top-k.
@@ -621,11 +602,8 @@ mod residency {
                 chain(ours(&a, [m, k]), ours(&b, [k, n]), ours(&w, [n, 4]))
             });
             assert_native_model(&report);
-            fn data<B: burn::tensor::backend::Backend>(t: Tensor<B, 2>) -> Vec<f32> {
-                t.into_data().to_vec::<f32>().unwrap()
-            }
             for (i, (g, w)) in got.into_iter().zip(want).enumerate() {
-                assert_eq!(float_bits(data(g)), float_bits(data(w)), "output {i}");
+                assert_eq!(bits_of(g), bits_of(w), "output {i}");
             }
         });
     }
@@ -731,10 +709,7 @@ mod residency {
                     want[r * cols + idx[r * cols + e] as usize] += weights[r * cols + e];
                 }
             }
-            assert_eq!(
-                float_bits(grad.into_data().to_vec::<f32>().unwrap()),
-                float_bits(want)
-            );
+            assert_eq!(bits_of(grad), tt_tests::compare::bits(&want));
         });
     }
 }
@@ -905,10 +880,7 @@ mod long_axes {
     use tt_kernels::sfpu::sort::reference;
     use tt_kernels::tensor::Elem;
     use tt_tests::burn_device::{with_device, Config};
-
-    fn bits_of(v: Vec<f32>) -> Vec<u32> {
-        v.into_iter().map(f32::to_bits).collect()
-    }
+    use tt_tests::compare::bits_of;
 
     #[test]
     fn equal_keys_keep_original_order_across_tiles_in_both_directions() {
@@ -926,7 +898,7 @@ mod long_axes {
                 } else {
                     x.clone().sort_with_indices(0)
                 };
-                let got_v = bits_of(v.into_data().to_vec::<f32>().unwrap());
+                let got_v = bits_of(v);
                 let got_i: Vec<u32> = i
                     .into_data()
                     .to_vec::<i32>()
@@ -971,10 +943,7 @@ mod long_axes {
                 .collect();
             let x = Tensor::<TtBackend, 1>::from_data(TensorData::new(nans.clone(), [70]), &d);
             let flex = Tensor::<Flex, 1>::from_data(TensorData::new(nans, [70]), &FlexDevice);
-            assert_eq!(
-                bits_of(x.sort(0).into_data().to_vec::<f32>().unwrap()),
-                bits_of(flex.sort(0).into_data().to_vec::<f32>().unwrap())
-            );
+            assert_eq!(bits_of(x.sort(0)), bits_of(flex.sort(0)));
         });
     }
 
@@ -998,11 +967,7 @@ mod long_axes {
                     );
                     let (v, i) = x.sort_descending_with_indices(dim);
                     let (fv, _) = flex.sort_descending_with_indices(dim);
-                    assert_eq!(
-                        bits_of(v.into_data().to_vec::<f32>().unwrap()),
-                        bits_of(fv.into_data().to_vec::<f32>().unwrap()),
-                        "{shape:?} dim {dim}"
-                    );
+                    assert_eq!(bits_of(v), bits_of(fv), "{shape:?} dim {dim}");
                     // Indices: each lane's are a permutation, ties ascending.
                     let idx = i.into_data().to_vec::<i32>().unwrap();
                     let n = shape[dim];
@@ -1045,8 +1010,8 @@ mod long_axes {
                         &FlexDevice,
                     );
                     assert_eq!(
-                        bits_of(x.sort(dim).into_data().to_vec::<f32>().unwrap()),
-                        bits_of(flex.sort(dim).into_data().to_vec::<f32>().unwrap()),
+                        bits_of(x.sort(dim)),
+                        bits_of(flex.sort(dim)),
                         "{shape:?} dim {dim}"
                     );
                 }

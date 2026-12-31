@@ -16,6 +16,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Operand, Pad};
 use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     let tiles = if ON_SILICON {
@@ -49,29 +51,10 @@ fn bf16_bits(seed: u64, n: usize) -> Vec<u16> {
         .collect()
 }
 
-fn f32_values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 fn widened(bits: &[u16]) -> Vec<f32> {
     bits.iter()
         .map(|&b| f32::from_bits(u32::from(b) << 16))
         .collect()
-}
-
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
 }
 
 /// `A [m, k] @ B^T`, `B` stored `[n, k]`: in BF16 slots, against the same `B` widened.
@@ -87,7 +70,7 @@ fn check<T: tt_device::Transport>(
     #[cfg(not(feature = "silicon"))]
     let _ = bf16_result;
     let a = s
-        .upload(&f32_values(m as u64 * 7 + k as u64, m * k), m, k)
+        .upload(&unit_floats(m as u64 * 7 + k as u64, m * k), m, k)
         .unwrap();
     let bits = bf16_bits(n as u64 * 31 + k as u64, n * k);
     // Padding undefined, as a BF16 activation's is: `K`'s is met before the product.
@@ -105,10 +88,10 @@ fn check<T: tt_device::Transport>(
     };
     let want = product(s, &wide, Elem::F32);
     let got = product(s, &b, Elem::F32);
-    assert_bits(
-        what,
+    assert_same_bits(
         &s.download(&got).unwrap(),
         &s.download(&want).unwrap(),
+        what,
     );
     // A BF16 result: the same product rounded once at its pack. Silicon only: ttsim does not pack
     // FP32 to BF16 (`ttsim-divergence.md`, "BF16 late narrowing").
@@ -123,7 +106,7 @@ fn check<T: tt_device::Transport>(
             v
         };
         let (g, w) = (as_f32(s, got16), as_f32(s, want16));
-        assert_bits(&format!("{what}, a BF16 result"), &g, &w);
+        assert_same_bits(&g, &w, &format!("{what}, a BF16 result"));
     }
     for t in [a, b, wide, want, got] {
         s.free(t).unwrap();
@@ -146,7 +129,7 @@ fn a_transposed_bf16_b_is_its_widened_product_on_every_path() {
 fn a_transposed_bf16_b_is_not_read_untransposed() {
     with_session(|s| {
         let k = 64;
-        let a = s.upload(&f32_values(3, 32 * k), 32, k).unwrap();
+        let a = s.upload(&unit_floats(3, 32 * k), 32, k).unwrap();
         let bits = bf16_bits(5, k * k);
         let b = DramTensor::from_bf16(s.upload_bf16(&bits, k, k).unwrap(), Pad::Zero);
         let product = |s: &mut Session<_>, transposed| {

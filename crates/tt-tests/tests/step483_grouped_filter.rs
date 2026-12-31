@@ -17,6 +17,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::bfp8::round_trip;
+use tt_tests::compare::bits;
 use tt_tests::kept::runs_again;
 
 fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
@@ -38,10 +39,6 @@ fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 fn short(v: Vec<f32>) -> Vec<f32> {
     let cut = |x: f32| f32::from_bits(x.to_bits() & 0xffff_0000);
     v.into_iter().map(cut).collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn upload<T: tt_device::Transport>(

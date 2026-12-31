@@ -28,21 +28,11 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Block;
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// The `[r, c]` block at `[r0, c0]` of a row-major `[_, cols]` matrix, transposed if asked.
 fn block(v: &[f32], cols: usize, [r0, c0]: [usize; 2], [r, c]: [usize; 2], t: bool) -> Vec<f32> {
@@ -56,13 +46,6 @@ fn block(v: &[f32], cols: usize, [r0, c0]: [usize; 2], [r, c]: [usize; 2], t: bo
         .flat_map(|j| (0..r).map(move |i| (i, j)))
         .map(|(i, j)| b[i * c + j])
         .collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
 }
 
 /// One operand: a row-major `[rows, cols]` matrix and each product's block of it.
@@ -125,7 +108,7 @@ fn check<T: tt_device::Transport>(
             .matmul_dram(&pa, &pb, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
         let want = s.download(&want).unwrap();
-        assert_bits(
+        assert_same_bits(
             &got[i * m * n..(i + 1) * m * n],
             &want,
             &format!("{what}: product {i}"),
@@ -154,8 +137,8 @@ fn ragged_products_over_blocks_read_in_place() {
     with_gate_tile(|s| {
         let (tokens, heads, dk) = (197, 3, 64);
         let width = heads * dk;
-        let q = floats(1, tokens * width);
-        let k = floats(2, tokens * width);
+        let q = unit_floats(1, tokens * width);
+        let k = unit_floats(2, tokens * width);
         let head = |h: usize| [0, h * dk];
         let qa = Operand {
             data: &q,
@@ -169,7 +152,7 @@ fn ragged_products_over_blocks_read_in_place() {
         };
         check(s, &qa, &kb, [tokens, dk, tokens], "vit q k^t");
 
-        let p = floats(3, heads * tokens * tokens);
+        let p = unit_floats(3, heads * tokens * tokens);
         let pa = Operand {
             data: &p,
             dims: [heads * tokens, tokens],
@@ -196,8 +179,8 @@ fn stacked_heads_over_ragged_sequences() {
                     continue;
                 }
                 let what = format!("m {m}, t {t}");
-                let q = floats(10 + t as u64, heads * m * dk);
-                let k = floats(20 + t as u64, heads * t * dk);
+                let q = unit_floats(10 + t as u64, heads * m * dk);
+                let k = unit_floats(20 + t as u64, heads * t * dk);
                 let qa = Operand {
                     data: &q,
                     dims: [heads * m, dk],
@@ -210,7 +193,7 @@ fn stacked_heads_over_ragged_sequences() {
                 };
                 check(s, &qa, &kb, [m, dk, t], &format!("{what}: q k^t"));
 
-                let p = floats(30 + t as u64, heads * m * t);
+                let p = unit_floats(30 + t as u64, heads * m * t);
                 let pa = Operand {
                     data: &p,
                     dims: [heads * m, t],
@@ -240,8 +223,8 @@ fn stacked_heads_over_ragged_sequences() {
 fn shared_blocks_and_a_transposed_k_side() {
     with_gate_tile(|s| {
         let (heads, groups, dk, t) = (9, 3, 64, 33);
-        let q = floats(40, heads * dk);
-        let k = floats(41, groups * t * dk);
+        let q = unit_floats(40, heads * dk);
+        let k = unit_floats(41, groups * t * dk);
         let qa = Operand {
             data: &q,
             dims: [heads, dk],
@@ -258,8 +241,8 @@ fn shared_blocks_and_a_transposed_k_side() {
 
         // `A_i^T B_i`: `A` stacks `[t, 40]` blocks by rows, read transposed (`[40, t]`).
         let (count, m, n) = (3, 40, 48);
-        let a = floats(42, count * t * m);
-        let b = floats(43, count * t * n);
+        let a = unit_floats(42, count * t * m);
+        let b = unit_floats(43, count * t * n);
         let aa = Operand {
             data: &a,
             dims: [count * t, m],
@@ -291,9 +274,9 @@ fn padding_off_k_is_used_as_it_is() {
         };
         let (heads, t) = (4usize, 40usize);
         for dk in [64usize, 40] {
-            let q = floats(41, heads * dk);
-            let bias = floats(42, dk);
-            let kv = floats(43, heads * t * dk);
+            let q = unit_floats(41, heads * dk);
+            let bias = unit_floats(42, dk);
+            let kv = unit_floats(43, heads * t * dk);
             let x = s.upload(&q, heads, dk).unwrap();
             let b = s.upload(&bias, 1, dk).unwrap();
             let xb = s.eltwise(add_row, &x, Some(&b)).unwrap();
@@ -337,7 +320,7 @@ fn padding_off_k_is_used_as_it_is() {
                     .matmul_dram(&pa, &pb, (ROUTE, Fidelity::HiFi4), BUDGET)
                     .unwrap();
                 let want = s.download(&want).unwrap();
-                assert_bits(
+                assert_same_bits(
                     &got[h * t..(h + 1) * t],
                     &want,
                     &format!("d {dk}: product {h}"),

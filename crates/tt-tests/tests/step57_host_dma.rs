@@ -13,19 +13,8 @@ use tt_device::Transport;
 use tt_isa::dm::{error, op};
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile};
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 const L1_AT: u32 = 0x2_0000;
 

@@ -12,23 +12,12 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread};
 use tt_kernels::tensor::{BlockStream, DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
-
-/// Values in about [-1, 1] with every FP32 mantissa bit live.
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 
 /// [`values`] rounded to BF16 (ties-even): a BF16 checkpoint's weights widened to FP32.
 fn bf16_values(seed: u64, n: usize) -> Vec<f32> {
-    values(seed, n)
+    unit_floats(seed, n)
         .into_iter()
         .map(|v| {
             let b = v.to_bits();
@@ -36,13 +25,6 @@ fn bf16_values(seed: u64, n: usize) -> Vec<f32> {
             f32::from_bits(r & 0xffff_0000)
         })
         .collect()
-}
-
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
 }
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -128,7 +110,7 @@ fn a_stored_bf16_weight_multiplies_as_its_fp32_values() {
         ];
         for (seed, (m, k, n, limit, block, what)) in cases.into_iter().enumerate() {
             let seed = seed as u64;
-            let a = s.upload(&values(100 + seed, m * k), m, k).unwrap();
+            let a = s.upload(&unit_floats(100 + seed, m * k), m, k).unwrap();
             let wv = bf16_values(200 + seed, k * n);
             let w = s.upload(&wv, k, n).unwrap();
             let stored = store(s, &w, &wv);
@@ -146,7 +128,7 @@ fn a_stored_bf16_weight_multiplies_as_its_fp32_values() {
                 let got = mm(s, &a, &stored);
                 let (want_v, got_v) = (s.download(&want).unwrap(), s.download(&got).unwrap());
                 assert!(want_v.iter().any(|&v| v != 0.0), "{what}: an empty product");
-                assert_bits(&format!("{what}, looped {looped}"), &got_v, &want_v);
+                assert_same_bits(&got_v, &want_v, &format!("{what}, looped {looped}"));
                 s.free(want).unwrap();
                 s.free(got).unwrap();
             }
@@ -154,10 +136,10 @@ fn a_stored_bf16_weight_multiplies_as_its_fp32_values() {
             // The stored weight widens back to the values it was stored from, after the
             // products (watched failing: the widening kept a product's unpacker `Z` counter).
             let widened = s.widen_bf16(&stored).unwrap();
-            assert_bits(
-                &format!("{what}: widened"),
+            assert_same_bits(
                 &s.download(&widened).unwrap(),
                 &s.download(&w).unwrap(),
+                &format!("{what}: widened"),
             );
             for t in [a, w, stored, widened] {
                 s.free(t).unwrap();
@@ -168,8 +150,8 @@ fn a_stored_bf16_weight_multiplies_as_its_fp32_values() {
 
         // The control: a weight with bits below BF16's is not the weight its storage holds.
         let (m, k, n) = (32, 256, 64);
-        let a = s.upload(&values(1, m * k), m, k).unwrap();
-        let wv = values(2, k * n);
+        let a = s.upload(&unit_floats(1, m * k), m, k).unwrap();
+        let wv = unit_floats(2, k * n);
         let w = s.upload(&wv, k, n).unwrap();
         // On ttsim the host's truncation stands for the card's rounding: either loses the bits.
         let stored = store(s, &w, &wv);
@@ -236,12 +218,12 @@ fn prefetched_bf16_weights_replay_as_fp32_weights() {
         let wv = [(1, K), (2, K), (3, 256)].map(|(seed, n)| bf16_values(seed, K * n));
         let w = [0, 1, 2].map(|i| s.upload(&wv[i], K, wv[i].len() / K).unwrap());
         let stored = [0, 1, 2].map(|i| store(s, &w[i], &wv[i]));
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let mut runs = Vec::new();
         for weights in [&w, &stored] {
             let warm = forward(s, weights, &x);
             s.free(warm).unwrap();
-            s.write(&x, &values(10, K)).unwrap();
+            s.write(&x, &unit_floats(10, K)).unwrap();
             s.begin_trace().unwrap();
             let y = forward(s, weights, &x);
             let id = s.end_trace().unwrap();
@@ -254,7 +236,7 @@ fn prefetched_bf16_weights_replay_as_fp32_weights() {
             assert!(read_ahead, "the idle units read the weights ahead");
             let mut replays = vec![s.download(&y).unwrap()];
             for round in 0..2u64 {
-                s.write(&x, &values(20 + round, K)).unwrap();
+                s.write(&x, &unit_floats(20 + round, K)).unwrap();
                 s.replay(id).unwrap();
                 s.sync().unwrap();
                 replays.push(s.download(&y).unwrap());
@@ -264,7 +246,7 @@ fn prefetched_bf16_weights_replay_as_fp32_weights() {
             runs.push(replays);
         }
         for (i, (got, want)) in runs[1].iter().zip(&runs[0]).enumerate() {
-            assert_bits(&format!("run {i}"), got, want);
+            assert_same_bits(got, want, &format!("run {i}"));
         }
         for t in w.into_iter().chain(stored).chain([x]) {
             s.free(t).unwrap();

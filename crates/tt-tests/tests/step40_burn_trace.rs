@@ -9,20 +9,13 @@
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::{Trace, TtBackend};
 use tt_tests::burn_device::{with_device, Config};
-
-type T2 = Tensor<TtBackend, 2>;
+use tt_tests::data::floats_in;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
+    floats_in(seed, n, -0.5..0.5)
 }
+
+type T2 = Tensor<TtBackend, 2>;
 
 fn primitive<const D: usize>(t: Tensor<TtBackend, D>) -> burn_tt::TtTensor {
     match t.into_primitive() {

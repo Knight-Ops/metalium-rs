@@ -29,27 +29,10 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread};
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 
 const K: usize = 1024;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -105,7 +88,7 @@ fn captured<T: tt_device::Transport>(
     inputs: &[u64],
 ) -> (Vec<Vec<f32>>, Ranges) {
     let n = x.rows * x.cols;
-    s.write(x, &values(inputs[0], n)).unwrap();
+    s.write(x, &unit_floats(inputs[0], n)).unwrap();
     s.set_busy_prefetch(on);
     s.set_read_ahead_early(early);
     s.begin_trace().unwrap();
@@ -115,7 +98,7 @@ fn captured<T: tt_device::Transport>(
     s.set_read_ahead_early(true);
     let mut runs = vec![s.download(&y).unwrap()];
     for &seed in &inputs[1..] {
-        s.write(x, &values(seed, n)).unwrap();
+        s.write(x, &unit_floats(seed, n)).unwrap();
         s.replay(id).unwrap();
         s.sync().unwrap();
         runs.push(s.download(&y).unwrap());
@@ -137,8 +120,8 @@ fn a_products_units_read_their_b_under_the_ops_before_it() {
         s.set_spread(Spread::Fixed(4));
         s.set_weight_prefetch(false);
         let w = [(1, K), (2, K), (3, 256)]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = forward(s, &w, &x);
         s.free(warm).unwrap();
         let inputs = [10, 20, 21];
@@ -146,12 +129,12 @@ fn a_products_units_read_their_b_under_the_ops_before_it() {
         let (on, on_ranges) = captured(s, &w, &x, (true, false), &inputs);
         // The ops run fresh on each input: no capture, so no prefetch.
         for (i, &seed) in inputs.iter().enumerate() {
-            s.write(&x, &values(seed, K)).unwrap();
+            s.write(&x, &unit_floats(seed, K)).unwrap();
             let y = forward(s, &w, &x);
             let want = s.download(&y).unwrap();
             s.free(y).unwrap();
-            assert_bits(&format!("busy prefetch off, run {i}"), &off[i], &want);
-            assert_bits(&format!("busy prefetch on, run {i}"), &on[i], &want);
+            assert_same_bits(&off[i], &want, &format!("busy prefetch off, run {i}"));
+            assert_same_bits(&on[i], &want, &format!("busy prefetch on, run {i}"));
         }
         // The ops in capture order: the products (the packed-A packing ops among them) and
         // the element-wise ops. The two element-wise ops are the ones whose range differs.
@@ -205,18 +188,18 @@ fn a_few_rows_products_read_two_chunks_of_their_b_under_the_ops_before_it() {
             let before = copies();
             s.set_block_stream(BlockStream::Fixed([1, 8, 2]));
             let w = [(1, K), (2, K), (3, 256)]
-                .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
-            let x = s.upload(&values(10, 4 * K), 4, K).unwrap();
+                .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
+            let x = s.upload(&unit_floats(10, 4 * K), 4, K).unwrap();
             let inputs = [10, 20, 21];
             let (off, off_ranges) = captured(s, &w, &x, (false, false), &inputs);
             let (on, on_ranges) = captured(s, &w, &x, (true, false), &inputs);
             for (i, &seed) in inputs.iter().enumerate() {
-                s.write(&x, &values(seed, 4 * K)).unwrap();
+                s.write(&x, &unit_floats(seed, 4 * K)).unwrap();
                 let y = forward(s, &w, &x);
                 let want = s.download(&y).unwrap();
                 s.free(y).unwrap();
-                assert_bits(&format!("busy prefetch off, run {i}"), &off[i], &want);
-                assert_bits(&format!("busy prefetch on, run {i}"), &on[i], &want);
+                assert_same_bits(&off[i], &want, &format!("busy prefetch off, run {i}"));
+                assert_same_bits(&on[i], &want, &format!("busy prefetch on, run {i}"));
             }
             assert_eq!(off_ranges.len(), on_ranges.len(), "the same ops");
             // How much later each op starts on a unit than without: the lists moved in ahead of it, and
@@ -257,20 +240,20 @@ fn a_products_units_read_their_b_before_the_product_befores_barrier() {
         s.set_spread(Spread::Fixed(4));
         s.set_weight_prefetch(false);
         let w = [(1, K), (2, K), (3, 256)]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = forward(s, &w, &x);
         s.free(warm).unwrap();
         let inputs = [10, 20, 21];
         let (after, after_ranges) = captured(s, &w, &x, (true, false), &inputs);
         let (early, early_ranges) = captured(s, &w, &x, (true, true), &inputs);
         for (i, &seed) in inputs.iter().enumerate() {
-            s.write(&x, &values(seed, K)).unwrap();
+            s.write(&x, &unit_floats(seed, K)).unwrap();
             let y = forward(s, &w, &x);
             let want = s.download(&y).unwrap();
             s.free(y).unwrap();
-            assert_bits(&format!("after the arrival, run {i}"), &after[i], &want);
-            assert_bits(&format!("before the arrival, run {i}"), &early[i], &want);
+            assert_same_bits(&after[i], &want, &format!("after the arrival, run {i}"));
+            assert_same_bits(&early[i], &want, &format!("before the arrival, run {i}"));
         }
         assert_eq!(after_ranges.len(), early_ranges.len(), "the same ops");
         let held = |ranges: &Ranges, u: usize| -> usize { ranges.iter().map(|r| r[u].len()).sum() };
@@ -337,7 +320,7 @@ fn captured_idle<T: tt_device::Transport>(
     x: &DramTensor,
     inputs: &[u64],
 ) -> (Vec<Vec<f32>>, Ops) {
-    s.write(x, &values(inputs[0], K)).unwrap();
+    s.write(x, &unit_floats(inputs[0], K)).unwrap();
     s.set_busy_prefetch(false);
     s.begin_trace().unwrap();
     let y = forward_wide_first(s, w, x);
@@ -345,7 +328,7 @@ fn captured_idle<T: tt_device::Transport>(
     s.set_busy_prefetch(true);
     let mut runs = vec![s.download(&y).unwrap()];
     for &seed in &inputs[1..] {
-        s.write(x, &values(seed, K)).unwrap();
+        s.write(x, &unit_floats(seed, K)).unwrap();
         s.replay(id).unwrap();
         s.sync().unwrap();
         runs.push(s.download(&y).unwrap());
@@ -371,18 +354,18 @@ fn an_idle_units_list_reads_its_b_after_its_anchors_barrier() {
     with_session(|s| {
         s.set_weight_prefetch(true);
         let w = [(1, K), (2, K), (3, 256)]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = forward_wide_first(s, &w, &x);
         s.free(warm).unwrap();
         let inputs = [10, 20, 21];
         let (runs, ops) = captured_idle(s, &w, &x, &inputs);
         for (i, &seed) in inputs.iter().enumerate() {
-            s.write(&x, &values(seed, K)).unwrap();
+            s.write(&x, &unit_floats(seed, K)).unwrap();
             let y = forward_wide_first(s, &w, &x);
             let want = s.download(&y).unwrap();
             s.free(y).unwrap();
-            assert_bits(&format!("run {i}"), &runs[i], &want);
+            assert_same_bits(&runs[i], &want, &format!("run {i}"));
         }
         let mut lists = 0;
         for (k, (_, ahead)) in ops.iter().enumerate() {
@@ -446,8 +429,8 @@ fn what_a_product_reads_ahead_is_counted_as_its_own() {
         s.set_count_trace_bytes(true);
         let ns = [K, K, 256];
         let w = [(1, ns[0]), (2, ns[1]), (3, ns[2])]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
         let warm = forward(s, &w, &x);
         s.free(warm).unwrap();
         let weights = ns.map(|n| ((K / 32) * n.div_ceil(32)) as u64 * tt_isa::dm::TILE_SLOT);
@@ -509,10 +492,10 @@ fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
         s.set_spread(Spread::Fixed(4));
         s.set_weight_prefetch(false);
         let w = [(1, K), (2, K), (3, 256)]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
         let xs: Vec<DramTensor> = (0..3)
             .map(|i| {
-                let bits: Vec<u16> = values(40 + i, K)
+                let bits: Vec<u16> = unit_floats(40 + i, K)
                     .iter()
                     .map(|v| (v.to_bits() >> 16) as u16)
                     .collect();
@@ -566,7 +549,7 @@ fn a_bf16_rows_products_read_their_b_under_the_ops_before_it() {
                 }
                 for (o, (t, want)) in out.iter().zip(&fresh).enumerate() {
                     let label = format!("busy prefetch {on}, run {run}, output {o}");
-                    assert_bits(&label, &s.download(t).unwrap(), want);
+                    assert_same_bits(&s.download(t).unwrap(), want, &label);
                 }
             }
             ranges.push(

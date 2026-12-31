@@ -30,6 +30,7 @@ use tt_kernels::sfpu::reduce::{
 use tt_kernels::tensor::reduce_splits;
 use tt_tests::backend::with_tiles;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 /// Columns of a row too long for one run, its last tile ragged.
 const LONG: usize = 32 * 230 + 5;
@@ -45,10 +46,6 @@ fn fractions(seed: u64, n: usize) -> Vec<f32> {
             (x >> 40) as f32 / (1u64 << 24) as f32
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 #[test]

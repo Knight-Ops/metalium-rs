@@ -29,6 +29,7 @@ use burn_tt::{
 };
 use tt_models::parallel::{Link, RingLink};
 use tt_tests::burn_device::{with_mesh_group, Config};
+use tt_tests::compare::bits;
 
 const N: usize = 4;
 type T = Tensor<TtBackend, 2>;
@@ -68,10 +69,6 @@ fn native(t: &T) -> TtTensor {
 
 fn of(t: &TtTensor) -> T {
     T::from_primitive(TensorPrimitive::Float(t.clone()))
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// What the card holds, past any host copy.

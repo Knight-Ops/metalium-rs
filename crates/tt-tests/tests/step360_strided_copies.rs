@@ -19,6 +19,7 @@ use tt_isa::dm::{self, op, Mover};
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
 
 const POISON: u8 = 0xA5;
@@ -28,18 +29,6 @@ const SRC_LEN: usize = 32 << 10;
 /// The destination, poisoned before each list.
 const DST: u32 = SRC + SRC_LEN as u32;
 const DST_LEN: usize = 32 << 10;
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
     let dram = d.dram_grid(w).unwrap();

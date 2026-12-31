@@ -14,18 +14,8 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::with_gate_tile;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::compare::bits_of;
+use tt_tests::data::unit_floats;
 
 /// Values that exercise every branch the kernels have, and no denormals.
 fn edgy(seed: u64, n: usize) -> Vec<f32> {
@@ -45,7 +35,7 @@ fn edgy(seed: u64, n: usize) -> Vec<f32> {
         1.0,
         -1.0,
     ];
-    let mut v = floats(seed, n);
+    let mut v = unit_floats(seed, n);
     for (i, x) in v.iter_mut().enumerate() {
         if i % 7 == 0 {
             *x = specials[(i / 7) % specials.len()];
@@ -56,15 +46,6 @@ fn edgy(seed: u64, n: usize) -> Vec<f32> {
 
 fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-fn bits(t: Tensor<Flex, 2>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|x| x.to_bits())
-        .collect()
 }
 
 /// NaNs compare by class: the hardware's NaN payload is its own.
@@ -93,43 +74,55 @@ fn every_kind_matches_flex_bit_for_bit() {
                 let bias = s.upload(&row, 1, c).unwrap();
                 let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
                 let cases: Vec<(&str, SfpuOp, f32, bool, Vec<u32>)> = vec![
-                    ("add", kind::ADD, 0.0, false, bits(fa.clone() + fb.clone())),
-                    ("sub", kind::SUB, 0.0, false, bits(fa.clone() - fb.clone())),
-                    ("mul", kind::MUL, 0.0, false, bits(fa.clone() * fb)),
+                    (
+                        "add",
+                        kind::ADD,
+                        0.0,
+                        false,
+                        bits_of(fa.clone() + fb.clone()),
+                    ),
+                    (
+                        "sub",
+                        kind::SUB,
+                        0.0,
+                        false,
+                        bits_of(fa.clone() - fb.clone()),
+                    ),
+                    ("mul", kind::MUL, 0.0, false, bits_of(fa.clone() * fb)),
                     (
                         "mul 0.5",
                         kind::MUL_SCALAR,
                         0.5,
                         false,
-                        bits(fa.clone() * 0.5),
+                        bits_of(fa.clone() * 0.5),
                     ),
                     (
                         "mul 0.1",
                         kind::MUL_SCALAR,
                         0.1,
                         false,
-                        bits(fa.clone() * 0.1),
+                        bits_of(fa.clone() * 0.1),
                     ),
                     (
                         "add 0.1",
                         kind::ADD_SCALAR,
                         0.1,
                         false,
-                        bits(fa.clone() + 0.1),
+                        bits_of(fa.clone() + 0.1),
                     ),
                     (
                         "sub 3 (add -3)",
                         kind::ADD_SCALAR,
                         -3.0,
                         false,
-                        bits(fa.clone() - 3.0),
+                        bits_of(fa.clone() - 3.0),
                     ),
                     (
                         "relu",
                         kind::RELU,
                         0.0,
                         false,
-                        bits(activation::relu(fa.clone())),
+                        bits_of(activation::relu(fa.clone())),
                     ),
                     (
                         "relu backward",
@@ -147,7 +140,7 @@ fn every_kind_matches_flex_bit_for_bit() {
                         kind::ADD_ROW,
                         0.0,
                         true,
-                        bits(fa + flex(&row, 1, c)),
+                        bits_of(fa + flex(&row, 1, c)),
                     ),
                 ];
                 for (label, k, scalar, use_row, want) in cases {
@@ -199,7 +192,7 @@ fn the_sum_over_rows_matches_flex_bit_for_bit() {
     with_gate_tile(|s| {
         for [r, c] in [[37, 70], [64, 128], [7000, 40]] {
             let v = edgy(r as u64 * 3, r * c);
-            let want = bits(flex(&v, r, c).sum_dim(0));
+            let want = bits_of(flex(&v, r, c).sum_dim(0));
             let a = s.upload(&v, r, c).unwrap();
             let out = s.sum_rows(&a).unwrap();
             assert_eq!((out.rows, out.cols), (1, c));
@@ -220,7 +213,7 @@ fn the_sum_over_rows_matches_flex_bit_for_bit() {
 fn a_row_view_is_the_rows_it_names() {
     with_gate_tile(|s| {
         let [r, c] = [200, 70];
-        let v = floats(77, r * c);
+        let v = unit_floats(77, r * c);
         let a = s.upload(&v, r, c).unwrap();
         for (first, n) in [(0, 64), (64, 64), (192, 8), (32, 168)] {
             let view = a.rows_view(first, n).unwrap();
@@ -235,7 +228,7 @@ fn a_row_view_is_the_rows_it_names() {
         assert!(a.rows_view(16, 32).is_err(), "not a tile row");
         assert!(a.rows_view(0, 40).is_err(), "ends inside a tile row");
         // As a matmul operand: rows 64..128 against the host product.
-        let w = floats(78, c * 32);
+        let w = unit_floats(78, c * 32);
         let bw = s.upload(&w, c, 32).unwrap();
         let view = a.rows_view(64, 64).unwrap();
         let got = s
@@ -308,12 +301,12 @@ fn padding_rows_stay_out_of_a_later_accumulation() {
             // The element-wise result itself is right: the crop hides the
             // padding, which is why nothing else noticed.
             let fxb = flex(&xv, r, c) + flex(&bv, 1, c);
-            assert_same(&s.download(&xb).unwrap(), &bits(fxb.clone()), "x + b");
+            assert_same(&s.download(&xb).unwrap(), &bits_of(fxb.clone()), "x + b");
 
             let sum = s.sum_rows(&xb).unwrap();
             assert_same(
                 &s.download(&sum).unwrap(),
-                &bits(fxb.clone().sum_dim(0)),
+                &bits_of(fxb.clone().sum_dim(0)),
                 &format!("[{r}, {c}]: (x + b).sum_dim(0)"),
             );
 
@@ -331,7 +324,7 @@ fn padding_rows_stay_out_of_a_later_accumulation() {
                 .unwrap();
             assert_same(
                 &s.download(&prod).unwrap(),
-                &bits(fxb.transpose().matmul(fyd)),
+                &bits_of(fxb.transpose().matmul(fyd)),
                 &format!("[{r}, {c}]: (x + b)^T @ (y + d)"),
             );
             for t in [x, b, y, d, xb, yd, sum, prod] {
@@ -363,7 +356,7 @@ fn the_longest_runs_fit_and_match_flex() {
                     scalar: 0.0,
                 },
                 Some(&bias),
-                bits(fa.clone() + flex(&row, 1, c)),
+                bits_of(fa.clone() + flex(&row, 1, c)),
             ),
             (
                 "add",
@@ -373,7 +366,7 @@ fn the_longest_runs_fit_and_match_flex() {
                     scalar: 0.0,
                 },
                 Some(&a),
-                bits(fa.clone() + fa),
+                bits_of(fa.clone() + fa),
             ),
         ] {
             let out = s

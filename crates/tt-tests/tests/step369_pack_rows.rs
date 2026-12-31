@@ -102,6 +102,7 @@ use tt_kernels::datapath::{
 };
 #[cfg(not(feature = "silicon"))]
 use tt_kernels::datapath::{pack_config, set_adc_x_pack, thread_entry};
+use tt_tests::data::words;
 use tt_tests::harness::{self, Roles, Run};
 
 // ---- placement -----------------------------------------------------------------
@@ -237,13 +238,6 @@ fn collapsed_image(m: &[u32], cols: usize, pitch: u32) -> Vec<u8> {
     out
 }
 
-fn words_of(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// Two face-order or row-major 1,024-datum tiles, datum by datum.
 #[track_caller]
 fn same(what: &str, got: &[u32], want: &[u32]) {
@@ -264,7 +258,7 @@ fn same(what: &str, got: &[u32], want: &[u32]) {
 #[track_caller]
 fn same_rows(what: &str, got: &[u8], want: &[u8], pitch: u32) {
     assert_eq!(got.len(), want.len(), "{what}: length");
-    let (got, want) = (words_of(got), words_of(want));
+    let (got, want) = (words(got), words(want));
     if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
         let at = 4 * i;
         panic!(
@@ -529,7 +523,7 @@ fn probe_survives(access: DestAccess, pack: &[Instruction]) -> bool {
 /// What probe `k` wrote, a 16-datum row at a time: `row d` for a whole probe-tile row,
 /// `?` with its first word for anything else, the sentinel rows after the last write dropped.
 fn landed(out: &[u8], k: usize) -> Vec<String> {
-    let words = words_of(&out[PROBE_BYTES * k..PROBE_BYTES * (k + 1)]);
+    let words = words(&out[PROBE_BYTES * k..PROBE_BYTES * (k + 1)]);
     let mut rows: Vec<String> = words
         .chunks_exact(16)
         .map(|row| {
@@ -705,7 +699,7 @@ fn oracles_distinguish_the_layouts() {
             assert!(m.contains(&special), "{pitch}: {special:#010x}");
         }
     }
-    let probe = words_of(&probe_image()[16..]);
+    let probe = words(&probe_image()[16..]);
     assert_eq!(
         landed(&[SENTINEL; 3 * PROBE_BYTES], 0),
         Vec::<String>::new()
@@ -737,7 +731,7 @@ fn tileized_blocks_pack_to_face_order() {
         let chunk = face_order_pack(0, 3);
         let alone = face_order_pack(128, 1);
         harness::in_device(|dev| {
-            let got = words_of(&run_pack(dev, &unpack, &chunk, &image, OUT_AT, OUT_BYTES));
+            let got = words(&run_pack(dev, &unpack, &chunk, &image, OUT_AT, OUT_BYTES));
             for (k, &s) in starts.iter().enumerate() {
                 same(
                     &format!("pitch {pitch} B, strip at column {s}, chunk tile {k}"),
@@ -745,7 +739,7 @@ fn tileized_blocks_pack_to_face_order() {
                     &face_order(&block_model(&m, cols, s, BLOCK)),
                 );
             }
-            let got = words_of(&run_pack(dev, &unpack, &alone, &image, OUT_AT, 4096));
+            let got = words(&run_pack(dev, &unpack, &alone, &image, OUT_AT, 4096));
             same(
                 &format!(
                     "pitch {pitch} B, strip at column {}, alone from Dst row 128",
@@ -774,7 +768,7 @@ fn plain_pack_of_a_tileized_block_is_row_major() {
     let image = image_f32(pitch, cols, &m);
     let pack = plain_pack(3);
     harness::in_device(|dev| {
-        let got = words_of(&run_pack(dev, &unpack, &pack, &image, OUT_AT, OUT_BYTES));
+        let got = words(&run_pack(dev, &unpack, &pack, &image, OUT_AT, OUT_BYTES));
         for (k, &s) in starts.iter().enumerate() {
             let got = &got[k * BLOCK..(k + 1) * BLOCK];
             let model = block_model(&m, cols, s, BLOCK);

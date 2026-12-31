@@ -40,30 +40,10 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_tests::backend::{try_session, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::floats_off_zero;
 
 const N: usize = 2048;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            // Away from zero: `LOG`, `DIV` and `RECIP` are taken of them.
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32) * 3.0 + 0.25;
-            if s & 1 == 0 {
-                x
-            } else {
-                -x
-            }
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
@@ -122,7 +102,7 @@ fn outputs<T: tt_device::Transport>(s: &mut Session<T>, ys: &[DramTensor]) -> Ve
 
 /// What a trace's programs take of unit 0's cache, captured alone in the whole cache.
 fn program_bytes<T: tt_device::Transport>(s: &mut Session<T>, ops: Ops<T>) -> u64 {
-    let x = s.upload(&values(1, N), 1, N).unwrap();
+    let x = s.upload(&floats_off_zero(1, N), 1, N).unwrap();
     s.begin_trace().unwrap();
     let _ = ops(s, &x);
     let id = s.end_trace().unwrap();
@@ -158,14 +138,14 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
     let seeds = [2u64, 3, 4];
     let mut want = Vec::new();
     for &seed in &seeds {
-        let x = s.upload(&values(seed, N), 1, N).unwrap();
+        let x = s.upload(&floats_off_zero(seed, N), 1, N).unwrap();
         let ya = ops_a(s, &x);
         let yb = ops_b(s, &x);
         want.push((outputs(s, &ya), outputs(s, &yb)));
     }
     let (xa, xb) = (
-        s.upload(&values(1, N), 1, N).unwrap(),
-        s.upload(&values(1, N), 1, N).unwrap(),
+        s.upload(&floats_off_zero(1, N), 1, N).unwrap(),
+        s.upload(&floats_off_zero(1, N), 1, N).unwrap(),
     );
     s.begin_trace().unwrap();
     let ya = ops_a(s, &xa);
@@ -193,7 +173,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
     let mut same = Vec::new();
     let stored = s.stored_restores();
     for (i, &seed) in seeds.iter().enumerate() {
-        let x = s.upload(&values(seed, N), 1, N).unwrap();
+        let x = s.upload(&floats_off_zero(seed, N), 1, N).unwrap();
         s.copy_into(&x, &xa).unwrap();
         s.copy_into(&x, &xb).unwrap();
         s.replay(a).unwrap();
@@ -205,7 +185,7 @@ fn segmented<T: tt_device::Transport>(s: &mut Session<T>) -> Run {
     }
     let stored = s.stored_restores() - stored;
     // The eager ops after the last replay place their programs by the model the replays left.
-    let x = s.upload(&values(seeds[0], N), 1, N).unwrap();
+    let x = s.upload(&floats_off_zero(seeds[0], N), 1, N).unwrap();
     let y = ops_a(s, &x);
     let eager_after = outputs(s, &y) == want[0].0;
     s.release_trace(a).unwrap();
@@ -303,13 +283,13 @@ fn captured_of<T: tt_device::Transport>(
     s.limit_program_cache(cache).unwrap();
     let wants = [2u64, 3, 4]
         .map(|seed| {
-            let v = values(seed, N);
+            let v = floats_off_zero(seed, N);
             let x = s.upload(&v, 1, N).unwrap();
             let y = ops(s, &x);
             (v, outputs(s, &y))
         })
         .to_vec();
-    let inputs = [(); 2].map(|_| s.upload(&values(1, N), 1, N).unwrap());
+    let inputs = [(); 2].map(|_| s.upload(&floats_off_zero(1, N), 1, N).unwrap());
     s.begin_trace().unwrap();
     let ya = ops(s, &inputs[0]);
     let a = s.end_trace().unwrap();
@@ -546,7 +526,7 @@ fn with_segments_off_the_capture_is_refused_as_crowded() {
         s.limit_program_cache((2 * pa / 3).next_multiple_of(16))
             .unwrap();
         s.set_program_segments(false);
-        let x = s.upload(&values(1, N), 1, N).unwrap();
+        let x = s.upload(&floats_off_zero(1, N), 1, N).unwrap();
         s.begin_trace().unwrap();
         // The op refused is recorded, and the capture's end refuses it all.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ops_a(s, &x)));
@@ -653,13 +633,13 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
         let want: Vec<Vec<u32>> = [2u64, 3]
             .iter()
             .map(|&seed| {
-                let x = s.upload(&values(seed, N), 1, N).unwrap();
+                let x = s.upload(&floats_off_zero(seed, N), 1, N).unwrap();
                 let y = spread(s, &x, &SPREAD, 0).unwrap();
                 bits(&s.download(&y).unwrap())
             })
             .collect();
         // What all but the last op's programs take, and a filler after each.
-        let x = s.upload(&values(1, N), 1, N).unwrap();
+        let x = s.upload(&floats_off_zero(1, N), 1, N).unwrap();
         let bytes = |s: &mut Session<_>, kinds: &[SfpuOp]| {
             s.begin_trace().unwrap();
             spread(s, &x, kinds, 0).unwrap();
@@ -720,7 +700,7 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
         let f = s.trace_footprint(id).unwrap()[0].clone().unwrap();
         assert!(f.stream_restores > 0, "no segment was begun");
         for (seed, want) in [2u64, 3].iter().zip(&want) {
-            let new = s.upload(&values(*seed, N), 1, N).unwrap();
+            let new = s.upload(&floats_off_zero(*seed, N), 1, N).unwrap();
             s.copy_into(&new, &x).unwrap();
             for i in 0..2 {
                 s.replay(id).unwrap();
@@ -786,7 +766,7 @@ fn a_scattered_capture_moves_no_program_on_a_unit_that_had_room() {
                 k
             }
         });
-        let x = s.upload(&values(1, N), 1, N).unwrap();
+        let x = s.upload(&floats_off_zero(1, N), 1, N).unwrap();
         let y = live(s, &x);
         let want_live = outputs(s, &y);
         let y = other(s, &x, chain, 0).unwrap();
@@ -873,7 +853,7 @@ const MANY_ROWS: usize = 128;
 fn first_replay_on_many<T: tt_device::Transport>(s: &mut Session<T>) -> (Vec<bool>, u32) {
     let shape = (MANY_ROWS, N);
     let up = |s: &mut Session<T>, seed| {
-        s.upload(&values(seed, shape.0 * shape.1), shape.0, shape.1)
+        s.upload(&floats_off_zero(seed, shape.0 * shape.1), shape.0, shape.1)
             .unwrap()
     };
     // The trace's ops; the spread left at one unit, for the store.

@@ -12,6 +12,7 @@ use tt_isa::mailbox::{offset, status};
 use tt_isa::noc::niu;
 use tt_isa::tensix::Core;
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile};
 
 /// NC's copy of a B mover mailbox word.
@@ -22,18 +23,6 @@ const fn at(b_word: u64) -> u64 {
 const L1_AT: u32 = 0x2_0000;
 const LEN: u32 = 8192;
 const DRAM_AT: u32 = 200 << 20;
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 #[test]
 fn nc_runs_from_its_stub_and_moves_data_on_both_nocs() {

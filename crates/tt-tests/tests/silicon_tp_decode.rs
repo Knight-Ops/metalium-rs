@@ -28,9 +28,10 @@
 mod ladder_support;
 
 use burn_tt::{TtConfig, TtDevice};
-use ladder_support::{argmax, bits};
+use ladder_support::argmax;
 use tt_models::generate::{Shapes, TracedGenerator};
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
+use tt_tests::compare::bits;
 
 /// "What is the capital of France?" in the model's chat template (`step188`'s).
 const CHAT: [i32; 37] = [

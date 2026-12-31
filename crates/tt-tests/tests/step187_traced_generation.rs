@@ -36,13 +36,14 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Int, Tensor};
 use burn_tt::{TtBackend, TtDevice};
-use ladder_support::{assert_same, bits, generate, prompt, traced, traced_equals_eager};
+use ladder_support::{assert_same, generate, prompt, traced, traced_equals_eager};
 use tt_models::generate::{
     generate_fixed, FixedShapeCache, FixedShapeDecoder, GenerateError, Shapes, TracedGenerator,
 };
 use tt_models::kv_cache::FixedCache;
 use tt_models::llama::{Llama, LlamaConfig, Precision, SMOLLM2_135M};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 const MAX_LEN: usize = 16;
 const BUCKETS: [usize; 2] = [4, 8];

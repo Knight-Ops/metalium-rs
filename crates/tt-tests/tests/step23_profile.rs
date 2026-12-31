@@ -22,18 +22,7 @@
 use tt_kernels::tensor::Eltwise;
 #[cfg(feature = "silicon")]
 use tt_tests::backend::with_tiles;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::data::unit_floats;
 
 #[cfg(not(feature = "silicon"))]
 #[test]
@@ -44,7 +33,7 @@ fn profiling_is_refused_on_the_simulator_and_the_session_carries_on() {
         assert!(s.profile_stop().is_err(), "nothing was started");
         // Nothing was armed: an op still runs, and no firmware stored to the
         // timestamper (which ttsim would have refused, fatally).
-        let v = floats(1, 64 * 64);
+        let v = unit_floats(1, 64 * 64);
         let a = s.upload(&v, 64, 64).unwrap();
         let k = Eltwise {
             scalar2: 0.0,
@@ -65,7 +54,7 @@ fn without_the_profile_feature_profiling_is_refused_by_name() {
     with_tiles(1, |s| {
         let err = s.profile_start().expect_err("this firmware cannot stamp");
         assert!(err.to_string().contains("`profile` feature"), "{err}");
-        let v = floats(1, 64 * 64);
+        let v = unit_floats(1, 64 * 64);
         let a = s.upload(&v, 64, 64).unwrap();
         assert_eq!(s.download(&a).unwrap(), v);
     });
@@ -78,8 +67,8 @@ fn a_profile_brackets_every_entry_and_accounts_for_streaming_roles() {
     use tt_kernels::profile::Span;
     with_tiles(2, |s| {
         let (m, k, n) = (100, 70, 90);
-        let a = s.upload(&floats(1, m * k), m, k).unwrap();
-        let b = s.upload(&floats(2, k * n), k, n).unwrap();
+        let a = s.upload(&unit_floats(1, m * k), m, k).unwrap();
+        let b = s.upload(&unit_floats(2, k * n), k, n).unwrap();
         s.profile_start().unwrap();
         let add = Eltwise {
             scalar2: 0.0,
@@ -176,7 +165,7 @@ fn a_profile_brackets_every_entry_and_accounts_for_streaming_roles() {
 #[test]
 fn a_profile_outlives_the_event_buffer() {
     with_tiles(1, |s| {
-        let a = s.upload(&floats(3, 64 * 64), 64, 64).unwrap();
+        let a = s.upload(&unit_floats(3, 64 * 64), 64, 64).unwrap();
         let relu = Eltwise {
             scalar2: 0.0,
             kind: tt_kernels::kind::RELU,

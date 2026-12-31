@@ -33,7 +33,8 @@ use tt_isa::eth::mover::event as ev;
 use tt_kernels::link::{
     Dest, Dir, Doorbell, EthEvent, Fill, Mover, RingGeometry, RingPage, Signal, Source,
 };
-use tt_tests::bench::{pattern, report, report_rate, wait_for_links, with_cards, Stats};
+use tt_tests::bench::{report, report_rate, wait_for_links, with_cards, Stats};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 /// E1's counter rate on these cards (`silicon_bench_eth_hop`, `1795960778`).

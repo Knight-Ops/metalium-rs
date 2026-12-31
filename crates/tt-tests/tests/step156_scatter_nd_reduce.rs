@@ -20,11 +20,12 @@
 //! Negative controls, each asserted to differ from the device's result on the gate's data: `Min`/`Max`
 //! with `<=`/`>=` (a `-0.0` over `+0.0` replaces), with a NaN allowed to replace, and with the first
 //! writer winning; `Mul` with the first tuple only and with a skipped duplicate.
-use burn::tensor::{backend::Backend, IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend, TtDevice};
 use tt_isa::numerics;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits_of;
 use tt_tests::data::{float_data, lcg};
 
 // ---------------------------------------------------------------- data
@@ -194,15 +195,6 @@ fn has_duplicates(rows: &[usize]) -> bool {
 }
 
 // ---------------------------------------------------------------- tensors
-
-fn read_bits<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
-}
 
 fn tt_float<const D: usize>(d: &TtDevice, bits: &[u32], shape: [usize; D]) -> Tensor<TtBackend, D> {
     Tensor::<TtBackend, D>::from_data(TensorData::new(float_data(bits), shape), d).to_device(d)
@@ -376,7 +368,7 @@ fn run_float<const D: usize, const M: usize, const DV: usize>(
         assert_eq!(tensor_traffic().downloads, before.downloads);
         assert!(is_resident(&y));
         assert_eq!(y.dims(), shape);
-        let got = read_bits(y);
+        let got = bits_of(y);
         assert_eq!(got, want, "float {op:?} {shape:?} ordinary={ordinary}");
         // Flex: bit for bit for the comparisons over every special; for Mul on ordinary
         // normals, where the device's multiply is the IEEE one.
@@ -394,7 +386,7 @@ fn run_float<const D: usize, const M: usize, const DV: usize>(
                 op.burn(),
             );
             assert_eq!(
-                read_bits(flex),
+                bits_of(flex),
                 got,
                 "Flex is the oracle: {op:?} {shape:?} ordinary={ordinary}"
             );
@@ -542,7 +534,7 @@ fn min_max_ties_nans_and_zeros_follow_the_comparison() {
             );
             let i = tt_indices(&d, &[0, 0], [2, 1]);
             let y = x.scatter_nd::<2, 2>(i, v, op.burn());
-            assert_eq!(read_bits(y), want, "{op:?}");
+            assert_eq!(bits_of(y), want, "{op:?}");
         }
     });
 }

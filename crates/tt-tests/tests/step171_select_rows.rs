@@ -26,34 +26,6 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
 use tt_tests::backend::{with_gate_tile, with_tiles};
 
-/// `n` datums of raw bits: every fifth one of a pattern a copy must not touch,
-/// the rest anything at all.
-fn raw_bits(seed: u64, n: usize) -> Vec<u32> {
-    const SPECIAL: [u32; 8] = [
-        0x8000_0000, // -0.0
-        0x0000_0001, // the least subnormal
-        0x7fc1_2345, // a quiet NaN with a payload
-        0xff81_0000, // a negative signalling NaN
-        0x7f80_0000, // +inf
-        0xff80_0000, // -inf
-        0x7f7f_ffff, // f32::MAX
-        0x007f_ffff, // the greatest subnormal
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            if i % 5 == 0 {
-                SPECIAL[(i / 5) % SPECIAL.len()]
-            } else {
-                (s >> 32) as u32
-            }
-        })
-        .collect()
-}
-
 /// `n` indices into `rows` rows: the first and last row, repeats, and a
 /// scramble that crosses tile rows.
 fn indices(rows: usize, n: usize) -> Vec<u32> {
@@ -94,7 +66,7 @@ fn selected_rows_are_the_host_s_indexing_bit_for_bit() {
         // (rows, cols): ragged both ways, exact tiles, one row, and 25 tile
         // columns, which a batch's staging (24) splits in two.
         for (rows, cols) in [(100, 70), (64, 64), (33, 32), (1, 5), (40, 800), (97, 33)] {
-            let bits = raw_bits(rows as u64 * 1000 + cols as u64, rows * cols);
+            let bits = raw_words(rows as u64 * 1000 + cols as u64, rows * cols);
             let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
             for n in [1usize, 31, 32, 33, 70] {
                 let idx = indices(rows, n);
@@ -126,7 +98,7 @@ fn selected_rows_are_the_host_s_indexing_bit_for_bit() {
 fn a_select_over_many_units_is_the_host_s_indexing_with_zero_padding() {
     with_tiles(16, |s| {
         for (rows, cols) in [(300usize, 2048usize), (100, 576), (97, 70)] {
-            let bits = raw_bits(rows as u64 * 7 + cols as u64, rows * cols);
+            let bits = raw_words(rows as u64 * 7 + cols as u64, rows * cols);
             let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
             for n in [1usize, 9, 33] {
                 let idx = indices(rows, n);
@@ -163,7 +135,7 @@ fn a_select_over_many_units_is_the_host_s_indexing_with_zero_padding() {
 #[test]
 fn a_bf16_table_selects_its_rows_bit_for_bit() {
     fn check<T: tt_device::Transport>(s: &mut Session<T>, rows: usize, cols: usize, n: usize) {
-        let bits: Vec<u16> = raw_bits(rows as u64 * 31 + cols as u64, rows * cols)
+        let bits: Vec<u16> = raw_words(rows as u64 * 31 + cols as u64, rows * cols)
             .into_iter()
             .map(|b| (b >> 16) as u16)
             .collect();
@@ -258,7 +230,7 @@ fn integer_and_bool_tables_select_as_raw_words() {
 fn a_view_selects_its_own_rows() {
     with_gate_tile(|s| {
         let (rows, cols) = (150, 70);
-        let bits = raw_bits(77, rows * cols);
+        let bits = raw_words(77, rows * cols);
         let parent = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
         for (first, count) in [(32, 96), (64, 86)] {
             let view = parent.rows_view(first, count).unwrap();
@@ -287,7 +259,7 @@ fn a_view_selects_its_own_rows() {
 fn an_index_outside_the_table_is_domain_before_any_copy() {
     for invalid in [100u32, u32::MAX, 0x8000_0000] {
         with_gate_tile(|s| {
-            let bits = raw_bits(5, 100 * 40);
+            let bits = raw_words(5, 100 * 40);
             let table = s.upload_bits(&bits, 100, 40, Elem::F32).unwrap();
             let valid = s.upload_bits(&[0, 17, 99], 1, 3, Elem::I32).unwrap();
             let out = s.select_rows(&table, &valid).unwrap();
@@ -311,7 +283,7 @@ fn an_index_outside_the_table_is_domain_before_any_copy() {
 fn shapes_the_select_does_not_take_are_refused_by_name() {
     with_gate_tile(|s| {
         let table = s
-            .upload_bits(&raw_bits(1, 64 * 8), 64, 8, Elem::F32)
+            .upload_bits(&raw_words(1, 64 * 8), 64, 8, Elem::F32)
             .unwrap();
         // Indices as a column, not a row.
         let col = s.upload_bits(&[1, 2, 3], 3, 1, Elem::I32).unwrap();
@@ -329,6 +301,7 @@ fn shapes_the_select_does_not_take_are_refused_by_name() {
 use burn::tensor::{module, Bool, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{device_time, tensor_traffic, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::raw_words;
 
 /// How many times the server ran a kind of op in this process so far
 /// (`burn_tt::device_time`): each gate's fork is its own process.
@@ -351,7 +324,7 @@ fn floats_of(bits: &[u32]) -> Vec<f32> {
 fn select_takes_the_row_select_and_is_the_host_s_indexing() {
     with_device(Config::default(), |d| {
         for (vocab, cols, n) in [(100usize, 70usize, 33usize), (64, 64, 70), (7, 3, 5)] {
-            let bits = raw_bits(vocab as u64 * 31 + n as u64, vocab * cols);
+            let bits = raw_words(vocab as u64 * 31 + n as u64, vocab * cols);
             let table = Tensor::<TtBackend, 2>::from_data(
                 TensorData::new(floats_of(&bits), [vocab, cols]),
                 &d,
@@ -401,7 +374,7 @@ fn select_takes_the_row_select_and_is_the_host_s_indexing() {
             );
         }
         // `module::embedding` of [batch, seq] ids: the same select, reshaped.
-        let bits = raw_bits(3, 50 * 12);
+        let bits = raw_words(3, 50 * 12);
         let table =
             Tensor::<TtBackend, 2>::from_data(TensorData::new(floats_of(&bits), [50, 12]), &d)
                 .to_device(&d);
@@ -437,7 +410,7 @@ fn select_takes_the_row_select_and_is_the_host_s_indexing() {
 fn a_bf16_embedding_moves_its_rows_without_a_cast() {
     with_device(Config::default(), |d| {
         let (vocab, cols) = (300usize, 96usize);
-        let halves: Vec<u16> = raw_bits(17, vocab * cols)
+        let halves: Vec<u16> = raw_words(17, vocab * cols)
             .into_iter()
             .map(|b| (b >> 16) as u16)
             .collect();
@@ -684,7 +657,7 @@ fn a_row_select_behind_leading_ones_takes_the_row_select() {
             (bits_of(got), ran_now)
         };
         for shape in [vec![1, r, c], vec![1, 1, r, c]] {
-            let bits = raw_bits(shape.len() as u64 * 7 + 1, r * c);
+            let bits = raw_words(shape.len() as u64 * 7 + 1, r * c);
             let (got, (rows, gathers)) = selects(&shape, shape.len() - 2, &bits);
             assert_eq!(
                 (rows, gathers),
@@ -694,7 +667,7 @@ fn a_row_select_behind_leading_ones_takes_the_row_select() {
             assert_bits(&got, &expected(&bits, c, &idx), &format!("{shape:?}"));
         }
         // `[2, r, c]` on dim 1: each of the two blocks' rows, element by element.
-        let bits = raw_bits(99, 2 * r * c);
+        let bits = raw_words(99, 2 * r * c);
         let (got, (rows, _)) = selects(&[2, r, c], 1, &bits);
         assert_eq!(rows, 2, "[2, r, c] takes the element-wise gather");
         let want: Vec<u32> = (0..2)

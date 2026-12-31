@@ -17,11 +17,12 @@
 
 mod prng_support;
 
-use prng_support::{expected, inverse, normal_bound, units_of};
+use prng_support::{expected, inverse, normal_bound};
 
 use tt_kernels::prng::*;
 use tt_kernels::session::{Session, TileChoice};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::float_data;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -175,7 +176,7 @@ fn bernoulli_uniform_and_integer_ranges_equal_their_host_emulation() {
         let dims = [40, 70];
         // Bernoulli: `u < p`, as F32 and as I32.
         for p in [0.0f32, 0.3, 0.5, 1.0] {
-            let u = units_of(&expected(dims, 7, Stream::Bernoulli, target, true));
+            let u = float_data(&expected(dims, 7, Stream::Bernoulli, target, true));
             let f = s.random_bernoulli(dims, 7, p, false).unwrap();
             let got = s.download(&f).unwrap();
             for (i, (&g, &x)) in got.iter().zip(&u).enumerate() {
@@ -190,7 +191,7 @@ fn bernoulli_uniform_and_integer_ranges_equal_their_host_emulation() {
         // Uniform [lo, hi): the device's order of f32 operations, bit for bit,
         // inside the half-open interval and within `uniform_bound` of the map.
         for (lo, hi) in [(-3.5f32, 7.25), (0.0, 1.0), (100.0, 100.5)] {
-            let u = units_of(&expected(dims, 9, Stream::Uniform, target, true));
+            let u = float_data(&expected(dims, 9, Stream::Uniform, target, true));
             let t = s.random_uniform(dims, 9, lo, hi).unwrap();
             let got = s.download(&t).unwrap();
             let bound = uniform_bound(lo, hi);
@@ -204,7 +205,7 @@ fn bernoulli_uniform_and_integer_ranges_equal_their_host_emulation() {
         }
         // Integers [lo, hi): `lo + trunc(u R)`.
         for (lo, hi) in [(0i32, 10), (-7, 1000), (5, 6), (i32::MIN, i32::MIN + 4096)] {
-            let u = units_of(&expected(dims, 11, Stream::IntRange, target, true));
+            let u = float_data(&expected(dims, 11, Stream::IntRange, target, true));
             let t = s.random_int_range(dims, 11, lo, hi).unwrap();
             let got = s.download_bits(&t).unwrap();
             let range = (i64::from(hi) - i64::from(lo)) as f32;
@@ -237,8 +238,8 @@ fn normal_is_within_the_derived_bound_of_an_f64_box_muller() {
         let target = s.prng_target();
         let dims = [64, 96];
         for (mean, std) in [(0.0f32, 1.0f32), (2.0, 3.0), (-1.5, 0.25)] {
-            let u1 = units_of(&expected(dims, 21, Stream::NormalRadius, target, true));
-            let u2 = units_of(&expected(dims, 21, Stream::NormalAngle, target, true));
+            let u1 = float_data(&expected(dims, 21, Stream::NormalRadius, target, true));
+            let u2 = float_data(&expected(dims, 21, Stream::NormalAngle, target, true));
             let t = s.random_normal(dims, 21, mean, std).unwrap();
             let got = s.download(&t).unwrap();
             let mut worst = 0.0f64;

@@ -20,6 +20,7 @@ use tt_kernels::sfpu::ops::{
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::values_of;
 
 /// The floats nearest a multiple of `pi/2` (every float scanned:
 /// `ops::tests::transcendental::no_float_reduces_closer_than_the_hardest`).
@@ -77,10 +78,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
 
 fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-fn host(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
 }
 
 /// `got` within `rel` (relative) plus `abs` of Flex's `want`, plus Flex's ulp;
@@ -160,9 +157,9 @@ fn sin_cos_and_tan_are_their_programs_within_their_bounds() {
             let a = s.upload(&av, r, c).unwrap();
             let fa = flex(&av, r, c);
             for (kind, want, rel, what) in [
-                (SIN, host(fa.clone().sin()), SIN_BOUND, "sin"),
-                (COS, host(fa.clone().cos()), COS_BOUND, "cos"),
-                (TAN, host(fa.tan()), TAN_BOUND, "tan"),
+                (SIN, values_of(fa.clone().sin()), SIN_BOUND, "sin"),
+                (COS, values_of(fa.clone().cos()), COS_BOUND, "cos"),
+                (TAN, values_of(fa.tan()), TAN_BOUND, "tan"),
             ] {
                 let model = run(s, kind, &[&a], &[&av], Broadcast::None, (r, c), what);
                 for i in 0..r * c {
@@ -196,7 +193,7 @@ fn atan_and_atan2_are_their_programs_within_their_bounds() {
             let (yv, xv) = (values(2, r * c), values(3, r * c));
             let (y, x) = (s.upload(&yv, r, c).unwrap(), s.upload(&xv, r, c).unwrap());
             let (fy, fx) = (flex(&yv, r, c), flex(&xv, r, c));
-            let want = host(fy.clone().atan());
+            let want = values_of(fy.clone().atan());
             let model = run(s, ATAN, &[&y], &[&yv], Broadcast::None, (r, c), "atan");
             for i in 0..r * c {
                 close(
@@ -207,7 +204,7 @@ fn atan_and_atan2_are_their_programs_within_their_bounds() {
                     &format!("atan({:e}) [{r}, {c}]", yv[i]),
                 );
             }
-            let want = host(fy.atan2(fx));
+            let want = values_of(fy.atan2(fx));
             let model = run(
                 s,
                 ATAN2,
@@ -256,8 +253,8 @@ fn asin_and_acos_are_their_programs_within_their_bounds() {
             let a = s.upload(&av, r, c).unwrap();
             let fa = flex(&av, r, c);
             for (kind, want, rel, what) in [
-                (ASIN, host(fa.clone().asin()), ASIN_BOUND, "asin"),
-                (ACOS, host(fa.acos()), ACOS_BOUND, "acos"),
+                (ASIN, values_of(fa.clone().asin()), ASIN_BOUND, "asin"),
+                (ACOS, values_of(fa.acos()), ACOS_BOUND, "acos"),
             ] {
                 let model = run(s, kind, &[&a], &[&av], Broadcast::None, (r, c), what);
                 for i in 0..r * c {

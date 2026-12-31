@@ -25,30 +25,10 @@ use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::{try_session, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::floats_off_zero;
 
 const N: usize = 4096;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            // Away from zero: `LOG` and `RECIP` are taken of them.
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32) * 3.0 + 0.25;
-            if s & 1 == 0 {
-                x
-            } else {
-                -x
-            }
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
@@ -83,7 +63,7 @@ type Ops<T> = fn(&mut Session<T>, &DramTensor) -> DramTensor;
 
 /// What a trace's programs take of unit 0's cache, captured alone in the whole cache.
 fn program_bytes<T: tt_device::Transport>(s: &mut Session<T>, ops: Ops<T>) -> u64 {
-    let x = s.upload(&values(1, N), 1, N).unwrap();
+    let x = s.upload(&floats_off_zero(1, N), 1, N).unwrap();
     s.begin_trace().unwrap();
     let _ = ops(s, &x);
     let id = s.end_trace().unwrap();
@@ -114,7 +94,7 @@ fn alternate<T: tt_device::Transport>(s: &mut Session<T>) -> (Vec<bool>, u64, u6
     // The eager results, each input fresh.
     let mut want = Vec::new();
     for &seed in &seeds {
-        let x = s.upload(&values(seed, N), 1, N).unwrap();
+        let x = s.upload(&floats_off_zero(seed, N), 1, N).unwrap();
         let (ya, yb) = (ops_a(s, &x), ops_b(s, &x));
         want.push((
             bits(&s.download(&ya).unwrap()),
@@ -122,8 +102,8 @@ fn alternate<T: tt_device::Transport>(s: &mut Session<T>) -> (Vec<bool>, u64, u6
         ));
     }
     let (xa, xb) = (
-        s.upload(&values(1, N), 1, N).unwrap(),
-        s.upload(&values(1, N), 1, N).unwrap(),
+        s.upload(&floats_off_zero(1, N), 1, N).unwrap(),
+        s.upload(&floats_off_zero(1, N), 1, N).unwrap(),
     );
     s.begin_trace().unwrap();
     let ya = ops_a(s, &xa);
@@ -134,7 +114,7 @@ fn alternate<T: tt_device::Transport>(s: &mut Session<T>) -> (Vec<bool>, u64, u6
     let before = (s.restored_bytes(), s.mover_restored_bytes());
     let mut same = Vec::new();
     for (i, &seed) in seeds.iter().enumerate() {
-        let x = s.upload(&values(seed, N), 1, N).unwrap();
+        let x = s.upload(&floats_off_zero(seed, N), 1, N).unwrap();
         s.copy_into(&x, &xa).unwrap();
         s.copy_into(&x, &xb).unwrap();
         s.replay(a).unwrap();

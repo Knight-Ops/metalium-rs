@@ -36,7 +36,7 @@ use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::sfpu::Scope;
 use tt_kernels::tensor::Eltwise;
 use tt_tests::backend::GATE_TILE;
-use tt_tests::data::xorshift;
+use tt_tests::data::{float_data, xorshift};
 
 /// `(a, b, a % b)` as bits, from exact rational arithmetic.
 const HAND: &[(u32, u32, u32)] = &[
@@ -186,10 +186,6 @@ fn operand_pairs(seed: u64, n: usize) -> (Vec<u32>, Vec<u32>) {
     a.extend(corpus(seed, rest));
     b.extend(corpus(seed + 1000, rest));
     (a, b)
-}
-
-fn floats(v: &[u32]) -> Vec<f32> {
-    v.iter().map(|&b| f32::from_bits(b)).collect()
 }
 
 #[test]
@@ -380,7 +376,7 @@ const SCALARS: [f32; 13] = [
 fn the_device_is_the_program_and_the_oracle() {
     let (rows, cols) = (37, 35);
     let (a, b) = operand_pairs(11, rows * cols);
-    let (av, bv) = (floats(&a), floats(&b));
+    let (av, bv) = (float_data(&a), float_data(&b));
     with_session(|s| {
         let ta = s.upload(&av, rows, cols).unwrap();
         let tb = s.upload(&bv, rows, cols).unwrap();
@@ -465,7 +461,7 @@ fn padding_claims_are_honest_and_reach_no_accumulation() {
     use tt_kernels::tensor::Pad;
     let (rows, cols) = (37, 35);
     let finite = |v: Vec<u32>, lo: f32, hi: f32| -> Vec<f32> {
-        floats(&v)
+        float_data(&v)
             .into_iter()
             .map(|x| if x.is_finite() { x.clamp(lo, hi) } else { 1.0 })
             .collect()

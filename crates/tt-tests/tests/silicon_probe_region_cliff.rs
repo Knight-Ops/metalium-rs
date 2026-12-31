@@ -31,6 +31,8 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
 use tt_kernels::trace::TraceId;
 use tt_tests::backend::with_session;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 type Card = Session<tt_kmd::Kmd>;
@@ -41,22 +43,6 @@ const SAMPLES: usize = 9;
 const REPS: usize = 8;
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const FIDELITY: Fidelity = Fidelity::HiFi4;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 /// The median of `SAMPLES` host-timed `replay` + `sync`, after `WARMUPS`, in microseconds.
 fn replay_us(s: &mut Card, trace: TraceId) -> f64 {
@@ -154,8 +140,8 @@ fn region_cliff_of_the_one_row_products() {
             ("Qwen2.5-1.5B down", 8960, 1536),
             ("8B down", 14336, 4096),
         ] {
-            let x = s.upload(&floats(1, k), 1, k).unwrap();
-            let w = s.upload(&floats(2, k * n), k, n).unwrap();
+            let x = s.upload(&unit_floats(1, k), 1, k).unwrap();
+            let w = s.upload(&unit_floats(2, k * n), k, n).unwrap();
             let reference = product(s, &x, &w);
             let want = bits(&s.download(&reference).unwrap());
             s.free(reference).unwrap();

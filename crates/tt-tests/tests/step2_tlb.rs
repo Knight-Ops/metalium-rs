@@ -17,6 +17,7 @@
 use tt_device::{tlb::WindowKind, Window};
 use tt_isa::noc::grid::Tensix;
 use tt_isa::noc::{Noc0, NocCoord};
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tensix_grid};
 
 /// A Tensix coordinate this chip actually has.
@@ -29,20 +30,6 @@ fn tensix(grid: &Tensix, x: u8, y: u8) -> NocCoord<Noc0> {
         grid.columns().collect::<Vec<_>>()
     );
     NocCoord::new(x, y).unwrap()
-}
-
-/// Deterministic but not self-similar, so a misaddressed read is unlikely to
-/// coincidentally match.
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
 }
 
 #[test]

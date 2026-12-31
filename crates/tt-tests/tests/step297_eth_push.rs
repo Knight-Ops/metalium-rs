@@ -32,6 +32,7 @@ use tt_isa::noc::niu;
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError, EthWrites, WriteNoc};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev, ON_SILICON};
 
 const POISON: u8 = 0x5A;
@@ -41,18 +42,6 @@ const SRC: u32 = 0x4_0000;
 const SPAN: u64 = 48 << 10;
 /// Lengths written, each at the next 64-byte boundary.
 const LENS: [u32; 4] = [64, 1040, 16384, 8256];
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 /// The chip's Ethernet tiles: from ARC on silicon; ttsim's are all present.
 fn ethernet(d: &mut Dev<'_>, w: &Window) -> Ethernet {

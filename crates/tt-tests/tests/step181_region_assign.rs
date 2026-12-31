@@ -30,6 +30,7 @@ use burn::tensor::{DType, Int, Slice, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{device_time, tensor_traffic, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
 
 /// `n` datums of raw F32 bits: every fifth one a value a copy must not touch.
 fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
@@ -56,10 +57,6 @@ fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
             })
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// `x` made resident on the card as it is: no arithmetic, which could quiet a NaN or flush a

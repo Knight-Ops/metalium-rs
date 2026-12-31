@@ -39,6 +39,7 @@ use tt_kernels::{
     tensor::{Elem, Pad},
 };
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::data::float_data;
 
 /// Raw FP32 patterns: the specials every few datums, distinct normals of both signs elsewhere.
 fn data(seed: u64, n: usize, specials: bool) -> Vec<u32> {
@@ -76,10 +77,6 @@ fn data(seed: u64, n: usize, specials: bool) -> Vec<u32> {
         .collect()
 }
 
-fn floats(b: &[u32]) -> Vec<f32> {
-    b.iter().map(|&w| f32::from_bits(w)).collect()
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Case {
     t: usize,
@@ -100,9 +97,9 @@ impl Case {
 fn oracle(case: Case, x: &[u32], state: &[u32], taps: &[u32]) -> Vec<u32> {
     let Case { t, c, k, d, .. } = case;
     assert_eq!(state.len(), case.past() * c);
-    let window: Vec<f32> = floats(state).into_iter().chain(floats(x)).collect();
+    let window: Vec<f32> = float_data(state).into_iter().chain(float_data(x)).collect();
     let slice = |j: usize| window[j * d * c..(j * d + t) * c].to_vec();
-    let tap = |j: usize| floats(&taps[j * c..(j + 1) * c]);
+    let tap = |j: usize| float_data(&taps[j * c..(j + 1) * c]);
     let mul = |a: &[f32], b: &[f32]| reference(kind::MUL, 0.0, a, Some(b), t, c);
     let mut acc = mul(&slice(0), &tap(0));
     for j in 1..k {
@@ -116,7 +113,7 @@ fn oracle(case: Case, x: &[u32], state: &[u32], taps: &[u32]) -> Vec<u32> {
             reference(kind::MUL, 0.0, &acc, Some(&s), t, c)
         }
         Epilogue::Residual(scale) => {
-            let sum = reference(kind::ADD, 0.0, &acc, Some(&floats(x)), t, c);
+            let sum = reference(kind::ADD, 0.0, &acc, Some(&float_data(x)), t, c);
             reference(kind_sfpu::DIV_SCALAR, scale, &sum, None, t, c)
         }
     };
@@ -328,7 +325,7 @@ fn a_ragged_output_chains_into_a_sum() {
             .iter()
             .map(|v| v.to_bits())
             .collect();
-        let y = floats(&oracle(case, &x, &st, &w));
+        let y = float_data(&oracle(case, &x, &st, &w));
         let want: Vec<u32> = reduce::reference(ReduceOp::Sum, Axis::Cols, &y, t, c)
             .iter()
             .map(|v| v.to_bits())
@@ -374,7 +371,7 @@ mod models {
     use tt_models::short_conv;
 
     pub(super) fn up<B: Backend>(v: &[u32], shape: [usize; 3], d: &B::Device) -> Tensor<B, 3> {
-        Tensor::<B, 3>::from_data(TensorData::new(floats(v), shape), (d, DType::F32))
+        Tensor::<B, 3>::from_data(TensorData::new(float_data(v), shape), (d, DType::F32))
     }
 
     pub(super) fn host<B: Backend>(t: Tensor<B, 3>) -> Vec<u32> {

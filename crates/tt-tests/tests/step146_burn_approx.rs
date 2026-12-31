@@ -29,6 +29,7 @@ use tt_kernels::sfpu::approx::{
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::sfpu::SfpuOp;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::{bits, values_of};
 use tt_tests::data::lcg;
 
 type T2 = Tensor<TtBackend, 2>;
@@ -128,14 +129,6 @@ fn inputs(op: &Op, seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
-fn values(t: T2) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 fn tensor(d: &TtDevice, v: &[f32], shape: [usize; 2]) -> T2 {
     T2::from_data(TensorData::new(v.to_vec(), shape), d).to_device(d)
 }
@@ -157,7 +150,7 @@ fn resident(op: &Op, d: &TtDevice, x: &T2) -> Vec<f32> {
     };
     assert!(p.computed_on_device(), "{}", op.name);
     let _ = d;
-    values(y)
+    values_of(y)
 }
 
 #[test]
@@ -241,18 +234,18 @@ fn ragged_approx_results_feed_reductions_and_matmuls() {
                 .collect();
             let x = tensor(&d, &v, [r, c]);
             let y = (op.run)(x);
-            let clean = tensor(&d, &values(y.clone()), [r, c]);
+            let clean = tensor(&d, &values_of(y.clone()), [r, c]);
             for dim in [0usize, 1] {
                 assert_eq!(
-                    bits(&values(y.clone().sum_dim(dim))),
-                    bits(&values(clean.clone().sum_dim(dim))),
+                    bits(&values_of(y.clone().sum_dim(dim))),
+                    bits(&values_of(clean.clone().sum_dim(dim))),
                     "{} sum over dim {dim}: padding reached a real datum",
                     op.name
                 );
             }
             assert_eq!(
-                bits(&values(y.matmul(w.clone()))),
-                bits(&values(clean.matmul(w.clone()))),
+                bits(&values_of(y.matmul(w.clone()))),
+                bits(&values_of(clean.matmul(w.clone()))),
                 "{} matmul: padding reached a real datum",
                 op.name
             );
@@ -267,8 +260,8 @@ fn ops_without_an_approx_twin_are_unchanged() {
     with_device(Config::default(), |d| {
         let v: Vec<f32> = (0..r * c).map(|i| 0.5 + i as f32 / 7.0).collect();
         let x = tensor(&d, &v, [r, c]);
-        let precise = values(x.clone().sqrt());
+        let precise = values_of(x.clone().sqrt());
         d.set_math_mode(MathMode::Approx).unwrap();
-        assert_eq!(bits(&values(x.sqrt())), bits(&precise));
+        assert_eq!(bits(&values_of(x.sqrt())), bits(&precise));
     });
 }

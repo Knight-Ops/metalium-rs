@@ -36,6 +36,8 @@ use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Elem, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::lcg;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 const UNITS: usize = 8;
@@ -44,23 +46,12 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 fn op(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
         scalar2: 0.0,
     }
-}
-
-fn lcg(s: &mut u64) -> u64 {
-    *s = s
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    *s >> 33
 }
 
 /// A row of `cols` scores of one of eight patterns: sigmoid-like values in `(0, 1)` (0, 6, 7),
@@ -407,7 +398,10 @@ fn param<B: burn::tensor::backend::Backend, const D: usize>(
     d: &B::Device,
 ) -> Tensor<B, D> {
     let n = shape.iter().product();
-    Tensor::from_data(TensorData::new(tt_tests::tp::fractions(seed, n), shape), d)
+    Tensor::from_data(
+        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
+        d,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]

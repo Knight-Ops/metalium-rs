@@ -29,6 +29,7 @@ use burn::tensor::{DType, FloatDType, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{Tt, TtBackend, TtDevice};
 use std::collections::HashMap;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::assert_same_words;
 
 /// Two rows past one tile and a ragged width.
 const SHAPE: [usize; 2] = [33, 37];
@@ -109,19 +110,6 @@ fn written<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     (x.neg().exp() + 1.0).log().neg().exp()
 }
 
-fn assert_bits(what: &str, got: &[u32], want: &[u32]) {
-    let differ = got.iter().zip(want).filter(|(a, b)| a != b).count();
-    if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
-        panic!(
-            "{what}: {differ} of {} differ; first at {i}: {:#010x} for {:#010x}",
-            got.len(),
-            got[i],
-            want[i]
-        );
-    }
-    assert_eq!(got.len(), want.len(), "{what}: lengths");
-}
-
 #[test]
 fn the_compositions_run_as_tt_backends_own_ops() {
     with_device(Config::default(), |d| parity(DType::F32, &d));
@@ -140,16 +128,16 @@ fn parity(dtype: DType, d: &TtDevice) {
     burn_tt::reset_fusion_counters();
 
     let want = bits(sigmoid(tensor::<TtBackend>(&x, dtype, d)));
-    assert_bits(
-        &format!("{dtype:?} sigmoid"),
+    assert_same_words(
         &bits(sigmoid(tensor::<Tt>(&x, dtype, d))),
         &want,
+        &format!("{dtype:?} sigmoid"),
     );
     // Burn's composition written out with its casts is the same graph: it fuses too.
-    assert_bits(
-        &format!("{dtype:?} composed sigmoid"),
+    assert_same_words(
         &bits(composed(tensor::<Tt>(&x, dtype, d), 1.0, false).0),
         &want,
+        &format!("{dtype:?} composed sigmoid"),
     );
     assert_eq!(
         burn_tt::fused_count("tt_sigmoid"),
@@ -157,19 +145,19 @@ fn parity(dtype: DType, d: &TtDevice) {
         "{dtype:?}: sigmoid fused"
     );
 
-    assert_bits(
-        &format!("{dtype:?} silu"),
+    assert_same_words(
         &bits(silu(tensor::<Tt>(&x, dtype, d))),
         &bits(silu(tensor::<TtBackend>(&x, dtype, d))),
+        &format!("{dtype:?} silu"),
     );
     assert_eq!(burn_tt::fused_count("tt_silu"), 1, "{dtype:?}: silu fused");
 
     let silu_mul = |g: Tensor<Tt, 2>, u: Tensor<Tt, 2>| silu(g) * u;
     let (got, ops) = reported(|| bits(silu_mul(tensor(&x, dtype, d), tensor(&y, dtype, d))));
-    assert_bits(
-        &format!("{dtype:?} silu(gate) * up"),
+    assert_same_words(
         &got,
         &bits(silu(tensor::<TtBackend>(&x, dtype, d)) * tensor::<TtBackend>(&y, dtype, d)),
+        &format!("{dtype:?} silu(gate) * up"),
     );
     assert_eq!(
         burn_tt::fused_count("tt_silu_mul"),
@@ -230,7 +218,7 @@ fn silu_mul_reads_a_fused_projections_halves_in_place() {
         let (gate, up) = halves(Tensor::<Tt, 2>::from_data(data(), &d));
         let (got, ops) = reported(|| bits(silu(gate) * up));
         eprintln!("Tt: {ops:?}");
-        assert_bits("silu(gate) * up on a fused projection", &got, &native);
+        assert_same_words(&got, &native, "silu(gate) * up on a fused projection");
         assert_eq!(burn_tt::fused_count("tt_silu_mul"), 1);
         let calls = |op: &str| ops.get(op).map_or(0, |s| s.0);
         assert_eq!(
@@ -255,10 +243,10 @@ fn near_misses_run_as_their_operations() {
 
         // The plan for `+ 1`, then the same graph with `+ 2`, then `+ 1` again.
         let on_tt = |one: f32| bits(composed(tensor::<Tt>(&x, DType::F32, &d), one, false).0);
-        assert_bits("+ 1", &on_tt(1.0), &native);
+        assert_same_words(&on_tt(1.0), &native, "+ 1");
         let two = bits(composed(tensor::<TtBackend>(&x, DType::F32, &d), 2.0, false).0);
-        assert_bits("+ 2", &on_tt(2.0), &two);
-        assert_bits("+ 1 again", &on_tt(1.0), &native);
+        assert_same_words(&on_tt(2.0), &two, "+ 2");
+        assert_same_words(&on_tt(1.0), &native, "+ 1 again");
         assert_eq!(
             burn_tt::fused_count("tt_sigmoid"),
             2,
@@ -268,14 +256,14 @@ fn near_misses_run_as_their_operations() {
         // `exp(-x)` kept and read afterwards.
         let (s, e) = composed(tensor::<Tt>(&x, DType::F32, &d), 1.0, true);
         let e_want = composed(tensor::<TtBackend>(&x, DType::F32, &d), 1.0, true).1;
-        assert_bits("kept exp(-x)", &bits(e.unwrap()), &bits(e_want.unwrap()));
-        assert_bits("sigmoid beside a kept exp(-x)", &bits(s), &composition);
+        assert_same_words(&bits(e.unwrap()), &bits(e_want.unwrap()), "kept exp(-x)");
+        assert_same_words(&bits(s), &composition, "sigmoid beside a kept exp(-x)");
 
         // No casts.
-        assert_bits(
-            "written without casts",
+        assert_same_words(
             &bits(written(tensor::<Tt>(&x, DType::F32, &d))),
             &bits(written(tensor::<TtBackend>(&x, DType::F32, &d))),
+            "written without casts",
         );
         assert_eq!(
             burn_tt::fused_count("tt_sigmoid"),
@@ -289,8 +277,7 @@ fn near_misses_run_as_their_operations() {
         // itself.
         burn_tt::reset_fusion_counters();
         let swapped = |g: Tensor<Tt, 2>, u: Tensor<Tt, 2>| u * silu(g);
-        assert_bits(
-            "up * silu(gate)",
+        assert_same_words(
             &bits(swapped(
                 tensor(&x, DType::F32, &d),
                 tensor(&y, DType::F32, &d),
@@ -299,6 +286,7 @@ fn near_misses_run_as_their_operations() {
                 tensor::<TtBackend>(&y, DType::F32, &d)
                     * silu(tensor::<TtBackend>(&x, DType::F32, &d)),
             ),
+            "up * silu(gate)",
         );
         let reach = std::env::var("TT_CHAIN_REACH").map_or(true, |v| v != "0")
             && std::env::var("TT_CHAIN_FUSION").map_or(true, |v| v != "0");

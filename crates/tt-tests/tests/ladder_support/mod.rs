@@ -10,6 +10,7 @@ use tt_models::generate::{
 };
 use tt_models::llama::{Llama, Precision};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
 
 pub fn argmax(v: &[f32]) -> usize {
     (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
@@ -20,10 +21,6 @@ pub fn gap(v: &[f32]) -> f32 {
     let mut s = v.to_vec();
     s.sort_by(|a, b| b.total_cmp(a));
     s[0] - s[1]
-}
-
-pub fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// The device's predictions against the host's on the same inputs: finite, and the top-1 equal at

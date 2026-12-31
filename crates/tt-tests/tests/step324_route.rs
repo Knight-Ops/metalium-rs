@@ -7,6 +7,8 @@
 use burn::tensor::{Tensor, TensorData};
 #[cfg(not(feature = "silicon"))]
 use tt_kernels::session::TileChoice;
+#[cfg(not(feature = "silicon"))]
+use tt_tests::compare::bits;
 
 /// Inkling's router: hidden 2,304, 128 experts, `k` 8, `route_scale` 8.
 const H: usize = 2304;
@@ -32,7 +34,10 @@ fn param<B: burn::tensor::backend::Backend, const D: usize>(
     d: &B::Device,
 ) -> Tensor<B, D> {
     let n = shape.iter().product();
-    Tensor::from_data(TensorData::new(tt_tests::tp::fractions(seed, n), shape), d)
+    Tensor::from_data(
+        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
+        d,
+    )
 }
 
 /// Which router: Inkling's (sigmoid scores from `x`, a selection bias) or the second workload's,
@@ -129,16 +134,11 @@ mod products {
 
     use tt_kernels::tensor::Eltwise;
     use tt_tests::backend::{with_tiles, Sess};
+    use tt_tests::compare::bits;
+    use tt_tests::data::lcg;
 
     pub(super) fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         with_tiles(8, f);
-    }
-
-    pub(super) fn lcg(s: &mut u64) -> u64 {
-        *s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        *s >> 33
     }
 
     /// `n` values of `pattern`: fractions of both signs (0), a NaN in seven (1), infinities (2),
@@ -167,10 +167,6 @@ mod products {
 
     const H: usize = super::H;
     const EXPERTS: usize = super::EXPERTS;
-
-    pub(super) fn bits(v: &[f32]) -> Vec<u32> {
-        v.iter().map(|x| x.to_bits()).collect()
-    }
 
     /// `W [rows, cols]` and `x [rows, 1]` of the patterns, the composition's bits and the one
     /// op's.
@@ -421,11 +417,6 @@ mod products {
 
 // L0: Inkling's router on `Tt`'s fusion stream, its scores one op, against the composition.
 
-#[cfg(not(feature = "silicon"))]
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 /// The router captured on `Tt` over `t` tokens: its outputs' bits (weights, then ids), and its
 /// trace's parts (kernels and lists: each entry's `what` lists its parts').
 #[cfg(not(feature = "silicon"))]
@@ -596,9 +587,11 @@ fn two_cards_run_the_router_as_the_composition() {
         )
         .unwrap();
         let w = e
-            .upload(&tt_tests::tp::fractions(120, H * EXPERTS), H, EXPERTS)
+            .upload(&tt_tests::data::unit_floats(120, H * EXPERTS), H, EXPERTS)
             .unwrap();
-        let x = e.upload(&tt_tests::tp::fractions(150, H), H, 1).unwrap();
+        let x = e
+            .upload(&tt_tests::data::unit_floats(150, H), H, 1)
+            .unwrap();
         let mul = tt_kernels::tensor::Eltwise {
             kind: tt_kernels::kind::MUL,
             scalar: 0.0,
@@ -615,7 +608,7 @@ fn two_cards_run_the_router_as_the_composition() {
         println!("MEASURE router scores: two cards: bit for bit the composition");
         // The tail: the top-k of the scores and the normalised pick, against the two ops.
         let scores = e
-            .upload(&tt_tests::tp::fractions(160, 2 * EXPERTS), 2, EXPERTS)
+            .upload(&tt_tests::data::unit_floats(160, 2 * EXPERTS), 2, EXPERTS)
             .unwrap();
         let ids = e.top_k_ids(scores, K).unwrap().0;
         let w = e
@@ -649,8 +642,10 @@ mod tail {
     //! bias) and a softmax router's (`select` is `source`), over ties, NaNs, infinities and signed
     //! zeros; the pick's reordering (C2u's scale first) caught.
 
-    use super::products::{bits, lcg, with_session};
+    use super::products::with_session;
     use tt_tests::backend::Sess;
+    use tt_tests::compare::bits;
+    use tt_tests::data::lcg;
 
     /// `[rows, cols]` scores of `pattern`: fractions (0), ties in steps of 1/8 (1), a NaN and
     /// both infinities among fractions (2), signed zeros and subnormals among fractions (3).

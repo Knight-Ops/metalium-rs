@@ -46,25 +46,15 @@ use tt_kernels::session::Session;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::floats_in;
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -2.0..2.0)
+}
 
 const K: usize = 2048;
 const EPS: f32 = 1e-5;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, f);

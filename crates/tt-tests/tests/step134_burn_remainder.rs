@@ -16,6 +16,7 @@ use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, InputPayload, TracedInference, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::values_of;
 use tt_tests::data::xorshift;
 
 /// Bits from every region the algorithm treats differently.
@@ -116,10 +117,6 @@ fn fx<const D: usize>(v: &[f32], shape: [usize; D]) -> Tensor<Flex, D> {
     Tensor::from_data(TensorData::new(v.to_vec(), shape), &FlexDevice)
 }
 
-fn values<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 #[track_caller]
 fn assert_flex(got: &[f32], want: &[f32], what: &str) {
     assert_eq!(got.len(), want.len(), "{what}");
@@ -196,14 +193,14 @@ fn remainder_is_flexs_bits_resident_and_nothing_downloaded() {
         }
         let (fa, fb) = (fx(&a, shape), fx(&b, shape));
         assert_flex(
-            &values(out.0),
-            &values(fa.clone().remainder(fb)),
+            &values_of(out.0),
+            &values_of(fa.clone().remainder(fb)),
             "tensor % tensor",
         );
         for (r, &s) in out.1.into_iter().zip(&SCALARS) {
             assert_flex(
-                &values(r),
-                &values(fa.clone().remainder_scalar(s)),
+                &values_of(r),
+                &values_of(fa.clone().remainder_scalar(s)),
                 &format!("tensor % {s:e}"),
             );
         }
@@ -223,8 +220,8 @@ fn broadcasts_are_flexs_bits_and_computed_on_the_device() {
             let got = ta.clone().remainder(tt(&d, v, rhs));
             assert!(primitive(got.clone()).computed_on_device(), "{rhs:?}");
             assert_flex(
-                &values(got),
-                &values(fa.clone().remainder(fx(v, rhs))),
+                &values_of(got),
+                &values_of(fa.clone().remainder(fx(v, rhs))),
                 &format!("[35, 37] % {rhs:?}"),
             );
         }
@@ -233,8 +230,8 @@ fn broadcasts_are_flexs_bits_and_computed_on_the_device() {
         let got = tt(&d, row, [1, 37]).remainder(tt(&d, &b, [35, 37]));
         assert!(primitive(got.clone()).computed_on_device());
         assert_flex(
-            &values(got),
-            &values(fx(row, [1, 37]).remainder(fx(&b, [35, 37]))),
+            &values_of(got),
+            &values_of(fx(row, [1, 37]).remainder(fx(&b, [35, 37]))),
             "[1, 37] % [35, 37]",
         );
         // Both sides broadcast: `[4, 1, 5] % [1, 3, 1]` is `[4, 3, 5]`.
@@ -242,8 +239,8 @@ fn broadcasts_are_flexs_bits_and_computed_on_the_device() {
         let got = tt(&d, p, [4, 1, 5]).remainder(tt(&d, q, [1, 3, 1]));
         assert!(primitive(got.clone()).computed_on_device());
         assert_flex(
-            &values(got),
-            &values(fx(p, [4, 1, 5]).remainder(fx(q, [1, 3, 1]))),
+            &values_of(got),
+            &values_of(fx(p, [4, 1, 5]).remainder(fx(q, [1, 3, 1]))),
             "[4, 1, 5] % [1, 3, 1]",
         );
     });
@@ -269,35 +266,35 @@ fn a_ragged_remainder_chains_into_reductions_and_matmuls() {
             .map(|i| ((i % 5) as f32 + 1.0) * if i % 3 == 0 { -1.5 } else { 1.0 })
             .collect();
         let (ta, tb) = (tt(&d, &a, [rows, cols]), tt(&d, &b, [rows, cols]));
-        let flex_r = values(fx(&a, [rows, cols]).remainder(fx(&b, [rows, cols])));
+        let flex_r = values_of(fx(&a, [rows, cols]).remainder(fx(&b, [rows, cols])));
         let fresh = tt(&d, &flex_r, [rows, cols]);
         let r = ta.clone().remainder(tb);
         for (name, got, want) in [
             ("sum_dim(1)", r.clone().sum_dim(1), fresh.clone().sum_dim(1)),
             ("sum_dim(0)", r.clone().sum_dim(0), fresh.clone().sum_dim(0)),
         ] {
-            assert_eq!(values(got), values(want), "tensor form, {name}");
+            assert_eq!(values_of(got), values_of(want), "tensor form, {name}");
         }
         let wt = tt(&d, &wa, [cols, 5]).remainder(tt(&d, &wb, [cols, 5]));
         let wt_fresh = tt(
             &d,
-            &values(fx(&wa, [cols, 5]).remainder(fx(&wb, [cols, 5]))),
+            &values_of(fx(&wa, [cols, 5]).remainder(fx(&wb, [cols, 5]))),
             [cols, 5],
         );
         assert_eq!(
-            values(r.matmul(wt.clone())),
-            values(fresh.matmul(wt_fresh.clone())),
+            values_of(r.matmul(wt.clone())),
+            values_of(fresh.matmul(wt_fresh.clone())),
             "tensor form, matmul"
         );
         // The scalar form's padding is `0 % 3 = 0`, declared zero.
         let s = ta.remainder_scalar(3.0);
-        let flex_s = values(fx(&a, [rows, cols]).remainder_scalar(3.0));
+        let flex_s = values_of(fx(&a, [rows, cols]).remainder_scalar(3.0));
         let fresh_s = tt(&d, &flex_s, [rows, cols]);
         assert_eq!(
-            values(s.clone().sum_dim(1)),
-            values(fresh_s.clone().sum_dim(1))
+            values_of(s.clone().sum_dim(1)),
+            values_of(fresh_s.clone().sum_dim(1))
         );
-        assert_eq!(values(s.matmul(wt)), values(fresh_s.matmul(wt_fresh)));
+        assert_eq!(values_of(s.matmul(wt)), values_of(fresh_s.matmul(wt_fresh)));
     });
 }
 
@@ -314,7 +311,7 @@ fn a_traced_remainder_is_the_fresh_one_with_a_changed_divisor() {
                 vec![primitive(a.clone().remainder(b.clone()))]
             })
             .unwrap();
-            let want = values(fx(&a0, [32, cols]).remainder(fx(&b0, [32, cols])));
+            let want = values_of(fx(&a0, [32, cols]).remainder(fx(&b0, [32, cols])));
             assert_flex(first[0].as_f32().unwrap(), &want, "the capture's own run");
             for round in 0..3u64 {
                 // New dividends *and* new divisors, signs and magnitudes changed.
@@ -326,7 +323,7 @@ fn a_traced_remainder_is_the_fresh_one_with_a_changed_divisor() {
                         InputPayload::F32(nb.clone()),
                     ])
                     .unwrap();
-                let want = values(fx(&na, [32, cols]).remainder(fx(&nb, [32, cols])));
+                let want = values_of(fx(&na, [32, cols]).remainder(fx(&nb, [32, cols])));
                 assert_flex(
                     out[0].as_f32().unwrap(),
                     &want,
@@ -345,7 +342,7 @@ fn a_traced_remainder_is_the_fresh_one_with_a_changed_divisor() {
         let out = trace.run(vec![InputPayload::F32(na.clone())]).unwrap();
         assert_flex(
             out[0].as_f32().unwrap(),
-            &values(fx(&na, [32, 32]).remainder_scalar(-3.0)),
+            &values_of(fx(&na, [32, 32]).remainder_scalar(-3.0)),
             "scalar replay",
         );
     });

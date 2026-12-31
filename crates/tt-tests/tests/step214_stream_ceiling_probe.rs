@@ -24,20 +24,9 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{probe_background_stream, ProbeBackground, Session, Spread};
 use tt_kernels::tensor::{probe_skip_weight_reads, DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::data::unit_floats;
 
 const K: usize = 1024;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn same_bits(got: &[f32], want: &[f32]) -> bool {
     got.len() == want.len()
@@ -129,8 +118,8 @@ fn the_probe_switches_skip_weights_and_stream_on_idle_units() {
     with_session(|s| {
         s.set_spread(Spread::Fixed(4));
         let w = [(1, K), (2, K), (3, 256)]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
-        let x = s.upload(&values(10, K), 1, K).unwrap();
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
 
         // Skipping: no `GATHER` anywhere, and the products read no weights. First, before any
         // product has run, so no `B` slot can hold a weight from an earlier read.

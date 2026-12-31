@@ -20,20 +20,8 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
 use tt_tests::backend::with_session;
 use tt_tests::bench::trace_slope_us;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-
-/// Values in about [-1, 1] with every mantissa bit live.
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn feed(name: &str) -> Feed {
     match name {
@@ -89,12 +77,12 @@ fn weight_stream_products() {
                     s.free(a).unwrap();
                     s.free(b).unwrap();
                 }
-                let bits: Vec<u16> = floats(11, m * k)
+                let bits: Vec<u16> = unit_floats(11, m * k)
                     .iter()
                     .map(|v| (v.to_bits() >> 16) as u16)
                     .collect();
                 let a = DramTensor::from_bf16(s.upload_bf16(&bits, m, k).unwrap(), Pad::Zero);
-                let w = s.upload(&floats(13, k * n), k, n).unwrap();
+                let w = s.upload(&unit_floats(13, k * n), k, n).unwrap();
                 let b = s.store_bfp(&w, BfpFormat::of(stored).unwrap()).unwrap();
                 s.free(w).unwrap();
                 let product = |s: &mut Session<tt_kmd::Kmd>| {
@@ -305,12 +293,12 @@ fn what_bounds_a_stream() {
                     s.free(a).unwrap();
                     s.free(b).unwrap();
                 }
-                let bits: Vec<u16> = floats(11, m * k)
+                let bits: Vec<u16> = unit_floats(11, m * k)
                     .iter()
                     .map(|v| (v.to_bits() >> 16) as u16)
                     .collect();
                 let a = DramTensor::from_bf16(s.upload_bf16(&bits, m, k).unwrap(), Pad::Zero);
-                let w = s.upload(&floats(13, k * n), k, n).unwrap();
+                let w = s.upload(&unit_floats(13, k * n), k, n).unwrap();
                 let bfp8 = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
                 let b = s.store_bfp(&w, bfp8).unwrap();
                 s.free(w).unwrap();

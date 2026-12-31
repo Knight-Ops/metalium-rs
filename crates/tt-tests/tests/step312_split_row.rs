@@ -38,7 +38,8 @@ use tt_kernels::tensor::{
     probe_split_row, probe_twin_row_shift, DramTensor, Elem, Pad, RowSplit, SplitRowProbe,
 };
 use tt_tests::backend::{with_tiles, Sess};
-use tt_tests::tp::fractions;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 
 /// Raw F32 patterns: specials every few datums, the rest varied.
 fn words(seed: u64, n: usize) -> Vec<u32> {
@@ -230,7 +231,7 @@ fn rows_of_32_are_the_packed_row_and_what_it_does_not_take_is_refused() {
         ] {
             assert!(s.split_row(&t, sp).is_err(), "{why}");
         }
-        let f: Vec<f32> = fractions(3, 1024);
+        let f: Vec<f32> = unit_floats(3, 1024);
         let x = s.upload(&f, 1, 1024).unwrap();
         let bfp = s
             .bfp_from_f32(&x, tt_kernels::bfp::BfpFormat::Bfp8)
@@ -287,10 +288,6 @@ fn load(name: &str) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 fn floats<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
     bits(&t.into_data().to_vec::<f32>().unwrap())
 }
@@ -331,7 +328,7 @@ fn block(
     type B = burn_tt::Tt;
     let data = |seed: u64, shape: Vec<usize>| {
         let n = shape.iter().product();
-        TensorData::new(fractions(seed, n), shape)
+        TensorData::new(unit_floats(seed, n), shape)
     };
     let x = Tensor::<B, 3>::from_data(data(41, vec![1, 1, HIDDEN]), d);
     let w = |seed, n| Tensor::<B, 2>::from_data(data(seed, vec![HIDDEN, n]), d).unsqueeze::<3>();
@@ -496,9 +493,9 @@ fn the_attention_block_traces_the_same_ops_with_split_rows() {
 fn prefix_uses(d: &burn_tt::TtDevice) -> Vec<Vec<u32>> {
     type B = burn_tt::TtBackend;
     let (n, m) = (128, 100);
-    let a = Tensor::<B, 2>::from_data(TensorData::new(fractions(51, n), [1, n]), d);
-    let b = Tensor::<B, 2>::from_data(TensorData::new(fractions(52, n), [1, n]), d);
-    let w = Tensor::<B, 2>::from_data(TensorData::new(fractions(53, m * 32), [m, 32]), d);
+    let a = Tensor::<B, 2>::from_data(TensorData::new(unit_floats(51, n), [1, n]), d);
+    let b = Tensor::<B, 2>::from_data(TensorData::new(unit_floats(52, n), [1, n]), d);
+    let w = Tensor::<B, 2>::from_data(TensorData::new(unit_floats(53, m * 32), [m, 32]), d);
     let x = a + b;
     let prefix = x.clone().narrow(1, 0, m);
     let capped = softcap(prefix.clone());
@@ -556,8 +553,8 @@ const MIXES: [(usize, usize); 2] = [(4, 2304), (3, 64)];
 fn mix_rows((nq, h): (usize, usize), d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, Vec<Entry>) {
     type B = burn_tt::Tt;
     let k = 32;
-    let a = Tensor::<B, 2>::from_data(TensorData::new(fractions(61, nq * k), [nq, k]), d);
-    let b = Tensor::<B, 2>::from_data(TensorData::new(fractions(62, k * h), [k, h]), d);
+    let a = Tensor::<B, 2>::from_data(TensorData::new(unit_floats(61, nq * k), [nq, k]), d);
+    let b = Tensor::<B, 2>::from_data(TensorData::new(unit_floats(62, k * h), [k, h]), d);
     let ones = Tensor::<B, 1>::ones([h], d);
     let input = burn_tt::resolve_float_tensor(&a.clone().into_primitive().tensor());
     let (trace, out) = burn_tt::TracedInference::capture(&[&input], || {

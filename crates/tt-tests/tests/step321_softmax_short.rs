@@ -50,16 +50,13 @@ use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Eltwise, Pad};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 const UNITS: usize = 8;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn op(kind: SfpuOp) -> Eltwise {
@@ -613,7 +610,10 @@ fn param<B: burn::tensor::backend::Backend, const D: usize>(
     d: &B::Device,
 ) -> Tensor<B, D> {
     let n = shape.iter().product();
-    Tensor::from_data(TensorData::new(tt_tests::tp::fractions(seed, n), shape), d)
+    Tensor::from_data(
+        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
+        d,
+    )
 }
 
 /// The residual mix over `n` states made in the step (`x` scaled), with a constant query.

@@ -19,6 +19,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tensor::ops::AttentionModuleOptions;
 use burn_tt::{tensor_traffic, InputPayload, OutputPayload, TracedInference, TtBackend, TtTensor};
 use tt_tests::burn_device::{assert_native_model, with_mesh_device, Config};
+use tt_tests::compare::bits;
 
 type T2 = Tensor<TtBackend, 2>;
 type T4 = Tensor<TtBackend, 4>;
@@ -35,10 +36,6 @@ fn float4(t: T4) -> TtTensor {
         TensorPrimitive::Float(p) => p,
         TensorPrimitive::QFloat(_) => unreachable!("a float tensor"),
     }
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn f32_output(p: &OutputPayload) -> Vec<u32> {

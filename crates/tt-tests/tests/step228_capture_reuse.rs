@@ -34,32 +34,12 @@ use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::floats_off_zero;
 
 /// A `[32, N]` tensor: a few tiles a unit.
 const N: usize = 1024;
 const UNITS: usize = 4;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            // Away from zero: `RECIP` and `LOG` are taken of them.
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32) * 3.0 + 0.25;
-            if s & 1 == 0 {
-                x
-            } else {
-                -x
-            }
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
@@ -126,7 +106,7 @@ fn capture_chain_as(s: &mut S<'_>, on: bool, planned: bool) -> Captured {
     let want: Vec<Vec<u32>> = SEEDS
         .iter()
         .map(|&seed| {
-            let x = s.upload(&values(seed, 32 * N), 32, N).unwrap();
+            let x = s.upload(&floats_off_zero(seed, 32 * N), 32, N).unwrap();
             let y = chain(s, &x);
             let out = bits(&s.download(&y).unwrap());
             s.free(y).unwrap();
@@ -134,7 +114,7 @@ fn capture_chain_as(s: &mut S<'_>, on: bool, planned: bool) -> Captured {
             out
         })
         .collect();
-    let x = s.upload(&values(1, 32 * N), 32, N).unwrap();
+    let x = s.upload(&floats_off_zero(1, 32 * N), 32, N).unwrap();
     s.sync().unwrap();
     let before = free_total(s);
     s.set_capture_reuse(on);
@@ -165,7 +145,7 @@ fn capture_chain_as(s: &mut S<'_>, on: bool, planned: bool) -> Captured {
         .sum();
     let mut same = Vec::new();
     for (i, &seed) in SEEDS.iter().enumerate() {
-        let fresh = s.upload(&values(seed, 32 * N), 32, N).unwrap();
+        let fresh = s.upload(&floats_off_zero(seed, 32 * N), 32, N).unwrap();
         s.copy_into(&fresh, &x).unwrap();
         s.free(fresh).unwrap();
         s.replay(id).unwrap();
@@ -260,7 +240,7 @@ fn a_capture_reuses_its_own_slots_and_replays_as_it_ran() {
 /// A capture that reads `w` (made before it, or uploaded in it by `uploaded`) and frees it, then
 /// makes as many tensors of its size as the chain does: replayed twice, as it runs eagerly.
 fn keeps_its_slots(s: &mut S<'_>, uploaded: bool) -> Vec<bool> {
-    let wv = values(9, 32 * N);
+    let wv = floats_off_zero(9, 32 * N);
     let run = |s: &mut S<'_>, x: &DramTensor, w: DramTensor| {
         let z = s.eltwise(op(kind::MUL), x, Some(&w)).unwrap();
         s.free(w).unwrap();
@@ -271,7 +251,7 @@ fn keeps_its_slots(s: &mut S<'_>, uploaded: bool) -> Vec<bool> {
     let want: Vec<Vec<u32>> = SEEDS[..2]
         .iter()
         .map(|&seed| {
-            let x = s.upload(&values(seed, 32 * N), 32, N).unwrap();
+            let x = s.upload(&floats_off_zero(seed, 32 * N), 32, N).unwrap();
             let w = s.upload(&wv, 32, N).unwrap();
             let y = run(s, &x, w);
             let out = bits(&s.download(&y).unwrap());
@@ -280,7 +260,7 @@ fn keeps_its_slots(s: &mut S<'_>, uploaded: bool) -> Vec<bool> {
             out
         })
         .collect();
-    let x = s.upload(&values(1, 32 * N), 32, N).unwrap();
+    let x = s.upload(&floats_off_zero(1, 32 * N), 32, N).unwrap();
     let before = (!uploaded).then(|| s.upload(&wv, 32, N).unwrap());
     s.set_capture_reuse(true);
     s.begin_trace().unwrap();
@@ -290,7 +270,7 @@ fn keeps_its_slots(s: &mut S<'_>, uploaded: bool) -> Vec<bool> {
     s.set_capture_reuse(false);
     let mut same = Vec::new();
     for (i, &seed) in SEEDS[..2].iter().enumerate() {
-        let fresh = s.upload(&values(seed, 32 * N), 32, N).unwrap();
+        let fresh = s.upload(&floats_off_zero(seed, 32 * N), 32, N).unwrap();
         s.copy_into(&fresh, &x).unwrap();
         s.free(fresh).unwrap();
         s.replay(id).unwrap();

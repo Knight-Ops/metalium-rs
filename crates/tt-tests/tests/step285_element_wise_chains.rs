@@ -34,6 +34,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use burn_tt::{Tt, TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::{assert_same_words, bits_of};
 
 /// G2.2's graphs past one shape are on (`TT_CHAIN_REACH=0` off: their op counts
 /// are then not asserted, their bits are).
@@ -72,15 +73,6 @@ fn tensor<B: Backend<Device = TtDevice>>(
     Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
 }
 
-fn bits<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
-}
-
 fn softcap<B: Backend>(x: Tensor<B, 3>, cap: f64) -> Tensor<B, 3> {
     x.div_scalar(cap).tanh().mul_scalar(cap)
 }
@@ -112,19 +104,6 @@ fn reported<R>(f: impl FnOnce() -> R) -> (R, HashMap<&'static str, u64>) {
     (r, ops)
 }
 
-fn assert_bits(what: &str, got: &[u32], want: &[u32]) {
-    assert_eq!(got.len(), want.len(), "{what}: lengths");
-    let differ = got.iter().zip(want).filter(|(a, b)| a != b).count();
-    if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
-        panic!(
-            "{what}: {differ} of {} differ; first at {i}: {:#010x} for {:#010x}",
-            got.len(),
-            got[i],
-            want[i]
-        );
-    }
-}
-
 /// A decode row (row-limited programs), a ragged width over a partial tile row, several tile rows.
 const SHAPES: [[usize; 3]; 3] = [[1, 1, 512], [1, 5, 37], [1, 70, 96]];
 
@@ -135,20 +114,20 @@ fn the_activation_is_one_or_two_ops_and_tt_backends_ops_bit_for_bit() {
             let n: usize = shape.iter().product();
             let (g, u, w) = (values(n, 1), values(n, 2), values(n, 3));
             let what = format!("activation {shape:?}");
-            let want = bits(activation(
+            let want = bits_of(activation(
                 tensor::<TtBackend>(&g, shape, &d),
                 tensor::<TtBackend>(&u, shape, &d),
                 tensor::<TtBackend>(&w, shape, &d),
             ));
             burn_tt::reset_fusion_counters();
             let (got, ops) = reported(|| {
-                bits(activation(
+                bits_of(activation(
                     tensor::<Tt>(&g, shape, &d),
                     tensor::<Tt>(&u, shape, &d),
                     tensor::<Tt>(&w, shape, &d),
                 ))
             });
-            assert_bits(&what, &got, &want);
+            assert_same_words(&got, &want, &what);
             assert_eq!(burn_tt::fused_count("tt_chain"), 1, "{what}: fused");
             // A decode row's chain is one op; at more rows its row-limited `tanh` programs are
             // longer, and the chain is cut where a run's program would pass its slot.
@@ -175,14 +154,14 @@ fn the_gate_is_two_ops_and_tt_backends_ops_bit_for_bit() {
                 std::array::from_fn(|k| tensor::<TtBackend>(&vals[k], shape, &d))
             };
             let [f, g, x, m] = on(&v);
-            let want = bits(gate(f, g, x, m));
+            let want = bits_of(gate(f, g, x, m));
             burn_tt::reset_fusion_counters();
             let (got, ops) = reported(|| {
                 let [f, g, x, m]: [Tensor<Tt, 3>; 4] =
                     std::array::from_fn(|k| tensor::<Tt>(&v[k], shape, &d));
-                bits(gate(f, g, x, m))
+                bits_of(gate(f, g, x, m))
             });
-            assert_bits(&what, &got, &want);
+            assert_same_words(&got, &want, &what);
             assert_eq!(burn_tt::fused_count("tt_chain"), 1, "{what}: fused");
             assert_eq!(burn_tt::fused_count("tt_chain_ops"), 2, "{what}: two ops");
             assert_eq!(
@@ -207,33 +186,33 @@ fn near_misses_run_as_their_ops() {
         let (g, u, w) = (values(n, 21), values(n, 22), values(n, 23));
 
         burn_tt::reset_fusion_counters();
-        let got = bits(tensor::<Tt>(&g, shape, &d).tanh());
-        assert_bits(
-            "tanh",
+        let got = bits_of(tensor::<Tt>(&g, shape, &d).tanh());
+        assert_same_words(
             &got,
-            &bits(tensor::<TtBackend>(&g, shape, &d).tanh()),
+            &bits_of(tensor::<TtBackend>(&g, shape, &d).tanh()),
+            "tanh",
         );
         assert_eq!(burn_tt::fused_count("tt_chain"), 0, "a lone tanh fused");
 
         // The routing weight one row broadcast down the others: the product by it is not a
         // link, so the graph before it runs as a chain and the product as itself.
         let row = &w[..shape[2]];
-        let want = bits(activation(
+        let want = bits_of(activation(
             tensor::<TtBackend>(&g, shape, &d),
             tensor::<TtBackend>(&u, shape, &d),
             tensor::<TtBackend>(row, [1, 1, shape[2]], &d),
         ));
-        let got = bits(activation(
+        let got = bits_of(activation(
             tensor::<Tt>(&g, shape, &d),
             tensor::<Tt>(&u, shape, &d),
             tensor::<Tt>(row, [1, 1, shape[2]], &d),
         ));
-        assert_bits("a broadcast weight", &got, &want);
+        assert_same_words(&got, &want, "a broadcast weight");
 
         let kept = |gt: Tensor<Tt, 3>, ut: Tensor<Tt, 3>, wt: Tensor<Tt, 3>| {
             let s1 = softcap(gt.clone(), 4.0);
             let a = s1.clone() * sigmoid(gt) * softcap(ut, 25.0) * wt;
-            (bits(a), bits(s1))
+            (bits_of(a), bits_of(s1))
         };
         let want = {
             let gt = tensor::<TtBackend>(&g, shape, &d);
@@ -242,7 +221,7 @@ fn near_misses_run_as_their_ops() {
                 * sigmoid(gt)
                 * softcap(tensor::<TtBackend>(&u, shape, &d), 25.0)
                 * tensor::<TtBackend>(&w, shape, &d);
-            (bits(a), bits(s1))
+            (bits_of(a), bits_of(s1))
         };
         burn_tt::reset_fusion_counters();
         let got = kept(
@@ -250,8 +229,8 @@ fn near_misses_run_as_their_ops() {
             tensor::<Tt>(&u, shape, &d),
             tensor::<Tt>(&w, shape, &d),
         );
-        assert_bits("kept softcap", &got.1, &want.1);
-        assert_bits("kept, the activation", &got.0, &want.0);
+        assert_same_words(&got.1, &want.1, "kept softcap");
+        assert_same_words(&got.0, &want.0, "kept, the activation");
     });
 }
 
@@ -309,7 +288,7 @@ fn a_convolution_at_a_decode_row_is_the_cat_and_one_op() {
             let (s, x, w) = (values(3 * c, 41), values(c, 42), values(4 * c, 43));
             for qwen in [false, true] {
                 let what = format!("convolution [1, 4, {c}], qwen {qwen}");
-                let want = bits(conv(
+                let want = bits_of(conv(
                     tensor::<TtBackend>(&s, [1, 3, c], &d),
                     tensor::<TtBackend>(&x, [1, 1, c], &d),
                     tensor::<TtBackend>(&w, [1, 4, c], &d),
@@ -317,14 +296,14 @@ fn a_convolution_at_a_decode_row_is_the_cat_and_one_op() {
                 ));
                 burn_tt::reset_fusion_counters();
                 let (got, ops) = reported(|| {
-                    bits(conv(
+                    bits_of(conv(
                         tensor::<Tt>(&s, [1, 3, c], &d),
                         tensor::<Tt>(&x, [1, 1, c], &d),
                         tensor::<Tt>(&w, [1, 4, c], &d),
                         qwen,
                     ))
                 });
-                assert_bits(&what, &got, &want);
+                assert_same_words(&got, &want, &what);
                 if !reach() {
                     continue;
                 }
@@ -348,10 +327,10 @@ fn a_column_a_gate_half_and_a_larger_graph_are_one_op() {
         let shape = [1, 5, 37];
         let n: usize = shape.iter().product();
         let v: Vec<Vec<f32>> = (50..54).map(|s| values(n, s)).collect();
-        let want = bits(numerator(tensor::<TtBackend>(&v[0], shape, &d)));
+        let want = bits_of(numerator(tensor::<TtBackend>(&v[0], shape, &d)));
         burn_tt::reset_fusion_counters();
-        let (got, ops) = reported(|| bits(numerator(tensor::<Tt>(&v[0], shape, &d))));
-        assert_bits("exp(x - max)", &got, &want);
+        let (got, ops) = reported(|| bits_of(numerator(tensor::<Tt>(&v[0], shape, &d))));
+        assert_same_words(&got, &want, "exp(x - max)");
         let calls = |ops: &HashMap<&str, u64>, op: &str| ops.get(op).copied().unwrap_or(0);
         if reach() {
             assert_eq!(
@@ -366,7 +345,7 @@ fn a_column_a_gate_half_and_a_larger_graph_are_one_op() {
         let weight = |dev: &TtDevice| -> Tensor<TtBackend, 2> {
             Tensor::from_data(TensorData::new(w.clone(), [37, 37]), dev)
         };
-        let want = bits(half(
+        let want = bits_of(half(
             tensor::<TtBackend>(&v[0], shape, &d),
             weight(&d),
             tensor::<TtBackend>(&v[1], shape, &d),
@@ -374,14 +353,14 @@ fn a_column_a_gate_half_and_a_larger_graph_are_one_op() {
         ));
         burn_tt::reset_fusion_counters();
         let (got, ops) = reported(|| {
-            bits(half(
+            bits_of(half(
                 tensor::<Tt>(&v[0], shape, &d),
                 Tensor::from_data(TensorData::new(w.clone(), [37, 37]), &d),
                 tensor::<Tt>(&v[1], shape, &d),
                 tensor::<Tt>(&v[2], shape, &d),
             ))
         });
-        assert_bits("a gate's second half", &got, &want);
+        assert_same_words(&got, &want, "a gate's second half");
         if reach() {
             assert_eq!(
                 burn_tt::fused_count("tt_chain_ops"),
@@ -391,18 +370,18 @@ fn a_column_a_gate_half_and_a_larger_graph_are_one_op() {
             assert_eq!(calls(&ops, "float_tanh"), 0, "ran float_tanh");
         }
 
-        let want = bits(gated(
+        let want = bits_of(gated(
             tensor::<TtBackend>(&v[0], shape, &d),
             tensor::<TtBackend>(&v[3], shape, &d),
         ));
         burn_tt::reset_fusion_counters();
         let (got, ops) = reported(|| {
-            bits(gated(
+            bits_of(gated(
                 tensor::<Tt>(&v[0], shape, &d),
                 tensor::<Tt>(&v[3], shape, &d),
             ))
         });
-        assert_bits("o sigmoid(g)", &got, &want);
+        assert_same_words(&got, &want, "o sigmoid(g)");
         if reach() {
             assert_eq!(
                 burn_tt::fused_count("tt_chain_ops"),
@@ -420,7 +399,7 @@ fn a_column_a_gate_half_and_a_larger_graph_are_one_op() {
 fn a_graph_cast_to_bf16_is_one_op_rounded_as_it_is_packed() {
     use burn::tensor::DType;
     fn rounded<B: Backend>(x: Tensor<B, 3>) -> Vec<u32> {
-        bits(x.cast(DType::BF16).cast(DType::F32))
+        bits_of(x.cast(DType::BF16).cast(DType::F32))
     }
     with_device(Config::default(), |d| {
         for shape in [[1, 4, 2048], [1, 5, 37], [1, 70, 96]] {
@@ -432,14 +411,14 @@ fn a_graph_cast_to_bf16_is_one_op_rounded_as_it_is_packed() {
                     tensor::<TtBackend>(&o, shape, &d),
                     tensor::<TtBackend>(&g, shape, &d),
                 );
-                (bits(made.clone()), rounded(made))
+                (bits_of(made.clone()), rounded(made))
             };
             let (wide, want) = on();
             assert_ne!(wide, want, "{what}: the cast rounds");
             let tt = || gated(tensor::<Tt>(&o, shape, &d), tensor::<Tt>(&g, shape, &d));
             burn_tt::reset_fusion_counters();
             let (got, ops) = reported(|| rounded(tt()));
-            assert_bits(&what, &got, &want);
+            assert_same_words(&got, &want, &what);
             if reach() {
                 assert_eq!(burn_tt::fused_count("tt_chain_ops"), 1, "{what}: one op");
                 // The one back to F32.
@@ -449,16 +428,16 @@ fn a_graph_cast_to_bf16_is_one_op_rounded_as_it_is_packed() {
                 let made = tt();
                 let narrow = made.clone().cast(DType::BF16);
                 let sum = made + tensor::<Tt>(&vec![-0.0; n], shape, &d);
-                (bits(sum), bits(narrow.cast(DType::F32)))
+                (bits_of(sum), bits_of(narrow.cast(DType::F32)))
             };
-            let want_kept = bits(
+            let want_kept = bits_of(
                 Tensor::<TtBackend, 3>::from_data(
                     TensorData::new(wide.iter().map(|&b| f32::from_bits(b)).collect(), shape),
                     &d,
                 ) + tensor::<TtBackend>(&vec![-0.0; n], shape, &d),
             );
-            assert_bits(&format!("{what}, read twice"), &got, &want);
-            assert_bits(&format!("{what}, unrounded"), &kept, &want_kept);
+            assert_same_words(&got, &want, &format!("{what}, read twice"));
+            assert_same_words(&kept, &want_kept, &format!("{what}, unrounded"));
         }
     });
 }
@@ -470,26 +449,26 @@ fn past_a_tile_row_and_a_row_broadcast_run_as_their_ops() {
     with_device(Config::default(), |d| {
         let c = 37;
         let (a, b) = (values(40 * c, 61), values(40 * c, 62));
-        let want = bits(long(
+        let want = bits_of(long(
             tensor::<TtBackend>(&a, [1, 40, c], &d),
             tensor::<TtBackend>(&b, [1, 40, c], &d),
         ));
-        let got = bits(long(
+        let got = bits_of(long(
             tensor::<Tt>(&a, [1, 40, c], &d),
             tensor::<Tt>(&b, [1, 40, c], &d),
         ));
-        assert_bits("a sum over 40 rows", &got, &want);
+        assert_same_words(&got, &want, "a sum over 40 rows");
 
         let row = &b[..c];
-        let want = bits(rowwise(
+        let want = bits_of(rowwise(
             tensor::<TtBackend>(&a[..4 * c], [1, 4, c], &d),
             tensor::<TtBackend>(row, [1, 1, c], &d),
         ));
-        let got = bits(rowwise(
+        let got = bits_of(rowwise(
             tensor::<Tt>(&a[..4 * c], [1, 4, c], &d),
             tensor::<Tt>(row, [1, 1, c], &d),
         ));
-        assert_bits("a row broadcast", &got, &want);
+        assert_same_words(&got, &want, "a row broadcast");
     });
 }
 
@@ -500,7 +479,7 @@ fn another_association_differs() {
         let shape = [1, 5, 37];
         let n: usize = shape.iter().product();
         let (g, u, w) = (values(n, 31), values(n, 32), values(n, 33));
-        let fused = bits(activation(
+        let fused = bits_of(activation(
             tensor::<Tt>(&g, shape, &d),
             tensor::<Tt>(&u, shape, &d),
             tensor::<Tt>(&w, shape, &d),
@@ -510,7 +489,7 @@ fn another_association_differs() {
             tensor::<TtBackend>(&u, shape, &d),
             tensor::<TtBackend>(&w, shape, &d),
         );
-        let other = bits(softcap(gt.clone(), 4.0) * sigmoid(gt) * (softcap(ut, 25.0) * wt));
+        let other = bits_of(softcap(gt.clone(), 4.0) * sigmoid(gt) * (softcap(ut, 25.0) * wt));
         let differ = fused.iter().zip(&other).filter(|(a, b)| a != b).count();
         assert!(differ > 0, "s1 s2 (s3 w) is (s1 s2 s3) w everywhere");
     });

@@ -22,29 +22,12 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::{with_session, Sess, GATE_TILE};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const FIDELITY: Fidelity = Fidelity::HiFi4;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_tiles(tiles: TileChoice, f: impl FnOnce(&mut Sess<'_>)) {
     with_session(tiles, |s| {
@@ -97,11 +80,11 @@ fn resident_a_equals_reading_a_every_block() {
             let units = s.tiles().len();
             for (i, &(m, k, n, b_t)) in CASES.iter().enumerate() {
                 let label = format!("[{m}, {k}] @ [{k}, {n}] b_t {b_t}, {units} units");
-                let a = s.upload(&floats(10 + i as u64, m * k), m, k).unwrap();
-                let other = s.upload(&floats(20 + i as u64, m * k), m, k).unwrap();
+                let a = s.upload(&unit_floats(10 + i as u64, m * k), m, k).unwrap();
+                let other = s.upload(&unit_floats(20 + i as u64, m * k), m, k).unwrap();
                 poison_padding_rows(s, &other);
                 let (r, c) = if b_t { (n, k) } else { (k, n) };
-                let b = s.upload(&floats(30 + i as u64, r * c), r, c).unwrap();
+                let b = s.upload(&unit_floats(30 + i as u64, r * c), r, c).unwrap();
                 let product = |s: &mut Session<_>, resident: bool| {
                     // The `A` slots primed with another matrix, read as whole tiles.
                     s.set_resident_matmul_a(false);
@@ -120,7 +103,7 @@ fn resident_a_equals_reading_a_every_block() {
                 };
                 let want = product(s, false);
                 assert!(want.iter().all(|v| v.is_finite()), "{label}: reference");
-                assert_bits(&product(s, true), &want, &label);
+                assert_same_bits(&product(s, true), &want, &label);
                 for t in [a, other, b] {
                     s.free(t).unwrap();
                 }
@@ -137,8 +120,8 @@ fn a_is_read_once_a_unit() {
         s.set_count_trace_bytes(true);
         // The thin reads' count: a packed `A` (`step204`) is its own op and reads `K / 1024`.
         s.set_packed_thin_a(false);
-        let a = s.upload(&floats(1, m * k), m, k).unwrap();
-        let b = s.upload(&floats(2, k * n), k, n).unwrap();
+        let a = s.upload(&unit_floats(1, m * k), m, k).unwrap();
+        let b = s.upload(&unit_floats(2, k * n), k, n).unwrap();
         let mut counted = Vec::new();
         for resident in [false, true] {
             s.set_resident_matmul_a(resident);

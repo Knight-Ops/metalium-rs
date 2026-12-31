@@ -17,7 +17,8 @@
 use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::Routed;
 use tt_tests::backend::with_session;
-use tt_tests::grouped::{bfp8_slot, bytes, poison, product, values, weight, Shape, POISON};
+use tt_tests::data::unit_floats;
+use tt_tests::grouped::{bfp8_slot, bytes, poison, product, weight, Shape, POISON};
 
 const EXPERTS: usize = 4;
 const ZERO: u32 = EXPERTS as u32;
@@ -37,7 +38,7 @@ fn check(mode: Routed, block: usize, other: usize) {
         let pid: Vec<u32> = [0, 0, 1, 2, 2, 3].into_iter().chain([ZERO; 7]).collect();
         let (pages, used) = (pid.len(), 6);
         let (ac, n) = (shape.a_cols(), shape.out_cols());
-        let mut a = values(11, pages * 32 * ac);
+        let mut a = unit_floats(11, pages * 32 * ac);
         let b = weight(s, &shape.b_values(23), shape.b_dims());
         let at = s.upload(&a, pages * 32, ac).unwrap();
         let (all, skip) = (None, Some(EXPERTS));

@@ -17,7 +17,8 @@
 use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::Routed;
 use tt_tests::backend::with_session;
-use tt_tests::grouped::{bfp8_slot, bytes, poison, product, values, weight, Shape, POISON};
+use tt_tests::data::unit_floats;
+use tt_tests::grouped::{bfp8_slot, bytes, poison, product, weight, Shape, POISON};
 
 const EXPERTS: usize = 4;
 /// `E`: past the weight's blocks.
@@ -55,8 +56,8 @@ fn check(mode: Routed, block: usize, other: usize) {
         let (today, past) = (with(EXPERTS as u32 - 1), with(PAST));
         let (ac, n) = (shape.a_cols(), shape.out_cols());
         let dims = b_dims(shape);
-        let mut a = values(11, pages * 32 * ac);
-        let b = weight(s, &values(23, dims[0] * dims[1]), dims);
+        let mut a = unit_floats(11, pages * 32 * ac);
+        let b = weight(s, &unit_floats(23, dims[0] * dims[1]), dims);
         let at = s.upload(&a, pages * 32, ac).unwrap();
         let skip = Some(EXPERTS);
         let want = product(s, shape, &at, &b, &today, None).unwrap();

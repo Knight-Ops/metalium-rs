@@ -28,6 +28,7 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Placement};
 use tt_kernels::trace::TraceId;
 use tt_tests::backend::Sess;
+use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
 
 fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
@@ -41,18 +42,6 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
 
 type S<'a> = Sess<'a>;
 
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
-}
-
 /// The constant's one value: its bytes are found in a snapshot by it.
 const CONSTANT: f32 = 0.372_914;
 
@@ -62,7 +51,10 @@ fn weights(s: &mut S<'_>, order: [usize; 3]) -> [DramTensor; 3] {
     let mut out = [None, None, None];
     for i in order {
         let [r, c] = shapes[i];
-        out[i] = Some(s.upload(&values(11 + i as u64, r * c), r, c).unwrap());
+        out[i] = Some(
+            s.upload(&floats_in(11 + i as u64, r * c, -0.5..0.5), r, c)
+                .unwrap(),
+        );
     }
     out.map(Option::unwrap)
 }
@@ -129,7 +121,7 @@ fn bits(s: &mut S<'_>, t: &DramTensor) -> Vec<u32> {
 fn replayed(s: &mut S<'_>, x: &DramTensor, traces: &[(TraceId, DramTensor); 2]) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     for seed in [31, 32] {
-        s.write(x, &values(seed, 64 * 1024)).unwrap();
+        s.write(x, &floats_in(seed, 64 * 1024, -0.5..0.5)).unwrap();
         for (id, y) in traces {
             s.replay(*id).unwrap();
             out.push(bits(s, y));
@@ -277,7 +269,8 @@ fn a_snapshot_is_refused_where_the_card_is_not_as_it_was() {
     // Other values in a weight, every tensor at its place.
     with_tiles(4, |s| {
         let w = weights(s, [0, 1, 2]);
-        s.write(&w[1], &values(99, 1024 * 512)).unwrap();
+        s.write(&w[1], &floats_in(99, 1024 * 512, -0.5..0.5))
+            .unwrap();
         let refused = s.put_snapshot(&left.start, &places(&w), state, contents);
         let why = refused.unwrap_err().to_string();
         assert!(why.contains("not what was there"), "{why}");

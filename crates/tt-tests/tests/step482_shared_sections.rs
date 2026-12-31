@@ -19,7 +19,13 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_kernels::trace::TraceId;
 use tt_tests::backend::Sess;
+use tt_tests::compare::bits;
+use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -0.5..0.5)
+}
 
 fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(count, |session| {
@@ -28,18 +34,6 @@ fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
         session.set_block_stream(tt_kernels::tensor::BlockStream::Auto);
         test(session);
     });
-}
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
 }
 
 /// A layer's forward pass: matmul, add a row, relu, matmul.
@@ -69,10 +63,6 @@ fn forward<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> 
         s.free(t).unwrap();
     }
     y
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 type S<'a> = Sess<'a>;

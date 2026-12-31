@@ -31,19 +31,8 @@
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// One unit of the card, so a product's every batch is that unit's.
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -62,8 +51,8 @@ fn after(a: u32, b: u32) -> bool {
 
 /// `[1, k] @ [k, n]`, `K` streamed or whole; returns the batches its pair ran.
 fn product<T: tt_device::Transport>(s: &mut Session<T>, k: usize, n: usize, streamed: bool) -> u64 {
-    let a = s.upload(&floats(k as u64, k), 1, k).unwrap();
-    let b = s.upload(&floats(n as u64, k * n), k, n).unwrap();
+    let a = s.upload(&unit_floats(k as u64, k), 1, k).unwrap();
+    let b = s.upload(&unit_floats(n as u64, k * n), k, n).unwrap();
     s.set_streamed_k(streamed);
     let before = s.dataflow_stats().batches;
     let out = s

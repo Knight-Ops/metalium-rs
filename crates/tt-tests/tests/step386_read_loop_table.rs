@@ -17,7 +17,7 @@ use tt_device::tlb::WindowKind;
 use tt_isa::dm::op;
 use tt_kernels::dm::DataMover;
 use tt_tests::backend::GATE_TILE;
-use tt_tests::bench::pattern;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile};
 use tt_tests::read_cost::{band, holds, indexed, select, Placed, Work, BANDS};
 use tt_tests::read_loop::{go, hold, load, poisoned, repetitions, request, sum, wait, Run};

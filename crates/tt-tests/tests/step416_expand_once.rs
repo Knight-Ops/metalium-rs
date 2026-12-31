@@ -31,6 +31,7 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Pad, GATHER_HOLE};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits_of;
 use tt_ttsim::LibTtsim;
 
 const UNITS: usize = 8;
@@ -322,15 +323,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-fn bits<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
-}
-
 /// `v` of `from` expanded to `to` on `TtBackend` and made a matrix (a swap and its inverse), and
 /// whether a broadcast's row gather ran; and on burn-flex.
 fn expand_both<const D: usize>(
@@ -342,10 +334,10 @@ fn expand_both<const D: usize>(
     let x = Tensor::<TtBackend, D>::from_data(TensorData::new(v.to_vec(), from), d);
     let (got, report) = burn_tt::with_report(|| {
         let y = x.expand(to).swap_dims(0, 1).swap_dims(0, 1);
-        bits(y)
+        bits_of(y)
     });
     let gathered = report.op("broadcast/expand").is_some_and(|s| s.jobs > 0);
-    let want = bits(
+    let want = bits_of(
         Tensor::<Flex, D>::from_data(TensorData::new(v.to_vec(), from), &FlexDevice).expand(to),
     );
     (got, want, gathered)

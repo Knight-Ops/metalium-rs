@@ -22,6 +22,7 @@ use tt_kernels::sfpu::ops::{
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise};
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::{assert_same_bits, values_of};
 
 /// Positive values of every magnitude, values around 1 and 0, negatives, and
 /// the specials.
@@ -59,10 +60,6 @@ fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
-fn host(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 fn up<T: tt_device::Transport>(s: &mut Session<T>, v: &[f32], r: usize, c: usize) -> DramTensor {
     s.upload(v, r, c).unwrap()
 }
@@ -84,17 +81,6 @@ fn close(got: f32, want: f32, rel: f64, what: &str) {
     } else {
         let r = (f64::from(got) - f64::from(want)).abs() / f64::from(want.abs());
         assert!(r <= rel + 1.2e-7, "{what}: {got:e} vs Flex {want:e}: {r:e}");
-    }
-}
-
-/// The device's bits are its program's.
-fn same(got: &[f32], model: &[f32], what: &str) {
-    for (i, (g, m)) in got.iter().zip(model).enumerate() {
-        assert_eq!(
-            g.to_bits(),
-            m.to_bits(),
-            "{what}: element {i}: device {g:e}, program {m:e}"
-        );
     }
 }
 
@@ -128,18 +114,18 @@ fn sqrt_rsqrt_and_log1p_are_their_programs_within_their_bounds() {
             let fa = flex(&av, r, c);
             let none = Broadcast::None;
             for (kind, want, rel, what) in [
-                (SQRT, host(fa.clone().sqrt()), 1.2e-7, "sqrt"),
+                (SQRT, values_of(fa.clone().sqrt()), 1.2e-7, "sqrt"),
                 (
                     RSQRT,
-                    host(fa.clone().sqrt().recip()),
+                    values_of(fa.clone().sqrt().recip()),
                     RSQRT_BOUND + 1.2e-7,
                     "rsqrt",
                 ),
-                (LOG1P, host(fa.log1p()), LOG1P_BOUND, "log1p"),
+                (LOG1P, values_of(fa.log1p()), LOG1P_BOUND, "log1p"),
             ] {
                 let got = unary(s, kind, &a);
                 let model = reference_op(kind, [0.0; 2], none, &[&av], r, c);
-                same(&got, &model, what);
+                assert_same_bits(&got, &model, what);
                 for i in 0..r * c {
                     close(
                         model[i],
@@ -192,11 +178,11 @@ fn pow_is_its_program_within_its_bound() {
             ];
             let yv: Vec<f32> = (0..n).map(|i| ys[(i * 7 + i / 13) % ys.len()]).collect();
             let (x, y) = (up(s, &xv, r, c), up(s, &yv, r, c));
-            let want = host(flex(&xv, r, c).powf(flex(&yv, r, c)));
+            let want = values_of(flex(&xv, r, c).powf(flex(&yv, r, c)));
             let out = s.pow(&x, PowExponent::Tensor(&y)).unwrap();
             let got = s.download(&out).unwrap();
             let model = pow_reference(&xv, Some(&yv), 0.0, r, c);
-            same(&got, &model, "pow");
+            assert_same_bits(&got, &model, "pow");
             for i in 0..n {
                 let what = format!("pow({:e}, {:e}) [{r}, {c}]", xv[i], yv[i]);
                 // Within the bound of the range's ends either side may round
@@ -218,7 +204,7 @@ fn pow_is_its_program_within_its_bound() {
             for e in [2.5f32, -0.5, 3.0] {
                 let out = s.pow(&x, PowExponent::Scalar(e)).unwrap();
                 let got = s.download(&out).unwrap();
-                same(
+                assert_same_bits(
                     &got,
                     &pow_reference(&xv, None, e, r, c),
                     &format!("pow by {e}"),
@@ -232,7 +218,7 @@ fn pow_is_its_program_within_its_bound() {
             let out = s.pow(&x, PowExponent::Int(&it)).unwrap();
             let got = s.download(&out).unwrap();
             let yf: Vec<f32> = iv.iter().map(|&v| v as f32).collect();
-            same(
+            assert_same_bits(
                 &got,
                 &pow_reference(&xv, Some(&yf), 0.0, r, c),
                 "pow by an I32 tensor",
@@ -307,12 +293,12 @@ fn recip_and_division_hold_in_every_binade() {
             .collect();
         let (a, b) = (up(s, &av, 64, 64), up(s, &bv, 64, 64));
         let got = unary(s, RECIP, &b);
-        same(
+        assert_same_bits(
             &got,
             &reference_op(RECIP, [0.0; 2], Broadcast::None, &[&bv], 64, 64),
             "recip",
         );
-        let fr = host(flex(&bv, 64, 64).recip());
+        let fr = values_of(flex(&bv, 64, 64).recip());
         for i in 0..bv.len() {
             close(got[i], fr[i], 1.2e-7, &format!("1/{:e}", bv[i]));
         }
@@ -323,12 +309,12 @@ fn recip_and_division_hold_in_every_binade() {
         };
         let out = s.eltwise(op, &a, Some(&b)).unwrap();
         let got = s.download(&out).unwrap();
-        same(
+        assert_same_bits(
             &got,
             &reference_op(DIV, [0.0; 2], Broadcast::None, &[&av, &bv], 64, 64),
             "div",
         );
-        let fd = host(flex(&av, 64, 64).div(flex(&bv, 64, 64)));
+        let fd = values_of(flex(&av, 64, 64).div(flex(&bv, 64, 64)));
         for i in 0..bv.len() {
             close(got[i], fd[i], 1.2e-7, &format!("{:e}/{:e}", av[i], bv[i]));
         }

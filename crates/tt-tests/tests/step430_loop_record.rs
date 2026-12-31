@@ -18,6 +18,7 @@ use tt_isa::mailbox::role::Mailbox;
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
 
 const POISON: u8 = 0xA5;
@@ -25,18 +26,6 @@ const SRC: u32 = tt_isa::l1::DATA.base as u32 + 0x1_0000;
 const SRC_LEN: usize = 16 << 10;
 const DST: u32 = SRC + SRC_LEN as u32;
 const DST_LEN: usize = 16 << 10;
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
     let dram = d.dram_grid(w).unwrap();

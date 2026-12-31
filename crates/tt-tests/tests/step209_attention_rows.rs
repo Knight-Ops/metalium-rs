@@ -36,28 +36,8 @@ use burn_tensor::ops::AttentionModuleOptions;
 use burn_tt::{TileChoice, TtBackend};
 use tt_tests::backend::with_session;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-/// Full-mantissa values in about `[-2, 2]`, with a few signed zeros and subnormals, and with
-/// `extremes` a few large values: only in the values, since a large query or key makes the
-/// softmax one-hot, whose `P` of zeros and ones sums the same in any order.
-fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match i % 97 {
-                5 => -0.0,
-                11 => 0.0,
-                23 => f32::from_bits(0x0000_1234),
-                41 if extremes => 37.5,
-                67 if extremes => -52.25,
-                _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
-            }
-        })
-        .collect()
-}
+use tt_tests::compare::bits_of;
+use tt_tests::data::attention_floats;
 
 fn resident<const D: usize>(
     d: &burn_tt::TtDevice,
@@ -67,15 +47,6 @@ fn resident<const D: usize>(
     let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
     let _ = (x.clone() * 1.0).sum().into_data();
     x
-}
-
-fn bits(t: Tensor<TtBackend, 4>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 /// One decode step's attention operands, laid out as `Llama`'s are.
@@ -104,9 +75,17 @@ fn case(
     let groups = heads / kv;
     let q = if stacked {
         // Each head a row of one stored `[heads, d]` matrix: head `h` at row `h` of its tile.
-        resident(d, [1, heads, 1, dim], values(seed, heads * dim, false))
+        resident(
+            d,
+            [1, heads, 1, dim],
+            attention_floats(seed, heads * dim, false),
+        )
     } else {
-        let row = resident(d, [1, 1, heads * dim], values(seed, heads * dim, false));
+        let row = resident(
+            d,
+            [1, 1, heads * dim],
+            attention_floats(seed, heads * dim, false),
+        );
         row.reshape([1, 1, heads, dim]).swap_dims(1, 2)
     };
     let q = if groups > 1 {
@@ -117,7 +96,7 @@ fn case(
     // The masked positions' keys and values: NaN, infinities and huge values, which only the mask
     // keeps out of the scores.
     let cache = |s: u64, extremes: bool| {
-        let mut data = values(s, len * kv * dim, extremes);
+        let mut data = attention_floats(s, len * kv * dim, extremes);
         for (i, x) in data.iter_mut().enumerate() {
             if i / (kv * dim) > pos {
                 *x = match i % 4 {
@@ -168,7 +147,7 @@ fn run(c: &Case, rows: bool) -> (Vec<u32>, u64, u64) {
             options(),
         )
     };
-    let _ = bits(call());
+    let _ = bits_of(call());
     let (out, report) = burn_tt::with_report(call);
     burn_tt::set_attention_rows(true);
     assert_native_model(&report);
@@ -182,7 +161,7 @@ fn run(c: &Case, rows: bool) -> (Vec<u32>, u64, u64) {
     .iter()
     .map(|p| jobs(p))
     .sum();
-    (bits(out), jobs("attention/rows"), composed)
+    (bits_of(out), jobs("attention/rows"), composed)
 }
 
 fn config() -> Config {
@@ -239,7 +218,7 @@ fn attention_rows_are_the_composition_bit_for_bit() {
                 .swap_dims(1, 2)
                 .reshape([1, h * dim]);
                 let w = Tensor::<TtBackend, 2>::from_data(
-                    TensorData::new(values(41, h * dim * 64, false), [h * dim, 64]),
+                    TensorData::new(attention_floats(41, h * dim * 64, false), [h * dim, 64]),
                     &d,
                 );
                 let via_twin = ctx.clone().matmul(w.clone());
@@ -412,12 +391,14 @@ fn a_captured_job_records_the_l1_its_slots_reach() {
     with_session(Tiles::Count(2), |s| {
         let (heads, d) = (2usize, 64usize);
         for l in [64usize, 512] {
-            let q = s.upload(&values(1, heads * d, false), heads, d).unwrap();
+            let q = s
+                .upload(&attention_floats(1, heads * d, false), heads, d)
+                .unwrap();
             let k = s
-                .upload(&values(2, l * heads * d, false), l, heads * d)
+                .upload(&attention_floats(2, l * heads * d, false), l, heads * d)
                 .unwrap();
             let v = s
-                .upload(&values(3, l * heads * d, false), l, heads * d)
+                .upload(&attention_floats(3, l * heads * d, false), l, heads * d)
                 .unwrap();
             let last: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
             let mask = s.upload_bits(&last, 1, l, Elem::Bool).unwrap();
@@ -484,7 +465,7 @@ struct Batch {
 
 fn batch_data(batch: usize, [heads, kv, dim, len, pos]: [usize; 5], seed: u64) -> Batch {
     let cache = |s: u64, extremes: bool| {
-        let mut data = values(s, batch * len * kv * dim, extremes);
+        let mut data = attention_floats(s, batch * len * kv * dim, extremes);
         for (i, x) in data.iter_mut().enumerate() {
             if (i / (kv * dim)) % len > pos {
                 *x = match i % 4 {
@@ -502,7 +483,7 @@ fn batch_data(batch: usize, [heads, kv, dim, len, pos]: [usize; 5], seed: u64) -
         kv,
         dim,
         len,
-        q: values(seed, batch * heads * dim, false),
+        q: attention_floats(seed, batch * heads * dim, false),
         k: cache(seed + 1, false),
         v: cache(seed + 2, true),
         later: (0..len).map(|p| p > pos).collect(),
@@ -620,7 +601,7 @@ fn a_batch_s_queries_and_context_stay_in_their_rows() {
             }
             // From a query no op has read yet (a repack's copy is kept with the tensor it was
             // made from): attention is one job, and the projection of its context one more.
-            let w = resident(&d, [row, 64], values(59, row * 64, false));
+            let w = resident(&d, [row, 64], attention_floats(59, row * 64, false));
             let fresh = Case {
                 what: c.what.clone(),
                 q: batch_case(&d, &b, 0..batch).q,
@@ -668,18 +649,18 @@ fn a_placed_head_s_rows_land_where_its_item_says() {
     use tt_kernels::tensor::Elem;
     with_session(Tiles::Count(4), |s| {
         let (batch, heads, d, l) = (3usize, 2usize, 64usize, 64usize);
-        let qv = values(61, batch * heads * d, false);
+        let qv = attention_floats(61, batch * heads * d, false);
         let q = s.upload(&qv, batch, heads * d).unwrap();
         let k = s
             .upload(
-                &values(62, batch * l * heads * d, false),
+                &attention_floats(62, batch * l * heads * d, false),
                 batch * l,
                 heads * d,
             )
             .unwrap();
         let v = s
             .upload(
-                &values(63, batch * l * heads * d, true),
+                &attention_floats(63, batch * l * heads * d, true),
                 batch * l,
                 heads * d,
             )

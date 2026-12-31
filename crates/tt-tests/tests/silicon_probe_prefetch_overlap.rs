@@ -31,6 +31,7 @@ use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::with_session;
+use tt_tests::data::unit_floats;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -38,18 +39,6 @@ const WARMUPS: usize = 2;
 const SAMPLES: usize = 9;
 /// The units a decode step's 64-tile ops run on.
 const BUSY: usize = 64;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn median(mut v: Vec<Duration>) -> Duration {
     v.sort();
@@ -100,12 +89,12 @@ fn weights_stream_into_idle_units_under_small_ops() {
         let n = s.tiles().len();
         assert!(n > BUSY, "{n} tiles: none idle beside {BUSY}");
         let idle = BUSY..n;
-        let x = s.upload(&floats(1, 2048), 1, 2048).unwrap();
+        let x = s.upload(&unit_floats(1, 2048), 1, 2048).unwrap();
         // `o`'s share a unit (64 tiles, 266 KB) and `gate|up`'s first round's (128, 532 KB).
         for per_unit in [64usize, 128] {
             let tiles = idle.len() * per_unit;
             let cols = tiles.div_ceil(64) * 32;
-            let w = s.upload(&floats(2, 2048 * cols), 2048, cols).unwrap();
+            let w = s.upload(&unit_floats(2, 2048 * cols), 2048, cols).unwrap();
             let at = tt_isa::l1::DATA.end - per_unit as u64 * TILE_SLOT;
             let bytes = (tiles as u64 * TILE_SLOT) as f64;
             for ops in [8usize, 32] {

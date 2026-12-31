@@ -23,6 +23,7 @@ use burn::tensor::{Tensor, TensorData};
 use burn_tt::{Tt, TtBackend, TtDevice};
 use std::collections::HashMap;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::{assert_same_words, bits_of};
 
 /// Two rows past one tile and a ragged width (`step194`'s).
 const SHAPE: [usize; 2] = [33, 37];
@@ -60,15 +61,6 @@ fn values(seed: u32) -> Vec<f32> {
         .collect()
 }
 
-fn bits<B: Backend>(t: Tensor<B, 2>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
-}
-
 /// The calls of each Burn op `f` ran, on every thread (as `step194`'s).
 fn reported<R>(f: impl FnOnce() -> R) -> (R, HashMap<&'static str, u64>) {
     burn_tt::report_reset();
@@ -100,20 +92,7 @@ fn stranded<B: Backend<Device = TtDevice>>(
     let (a, b, big) = (wide(3), wide(5), wide(1));
     let open = (a + b).div_scalar(4.0);
     let y = act(big.slice([0..r, 0..c]));
-    (bits(y), bits(open))
-}
-
-fn assert_bits(what: &str, got: &[u32], want: &[u32]) {
-    assert_eq!(got.len(), want.len(), "{what}: lengths");
-    if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
-        let differ = got.iter().zip(want).filter(|(a, b)| a != b).count();
-        panic!(
-            "{what}: {differ} of {} differ; first at {i}: {:#010x} for {:#010x}",
-            got.len(),
-            got[i],
-            want[i]
-        );
-    }
+    (bits_of(y), bits_of(open))
 }
 
 #[test]
@@ -122,8 +101,8 @@ fn the_hook_is_tt_backends_sigmoid_wherever_the_stream_puts_it() {
         let (want, open) = stranded::<TtBackend>(sigmoid, &d);
         // The hook on `Tt`: the native bits, one `sigmoid`, no composition.
         let ((got, got_open), ops) = reported(|| stranded::<Tt>(burn_tt::sigmoid, &d));
-        assert_bits("burn_tt::sigmoid on Tt", &got, &want);
-        assert_bits("the open graph beside it", &got_open, &open);
+        assert_same_words(&got, &want, "burn_tt::sigmoid on Tt");
+        assert_same_words(&got_open, &open, "the open graph beside it");
         let calls = |op: &str| ops.get(op).copied().unwrap_or(0);
         assert_eq!(calls("sigmoid"), 1, "one native sigmoid: {ops:?}");
         assert_eq!(
@@ -133,7 +112,7 @@ fn the_hook_is_tt_backends_sigmoid_wherever_the_stream_puts_it() {
         );
         // The hook on `TtBackend` is its own sigmoid.
         let (on_backend, _) = stranded::<TtBackend>(burn_tt::sigmoid, &d);
-        assert_bits("burn_tt::sigmoid on TtBackend", &on_backend, &want);
+        assert_same_words(&on_backend, &want, "burn_tt::sigmoid on TtBackend");
 
         // Negative control: Burn's sigmoid in the same stream is stranded as its ops, and its bits
         // are not the native ones, so a composition in the hook's place would fail above.

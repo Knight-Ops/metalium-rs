@@ -28,25 +28,8 @@ use burn::tensor::{Bool, DType, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
 use tt_models::attention_sinks::{attention_sinks_flash, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match i % 97 {
-                5 => -0.0,
-                11 => 0.0,
-                23 => f32::from_bits(0x0000_1234),
-                41 if extremes => 37.5,
-                67 if extremes => -52.25,
-                _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
-            }
-        })
-        .collect()
-}
+use tt_tests::compare::bits_of;
+use tt_tests::data::attention_floats;
 
 fn resident<const D: usize>(
     d: &burn_tt::TtDevice,
@@ -56,15 +39,6 @@ fn resident<const D: usize>(
     let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
     let _ = (x.clone() * 1.0).sum().into_data();
     x
-}
-
-fn bits(t: Tensor<TtBackend, 4>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 struct Case {
@@ -107,10 +81,14 @@ fn case(
     seed: u64,
     bf16: bool,
 ) -> Case {
-    let q = resident(d, [1, heads, t, dim], values(seed, heads * t * dim, false));
+    let q = resident(
+        d,
+        [1, heads, t, dim],
+        attention_floats(seed, heads * t * dim, false),
+    );
     let seen = |p: usize| p >= lo && p < hi;
     let cache = |s: u64, extremes: bool| {
-        let mut data = values(s, len * kv * dim, extremes);
+        let mut data = attention_floats(s, len * kv * dim, extremes);
         for (i, x) in data.iter_mut().enumerate() {
             if !seen(i / (kv * dim)) {
                 *x = if i % 2 == 0 { 3.0e38 } else { -2.5e38 };
@@ -136,13 +114,13 @@ fn case(
     let bias = resident(
         d,
         [1, heads, t, len],
-        values(seed + 3, heads * t * len, true),
+        attention_floats(seed + 3, heads * t * len, true),
     );
     let sinks: Vec<f32> = (0..heads * t)
         .map(|i| match (i / t) % 4 {
             1 => 120.0,
             3 if hi > lo => f32::NEG_INFINITY,
-            _ => values(seed + 4 + i as u64, 1, false)[0],
+            _ => attention_floats(seed + 4 + i as u64, 1, false)[0],
         })
         .collect();
     let sink = resident(d, [1, heads, t, 1], sinks);
@@ -167,13 +145,13 @@ fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
     let call = || attention_sinks_flash(c.reads());
     if one_op {
         // What the op uploads once is not the model's work.
-        let _ = bits(call());
+        let _ = bits_of(call());
     }
     let (out, report) = burn_tt::with_report(call);
     burn_tt::set_attention_rows(true);
     assert_native_model(&report);
     (
-        bits(out),
+        bits_of(out),
         report.op("attention/partials").map_or(0, |s| s.jobs),
     )
 }
@@ -249,7 +227,7 @@ fn the_blocks_change_the_bits() {
         let c = case(&d, 6, 2, 64, 512, 1, [0, 450], 7, false);
         let (fused, _) = run(&c, true);
         burn_tt::set_attention_rows(false);
-        let whole = bits(tt_models::attention_sinks::attention_sinks(c.reads()));
+        let whole = bits_of(tt_models::attention_sinks::attention_sinks(c.reads()));
         burn_tt::set_attention_rows(true);
         assert_ne!(fused, whole, "the blocks' attention is today's to the bit");
     });
@@ -267,19 +245,27 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
             let groups = heads / kv;
             let m = groups * t;
             let seed = 90 + t as u64;
-            let q = resident(&d, [1, kv, m, dim], values(seed, kv * m * dim, false));
+            let q = resident(
+                &d,
+                [1, kv, m, dim],
+                attention_floats(seed, kv * m * dim, false),
+            );
             let k = resident(
                 &d,
                 [1, kv, len, dim],
-                values(seed + 1, kv * len * dim, false),
+                attention_floats(seed + 1, kv * len * dim, false),
             );
             let v = resident(
                 &d,
                 [1, kv, len, dim],
-                values(seed + 2, kv * len * dim, true),
+                attention_floats(seed + 2, kv * len * dim, true),
             );
-            let bias = resident(&d, [1, kv, m, len], values(seed + 3, kv * m * len, true));
-            let keep = values(seed + 4, m * len / 4, false);
+            let bias = resident(
+                &d,
+                [1, kv, m, len],
+                attention_floats(seed + 3, kv * m * len, true),
+            );
+            let keep = attention_floats(seed + 4, m * len / 4, false);
             let hi = len - 37;
             let masked: Vec<bool> = (0..m * len)
                 .map(|i| {
@@ -293,7 +279,7 @@ fn every_row_its_own_mask_is_the_composition_bit_for_bit() {
                 &d,
             );
             let scale = (dim as f64).powf(-0.5);
-            let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
+            let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits_of);
             let asked = burn_tt::PartialAttention {
                 q,
                 k,
@@ -338,7 +324,11 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
             let seed = 120 + t as u64;
             let pick = [3i32, 1, 2];
             let w = pick.len() * lb;
-            let q = resident(&d, [1, kv, m, dim], values(seed, kv * m * dim, false));
+            let q = resident(
+                &d,
+                [1, kv, m, dim],
+                attention_floats(seed, kv * m * dim, false),
+            );
             // Whole, and the picked blocks' rows alone.
             let cache = |data: Vec<f32>| {
                 let rows: Vec<f32> = data
@@ -350,9 +340,13 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
                 let picked = resident(&d, [1, kv, w, dim], rows);
                 (resident(&d, [1, kv, len, dim], data), picked)
             };
-            let (k, k_picked) = cache(values(seed + 1, kv * len * dim, false));
-            let (v, v_picked) = cache(values(seed + 2, kv * len * dim, true));
-            let bias = resident(&d, [1, kv, m, w], values(seed + 3, kv * m * w, true));
+            let (k, k_picked) = cache(attention_floats(seed + 1, kv * len * dim, false));
+            let (v, v_picked) = cache(attention_floats(seed + 2, kv * len * dim, true));
+            let bias = resident(
+                &d,
+                [1, kv, m, w],
+                attention_floats(seed + 3, kv * m * w, true),
+            );
             let mrows = if t == 1 { 1 } else { t };
             let masked: Vec<bool> = (0..mrows * w)
                 .map(|i| (i % w) % 7 == 3 || (i % w) + (i / w) * 5 >= w - 40)
@@ -368,7 +362,7 @@ fn blocks_the_card_chooses_are_the_composition_bit_for_bit() {
                 )
             };
             let scale = (dim as f64).powf(-0.5);
-            let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits);
+            let bits3 = |x: [Tensor<TtBackend, 4>; 3]| x.map(bits_of);
             let asked = |k: &Tensor<TtBackend, 4>, v: &Tensor<TtBackend, 4>, blocks| {
                 burn_tt::PartialAttention {
                     q: q.clone(),

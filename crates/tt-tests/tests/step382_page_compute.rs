@@ -28,7 +28,8 @@ use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{probe_skip_block_gathers, DramTensor, Elem, Grouped, Pad, Routed};
 use tt_tests::backend::{with_session, Sess};
 use tt_tests::bench::{replay_us, report, Stats};
-use tt_tests::grouped::{bfp8_slot, values, weight, Shape};
+use tt_tests::data::unit_floats;
+use tt_tests::grouped::{bfp8_slot, weight, Shape};
 
 const HIDDEN: usize = 2304;
 const FF: usize = 1152;
@@ -212,14 +213,17 @@ fn a_page_computes_for() {
             };
             // Small integers: exact in BFP8 and BF16, at every fidelity and in every partial sum.
             let whole = |seed, n| -> Vec<f32> {
-                values(seed, n).iter().map(|x| (2.0 * x).round()).collect()
+                unit_floats(seed, n)
+                    .iter()
+                    .map(|x| (2.0 * x).round())
+                    .collect()
             };
             let k = shape.a_cols();
             let [br, bc] = shape.b_dims();
             let (av, bv) = (whole(41, PAGES * 32 * k), whole(43, br * bc));
             // Odd integers of eight significant bits, +-129 to +-255: BF16 holds them, and HiFi2's
             // phases take seven, so it multiplies the even integer below each (towards zero).
-            let wide: Vec<f32> = values(47, 32 * k)
+            let wide: Vec<f32> = unit_floats(47, 32 * k)
                 .iter()
                 .map(|x| (129.0 + 2.0 * (63.0 * x.abs()).round()).copysign(*x))
                 .collect();

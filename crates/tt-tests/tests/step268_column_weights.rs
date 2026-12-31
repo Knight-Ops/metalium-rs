@@ -24,20 +24,9 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{probe_column_shift, DramTensor, Layout};
 use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-
-/// Values from an odd seed (`seed | 1`: seeds 2k and 2k + 1 give the same values).
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// Every tile of the card: products dealt over many units, prefetching units among them.
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -47,10 +36,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
     };
     tt_tests::backend::with_session(tiles, f);
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// How a weight is stored.
@@ -80,7 +65,7 @@ fn weight<T: tt_device::Transport>(
     layout: Layout,
 ) -> DramTensor {
     s.set_column_weights(layout == Layout::ByColumn).unwrap();
-    let v = floats(seed, k * n);
+    let v = unit_floats(seed, k * n);
     let w = match how {
         Stored::Bf16 => {
             let half: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
@@ -150,7 +135,7 @@ fn one_row_products(shapes: &[(usize, usize, bool)]) {
             for how in stores() {
                 let what = format!("[1, {k}] @ [{k}, {n}], K streamed {streamed}, {how:?}");
                 s.set_streamed_k(streamed);
-                let a = s.upload(&floats(k as u64, k), 1, k).unwrap();
+                let a = s.upload(&unit_floats(k as u64, k), 1, k).unwrap();
                 let flat = weight(s, n as u64, [k, n], how, Layout::Interleaved);
                 let cols = weight(s, n as u64, [k, n], how, Layout::ByColumn);
                 let want = eager(s, &a, &flat, how);
@@ -182,7 +167,7 @@ fn a_block_over_a_weight_laid_by_column_gives_its_bits() {
             let cols = weight(s, 7, [k, n], how, Layout::ByColumn);
             for m in [64, 40] {
                 let what = format!("[{m}, {k}] @ [{k}, {n}], {how:?}");
-                let a = s.upload(&floats(m as u64, m * k), m, k).unwrap();
+                let a = s.upload(&unit_floats(m as u64, m * k), m, k).unwrap();
                 let want = eager(s, &a, &flat, how);
                 assert!(want.iter().any(|&w| w != 0), "{what}: a product");
                 assert_eq!(eager(s, &a, &cols, how), want, "{what}");
@@ -239,7 +224,7 @@ fn a_weight_named_with_its_channels_rotated_gives_other_bits() {
             // A block of `down`'s depth is slow on the simulator; `gate|up`'s covers blocks.
             let rows: &[usize] = if streamed { &[1] } else { &[1, 64] };
             for &m in rows {
-                let a = s.upload(&floats(m as u64 + 1, m * k), m, k).unwrap();
+                let a = s.upload(&unit_floats(m as u64 + 1, m * k), m, k).unwrap();
                 let want = eager(s, &a, &cols, how);
                 probe_column_shift(true);
                 let shifted = eager(s, &a, &cols, how);

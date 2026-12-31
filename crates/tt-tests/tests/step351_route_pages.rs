@@ -24,6 +24,7 @@ use tt_kernels::route::{RouteShape, Unused};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{Elem, Grouped, Routed};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::data::unit_floats;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -302,18 +303,6 @@ fn a_captured_table_replays_with_the_ids_it_finds() {
     });
 }
 
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 /// The table composes with the gather and the grouped product: `x`'s rows by `page_rows` are each
 /// page's tokens, and the grouped product of them by `page_ids` is the product of the model's
 /// pages uploaded, bit for bit (an unused page names the zero block, which the product reads).
@@ -334,7 +323,7 @@ fn it_composes_with_the_gather_and_the_grouped_product() {
         let plan = s.route_plan(shape).unwrap();
         let dev_ids = s.upload_bits(&ids, t, 2, Elem::I32).unwrap();
         let pages = s.route_pages(&dev_ids, &plan).unwrap();
-        let xv = values(12, t * H);
+        let xv = unit_floats(12, t * H);
         let x = s.upload(&xv, t, H).unwrap();
         let a = s.select_rows(&x, &pages.page_rows).unwrap();
         let got_a = s.download(&a).unwrap();
@@ -354,7 +343,7 @@ fn it_composes_with_the_gather_and_the_grouped_product() {
         }
         // `gate`'s columns: `E` experts' blocks and the zero block.
         let cols = (e + 1) * BLOCK * 32;
-        let mut wv = values(13, H * cols);
+        let mut wv = unit_floats(13, H * cols);
         for r in 0..H {
             wv[r * cols + e * BLOCK * 32..][..BLOCK * 32].fill(0.0);
         }

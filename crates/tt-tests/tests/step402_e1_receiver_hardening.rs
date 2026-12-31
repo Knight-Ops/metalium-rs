@@ -49,6 +49,7 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::{probe_stream, Mesh, MeshError};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
+use tt_tests::compare::bits;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 type Dev<'a> = Device<LibTtsim<'a>>;
@@ -494,10 +495,6 @@ fn fractions(seed: u32, n: usize) -> Vec<f32> {
     (0..n)
         .map(|i| ((i as u32).wrapping_mul(2654435761) ^ seed) as f32 / 4096.0)
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Every end of the mesh: running, no anomaly; each sender's `SENT` and each receiver's

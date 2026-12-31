@@ -13,28 +13,11 @@
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_tests::backend::{with_gate_tile, Sess};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_gate_tile(|s| {
@@ -59,10 +42,10 @@ fn checked_matmul<S>(
 where
     S: SessionLike,
 {
-    let (av, bv) = (floats(seed, m * k), floats(seed + 1, k * n));
+    let (av, bv) = (unit_floats(seed, m * k), unit_floats(seed + 1, k * n));
     let want = s.host_matmul(&av, &bv, [m, k, n], fidelity);
     let (lists, stats, got) = s.dram_matmul(&av, &bv, [m, k, n], fidelity);
-    assert_bits(
+    assert_same_bits(
         &got,
         &want,
         &format!("[{m}, {k}] @ [{k}, {n}] {fidelity:?}"),
@@ -207,8 +190,8 @@ fn a_capture_leaves_its_free_space_in_one_run() {
             scalar: 0.0,
             scalar2: 0.0,
         };
-        let a = s.upload(&floats(1, 64 * 64), 64, 64).unwrap();
-        let b = s.upload(&floats(2, 64 * 64), 64, 64).unwrap();
+        let a = s.upload(&unit_floats(1, 64 * 64), 64, 64).unwrap();
+        let b = s.upload(&unit_floats(2, 64 * 64), 64, 64).unwrap();
         let one_run = |s: &mut Session<_>, what: &str| {
             let room = s.program_room(0);
             assert!(

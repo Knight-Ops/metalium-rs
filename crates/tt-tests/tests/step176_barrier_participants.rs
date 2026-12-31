@@ -21,15 +21,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::with_tiles;
+use tt_tests::data::zeros_and_ones;
 use tt_tests::harness::BUDGET;
-
-/// 0 or 1 by a hash of the index and seed: every product and sum below is an integer under
-/// 2^15, exact in TF32 operands and FP32 accumulation.
-fn bits(count: usize, seed: usize) -> Vec<f32> {
-    (0..count)
-        .map(|i| ((i.wrapping_mul(2_654_435_761) ^ seed.wrapping_mul(40_503)) >> 7 & 1) as f32)
-        .collect()
-}
 
 fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
@@ -62,9 +55,9 @@ fn a_unit_that_sat_an_op_out_waits_for_it_before_reading_its_output() {
     with_tiles(UNITS, |s| {
         assert_eq!(s.lists_per_tile().len(), UNITS);
         for round in 0..3 {
-            let a1 = bits(m1 * k1, 10 + round);
-            let b1 = bits(k1 * n1, 20 + round);
-            let a2 = bits(m2 * k2, 30 + round);
+            let a1 = zeros_and_ones(m1 * k1, 10 + round);
+            let b1 = zeros_and_ones(k1 * n1, 20 + round);
+            let a2 = zeros_and_ones(m2 * k2, 30 + round);
             let x = s.upload(&a1, m1, k1).unwrap();
             let w = s.upload(&b1, k1, n1).unwrap();
             let z = s.upload(&a2, m2, k2).unwrap();
@@ -131,10 +124,10 @@ fn a_captured_op_s_barrier_counts_the_units_it_ran_on() {
         // were they not to wait, would read its output.
         let (m1, k1, n1) = (32, 8192, 32);
         let (m2, k2) = (128, 32);
-        let x = s.upload(&bits(m1 * k1, 1), m1, k1).unwrap();
-        let w = s.upload(&bits(k1 * n1, 2), k1, n1).unwrap();
-        let z = s.upload(&bits(m2 * k2, 3), m2, k2).unwrap();
-        let q = s.upload(&bits(m1 * m2, 4), m1, m2).unwrap();
+        let x = s.upload(&zeros_and_ones(m1 * k1, 1), m1, k1).unwrap();
+        let w = s.upload(&zeros_and_ones(k1 * n1, 2), k1, n1).unwrap();
+        let z = s.upload(&zeros_and_ones(m2 * k2, 3), m2, k2).unwrap();
+        let q = s.upload(&zeros_and_ones(m1 * m2, 4), m1, m2).unwrap();
         s.begin_trace().unwrap();
         // Unit 0 alone, then all four reading it, then unit 0 alone again reading what all four
         // wrote (one output tile), then all four again reading that: units 1-3 sit out two ops.
@@ -170,9 +163,9 @@ fn a_captured_op_s_barrier_counts_the_units_it_ran_on() {
         }
         for round in 0..3 {
             let (a1, b1, a2) = (
-                bits(m1 * k1, 10 + round),
-                bits(k1 * n1, 20 + round),
-                bits(m2 * k2, 30 + round),
+                zeros_and_ones(m1 * k1, 10 + round),
+                zeros_and_ones(k1 * n1, 20 + round),
+                zeros_and_ones(m2 * k2, 30 + round),
             );
             for (t, v, r, c) in [(&x, &a1, m1, k1), (&w, &b1, k1, n1), (&z, &a2, m2, k2)] {
                 let fresh = s.upload(v, r, c).unwrap();
@@ -184,7 +177,7 @@ fn a_captured_op_s_barrier_counts_the_units_it_ran_on() {
             let after = mm(s, &z, &again);
             let want_slow = host_matmul(&a1, &b1, m1, k1, n1);
             let want_out = host_matmul(&a2, &want_slow, m2, k2, n1);
-            let want_again = host_matmul(&bits(m1 * m2, 4), &want_out, m1, m2, n1);
+            let want_again = host_matmul(&zeros_and_ones(m1 * m2, 4), &want_out, m1, m2, n1);
             let want_wide = host_matmul(&a2, &want_again, m2, k2, n1);
             let as_bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(
@@ -216,10 +209,10 @@ fn a_capture_that_syncs_between_its_ops_keeps_its_waits() {
     with_tiles(UNITS, |s| {
         let (m1, k1, n1) = (32, 256, 32);
         let (m2, k2) = (128, 32);
-        let x = s.upload(&bits(m1 * k1, 1), m1, k1).unwrap();
-        let w = s.upload(&bits(k1 * n1, 2), k1, n1).unwrap();
-        let z = s.upload(&bits(m2 * k2, 3), m2, k2).unwrap();
-        let q = s.upload(&bits(m1 * m2, 4), m1, m2).unwrap();
+        let x = s.upload(&zeros_and_ones(m1 * k1, 1), m1, k1).unwrap();
+        let w = s.upload(&zeros_and_ones(k1 * n1, 2), k1, n1).unwrap();
+        let z = s.upload(&zeros_and_ones(m2 * k2, 3), m2, k2).unwrap();
+        let q = s.upload(&zeros_and_ones(m1 * m2, 4), m1, m2).unwrap();
         s.begin_trace().unwrap();
         let slow = mm(s, &x, &w);
         s.sync().unwrap();
@@ -234,10 +227,16 @@ fn a_capture_that_syncs_between_its_ops_keeps_its_waits() {
         for (u, e) in entries.iter().enumerate().skip(1) {
             assert_eq!(*e, Some([2, 2, 4]), "unit {u}'s stream");
         }
-        let want_slow = host_matmul(&bits(m1 * k1, 1), &bits(k1 * n1, 2), m1, k1, n1);
-        let want_out = host_matmul(&bits(m2 * k2, 3), &want_slow, m2, k2, n1);
-        let want_again = host_matmul(&bits(m1 * m2, 4), &want_out, m1, m2, n1);
-        let want_wide = host_matmul(&bits(m2 * k2, 3), &want_again, m2, k2, n1);
+        let want_slow = host_matmul(
+            &zeros_and_ones(m1 * k1, 1),
+            &zeros_and_ones(k1 * n1, 2),
+            m1,
+            k1,
+            n1,
+        );
+        let want_out = host_matmul(&zeros_and_ones(m2 * k2, 3), &want_slow, m2, k2, n1);
+        let want_again = host_matmul(&zeros_and_ones(m1 * m2, 4), &want_out, m1, m2, n1);
+        let want_wide = host_matmul(&zeros_and_ones(m2 * k2, 3), &want_again, m2, k2, n1);
         for _ in 0..2 {
             s.replay(trace).unwrap();
             let got = s.download(&wide).unwrap();
@@ -261,9 +260,9 @@ fn a_trace_replays_with_every_unit_in_its_barriers_after_partial_ops() {
     with_tiles(UNITS, |s| {
         let (m1, k1, n1) = (32, 256, 32);
         let (m2, k2) = (128, 32);
-        let a1 = bits(m1 * k1, 1);
-        let b1 = bits(k1 * n1, 2);
-        let a2 = bits(m2 * k2, 3);
+        let a1 = zeros_and_ones(m1 * k1, 1);
+        let b1 = zeros_and_ones(k1 * n1, 2);
+        let a2 = zeros_and_ones(m2 * k2, 3);
         let x = s.upload(&a1, m1, k1).unwrap();
         let w = s.upload(&b1, k1, n1).unwrap();
         let z = s.upload(&a2, m2, k2).unwrap();

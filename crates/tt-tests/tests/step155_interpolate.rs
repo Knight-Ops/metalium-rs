@@ -47,6 +47,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, with_report, TtBackend, TtDevice};
 use image::imageops::FilterType;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
 
 const U: f64 = 1.0 / 16_777_216.0;
 
@@ -235,10 +236,6 @@ fn assert_within(what: &str, got: &[f32], want: &[f32], bound: &[f64]) {
             bound[i]
         );
     }
-}
-
-fn bits(x: &[f32]) -> Vec<u32> {
-    x.iter().map(|v| v.to_bits()).collect()
 }
 
 fn case_name(mode: &InterpolateMode, align: bool, dims: Dims, size: [usize; 2]) -> String {

@@ -20,6 +20,7 @@ fn computed_on_device(t: &Tensor<TtBackend, 2>) -> bool {
     }
 }
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits_of;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -35,15 +36,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
                 _ => ((s >> 40) as f32 / (1u64 << 24) as f32) * 8.0 - 4.0,
             }
         })
-        .collect()
-}
-
-fn bits<const D: usize, B: burn::tensor::backend::Backend>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|x| x.to_bits())
         .collect()
 }
 
@@ -75,7 +67,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, b) = (a.clone(), b.clone());
                         move || a.clone() + b.clone()
                     }),
-                    bits(fa.clone() + fb.clone()),
+                    bits_of(fa.clone() + fb.clone()),
                 ),
                 (
                     "sub",
@@ -83,7 +75,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, b) = (a.clone(), b.clone());
                         move || a.clone() - b.clone()
                     }),
-                    bits(fa.clone() - fb.clone()),
+                    bits_of(fa.clone() - fb.clone()),
                 ),
                 (
                     "mul",
@@ -91,7 +83,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, b) = (a.clone(), b);
                         move || a.clone() * b.clone()
                     }),
-                    bits(fa.clone() * fb),
+                    bits_of(fa.clone() * fb),
                 ),
                 (
                     "add a row",
@@ -99,7 +91,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, row) = (a.clone(), row.clone());
                         move || a.clone() + row.clone()
                     }),
-                    bits(fa.clone() + frow.clone()),
+                    bits_of(fa.clone() + frow.clone()),
                 ),
                 (
                     "subtract a row",
@@ -107,7 +99,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, row) = (a.clone(), row.clone());
                         move || a.clone() - row.clone()
                     }),
-                    bits(fa.clone() - frow.clone()),
+                    bits_of(fa.clone() - frow.clone()),
                 ),
                 (
                     "a row times (on the left)",
@@ -115,7 +107,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, row) = (a.clone(), row);
                         move || row.clone() * a.clone()
                     }),
-                    bits(frow * fa.clone()),
+                    bits_of(frow * fa.clone()),
                 ),
                 (
                     "subtract a column",
@@ -123,7 +115,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, col) = (a.clone(), col.clone());
                         move || a.clone() - col.clone()
                     }),
-                    bits(fa.clone() - fcol.clone()),
+                    bits_of(fa.clone() - fcol.clone()),
                 ),
                 (
                     "a column plus (on the left)",
@@ -131,7 +123,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let (a, col) = (a.clone(), col);
                         move || col.clone() + a.clone()
                     }),
-                    bits(fcol + fa.clone()),
+                    bits_of(fcol + fa.clone()),
                 ),
                 (
                     "mul_scalar",
@@ -139,7 +131,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let a = a.clone();
                         move || a.clone() * 0.37
                     }),
-                    bits(fa.clone() * 0.37),
+                    bits_of(fa.clone() * 0.37),
                 ),
                 (
                     "add_scalar",
@@ -147,7 +139,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let a = a.clone();
                         move || a.clone() + 1.5
                     }),
-                    bits(fa.clone() + 1.5),
+                    bits_of(fa.clone() + 1.5),
                 ),
                 (
                     "sub_scalar",
@@ -155,12 +147,12 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                         let a = a.clone();
                         move || a.clone() - 0.25
                     }),
-                    bits(fa.clone() - 0.25),
+                    bits_of(fa.clone() - 0.25),
                 ),
                 (
                     "relu",
                     Box::new(move || activation::relu(a.clone())),
-                    bits(activation::relu(fa)),
+                    bits_of(activation::relu(fa)),
                 ),
             ];
             for (name, op, want) in cases {
@@ -172,7 +164,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                     "[{r}, {c}] {name}: downloaded {during:?}"
                 );
                 assert_eq!(during.uploads, 0, "[{r}, {c}] {name}: uploaded {during:?}");
-                let got = bits(out);
+                let got = bits_of(out);
                 for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                     let wf = f32::from_bits(*w);
                     if wf.is_nan() {
@@ -222,7 +214,7 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                     let (a, b) = (a.clone(), b);
                     move || a.clone() / b.clone()
                 }),
-                bits(fa.clone() / fb),
+                bits_of(fa.clone() / fb),
             ),
             (
                 "recip",
@@ -230,7 +222,7 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                     let a = a.clone();
                     move || a.clone().recip()
                 }),
-                bits(fa.clone().recip()),
+                bits_of(fa.clone().recip()),
             ),
             (
                 "div_scalar",
@@ -238,16 +230,16 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                     let a = a.clone();
                     move || a.clone() / 0.3
                 }),
-                bits(fa.clone() / 0.3),
+                bits_of(fa.clone() / 0.3),
             ),
-            ("exp", Box::new(move || a.clone().exp()), bits(fa.exp())),
+            ("exp", Box::new(move || a.clone().exp()), bits_of(fa.exp())),
             (
                 "log",
                 Box::new({
                     let p = pos;
                     move || p.clone().log()
                 }),
-                bits(fpos.log()),
+                bits_of(fpos.log()),
             ),
         ];
         for (name, op, want) in cases {
@@ -263,7 +255,7 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                 (0, 0),
                 "{name}: {during:?}"
             );
-            for (i, (g, w)) in bits(out).iter().zip(&want).enumerate() {
+            for (i, (g, w)) in bits_of(out).iter().zip(&want).enumerate() {
                 let (gf, wf) = (f32::from_bits(*g), f32::from_bits(*w));
                 if wf.is_nan() {
                     assert!(gf.is_nan(), "{name}: element {i}");

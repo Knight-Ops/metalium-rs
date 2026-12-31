@@ -41,6 +41,7 @@ use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::backend::with_tiles;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 use tt_tests::kept::runs_again;
 
 const D: usize = 64;
@@ -68,10 +69,6 @@ fn values(seed: u64, n: usize, amplitude: f32) -> Vec<f32> {
             f32::from_bits(x.to_bits() & 0xffff_0000)
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Rows of `parts` side by side, each `(values, columns)`.

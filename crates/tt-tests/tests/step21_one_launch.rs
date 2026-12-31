@@ -23,28 +23,11 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Eltwise;
 use tt_tests::backend::Sess;
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_tiles(n: usize, f: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(n, |s| {
@@ -74,7 +57,7 @@ fn a_multi_block_matmul_is_one_list_per_tile() {
     for n in [1, 3] {
         with_tiles(n, |s| {
             let ([m, k], cols) = ([64, 784], 128);
-            let (av, bv) = (floats(1, m * k), floats(2, k * cols));
+            let (av, bv) = (unit_floats(1, m * k), unit_floats(2, k * cols));
             let want = s
                 .matmul(&av, &bv, [m, k, cols], ROUTE, Fidelity::HiFi4, BUDGET)
                 .unwrap_or_else(|e| panic!("{e}"));
@@ -89,7 +72,7 @@ fn a_multi_block_matmul_is_one_list_per_tile() {
             });
             assert_eq!(per_tile, vec![1; n], "{n} tiles: lists per tile");
             let c = c.unwrap();
-            assert_bits(&s.download(&c).unwrap(), &want, &format!("x@W1, {n} tiles"));
+            assert_same_bits(&s.download(&c).unwrap(), &want, &format!("x@W1, {n} tiles"));
         });
     }
 }
@@ -100,7 +83,7 @@ fn a_multi_block_matmul_is_one_list_per_tile() {
 fn eltwise_runs_share_a_list() {
     with_tiles(1, |s| {
         let (r, c) = (320, 320); // 100 tiles: two runs of the staging area.
-        let (av, bv) = (floats(3, r * c), floats(4, r * c));
+        let (av, bv) = (unit_floats(3, r * c), unit_floats(4, r * c));
         let want: Vec<f32> =
             (Tensor::<Flex, 2>::from_data(TensorData::new(av.clone(), [r, c]), &FlexDevice)
                 + Tensor::<Flex, 2>::from_data(TensorData::new(bv.clone(), [r, c]), &FlexDevice))
@@ -125,7 +108,7 @@ fn eltwise_runs_share_a_list() {
             );
         });
         assert_eq!(per_tile, vec![1], "lists");
-        assert_bits(&s.download(&out.unwrap()).unwrap(), &want, "add");
+        assert_same_bits(&s.download(&out.unwrap()).unwrap(), &want, "add");
     });
 }
 
@@ -138,7 +121,7 @@ fn eltwise_runs_share_a_list() {
 fn a_long_column_sum_is_one_job_in_flex_order() {
     with_tiles(1, |s| {
         let (r, c) = (7000, 40);
-        let av = floats(5, r * c);
+        let av = unit_floats(5, r * c);
         let want: Vec<f32> =
             Tensor::<Flex, 2>::from_data(TensorData::new(av.clone(), [r, c]), &FlexDevice)
                 .sum_dim(0)
@@ -150,7 +133,7 @@ fn a_long_column_sum_is_one_job_in_flex_order() {
         let per_tile = lists(s, Session::lists_per_tile, |s| {
             out = Some(s.sum_rows(&a).unwrap_or_else(|e| panic!("{e}")));
         });
-        assert_bits(&s.download(&out.unwrap()).unwrap(), &want, "sum");
+        assert_same_bits(&s.download(&out.unwrap()).unwrap(), &want, "sum");
         assert!(per_tile.iter().all(|&l| l <= 2), "lists: {per_tile:?}");
     });
 }

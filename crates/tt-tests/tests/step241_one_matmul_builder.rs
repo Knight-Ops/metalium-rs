@@ -36,31 +36,13 @@ use tt_kernels::session::{Session, Spread};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Pad};
 use tt_tests::backend::{with_tiles, Sess};
-
-/// Values in about [-1, 1] with every FP32 mantissa bit live.
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 
 /// `v` rounded to BF16 (ties to even), held in F32.
 fn bf16(v: f32) -> f32 {
     let b = v.to_bits();
     f32::from_bits((b + 0x7fff + ((b >> 16) & 1)) & 0xffff_0000)
-}
-
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
 }
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -175,8 +157,8 @@ fn every_pair_of_edge_formats_multiplies_its_decoded_values() {
                 for (seed, (m, k, n, limit, block, what)) in CASES.into_iter().enumerate() {
                     let what = format!("{:?} x {:?}, {what}", fa.l1(), fb.l1());
                     let seed = seed as u64;
-                    let (a, da) = operand(s, fa, &values(100 + seed, m * k), m, k);
-                    let (b, db) = operand(s, fb, &values(200 + seed, k * n), k, n);
+                    let (a, da) = operand(s, fa, &unit_floats(100 + seed, m * k), m, k);
+                    let (b, db) = operand(s, fb, &unit_floats(200 + seed, k * n), k, n);
                     s.set_matmul_k_block_limit(limit.and_then(std::num::NonZeroUsize::new));
                     s.set_block_stream(block);
                     let loops: &[bool] = match block {
@@ -189,10 +171,10 @@ fn every_pair_of_edge_formats_multiplies_its_decoded_values() {
                         let got = mm(s, &a, &b, Fidelity::HiFi4);
                         let want_v = s.download(&want).unwrap();
                         assert!(want_v.iter().any(|&v| v != 0.0), "{what}: an empty product");
-                        assert_bits(
-                            &format!("{what}, looped {looped}"),
+                        assert_same_bits(
                             &s.download(&got).unwrap(),
                             &want_v,
+                            &format!("{what}, looped {looped}"),
                         );
                         for t in [want, got] {
                             s.free(t).unwrap();
@@ -222,7 +204,7 @@ fn specials(seed: u64, n: usize) -> Vec<f32> {
         65504.0,
         -1.0e-3,
     ];
-    values(seed, n)
+    unit_floats(seed, n)
         .into_iter()
         .enumerate()
         .map(|(i, v)| if i % 8 == 3 { extra[(i / 8) % 8] } else { v })
@@ -257,16 +239,16 @@ fn the_old_builders_pairs_are_their_bits() {
                 let got = mm(s, &a, &b, Fidelity::HiFi4);
                 let old = mm(s, &da, &db, Fidelity::HiFi4);
                 let got_v = s.download(&got).unwrap();
-                assert_bits(&what, &got_v, &s.download(&old).unwrap());
+                assert_same_bits(&got_v, &s.download(&old).unwrap(), &what);
                 // A BF16 operand whose padding is not known zero is repaired first.
                 if f == TileFormat::BF16 {
                     a.set_pad(Pad::Undefined);
                     b.set_pad(Pad::Undefined);
                     let repaired = mm(s, &a, &b, Fidelity::HiFi4);
-                    assert_bits(
-                        &format!("{what}, padding repaired"),
+                    assert_same_bits(
                         &s.download(&repaired).unwrap(),
                         &got_v,
+                        &format!("{what}, padding repaired"),
                     );
                     s.free(repaired).unwrap();
                 }
@@ -285,7 +267,7 @@ fn the_old_builders_pairs_are_their_bits() {
 fn packed_operands_are_their_own_values_and_read_as_they_lie() {
     with_session(|s| {
         let (m, k, n) = (32, 256, 64);
-        let (va, vb) = (values(1, m * k), values(2, k * n));
+        let (va, vb) = (unit_floats(1, m * k), unit_floats(2, k * n));
         for f in formats().into_iter().filter(|&f| f != TileFormat::FP32) {
             let (a, da) = operand(s, f, &va, m, k);
             let raw = s.upload(&va, m, k).unwrap();
@@ -347,7 +329,7 @@ fn derived_phases_are_hifi4_until_a_product_overflows() {
                     let fewer =
                         SrcRoute::edges(fa, fb).unwrap().full_precision() != Fidelity::HiFi4;
                     if !fewer || huge < 1.0e20 {
-                        assert_bits(&format!("{fa:?} x {fb:?}, {what}"), &d, &h);
+                        assert_same_bits(&d, &h, &format!("{fa:?} x {fb:?}, {what}"));
                     } else if h.iter().zip(&d).any(|(x, y)| x.to_bits() != y.to_bits()) {
                         differ += 1;
                     }
@@ -507,10 +489,10 @@ fn whole_tile_orders_give_every_packed_a_its_bits() {
                             set_pair_order(order);
                             for &fidelity in &fidelities {
                                 let got = mm(s, &a, &b, fidelity);
-                                assert_bits(
-                                    &format!("{what}, looped {looped}, {order:?}, {fidelity:?}"),
+                                assert_same_bits(
                                     &s.download(&got).unwrap(),
                                     &want_v,
+                                    &format!("{what}, looped {looped}, {order:?}, {fidelity:?}"),
                                 );
                                 s.free(got).unwrap();
                             }
@@ -523,13 +505,9 @@ fn whole_tile_orders_give_every_packed_a_its_bits() {
                             for order in orders {
                                 set_pair_order(order);
                                 let got = mm(s, &a, &b, fidelity);
-                                assert_bits(
-                                    &format!(
+                                assert_same_bits(&s.download(&got).unwrap(), &faces_v, &format!(
                                         "{what}, looped {looped}, {order:?}, {fidelity:?} against faces"
-                                    ),
-                                    &s.download(&got).unwrap(),
-                                    &faces_v,
-                                );
+                                    ));
                                 s.free(got).unwrap();
                             }
                         }

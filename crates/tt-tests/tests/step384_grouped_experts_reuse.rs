@@ -16,7 +16,9 @@ use burn::tensor::{Int, Tensor, TensorData};
 use tt_kernels::session::TileChoice;
 use tt_models::moe::probe::{set_grouped_rows, set_unused_pages, UnusedPages};
 use tt_models::moe::{routed_experts, DenseExperts, ExpertLayout, Routing};
-use tt_tests::grouped::{values, POISON};
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
+use tt_tests::grouped::POISON;
 
 const EXPERTS: usize = 8;
 const K: usize = 4;
@@ -40,7 +42,10 @@ fn routing<B: burn::tensor::backend::Backend>(d: &B::Device) -> Routing<B> {
         .collect();
     Routing {
         ids: Tensor::<B, 2, Int>::from_data(TensorData::new(ids, [TOKENS, K]), d),
-        weights: Tensor::<B, 2>::from_data(TensorData::new(values(34, TOKENS * K), [TOKENS, K]), d),
+        weights: Tensor::<B, 2>::from_data(
+            TensorData::new(unit_floats(34, TOKENS * K), [TOKENS, K]),
+            d,
+        ),
         experts: EXPERTS,
     }
 }
@@ -50,7 +55,7 @@ fn experts<B: burn::tensor::backend::Backend>(d: &B::Device) -> DenseExperts<B> 
     let blocks = EXPERTS + 2;
     let zero = |b: usize| b == EXPERTS / 2 || b == EXPERTS + 1;
     let of = |seed: u64, rows: usize, cols: usize, by_col: bool| {
-        let mut v = values(seed, rows * cols);
+        let mut v = unit_floats(seed, rows * cols);
         for (i, x) in v.iter_mut().enumerate() {
             if zero(if by_col { i % cols } else { i / cols } / FF) {
                 *x = 0.0;
@@ -75,10 +80,6 @@ fn layer<B: burn::tensor::backend::Backend>(
 
 fn tokens<B: burn::tensor::backend::Backend>(v: Vec<f32>, d: &B::Device) -> Tensor<B, 2> {
     Tensor::from_data(TensorData::new(v, [TOKENS, HIDDEN]), d)
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn device(f: impl FnOnce(burn_tt::TtDevice)) {
@@ -107,7 +108,7 @@ fn nothing_reads_a_skipped_page() {
                 "the poison reached the slots"
             );
         };
-        let x = values(35, TOKENS * HIDDEN);
+        let x = unit_floats(35, TOKENS * HIDDEN);
         // Every page read.
         set_unused_pages(UnusedPages::Read);
         let want = bits(&run(x.clone()));
@@ -127,7 +128,7 @@ fn nothing_reads_a_skipped_page() {
 fn a_replay_after_poisoned_tokens_is_the_eager_layer() {
     device(|d| {
         type B = burn_tt::Tt;
-        let x = values(36, TOKENS * HIDDEN);
+        let x = unit_floats(36, TOKENS * HIDDEN);
         set_grouped_rows(1);
         set_unused_pages(UnusedPages::Read);
         let want = {

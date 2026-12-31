@@ -14,6 +14,7 @@
 use tt_device::tlb::WindowKind;
 use tt_isa::dram::{Dram, CHANNEL_BYTES, PORTS};
 use tt_isa::noc::niu::Niu;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, Dev};
 
 fn grid(dev: &mut Dev<'_>) -> Dram {
@@ -26,19 +27,6 @@ fn grid(dev: &mut Dev<'_>) -> Dram {
         "a p150 (and ttsim) has eight channels"
     );
     d
-}
-
-/// Deterministic, distinct per seed, not self-similar.
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
 }
 
 /// Step 1: one dword read from each channel, nothing written.

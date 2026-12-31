@@ -24,6 +24,8 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::{TraceError, TraceId};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::floats_off_zero;
 
 const UNITS: usize = 4;
 /// Each trace's input: its chain is too large for L1 residency, so its replays write their scratch, of three
@@ -31,28 +33,6 @@ const UNITS: usize = 4;
 const SHAPES: [[usize; 2]; 3] = [[64, 1024], [96, 1536], [64, 1280]];
 /// A second input, whose chain a plan keeps in L1: a graph with nothing resident has no plan.
 const SMALL: [usize; 2] = [32, 512];
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            // Away from zero: `RECIP` and `LOG` are taken of them.
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32) * 3.0 + 0.25;
-            if s & 1 == 0 {
-                x
-            } else {
-                -x
-            }
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
@@ -110,7 +90,7 @@ struct Traced {
 
 /// The chain of `seed`'s input, eagerly.
 fn eager(s: &mut S<'_>, [r, c]: [usize; 2], seed: u64) -> Vec<u32> {
-    let x = s.upload(&values(seed, r * c), r, c).unwrap();
+    let x = s.upload(&floats_off_zero(seed, r * c), r, c).unwrap();
     let y = chain(s, &x);
     let out = bits(&s.download(&y).unwrap());
     s.free(y).unwrap();
@@ -135,9 +115,9 @@ fn plan(s: &mut S<'_>, f: impl FnOnce(&mut S<'_>) -> Vec<DramTensor>) {
 /// outlived it: the trace, and how often it was refused.
 fn capture(s: &mut S<'_>, shape: [usize; 2], planned: bool) -> (Traced, u32) {
     let [r, c] = shape;
-    let x = s.upload(&values(1, r * c), r, c).unwrap();
+    let x = s.upload(&floats_off_zero(1, r * c), r, c).unwrap();
     let w = s
-        .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+        .upload(&floats_off_zero(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
         .unwrap();
     let want = eager(s, shape, 1);
     if planned {
@@ -189,7 +169,7 @@ impl Traced {
     fn write(&mut self, s: &mut S<'_>, seed: u64) {
         let [r, c] = self.shape;
         self.want = eager(s, self.shape, seed);
-        let fresh = s.upload(&values(seed, r * c), r, c).unwrap();
+        let fresh = s.upload(&floats_off_zero(seed, r * c), r, c).unwrap();
         s.copy_into(&fresh, &self.x).unwrap();
         s.free(fresh).unwrap();
     }
@@ -277,7 +257,7 @@ fn release_all(s: &mut S<'_>, traces: Vec<Traced>, before: u64) {
 /// Tensors that go where what was given back lay, and their values.
 fn fills(s: &mut S<'_>) -> Vec<(DramTensor, Vec<u32>)> {
     let fill = |i: u64| {
-        let v = values(100 + i, 64 * 1536);
+        let v = floats_off_zero(100 + i, 64 * 1536);
         (s.upload(&v, 64, 1536).unwrap(), bits(&v))
     };
     (0..6).map(fill).collect()
@@ -351,9 +331,9 @@ fn a_trace_released_during_a_capture_leaves_it_what_it_took() {
         let (first, _) = capture(s, SHAPES[1], true);
         let shape = SHAPES[0];
         let [r, c] = shape;
-        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let x = s.upload(&floats_off_zero(1, r * c), r, c).unwrap();
         let w = s
-            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .upload(&floats_off_zero(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
             .unwrap();
         let want = eager(s, shape, 1);
         plan(s, |s| vec![chains(s, &x, &w)]);
@@ -401,9 +381,9 @@ fn what_a_caller_holds_past_a_capture_is_not_written_over() {
         s.set_scratch_sharing(true);
         let (mut first, _) = capture(s, SHAPES[1], true);
         let [r, c] = SHAPES[0];
-        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let x = s.upload(&floats_off_zero(1, r * c), r, c).unwrap();
         let w = s
-            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .upload(&floats_off_zero(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
             .unwrap();
         for keep in [false, true] {
             let ops = |s: &mut S<'_>| {
@@ -459,9 +439,9 @@ fn what_a_refused_capture_left_is_not_taken_while_it_is_held() {
         s.set_scratch_sharing(true);
         let (first, _) = capture(s, SHAPES[1], true);
         let [r, c] = SHAPES[0];
-        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let x = s.upload(&floats_off_zero(1, r * c), r, c).unwrap();
         let w = s
-            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .upload(&floats_off_zero(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
             .unwrap();
         let ops = |s: &mut S<'_>| {
             let e = s.eltwise(op(kind_sfpu::EXP), &x, None).unwrap();
@@ -512,9 +492,9 @@ fn an_op_refused_over_shared_scratch_leaves_nothing_there() {
         s.set_capture_reuse(true);
         s.set_scratch_sharing(true);
         let [r, c] = SHAPES[0];
-        let x = s.upload(&values(1, r * c), r, c).unwrap();
+        let x = s.upload(&floats_off_zero(1, r * c), r, c).unwrap();
         let w = s
-            .upload(&values(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
+            .upload(&floats_off_zero(7, SMALL[0] * SMALL[1]), SMALL[0], SMALL[1])
             .unwrap();
         // The chains, and more programs than they have.
         let longer = |s: &mut S<'_>| {
@@ -622,7 +602,10 @@ fn what_a_last_exchange_sends_is_kept_out_of_shared_scratch() {
         sums.collect()
     }
     fn put(m: &mut M<'_>, seed: u64, [r, c]: [usize; 2]) -> Vec<DramTensor> {
-        let on = |i: usize| m.card(i).upload(&values(seed + i as u64, r * c), r, c);
+        let on = |i: usize| {
+            m.card(i)
+                .upload(&floats_off_zero(seed + i as u64, r * c), r, c)
+        };
         [0, 1].map(on).map(Result::unwrap).into()
     }
     fn read(m: &mut M<'_>, y: &[DramTensor]) -> Vec<Vec<u32>> {

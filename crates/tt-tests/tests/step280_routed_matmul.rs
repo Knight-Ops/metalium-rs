@@ -29,18 +29,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Layout, Routed, Routes};
 use tt_tests::backend::{with_tiles, Sess};
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -59,7 +49,7 @@ fn weight<T: tt_device::Transport>(
     layout: Layout,
 ) -> DramTensor {
     s.set_column_weights(layout == Layout::ByColumn).unwrap();
-    let v = values(seed, rows * cols);
+    let v = unit_floats(seed, rows * cols);
     let w = if format == TileFormat::FP32 {
         s.upload(&v, rows, cols).unwrap()
     } else if format == TileFormat::BF16 {
@@ -75,10 +65,6 @@ fn weight<T: tt_device::Transport>(
     };
     s.set_column_weights(false).unwrap();
     w
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Ids `[20, k]`: row `q` holds `chosen[q % chosen.len()]`.
@@ -125,7 +111,7 @@ fn a_routed_product_s_column_blocks_are_the_dense_product_s_chosen_blocks() {
         let di = ids(s, &chosen);
         for (format, layout) in formats() {
             let b = weight(s, 3, [kdim, n], format, layout);
-            let a = s.upload(&values(5, kdim), 1, kdim).unwrap();
+            let a = s.upload(&unit_floats(5, kdim), 1, kdim).unwrap();
             for fidelity in [Fidelity::HiFi4, Fidelity::Lo] {
                 let want = dense(s, &a, &b, fidelity);
                 for row in [0usize, 5, 17] {
@@ -175,7 +161,7 @@ fn a_routed_product_s_row_blocks_are_the_dense_product_with_zeros_elsewhere() {
         let w = 32 * block;
         let chosen = vec![vec![1u32, 4, 7], vec![0, 2, 3], vec![5, 6, 7]];
         let di = ids(s, &chosen);
-        let av = values(9, k * w);
+        let av = unit_floats(9, k * w);
         let a = s.upload(&av, 1, k * w).unwrap();
         for (format, layout) in formats() {
             let b = weight(s, 11, [experts * w, n], format, layout);
@@ -305,7 +291,7 @@ fn rows_weight<T: tt_device::Transport>(
     format: TileFormat,
     layout: Layout,
 ) -> DramTensor {
-    let mut v = values(seed, rows * cols);
+    let mut v = unit_floats(seed, rows * cols);
     let w = 32 * block;
     for r in 0..rows {
         for c in 0..cols {
@@ -445,7 +431,7 @@ fn several_rows_at_once_are_each_rows_product_alone_bit_for_bit() {
                 let b = rows_weight(s, 31, shape, dim, block, format, layout);
                 for (row0, t) in ROW_CASES {
                     let what = format!("{format:?} {mode:?} K {kdim}, rows {row0}+{t}");
-                    let av = values(40 + t as u64, t * kdim);
+                    let av = unit_floats(40 + t as u64, t * kdim);
                     let (together, alone) = rows_and_alone(s, &av, t, &b, &di, row0, block, mode);
                     let n = together.len() / t;
                     let unlike: Vec<usize> = (0..t)
@@ -490,7 +476,7 @@ fn several_rows_into_a_few_columns_are_each_rows_product_alone_bit_for_bit() {
             let b = rows_weight(s, 33, [kdim, n], 0, block, format, layout);
             for t in [2usize, 3, 7] {
                 let what = format!("{format:?} [{t}, {kdim}] @ [{kdim}, {n}]");
-                let av = values(60 + t as u64, t * kdim);
+                let av = unit_floats(60 + t as u64, t * kdim);
                 let (together, alone) = rows_and_alone(s, &av, t, &b, &di, 0, block, Routed::Rows);
                 assert_eq!(together.len(), t * n, "{what}: the result's size");
                 for (i, one) in alone.iter().enumerate() {
@@ -515,7 +501,7 @@ fn several_rows_into_a_few_columns_are_each_rows_product_alone_bit_for_bit() {
             TileFormat::FP32,
             Layout::Interleaved,
         );
-        let a = s.upload(&values(35, 96), 1, 96).unwrap();
+        let a = s.upload(&unit_floats(35, 96), 1, 96).unwrap();
         assert!(
             s.matmul_routed(
                 &a,
@@ -555,7 +541,7 @@ fn a_row_written_to_another_rows_place_is_caught() {
             };
             let b = rows_weight(s, 33, shape, dim, block, TileFormat::BFP8, Layout::ByColumn);
             let (row0, t) = (3, 5);
-            let av = values(50, t * kdim);
+            let av = unit_floats(50, t * kdim);
             let run = |s: &mut Session<_>| rows_and_alone(s, &av, t, &b, &di, row0, block, mode);
             tt_kernels::tensor::probe_routed_rows_swapped(true);
             let (wrong, alone) = run(s);
@@ -673,7 +659,7 @@ fn planned_rows([hidden, block, t]: [usize; 3], grouped: bool) {
             |r: usize| -> Vec<u32> { ROWS_IDS[r..r + t].iter().flatten().copied().collect() };
         let inputs: Vec<(Vec<f32>, Vec<u32>)> = [0usize, 5, 12, 2]
             .iter()
-            .map(|&r| (values(70 + r as u64, t * hidden), ids_of(r)))
+            .map(|&r| (unit_floats(70 + r as u64, t * hidden), ids_of(r)))
             .collect();
         let x = s.upload(&inputs[0].0, t, hidden).unwrap();
         let di = s.upload_bits(&inputs[0].1, t, 3, Elem::I32).unwrap();

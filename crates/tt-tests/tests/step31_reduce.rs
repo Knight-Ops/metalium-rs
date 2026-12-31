@@ -13,6 +13,7 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::sfpu::reduce::{reference, Axis, ReduceOp};
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::values_of;
 
 fn operands(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -38,10 +39,6 @@ fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
 }
 
-fn values(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 #[test]
 fn reductions_are_the_programs_and_match_flex() {
     with_gate_tile(|s| {
@@ -54,19 +51,19 @@ fn reductions_are_the_programs_and_match_flex() {
                     "max over columns",
                     ReduceOp::Max,
                     Axis::Cols,
-                    values(fa.clone().max_dim(1)),
+                    values_of(fa.clone().max_dim(1)),
                 ),
                 (
                     "sum over columns",
                     ReduceOp::Sum,
                     Axis::Cols,
-                    values(fa.clone().sum_dim(1)),
+                    values_of(fa.clone().sum_dim(1)),
                 ),
                 (
                     "max over rows",
                     ReduceOp::Max,
                     Axis::Rows,
-                    values(fa.max_dim(0)),
+                    values_of(fa.max_dim(0)),
                 ),
             ];
             for (name, op, axis, want) in cases {

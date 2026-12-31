@@ -23,6 +23,7 @@ use burn::tensor::{Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits_of;
 
 /// `n` floats in `[-scale, scale)`, integers if `whole`.
 fn floats(seed: u64, n: usize, scale: f32, whole: bool) -> Vec<f32> {
@@ -39,15 +40,6 @@ fn floats(seed: u64, n: usize, scale: f32, whole: bool) -> Vec<f32> {
                 x
             }
         })
-        .collect()
-}
-
-fn bits<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
         .collect()
 }
 
@@ -111,13 +103,13 @@ fn case(d: &TtDevice, op: Op, full: [usize; 3], small: [usize; 3], left: bool, s
             }
         };
         let what = format!("{op:?} {small:?} -> {full:?} left {left} whole {whole}");
-        let (got, gathered) = expands(|| bits(run(true)));
+        let (got, gathered) = expands(|| bits_of(run(true)));
         gathered_any |= gathered;
-        assert_eq!(got, bits(run(false)), "{what}: against the copy");
+        assert_eq!(got, bits_of(run(false)), "{what}: against the copy");
         if whole {
             let e = flex(&y, small).expand(full);
             let xs = flex(&x, full);
-            let want = bits(if left {
+            let want = bits_of(if left {
                 apply(op, e, xs)
             } else {
                 apply(op, xs, e)
@@ -175,12 +167,13 @@ fn a_column_view_expanded_is_read_as_a_column() {
                     let col = if view { col } else { copied(col) };
                     col * tt(&s, [t, h], &d)
                 };
-                let (got, gathered) = expands(|| bits(run(true)));
+                let (got, gathered) = expands(|| bits_of(run(true)));
                 assert!(!gathered, "column {q}: gathered");
-                assert_eq!(got, bits(run(false)), "column {q}: against the copy");
+                assert_eq!(got, bits_of(run(false)), "column {q}: against the copy");
                 if whole {
-                    let want =
-                        bits(flex(&p, [t, nq]).narrow(1, q, 1).expand([t, h]) * flex(&s, [t, h]));
+                    let want = bits_of(
+                        flex(&p, [t, nq]).narrow(1, q, 1).expand([t, h]) * flex(&s, [t, h]),
+                    );
                     assert_eq!(got, want, "column {q}: against burn-flex");
                 }
             }
@@ -205,12 +198,12 @@ fn a_broadcast_the_op_cannot_read_is_copied_as_before() {
         let (k, n) = (64, 32);
         let a = floats(31, 64 * k, 5.0, true);
         let b = floats(32, 2 * k * n, 5.0, true);
-        let got = bits(
+        let got = bits_of(
             tt(&a, [1, 64, k], &d)
                 .expand([2, 64, k])
                 .matmul(tt(&b, [2, k, n], &d)),
         );
-        let want = bits(
+        let want = bits_of(
             flex(&a, [1, 64, k])
                 .expand([2, 64, k])
                 .matmul(flex(&b, [2, k, n])),
@@ -246,9 +239,9 @@ fn a_flash_combines_weights_are_read_as_columns() {
                 let den = if view { den } else { copied(den) };
                 sum / den
             };
-            let (got, gathered) = expands(|| bits(run(true)));
+            let (got, gathered) = expands(|| bits_of(run(true)));
             assert!(!gathered, "whole {whole}: gathered");
-            assert_eq!(got, bits(run(false)), "whole {whole}: against the copy");
+            assert_eq!(got, bits_of(run(false)), "whole {whole}: against the copy");
             if whole {
                 let os = flex(&o, [bh, nb, t, dv]);
                 let part = |j: usize| {
@@ -256,7 +249,7 @@ fn a_flash_combines_weights_are_read_as_columns() {
                         * os.clone().narrow(1, j, 1)
                 };
                 let sum = (1..nb).fold(part(0), |a, j| a + part(j));
-                let want = bits(sum / flex(&den, [bh, 1, t, 1]).expand([bh, 1, t, dv]));
+                let want = bits_of(sum / flex(&den, [bh, 1, t, 1]).expand([bh, 1, t, dv]));
                 assert_eq!(got, want, "against burn-flex");
             }
         }
@@ -320,8 +313,8 @@ fn an_integer_compares_mask_expanded_is_read_as_a_block() {
                     tt(&x, [1, h, c, c], &d).mask_fill(above, 0.0)
                 };
                 let what = format!("offset {offset} whole {whole}");
-                let (got, jobs) = gathers(|| bits(run(true)));
-                let (copy, copy_jobs) = gathers(|| bits(run(false)));
+                let (got, jobs) = gathers(|| bits_of(run(true)));
+                let (copy, copy_jobs) = gathers(|| bits_of(run(false)));
                 assert_eq!(got, copy, "{what}: against the copy");
                 assert!(
                     jobs < copy_jobs,
@@ -335,7 +328,7 @@ fn an_integer_compares_mask_expanded_is_read_as_a_block() {
                     .greater(index.reshape([c, 1]).expand([c, c]).sub_scalar(offset))
                     .unsqueeze::<4>()
                     .expand([1, h, c, c]);
-                let want = bits(flex(&x, [1, h, c, c]).mask_fill(above, 0.0));
+                let want = bits_of(flex(&x, [1, h, c, c]).mask_fill(above, 0.0));
                 assert_eq!(got, want, "{what}: against burn-flex");
             }
         }

@@ -35,16 +35,13 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, DramTensor};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
 use tt_ttsim::LibTtsim;
 
 const UNITS: usize = 8;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// A file the forked children write and the test reads, named by the test's own process.
@@ -283,7 +280,10 @@ fn param<B: burn::tensor::backend::Backend, const D: usize>(
     d: &B::Device,
 ) -> Tensor<B, D> {
     let n = shape.iter().product();
-    Tensor::from_data(TensorData::new(tt_tests::tp::fractions(seed, n), shape), d)
+    Tensor::from_data(
+        TensorData::new(tt_tests::data::unit_floats(seed, n), shape),
+        d,
+    )
 }
 
 /// The residual mix over `n` states made in the step (`x` scaled), with a constant query.

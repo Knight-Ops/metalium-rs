@@ -29,7 +29,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{Elem, Eltwise, Routed};
-use tt_tests::tp::fractions;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 /// `bh_x2`'s two links, card 0 at `a` (`step291`).
@@ -69,10 +70,6 @@ fn with_engine(f: impl FnOnce(&mut E<'_>)) {
     }
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 /// A small layer: `HIDDEN` wide, `EXPERTS` experts of `FF` columns (`FF / 32` tiles a block), `K`
 /// chosen a token.
 const HIDDEN: usize = 64;
@@ -101,7 +98,7 @@ fn block_of(e: usize) -> usize {
 /// A `[rows, cols]` matrix whose expert blocks along `dim` are random and whose zero blocks are
 /// zero.
 fn experts_matrix(seed: u64, rows: usize, cols: usize, dim: usize) -> Vec<f32> {
-    let mut v = fractions(seed, rows * cols);
+    let mut v = unit_floats(seed, rows * cols);
     let zero = [block_of(HELD - 1) + 1, block_of(EXPERTS - 1) + 1];
     for r in 0..rows {
         for c in 0..cols {
@@ -132,7 +129,7 @@ fn layer_in(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>) -> Layer 
 /// half, packed on the host where `format` is a block format (`PlacementOps::store_experts`),
 /// rather than the whole matrix uploaded to both, dealt and stored on the cards.
 fn layer_made(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>, host: bool) -> Layer {
-    let x = e.upload(&fractions(1, HIDDEN), 1, HIDDEN).unwrap();
+    let x = e.upload(&unit_floats(1, HIDDEN), 1, HIDDEN).unwrap();
     let mut two = |seed, rows, cols, dim| {
         let v = experts_matrix(seed, rows, cols, dim);
         let stored = |e: &mut E<'_>, id: BufferId| match format {
@@ -300,7 +297,7 @@ fn several_tokens_cross_in_one_exchange_bit_for_bit_each_alone() {
     with_engine(|e| {
         let l = layer(e);
         let t = TOKENS.len();
-        let xs = fractions(31, t * HIDDEN);
+        let xs = unit_floats(31, t * HIDDEN);
         let x = e.upload(&xs, t, HIDDEN).unwrap();
         let global: Vec<u32> = TOKENS.iter().flatten().map(|&id| id as u32).collect();
         let i = e.upload_bits(&global, t, K, Elem::I32).unwrap();
@@ -412,7 +409,7 @@ fn each_cards_own_values_and_dealt_experts_are_refused_elsewhere_by_name() {
         let read = e.download(g).unwrap_err().to_string();
         assert!(read.contains("differ per card"), "{read}");
         let w = e
-            .upload(&fractions(9, K * FF * HIDDEN), K * FF, HIDDEN)
+            .upload(&unit_floats(9, K * FF * HIDDEN), K * FF, HIDDEN)
             .unwrap();
         let product = e.matmul_dram(g.into(), w.into()).unwrap_err().to_string();
         assert!(product.contains("differ per card"), "{product}");
@@ -423,7 +420,7 @@ fn each_cards_own_values_and_dealt_experts_are_refused_elsewhere_by_name() {
         assert!(plain.contains("dealt by expert"), "{plain}");
         // Not a layout of two halves each closed by a zero block.
         let odd = e
-            .upload(&fractions(10, HIDDEN * 5 * FF), HIDDEN, 5 * FF)
+            .upload(&unit_floats(10, HIDDEN * 5 * FF), HIDDEN, 5 * FF)
             .unwrap();
         let bad = e.place_experts(odd, 1, EXPERTS).unwrap_err().to_string();
         assert!(bad.contains("closed by a zero"), "{bad}");
@@ -456,7 +453,7 @@ fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
     let host = tt_ttsim::outside_fork(|| Inkling::<Flex>::new(&cfg, &FlexDevice));
     // Experts 0..4 are card 0's, 4..8 card 1's.
     const ROUTINGS: [[i32; 2]; 3] = [[0, 3], [5, 6], [1, 6]];
-    let x_host = fractions(21, cfg.hidden);
+    let x_host = unit_floats(21, cfg.hidden);
     let run = |d: &burn_tt::TtDevice, model: &Inkling<B>, chosen: [i32; 2], cfg: &InklingConfig| {
         let x = Tensor::<B, 2>::from_data(TensorData::new(x_host.clone(), [1, cfg.hidden]), d);
         let routing = Routing {
@@ -567,8 +564,8 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
     // Experts 0..4 are card 0's, 4..8 card 1's; tokens 0 and 4 alike.
     const CHOSEN: [[i32; 2]; 5] = [[0, 3], [5, 6], [1, 6], [2, 4], [0, 3]];
     let t = CHOSEN.len();
-    let x_host = fractions(23, t * cfg.hidden);
-    let w_host = fractions(24, t * 2);
+    let x_host = unit_floats(23, t * cfg.hidden);
+    let w_host = unit_floats(24, t * 2);
     // The layer on the tokens at once, or on each token alone and the rows stacked.
     let layer = |model: &Inkling<B>, x: Tensor<B, 2>, r: &Routing<B>, at_once: bool| {
         if at_once {

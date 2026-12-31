@@ -30,6 +30,7 @@ use tt_models::delta_bound::{
 };
 use tt_models::qwen35::{delta_rule_blocks, delta_wy_wide, DeltaTokens};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::{bits, values_of};
 
 const C: usize = 32;
 
@@ -336,10 +337,6 @@ fn upload<const D: usize>(
     Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
 }
 
-fn host<const D: usize>(t: Tensor<TtBackend, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 /// The op on the card from `s` over `x`: the outputs `[vh, tp, vd]` and the state.
 fn on_card(c: Case, s: &[f32], x: &Parts, d: &burn_tt::TtDevice) -> (Vec<f32>, Vec<f32>) {
     let Case { vh, kd, vd, .. } = c;
@@ -357,7 +354,7 @@ fn on_card(c: Case, s: &[f32], x: &Parts, d: &burn_tt::TtDevice) -> (Vec<f32>, V
         },
     )
     .expect("the fused op takes these operands");
-    (host(o), host(st))
+    (values_of(o), values_of(st))
 }
 
 const CASES: [Case; 3] = [
@@ -452,10 +449,6 @@ fn the_op_is_the_recurrence_within_its_bound() {
             fails("head 0's blocks out of order", &bad);
         }
     });
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|f| f.to_bits()).collect()
 }
 
 #[test]
@@ -685,7 +678,7 @@ fn whole(c: Case, x: &Inputs, d: &burn_tt::TtDevice) -> (Vec<f32>, Vec<f32>) {
     let (s, [q, k, v], [g, beta]) = tensors(c, x, d);
     let w = delta_wy_wide(DeltaTokens { q, k, v, g, beta });
     let (o, st) = burn_tt::delta_wy(&s, &w).expect("the fused op takes the wide part's tensors");
-    (host(o), host(st))
+    (values_of(o), values_of(st))
 }
 
 #[test]
@@ -748,7 +741,7 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
             let (s, [q, k, v], [g, beta]) = tensors(c, &x, &d);
             let (o, st) = burn_tt::delta_rule(&s, &q, &k, &v, &g.clone().exp(), &beta)
                 .expect("the token op takes Qwen4's heads");
-            let (_, [eo, es]) = against(c, &want, &(heads_first(host(o)), host(st)));
+            let (_, [eo, es]) = against(c, &want, &(heads_first(values_of(o)), values_of(st)));
             println!(
                 "MEASURE {}: token op: outputs {eo:.2e}, state {es:.2e}",
                 f.name
@@ -766,11 +759,11 @@ fn the_whole_rule_is_the_token_rule_within_its_bound() {
                     .collect::<Vec<_>>()
             };
             assert_eq!(
-                fed(&heads_first(host(o))),
+                fed(&heads_first(values_of(o))),
                 fed(&card.0),
                 "the model's outputs"
             );
-            assert_eq!(bits(&host(st)), bits(&card.1), "the model's state");
+            assert_eq!(bits(&values_of(st)), bits(&card.1), "the model's state");
 
             // Controls: every log decay half again as large, and the second block from the
             // state the chunk began with.

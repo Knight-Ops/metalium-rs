@@ -22,28 +22,11 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::{with_gate_tile, Sess};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_gate_tile(|s| {
@@ -173,9 +156,9 @@ fn a_last_tile_row_computes_only_its_rows() {
             let label =
                 format!("[{m}, {k}] @ [{k}, {n}] b_t {b_t} k_block {k_block:?} {fidelity:?}");
             let (rows, cols) = if b_t { (n, k) } else { (k, n) };
-            let a = s.upload(&floats(10 + i as u64, m * k), m, k).unwrap();
+            let a = s.upload(&unit_floats(10 + i as u64, m * k), m, k).unwrap();
             let b = s
-                .upload(&floats(20 + i as u64, rows * cols), rows, cols)
+                .upload(&unit_floats(20 + i as u64, rows * cols), rows, cols)
                 .unwrap();
             poison_padding_rows(s, &w, &a);
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
@@ -188,7 +171,7 @@ fn a_last_tile_row_computes_only_its_rows() {
             let whole = product(s, false);
             let want = s.download(&whole).unwrap();
             let trimmed = product(s, true);
-            assert_bits(&s.download(&trimmed).unwrap(), &want, &label);
+            assert_same_bits(&s.download(&trimmed).unwrap(), &want, &label);
             assert_eq!(trimmed.pad(), whole.pad(), "{label}: the claim");
             if let Some(from) = first_left_out(m) {
                 // A ragged `K` refills `A`'s padding before the product, so only a whole one
@@ -223,7 +206,7 @@ fn a_bf16_product_computes_only_its_rows() {
     with_session(|s| {
         let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
         let bits = |seed: u64, n: usize| -> Vec<u16> {
-            floats(seed, n)
+            unit_floats(seed, n)
                 .iter()
                 .map(|x| (x.to_bits() >> 16) as u16)
                 .collect()
@@ -253,7 +236,7 @@ fn a_bf16_product_computes_only_its_rows() {
             let whole = product(s, false);
             let want = s.download(&whole).unwrap();
             let trimmed = product(s, true);
-            assert_bits(&s.download(&trimmed).unwrap(), &want, &label);
+            assert_same_bits(&s.download(&trimmed).unwrap(), &want, &label);
             let from = first_left_out(m).expect("a thin product");
             assert!(
                 rows_from(s, &w, &trimmed, from)

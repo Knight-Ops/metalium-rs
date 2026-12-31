@@ -19,19 +19,8 @@ use tt_kernels::tensor::Operand;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 use tt_tests::backend::Sess;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn with_tiles(n: usize, f: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(n, |s| {
@@ -56,8 +45,8 @@ fn pipelined_matmuls_are_the_plain_paths_bits() {
         with_tiles(n, |s| {
             let mut piped_any = false;
             for (k, ([m, kk, nn], ta, tb)) in cases.into_iter().enumerate() {
-                let av = floats(k as u64 * 2 + 1, m * kk);
-                let bv = floats(k as u64 * 2 + 2, kk * nn);
+                let av = unit_floats(k as u64 * 2 + 1, m * kk);
+                let bv = unit_floats(k as u64 * 2 + 2, kk * nn);
                 let (ar, ac) = if ta { (kk, m) } else { (m, kk) };
                 let (br, bc) = if tb { (nn, kk) } else { (kk, nn) };
                 let a = s.upload(&av, ar, ac).unwrap();

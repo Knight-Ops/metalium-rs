@@ -17,6 +17,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend};
 use tt_kernels::sfpu::ops::{EXP_BOUND, LOG_BOUND};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::values_of;
 
 const U: f64 = 1.0 / 16_777_216.0;
 
@@ -30,10 +31,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 20.0
         })
         .collect()
-}
-
-fn floats<B: burn::tensor::backend::Backend>(t: Tensor<B, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
 }
 
 fn resident(t: &Tensor<TtBackend, 2>) -> bool {
@@ -76,7 +73,7 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                 ] {
                     assert!(resident(x), "[{r}, {c}] dim {dim}: {name} ran on the host");
                 }
-                for (m, w) in floats(max).iter().zip(floats(f.clone().max_dim(dim))) {
+                for (m, w) in values_of(max).iter().zip(values_of(f.clone().max_dim(dim))) {
                     assert!(*m == w, "[{r}, {c}] dim {dim} max: {m} vs {w}");
                 }
                 // A sum over rows is the mover's, in Flex's order: exact.
@@ -85,7 +82,7 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                 } else {
                     2.0 * (n - 1.0) * U * 10.0 * n
                 };
-                for (s, w) in floats(sum).iter().zip(floats(f.clone().sum_dim(dim))) {
+                for (s, w) in values_of(sum).iter().zip(values_of(f.clone().sum_dim(dim))) {
                     assert!(
                         (f64::from(*s) - f64::from(w)).abs() <= sum_bound,
                         "[{r}, {c}] dim {dim} sum: {s} vs {w}"
@@ -94,9 +91,9 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                 let sm_bound = 2.0 * EXP_BOUND + (n - 1.0) * U + 2.0 * U  // ours
                     + 2.0 * 2.0 * U + (n - 1.0) * U + 2.0 * U; // Flex's
                 let mut worst = 0.0f64;
-                for (s, w) in floats(soft)
+                for (s, w) in values_of(soft)
                     .iter()
-                    .zip(floats(activation::softmax(f.clone(), dim)))
+                    .zip(values_of(activation::softmax(f.clone(), dim)))
                 {
                     let rel = (f64::from(*s) - f64::from(w)).abs()
                         / f64::from(w).abs().max(f64::from(f32::MIN_POSITIVE));
@@ -108,9 +105,9 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                 }
                 // Softmin is the softmax of `-x`, the negation exact on both
                 // sides: the softmax's bound.
-                for (s, w) in floats(softmin)
+                for (s, w) in values_of(softmin)
                     .iter()
-                    .zip(floats(activation::softmin(f.clone(), dim)))
+                    .zip(values_of(activation::softmin(f.clone(), dim)))
                 {
                     let rel = (f64::from(*s) - f64::from(w)).abs()
                         / f64::from(w).abs().max(f64::from(f32::MIN_POSITIVE));
@@ -119,9 +116,9 @@ fn reductions_and_softmax_run_on_the_device_within_their_bounds() {
                         "[{r}, {c}] dim {dim} softmin: {s:e} vs {w:e}, {rel:e} > {sm_bound:e}"
                     );
                 }
-                let flex_ls = floats(activation::log_softmax(f.clone(), dim));
+                let flex_ls = values_of(activation::log_softmax(f.clone(), dim));
                 let mut worst_ls = 0.0f64;
-                for (s, w) in floats(logsoft).iter().zip(&flex_ls) {
+                for (s, w) in values_of(logsoft).iter().zip(&flex_ls) {
                     // `ln(sum)` is at most `ln n` (the max's term is 1, every
                     // other at most 1); its error `LOG_BOUND ln n`, the sum's
                     // relative error carried one for one, and a rounding of
@@ -158,11 +155,11 @@ fn host_inputs_upload_for_native_softmax() {
         let op = report.op("softmax").unwrap();
         assert_eq!((op.on_host, op.downloads, op.staged), (0, 0, 0));
         assert_eq!(op.uploads, 1);
-        let want = floats(activation::softmax(
+        let want = values_of(activation::softmax(
             Tensor::<Flex, 2>::from_data(TensorData::new(v, [r, c]), &FlexDevice),
             1,
         ));
-        for (got, want) in floats(soft).into_iter().zip(want) {
+        for (got, want) in values_of(soft).into_iter().zip(want) {
             assert!((got - want).abs() < 5e-6);
         }
     });

@@ -27,6 +27,8 @@ use tt_kernels::session::{Session, Spread, StreamOrder, TileChoice};
 use tt_kernels::tensor::DramTensor;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::with_session;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 type Card = Session<tt_kmd::Kmd>;
@@ -38,26 +40,10 @@ const REPS: usize = 8;
 /// Slots a stream's runs land in, at the top of `DATA`.
 const WINDOW: usize = 64;
 
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 /// One op's time on the card: a trace of `REPS` against a trace of one, each built by `op`
 /// (`tt_tests::bench::trace_slope_us`).
 fn op_us(s: &mut Card, op: impl FnMut(&mut Card)) -> f64 {
     tt_tests::bench::trace_slope_us(s, REPS, WARMUPS, SAMPLES, op)
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Every tile a stream left in unit `u`'s slots equals `w`'s in GDDR.
@@ -105,8 +91,8 @@ fn decode_products_against_their_weight_stream() {
             ("head", 2048, 49152),
             ("135M head", 576, 49152),
         ] {
-            let x = s.upload(&floats(1, k), 1, k).unwrap();
-            let w = s.upload(&floats(2, k * n), k, n).unwrap();
+            let x = s.upload(&unit_floats(1, k), 1, k).unwrap();
+            let w = s.upload(&unit_floats(2, k * n), k, n).unwrap();
             let [rt, ct] = w.grid();
             let bytes = (rt * ct) as f64 * TILE_SLOT as f64;
             let reference = product(s, &x, &w);
@@ -200,9 +186,9 @@ fn decode_products_with_their_weights_stored_transposed() {
             ("down", 8192, 2048),
             ("head", 2048, 49152),
         ] {
-            let values = floats(2, k * n);
+            let values = unit_floats(2, k * n);
             let transposed: Vec<f32> = (0..n * k).map(|i| values[(i % k) * n + i / k]).collect();
-            let x = s.upload(&floats(1, k), 1, k).unwrap();
+            let x = s.upload(&unit_floats(1, k), 1, k).unwrap();
             let w = s.upload(&values, k, n).unwrap();
             let wt = s.upload(&transposed, n, k).unwrap();
             let bytes = (k / 32 * n / 32) as f64 * TILE_SLOT as f64;

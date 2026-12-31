@@ -51,6 +51,7 @@ use tt_kernels::sfpu::interp::Vector;
 use tt_kernels::sfpu::{kernel, ops};
 use tt_kernels::tensor::{probe_combine_dense, CombineProbe, DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::assert_same_words;
 
 fn with_units(units: usize, f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(units, |s| {
@@ -178,13 +179,6 @@ fn host_combine(table: &[u32], n: usize, picks: &[Vec<u32>]) -> Vec<u32> {
     sum
 }
 
-fn same(got: &[u32], want: &[u32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
-        panic!("{what}: datum {i}: {:#010x} vs {:#010x}", got[i], want[i]);
-    }
-}
-
 fn upload_picks<T: Transport>(s: &mut Session<T>, picks: &[Vec<u32>]) -> DramTensor {
     let flat: Vec<u32> = picks.iter().flatten().copied().collect();
     s.upload_bits(&flat, picks.len(), picks[0].len(), Elem::I32)
@@ -251,8 +245,8 @@ fn case<T: Transport>(s: &mut Session<T>, units: usize, k: usize, n: usize, t: u
     let p = picks(t as u64 * 7 + k as u64, rows, t, k);
     let want = host_combine(&bits, n, &p);
     let got = fused(s, &dense, &p);
-    same(&got, &want, &format!("{what}: against the host"));
-    same(
+    assert_same_words(&got, &want, &format!("{what}: against the host"));
+    assert_same_words(
         &got,
         &today(s, &dense, &p),
         &format!("{what}: against today's"),
@@ -269,7 +263,7 @@ fn case<T: Transport>(s: &mut Session<T>, units: usize, k: usize, n: usize, t: u
         assert_eq!(f32::from_bits(got[0]), 1.0, "{what}: (1e8 - 1e8) + 1");
     }
     // The inputs are as they were.
-    same(&s.download_bits(&table).unwrap(), &bits, &what);
+    assert_same_words(&s.download_bits(&table).unwrap(), &bits, &what);
     s.free_dense(dense).unwrap();
     s.free(table).unwrap();
 }
@@ -324,8 +318,8 @@ fn a_swapped_pick_order_mismatches() {
         let got = fused(s, &dense, &swapped);
         assert_ne!(got[..n], want[..n], "token 0's sum differs");
         assert_eq!(f32::from_bits(got[0]), 0.0, "(1e8 + 1) - 1e8");
-        same(&got[n..], &want[n..], "every other token's sum as it was");
-        same(
+        assert_same_words(&got[n..], &want[n..], "every other token's sum as it was");
+        assert_same_words(
             &got,
             &host_combine(&bits, n, &swapped),
             "the host's for the order exchanged",
@@ -358,7 +352,7 @@ fn the_tileize_and_the_face_order_are_each_needed() {
             probe_combine_dense(CombineProbe::Off);
             assert_ne!(got, want, "{probe:?} mismatches");
         }
-        same(&fused(s, &dense, &p), &want, "the probe off");
+        assert_same_words(&fused(s, &dense, &p), &want, "the probe off");
         s.free_dense(dense).unwrap();
         s.free(table).unwrap();
     });
@@ -383,7 +377,7 @@ fn a_trace_replays_the_combine_with_what_it_finds() {
         let dense = s.dense_rows(&table).unwrap();
         let out = s.combine_dense(&dense, &dp).unwrap();
         let tr = s.end_trace().unwrap();
-        same(
+        assert_same_words(
             &s.download_bits(&out).unwrap(),
             &host_combine(&first, n, &p),
             "captured",
@@ -395,7 +389,7 @@ fn a_trace_replays_the_combine_with_what_it_finds() {
             s.write_bits(&dp, &p.iter().flatten().copied().collect::<Vec<_>>())
                 .unwrap();
             s.replay(tr).unwrap();
-            same(
+            assert_same_words(
                 &s.download_bits(&out).unwrap(),
                 &host_combine(&bits, n, &p),
                 &format!("replay {seed}"),
@@ -461,7 +455,7 @@ fn a_pick_outside_the_table_over_units_is_domain() {
             return;
         }
         p[50][5] = good;
-        same(
+        assert_same_words(
             &fused(s, &dense, &p),
             &host_combine(&table_bits(2, rows, n), n, &p),
             "after the refusal",
@@ -493,7 +487,7 @@ fn what_the_combine_refuses_by_name() {
         // The session goes on.
         let p = picks(7, rows, t, 8);
         let bits = table_bits(6, rows, n);
-        same(
+        assert_same_words(
             &fused(s, &dense, &p),
             &host_combine(&bits, n, &p),
             "after the refusals",
@@ -518,12 +512,12 @@ fn silicon_a_qwen4_chunk_is_today_s() {
         let dense = s.dense_rows(&table).unwrap();
         let p = picks(8, rows, t, k);
         let got = fused(s, &dense, &p);
-        same(
+        assert_same_words(
             &got,
             &host_combine(&bits, n, &p),
             "a chunk: against the host",
         );
-        same(&got, &today(s, &dense, &p), "a chunk: against today's");
+        assert_same_words(&got, &today(s, &dense, &p), "a chunk: against today's");
         s.free_dense(dense).unwrap();
         s.free(table).unwrap();
     });

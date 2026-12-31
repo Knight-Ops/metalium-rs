@@ -12,6 +12,7 @@
 // `c` names a card: it indexes the mesh and each card's tensors alike.
 #![allow(clippy::needless_range_loop)]
 
+use crate::data::unit_floats;
 use tt_device::Transport;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
@@ -51,22 +52,10 @@ impl Split {
     }
 }
 
-pub fn fractions(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 /// Integers in -2..=2: every product here (`K` <= 2,048, sums under 2^13) is exact in FP32,
 /// and BF16 and BFP8 keep them.
 pub fn integers(seed: u64, n: usize) -> Vec<f32> {
-    fractions(seed, n)
+    unit_floats(seed, n)
         .into_iter()
         .map(|v| (v * 2.0).round())
         .collect()
@@ -97,10 +86,6 @@ pub fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f3
         }
     }
     c
-}
-
-pub fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// `A` as the split stores it: F32, or BF16 (`a` must then be BF16 values).
@@ -232,7 +217,7 @@ pub fn split_gathered_is_the_whole_product<T: Transport>(mesh: &mut Mesh<T>, sp:
     let what = format!("{sp:?}");
     for (seed, exact) in [(1u64, false), (2, true)] {
         let (a, b) = match exact {
-            false => (fractions(seed, m * k), fractions(seed + 100, k * n)),
+            false => (unit_floats(seed, m * k), unit_floats(seed + 100, k * n)),
             true => (integers(seed, m * k), integers(seed + 100, k * n)),
         };
         let a: Vec<f32> = match sp.packed {
@@ -312,7 +297,7 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
     let Split { m, k, n, .. } = sp;
     let what = format!("{sp:?}");
     let weights: Vec<Vec<f32>> = (0..LAYERS)
-        .map(|l| fractions(300 + l as u64, k * n))
+        .map(|l| unit_floats(300 + l as u64, k * n))
         .collect();
     let narrow = sp.packed && cfg!(feature = "silicon");
     // Card 0 alone, the whole chain: the single card's step.
@@ -336,7 +321,7 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
         rows
     };
     let input = |round: u64| -> Vec<f32> {
-        let a = fractions(400 + round, m * k);
+        let a = unit_floats(400 + round, m * k);
         match sp.packed {
             true => a.into_iter().map(bf16_rounded).collect(),
             false => a,
@@ -383,8 +368,8 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
         }
         let delay = lag.map(|c| {
             let s = mesh.card(c);
-            let a = s.upload(&fractions(7, 64 * 1024), 64, 1024).unwrap();
-            let b = s.upload(&fractions(8, 1024 * 256), 1024, 256).unwrap();
+            let a = s.upload(&unit_floats(7, 64 * 1024), 64, 1024).unwrap();
+            let b = s.upload(&unit_floats(8, 1024 * 256), 1024, 256).unwrap();
             let p = s
                 .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
                 .unwrap();
@@ -438,7 +423,7 @@ pub fn exchanges_are_read_as_they_land<T: Transport>(
 {
     const TENSORS: usize = 7;
     for &(rows, cols) in shapes {
-        let of = |c: usize, i: usize| fractions((500 + 20 * c + i) as u64, rows * cols);
+        let of = |c: usize, i: usize| unit_floats((500 + 20 * c + i) as u64, rows * cols);
         let fill: Vec<f32> = vec![-7.0; rows * cols];
         // A card's fill, then its tensors: sent, received, and read from those received.
         let mut held: Vec<(DramTensor, [Vec<DramTensor>; 3])> = Vec::new();

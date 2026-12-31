@@ -33,6 +33,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
 use tt_tests::backend::{Sess as S, ON_SILICON};
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const BUDGET: u64 = 1 << 40;
@@ -46,22 +48,10 @@ fn with_session(f: impl FnOnce(&mut S<'_>)) {
     tt_tests::backend::with_session(tiles, f);
 }
 
-fn fractions(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 /// Integers in -2..=2: every product here (`K` <= 1,024, sums under 2^12) is exact in FP32 and
 /// TF32's operands.
 fn integers(seed: u64, n: usize) -> Vec<f32> {
-    fractions(seed, n)
+    unit_floats(seed, n)
         .into_iter()
         .map(|v| (v * 2.0).round())
         .collect()
@@ -86,10 +76,6 @@ fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
         }
     }
     c
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// BF16 of `v`, ties-even (the values here are exact in BF16 or rounded once on the host).
@@ -237,8 +223,8 @@ fn two_halves_into_views_are_the_whole_product() {
             let what = format!("{case:?}");
             // Fractions: against the whole product on the card.
             let (a, b) = (
-                fractions(10 + i as u64, m * k),
-                fractions(20 + i as u64, k * n),
+                unit_floats(10 + i as u64, m * k),
+                unit_floats(20 + i as u64, k * n),
             );
             let a = if case.packed {
                 a.iter()
@@ -278,11 +264,11 @@ fn two_halves_into_views_are_the_whole_product() {
         #[cfg(feature = "silicon")]
         for &case in CASES.iter().filter(|c| c.packed) {
             let Case { m, k, n, .. } = case;
-            let a: Vec<f32> = fractions(50, m * k)
+            let a: Vec<f32> = unit_floats(50, m * k)
                 .iter()
                 .map(|&v| f32::from_bits(u32::from(bf16(v)) << 16))
                 .collect();
-            let b = fractions(51, k * n);
+            let b = unit_floats(51, k * n);
             let ([whole, joined], _) = whole_and_halves(s, case, &a, &b, Elem::BF16);
             assert_eq!(joined, whole, "{case:?}: BF16 result, joined against whole");
         }
@@ -297,7 +283,7 @@ fn a_view_off_by_a_tile_is_caught() {
         let case = CASES[0];
         let Case { m, k, n, .. } = case;
         let h = n / 2;
-        let (a, b) = (fractions(60, m * k), fractions(61, k * n));
+        let (a, b) = (unit_floats(60, m * k), unit_floats(61, k * n));
         let ta = operand_a(s, case, &a);
         let tb = operand_b(s, case, &b, 0, n);
         let whole = product(s, &ta, &tb, Elem::F32);
@@ -362,7 +348,7 @@ fn products_into_views_replay_in_a_trace() {
 fn padding_claims_and_refusals() {
     with_session(|s| {
         // A ragged row: its padding rows are the claim.
-        let w = s.upload(&fractions(90, 640), 1, 640).unwrap();
+        let w = s.upload(&unit_floats(90, 640), 1, 640).unwrap();
         assert_eq!(w.pad(), Pad::Zero, "an upload pads with zeros");
         let v = w.cols_view(320, 320).unwrap();
         assert_eq!(
@@ -383,13 +369,16 @@ fn padding_claims_and_refusals() {
         );
         // The view's values are the parent's columns.
         let got = s.download(&v).unwrap();
-        assert_eq!(bits(&got), bits(&cols(&fractions(90, 640), 640, 320, 320)));
+        assert_eq!(
+            bits(&got),
+            bits(&cols(&unit_floats(90, 640), 640, 320, 320))
+        );
         // A ragged last column: a view to the end keeps it.
-        let r = s.upload(&fractions(91, 100), 1, 100).unwrap();
+        let r = s.upload(&unit_floats(91, 100), 1, 100).unwrap();
         let tail = r.cols_view(64, 36).unwrap();
         assert_eq!(
             bits(&s.download(&tail).unwrap()),
-            bits(&cols(&fractions(91, 100), 100, 64, 36))
+            bits(&cols(&unit_floats(91, 100), 100, 64, 36))
         );
         // Refusals, by name.
         let tall = s.empty(33, 64, Elem::F32).unwrap();
@@ -402,7 +391,7 @@ fn padding_claims_and_refusals() {
         assert!(w.cols_view(608, 64).is_err(), "past the end");
         assert!(w.cols_view(0, 0).is_err(), "no columns");
         // A stored weight of one tile row, laid by column (`Session::set_column_weights`).
-        let one_row = s.upload(&fractions(94, 32 * 1024), 32, 1024).unwrap();
+        let one_row = s.upload(&unit_floats(94, 32 * 1024), 32, 1024).unwrap();
         let laid = s
             .store_bfp(&one_row, tt_kernels::bfp::BfpFormat::Bfp8)
             .unwrap();
@@ -410,8 +399,8 @@ fn padding_claims_and_refusals() {
             assert!(laid.cols_view(0, 512).is_err(), "laid by column");
         }
         // A product into a view of another shape, or another element, is refused.
-        let a = s.upload(&fractions(92, 32 * 64), 32, 64).unwrap();
-        let b = s.upload(&fractions(93, 64 * 64), 64, 64).unwrap();
+        let a = s.upload(&unit_floats(92, 32 * 64), 32, 64).unwrap();
+        let b = s.upload(&unit_floats(93, 64 * 64), 64, 64).unwrap();
         let out = s.empty(32, 128, Elem::F32).unwrap();
         let narrow = out.cols_view(0, 32).unwrap();
         assert!(s
@@ -464,7 +453,7 @@ fn a_product_into_runs_of_columns_is_the_product() {
                     let what = format!("{case:?}, {out:?}, exact {exact}");
                     let seed = 100 + 10 * i as u64 + u64::from(exact);
                     let (a, b) = match exact {
-                        false => (fractions(seed, m * k), fractions(seed + 5, k * n)),
+                        false => (unit_floats(seed, m * k), unit_floats(seed + 5, k * n)),
                         true => (integers(seed, m * k), integers(seed + 5, k * n)),
                     };
                     let a: Vec<f32> = match case.packed {
@@ -507,8 +496,8 @@ fn a_product_into_runs_of_columns_is_the_product() {
             }
         }
         // Refusals, by name.
-        let a = s.upload(&fractions(130, 32 * 64), 32, 64).unwrap();
-        let b = s.upload(&fractions(131, 64 * 96), 64, 96).unwrap();
+        let a = s.upload(&unit_floats(130, 32 * 64), 32, 64).unwrap();
+        let b = s.upload(&unit_floats(131, 64 * 96), 64, 96).unwrap();
         let t = s.empty(32, 256, Elem::F32).unwrap();
         let tall = s.empty(64, 256, Elem::F32).unwrap();
         let mut runs_of = |runs: &[(usize, usize)], t: &DramTensor| {
@@ -648,7 +637,7 @@ fn halves_product(s: &mut S<'_>, hv: Halves, ta: &DramTensor, b: &[f32]) -> Vec<
 /// `h` columns of each row scaled by `big`, the rest by `small`: a large first partial and a
 /// small second, where one chain and two halves round differently.
 fn skewed(seed: u64, m: usize, k: usize, h: usize, big: f32, small: f32) -> Vec<f32> {
-    fractions(seed, m * k)
+    unit_floats(seed, m * k)
         .into_iter()
         .enumerate()
         .map(|(i, v)| {
@@ -744,7 +733,7 @@ fn the_halves_order_is_the_host_model_and_within_the_chains_bound() {
         let hv = HALVES[1];
         let (a, b) = (
             skewed(15, hv.m, hv.k, hv.h, 256.0, 1.0 / 64.0),
-            fractions(16, hv.k * hv.n),
+            unit_floats(16, hv.k * hv.n),
         );
         let ta = operand_a(s, hv.case(hv.k, hv.n), &a);
         let np = hv.n.div_ceil(32) * 32;
@@ -899,7 +888,7 @@ fn a_partials_dense_form_is_the_hosts_and_round_trips() {
     with_session(|s| {
         for (m, n) in [(1usize, 2048usize), (7, 72), (16, 256), (1, 72)] {
             let what = format!("[{m}, {n}]");
-            let mut v = fractions(31 + m as u64, m * n);
+            let mut v = unit_floats(31 + m as u64, m * n);
             for (i, x) in [0.0f32, -0.0, f32::NAN, f32::INFINITY, -f32::INFINITY, 1e-40]
                 .into_iter()
                 .enumerate()
@@ -965,16 +954,16 @@ fn the_dense_forms_refusals_are_named() {
     with_session(|s| {
         let refused = |r: Result<(), tt_kernels::tensor::TensorError>| r.unwrap_err().to_string();
         let dense = s.upload(&vec![0.0f32; 32 * 64], 32, 64).unwrap();
-        let tall = s.upload(&fractions(41, 17 * 64), 17, 64).unwrap();
+        let tall = s.upload(&unit_floats(41, 17 * 64), 17, 64).unwrap();
         assert!(refused(s.rows_to_dense(&tall, &dense)).contains("1 to 16 rows"));
-        let row = s.upload(&fractions(42, 64), 1, 64).unwrap();
+        let row = s.upload(&unit_floats(42, 64), 1, 64).unwrap();
         let bf = DramTensor::from_bf16(s.bf16_from_f32(&row).unwrap(), Pad::Zero);
         assert!(refused(s.rows_to_dense(&bf, &dense)).contains("FP32 only"));
-        let two = s.upload(&fractions(43, 64 * 64), 64, 64).unwrap();
+        let two = s.upload(&unit_floats(43, 64 * 64), 64, 64).unwrap();
         assert!(refused(s.rows_to_dense(&two, &dense)).contains("rows"));
-        let wide = s.upload(&fractions(44, 16 * 2048), 16, 2048).unwrap();
+        let wide = s.upload(&unit_floats(44, 16 * 2048), 16, 2048).unwrap();
         assert!(refused(s.rows_to_dense(&wide, &dense)).contains("needs"));
-        let eight = s.upload(&fractions(45, 8 * 64), 8, 64).unwrap();
+        let eight = s.upload(&unit_floats(45, 8 * 64), 8, 64).unwrap();
         tt_kernels::tensor::probe_dense_first_row(9);
         let e = refused(s.rows_to_dense(&eight, &dense));
         tt_kernels::tensor::probe_dense_first_row(0);

@@ -31,22 +31,16 @@ use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{BlockOperand, DramTensor, Elem, Eltwise};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
+
+/// Away from zero: `LOG`, `DIV` and `RECIP` are taken of them.
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, 0.25..2.25)
+}
 
 const UNITS: usize = 4;
 const K: usize = 256;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 + 0.25
-        })
-        .collect()
-}
 
 fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {

@@ -38,6 +38,7 @@ use tt_kernels::index::{probe_dense_rows, DenseBuild, DenseRowsProbe};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{Elem, Pad};
 use tt_tests::backend::with_tiles;
+use tt_tests::compare::assert_same_words;
 
 /// `n` datums of raw bits, every fifth one of a pattern a copy must not touch.
 fn raw_bits(seed: u64, n: usize) -> Vec<u32> {
@@ -91,13 +92,6 @@ fn padded<T: Transport>(s: &mut Session<T>, t: &tt_kernels::tensor::DramTensor) 
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn same(got: &[u32], want: &[u32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
-        panic!("{what}: datum {i}: {:#010x} vs {:#010x}", got[i], want[i]);
-    }
-}
-
 fn picks_are_the_host_s<T: Transport>(s: &mut Session<T>, units: usize) {
     for (rows, cols, n) in [
         (4usize, 70usize, 33usize), // ragged both ways, two output tile rows
@@ -118,11 +112,11 @@ fn picks_are_the_host_s<T: Transport>(s: &mut Session<T>, units: usize) {
         for (out, how) in [(dense, "dense"), (faces, "face rows"), (chosen, "chosen")] {
             assert_eq!([out.rows, out.cols], [n, cols], "{what}");
             assert_eq!(out.pad(), Pad::Zero, "{what}");
-            same(&padded(s, &out), &want, &format!("{what}, {how}"));
+            assert_same_words(&padded(s, &out), &want, &format!("{what}, {how}"));
             s.free(out).unwrap();
         }
         // The table is unchanged.
-        same(&s.download_bits(&table).unwrap(), &bits, &what);
+        assert_same_words(&s.download_bits(&table).unwrap(), &bits, &what);
         s.free(di).unwrap();
         s.free(table).unwrap();
     }
@@ -150,7 +144,7 @@ fn a_trace_replays_dense_picks_with_what_it_finds() {
         s.begin_trace().unwrap();
         let out = s.select_rows(&table, &di).unwrap();
         let t = s.end_trace().unwrap();
-        same(&padded(s, &out), &expected(&first, cols, &idx), "captured");
+        assert_same_words(&padded(s, &out), &expected(&first, cols, &idx), "captured");
         for seed in 2..5 {
             let bits = raw_bits(seed as u64 * 99, rows * cols);
             let idx = indices(rows, n, seed);
@@ -158,7 +152,7 @@ fn a_trace_replays_dense_picks_with_what_it_finds() {
             s.write_bits(&di, &idx).unwrap();
             s.replay(t).unwrap();
             let what = format!("replay {seed}");
-            same(&padded(s, &out), &expected(&bits, cols, &idx), &what);
+            assert_same_words(&padded(s, &out), &expected(&bits, cols, &idx), &what);
         }
         s.release_trace(t).unwrap();
     });
@@ -200,7 +194,7 @@ fn an_index_outside_the_table_over_units_is_domain() {
         idx[200] = 0;
         s.write_bits(&bad, &idx).unwrap();
         let out = s.select_rows_dense(&table, &bad).unwrap();
-        same(
+        assert_same_words(
             &padded(s, &out),
             &expected(&bits, cols, &idx),
             "after the refusal",
@@ -257,7 +251,7 @@ fn how_long_a_dispatch_takes() {
                         if in_turn { "the tokens in turn" } else { "token 0" },
                         us[4], us[0], us[8]
                     );
-                    same(&padded(s, &out), &expected(&bits, cols, &idx), "timed");
+                    assert_same_words(&padded(s, &out), &expected(&bits, cols, &idx), "timed");
                     s.release_trace(id).unwrap();
                     s.free(out).unwrap();
                 }
@@ -451,7 +445,7 @@ fn inkling_s_dispatch_is_the_host_s_indexing() {
         assert!(tt_kernels::index::dense_pays(idx.len(), t));
         let di = s.upload_bits(&idx, 1, idx.len(), Elem::I32).unwrap();
         let out = s.select_rows(&table, &di).unwrap();
-        same(&padded(s, &out), &expected(&bits, h, &idx), "x's picks");
+        assert_same_words(&padded(s, &out), &expected(&bits, h, &idx), "x's picks");
         for x in [out, di, table] {
             s.free(x).unwrap();
         }
@@ -468,7 +462,7 @@ fn inkling_s_dispatch_is_the_host_s_indexing() {
         assert!(tt_kernels::index::dense_pays(idx.len(), rows));
         let di = s.upload_bits(&idx, 1, idx.len(), Elem::I32).unwrap();
         let out = s.select_rows(&table, &di).unwrap();
-        same(
+        assert_same_words(
             &padded(s, &out),
             &expected(&w, 1, &idx),
             "the weights' picks",
@@ -522,7 +516,7 @@ fn how_long_a_gather_from_dense_rows_takes() {
                         if from_dense { "gather from dense rows" } else { "face rows" },
                         us[4], us[0], us[8]
                     );
-                    same(&padded(s, &out), &expected(&bits, cols, &idx), "timed");
+                    assert_same_words(&padded(s, &out), &expected(&bits, cols, &idx), "timed");
                     s.release_trace(id).unwrap();
                     s.free(out).unwrap();
                 }
@@ -592,7 +586,7 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
         let err = select(&mut a, &bad).expect_err("an index past the table");
         assert!(err.contains("code 11"), "{err}");
         let mut b = open(a.into_device(), 8);
-        same(&select(&mut b, &good).unwrap(), &want, "after a refusal");
+        assert_same_words(&select(&mut b, &good).unwrap(), &want, "after a refusal");
         let left = b.movers_found()[0].expect("unit 0's mover started");
         assert!(
             left[5] == dm::error::DOMAIN && left[6] != 0 && left[6] == left[3],
@@ -622,7 +616,7 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
         }
         drop(w);
         let mut c = open(dev, 8);
-        same(&select(&mut c, &good).unwrap(), &want, "a new session");
+        assert_same_words(&select(&mut c, &good).unwrap(), &want, "a new session");
         for (u, found) in c.movers_found().iter().enumerate() {
             assert_eq!(
                 *found,
@@ -672,7 +666,7 @@ fn silicon_probe_what_a_session_finds() {
             );
         }
         let out = out.unwrap_or_else(|e| panic!("{e}"));
-        same(
+        assert_same_words(
             &padded(s, &out),
             &expected(&bits, cols, &idx),
             "a plain select",

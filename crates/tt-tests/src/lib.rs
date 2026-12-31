@@ -11,6 +11,7 @@ pub mod backend;
 pub mod bench;
 pub mod bfp8;
 pub mod burn_device;
+pub mod compare;
 pub mod data;
 pub mod flash_oracle;
 pub mod fma_edges;

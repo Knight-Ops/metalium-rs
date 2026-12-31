@@ -36,27 +36,20 @@ use burn::tensor::{Int, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
 use tt_kernels::sfpu::select;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::floats_in;
 
-fn row(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 40.0 - 20.0
-        })
-        .collect()
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -20.0..20.0)
 }
 
 fn cases(n: usize) -> Vec<(String, Vec<f32>)> {
-    let mut out = vec![("random".to_string(), row(n as u64, n))];
-    let mut tie = row(7, n);
+    let mut out = vec![("random".to_string(), values(n as u64, n))];
+    let mut tie = values(7, n);
     for &i in &[n / 3, n / 2, n - 1] {
         tie[i] = 25.0;
     }
     out.push(("three equal maxima".into(), tie));
-    let mut nan = row(9, n);
+    let mut nan = values(9, n);
     nan[n / 4] = f32::INFINITY;
     nan[n / 2] = -f32::NAN;
     nan[n - 1] = f32::NAN;
@@ -114,7 +107,7 @@ fn a_row_s_argmax_is_the_composition_s_and_the_host_s() {
                 }
             }
             // Rank one.
-            let v = row(11, n);
+            let v = values(11, n);
             let x = Tensor::<TtBackend, 1>::from_data(TensorData::new(v.clone(), [n]), &d);
             let got = x.argmax(0).into_data().to_vec::<i32>().unwrap()[0] as usize;
             assert_eq!(got, select::host(&v), "[{n}]: rank one");
@@ -126,7 +119,7 @@ fn a_row_s_argmax_is_the_composition_s_and_the_host_s() {
 fn the_maximum_moved_is_the_other_index() {
     with_device(config(), |d| {
         let n = 4096;
-        let mut v = row(13, n);
+        let mut v = values(13, n);
         let first = select::host(&v);
         v[first] -= 100.0;
         let second = select::host(&v);
@@ -163,7 +156,7 @@ fn a_wide_row_s_argmax_is_one_op_through_levels() {
         for &n in wide_widths() {
             let mut all = cases(n);
             if let Some(b) = level_boundary(n, 8) {
-                let mut across = row(5, n);
+                let mut across = values(5, n);
                 for i in [b - 1, b, n - 1] {
                     across[i] = 30.0;
                 }
@@ -191,7 +184,7 @@ fn the_larger_across_a_level_s_boundary_is_the_other_index() {
         let n = 65_601;
         let b = level_boundary(n, 8).expect("a row that folds");
         for (before, after, want) in [(31.0, 30.0, b - 1), (30.0, 31.0, b)] {
-            let mut v = row(17, n);
+            let mut v = values(17, n);
             v[b - 1] = before;
             v[b] = after;
             let x = Tensor::<TtBackend, 2>::from_data(TensorData::new(v, [1, n]), &d);

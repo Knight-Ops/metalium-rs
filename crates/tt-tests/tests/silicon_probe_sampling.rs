@@ -8,20 +8,9 @@
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::{TileChoice, TracedInference, TtBackend};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::data::floats_in;
 
 const SAMPLES: usize = 15;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 40.0 - 20.0
-        })
-        .collect()
-}
 
 fn native<const D: usize>(t: Tensor<TtBackend, D>) -> burn_tt::TtTensor {
     match t.into_primitive() {
@@ -60,7 +49,7 @@ fn the_token_on_the_card_against_the_logits_downloaded() {
     };
     with_device(config, |d| {
         let v = 49152;
-        let values = floats(1, v);
+        let values = floats_in(1, v, -20.0..20.0);
         let x = Tensor::<TtBackend, 2>::from_data(TensorData::new(values.clone(), [1, v]), &d);
         let _ = (x.clone() * 1.0).sum().into_data();
         let xi = native(x.clone());
@@ -141,7 +130,7 @@ fn a_wide_vocabulary_s_greedy_pick() {
     };
     with_device(config, |d| {
         let (part, vocab) = (31_040usize, 248_320usize);
-        let wide = floats(3, vocab);
+        let wide = floats_in(3, vocab, -20.0..20.0);
         let x = Tensor::<TtBackend, 2>::from_data(TensorData::new(wide.clone(), [1, vocab]), &d);
         let _ = (x.clone() * 1.0).sum().into_data();
         let xi = native(x.clone());

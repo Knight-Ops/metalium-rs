@@ -19,26 +19,8 @@ use tt_kernels::session::{Session, Spread};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Elem};
 use tt_tests::backend::{with_tiles, Sess};
-
-/// Values in about [-1, 1] with every FP32 mantissa bit live.
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -127,8 +109,8 @@ fn a_packed_weight_multiplies_as_its_decoded_values() {
             for (seed, (m, k, n, limit, block, what)) in cases.into_iter().enumerate() {
                 let what = format!("{format:?}, {what}");
                 let seed = seed as u64;
-                let a = s.upload(&values(100 + seed, m * k), m, k).unwrap();
-                let w = s.upload(&values(200 + seed, k * n), k, n).unwrap();
+                let a = s.upload(&unit_floats(100 + seed, m * k), m, k).unwrap();
+                let w = s.upload(&unit_floats(200 + seed, k * n), k, n).unwrap();
                 let packed = s.bfp_from_f32(&w, format).unwrap();
                 // What the packed weight holds, in FP32: the reference's `B`.
                 let decoded = s.bfp_to_f32(&packed).unwrap();
@@ -147,13 +129,13 @@ fn a_packed_weight_multiplies_as_its_decoded_values() {
                     let got = mm(s, &a, &stored, Fidelity::HiFi4);
                     let (want_v, got_v) = (s.download(&want).unwrap(), s.download(&got).unwrap());
                     assert!(want_v.iter().any(|&v| v != 0.0), "{what}: an empty product");
-                    assert_bits(&format!("{what}, looped {looped}"), &got_v, &want_v);
+                    assert_same_bits(&got_v, &want_v, &format!("{what}, looped {looped}"));
                     // H3 for the mixed pair: the derived phases give HiFi4's bits.
                     let fewer = mm(s, &a, &stored, derived);
-                    assert_bits(
-                        &format!("{what}, looped {looped}, {derived:?} against HiFi4"),
+                    assert_same_bits(
                         &s.download(&fewer).unwrap(),
                         &got_v,
+                        &format!("{what}, looped {looped}, {derived:?} against HiFi4"),
                     );
                     for t in [want, got, fewer] {
                         s.free(t).unwrap();
@@ -169,8 +151,8 @@ fn a_packed_weight_multiplies_as_its_decoded_values() {
 
             // The control: the weight's own FP32 values are not what its BFP storage holds.
             let (m, k, n) = (32, 256, 64);
-            let a = s.upload(&values(1, m * k), m, k).unwrap();
-            let w = s.upload(&values(2, k * n), k, n).unwrap();
+            let a = s.upload(&unit_floats(1, m * k), m, k).unwrap();
+            let w = s.upload(&unit_floats(2, k * n), k, n).unwrap();
             let stored = DramTensor::from_bfp(s.bfp_from_f32(&w, format).unwrap());
             let (want, got) = (
                 mm(s, &a, &w, Fidelity::HiFi4),
@@ -247,8 +229,8 @@ fn whole_tile_orders_give_a_packed_weights_bits() {
                     .expect("TF32 beside BFP has a full-precision phase count");
             for (seed, (m, k, n, limit, block, what)) in cases.into_iter().enumerate() {
                 let seed = seed as u64;
-                let a = s.upload(&values(300 + seed, m * k), m, k).unwrap();
-                let w = s.upload(&values(400 + seed, k * n), k, n).unwrap();
+                let a = s.upload(&unit_floats(300 + seed, m * k), m, k).unwrap();
+                let w = s.upload(&unit_floats(400 + seed, k * n), k, n).unwrap();
                 let packed = s.bfp_from_f32(&w, format).unwrap();
                 let decoded = s.bfp_to_f32(&packed).unwrap();
                 let stored = DramTensor::from_bfp(packed);
@@ -262,10 +244,10 @@ fn whole_tile_orders_give_a_packed_weights_bits() {
                     set_pair_order(order);
                     for fidelity in [Fidelity::HiFi4, derived] {
                         let got = mm(s, &a, &stored, fidelity);
-                        assert_bits(
-                            &format!("{format:?}, {what}, {order:?}, {fidelity:?}"),
+                        assert_same_bits(
                             &s.download(&got).unwrap(),
                             &want_v,
+                            &format!("{format:?}, {what}, {order:?}, {fidelity:?}"),
                         );
                         s.free(got).unwrap();
                     }

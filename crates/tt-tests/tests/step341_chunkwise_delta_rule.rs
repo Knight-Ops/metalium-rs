@@ -23,6 +23,7 @@ use burn_tt::{TileChoice, TtBackend};
 use tt_models::delta_bound::{chunkwise_head, Bounded, Head, Units};
 use tt_models::qwen35::{delta_rule_chunkwise, DeltaTokens};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::values_of;
 
 fn config() -> Config {
     Config {
@@ -124,10 +125,6 @@ fn upload<const D: usize>(
     Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
 }
 
-fn host<const D: usize>(t: Tensor<TtBackend, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 /// The card's outputs `[t, vh, vd]` and state `[vh, kd, vd]`.
 fn on_card(
     c: Case,
@@ -148,7 +145,7 @@ fn on_card(
         beta: upload(beta, [1, t, vh], d),
     };
     let out = delta_rule_chunkwise(&mut s, tokens, block);
-    (host(out), host(s))
+    (values_of(out), values_of(s))
 }
 
 /// The worst ratio of the card's distance from the exact value to the bound, over every head's
@@ -305,7 +302,7 @@ fn probe_accurate_products_at_large_blocks() {
                 g: g3,
                 beta: b3,
             };
-            let token = relative_error(c, &x, &(host(o), host(st)));
+            let token = relative_error(c, &x, &(values_of(o), values_of(st)));
             println!(
                 "MEASURE keys alike {mix}: token op: outputs {:.2e}, state {:.2e}",
                 token.0, token.1
@@ -320,7 +317,7 @@ fn probe_accurate_products_at_large_blocks() {
                 let o = burn_tt::accurate_matmul(|| {
                     delta_rule_chunkwise(&mut st, tokens.clone(), block)
                 });
-                let e = relative_error(c, &x, &(host(o), host(st)));
+                let e = relative_error(c, &x, &(values_of(o), values_of(st)));
                 println!(
                     "MEASURE keys alike {mix}: WY {block} accurate: outputs {:.2e}, state {:.2e}",
                     e.0, e.1
@@ -374,7 +371,7 @@ fn probe_the_card_error_of_each_form() {
                 g: g3,
                 beta: b3,
             };
-            let token = relative_error(c, &x, &(host(o), host(st)));
+            let token = relative_error(c, &x, &(values_of(o), values_of(st)));
             println!(
                 "MEASURE keys alike {mix}: token op: outputs {:.2e}, state {:.2e}",
                 token.0, token.1
@@ -392,7 +389,10 @@ fn probe_the_card_error_of_each_form() {
                 let ((ah, al), (bh, bl)) = (split(a), split(b));
                 ah.clone().matmul(bh.clone()) + (al.matmul(bh) + ah.matmul(bl))
             });
-            forms.push(("WY 8 split", relative_error(c, &x, &(host(o), host(st)))));
+            forms.push((
+                "WY 8 split",
+                relative_error(c, &x, &(values_of(o), values_of(st))),
+            ));
             for (name, (eo, es)) in forms {
                 println!("MEASURE keys alike {mix}: {name}: outputs {eo:.2e}, state {es:.2e}");
             }

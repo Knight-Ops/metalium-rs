@@ -16,6 +16,7 @@
 use burn::tensor::{Tensor, TensorData};
 use burn_tt::TtBackend;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -34,10 +35,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// The host's layout: `v` row-major in rows of `cols`, the tail `fill`.

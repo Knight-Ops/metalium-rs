@@ -14,6 +14,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -44,10 +45,6 @@ fn indices(seed: u64, n: usize, extent: usize) -> Vec<i32> {
             ((s >> 33) % extent as u64) as i32
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// `gather(dim)` of a `shape` table by an `ishape` index tensor, on the card and on burn-flex.

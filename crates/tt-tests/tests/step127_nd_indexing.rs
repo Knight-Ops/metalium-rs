@@ -17,11 +17,12 @@
 //! data (and each watched failing against a mutated implementation, see the lane
 //! report): a gather with transposed strides; a scatter `Assign` with first-writer-wins;
 //! a scatter `Add` in reverse index order; a flat-row-only domain check.
-use burn::tensor::{backend::Backend, IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TileChoice, TtBackend, TtDevice};
 use tt_isa::numerics;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits_of;
 use tt_tests::data::{float_data, lcg, panic_message};
 
 // ---------------------------------------------------------------- data
@@ -198,15 +199,6 @@ fn has_duplicates(rows: &[usize]) -> bool {
 
 // ---------------------------------------------------------------- tensors
 
-fn read_bits<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
-}
-
 fn tt_float<const D: usize>(d: &TtDevice, bits: &[u32], shape: [usize; D]) -> Tensor<TtBackend, D> {
     Tensor::<TtBackend, D>::from_data(TensorData::new(float_data(bits), shape), d).to_device(d)
 }
@@ -281,17 +273,13 @@ fn gather_float<const D: usize, const M: usize, const DV: usize>(
     assert_eq!(tensor_traffic().downloads, before.downloads);
     assert!(is_resident(&y));
     assert_eq!(y.dims().to_vec(), out_shape(&shape, &idx_shape));
-    assert_eq!(
-        read_bits(y),
-        want,
-        "float gather_nd {shape:?} {idx_shape:?}"
-    );
+    assert_eq!(bits_of(y), want, "float gather_nd {shape:?} {idx_shape:?}");
     let flex = Tensor::<Flex, D>::from_data(TensorData::new(float_data(&bits), shape), &FlexDevice)
         .gather_nd::<M, DV>(Tensor::<Flex, M, Int>::from_data(
             TensorData::new(tup, idx_shape),
             &FlexDevice,
         ));
-    assert_eq!(read_bits(flex), want, "Flex is the oracle: {shape:?}");
+    assert_eq!(bits_of(flex), want, "Flex is the oracle: {shape:?}");
 }
 
 fn gather_int<const D: usize, const M: usize, const DV: usize>(
@@ -431,7 +419,7 @@ fn scatter_float_add<const D: usize, const M: usize, const DV: usize>(
         assert_eq!(tensor_traffic().downloads, before.downloads);
         assert!(is_resident(&y));
         assert_eq!(y.dims(), shape);
-        let got = read_bits(y);
+        let got = bits_of(y);
         assert_eq!(
             got, want,
             "float scatter_nd Add {shape:?} ordinary={ordinary}"
@@ -450,7 +438,7 @@ fn scatter_float_add<const D: usize, const M: usize, const DV: usize>(
                 ),
                 IndexingUpdateOp::Add,
             );
-            let flex = read_bits(flex);
+            let flex = bits_of(flex);
             let differ = flex.iter().zip(&got).filter(|(a, b)| a != b).count();
             assert_eq!(
                 differ, 0,
@@ -541,7 +529,7 @@ fn scatter_nd_add_order_is_the_index_order() {
             let v = tt_float(&d, &vbits, [4]);
             let i = tt_indices(&d, &[0, 0, 0, 1], [4, 1]);
             let y = x.scatter_nd::<2, 1>(i, v, IndexingUpdateOp::Add);
-            assert_eq!(read_bits(y), want, "{values:?}");
+            assert_eq!(bits_of(y), want, "{values:?}");
             let flex =
                 Tensor::<Flex, 1>::from_data(TensorData::new(float_data(&bits), [2]), &FlexDevice)
                     .scatter_nd::<2, 1>(
@@ -555,7 +543,7 @@ fn scatter_nd_add_order_is_the_index_order() {
                         ),
                         IndexingUpdateOp::Add,
                     );
-            assert_eq!(read_bits(flex), want, "Flex is the oracle: {values:?}");
+            assert_eq!(bits_of(flex), want, "Flex is the oracle: {values:?}");
         }
     });
 }
@@ -592,14 +580,14 @@ fn scatter_float_assign<const D: usize, const M: usize, const DV: usize>(
     assert_resident(&report, "float_scatter_nd");
     assert_eq!(tensor_traffic().downloads, before.downloads);
     assert!(is_resident(&y));
-    assert_eq!(read_bits(y), want, "float Assign {shape:?}");
+    assert_eq!(bits_of(y), want, "float Assign {shape:?}");
     let flex = Tensor::<Flex, D>::from_data(TensorData::new(float_data(&bits), shape), &FlexDevice)
         .scatter_nd::<M, DV>(
             Tensor::<Flex, M, Int>::from_data(TensorData::new(tup, idx_shape), &FlexDevice),
             Tensor::<Flex, DV>::from_data(TensorData::new(float_data(&vbits), vshape), &FlexDevice),
             IndexingUpdateOp::Assign,
         );
-    assert_eq!(read_bits(flex), want, "Flex is the oracle: {shape:?}");
+    assert_eq!(bits_of(flex), want, "Flex is the oracle: {shape:?}");
 }
 
 fn scatter_int_assign<const D: usize, const M: usize, const DV: usize>(
@@ -692,7 +680,7 @@ fn each_coordinate_is_checked_against_its_own_axis() {
                                 &(0..12).map(|v| (v as f32).to_bits()).collect::<Vec<_>>(),
                                 [3, 4],
                             );
-                            read_bits(x.gather_nd::<2, 1>(i))
+                            bits_of(x.gather_nd::<2, 1>(i))
                         }
                         Kind::GatherInt => {
                             let x = tt_int(&d, &(0..12).collect::<Vec<_>>(), [3, 4]);
@@ -707,7 +695,7 @@ fn each_coordinate_is_checked_against_its_own_axis() {
                         Kind::ScatterAddFloat => {
                             let x = tt_float(&d, &[0; 12], [3, 4]);
                             let v = tt_float(&d, &[1f32.to_bits(), 2f32.to_bits()], [2]);
-                            read_bits(x.scatter_nd::<2, 1>(i, v, IndexingUpdateOp::Add))
+                            bits_of(x.scatter_nd::<2, 1>(i, v, IndexingUpdateOp::Add))
                         }
                         Kind::ScatterAssignInt => {
                             let x = tt_int(&d, &[0; 12], [3, 4]);
@@ -810,7 +798,7 @@ fn ragged_results_feed_reductions_and_matmul_and_inputs_free_late() {
             y.clone().sum_dim(1).into_data().to_vec::<f32>().unwrap(),
             rowsum
         );
-        assert_eq!(read_bits(y), want);
+        assert_eq!(bits_of(y), want);
 
         // Integers: an Int gather into an Int reduction.
         let iv: Vec<i32> = (0..37 * 5).map(|i| (i * 977) ^ 0x1234_5678).collect();

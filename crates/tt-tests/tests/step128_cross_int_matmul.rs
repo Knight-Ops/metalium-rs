@@ -25,6 +25,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, InputPayload, TileChoice, TracedInference, TtBackend, TtDevice};
 use tt_isa::numerics;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits_of;
 use tt_tests::data::{float_data, lcg, panic_message};
 
 fn assert_resident(report: &burn_tt::Report, name: &str) {
@@ -85,15 +86,6 @@ fn words(n: usize, seed: u64, specials: bool) -> Vec<u32> {
                 normal(w)
             }
         })
-        .collect()
-}
-
-fn read_bits<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
         .collect()
 }
 
@@ -192,7 +184,7 @@ fn cross_case<const D: usize>(
     };
     assert!(p.computed_on_device());
     assert_eq!(y.dims().to_vec(), out);
-    let got = read_bits(y);
+    let got = bits_of(y);
     assert_eq!(
         got, want,
         "cross {ashape:?} x {bshape:?} dim {dim} (specials {specials})"
@@ -206,7 +198,7 @@ fn cross_case<const D: usize>(
                 ),
                 dim,
             );
-    let flex = read_bits(flex);
+    let flex = bits_of(flex);
     let mut compared = 0;
     let mut exceptions = 0;
     for (e, &agree) in ieee.iter().enumerate() {

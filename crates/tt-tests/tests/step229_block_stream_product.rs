@@ -7,44 +7,9 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, BlockStream};
 use tt_tests::backend::with_tiles;
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::{rounding_floats, special_floats};
 use tt_tests::harness::BUDGET;
-
-/// Values whose sums round: the order of a chain shows in the bits.
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0 + ((i * 7 + seed) % 5) as f32 * 1e-3)
-        .collect()
-}
-
-/// `values` with the special values sprinkled in: signed zeros, subnormals, infinities, a NaN and
-/// the extremes, each in a row and a column of its own so most outputs stay finite.
-fn specials(n: usize, seed: usize) -> Vec<f32> {
-    let mut v = values(n, seed);
-    let special = [
-        0.0,
-        -0.0,
-        f32::from_bits(1),
-        -f32::from_bits(0x007f_ffff),
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        f32::MAX,
-        -f32::MAX,
-        f32::MIN_POSITIVE,
-    ];
-    for (i, s) in special.into_iter().enumerate() {
-        let at = (i * 977 + seed * 31) % n;
-        v[at] = s;
-    }
-    v
-}
-
-fn same(a: &[f32], b: &[f32], what: &str) {
-    assert_eq!(a.len(), b.len());
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert_eq!(x.to_bits(), y.to_bits(), "{what}: element {i}: {x} vs {y}");
-    }
-}
 
 /// `op(A) @ op(B)` with the session's current mode.
 #[allow(clippy::too_many_arguments)]
@@ -97,8 +62,8 @@ fn blocked_products_are_the_other_paths_bit_for_bit() {
         let (m, k, n) = (100, 200, 130);
         let units = 2;
         for (at, bt) in [(false, false), (false, true), (true, false)] {
-            let av = specials(m * k, 1);
-            let bv = specials(k * n, 11);
+            let av = special_floats(m * k, 1);
+            let bv = special_floats(k * n, 11);
             let a = match at {
                 false => s.upload(&av, m, k),
                 true => s.upload(&av, k, m),
@@ -115,7 +80,7 @@ fn blocked_products_are_the_other_paths_bit_for_bit() {
                 for shape in shapes([4, 7, 5], units) {
                     s.set_block_stream(BlockStream::Fixed(shape));
                     let got = product(s, &a, at, &b, bt, fidelity);
-                    same(
+                    assert_same_bits(
                         &got,
                         &want,
                         &format!("{shape:?}, {fidelity:?}, A^T {at}, B^T {bt}"),
@@ -138,8 +103,8 @@ fn looped_blocks_are_the_other_paths_bit_for_bit() {
         tt_kernels::matmul::set_block_loops(true);
         let (m, k, n) = (260, 200, 270);
         for (at, bt) in [(false, false), (false, true), (true, false)] {
-            let av = specials(m * k, 2);
-            let bv = specials(k * n, 13);
+            let av = special_floats(m * k, 2);
+            let bv = special_floats(k * n, 13);
             let a = match at {
                 false => s.upload(&av, m, k),
                 true => s.upload(&av, k, m),
@@ -168,7 +133,7 @@ fn looped_blocks_are_the_other_paths_bit_for_bit() {
                     );
                     s.set_block_stream(BlockStream::Fixed(shape));
                     let got = product(s, &a, at, &b, bt, fidelity);
-                    same(
+                    assert_same_bits(
                         &got,
                         &want,
                         &format!("looped {shape:?}, {fidelity:?}, A^T {at}, B^T {bt}"),
@@ -192,7 +157,7 @@ fn looped_blocks_are_the_other_paths_bit_for_bit() {
 fn weights_laid_by_column_in_blocks_are_the_other_paths_bit_for_bit() {
     with_tiles(2, |s| {
         let (m, k, n) = (100, 200, 256);
-        let bv = specials(k * n, 23);
+        let bv = special_floats(k * n, 23);
         let bits: Vec<u16> = bv.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
         let b = s.upload_bf16_weight(&bits, k, n).unwrap();
         assert_eq!(
@@ -200,7 +165,7 @@ fn weights_laid_by_column_in_blocks_are_the_other_paths_bit_for_bit() {
             tensor::Layout::ByColumn,
             "the weight by column"
         );
-        let av = specials(m * k, 9);
+        let av = special_floats(m * k, 9);
         for at in [false, true] {
             let a = match at {
                 false => s.upload(&av, m, k),
@@ -234,7 +199,7 @@ fn weights_laid_by_column_in_blocks_are_the_other_paths_bit_for_bit() {
                         );
                         s.set_block_stream(BlockStream::Fixed(shape));
                         let got = product(s, &a, at, &b, false, fidelity);
-                        same(
+                        assert_same_bits(
                             &got,
                             &want,
                             &format!("{shape:?}, loops {loops}, {fidelity:?}, A^T {at}"),
@@ -268,7 +233,7 @@ fn blocked_products_are_exact_where_the_arithmetic_is() {
         let b = s.upload(&bv, k, n).unwrap();
         for shape in [[3, 1, 3], [2, 2, 2], [1, 5, 3]] {
             s.set_block_stream(BlockStream::Fixed(shape));
-            same(
+            assert_same_bits(
                 &product(s, &a, false, &b, false, Fidelity::HiFi4),
                 &want,
                 &format!("{shape:?}"),
@@ -277,7 +242,7 @@ fn blocked_products_are_exact_where_the_arithmetic_is() {
         // And a product on the other paths after it: the blocked kernels leave the handshakes
         // where they found them.
         s.set_block_stream(BlockStream::Off);
-        same(
+        assert_same_bits(
             &product(s, &a, false, &b, false, Fidelity::HiFi4),
             &want,
             "the other paths after",
@@ -297,8 +262,8 @@ fn pair_orders_are_the_faces_order_bit_for_bit() {
     use tt_kernels::matmul::{set_pair_order, PairOrder};
     with_tiles(2, |s| {
         let (m, k, n) = (100, 200, 130);
-        let av = specials(m * k, 4);
-        let bv = specials(k * n, 17);
+        let av = special_floats(m * k, 4);
+        let bv = special_floats(k * n, 17);
         let (a, at_) = (s.upload(&av, m, k).unwrap(), s.upload(&av, k, m).unwrap());
         let (b, bt_) = (s.upload(&bv, k, n).unwrap(), s.upload(&bv, n, k).unwrap());
         // Stored BF16 from its bits: ttsim cannot narrow on the card (divergence "BF16 late narrowing").
@@ -329,7 +294,7 @@ fn pair_orders_are_the_faces_order_bit_for_bit() {
                     let want = product(s, x, xt, y, yt, fidelity);
                     for order in PairOrder::ALL {
                         set_pair_order(order);
-                        same(
+                        assert_same_bits(
                             &product(s, x, xt, y, yt, fidelity),
                             &want,
                             &format!("{order:?}, {what}, {mode:?}, {fidelity:?}"),
@@ -355,7 +320,7 @@ fn pair_orders_are_the_faces_order_bit_for_bit() {
             set_pair_order(order);
             for mode in [BlockStream::Off, BlockStream::Fixed([2, 2, 2])] {
                 s.set_block_stream(mode);
-                same(
+                assert_same_bits(
                     &product(s, &a, false, &b, false, Fidelity::HiFi4),
                     &want,
                     &format!("{order:?}, {mode:?}: exact"),
@@ -381,13 +346,13 @@ fn the_planners_blocks_over_more_units_are_the_other_paths_bit_for_bit() {
                 (300, 160, 96),
                 (130, 512, 200),
             ] {
-                let a = s.upload(&values(m * k, m), m, k).unwrap();
-                let b = s.upload(&values(k * n, n), k, n).unwrap();
+                let a = s.upload(&rounding_floats(m * k, m), m, k).unwrap();
+                let b = s.upload(&rounding_floats(k * n, n), k, n).unwrap();
                 s.set_block_stream(BlockStream::Off);
                 let want = product(s, &a, false, &b, false, Fidelity::HiFi4);
                 s.set_block_stream(BlockStream::Auto);
                 let got = product(s, &a, false, &b, false, Fidelity::HiFi4);
-                same(
+                assert_same_bits(
                     &got,
                     &want,
                     &format!("[{m}, {k}] @ [{k}, {n}] on {units} units"),
@@ -404,12 +369,12 @@ fn the_planners_blocks_over_more_units_are_the_other_paths_bit_for_bit() {
 fn chunks_accumulated_out_of_order_are_caught() {
     with_tiles(2, |s| {
         let (m, k, n) = (64, 256, 64);
-        let a = s.upload(&values(m * k, 3), m, k).unwrap();
-        let b = s.upload(&values(k * n, 5), k, n).unwrap();
+        let a = s.upload(&rounding_floats(m * k, 3), m, k).unwrap();
+        let b = s.upload(&rounding_floats(k * n, 5), k, n).unwrap();
         s.set_block_stream(BlockStream::Off);
         let want = product(s, &a, false, &b, false, Fidelity::HiFi4);
         s.set_block_stream(BlockStream::Fixed([2, 2, 2]));
-        same(
+        assert_same_bits(
             &product(s, &a, false, &b, false, Fidelity::HiFi4),
             &want,
             "in order",
@@ -444,9 +409,11 @@ fn batched_products_in_blocks_are_the_other_paths_bit_for_bit() {
         let heads = 3;
         // `P V`: each head's `P` `[96, 256]` stacked by rows, its `V` `[256, 64]` side by side.
         let (m, k, n) = (96, 256, 64);
-        let p = s.upload(&specials(heads * m * k, 3), heads * m, k).unwrap();
+        let p = s
+            .upload(&special_floats(heads * m * k, 3), heads * m, k)
+            .unwrap();
         let v = s
-            .upload(&specials(k * heads * n, 17), k, heads * n)
+            .upload(&special_floats(k * heads * n, 17), k, heads * n)
             .unwrap();
         let pv: Vec<_> = (0..heads)
             .map(|h| {
@@ -465,10 +432,10 @@ fn batched_products_in_blocks_are_the_other_paths_bit_for_bit() {
         // `Q K^T`: each head's `Q` `[96, 64]` and `K` `[160, 64]`, stacked by rows.
         let (qm, qk, qn) = (96, 64, 160);
         let q = s
-            .upload(&specials(heads * qm * qk, 5), heads * qm, qk)
+            .upload(&special_floats(heads * qm * qk, 5), heads * qm, qk)
             .unwrap();
         let kk = s
-            .upload(&specials(heads * qn * qk, 7), heads * qn, qk)
+            .upload(&special_floats(heads * qn * qk, 7), heads * qn, qk)
             .unwrap();
         let qkt: Vec<_> = (0..heads)
             .map(|h| {
@@ -508,7 +475,7 @@ fn batched_products_in_blocks_are_the_other_paths_bit_for_bit() {
             for shape in [[3, 2, 2], [1, 4, 1], [2, 1, 3]] {
                 s.set_block_stream(BlockStream::Fixed(shape));
                 let got = run(s, a, b, items, mkn);
-                same(&got, &want, &format!("{what}, {shape:?}"));
+                assert_same_bits(&got, &want, &format!("{what}, {shape:?}"));
             }
             s.set_block_stream(BlockStream::Fixed([3, 2, 2]));
             tensor::probe_reverse_chunks(true);

@@ -19,6 +19,8 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, BlockStream, DramTensor};
 use tt_tests::backend::{Sess, ON_SILICON};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::{rounding_floats, special_floats};
 use tt_tests::harness::BUDGET;
 
 /// A session on `units` tiles, or with 0 on every tile a card has.
@@ -29,43 +31,6 @@ fn with_session(units: usize, f: impl FnOnce(&mut Sess<'_>)) {
         TileChoice::Count(units)
     };
     tt_tests::backend::with_session(tiles, f);
-}
-
-/// Values whose sums round: the order of a chain shows in the bits.
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0 + ((i * 7 + seed) % 5) as f32 * 1e-3)
-        .collect()
-}
-
-/// `values` with signed zeros, subnormals, infinities, a NaN and the extremes, each in a row and a
-/// column of its own so most outputs stay finite.
-fn specials(n: usize, seed: usize) -> Vec<f32> {
-    let mut v = values(n, seed);
-    let special = [
-        0.0,
-        -0.0,
-        f32::from_bits(1),
-        -f32::from_bits(0x007f_ffff),
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        f32::MAX,
-        -f32::MAX,
-        f32::MIN_POSITIVE,
-    ];
-    for (i, s) in special.into_iter().enumerate() {
-        let at = (i * 977 + seed * 31) % n;
-        v[at] = s;
-    }
-    v
-}
-
-fn same(a: &[f32], b: &[f32], what: &str) {
-    assert_eq!(a.len(), b.len());
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert_eq!(x.to_bits(), y.to_bits(), "{what}: element {i}: {x} vs {y}");
-    }
 }
 
 fn differing(a: &[f32], b: &[f32]) -> usize {
@@ -138,7 +103,7 @@ fn subblocked_against_one_tile<T: tt_device::Transport>(
                 matmul::set_dst_subblocks(false);
                 let want = product(s, x, xt, y, yt, fidelity);
                 matmul::set_dst_subblocks(true);
-                same(
+                assert_same_bits(
                     &product(s, x, xt, y, yt, fidelity),
                     &want,
                     &format!("{shape:?}, {fidelity:?}, {what}"),
@@ -158,8 +123,8 @@ fn subblocks_are_the_one_tile_kernel_bit_for_bit() {
     with_session(2, |s| {
         // Ragged in every dimension: 10 x 7 x 10 tiles.
         let (m, k, n) = (300, 200, 310);
-        let av = specials(m * k, 4);
-        let bv = specials(k * n, 17);
+        let av = special_floats(m * k, 4);
+        let bv = special_floats(k * n, 17);
         let (a, at_) = (s.upload(&av, m, k).unwrap(), s.upload(&av, k, m).unwrap());
         let (b, bt_) = (s.upload(&bv, k, n).unwrap(), s.upload(&bv, n, k).unwrap());
         // Stored BF16 from its bits: ttsim cannot narrow on the card (divergence "BF16 late
@@ -206,7 +171,7 @@ fn subblocks_are_exact_where_the_arithmetic_is() {
                 BlockStream::Auto,
             ] {
                 s.set_block_stream(mode);
-                same(
+                assert_same_bits(
                     &product(s, &a, false, &b, false, Fidelity::HiFi4),
                     &want,
                     &format!("[{m}, {k}] @ [{k}, {n}], {mode:?}"),
@@ -215,7 +180,7 @@ fn subblocks_are_exact_where_the_arithmetic_is() {
             // A product on the other paths after it: the subblocked kernel leaves the handshakes,
             // the math role's `Dst` offset and the packer's where it found them.
             s.set_block_stream(BlockStream::Off);
-            same(
+            assert_same_bits(
                 &product(s, &a, false, &b, false, Fidelity::HiFi4),
                 &want,
                 &format!("[{m}, {k}] @ [{k}, {n}], the other paths after"),
@@ -229,14 +194,14 @@ fn subblocks_are_exact_where_the_arithmetic_is() {
 /// Each negative control's product against the kernel's: how many outputs differ.
 fn mutated<T: tt_device::Transport>(s: &mut Session<T>, mutation: DstMutation) -> (usize, usize) {
     let (m, k, n) = (128, 256, 256);
-    let a = s.upload(&values(m * k, 3), m, k).unwrap();
-    let b = s.upload(&values(k * n, 5), k, n).unwrap();
+    let a = s.upload(&rounding_floats(m * k, 3), m, k).unwrap();
+    let b = s.upload(&rounding_floats(k * n, 5), k, n).unwrap();
     // Four columns a subblock, two `K` tiles a chunk: both halves busy, priors reloaded.
     s.set_block_stream(BlockStream::Fixed([4, 2, 8]));
     matmul::set_dst_subblocks(false);
     let want = product(s, &a, false, &b, false, Fidelity::HiFi4);
     matmul::set_dst_subblocks(true);
-    same(
+    assert_same_bits(
         &product(s, &a, false, &b, false, Fidelity::HiFi4),
         &want,
         "the kernel as built",
@@ -302,7 +267,7 @@ fn model_shapes_are_the_one_tile_kernel_bit_for_bit() {
             matmul::set_dst_subblocks(true);
             let built = matmul::subblocked_built();
             let got = product(s, &a, false, &b, false, Fidelity::HiFi4);
-            same(&got, &want, &format!("[{m}, {k}] @ [{k}, {n}]"));
+            assert_same_bits(&got, &want, &format!("[{m}, {k}] @ [{k}, {n}]"));
             assert!(
                 matmul::subblocked_built() > built,
                 "[{m}, {k}] @ [{k}, {n}]: the subblocked kernel was not built"
@@ -374,12 +339,12 @@ fn packed_weights_are_the_one_tile_kernel_bit_for_bit() {
                     differing(&got, &want),
                     want.len()
                 );
-                same(
+                assert_same_bits(
                     &want,
                     &exact,
                     &format!("B {name} {shape:?}, one-tile, exact"),
                 );
-                same(&got, &want, &format!("B {name} {shape:?}"));
+                assert_same_bits(&got, &want, &format!("B {name} {shape:?}"));
             }
         }
         s.set_block_stream(BlockStream::Off);

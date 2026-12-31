@@ -41,43 +41,14 @@ use tt_kernels::session::{Session, MEASURE_MOST, MEASURE_ROUNDS, MEASURE_STARTS}
 use tt_kernels::tensor::{self, BlockChoice, BlockSource, BlockStream, DramTensor, Reuse};
 use tt_kernels::tile_op::reuse::AUTO_HOLDERS;
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::special_floats;
 use tt_tests::harness::BUDGET;
 
 const UNITS: usize = 8;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);
-}
-
-/// Values whose sums round, so a product's terms and order show in its bits, with the special
-/// values sprinkled in.
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    let mut v: Vec<f32> = (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0 + ((i * 7 + seed) % 5) as f32 * 1e-3)
-        .collect();
-    let special = [
-        0.0,
-        -0.0,
-        f32::from_bits(1),
-        -f32::from_bits(0x007f_ffff),
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        f32::MAX,
-        -f32::MAX,
-        f32::MIN_POSITIVE,
-    ];
-    for (i, s) in special.into_iter().enumerate() {
-        v[(i * 977 + seed * 31) % n] = s;
-    }
-    v
-}
-
-fn same(a: &[f32], b: &[f32], what: &str) {
-    assert_eq!(a.len(), b.len(), "{what}");
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert_eq!(x.to_bits(), y.to_bits(), "{what}: element {i}: {x} vs {y}");
-    }
 }
 
 /// What the gate's scores have seen, in order.
@@ -217,8 +188,8 @@ fn source<T: tt_device::Transport>(
 fn a_product_says_who_chose_its_block() {
     with_session(|s| {
         let [m, k, n] = SMALL[0];
-        let a = s.upload(&values(m * k, m), m, k).unwrap();
-        let b = s.upload(&values(k * n, n), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, m), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, n), k, n).unwrap();
         measuring(s, &a, &b).expect("a blocked product");
         s.set_measurement(false);
         let before = scored().len();
@@ -246,8 +217,8 @@ fn a_measured_product_runs_its_chosen_candidate_bit_for_bit_and_times_once() {
         let mut tested = 0;
         for [m, k, n] in SHAPES {
             let what = format!("[{m},{k}]@[{k},{n}]");
-            let a = s.upload(&values(m * k, m), m, k).unwrap();
-            let b = s.upload(&values(k * n, n), k, n).unwrap();
+            let a = s.upload(&special_floats(m * k, m), m, k).unwrap();
+            let b = s.upload(&special_floats(k * n, n), k, n).unwrap();
             modelled(s);
             let want = product(s, &a, &b);
             let (q, listed) = measuring(s, &a, &b).expect("a blocked product");
@@ -261,10 +232,10 @@ fn a_measured_product_runs_its_chosen_candidate_bit_for_bit_and_times_once() {
             }
             let before = scored().len();
             // Eager: `Auto`'s block, nothing timed.
-            same(&product(s, &a, &b), &want, &format!("{what}, eager"));
+            assert_same_bits(&product(s, &a, &b), &want, &format!("{what}, eager"));
             assert_eq!(scored().len(), before, "{what}: an eager product was timed");
             assert!(tensor::measured().is_empty(), "{what}: measured eagerly");
-            same(
+            assert_same_bits(
                 &traced_product(s, &a, &b),
                 &want,
                 &format!("{what}, measured"),
@@ -306,7 +277,7 @@ fn a_measured_product_runs_its_chosen_candidate_bit_for_bit_and_times_once() {
                 tested += 1;
             }
             let before = scored().len();
-            same(
+            assert_same_bits(
                 &traced_product(s, &a, &b),
                 &want,
                 &format!("{what}, measured again"),
@@ -349,7 +320,7 @@ fn measured_under<T: tt_device::Transport>(
     *TABLE.lock().unwrap() = table.into_iter().map(|(c, v)| (c, v, 0)).collect();
     s.probe_block_scores(Some(table_score));
     let before = scored().len();
-    same(&traced_product(s, a, b), want, what);
+    assert_same_bits(&traced_product(s, a, b), want, what);
     let measured = tensor::measured();
     assert_eq!(measured.len(), 1, "{what}: one question");
     TABLE.lock().unwrap().clear();
@@ -364,8 +335,8 @@ fn a_measured_choice_climbs_from_more_than_the_fastest_listed() {
     with_session(|s| {
         for [m, k, n] in SMALL {
             let what = format!("[{m},{k}]@[{k},{n}]");
-            let a = s.upload(&values(m * k, m), m, k).unwrap();
-            let b = s.upload(&values(k * n, n), k, n).unwrap();
+            let a = s.upload(&special_floats(m * k, m), m, k).unwrap();
+            let b = s.upload(&special_floats(k * n, n), k, n).unwrap();
             modelled(s);
             let want = product(s, &a, &b);
             let (q, listed) = measuring(s, &a, &b).expect("a blocked product");
@@ -396,8 +367,8 @@ fn a_near_tie_is_timed_again_and_the_median_decides() {
     with_session(|s| {
         let [m, k, n] = SMALL[0];
         let what = format!("[{m},{k}]@[{k},{n}]");
-        let a = s.upload(&values(m * k, m), m, k).unwrap();
-        let b = s.upload(&values(k * n, n), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, m), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, n), k, n).unwrap();
         modelled(s);
         let want = product(s, &a, &b);
         let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
@@ -504,8 +475,8 @@ fn plan_pass<T: tt_device::Transport>(
 fn a_capture_paused_to_measure_is_the_capture_unpaused() {
     with_session(|s| {
         let [m, k, n] = CHAIN;
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, 2), k, n).unwrap();
         modelled(s);
         let z = chain(s, &a, &b);
         let want = s.download(&z).unwrap();
@@ -529,7 +500,7 @@ fn a_capture_paused_to_measure_is_the_capture_unpaused() {
         let id = s.end_trace().unwrap();
         for i in 0..2 {
             s.replay(id).unwrap();
-            same(
+            assert_same_bits(
                 &s.download(&z).unwrap(),
                 &want,
                 &format!("planned replay {i}"),
@@ -601,8 +572,8 @@ fn same_but_setup(paused: &Recorded, unpaused: &Recorded) {
 fn a_pause_that_does_not_rebase_the_capture_is_caught() {
     with_session(|s| {
         let [m, k, n] = CHAIN;
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, 2), k, n).unwrap();
         modelled(s);
         let z = chain(s, &a, &b);
         let want = s.download(&z).unwrap();
@@ -723,9 +694,9 @@ fn a_measurement_in_a_full_cache_times_every_candidate() {
     use tt_kernels::session::{probe_unrepaired, probe_verify_aside, UNREPAIRED_ROOM};
     with_session(|s| {
         let [m, k, n] = CHAIN;
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 2), k, n).unwrap();
-        let x = s.upload(&values(256 * 256, 3), 256, 256).unwrap();
+        let a = s.upload(&special_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, 2), k, n).unwrap();
+        let x = s.upload(&special_floats(256 * 256, 3), 256, 256).unwrap();
         modelled(s);
         let z = chain(s, &a, &b);
         let want = s.download(&z).unwrap();
@@ -758,7 +729,7 @@ fn a_measurement_in_a_full_cache_times_every_candidate() {
         let kept_id = s.end_trace().unwrap();
         for i in 0..2 {
             s.replay(kept_id).unwrap();
-            same(&s.download(&kept).unwrap(), &want, &format!("replay {i}"));
+            assert_same_bits(&s.download(&kept).unwrap(), &want, &format!("replay {i}"));
         }
 
         measuring(s, &a, &b).unwrap();
@@ -776,7 +747,7 @@ fn a_measurement_in_a_full_cache_times_every_candidate() {
         let verified = probe_verify_aside(true) - verified;
         assert!(verified > 0, "no program was read back");
         s.replay(kept_id).unwrap();
-        same(&s.download(&kept).unwrap(), &want, "the replay after it");
+        assert_same_bits(&s.download(&kept).unwrap(), &want, "the replay after it");
 
         // The choice kept: nothing paused, the same capture.
         let before = scored().len();
@@ -816,9 +787,9 @@ fn a_measurement_in_a_segmented_capture_times_every_candidate() {
     use tt_kernels::session::{probe_unrepaired, UNREPAIRED_ROOM, UNREPAIRED_SEGMENTS};
     with_session(|s| {
         let [m, k, n] = SEGMENTED_CHAIN;
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 2), k, n).unwrap();
-        let x = s.upload(&values(256 * 256, 3), 256, 256).unwrap();
+        let a = s.upload(&special_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, 2), k, n).unwrap();
+        let x = s.upload(&special_floats(256 * 256, 3), 256, 256).unwrap();
         modelled(s);
         let z = chain(s, &a, &b);
         let want = s.download(&z).unwrap();
@@ -840,7 +811,7 @@ fn a_measurement_in_a_segmented_capture_times_every_candidate() {
         let replayed = |s: &mut Session<_>, what: &str| {
             let kept = s.kept_replays();
             s.replay(own_id).unwrap();
-            same(&s.download(&own).unwrap(), &want, what);
+            assert_same_bits(&s.download(&own).unwrap(), &want, what);
             s.kept_replays() - kept
         };
         replayed(s, "the first replay");
@@ -903,8 +874,8 @@ fn build_measures(
     let out = dir.join("timed");
     with_session(|s| {
         std::env::set_var("TT_CACHE_DIR", dir);
-        let a = s.upload(&values(m * k, m), m, k).unwrap();
-        let b = s.upload(&values(k * n, n), k, n).unwrap();
+        let a = s.upload(&special_floats(m * k, m), m, k).unwrap();
+        let b = s.upload(&special_floats(k * n, n), k, n).unwrap();
         modelled(s);
         let want = product(s, &a, &b);
         // One tile row asks no block question: its candidates are the session's own.
@@ -912,7 +883,7 @@ fn build_measures(
         s.probe_block_scores(Some(scores));
         tensor::use_block_cache(Fingerprint::new("gate-build", build)).expect("caches are on");
         tt_kernels::shortlist::use_file(Fingerprint::new("gate-key", key)).unwrap();
-        same(&traced_product(s, &a, &b), &want, &what);
+        assert_same_bits(&traced_product(s, &a, &b), &want, &what);
         let choice = match (&tensor::measured()[..], &tensor::thin_measured()[..]) {
             ([(_, choice, _)], []) => format!("{choice:?}"),
             ([], [(_, choice, _)]) => format!("{choice:?}"),

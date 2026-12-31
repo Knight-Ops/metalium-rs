@@ -33,7 +33,8 @@ use tt_models::moe::probe::{
     dense_combines, set_dense_combine, set_grouped_rows, set_unused_pages, UnusedPages,
 };
 use tt_models::moe::{routed_experts, DenseExperts, ExpertLayout, Routing};
-use tt_tests::tp::fractions;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 const EXPERTS: usize = 8;
@@ -41,10 +42,6 @@ const K: usize = 4;
 const FF: usize = 64;
 const HIDDEN: usize = 96;
 const TOKENS: usize = 37;
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 /// Each token's `K` distinct experts, ascending, from a fixed pseudo-random draw.
 fn chosen() -> Vec<i32> {
@@ -83,7 +80,7 @@ fn matrices(halves: bool) -> [(Vec<f32>, [usize; 2]); 3] {
         }
     };
     let cols = |seed: u64| {
-        let v = fractions(seed, HIDDEN * EXPERTS * FF);
+        let v = unit_floats(seed, HIDDEN * EXPERTS * FF);
         let mut out = vec![0.0f32; HIDDEN * blocks * FF];
         for r in 0..HIDDEN {
             for b in 0..blocks {
@@ -97,7 +94,7 @@ fn matrices(halves: bool) -> [(Vec<f32>, [usize; 2]); 3] {
         (out, [HIDDEN, blocks * FF])
     };
     let down = {
-        let v = fractions(33, EXPERTS * FF * HIDDEN);
+        let v = unit_floats(33, EXPERTS * FF * HIDDEN);
         let mut out = vec![0.0f32; blocks * FF * HIDDEN];
         for b in 0..blocks {
             if let Some(e) = expert_of(b) {
@@ -134,7 +131,7 @@ fn routing<B: burn::tensor::backend::Backend>(d: &B::Device) -> Routing<B> {
     Routing {
         ids: Tensor::<B, 2, Int>::from_data(TensorData::new(chosen(), [TOKENS, K]), d),
         weights: Tensor::<B, 2>::from_data(
-            TensorData::new(fractions(34, TOKENS * K), [TOKENS, K]),
+            TensorData::new(unit_floats(34, TOKENS * K), [TOKENS, K]),
             d,
         ),
         experts: EXPERTS,
@@ -147,7 +144,7 @@ fn x_in<B: burn::tensor::backend::Backend>(d: &B::Device) -> Tensor<B, 2> {
 
 fn x_seeded<B: burn::tensor::backend::Backend>(seed: u64, d: &B::Device) -> Tensor<B, 2> {
     Tensor::<B, 2>::from_data(
-        TensorData::new(fractions(seed, TOKENS * HIDDEN), [TOKENS, HIDDEN]),
+        TensorData::new(unit_floats(seed, TOKENS * HIDDEN), [TOKENS, HIDDEN]),
         d,
     )
 }
@@ -399,7 +396,7 @@ fn traced(e: &DenseExperts<burn_tt::Tt>, halves: bool, d: &burn_tt::TtDevice) ->
     .unwrap();
     set_grouped_rows(usize::MAX);
     let again = trace
-        .run(vec![burn_tt::InputPayload::F32(fractions(
+        .run(vec![burn_tt::InputPayload::F32(unit_floats(
             36,
             TOKENS * HIDDEN,
         ))])

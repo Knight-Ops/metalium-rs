@@ -45,7 +45,8 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
 use tt_tests::backend::{with_tiles, Sess};
-use tt_tests::tp::fractions;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -73,10 +74,6 @@ fn floats(seed: u64, n: usize) -> Vec<f32> {
             ((s >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn op(kind: SfpuOp) -> Eltwise {
@@ -230,7 +227,7 @@ fn routing<B: burn::tensor::backend::Backend>(t: usize, d: &B::Device) -> Routin
     let flat: Vec<i32> = CHOSEN[..t].iter().flatten().copied().collect();
     Routing {
         ids: Tensor::<B, 2, Int>::from_data(TensorData::new(flat, [t, 2]), d),
-        weights: Tensor::<B, 2>::from_data(TensorData::new(fractions(24, t * 2), [t, 2]), d),
+        weights: Tensor::<B, 2>::from_data(TensorData::new(unit_floats(24, t * 2), [t, 2]), d),
         experts: 8,
     }
 }
@@ -241,7 +238,7 @@ fn x_in<B: burn::tensor::backend::Backend>(
     d: &B::Device,
 ) -> Tensor<B, 2> {
     Tensor::<B, 2>::from_data(
-        TensorData::new(fractions(23, t * cfg.hidden), [t, cfg.hidden]),
+        TensorData::new(unit_floats(23, t * cfg.hidden), [t, cfg.hidden]),
         d,
     )
 }
@@ -348,7 +345,7 @@ fn split_graphs(t: usize, d: &burn_tt::TtDevice) -> (Vec<Vec<u32>>, Vec<(String,
     let (h, hd) = (4usize, 32usize);
     let data = |seed: u64, shape: Vec<usize>| {
         let n = shape.iter().product();
-        TensorData::new(fractions(seed, n), shape)
+        TensorData::new(unit_floats(seed, n), shape)
     };
     let x = Tensor::<B, 3>::from_data(data(31, vec![1, t, HIDDEN]), d);
     let wq = Tensor::<B, 2>::from_data(data(32, vec![HIDDEN, h * hd]), d);

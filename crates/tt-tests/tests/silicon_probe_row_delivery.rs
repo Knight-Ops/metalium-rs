@@ -31,6 +31,7 @@ use tt_kernels::session::{
 };
 use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::device_index;
+use tt_tests::data::pattern;
 use tt_ttsim::fork_scope;
 
 type Card = Session<tt_kmd::Kmd>;
@@ -55,18 +56,6 @@ const SCHEMES: [RowScheme; 8] = [
     RowScheme::Held(8),
     RowScheme::Relay,
 ];
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 fn src_for(layout: RowLayout, rows: usize, producers: usize) -> u64 {
     let most = tt_kernels::tensor::runs(rows, producers, usize::MAX)

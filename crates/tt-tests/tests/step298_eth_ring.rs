@@ -31,6 +31,7 @@ use tt_kernels::dm::{DataMover, EthWrites, WriteNoc};
 use tt_kernels::link::{
     Dest, Dir, Doorbell, Fill, Link, LinkError, Mover, RingGeometry, RingPage, Signal, Source,
 };
+use tt_tests::data::pattern;
 use tt_ttsim::{fork_scope, Simulator};
 
 type Dev<'a> = Device<tt_ttsim::LibTtsim<'a>>;
@@ -55,18 +56,6 @@ fn tensix(x: u8, y: u8) -> NocCoord<Noc0> {
 const SINK: u32 = tt_isa::dm::CREDITS as u32;
 const SRC: u32 = 0x4_0000;
 const DST: u32 = 0x4_0000;
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 #[track_caller]
 fn in_two_chips(f: impl FnOnce(&mut Dev<'_>, &Window, &mut Dev<'_>, &Window)) {

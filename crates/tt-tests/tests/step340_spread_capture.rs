@@ -24,29 +24,12 @@ use tt_kernels::session::{Session, Spread};
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 
 const K: usize = 1024;
 /// The element-wise ops' operand: `[1, 64]`, two tiles, so two units each.
 const Z: usize = 64;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(8, |s| {
@@ -99,8 +82,8 @@ fn fresh<T: tt_device::Transport>(
     z: &DramTensor,
     seed: u64,
 ) -> (Vec<f32>, Vec<f32>) {
-    s.write(x, &values(seed, K)).unwrap();
-    s.write(z, &values(seed + 1000, Z)).unwrap();
+    s.write(x, &unit_floats(seed, K)).unwrap();
+    s.write(z, &unit_floats(seed + 1000, Z)).unwrap();
     let (y, f) = forward(s, w, x, z).unwrap();
     let got = (s.download(&y).unwrap(), s.download(&f).unwrap());
     s.free(y).unwrap();
@@ -119,8 +102,8 @@ fn captured<T: tt_device::Transport>(
     spread: bool,
     inputs: &[u64],
 ) -> Result<u64, TensorError> {
-    s.write(x, &values(inputs[0], K)).unwrap();
-    s.write(z, &values(inputs[0] + 1000, Z)).unwrap();
+    s.write(x, &unit_floats(inputs[0], K)).unwrap();
+    s.write(z, &unit_floats(inputs[0] + 1000, Z)).unwrap();
     s.set_spread_capture(spread);
     s.begin_trace().unwrap();
     let out = forward(s, w, x, z);
@@ -131,8 +114,8 @@ fn captured<T: tt_device::Transport>(
     let held = s.program_room(0).held;
     let mut runs = vec![(s.download(&y).unwrap(), s.download(&f).unwrap())];
     for &seed in &inputs[1..] {
-        s.write(x, &values(seed, K)).unwrap();
-        s.write(z, &values(seed + 1000, Z)).unwrap();
+        s.write(x, &unit_floats(seed, K)).unwrap();
+        s.write(z, &unit_floats(seed + 1000, Z)).unwrap();
         s.replay(id).unwrap();
         s.sync().unwrap();
         runs.push((s.download(&y).unwrap(), s.download(&f).unwrap()));
@@ -142,8 +125,8 @@ fn captured<T: tt_device::Transport>(
     s.free(f).unwrap();
     for (i, (&seed, (y, f))) in inputs.iter().zip(&runs).enumerate() {
         let (want_y, want_f) = fresh(s, w, x, z, seed);
-        assert_bits(&format!("spread {spread}, run {i}, y"), y, &want_y);
-        assert_bits(&format!("spread {spread}, run {i}, f"), f, &want_f);
+        assert_same_bits(y, &want_y, &format!("spread {spread}, run {i}, y"));
+        assert_same_bits(f, &want_f, &format!("spread {spread}, run {i}, f"));
     }
     Ok(held)
 }
@@ -153,9 +136,9 @@ fn a_capture_crowding_unit_0_is_refused_typed_and_fits_spread_bit_for_bit() {
     with_session(|s| {
         s.set_spread(Spread::Fixed(8));
         let w = [(1, K), (2, K), (3, 256)]
-            .map(|(seed, n)| s.upload(&values(seed, K * n), K, n).unwrap());
-        let x = s.upload(&values(10, K), 1, K).unwrap();
-        let z = s.upload(&values(11, Z), 1, Z).unwrap();
+            .map(|(seed, n)| s.upload(&unit_floats(seed, K * n), K, n).unwrap());
+        let x = s.upload(&unit_floats(10, K), 1, K).unwrap();
+        let z = s.upload(&unit_floats(11, Z), 1, Z).unwrap();
         let _ = fresh(s, &w, &x, &z, 10);
         let inputs = [10, 20, 21];
         let from_0 = captured(s, &w, &x, &z, false, &inputs).unwrap();

@@ -45,7 +45,8 @@ use tt_kernels::sfpu::chain::{self, Chain, Link, Src};
 use tt_kernels::tensor::{self, DramTensor, Eltwise};
 use tt_kernels::trace::OpRecord;
 use tt_tests::backend::{with_tiles, Sess};
-use tt_tests::tp::fractions;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 
 const K: usize = 2304;
 
@@ -63,10 +64,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -521,7 +518,7 @@ fn param<B: burn::tensor::backend::Backend, const D: usize>(
     d: &B::Device,
 ) -> Tensor<B, D> {
     let n = shape.iter().product();
-    Tensor::from_data(TensorData::new(fractions(seed, n), shape), d)
+    Tensor::from_data(TensorData::new(unit_floats(seed, n), shape), d)
 }
 
 const H: usize = 1024;

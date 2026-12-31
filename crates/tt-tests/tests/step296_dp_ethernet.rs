@@ -34,6 +34,7 @@ use burn_tt::mesh_pair::{exchange, exchange_many, Ethernet};
 use burn_tt::{InputPayload, TtBackend, TtDevice, TtTensor};
 use tt_mnist::dp::{self, EthReducer, Exchange, TracedDpMesh, TtReducer};
 use tt_tests::burn_device::{with_mesh_pair, Config};
+use tt_tests::compare::bits;
 
 type Ad = Autodiff<TtBackend>;
 
@@ -67,10 +68,6 @@ fn read(t: TtTensor) -> Vec<f32> {
         .into_data()
         .to_vec::<f32>()
         .unwrap()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn host_fold(parts: &[Vec<f32>], op: ReduceOp) -> Vec<f32> {

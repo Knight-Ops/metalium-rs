@@ -31,30 +31,13 @@ use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::{Sess, GATE_TILE};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::outside_fork;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const FIDELITY: Fidelity = Fidelity::HiFi4;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
 
 fn with_session(tiles: TileChoice, f: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_session(tiles, |s| {
@@ -214,11 +197,15 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
             } else {
                 ([k, n], (k, n))
             };
-            let a = s.upload(&floats(100 + i as u64, m * k), m, k).unwrap();
-            let other = s.upload(&floats(200 + i as u64, m * k), m, k).unwrap();
-            let clean = s.upload(&floats(300 + i as u64, m * k), m, k).unwrap();
+            let a = s.upload(&unit_floats(100 + i as u64, m * k), m, k).unwrap();
+            let other = s.upload(&unit_floats(200 + i as u64, m * k), m, k).unwrap();
+            let clean = s.upload(&unit_floats(300 + i as u64, m * k), m, k).unwrap();
             let b = s
-                .upload(&floats(400 + i as u64, bs[0] * bs[1]), bshape.0, bshape.1)
+                .upload(
+                    &unit_floats(400 + i as u64, bs[0] * bs[1]),
+                    bshape.0,
+                    bshape.1,
+                )
                 .unwrap();
             poison_padding_rows(s, &w, &a);
             poison_padding_rows(s, &w, &other);
@@ -249,7 +236,7 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
             // Claim 1: L1 primed with another matrix and NaN rows, then thin.
             let primed = product(s, &other, false);
             let got = product(s, &a, true);
-            assert_bits(&s.download(&got).unwrap(), &want, &label);
+            assert_same_bits(&s.download(&got).unwrap(), &want, &label);
             assert_eq!(
                 got.pad(),
                 if thin != 0 {
@@ -270,7 +257,7 @@ fn thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
                         .all(|x| x.is_finite()),
                     "{label}: the thin read reached A's rows 16 to 31"
                 );
-                assert_bits(&s.download(&thin_out).unwrap(), &want, &label);
+                assert_same_bits(&s.download(&thin_out).unwrap(), &want, &label);
                 for t in [zeroed, thin_out] {
                     s.free(t).unwrap();
                 }
@@ -292,7 +279,7 @@ fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
     with_session(gate_tile(), |s| {
         let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
         let operand = |s: &mut Session<_>, seed: u64, m: usize, k: usize| -> DramTensor {
-            let bits: Vec<u16> = floats(seed, m * k)
+            let bits: Vec<u16> = unit_floats(seed, m * k)
                 .iter()
                 .map(|x| (x.to_bits() >> 16) as u16)
                 .collect();
@@ -331,7 +318,12 @@ fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
             let other = poisoned(s, 2, m, k);
             let clean = operand(s, 4, m, k);
             let b = s
-                .upload_bfp(&floats(3, k * n), k, n, tt_kernels::bfp::BfpFormat::Bfp8)
+                .upload_bfp(
+                    &unit_floats(3, k * n),
+                    k,
+                    n,
+                    tt_kernels::bfp::BfpFormat::Bfp8,
+                )
                 .unwrap();
             // Every row computed, so that what a read leaves in L1 reaches the output's padding.
             let product = |s: &mut Session<_>, x: &DramTensor, thin: bool, trim: bool| {
@@ -351,7 +343,7 @@ fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
             // L1 as another matrix's whole tiles left it, then the thin read.
             let primed = product(s, &other, false, true);
             let got = product(s, &a, true, true);
-            assert_bits(&s.download(&got).unwrap(), &want, &label);
+            assert_same_bits(&s.download(&got).unwrap(), &want, &label);
             assert_eq!(got.pad(), Pad::Undefined, "{label}: claim");
             // L1 as a clean operand's whole tiles left it, then the thin read again.
             let zeroed = product(s, &clean, false, true);
@@ -360,7 +352,7 @@ fn a_bf16_operand_s_thin_reads_equal_whole_tiles_and_skip_the_padding_rows() {
                 finite(s, &again),
                 "{label}: the thin read reached rows 16 on"
             );
-            assert_bits(&s.download(&again).unwrap(), &want, &label);
+            assert_same_bits(&s.download(&again).unwrap(), &want, &label);
             for t in [a, other, b, whole, primed, got, clean, zeroed, again] {
                 s.free(t).unwrap();
             }
@@ -376,10 +368,10 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
     with_session(gate_tile(), |s| {
         let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
         let (m, k, n) = (15, 64, 64);
-        let a = s.upload(&floats(1, m * k), m, k).unwrap();
-        let other = s.upload(&floats(2, m * k), m, k).unwrap();
-        let b = s.upload(&floats(3, k * n), k, n).unwrap();
-        let wt = s.upload(&floats(5, n * 48), n, 48).unwrap();
+        let a = s.upload(&unit_floats(1, m * k), m, k).unwrap();
+        let other = s.upload(&unit_floats(2, m * k), m, k).unwrap();
+        let b = s.upload(&unit_floats(3, k * n), k, n).unwrap();
+        let wt = s.upload(&unit_floats(5, n * 48), n, 48).unwrap();
         poison_padding_rows(s, &w, &other);
         let c = |s: &mut Session<_>, thin: bool| {
             s.set_thin_matmul_reads(false);
@@ -416,7 +408,7 @@ fn ops_after_a_thin_product_ignore_its_padding_rows() {
             "the thin product's padding rows are stale (NaN from the primed L1)"
         );
         for (i, (got, want)) in follow(s, &thin).iter().zip(&want).enumerate() {
-            assert_bits(got, want, &format!("follower {i}"));
+            assert_same_bits(got, want, &format!("follower {i}"));
         }
         // Negative control: the same product with its padding claimed zero
         // skips the refill, and `C^T @ C` sums the stale rows into valid outputs.
@@ -466,7 +458,7 @@ fn columns_dealt_evenly_equal_one_units_product() {
     assert_eq!(runs, [0..2, 2..4, 4..5, 5..6]);
     assert_eq!(blocks, [1, 2]);
     with_session(TileChoice::Count(2), |s| {
-        let (av, bv) = (floats(7, m * k), floats(8, k * n));
+        let (av, bv) = (unit_floats(7, m * k), unit_floats(8, k * n));
         let a = s.upload(&av, m, k).unwrap();
         let b = s.upload(&bv, k, n).unwrap();
         let mut bt = vec![0f32; k * n];
@@ -490,7 +482,7 @@ fn columns_dealt_evenly_equal_one_units_product() {
             let want = product(s, Spread::Fixed(1), false);
             for thin in [true, false] {
                 let what = format!("thin {thin}, B transposed {transposed}");
-                assert_bits(&product(s, Spread::All, thin), &want, &what);
+                assert_same_bits(&product(s, Spread::All, thin), &want, &what);
             }
         }
         s.set_thin_matmul_reads(true);

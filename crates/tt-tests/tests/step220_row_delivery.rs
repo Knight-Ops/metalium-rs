@@ -20,6 +20,7 @@ use tt_kernels::residency::RowScheme;
 use tt_kernels::session::{probe_row_misroute, RowLayout, Session};
 use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::data::pattern;
 
 /// The twin's rows: a `[1, 2048]` row's 64 output tiles.
 const ROWS: usize = 64;
@@ -33,18 +34,6 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
         s.set_l1_region(0);
         f(s);
     });
-}
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
 }
 
 /// Each producer's output tiles, as `tensor::runs` deals them.

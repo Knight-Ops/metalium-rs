@@ -27,34 +27,8 @@
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{Elem, Eltwise, Pad};
 use tt_tests::backend::with_gate_tile;
-
-/// `n` datums of raw bits: every fifth one of a pattern a copy must not touch,
-/// the rest anything at all.
-fn raw_bits(seed: u64, n: usize) -> Vec<u32> {
-    const SPECIAL: [u32; 8] = [
-        0x8000_0000, // -0.0
-        0x0000_0001, // the least subnormal
-        0x7fc1_2345, // a quiet NaN with a payload
-        0xff81_0000, // a negative signalling NaN
-        0x7f80_0000, // +inf
-        0xff80_0000, // -inf
-        0x7f7f_ffff, // f32::MAX
-        0x007f_ffff, // the greatest subnormal
-    ];
-    let mut s = seed | 1;
-    (0..n)
-        .map(|i| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            if i % 5 == 0 {
-                SPECIAL[(i / 5) % SPECIAL.len()]
-            } else {
-                (s >> 32) as u32
-            }
-        })
-        .collect()
-}
+use tt_tests::compare::assert_same_words;
+use tt_tests::data::raw_words;
 
 /// `[taps, n]` indices into `bound` rows, row-major: each tap its own
 /// scramble, with the first and last row and repeats.
@@ -91,13 +65,6 @@ fn expected(table: &[u32], rows: usize, cols: usize, idx: &[u32], taps: usize) -
     out
 }
 
-fn assert_bits(got: &[u32], want: &[u32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g, w, "{what}: datum {i}: {g:#010x} vs {w:#010x}");
-    }
-}
-
 #[test]
 fn tapped_rows_are_the_host_s_indexing_bit_for_bit() {
     with_gate_tile(|s| {
@@ -115,7 +82,7 @@ fn tapped_rows_are_the_host_s_indexing_bit_for_bit() {
             (150, 3, 49, 70),
             (33, 800, 9, 5),
         ] {
-            let bits = raw_bits((rows * 1000 + cols * 10 + taps) as u64, rows * cols);
+            let bits = raw_words((rows * 1000 + cols * 10 + taps) as u64, rows * cols);
             let table = s.upload_bits(&bits, rows, cols, Elem::F32).unwrap();
             let idx = indices(rows, taps, n);
             let di = s.upload_bits(&idx, taps, n, Elem::I32).unwrap();
@@ -124,13 +91,13 @@ fn tapped_rows_are_the_host_s_indexing_bit_for_bit() {
             let width = (taps - 1) * cols.div_ceil(32) * 32 + cols;
             assert_eq!([out.rows, out.cols], [n, width], "{what}");
             assert_eq!(out.pad(), Pad::Zero, "{what}");
-            assert_bits(
+            assert_same_words(
                 &s.download_bits(&out).unwrap(),
                 &expected(&bits, rows, cols, &idx, taps),
                 &what,
             );
             // The table is unchanged.
-            assert_bits(&s.download_bits(&table).unwrap(), &bits, "the table");
+            assert_same_words(&s.download_bits(&table).unwrap(), &bits, "the table");
             for t in [out, di, table] {
                 s.free(t).unwrap();
             }
@@ -197,7 +164,7 @@ fn zero_row_case<T: tt_device::Transport>(s: &mut Session<T>, rows: usize) {
             s.free(nan).unwrap();
             s.sync().unwrap();
             let out = s.select_taps(table, &di, true).unwrap();
-            assert_bits(
+            assert_same_words(
                 &s.download_bits(&out).unwrap(),
                 &expected(bits, rows, cols, &idx, taps),
                 &format!("the zero row of a table {what}"),
@@ -219,12 +186,12 @@ fn an_index_past_the_bound_is_domain() {
         (64, 65, true),
     ] {
         with_gate_tile(|s| {
-            let bits = raw_bits(5, rows * 40);
+            let bits = raw_words(5, rows * 40);
             let table = s.upload_bits(&bits, rows, 40, Elem::F32).unwrap();
             let mut idx = indices(rows, 9, 20);
             let valid = s.upload_bits(&idx, 9, 20, Elem::I32).unwrap();
             let out = s.select_taps(&table, &valid, zero_row).unwrap();
-            assert_bits(
+            assert_same_words(
                 &s.download_bits(&out).unwrap(),
                 &expected(&bits, rows, 40, &idx, 9),
                 "the valid indices",

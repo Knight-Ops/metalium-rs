@@ -29,6 +29,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use burn_tt::{Tt, TtBackend};
 use tt_models::rope::Rope;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits_of;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed | 1;
@@ -44,15 +45,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
                 _ => ((s >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
             }
         })
-        .collect()
-}
-
-fn bits<B: Backend>(t: Tensor<B, 4>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
         .collect()
 }
 
@@ -90,13 +82,13 @@ fn check<B: Backend>(
     sin: Tensor<B, 4>,
     native: bool,
 ) {
-    let want = bits(composed(x.clone(), cos.clone(), sin.clone()));
+    let want = bits_of(composed(x.clone(), cos.clone(), sin.clone()));
     let before = burn_tt::rope_count();
-    let got = bits(burn_tt::rope(&x, &cos, &sin).expect("rope"));
+    let got = bits_of(burn_tt::rope(&x, &cos, &sin).expect("rope"));
     let ran = burn_tt::rope_count() > before;
     assert_eq!(got, want, "{what}: the composition's bits");
     assert_eq!(ran, native, "{what}: the native op ran");
-    let other = bits(burn_tt::rope(&x, &sin, &cos).unwrap());
+    let other = bits_of(burn_tt::rope(&x, &sin, &cos).unwrap());
     assert_ne!(other, want, "{what}: the tables swapped");
 }
 

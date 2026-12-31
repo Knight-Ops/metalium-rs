@@ -17,25 +17,8 @@ use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
 use tt_models::attention_sinks::{attention_sinks_flash, attention_sinks_window, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match i % 97 {
-                5 => -0.0,
-                11 => 0.0,
-                23 => f32::from_bits(0x0000_1234),
-                41 if extremes => 37.5,
-                67 if extremes => -52.25,
-                _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
-            }
-        })
-        .collect()
-}
+use tt_tests::compare::bits_of;
+use tt_tests::data::attention_floats;
 
 fn resident<const D: usize>(
     d: &burn_tt::TtDevice,
@@ -45,15 +28,6 @@ fn resident<const D: usize>(
     let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
     let _ = (x.clone() * 1.0).sum().into_data();
     x
-}
-
-fn bits(t: Tensor<TtBackend, 4>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 struct Case {
@@ -96,10 +70,14 @@ fn case(
     seed: u64,
     bf16: bool,
 ) -> Case {
-    let q = resident(d, [1, heads, t, dim], values(seed, heads * t * dim, false));
+    let q = resident(
+        d,
+        [1, heads, t, dim],
+        attention_floats(seed, heads * t * dim, false),
+    );
     let seen = |p: usize| p >= lo && p < hi;
     let cache = |s: u64, extremes: bool| {
-        let mut data = values(s, len * kv * dim, extremes);
+        let mut data = attention_floats(s, len * kv * dim, extremes);
         for (i, x) in data.iter_mut().enumerate() {
             if !seen(i / (kv * dim)) {
                 *x = if i % 2 == 0 { 3.0e38 } else { -2.5e38 };
@@ -125,13 +103,13 @@ fn case(
     let bias = resident(
         d,
         [1, heads, t, len],
-        values(seed + 3, heads * t * len, true),
+        attention_floats(seed + 3, heads * t * len, true),
     );
     let sinks: Vec<f32> = (0..heads * t)
         .map(|i| match (i / t) % 4 {
             1 => 120.0,
             3 if hi > lo => f32::NEG_INFINITY,
-            _ => values(seed + 4 + i as u64, 1, false)[0],
+            _ => attention_floats(seed + 4 + i as u64, 1, false)[0],
         })
         .collect();
     let sink = resident(d, [1, heads, t, 1], sinks);
@@ -164,10 +142,10 @@ fn run(
         None => attention_sinks_flash(c.reads()),
         Some(b) => attention_sinks_window(c.reads(), b.clone()),
     };
-    let _ = bits(call());
+    let _ = bits_of(call());
     let (out, report) = burn_tt::with_report(call);
     // Read before the probes are cleared: the device's thread builds the op's jobs after the call.
-    let out = bits(out);
+    let out = bits_of(out);
     let jobs = tt_kernels::attention::probe_partials_last().1 as u64;
     burn_tt::set_attention_rows(true);
     tt_kernels::attention::probe_partials_rounds(None);

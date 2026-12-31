@@ -13,21 +13,15 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_tests::backend::{with_session, GATE_TILE};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::floats_in;
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -0.5..0.5)
+}
 
 fn gate_tile() -> TileChoice {
     TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1)
-}
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
 }
 
 /// The layer's weights, resident.
@@ -75,17 +69,6 @@ impl Layer {
     }
 }
 
-fn assert_bits(what: &str, got: &[f32], want: &[f32]) {
-    assert_eq!(got.len(), want.len(), "{what}: lengths");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(
-            g.to_bits(),
-            w.to_bits(),
-            "{what}, element {i}: {g:e} against {w:e}"
-        );
-    }
-}
-
 fn err<T>(r: Result<T, TensorError>) -> TraceError {
     match r {
         Ok(_) => panic!("not refused"),
@@ -121,10 +104,10 @@ fn replays_are_the_fresh_ops(choice: TileChoice, m: usize) {
         );
         let first = s.download(&y).unwrap();
         let fresh = layer.forward(s, &x);
-        assert_bits(
-            "the capture's own run",
+        assert_same_bits(
             &first,
             &s.download(&fresh).unwrap(),
+            "the capture's own run",
         );
         s.free(fresh).unwrap();
 
@@ -137,10 +120,10 @@ fn replays_are_the_fresh_ops(choice: TileChoice, m: usize) {
             let sent = s.device().traffic().bytes_written - before.bytes_written;
             let replayed = s.download(&y).unwrap();
             let fresh = layer.forward(s, &x);
-            assert_bits(
-                &format!("replay {round}"),
+            assert_same_bits(
                 &replayed,
                 &s.download(&fresh).unwrap(),
+                &format!("replay {round}"),
             );
             s.free(fresh).unwrap();
             // A `CALL` per unit and the queue's bookkeeping, not the lists.
@@ -190,7 +173,7 @@ fn a_trace_holds_what_it_reads_until_released() {
         let garbage = s.upload(&vec![1e30; 784 * 128], 784, 128).unwrap();
         assert_eq!(garbage.placement.tiles(), w1_tiles);
         s.replay(id).unwrap();
-        assert_bits("replayed after the free", &s.download(&y).unwrap(), &want);
+        assert_same_bits(&s.download(&y).unwrap(), &want, "replayed after the free");
 
         // Released: the deferred free happens.
         let free_before = s.dram_free_bytes();

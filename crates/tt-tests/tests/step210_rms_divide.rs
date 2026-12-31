@@ -18,6 +18,7 @@
 use tt_kernels::session::Session;
 use tt_kernels::tensor::DramTensor;
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
 
 fn values(seed: u64, n: usize, specials: bool) -> Vec<f32> {
     let mut s = seed | 1;
@@ -40,10 +41,6 @@ fn values(seed: u64, n: usize, specials: bool) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {

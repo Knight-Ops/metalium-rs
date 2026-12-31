@@ -28,6 +28,8 @@ use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{device_time, tensor_traffic, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
+use tt_tests::data::small_integers;
 
 /// `n` datums of raw F32 bits: every fifth one a value a copy must not touch.
 fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
@@ -54,17 +56,6 @@ fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
             })
         })
         .collect()
-}
-
-/// Small integers, so sums and products are exact in any order.
-fn ints(seed: u64, n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i as u64 * seed + 3) % 9) as f32 - 4.0)
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// `x` made resident on the card as it is: no arithmetic.
@@ -158,8 +149,8 @@ fn slices_are_views_and_read_back_exactly() {
 fn every_consumer_reads_a_view_correctly() {
     with_device(Config::default(), |d| {
         let shape = [2, 40, 96];
-        let x = ints(5, shape.iter().product());
-        let w = ints(7, 32 * 9);
+        let x = small_integers(5, shape.iter().product());
+        let w = small_integers(7, 32 * 9);
         let f = Tensor::<Flex, 3>::from_data(TensorData::new(x.clone(), shape), &FlexDevice);
         let t = on_card(Tensor::<TtBackend, 3>::from_data(
             TensorData::new(x, shape),
@@ -283,7 +274,7 @@ fn vit_heads_feed_a_product_in_place() {
         settle(&d);
         let (t, heads, dh) = (197, 3, 64);
         let dim = heads * dh;
-        let x = ints(3, t * 3 * dim);
+        let x = small_integers(3, t * 3 * dim);
         let f =
             Tensor::<Flex, 3>::from_data(TensorData::new(x.clone(), [1, t, 3 * dim]), &FlexDevice);
         let c = on_card(Tensor::<TtBackend, 3>::from_data(
@@ -387,7 +378,7 @@ fn int_bool_and_half_precision_slices_are_views() {
 #[test]
 fn ragged_producers_and_a_trace_through_views() {
     with_device(Config::default(), |d| {
-        let x = ints(11, 33 * 70);
+        let x = small_integers(11, 33 * 70);
         let f = Tensor::<Flex, 2>::from_data(TensorData::new(x.clone(), [33, 70]), &FlexDevice);
         let t = Tensor::<TtBackend, 2>::from_data(TensorData::new(x, [33, 70]), &d);
         // `x * 2 - x` is exact and leaves a ragged device result as the producer.
@@ -401,7 +392,7 @@ fn ragged_producers_and_a_trace_through_views() {
 
         let shape = [2, 33, 96];
         let n: usize = shape.iter().product();
-        let values = |seed: u64| ints(seed, n);
+        let values = |seed: u64| small_integers(seed, n);
         let input = Tensor::<TtBackend, 3>::from_data(TensorData::new(values(41), shape), &d)
             .mul_scalar(1.0);
         let TensorPrimitive::Float(p) = input.clone().into_primitive() else {

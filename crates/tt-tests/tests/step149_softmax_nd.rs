@@ -17,12 +17,12 @@
 //! * negative control: the same tensors softmaxed over the *wrong* axis, compared with the same bound,
 //!   must break it, so the bound can tell a moved axis from a correct one.
 
-use burn::tensor::backend::Backend;
 use burn::tensor::{activation, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend, TtDevice};
 use tt_kernels::sfpu::ops::{EXP_BOUND, LOG_BOUND};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::values_of;
 
 const U: f64 = 1.0 / 16_777_216.0;
 
@@ -36,10 +36,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 20.0
         })
         .collect()
-}
-
-fn floats<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
 }
 
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
@@ -106,23 +102,23 @@ fn check<const D: usize>(device: &TtDevice, shape: [usize; D], dim: usize) {
     }
 
     let bound = softmax_bound(n);
-    let flex_soft = floats(activation::softmax(f.clone(), dim));
+    let flex_soft = values_of(activation::softmax(f.clone(), dim));
     assert!(
-        within_softmax(&floats(soft), &flex_soft, bound),
+        within_softmax(&values_of(soft), &flex_soft, bound),
         "{shape:?} dim {dim}: softmax is outside {bound:e} of Flex's"
     );
     assert!(
         within_softmax(
-            &floats(softmin),
-            &floats(activation::softmin(f.clone(), dim)),
+            &values_of(softmin),
+            &values_of(activation::softmin(f.clone(), dim)),
             bound
         ),
         "{shape:?} dim {dim}: softmin is outside {bound:e} of Flex's"
     );
     assert!(
         within_log_softmax(
-            &floats(logsoft),
-            &floats(activation::log_softmax(f, dim)),
+            &values_of(logsoft),
+            &values_of(activation::log_softmax(f, dim)),
             n
         ),
         "{shape:?} dim {dim}: log_softmax is outside its bound of Flex's"
@@ -170,8 +166,8 @@ fn a_transposed_matrix_softmaxes_like_its_values() {
             assert!(resident(&soft), "dim {dim}: softmax ran on the host");
             assert!(
                 within_softmax(
-                    &floats(soft),
-                    &floats(activation::softmax(f.clone(), dim)),
+                    &values_of(soft),
+                    &values_of(activation::softmax(f.clone(), dim)),
                     softmax_bound(n)
                 ),
                 "transposed dim {dim}"
@@ -193,10 +189,10 @@ fn negative_control_the_wrong_axis_breaks_the_bound() {
         let t =
             Tensor::<TtBackend, 3>::from_data(TensorData::new(v.clone(), shape), &d).to_device(&d);
         let f = Tensor::<Flex, 3>::from_data(TensorData::new(v, shape), &FlexDevice);
-        let ours = floats(activation::softmax(t, 2));
+        let ours = values_of(activation::softmax(t, 2));
         // Flex over the same axis passes; over axis 1 it must not.
-        let right = floats(activation::softmax(f.clone(), 2));
-        let wrong = floats(activation::softmax(f, 1));
+        let right = values_of(activation::softmax(f.clone(), 2));
+        let wrong = values_of(activation::softmax(f, 1));
         assert!(within_softmax(&ours, &right, softmax_bound(70.0)));
         assert!(
             !within_softmax(&ours, &wrong, softmax_bound(70.0)),

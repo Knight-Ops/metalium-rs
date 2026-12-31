@@ -39,27 +39,20 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{TileChoice, TtBackend};
 use tt_kernels::sfpu::topk;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::floats_in;
 
-fn row(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 40.0 - 20.0
-        })
-        .collect()
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -20.0..20.0)
 }
 
 fn cases(n: usize) -> Vec<(&'static str, Vec<f32>)> {
-    let mut out = vec![("random", row(n as u64, n))];
-    let mut tie = row(7, n);
+    let mut out = vec![("random", values(n as u64, n))];
+    let mut tie = values(7, n);
     for i in (0..n).step_by((n / 9).max(1)).take(9) {
         tie[i] = 25.0;
     }
     out.push(("nine equal maxima", tie));
-    let mut nan = row(9, n);
+    let mut nan = values(9, n);
     nan[n / 4] = f32::INFINITY;
     nan[n / 2] = -f32::NAN;
     nan[n - 1] = f32::NAN;
@@ -163,7 +156,7 @@ fn rows_across_row_groups_and_tile_rows_are_each_their_own() {
             (33, 128, 8),
             (8, 64, 3),
         ] {
-            let all: Vec<Vec<f32>> = (0..rows).map(|r| row(r as u64 * 17 + 3, n)).collect();
+            let all: Vec<Vec<f32>> = (0..rows).map(|r| values(r as u64 * 17 + 3, n)).collect();
             let (got, report) = on_card(&d, &all, k);
             assert_native_model(&report);
             for (r, v) in all.iter().enumerate() {
@@ -190,7 +183,7 @@ fn a_wide_row_s_top_k_is_the_host_s() {
                 // Random rows, and rows whose `k` best all lie in one run: the last (ascending) and
                 // the first (descending), so a partial short of `k` is seen.
                 let mut all: Vec<Vec<f32>> =
-                    (0..rows).map(|r| row(n as u64 + r as u64, n)).collect();
+                    (0..rows).map(|r| values(n as u64 + r as u64, n)).collect();
                 all.push((0..n).map(|i| i as f32).collect());
                 all.push((0..n).map(|i| -(i as f32)).collect());
                 // Equal maxima at the boundaries a deal over eight units may draw, and the last.
@@ -223,7 +216,7 @@ fn a_wide_row_s_top_k_is_the_host_s() {
 fn the_ids_chain_into_a_gather_and_a_reduction() {
     with_device(config(), |d| {
         let (rows, n, k) = (5usize, 100usize, 13usize);
-        let all: Vec<Vec<f32>> = (0..rows).map(|r| row(r as u64 * 5 + 1, n)).collect();
+        let all: Vec<Vec<f32>> = (0..rows).map(|r| values(r as u64 * 5 + 1, n)).collect();
         let x = Tensor::<TtBackend, 2>::from_data(TensorData::new(all.concat(), [rows, n]), &d);
         let ((values, largest), report) = burn_tt::with_report(|| {
             let ids = burn_tt::top_k_ids(&x, k).expect("a native top-k");
@@ -313,7 +306,7 @@ fn a_row_s_best_come_with_their_values_whole_or_in_two_parts() {
 fn the_k_th_best_lowered_is_the_other_set() {
     with_device(config(), |d| {
         let (n, k) = (128, 8);
-        let mut v = row(13, n);
+        let mut v = values(13, n);
         let first = topk::host(&v, k);
         // The k-th best: the worst of the chosen.
         let worst = *first
@@ -331,7 +324,7 @@ fn the_k_th_best_lowered_is_the_other_set() {
 /// Rows of `n` values, `most` of whose largest lie 512 columns apart, a run's own way apart where it
 /// takes every sixty-fifth tile.
 fn crowded(n: usize, most: usize) -> Vec<f32> {
-    let mut row = row(17, n);
+    let mut row = values(17, n);
     for i in 0..most {
         row[(i * 65 * 32) % n] = 50.0 + i as f32;
     }
@@ -352,7 +345,7 @@ fn a_row_s_short_lists_hold_its_largest_or_say_they_may_not() {
             all.push(crowded(n, 3));
             all.push(crowded(n, 8));
             // Into a second tile row.
-            all.extend((all.len()..37).map(|r| row(r as u64, n)));
+            all.extend((all.len()..37).map(|r| values(r as u64, n)));
             let rows = all.len();
             let x = Tensor::<TtBackend, 2>::from_data(TensorData::new(all.concat(), [rows, n]), &d);
             let (got, report) = burn_tt::with_report(|| {

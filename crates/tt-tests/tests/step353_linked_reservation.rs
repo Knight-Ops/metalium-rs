@@ -29,6 +29,8 @@ use tt_kernels::program_cache::{Event, Outcome};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{BlockStream, DramTensor, Reuse};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::rounding_floats;
 use tt_tests::harness::BUDGET;
 
 const UNITS: usize = 8;
@@ -43,16 +45,6 @@ const INSIDE: [[usize; 3]; 3] = [[2, 4, 4], [2, 5, 2], [2, 2, 2]];
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(UNITS, f);
-}
-
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0 + ((i * 7 + seed) % 5) as f32 * 1e-3)
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn product<T: tt_device::Transport>(
@@ -114,8 +106,8 @@ fn case(cache: u64, captures: bool) {
     };
     with_session(|s| {
         let [m, k, n] = SHAPE;
-        let a = s.upload(&values(m * k, 1), m, k).unwrap();
-        let b = s.upload(&values(k * n, 2), k, n).unwrap();
+        let a = s.upload(&rounding_floats(m * k, 1), m, k).unwrap();
+        let b = s.upload(&rounding_floats(k * n, 2), k, n).unwrap();
         let o = product(s, &a, &b, BLOCK, Reuse::Off).unwrap();
         let want = bits(&s.download(&o).unwrap());
         s.free(o).unwrap();

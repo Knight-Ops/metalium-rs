@@ -26,6 +26,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend, TtDevice};
 use tt_kernels::sfpu::ops::pow_bound;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits_of;
 
 /// Reproducible values, with the special ones first.
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -59,15 +60,6 @@ fn count<const D: usize>(shape: [usize; D]) -> usize {
     shape.iter().product()
 }
 
-fn bits<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
-}
-
 fn resident<const D: usize>(t: &Tensor<TtBackend, D>) -> bool {
     match t.clone().into_primitive() {
         burn::tensor::TensorPrimitive::Float(p) => p.computed_on_device(),
@@ -98,7 +90,7 @@ fn mask_where_case<const D: usize>(d: &TtDevice, t: [usize; D], m: [usize; D], v
     assert!(resident(&out), "{t:?} {m:?} {v:?}: ran on the host");
     let want = fx_t.mask_where(fx_m, fx_v);
     assert_eq!(out.dims(), want.dims(), "{t:?} {m:?} {v:?}");
-    assert_eq!(bits(out), bits(want), "{t:?} {m:?} {v:?}");
+    assert_eq!(bits_of(out), bits_of(want), "{t:?} {m:?} {v:?}");
 }
 
 #[test]
@@ -217,10 +209,10 @@ fn negative_control_a_misaligned_broadcast_is_not_equal() {
         let tt_m =
             Tensor::<TtBackend, 2, Bool>::from_data(TensorData::new(mv, m), &d).to_device(&d);
         let tt_v = Tensor::<TtBackend, 2>::from_data(TensorData::new(vv, v), &d).to_device(&d);
-        let ours = bits(tt_t.mask_where(tt_m, tt_v));
-        let right = bits(fx_t.clone().mask_where(fx_m.clone(), fx_v.clone()));
+        let ours = bits_of(tt_t.mask_where(tt_m, tt_v));
+        let right = bits_of(fx_t.clone().mask_where(fx_m.clone(), fx_v.clone()));
         assert_eq!(ours, right);
-        let wrong = bits(fx_t.mask_where(fx_m.transpose(), fx_v));
+        let wrong = bits_of(fx_t.mask_where(fx_m.transpose(), fx_v));
         assert_ne!(ours, wrong, "the comparison accepts a misaligned mask");
     });
 }

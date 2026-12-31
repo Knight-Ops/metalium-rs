@@ -50,24 +50,14 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Pad, Routed, RowsWrite};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::assert_same_words;
+use tt_tests::data::unit_floats;
 
 fn with_units(units: usize, f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(units, |s| {
         s.set_batching(true).unwrap();
         f(s);
     });
-}
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
 }
 
 const EXPERTS: usize = 4;
@@ -116,13 +106,6 @@ fn table(unused_id: u32, off_card: bool) -> Table {
         }
     }
     Table { slots, pid, used }
-}
-
-fn same(got: &[u32], want: &[u32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
-        panic!("{what}: datum {i}: {:#010x} vs {:#010x}", got[i], want[i]);
-    }
 }
 
 const ADD: Eltwise = Eltwise {
@@ -187,13 +170,13 @@ fn run<T: Transport>(
     };
     let pages = tb.pid.len();
     let kk = BLOCK * 32;
-    let mut a = values(11 + n as u64, pages * 32 * kk);
+    let mut a = unit_floats(11 + n as u64, pages * 32 * kk);
     for (slot, &u) in tb.used.iter().enumerate() {
         if !u {
             a[slot * kk..][..kk].fill(0.0);
         }
     }
-    let w = values(23, EXPERTS * kk * n);
+    let w = unit_floats(23, EXPERTS * kk * n);
     let at = s.upload(&a, pages * 32, kk).unwrap();
     let f = s.upload(&w, EXPERTS * kk, n).unwrap();
     let wt = s
@@ -235,7 +218,7 @@ fn run<T: Transport>(
             .iter()
             .flat_map(|sl| host[sl[j] as usize * n..][..n].to_vec())
             .collect();
-        same(
+        assert_same_words(
             got,
             &want,
             &format!("N {n}: face-row pick {j} against the host"),
@@ -286,9 +269,9 @@ fn is_today_s<T: Transport>(s: &mut Session<T>, units: usize, how: Option<RowsWr
             let what = format!("N {n}, skip {skip}, {units} units, {how:?}");
             let [(want_picks, want_sum), (picks, sum)] = run(s, n, skip, how, false);
             for (j, (got, want)) in picks.iter().zip(&want_picks).enumerate() {
-                same(got, want, &format!("{what}: pick {j}"));
+                assert_same_words(got, want, &format!("{what}: pick {j}"));
             }
-            same(&sum, &want_sum, &format!("{what}: the sum"));
+            assert_same_words(&sum, &want_sum, &format!("{what}: the sum"));
         }
     }
 }
@@ -349,7 +332,7 @@ fn a_swapped_pick_mismatches() {
             "the other tokens as they were"
         );
         for j in 1..K {
-            same(&picks[j], &want_picks[j], &format!("pick {j} untouched"));
+            assert_same_words(&picks[j], &want_picks[j], &format!("pick {j} untouched"));
         }
         assert_ne!(sum, want_sum, "the sum differs");
     });
@@ -372,8 +355,8 @@ fn silicon_both_writers_are_today_s_combine() {
 #[cfg(feature = "silicon")]
 fn probe(how: RowsWrite) {
     with_units(1, |s| {
-        let a = s.upload(&values(3, 32 * 32), 32, 32).unwrap();
-        let w = s.upload(&values(5, 32 * 64), 32, 64).unwrap();
+        let a = s.upload(&unit_floats(3, 32 * 32), 32, 32).unwrap();
+        let w = s.upload(&unit_floats(5, 32 * 64), 32, 64).unwrap();
         let pid = s.upload_bits(&[0], 1, 1, Elem::I32).unwrap();
         s.set_rows_write(Some(how));
         let dense = s

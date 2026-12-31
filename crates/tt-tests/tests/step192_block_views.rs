@@ -22,6 +22,8 @@ use burn::tensor::{Slice, Tensor, TensorData, TensorPrimitive};
 use burn_flex::{Flex, FlexDevice};
 use burn_tt::{device_time, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
+use tt_tests::data::small_integers;
 
 /// `n` datums of raw F32 bits: every fifth one a special value.
 fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
@@ -49,17 +51,6 @@ fn raw_bits(seed: u64, n: usize) -> Vec<f32> {
             })
         })
         .collect()
-}
-
-/// Small integers, so sums and products are exact in any order.
-fn ints(seed: u64, n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i as u64 * seed + 3) % 9) as f32 - 4.0)
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn on_card<const D: usize>(x: Tensor<TtBackend, D>) -> Tensor<TtBackend, D> {
@@ -199,7 +190,7 @@ fn heads_along_a_row_are_blocks() {
         settle(&d);
         for (h, dh) in [(9, 64), (4, 128), (3, 32)] {
             let width = 3 * h * dh;
-            let x = ints(7, width);
+            let x = small_integers(7, width);
             let f = Tensor::<Flex, 3>::from_data(
                 TensorData::new(x.clone(), [1, 1, width]),
                 &FlexDevice,
@@ -245,8 +236,8 @@ fn a_ragged_block_feeds_a_reduction_and_a_matmul() {
         settle(&d);
         let ([rows, cols], at) = ([45, 150], 96);
         let w = cols - at;
-        let x = ints(5, rows * cols);
-        let m = ints(11, w * 7);
+        let x = small_integers(5, rows * cols);
+        let m = small_integers(11, w * 7);
         let f =
             Tensor::<Flex, 3>::from_data(TensorData::new(x.clone(), [1, rows, cols]), &FlexDevice);
         let fm = Tensor::<Flex, 2>::from_data(TensorData::new(m.clone(), [w, 7]), &FlexDevice);
@@ -336,9 +327,9 @@ fn rope_on_projection_heads_moves_whole_tiles() {
             (1, 5, 5, 32),
         ] {
             let width = (h + 2 * kv) * dh;
-            let x = ints(13, t * width);
-            let c = ints(17, t * dh);
-            let s = ints(19, t * dh);
+            let x = small_integers(13, t * width);
+            let c = small_integers(17, t * dh);
+            let s = small_integers(19, t * dh);
             let flex = |v: &[f32], shape: Vec<usize>| {
                 Tensor::<Flex, 3>::from_data(TensorData::new(v.to_vec(), shape), &FlexDevice)
             };
@@ -397,7 +388,7 @@ fn the_laid_out_table_is_kept_for_the_next_layer() {
         let width = 3 * h * dh;
         let table = |seed| {
             on_card(Tensor::<TtBackend, 3>::from_data(
-                TensorData::new(ints(seed, dh), [1, 1, dh]),
+                TensorData::new(small_integers(seed, dh), [1, 1, dh]),
                 &d,
             ))
             .reshape([1, 1, 1, dh])
@@ -405,7 +396,7 @@ fn the_laid_out_table_is_kept_for_the_next_layer() {
         let (cos, sin) = (table(3), table(5));
         let layer = |seed| {
             let p = on_card(Tensor::<TtBackend, 3>::from_data(
-                TensorData::new(ints(seed, width), [1, 1, width]),
+                TensorData::new(small_integers(seed, width), [1, 1, width]),
                 &d,
             ));
             let [q, _] = qk(&p, [1, h, h, dh]);
@@ -438,10 +429,10 @@ fn grouped_query_attention_reads_regrouped_heads() {
                 &d,
             ))
         };
-        let x = ints(3, h * dh);
+        let x = small_integers(3, h * dh);
         let (k, v) = (
-            card(ints(5, kv * len * dh), [1, kv, len, dh]),
-            card(ints(7, kv * len * dh), [1, kv, len, dh]),
+            card(small_integers(5, kv * len * dh), [1, kv, len, dh]),
+            card(small_integers(7, kv * len * dh), [1, kv, len, dh]),
         );
         let attend = |q: Tensor<TtBackend, 4>| {
             attention(

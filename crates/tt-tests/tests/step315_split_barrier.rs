@@ -27,19 +27,18 @@ use tt_kernels::session::Session;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::Sess;
+use tt_tests::compare::bits;
+use tt_tests::data::{floats_in, zeros_and_ones};
 use tt_tests::harness::BUDGET;
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -2.0..2.0)
+}
 
 const UNITS: usize = 8;
 
 fn with_tiles(test: impl FnOnce(&mut Sess<'_>)) {
     tt_tests::backend::with_tiles(UNITS, test);
-}
-
-/// 0 or 1 by a hash: every product and sum below is an integer under 2^15, exact.
-fn ones(count: usize, seed: usize) -> Vec<f32> {
-    (0..count)
-        .map(|i| ((i.wrapping_mul(2_654_435_761) ^ seed.wrapping_mul(40_503)) >> 7 & 1) as f32)
-        .collect()
 }
 
 fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -79,9 +78,9 @@ fn same(got: &[f32], want: &[f32]) -> bool {
 fn round<T: tt_device::Transport>(s: &mut Session<T>, seed: usize, k1: usize) -> bool {
     let ((m1, _, n1), (m2, k2)) = (SLOW, READER);
     let (a1, b1, a2) = (
-        ones(m1 * k1, 10 + seed),
-        ones(k1 * n1, 20 + seed),
-        ones(m2 * k2, 30 + seed),
+        zeros_and_ones(m1 * k1, 10 + seed),
+        zeros_and_ones(k1 * n1, 20 + seed),
+        zeros_and_ones(m2 * k2, 30 + seed),
     );
     let x = s.upload(&a1, m1, k1).unwrap();
     let w = s.upload(&b1, k1, n1).unwrap();
@@ -128,9 +127,9 @@ fn split_barriers_order_the_units_eagerly() {
 fn a_replayed_trace_s_split_barriers_order_the_units() {
     with_tiles(|s| {
         let ((m1, k1, n1), (m2, k2)) = (SLOW, READER);
-        let x = s.upload(&ones(m1 * k1, 10), m1, k1).unwrap();
-        let w = s.upload(&ones(k1 * n1, 20), k1, n1).unwrap();
-        let z = s.upload(&ones(m2 * k2, 30), m2, k2).unwrap();
+        let x = s.upload(&zeros_and_ones(m1 * k1, 10), m1, k1).unwrap();
+        let w = s.upload(&zeros_and_ones(k1 * n1, 20), k1, n1).unwrap();
+        let z = s.upload(&zeros_and_ones(m2 * k2, 30), m2, k2).unwrap();
         s.sync().unwrap();
         s.begin_trace().unwrap();
         let slow = mm(s, &x, &w);
@@ -141,9 +140,9 @@ fn a_replayed_trace_s_split_barriers_order_the_units() {
             let before = early(s);
             for seed in 1..4 {
                 let (a1, b1, a2) = (
-                    ones(m1 * k1, 10 + seed),
-                    ones(k1 * n1, 20 + seed),
-                    ones(m2 * k2, 30 + seed),
+                    zeros_and_ones(m1 * k1, 10 + seed),
+                    zeros_and_ones(k1 * n1, 20 + seed),
+                    zeros_and_ones(m2 * k2, 30 + seed),
                 );
                 s.write(&x, &a1).unwrap();
                 s.write(&w, &b1).unwrap();
@@ -172,22 +171,6 @@ fn a_replayed_trace_s_split_barriers_order_the_units() {
 
 const K: usize = 2048;
 const EPS: f32 = 1e-5;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {

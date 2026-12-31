@@ -16,6 +16,7 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::with_tiles;
+use tt_tests::compare::bits;
 use tt_tests::harness::BUDGET;
 
 const UNITS: usize = 4;
@@ -25,10 +26,6 @@ fn ints(count: usize, seed: usize) -> Vec<f32> {
     (0..count)
         .map(|i| ((i * 7 + seed * 13 + i / 3) % 7) as f32 - 3.0)
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn ew<T: tt_device::Transport>(

@@ -56,6 +56,7 @@ use tt_isa::noc::niu::Niu;
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError, L1Writes};
 use tt_tests::backend::GATE_TILE;
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
 
 const POISON: u8 = 0xA5;
@@ -78,18 +79,6 @@ const LINKED: u32 = 2 * 16384 + 1040;
 
 fn window() -> std::ops::Range<u64> {
     tt_isa::l1::DATA.end - WINDOW_LEN..tt_isa::l1::DATA.end
-}
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
 }
 
 fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {

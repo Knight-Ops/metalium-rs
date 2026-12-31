@@ -18,6 +18,7 @@ use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::{exact_matmul, with_matmul_mode, MatmulMode, Tt, TtBackend};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::values_of;
 
 fn exact() -> Config {
     Config {
@@ -106,10 +107,6 @@ fn t2(d: &burn_tt::TtDevice, v: &[f32], r: usize, c: usize) -> Tensor<TtBackend,
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), d)
 }
 
-fn host<const D: usize>(t: Tensor<TtBackend, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 // ---- the gate ----
 
 #[test]
@@ -125,7 +122,7 @@ fn random_operands_equal_the_sequential_sfpu_oracle_and_stay_within_its_bound() 
             (9, 100, 2),
         ] {
             let (a, b) = (rng.vec(m * k), rng.vec(k * n));
-            let got = host(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
+            let got = values_of(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
             let want = matmul(&a, &b, m, k, n);
             same(&got, &want, &format!("[{m},{k}] @ [{k},{n}]"));
             // And against the true value: k products and k adds each round by at most 2^-24.
@@ -179,7 +176,7 @@ fn special_values_follow_the_sfpu_reference() {
                 .collect()
         };
         let (a, b) = (pick(&mut rng, m * k), pick(&mut rng, k * n));
-        let got = host(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
+        let got = values_of(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
         same(&got, &matmul(&a, &b, m, k, n), "specials");
         // The control: the data does exercise the special cases.
         let want = matmul(&a, &b, m, k, n);
@@ -207,7 +204,7 @@ fn every_route_a_matmul_takes_is_exact_and_resident() {
         });
         assert_native_model(&report);
         assert_eq!(y.dims(), [2, 3, m, n]);
-        let got = host(y);
+        let got = values_of(y);
         let mut want = Vec::new();
         for b0 in 0..2 {
             for b1 in 0..3 {
@@ -232,7 +229,7 @@ fn every_route_a_matmul_takes_is_exact_and_resident() {
             .map(|x| big[(x / n + 1) * (n + 3) + x % n + 2])
             .collect();
         same(
-            &host(lhs.matmul(rhs)),
+            &values_of(lhs.matmul(rhs)),
             &matmul(&a, &b, m, k, n),
             "transposed and sliced views",
         );
@@ -256,7 +253,7 @@ fn every_route_a_matmul_takes_is_exact_and_resident() {
             .enumerate()
             .map(|(i, &v)| add(v, bias[i % d_out]))
             .collect();
-        same(&host(y), &want, "linear");
+        same(&values_of(y), &want, "linear");
 
         // `conv2d`: patches @ weights, the patch order (channel, row, column), then the bias.
         let (ci, co, h, wd, kh, kw) = (2usize, 3usize, 5usize, 6usize, 2usize, 3usize);
@@ -291,7 +288,7 @@ fn every_route_a_matmul_takes_is_exact_and_resident() {
                 }
             }
         }
-        same(&host(y), &want, "conv2d");
+        same(&values_of(y), &want, "conv2d");
 
         assert_eq!(
             burn_tt::tensor_traffic().downloads,
@@ -312,7 +309,7 @@ fn a_product_of_several_chunks_is_joined_in_order() {
         // 5 outputs a chunk at k = 64: 12 outputs are three chunks of 5, 5 and 2.
         let (m, k, n) = (3, 64, 4);
         let (a, b) = (rng.vec(m * k), rng.vec(k * n));
-        let got = host(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
+        let got = values_of(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
         same(&got, &matmul(&a, &b, m, k, n), "three chunks");
         // A batch broadcast across chunk boundaries, too.
         let (a4, b4) = (rng.vec(2 * m * k), rng.vec(2 * k * n));
@@ -320,7 +317,7 @@ fn a_product_of_several_chunks_is_joined_in_order() {
         let rhs = Tensor::<TtBackend, 3>::from_data(TensorData::new(b4.clone(), [2, k, n]), &d);
         let mut want = matmul(&a4[..m * k], &b4[..k * n], m, k, n);
         want.extend(matmul(&a4[m * k..], &b4[k * n..], m, k, n));
-        same(&host(lhs.matmul(rhs)), &want, "a batch over chunks");
+        same(&values_of(lhs.matmul(rhs)), &want, "a batch over chunks");
     });
 }
 
@@ -361,7 +358,7 @@ fn what_does_not_fit_is_refused_by_name() {
         );
         // Within both limits it runs.
         burn_tt::set_exact_matmul_chunk_products(1 << 20);
-        assert_eq!(host(ones(2, 3).matmul(ones(3, 2))), vec![3.0; 4]);
+        assert_eq!(values_of(ones(2, 3).matmul(ones(3, 2))), vec![3.0; 4]);
     });
 }
 
@@ -382,7 +379,7 @@ fn the_default_is_fast_and_the_config_and_the_override_choose() {
         })
         .collect();
     assert_eq!(truth, matmul(&a, &b, m, k, 1), "the data is exact in F32");
-    let run = |d: &burn_tt::TtDevice| host(t2(d, &a, m, k).matmul(t2(d, &b, k, 1)));
+    let run = |d: &burn_tt::TtDevice| values_of(t2(d, &a, m, k).matmul(t2(d, &b, k, 1)));
 
     with_device(fast(), |d| {
         assert_ne!(run(&d), truth, "the default is the fast path");
@@ -426,12 +423,11 @@ fn a_scope_holds_for_the_products_queued_on_the_fusion_stream() {
         let (exact, fast_inside) =
             exact_matmul(|| (product(), with_matmul_mode(MatmulMode::Fast, product)));
         let after = product();
-        let host = |t: Tensor<Tt, 2>| t.into_data().to_vec::<f32>().unwrap();
-        let fast = host(before);
+        let fast = values_of(before);
         assert_ne!(fast, truth, "the default is the fast path");
-        assert_eq!(host(exact), truth);
-        assert_eq!(host(fast_inside), fast);
-        assert_eq!(host(after), fast);
+        assert_eq!(values_of(exact), truth);
+        assert_eq!(values_of(fast_inside), fast);
+        assert_eq!(values_of(after), fast);
     });
 }
 
@@ -512,14 +508,14 @@ fn controls_the_order_matters_and_the_default_is_not_the_oracle() {
         "summing in the other order must give other bits, or the gate cannot see an order error"
     );
     with_device(fast(), |d| {
-        let got = host(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
+        let got = values_of(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n)));
         assert!(
             got.iter()
                 .zip(&want)
                 .any(|(g, w)| g.to_bits() != w.to_bits()),
             "the default (fast) mode must differ from the oracle on this data"
         );
-        let exact = exact_matmul(|| host(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n))));
+        let exact = exact_matmul(|| values_of(t2(&d, &a, m, k).matmul(t2(&d, &b, k, n))));
         same(&exact, &want, "the same data, scoped exact");
     });
 }
@@ -536,9 +532,9 @@ fn bf16_operands_widen_compute_exactly_and_round_once() {
         let (a, b) = (rng.vec(m * k), rng.vec(k * n));
         let bf = |t: Tensor<TtBackend, 2>| t.cast(FloatDType::BF16);
         let (lhs, rhs) = (bf(t2(&d, &a, m, k)), bf(t2(&d, &b, k, n)));
-        let widen = |t: &Tensor<TtBackend, 2>| host(t.clone().cast(FloatDType::F32));
+        let widen = |t: &Tensor<TtBackend, 2>| values_of(t.clone().cast(FloatDType::F32));
         let (aw, bw) = (widen(&lhs), widen(&rhs));
-        let got = host(lhs.matmul(rhs).cast(FloatDType::F32));
+        let got = values_of(lhs.matmul(rhs).cast(FloatDType::F32));
         // Round to nearest even to BF16, from the oracle's F32 result.
         let narrow = |x: f32| {
             let bits = x.to_bits();
@@ -586,7 +582,7 @@ fn benchmark_exact_against_fast_matmul() {
                 let mut micros = Vec::new();
                 for i in 0..REPS + 2 {
                     let t = Instant::now();
-                    let got = with_matmul_mode(mode, || host(lhs.clone().matmul(rhs.clone())));
+                    let got = with_matmul_mode(mode, || values_of(lhs.clone().matmul(rhs.clone())));
                     let elapsed = t.elapsed();
                     if mode == MatmulMode::Exact {
                         same(&got, &want, "benchmark output");

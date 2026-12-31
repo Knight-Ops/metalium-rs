@@ -16,6 +16,7 @@ use tt_kernels::sfpu::ops::{kind_sfpu::*, reference_op, Broadcast};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::bits_of;
 
 /// Every special of either sign often, so each pair of them meets in some
 /// lane: both zeros, infinities, NaNs with payloads, denormals, extremes, and
@@ -63,15 +64,6 @@ fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
 fn flex_mask(v: &[u32], r: usize, c: usize) -> Tensor<Flex, 2, Bool> {
     let b: Vec<bool> = v.iter().map(|&x| x != 0).collect();
     Tensor::from_data(TensorData::new(b, [r, c]), &FlexDevice)
-}
-
-fn bits(t: Tensor<Flex, 2>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|x| x.to_bits())
-        .collect()
 }
 
 fn bool_bits(t: Tensor<Flex, 2, Bool>) -> Vec<u32> {
@@ -215,27 +207,27 @@ fn the_unary_ops_are_flex_s() {
                 };
             case(
                 op(NEG, 0.0, 0.0),
-                bits(fa.clone().neg()),
+                bits_of(fa.clone().neg()),
                 vec![],
                 false,
                 "neg",
             );
             case(
                 op(ABS, 0.0, 0.0),
-                bits(fa.clone().abs()),
+                bits_of(fa.clone().abs()),
                 vec![],
                 false,
                 "abs",
             );
             case(
                 op(SIGN, 0.0, 0.0),
-                bits(fa.clone().sign()),
+                bits_of(fa.clone().sign()),
                 vec![],
                 false,
                 "sign",
             );
             for (lo, hi) in [(-1.0f32, 1.0f32), (-0.0, 0.0), (0.5, 2.0)] {
-                let w = bits(fa.clone().clamp(lo, hi));
+                let w = bits_of(fa.clone().clamp(lo, hi));
                 case(
                     op(CLAMP, lo, hi),
                     w,
@@ -245,7 +237,7 @@ fn the_unary_ops_are_flex_s() {
                 );
             }
             for v in [0.0f32, -0.0, -0.5, f32::NAN, 1.0] {
-                let w = bits(fa.clone().clamp_min(v));
+                let w = bits_of(fa.clone().clamp_min(v));
                 case(
                     op(CLAMP_MIN, v, 0.0),
                     w,
@@ -253,7 +245,7 @@ fn the_unary_ops_are_flex_s() {
                     false,
                     &format!("clamp_min({v})"),
                 );
-                let w = bits(fa.clone().clamp_max(v));
+                let w = bits_of(fa.clone().clamp_max(v));
                 case(
                     op(CLAMP_MAX, v, 0.0),
                     w,
@@ -263,8 +255,8 @@ fn the_unary_ops_are_flex_s() {
                 );
             }
             for ns in [0.01f32, -2.0] {
-                let w = bits(activation::leaky_relu(fa.clone(), f64::from(ns)));
-                let z = bits(activation::leaky_relu(fz.clone(), f64::from(ns)));
+                let w = bits_of(activation::leaky_relu(fa.clone(), f64::from(ns)));
+                let z = bits_of(activation::leaky_relu(fz.clone(), f64::from(ns)));
                 case(
                     op(LEAKY_RELU, ns, 0.0),
                     w,
@@ -273,8 +265,8 @@ fn the_unary_ops_are_flex_s() {
                     &format!("leaky_relu({ns})"),
                 );
             }
-            let w = bits(activation::hard_sigmoid(fa.clone(), 0.2, 0.5));
-            let z = bits(activation::hard_sigmoid(fz, 0.2, 0.5));
+            let w = bits_of(activation::hard_sigmoid(fa.clone(), 0.2, 0.5));
+            let z = bits_of(activation::hard_sigmoid(fz, 0.2, 0.5));
             case(
                 op(HARD_SIGMOID, 0.2, 0.5),
                 w,
@@ -400,7 +392,7 @@ fn comparisons_and_masks_are_flex_s_with_broadcasts() {
                 );
                 assert_flex(
                     &got,
-                    &bits(fa.clone().mask_fill(flex_mask(&mv, r, c), value)),
+                    &bits_of(fa.clone().mask_fill(flex_mask(&mv, r, c), value)),
                     false,
                     &what,
                 );
@@ -417,7 +409,7 @@ fn comparisons_and_masks_are_flex_s_with_broadcasts() {
                 );
                 assert_flex(
                     &got,
-                    &bits(fa.clone().mask_fill(flex_mask(&mrow, 1, c), value)),
+                    &bits_of(fa.clone().mask_fill(flex_mask(&mrow, 1, c), value)),
                     false,
                     &what,
                 );
@@ -433,7 +425,7 @@ fn comparisons_and_masks_are_flex_s_with_broadcasts() {
                 c,
                 &what,
             );
-            let want = bits(fa.mask_where(flex_mask(&mv, r, c), flex(&vv, r, c)));
+            let want = bits_of(fa.mask_where(flex_mask(&mv, r, c), flex(&vv, r, c)));
             assert_flex(&got, &want, false, &what);
         }
     });

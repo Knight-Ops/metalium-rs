@@ -26,20 +26,6 @@ pub fn median(mut v: Vec<Duration>) -> Duration {
     v[v.len() / 2]
 }
 
-/// Xorshift bytes: no two 4-byte words of a buffer alike in practice, so a move
-/// that lands at the wrong offset does not compare equal.
-pub fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
-
 /// The median and spread of a set of samples.
 #[derive(Copy, Clone, Debug)]
 pub struct Stats {

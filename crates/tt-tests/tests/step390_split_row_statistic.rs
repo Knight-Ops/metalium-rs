@@ -13,6 +13,7 @@
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::norm::{reference, reference_split, Statistic};
 use tt_tests::backend::{with_session, ON_SILICON};
+use tt_tests::compare::bits;
 
 const COLS: usize = 6656;
 const EPS: f32 = 1e-5;
@@ -32,10 +33,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn check<T: tt_device::Transport>(s: &mut Session<T>) {

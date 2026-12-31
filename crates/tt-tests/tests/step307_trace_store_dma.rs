@@ -21,19 +21,9 @@ use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_kernels::trace::TraceId;
 use tt_tests::backend::with_tiles;
+use tt_tests::compare::bits;
+use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
-}
 
 /// A layer's forward pass: matmul, add a row, relu, matmul.
 fn forward<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> DramTensor {
@@ -90,19 +80,19 @@ fn stored<T: tt_device::Transport>(
     (id, y, out, regions)
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 #[test]
 fn a_trace_stored_by_the_dma_is_the_bar_stored_trace_byte_for_byte() {
     with_tiles(4, |s| {
         let (batch, input, hidden, out) = (64, 256, 128, 64);
         let w = [
-            s.upload(&values(1, batch * input), batch, input).unwrap(),
-            s.upload(&values(2, input * hidden), input, hidden).unwrap(),
-            s.upload(&values(3, hidden), 1, hidden).unwrap(),
-            s.upload(&values(4, hidden * out), hidden, out).unwrap(),
+            s.upload(&floats_in(1, batch * input, -0.5..0.5), batch, input)
+                .unwrap(),
+            s.upload(&floats_in(2, input * hidden, -0.5..0.5), input, hidden)
+                .unwrap(),
+            s.upload(&floats_in(3, hidden, -0.5..0.5), 1, hidden)
+                .unwrap(),
+            s.upload(&floats_in(4, hidden * out, -0.5..0.5), hidden, out)
+                .unwrap(),
         ];
         let eager = {
             let y = forward(s, &w);

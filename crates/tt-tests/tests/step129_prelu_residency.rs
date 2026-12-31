@@ -17,6 +17,7 @@ use burn_flex::{Flex, FlexDevice};
 use burn_tt::{tensor_traffic, TtBackend};
 use tt_isa::numerics;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits_of;
 use tt_tests::data::{float_data, lcg};
 
 const SPECIALS: [u32; 12] = [
@@ -46,15 +47,6 @@ fn words(n: usize, seed: u64, specials: bool) -> Vec<u32> {
                 (((w >> 9) as u32 & 1) << 31) | (exponent << 23) | (w as u32 & 0x7f_ffff)
             }
         })
-        .collect()
-}
-
-fn read_bits<B: burn::tensor::backend::Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
         .collect()
 }
 
@@ -105,7 +97,7 @@ fn case<const D: usize>(shape: [usize; D], alpha: f32, seed: u64, specials: bool
         };
         assert!(p.computed_on_device(), "{shape:?}");
         assert_eq!(y.dims(), shape);
-        let got = read_bits(y);
+        let got = bits_of(y);
         let mismatches: Vec<_> = (0..n).filter(|&i| got[i] != want[i]).collect();
         assert!(
             mismatches.is_empty(),
@@ -119,7 +111,7 @@ fn case<const D: usize>(shape: [usize; D], alpha: f32, seed: u64, specials: bool
         let fx =
             Tensor::<Flex, D>::from_data(TensorData::new(float_data(&bits), shape), &FlexDevice);
         let fa = Tensor::<Flex, 1>::from_data([alpha], &FlexDevice);
-        let flex = read_bits(activation::prelu(fx, fa));
+        let flex = bits_of(activation::prelu(fx, fa));
         let mut compared = 0;
         for i in 0..n {
             let ieee = (alpha * f32::from_bits(bits[i])).to_bits();
@@ -171,7 +163,7 @@ fn prelu_module_default_slope_is_resident() {
         assert_eq!(during.downloads, 0, "{during:?}");
         assert_native_model(&report);
         assert!(y.clone().into_primitive().tensor().computed_on_device());
-        assert_eq!(read_bits(y), model(&bits, 0.25f32.to_bits(), false));
+        assert_eq!(bits_of(y), model(&bits, 0.25f32.to_bits(), false));
     });
 }
 

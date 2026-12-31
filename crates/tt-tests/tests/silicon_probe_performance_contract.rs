@@ -59,6 +59,7 @@ use tt_kernels::tensor::Product;
 use tt_kernels::tensor::{DramTensor, Pad};
 use tt_tests::backend::device_index;
 use tt_tests::bench::trace_slope_us;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 
@@ -172,19 +173,6 @@ fn contract_fidelity(a: TileFormat, b: TileFormat) -> Fidelity {
 /// Integers in [-2, 2]: every product and sum exact in FP32 at any fidelity, in any format here.
 fn integers(n: usize, seed: usize) -> Vec<f32> {
     (0..n).map(|i| ((i * 7 + seed) % 5) as f32 - 2.0).collect()
-}
-
-/// Values in about [-1, 1] with every FP32 mantissa bit live.
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
 }
 
 /// `v` rounded to BF16 (ties to even), held in F32.
@@ -403,7 +391,7 @@ fn read_accuracy(
     (fa, fb, fidelity): (TileFormat, TileFormat, Fidelity),
     [m, k, n]: [usize; 3],
 ) -> (f64, f64) {
-    let (av, bv) = (floats(11, m * k), floats(13, k * n));
+    let (av, bv) = (unit_floats(11, m * k), unit_floats(13, k * n));
     let (a, a_dec) = operand(s, fa, false, &av, m, k);
     let (b, b_dec) = operand(s, fb, true, &bv, k, n);
     let c = product(s, &a, &b, fidelity);

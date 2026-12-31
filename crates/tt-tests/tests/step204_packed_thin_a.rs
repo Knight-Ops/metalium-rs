@@ -34,27 +34,17 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{self, Pad};
 use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// `floats`, with special values at a few places along `K`: finite ones, none so large that it
 /// swamps the rest, so every output keeps each chunk's contribution in its bits (an infinity or
 /// NaN in `A` would reach every output column whichever chunks were summed).
 fn with_specials(seed: u64, n: usize) -> Vec<f32> {
-    let mut v = floats(seed, n);
+    let mut v = unit_floats(seed, n);
     let specials = [
         -0.0,
         0.0,
@@ -68,13 +58,6 @@ fn with_specials(seed: u64, n: usize) -> Vec<f32> {
         v[(i * 997 + 13) % n] = x;
     }
     v
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
 }
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -99,7 +82,7 @@ fn a_packed_row_is_the_rows_reshape() {
             if (k / 32) % 32 != 0 {
                 assert_eq!(packed.pad(), Pad::Undefined, "K {k}: the claim");
             }
-            assert_bits(&s.download(&packed).unwrap(), &x, &format!("K {k}"));
+            assert_same_bits(&s.download(&packed).unwrap(), &x, &format!("K {k}"));
             for t in [t, packed] {
                 s.free(t).unwrap();
             }
@@ -165,9 +148,9 @@ fn a_packed_a_gives_the_unpacked_products_bits() {
             let label = format!("[1, {k}] @ [{k}, {n}] b_t {b_t} k_block {k_block:?}");
             let (rows, cols) = if b_t { (n, k) } else { (k, n) };
             let a = s.upload(&with_specials(10 + i as u64, k), 1, k).unwrap();
-            let other = s.upload(&floats(20 + i as u64, k), 1, k).unwrap();
+            let other = s.upload(&unit_floats(20 + i as u64, k), 1, k).unwrap();
             let b = s
-                .upload(&floats(30 + i as u64, rows * cols), rows, cols)
+                .upload(&unit_floats(30 + i as u64, rows * cols), rows, cols)
                 .unwrap();
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, x: &tensor::DramTensor, packed, streamed| {
@@ -185,7 +168,7 @@ fn a_packed_a_gives_the_unpacked_products_bits() {
                 let primed = product(s, &other, true, streamed);
                 let got = product(s, &a, true, streamed);
                 let label = format!("{label} streamed {streamed}");
-                assert_bits(&s.download(&got).unwrap(), &want, &label);
+                assert_same_bits(&s.download(&got).unwrap(), &want, &label);
                 assert_eq!(got.pad(), Pad::Undefined, "{label}: the claim");
                 for t in [primed, got] {
                     s.free(t).unwrap();
@@ -253,11 +236,11 @@ fn a_packed_bf16_a_gives_the_unpacked_products_bits() {
             let (rows, cols) = if b_t { (n, k) } else { (k, n) };
             let (bits, vals) = bf16_of(&with_specials(10 + i as u64, k));
             let a = bf16_row(s, &bits);
-            let (other_bits, _) = bf16_of(&floats(20 + i as u64, k));
+            let (other_bits, _) = bf16_of(&unit_floats(20 + i as u64, k));
             let other = bf16_row(s, &other_bits);
             let a32 = s.upload(&vals, 1, k).unwrap();
             let b = s
-                .upload(&floats(30 + i as u64, rows * cols), rows, cols)
+                .upload(&unit_floats(30 + i as u64, rows * cols), rows, cols)
                 .unwrap();
             s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
             let product = |s: &mut Session<_>, x: &tensor::DramTensor, packed, streamed| {
@@ -271,7 +254,7 @@ fn a_packed_bf16_a_gives_the_unpacked_products_bits() {
             let whole = product(s, &a, false, false);
             let want = s.download(&whole).unwrap();
             let fp32 = product(s, &a32, false, false);
-            assert_bits(
+            assert_same_bits(
                 &s.download(&fp32).unwrap(),
                 &want,
                 &format!("{label}: FP32 A"),
@@ -280,7 +263,7 @@ fn a_packed_bf16_a_gives_the_unpacked_products_bits() {
                 let primed = product(s, &other, true, streamed);
                 let got = product(s, &a, true, streamed);
                 let label = format!("{label} streamed {streamed}");
-                assert_bits(&s.download(&got).unwrap(), &want, &label);
+                assert_same_bits(&s.download(&got).unwrap(), &want, &label);
                 assert_eq!(got.pad(), Pad::Undefined, "{label}: the claim");
                 for t in [primed, got] {
                     s.free(t).unwrap();
@@ -302,9 +285,9 @@ fn a_packed_bf16_a_gives_the_unpacked_products_bits() {
 fn a_bf16_row_relayed_at_fp32_strides_is_another_product() {
     with_session(|s| {
         let (k, n) = (2048, 96);
-        let (bits, _) = bf16_of(&floats(41, k));
+        let (bits, _) = bf16_of(&unit_floats(41, k));
         let a = bf16_row(s, &bits);
-        let b = s.upload(&floats(42, k * n), k, n).unwrap();
+        let b = s.upload(&unit_floats(42, k * n), k, n).unwrap();
         s.set_packed_thin_a(false);
         let whole = s
             .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)

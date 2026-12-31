@@ -25,6 +25,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Tensor, TensorData};
 use burn_tt::{Tt, TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::{assert_same_words, bits_of};
 
 fn values(n: usize, seed: u32, specials: bool) -> Vec<f32> {
     const SPECIAL: [u32; 6] = [
@@ -54,15 +55,6 @@ fn tensor<B: Backend<Device = TtDevice>>(
     d: &TtDevice,
 ) -> Tensor<B, 4> {
     Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
-}
-
-fn bits<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
 }
 
 /// The factor up to its clamp, as Inkling writes it.
@@ -95,19 +87,6 @@ fn reported<R>(f: impl FnOnce() -> R) -> (R, HashMap<&'static str, (u64, u64)>) 
     (r, ops)
 }
 
-fn assert_bits(what: &str, got: &[u32], want: &[u32]) {
-    assert_eq!(got.len(), want.len(), "{what}: lengths");
-    let differ = got.iter().zip(want).filter(|(a, b)| a != b).count();
-    if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
-        panic!(
-            "{what}: {differ} of {} differ; first at {i}: {:#010x} for {:#010x}",
-            got.len(),
-            got[i],
-            want[i]
-        );
-    }
-}
-
 const SHAPES: [([usize; 4], bool); 6] = [
     ([1, 1, 16, 64], false),
     ([1, 1, 16, 64], true),
@@ -125,10 +104,10 @@ fn an_l2_clip_is_tt_backends_ops_bit_for_bit() {
             let v = values(n, n as u32 + u32::from(specials), specials);
             for t in [22.627416997969522, 8.0, 4.0, 2.0, 0.03, 150.0] {
                 let what = format!("{shape:?}, t {t}, specials {specials}");
-                let want = bits(lowered(tensor::<TtBackend>(&v, shape, &d), t));
+                let want = bits_of(lowered(tensor::<TtBackend>(&v, shape, &d), t));
                 burn_tt::reset_fusion_counters();
-                let (got, ops) = reported(|| bits(l2_clip(tensor::<Tt>(&v, shape, &d), t)));
-                assert_bits(&what, &got, &want);
+                let (got, ops) = reported(|| bits_of(l2_clip(tensor::<Tt>(&v, shape, &d), t)));
+                assert_same_words(&got, &want, &what);
                 assert_eq!(burn_tt::fused_count("tt_l2_clip"), 1, "{what}: fused");
                 let calls = |op: &str| ops.get(op).map_or(0, |s| s.0);
                 assert_eq!(calls("tt_l2_clip"), 1, "{what}: one op");
@@ -175,10 +154,14 @@ fn near_misses_run_as_their_ops_and_the_clamps_differ() {
                 .recip()
                 .mul_scalar(t);
             let over = factor.clone().greater_elem(1.0);
-            bits(x * factor.mask_fill(over, 1.0))
+            bits_of(x * factor.mask_fill(over, 1.0))
         };
         burn_tt::reset_fusion_counters();
-        assert_bits("across", &bits(across(tensor::<Tt>(&v, shape, &d))), &want);
+        assert_same_words(
+            &bits_of(across(tensor::<Tt>(&v, shape, &d))),
+            &want,
+            "across",
+        );
         assert_eq!(
             burn_tt::fused_count("tt_l2_clip"),
             0,
@@ -189,14 +172,14 @@ fn near_misses_run_as_their_ops_and_the_clamps_differ() {
         let x = tensor::<Tt>(&v, shape, &d);
         let factor = unclamped(x.clone(), t).clamp_max(1.0);
         let clipped = x * factor.clone();
-        let (got, kept) = (bits(clipped), bits(factor));
+        let (got, kept) = (bits_of(clipped), bits_of(factor));
         assert_eq!(burn_tt::fused_count("tt_l2_clip"), 0, "a kept factor fused");
-        let want = bits(lowered(tensor::<TtBackend>(&v, shape, &d), t));
-        assert_bits("kept factor", &got, &want);
+        let want = bits_of(lowered(tensor::<TtBackend>(&v, shape, &d), t));
+        assert_same_words(&got, &want, "kept factor");
         assert_eq!(kept.len(), shape[..3].iter().product::<usize>());
 
-        let fused = bits(l2_clip(tensor::<Tt>(&v, shape, &d), t));
-        let clamped = bits(l2_clip(tensor::<TtBackend>(&v, shape, &d), t));
+        let fused = bits_of(l2_clip(tensor::<Tt>(&v, shape, &d), t));
+        let clamped = bits_of(l2_clip(tensor::<TtBackend>(&v, shape, &d), t));
         let differ = fused.iter().zip(&clamped).filter(|(a, b)| a != b).count();
         assert!(
             differ > 0,

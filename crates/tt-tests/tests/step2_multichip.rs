@@ -17,6 +17,7 @@
 
 use tt_device::{tlb::WindowKind, Bar, Device, Transport, Window};
 use tt_isa::noc::{grid, ChipId, Noc0, NocCoord};
+use tt_tests::data::pattern;
 use tt_ttsim::{chip_bar_base, chip_bdf, fork_scope, Simulator};
 
 type Dev<'a> = Device<tt_ttsim::LibTtsim<'a>>;
@@ -64,20 +65,6 @@ fn tensix(x: u8, y: u8) -> NocCoord<Noc0> {
         "({x},{y}) is not a Tensix tile"
     );
     NocCoord::new(x, y).unwrap()
-}
-
-/// Deterministic but not self-similar, so a misaddressed read is unlikely to
-/// coincidentally match.
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
 }
 
 #[test]

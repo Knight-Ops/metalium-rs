@@ -33,11 +33,12 @@ mod ladder_support;
 
 use burn::tensor::DType;
 use burn_tt::{TtBackend, TtDevice};
-use ladder_support::{assert_same, bits};
+use ladder_support::assert_same;
 use tt_models::batched::TracedBatch;
 use tt_models::generate::{FixedShapeDecoder, Shapes};
 use tt_models::llama::{Llama, LlamaConfig};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
 
 const MAX_LEN: usize = 16;
 const BUCKETS: [usize; 2] = [4, 8];

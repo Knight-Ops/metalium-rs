@@ -27,8 +27,9 @@ use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::dm::{DataMover, WriteNoc};
 use tt_tests::backend::{device_index, tensix_grid};
 use tt_tests::bench::{
-    on_card, pattern, report, report_rate, Conditions, Peak, Stats, StreamRegion, UnitStream, REPS,
+    on_card, report, report_rate, Conditions, Peak, Stats, StreamRegion, UnitStream, REPS,
 };
+use tt_tests::data::pattern;
 use tt_tests::harness::{tensix_tile, tile, Dev};
 
 /// L1 the moves land in (or leave from): 256 KiB, clear of the mover's list,

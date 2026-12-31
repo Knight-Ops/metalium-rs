@@ -27,27 +27,11 @@ use burn::tensor::{Bool, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
 use tt_kernels::sfpu::ops::EXP_BOUND;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::attention_floats;
 
 const U: f64 = 1.0 / 16_777_216.0;
 /// A rounding's loss where its result flushes to zero (a subnormal), absolute.
 const FLUSH: f64 = 1.1754943508222875e-38;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match i % 97 {
-                5 => -0.0,
-                11 => 0.0,
-                23 => f32::from_bits(0x0000_1234),
-                _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
-            }
-        })
-        .collect()
-}
 
 fn host(t: Tensor<TtBackend, 4>) -> Vec<f32> {
     t.into_data().to_vec::<f32>().unwrap()
@@ -147,9 +131,9 @@ fn case_dim(
         dim,
         lb,
         len,
-        q: f(values(seed, kv * m * dim), [1, kv, m, dim]),
-        k: f(values(seed + 1, kv * len * dim), [1, kv, len, dim]),
-        v: f(values(seed + 2, kv * len * dim), [1, kv, len, dim]),
+        q: f(attention_floats(seed, kv * m * dim, false), [1, kv, m, dim]),
+        k: f(attention_floats(seed + 1, kv * len * dim, false), [1, kv, len, dim]),
+        v: f(attention_floats(seed + 2, kv * len * dim, false), [1, kv, len, dim]),
         mask: mask_of(0),
         shifted: mask_of(1),
     }

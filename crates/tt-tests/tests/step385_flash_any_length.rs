@@ -16,6 +16,7 @@ use burn::tensor::{Bool, Tensor, TensorData};
 use burn_tt::{TileChoice, Tt, TtBackend};
 use tt_models::attention_sinks::{attention_sinks_flash, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits_of;
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -31,15 +32,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
                 _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
             }
         })
-        .collect()
-}
-
-fn bits<B: burn::tensor::backend::Backend>(y: Tensor<B, 4>) -> Vec<u32> {
-    y.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
         .collect()
 }
 
@@ -96,7 +88,7 @@ fn the_blocks_op_takes_any_number_of_blocks() {
             let op: Vec<Vec<u32>> = burn_tt::attention_partials(&asked)
                 .expect("on Tt one custom op")
                 .into_iter()
-                .map(bits)
+                .map(bits_of)
                 .collect();
             let report = burn_tt::report();
             let jobs = |name| report.op(name).map_or(0, |s| s.jobs);
@@ -122,7 +114,7 @@ fn the_blocks_op_takes_any_number_of_blocks() {
             let folded = |k: Tensor<Tt, 4>| -> Vec<Vec<u32>> {
                 burn_tt::attention_partials_folded(burn_tt::PartialAttention { k, ..asked.clone() })
                     .into_iter()
-                    .map(bits)
+                    .map(bits_of)
                     .collect()
             };
             let k = &asked.k;
@@ -173,13 +165,13 @@ fn the_model_path_over_33_blocks_is_the_composed_one() {
             scale,
         };
         let call = || attention_sinks_flash(reads.clone());
-        let (on, report) = burn_tt::with_report(|| bits(call()));
+        let (on, report) = burn_tt::with_report(|| bits_of(call()));
         assert_native_model(&report);
         let jobs = report.op("attention/partials").map_or(0, |s| s.jobs);
         println!("MEASURE model path, 33 blocks of 256: one-op jobs {jobs}");
         assert!(jobs > 0, "the model path took the one op");
         burn_tt::set_attention_rows(false);
-        let off = bits(call());
+        let off = bits_of(call());
         burn_tt::set_attention_rows(true);
         assert_eq!(on, off, "the one op and the composed path, bit for bit");
     });

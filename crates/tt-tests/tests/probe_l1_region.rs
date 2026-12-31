@@ -42,7 +42,8 @@ use tt_kernels::sfpu::interp::Vector;
 use tt_kernels::sfpu::kernel::{A_ROW, OUT_ROW};
 use tt_kernels::sfpu::reduce::{accumulate_squares, finish_rows, Axis, ReduceOp};
 use tt_kernels::sfpu::{norm, Format, LReg, Program};
-use tt_tests::bench::{pattern, report, Stats, REPS};
+use tt_tests::bench::{report, Stats, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tensix_grid, tile, Dev, ON_SILICON};
 
 // ---------------------------------------------------------------------------------------------

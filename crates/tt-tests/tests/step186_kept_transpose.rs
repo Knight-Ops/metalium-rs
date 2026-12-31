@@ -22,6 +22,7 @@
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, TracedInference, TtBackend};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 /// `n` finite values from `seed`, varied in sign and magnitude.
 fn values(seed: u64, n: usize) -> Vec<f32> {
@@ -35,10 +36,6 @@ fn values(seed: u64, n: usize) -> Vec<f32> {
             ((s >> 40) as i32 - (1 << 23)) as f32 / (1 << 20) as f32
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn on_card(x: &Tensor<TtBackend, 2>) -> burn_tt::TtTensor {

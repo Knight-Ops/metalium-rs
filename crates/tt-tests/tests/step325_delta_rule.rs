@@ -34,6 +34,7 @@ use tt_kernels::trace::OpRecord;
 use tt_models::generate::TracedBackend;
 use tt_models::qwen35::delta_rule_composed;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::{bits, values_of};
 use tt_tests::matrix_unit::{dot, MEASURED};
 
 fn config() -> Config {
@@ -145,16 +146,8 @@ fn state(case: Case, seed: u64, specials: bool) -> Vec<f32> {
     s
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|f| f.to_bits()).collect()
-}
-
 fn upload<B: Backend, const D: usize>(v: &[f32], shape: [usize; D], d: &B::Device) -> Tensor<B, D> {
     Tensor::<B, D>::from_data(TensorData::new(v.to_vec(), shape), (d, DType::F32))
-}
-
-fn host<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
 }
 
 /// The token's operands as the model's tensors.
@@ -203,8 +196,8 @@ fn eager<B: Backend>(
         } else {
             delta_rule_composed(&mut s, q, k, v, decay, beta)
         };
-        run.outs.push(bits(&host(out)));
-        run.states.push(bits(&host(s.clone())));
+        run.outs.push(bits(&values_of(out)));
+        run.states.push(bits(&values_of(s.clone())));
     }
     run
 }
@@ -407,8 +400,8 @@ fn chunks<B: Backend>(
         } else {
             delta_rule_composed(&mut s, q, k, v, decay, beta)
         };
-        run.outs.push(bits(&host(out)));
-        run.states.push(bits(&host(s.clone())));
+        run.outs.push(bits(&values_of(out)));
+        run.states.push(bits(&values_of(s.clone())));
     }
     run
 }
@@ -437,7 +430,7 @@ fn a_chunk_s_tokens_are_the_composition_and_the_exact_model() {
                 let product = |k: &[f32], s1: &[f32]| -> Vec<f32> {
                     let a = upload::<TtBackend, 2>(k, [1, case.kd], &d);
                     let b = upload::<TtBackend, 2>(s1, [case.kd, case.vd], &d);
-                    host(a.matmul(b))
+                    values_of(a.matmul(b))
                 };
                 let mut s = init;
                 let (mut t, row) = (0, case.vh * case.vd);

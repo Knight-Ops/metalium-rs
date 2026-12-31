@@ -18,7 +18,8 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{DramTensor, Elem, Grouped, Layout, Routed};
 use tt_tests::backend::{with_session, Sess};
-use tt_tests::grouped::{bytes, poison, product, values, Shape};
+use tt_tests::data::unit_floats;
+use tt_tests::grouped::{bytes, poison, product, Shape};
 
 const EXPERTS: usize = 3;
 const ZERO: u32 = EXPERTS as u32;
@@ -71,7 +72,7 @@ fn check(mode: Routed, block: usize, other: usize) {
         let columns = laid(s, &bv, shape.b_dims(), Layout::ByColumn);
         let tiles = laid(s, &bv, shape.b_dims(), Layout::Interleaved);
         let at = s
-            .upload(&values(31, pages * 32 * ac), pages * 32, ac)
+            .upload(&unit_floats(31, pages * 32 * ac), pages * 32, ac)
             .unwrap();
         let want = product(s, shape, &at, &tiles, &pid, None).unwrap();
         for skip in [None, Some(EXPERTS)] {
@@ -136,7 +137,7 @@ fn check(mode: Routed, block: usize, other: usize) {
         // Small integers: exact in BFP8, at every fidelity and in every partial sum.
         let whole = |v: Vec<f32>| -> Vec<f32> { v.iter().map(|x| (2.0 * x).round()).collect() };
         let (av, bv) = (
-            whole(values(51, pages * 32 * ac)),
+            whole(unit_floats(51, pages * 32 * ac)),
             whole(shape.b_values(53)),
         );
         let columns = laid(s, &bv, shape.b_dims(), Layout::ByColumn);

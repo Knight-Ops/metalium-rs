@@ -23,19 +23,9 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::with_tiles;
+use tt_tests::compare::bits;
+use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
-}
 
 /// A layer's forward pass: matmul, add a row, relu, matmul.
 fn forward<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> DramTensor {
@@ -80,19 +70,15 @@ fn passes<T: tt_device::Transport>(s: &mut Session<T>, w: &[DramTensor; 4]) -> D
     y
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 #[test]
 fn a_stream_in_pieces_replays_as_one_region() {
     with_tiles(4, |s| {
         let (m, k, n) = (64, 256, 128);
         let w = [
-            s.upload(&values(1, m * k), m, k).unwrap(),
-            s.upload(&values(2, k * n), k, n).unwrap(),
-            s.upload(&values(3, n), 1, n).unwrap(),
-            s.upload(&values(4, n * n), n, n).unwrap(),
+            s.upload(&floats_in(1, m * k, -0.5..0.5), m, k).unwrap(),
+            s.upload(&floats_in(2, k * n, -0.5..0.5), k, n).unwrap(),
+            s.upload(&floats_in(3, n, -0.5..0.5), 1, n).unwrap(),
+            s.upload(&floats_in(4, n * n, -0.5..0.5), n, n).unwrap(),
         ];
         let y = passes(s, &w);
         let want = bits(&s.download(&y).unwrap());

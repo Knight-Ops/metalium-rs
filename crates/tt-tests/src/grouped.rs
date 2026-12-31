@@ -2,6 +2,7 @@
 //! `step381`, `step384`): its operands, its runs, and the poison that shows a skipped
 //! page's undefined rows where something reads them.
 
+use crate::data::unit_floats;
 use tt_device::Transport;
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
@@ -9,19 +10,6 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::{DramTensor, Elem, Grouped, Routed};
-
-/// `n` reproducible values in `[-1, 1)`.
-pub fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// A grouped product's shape: blocks of `block` tiles, `experts` of them and a zero block past
 /// them; `Columns` is `[_, k] @ [k, block 32]` a page, `Rows` `[_, block 32] @ [block 32, n]`.
@@ -69,7 +57,7 @@ impl Shape {
     pub fn b_values(&self, seed: u64) -> Vec<f32> {
         let [rows, cols] = self.b_dims();
         let held = self.experts * self.block * 32;
-        let mut v = values(seed, rows * cols);
+        let mut v = unit_floats(seed, rows * cols);
         for (i, x) in v.iter_mut().enumerate() {
             let at = match self.mode {
                 Routed::Columns => i % cols,

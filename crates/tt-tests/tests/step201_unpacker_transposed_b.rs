@@ -21,6 +21,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{Block, DramTensor};
 use tt_tests::backend::{Sess, GATE_TILE, ON_SILICON};
+use tt_tests::compare::bits;
 use tt_tests::harness::BUDGET;
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
@@ -70,10 +71,6 @@ fn transpose(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     (0..rows * cols)
         .map(|i| v[(i % rows) * cols + i / rows])
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn mm<T: tt_device::Transport>(

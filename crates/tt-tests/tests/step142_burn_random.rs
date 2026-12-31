@@ -21,9 +21,10 @@ mod prng_support;
 use burn::backend::Autodiff;
 use burn::tensor::{backend::Backend, Distribution, Int, Tensor, TensorPrimitive};
 use burn_tt::{tensor_traffic, with_report, TtBackend};
-use prng_support::{expected, normal_bound, units_of};
+use prng_support::{expected, normal_bound};
 use tt_kernels::prng::{next_down, splitmix64, uniform_bound, Stream, Target, TWO_PI};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::float_data;
 
 const SEED: u64 = 5;
 
@@ -79,7 +80,7 @@ fn draws_are_resident_seeded_and_equal_the_model() {
         let p = float_primitive(t.clone());
         assert!(p.computed_on_device(), "a device draw is not host data");
         let first = t.into_data().to_vec::<f32>().unwrap();
-        let want = units_of(&expected(dims, base(SEED, 1), Stream::Unit, target(), true));
+        let want = float_data(&expected(dims, base(SEED, 1), Stream::Unit, target(), true));
         assert_eq!(
             first.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -94,7 +95,7 @@ fn draws_are_resident_seeded_and_equal_the_model() {
         assert_ne!(first, second, "consecutive draws differ");
         assert_eq!(
             second,
-            units_of(&expected(dims, base(SEED, 2), Stream::Unit, target(), true))
+            float_data(&expected(dims, base(SEED, 2), Stream::Unit, target(), true))
         );
         // Re-seeding repeats the whole sequence.
         TtBackend::seed(&d, SEED);
@@ -123,7 +124,7 @@ fn every_distribution_is_its_documented_function_of_the_model_stream() {
             n += 1;
             base(SEED, n)
         };
-        let units = |stream, b| units_of(&expected(dims, b, stream, target(), true));
+        let units = |stream, b| float_data(&expected(dims, b, stream, target(), true));
         // Uniform [lo, hi).
         let (lo, hi) = (-2.0f32, 3.0f32);
         let b = draw();
@@ -246,7 +247,7 @@ fn dropout_composes_native_bernoulli_and_the_mask_multiply() {
         );
         // Oracle: the mask is `u < 0.7` of the model stream of the draw that
         // followed the input's (draw 2); the output `(x * mask) * (1 / 0.7)`.
-        let u = units_of(&expected(
+        let u = float_data(&expected(
             dims,
             base(SEED, 2),
             Stream::Bernoulli,

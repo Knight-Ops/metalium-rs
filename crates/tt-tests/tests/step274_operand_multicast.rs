@@ -34,42 +34,13 @@ use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{BlockStream, DramTensor, Reuse};
 use tt_kernels::tile_op::{multicast, reuse};
 use tt_tests::backend::with_session;
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::special_floats;
 use tt_tests::harness::BUDGET;
 
 /// A `rows x cols` grid of units.
 fn rect(rows: usize, cols: usize) -> TileChoice {
     TileChoice::Rect { cols, rows }
-}
-
-/// Values whose sums round, so a product's terms and order show in its bits, with the special
-/// values sprinkled in.
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    let mut v: Vec<f32> = (0..n)
-        .map(|i| ((i * 73 + seed) % 257) as f32 / 131.0 - 1.0 + ((i * 7 + seed) % 5) as f32 * 1e-3)
-        .collect();
-    let special = [
-        0.0,
-        -0.0,
-        f32::from_bits(1),
-        -f32::from_bits(0x007f_ffff),
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        f32::MAX,
-        -f32::MAX,
-        f32::MIN_POSITIVE,
-    ];
-    for (i, s) in special.into_iter().enumerate() {
-        v[(i * 977 + seed * 31) % n] = s;
-    }
-    v
-}
-
-fn same(a: &[f32], b: &[f32], what: &str) {
-    assert_eq!(a.len(), b.len());
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        assert_eq!(x.to_bits(), y.to_bits(), "{what}: element {i}: {x} vs {y}");
-    }
 }
 
 /// `op(A) @ op(B)` under `reuse`, and how many strips it multicast.
@@ -138,14 +109,14 @@ fn case(grid: [usize; 2], [m, k, n]: [usize; 3], block: [usize; 3], a_: bool, b_
             );
             let (ar, ac) = if at { (k, m) } else { (m, k) };
             let (br, bc) = if bt { (n, k) } else { (k, n) };
-            let a = s.upload(&values(ar * ac, 1), ar, ac).unwrap();
-            let b = s.upload(&values(br * bc, 2), br, bc).unwrap();
+            let a = s.upload(&special_floats(ar * ac, 1), ar, ac).unwrap();
+            let b = s.upload(&special_floats(br * bc, 2), br, bc).unwrap();
             let (plain, none) = product(s, &a, at, &b, bt, fidelity, Reuse::Off);
             assert_eq!(none, 0, "{what}: unshared multicasts nothing");
             let reuse_ = Reuse::Multicast { a: a_, b: b_ };
             let (shared, strips) = product(s, &a, at, &b, bt, fidelity, reuse_);
             assert!(strips > 0, "{what}: nothing was multicast");
-            same(&plain, &shared, &what);
+            assert_same_bits(&plain, &shared, &what);
             zeroed(s, &what);
             s.free(a).unwrap();
             s.free(b).unwrap();
@@ -168,7 +139,7 @@ fn a_weight_laid_by_column_multicasts_bit_for_bit() {
     let (m, k, n) = (128, 256, 512);
     with_session(rect(2, 4), |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 2]));
-        let bits: Vec<u16> = values(k * n, 12)
+        let bits: Vec<u16> = special_floats(k * n, 12)
             .iter()
             .map(|v| (v.to_bits() >> 16) as u16)
             .collect();
@@ -178,20 +149,20 @@ fn a_weight_laid_by_column_multicasts_bit_for_bit() {
             tt_kernels::tensor::Layout::ByColumn,
             "the weight by column"
         );
-        let a = s.upload(&values(m * k, 11), m, k).unwrap();
+        let a = s.upload(&special_floats(m * k, 11), m, k).unwrap();
         for fidelity in [Fidelity::HiFi4, Fidelity::Lo] {
             // Unblocked, `B` read a tile at a time: the order by column is not on both sides.
             s.set_block_stream(BlockStream::Off);
             let (want, _) = product(s, &a, false, &b, false, fidelity, Reuse::Off);
             s.set_block_stream(BlockStream::Fixed([2, 2, 2]));
             let (plain, _) = product(s, &a, false, &b, false, fidelity, Reuse::Off);
-            same(&want, &plain, &format!("by column, blocked, {fidelity:?}"));
+            assert_same_bits(&want, &plain, &format!("by column, blocked, {fidelity:?}"));
             for (a_, b_) in [(true, true), (true, false), (false, true)] {
                 let what = format!("by column, A {a_}, B {b_}, {fidelity:?}");
                 let reuse_ = Reuse::Multicast { a: a_, b: b_ };
                 let (shared, strips) = product(s, &a, false, &b, false, fidelity, reuse_);
                 assert!(strips > 0, "{what}: nothing was multicast");
-                same(&plain, &shared, &what);
+                assert_same_bits(&plain, &shared, &what);
                 zeroed(s, &what);
             }
         }
@@ -228,13 +199,13 @@ fn grid_rows_past_the_block_rows_give_the_same_bits() {
 fn a_multicast_product_replays_as_its_eager_product() {
     with_session(rect(2, 3), |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 1]));
-        let a = s.upload(&values(128 * 256, 3), 128, 256).unwrap();
-        let b = s.upload(&values(256 * 288, 4), 256, 288).unwrap();
+        let a = s.upload(&special_floats(128 * 256, 3), 128, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 288, 4), 256, 288).unwrap();
         let both = Reuse::Multicast { a: true, b: true };
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let (eager, strips) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
         assert!(strips > 0);
-        same(&plain, &eager, "eager");
+        assert_same_bits(&plain, &eager, "eager");
         s.begin_trace().unwrap();
         let c = s
             .matmul_dram(
@@ -248,7 +219,7 @@ fn a_multicast_product_replays_as_its_eager_product() {
         for replay in 0..3 {
             s.replay(id).unwrap();
             s.sync().unwrap();
-            same(
+            assert_same_bits(
                 &eager,
                 &s.download(&c).unwrap(),
                 &format!("replay {replay}"),
@@ -266,8 +237,8 @@ fn a_multicast_product_replays_as_its_eager_product() {
 fn a_misrouted_multicast_changes_the_product() {
     with_session(rect(2, 3), |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 1]));
-        let a = s.upload(&values(128 * 256, 5), 128, 256).unwrap();
-        let b = s.upload(&values(256 * 288, 6), 256, 288).unwrap();
+        let a = s.upload(&special_floats(128 * 256, 5), 128, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 288, 6), 256, 288).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         for operand in [reuse::Operand::A, reuse::Operand::B] {
             multicast::probe_misroute(operand, true);
@@ -301,8 +272,8 @@ fn a_misrouted_multicast_changes_the_product() {
 fn a_stalled_multicast_product_leaves_the_session_usable() {
     with_session(rect(2, 3), |s| {
         s.set_block_stream(BlockStream::Fixed([2, 2, 1]));
-        let a = s.upload(&values(128 * 256, 9), 128, 256).unwrap();
-        let b = s.upload(&values(256 * 288, 10), 256, 288).unwrap();
+        let a = s.upload(&special_floats(128 * 256, 9), 128, 256).unwrap();
+        let b = s.upload(&special_floats(256 * 288, 10), 256, 288).unwrap();
         let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
         let both = Reuse::Multicast { a: true, b: true };
         s.set_operand_reuse(both).unwrap();
@@ -319,7 +290,7 @@ fn a_stalled_multicast_product_leaves_the_session_usable() {
         assert!(stalled.is_err(), "a reader waiting past its credits stalls");
         let (shared, strips) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
         assert!(strips > 0);
-        same(&plain, &shared, "after a stalled multicast product");
+        assert_same_bits(&plain, &shared, "after a stalled multicast product");
         zeroed(s, "after recovery");
     });
 }
@@ -339,14 +310,14 @@ fn the_probe_grids_give_the_same_bits() {
         let [m, k, n] = shape;
         with_session(rect(rows, cols), |s| {
             s.set_block_stream(BlockStream::Fixed(block));
-            let a = s.upload(&values(m * k, 7), m, k).unwrap();
-            let b = s.upload(&values(k * n, 8), k, n).unwrap();
+            let a = s.upload(&special_floats(m * k, 7), m, k).unwrap();
+            let b = s.upload(&special_floats(k * n, 8), k, n).unwrap();
             let what = format!("{shape:?} {block:?} on {rows}x{cols}");
             let (plain, _) = product(s, &a, false, &b, false, Fidelity::HiFi4, Reuse::Off);
             let both = Reuse::Multicast { a: true, b: true };
             let (shared, strips) = product(s, &a, false, &b, false, Fidelity::HiFi4, both);
             assert!(strips > 0, "{what}: nothing was multicast");
-            same(&plain, &shared, &what);
+            assert_same_bits(&plain, &shared, &what);
             zeroed(s, &what);
         });
     }

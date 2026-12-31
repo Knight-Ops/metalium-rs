@@ -70,6 +70,7 @@ use tt_kernels::datapath::{
     thread_config, thread_entry, unpack_tileize_block_config, unpack_tileize_block_to_dst,
     unpack_tileize_block_to_srca, TileizeError, TileizeInto, TILEIZE_BLOCK_DATUMS,
 };
+use tt_tests::data::words;
 use tt_tests::harness::{self, Roles, Run};
 
 // ---- placement -----------------------------------------------------------------
@@ -217,13 +218,6 @@ fn widened(h: u16) -> u32 {
     tt_isa::tile::bf16_to_fp32(h)
 }
 
-fn words_of(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 fn halves_of(bytes: &[u8]) -> Vec<u16> {
     bytes
         .chunks_exact(2)
@@ -323,7 +317,7 @@ fn f32_dst_blocks(
     let pack = pack_f32_blocks(3);
     let image = image_f32(pitch, cols, &m);
     harness::in_device(|dev| {
-        let got = words_of(&run_roles_on(dev, &unpack, &[], &pack, &image, OUT_BYTES));
+        let got = words(&run_roles_on(dev, &unpack, &[], &pack, &image, OUT_BYTES));
         check(&m, cols, starts, &got);
     });
 }
@@ -431,7 +425,7 @@ fn srca_block(
     // The contiguous read a plain unpack makes, from the block's first datum.
     let contiguous = &converted[start..start + BLOCK];
     harness::in_device(|dev| {
-        let got = words_of(&run_roles_on(dev, &unpack, &math, &pack, &image, 4096));
+        let got = words(&run_roles_on(dev, &unpack, &math, &pack, &image, 4096));
         check(&got, &model, contiguous);
     });
 }
@@ -581,7 +575,7 @@ fn the_largest_stride_reads_rows_65520_bytes_apart() {
     let pack = pack_f32_blocks(1);
     let image = image_f32(pitch, cols, &m);
     harness::in_device(|dev| {
-        let got = words_of(&run_roles_on(dev, &unpack, &[], &pack, &image, 4096));
+        let got = words(&run_roles_on(dev, &unpack, &[], &pack, &image, 4096));
         same(
             "FP32 at 65,520 B, 8 rows",
             &got[..rows * 32],

@@ -18,6 +18,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::bfp8::round_trip;
+use tt_tests::compare::bits;
 
 const EPS: [f32; 2] = [1e-5, 1e-6];
 
@@ -46,10 +47,6 @@ fn short(v: Vec<f32>) -> Vec<f32> {
 /// A scale a column, as tiles: 32 equal rows.
 fn tiled(scale: &[f32]) -> Vec<f32> {
     scale.repeat(32)
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn upload<T: tt_device::Transport>(

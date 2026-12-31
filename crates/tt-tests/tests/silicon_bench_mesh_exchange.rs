@@ -26,7 +26,8 @@ use tt_device::tlb::WindowKind;
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
-use tt_tests::bench::{pattern, report, Stats};
+use tt_tests::bench::{report, Stats};
+use tt_tests::data::pattern;
 use tt_ttsim::fork_scope;
 
 /// Exchanges a trace holds: a 1.7B step's 96 gathers.

@@ -15,34 +15,17 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{Block, BlockMove};
 use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 /// The `[r, c]` block at `[r0, c0]` of a row-major `[_, cols]` matrix.
 fn block(v: &[f32], cols: usize, [r0, c0]: [usize; 2], [r, c]: [usize; 2]) -> Vec<f32> {
     (r0..r0 + r)
         .flat_map(|i| v[i * cols + c0..i * cols + c0 + c].iter().copied())
         .collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
 }
 
 /// Attention's two products over heads, `Q K^T` and `P V`, each head's
@@ -53,8 +36,8 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
     with_gate_tile(|s| {
         let (batch, seq, heads, dk) = (2, 64, 2, 32);
         let width = heads * dk;
-        let q = floats(1, batch * seq * width);
-        let k = floats(2, batch * seq * width);
+        let q = unit_floats(1, batch * seq * width);
+        let k = unit_floats(2, batch * seq * width);
         let dq = s.upload(&q, batch * seq, width).unwrap();
         let dkk = s.upload(&k, batch * seq, width).unwrap();
         let at = |i: usize, j: usize| [i * seq, j * dk];
@@ -102,7 +85,7 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
                 )
                 .unwrap();
             let want = s.download(&want).unwrap();
-            assert_bits(
+            assert_same_bits(
                 &got[n * seq * seq..(n + 1) * seq * seq],
                 &want,
                 &format!("head {n}'s scores"),
@@ -146,7 +129,7 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
                 .matmul_dram(&p, &v, (ROUTE, Fidelity::HiFi4), BUDGET)
                 .unwrap();
             let want = s.download(&want).unwrap();
-            assert_bits(
+            assert_same_bits(
                 &got[n * seq * dk..(n + 1) * seq * dk],
                 &want,
                 &format!("head {n}'s context"),
@@ -162,8 +145,8 @@ fn a_batched_matmul_over_head_blocks_is_each_heads_product() {
 fn ragged_blocks_only_at_the_edge() {
     with_gate_tile(|s| {
         let (rows, cols) = (70, 96);
-        let a = floats(3, rows * cols);
-        let b = floats(4, 40 * 50);
+        let a = unit_floats(3, rows * cols);
+        let b = unit_floats(4, 40 * 50);
         let da = s.upload(&a, rows, cols).unwrap();
         let db = s.upload(&b, 40, 50).unwrap();
         // `[70, 40] @ [40, 50]`: A's columns 32..72 would be interior and
@@ -210,7 +193,7 @@ fn ragged_blocks_only_at_the_edge() {
 
         // `[70, 64] @ [64, 50]`: A's last 64 columns (ragged rows at the
         // edge), B a `[64, 50]` tensor (ragged columns at its edge).
-        let b = floats(5, 64 * 50);
+        let b = unit_floats(5, 64 * 50);
         let db = s.upload(&b, 64, 50).unwrap();
         let got = s
             .matmul_dram_batched(
@@ -228,7 +211,7 @@ fn ragged_blocks_only_at_the_edge() {
         let want = s
             .matmul_dram(&ha, &db, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
-        assert_bits(
+        assert_same_bits(
             &s.download(&got).unwrap(),
             &s.download(&want).unwrap(),
             "a block at the ragged edge",
@@ -245,7 +228,7 @@ fn block_copies_move_heads_into_rows_and_back() {
     with_gate_tile(|s| {
         let (batch, seq, heads, dk) = (2, 64, 2, 32);
         let width = heads * dk;
-        let x = floats(6, batch * seq * width);
+        let x = unit_floats(6, batch * seq * width);
         let dx = s.upload(&x, batch * seq, width).unwrap();
         let heads_at: Vec<[usize; 2]> = (0..batch)
             .flat_map(|i| (0..heads).map(move |j| [i * seq, j * dk]))
@@ -267,7 +250,7 @@ fn block_copies_move_heads_into_rows_and_back() {
             .iter()
             .flat_map(|&a| block(&x, width, a, [seq, dk]))
             .collect();
-        assert_bits(&s.download(&split).unwrap(), &want, "heads into rows");
+        assert_same_bits(&s.download(&split).unwrap(), &want, "heads into rows");
 
         // Back: each stacked head to its columns.
         let merge: Vec<BlockMove> = split_moves
@@ -280,7 +263,7 @@ fn block_copies_move_heads_into_rows_and_back() {
             })
             .collect();
         let merged = s.copy_blocks(&split, &merge, [batch * seq, width]).unwrap();
-        assert_bits(&s.download(&merged).unwrap(), &x, "heads back into columns");
+        assert_same_bits(&s.download(&merged).unwrap(), &x, "heads back into columns");
 
         // Incomplete, and overlapping.
         let e = s
@@ -305,7 +288,7 @@ fn a_block_copy_transposes_whole_tiles() {
     with_gate_tile(|s| {
         let (batch, seq, heads, dk) = (2, 64, 2, 32);
         let width = heads * dk;
-        let x = floats(7, batch * seq * width);
+        let x = unit_floats(7, batch * seq * width);
         let dx = s.upload(&x, batch * seq, width).unwrap();
         let mut moves = Vec::new();
         let mut want = Vec::new();
@@ -329,6 +312,6 @@ fn a_block_copy_transposes_whole_tiles() {
         let t = s
             .copy_blocks(&dx, &moves, [batch * heads * dk, seq])
             .unwrap();
-        assert_bits(&s.download(&t).unwrap(), &want, "heads transposed");
+        assert_same_bits(&s.download(&t).unwrap(), &want, "heads transposed");
     });
 }

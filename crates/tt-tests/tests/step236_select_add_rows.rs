@@ -31,21 +31,9 @@ fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(4, f);
 }
 
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
-        })
-        .collect()
-}
-
 /// `floats` with signed zeros, subnormals, infinities and NaN mixed in.
 fn specials(seed: u64, n: usize) -> Vec<f32> {
-    floats(seed, n)
+    values(seed, n)
         .into_iter()
         .enumerate()
         .map(|(i, x)| match i % 37 {
@@ -60,21 +48,6 @@ fn specials(seed: u64, n: usize) -> Vec<f32> {
             _ => x,
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    let (g, w) = (bits(got), bits(want));
-    if let Some(i) = g.iter().zip(&w).position(|(a, b)| a != b) {
-        panic!(
-            "{what}: datum {i} is {:#010x} ({}), want {:#010x} ({})",
-            g[i], got[i], w[i], want[i]
-        );
-    }
-    assert_eq!(g.len(), w.len(), "{what}: length");
 }
 
 /// Small indices repeat: row 3 appears every fifth index.
@@ -103,8 +76,8 @@ fn sequential(t: &[f32], v: &[f32], idx: &[usize], cols: usize) -> Vec<f32> {
 fn rows_added_at_resident_indices_are_the_host_s_sequential_sums() {
     with_session(|s| {
         for (vocab, cols, n) in [(64usize, 64usize, 70usize), (100, 70, 37), (7, 3, 1)] {
-            let t = floats(vocab as u64 + 1, vocab * cols);
-            let v = floats(n as u64 + 2, n * cols);
+            let t = values(vocab as u64 + 1, vocab * cols);
+            let v = values(n as u64 + 2, n * cols);
             let idx = repeating(vocab, n);
             let (dt, dv, di) = (
                 s.upload(&t, vocab, cols).unwrap(),
@@ -112,12 +85,12 @@ fn rows_added_at_resident_indices_are_the_host_s_sequential_sums() {
                 index_row(s, &idx),
             );
             let got = s.select_add_rows(&dt, &di, &dv).unwrap();
-            assert_bits(
+            assert_same_bits(
                 &s.download(&got).unwrap(),
                 &sequential(&t, &v, &idx, cols),
                 &format!("{n} rows into [{vocab}, {cols}]"),
             );
-            assert_bits(&s.download(&dt).unwrap(), &t, "the input");
+            assert_same_bits(&s.download(&dt).unwrap(), &t, "the input");
             for x in [got, dt, dv, di] {
                 s.free(x).unwrap();
             }
@@ -139,7 +112,7 @@ fn specials_are_the_host_index_route_s_bits() {
         );
         let got = s.select_add_rows(&dt, &di, &dv).unwrap();
         let want = s.rows_add(&dt, &idx, &dv).unwrap();
-        assert_bits(
+        assert_same_bits(
             &s.download(&got).unwrap(),
             &s.download(&want).unwrap(),
             "against Session::rows_add",
@@ -167,9 +140,9 @@ fn a_repeated_row_takes_its_additions_in_index_order() {
         let sum = s.select_add_rows(&dt, &di, &dv).unwrap();
         let got = s.download(&sum).unwrap();
         // In order: 0 + 1 + 2^-24 rounds to 1, and - 1 leaves 0.
-        assert_bits(&got[2 * cols..3 * cols], &vec![0.0; cols], "row 2 in order");
+        assert_same_bits(&got[2 * cols..3 * cols], &vec![0.0; cols], "row 2 in order");
         // In order: 1 + 2^-24 rounds to 1, twice.
-        assert_bits(&got[cols..2 * cols], &vec![1.0; cols], "row 1 in order");
+        assert_same_bits(&got[cols..2 * cols], &vec![1.0; cols], "row 1 in order");
         // The controls, computed: the reverse order, and the values summed first, differ.
         assert_eq!(((0.0f32 - 1.0) + tiny) + 1.0, tiny, "the reverse order");
         assert_ne!(1.0f32 + (tiny + tiny), 1.0, "the values first");
@@ -180,8 +153,8 @@ fn a_repeated_row_takes_its_additions_in_index_order() {
 fn every_index_naming_one_row_is_the_host_s_sequential_sum() {
     with_session(|s| {
         let (vocab, cols, n) = (8usize, 96usize, 100usize);
-        let t = floats(11, vocab * cols);
-        let v = floats(12, n * cols);
+        let t = values(11, vocab * cols);
+        let v = values(12, n * cols);
         let idx = vec![5usize; n];
         let (dt, dv, di) = (
             s.upload(&t, vocab, cols).unwrap(),
@@ -189,7 +162,7 @@ fn every_index_naming_one_row_is_the_host_s_sequential_sum() {
             index_row(s, &idx),
         );
         let got = s.select_add_rows(&dt, &di, &dv).unwrap();
-        assert_bits(
+        assert_same_bits(
             &s.download(&got).unwrap(),
             &sequential(&t, &v, &idx, cols),
             "row 5, 100 times",
@@ -200,9 +173,9 @@ fn every_index_naming_one_row_is_the_host_s_sequential_sum() {
 #[test]
 fn an_index_outside_the_table_is_domain() {
     with_session(|s| {
-        let t = floats(5, 10 * 32);
+        let t = values(5, 10 * 32);
         let dt = s.upload(&t, 10, 32).unwrap();
-        let dv = s.upload(&floats(6, 3 * 32), 3, 32).unwrap();
+        let dv = s.upload(&values(6, 3 * 32), 3, 32).unwrap();
         let di = index_row(s, &[1, 10, 2]);
         let _pending = s.select_add_rows(&dt, &di, &dv).unwrap();
         let err = s.sync().unwrap_err();
@@ -214,8 +187,8 @@ fn an_index_outside_the_table_is_domain() {
 fn a_captured_select_add_replays_with_the_indices_it_finds() {
     with_session(|s| {
         let (vocab, cols, n) = (48usize, 32usize, 9usize);
-        let t = floats(7, vocab * cols);
-        let v = floats(8, n * cols);
+        let t = values(7, vocab * cols);
+        let v = values(8, n * cols);
         let (dt, dv) = (
             s.upload(&t, vocab, cols).unwrap(),
             s.upload(&v, n, cols).unwrap(),
@@ -225,7 +198,7 @@ fn a_captured_select_add_replays_with_the_indices_it_finds() {
         s.begin_trace().unwrap();
         let out = s.select_add_rows(&dt, &di, &dv).unwrap();
         let id = s.end_trace().unwrap();
-        assert_bits(
+        assert_same_bits(
             &s.download(&out).unwrap(),
             &sequential(&t, &v, &first, cols),
             "the capture",
@@ -236,7 +209,7 @@ fn a_captured_select_add_replays_with_the_indices_it_finds() {
             s.write_bits(&di, &words).unwrap();
             s.replay(id).unwrap();
             s.sync().unwrap();
-            assert_bits(
+            assert_same_bits(
                 &s.download(&out).unwrap(),
                 &sequential(&t, &v, &idx, cols),
                 &format!("a replay over indices x{seed}"),
@@ -253,6 +226,12 @@ use burn::tensor::{IndexingUpdateOp, Int, Tensor, TensorData};
 use burn_tt::{device_time, tensor_traffic, TtBackend};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::floats_in;
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -2.0..2.0)
+}
 
 fn ran(kind: &str) -> u64 {
     device_time()
@@ -265,8 +244,8 @@ fn ran(kind: &str) -> u64 {
 fn select_add_through_burn_is_one_op_and_the_host_s_loop() {
     with_device(Config::default(), |d| {
         let (vocab, cols, n) = (50usize, 40usize, 33usize);
-        let t = floats(9, vocab * cols);
-        let v = floats(10, n * cols);
+        let t = values(9, vocab * cols);
+        let v = values(10, n * cols);
         let idx = repeating(vocab, n);
         let table =
             Tensor::<TtBackend, 2>::from_data(TensorData::new(t.clone(), [vocab, cols]), &d)
@@ -287,6 +266,6 @@ fn select_add_through_burn_is_one_op_and_the_host_s_loop() {
             before.1 + 1,
             "only the result came down"
         );
-        assert_bits(&got, &sequential(&t, &v, &idx, cols), "select_assign Add");
+        assert_same_bits(&got, &sequential(&t, &v, &idx, cols), "select_assign Add");
     });
 }

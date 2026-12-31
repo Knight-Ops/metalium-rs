@@ -31,7 +31,8 @@ use tt_isa::noc::Noc0;
 use tt_kernels::channel::{self, Ring, Slots};
 use tt_kernels::dm::{DataMover, L1Writes};
 use tt_tests::backend::{device_index, GATE_TILE};
-use tt_tests::bench::{on_card, pattern, report, Conditions, Stats, REPS};
+use tt_tests::bench::{on_card, report, Conditions, Stats, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 const PRODUCER: (u8, u8) = GATE_TILE;

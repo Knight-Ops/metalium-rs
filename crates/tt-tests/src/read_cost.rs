@@ -12,7 +12,7 @@ use tt_isa::noc::read_loop as rl;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_isa::tile::L1Format;
 
-use crate::bench::pattern;
+use crate::data::pattern;
 use crate::harness::Dev;
 use crate::read_loop::{poisoned, request};
 
@@ -81,7 +81,7 @@ impl Placed {
     }
 }
 
-/// A step of a fixed sequence (`tt_tests::bench::pattern`'s), for addresses.
+/// A step of a fixed sequence (`tt_tests::data::pattern`'s), for addresses.
 fn next(s: &mut u32) -> u32 {
     *s ^= *s << 13;
     *s ^= *s >> 17;

@@ -40,6 +40,7 @@ use tt_kernels::trace::OpRecord;
 use tt_models::generate::TracedBackend;
 use tt_models::short_conv;
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 fn config() -> Config {
     config_on(8)
@@ -248,10 +249,6 @@ fn specials(seed: u64, n: usize) -> Vec<u32> {
             }
         })
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|f| f.to_bits()).collect()
 }
 
 fn floats(b: &[u32]) -> Vec<f32> {

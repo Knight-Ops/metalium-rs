@@ -38,7 +38,8 @@ use tt_device::Window;
 use tt_isa::eth::mover::{self, event as ev};
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
-use tt_tests::bench::{pattern, report, with_cards, Conditions, Stats};
+use tt_tests::bench::{report, with_cards, Conditions, Stats};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 const SIZES: [u32; 4] = [4 << 10, 8 << 10, 16 << 10, 64 << 10];

@@ -31,6 +31,7 @@ use tt_models::generate::{FixedShapeDecoder, Shapes, TracedGenerator};
 use tt_models::kv_cache::CacheLayout;
 use tt_models::llama::{Llama, LlamaCache, LlamaConfig};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 const HEADS: usize = 4;
 const LEN: usize = 64;
@@ -51,10 +52,6 @@ fn values(seed: u32, n: usize) -> Vec<f32> {
     (0..n)
         .map(|i| ((i as u32).wrapping_mul(2654435761).wrapping_add(seed) % 1000) as f32 / 7.0)
         .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn payload(out: &[OutputPayload], i: usize) -> Vec<f32> {

@@ -21,7 +21,8 @@ use tt_device::tlb::WindowKind;
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::tensix_grid;
-use tt_tests::bench::{pattern, StreamRegion, UnitStream};
+use tt_tests::bench::{StreamRegion, UnitStream};
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tile, Dev};
 
 /// Where the shares sit in every channel.

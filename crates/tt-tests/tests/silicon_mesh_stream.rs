@@ -18,6 +18,8 @@ use tt_kernels::link::StreamFault;
 use tt_kernels::mesh::{probe_stream, Mesh, MeshError};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_ttsim::fork_scope;
 
 fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
@@ -48,22 +50,6 @@ fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
     }
 }
 
-fn fractions(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 /// A chain of `chain` exchanges of `[1, cols]` captured as one mesh trace, replayed `replays`
 /// times: an even chain gives each card its own start back. Returns each card's stream stats.
 fn chain_replays(
@@ -74,7 +60,7 @@ fn chain_replays(
     seed: u64,
 ) -> Vec<Option<tt_kernels::link::StreamStats>> {
     assert!(chain % 2 == 0);
-    let x = [fractions(seed, cols), fractions(seed + 1, cols)];
+    let x = [unit_floats(seed, cols), unit_floats(seed + 1, cols)];
     let start: Vec<DramTensor> = (0..2)
         .map(|c| mesh.card(c).upload(&x[c], 1, cols).unwrap())
         .collect();
@@ -127,7 +113,7 @@ fn streamed_sender_lists_replay_bit_for_bit() {
 fn a_stalled_stream_fails_by_name() {
     with_mesh(|mesh| {
         let cols = 2048;
-        let x = [fractions(80, cols), fractions(81, cols)];
+        let x = [unit_floats(80, cols), unit_floats(81, cols)];
         let start: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, cols).unwrap())
             .collect();

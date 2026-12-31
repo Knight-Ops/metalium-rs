@@ -26,6 +26,8 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::Sess;
+use tt_tests::compare::{assert_same_bits, values_of};
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 
@@ -34,18 +36,6 @@ const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 /// Tile counts every gate runs at: one, two, an odd count that divides
 /// nothing evenly, and more tiles than some shapes have output blocks.
 const COUNTS: [usize; 4] = [1, 2, 3, 8];
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn transpose(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut t = vec![0f32; v.len()];
@@ -57,19 +47,8 @@ fn transpose(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     t
 }
 
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
-
 fn flex(v: &[f32], r: usize, c: usize) -> Tensor<Flex, 2> {
     Tensor::from_data(TensorData::new(v.to_vec(), [r, c]), &FlexDevice)
-}
-
-fn flex_values(t: Tensor<Flex, 2>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
 }
 
 fn with_tiles(n: usize, f: impl FnOnce(&mut Sess<'_>)) {
@@ -147,8 +126,8 @@ fn gddr_matmuls_over_many_tiles_are_bit_identical() {
         with_tiles(n, |s| {
             for (i, (label, [ar, ac], ta, [br, bc], tb)) in cases.into_iter().enumerate() {
                 let (av, bv) = (
-                    floats(10 + i as u64, ar * ac),
-                    floats(20 + i as u64, br * bc),
+                    unit_floats(10 + i as u64, ar * ac),
+                    unit_floats(20 + i as u64, br * bc),
                 );
                 let (a_op, [m, k]) = if ta {
                     (transpose(&av, ar, ac), [ac, ar])
@@ -175,7 +154,7 @@ fn gddr_matmuls_over_many_tiles_are_bit_identical() {
                     )
                     .unwrap_or_else(|e| panic!("{label} on {n} tiles: {e}"));
                 let after = s.steps_per_tile();
-                assert_bits(
+                assert_same_bits(
                     &s.download(&c).unwrap(),
                     &want,
                     &format!("{label}, {n} tiles"),
@@ -200,8 +179,11 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
         with_tiles(n, |s| {
             // Ragged, MNIST's activations, and more tiles than one list holds.
             for [r, c] in [[37, 70], [64, 128], [784, 128]] {
-                let (av, bv) = (floats(r as u64, r * c), floats(c as u64 + 99, r * c));
-                let row = floats(5, c);
+                let (av, bv) = (
+                    unit_floats(r as u64, r * c),
+                    unit_floats(c as u64 + 99, r * c),
+                );
+                let row = unit_floats(5, c);
                 let a = s.upload(&av, r, c).unwrap();
                 let b = s.upload(&bv, r, c).unwrap();
                 let bias = s.upload(&row, 1, c).unwrap();
@@ -213,17 +195,17 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                         kind::ADD,
                         0.0,
                         false,
-                        flex_values(fa.clone() + fb.clone()),
+                        values_of(fa.clone() + fb.clone()),
                     ),
-                    ("mul", kind::MUL, 0.0, false, flex_values(fa.clone() * fb)),
+                    ("mul", kind::MUL, 0.0, false, values_of(fa.clone() * fb)),
                     (
                         "relu",
                         kind::RELU,
                         0.0,
                         false,
-                        flex_values(burn::tensor::activation::relu(fa.clone())),
+                        values_of(burn::tensor::activation::relu(fa.clone())),
                     ),
-                    ("add row", kind::ADD_ROW, 0.0, true, flex_values(fa + fbias)),
+                    ("add row", kind::ADD_ROW, 0.0, true, values_of(fa + fbias)),
                 ];
                 for (label, k, scalar, row_op, want) in cases {
                     let other = match k {
@@ -245,7 +227,7 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                         .unwrap_or_else(|e| panic!("{label} [{r}, {c}] on {n} tiles: {e}"));
                     let after = s.steps_per_tile();
                     let what = format!("{label} [{r}, {c}], {n} tiles");
-                    assert_bits(&s.download(&out).unwrap(), &want, &what);
+                    assert_same_bits(&s.download(&out).unwrap(), &want, &what);
                     if r.div_ceil(32) * c.div_ceil(32) >= n {
                         every_tile_worked(&before, &after, &what);
                     }
@@ -266,14 +248,14 @@ fn column_sums_over_many_tiles_match_flex_bit_for_bit() {
             // A 7000-row column spans several mover lists on whichever tile
             // has it; its rows must still add in order.
             for [r, c] in [[37, 70], [64, 128], [7000, 40], [96, 600]] {
-                let av = floats(r as u64 * 3 + c as u64, r * c);
+                let av = unit_floats(r as u64 * 3 + c as u64, r * c);
                 let a = s.upload(&av, r, c).unwrap();
-                let want = flex_values(flex(&av, r, c).sum_dim(0));
+                let want = values_of(flex(&av, r, c).sum_dim(0));
                 let before = s.steps_per_tile();
                 let out = s.sum_rows(&a).unwrap_or_else(|e| panic!("[{r}, {c}]: {e}"));
                 let after = s.steps_per_tile();
                 let what = format!("sum [{r}, {c}], {n} tiles");
-                assert_bits(&s.download(&out).unwrap(), &want, &what);
+                assert_same_bits(&s.download(&out).unwrap(), &want, &what);
                 if c.div_ceil(32) >= n {
                     every_tile_worked(&before, &after, &what);
                 }
@@ -293,7 +275,7 @@ fn a_failed_kernel_on_one_tile_leaves_every_tile_usable() {
     use tt_kernels::runtime::{Kernel, Schedule};
     with_tiles(3, |s| {
         let (ar, ac, bc) = (96, 64, 96);
-        let (av, bv) = (floats(9, ar * ac), floats(10, ac * bc));
+        let (av, bv) = (unit_floats(9, ar * ac), unit_floats(10, ac * bc));
         let want = s
             .matmul(&av, &bv, [ar, ac, bc], ROUTE, Fidelity::HiFi4, BUDGET)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -320,6 +302,6 @@ fn a_failed_kernel_on_one_tile_leaves_every_tile_usable() {
             .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap_or_else(|e| panic!("after recovery: {e}"));
         every_tile_worked(&before, &s.steps_per_tile(), "after recovery");
-        assert_bits(&s.download(&c).unwrap(), &want, "after recovery");
+        assert_same_bits(&s.download(&c).unwrap(), &want, "after recovery");
     });
 }

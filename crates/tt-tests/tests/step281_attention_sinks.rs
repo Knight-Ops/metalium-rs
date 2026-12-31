@@ -22,25 +22,8 @@ use burn::tensor::{Bool, DType, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
 use tt_models::attention_sinks::{attention_sinks, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
-    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|i| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            match i % 97 {
-                5 => -0.0,
-                11 => 0.0,
-                23 => f32::from_bits(0x0000_1234),
-                41 if extremes => 37.5,
-                67 if extremes => -52.25,
-                _ => ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0,
-            }
-        })
-        .collect()
-}
+use tt_tests::compare::bits_of;
+use tt_tests::data::attention_floats;
 
 fn resident<const D: usize>(
     d: &burn_tt::TtDevice,
@@ -50,15 +33,6 @@ fn resident<const D: usize>(
     let x = Tensor::<TtBackend, D>::from_data(TensorData::new(data, shape), d);
     let _ = (x.clone() * 1.0).sum().into_data();
     x
-}
-
-fn bits(t: Tensor<TtBackend, 4>) -> Vec<u32> {
-    t.into_data()
-        .to_vec::<f32>()
-        .unwrap()
-        .into_iter()
-        .map(f32::to_bits)
-        .collect()
 }
 
 struct Case {
@@ -101,9 +75,13 @@ fn case(
     sink_row: bool,
     extreme_bias: bool,
 ) -> Case {
-    let q = resident(d, [1, heads, 1, dim], values(seed, heads * dim, false));
+    let q = resident(
+        d,
+        [1, heads, 1, dim],
+        attention_floats(seed, heads * dim, false),
+    );
     let cache = |s: u64, extremes: bool| {
-        let mut data = values(s, len * kv * dim, extremes);
+        let mut data = attention_floats(s, len * kv * dim, extremes);
         for (i, x) in data.iter_mut().enumerate() {
             if i / (kv * dim) >= live {
                 *x = match i % 4 {
@@ -129,14 +107,14 @@ fn case(
     let bias = resident(
         d,
         [1, heads, 1, len],
-        values(seed + 3, heads * len, extreme_bias),
+        attention_floats(seed + 3, heads * len, extreme_bias),
     );
     // Sinks: ordinary, dominant (their row's `e` underflows), and `-inf` (no sink term).
     let sinks: Vec<f32> = (0..heads)
         .map(|h| match h % 4 {
             1 => 120.0,
             3 => f32::NEG_INFINITY,
-            _ => values(seed + 4 + h as u64, 1, false)[0],
+            _ => attention_floats(seed + 4 + h as u64, 1, false)[0],
         })
         .collect();
     let sink = if sink_row {
@@ -165,12 +143,12 @@ fn case(
 fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
     burn_tt::set_attention_rows(one_op);
     let call = || attention_sinks(c.reads());
-    let _ = bits(call());
+    let _ = bits_of(call());
     let (out, report) = burn_tt::with_report(call);
     burn_tt::set_attention_rows(true);
     assert_native_model(&report);
     (
-        bits(out),
+        bits_of(out),
         report.op("attention/sinks").map_or(0, |s| s.jobs),
     )
 }
@@ -229,7 +207,7 @@ fn the_sink_term_changes_the_bits() {
         let scores = scores.mask_fill(c.mask.clone().expand([b, h, t, l]), f32::NEG_INFINITY);
         let top = scores.clone().max_dim(3);
         let e = (scores - top.expand([b, h, t, l])).exp();
-        let no_sink = bits((e.clone() / e.sum_dim(3).expand([b, h, t, l])).matmul(v));
+        let no_sink = bits_of((e.clone() / e.sum_dim(3).expand([b, h, t, l])).matmul(v));
         let dv = c.v.dims()[3];
         let differs =
             (0..h).filter(|&i| fused[i * dv..(i + 1) * dv] != no_sink[i * dv..(i + 1) * dv]);
@@ -254,7 +232,7 @@ fn the_folded_composition_is_the_composition_bit_for_bit() {
             let c = case(&d, heads, kv, dim, len, live, 31, false, false, true);
             let groups = heads / kv;
             let fold = |x: Tensor<TtBackend, 4>, cols: usize| x.reshape([1, kv, groups, cols]);
-            let folded = bits(
+            let folded = bits_of(
                 burn_tt::attention_sinks_folded(
                     fold(c.q.clone(), dim),
                     c.k.clone(),

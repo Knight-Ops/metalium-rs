@@ -28,6 +28,7 @@ use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Layout, TensorError};
 use tt_models::qwen4::hyper::{write, HyperConnection};
 use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
 use tt_tests::kept::runs_again;
 
 fn with_session(units: usize, f: impl FnOnce(&mut Sess<'_>)) {
@@ -35,10 +36,6 @@ fn with_session(units: usize, f: impl FnOnce(&mut Sess<'_>)) {
         s.set_batching(true).unwrap();
         f(s);
     });
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 fn values(seed: u64, n: usize) -> Vec<f32> {
