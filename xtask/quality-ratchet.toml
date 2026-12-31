@@ -76,10 +76,10 @@ unwraps = 0
 clippy_allows = 3
 env_reads = 2
 expects = 0
-many_arguments = 3
+many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 34
+unwraps = 31
 
 [crates.tt-kmd]
 clippy_allows = 0
