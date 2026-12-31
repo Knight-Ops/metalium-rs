@@ -30,10 +30,10 @@ pub const TILEIZE_BLOCK_DATUMS: u32 = 1024;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TileizeInto {
     /// `UnpackToDst`: FP32 into `Dst32b`, BF16 into `Dst16b` (`DstEncodeBF16`;
-    /// ttsim refuses it, divergence row 31). The thread takes [`thread_config`].
+    /// ttsim refuses it, divergence row 31). The thread takes [`thread_config`](super::thread_config).
     Dst,
     /// `SrcA` rows 0..64 of the unpacker's bank: FP32 as TF32, BF16 as BF16. The
-    /// thread takes [`src_thread_config`].
+    /// thread takes [`src_thread_config`](super::src_thread_config).
     SrcA,
 }
 

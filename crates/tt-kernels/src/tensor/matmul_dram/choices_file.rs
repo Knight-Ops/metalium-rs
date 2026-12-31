@@ -106,8 +106,8 @@ pub fn block_cache() -> Option<BlockCache> {
     })
 }
 
-/// Read and keep the measured choices ([`BlockStream::Measured`]) that earlier processes made
-/// under `fingerprint` (`crate::cache::build`: this build's source, every knob, and the firmware), and
+/// Read and keep the measured choices ([`BlockStream::Measured`](super::BlockStream::Measured)) that earlier processes
+/// made under `fingerprint` (`crate::cache::build`: this build's source, every knob, and the firmware), and
 /// append this process's to the same file: a product measured once is not measured again by the
 /// next build. Every choice is among bit-equivalent schedules (ADR 0005) and is checked to fit
 /// where it is asked, so a stale one costs speed, never bits. `Session` calls this on silicon

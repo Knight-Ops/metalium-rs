@@ -707,8 +707,8 @@ impl<T: Transport> Session<T> {
     }
 
     /// Count what each op of every trace stored from here on moves through GDDR
-    /// ([`trace::OpRecord::bytes`]), as the profile mode does, without the profile mode: host
-    /// work at the trace's store, nothing on the card, so it runs on the simulator too.
+    /// ([`trace::OpRecord::bytes`](crate::trace::OpRecord::bytes)), as the profile mode does, without the profile mode:
+    /// host work at the trace's store, nothing on the card, so it runs on the simulator too.
     pub fn set_count_trace_bytes(&mut self, on: bool) {
         self.settings.count_trace_bytes = on;
     }

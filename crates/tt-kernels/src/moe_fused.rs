@@ -13,7 +13,7 @@
 //!    (performance contract, rounded via [`crate::bf16::quantize_code`]).
 //! 5. **Phase 4 (`down`):** Multiply `h_page @ down[e]` (`GATHER_INDEXED`, `GatherFlags::A_RESIDENT`)
 //!    and write dense output rows via [`tensor::dense_row_writes`] into the `DenseRows` table
-//!    consumed unchanged by [`Session::combine_dense`].
+//!    consumed unchanged by [`Session::combine_dense`](crate::session::Session::combine_dense).
 //!
 //! Zero `tt-isa` or `tt-firmware` changes: every phase runs on existing checked mover records
 //! and role kernels. Where a shape does not fit `crate::l1::arena()`, returns

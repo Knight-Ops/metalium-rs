@@ -58,7 +58,7 @@ fn op_arrivals(c: &Capture) -> Result<Vec<Vec<usize>>, String> {
     Ok(arrivals)
 }
 
-/// A barrier its unit arrives at, not one it only waits for (word 4, [`op::BARRIER`]).
+/// A barrier its unit arrives at, not one it only waits for (word 4, [`op::BARRIER`](tt_isa::dm::op::BARRIER)).
 fn is_arrival(e: &[u32; 8]) -> bool {
     words::Barrier::of(e).is_some_and(tt_isa::dm::words::Barrier::arrives)
 }

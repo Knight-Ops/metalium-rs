@@ -12,11 +12,11 @@
 //! Each copy is credited both ways through the tile's op-level credit words
 //! ([`tt_isa::dm::CREDITS`]), three an operand ([`READY`] and [`FREED`] for `A`, [`READY_B`]
 //! and [`FREED_B`] for `B`):
-//! - The holder gathers a strip, then credits each of its readers' ready word ([`op::CREDIT`]
+//! - The holder gathers a strip, then credits each of its readers' ready word ([`op::CREDIT`](tt_isa::dm::op::CREDIT)
 //!   waits for the gather's reads first, so the credit follows the data).
-//! - A reader waits for its ready count, copies the strip into the same slots ([`op::READ_L1`]),
-//!   credits its holder's freed word for those slots, and gathers only what it does not copy
-//!   ([`record::GatherFlags::A_RESIDENT`], [`record::GatherFlags::B_RESIDENT`]; both: nothing).
+//! - A reader waits for its ready count, copies the strip into the same slots
+//!   ([`op::READ_L1`](tt_isa::dm::op::READ_L1)), credits its holder's freed word for those slots, and gathers only what
+//!   it does not copy ([`record::GatherFlags::A_RESIDENT`], [`record::GatherFlags::B_RESIDENT`]; both: nothing).
 //! - Before a holder gathers into slots again, it waits for every copy of the strips it gathered
 //!   there before. One count a slot range keeps that sound: a copy of a later strip in the same
 //!   slots needs a credit the holder sends only after that wait.

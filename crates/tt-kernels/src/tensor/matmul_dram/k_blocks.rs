@@ -9,7 +9,7 @@ pub(crate) fn packed_a_slots(count: usize) -> usize {
     count.div_ceil(32) + 1
 }
 
-/// The K block of a product with a packed `A` ([`Reads::packed_a`]): `kt` cut into the fewest
+/// The K block of a product with a packed `A` ([`Reads::packed_a`](super::Reads::packed_a)): `kt` cut into the fewest
 /// blocks of equal size (at most `limit`) whose layout ([`matmul::k_block_layout_with`]) and
 /// programs fit. `down` (`K` = 8192) takes two of 128 where a thin `A`'s 64 slots a block left
 /// four of 64: half the blocks' compute between reads, and half the partials through GDDR.

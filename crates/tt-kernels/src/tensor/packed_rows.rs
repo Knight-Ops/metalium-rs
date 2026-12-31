@@ -38,7 +38,7 @@ pub(crate) fn packed_row_tensor(
 
 /// One row of `K` values (`t`, `[1, K]`, `K` a multiple of 32) laid out `[K / 32, 32]`: row
 /// `kk` is `t`'s columns `32 kk..32 kk + 32`, the row of `t`'s tile `kk` that holds data. A
-/// product's packed `A` ([`Reads::packed_a`]): it reads `K / 1024` tiles, where a thin read
+/// product's packed `A` ([`Reads::packed_a`](super::Reads::packed_a)): it reads `K / 1024` tiles, where a thin read
 /// reads `K / 32`, an entry each. Spread over `units`: each reads its tiles' rows (one entry a
 /// tile) and writes each row's two face rows into place (two `WRITE`s), B reading and NC
 /// writing ([`Step::Transfer`]), no kernel. Data movement only, so bit for bit; the last tile's
@@ -461,7 +461,7 @@ impl RowSplit {
 /// Spread over the source tiles that hold a value it takes, one entry a tile on `units`: each reads
 /// its row (one read) and writes its face rows into place (up to two `WRITE`s), B reading and NC
 /// writing ([`Step::Transfer`]), no kernel, as [`pack_rows`] moves. Where the per-element
-/// [`repack`] builds a job an output tile (a 24-head row's 4 tiles: 4 units, each reading 24
+/// [`repack`](fn@super::repack) builds a job an output tile (a 24-head row's 4 tiles: 4 units, each reading 24
 /// source tiles), this spreads the same bytes over as many units as there are source tiles. Data
 /// movement only, so bit for bit, any 32-bit element or BF16; BFP is refused
 /// ([`face_row_bytes`]). The output's padding (past `w` columns in its last tile column, past
@@ -469,7 +469,7 @@ impl RowSplit {
 ///
 /// `twin`, for one output row of F32 whole tiles: the row's packed twin (`[w / 32, 32]`, as
 /// [`pack_row`] lays it out, [`Session::packed_twin`]) written by the same jobs, each face row
-/// also written to its place there, as [`repack_many`]'s twin: a norm or a product after it
+/// also written to its place there, as [`repack_many`](super::repack_many)'s twin: a norm or a product after it
 /// reads the row with no packing op.
 ///
 /// [`Session::packed_twin`]: crate::session::Session::packed_twin

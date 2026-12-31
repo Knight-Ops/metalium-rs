@@ -168,7 +168,7 @@ fn pack_adcs_from_zero() -> [Instruction; 3] {
 }
 
 /// A packer program around `body`: the previous pack drained, `words` written, the write
-/// landed before `body`'s first `PACR` ([`pack_tile_from_dst`]'s shape).
+/// landed before `body`'s first `PACR` ([`pack_tile_from_dst`](super::pack_tile_from_dst)'s shape).
 pub fn pack_with_config(words: &ConfigWords, body: &[Instruction]) -> Vec<Instruction> {
     use tt_isa::backend::Before;
     let mut p = vec![emit::wait_for_packer(Before::CONFIG)];

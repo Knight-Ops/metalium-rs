@@ -481,7 +481,7 @@ impl ProfileReport {
 
     /// A Perfetto/Chrome trace: eager ops one after another on one track, and each trace's ops one
     /// after another at their median spans on a track of its own, each span named by its label,
-    /// with the card's GDDR read rate as a counter beside them ([`OpSamples::reads`]).
+    /// with the card's GDDR read rate as a counter beside them ([`OpSamples::reads`](super::OpSamples::reads)).
     pub fn chrome_trace(&self, name: &dyn Fn(u64) -> String) -> String {
         type Op<'a> = (&'a str, &'a str, &'a OpTime, Option<[u64; READ_BINS]>);
         let mut events = Vec::new();

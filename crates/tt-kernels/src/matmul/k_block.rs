@@ -10,6 +10,9 @@ use super::{MatmulSemaphores, OutputTile};
 use tt_isa::isa::Instruction;
 use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
+#[cfg(doc)]
+use super::SrcRoute;
+
 /// `outputs` with each pair's `A` tile where a packed `A` ([`crate::tensor::pack_row`]) holds
 /// it: its packed tiles read into the slots from `a_at` (a [`tt_isa::dm::TILE_SLOT`] apart in
 /// any format, as `READ_RUN` lays them), the first holding `K` tile `k0 / 32 * 32`, and pair `q`

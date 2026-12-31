@@ -255,7 +255,7 @@ pub(super) fn row_programs(
 }
 
 /// [`sfpu_rms`] of one row of `cols` columns (whole tiles) from its packed layout (`packed`,
-/// `[cols / 32, 32]`, [`pack_row`]): one job, `cols / 1024` tiles read where the row is
+/// `[cols / 32, 32]`, [`pack_row`](super::pack_row)): one job, `cols / 1024` tiles read where the row is
 /// `cols / 32` entries. The same sums in the same order (`sfpu::norm::math_packed`), so bit for
 /// bit [`sfpu_rms`]'s `[1, 1]`.
 pub fn sfpu_rms_packed(

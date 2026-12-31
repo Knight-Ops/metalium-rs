@@ -24,7 +24,7 @@
 //!
 //! Two rules keep agents the streams do not show from being pruned past:
 //!
-//! - **Credit words** ([`CreditWord`]): every one of the tile's fixed op-level credit words
+//! - **Credit words** ([`CreditWord`](access::CreditWord)): every one of the tile's fixed op-level credit words
 //!   (`tt_isa::dm::CREDITS`) is classed as the session's (its units credit and wait on it) or an
 //!   outside agent's (the mesh's E1s ring or count it). A `CREDIT` or `WAIT_CREDIT` of an agent's
 //!   word is a dependency on every unit, both ways. A word left unclassed does not compile.
@@ -87,7 +87,7 @@ pub struct Analysis {
     pub ops: Vec<(&'static str, &'static str, Vec<u16>)>,
     /// Per op `k`, per unit `u` it ran on: the latest op of each other unit `p` it must follow
     /// by its own moves (sorted by `u`, and each inner slice sorted by `p`). Every op after a
-    /// move that could not be placed must also follow what [`Analysis::floor`] names;
+    /// move that could not be placed must also follow what [`Analysis::floors`] names;
     /// [`Analysis::deps_of`] gives the two together.
     deps: Vec<OpDeps>,
     /// Per op `k`: the latest unplaced move before it, as an index into `floors`, if any.

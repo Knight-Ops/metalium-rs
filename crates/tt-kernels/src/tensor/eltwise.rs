@@ -318,7 +318,7 @@ impl<'a> SfpuEltwise<'a> {
 }
 
 /// One operand of an element-wise op over blocks (`Session::eltwise_blocks`): the `dims` block of `tensor` whose
-/// top-left element is `at`, read where it lies ([`block_fits`]: on tile
+/// top-left element is `at`, read where it lies ([`block_fits`](super::block_fits): on tile
 /// boundaries, ragged only at the tensor's own edge) -- a gate's columns of a
 /// fused projection, a head's columns of `q`.
 #[derive(Copy, Clone, Debug)]

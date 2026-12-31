@@ -37,9 +37,9 @@ pub struct RowsJobs<'a> {
 /// `softmax(scale q_i K_i^T, masked) V_i` for each key/value head `i` of `items`, as one op:
 /// `q_i` is `[m, d]`, `K_i` `[l, d]`, `V_i` `[l, dv]`, `mask` the `[1, l]` positions not
 /// attended (`true`), the same for every row. The result is `place.out`, each head's output rows
-/// where `place` puts them ([`Placement`]; [`Placement::stacked`] makes the `[1, items.len() m dv]`
-/// row, the `[items.len() m, dv]` stack of the heads' rows in row-major order, which is the row a
-/// projection after attention reads); its padding is undefined.
+/// where `place` puts them ([`Placement`](super::Placement); [`Placement::stacked`](super::Placement::stacked) makes
+/// the `[1, items.len() m dv]` row, the `[items.len() m, dv]` stack of the heads' rows in row-major order, which is the
+/// row a projection after attention reads); its padding is undefined.
 ///
 /// The placement moves bytes only: each head's query rows are read into rows `0..m` of its `A`
 /// slots, and its output rows written from rows `0..m` of its result, wherever they lie, so every

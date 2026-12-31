@@ -44,7 +44,7 @@ pub trait OpPadding {
     fn produces(&self, inputs: &[&DramTensor]) -> Pad;
 }
 
-/// [`sum_rows`]'s padding rules. It reads only a ragged tensor's valid rows
+/// [`sum_rows`](super::sum_rows)'s padding rules. It reads only a ragged tensor's valid rows
 /// (`record::SUM`), so it needs nothing of the input's padding; its output's
 /// padding rows are zeroed, and its padding columns are sums of the input's.
 pub struct SumRows;
@@ -63,7 +63,7 @@ impl OpPadding for SumRows {
     }
 }
 
-/// [`matmul_dram`]'s padding rules. The Matrix Unit runs over whole tiles, so
+/// [`matmul_dram`](fn@super::matmul_dram)'s padding rules. The Matrix Unit runs over whole tiles, so
 /// both operands' padding along `K` enters every product; zero there, and
 /// along `M` and `N`, gives zero in the output's padding too.
 pub struct MatmulPadding;

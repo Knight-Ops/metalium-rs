@@ -7,7 +7,7 @@ use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::thcon;
 
 /// What of this process's settings and probes a product's programs depend on, whichever op makes
-/// them, as one number of 28 bits: [`super::pair_order`]'s and this module's.
+/// them, as one number of 28 bits: [`super::pair_order()`]'s and this module's.
 pub(crate) fn program_settings() -> u32 {
     let throttle = PROBE_THROTTLE.get().unwrap_or(0);
     debug_assert!(throttle < 1 << 16, "two bytes: {throttle:#x}");
@@ -109,8 +109,8 @@ pub(super) fn half_whole_srcb() -> bool {
 }
 
 /// A negative control only (`step204::a_bf16_row_relayed_at_fp32_strides_is_another_product`,
-/// roadmap W1): a packed row's pairs ([`packed_a_pairs`]) step by FP32's 64-byte face rows whatever
-/// `A`'s format, so a BF16 row's `K` tile `kk` is unpacked from the wrong place and the product is
+/// roadmap W1): a packed row's pairs ([`packed_a_pairs`](super::packed_a_pairs)) step by FP32's 64-byte face rows
+/// whatever `A`'s format, so a BF16 row's `K` tile `kk` is unpacked from the wrong place and the product is
 /// **wrong**. It shows the gate reads a BF16 row at its own strides. Process-wide.
 pub(super) static PROBE_FP32_ROW_STRIDES: Switch = Switch::off();
 

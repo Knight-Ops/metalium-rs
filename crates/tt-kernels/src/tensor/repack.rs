@@ -23,8 +23,8 @@ mod tests;
 /// tile reads and NC writes complete output tiles. Large maps are split into
 /// ordered transfer batches, reloading the partially assembled output tile.
 ///
-/// With `twin` (a one-row result's packed twin, [`packed_row_tensor`]'s `[cols / 32, 32]` F32),
-/// each output tile's last batch also writes the tile's data row into it, from the slot its own
+/// With `twin` (a one-row result's packed twin, [`packed_row_tensor`](super::packed_row_tensor)'s `[cols / 32, 32]`
+/// F32), each output tile's last batch also writes the tile's data row into it, from the slot its own
 /// `WRITE_RUN` writes out ([`packed_twin_writes`]): a product's packed `A` then reads the row with
 /// no packing op (`docs/learnings/performance-log.md`).
 pub fn repack(

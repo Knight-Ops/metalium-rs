@@ -8,6 +8,9 @@ use super::matmul_dram::probes::{PROBE_COLUMN_SHIFT, PROBE_UNNAMED_SLOT};
 use crate::codec::{Reader, Writer};
 use crate::lease::Placement;
 
+#[cfg(doc)]
+use super::DramAlloc;
+
 /// How a tensor's tiles are dealt to its channels' regions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Layout {
@@ -21,7 +24,7 @@ pub enum Layout {
     /// ([`DramAlloc::alloc_laid`]). A decode product reads each of its columns in large
     /// pieces; a block reads it a tile at a time, as it reads an interleaved one. Only a
     /// [`tt_isa::dm::record::GATHER`] reads it on the card; host paths address it by
-    /// [`Placement::slot`].
+    /// [`Slots::slot`].
     ByColumn,
 }
 
@@ -71,11 +74,11 @@ pub struct Slots {
     /// Laid by column ([`Layout::ByColumn`]): the grid's `[rows, columns]` in tiles; `None`
     /// interleaved.
     pub(super) by_column: Option<[usize; 2]>,
-    /// Is it the whole allocation, as it was made? A view ([`DramTensor::rows_view`]) is not,
-    /// though it holds the allocation as the tensor it is of does.
+    /// Is it the whole allocation, as it was made? A view ([`DramTensor::rows_view`](super::DramTensor::rows_view)) is
+    /// not, though it holds the allocation as the tensor it is of does.
     pub(super) owned: bool,
     /// When its slots were allocated, in the allocator's order (a view's are its parent's):
-    /// what a [`FreeSnapshot`] tells apart from its own moment.
+    /// what a [`FreeSnapshot`](super::FreeSnapshot) tells apart from its own moment.
     pub(super) serial: u64,
 }
 

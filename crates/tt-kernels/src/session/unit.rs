@@ -8,6 +8,9 @@ use crate::program_cache::ProgramCache;
 use crate::runtime::Resident;
 use crate::tensor::TensorError;
 
+#[cfg(doc)]
+use super::Session;
+
 /// One tile a session computes on.
 pub(super) struct Unit {
     pub(super) tile: NocCoord<Noc0>,
@@ -32,11 +35,11 @@ pub(super) struct Unit {
     /// The fixed NC writer, started for a compute region and restarted with B.
     pub(super) nc: Option<DataMover<Noc0>>,
     /// The barrier target this tile last waited for, by arriving or by a
-    /// catch-up ([`Session::catch_up`]): behind [`Barriers::arrivals`] while it
-    /// sits ops out.
+    /// catch-up ([`Session::catch_up`]): behind [`Barriers::arrivals`](super::barrier_wait::Barriers::arrivals) while
+    /// it sits ops out.
     pub(super) barrier_seen: u32,
     /// Restarted by a recovery ([`Session::recover`]) and not yet seen finishing a list: if its
-    /// first work since fails as well, the tile did not recover ([`Health::broken`]).
+    /// first work since fails as well, the tile did not recover ([`Health::broken`](super::recovery::Health::broken)).
     pub(super) recovered: bool,
 }
 

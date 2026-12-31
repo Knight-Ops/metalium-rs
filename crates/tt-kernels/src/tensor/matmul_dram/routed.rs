@@ -77,7 +77,8 @@ pub(crate) struct ChosenBlocks<'a> {
 pub(crate) struct RoutedProduct<'a> {
     /// `[1..=`[`ROUTED_ROWS_MAX`]`, K]`.
     pub a: &'a DramTensor,
-    /// `a`'s row as [`pack_row`] lays it out, or its rows as [`pack_rows`] does: what is read.
+    /// `a`'s row as [`pack_row`](crate::tensor::pack_row) lays it out, or its rows as
+    /// [`pack_rows`](crate::tensor::pack_rows) does: what is read.
     pub packed: &'a DramTensor,
     /// Row `i` of `a` takes the blocks `ids[row + i, 0..k]`.
     pub routes: &'a Routes<'a>,
@@ -401,12 +402,13 @@ pub fn probe_routed_rows_swapped(on: bool) {
     ROWS_SWAPPED.set(on);
 }
 
-/// The tiles one packed row of `kt` tiles takes ([`packed_row_tensor`]).
+/// The tiles one packed row of `kt` tiles takes ([`packed_row_tensor`](crate::tensor::packed_row_tensor)).
 fn packed_rows_slots(kt: usize) -> usize {
     kt.div_ceil(32)
 }
 
-/// Row `i`'s packed row in `packed`, a [`pack_rows`] result of `kt`-tile rows: a view of its tiles.
+/// Row `i`'s packed row in `packed`, a [`pack_rows`](crate::tensor::pack_rows) result of `kt`-tile rows: a view of its
+/// tiles.
 fn packed_row_of(packed: &DramTensor, i: usize, kt: usize) -> DramTensor {
     let s = packed_rows_slots(kt);
     let tiles = packed.placement.borrowed_tiles(i * s, s);

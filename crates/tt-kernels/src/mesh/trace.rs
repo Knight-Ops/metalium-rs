@@ -250,8 +250,8 @@ where
     /// `ISSUED`, rewrites the slots and pieces E1 has sent with the next entries, fences them
     /// and advances `LIMIT` (the hazard rule is `link::stream`'s). This replay then returns
     /// only once every entry is written, the host polling meanwhile. A refill that fails, or
-    /// a stall ([`STREAM_STALL`]), fails the replay ([`MeshError::Stream`]) and cancels every
-    /// card's exchange waits ([`STREAM_ABORT`]). [`Mesh::stream_stats`] says how near each E1
+    /// a stall (`stream::STREAM_STALL`), fails the replay ([`MeshError::Stream`]) and cancels
+    /// every card's exchange waits ([`STREAM_ABORT`]). [`Mesh::stream_stats`] says how near each E1
     /// came to its bound.
     ///
     /// **Every card's replay is issued at once** ([`Mesh::each_card`]): a
@@ -370,7 +370,7 @@ impl MeshTrace {
 impl<T: Transport> Mesh<T> {
     /// `t` as [`Mesh::read_trace`] reads it, for a snapshot of every card
     /// (`Session::take_snapshot_beside`): which trace each card's is, and what its senders send.
-    /// Refused where a transfer is not what a capture makes ([`pack`]).
+    /// Refused where a transfer is not what a capture makes (`transfers::pack`).
     pub fn write_trace(&self, t: &MeshTrace, w: &mut Writer) -> Result<()> {
         w.len(t.traces.len());
         for (c, id) in t.cards().iter().zip(&t.traces) {

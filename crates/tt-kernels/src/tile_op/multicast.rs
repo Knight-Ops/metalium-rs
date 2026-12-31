@@ -2,8 +2,8 @@
 //! `docs/learnings/dataflow-compiler.md` §6, H1): the units of a grid deal
 //! ([`super::distribute::grid`]) that read the same strip of a contraction's operand read it from
 //! GDDR once, on its sender, whose RISCV NC writes it into every other reader's L1 with one
-//! multicast a rectangle of readers ([`op::WRITE_L1_MCAST`]) -- `A` along a grid row, `B` down a
-//! grid column, as tt-metal's 2-D multicast products do. [`super::reuse`] pulls the same strips;
+//! multicast a rectangle of readers ([`op::WRITE_L1_MCAST`](tt_isa::dm::op::WRITE_L1_MCAST)) -- `A` along a grid row,
+//! `B` down a grid column, as tt-metal's 2-D multicast products do. [`super::reuse`] pulls the same strips;
 //! this pushes them, so no unit's L1 serves more than its own kernel.
 //!
 //! The pass works on a lowered product's `GATHER` records, as [`super::reuse::pull`] does, and

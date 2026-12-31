@@ -331,7 +331,8 @@ pub fn max_tiles(operands: Operands) -> usize {
     max_tiles_in(operands, crate::l1::arena().len())
 }
 
-/// [`max_tiles`] in an arena of `bytes`.
+/// Most tiles a run may have in an arena of `bytes`: a slot per operand and one for the output,
+/// each.
 pub fn max_tiles_in(operands: Operands, bytes: u64) -> usize {
     let per = match operands {
         Operands::Unary => 2,

@@ -127,8 +127,9 @@ pub fn plan_layout_in(
     plan_layout_route(tiles, in_fmt, staging, Slots::FP32)
 }
 
-/// [`plan_layout_in`] with a slot staging's operand tiles their slots apart ([`SrcRoute::slots`]).
-/// [`Staging::Host`] lays both operands out at `in_fmt`'s image, whatever `slots`.
+/// [`plan_layout_in`] with a slot staging's operand tiles their slots apart
+/// ([`SrcRoute::slots`](super::SrcRoute::slots)). [`Staging::Host`] lays both operands out at `in_fmt`'s image,
+/// whatever `slots`.
 pub fn plan_layout_route(
     [mt, kt, nt]: [usize; 3],
     in_fmt: L1Format,
@@ -203,7 +204,7 @@ pub fn matmul_requirements([mt, kt, nt]: [usize; 3]) -> MatmulBuffers {
 }
 
 /// [`matmul_requirements`] with `a_slots` slots for `A` (a packed `A`'s few,
-/// [`packed_a_pairs`]).
+/// [`packed_a_pairs`](super::packed_a_pairs)).
 pub fn matmul_requirements_with(tiles: [usize; 3], a_slots: usize) -> MatmulBuffers {
     matmul_requirements_placed(tiles, a_slots, false, Slots::FP32)
 }

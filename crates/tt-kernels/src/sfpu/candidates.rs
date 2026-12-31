@@ -7,7 +7,7 @@
 //! the largest key it left out. Of equal keys the first column is first where they are a list's
 //! largest; further down, or past its end, any may be ([`accumulate`] compares keys alone). The lists
 //! are the result, with no merge: a row's part of a run is [`WIDTH`] words, its 32 keys, then for each
-//! lane its keys' places in the run and the key left out ([`column`], [`largest`]).
+//! lane its keys' places in the run and the key left out ([`column()`], [`largest`]).
 //!
 //! **Whether it is enough.** Where every key left out is below the `k`-th largest candidate, the
 //! candidates at or above that one are the row's, ties too ([`largest`]). Neighbouring tokens are often

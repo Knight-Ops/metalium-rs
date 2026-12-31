@@ -263,7 +263,7 @@ pub fn reference_of(x: &[f32], rows: usize, cols: usize, stat: Statistic) -> Vec
     reference_with(x, rows, cols, stat, |r| r)
 }
 
-/// [`reference`], each tile row's programs made for `programmed(r)` rows where it has `r`.
+/// [`reference()`], each tile row's programs made for `programmed(r)` rows where it has `r`.
 fn reference_with(
     x: &[f32],
     rows: usize,

@@ -58,8 +58,8 @@ impl<T: Transport> Session<T> {
     }
 
     /// `input` stored as a BF16 weight ([`tensor::Elem::BF16`], half the bytes): what a product
-    /// reads as its `B` through [`SrcRoute::Tf32WithB`], equal bit for bit to the product of
-    /// `input` wherever `input` holds BF16 values (a BF16 checkpoint widened to F32). The
+    /// reads as its `B` through [`SrcRoute::Edges`](crate::matmul::SrcRoute::Edges), equal bit for bit to the product
+    /// of `input` wherever `input` holds BF16 values (a BF16 checkpoint widened to F32). The
     /// conversion is [`Session::bf16_from_f32`]'s (ties-even, NaNs quieted, BF16 subnormals to
     /// signed zero, as `Src` flushes them anyway); its padding is zero.
     pub fn store_bf16(&mut self, input: &DramTensor) -> Result<DramTensor, TensorError> {

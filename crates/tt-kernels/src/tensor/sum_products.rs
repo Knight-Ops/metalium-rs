@@ -65,7 +65,7 @@ fn span_reads(slots: &[tt_isa::dram::DramRange], at: u32) -> Result<(Vec<[u32; 8
 
 /// The column sums of `w`'s products with the column `x` broadcast across it, `[1, w.cols]`:
 /// bit for bit `MUL` with `x` broadcast by column ([`crate::sfpu::ops::Broadcast::Col`]) then
-/// [`sum_rows`] in `burn-flex`'s order, without the product in GDDR. One job a run of output
+/// [`sum_rows`](super::sum_rows) in `burn-flex`'s order, without the product in GDDR. One job a run of output
 /// tile columns; each column's tile rows in chunks ([`products_chunks`]), a chunk's matrix and
 /// column tiles read into one half of L1 while the last chunk's kernel works on the other
 /// ([`crate::sfpu::reduce::roles_products`]), the running sums carried between them in L1.
