@@ -223,9 +223,11 @@ impl<T: Transport> Device<T> {
         refuse_firmware_l1(src, len)?;
         refuse_firmware_l1(dest, len)?;
         let q = eth::txq_base(eth::DATA_QUEUE);
-        let cmd = TxCommand::L1Write
-            .word(eth::DATA_QUEUE)
-            .expect("L1 writes on every queue");
+        let cmd = const {
+            TxCommand::L1Write
+                .word(eth::DATA_QUEUE)
+                .expect("L1 writes on every queue")
+        };
         let c = tile.coord();
         // Must not write CMD while a previous command is still being latched.
         if let Err(e) = self.wait_for_txq(window, tile)? {

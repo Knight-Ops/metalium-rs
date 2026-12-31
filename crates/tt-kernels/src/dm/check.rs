@@ -98,8 +98,7 @@ fn expand_checked(
     rec: &[[u32; 8]],
     check: impl Fn([u32; 8]) -> std::result::Result<(), MoverError>,
 ) -> Result<()> {
-    record::expand(rec, |e| check(e).map_err(u32::from))
-        .map_err(|word| DmError::Invalid(MoverError::from_word(word)))
+    record::expand(rec, check).map_err(DmError::Invalid)
 }
 
 impl<N: NocId> DataMover<N> {

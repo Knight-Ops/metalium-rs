@@ -10,7 +10,7 @@ use super::writes::issue;
 use super::{rd, reader_only, wr, IS_NC, PREFETCH_TXN, TXN};
 use crate::M;
 use tt_firmware::{noc, publish};
-use tt_isa::dm::{self, op, record, Descriptor};
+use tt_isa::dm::{self, op, record, Descriptor, MoverError};
 
 /// One entry of an expanded record: a plain read or write straight to the
 /// issue, decoded as a descriptor (`Descriptor::decode`, every refusal
@@ -20,7 +20,7 @@ use tt_isa::dm::{self, op, record, Descriptor};
 /// (checklist 9.14).
 #[link_section = ".text.hot"]
 #[inline(never)]
-pub(super) fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), u32> {
+pub(super) fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(), MoverError> {
     if !IS_NC {
         return if e[0] == op::READ {
             read_general(me, usable, &e, READ_TXN.get())
@@ -42,7 +42,7 @@ pub(super) fn record_entry(me: (u8, u8), usable: u32, e: [u32; 8]) -> Result<(),
 /// list loop, as the rest of the cold paths are, so the loop and [`exec`]'s
 /// move path sit together in `.text.hot` (`sections.x`).
 #[inline(never)]
-pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), u32> {
+pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result<(), MoverError> {
     let mut rec = [[0u32; 8]; 7];
     for (k, e) in rec[..n].iter_mut().enumerate() {
         *e = entry_at(at + k as u64 * dm::ENTRY_BYTES);
@@ -143,17 +143,17 @@ pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result
 /// The roles read these words only once a later `KERNEL` or `LAUNCH` posts their
 /// generation, so one fence after the run is what orders them, as `op::POKE`'s is.
 #[inline(never)]
-fn poke_run(rec: &[[u32; 8]]) -> Result<(), u32> {
+fn poke_run(rec: &[[u32; 8]]) -> Result<(), MoverError> {
     reader_only()?;
     let count = rec[0][2];
     if count == 0 || count as usize > record::POKE_RUN_MAX {
-        return Err(dm::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     // A value past the run would be a word the host's expansion never writes.
     let mut k = count as usize;
     while k < record::POKE_RUN_MAX {
         if record::poke_run_word(rec, k) != 0 {
-            return Err(dm::error::OP);
+            return Err(MoverError::OP);
         }
         k += 1;
     }
@@ -161,10 +161,10 @@ fn poke_run(rec: &[[u32; 8]]) -> Result<(), u32> {
     // The run is at most 48 bytes and the mailboxes are 0x4000 apart, so first and
     // last inside a mailbox puts every word of it in that one.
     let Some(last) = first.checked_add(4 * (count - 1)) else {
-        return Err(dm::error::RANGE);
+        return Err(MoverError::RANGE);
     };
     if !dm::is_role_mailbox_word(first) || !dm::is_role_mailbox_word(last) {
-        return Err(dm::error::OP);
+        return Err(MoverError::OP);
     }
     for k in 0..count {
         wr(

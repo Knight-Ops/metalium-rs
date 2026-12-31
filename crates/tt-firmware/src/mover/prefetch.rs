@@ -9,7 +9,7 @@ use super::totals::add_cycles;
 use super::{rd, wall_clock, wr, FETCH_TXN, IS_NC, PREFETCH_TXN, TXN};
 use crate::M;
 use tt_firmware::{noc, LocalCell};
-use tt_isa::dm::{self, op, record};
+use tt_isa::dm::{self, op, record, MoverError};
 use tt_isa::noc::niu::TxnId;
 
 /// The chunk [`fetch_ahead`] is reading into `dataflow::AHEAD_CHUNK`: the next `PAIR_CALL`'s
@@ -27,7 +27,7 @@ pub(super) static OUTER: LocalCell<Option<(u64, u32)>> = LocalCell::new(None);
 pub(super) static SCANNED: LocalCell<u32> = LocalCell::new(0);
 
 /// The ID RISCV B's reads go out on: `TXN`, or `PREFETCH_TXN` while a prefetch record expands
-/// ([`run_record`]). In local data RAM, set before the first list.
+/// ([`super::records::run_record`]). In local data RAM, set before the first list.
 #[link_section = ".local"]
 pub(super) static READ_TXN: LocalCell<TxnId> = LocalCell::new(TXN);
 
@@ -50,10 +50,10 @@ pub(super) static PUMP_ERROR: LocalCell<u32> = LocalCell::new(0);
 #[link_section = ".local"]
 pub(super) static PUMP_AT: LocalCell<((u8, u8), u32)> = LocalCell::new(((0, 0), 0));
 
-/// Stop the queued prefetches at the first refusal, `code`.
-fn pump_fail(code: u32) {
+/// Stop the queued prefetches at the first refusal, `error`.
+fn pump_fail(error: MoverError) {
     if PUMP_ERROR.get() == 0 {
-        PUMP_ERROR.set(code);
+        PUMP_ERROR.set(error.word());
     }
     PUMP.set(None);
     PUMP_NEXT.set(None);
@@ -145,7 +145,7 @@ fn pump_reads(most: u32, all: bool) -> u32 {
 /// to finish a pair, kept the count above zero, and NC's `DONE` came only when the count
 /// happened to reach it: ~46 us a residual add under busy-unit prefetch
 /// (`docs/guide/l1-residency.md`).
-pub(super) fn finish_prefetch() -> Result<(), u32> {
+pub(super) fn finish_prefetch() -> Result<(), MoverError> {
     if IS_NC {
         return Ok(());
     }
@@ -226,13 +226,13 @@ pub(super) fn take_ahead(want: [u32; 3]) -> bool {
 
 /// Issue what is left of the queued prefetch and report its first refusal: before a prefetch
 /// `WAIT`, a new prefetch, and a list's end.
-pub(super) fn pump_finish() -> Result<(), u32> {
+pub(super) fn pump_finish() -> Result<(), MoverError> {
     pump(u32::MAX);
     let code = PUMP_ERROR.replace(0);
     if code == 0 {
         Ok(())
     } else {
-        Err(code)
+        Err(MoverError::from_word(code))
     }
 }
 

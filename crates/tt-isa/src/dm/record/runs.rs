@@ -125,15 +125,15 @@ words! {
 /// filled) or [`PAD_WRITE`]'s (`WRITE` true: each written back from it).
 pub(super) fn pad<const WRITE: bool>(
     rec: &[[u32; 8]],
-    emit: &mut impl FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: &mut impl FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     let h = &rec[0];
     let (value, first, count) = (Pad::value(h), Pad::first(h), Pad::count(h));
     let (rows, cols, stage, rt) = (Pad::rows(h), Pad::cols(h), Pad::stage(h), Pad::rt(h));
     let (count, rt) = (extent(count)?, extent(rt)?);
     let a = tensor(rec, 1)?;
     if a.ct == 0 || rows > 31 || cols > 31 {
-        return Err(super::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     let (ragged_r, ragged_c) = (rows != 0, cols != 0);
     let along_row = if ragged_r { a.ct } else { 0 };
@@ -143,7 +143,7 @@ pub(super) fn pad<const WRITE: bool>(
         0
     };
     if first + count > along_row + down_col {
-        return Err(super::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     for n in 0..count {
         let e = first + n;

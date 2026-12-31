@@ -6,7 +6,7 @@ use super::writes::wait_acks;
 use super::{rd, wr, BARRIER_TXN, IS_NC, RELEASE_TXN};
 use crate::{GATHER_PROBE, M};
 use tt_firmware::{noc, publish, LocalCell};
-use tt_isa::dm;
+use tt_isa::dm::{self, MoverError};
 use tt_isa::noc::niu::{Command, Niu};
 
 /// The coordinator's last release: `NIU_MST_WR_ACK_RECEIVED` before it, and the
@@ -37,7 +37,7 @@ pub(super) fn barrier(
     arrive: bool,
     release: bool,
     phase: u32,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     use tt_isa::noc::niu::Endpoint;
     let counter = Endpoint {
         x,
@@ -59,7 +59,7 @@ pub(super) fn barrier(
             me,
             BARRIER_TXN,
         )
-        .map_err(|_| dm::error::ALIGNMENT)?;
+        .map_err(|_| MoverError::ALIGNMENT)?;
     }
     // An arrival lands before its wait; another unit's split arrival before its pending wait.
     if arrive && (phase != ARRIVE || coordinator) {
@@ -118,7 +118,7 @@ pub(super) fn barrier(
             me,
             BARRIER_TXN,
         )
-        .map_err(|_| dm::error::ALIGNMENT)?;
+        .map_err(|_| MoverError::ALIGNMENT)?;
         noc::wait(BARRIER_TXN);
         publish();
         if (rd(M.at(dm::BARRIER_POLL)).wrapping_sub(target) as i32) >= 0 {
@@ -155,7 +155,7 @@ fn reached(v: u32, target: u32) -> bool {
 /// late waits no longer than its target needs.
 #[cold]
 #[inline(never)]
-fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
+fn release(me: (u8, u8), target: u32) -> Result<(), MoverError> {
     use tt_isa::mailbox::trace::release as at;
     let (before, expected) = LAST_RELEASE.get();
     if noc::wr_acks().wrapping_sub(before) < expected {
@@ -187,7 +187,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
             RELEASE_TXN,
             false,
         )
-        .map_err(|_| dm::error::ALIGNMENT)?;
+        .map_err(|_| MoverError::ALIGNMENT)?;
         noc::issue_multicast(&regs);
     }
     release_mark(at::RELEASED, 0);
@@ -197,7 +197,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), u32> {
 
 /// Whether this image has split barriers (`dm::SPLIT_BARRIERS`): RISCV B's, but not the gather
 /// probe's (`dm_b_probe`, whose slot has no room): there the word is ignored. A profiled B stamps
-/// the wait it defers into the next op ([`split_wait_mark`], `dm::SPLIT_WAIT`).
+/// the wait it defers into the next op (`barrier_stamps::split_wait_mark`, `dm::SPLIT_WAIT`).
 pub(super) const SPLIT_BUILT: bool = !IS_NC && !GATHER_PROBE;
 
 /// Split barriers, this list's setting. In local data RAM, set before the first list.
@@ -244,7 +244,7 @@ fn coordinating(me: (u8, u8)) -> Option<u32> {
 /// Wait for the pending barrier, if any (the coordinator releasing it), then tell NC of the pair
 /// started under it.
 #[inline(never)]
-pub(super) fn settle(me: (u8, u8)) -> Result<(), u32> {
+pub(super) fn settle(me: (u8, u8)) -> Result<(), MoverError> {
     if !SPLIT_BUILT {
         return Ok(());
     }
@@ -269,7 +269,7 @@ pub(super) fn settle(me: (u8, u8)) -> Result<(), u32> {
 /// Before a trace chunk's fetch with a barrier pending: the coordinator releases it first unless
 /// the chunk was read ahead, so its release waits for no GDDR round trip.
 #[inline(never)]
-pub(super) fn before_fetch(me: (u8, u8), ahead: bool) -> Result<(), u32> {
+pub(super) fn before_fetch(me: (u8, u8), ahead: bool) -> Result<(), MoverError> {
     if !ahead && coordinating(me).is_some() {
         settle(me)
     } else {
@@ -280,7 +280,7 @@ pub(super) fn before_fetch(me: (u8, u8), ahead: bool) -> Result<(), u32> {
 /// The coordinator, with a barrier pending: release it now if every unit has arrived. Nothing
 /// on another unit, which waits only in [`settle`].
 #[inline(never)]
-pub(super) fn poll_release(me: (u8, u8)) -> Result<(), u32> {
+pub(super) fn poll_release(me: (u8, u8)) -> Result<(), MoverError> {
     if let Some(target) = coordinating(me) {
         publish();
         if reached(rd(dm::BARRIER_COUNTER), target) {
@@ -293,7 +293,7 @@ pub(super) fn poll_release(me: (u8, u8)) -> Result<(), u32> {
 /// Before entry `head` with a barrier pending ([`dm::split_early`]): run it under the barrier,
 /// counted in `dm::SPLIT_EARLY`, or wait first.
 #[inline(never)]
-pub(super) fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), u32> {
+pub(super) fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), MoverError> {
     if dm::split_early(head) {
         wr(
             M.at(dm::SPLIT_EARLY),
@@ -308,7 +308,7 @@ pub(super) fn before_entry(me: (u8, u8), head: &[u32; 8]) -> Result<(), u32> {
 /// At a list's end: a barrier still pending is waited for; after a refusal it is forgotten, with
 /// the pair start it kept from NC (the host resets the tile after a failed region).
 #[inline(always)]
-pub(super) fn settle_end(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
+pub(super) fn settle_end(me: (u8, u8), result: Result<(), MoverError>) -> Result<(), MoverError> {
     if !SPLIT_BUILT {
         return result;
     }
@@ -316,7 +316,7 @@ pub(super) fn settle_end(me: (u8, u8), result: Result<(), u32>) -> Result<(), u3
 }
 
 #[inline(never)]
-fn settle_end_split(me: (u8, u8), result: Result<(), u32>) -> Result<(), u32> {
+fn settle_end_split(me: (u8, u8), result: Result<(), MoverError>) -> Result<(), MoverError> {
     if result.is_err() {
         PENDING.set(None);
         NC_SEQ.set(0);

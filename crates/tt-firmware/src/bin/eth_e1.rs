@@ -9,7 +9,7 @@
 #![no_main]
 
 use tt_firmware::{cycles, l1_read32, l1_write32, mailbox_word, noc, publish};
-use tt_isa::eth::{mover, mover::event, mover::queue, mover::ring};
+use tt_isa::eth::mover::{self, queue, ring, EthMoverError, Event};
 use tt_isa::mailbox::offset;
 use tt_isa::noc::niu::{Niu, TxnId};
 
@@ -57,24 +57,24 @@ struct Nic {
 
 /// Note the step the loop is in ([`queue::PHASE`]), for a host reading a
 /// stalled end.
-fn phase(event: u32) {
-    wr(queue::PHASE, event);
+fn phase(event: Event) {
+    wr(queue::PHASE, event.word());
     publish();
 }
 
 /// Record `event` for `seq` in the trace ring, if the host asked
 /// (`mover::TRACE`) and there is room. Stamped by this core's own counter.
-fn trace(event: u32, seq: u32) {
+fn trace(event: Event, seq: u32) {
     phase(event);
     if rd(mover::TRACE) != 0 {
         record(event, seq);
     }
 }
 
-fn fail(code: u32) -> ! {
-    wr(mover::ERROR, code);
+fn fail(code: EthMoverError) -> ! {
+    wr(mover::ERROR, code.word());
     publish();
-    tt_firmware::fail(code)
+    tt_firmware::fail(code.word())
 }
 
 /// `a` has reached `b`, modulo 2^32.
@@ -84,19 +84,19 @@ fn reached(a: u32, b: u32) -> bool {
 
 /// Note a step: the breadcrumb (no fence: the loop's top publishes), and the
 /// trace ring if the pass found tracing on.
-fn stamp(tracing: bool, event: u32, seq: u32) {
-    wr(queue::PHASE, event);
+fn stamp(tracing: bool, event: Event, seq: u32) {
+    wr(queue::PHASE, event.word());
     if tracing {
         record(event, seq);
     }
 }
 
 /// `event` for `seq` in the trace ring, while there is room.
-fn record(event: u32, seq: u32) {
+fn record(event: Event, seq: u32) {
     let n = rd(mover::TRACE_COUNT);
     if n < mover::TRACE_EVENTS {
         let at = mover::TRACE_RING + u64::from(n) * mover::TRACE_RECORD_BYTES;
-        wr(at, event);
+        wr(at, event.word());
         wr(at + 4, seq);
         wr(at + 8, cycles());
         wr(at + 12, 0);
@@ -132,7 +132,7 @@ pub extern "Rust" fn firmware_main() -> ! {
     };
     // A count left on this NIU by an earlier image held in reset mid-request
     // would make every wait here wrong: wait for it to drain, or say so.
-    drain_or(me, TXN, mover::error::NOC_INHERITED);
+    drain_or(me, TXN, EthMoverError::NOC_INHERITED);
     if rd(ring::MODE) != 0 {
         ring_main(me);
     }
@@ -165,7 +165,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         let r = rd(mover::INBOX);
         if r != 0 && r != received && rd(mover::INBOX + 28) == r {
             if r != mover::next_seq(received) && !legacy() {
-                anomaly(me, mover::error::RECORD_SEQ, mover::next_seq(received), r);
+                anomaly(me, EthMoverError::RECORD_SEQ, mover::next_seq(received), r);
             }
             receive(me, r);
             received = r;
@@ -176,9 +176,9 @@ pub extern "Rust" fn firmware_main() -> ! {
         if ack != 0 && ack != rd(mover::ACKED) {
             let sent = rd(mover::SENT);
             if ack != sent && !legacy() {
-                anomaly(me, mover::error::ACK_SEQ, sent, ack);
+                anomaly(me, EthMoverError::ACK_SEQ, sent, ack);
             }
-            trace(event::ACK_SEEN, ack);
+            trace(Event::ACK_SEEN, ack);
             wr(mover::ACKED, ack);
         }
         if let Some(w) = &mut window {
@@ -190,7 +190,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         // blocking wait here, so a receive is never held behind a send.
         let len = rd(queue::LEN);
         if len > queue::MAX {
-            fail(mover::error::LENGTH);
+            fail(EthMoverError::LENGTH);
         }
         if len != 0 && rd(mover::ACKED) == rd(mover::SENT) {
             let issued = rd(queue::ISSUED);

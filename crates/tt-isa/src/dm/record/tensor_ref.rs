@@ -14,7 +14,7 @@ use bitflags::bitflags;
 /// is row `r = t / ct` and column `c = t % ct` of the grid; column `c`'s `col_tiles` tiles are
 /// consecutive slots on `channels[c % n]`, from slot `(c / n) * col_tiles` of the region there,
 /// row `r` at slot `(c / n) * col_tiles + r`. The tiles are the same as interleaved ones; only
-/// where they sit differs. Every other record refuses such a reference ([`super::error::LAYOUT`]).
+/// where they sit differs. Every other record refuses such a reference ([`MoverError::LAYOUT`]).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct TensorRef {
     pub n: u8,
@@ -31,7 +31,7 @@ pub struct TensorRef {
     /// [`TILE_SLOT`] stride, so a kernel's slots do not move. [`SELECT_ROWS`] reads one with
     /// [`SelectRowsFlags::BF16`]. Every other record, and the moves that work on FP32 datums
     /// ([`op::READ_TRANSPOSED`], [`op::READ_BROADCAST_COL`]), refuse a BF16 slot
-    /// ([`super::error::RANGE`]).
+    /// ([`MoverError::RANGE`]).
     pub slot: u32,
 }
 
@@ -47,7 +47,7 @@ bitflags! {
         /// layout (`docs/learnings/failed-approaches.md`), and nothing sets it. An interleaved `B`
         /// carrying it is read a tile at a time, the same bytes into the same slots the pieces
         /// moved, so the hot arm spends nothing on it; beside a `B` laid by column it is refused
-        /// ([`super::error::LAYOUT`]).
+        /// ([`MoverError::LAYOUT`]).
         const LAID_FOR_READER = 1;
         /// The tensor is laid by column ([`TensorRef::col_tiles`], in word 5).
         const BY_COLUMN = 2;
@@ -145,7 +145,7 @@ impl TensorRef {
         }
     }
 
-    /// The bytes of a tile's data, after its [`TILE_DATA`] header: 4,096 for FP32, 2,048 for BF16.
+    /// The bytes of a tile's data, after its [`crate::dm::TILE_DATA`] header: 4,096 for FP32, 2,048 for BF16.
     pub(super) const fn data_bytes(&self) -> u32 {
         if self.slot == 0 {
             4096
@@ -227,8 +227,8 @@ pub(super) fn l1_by_column(rec: &[[u32; 8]], at: usize) -> bool {
 }
 
 /// The reference at `rec[at]`, interleaved: every record but a [`GATHER`]'s `B` reads only
-/// those, and refuses one laid by column ([`super::error::LAYOUT`]) rather than misaddress it.
-/// Its slots are FP32's: a BF16 slot ([`TensorRef::slot`]) is refused ([`super::error::RANGE`]).
+/// those, and refuses one laid by column ([`MoverError::LAYOUT`]) rather than misaddress it.
+/// Its slots are FP32's: a BF16 slot ([`TensorRef::slot`]) is refused ([`MoverError::RANGE`]).
 pub(super) fn tensor(rec: &[[u32; 8]], at: usize) -> Result<TensorRef, MoverError> {
     tensor_of(rec, at, false, false)
 }

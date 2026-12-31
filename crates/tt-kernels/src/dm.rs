@@ -325,8 +325,7 @@ impl<N: NocId> DataMover<N> {
         if !self.mover.permits(o) {
             return Err(DmError::Invalid(MoverError::DIRECTION));
         }
-        Descriptor::decode(u32::from(self.usable), o, c, p, off, a, n)
-            .map_err(|word| DmError::Invalid(MoverError::from_word(word)))?;
+        Descriptor::decode(u32::from(self.usable), o, c, p, off, a, n).map_err(DmError::Invalid)?;
         for (at, v) in words {
             d.write32(w, self.tile, at, v)?;
         }

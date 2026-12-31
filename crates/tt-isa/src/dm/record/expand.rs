@@ -7,28 +7,34 @@ use super::*;
 /// each to `emit` in order, and stop at the first error either returns.
 ///
 /// The host's expansion, for validation: it has no L1, so a [`SELECT_ROWS`]
-/// or [`SCATTER_ROWS`] index reads as `0` (see there).
-pub fn expand(rec: &[[u32; 8]], emit: impl FnMut([u32; 8]) -> Result<(), u32>) -> Result<(), u32> {
+/// or [`SCATTER_ROWS`] index reads as `0` (see there). It takes any words: a record whose own sums
+/// would pass a word is refused before it expands ([`bounds::check`]), which the movers' expansions
+/// ([`expand_reads_into`], [`expand_writes`]) leave to it.
+pub fn expand(
+    rec: &[[u32; 8]],
+    emit: impl FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
+    bounds::check(rec)?;
     let mut zero = |_| 0;
     match rec.first() {
         Some(h) if h[0] == GATHER_INDEXED => {
             let g = indexed_gather(rec, &mut zero)?;
+            bounds::check(&g)?;
             expand_for::<true, true>(&g, &mut zero, &mut Entries(emit))
         }
         _ => expand_for::<true, true>(rec, &mut zero, &mut Entries(emit)),
     }
 }
 
-/// [`expand`] of the reading records only ([`Direction::Read`]): what RISCV
-/// B's firmware calls, so the writing records' code is not in its image. A
-/// writing record is [`super::error::DIRECTION`]. `index` reads the L1 word
+/// [`expand()`] of the reading records only ([`Direction::Read`]), of a record [`expand()`] takes. A
+/// writing record is [`MoverError::DIRECTION`]. `index` reads the L1 word
 /// at an address, for [`SELECT_ROWS`]; the caller has made the indices
 /// visible (waited for the reads that fetched them) before it calls.
 pub fn expand_reads(
     rec: &[[u32; 8]],
     mut index: impl FnMut(u32) -> u32,
-    emit: impl FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: impl FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     match rec.first() {
         Some(h) if h[0] == GATHER_INDEXED => {
             let g = indexed_gather(rec, &mut index)?;
@@ -40,23 +46,23 @@ pub fn expand_reads(
 
 /// [`expand_reads`] into a [`Sink`], which may take a gather's whole-tile reads as their words
 /// ([`Sink::read`]) rather than as entries: what RISCV B's firmware calls. A [`GATHER_INDEXED`] is
-/// the caller's to resolve first ([`indexed_gather`]); here it is [`super::error::OP`].
+/// the caller's to resolve first ([`indexed_gather`]); here it is [`MoverError::OP`].
 pub fn expand_reads_into(
     rec: &[[u32; 8]],
     mut index: impl FnMut(u32) -> u32,
     sink: &mut impl Sink,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     expand_for::<true, false>(rec, &mut index, sink)
 }
 
-/// [`expand`] of the writing records only: what RISCV NC's firmware calls.
+/// [`expand()`] of the writing records only: what RISCV NC's firmware calls.
 /// `index` reads the L1 word at an address, for [`SCATTER_ROWS`]; the caller
 /// has made the indices visible before it calls.
 pub fn expand_writes(
     rec: &[[u32; 8]],
     mut index: impl FnMut(u32) -> u32,
-    emit: impl FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: impl FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     expand_for::<false, true>(rec, &mut index, &mut Entries(emit))
 }
 
@@ -65,11 +71,18 @@ pub fn expand_writes(
 /// are those entries ([`Sink::read`]). A sink that takes the words makes the same reads from
 /// them, in the same order among the entries, without the entry between.
 pub trait Sink {
-    fn entry(&mut self, e: [u32; 8]) -> Result<(), u32>;
+    fn entry(&mut self, e: [u32; 8]) -> Result<(), MoverError>;
 
     /// `[op::READ, channel, port, offset, to, len, 0, 0]`.
     #[inline(always)]
-    fn read(&mut self, channel: u32, port: u32, offset: u32, to: u32, len: u32) -> Result<(), u32> {
+    fn read(
+        &mut self,
+        channel: u32,
+        port: u32,
+        offset: u32,
+        to: u32,
+        len: u32,
+    ) -> Result<(), MoverError> {
         self.entry(
             Move {
                 op: MoveOp::Read,
@@ -95,7 +108,7 @@ pub trait Sink {
         port0: u32,
         to: u32,
         len: u32,
-    ) -> Result<(), u32> {
+    ) -> Result<(), MoverError> {
         let mut port = port0 % PORTS;
         for k in 0..count {
             let (ch, off) = cursor.next_with_slot(u64::from(len))?;
@@ -109,9 +122,9 @@ pub trait Sink {
 /// A closure that takes every entry, a gather's reads among them.
 struct Entries<F>(F);
 
-impl<F: FnMut([u32; 8]) -> Result<(), u32>> Sink for Entries<F> {
+impl<F: FnMut([u32; 8]) -> Result<(), MoverError>> Sink for Entries<F> {
     #[inline(always)]
-    fn entry(&mut self, e: [u32; 8]) -> Result<(), u32> {
+    fn entry(&mut self, e: [u32; 8]) -> Result<(), MoverError> {
         (self.0)(e)
     }
 }
@@ -121,14 +134,14 @@ fn expand_for<const READS: bool, const WRITES: bool>(
     rec: &[[u32; 8]],
     index: &mut impl FnMut(u32) -> u32,
     sink: &mut impl Sink,
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     let h = rec[0];
     if rec.len() != len(h[0]) || !is_record(h[0]) {
-        return Err(super::error::OP);
+        return Err(MoverError::OP);
     }
     match direction(h[0]) {
-        Some(Direction::Read) if !READS => return Err(super::error::DIRECTION),
-        Some(Direction::Write) if !WRITES => return Err(super::error::DIRECTION),
+        Some(Direction::Read) if !READS => return Err(MoverError::DIRECTION),
+        Some(Direction::Write) if !WRITES => return Err(MoverError::DIRECTION),
         _ => {}
     }
     match h[0] {
@@ -144,7 +157,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 cols,
             }) = Gather::of(&h)
             else {
-                return Err(super::error::OP);
+                return Err(MoverError::OP);
             };
             let a_t = word.contains(GatherFlags::A_TRANSPOSED);
             let b_t = word.contains(GatherFlags::B_TRANSPOSED);
@@ -153,15 +166,15 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             let b_resident = word.contains(GatherFlags::B_RESIDENT);
             // A prefetch or a stream reads `B` with a cap of its own: it has `B` to read.
             if b_resident && word.intersects(GatherFlags::PREFETCH | GatherFlags::STREAM) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let b_unpacked = word.contains(GatherFlags::B_UNPACK_TRANSPOSE);
             if b_unpacked && !b_t {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let b_slot = word.b_slot()?;
             if word.b_transpose_refused() {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let a_slot = word.a_slot()?;
             // A prefetch's reads stay in flight under the entries after it: plain reads only,
@@ -171,16 +184,16 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                     || (b_t && !b_unpacked)
                     || word.contains(GatherFlags::STREAM))
             {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let (rows, cols) = (extent(rows)?, extent(cols)?);
             let (a, b) = (tensor_any(rec, 1)?, tensor_any(rec, 3)?);
             if !slot_agrees(&a, a_slot) || !slot_agrees(&b, b_slot) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             // Tile (i, j) of op(X), into L1 at `to`.
             let fetch =
-                |x: &TensorRef, t: bool, i: u32, j: u32, to: u32| -> Result<[u32; 8], u32> {
+                |x: &TensorRef, t: bool, i: u32, j: u32, to: u32| -> Result<[u32; 8], MoverError> {
                     let ((channel, offset), op) = if t {
                         (x.tile(j, i)?, MoveOp::ReadTransposed)
                     } else {
@@ -201,7 +214,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // transposed one is read down a column.
             let thin = word.rows();
             if thin > 16 || (thin != 0 && a_t) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             // A by-column operand the record reads, or a mark of the L1 order on one, goes out of
             // line once a record: what follows is the interleaved code as it was before the
@@ -310,7 +323,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 cols,
             }) = Scatter::of(&h)
             else {
-                return Err(super::error::OP);
+                return Err(MoverError::OP);
             };
             let (rows, cols) = (extent(rows)?, extent(cols)?);
             let c = tensor_slotted(rec, 1)?;
@@ -348,19 +361,19 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // 5 is zero).
             let ct = if grid_ct != 0 { grid_ct } else { x.ct };
             if ct == 0 || x.ct == 0 || (row && col) {
-                return Err(super::error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             let column_major = read && flags.contains(ReadRunFlags::COLUMN_MAJOR);
             if column_major && grid_rt == 0 {
-                return Err(super::error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             let transposed = read && flags.contains(ReadRunFlags::TRANSPOSED);
             if transposed && (row || col || column_major) {
-                return Err(super::error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             // The moves that work on FP32 datums take FP32 tiles only.
             if x.slot != 0 && (transposed || (col && !flags.contains(ReadRunFlags::AS_IT_LIES))) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let (whole, data) = (x.slot_bytes() as u32, x.data_bytes());
             let (mut i, mut j) = if column_major {
@@ -438,23 +451,23 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 word,
             }) = SelectRows::of(&h)
             else {
-                return Err(super::error::OP);
+                return Err(MoverError::OP);
             };
             // A BF16 table names its slots; an FP32 one none.
             let half = word.half();
             let dense = word.is_dense();
             let (blocks, block) = word.block();
             if word.refused(half, dense, (blocks, block)) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             if count > 32 || bound > i32::MAX as u32 >> block {
-                return Err(super::error::LENGTH);
+                return Err(MoverError::LENGTH);
             }
             // A dense table's row is a tile row of its own, and its columns lie in slot `j0`
             // from column `at`.
             let at = word.at();
             if dense && at + extent(cols)? > 32 {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let (log, span) = if dense { (0, 1) } else { (5, cols) };
             let (rows, all) = (count << block, bound << block);
@@ -467,7 +480,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             let index_word = |r: u32| idx_at + SLOT_DATA + (r / 16 * 256 + r % 16) * 4;
             for r in 0..count {
                 if index(index_word(r)) >= bound {
-                    return Err(super::error::DOMAIN);
+                    return Err(MoverError::DOMAIN);
                 }
             }
             if half != 0 && !dense && !blocks {
@@ -529,14 +542,14 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 word,
             }) = ScatterRows::of(&h)
             else {
-                return Err(super::error::OP);
+                return Err(MoverError::OP);
             };
             // Rows laid dense are `2^log` a slot, each one piece; in face order 32, in two halves.
             // One loop for both, as `SELECT_ROWS`.
             let dense = word.is_dense();
             let (log, known) = word.rows_log(dense);
             if word.refused(dense, log, known) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             let (first, mut end) = word.range()?;
             // A BF16 tensor names its slots, and only a BF16 one does.
@@ -551,7 +564,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             let index_word = |r: u32| idx_at + SLOT_DATA + scattered_index(column, r);
             for r in 0..count {
                 if index(index_word(r)) >= bound {
-                    return Err(super::error::DOMAIN);
+                    return Err(MoverError::DOMAIN);
                 }
             }
             let mut port = 0;
@@ -610,23 +623,23 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // RISCV B's, as `Mover::permits` has it: it is not a write, so NC does not
             // reach the mailbox words through a record either.
             if !READS {
-                return Err(super::error::DIRECTION);
+                return Err(MoverError::DIRECTION);
             }
             let count = PokeRun::count(&h) as usize;
             if count == 0 || count > POKE_RUN_MAX {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             // The words past the run are zero, so a record cannot carry a value
             // the expansion never writes and the card's own loop would.
             for k in count..POKE_RUN_MAX {
                 if poke_run_word(rec, k) != 0 {
-                    return Err(super::error::OP);
+                    return Err(MoverError::OP);
                 }
             }
             for k in 0..count {
                 let at = PokeRun::address(&h)
                     .checked_add(4 * k as u32)
-                    .ok_or(super::error::RANGE)?;
+                    .ok_or(MoverError::RANGE)?;
                 // Every word through `op::POKE`, which bounds it to one role's mailbox.
                 sink.entry(
                     Poke {
@@ -639,7 +652,7 @@ fn expand_for<const READS: bool, const WRITES: bool>(
         }
         FILL_PAD => pad::<false>(rec, &mut |e| sink.entry(e))?,
         PAD_WRITE => pad::<true>(rec, &mut |e| sink.entry(e))?,
-        _ => return Err(super::error::OP),
+        _ => return Err(MoverError::OP),
     }
     Ok(())
 }

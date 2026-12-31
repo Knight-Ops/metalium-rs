@@ -89,7 +89,7 @@ fn walked(
     outer: u32,
     inner: u32,
     slot: u32,
-) -> Result<Vec<[u32; 8]>, u32> {
+) -> Result<Vec<[u32; 8]>, MoverError> {
     let w = ColumnWalk {
         r0,
         c0,
@@ -121,7 +121,7 @@ fn a_tensor_laid_by_column_puts_each_column_in_one_channel() {
         assert_eq!(TensorRef::decode(w), Ok(x));
         let (r_first, c_first) = (first / ct, first % ct);
         let rows = col_tiles - r_first;
-        let range = Err(super::super::error::RANGE);
+        let range = Err(MoverError::RANGE);
         for slot in [TILE_SLOT as u32, 2112] {
             for r0 in 0..rows {
                 for c0 in 0..ct - c_first {
@@ -192,12 +192,12 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
             assert_eq!(reads, oracle, "{what}");
             let ahead = read_ahead(&rec);
             let layout = MoverError::LAYOUT;
-            assert_eq!(expanded_reads(&ahead), Err(layout.word()), "{what}: ahead");
+            assert_eq!(expanded_reads(&ahead), Err(layout), "{what}: ahead");
             let pump = PrefetchCursor::new(&ahead).map(|_| ());
             assert_eq!(pump, Err(layout), "{what}: pump");
             // One column past the row's end.
             let wide = b_gather(word, kt, ct - cols, cols + 1, &b, false);
-            let past = Err(super::super::error::RANGE);
+            let past = Err(MoverError::RANGE);
             assert_eq!(expanded_reads(&wide), past, "{what}: past the row");
         }
     }
@@ -222,7 +222,7 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
         // Down a column past its length (rows 5..14 of 13): refused, not read from the next.
         let short = by_column(8, 12, 13, 0);
         let rec = b_gather(flagged(flags), kt, j0, cols, &short, false);
-        let past = Err(super::super::error::RANGE);
+        let past = Err(MoverError::RANGE);
         assert_eq!(expanded_reads(&rec), past, "{flags:?}, past");
     }
 }
@@ -234,11 +234,18 @@ fn a_block_reads_a_b_laid_by_column_a_tile_at_a_time() {
 fn an_a_beside_a_b_laid_by_column_is_read_inline() {
     struct Counted(Vec<[u32; 8]>, usize);
     impl Sink for Counted {
-        fn entry(&mut self, e: [u32; 8]) -> Result<(), u32> {
+        fn entry(&mut self, e: [u32; 8]) -> Result<(), MoverError> {
             self.0.push(e);
             Ok(())
         }
-        fn read(&mut self, ch: u32, port: u32, off: u32, to: u32, len: u32) -> Result<(), u32> {
+        fn read(
+            &mut self,
+            ch: u32,
+            port: u32,
+            off: u32,
+            to: u32,
+            len: u32,
+        ) -> Result<(), MoverError> {
             self.1 += 1;
             self.entry([op::READ, ch, port, off, to, len, 0, 0])
         }
@@ -535,14 +542,13 @@ fn a_b_laid_by_column_read_by_column_comes_in_large_pieces() {
     }
 }
 
-/// What a layout mark cannot describe is refused ([`super::super::error::LAYOUT`]) before
+/// What a layout mark cannot describe is refused ([`MoverError::LAYOUT`]) before
 /// anything is read: an L1 order by column over an interleaved, transposed or resident `B`
 /// or on `A`, a reader's piece mark beside a layout by column; and every record but a
 /// [`GATHER`] refuses a tensor laid by column, where the same record interleaved expands.
 /// A block past its columns or their length is out of range.
 #[test]
 fn what_a_layout_by_column_cannot_take_is_refused() {
-    use super::super::error::{LAYOUT, RANGE};
     let by_col = by_column(8, 16, 8, 0);
     let interleaved = TensorRef {
         n: 8,
@@ -557,7 +563,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
     // The order by column over an interleaved `B`.
     let mut rec = b_gather(stream, 4, 0, 2, &interleaved, false);
     RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
-    assert_eq!(read(&rec), Err(LAYOUT));
+    assert_eq!(read(&rec), Err(MoverError::LAYOUT));
     assert_eq!(
         PrefetchCursor::new(&read_ahead(&rec)),
         Err(MoverError::LAYOUT)
@@ -566,7 +572,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
     // order the slots hold: nothing is read.
     let mut rec = b_gather(transposed, 4, 0, 2, &by_col, false);
     RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
-    assert_eq!(read(&rec), Err(LAYOUT));
+    assert_eq!(read(&rec), Err(MoverError::LAYOUT));
     let mut rec = b_gather(resident, 4, 0, 2, &by_col, false);
     RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Ok(()), "resident and marked: nothing read");
@@ -580,19 +586,23 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
     );
     let mut rec = b_gather(PLAIN, 4, 0, 2, &by_col, false);
     RefMarks::L1_BY_COLUMN.add_to(&mut rec[1]);
-    assert_eq!(read(&rec), Err(LAYOUT));
+    assert_eq!(read(&rec), Err(MoverError::LAYOUT));
     let mut rec = b_gather(stream, 4, 0, 2, &by_col, false);
     RefMarks::LAID_FOR_READER.add_to(&mut rec[3]);
-    assert_eq!(read(&rec), Err(LAYOUT));
+    assert_eq!(read(&rec), Err(MoverError::LAYOUT));
     // Past the grid's columns, or the columns' length.
     let mut rec = b_gather(stream, 4, 15, 2, &by_col, false);
     RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
-    assert_eq!(read(&rec), Err(RANGE));
+    assert_eq!(read(&rec), Err(MoverError::RANGE));
     let mut rec = b_gather(stream, 9, 0, 2, &by_col, false);
     RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
-    assert_eq!(read(&rec), Err(RANGE));
+    assert_eq!(read(&rec), Err(MoverError::RANGE));
     let mut rec = b_gather(PLAIN, 9, 0, 2, &by_col, false);
-    assert_eq!(read(&rec), Err(RANGE), "a tile at a time, past the length");
+    assert_eq!(
+        read(&rec),
+        Err(MoverError::RANGE),
+        "a tile at a time, past the length"
+    );
     rec[0][1] = GatherWord::from_bits(rec[0][1])
         .with(GatherFlags::B_RESIDENT)
         .bits();
@@ -619,7 +629,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
         );
         assert_eq!(
             expand(&rec_of(&by_col), |_| Ok(())),
-            Err(LAYOUT),
+            Err(MoverError::LAYOUT),
             "op {:#x} by column",
             head[0]
         );
@@ -627,7 +637,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
         RefMarks::L1_BY_COLUMN.add_to(&mut marked[1]);
         assert_eq!(
             expand(&marked, |_| Ok(())),
-            Err(LAYOUT),
+            Err(MoverError::LAYOUT),
             "op {:#x} marked",
             head[0]
         );

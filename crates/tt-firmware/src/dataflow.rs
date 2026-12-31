@@ -1,6 +1,9 @@
 use crate::{l1_read32, l1_write32, publish};
 use tt_isa::dataflow::{self, Action, Channel, Endpoint, Release, Stream};
-use tt_isa::{dm, mailbox};
+use tt_isa::{
+    dm::{self, MoverError},
+    mailbox,
+};
 
 fn read(address: u64) -> u32 {
     // SAFETY: every address in this module is an aligned L1 word: a role's or a mover's mailbox, or a
@@ -13,24 +16,24 @@ fn write(address: u64, value: u32) {
 }
 
 #[inline(never)]
-pub fn check() -> Result<(), u32> {
+pub fn check() -> Result<(), MoverError> {
     publish();
     let abort = read(dataflow::ABORT);
     if abort != 0 {
-        return Err(abort);
+        return Err(MoverError::from_word(abort));
     }
     for role in 0..3 {
         if read(mailbox::role::Mailbox::of(role).status()) == mailbox::status::PANICKED {
-            abort_with(dm::error::ROLE);
-            return Err(dm::error::ROLE);
+            abort_with(MoverError::ROLE);
+            return Err(MoverError::ROLE);
         }
     }
     for base in [dm::MAILBOX_BASE, dm::nc::MAILBOX_BASE] {
         if read(base + dm::QUEUE_ERROR - dm::MAILBOX_BASE) != 0
             || read(base + mailbox::offset::STATUS) == mailbox::status::PANICKED
         {
-            abort_with(dm::error::PEER);
-            return Err(dm::error::PEER);
+            abort_with(MoverError::PEER);
+            return Err(MoverError::PEER);
         }
     }
     Ok(())
@@ -66,18 +69,18 @@ impl Poll {
 
     /// One turn. It fences, so that what the caller reads next is fresh.
     #[inline(always)]
-    pub fn tick(&mut self) -> Result<(), u32> {
+    pub fn tick(&mut self) -> Result<(), MoverError> {
         publish();
         let abort = read(dataflow::ABORT);
         if abort != 0 {
-            return Err(abort);
+            return Err(MoverError::from_word(abort));
         }
         self.count()
     }
 
     /// A turn whose caller has read the abort word itself.
     #[inline(always)]
-    fn count(&mut self) -> Result<(), u32> {
+    fn count(&mut self) -> Result<(), MoverError> {
         self.until_check -= 1;
         if self.until_check == 0 {
             self.until_check = CHECK_EVERY;
@@ -87,8 +90,8 @@ impl Poll {
     }
 }
 
-pub fn abort_with(code: u32) {
-    write(dataflow::ABORT, code);
+pub fn abort_with(error: MoverError) {
+    write(dataflow::ABORT, error.word());
     publish();
 }
 
@@ -108,10 +111,10 @@ pub fn buffer(
     capacity: u16,
     endpoint: Endpoint,
     actor: u32,
-) -> Result<(), u32> {
-    let channel = Channel::of(stream, capacity).ok_or(dm::error::OP)?;
+) -> Result<(), MoverError> {
+    let channel = Channel::of(stream, capacity).ok_or(MoverError::OP)?;
     if !channel.permits(endpoint, action) {
-        return Err(dm::error::OP);
+        return Err(MoverError::OP);
     }
     publish();
     let counts = || {
@@ -129,7 +132,7 @@ pub fn buffer(
         Action::Pop if dataflow::ready(received, consumed, 1) => {
             write(channel.address + 4, u32::from(consumed.wrapping_add(1)));
         }
-        Action::Push | Action::Pop => return Err(dm::error::LENGTH),
+        Action::Push | Action::Pop => return Err(MoverError::LENGTH),
         Action::Reserve | Action::Wait => {
             let over = |(received, consumed)| match action {
                 Action::Reserve => dataflow::room(received, consumed, capacity, 1),
@@ -157,7 +160,7 @@ pub fn buffer(
 /// Wait until `target` output batches are packed by T2, or written out and
 /// released by NC (the output counters' received or consumed count), or
 /// `target` transfer batches are (the transfer counters' consumed count).
-pub fn released(target: u16, which: Release) -> Result<(), u32> {
+pub fn released(target: u16, which: Release) -> Result<(), MoverError> {
     let counter = match which {
         Release::Packed => dataflow::OUTPUT,
         Release::Written => dataflow::OUTPUT + 4,
@@ -184,7 +187,7 @@ pub fn released(target: u16, which: Release) -> Result<(), u32> {
 /// poll fences, so the NoC's write is seen, and one that finds the word short reads the abort word,
 /// so a wait that will never end is cancelled.
 #[inline(never)]
-pub fn credit(address: u64, target: u32, actor: u32) -> Result<(), u32> {
+pub fn credit(address: u64, target: u32, actor: u32) -> Result<(), MoverError> {
     credit_with(address, target, actor, || {})
 }
 
@@ -197,7 +200,7 @@ pub fn credit_with(
     target: u32,
     actor: u32,
     mut turn: impl FnMut(),
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     let over = || (read(address).wrapping_sub(target) as i32) >= 0;
     publish();
     if over() {
@@ -291,7 +294,7 @@ impl Turns {
 
     /// Wait for the batch's slot: an operand for T0, room for T2.
     #[inline(always)]
-    pub fn begin(&mut self) -> Result<(), u32> {
+    pub fn begin(&mut self) -> Result<(), MoverError> {
         let (Some((stream, action)), Some((_, peer))) = (self.stream(), self.counters()) else {
             return Ok(());
         };
@@ -320,7 +323,7 @@ impl Turns {
 
     /// Retire `batch` and wait until the other roles have.
     #[inline(always)]
-    pub fn meet(&mut self, batch: u32) -> Result<(), u32> {
+    pub fn meet(&mut self, batch: u32) -> Result<(), MoverError> {
         write(self.reason(), dataflow::RETIRE_WAIT);
         write(dataflow::ROLE_PROGRESS + u64::from(self.role) * 4, batch);
         let mut poll = Poll::new();
@@ -332,7 +335,7 @@ impl Turns {
             let at = [0, 4, 8].map(|role| read(dataflow::ROLE_PROGRESS + role));
             // Before the meeting, though it may be over: what follows it is a kernel.
             if abort != 0 {
-                return Err(abort);
+                return Err(MoverError::from_word(abort));
             }
             if at[0] >= batch && at[1] >= batch && at[2] >= batch {
                 self.peer = peer as u16;

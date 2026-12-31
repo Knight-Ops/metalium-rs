@@ -357,7 +357,7 @@ pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
 /// One matmul block's operands with `B` moved by an index already in L1, GDDR -> L1: a
 /// [`GATHER`]'s header, `A` and `B`, then `[idx_at, r, block, bound, mode, skip, 0, 0]`. The mover
 /// reads `v`, index `r` (`0..32`) of the I32 tile at `idx_at` (the datum at `(0, r)`, as
-/// [`SELECT_ROWS`] reads its indices), refuses `v >= bound` ([`super::error::DOMAIN`]) before any
+/// [`SELECT_ROWS`] reads its indices), refuses `v >= bound` ([`MoverError::DOMAIN`]) before any
 /// read, and expands the [`GATHER`] with `B` moved by `v` blocks of `block` tiles:
 ///
 /// - [`GATHER_INDEXED_COLUMNS`]: `B`'s first column `j0` becomes `v block + j0`. The record's columns
@@ -374,9 +374,9 @@ pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
 /// the keys `B` transposed by the unpacker. Everything else is the [`GATHER`]'s: its flags, checks,
 /// reads and L1 slots. `B` is read from GDDR, and not by a prefetch (its reads are issued here,
 /// after the index is read): [`GatherFlags::B_RESIDENT`] and [`GatherFlags::PREFETCH`] are
-/// [`super::error::RANGE`], and so is [`GatherFlags::B_TRANSPOSED`] but with
+/// [`MoverError::RANGE`], and so is [`GatherFlags::B_TRANSPOSED`] but with
 /// [`GatherFlags::B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As
-/// [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and [`expand_reads`] reads it
+/// [`SELECT_ROWS`], the host's [`expand()`] reads the index as `0`, and [`expand_reads`] reads it
 /// with the caller's reader.
 ///
 /// **Skipped blocks** (word 5 of the sixth row, `skip`; 0: none, every index below `bound` read;
@@ -385,7 +385,7 @@ pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
 /// neither `A` nor `B` (the [`GATHER`] with [`GatherFlags::A_RESIDENT`] and [`GatherFlags::B_RESIDENT`],
 /// [`GatherFlags::STREAM`] cleared), refusing nothing: the slots keep whatever they hold, and the
 /// kernels that read them compute rows nobody reads. Its geometry is still checked as block 0's.
-/// A `skip` past `bound` is [`super::error::RANGE`].
+/// A `skip` past `bound` is [`MoverError::RANGE`].
 pub const GATHER_INDEXED: u32 = 0x1B;
 /// A [`GATHER_INDEXED`]'s last entry, after its tensors: which index moves `B`, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -438,7 +438,7 @@ pub const GATHER_INDEXED_COLUMNS: u32 = 0;
 pub const GATHER_INDEXED_ROWS: u32 = 1;
 
 /// [`GATHER_INDEXED`] as the [`GATHER`] its index makes (`index` reads an L1 word), or its
-/// refusal before any read. [`expand`] and [`expand_reads`] resolve one so; [`expand_reads_into`]'s
+/// refusal before any read. [`expand()`] and [`expand_reads`] resolve one so; [`expand_reads_into`]'s
 /// caller resolves it first (the B mover, in its own copy of the record), so the expansion's code,
 /// every model's gathers among it, is the same with or without it.
 pub fn indexed_gather(
