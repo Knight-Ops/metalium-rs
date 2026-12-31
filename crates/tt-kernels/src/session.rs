@@ -132,7 +132,7 @@ pub use probes::{
     probe_unrepaired, probe_verify_aside, probe_wrong_replay_records, ProbeBackground, ProbeWrites,
     RowStatProbe, UNREPAIRED_ROOM, UNREPAIRED_SCATTERED, UNREPAIRED_SEGMENTS,
 };
-pub use program_bytes::{program_meter, program_meter_busiest};
+pub(crate) use program_bytes::ProgramMeters;
 pub use programs::{
     fused_placements, probe_fuse_mutation, probe_last_fused_at, rebuilt_programs, FUSE_MIN_WORDS,
 };

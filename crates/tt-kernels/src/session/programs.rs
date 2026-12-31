@@ -9,10 +9,10 @@ use tt_isa::isa::Instruction;
 
 use super::host_dma::with_words_le_bytes;
 use super::probes::PROBE_SKIP_STREAM_RESTORE;
-use super::program_bytes::{op_programs_charge, program_meter_charge};
+use super::program_bytes::ProgramMeters;
 use super::segments::Segment;
 use super::unit::running;
-use super::{program_meter, Session, Unit};
+use super::{Session, Unit};
 use crate::code::Programs;
 use crate::memo::MemoCache;
 use crate::runtime::RunError;
@@ -193,13 +193,14 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
 /// has finished. If fragmentation leaves no room beside what is pinned, the
 /// cache starts again from empty: ownership grouping keeps programs within
 /// the region, so they always fit a fresh one. With `fuse`, a program that has a fused form is
-/// placed as that; `label` names the op in the program meter and in a refusal.
+/// placed as that; `label` names the op in `meters`, the open capture's, and in a refusal.
 pub(super) fn place_programs<T: Transport>(
     dev: &mut Device<T>,
     unit: &mut Unit,
     seg: &Segment,
     fuse: bool,
     label: &'static str,
+    mut meters: Option<&mut ProgramMeters>,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
     use crate::program_cache::{CacheError, Placed};
     let in_flight = !unit.queued.is_empty();
@@ -241,13 +242,9 @@ pub(super) fn place_programs<T: Transport>(
                 // replay restores them (`Session::replay`).
                 let placed_here = cache.place_hashed_evicting(words, h, !in_flight);
                 if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
-                    program_meter_charge(
-                        tile,
-                        h,
-                        (words.len() as u64 * 4).next_multiple_of(16),
-                        label,
-                    );
-                    op_programs_charge(tile, h, (words.len() as u64 * 4).next_multiple_of(16));
+                    if let Some(m) = &mut meters {
+                        m.segment(tile, h, words.len(), label);
+                    }
                 }
                 let at = match placed_here {
                     Ok(Placed::Hit(at)) => at,
@@ -297,9 +294,9 @@ pub(super) fn place_programs<T: Transport>(
                 // nothing queued can run them (a replay restores them, as it does its programs).
                 let placed_here = cache.place_hashed_evicting(&words, hash, !in_flight);
                 if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
-                    let bytes = (words.len() as u64 * 4).next_multiple_of(16);
-                    program_meter_charge(tile, hash, bytes, "(list scripts)");
-                    op_programs_charge(tile, hash, bytes);
+                    if let Some(m) = &mut meters {
+                        m.segment(tile, hash, words.len(), "(list scripts)");
+                    }
                 }
                 let address = match placed_here {
                     Ok(Placed::Hit(address)) => address,
@@ -358,7 +355,7 @@ pub(super) fn place_programs<T: Transport>(
         }
     }
     let room = cache.room();
-    let (largest, metered) = program_meter(tile);
+    let (largest, metered) = meters.map_or_else(Default::default, |m| m.largest(tile));
     let largest: Vec<String> = largest.iter().map(|(b, op)| format!("{op} {b}")).collect();
     let why = format!(
         "a list's programs do not fit the program cache of the unit at {tile:?}: the list needs \
@@ -530,7 +527,12 @@ impl<T: Transport> Session<T> {
         let hash = crate::program_cache::hash(&words);
         let mut segmented = false;
         for attempt in 0..3 {
-            let Session { dev, units, .. } = self;
+            let Session {
+                dev,
+                units,
+                capture,
+                ..
+            } = self;
             let unit = &mut units[u];
             let w = running(unit.resident.as_ref(), unit.tile)?.window();
             // Drained, a trace's programs may make room (a replay restores them).
@@ -538,20 +540,8 @@ impl<T: Transport> Session<T> {
                 .programs
                 .place_hashed_evicting(&words, hash, attempt >= 1)
             {
-                Ok(Placed::Hit(at)) => {
-                    op_programs_charge(
-                        unit.tile,
-                        hash,
-                        (words.len() as u64 * 4).next_multiple_of(16),
-                    );
-                    at
-                }
+                Ok(Placed::Hit(at)) => at,
                 Ok(Placed::Upload(at)) => {
-                    op_programs_charge(
-                        unit.tile,
-                        hash,
-                        (words.len() as u64 * 4).next_multiple_of(16),
-                    );
                     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     dev.l1_write(w, unit.tile, at, &bytes)?;
                     at
@@ -579,6 +569,9 @@ impl<T: Transport> Session<T> {
                     )))
                 }
             };
+            if let Some(c) = capture {
+                c.programs.setup(unit.tile, hash, words.len());
+            }
             return Ok(at);
         }
         unreachable!("the last attempt returns")

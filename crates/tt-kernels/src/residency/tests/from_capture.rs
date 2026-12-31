@@ -422,6 +422,7 @@ fn make_test_capture(
         plan_key: None,
         discard_if_planned: false,
         index: Default::default(),
+        programs: Default::default(),
         reuse: false,
         pooled,
         pool: Default::default(),

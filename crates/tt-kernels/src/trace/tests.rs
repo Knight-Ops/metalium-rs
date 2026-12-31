@@ -116,6 +116,7 @@ fn numbered(n: usize, calls: &[usize], ranges: &[std::ops::Range<usize>]) -> Cap
         plan_key: None,
         discard_if_planned: false,
         index: Default::default(),
+        programs: Default::default(),
         reuse: false,
         pooled: Vec::new(),
         pool: Default::default(),

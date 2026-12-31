@@ -9,7 +9,6 @@ use super::probes::{
     unrepaired, PROBE_PAUSE_UNREBASED, PROBE_PROFILED_MEASUREMENT, PROBE_VERIFY_ASIDE,
     PROGRAMS_VERIFIED,
 };
-use super::program_bytes::{program_meters_put, program_meters_take};
 use super::unit::running;
 use super::{Session, UNREPAIRED_ROOM};
 use crate::program_cache::ProgramCache;
@@ -296,10 +295,7 @@ impl<T: Transport> Session<T> {
         let made = self.dram.as_ref().map_or(0, |d| d.alloc.next_serial());
         self.paused.dropped.push((made, Vec::new()));
         let mover_arena = self.bounds.arena;
-        // What `f` captures ends with captures of its own, and begins them with the program
-        // meters afresh: the paused capture's are put back after it.
         let clears = self.clears.clone();
-        let meters = program_meters_take();
         let barriers = self.barriers.arrivals;
         let generations: Vec<Option<u32>> = self
             .units
@@ -333,7 +329,6 @@ impl<T: Transport> Session<T> {
         let (_, meanwhile) = self.paused.dropped.pop().expect("pushed above");
         self.paused.protected.pop();
         self.clears = clears;
-        program_meters_put(meters);
         if let (Some(d), Some(s)) = (self.dram.as_mut(), suspended) {
             d.alloc.resume(s);
         }

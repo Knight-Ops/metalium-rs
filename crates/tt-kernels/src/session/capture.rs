@@ -4,11 +4,10 @@ use tt_device::Transport;
 use tt_isa::dm::words;
 
 use super::probes::{probing_background, probing_space};
-use super::program_bytes::program_meter_reset;
 use super::programs::stored_program;
 use super::segments::{capture_commands, Segment};
 use super::Session;
-use crate::tensor::{self, TensorError};
+use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
 impl<T: Transport> Session<T> {
@@ -279,8 +278,6 @@ impl<T: Transport> Session<T> {
             .collect::<Result<_, TensorError>>()?;
         // What was planned before the capture is no captured op's.
         crate::l1::take_planned_top();
-        program_meter_reset();
-        tensor::count_products(self.profiling.mode.is_some() || self.settings.count_trace_bytes);
         self.next_op.begin_capture();
         let serial = self.traces.begin_capture();
         self.capture = Some(trace::Capture {
@@ -308,6 +305,7 @@ impl<T: Transport> Session<T> {
             plan_key: None,
             discard_if_planned: false,
             index: Default::default(),
+            programs: Default::default(),
             reuse: self.reuses_captures(),
             pooled: Vec::new(),
             pool: Default::default(),
