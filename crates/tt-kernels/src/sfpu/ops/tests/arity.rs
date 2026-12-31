@@ -12,7 +12,7 @@ use super::super::*;
 fn a_program_loads_the_operands_it_takes() {
     for &op in SfpuOp::ALL {
         // Scalars any kind takes: `CLAMP`'s bounds uncrossed.
-        let (operands, code) = code2(op.number(), [-0.5, 0.5]).unwrap();
+        let (operands, code) = code_for(op, [-0.5, 0.5], Broadcast::None).unwrap();
         let loads = |tile: u32| {
             code.ins.iter().any(|i| {
                 core::ptr::eq(i.def(), &defs::SFPLOAD)
@@ -21,22 +21,21 @@ fn a_program_loads_the_operands_it_takes() {
         };
         assert_eq!(loads(B_ROW), operands != Operands::Unary, "{op:?}");
         // A staged program hands registers on there.
-        if !is_staged(op.number()) {
+        if !op.is_staged() {
             assert_eq!(loads(C_ROW), operands == Operands::Ternary, "{op:?}");
         }
     }
 }
 
-/// `elems` gives an element type an operand, no more: an op of one operand names no second.
+/// `sig` gives an element type an operand, no more: an op of one operand names no second.
 #[test]
 fn every_kind_has_an_element_type_an_operand() {
-    for k in 0..=0x1ff {
-        let arity = match operands(k) {
-            None => continue,
-            Some(Operands::Unary) => 1,
-            Some(Operands::Ternary) => 3,
-            Some(Operands::Binary | Operands::RowBroadcast | Operands::ColBroadcast) => 2,
+    for op in SfpuOp::ALL {
+        let arity = match op.operands() {
+            Operands::Unary => 1,
+            Operands::Ternary => 3,
+            Operands::Binary | Operands::RowBroadcast | Operands::ColBroadcast => 2,
         };
-        assert_eq!(elems(k).inputs.len(), arity, "kind {k:#x}");
+        assert_eq!(op.sig().inputs.len(), arity, "{op:?}");
     }
 }

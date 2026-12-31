@@ -66,24 +66,19 @@ impl<T: Transport> Session<T> {
     /// arithmetic) -- each output tile rounded once its `K` chain is done, by the compress's
     /// quantize, and packed as BF16, bit for bit `bf16_from_f32` of the F32 product
     /// (`tile_op::matmul()`). A BF16 result has no K-blocked schedule and no packed twin.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matmul_dram_as(
+    pub fn matmul_dram_as<'a>(
         &mut self,
-        a: &DramTensor,
-        a_transposed: bool,
-        b: &DramTensor,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: impl Into<Operand<'a>>,
+        b: impl Into<Operand<'a>>,
+        how: impl Into<Arithmetic>,
         budget: u64,
         out_elem: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
-        let product = Product::new(
-            Operand::new(a, a_transposed),
-            Operand::new(b, b_transposed),
-            (route, fidelity),
-        );
-        self.product(product, budget, Destination::fresh(out_elem))
+        self.product(
+            Product::new(a, b, how),
+            budget,
+            Destination::fresh(out_elem),
+        )
     }
 
     /// A product whose partials stay in `Dst`, its weight streamed past resident strips of `A`
@@ -118,17 +113,15 @@ impl<T: Transport> Session<T> {
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
         let work = self.dram_state().and_then(|d| {
-            crate::matmul::weight_stream::jobs(
-                &mut d.alloc,
+            let product = crate::matmul::weight_stream::Streamed {
                 a,
                 b,
                 shape,
+                feed,
                 fidelity,
                 out,
-                feed,
-                &tiles,
-                None,
-            )
+            };
+            product.work(&mut d.alloc, &tiles, None)
         })?;
         let units = work.jobs.len();
         self.note_flops(
@@ -359,12 +352,11 @@ impl<T: Transport> Session<T> {
             scalar2: 0.0,
         };
         let out = (out == tensor::Elem::BF16).then_some(tensor::Elem::BF16);
-        let mut sum = self.eltwise_blocks_as(add, block(0), Some(block(1)), None, out)?;
-        if w != n {
-            sum.cols = n;
-            sum.set_pad(tensor::Pad::Undefined);
+        let sum = self.eltwise_blocks_as(add, block(0), Some(block(1)), None, out)?;
+        match w == n {
+            true => Ok(sum),
+            false => sum.into_tiles(partials.rows, n),
         }
-        Ok(sum)
     }
 
     /// One card's row-parallel product: the two-card Megatron layout's arithmetic on
@@ -760,17 +752,15 @@ impl<T: Transport> Session<T> {
             Some(shape) => self
                 .dram_state()
                 .and_then(|d| {
-                    crate::matmul::weight_stream::jobs(
-                        &mut d.alloc,
-                        ca.as_ref().unwrap_or(a),
-                        cb.as_ref().unwrap_or(b),
+                    let product = crate::matmul::weight_stream::Streamed {
+                        a: ca.as_ref().unwrap_or(a),
+                        b: cb.as_ref().unwrap_or(b),
                         shape,
+                        feed: crate::matmul::weight_stream::Feed::Stream,
                         fidelity,
                         out,
-                        crate::matmul::weight_stream::Feed::Stream,
-                        &unit_tiles,
-                        into,
-                    )
+                    };
+                    product.work(&mut d.alloc, &unit_tiles, into)
                 })
                 .and_then(|work| {
                     self.stage(HostStage::Build, built);

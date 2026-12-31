@@ -241,17 +241,8 @@ fn product_as(
     fidelity: Fidelity,
     out: tt_kernels::tensor::Elem,
 ) -> DramTensor {
-    s.matmul_dram_as(
-        a,
-        false,
-        b,
-        false,
-        SrcRoute::Tf32FromFp32,
-        fidelity,
-        BUDGET,
-        out,
-    )
-    .unwrap_or_else(|e| panic!("{e}"))
+    s.matmul_dram_as(a, b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET, out)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The output elements a check reads: every row up to 32, then a stride; columns a stride, and

@@ -400,18 +400,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake-test.sh");
         let pid_file = dir.join("child.pid");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nsleep 300 &\necho $! > {}\nsleep 300\n",
-                pid_file.display()
-            ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let text = dir.join("fake-test.txt");
+        let lines = format!(
+            "#!/bin/sh\nsleep 300 &\necho $! > {}\nsleep 300\n",
+            pid_file.display()
+        );
+        std::fs::write(&text, lines).unwrap();
+        // Another process makes the script. Were it open for writing in this one, a child that
+        // another test starts meanwhile would hold it open too, and it would not run: "Text file
+        // busy".
+        let made = Command::new("install")
+            .args(["-m", "755"])
+            .args([&text, &script])
+            .status()
+            .unwrap();
+        assert!(made.success());
 
         let verdict = run_one(
             &script,

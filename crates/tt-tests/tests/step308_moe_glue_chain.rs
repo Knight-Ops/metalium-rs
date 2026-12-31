@@ -41,6 +41,7 @@ use tt_device::Device;
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{self, kind_sfpu, Broadcast};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
 use tt_tests::tp::fractions;
@@ -77,7 +78,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

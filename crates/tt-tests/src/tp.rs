@@ -149,16 +149,7 @@ fn one_card<T: Transport>(s: &mut Session<T>, sp: Split, a: &[f32], b: &[f32]) -
     let ta = operand_a(s, sp, a);
     let tb = operand_b(s, sp, b, 0, sp.n);
     let c = s
-        .matmul_dram_as(
-            &ta,
-            false,
-            &tb,
-            false,
-            ROUTE,
-            Fidelity::HiFi4,
-            BUDGET,
-            sp.out,
-        )
+        .matmul_dram_as(&ta, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, sp.out)
         .unwrap();
     let got = read(s, &c);
     for t in [c, ta, tb] {
@@ -335,16 +326,7 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
         for w in &weights {
             let tb = operand_b(s, sp, w, 0, n);
             let next = s
-                .matmul_dram_as(
-                    &cur,
-                    false,
-                    &tb,
-                    false,
-                    ROUTE,
-                    Fidelity::HiFi4,
-                    BUDGET,
-                    sp.out,
-                )
+                .matmul_dram_as(&cur, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, sp.out)
                 .unwrap();
             rows.push(read(s, &next));
             s.free(tb).unwrap();

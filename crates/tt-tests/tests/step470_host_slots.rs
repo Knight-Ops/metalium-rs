@@ -72,7 +72,7 @@ fn tiles_go_to_the_host_and_back_as_they_lie() {
         let narrow = [3, 4].map(|k| s.upload_bf16(&halves(k, n), rows, cols).unwrap());
         let view = |t: usize, at: usize, rows: usize| -> [Placement; 2] {
             [
-                wide[t].rows_view(at, rows).unwrap().placement,
+                wide[t].rows_view(at, rows).unwrap().placement.clone(),
                 narrow[t].rows_view(at, rows).unwrap().placement().clone(),
             ]
         };

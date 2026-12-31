@@ -515,9 +515,8 @@ impl<T: Transport> Session<T> {
             t.write_to(w);
         });
         w.all(&d.attention_constants, |w, (elem, [a, b])| {
-            let mut keyed = a.clone();
-            keyed.elem = *elem;
-            [&keyed, a, b].iter().for_each(|t| t.write_to(w));
+            a.write_as(*elem, w);
+            [a, b].iter().for_each(|t| t.write_to(w));
         });
         w.all(&d.softmax_masks, |w, (shape, t)| {
             shape.iter().for_each(|&n| w.len(n));

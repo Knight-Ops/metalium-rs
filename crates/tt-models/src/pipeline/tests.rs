@@ -256,7 +256,7 @@ mod parallel_build {
     impl EltwiseOps for MockEngine {
         fn eltwise(
             &mut self,
-            _: u32,
+            _: burn_tt::SfpuOp,
             _: f32,
             a: BufferId,
             _: Option<BufferId>,

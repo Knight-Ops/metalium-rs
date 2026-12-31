@@ -22,6 +22,7 @@ use tt_device::Transport;
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::harness::BUDGET;
@@ -239,7 +240,7 @@ fn eltwise_over_many_tiles_matches_flex_bit_for_bit() {
                 let bias = s.upload(&row, 1, c).unwrap();
                 let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
                 let fbias = flex(&row, 1, c);
-                let cases: Vec<(&str, u32, f32, bool, Vec<f32>)> = vec![
+                let cases: Vec<(&str, SfpuOp, f32, bool, Vec<f32>)> = vec![
                     (
                         "add",
                         kind::ADD,

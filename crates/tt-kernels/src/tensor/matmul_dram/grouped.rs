@@ -33,7 +33,7 @@ pub struct Grouped<'a> {
 
 /// A **grouped** product (`docs/guide/mixture-of-experts.md`):
 /// `a`'s tile rows are pages, each up to 32 tokens routed to one expert, and page `p` is multiplied
-/// by the block of `b` that row `p` of `pages`' indices names on the card (an `[P, 1]` I32 tensor). `Columns`:
+/// by the block of `b` that row `p` of `pid` names on the card (an `[P, 1]` I32 tensor). `Columns`:
 /// `[32, K] @ [K, block 32]`, a mixture-of-experts layer's `gate` or `up` for the page's expert,
 /// into tile row `p` of a `[P 32, block 32]` result. `Rows`: `[32, block 32] @ [block 32, N]`, its
 /// `down`, into tile row `p` of a `[P 32, N]` result. Each page is the plain product of its tile
@@ -62,14 +62,9 @@ pub struct Grouped<'a> {
 /// `Dst` only.
 #[derive(Clone, Copy)]
 pub(crate) struct GroupedProduct<'a> {
-    pub a: &'a DramTensor,
-    pub b: &'a DramTensor,
-    pub pages: ChosenBlocks<'a>,
-    pub how: Arithmetic,
-    pub out: matmul::Out,
-    pub skip: Option<usize>,
+    pub of: Grouped<'a>,
+    pub on: IndexedJobs,
     pub dense: Option<RowsWrite>,
-    pub units: usize,
 }
 
 /// The most tile columns a run of a grouped product written as face rows
@@ -103,7 +98,7 @@ impl GroupedProduct<'_> {
         let plan = self.page_plan(&pages, widest)?;
         let (rows, [_, nt]) = (pages.count * 32, pages.kn);
         let c = match self.dense {
-            None => DramTensor::alloc_elem(alloc, rows, nt * 32, result_elem(self.out))?,
+            None => DramTensor::alloc_elem(alloc, rows, nt * 32, result_elem(self.on.out))?,
             // A slot a row for every 32 tile columns ([`crate::index::dense_rows_jobs`]).
             Some(_) => DramTensor::alloc_elem(alloc, rows * 32, nt.div_ceil(32) * 32, Elem::F32)?,
         };
@@ -111,9 +106,9 @@ impl GroupedProduct<'_> {
             None => "grouped matmul",
             Some(_) => "grouped matmul to dense rows",
         };
-        let mut desc = OpDesc::new(name, [self.a, self.b, self.pages.ids], [&c]);
+        let mut desc = OpDesc::new(name, [self.of.a, self.of.b, self.of.pid], [&c]);
         // Each unit's jobs in order, each with its page.
-        let units = self.units.max(1);
+        let units = self.on.units.max(1);
         let mut per_unit: Vec<Vec<(usize, Job)>> = vec![Vec::new(); units.min(pages.count)];
         for p in 0..pages.count {
             let (jobs, access) = self.page_jobs(&plan, &pages, p, &c)?;
@@ -127,14 +122,15 @@ impl GroupedProduct<'_> {
 
     /// Refuse operands no grouped product has.
     fn check(&self) -> Result<Pages> {
-        let GroupedProduct { a, b, skip, .. } = *self;
-        let ChosenBlocks {
-            ids: pid,
+        let Grouped {
+            a,
+            b,
+            pid,
+            block,
             mode,
-            tiles: block,
-            ..
-        } = self.pages;
-        let route = self.how.route;
+            skip,
+        } = self.of;
+        let route = self.on.how.route;
         a.expect("a grouped matmul", Elem::of_operand(route.packed_a()))?;
         b.expect("a grouped matmul", Elem::of_operand(route.packed_b()))?;
         let whole = |t: &DramTensor| t.rows % 32 == 0 && t.cols % 32 == 0;
@@ -184,18 +180,18 @@ impl GroupedProduct<'_> {
     /// (120) of a page's time at Qwen4's shapes (card 0, `1797737273`;
     /// `docs/guide/mixture-of-experts.md`). `K` whole only: a `K` block is a part of a column.
     fn page_plan(&self, pages: &Pages, widest: Option<usize>) -> Result<Plan> {
-        let Arithmetic { route, fidelity } = self.how;
+        let Arithmetic { route, fidelity } = self.on.how;
         let [kt, nt] = pages.kn;
         let [k, n] = [kt * 32, nt * 32];
         // `K` blocks never cross one of `B`'s row blocks (`Rows`: `K` is one block, so any cut of it
         // from 0 does not).
         let (_, need, [mc, kc, nc]) = chunk_plan([32, k, n], route, fidelity, 1, false, None)?;
         crate::l1::note_planned(crate::l1::Planned { top: 0, need });
-        if self.dense.is_some() && (self.out != matmul::Out::Fp32 || kc < kt) {
+        if self.dense.is_some() && (self.on.out != matmul::Out::Fp32 || kc < kt) {
             return Err(TensorError::Shape(format!(
                 "a grouped matmul written as dense rows: an FP32 result with `K` whole in `Dst`, \
                  not {:?} with [32, {k}] @ [{k}, {n}] in `K` blocks of {kc} tiles",
-                self.out
+                self.on.out
             )));
         }
         let nc = widest.map_or(nc, |w| nc.min(w));
@@ -211,14 +207,14 @@ impl GroupedProduct<'_> {
             allow_mop: false,
             thin: 0,
             resident_a: true,
-            b_by_column: self.b.placement.layout() == Layout::ByColumn && kc == kt,
+            b_by_column: self.of.b.placement.layout() == Layout::ByColumn && kc == kt,
             col_runs: None,
             unpack_b: false,
             packed_a: None,
             stream_k: false,
             busy: Vec::new(),
             deal: None,
-            out: self.out,
+            out: self.on.out,
             pack: match self.dense {
                 Some(RowsWrite::Untilize) => PackLayout::Rows,
                 Some(RowsWrite::FaceRows) | None => PackLayout::Tiles,
@@ -235,8 +231,8 @@ impl GroupedProduct<'_> {
         p: usize,
         c: &DramTensor,
     ) -> Result<(Vec<Job>, TileDesc)> {
-        let mut ra = self.a.tensor_ref();
-        ra.first += (p * self.a.grid()[1]) as u32;
+        let mut ra = self.of.a.tensor_ref();
+        ra.first += (p * self.of.a.grid()[1]) as u32;
         // Dense rows: the scatters name the result's first tile and are then made writes of the
         // page's rows (`dense_row_writes`).
         let mut rc = c.tensor_ref();
@@ -244,7 +240,7 @@ impl GroupedProduct<'_> {
             rc.first += (p * pages.kn[1]) as u32;
         }
         let mut jobs = Vec::new();
-        let refs = [ra, self.b.tensor_ref(), rc];
+        let refs = [ra, self.of.b.tensor_ref(), rc];
         let access = plan.push_jobs(&mut jobs, refs, [false; 2])?;
         if let Some(how) = self.dense {
             dense_row_writes(&mut jobs, rc, p, c, how)?;
@@ -253,10 +249,16 @@ impl GroupedProduct<'_> {
         let named = NamedBy {
             row: p,
             bound: pages.bound,
-            skip: self.skip.filter(|&s| used || s == pages.bound),
+            skip: self.of.skip.filter(|&s| used || s == pages.bound),
             read_once: plan.b_by_column,
         };
-        self.pages.route(&mut jobs, named)?;
+        let blocks = ChosenBlocks {
+            ids: self.of.pid,
+            slot: self.on.slot,
+            mode: self.of.mode,
+            tiles: self.of.block,
+        };
+        blocks.route(&mut jobs, named)?;
         Ok((jobs, access))
     }
 }
@@ -406,29 +408,4 @@ pub(crate) fn grouped_bytes(
         }
     }
     per_unit
-}
-
-/// [`GroupedProduct::work`] of `of`, run as `on` says.
-pub(crate) fn matmul_grouped(
-    alloc: &mut DramAlloc,
-    of: &Grouped<'_>,
-    on: IndexedJobs,
-    dense: Option<RowsWrite>,
-) -> Result<Work> {
-    let product = GroupedProduct {
-        a: of.a,
-        b: of.b,
-        pages: ChosenBlocks {
-            ids: of.pid,
-            slot: on.slot,
-            mode: of.mode,
-            tiles: of.block,
-        },
-        how: on.how,
-        out: on.out,
-        skip: of.skip,
-        dense,
-        units: on.units,
-    };
-    product.work(alloc)
 }

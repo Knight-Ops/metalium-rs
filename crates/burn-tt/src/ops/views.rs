@@ -546,7 +546,7 @@ pub(super) fn broadcast_view(tensor: &TtTensor, shape: &burn_backend::Shape) -> 
 /// `parent` names ([`crate::tensor::DramRef::generation`]).
 pub(super) fn device_view(
     device: TtDevice,
-    id: crate::server::BufferId,
+    id: crate::server::BufferName,
     [m, n]: [usize; 2],
     parent: Option<&crate::tensor::DramRef>,
     dtype: DType,

@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use tt_kernels::kind;
 use tt_kernels::session::{Session, Spread, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::backend::device_index;
 use tt_tests::bench::{report, Stats};
@@ -23,7 +24,7 @@ const CHAIN: usize = 64;
 
 fn ew(
     s: &mut Session<tt_kmd::Kmd>,
-    kind: u32,
+    kind: SfpuOp,
     a: &DramTensor,
     b: Option<&DramTensor>,
 ) -> DramTensor {

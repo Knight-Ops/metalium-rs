@@ -176,30 +176,6 @@ pub(crate) struct Streamed<'a> {
     pub(crate) out: Out,
 }
 
-/// [`Streamed::work`] of `a @ b`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn jobs(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    b: &DramTensor,
-    shape: Shape,
-    fidelity: Fidelity,
-    out: Out,
-    feed: Feed,
-    tiles: &[At],
-    into: Option<&DramTensor>,
-) -> tensor::Result<Work> {
-    let product = Streamed {
-        a,
-        b,
-        shape,
-        feed,
-        fidelity,
-        out,
-    };
-    product.work(alloc, tiles, into)
-}
-
 impl Streamed<'_> {
     /// The product on the units at `tiles`, written into `into` where that is its result's shape and
     /// format: the units of a group together, a part of `K` after another, a strip a unit.

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use tt_isa::dm::{op, record};
 
+use crate::job::records;
 use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
 use crate::tensor::Slots;
 use crate::trace::{Capture, UnitCapture};
@@ -168,29 +169,21 @@ impl UnitUses {
 /// the plainness of what holds it ([`plain`]); the count of what could not be read is returned.
 pub(super) fn walk(entries: &[[u32; 8]], f: &mut impl FnMut([u32; 8], bool, Kinds)) -> u64 {
     let mut unread = 0;
-    let mut i = 0;
-    while i < entries.len() {
-        let head = entries[i][0];
-        let n = record::len(head);
-        if n > 1 {
-            let whole = plain(Some(entries[i]), entries[i]);
-            let head = entries[i];
-            let ok = i + n <= entries.len()
-                && crate::profile_mode::expand_every_row(&entries[i..i + n], |w| {
-                    f(w, whole, Kinds::of(Some(head), w));
-                    Ok(())
-                })
-                .is_ok();
-            unread += u64::from(!ok);
-            i += n;
-        } else {
-            f(
-                entries[i],
-                matches!(head, op::READ | op::WRITE),
-                Kinds::of(None, entries[i]),
-            );
-            i += 1;
+    for rec in records(entries) {
+        let head = rec[0];
+        if !record::is_record(head[0]) {
+            let whole = matches!(head[0], op::READ | op::WRITE);
+            f(head, whole, Kinds::of(None, head));
+            continue;
         }
+        let whole = plain(Some(head), head);
+        let ok = rec.len() == record::len(head[0])
+            && crate::profile_mode::expand_every_row(rec, |w| {
+                f(w, whole, Kinds::of(Some(head), w));
+                Ok(())
+            })
+            .is_ok();
+        unread += u64::from(!ok);
     }
     unread
 }

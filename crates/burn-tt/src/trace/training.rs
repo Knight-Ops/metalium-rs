@@ -33,7 +33,7 @@ use burn_backend::TensorMetadata;
 
 use crate::error::TtError;
 use crate::server::note::{self, Answers, Noted, Token};
-use crate::server::{self, BufferId, EngineTrace, InputPayload, OutputKind};
+use crate::server::{self, BufferName, EngineTrace, InputPayload, OutputKind};
 use crate::tensor::{Buffer, DramRef, TtTensor};
 use crate::TtDevice;
 
@@ -195,7 +195,7 @@ struct NotedStep<S> {
 }
 
 /// The buffer of a tensor that has one.
-fn buffer_of(t: &TtTensor) -> Option<BufferId> {
+fn buffer_of(t: &TtTensor) -> Option<BufferName> {
     t.on_card().map(|d| d.buffer.id)
 }
 
@@ -218,8 +218,8 @@ impl<S> NotedStep<S> {
                 self.before.len()
             ));
         }
-        let mut into: HashMap<Token, BufferId> = HashMap::new();
-        let mut from: HashMap<BufferId, usize> = HashMap::new();
+        let mut into: HashMap<Token, BufferName> = HashMap::new();
+        let mut from: HashMap<BufferName, usize> = HashMap::new();
         let mut kept = Vec::new();
         let mut changed = Vec::new();
         for i in 0..self.before.len() {
@@ -282,7 +282,7 @@ impl<S> NotedStep<S> {
     }
 
     /// The new names of the tensors `changed`, each with the capture's for the buffer it is given.
-    fn names(&self, changed: &[(usize, Arc<Buffer>)]) -> Vec<(BufferId, BufferId)> {
+    fn names(&self, changed: &[(usize, Arc<Buffer>)]) -> Vec<(BufferName, BufferName)> {
         let id = |i: &usize| buffer_of(&self.after[*i]);
         let named = changed
             .iter()
@@ -395,7 +395,7 @@ where
             )));
         }
         let ids = self.inputs.iter().filter_map(buffer_of);
-        let inputs: Vec<(BufferId, InputPayload)> = ids.zip(inputs).collect();
+        let inputs: Vec<(BufferName, InputPayload)> = ids.zip(inputs).collect();
         match self.capture.is_some() {
             true => self.replay(inputs),
             false => self.first_steps(inputs),
@@ -456,7 +456,7 @@ where
     /// numbers.
     fn first_steps(
         &mut self,
-        inputs: Vec<(BufferId, InputPayload)>,
+        inputs: Vec<(BufferName, InputPayload)>,
     ) -> Result<StartedStep, TtError> {
         let t0 = Instant::now();
         // Not the first of all: it often is another than the rest (an optimizer has no moments yet), and it brings
@@ -485,7 +485,7 @@ where
         let t1 = Instant::now();
         server::try_run(self.device, move |e, ids| {
             ids.healthy()?;
-            e.write_inputs(&server::inputs_known(ids, inputs)?)
+            e.write_inputs(&ids.paired(inputs)?)
         })??;
         let write_inputs = t1.elapsed();
         let t2 = Instant::now();
@@ -554,7 +554,7 @@ where
         let old = changed
             .iter()
             .filter_map(|(i, _)| buffer_of(&noted.before[*i]));
-        let old: Vec<BufferId> = old.collect();
+        let old: Vec<BufferName> = old.collect();
         server::run(device, move |_, ids| ids.renamed(&names, &old))?;
         self.state = noted.state;
         self.taken += 1;
@@ -571,7 +571,7 @@ where
     }
 
     /// Replay the capture for the next step, if that is still what the step does.
-    fn replay(&mut self, inputs: Vec<(BufferId, InputPayload)>) -> Result<StartedStep, TtError> {
+    fn replay(&mut self, inputs: Vec<(BufferName, InputPayload)>) -> Result<StartedStep, TtError> {
         let t0 = Instant::now();
         let now = self.note()?;
         let Some(capture) = &self.capture else {
@@ -594,13 +594,13 @@ where
         };
         let note = t0.elapsed();
         let names = now.names(&capture.changed);
-        let old: Vec<BufferId> = changed.filter_map(|i| buffer_of(&now.before[i])).collect();
+        let old: Vec<BufferName> = changed.filter_map(|i| buffer_of(&now.before[i])).collect();
         let numbers = capture.numbers.as_ref().map(|n| n.id);
         let (trace, loss) = (capture.trace, capture.loss.to_dram().buffer.id);
         let done = server::ask(self.device, move |e, ids| {
             ids.healthy()?;
             ids.renamed(&names, &old)?;
-            let inputs = server::inputs_known(ids, inputs)?;
+            let inputs = ids.paired(inputs)?;
             let out = [(ids.get(loss)?, OutputKind::F32)];
             let mut run = || {
                 if let Some(n) = numbers {
@@ -633,10 +633,10 @@ where
 
 /// The buffers of what a step leaves, `loss` first, then its state. Those of views are made here, as ops of the
 /// step.
-fn left_by(loss: &TtTensor, before: &[TtTensor], after: &[TtTensor]) -> Vec<BufferId> {
+fn left_by(loss: &TtTensor, before: &[TtTensor], after: &[TtTensor]) -> Vec<BufferName> {
     let of = |(i, t): (usize, &TtTensor)| match before.get(i) {
         // Never on the card, if it has no buffer: a tensor that the step does not use.
-        Some(b) if b.is_same_as(t) => buffer_of(t).unwrap_or_default(),
+        Some(b) if b.is_same_as(t) => buffer_of(t).unwrap_or(BufferName::NONE),
         _ => t.to_dram().buffer.id,
     };
     let loss = loss.to_dram().buffer.id;

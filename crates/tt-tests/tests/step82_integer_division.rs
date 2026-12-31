@@ -49,7 +49,9 @@ fn packed_domain_flags_match_each_physical_face() {
         });
         for code in [
             flags.finish_code(),
-            ops::code2(ops::kind_sfpu::INT_DIV, [0.0; 2]).unwrap().1,
+            ops::code_for(ops::kind_sfpu::INT_DIV, [0.0; 2], ops::Broadcast::None)
+                .unwrap()
+                .1,
         ] {
             let (mut roles, loops) = kernel::roles_code(&layout, kernel::Operands::Binary, &code);
             roles[2].extend(datapath::pack_tile_from_dst(

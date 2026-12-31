@@ -4,7 +4,8 @@ use crate::kind;
 
 use super::super::kernel::{Operands, A_ROW, B_ROW, OUT_ROW};
 use super::dispatch::program_for;
-use super::{broadcasts, kind_sfpu, Broadcast};
+use super::{kind_sfpu, Broadcast};
+use crate::sfpu::op_kind::SfpuOp;
 
 /// What the device computes for `kind` over a whole `[rows, cols]` tensor:
 /// the op's own program run by the interpreter (`super::interp`) over each
@@ -13,7 +14,7 @@ use super::{broadcasts, kind_sfpu, Broadcast};
 /// bound. `b` is `[rows, cols]`, or `[1, cols]` for a row broadcast. Padding
 /// is zero, as an upload leaves it.
 pub fn reference(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     a: &[f32],
     b: Option<&[f32]>,
@@ -22,8 +23,8 @@ pub fn reference(
 ) -> Vec<f32> {
     let bcast = match (kind, b.map(<[f32]>::len)) {
         (kind::ADD_ROW, _) => Broadcast::Row,
-        (_, Some(n)) if n == cols && rows > 1 && broadcasts(kind) => Broadcast::Row,
-        (_, Some(n)) if n == rows && cols > 1 && broadcasts(kind) => Broadcast::Col,
+        (_, Some(n)) if n == cols && rows > 1 && kind.broadcasts() => Broadcast::Row,
+        (_, Some(n)) if n == rows && cols > 1 && kind.broadcasts() => Broadcast::Col,
         _ => Broadcast::None,
     };
     let kind = if kind == kind::ADD_ROW {
@@ -36,7 +37,7 @@ pub fn reference(
 
 /// [`reference`] with the broadcast said rather than read from `b`'s length.
 pub fn reference_for(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     bcast: Broadcast,
     a: &[f32],
@@ -70,7 +71,7 @@ pub fn gelu_reference(x: &[f32], g: Option<&[f32]>, rows: usize, cols: usize) ->
 /// [`reference_for`] with both scalars and any number of operands: `B` as
 /// `bcast` says, a third (`Operands::Ternary`) the same shape as `A`.
 pub fn reference_op(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     bcast: Broadcast,
     inputs: &[&[f32]],

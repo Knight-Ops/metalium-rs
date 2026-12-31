@@ -19,6 +19,7 @@ use crate::code::{Code, Loop, LoopedRoles};
 use crate::kind;
 use crate::tensor::Elem;
 use tt_isa::isa::Instruction;
+use tt_isa::numerics::stochastic::Rounding;
 
 /// The scalars each operation is built with: plain ones, those a program tests for (a NaN, an infinity, a signed zero,
 /// a divisor past `2^100`, crossed bounds, a denormal fill) and raw integers.
@@ -155,14 +156,12 @@ fn operand(elem: Elem, second: bool, seed: u32) -> Vec<f32> {
 
 /// What the interpreter computes, over every broadcast the operation takes and three pairs of scalars; nothing for
 /// the stochastic roundings, whose draws it does not model.
-fn results(kind: u32) -> u64 {
-    if [1, 4].contains(&kind.wrapping_sub(kind_sfpu::HARDWARE_ROUND)) {
+fn results(kind: SfpuOp) -> u64 {
+    if matches!(kind, SfpuOp::HardwareRound(_, Rounding::Stochastic)) {
         return 0;
     }
-    let sig = ops::elems(kind);
-    let Some(operands) = ops::operands(kind) else {
-        return 0;
-    };
+    let sig = kind.sig();
+    let operands = kind.operands();
     let arity = match operands {
         Operands::Unary => 1,
         Operands::Binary | Operands::RowBroadcast | Operands::ColBroadcast => 2,
@@ -193,21 +192,17 @@ fn results(kind: u32) -> u64 {
 }
 
 /// `kind`'s line, called `name`.
-fn operation(name: &str, kind: u32) -> String {
-    let sig = ops::elems(kind);
-    let limited = (1..=32).filter(|&r| ops::row_limited_at(kind, r)).count();
-    let staged = if ops::is_staged(kind) { " staged" } else { "" };
-    let bcast = if ops::broadcasts(kind) {
-        " broadcasts"
-    } else {
-        ""
-    };
+fn operation(name: &str, kind: SfpuOp) -> String {
+    let sig = kind.sig();
+    let limited = (1..=32).filter(|&r| kind.row_limited_at(r)).count();
+    let staged = if kind.is_staged() { " staged" } else { "" };
+    let bcast = if kind.broadcasts() { " broadcasts" } else { "" };
     let rows =
         |rows: u32, bf16: bool| over_scalars(|s, b| ops::code_for_rows_as(kind, s, b, rows, bf16));
     let whole = over_scalars(|s, b| ops::code_for(kind, s, b));
     let fewer = hash_of(&[1, 3, 5, 8, 17].map(|r| rows(r, false)));
     let rounded = hash_of(&[1, 32].map(|r| rows(r, true)));
-    let forced = over_scalars(|s, b| SfpuOp::try_from(kind).ok()?.code(s, b, Scope::rows(5)));
+    let forced = over_scalars(|s, b| kind.code(s, b, Scope::rows(5)));
     let over = |scope: Scope| over_scalars(|s, b| ops::code_over(kind, s, b, scope));
     let col0 = hash_of(&[Scope::rows(1), Scope::TILE].map(|s| over(s.column_zero())));
     let nonpositive =
@@ -230,19 +225,19 @@ fn operation(name: &str, kind: u32) -> String {
             }),
     );
     format!(
-        "{name} {:?}->{:?} {:?} {:?}{bcast}{staged} limited {limited}\n  whole {whole:016x} rows {fewer:016x} forced \
+        "{name} {:?}->{:?} {:?} Some({:?}){bcast}{staged} limited {limited}\n  whole {whole:016x} rows {fewer:016x} forced \
          {forced:016x} bf16 {rounded:016x} col0 {col0:016x} nonpositive {nonpositive:016x} in-place {in_place:016x} \
          roles {roles:016x} results {:016x}\n",
         sig.inputs,
         sig.out,
-        ops::accuracy(kind),
-        ops::operands(kind),
+        kind.accuracy(),
+        kind.operands(),
         results(kind),
     )
 }
 
 /// Chains of each operand count, one with a row sum: `(name, kind)`.
-fn chains() -> Vec<(&'static str, u32)> {
+fn chains() -> Vec<(&'static str, SfpuOp)> {
     use chain::{Chain, Link, Src};
     let link = |kind, scalars, args: &[Src]| Link::new(kind, scalars, args.to_vec());
     let (a, b, c, l) = (Src::Input(0), Src::Input(1), Src::Input(2), Src::Link);
@@ -277,7 +272,7 @@ fn chains() -> Vec<(&'static str, u32)> {
                 3,
                 vec![
                     link(kind::MUL, none, &[a, b]),
-                    link(chain::SUM_ROWS, [4.0, 0.0], &[l(0)]),
+                    Link::sum_rows(4, l(0)),
                     link(kind::ADD, none, &[l(1), c]),
                 ],
             ),
@@ -611,26 +606,10 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
 
 /// The record's text.
 fn record() -> String {
-    let mut named: Vec<(String, u32)> = Vec::new();
-    let mut absent = Vec::new();
-    for kind in (0..0x200).chain([chain::SUM_ROWS, chain::FIRST + chain::CAPACITY - 1]) {
-        if ops::operands(kind).is_some() {
-            named.push((format!("{kind:#x}"), kind));
-        } else {
-            // What is asked of a number that names nothing.
-            assert!(ops::code_for(kind, [0.0; 2], Broadcast::None).is_none());
-            assert!(ops::code2(kind, [0.0; 2]).is_none() && !ops::is_staged(kind));
-            assert!(!ops::broadcasts(kind) && !ops::row_limited_at(kind, 1));
-            let sig = ops::elems(kind);
-            absent.push(kind);
-            absent.push(sig.inputs.len() as u32);
-        }
-    }
-    named.extend(
-        chains()
-            .into_iter()
-            .map(|(name, kind)| (name.to_string(), kind)),
-    );
+    let each = SfpuOp::ALL.iter().map(|&op| (format!("{op:#x}"), op));
+    let chains = chains().into_iter();
+    let chains = chains.map(|(name, kind)| (name.to_string(), kind));
+    let named: Vec<(String, SfpuOp)> = each.chain(chains).collect();
 
     // An operation a thread at a time: the interpreter is most of the work.
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -649,7 +628,6 @@ fn record() -> String {
         }
     });
     let mut out = lines.into_inner().unwrap().concat();
-    writeln!(out, "no operation {:016x}", hash(absent)).unwrap();
     others(&mut |name, words| writeln!(out, "{name} {:016x}", hash(words)).unwrap());
     out
 }

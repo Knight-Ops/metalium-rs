@@ -20,28 +20,27 @@ use super::trig::{
     asin_acos_program, atan2_program, atan_program, sin_cos_program, tan_program, ArcCircular,
     Circular,
 };
-use super::{arith, cast, exact, row_limited_at, Broadcast};
+use super::{arith, cast, exact, Broadcast};
 
-/// [`code_for`] of the datums `scope` holds, of all its rows where `kind` is not built for so few ([`row_limited_at`]):
+/// [`code_for`] of the datums `scope` holds, of all its rows where `kind` is not built for so few ([`SfpuOp::row_limited_at`]):
 /// the others of the output tile are left as `Dst` held them.
 pub fn code_over(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     bcast: Broadcast,
     scope: Scope,
 ) -> Option<(Operands, Code)> {
-    let op = SfpuOp::try_from(kind).ok()?;
-    let scope = if op.row_limited_at(scope.row_count()) {
+    let scope = if kind.row_limited_at(scope.row_count()) {
         scope
     } else {
         scope.all_rows()
     };
-    op.code(scalars, bcast, scope)
+    kind.code(scalars, bcast, scope)
 }
 
 /// What of a tile `kind`'s program computes where only its first `rows` tensor rows are read.
-fn rows_of(kind: u32, rows: u32) -> Scope {
-    if row_limited_at(kind, rows) {
+fn rows_of(kind: SfpuOp, rows: u32) -> Scope {
+    if kind.row_limited_at(rows) {
         Scope::rows(rows)
     } else {
         Scope::TILE
@@ -49,9 +48,9 @@ fn rows_of(kind: u32, rows: u32) -> Scope {
 }
 
 /// [`code_for`] for tiles of which only the first `rows` tensor rows are computed: the other rows of the output tile
-/// are left as `Dst` held them. Where not [`row_limited_at`] (32 rows, other kinds), [`code_for`].
+/// are left as `Dst` held them. Where not [`SfpuOp::row_limited_at`] (32 rows, other kinds), [`code_for`].
 pub fn code_for_rows(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     bcast: Broadcast,
     rows: u32,
@@ -63,7 +62,7 @@ pub fn code_for_rows(
 /// (`bf16::quantize_code` over `OUT_ROW`'s tile, for the same rows): a BF16 run's math
 /// (`sfpu::kernel::Formats`; roadmap W1, native BF16 arithmetic).
 pub fn code_for_rows_as(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     bcast: Broadcast,
     rows: u32,
@@ -95,7 +94,7 @@ pub(crate) fn add_code_at(a_at: u32, b_at: u32, out_at: u32) -> Code {
 
 /// [`code_for`]'s instructions, every loop written out.
 pub fn program_for(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     bcast: Broadcast,
 ) -> Option<(Operands, Vec<Instruction>)> {
@@ -110,26 +109,21 @@ pub fn program_for(
 /// of `B`'s tile, as it was read, into every column ([`Program::broadcast_col0`],
 /// the tile `READ_BROADCAST_COL` would have made), then runs the plain binary
 /// program.
-pub fn code_for(kind: u32, scalars: [f32; 2], bcast: Broadcast) -> Option<(Operands, Code)> {
+pub fn code_for(kind: SfpuOp, scalars: [f32; 2], bcast: Broadcast) -> Option<(Operands, Code)> {
     code_over(kind, scalars, bcast, Scope::TILE)
 }
 
 /// The program for `kind` (with its scalar), and what operands it takes, or
-/// `None` for a kind with no SFPU program. `ADD_ROW` is `ADD` with a row
+/// `None` for scalars it has no program for. `ADD_ROW` is `ADD` with a row
 /// broadcast ([`program_for`]).
-pub fn program(kind: u32, scalar: f32) -> Option<(Operands, Vec<Instruction>)> {
+pub fn program(kind: SfpuOp, scalar: f32) -> Option<(Operands, Vec<Instruction>)> {
     program2(kind, [scalar, 0.0])
 }
 
 /// [`program`] for a kind with two scalars (`kind_sfpu::CLAMP`,
 /// `kind_sfpu::HARD_SIGMOID`).
-pub fn program2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, Vec<Instruction>)> {
-    code2(kind, scalars).map(|(o, c)| (o, c.expand()))
-}
-
-/// [`program2`] as a role's slot holds it ([`code_for`]).
-pub fn code2(kind: u32, scalars: [f32; 2]) -> Option<(Operands, Code)> {
-    code_for(kind, scalars, Broadcast::None)
+pub fn program2(kind: SfpuOp, scalars: [f32; 2]) -> Option<(Operands, Vec<Instruction>)> {
+    code_for(kind, scalars, Broadcast::None).map(|(o, c)| (o, c.expand()))
 }
 
 /// A program of one row loop: `lanes` from the operand's datum in `L0` to the result in `L7`, both moved as `fmt`. It

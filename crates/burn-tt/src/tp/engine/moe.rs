@@ -3,7 +3,7 @@
 use crate::error::TtError;
 use crate::profile::intern;
 use crate::server::engine::{BufferOps, MoeOps};
-use crate::server::{BufferId, GroupedFilter};
+use crate::server::{BufferId, GroupedFilter, GroupedMoe, GroupedProduct, RoutedProduct};
 use crate::tp::{Experts, Local, Placed, TpEngine};
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
@@ -19,17 +19,15 @@ where
         a: BufferId,
         b: BufferId,
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
         if let Some(Placed::Experts(x)) = self.placed.get(&b).cloned() {
-            return self.routed_by_expert(a, x, ids, row_k, block, mode, f);
+            return self.routed_by_expert(a, x, ids, of, f);
         }
         self.rep_op("matmul_routed", |bf, s, m| {
-            bf.matmul_routed(s, m.id(a)?, m.id(b)?, m.id(ids)?, row_k, block, mode, f)
+            bf.matmul_routed(s, m.id(a)?, m.id(b)?, m.id(ids)?, of, f)
         })
     }
     fn matmul_routed_many(
@@ -37,9 +35,7 @@ where
         a: BufferId,
         bs: &[BufferId],
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
@@ -51,12 +47,12 @@ where
             })
             .collect();
         if experts.len() == bs.len() {
-            return self.routed_by_expert_many(a, &experts, ids, row_k, block, mode, f);
+            return self.routed_by_expert_many(a, &experts, ids, of, f);
         }
         // Weights not dealt by expert: each product its own op, as one alone.
         let mut out = Vec::with_capacity(bs.len());
         for &b in bs {
-            match self.matmul_routed(a, b, ids, row_k, block, mode, Some(f)) {
+            match self.matmul_routed(a, b, ids, of, Some(f)) {
                 Ok(r) => out.push(r),
                 Err(e) => {
                     for (i, _) in out {
@@ -121,28 +117,26 @@ where
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Option<Fidelity>,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
         // Experts dealt by expert: each card's pages (and their ids, local to its
         // experts and its zero block) against its own half, a result local to each card; the
         // combine after the products sums the cards' halves.
         if let Some(Placed::Experts(x)) = self.placed.get(&b).cloned() {
-            x.read_by(mode, block, "a grouped product")?;
+            x.read_by(of.mode, of.block, "a grouped product")?;
             return self.local_op("matmul_grouped", |bf, s, m| {
-                bf.matmul_grouped(s, m.id(a)?, x.ids[m.card], m.id(pid)?, block, mode, f, skip)
+                bf.matmul_grouped(s, m.id(a)?, x.ids[m.card], m.id(pid)?, of, f)
             });
         }
         if self.any_local(&[Some(a), Some(pid)]) {
             return self.local_op("matmul_grouped", |bf, s, m| {
-                bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+                bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, of, f)
             });
         }
         self.rep_op("matmul_grouped", |bf, s, m| {
-            bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+            bf.matmul_grouped(s, m.id(a)?, m.id(b)?, m.id(pid)?, of, f)
         })
     }
     fn matmul_grouped_dense(
@@ -150,10 +144,8 @@ where
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Option<Fidelity>,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
         // Experts dealt by expert combine over the cards from tiles (`PlacementOps::sum_cards`).
@@ -166,69 +158,34 @@ where
         }
         if self.any_local(&[Some(a), Some(pid)]) {
             return self.local_op("matmul_grouped_dense", |bf, s, m| {
-                bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+                bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, of, f)
             });
         }
         self.rep_op("matmul_grouped_dense", |bf, s, m| {
-            bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, block, mode, f, skip)
+            bf.matmul_grouped_dense(s, m.id(a)?, m.id(b)?, m.id(pid)?, of, f)
         })
     }
     fn moe_grouped_fused(
         &mut self,
-        x: BufferId,
-        page_rows: BufferId,
-        wp: BufferId,
-        gate: BufferId,
-        up: BufferId,
-        down: BufferId,
-        pid: BufferId,
-        block: usize,
+        of: GroupedMoe,
         fidelity: Option<Fidelity>,
-        h_bf16: bool,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity);
-        if matches!(self.placed.get(&gate), Some(Placed::Experts(_)))
-            || matches!(self.placed.get(&up), Some(Placed::Experts(_)))
-            || matches!(self.placed.get(&down), Some(Placed::Experts(_)))
+        if matches!(self.placed.get(&of.gate), Some(Placed::Experts(_)))
+            || matches!(self.placed.get(&of.up), Some(Placed::Experts(_)))
+            || matches!(self.placed.get(&of.down), Some(Placed::Experts(_)))
         {
             return Err(TtError::unsupported(
                 "tensor parallelism: fused grouped MoE over experts dealt by expert".to_string(),
             ));
         }
-        if self.any_local(&[Some(x), Some(page_rows), Some(wp), Some(pid)]) {
+        if self.any_local(&[Some(of.x), Some(of.page_rows), Some(of.wp), Some(of.pid)]) {
             return self.local_op("moe_grouped_fused", |bf, s, m| {
-                bf.moe_grouped_fused(
-                    s,
-                    m.id(x)?,
-                    m.id(page_rows)?,
-                    m.id(wp)?,
-                    m.id(gate)?,
-                    m.id(up)?,
-                    m.id(down)?,
-                    m.id(pid)?,
-                    block,
-                    f,
-                    h_bf16,
-                    skip,
-                )
+                bf.moe_grouped_fused(s, of.renamed(|id| m.id(id))?, f)
             });
         }
         self.rep_op("moe_grouped_fused", |bf, s, m| {
-            bf.moe_grouped_fused(
-                s,
-                m.id(x)?,
-                m.id(page_rows)?,
-                m.id(wp)?,
-                m.id(gate)?,
-                m.id(up)?,
-                m.id(down)?,
-                m.id(pid)?,
-                block,
-                f,
-                h_bf16,
-                skip,
-            )
+            bf.moe_grouped_fused(s, of.renamed(|id| m.id(id))?, f)
         })
     }
     fn sum_norm_add(
@@ -268,16 +225,13 @@ where
     }
     fn hyper_write_norm(
         &mut self,
-        x: BufferId,
-        y: BufferId,
-        w: BufferId,
-        scale: BufferId,
+        operands: [BufferId; 4],
         streams: usize,
         eps: f32,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        let local = self.any_local(&[Some(x), Some(y), Some(w), Some(scale)]);
+        let local = self.any_local(&operands.map(Some));
         let r = self.each_with("hyper_write_norm", None, local, |bf, s, m| {
-            bf.hyper_write_norm(s, m.id(x)?, m.id(y)?, m.id(w)?, m.id(scale)?, streams, eps)
+            bf.hyper_write_norm(s, m.each(operands)?, streams, eps)
         })?;
         if r[0].len() != r[1].len() || r[0].iter().zip(&r[1]).any(|(a, b)| a.1 != b.1) {
             for (c, list) in r.into_iter().enumerate() {

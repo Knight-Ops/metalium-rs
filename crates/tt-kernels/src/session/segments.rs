@@ -2,6 +2,7 @@
 
 use super::linking::{admitted, execution_groups, Item};
 use crate::code::Programs;
+use crate::job::records;
 use crate::runtime;
 use crate::tensor::{Step, TensorError};
 
@@ -254,11 +255,8 @@ pub(super) fn capture_commands(
                 .map_err(|e| TensorError::Shape(format!("invalid LOOP record ({e})")))?;
             relative.push(entry);
             relative.extend_from_slice(block.deltas);
-            let body = block.body;
-            let mut k = 0;
-            while k < body.len() {
-                let mut be = body[k];
-                let bn = record::len(be[0]).max(1);
+            for rec in records(block.body) {
+                let mut be = rec[0];
                 if matches!(be[0], op::KERNEL | op::LAUNCH | op::KERNEL_WAIT) {
                     be[1] = be[1].wrapping_sub(base);
                 }
@@ -271,8 +269,7 @@ pub(super) fn capture_commands(
                     }
                 }
                 relative.push(be);
-                relative.extend_from_slice(&body[k + 1..k + bn]);
-                k += bn;
+                relative.extend_from_slice(&rec[1..]);
             }
             index += block.span();
             continue;
@@ -710,11 +707,8 @@ fn add_list(
     if wait_before && !cur.entries.is_empty() {
         push_entries(cur, out, &[[op::WAIT, 0, 0, 0, 0, 0, 0, 0]]);
     }
-    let mut i = 0;
-    while i < entries.len() {
-        let n = tt_isa::dm::record::len(entries[i][0]).min(entries.len() - i);
-        push_entries(cur, out, &entries[i..i + n]);
-        i += n;
+    for record in records(entries) {
+        push_entries(cur, out, record);
         if cur.what.is_empty() {
             // A list that spilled into a new segment.
             cur.what = what;

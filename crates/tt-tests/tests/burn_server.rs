@@ -228,10 +228,8 @@ impl BufferOps for FailingMatmul {
 impl MatmulOps for FailingMatmul {
     fn matmul_dram(
         &mut self,
-        _: burn_tt::BufferId,
-        _: bool,
-        _: burn_tt::BufferId,
-        _: bool,
+        _: burn_tt::MatmulArg,
+        _: burn_tt::MatmulArg,
     ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
         if self.panics {
             panic!("the engine blew up");

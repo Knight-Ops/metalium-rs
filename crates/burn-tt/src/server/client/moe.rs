@@ -3,44 +3,29 @@
 use crate::server::ids::dims_of;
 use crate::server::query::cards;
 use crate::server::queue::{submit, submit_many};
-use crate::server::{BufferId, GroupedFilter, Zeros};
+use crate::server::{BufferName, GroupedFilter, GroupedMoe, GroupedProduct, RoutedProduct, Zeros};
 use crate::TtDevice;
 use tt_kernels::tensor::Elem;
 
 /// A routed product on the device, without waiting: `a` (`[t, K]` or `[t, k block 32]`, `t` at
-/// most 32) against the blocks of `b` that rows `row..row + t` of `ids` name, their first `k`,
+/// most 32) against the blocks of `b` that rows `of.row..of.row + t` of `ids` name, their first `of.k`,
 /// row `i` of the result row `i` of `a`'s (`MoeOps::matmul_routed`).
 pub(crate) fn matmul_routed(
     device: TtDevice,
-    a: BufferId,
-    b: BufferId,
-    ids: BufferId,
-    [row, k]: [usize; 2],
-    block: usize,
-    mode: tt_kernels::tensor::Routed,
-) -> (BufferId, [usize; 2]) {
-    let n = match mode {
-        tt_kernels::tensor::Routed::Columns => k * block * 32,
-        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
-    };
+    a: BufferName,
+    b: BufferName,
+    ids: BufferName,
+    of: RoutedProduct,
+) -> (BufferName, [usize; 2]) {
+    let n = of.cols(|| dims_of(b)[1]);
     submit(
         "matmul_routed",
         device,
         [dims_of(a)[0], n],
-        move || format!("routed matmul ({mode:?})"),
+        move || format!("routed matmul ({:?})", of.mode),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
-            move |engine, i| {
-                engine.matmul_routed(
-                    i.get(a)?,
-                    i.get(b)?,
-                    i.get(ids)?,
-                    [row, k],
-                    block,
-                    mode,
-                    fidelity,
-                )
-            }
+            move |engine, i| engine.matmul_routed(i.get(a)?, i.get(b)?, i.get(ids)?, of, fidelity)
         },
     )
 }
@@ -48,10 +33,10 @@ pub(crate) fn matmul_routed(
 /// A chunk's route table on the device, without waiting (`MoeOps::route_pages`): four results.
 pub(crate) fn route_pages(
     device: TtDevice,
-    ids: BufferId,
+    ids: BufferName,
     experts: usize,
     zeros: Zeros,
-) -> Vec<(BufferId, [usize; 2])> {
+) -> Vec<(BufferName, [usize; 2])> {
     let [t, k] = dims_of(ids);
     let halves = zeros == Zeros::Halves;
     let held = if halves { experts / 2 } else { experts };
@@ -72,7 +57,7 @@ pub(crate) fn route_pages(
 
 /// Each card's partial `a` summed over the cards on the device, without waiting
 /// (`PlacementOps::sum_cards`).
-pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2]) {
+pub(crate) fn sum_cards(device: TtDevice, a: BufferName) -> (BufferName, [usize; 2]) {
     submit(
         "sum_cards",
         device,
@@ -84,38 +69,23 @@ pub(crate) fn sum_cards(device: TtDevice, a: BufferId) -> (BufferId, [usize; 2])
 
 /// A grouped product on the device, without waiting (`MoeOps::matmul_grouped`): `a`
 /// (`[pages 32, K]`) page by page against the blocks of `b` that `pid` (`[pages, 1]`) names,
-/// pages naming `skip` or past it read nothing.
+/// pages naming `of.skip` or past it read nothing.
 pub(crate) fn matmul_grouped(
     device: TtDevice,
-    a: BufferId,
-    b: BufferId,
-    pid: BufferId,
-    block: usize,
-    mode: tt_kernels::tensor::Routed,
-    skip: Option<usize>,
-) -> (BufferId, [usize; 2]) {
-    let n = match mode {
-        tt_kernels::tensor::Routed::Columns => block * 32,
-        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
-    };
+    a: BufferName,
+    b: BufferName,
+    pid: BufferName,
+    of: GroupedProduct,
+) -> (BufferName, [usize; 2]) {
+    let n = of.cols(|| dims_of(b)[1]);
     submit(
         "matmul_grouped",
         device,
         [dims_of(a)[0], n],
-        move || format!("grouped matmul ({mode:?})"),
+        move || format!("grouped matmul ({:?})", of.mode),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
-            move |engine, i| {
-                engine.matmul_grouped(
-                    i.get(a)?,
-                    i.get(b)?,
-                    i.get(pid)?,
-                    block,
-                    mode,
-                    fidelity,
-                    skip,
-                )
-            }
+            move |engine, i| engine.matmul_grouped(i.get(a)?, i.get(b)?, i.get(pid)?, of, fidelity)
         },
     )
 }
@@ -124,34 +94,21 @@ pub(crate) fn matmul_grouped(
 /// (`MoeOps::matmul_grouped_dense`): the slots, `[pages 32 32, ceil(N / 1024) 32]`.
 pub(crate) fn matmul_grouped_dense(
     device: TtDevice,
-    a: BufferId,
-    b: BufferId,
-    pid: BufferId,
-    block: usize,
-    mode: tt_kernels::tensor::Routed,
-    skip: Option<usize>,
-) -> (BufferId, [usize; 2]) {
-    let n = match mode {
-        tt_kernels::tensor::Routed::Columns => block * 32,
-        tt_kernels::tensor::Routed::Rows => dims_of(b)[1],
-    };
+    a: BufferName,
+    b: BufferName,
+    pid: BufferName,
+    of: GroupedProduct,
+) -> (BufferName, [usize; 2]) {
+    let n = of.cols(|| dims_of(b)[1]);
     submit(
         "matmul_grouped_dense",
         device,
         [dims_of(a)[0] * 32, n.div_ceil(32).div_ceil(32) * 32],
-        move || format!("grouped matmul ({mode:?}) to dense rows"),
+        move || format!("grouped matmul ({:?}) to dense rows", of.mode),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
             move |engine, i| {
-                engine.matmul_grouped_dense(
-                    i.get(a)?,
-                    i.get(b)?,
-                    i.get(pid)?,
-                    block,
-                    mode,
-                    fidelity,
-                    skip,
-                )
+                engine.matmul_grouped_dense(i.get(a)?, i.get(b)?, i.get(pid)?, of, fidelity)
             }
         },
     )
@@ -159,22 +116,12 @@ pub(crate) fn matmul_grouped_dense(
 
 /// Fused L1-resident grouped MoE expert-page stage, without waiting
 /// (`MoeOps::moe_grouped_fused`): the slots, `[pages 32 32, ceil(H / 1024) 32]`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_grouped_fused(
     device: TtDevice,
-    x: BufferId,
-    page_rows: BufferId,
-    wp: BufferId,
-    gate: BufferId,
-    up: BufferId,
-    down: BufferId,
-    pid: BufferId,
-    block: usize,
-    skip: Option<usize>,
-) -> (BufferId, [usize; 2]) {
-    let p32 = dims_of(wp)[0];
-    let n = dims_of(down)[1];
-    let h_bf16 = crate::numerics::reorders(device);
+    of: GroupedMoe<BufferName>,
+) -> (BufferName, [usize; 2]) {
+    let p32 = dims_of(of.wp)[0];
+    let n = dims_of(of.down)[1];
     submit(
         "moe_grouped_fused",
         device,
@@ -182,44 +129,26 @@ pub(crate) fn moe_grouped_fused(
         || "fused L1-resident grouped MoE stage".into(),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
-            move |engine, i| {
-                engine.moe_grouped_fused(
-                    i.get(x)?,
-                    i.get(page_rows)?,
-                    i.get(wp)?,
-                    i.get(gate)?,
-                    i.get(up)?,
-                    i.get(down)?,
-                    i.get(pid)?,
-                    block,
-                    fidelity,
-                    h_bf16,
-                    skip,
-                )
-            }
+            move |engine, i| engine.moe_grouped_fused(of.renamed(|name| i.get(name))?, fidelity)
         },
     )
 }
 
-/// Fused L1-resident hyper-connection write + grouped RMSNorm (`MoeOps::hyper_write_norm`).
+/// Fused L1-resident hyper-connection write + grouped RMSNorm (`MoeOps::hyper_write_norm`)
+/// of `[x, y, w, scale]`.
 pub(crate) fn hyper_write_norm(
     device: TtDevice,
-    x: BufferId,
-    y: BufferId,
-    w: BufferId,
-    scale: BufferId,
+    operands: [BufferName; 4],
     streams: usize,
     eps: f32,
-) -> Vec<(BufferId, [usize; 2])> {
-    let dims = dims_of(x);
+) -> Vec<(BufferName, [usize; 2])> {
+    let dims = dims_of(operands[0]);
     submit_many(
         "hyper_write_norm",
         device,
         vec![dims, dims],
         || "fused hyper-connection write and grouped RMSNorm".into(),
-        move |engine, i| {
-            engine.hyper_write_norm(i.get(x)?, i.get(y)?, i.get(w)?, i.get(scale)?, streams, eps)
-        },
+        move |engine, i| engine.hyper_write_norm(i.each(operands)?, streams, eps),
     )
 }
 
@@ -227,18 +156,18 @@ pub(crate) fn hyper_write_norm(
 /// waiting: the stream `dims`, and with `then` its norm.
 pub(crate) fn sum_norm_add(
     device: TtDevice,
-    ids: Vec<BufferId>,
+    ids: Vec<BufferName>,
     eps: [f32; 2],
     then: Option<Elem>,
     dims: [usize; 2],
-) -> Vec<(BufferId, [usize; 2])> {
+) -> Vec<(BufferName, [usize; 2])> {
     submit_many(
         "sum_norm_add",
         device,
         vec![dims; 1 + usize::from(then.is_some())],
         || "a stream's sum and norms".into(),
         move |engine, map| {
-            let ids: Vec<_> = ids.iter().map(|&i| map.get(i)).collect::<Result<_, _>>()?;
+            let ids = map.all(&ids)?;
             engine.sum_norm_add(&ids, eps, then)
         },
     )
@@ -247,17 +176,17 @@ pub(crate) fn sum_norm_add(
 /// A filter of two taps over blocks of rows (`MoeOps::grouped_filter`), without waiting: `dims`.
 pub(crate) fn grouped_filter(
     device: TtDevice,
-    ids: Vec<BufferId>,
+    ids: Vec<BufferName>,
     shape: GroupedFilter,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "grouped_filter",
         device,
         dims,
         || "a grouped filter".into(),
         move |engine, map| {
-            let ids: Vec<_> = ids.iter().map(|&i| map.get(i)).collect::<Result<_, _>>()?;
+            let ids = map.all(&ids)?;
             engine.grouped_filter(&ids, shape)
         },
     )
@@ -266,11 +195,11 @@ pub(crate) fn grouped_filter(
 /// Fused L1-resident hyper-connection read mix (`MoeOps::hyper_read_mix`).
 pub(crate) fn hyper_read_mix(
     device: TtDevice,
-    m_low: BufferId,
-    w_up: BufferId,
-    xn: BufferId,
+    m_low: BufferName,
+    w_up: BufferName,
+    xn: BufferName,
     streams: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let [t, _] = dims_of(m_low);
     let h_cols = dims_of(xn)[1] / streams;
     submit(
@@ -291,11 +220,11 @@ pub(crate) fn hyper_read_mix(
 /// resident `[1, n]` I32 buffer), without waiting (`MoeOps::select_dense`): `[n, cols]`.
 pub(crate) fn select_dense(
     device: TtDevice,
-    slots: BufferId,
+    slots: BufferName,
     table: [usize; 2],
-    indices: BufferId,
+    indices: BufferName,
     n: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "select_dense",
         device,
@@ -310,11 +239,11 @@ pub(crate) fn select_dense(
 /// (`MoeOps::combine_dense`): `[t, cols]`.
 pub(crate) fn combine_dense(
     device: TtDevice,
-    slots: BufferId,
+    slots: BufferName,
     table: [usize; 2],
-    picks: BufferId,
+    picks: BufferName,
     t: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "combine_dense",
         device,
@@ -328,39 +257,23 @@ pub(crate) fn combine_dense(
 /// (`MoeOps::matmul_routed_many`): a result each, as [`matmul_routed`]'s.
 pub(crate) fn matmul_routed_many(
     device: TtDevice,
-    a: BufferId,
-    bs: Vec<BufferId>,
-    ids: BufferId,
-    [row, k]: [usize; 2],
-    block: usize,
-    mode: tt_kernels::tensor::Routed,
-) -> Vec<(BufferId, [usize; 2])> {
-    let n = match mode {
-        tt_kernels::tensor::Routed::Columns => k * block * 32,
-        tt_kernels::tensor::Routed::Rows => dims_of(bs[0])[1],
-    };
+    a: BufferName,
+    bs: Vec<BufferName>,
+    ids: BufferName,
+    of: RoutedProduct,
+) -> Vec<(BufferName, [usize; 2])> {
+    let n = of.cols(|| dims_of(bs[0])[1]);
     let count = bs.len();
     submit_many(
         "matmul_routed",
         device,
         vec![[dims_of(a)[0], n]; count],
-        move || format!("{count} routed matmuls ({mode:?}) as one op"),
+        move || format!("{count} routed matmuls ({:?}) as one op", of.mode),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
             move |engine, i| {
-                let bs = bs
-                    .iter()
-                    .map(|&b| i.get(b))
-                    .collect::<Result<Vec<_>, _>>()?;
-                engine.matmul_routed_many(
-                    i.get(a)?,
-                    &bs,
-                    i.get(ids)?,
-                    [row, k],
-                    block,
-                    mode,
-                    fidelity,
-                )
+                let bs = i.all(&bs)?;
+                engine.matmul_routed_many(i.get(a)?, &bs, i.get(ids)?, of, fidelity)
             }
         },
     )

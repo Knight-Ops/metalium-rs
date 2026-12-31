@@ -2,8 +2,10 @@
 
 use crate::error::TtError;
 use crate::server::{
-    no_traces, BlockArg, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind, TraceRun,
+    no_traces, BlockArg, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind,
+    Rounding, TraceRun,
 };
+use tt_kernels::sfpu::SfpuOp;
 
 /// Replaying a captured trace, and what one is made of.
 pub trait ReplayOps {
@@ -57,13 +59,13 @@ pub trait ReplayOps {
     }
     /// `a (kind) n`, an element-wise op with a number, `n` read from `(numbers, index)`
     /// (`Session::eltwise_with_number`): bit for bit the op with the number built in, its F32 result rounded
-    /// once to BF16 where `bf16`, or where `a` is BF16.
+    /// once to BF16 as `round` says, and wherever `a` is BF16.
     fn eltwise_with_number(
         &mut self,
-        _kind: u32,
+        _kind: SfpuOp,
         _a: BlockArg,
         _n: (BufferId, usize),
-        _bf16: bool,
+        _round: Rounding,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(no_traces())
     }

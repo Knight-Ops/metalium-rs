@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tt_isa::dm::{op, record};
 
+use crate::job::records;
+
 use super::delivery::rectangles;
 use super::from_capture::plain;
 use super::index::Index;
@@ -188,12 +190,8 @@ impl Applied {
         entries: &[[u32; 8]],
     ) -> Result<Vec<[u32; 8]>, String> {
         let mut out = Vec::with_capacity(entries.len());
-        let mut i = 0;
-        while i < entries.len() {
-            let head = entries[i];
-            let n = record::len(head[0]).max(1);
-            let chunk = &entries[i..(i + n).min(entries.len())];
-            i += n;
+        for chunk in records(entries) {
+            let head = chunk[0];
             if !(record::is_record(head[0]) || matches!(head[0], op::READ | op::WRITE)) {
                 out.extend_from_slice(chunk);
                 continue;

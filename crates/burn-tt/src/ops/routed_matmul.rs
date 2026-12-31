@@ -2,7 +2,7 @@
 
 use super::card_op::{card_op, float, int};
 use super::*;
-use crate::server::BufferId;
+use crate::server::{BufferName, RoutedProduct};
 use tt_kernels::tensor::Routed;
 
 /// The most rows one [`matmul_routed`] takes at once with `b` as its weight:
@@ -46,7 +46,7 @@ fn rows_fit(ar: usize, [ir, ic]: [usize; 2], [row, k]: [usize; 2]) -> bool {
 pub(super) fn product_by_ids(
     [a, b, ids]: &[TtTensor; 3],
     name: &'static str,
-    product: impl FnOnce(TtDevice, [BufferId; 3]) -> (BufferId, [usize; 2]),
+    product: impl FnOnce(TtDevice, [BufferName; 3]) -> (BufferName, [usize; 2]),
 ) -> Option<[TtTensor; 1]> {
     let device = a.device;
     if !crate::server::supports_dram(device) {
@@ -88,13 +88,19 @@ pub fn matmul_routed<B: burn_backend::Backend>(
         return None;
     }
     let n = blocks_product(ac, b.dims(), k, block, mode)?;
+    let of = RoutedProduct {
+        row,
+        k,
+        block,
+        mode,
+    };
     let made = card_op(
         "burn-tt:matmul_routed",
         [float(a.clone())?, float(b.clone())?, int(ids.clone())],
         [(&[ar, n], DType::F32)],
         move |x| {
             product_by_ids(x, "matmul_routed", |device, [a, b, ids]| {
-                crate::server::matmul_routed(device, a, b, ids, [row, k], block, mode)
+                crate::server::matmul_routed(device, a, b, ids, of)
             })
         },
     );
@@ -125,6 +131,12 @@ pub fn matmul_routed_pair<B: burn_backend::Backend>(
         return None;
     }
     let n = blocks_product(ac, b0.dims(), k, block, mode)?;
+    let of = RoutedProduct {
+        row,
+        k,
+        block,
+        mode,
+    };
     let made = card_op(
         "burn-tt:matmul_routed_pair",
         [
@@ -151,9 +163,7 @@ pub fn matmul_routed_pair<B: burn_backend::Backend>(
                 da.buffer.id,
                 bs.map(|b| b.buffer.id).to_vec(),
                 di.buffer.id,
-                [row, k],
-                block,
-                mode,
+                of,
             );
             crate::report::made(true);
             let made: [_; 2] = made.try_into().expect("a product a matrix");

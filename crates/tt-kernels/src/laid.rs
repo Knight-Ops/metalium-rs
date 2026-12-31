@@ -12,6 +12,7 @@ use crate::memo::Keep;
 use crate::sfpu::kernel::{plan_layout, roles_code, Layout, Operands, SfpuSemaphores};
 use crate::sfpu::ops::Broadcast;
 use crate::sfpu::Scope;
+use crate::sfpu::SfpuOp;
 use crate::tensor::Step;
 
 /// Why a kernel cannot be made: the caller's error says of which op.
@@ -98,7 +99,7 @@ impl Elementwise {
 
 /// The program of `kind` computing `scope` of a tile, and the operands it takes.
 pub(crate) fn code_of(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     bcast: Broadcast,
     scope: Scope,
@@ -110,7 +111,7 @@ pub(crate) fn code_of(
 /// `out = a (kind) b` over `tiles` whole tiles, `b` one column tile for all where `bcast` is a column's.
 pub(crate) fn binary(
     keep: &Keep,
-    kind: u32,
+    kind: SfpuOp,
     bcast: Broadcast,
     tiles: usize,
     [a, b, out]: [u64; 3],

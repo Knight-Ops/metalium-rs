@@ -135,7 +135,7 @@ impl DramBuffers {
             if self.is_bfp(id) {
                 return Err(TtError::Device("rows of a packed tensor".into()));
             }
-            Ok(self.get(id)?.rows_view(at, rows)?.placement)
+            Ok(self.get(id)?.rows_view(at, rows)?.placement.clone())
         };
         let of = groups.iter().map(|g| g.iter().map(one).collect());
         of.collect()

@@ -9,7 +9,7 @@ use crate::tensor::{self, DramTensor, TensorError};
 impl<T: Transport> Session<T> {
     /// A routed product: `a` (`[1, K]` or `[1, k block 32]`) against the blocks of `b` (a whole
     /// matrix of column or row blocks) that `routes` names on the card
-    /// (`tensor::matmul_routed`, `tt_isa::dm::record::GATHER_INDEXED`;
+    /// (`tensor::RoutedProduct`, `tt_isa::dm::record::GATHER_INDEXED`;
     /// `docs/guide/mixture-of-experts.md`): a mixture-of-experts layer's `gate` or `up` (`[1, k block 32]`,
     /// block `r` from `b`'s block `ids[r]`) or its `down` (`[1, N]`, `a`'s block `r` against `b`'s
     /// block `ids[r]`), reading only the chosen blocks' weights. Each output tile's `K` chain is
@@ -21,8 +21,7 @@ impl<T: Transport> Session<T> {
     /// **Several rows** (`a` of `t` rows, `2..=tensor::ROUTED_ROWS_MAX`): row `i` of the `[t, N]`
     /// result is row `i` of `a` against the blocks of `ids`' row `row + i`, by the jobs the one-row
     /// product of that row makes, so bit for bit `t` one-row products; one op (and one op packing
-    /// the rows, `tensor::pack_rows`) rather than `t` (`tensor::matmul_routed_rows`;
-    /// `docs/guide/mixture-of-experts.md`).
+    /// the rows, `tensor::pack_rows`) rather than `t` (`docs/guide/mixture-of-experts.md`).
     pub fn matmul_routed(
         &mut self,
         a: &DramTensor,
@@ -38,7 +37,7 @@ impl<T: Transport> Session<T> {
     /// [`Session::matmul_routed`] of one `a` against several matrices `bs` of one shape and format
     /// (a mixture-of-experts layer's `gate` and `up`), as **one joined op**
     /// (`docs/guide/mixture-of-experts.md`): `a` packed once, each product's jobs its own
-    /// (`tensor::matmul_routed_joined`), so each result is bit for bit the product alone; one
+    /// (`tensor::RoutedProduct::against`), so each result is bit for bit the product alone; one
     /// result a matrix, in `bs`' order. The products are the op's ordered parts
     /// (`graph::OpDesc::parts`): none touches another's result, so they share one launch and one
     /// barrier, and one read of `a`'s packed row. Several rows as [`Session::matmul_routed`].
@@ -122,14 +121,14 @@ impl<T: Transport> Session<T> {
                 units,
                 slot,
             };
-            self.dram_state().and_then(|d| match (bs.len(), a.rows) {
-                // One product of one row as it always was.
-                (1, 1) => tensor::matmul_routed(&mut d.alloc, a, &packed, b, routes, on)
-                    .map(tensor::JoinedWork::of),
-                (1, _) => tensor::matmul_routed_rows(&mut d.alloc, a, &packed, b, routes, on)
-                    .map(tensor::JoinedWork::of),
-                _ => tensor::matmul_routed_joined(&mut d.alloc, a, &packed, bs, routes, on),
-            })
+            let product = tensor::RoutedProduct {
+                a,
+                packed: &packed,
+                routes,
+                on,
+            };
+            self.dram_state()
+                .and_then(|d| product.against(&mut d.alloc, bs))
         });
         let result = work.and_then(|work| {
             let tensor::JoinedWork { outs, jobs, desc } = work;
@@ -144,7 +143,7 @@ impl<T: Transport> Session<T> {
         Ok(outs)
     }
 
-    /// A grouped product (`tensor::matmul_grouped`): `a`'s tile rows are pages of tokens,
+    /// A grouped product (`tensor::GroupedProduct`): `a`'s tile rows are pages of tokens,
     /// page `p` multiplied by the block of `b` that row `p` of `pid` (I32 `[pages, 1]`) names on
     /// the card. `Columns`: a mixture-of-experts layer's `gate` or `up`, `[pages 32, block 32]`;
     /// `Rows`: its `down`, `[pages 32, N]`. Each page streams its expert's block once for its up
@@ -186,7 +185,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::matmul_grouped`] of an FP32 result written as its **rows laid dense**
-    /// (`tensor::matmul_grouped`'s `dense`; `docs/guide/storage-formats.md`): the slots
+    /// (`tensor::GroupedProduct`'s `dense`; `docs/guide/storage-formats.md`): the slots
     /// [`Session::select_dense`] picks rows from with no copy, each pick one read of its datums
     /// where the tiles' face rows took two 64-byte reads a tile column. The same reads and the same
     /// datums as the tiled product, so a row picked from it is bit for bit the row picked from
@@ -253,8 +252,8 @@ impl<T: Transport> Session<T> {
                 units,
                 slot,
             };
-            self.dram_state()
-                .and_then(|d| tensor::matmul_grouped(&mut d.alloc, of, on, dense))
+            let product = tensor::GroupedProduct { of: *of, on, dense };
+            self.dram_state().and_then(|d| product.work(&mut d.alloc))
         });
         Ok((work?, units, slot))
     }

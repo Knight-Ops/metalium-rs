@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::RowWriteOps;
-use crate::server::{BlockArg, BufferId};
+use crate::server::{BlockArg, BufferId, IndexShape};
 use crate::tp::{Pending, Placed, TpEngine};
 use tt_device::Transport;
 use tt_kernels::index::Repeats;
@@ -48,7 +48,7 @@ where
         table: BufferId,
         indices: BufferId,
         values: BufferId,
-        column: bool,
+        at: IndexShape,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         if let Some(parts) = self.one_part(table) {
             let whole = match self.placed.get(&values) {
@@ -67,11 +67,11 @@ where
                 at: [0, 0],
                 dims: whole,
             };
-            let made = self.write_heads(table, parts, indices, block, column, None)?;
+            let made = self.write_heads(table, parts, indices, block, at, None)?;
             return Ok(made.expect("a copy"));
         }
         self.rep_op("scatter", |bf, s, m| {
-            bf.scatter_rows(s, m.id(table)?, m.id(indices)?, m.id(values)?, column)
+            bf.scatter_rows(s, m.id(table)?, m.id(indices)?, m.id(values)?, at)
         })
     }
     fn scatter_rows_into(
@@ -79,16 +79,16 @@ where
         table: BufferId,
         indices: BufferId,
         values: BlockArg,
-        column: bool,
+        at: IndexShape,
         repeats: Repeats,
     ) -> Result<(), TtError> {
         if let Some(parts) = self.one_part(table) {
-            self.write_heads(table, parts, indices, values, column, Some(repeats))?;
+            self.write_heads(table, parts, indices, values, at, Some(repeats))?;
             return Ok(());
         }
         self.each("scatter", |bf, s, m| {
             let values = m.blk(values)?;
-            bf.scatter_rows_into(s, m.id(table)?, m.id(indices)?, values, column, repeats)
+            bf.scatter_rows_into(s, m.id(table)?, m.id(indices)?, values, at, repeats)
         })?;
         Ok(())
     }

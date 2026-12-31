@@ -17,6 +17,7 @@ use crate::loops::Item;
 use crate::matmul::{self, Fidelity, LiveRows, SrcRoute};
 use crate::memo::{KeptPrograms, Scalar};
 use crate::sfpu::ops::Broadcast;
+use crate::sfpu::SfpuOp;
 use crate::sfpu::{kernel as sk, Program, Scope};
 use crate::tensor::{Result, Step};
 use crate::tile_op::dst::DstPlan;
@@ -642,20 +643,25 @@ fn aimed(route: SrcRoute, from: &ConfigWords, row: usize) -> (ConfigWords, Vec<I
 }
 
 /// `out = a (kind) b` over `tiles` tiles, `b` a tile each or, with `per`, one a run of `per`.
-pub(super) fn binary(kind: u32, tiles: usize, slots: [u64; 3], per: Option<usize>) -> Result<Step> {
+pub(super) fn binary(
+    kind: SfpuOp,
+    tiles: usize,
+    slots: [u64; 3],
+    per: Option<usize>,
+) -> Result<Step> {
     binary_with(kind, tiles, slots, per, None)
 }
 
 /// [`binary`] on `sems`, whose starting values the caller sets, or its own.
 pub(super) fn binary_with(
-    kind: u32,
+    kind: SfpuOp,
     tiles: usize,
     slots: [u64; 3],
     per: Option<usize>,
     sems: Option<sk::SfpuSemaphores>,
 ) -> Result<Step> {
     type Key = (
-        u32,
+        SfpuOp,
         usize,
         [u64; 3],
         Option<usize>,

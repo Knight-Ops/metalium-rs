@@ -12,6 +12,7 @@ use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::Formats;
 use crate::sfpu::kernel::Operands;
 use crate::sfpu::ops::Broadcast;
+use crate::sfpu::SfpuOp;
 use crate::tensor::{self, BlockOperand, DramTensor, Eltwise, Number, Result, TensorError};
 
 /// `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` -- over blocks of resident tensors
@@ -133,7 +134,7 @@ pub fn eltwise_spread(
         out,
     )?;
     let op = Eltwise { kind, ..op };
-    if crate::sfpu::integer::divides(kind) {
+    if kind.divides() {
         return Err(TensorError::Shape(
             "integer division reads whole tensors, not blocks".into(),
         ));
@@ -290,14 +291,14 @@ pub fn eltwise_spread(
 /// from `n` instead: bit for bit [`eltwise_as`] of `kind` with the number `n` holds, by programs that
 /// are the same for every number. A run reads one of `n`'s tiles, once, beside its tiles of `a`. FP32 `a`:
 /// a BF16 one is widened first. Refused for a kind whose number has to stay in its program
-/// (`sfpu::ops::with_number_read`).
+/// ([`SfpuOp::with_number_read`]).
 pub fn eltwise_with_number(
-    kind: u32,
+    kind: SfpuOp,
     a: BlockOperand<'_>,
     n: &Number,
     out: Option<tensor::Elem>,
 ) -> Result<TileOp> {
-    let Some(read) = crate::sfpu::ops::with_number_read(kind) else {
+    let Some(read) = kind.with_number_read() else {
         return Err(TensorError::Shape(format!(
             "element-wise {kind:#x} has no form that reads its number from a tensor"
         )));

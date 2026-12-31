@@ -47,6 +47,7 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{kind_sfpu, EXP_BOUND};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Eltwise, Pad};
 use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
@@ -75,7 +76,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

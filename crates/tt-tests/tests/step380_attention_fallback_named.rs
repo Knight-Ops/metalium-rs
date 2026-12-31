@@ -56,8 +56,18 @@ pub fn run(d: &burn_tt::TtDevice, nb: usize, chosen: bool) -> (Vec<Vec<u32>>, u6
         )
     });
     burn_tt::report_reset();
-    let ys = burn_tt::attention_partials(&q, &k, &v, &mask, &bias, blocks.as_ref(), scale, lb, t)
-        .expect("on Tt the op is always one custom op");
+    let asked = burn_tt::PartialAttention {
+        q,
+        k,
+        v,
+        mask,
+        bias,
+        blocks,
+        scale,
+        lb,
+        t,
+    };
+    let ys = burn_tt::attention_partials(&asked).expect("on Tt the op is always one custom op");
     let bits: Vec<Vec<u32>> = ys
         .into_iter()
         .map(|y| {
@@ -71,7 +81,7 @@ pub fn run(d: &burn_tt::TtDevice, nb: usize, chosen: bool) -> (Vec<Vec<u32>>, u6
         .collect();
     let report = burn_tt::report();
     let jobs = |op| report.op(op).map_or(0, |s| s.jobs);
-    let composed = burn_tt::attention_partials_folded(q, k, v, mask, bias, blocks, scale, lb, t);
+    let composed = burn_tt::attention_partials_folded(asked);
     let composed: Vec<Vec<u32>> = composed
         .into_iter()
         .map(|y| {

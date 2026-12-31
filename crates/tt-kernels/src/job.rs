@@ -13,7 +13,7 @@ use tt_isa::tile::L1Format;
 use crate::code::Programs;
 use crate::matmul::ResidentBlock;
 use crate::runtime::SemaphoreInit;
-use crate::tensor::{block_ref, DramTensor, Elem, Job, Pad, Result, Step};
+use crate::tensor::{block_ref, DramTensor, Job, Result, Step};
 
 /// One entry of a data-mover list, or one of a record's.
 pub(crate) type Entry = [u32; 8];
@@ -290,17 +290,10 @@ pub(crate) fn gather_of_block(
     gather.record_from(first, a, b)
 }
 
-/// The reference of a tile row of `cols` columns of `elem` where `like` lies, for an `A` that a gather
-/// names and never reads ([`GatherB::record`]).
-pub(crate) fn unread_row(like: &DramTensor, cols: usize, elem: Elem) -> [Entry; 2] {
-    let row = DramTensor {
-        placement: like.placement.clone(),
-        rows: 32,
-        cols,
-        elem,
-        pad: std::cell::Cell::new(Pad::Zero),
-    };
-    let mut reference = row.tensor_ref();
+/// The reference of a tile row of `cols` columns where `like` lies, for an `A` that a gather names and
+/// never reads ([`GatherB::record`]).
+pub(crate) fn unread_row(like: &DramTensor, cols: usize) -> [Entry; 2] {
+    let mut reference = like.placement.tensor_ref(cols.div_ceil(32));
     reference.first = 0;
     reference.encode()
 }

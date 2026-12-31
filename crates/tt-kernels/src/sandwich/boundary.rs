@@ -11,7 +11,7 @@ use super::programs::{HALF_BYTES, HALF_ROWS};
 use super::{error, part_reads, part_tiles, parts_input, pass_programs, takes, Entries, Pass};
 use crate::between_units::{copy_from, copy_to, multicast_in_run, At, CreditSlot, Rect};
 use crate::code::Programs;
-use crate::job::{push_chunk, slot, Entry, ListNames};
+use crate::job::{push_chunk, records, slot, Entry, ListNames};
 use crate::l1::{Placed, Requirements};
 use crate::runtime::SemaphoreInit;
 use crate::sfpu::kernel::{self as sk, Formats, Input, Out};
@@ -25,7 +25,7 @@ pub(super) const ROWS_A_UNIT: usize = 4;
 /// The credit word tile row `i` of a unit's counts its inverses in.
 pub(super) fn ready_word(i: usize) -> CreditSlot {
     use crate::tile_op::reuse::{FREED, READY, READY_B};
-    CreditSlot::new([READY, FREED[0], FREED[1], READY_B][i])
+    [READY, FREED[0], FREED[1], READY_B][i]
 }
 
 /// Hubs a norm has where the sums are sent to them: each half of a tile's rows ([`HALF_ROWS`]) its
@@ -41,7 +41,7 @@ pub(super) fn half_words(half: usize) -> [CreditSlot; 2] {
 /// The credit words a row's hub counts its parts' sums of squares in, the first norm's and the
 /// second's.
 pub(super) fn squares_word(norm: usize) -> CreditSlot {
-    CreditSlot::new(crate::tile_op::reuse::FREED_B[norm])
+    crate::tile_op::reuse::FREED_B[norm]
 }
 
 /// The tile rows each group of `parts` units takes, where `units` make a group at least: as many
@@ -872,12 +872,10 @@ fn one_list(job: &Job) -> bool {
         let Step::List { entries, .. } = step else {
             continue;
         };
-        let mut i = 0;
-        while let Some(e) = entries.get(i) {
-            let len = record::len(e[0]).max(1);
+        for rec in records(entries) {
+            let e = rec[0];
             let moves = if record::is_record(e[0]) { e[2] } else { 1 };
-            most += len.max(moves as usize);
-            i += len;
+            most += rec.len().max(moves as usize);
         }
     }
     most <= dm::LIST_MAX as usize && job.len() / 3 <= crate::session::GROUP_MAX

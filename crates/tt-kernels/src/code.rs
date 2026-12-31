@@ -521,7 +521,7 @@ mod tests {
     fn every_sfpu_kernel_fuses() {
         use crate::sfpu::{kernel, ops, ops::Broadcast};
         let mut fused = 0;
-        for kind in (1..=crate::kind::LAST).chain(0x100..=0x1ff) {
+        for &kind in crate::sfpu::SfpuOp::ALL {
             for (bcast, rows) in [
                 (Broadcast::None, 32),
                 (Broadcast::Row, 32),

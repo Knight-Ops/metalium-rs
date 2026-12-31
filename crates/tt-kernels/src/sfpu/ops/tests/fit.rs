@@ -26,9 +26,18 @@ fn every_op_s_longest_run_fits_a_program_slot() {
         kind::ADD_ROW,
     ]
     .into_iter()
-    .chain(kind_sfpu::INT_ADD..=kind_sfpu::INT_NOT)
-    .chain(kind_sfpu::INT_ADD_S..=kind_sfpu::INT_LE_S)
-    .chain(kind_sfpu::ROUND..=kind_sfpu::POW2_FLOOR_INV)
+    .chain(SfpuOp::ALL.iter().copied().filter(|op| {
+        matches!(
+            op,
+            SfpuOp::Binary(BinaryOp::Int(_))
+                | SfpuOp::IntNot
+                | SfpuOp::IntScalar(_)
+                | SfpuOp::Round(_)
+                | SfpuOp::F32ToI32
+                | SfpuOp::Pow2Floor
+                | SfpuOp::Pow2FloorInv
+        )
+    }))
     .chain([
         kind_sfpu::INT_MASK_FILL,
         kind_sfpu::BOOL_MASK_FILL,
@@ -49,10 +58,10 @@ fn every_op_s_longest_run_fits_a_program_slot() {
                 .iter()
                 .all(|p| p.len() <= tt_isa::mailbox::PROGRAM_MAX as usize)
         };
-        assert!(fits(n), "kind {k}: {n} tiles");
+        assert!(fits(n), "kind {k:#x}: {n} tiles");
         assert!(
             n == 64 || !fits(n + 1),
-            "kind {k}: {n} tiles, but {} would fit",
+            "kind {k:#x}: {n} tiles, but {} would fit",
             n + 1
         );
     }

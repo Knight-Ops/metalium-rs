@@ -116,7 +116,7 @@ fn i_row(i: usize) -> usize {
 /// every other datum as `Dst` held it, and run a quarter of the row groups.
 #[test]
 fn column_zero_programs_are_column_zero_bit_for_bit() {
-    let cases: [(u32, Broadcast, &[u32]); 6] = [
+    let cases: [(SfpuOp, Broadcast, &[u32]); 6] = [
         (kind_sfpu::LT, Broadcast::None, &[A_ROW, B_ROW]),
         (
             kind_sfpu::MASK_WHERE,

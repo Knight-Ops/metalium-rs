@@ -1,7 +1,10 @@
 //! [`MoeOps`]: mixtures of experts.
 
 use crate::error::TtError;
-use crate::server::{one_card_unused, unsupported, BufferId, GroupedFilter, SessionBacked, Zeros};
+use crate::server::{
+    one_card_unused, unsupported, BufferId, GroupedFilter, GroupedMoe, GroupedProduct,
+    RoutedProduct, SessionBacked, Zeros,
+};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::tensor::Elem;
 
@@ -9,15 +12,12 @@ use tt_kernels::tensor::Elem;
 pub trait MoeOps {
     /// A routed product: `a` against the blocks of `b` that `ids`' row names
     /// (`tt_kernels::session::Session::matmul_routed`), at `fidelity` or the engine's own.
-    #[allow(clippy::too_many_arguments)]
     fn matmul_routed(
         &mut self,
         _a: BufferId,
         _b: BufferId,
         _ids: BufferId,
-        _row_k: [usize; 2],
-        _block: usize,
-        _mode: tt_kernels::tensor::Routed,
+        _of: RoutedProduct,
         _fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
@@ -25,49 +25,40 @@ pub trait MoeOps {
     /// Routed products of `a` against several matrices `bs` of one shape as one joined op, a
     /// result each in `bs`' order (`tt_kernels::session::Session::matmul_routed_many`;
     /// `docs/guide/mixture-of-experts.md`), at `fidelity` or the engine's own.
-    #[allow(clippy::too_many_arguments)]
     fn matmul_routed_many(
         &mut self,
         _a: BufferId,
         _bs: &[BufferId],
         _ids: BufferId,
-        _row_k: [usize; 2],
-        _block: usize,
-        _mode: tt_kernels::tensor::Routed,
+        _of: RoutedProduct,
         _fidelity: Option<Fidelity>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
     /// A grouped product: `a`'s tile rows are pages, page `p` against the block of `b` that row
-    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped_skipping`), at
-    /// `fidelity` or the engine's own; pages naming `skip` or past it hold no tokens and read
+    /// `p` of `pid` names (`tt_kernels::session::Session::matmul_grouped`), at
+    /// `fidelity` or the engine's own; pages naming `of.skip` or past it hold no tokens and read
     /// nothing (`docs/guide/mixture-of-experts.md`).
-    #[allow(clippy::too_many_arguments)]
     fn matmul_grouped(
         &mut self,
         _a: BufferId,
         _b: BufferId,
         _pid: BufferId,
-        _block: usize,
-        _mode: tt_kernels::tensor::Routed,
+        _of: GroupedProduct,
         _fidelity: Option<Fidelity>,
-        _skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// [`MoeOps::matmul_grouped`] with its result's rows laid dense
     /// (`tt_kernels::session::Session::matmul_grouped_dense`): the slots, as a buffer of their own
     /// shape, for [`MoeOps::select_dense`].
-    #[allow(clippy::too_many_arguments)]
     fn matmul_grouped_dense(
         &mut self,
         _a: BufferId,
         _b: BufferId,
         _pid: BufferId,
-        _block: usize,
-        _mode: tt_kernels::tensor::Routed,
+        _of: GroupedProduct,
         _fidelity: Option<Fidelity>,
-        _skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -97,31 +88,18 @@ pub trait MoeOps {
     /// (`tt_kernels::session::Session::moe_grouped_fused`): gathers `x` rows, runs `gate`, `up`,
     /// `silu(g) * u * wp`, and `down` wholly in L1, writing dense rows consumed unchanged by
     /// [`MoeOps::combine_dense`].
-    #[allow(clippy::too_many_arguments)]
     fn moe_grouped_fused(
         &mut self,
-        _x: BufferId,
-        _page_rows: BufferId,
-        _wp: BufferId,
-        _gate: BufferId,
-        _up: BufferId,
-        _down: BufferId,
-        _pid: BufferId,
-        _block: usize,
+        _of: GroupedMoe,
         _fidelity: Option<Fidelity>,
-        _h_bf16: bool,
-        _skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// Fused L1-resident hyper-connection write + grouped RMSNorm (`Session::hyper_write_norm`):
-    /// returns `[x_next, xn]`.
+    /// of `[x, y, w, scale]`, returns `[x_next, xn]`.
     fn hyper_write_norm(
         &mut self,
-        _x: BufferId,
-        _y: BufferId,
-        _w: BufferId,
-        _scale: BufferId,
+        _operands: [BufferId; 4],
         _streams: usize,
         _eps: f32,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
@@ -182,56 +160,48 @@ impl<E: SessionBacked> MoeOps for E {
         a: BufferId,
         b: BufferId,
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
         let (bufs, session) = self.resident();
-        bufs.matmul_routed(session, a, b, ids, row_k, block, mode, f)
+        bufs.matmul_routed(session, a, b, ids, of, f)
     }
     fn matmul_routed_many(
         &mut self,
         a: BufferId,
         bs: &[BufferId],
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: RoutedProduct,
         fidelity: Option<Fidelity>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
         let (bufs, session) = self.resident();
-        bufs.matmul_routed_many(session, a, bs, ids, row_k, block, mode, f)
+        bufs.matmul_routed_many(session, a, bs, ids, of, f)
     }
     fn matmul_grouped(
         &mut self,
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Option<Fidelity>,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
         let (bufs, session) = self.resident();
-        bufs.matmul_grouped(session, a, b, pid, block, mode, f, skip)
+        bufs.matmul_grouped(session, a, b, pid, of, f)
     }
     fn matmul_grouped_dense(
         &mut self,
         a: BufferId,
         b: BufferId,
         pid: BufferId,
-        block: usize,
-        mode: tt_kernels::tensor::Routed,
+        of: GroupedProduct,
         fidelity: Option<Fidelity>,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
         let (bufs, session) = self.resident();
-        bufs.matmul_grouped_dense(session, a, b, pid, block, mode, f, skip)
+        bufs.matmul_grouped_dense(session, a, b, pid, of, f)
     }
     fn select_dense(
         &mut self,
@@ -253,35 +223,21 @@ impl<E: SessionBacked> MoeOps for E {
     }
     fn moe_grouped_fused(
         &mut self,
-        x: BufferId,
-        page_rows: BufferId,
-        wp: BufferId,
-        gate: BufferId,
-        up: BufferId,
-        down: BufferId,
-        pid: BufferId,
-        block: usize,
+        of: GroupedMoe,
         fidelity: Option<Fidelity>,
-        h_bf16: bool,
-        skip: Option<usize>,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let f = fidelity.unwrap_or(self.fidelity());
         let (bufs, session) = self.resident();
-        bufs.moe_grouped_fused(
-            session, x, page_rows, wp, gate, up, down, pid, block, f, h_bf16, skip,
-        )
+        bufs.moe_grouped_fused(session, of, f)
     }
     fn hyper_write_norm(
         &mut self,
-        x: BufferId,
-        y: BufferId,
-        w: BufferId,
-        scale: BufferId,
+        operands: [BufferId; 4],
         streams: usize,
         eps: f32,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let (bufs, session) = self.resident();
-        bufs.hyper_write_norm(session, x, y, w, scale, streams, eps)
+        bufs.hyper_write_norm(session, operands, streams, eps)
     }
     fn sum_norm_add(
         &mut self,

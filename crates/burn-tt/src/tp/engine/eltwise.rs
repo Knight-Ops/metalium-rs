@@ -2,11 +2,12 @@
 
 use crate::error::TtError;
 use crate::server::engine::EltwiseOps;
-use crate::server::{BlockArg, BufferId, DramBuffers, PowArg};
+use crate::server::{BlockArg, BufferId, DramBuffers, Float, PowArg, Rounding};
 use crate::tp::run::Map;
 use crate::tp::TpEngine;
 use tt_device::Transport;
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::SfpuOp;
 
 impl<T: Transport> EltwiseOps for TpEngine<T>
 where
@@ -14,7 +15,7 @@ where
 {
     fn eltwise(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,
@@ -25,7 +26,7 @@ where
             });
         }
         if let (tt_kernels::kind::ADD, Some(b)) = (kind, b) {
-            if let Some(r) = self.halves_add(a, b, false)? {
+            if let Some(r) = self.halves_add(a, b, Rounding::None)? {
                 return Ok(r);
             }
         }
@@ -46,11 +47,11 @@ where
             });
         }
         if let (tt_kernels::kind::ADD, Some(b), None) = (op.kind, b, c) {
-            if let Some(r) = self.halves_add(a, b, false)? {
+            if let Some(r) = self.halves_add(a, b, Rounding::None)? {
                 return Ok(r);
             }
         }
-        if let Some(r) = self.split_whole(op, a, b, c, false)? {
+        if let Some(r) = self.split_whole(op, a, b, c, Rounding::None)? {
             return Ok(r);
         }
         self.rows_sum_refused(op.kind, &[Some(a), b, c])?;
@@ -71,13 +72,13 @@ where
             });
         }
         if let (tt_kernels::kind::ADD, Some(b), None) = (op.kind, b, c) {
-            if let Some(r) = self.halves_add_blocks(a, b, false)? {
+            if let Some(r) = self.halves_add_blocks(a, b, Rounding::None)? {
                 return Ok(r);
             }
         }
         // F32 operands split alike stay split (the reference route's `silu * up`, `down`'s `K`
         // halves in the Megatron layout), as `eltwise_blocks_as`'s do.
-        if let Some(r) = self.split_eltwise(op, a, b, c, false)? {
+        if let Some(r) = self.split_eltwise(op, a, b, c, Rounding::None)? {
             return Ok(r);
         }
         self.rows_sum_refused(op.kind, &[Some(a.id), b.map(|x| x.id), c.map(|x| x.id)])?;
@@ -96,13 +97,13 @@ where
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if let Some(r) = self.split_rope(x, cos, sin, head, bf16)? {
+        if let Some(r) = self.split_rope(x, cos, sin, head, out)? {
             return Ok(r);
         }
         self.rep_op("rope", |bf, s, m| {
-            bf.rope_blocks(s, m.blk(x)?, m.blk(cos)?, m.blk(sin)?, head, bf16)
+            bf.rope_blocks(s, m.blk(x)?, m.blk(cos)?, m.blk(sin)?, head, out)
         })
     }
     fn pow(&mut self, x: BufferId, y: PowArg) -> Result<(BufferId, [usize; 2]), TtError> {

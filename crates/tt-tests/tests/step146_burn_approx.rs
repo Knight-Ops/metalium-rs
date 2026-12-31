@@ -27,6 +27,7 @@ use tt_kernels::sfpu::approx::{
     SIGMOID_APPROX_BOUND, TANH_APPROX_BOUND,
 };
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
+use tt_kernels::sfpu::SfpuOp;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 use tt_tests::data::lcg;
 
@@ -34,8 +35,8 @@ type T2 = Tensor<TtBackend, 2>;
 
 struct Op {
     name: &'static str,
-    precise: u32,
-    approx: u32,
+    precise: SfpuOp,
+    approx: SfpuOp,
     run: fn(T2) -> T2,
     /// Inputs for the bound check: finite, in range.
     range: (f64, f64),

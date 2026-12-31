@@ -24,6 +24,7 @@ use tt_kernels::sfpu::approx::{
     TANH_APPROX_BOUND,
 };
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -71,8 +72,8 @@ fn with_session<T: tt_device::Transport>(
 /// One op with an Approx twin.
 struct Op {
     name: &'static str,
-    precise: u32,
-    approx: u32,
+    precise: SfpuOp,
+    approx: SfpuOp,
     /// Inputs of every kind the op's range holds, then its specials.
     range: (f64, f64),
     positive: bool,
@@ -253,7 +254,7 @@ fn holds(want: &Expect, got: f32) -> Result<(), String> {
     }
 }
 
-fn eltwise(kind: u32) -> Eltwise {
+fn eltwise(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -639,7 +640,7 @@ fn instruction_counts_per_tile() {
         "{:<8} {:>9} {:>9} {:>7}",
         "op", "precise", "approx", "ratio"
     );
-    let count = |k: u32| approx::instructions_per_tile(&program(k, 0.0).expect("a program").1);
+    let count = |k: SfpuOp| approx::instructions_per_tile(&program(k, 0.0).expect("a program").1);
     for op in &OPS {
         let (p, a) = (count(op.precise), count(op.approx));
         println!("{:<8} {p:>9} {a:>9} {:>6.2}x", op.name, p as f64 / a as f64);

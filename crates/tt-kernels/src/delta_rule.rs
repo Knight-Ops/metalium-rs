@@ -44,6 +44,7 @@ use crate::matmul::{self, Arithmetic, KernelForm, LiveRows, OutputTile, SrcRoute
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
+use crate::sfpu::SfpuOp;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
 
 /// One token's operands of one value head, each the first element of its row: `q` and `k` its
@@ -173,7 +174,7 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
         };
         laid::product(keep, &outputs, shape, how, form).map_err(shape_error)
     };
-    let sfpu_on = |kind: u32, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
+    let sfpu_on = |kind: SfpuOp, bcast: Broadcast, tiles: usize, a: u64, b: u64, out: u64| {
         laid::binary(keep, kind, bcast, tiles, [a, b, out]).map_err(shape_error)
     };
     // A row (`kt` tiles at `row`) times the state's `[kt, vt]` tiles at `state`, into `vt` tiles.

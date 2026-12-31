@@ -12,7 +12,7 @@ use super::measured::BlockSource;
 use super::probes::LOWERING_BATCHED;
 use super::reads::BlockStream;
 use crate::graph::OpDesc;
-use crate::matmul::{Arithmetic, BlockStreamLayout, Fidelity, Out, PackLayout, SrcRoute};
+use crate::matmul::{Arithmetic, BlockStreamLayout, Out, PackLayout};
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::error::{Result, TensorError};
 use crate::tensor::work::{blocks, Job, Work};
@@ -336,41 +336,4 @@ impl BatchedProduct<'_> {
         at.first += (i * mt * nt) as u32;
         at
     }
-}
-
-/// [`BatchedProduct::work`] with its fields one by one.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_dram_batched_limited(
-    alloc: &mut DramAlloc,
-    a: &DramTensor,
-    b: &DramTensor,
-    items: &[(Block, Block)],
-    mkn: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    units: usize,
-    allow_mop: bool,
-    pipeline: bool,
-    max_k_tiles: Option<NonZeroUsize>,
-    padded: [bool; 2],
-    unpack_b: bool,
-    block_stream: BlockStream,
-) -> Result<Work> {
-    let product = BatchedProduct {
-        a,
-        b,
-        padded,
-        items,
-        mkn,
-        how: Arithmetic { route, fidelity },
-    };
-    let on = BatchedJobs {
-        units,
-        allow_mop,
-        pipeline,
-        max_k_tiles,
-        unpack_b,
-        block_stream,
-    };
-    product.work(alloc, on)
 }

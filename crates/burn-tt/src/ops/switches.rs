@@ -2,6 +2,7 @@
 //! A/B.
 
 use super::*;
+use crate::config::BurnTtConfig;
 
 /// Whether a row's argmax runs as one native op (`Session::argmax_row`); on unless turned off.
 pub(super) static ARGMAX_ROW: std::sync::atomic::AtomicBool =
@@ -29,10 +30,10 @@ pub fn set_attention_rows(on: bool) {
 
 /// Which rows take attention's softmax as one op. Stored as its `u8`
 /// discriminant so the process-wide knob stays a lock-free atomic; the values
-/// are the ones `TT_SOFTMAX_ROWS` has always used.
+/// are the ones `TT_SOFTMAX_ROWS` takes.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SoftmaxRows {
+pub(crate) enum SoftmaxRows {
     Off = 0,
     On = 1,
     Auto = 2,
@@ -57,12 +58,7 @@ impl SoftmaxRows {
 /// (`docs/guide/attention.md`).
 pub(super) static SOFTMAX_ROWS: std::sync::LazyLock<std::sync::atomic::AtomicU8> =
     std::sync::LazyLock::new(|| {
-        let when = match std::env::var("TT_SOFTMAX_ROWS").as_deref() {
-            Ok("1") => SoftmaxRows::On,
-            Ok("0") => SoftmaxRows::Off,
-            _ => SoftmaxRows::Auto,
-        };
-        std::sync::atomic::AtomicU8::new(when as u8)
+        std::sync::atomic::AtomicU8::new(BurnTtConfig::get().softmax_rows as u8)
     });
 
 /// Turn attention's softmax as one op on for every row it takes (`true`) or off (`false`),

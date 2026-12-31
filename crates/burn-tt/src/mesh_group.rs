@@ -41,7 +41,9 @@ use tt_kernels::mesh::InTurns;
 use tt_kernels::mesh::{Mesh, MeshError};
 
 use crate::error::TtError;
-use crate::server::{self, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind};
+use crate::server::{
+    self, BufferId, BufferName, EngineTrace, GenericTraceRun, InputPayload, OutputKind,
+};
 use crate::{ElementwiseMode, Fidelity, MatmulMode, SrcRoute, TtDevice};
 
 /// One replay of a [`GroupTrace`]: each card's run (its inputs written, its outputs read; `replay`
@@ -243,21 +245,19 @@ impl Members {
 /// What one card replays in a slot ([`GroupOps::run_slot`]): its engine's trace number, the
 /// inputs the host writes, and the outputs it reads.
 #[derive(Clone, Debug)]
-pub struct SlotJob {
+pub struct SlotJob<B = BufferId> {
     pub trace: EngineTrace,
-    pub inputs: Vec<(BufferId, InputPayload)>,
-    pub outputs: Vec<(BufferId, OutputKind)>,
+    pub inputs: Vec<(B, InputPayload)>,
+    pub outputs: Vec<(B, OutputKind)>,
 }
 
-impl SlotJob {
-    /// Its buffers, the caller's, as the engine numbers them.
-    fn numbered(self, of: impl Fn(BufferId) -> Result<BufferId, TtError>) -> Result<Self, TtError> {
-        let inputs = self.inputs.into_iter().map(|(b, p)| Ok((of(b)?, p)));
-        let outputs = self.outputs.into_iter().map(|(b, k)| Ok((of(b)?, k)));
-        Ok(Self {
+impl SlotJob<BufferName> {
+    /// Its buffers as the engine numbers them.
+    fn numbered(self, ids: &server::Ids) -> Result<SlotJob, TtError> {
+        Ok(SlotJob {
             trace: self.trace,
-            inputs: inputs.collect::<Result<_, TtError>>()?,
-            outputs: outputs.collect::<Result<_, TtError>>()?,
+            inputs: ids.paired(self.inputs)?,
+            outputs: ids.paired(self.outputs)?,
         })
     }
 }

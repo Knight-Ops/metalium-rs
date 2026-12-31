@@ -4,6 +4,7 @@ use crate::error::TtError;
 use crate::profile::intern;
 use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::BufferId;
+use crate::server::HalfCast;
 use crate::tp::layout::{check_units, deal_units};
 use crate::tp::place::expert_extent;
 use crate::tp::probes::PERTURB;
@@ -122,9 +123,9 @@ where
     fn cast_bf16_storage(
         &mut self,
         id: BufferId,
-        store: bool,
+        how: HalfCast,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.per_part("cast", id, |b, s, i| b.cast_bf16_storage(s, i, store))
+        self.per_part("cast", id, |b, s, i| b.cast_bf16_storage(s, i, how))
     }
     fn sum_cards(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         let Some(Placed::Local(l)) = self.placed.get(&a).cloned() else {

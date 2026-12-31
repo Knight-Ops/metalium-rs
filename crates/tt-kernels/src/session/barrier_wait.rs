@@ -5,6 +5,7 @@ use tt_isa::noc::grid::Tensix;
 use tt_isa::noc::{Noc0, NocCoord};
 
 use super::Session;
+use crate::job::records;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
@@ -78,9 +79,8 @@ pub(super) fn release_rects(grid: &Tensix, tiles: &[(u8, u8)]) -> Option<Vec<(u3
 /// stand for]` (`dm::op::BARRIER` words 4 and 5).
 pub(super) fn barrier_entries(stream: &[[u32; 8]]) -> [u32; 3] {
     let mut out = [0u32; 3];
-    let mut i = 0;
-    while i < stream.len() {
-        let e = stream[i];
+    for record in records(stream) {
+        let e = record[0];
         if e[0] == tt_isa::dm::op::BARRIER {
             let wait = e[4] == 1;
             out[wait as usize] += 1;
@@ -90,7 +90,6 @@ pub(super) fn barrier_entries(stream: &[[u32; 8]]) -> [u32; 3] {
                 1
             };
         }
-        i += tt_isa::dm::record::len(e[0]).max(1);
     }
     out
 }

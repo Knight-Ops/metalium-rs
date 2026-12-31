@@ -11,6 +11,7 @@
 //! reductions and rearrangements with new exponent groups return F32.
 //! Gradients, master parameters, optimizer state and sensitive losses use F32.
 //! Serialization returns decoded F32; reapply a storage policy after loading.
+use crate::server::HalfCast;
 use crate::{
     tensor::{Buffer, DramRef},
     unsupported::fail,
@@ -49,7 +50,7 @@ const ON_A_MESH: &str = "packed storage of a tensor on a mesh";
 impl TtTensor {
     /// The whole of the card's buffer `id`, `[rows, cols]` in `format`.
     fn stored_ref(
-        id: crate::BufferId,
+        id: crate::server::BufferName,
         dims: [usize; 2],
         storage: StorageFormat,
         device: crate::TtDevice,
@@ -59,7 +60,7 @@ impl TtTensor {
 
     /// The logical F32 tensor of `shape` the card's buffer `id`, `dims` in `format`, holds.
     pub(crate) fn held_as(
-        id: crate::BufferId,
+        id: crate::server::BufferName,
         dims: [usize; 2],
         format: StorageFormat,
         shape: burn_backend::Shape,
@@ -140,7 +141,10 @@ impl TtTensor {
                 input.device,
                 src.buffer.id,
                 dims,
-                format == StorageFormat::Bf16,
+                match format {
+                    StorageFormat::Bf16 => HalfCast::Narrow,
+                    _ => HalfCast::Widen,
+                },
             )
         } else {
             crate::server::cast_bfp(input.device, src.buffer.id, dims, format.packed())

@@ -208,8 +208,8 @@ fn staged_programs_are_the_body_bit_for_bit() {
         1.5,
     ];
     for op in [BinaryOp::SubExp, BinaryOp::Div] {
-        let kind = SfpuOp::Binary(op).number();
-        let (_, staged) = code2(kind, [0.0; 2]).unwrap();
+        let kind = SfpuOp::Binary(op);
+        let (_, staged) = code_for(kind, [0.0; 2], Broadcast::None).unwrap();
         assert!(
             staged.loops.is_empty(),
             "{kind:#x}: a stage did not fit the replay buffer: {:?}",

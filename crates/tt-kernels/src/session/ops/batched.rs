@@ -32,7 +32,7 @@ impl BatchedLayout {
 impl<T: Transport> Session<T> {
     /// `op(A_i) @ op(B_i)` for each pair of blocks in `items`, every product
     /// `[m, k] @ [k, n]`, into one `[items.len() m, n]` tensor in GDDR
-    /// ([`tensor::matmul_dram_batched`]): a batched matmul whose operands are
+    /// (`tensor::BatchedProduct`): a batched matmul whose operands are
     /// resident tensors or blocks of them, each product [`Session::matmul_dram`]'s
     /// bit for bit.
     ///
@@ -220,29 +220,26 @@ impl<T: Transport> Session<T> {
             let [a, b] = operands;
             let units =
                 self.spread_for(items.len() * m.div_ceil(32) * n.div_ceil(32) * k.div_ceil(32));
-            let pipeline = self.settings.pipeline;
-            let max_k_tiles = self.settings.matmul_k_block_limit;
-            let unpack_b = self.settings.unpack_transposed_b;
-            let block_stream = self.settings.block_stream;
+            let on = tensor::BatchedJobs {
+                units,
+                allow_mop: false,
+                pipeline: self.settings.pipeline,
+                max_k_tiles: self.settings.matmul_k_block_limit,
+                unpack_b: self.settings.unpack_transposed_b,
+                block_stream: self.settings.block_stream,
+            };
             let out = self
                 .dram_state()
                 .and_then(|d| {
-                    tensor::matmul_dram_batched_limited(
-                        &mut d.alloc,
-                        &a,
-                        &b,
-                        &items,
-                        mkn,
-                        route,
-                        fidelity,
-                        units,
-                        false,
-                        pipeline,
-                        max_k_tiles,
+                    let product = tensor::BatchedProduct {
+                        a: &a,
+                        b: &b,
                         padded,
-                        unpack_b,
-                        block_stream,
-                    )
+                        items: &items,
+                        mkn,
+                        how: Arithmetic { route, fidelity },
+                    };
+                    product.work(&mut d.alloc, on)
                 })
                 .and_then(|work| self.execute_on(work, units, budget))?;
             out.set_pad(match dirty {

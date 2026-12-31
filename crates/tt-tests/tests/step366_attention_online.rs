@@ -175,9 +175,19 @@ fn partials(c: &Case, d: &burn_tt::TtDevice) -> [Vec<f32>; 3] {
     let m = c.groups * c.t;
     let bias = Tensor::<TtBackend, 4>::zeros([1, c.kv, m, c.len], d);
     tt_tests::kept::again("partial attention", || {
-        burn_tt::attention_partials(&c.q, &c.k, &c.v, &c.mask, &bias, None, c.scale(), c.lb, c.t)
-            .expect("the partials as one op")
-            .map(host)
+        burn_tt::attention_partials(&burn_tt::PartialAttention {
+            q: c.q.clone(),
+            k: c.k.clone(),
+            v: c.v.clone(),
+            mask: c.mask.clone(),
+            bias: bias.clone(),
+            blocks: None,
+            scale: c.scale(),
+            lb: c.lb,
+            t: c.t,
+        })
+        .expect("the partials as one op")
+        .map(host)
     })
 }
 

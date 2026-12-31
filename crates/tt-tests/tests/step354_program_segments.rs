@@ -36,6 +36,7 @@
 use tt_kernels::kind;
 use tt_kernels::session::{Session, Spread, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, TensorError};
 use tt_kernels::trace::TraceError;
 use tt_ttsim::fork_scope;
@@ -64,7 +65,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,
@@ -125,7 +126,7 @@ fn open_on<R>(
 /// The segmented trace's ops: a chain of distinct SFPU and FPU ops, each its own programs, four
 /// outputs (one from early in the chain, three from its end).
 fn ops_a<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) -> Vec<DramTensor> {
-    let mut un = |k: u32, a: &DramTensor| s.eltwise(op(k), a, None).unwrap();
+    let mut un = |k: SfpuOp, a: &DramTensor| s.eltwise(op(k), a, None).unwrap();
     let a = un(kind_sfpu::ABS, x);
     let l = un(kind_sfpu::LOG, &a);
     let r = un(kind_sfpu::SQRT, &a);
@@ -135,7 +136,7 @@ fn ops_a<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) -> Vec<Dra
     let n = un(kind_sfpu::SIN, x);
     let c = un(kind_sfpu::COS, x);
     let at = un(kind_sfpu::ATAN, x);
-    let mut bin = |k: u32, a: &DramTensor, b: &DramTensor| s.eltwise(op(k), a, Some(b)).unwrap();
+    let mut bin = |k: SfpuOp, a: &DramTensor, b: &DramTensor| s.eltwise(op(k), a, Some(b)).unwrap();
     let m1 = bin(kind::MUL, &t, &g);
     let m2 = bin(kind::ADD, &n, &c);
     let m3 = bin(kind_sfpu::DIV, &l, x);
@@ -651,7 +652,7 @@ fn in_pieces_the_trace_still_replays_as_the_eager_ops() {
 fn spread<T: tt_device::Transport>(
     s: &mut Session<T>,
     x: &DramTensor,
-    kinds: &[u32],
+    kinds: &[SfpuOp],
     filler: usize,
 ) -> Result<DramTensor, TensorError> {
     let mut y = s.eltwise(op(kind_sfpu::ABS), x, None)?;
@@ -665,7 +666,7 @@ fn spread<T: tt_device::Transport>(
     Ok(y)
 }
 
-const SPREAD: [u32; 7] = [
+const SPREAD: [SfpuOp; 7] = [
     kind_sfpu::SQRT,
     kind_sfpu::TANH,
     kind_sfpu::SIGMOID,
@@ -695,7 +696,7 @@ fn a_capture_scattered_in_a_cleared_cache_begins_a_segment() {
             .collect();
         // What all but the last op's programs take, and a filler after each.
         let x = s.upload(&values(1, N), 1, N).unwrap();
-        let bytes = |s: &mut Session<_>, kinds: &[u32]| {
+        let bytes = |s: &mut Session<_>, kinds: &[SfpuOp]| {
             s.begin_trace().unwrap();
             spread(s, &x, kinds, 0).unwrap();
             let id = s.end_trace().unwrap();
@@ -807,7 +808,7 @@ fn a_scattered_capture_moves_no_program_on_a_unit_that_had_room() {
             vec![a, y]
         };
         // The other: the second of them on both units, then a chain on the first alone.
-        let other = |s: &mut Session<_>, x: &DramTensor, kinds: &[u32], filler: usize| {
+        let other = |s: &mut Session<_>, x: &DramTensor, kinds: &[SfpuOp], filler: usize| {
             s.set_spread(Spread::Fixed(2));
             let y = s.eltwise(op(kind_sfpu::ATAN), x, None)?;
             s.set_spread(Spread::Fixed(1));
@@ -826,7 +827,7 @@ fn a_scattered_capture_moves_no_program_on_a_unit_that_had_room() {
         let want_live = outputs(s, &y);
         let y = other(s, &x, chain, 0).unwrap();
         let want_other = outputs(s, &y);
-        let bytes = |s: &mut Session<_>, kinds: &[u32]| {
+        let bytes = |s: &mut Session<_>, kinds: &[SfpuOp]| {
             s.begin_trace().unwrap();
             other(s, &x, kinds, 0).unwrap();
             let id = s.end_trace().unwrap();

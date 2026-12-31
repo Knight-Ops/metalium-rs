@@ -6,7 +6,9 @@ use burn_backend::TensorMetadata;
 
 use super::{Begin, GroupJob, GroupRun, Members};
 use crate::error::TtError;
-use crate::server::{self, BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
+use crate::server::{
+    self, BufferId, BufferName, EngineTrace, InputPayload, OutputKind, OutputPayload,
+};
 use crate::trace::capture::{
     first_outputs, forgetting_failures, own_buffer, write_back, Step, Updates,
 };
@@ -18,6 +20,7 @@ use crate::{TtDevice, TtTensor};
 pub struct GroupTrace {
     pub(super) on: Members,
     id: EngineTrace,
+    /// By card, as its engine numbers them.
     inputs: Vec<Vec<BufferId>>,
     outputs: Vec<Vec<(BufferId, OutputKind)>>,
     in_tensors: Vec<Vec<TtTensor>>,
@@ -38,13 +41,8 @@ pub(crate) type GroupPart<T> = (Vec<T>, Vec<(OutputKind, T)>);
 
 /// Each tensor's engine buffer number on its own card, in order.
 pub(super) fn engine_ids(device: TtDevice, ts: &[TtTensor]) -> Result<Vec<BufferId>, TtError> {
-    let callers: Vec<BufferId> = ts.iter().map(|t| t.to_dram().buffer.id).collect();
-    server::try_run(device, move |_, ids| {
-        callers
-            .iter()
-            .map(|&c| ids.get(c))
-            .collect::<Result<Vec<_>, _>>()
-    })?
+    let callers: Vec<BufferName> = ts.iter().map(|t| t.to_dram().buffer.id).collect();
+    server::try_run(device, move |_, ids| ids.all(&callers))?
 }
 
 /// A group's open capture. Unless [`OpenCapture::end`] is reached, it is ended on every card and
@@ -79,7 +77,7 @@ impl Drop for OpenCapture<'_> {
 fn outputs_of(
     devices: &[TtDevice],
     outs: &[Vec<TtTensor>],
-) -> Result<Vec<Vec<(BufferId, OutputKind)>>, TtError> {
+) -> Result<Vec<Vec<(BufferName, OutputKind)>>, TtError> {
     if outs.len() != devices.len() {
         return Err(TtError::Device(format!(
             "outputs of {} cards from a trace of {}",

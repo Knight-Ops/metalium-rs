@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::BufferOps;
-use crate::server::{unsupported, BufferId};
+use crate::server::{unsupported, BufferId, HalfCast};
 
 /// The storage format a tensor is kept in, and which cards of a tensor-parallel device hold what of
 /// it.
@@ -15,12 +15,12 @@ pub trait PlacementOps: BufferOps {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// A logical F32 buffer stored as BF16 (`store`: `Session::store_bf16`, half the bytes, read
+    /// A logical F32 buffer stored as BF16 ([`HalfCast::Narrow`]: `Session::store_bf16`, half the bytes, read
     /// by a product as its `B`) or such a buffer widened back to F32 (`Session::widen_bf16`).
     fn cast_bf16_storage(
         &mut self,
         _id: BufferId,
-        _store: bool,
+        _how: HalfCast,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }

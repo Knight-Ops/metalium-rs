@@ -2,12 +2,14 @@
 //! powers.
 
 use super::*;
+use crate::server::Rounding;
+use tt_kernels::sfpu::SfpuOp;
 
 /// `mask ? value : tensor` for the raw-word kinds: the three operands broadcast to one shape
 /// (device copies, as `expand` does), then one ternary SFPU op.
 pub(super) fn mask_where_native(
     op: &str,
-    kind: u32,
+    kind: SfpuOp,
     tensor: TtTensor,
     mask: TtTensor,
     value: TtTensor,
@@ -45,7 +47,7 @@ pub(super) fn mask_where_native(
 /// conversion).
 pub(super) fn mask_fill_native(
     op: &str,
-    kind: u32,
+    kind: SfpuOp,
     bits: u32,
     tensor: TtTensor,
     mask: TtTensor,
@@ -127,7 +129,7 @@ pub(super) fn broadcast_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
 /// inputs and copying transposed layouts as needed. Return `None` when the
 /// engine or kernel cannot handle the inputs; callers report their metadata.
 pub(super) fn device_eltwise(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     a: &TtTensor,
     b: Option<&TtTensor>,
@@ -139,7 +141,7 @@ pub(super) fn device_eltwise(
 /// already decided, on its whole input, to run on the device, or one that is
 /// exact as composed (a gather's masked sum).
 pub(super) fn device_eltwise_ungated(
-    kind: u32,
+    kind: SfpuOp,
     scalar: f32,
     a: &TtTensor,
     b: Option<&TtTensor>,
@@ -191,7 +193,7 @@ pub(crate) fn device_op_as(
     }
     // Any rank: each operand as the matrix it is stored as
     // (`crate::tensor::stored_dims`), of the element type the kind computes on.
-    let sig = tt_kernels::sfpu::ops::elems(kind);
+    let sig = kind.sig();
     // BF16 operands: read as they lie where the kind takes
     // F32 alone and every operand is BF16 -- the op is then its widened op rounded once
     // (`Session::eltwise3`), the composition below bit for bit -- else widened and narrowed.
@@ -209,9 +211,9 @@ pub(crate) fn device_op_as(
         }
     }
     let bf16 = operands().any(|t| t.dtype() == DType::BF16);
-    let rounded = match out {
-        None => false,
-        Some(DType::BF16) if !bf16 && sig.out == Elem::F32 => true,
+    let round = match out {
+        None => Rounding::None,
+        Some(DType::BF16) if !bf16 && sig.out == Elem::F32 => Rounding::Bf16,
         Some(_) => return None,
     };
     if bf16 {
@@ -246,11 +248,11 @@ pub(crate) fn device_op_as(
     if !crate::server::supports_dram(device) {
         return None;
     }
-    if let Some(t) = view_op(op, a, b, c, rounded) {
+    if let Some(t) = view_op(op, a, b, c, round) {
         return Some(t);
     }
     let (sa, sb) = (a.shape().to_vec(), b.map(|b| b.shape().to_vec()));
-    let broadcasts = tt_kernels::sfpu::ops::broadcasts(kind);
+    let broadcasts = kind.broadcasts();
     // `b` the same shape, or one that broadcasts to `a` as one row or one
     // column of `a`'s matrix: a row is `b` with every leading dimension 1, a
     // column `b` with `a`'s leading dimensions and a last of 1. Read on the
@@ -285,7 +287,7 @@ pub(crate) fn device_op_as(
     };
     // The input's own dtype where the element type is kept (a bool's store
     // among them), else the output's.
-    let dtype = if rounded {
+    let dtype = if round == Rounding::Bf16 {
         DType::BF16
     } else if output == input {
         a.dtype()
@@ -304,7 +306,7 @@ pub(crate) fn device_op_as(
         da.buffer.id,
         db.as_ref().map(|d| d.buffer.id),
         dc.as_ref().map(|d| d.buffer.id),
-        rounded,
+        round,
     );
     Some(device_result_shaped(device, id, dims, a.shape(), dtype))
 }
@@ -449,9 +451,9 @@ fn view_op(
     a: &TtTensor,
     b: Option<&TtTensor>,
     c: Option<&TtTensor>,
-    rounded: bool,
+    round: Rounding,
 ) -> Option<TtTensor> {
-    use crate::server::BlockArg;
+    use crate::server::{BlockArg, BufferName};
     use tt_kernels::kind as k;
     let kind = op.kind;
     let (a, b, (v, [rows, cols])) = if let Some(l) = block_view(a) {
@@ -469,7 +471,7 @@ fn view_op(
         }
     };
     let sa = a.shape().to_vec();
-    let broadcasts = tt_kernels::sfpu::ops::broadcasts(kind);
+    let broadcasts = kind.broadcasts();
     // Each operand's block, whether it is its whole buffer, and the buffer,
     // kept alive until the op is queued (a broadcast row made here has no
     // other owner).
@@ -481,97 +483,98 @@ fn view_op(
         };
         (arg, true, d)
     };
-    let operand =
-        |x: &TtTensor, broadcast: bool| -> Option<(BlockArg, bool, crate::tensor::DramRef)> {
-            if x.device != a.device {
-                return None;
-            }
-            let sx = x.shape().to_vec();
-            if sx == sa {
-                let (w, dims) = if x.is_view() {
-                    block_view(x)?
-                } else {
-                    let d = plain_dram(x);
-                    if d.buffer.storage != crate::storage::StorageFormat::F32 {
-                        return None;
-                    }
-                    let dims = [d.buffer.rows, d.buffer.cols];
-                    (crate::views::Strided::of(&d, &sx), dims)
-                };
-                let same = dims == [rows, cols]
-                    && sa
-                        .iter()
-                        .zip(v.strides.iter().zip(&w.strides))
-                        .all(|(&n, (s, t))| n == 1 || s == t);
-                let entire = w.base == [0, 0] && dims == [w.src.buffer.rows, w.src.buffer.cols];
-                let arg = BlockArg {
-                    id: w.src.buffer.id,
-                    at: w.base,
-                    dims,
-                };
-                return same.then_some((arg, entire, w.src));
-            }
-            if !broadcast || sx.len() > sa.len() {
-                return None;
-            }
-            // `x`'s dimensions right-aligned to `a`'s: the ones longer than one
-            // must be `a`'s, and all of `a`'s along one axis of the block.
-            let lead = sa.len() - sx.len();
-            let long: Vec<usize> = (0..sa.len())
-                .filter(|&d| d >= lead && sx[d - lead] != 1)
-                .collect();
-            if long.iter().any(|&d| sx[d - lead] != sa[d]) {
-                return None;
-            }
-            for axis in 0..2 {
-                let along = |d: usize| v.strides[d][axis] > 0 && v.strides[d][1 - axis] == 0;
-                let spans: Vec<usize> = (0..sa.len()).filter(|&d| sa[d] > 1 && along(d)).collect();
-                if spans.is_empty() || spans != long {
-                    continue;
+    let operand = |x: &TtTensor,
+                   broadcast: bool|
+     -> Option<(BlockArg<BufferName>, bool, crate::tensor::DramRef)> {
+        if x.device != a.device {
+            return None;
+        }
+        let sx = x.shape().to_vec();
+        if sx == sa {
+            let (w, dims) = if x.is_view() {
+                block_view(x)?
+            } else {
+                let d = plain_dram(x);
+                if d.buffer.storage != crate::storage::StorageFormat::F32 {
+                    return None;
                 }
-                // In `x`'s row-major order: the last dimension stride 1.
-                let mut stride = 1;
-                for &d in long.iter().rev() {
-                    if v.strides[d][axis] != stride {
-                        stride = 0;
-                        break;
-                    }
-                    stride *= sa[d];
-                }
-                if stride != [rows, cols][axis] {
-                    continue;
-                }
-                let dims = if axis == 1 { [1, cols] } else { [rows, 1] };
-                // Already that row (or column) of a buffer, read in order: a
-                // parameter `[C]` viewed as `[1, C, 1, 1]`.
-                if let Some(w) = x.as_strided() {
-                    let n = dims[0] * dims[1];
-                    if w.base == [0, 0]
-                        && !w.src.transposed
-                        && [w.src.buffer.rows, w.src.buffer.cols] == dims
-                        && (0..n).all(|f| w.at(&sx, f) == if axis == 1 { [0, f] } else { [f, 0] })
-                    {
-                        return Some(whole(w.src));
-                    }
-                }
-                // As every reshape is routed: a matrix made on the device is copied there into its
-                // one row or column.
-                let shape = burn_backend::Shape::new(dims);
-                let flat = float::reshaped_strided(x, &shape)
-                    .unwrap_or_else(|| reshaped(x.clone(), shape));
-                return Some(whole(plain_dram(&flat)));
-            }
-            // Neither: `x` laid out in the view's own layout by tile copies,
-            // kept beside it (RoPE's `cos` over a projection's heads, made
-            // once a step and read by every layer).
-            // (A plain tensor where the layout is a plain one.)
-            let laid = relaid(x, &sa, &v.strides)?;
-            let d = match block_view(&laid) {
-                Some((w, _)) => w.src,
-                None => plain_dram(&laid),
+                let dims = [d.buffer.rows, d.buffer.cols];
+                (crate::views::Strided::of(&d, &sx), dims)
             };
-            ([d.buffer.rows, d.buffer.cols] == [rows, cols]).then(|| whole(d))
+            let same = dims == [rows, cols]
+                && sa
+                    .iter()
+                    .zip(v.strides.iter().zip(&w.strides))
+                    .all(|(&n, (s, t))| n == 1 || s == t);
+            let entire = w.base == [0, 0] && dims == [w.src.buffer.rows, w.src.buffer.cols];
+            let arg = BlockArg {
+                id: w.src.buffer.id,
+                at: w.base,
+                dims,
+            };
+            return same.then_some((arg, entire, w.src));
+        }
+        if !broadcast || sx.len() > sa.len() {
+            return None;
+        }
+        // `x`'s dimensions right-aligned to `a`'s: the ones longer than one
+        // must be `a`'s, and all of `a`'s along one axis of the block.
+        let lead = sa.len() - sx.len();
+        let long: Vec<usize> = (0..sa.len())
+            .filter(|&d| d >= lead && sx[d - lead] != 1)
+            .collect();
+        if long.iter().any(|&d| sx[d - lead] != sa[d]) {
+            return None;
+        }
+        for axis in 0..2 {
+            let along = |d: usize| v.strides[d][axis] > 0 && v.strides[d][1 - axis] == 0;
+            let spans: Vec<usize> = (0..sa.len()).filter(|&d| sa[d] > 1 && along(d)).collect();
+            if spans.is_empty() || spans != long {
+                continue;
+            }
+            // In `x`'s row-major order: the last dimension stride 1.
+            let mut stride = 1;
+            for &d in long.iter().rev() {
+                if v.strides[d][axis] != stride {
+                    stride = 0;
+                    break;
+                }
+                stride *= sa[d];
+            }
+            if stride != [rows, cols][axis] {
+                continue;
+            }
+            let dims = if axis == 1 { [1, cols] } else { [rows, 1] };
+            // Already that row (or column) of a buffer, read in order: a
+            // parameter `[C]` viewed as `[1, C, 1, 1]`.
+            if let Some(w) = x.as_strided() {
+                let n = dims[0] * dims[1];
+                if w.base == [0, 0]
+                    && !w.src.transposed
+                    && [w.src.buffer.rows, w.src.buffer.cols] == dims
+                    && (0..n).all(|f| w.at(&sx, f) == if axis == 1 { [0, f] } else { [f, 0] })
+                {
+                    return Some(whole(w.src));
+                }
+            }
+            // As every reshape is routed: a matrix made on the device is copied there into its
+            // one row or column.
+            let shape = burn_backend::Shape::new(dims);
+            let flat =
+                float::reshaped_strided(x, &shape).unwrap_or_else(|| reshaped(x.clone(), shape));
+            return Some(whole(plain_dram(&flat)));
+        }
+        // Neither: `x` laid out in the view's own layout by tile copies,
+        // kept beside it (RoPE's `cos` over a projection's heads, made
+        // once a step and read by every layer).
+        // (A plain tensor where the layout is a plain one.)
+        let laid = relaid(x, &sa, &v.strides)?;
+        let d = match block_view(&laid) {
+            Some((w, _)) => w.src,
+            None => plain_dram(&laid),
         };
+        ([d.buffer.rows, d.buffer.cols] == [rows, cols]).then(|| whole(d))
+    };
     let da = operand(a, false)?;
     let db = match b {
         Some(b) => Some(operand(b, broadcasts)?),
@@ -589,15 +592,8 @@ fn view_op(
     let _held = (&da.2, db.as_ref().map(|d| &d.2), dc.as_ref().map(|d| &d.2));
     let (da, db, dc) = (da.0, db.as_ref().map(|d| d.0), dc.as_ref().map(|d| d.0));
     let (id, dims) = if all_whole {
-        crate::server::eltwise_op_as(
-            device,
-            op,
-            da.id,
-            db.map(|d| d.id),
-            dc.map(|d| d.id),
-            rounded,
-        )
-    } else if tt_kernels::sfpu::integer::divides(kind)
+        crate::server::eltwise_op_as(device, op, da.id, db.map(|d| d.id), dc.map(|d| d.id), round)
+    } else if kind.divides()
         || matches!(
             crate::server::elementwise_mode(device),
             crate::ElementwiseMode::Matrix { .. }
@@ -605,10 +601,10 @@ fn view_op(
     {
         return None;
     } else {
-        crate::server::eltwise_blocks_as(device, op, da, db, dc, rounded)
+        crate::server::eltwise_blocks_as(device, op, da, db, dc, round)
     };
-    let sig = tt_kernels::sfpu::ops::elems(kind);
-    let dtype = if rounded {
+    let sig = kind.sig();
+    let dtype = if round == Rounding::Bf16 {
         DType::BF16
     } else if sig.out == sig.inputs[0] {
         a.dtype()

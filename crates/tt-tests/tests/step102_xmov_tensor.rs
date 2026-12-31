@@ -260,8 +260,7 @@ fn invalid_shapes_and_failed_construction_leave_session_usable() {
         let input = s.upload_bits(&[7], 1, 1, Elem::I32).unwrap();
         let bf16 = s.upload_bf16(&[7], 1, 1).unwrap();
         let before = s.dram_free_bytes();
-        let mut invalid = input.clone();
-        invalid.rows = 65;
+        let invalid = input.probe_with_rows(65);
         let mut invalid_bf16 = bf16.clone();
         invalid_bf16.rows = 65;
         for _ in 0..3 {

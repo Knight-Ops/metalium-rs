@@ -2,17 +2,18 @@
 
 use crate::server::ids::dims_of;
 use crate::server::queue::submit;
-use crate::server::BufferId;
+use crate::server::BufferName;
+use crate::server::IndexShape;
 use crate::TtDevice;
 use tt_kernels::tensor::BlockMove;
 
 /// A row view on the device, without waiting.
 pub(crate) fn slice_rows(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     first: usize,
     rows: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     let [_, c] = dims_of(a);
     submit(
         "slice_rows",
@@ -26,10 +27,10 @@ pub(crate) fn slice_rows(
 /// A row gather on the device, without waiting.
 pub(crate) fn gather_rows(
     device: TtDevice,
-    sources: Vec<BufferId>,
+    sources: Vec<BufferName>,
     rows: Vec<(usize, usize)>,
     cols: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "gather_rows",
         device,
@@ -49,9 +50,9 @@ pub(crate) fn gather_rows(
 /// `[rows, k]`.
 pub(crate) fn pick_columns(
     device: TtDevice,
-    input: BufferId,
-    indices: BufferId,
-) -> (BufferId, [usize; 2]) {
+    input: BufferName,
+    indices: BufferName,
+) -> (BufferName, [usize; 2]) {
     let dims = dims_of(indices);
     submit(
         "pick_columns",
@@ -65,10 +66,10 @@ pub(crate) fn pick_columns(
 /// Rows added at resident indices on the device, in order, without waiting: `t`'s shape.
 pub(crate) fn select_add_rows(
     device: TtDevice,
-    t: BufferId,
-    indices: BufferId,
-    value: BufferId,
-) -> (BufferId, [usize; 2]) {
+    t: BufferName,
+    indices: BufferName,
+    value: BufferName,
+) -> (BufferName, [usize; 2]) {
     submit(
         "select_add_rows",
         device,
@@ -81,10 +82,10 @@ pub(crate) fn select_add_rows(
 /// Rows added by index on the device, without waiting: `t`'s shape.
 pub(crate) fn rows_add(
     device: TtDevice,
-    t: BufferId,
+    t: BufferName,
     indices: Vec<usize>,
-    value: BufferId,
-) -> (BufferId, [usize; 2]) {
+    value: BufferName,
+) -> (BufferName, [usize; 2]) {
     submit(
         "rows_add",
         device,
@@ -98,11 +99,11 @@ pub(crate) fn rows_add(
 /// without waiting: `dims` is `t`'s.
 pub(crate) fn assign_rows(
     device: TtDevice,
-    t: BufferId,
-    value: BufferId,
+    t: BufferName,
+    value: BufferName,
     rows: Vec<(usize, usize)>,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "assign_rows",
         device,
@@ -114,22 +115,22 @@ pub(crate) fn assign_rows(
 
 /// A copy of `table` with `values`' row `i` at its row `indices[i]`
 /// (`RowWriteOps::scatter_rows`), the indices a resident I32 buffer, `[1, n]` or
-/// (`column`) `[n, 1]`, without waiting: `dims` is `table`'s.
+/// `[n, 1]` as `at` says, without waiting: `dims` is `table`'s.
 pub(crate) fn scatter_rows(
     device: TtDevice,
-    table: BufferId,
-    indices: BufferId,
-    values: BufferId,
-    column: bool,
+    table: BufferName,
+    indices: BufferName,
+    values: BufferName,
+    at: IndexShape,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "scatter_rows",
         device,
         dims,
         || "checked resident row scatter".into(),
         move |engine, ids| {
-            engine.scatter_rows(ids.get(table)?, ids.get(indices)?, ids.get(values)?, column)
+            engine.scatter_rows(ids.get(table)?, ids.get(indices)?, ids.get(values)?, at)
         },
     )
 }
@@ -137,10 +138,10 @@ pub(crate) fn scatter_rows(
 /// A block copy on the device, without waiting.
 pub(crate) fn copy_blocks(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     moves: Vec<BlockMove>,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "copy_blocks",
         device,
@@ -152,10 +153,10 @@ pub(crate) fn copy_blocks(
 
 pub(crate) fn repack(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     sources: Vec<[usize; 2]>,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "repack",
         device,
@@ -167,10 +168,10 @@ pub(crate) fn repack(
 
 pub(crate) fn gather_indexed(
     device: TtDevice,
-    input: BufferId,
-    indices: BufferId,
+    input: BufferName,
+    indices: BufferName,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "gather_indexed",
         device,
@@ -184,11 +185,11 @@ pub(crate) fn gather_indexed(
 /// the result is `dims`, `[n block, table columns]`.
 pub(crate) fn select_rows(
     device: TtDevice,
-    table: BufferId,
-    indices: BufferId,
+    table: BufferName,
+    indices: BufferName,
     block: usize,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "select_rows",
         device,
@@ -202,11 +203,11 @@ pub(crate) fn select_rows(
 /// buffer), side by side: `dims` is `[n, tt_kernels::index::select_taps_cols(..)]`.
 pub(crate) fn select_taps(
     device: TtDevice,
-    table: BufferId,
-    indices: BufferId,
+    table: BufferName,
+    indices: BufferName,
     zero_row: bool,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "select_taps",
         device,
@@ -220,10 +221,10 @@ pub(crate) fn select_taps(
 /// (`Session::fold_row`): a new buffer, named before the job runs.
 pub(crate) fn fold_row(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     dims: [usize; 2],
     fill: u32,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "fold_row",
         device,
@@ -238,9 +239,9 @@ pub(crate) fn fold_row(
 /// before the job runs.
 pub(crate) fn spread_cols(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "spread_cols",
         device,
@@ -254,9 +255,9 @@ pub(crate) fn spread_cols(
 /// waiting: a head split, spread over the source tiles.
 pub(crate) fn split_row(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     s: tt_kernels::tensor::RowSplit,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "split_row",
         device,
@@ -270,11 +271,11 @@ pub(crate) fn split_row(
 /// (`DramTensor::read_view`), without waiting: no job.
 pub(crate) fn read_view(
     device: TtDevice,
-    a: BufferId,
+    a: BufferName,
     first_col: usize,
     rows: usize,
     cols: usize,
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "read_view",
         device,
@@ -286,10 +287,10 @@ pub(crate) fn read_view(
 
 pub(crate) fn repack_many(
     device: TtDevice,
-    inputs: Vec<BufferId>,
+    inputs: Vec<BufferName>,
     sources: Vec<(usize, [usize; 2])>,
     dims: [usize; 2],
-) -> (BufferId, [usize; 2]) {
+) -> (BufferName, [usize; 2]) {
     submit(
         "repack_many",
         device,

@@ -1,6 +1,7 @@
 //! Several element-wise ops as one, for the fusers and the layers built on them.
 
 use super::*;
+use tt_kernels::sfpu::SfpuOp;
 
 /// `exp(lhs - rhs)` in one SFPU pass (`kind_sfpu::SUB_EXP`), bit for bit the two ops: a
 /// softmax's numerator, `rhs` its rows' maximum. Burn's composition where the pass does not
@@ -105,13 +106,13 @@ pub fn float_mul_add(a: &TtTensor, b: &TtTensor, c: &TtTensor) -> Option<TtTenso
 /// an SFPU kind or an interned chain (`tt_kernels::sfpu::chain`), only on plain F32 operands
 /// in `ElementwiseMode::Sfpu`, where it is bit for bit the ops it stands for. `None` elsewhere:
 /// the caller runs those ops.
-pub fn float_eltwise_f32(kind: u32, scalars: [f32; 2], args: &[&TtTensor]) -> Option<TtTensor> {
+pub fn float_eltwise_f32(kind: SfpuOp, scalars: [f32; 2], args: &[&TtTensor]) -> Option<TtTensor> {
     float_eltwise_f32_as(kind, scalars, args, None)
 }
 
 /// [`float_eltwise_f32`], its result rounded once to `out` as [`device_op_as`] does.
 pub fn float_eltwise_f32_as(
-    kind: u32,
+    kind: SfpuOp,
     scalars: [f32; 2],
     args: &[&TtTensor],
     out: Option<DType>,
@@ -148,7 +149,7 @@ pub fn float_eltwise_f32_as(
 /// `ElementwiseMode::Sfpu`, where it is bit for bit the ops it stands for; `None` elsewhere
 /// (the caller runs those ops).
 pub fn float_chain_f32(
-    kind: u32,
+    kind: SfpuOp,
     args: &[&TtTensor],
     out: burn_backend::Shape,
 ) -> Option<TtTensor> {

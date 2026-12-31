@@ -34,7 +34,7 @@ use crate::memo::{Keep, KeptPrograms, Scalar};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::{self, ReduceOp};
-use crate::sfpu::Scope;
+use crate::sfpu::{Scope, SfpuOp};
 use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, Work};
 
 /// Most key tiles a run of blocks makes: what one product takes at a time.
@@ -366,7 +366,7 @@ impl Build<'_> {
     /// `out = a (kind) b` over `rows` of `n` tiles.
     fn each(
         &self,
-        kind: u32,
+        kind: SfpuOp,
         scalars: [f32; 2],
         bcast: Broadcast,
         rows: Scope,

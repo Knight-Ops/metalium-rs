@@ -78,12 +78,13 @@ pub enum CreditWord {
 /// that is not fails to compile (the assertion below), so a new word is classed before it is used.
 pub const fn credit_word_owner(i: u32) -> CreditWord {
     use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
-    if i == READY
-        || i == FREED[0]
-        || i == FREED[1]
-        || i == READY_B
-        || i == FREED_B[0]
-        || i == FREED_B[1]
+    let n = i as usize;
+    if n == READY.index()
+        || n == FREED[0].index()
+        || n == FREED[1].index()
+        || n == READY_B.index()
+        || n == FREED_B[0].index()
+        || n == FREED_B[1].index()
     {
         CreditWord::Session
     } else if i == crate::mesh::BELL || i == crate::mesh::ARRIVED {

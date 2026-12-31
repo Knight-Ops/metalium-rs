@@ -346,13 +346,15 @@ fn on_card(c: Case, s: &[f32], x: &Parts, d: &burn_tt::TtDevice) -> (Vec<f32>, V
     let (nb, tp) = (c.nb(), c.tp());
     let (o, st) = burn_tt::delta_wy(
         &upload(s, [1, vh, kd, vd], d),
-        &upload(&x.a, [1, vh, tp, C], d),
-        &upload(&x.rw, [1, vh, tp, kd], d),
-        &upload(&x.ru, [1, vh, tp, vd], d),
-        &upload(&x.qg, [1, vh, tp, kd], d),
-        &upload(&x.p, [1, vh, tp, C], d),
-        &upload(&x.kdt, [1, vh, nb * kd, C], d),
-        &upload(&x.gamma, [1, vh, tp, 1], d),
+        &burn_tt::DeltaWy {
+            a: upload(&x.a, [1, vh, tp, C], d),
+            rw: upload(&x.rw, [1, vh, tp, kd], d),
+            ru: upload(&x.ru, [1, vh, tp, vd], d),
+            qg: upload(&x.qg, [1, vh, tp, kd], d),
+            p: upload(&x.p, [1, vh, tp, C], d),
+            kdt: upload(&x.kdt, [1, vh, nb * kd, C], d),
+            gamma: upload(&x.gamma, [1, vh, tp, 1], d),
+        },
     )
     .expect("the fused op takes these operands");
     (host(o), host(st))
@@ -600,15 +602,17 @@ fn traced_the_op_writes_its_state_in_place_bit_for_bit() {
                 at += len;
                 y
             };
-            let a = part([1, vh, tp, C]);
-            let rw = part([1, vh, tp, kd]);
-            let ru = part([1, vh, tp, vd]);
-            let qg = part([1, vh, tp, kd]);
-            let p = part([1, vh, tp, C]);
-            let kdt = part([1, vh, nb * kd, C]);
-            let gamma = part([1, vh, tp, 1]);
-            let (o, next) = burn_tt::delta_wy(&state, &a, &rw, &ru, &qg, &p, &kdt, &gamma)
-                .expect("the fused op takes these operands");
+            let x = burn_tt::DeltaWy {
+                a: part([1, vh, tp, C]),
+                rw: part([1, vh, tp, kd]),
+                ru: part([1, vh, tp, vd]),
+                qg: part([1, vh, tp, kd]),
+                p: part([1, vh, tp, C]),
+                kdt: part([1, vh, nb * kd, C]),
+                gamma: part([1, vh, tp, 1]),
+            };
+            let (o, next) =
+                burn_tt::delta_wy(&state, &x).expect("the fused op takes these operands");
             (vec![native(o)], vec![native(next)])
         })
         .unwrap();
@@ -678,8 +682,7 @@ fn tensors(
 fn whole(c: Case, x: &Inputs, d: &burn_tt::TtDevice) -> (Vec<f32>, Vec<f32>) {
     let (s, [q, k, v], [g, beta]) = tensors(c, x, d);
     let w = delta_wy_wide(DeltaTokens { q, k, v, g, beta });
-    let (o, st) = burn_tt::delta_wy(&s, &w.a, &w.rw, &w.ru, &w.qg, &w.p, &w.kdt, &w.gamma)
-        .expect("the fused op takes the wide part's tensors");
+    let (o, st) = burn_tt::delta_wy(&s, &w).expect("the fused op takes the wide part's tensors");
     (host(o), host(st))
 }
 

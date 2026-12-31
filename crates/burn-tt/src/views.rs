@@ -644,7 +644,7 @@ mod tests {
     /// A view of a `[rows, cols]` buffer nobody frees (a test-only device).
     pub(super) fn view(rows: usize, cols: usize, shape: &[usize]) -> Strided {
         let buffer = Arc::new(Buffer {
-            id: 0,
+            id: crate::server::BufferName::NONE,
             device: crate::TtDevice::new(u16::MAX),
             rows,
             cols,

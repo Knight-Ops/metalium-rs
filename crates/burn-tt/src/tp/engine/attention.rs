@@ -2,7 +2,10 @@
 
 use crate::error::TtError;
 use crate::server::engine::AttentionOps;
-use crate::server::BufferId;
+use crate::server::{
+    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, OnlineAttention,
+    PartialsAttention, PartialsOperands, RowsAttention, Update,
+};
 use crate::tp::{Placed, TpEngine};
 use tt_device::Transport;
 use tt_kernels::session::Session;
@@ -14,143 +17,65 @@ where
     fn delta_blocks(
         &mut self,
         operands: [BufferId; 8],
-        in_place: bool,
-        items: &[tt_kernels::delta_blocks::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        update: Update,
+        jobs: &DeltaJobs<tt_kernels::delta_blocks::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         // Replicated, as the delta rule's token op: each card its own copy of every head.
-        if in_place && !matches!(self.placed.get(&operands[0]), Some(Placed::Rep(_))) {
-            return Err(TtError::unsupported(
-                "tensor parallelism: a delta rule's state written in place that is not replicated",
-            ));
-        }
-        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
-        let [a, b] = self.each("delta_blocks", |bf, s, m| {
-            let ops = [
-                m.id(operands[0])?,
-                m.id(operands[1])?,
-                m.id(operands[2])?,
-                m.id(operands[3])?,
-                m.id(operands[4])?,
-                m.id(operands[5])?,
-                m.id(operands[6])?,
-                m.id(operands[7])?,
-            ];
-            bf.delta_blocks(s, ops, in_place, items, out, dims, route, fidelity, budget)
+        self.state_written(operands[0], update, "a delta rule")?;
+        let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
+        let made = self.each("delta_blocks", |bf, s, m| {
+            bf.delta_blocks(s, m.each(operands)?, update, jobs, how, budget)
         })?;
-        let mut made = vec![self.rep([a[0], b[0]])?];
-        if !in_place {
-            made.push(self.rep([a[1], b[1]])?);
-        }
-        Ok(made)
+        self.rule_made(made)
     }
     fn delta_blocks_raw(
         &mut self,
         operands: [BufferId; 6],
-        in_place: bool,
+        update: Update,
         dims: [usize; 4],
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        if in_place && !matches!(self.placed.get(&operands[0]), Some(Placed::Rep(_))) {
-            return Err(TtError::unsupported(
-                "tensor parallelism: a raw delta rule's state written in place that is not replicated",
-            ));
-        }
-        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
-        let [a, b] = self.each("delta_blocks_raw", |bf, s, m| {
-            let ops = [
-                m.id(operands[0])?,
-                m.id(operands[1])?,
-                m.id(operands[2])?,
-                m.id(operands[3])?,
-                m.id(operands[4])?,
-                m.id(operands[5])?,
-            ];
-            bf.delta_blocks_raw(s, ops, in_place, dims, route, fidelity, budget)
+        self.state_written(operands[0], update, "a raw delta rule")?;
+        let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
+        let made = self.each("delta_blocks_raw", |bf, s, m| {
+            bf.delta_blocks_raw(s, m.each(operands)?, update, dims, how, budget)
         })?;
-        let mut made = vec![self.rep([a[0], b[0]])?];
-        if !in_place {
-            made.push(self.rep([a[1], b[1]])?);
-        }
-        Ok(made)
+        self.rule_made(made)
     }
     fn delta_rule(
         &mut self,
         operands: [BufferId; 6],
-        in_place: bool,
-        items: &[tt_kernels::delta_rule::Item],
-        out: [usize; 2],
-        dims: [usize; 2],
+        update: Update,
+        jobs: &DeltaJobs<tt_kernels::delta_rule::Item>,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
-        // Replicated, as the recurrent layers are: each card its own copy of every head. A state
-        // written in place must be replicated too; one placed in parts is refused.
-        if in_place && !matches!(self.placed.get(&operands[0]), Some(Placed::Rep(_))) {
-            return Err(TtError::unsupported(
-                "tensor parallelism: a delta rule's state written in place that is not replicated",
-            ));
-        }
-        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
-        let [a, b] = self.each("delta_rule", |bf, s, m| {
-            let ops = [
-                m.id(operands[0])?,
-                m.id(operands[1])?,
-                m.id(operands[2])?,
-                m.id(operands[3])?,
-                m.id(operands[4])?,
-                m.id(operands[5])?,
-            ];
-            bf.delta_rule(s, ops, in_place, items, out, dims, route, fidelity, budget)
+        // Replicated, as the recurrent layers are: each card its own copy of every head.
+        self.state_written(operands[0], update, "a delta rule")?;
+        let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
+        let made = self.each("delta_rule", |bf, s, m| {
+            bf.delta_rule(s, m.each(operands)?, update, jobs, how, budget)
         })?;
-        let mut made = vec![self.rep([a[0], b[0]])?];
-        if !in_place {
-            made.push(self.rep([a[1], b[1]])?);
-        }
-        Ok(made)
+        self.rule_made(made)
     }
     fn attention_rows(
         &mut self,
-        buffers: [BufferId; 4],
-        items: &[tt_kernels::attention::Item],
-        place: tt_kernels::attention::Placement,
-        dims: [usize; 4],
-        scale: f32,
+        of: AttentionOperands,
         sinks: Option<[BufferId; 2]>,
+        asked: &RowsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (route, fidelity, budget) = (self.route, self.fidelity, self.budget);
-        if let (Some(kp), Some(vp)) = (self.one_part(buffers[1]), self.one_part(buffers[2])) {
-            return self.attention_heads(
-                buffers,
-                kp,
-                vp,
-                items,
-                place,
-                dims,
-                scale,
-                sinks.is_some(),
-            );
+        if let (Some(kp), Some(vp)) = (self.one_part(of.k), self.one_part(of.v)) {
+            return self.attention_heads(of, [kp, vp], sinks.is_some(), asked);
         }
+        let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
         self.rep_op("attention", |bf, s, m| {
-            let b = [
-                m.id(buffers[0])?,
-                m.id(buffers[1])?,
-                m.id(buffers[2])?,
-                m.id(buffers[3])?,
-            ];
-            let k = match sinks {
-                Some([x, y]) => Some([m.id(x)?, m.id(y)?]),
-                None => None,
-            };
-            bf.attention_rows(s, b, items, place, dims, scale, route, fidelity, budget, k)
+            let of = of.renamed(|id| m.id(id))?;
+            let sinks = sinks.map(|ids| m.each(ids)).transpose()?;
+            bf.attention_rows(s, of, sinks, asked, how, budget)
         })
     }
     fn attention_bounded(
         &mut self,
         q: BufferId,
-        segments: &[crate::server::BoundedSegment],
-        chains: &[tt_kernels::attention_bounded::Chain],
-        dims: [usize; 3],
-        out: [usize; 2],
-        scale: f32,
+        segments: &[BoundedSegment],
+        asked: &BoundedAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // Replicated, as the attention it is (each card holds the whole cache).
         let (fidelity, budget) = (self.fidelity, self.budget);
@@ -165,49 +90,55 @@ where
                     Ok((m.id(k)?, m.id(v)?, bias))
                 })
                 .collect::<Result<Vec<_>, TtError>>()?;
-            bf.attention_bounded(s, q, &segments, chains, dims, out, scale, fidelity, budget)
+            bf.attention_bounded(s, q, &segments, asked, fidelity, budget)
         })
     }
     fn attention_online(
         &mut self,
-        buffers: [BufferId; 4],
-        chains: &[tt_kernels::attention::OnlineChain],
-        dims: [usize; 3],
-        rows: usize,
-        scale: f32,
+        of: AttentionOperands,
+        asked: &OnlineAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // Replicated, as the attention it is (each card holds the whole cache).
         let (fidelity, budget) = (self.fidelity, self.budget);
         self.rep_op("online attention", |bf, s, m| {
-            let mut b = [buffers[0]; 4];
-            for (x, &id) in b.iter_mut().zip(&buffers) {
-                *x = m.id(id)?;
-            }
-            bf.attention_online(s, b, chains, dims, rows, scale, fidelity, budget)
+            bf.attention_online(s, of.renamed(|id| m.id(id))?, asked, fidelity, budget)
         })
     }
     fn attention_partials(
         &mut self,
-        buffers: [BufferId; 5],
-        items: &[tt_kernels::attention::BlockItem],
-        index: Option<(BufferId, usize)>,
-        dims: [usize; 4],
-        layout: [usize; 2],
-        rows: usize,
-        scale: f32,
+        of: PartialsOperands,
+        asked: &PartialsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // Replicated, as the attention it is part of (each card holds the whole cache).
         let (fidelity, budget) = (self.fidelity, self.budget);
         self.rep_op("attention partials", |bf, s, m| {
-            let mut b = [buffers[0]; 5];
-            for (x, &id) in b.iter_mut().zip(&buffers) {
-                *x = m.id(id)?;
-            }
-            let ix = match index {
-                Some((id, bound)) => Some((m.id(id)?, bound)),
-                None => None,
-            };
-            bf.attention_partials(s, b, items, ix, dims, layout, rows, scale, fidelity, budget)
+            bf.attention_partials(s, of.renamed(|id| m.id(id))?, asked, fidelity, budget)
         })
+    }
+}
+
+impl<T: Transport> TpEngine<T>
+where
+    Session<T>: Send,
+{
+    /// A state that `rule` writes over must be replicated; one placed in parts is refused.
+    fn state_written(&self, state: BufferId, update: Update, rule: &str) -> Result<(), TtError> {
+        match (update, self.placed.get(&state)) {
+            (Update::Fresh, _) | (_, Some(Placed::Rep(_))) => Ok(()),
+            _ => Err(TtError::unsupported(format!(
+                "tensor parallelism: {rule}'s state written in place that is not replicated"
+            ))),
+        }
+    }
+
+    /// The buffers that a delta rule made on each card, held as one each.
+    fn rule_made(
+        &mut self,
+        [a, b]: [Vec<(BufferId, [usize; 2])>; 2],
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        a.into_iter()
+            .zip(b)
+            .map(|(a, b)| self.rep([a, b]))
+            .collect()
     }
 }

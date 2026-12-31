@@ -3,6 +3,7 @@
 use tt_device::Transport;
 
 use crate::session::{Session, RESET_BUDGET};
+use crate::sfpu::SfpuOp;
 use crate::tensor::{
     BlockOperand, DramTensor, Elem, Eltwise, Number, NumberPadding, Numbers, OpPadding, TensorError,
 };
@@ -46,7 +47,7 @@ impl<T: Transport> Session<T> {
     /// F32 (a BF16 one is widened first), `out` as there.
     pub fn eltwise_with_number(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         a: BlockOperand<'_>,
         n: &Number,
         out: Option<Elem>,

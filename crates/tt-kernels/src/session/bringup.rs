@@ -50,6 +50,15 @@ pub enum TileChoice {
     Rect { cols: usize, rows: usize },
 }
 
+/// What must live for a tile's cores to be held however the process ends ([`Session::open`]).
+type Cleanup = Box<dyn std::any::Any + Send>;
+
+/// A session that did not open ([`Session::open_or_return`]).
+pub struct OpenFailed<T: Transport> {
+    pub dev: Device<T>,
+    pub error: SessionError,
+}
+
 /// The tiles a [`TileChoice`] is made from.
 struct AskedTiles {
     /// In the order they are tried.
@@ -184,29 +193,71 @@ impl<T: Transport> Session<T> {
     /// kept alive for that to stay true. It is called once per tile, only once
     /// every tile is known to exist. [`Session::open_card`] supplies the
     /// driver's.
+    ///
+    /// A failure drops `dev`: [`Session::open_or_return`] gives it back.
     pub fn open(
+        dev: Device<T>,
+        images: RoleImages<'static>,
+        choice: TileChoice,
+        register_cleanup: impl FnMut(&mut T, NocCoord<Noc0>) -> Result<Option<Cleanup>, TransportError>,
+    ) -> Result<Self, SessionError> {
+        Self::open_or_return(dev, images, choice, register_cleanup).map_err(|failed| failed.error)
+    }
+
+    /// [`Session::open`] whose failure gives the device back, its role cores held: for a caller with more on
+    /// the chip than the session, which only this device reaches.
+    pub fn open_or_return(
         mut dev: Device<T>,
         images: RoleImages<'static>,
         choice: TileChoice,
+        register_cleanup: impl FnMut(&mut T, NocCoord<Noc0>) -> Result<Option<Cleanup>, TransportError>,
+    ) -> Result<Self, Box<OpenFailed<T>>> {
+        let (config, settings, grid, asked) = match Self::plan_open(&mut dev, choice) {
+            Ok(planned) => planned,
+            Err(error) => return Err(Box::new(OpenFailed { dev, error })),
+        };
+        let mut session = Self::without_units(dev, images, grid, settings);
+        if let Err(error) = session.start_units(choice, &asked, register_cleanup) {
+            let dev = session.into_device();
+            return Err(Box::new(OpenFailed { dev, error }));
+        }
+        // Host state only until a mover starts (`ensure_unit` hands it the window).
+        if config.reuse != tensor::Reuse::Off {
+            session
+                .set_operand_reuse(config.reuse)
+                .expect("no mover has started, so the window is the host's alone");
+        }
+        Ok(session)
+    }
+
+    /// What a session on `dev` is opened with, nothing written to the chip yet.
+    fn plan_open(
+        dev: &mut Device<T>,
+        choice: TileChoice,
+    ) -> Result<(KernelConfig, Settings, Tensix, AskedTiles), SessionError> {
+        let config = KernelConfig::from_env()?;
+        let grid = tensix_grid(dev)?;
+        let asked = asked_tiles(&grid, choice)?;
+        let math = crate::sfpu::approx::MathMode::from_env().map_err(SessionError::Math)?;
+        let settings = Settings::new(&config, math);
+        Ok((config, settings, grid, asked))
+    }
+
+    /// Bring up the tiles of `asked`, the wedged ones skipped where that may be.
+    fn start_units(
+        &mut self,
+        choice: TileChoice,
+        asked: &AskedTiles,
         mut register_cleanup: impl FnMut(
             &mut T,
             NocCoord<Noc0>,
-        ) -> Result<
-            Option<Box<dyn std::any::Any + Send>>,
-            TransportError,
-        >,
-    ) -> Result<Self, SessionError> {
-        let config = KernelConfig::from_env()?;
-        let grid = tensix_grid(&mut dev)?;
-        let asked = asked_tiles(&grid, choice)?;
-        let math = crate::sfpu::approx::MathMode::from_env().map_err(SessionError::Math)?;
-        let mut session = Self::without_units(dev, images, grid, Settings::new(&config, math));
+        ) -> Result<Option<Cleanup>, TransportError>,
+    ) -> Result<(), SessionError> {
         let (_, wedged) = healthy_tiles(&asked.candidates, asked.want, |(x, y)| {
             let tile = NocCoord::new(x, y).expect("a grid tile is a NoC coordinate");
-            session
-                ._cleanup
-                .extend(register_cleanup(session.dev.transport(), tile)?);
-            session.units.push(Unit {
+            self._cleanup
+                .extend(register_cleanup(self.dev.transport(), tile)?);
+            self.units.push(Unit {
                 tile,
                 resident: None,
                 mover: None,
@@ -218,40 +269,34 @@ impl<T: Transport> Session<T> {
                 barrier_seen: 0,
                 recovered: false,
             });
-            match session.prepare_unit(session.units.len() - 1) {
+            match self.prepare_unit(self.units.len() - 1) {
                 Ok(()) => Ok(true),
                 Err(e @ RunError::Wedged { .. }) if !asked.strict => {
                     eprintln!("session: {e}; skipped");
-                    session.units.pop();
+                    self.units.pop();
                     Ok(false)
                 }
                 Err(e) => Err(SessionError::Reset(e)),
             }
         })?;
-        let tiles: Vec<(u8, u8)> = session
+        let tiles: Vec<(u8, u8)> = self
             .units
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        session.barriers.release_rects = release_rects(&session.grid, &tiles);
+        self.barriers.release_rects = release_rects(&self.grid, &tiles);
         let least = match choice {
             TileChoice::All => 1,
             _ => asked.want,
         };
-        if session.units.len() < least {
+        if self.units.len() < least {
             return Err(SessionError::TooFewHealthy {
                 asked: least,
-                healthy: session.units.len(),
+                healthy: self.units.len(),
                 wedged,
             });
         }
-        // Host state only until a mover starts (`ensure_unit` hands it the window).
-        if config.reuse != tensor::Reuse::Off {
-            session
-                .set_operand_reuse(config.reuse)
-                .expect("no mover has started, so the window is the host's alone");
-        }
-        Ok(session)
+        Ok(())
     }
 
     /// A session that computes on no tile yet.

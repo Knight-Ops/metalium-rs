@@ -4,6 +4,7 @@
 use super::card_op::{callers_numerics, card_op, float, int, under};
 use super::routed_matmul::{blocks_product, product_by_ids};
 use super::*;
+use crate::server::{GroupedMoe, GroupedProduct};
 use tt_kernels::tensor::Routed;
 
 /// A chunk's route table on the card (`Session::route_pages`): the pages of up to 32
@@ -105,13 +106,14 @@ pub fn matmul_grouped<B: burn_backend::Backend>(
 ) -> Option<burn_tensor::Tensor<B, 2>> {
     let [rows, _] = a.dims();
     let n = grouped_cols(a, b, pid, block, mode)?;
+    let of = GroupedProduct { block, mode, skip };
     let made = card_op(
         "burn-tt:matmul_grouped",
         [float(a.clone())?, float(b.clone())?, int(pid.clone())],
         [(&[rows, n], DType::F32)],
         move |x| {
             product_by_ids(x, "matmul_grouped", |device, [a, b, pid]| {
-                crate::server::matmul_grouped(device, a, b, pid, block, mode, skip)
+                crate::server::matmul_grouped(device, a, b, pid, of)
             })
         },
     );
@@ -171,6 +173,7 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
 ) -> Option<DenseRows<B>> {
     let [rows, _] = a.dims();
     let cols = grouped_cols(a, b, pid, block, mode)?;
+    let of = GroupedProduct { block, mode, skip };
     let dims = slot_dims(rows, cols);
     let made = card_op(
         "burn-tt:matmul_grouped_dense",
@@ -178,8 +181,7 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
         [(&dims, DType::F32)],
         move |x| {
             product_by_ids(x, "matmul_grouped_dense", |device, [a, b, pid]| {
-                let made =
-                    crate::server::matmul_grouped_dense(device, a, b, pid, block, mode, skip);
+                let made = crate::server::matmul_grouped_dense(device, a, b, pid, of);
                 debug_assert_eq!(made.1, dims);
                 made
             })
@@ -195,19 +197,18 @@ pub fn matmul_grouped_dense<B: burn_backend::Backend>(
 /// Fused L1-resident grouped MoE expert-page stage (`Session::moe_grouped_fused`): gathers each
 /// page's 32 token rows from `x` directly into L1, runs `gate`, `up`, `silu(g) * u * wp`, and
 /// `down` wholly in L1, writing dense output rows consumed unchanged by [`combine_dense`].
+/// `pages` names each slot's token row and each page's expert, `wp` (`[32 P, 1]`) weighs the slots,
+/// and pages that name `skip` or past it read nothing.
 /// `None` where the backend is not the card's or the shape does not fit the L1 arena.
-#[allow(clippy::too_many_arguments)]
 pub fn moe_grouped_fused<B: burn_backend::Backend>(
     x: &burn_tensor::Tensor<B, 2>,
-    page_rows: &burn_tensor::Tensor<B, 1, burn_tensor::Int>,
+    pages: &Pages<B>,
     wp: &burn_tensor::Tensor<B, 2>,
-    gate: &burn_tensor::Tensor<B, 2>,
-    up: &burn_tensor::Tensor<B, 2>,
-    down: &burn_tensor::Tensor<B, 2>,
-    pid: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    [gate, up, down]: [&burn_tensor::Tensor<B, 2>; 3],
     block: usize,
     skip: Option<usize>,
 ) -> Option<DenseRows<B>> {
+    let (page_rows, pid) = (&pages.rows, &pages.ids);
     let ([xr, xc], [p32], [wpr, wpc]) = (x.dims(), page_rows.dims(), wp.dims());
     let ([gr, gc], [ur, uc], [dr, dc], [pr, _]) = (gate.dims(), up.dims(), down.dims(), pid.dims());
     let ff = block.checked_mul(32)?;
@@ -283,18 +284,22 @@ fn expert_stage(
         return None;
     }
     let [gate, up, down] = weights.map(|w| w.buffer.id);
-    let (id, made) = crate::server::moe_grouped_fused(
-        device,
-        x.buffer.id,
-        page_rows.buffer.id,
-        wp.buffer.id,
+    let of = GroupedMoe {
+        x: x.buffer.id,
+        page_rows: page_rows.buffer.id,
+        wp: wp.buffer.id,
         gate,
         up,
         down,
-        pid.buffer.id,
+        pid: pid.buffer.id,
         block,
         skip,
-    );
+        hidden: match crate::numerics::reorders(device) {
+            true => Elem::BF16,
+            false => Elem::F32,
+        },
+    };
+    let (id, made) = crate::server::moe_grouped_fused(device, of);
     debug_assert_eq!(made, dims);
     crate::report::made(true);
     Some([device_result(device, id, made)])

@@ -13,6 +13,7 @@ use crate::job::{read_run, write_run};
 use crate::sfpu::kernel::{Formats, Operands};
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::ReduceOp;
+use crate::sfpu::SfpuOp;
 
 /// The widest row, in tiles, whose plain softmax runs as one op ([`softmax_short_rows`]): a job
 /// holds its tile row three times over in L1 (the row, `e` and the result).
@@ -122,7 +123,7 @@ pub fn softmax_short_rows(
 }
 
 /// `kind` of `rows` rows of each tile by the row's one column.
-fn by_column(kind: u32, rows: u32) -> RowsOp {
+fn by_column(kind: SfpuOp, rows: u32) -> RowsOp {
     RowsOp {
         bcast: Broadcast::Col,
         rows,

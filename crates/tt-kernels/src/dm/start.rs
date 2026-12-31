@@ -177,6 +177,7 @@ impl<N: NocId> DataMover<N> {
             found,
             l1_writes: L1Writes::default(),
             held: Vec::new(),
+            bytes: Vec::new(),
             eth_writes: EthWrites::default(),
             write_noc: std::cell::Cell::new(WriteNoc::Noc0),
             arena: tt_isa::l1::DATA,

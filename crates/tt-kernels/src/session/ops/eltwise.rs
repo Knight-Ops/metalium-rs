@@ -415,11 +415,9 @@ impl<T: Transport> Session<T> {
         precision: tt_isa::numerics::stochastic::Precision,
         rounding: tt_isa::numerics::stochastic::Rounding,
     ) -> Result<DramTensor, TensorError> {
-        use tt_isa::numerics::stochastic::Precision;
-        let offset = if precision == Precision::Bf16 { 0 } else { 3 };
         self.eltwise(
             tensor::Eltwise {
-                kind: crate::sfpu::ops::kind_sfpu::HARDWARE_ROUND + offset + rounding as u32,
+                kind: crate::sfpu::SfpuOp::HardwareRound(precision, rounding),
                 scalar: 0.0,
                 scalar2: 0.0,
             },

@@ -1,7 +1,7 @@
 //! [`RowWriteOps`]: rows written.
 
 use crate::error::TtError;
-use crate::server::{unsupported, BlockArg, BufferId, SessionBacked};
+use crate::server::{unsupported, BlockArg, BufferId, IndexShape, SessionBacked};
 use tt_kernels::index::Repeats;
 
 /// Rows written into a copy of a buffer, or into the buffer itself.
@@ -37,14 +37,14 @@ pub trait RowWriteOps {
         Err(unsupported())
     }
     /// A copy of `table` with `values`' row `i` at its row `indices[i]`, the
-    /// indices a resident I32 buffer, `[1, n]` or (`column`) `[n, 1]`
+    /// indices a resident I32 buffer, `[1, n]` or `[n, 1]` as `at` says
     /// (`Session::scatter_rows`): a `scatter_nd` with `Assign` over whole rows.
     fn scatter_rows(
         &mut self,
         _table: BufferId,
         _indices: BufferId,
         _values: BufferId,
-        _column: bool,
+        _at: IndexShape,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -55,7 +55,7 @@ pub trait RowWriteOps {
         _table: BufferId,
         _indices: BufferId,
         _values: BlockArg,
-        _column: bool,
+        _at: IndexShape,
         _repeats: Repeats,
     ) -> Result<(), TtError> {
         Err(unsupported())
@@ -118,21 +118,21 @@ impl<E: SessionBacked> RowWriteOps for E {
         table: BufferId,
         indices: BufferId,
         values: BufferId,
-        column: bool,
+        at: IndexShape,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.scatter_rows(session, table, indices, values, column)
+        bufs.scatter_rows(session, table, indices, values, at)
     }
     fn scatter_rows_into(
         &mut self,
         table: BufferId,
         indices: BufferId,
         values: BlockArg,
-        column: bool,
+        at: IndexShape,
         repeats: Repeats,
     ) -> Result<(), TtError> {
         let (bufs, session) = self.resident();
-        bufs.scatter_rows_into(session, table, indices, values, column, repeats)
+        bufs.scatter_rows_into(session, table, indices, values, at, repeats)
     }
     fn scatter_row_segments_into(
         &mut self,
