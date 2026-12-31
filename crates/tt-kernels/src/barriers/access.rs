@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{op, record, words};
 
 use super::MESH_WORDS_LOCAL;
 
@@ -16,7 +16,7 @@ pub(super) enum Space {
     /// NoC #1's routers, a byte each ([`tt_isa::noc::multicast::Tree::routers`]): a multicast
     /// writes those its tree passes, so two units' that share one are ordered, whatever they
     /// carry. In flight at once they can jam the NoC (`noc::multicast`, `PATH_RESERVE`). As a move
-    /// is read, before its unit is known, the rectangle ([`tt_isa::dm::mcast_corners`]) in place
+    /// is read, before its unit is known, the rectangle ([`words::Corners`]) in place
     /// of the routers ([`route_multicasts`]).
     Routers,
 }
@@ -119,21 +119,24 @@ pub(super) fn credit_owner_at(at: u32) -> Option<CreditWord> {
 
 /// Does `w` signal or wait for an outside agent ([`CreditWord::Agent`])?
 pub(super) fn signals_agent(w: [u32; 8]) -> bool {
-    let at = match w[0] {
-        op::CREDIT => w[3],
-        op::WAIT_CREDIT => w[1],
-        _ => return false,
+    let at = match words::Credit::of(&w) {
+        Some(c) => Some(c.addr),
+        None => words::WaitCredit::of(&w).map(|c| c.addr),
     };
-    credit_owner_at(at) == Some(CreditWord::Agent)
+    at.and_then(credit_owner_at) == Some(CreditWord::Agent)
 }
 
 /// The footprint of one plain (or expanded) move `w` by a unit, `units` the session's coordinates.
 fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
-    let unit_at = |x: u32, y: u32| {
-        units
-            .iter()
-            .position(|&(ux, uy)| (ux as u32, uy as u32) == (x, y))
-            .map(|u| u as u16)
+    // Bytes of the L1 of the tile at `(x, y)`.
+    let of_l1 = |(x, y): (u32, u32), at: u32, len: u32, write: bool| {
+        let is_it = |&(ux, uy): &(u8, u8)| (ux as u32, uy as u32) == (x, y);
+        (units.iter().position(is_it)).map_or(Access::Unknown, |u| Access::Range {
+            space: Space::L1(u as u16),
+            lo: u64::from(at),
+            hi: u64::from(at) + u64::from(len),
+            write,
+        })
     };
     // The mesh's exchange (`crate::mesh`): a `CREDIT` of its bell lets the card's E1 read the
     // sent tensors, and a `WAIT_CREDIT` (or `CREDIT`) of its arrival word stands for the other
@@ -146,66 +149,38 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
         out.push(Access::Unknown);
         return;
     }
-    match w[0] {
-        op::READ | op::READ_TRANSPOSED | op::READ_BROADCAST_COL | op::WRITE => {
-            let (lo, len) = (u64::from(w[3]), u64::from(w[5]));
-            out.push(Access::Range {
-                space: Space::Gddr(w[1] as u8),
-                lo,
-                hi: lo + len,
-                write: w[0] == op::WRITE,
-            });
-        }
-        op::READ_L1 | op::WRITE_L1 => {
-            let Some(u) = unit_at(w[1], w[2]) else {
-                out.push(Access::Unknown);
-                return;
-            };
-            let (lo, len) = (u64::from(w[3]), u64::from(w[5]));
-            out.push(Access::Range {
-                space: Space::L1(u),
-                lo,
-                hi: lo + len,
-                write: w[0] == op::WRITE_L1,
-            });
-        }
-        // A credit writes one word of the peer's L1.
-        op::CREDIT => {
-            let Some(u) = unit_at(w[1], w[2]) else {
-                out.push(Access::Unknown);
-                return;
-            };
-            out.push(Access::Range {
-                space: Space::L1(u),
-                lo: u64::from(w[3]),
-                hi: u64::from(w[3]) + 4,
-                write: true,
-            });
-        }
-        op::WRITE_L1_MCAST => {
-            let c = w[1];
-            let (x0, y0, x1, y1) = (c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24);
-            let (lo, len) = (u64::from(w[3]), u64::from(w[5]));
-            out.push(Access::Range {
-                space: Space::Routers,
-                lo: u64::from(c),
-                hi: u64::from(c) + 1,
-                write: true,
-            });
-            for (u, &(x, y)) in units.iter().enumerate() {
-                let (x, y) = (x as u32, y as u32);
-                if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
-                    out.push(Access::Range {
-                        space: Space::L1(u as u16),
-                        lo,
-                        hi: lo + len,
-                        write: true,
-                    });
-                }
-            }
-        }
-        h if local(h) => {}
-        _ => out.push(Access::Unknown),
+    if let Some(m) = words::Move::of(&w) {
+        out.push(gddr(&m));
+    } else if let Some(r) = words::L1Read::of(&w) {
+        out.push(of_l1((r.x, r.y), r.from, r.len, false));
+    } else if let Some(s) = words::L1Write::of(&w) {
+        out.push(of_l1((s.x, s.y), s.to, s.len, true));
+    } else if let Some(c) = words::Credit::of(&w) {
+        // One word of the peer's L1.
+        out.push(of_l1((c.x, c.y), c.addr, 4, true));
+    } else if let Some(m) = words::L1Multicast::of(&w) {
+        let c = u64::from(m.corners.bits());
+        out.push(Access::Range {
+            space: Space::Routers,
+            lo: c,
+            hi: c + 1,
+            write: true,
+        });
+        let reached = units.iter().filter(|&&at| m.corners.contains(at));
+        out.extend(reached.map(|&(x, y)| of_l1((x.into(), y.into()), m.to, m.len, true)));
+    } else if !local(w[0]) {
+        out.push(Access::Unknown);
+    }
+}
+
+/// The GDDR side of `m`.
+fn gddr(m: &words::Move) -> Access {
+    let lo = u64::from(m.offset);
+    Access::Range {
+        space: Space::Gddr(m.channel as u8),
+        lo,
+        hi: lo + u64::from(m.len),
+        write: m.op.writes(),
     }
 }
 
@@ -225,8 +200,8 @@ pub(super) fn route_multicasts(accs: &mut Vec<Access>, from: (u8, u8)) {
         _ => true,
     });
     for c in rects {
-        let [x0, y0, x1, y1] = c.to_le_bytes();
-        let tree = Tree::new(from, (x0, y0), (x1, y1), Niu::Noc1);
+        let words::Corners { start, end } = words::Corners::from_bits(c);
+        let tree = Tree::new(from, start, end, Niu::Noc1);
         accs.extend(tree.routers().map(|r| Access::Range {
             space: Space::Routers,
             lo: u64::from(r),
@@ -337,22 +312,25 @@ const EDGE_TILE_ROWS: u32 = 16;
 /// chunk's row select from Qwen4's 248,320-row table expanded each record ~15,500 times, 17 s of
 /// one capture's analysis (run `1796696684`).
 pub(super) fn indexed(rec: &[[u32; 8]], placed: Placed, out: &mut Vec<Access>) {
-    // A `GATHER_INDEXED` with skipped blocks (word 5 of its sixth row, `skip`) reads blocks
-    // `0..skip` only, and nothing for any index past them: sampled over those.
-    let bound = match rec[0][0] {
-        record::GATHER_INDEXED => rec
-            .get(5)
-            .map_or(1, |w| match w[5] {
-                0 => w[3],
-                skip => skip.min(w[3]),
-            })
-            .max(1),
-        _ => rec[0][3].max(1),
+    // The indices' bound, and those whose rows lie in one tile row (a dense table's holds fewer than 32).
+    let (bound, a_row) = if let Some(s) = record::SelectRows::of(&rec[0]) {
+        (s.bound, s.word.indices_a_tile_row())
+    } else if let Some(s) = record::ScatterRows::of(&rec[0]) {
+        (s.bound, s.word.indices_a_tile_row())
+    } else {
+        // A `GATHER_INDEXED` with skipped blocks reads blocks `0..skip` only, and nothing for any
+        // index past them: sampled over those.
+        let by = rec.get(5).map(record::IndexedBy::of);
+        let bound = by.map_or(1, |by| match by.skip {
+            0 => by.bound,
+            skip => skip.min(by.bound),
+        });
+        (bound, 32)
     };
+    let bound = bound.max(1);
     let mut extent: BTreeMap<u8, (u64, u64, bool)> = BTreeMap::new();
     let mut ok = true;
-    // A dense table's tile row holds fewer indices than 32: as many as its slots do rows.
-    let a_row = record::indices_a_tile_row(rec[0][0], rec[0][7]);
+
     let tile_rows = bound.div_ceil(a_row);
     let edge = EDGE_TILE_ROWS;
     let sampled = match rec[0][0] {
@@ -369,18 +347,13 @@ pub(super) fn indexed(rec: &[[u32; 8]], placed: Placed, out: &mut Vec<Access>) {
         .flat_map(|r| [a_row * r, (a_row * r + a_row - 1).min(bound - 1)]);
     for v in rows {
         let mut emit = |w: [u32; 8]| {
-            if matches!(w[0], op::READ | op::WRITE) {
-                let (lo, hi) = (u64::from(w[3]), u64::from(w[3]) + u64::from(w[5]));
-                let write = w[0] == op::WRITE;
+            if let Some(m) = words::Move::of(&w).filter(|m| m.op.plain()) {
                 if placed == Placed::Each {
-                    out.push(Access::Range {
-                        space: Space::Gddr(w[1] as u8),
-                        lo,
-                        hi,
-                        write,
-                    });
+                    out.push(gddr(&m));
                 }
-                let e = extent.entry(w[1] as u8).or_insert((lo, hi, write));
+                let lo = u64::from(m.offset);
+                let (hi, write) = (lo + u64::from(m.len), m.op.writes());
+                let e = extent.entry(m.channel as u8).or_insert((lo, hi, write));
                 e.0 = e.0.min(lo);
                 e.1 = e.1.max(hi);
             }

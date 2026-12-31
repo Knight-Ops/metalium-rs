@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::{words, TILE_SLOT};
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::work::{runs, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
+use crate::job::write_run;
 use crate::memo::KeptPrograms;
 use crate::sfpu::reduce::{LaneRun, LanesChunk, ProductsLayout};
 
@@ -50,16 +51,17 @@ fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8
         let mut done = 0;
         while done < bytes {
             let len = (bytes - done).min(max);
-            entries.push([
-                tt_isa::dm::op::READ,
-                first.channel().index() as u32,
-                (entries.len() % tt_isa::dram::PORTS as usize) as u32,
-                (first.offset() + done) as u32,
-                (next + done) as u32,
-                len as u32,
-                0,
-                0,
-            ]);
+            entries.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: first.channel().index() as u32,
+                    port: (entries.len() % tt_isa::dram::PORTS as usize) as u32,
+                    offset: (first.offset() + done) as u32,
+                    l1: (next + done) as u32,
+                    len: len as u32,
+                }
+                .encode(),
+            );
             done += len;
         }
         next += bytes;
@@ -162,20 +164,7 @@ pub fn sum_products_columns(
                 let chunk = ProductsChunk::of(tiles, rt, valid);
                 let programs = products_programs(chunk, h, (j % 32) as u32, at, &layout);
                 let scatter = if k + 1 == chunks.len() {
-                    vec![
-                        [
-                            record::WRITE_RUN,
-                            (j * ct + col) as u32,
-                            1,
-                            layout.out_at as u32,
-                            0,
-                            0,
-                            0,
-                            0,
-                        ],
-                        ro.encode()[0],
-                        ro.encode()[1],
-                    ]
+                    write_run(layout.out_at, &ro, j * ct + col..j * ct + col + 1).to_vec()
                 } else {
                     Vec::new()
                 };
@@ -295,20 +284,11 @@ fn sum_products_lanes(
                     .enumerate()
                     .flat_map(|(i, &c)| {
                         let j = 32 * g + c as usize;
-                        [
-                            [
-                                record::WRITE_RUN,
-                                (j * ct + col) as u32,
-                                1,
-                                (slots + i as u64 * TILE_SLOT) as u32,
-                                0,
-                                0,
-                                0,
-                                0,
-                            ],
-                            ro.encode()[0],
-                            ro.encode()[1],
-                        ]
+                        write_run(
+                            slots + i as u64 * TILE_SLOT,
+                            &ro,
+                            j * ct + col..j * ct + col + 1,
+                        )
                     })
                     .collect()
             } else {

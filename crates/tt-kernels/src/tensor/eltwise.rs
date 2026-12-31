@@ -387,7 +387,7 @@ fn sfpu_divide(
         kernel,
         ops::{self, Broadcast},
     };
-    use tt_isa::dm::op as mover;
+    use tt_isa::dm::words;
     if bcast == Broadcast::Block {
         return Err(TensorError::Shape(format!(
             "integer division {:#x} by a block of rows repeated: not implemented",
@@ -419,16 +419,15 @@ fn sfpu_divide(
     for tile in 0..rt * ct {
         let read = |at: u64, flags: ReadRunFlags, reference: [[u32; 8]; 2]| {
             vec![
-                [
-                    record::READ_RUN,
-                    tile as u32,
-                    1,
-                    at as u32,
-                    flags.bits(),
-                    ct as u32,
-                    0,
-                    0,
-                ],
+                record::ReadRun {
+                    first: tile as u32,
+                    count: 1,
+                    at: at as u32,
+                    flags,
+                    ct: ct as u32,
+                    rt: 0,
+                }
+                .encode(),
                 reference[0],
                 reference[1],
             ]
@@ -446,16 +445,23 @@ fn sfpu_divide(
                 // long divide body can use the runner's compact row loop.
                 for row in 1..32 {
                     for col in [0, 16] {
-                        gather.push([
-                            mover::COPY_WORDS,
-                            (b_at + TILE_DATA + tt_isa::dm::face_index(0, col) as u64 * 4) as u32,
-                            (b_at + TILE_DATA + tt_isa::dm::face_index(row, col) as u64 * 4) as u32,
-                            16,
-                            4,
-                            4,
-                            0,
-                            0,
-                        ]);
+                        gather.push(
+                            words::L1Copy {
+                                op: words::CopyOp::Words,
+                                src: (b_at + TILE_DATA + tt_isa::dm::face_index(0, col) as u64 * 4)
+                                    as u32,
+                                dst: (b_at
+                                    + TILE_DATA
+                                    + tt_isa::dm::face_index(row, col) as u64 * 4)
+                                    as u32,
+                                count: 16,
+                                src_stride: 4,
+                                dst_stride: 4,
+                                reps: 0,
+                                steps: words::RepSteps::NONE,
+                            }
+                            .encode(),
+                        );
                     }
                 }
             }
@@ -469,26 +475,19 @@ fn sfpu_divide(
             Step::List {
                 what: "checked integer division scatter",
                 entries: vec![
-                    [
-                        mover::CHECK_FLAGS,
-                        flags_at as u32,
-                        (a.rows - tile / ct * 32).min(32) as u32,
-                        (a.cols - tile % ct * 32).min(32) as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
-                    [
-                        record::WRITE_RUN,
-                        tile as u32,
-                        1,
-                        layout.out_at as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ],
+                    words::CheckFlags {
+                        slot: flags_at as u32,
+                        rows: (a.rows - tile / ct * 32).min(32) as u32,
+                        cols: (a.cols - tile % ct * 32).min(32) as u32,
+                    }
+                    .encode(),
+                    record::WriteRun {
+                        first: tile as u32,
+                        count: 1,
+                        at: layout.out_at as u32,
+                        ct: 0,
+                    }
+                    .encode(),
                     ro[0],
                     ro[1],
                 ],

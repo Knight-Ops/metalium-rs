@@ -1,6 +1,7 @@
 //! Exchanges: tensors moved between neighbours by one op on each card.
 
 use tt_device::Transport;
+use tt_isa::dm::words;
 use tt_isa::noc::{Noc0, NocCoord};
 
 use super::error::{on, MeshError, Result};
@@ -645,18 +646,25 @@ impl<T: Transport> Mesh<T> {
             let (x, y) = (card.words[0].x() as u32, card.words[0].y() as u32);
             let arrived = tt_isa::dm::credit_word(ARRIVED);
             let entries = vec![
-                [tt_isa::dm::op::CREDIT, x, y, arrived, 1, 0, 0, 0],
-                [tt_isa::dm::op::WAIT_CREDIT, arrived, 1, 0, 0, 0, 0, 0],
-                [
-                    tt_isa::dm::op::CREDIT,
+                words::Credit {
                     x,
                     y,
-                    arrived,
-                    1u32.wrapping_neg(),
-                    0,
-                    0,
-                    0,
-                ],
+                    addr: arrived,
+                    value: 1,
+                }
+                .encode(),
+                words::WaitCredit {
+                    addr: arrived,
+                    target: 1,
+                }
+                .encode(),
+                words::Credit {
+                    x,
+                    y,
+                    addr: arrived,
+                    value: 1u32.wrapping_neg(),
+                }
+                .encode(),
             ];
             let what = "mesh exchange, no transfer";
             let jobs = signal_jobs(what, vec![entries]);
@@ -713,20 +721,33 @@ fn exchange_entries(words: NocCoord<Noc0>, k_out: u32, k_in: u32) -> Vec<[u32; 8
     );
     let mut entries = Vec::new();
     if k_out > 0 {
-        entries.push([tt_isa::dm::op::CREDIT, x, y, bell, k_out, 0, 0, 0]);
+        entries.push(
+            words::Credit {
+                x,
+                y,
+                addr: bell,
+                value: k_out,
+            }
+            .encode(),
+        );
     }
     if k_in > 0 {
-        entries.push([tt_isa::dm::op::WAIT_CREDIT, arrived, k_in, 0, 0, 0, 0, 0]);
-        entries.push([
-            tt_isa::dm::op::CREDIT,
-            x,
-            y,
-            arrived,
-            k_in.wrapping_neg(),
-            0,
-            0,
-            0,
-        ]);
+        entries.push(
+            words::WaitCredit {
+                addr: arrived,
+                target: k_in,
+            }
+            .encode(),
+        );
+        entries.push(
+            words::Credit {
+                x,
+                y,
+                addr: arrived,
+                value: k_in.wrapping_neg(),
+            }
+            .encode(),
+        );
     }
     entries
 }

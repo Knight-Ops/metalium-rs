@@ -85,6 +85,7 @@ macro_rules! words {
                 }
             }
 
+            words!(@edit);
             words!(@each $($at => $field: $ty,)*);
         }
     };
@@ -122,7 +123,20 @@ macro_rules! words {
                 Some(Self { $($field: Self::$field(w),)* })
             }
 
+            words!(@edit);
             words!(@each $($at => $field: $ty,)*);
+        }
+    };
+    (@edit) => {
+        /// Change the fields of `w`, and say whether it is this entry: another stays as it is. The words
+        /// no field names become zero.
+        pub fn edit(w: &mut [u32; 8], change: impl FnOnce(&mut Self)) -> bool {
+            let Some(mut fields) = Self::of(w) else {
+                return false;
+            };
+            change(&mut fields);
+            *w = fields.encode();
+            true
         }
     };
     (@each $($at:literal => $field:ident: $ty:ident,)*) => {
@@ -179,6 +193,11 @@ impl MoveOp {
     /// Whether it writes GDDR: every other reads it.
     pub const fn writes(self) -> bool {
         matches!(self, Self::Write)
+    }
+
+    /// Whether the bytes land as they lay: a tile read transposed or spread does not.
+    pub const fn plain(self) -> bool {
+        matches!(self, Self::Read | Self::Write)
     }
 }
 
@@ -427,10 +446,17 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    words!(@edit);
+
     /// The entry's words.
     pub const fn encode(self) -> [u32; 8] {
         let (stream, action) = (self.stream.word(), self.action.word());
         [op::CB, stream, action, self.capacity, 0, 0, 0, 0]
+    }
+
+    /// Whether it begins a batch: the input's next tiles reserved.
+    pub const fn begins_batch(self) -> bool {
+        matches!((self.stream, self.action), (Stream::Input, Action::Reserve))
     }
 
     /// The fields of `w`, or `None` if it is another entry or names no stream or no action.
@@ -472,6 +498,8 @@ pub struct Released {
 }
 
 impl Released {
+    words!(@edit);
+
     /// The entry's words.
     pub const fn encode(self) -> [u32; 8] {
         [op::RELEASED, self.target, self.which.word(), 0, 0, 0, 0, 0]
@@ -546,6 +574,8 @@ ops! {
 }
 
 impl Kernel {
+    words!(@edit);
+
     /// The entry's words.
     pub const fn encode(self) -> [u32; 8] {
         let [(t0, len0), (t1, len1), (t2, len2)] = self.programs;

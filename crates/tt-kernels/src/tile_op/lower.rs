@@ -37,10 +37,12 @@
 //! reads, then [`reload`]) reloading the partial the last wrote to the result.
 
 use tt_isa::dm::record::{self, ReadRunFlags};
+use tt_isa::dm::words;
 
 use super::allocate;
 use super::distribute::Deal;
 use super::{Access, At, Combine, Dim, IterKind, Layout, TileMap, TileOp};
+use crate::job::write_run;
 use crate::tensor::{self, Job, Result, Step, TensorError};
 
 mod block;
@@ -105,13 +107,21 @@ pub fn jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Vec<
 
 /// A link of a chain of partials through GDDR after the first: first in its gather, the wait that
 /// orders its reload after the last link's write to the result.
-const WAIT_FOR_PARTIAL: [u32; 8] = [tt_isa::dm::op::WAIT, 0, 0, 0, 0, 0, 0, 0];
+const WAIT_FOR_PARTIAL: [u32; 8] = words::Wait::MOVES.encode();
 
 /// Last in such a link's gather, after its reads: the partial the last link wrote to the result's
 /// tile `tile` (`result`, its reference), reloaded into the slot `prior`.
 fn reload(tile: usize, prior: u64, result: &[[u32; 8]; 2]) -> [[u32; 8]; 3] {
     [
-        [record::READ_RUN, tile as u32, 1, prior as u32, 0, 0, 0, 0],
+        record::ReadRun {
+            first: tile as u32,
+            count: 1,
+            at: prior as u32,
+            flags: record::ReadRunFlags::empty(),
+            ct: 0,
+            rt: 0,
+        }
+        .encode(),
         result[0],
         result[1],
     ]
@@ -207,16 +217,15 @@ fn run_record(
     ct: usize,
     rt: u32,
 ) -> [u32; 8] {
-    [
-        record::READ_RUN,
-        first as u32,
-        count as u32,
-        at as u32,
-        flags.bits(),
-        ct as u32,
+    record::ReadRun {
+        first: first as u32,
+        count: count as u32,
+        at: at as u32,
+        flags,
+        ct: ct as u32,
         rt,
-        0,
-    ]
+    }
+    .encode()
 }
 
 fn tiles_of(a: &Access) -> Result<tt_isa::dm::record::TensorRef> {
@@ -399,16 +408,17 @@ fn block_reads(first: usize, count: usize, period: usize, at: u64, ct: usize) ->
     while n < count {
         let t = (first + n) % period;
         let len = (period - t).min(count - n);
-        out.push([
-            record::READ_RUN,
-            t as u32,
-            len as u32,
-            (at + n as u64 * tt_isa::dm::TILE_SLOT) as u32,
-            0,
-            ct as u32,
-            0,
-            0,
-        ]);
+        out.push(
+            record::ReadRun {
+                first: t as u32,
+                count: len as u32,
+                at: (at + n as u64 * tt_isa::dm::TILE_SLOT) as u32,
+                flags: record::ReadRunFlags::empty(),
+                ct: ct as u32,
+                rt: 0,
+            }
+            .encode(),
+        );
         n += len;
     }
     out
@@ -418,21 +428,7 @@ fn block_reads(first: usize, count: usize, period: usize, at: u64, ct: usize) ->
 fn write(r: &Access, run: &std::ops::Range<usize>, at: u64, out: &mut Vec<[u32; 8]>) {
     match &r.layout {
         Layout::Tiles(t) | Layout::Packed { tiles: t, .. } | Layout::Stacked { tiles: t, .. } => {
-            let t = t.encode();
-            out.extend([
-                [
-                    record::WRITE_RUN,
-                    run.start as u32,
-                    run.len() as u32,
-                    at as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                t[0],
-                t[1],
-            ]);
+            out.extend(write_run(at, t, run.clone()));
         }
         Layout::PackedRow(twin) => {
             out.extend(tensor::packed_twin_writes(twin, run.start, run.len(), at))

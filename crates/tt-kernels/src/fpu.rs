@@ -9,10 +9,11 @@ use crate::{
     sfpu::kernel::{self, Layout, LayoutKey},
     tensor::{DramAlloc, DramTensor, Elem, Pad, Placement, Result, Step, TensorError, Work},
 };
+use tt_isa::dm::words;
 use tt_isa::{
     backend::{Before, ConfigWords},
     cfg::generated::alu,
-    dm::{op, record},
+    dm::record,
     isa::{generated::typed, Bits, Instruction},
     matrix::Banks,
     sync::{self, Unit},
@@ -253,30 +254,34 @@ fn build(
     )?;
     out.set_pad(Pad::Undefined);
     let slot = placement.slot(0);
-    let mut gather = vec![[
-        op::READ,
-        slot.channel().index() as u32,
-        0,
-        slot.offset() as u32,
-        layout.a_at as u32,
-        slot.len() as u32,
-        0,
-        0,
-    ]];
+    let mut gather = vec![words::Move {
+        op: words::MoveOp::Read,
+        channel: slot.channel().index() as u32,
+        port: 0,
+        offset: slot.offset() as u32,
+        l1: layout.a_at as u32,
+        len: slot.len() as u32,
+    }
+    .encode()];
     let weight: f32 = if op == PoolOp::Mean { 1.0 / 16.0 } else { 1.0 };
     // FILL preserves its valid 1x1 datum; the unpack starts four datums
     // later, in the filled region, with a 16-byte aligned base.
-    gather.push([
-        op::FILL,
-        weight.to_bits(),
-        1 | (1 << 8),
-        b_at as u32,
-        0,
-        0,
-        0,
-        0,
-    ]);
-    let mut scatter = vec![[record::WRITE_RUN, 0, 1, layout.out_at as u32, 0, 0, 0, 0]];
+    gather.push(
+        words::Fill {
+            op: words::FillOp::Words,
+            value: weight.to_bits(),
+            valid: 1 | (1 << 8),
+            dst: b_at as u32,
+        }
+        .encode(),
+    );
+    let mut scatter = vec![record::WriteRun {
+        first: 0,
+        count: 1,
+        at: layout.out_at as u32,
+        ct: 0,
+    }
+    .encode()];
     scatter.extend(out.tensor_ref().encode());
     Ok(Work {
         desc: crate::graph::OpDesc::placed("fpu pool", [placement], [&out.placement]),
@@ -371,31 +376,39 @@ pub(crate) fn transpose_block(
     let out = DramTensor::alloc(alloc, 16, 16)?;
     out.set_pad(Pad::Undefined);
     let slot = input.placement.slot(0);
-    let mut gather = vec![[
-        op::READ,
-        slot.channel().index() as u32,
-        0,
-        slot.offset() as u32,
-        layout.a_at as u32,
-        slot.len() as u32,
-        0,
-        0,
-    ]];
+    let mut gather = vec![words::Move {
+        op: words::MoveOp::Read,
+        channel: slot.channel().index() as u32,
+        port: 0,
+        offset: slot.offset() as u32,
+        l1: layout.a_at as u32,
+        len: slot.len() as u32,
+    }
+    .encode()];
     // TRNSPSRCB transposes only SrcB rows 16..32. Duplicate the first
     // physical face into that half of the flat unpack stream; rows 0..16
     // are a control copy and must never supply the transposed output.
-    gather.push([op::WAIT, 0, 0, 0, 0, 0, 0, 0]);
-    gather.push([
-        op::COPY_WORDS,
-        (layout.a_at + tt_isa::dm::TILE_DATA) as u32,
-        (layout.a_at + tt_isa::dm::TILE_DATA + 256 * 4) as u32,
-        256,
-        4,
-        4,
-        0,
-        0,
-    ]);
-    let mut scatter = vec![[record::WRITE_RUN, 0, 1, layout.out_at as u32, 0, 0, 0, 0]];
+    gather.push(words::Wait::MOVES.encode());
+    gather.push(
+        words::L1Copy {
+            op: words::CopyOp::Words,
+            src: (layout.a_at + tt_isa::dm::TILE_DATA) as u32,
+            dst: (layout.a_at + tt_isa::dm::TILE_DATA + 256 * 4) as u32,
+            count: 256,
+            src_stride: 4,
+            dst_stride: 4,
+            reps: 0,
+            steps: words::RepSteps::NONE,
+        }
+        .encode(),
+    );
+    let mut scatter = vec![record::WriteRun {
+        first: 0,
+        count: 1,
+        at: layout.out_at as u32,
+        ct: 0,
+    }
+    .encode()];
     scatter.extend(out.tensor_ref().encode());
     Ok(Work {
         desc: crate::graph::OpDesc::new("src transpose", [input], [&out]),

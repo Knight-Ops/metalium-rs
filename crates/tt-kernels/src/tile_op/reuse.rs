@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tt_isa::dm::record::{GatherFlags, GatherWord};
+use tt_isa::dm::record::{Gather as Header, GatherFlags, GatherOp, GatherWord};
 use tt_isa::dm::{record, MoverError};
 
 use super::distribute::Shared;
@@ -172,12 +172,19 @@ impl Operand {
         }
     }
 
-    /// The header words of its slots, first tile and extent (rows of `A`, columns of `B`), and
-    /// the entry of its tensor reference.
-    pub(super) fn fields(self) -> ([usize; 3], usize) {
+    /// Its slots, first tile and extent (rows of `A`, columns of `B`) in the gather `g`.
+    pub(super) fn span(self, g: &Header) -> [u32; 3] {
         match self {
-            Operand::A => ([2, 4, 5], 1),
-            Operand::B => ([3, 6, 7], 3),
+            Operand::A => [g.a_at, g.i0, g.rows],
+            Operand::B => [g.b_at, g.j0, g.cols],
+        }
+    }
+
+    /// The entry of its tensor reference in a gather's record.
+    pub(super) fn reference(self) -> usize {
+        match self {
+            Operand::A => 1,
+            Operand::B => 3,
         }
     }
 
@@ -289,11 +296,12 @@ fn gathers(jobs: &[Job], seats: Seats<'_>, operand: Operand) -> Result<Vec<Vec<G
             while let Some(head) = entries.get(entry) {
                 // One that does not read the operand (`B`'s own read ahead of its chunk, under a
                 // shared `A`) is no gather of it.
-                let reads = !GatherWord::from_bits(head[1]).contains(operand.resident());
-                if head[0] == record::GATHER && reads {
+                let reads =
+                    |g: &Header| g.op == GatherOp::Gather && !g.word.contains(operand.resident());
+                if let Some(head) = Header::of(head).filter(reads) {
                     let at = Place { job, step, entry };
                     let record = &entries[entry..entry + GATHER_ENTRIES];
-                    out[seats.unit_of(job)].push(gather(at, record, operand)?);
+                    out[seats.unit_of(job)].push(gather(at, &head, record, operand)?);
                 }
                 entry += record::len(head[0]).max(1);
             }
@@ -302,11 +310,10 @@ fn gathers(jobs: &[Job], seats: Seats<'_>, operand: Operand) -> Result<Vec<Vec<G
     Ok(out)
 }
 
-/// What the `GATHER` `record` at `at` reads of `operand`.
-fn gather(at: Place, record: &[Entry], operand: Operand) -> Result<Gather> {
-    let ([slots, from, extent], reference) = operand.fields();
-    let head = record[0];
-    let word = GatherWord::from_bits(head[1]);
+/// What the `GATHER` `record` at `at`, whose header is `head`, reads of `operand`.
+fn gather(at: Place, head: &Header, record: &[Entry], operand: Operand) -> Result<Gather> {
+    let ([slots, first_tile, extent], reference) = (operand.span(head), operand.reference());
+    let word = head.word;
     if word.intersects(GatherFlags::PREFETCH | GatherFlags::STREAM) {
         return Err(TensorError::Shape(
             "operand reuse: a gather read ahead or streamed is not shared".into(),
@@ -315,14 +322,14 @@ fn gather(at: Place, record: &[Entry], operand: Operand) -> Result<Gather> {
     let slot = operand
         .slot(word)
         .map_err(|e| TensorError::Shape(format!("operand reuse: a gather's format ({e})")))?;
-    let bytes = head[extent] as u64 * word.kt() as u64 * slot;
+    let bytes = extent as u64 * word.kt() as u64 * slot;
     Ok(Gather {
         at,
         strip: Strip {
             word: operand.of(word),
-            slots: head[slots],
-            first_tile: head[from],
-            extent: head[extent],
+            slots,
+            first_tile,
+            extent,
             tensor: [record[reference], record[reference + 1]],
         },
         bytes: u32::try_from(bytes)
@@ -698,7 +705,8 @@ mod tests {
     use super::{CreditSlot, Operand, GATHER_ENTRIES};
     use crate::matmul::{Fidelity, SrcRoute};
     use crate::tensor::{self, BlockStream, DramAlloc, DramTensor, Elem, Reads, Reuse, Step};
-    use tt_isa::dm::record::{GatherFlags, GatherWord};
+    use tt_isa::dm::record::{Gather as Header, GatherFlags, GatherWord};
+    use tt_isa::dm::words::{Credit, L1Read};
     use tt_isa::dm::{credit_word, op, record, CREDIT_WORDS};
     use tt_isa::dram::Dram;
 
@@ -900,14 +908,10 @@ mod tests {
     /// The strip of `operand` a `GATHER` at `e[at..]` reads: its flags, slots, first tile,
     /// extent and tensor reference.
     fn strip(e: &[[u32; 8]], at: usize, operand: Operand) -> Vec<u32> {
-        let h = e[at];
-        let ([slots, from, extent], reference) = operand.fields();
-        let mut s = vec![
-            operand.of(GatherWord::from_bits(h[1])).bits(),
-            h[slots],
-            h[from],
-            h[extent],
-        ];
+        let h = Header::of(&e[at]).unwrap();
+        let mut s = vec![operand.of(h.word).bits()];
+        s.extend(operand.span(&h));
+        let reference = operand.reference();
         s.extend(e[at + reference]);
         s.extend(e[at + reference + 1]);
         s
@@ -986,22 +990,24 @@ mod tests {
             let e = p[pc[u]];
             match e[0] {
                 op::CREDIT => {
-                    let w = &mut words[unit_of(e[1], e[2])][word(e[3])];
-                    *w = w.wrapping_add(e[4]);
+                    let c = Credit::of(&e).unwrap();
+                    let w = &mut words[unit_of(c.x, c.y)][word(c.addr)];
+                    *w = w.wrapping_add(c.value);
                 }
                 op::READ_L1 => {
-                    let h = unit_of(e[1], e[2]);
-                    let got = slots[h].get(&e[3]).cloned().unwrap_or_default();
-                    slots[u].insert(e[4], got);
+                    let r = L1Read::of(&e).unwrap();
+                    let h = unit_of(r.x, r.y);
+                    let got = slots[h].get(&r.from).cloned().unwrap_or_default();
+                    slots[u].insert(r.to, got);
                 }
                 record::GATHER => {
-                    let word = GatherWord::from_bits(e[1]);
+                    let g = Header::of(&e).unwrap();
+                    let word = g.word;
                     for operand in [Operand::A, Operand::B] {
-                        let ([at, _, extent], _) = operand.fields();
-                        let (at, s) = (e[at], strip(p, pc[u], operand));
+                        let [at, _, extent] = operand.span(&g);
+                        let s = strip(p, pc[u], operand);
                         let bytes =
-                            (e[extent] as u64 * word.kt() as u64 * operand.slot(word).unwrap())
-                                as u32;
+                            (extent as u64 * word.kt() as u64 * operand.slot(word).unwrap()) as u32;
                         for off in (0..bytes).step_by(piece as usize) {
                             if !word.contains(operand.resident()) {
                                 slots[u].insert(at + off, s.clone());

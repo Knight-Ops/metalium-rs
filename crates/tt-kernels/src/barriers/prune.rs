@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use tt_isa::dm::{op, BARRIER_STANDS_FOR};
+use tt_isa::dm::words;
 
 use crate::trace::{op_name, Capture, OpRecord};
 
@@ -58,13 +58,9 @@ fn op_arrivals(c: &Capture) -> Result<Vec<Vec<usize>>, String> {
     Ok(arrivals)
 }
 
-fn is_barrier(e: &[u32; 8]) -> bool {
-    e[0] == op::BARRIER
-}
-
 /// A barrier its unit arrives at, not one it only waits for (word 4, [`op::BARRIER`]).
 fn is_arrival(e: &[u32; 8]) -> bool {
-    is_barrier(e) && e[4] == 0
+    words::Barrier::of(e).is_some_and(|b| b.arrives())
 }
 
 /// The running sums of `counts`: each barrier's cumulative target.
@@ -191,33 +187,32 @@ impl Rewritten {
             let at = out.stream.len();
             let end = (i + tt_isa::dm::entry_span(e)).min(stream.len());
             out.map.extend(at..at + (end - i));
-            if !is_barrier(&e) {
+            let Some(mut barrier) = words::Barrier::of(&e) else {
                 out.stream.extend_from_slice(&stream[i..end]);
                 i = end;
                 continue;
-            }
-            let arrives = is_arrival(&e);
+            };
+            let (arrives, target) = (barrier.arrives(), barrier.target);
             let run = if arrives {
                 let k = owner[i].ok_or_else(|| format!("unit {u}: an arrival outside every op"))?;
-                if runs.op_targets[k] != e[1] {
+                if runs.op_targets[k] != target {
                     return Err(format!(
-                        "unit {u}, op {k}: arrival target {} is not {}",
-                        e[1], runs.op_targets[k]
+                        "unit {u}, op {k}: arrival target {target} is not {}",
+                        runs.op_targets[k]
                     ));
                 }
                 let run = runs.of[k];
                 (runs.last.get(&(u, run)) == Some(&k)).then_some(run)
             } else {
                 let k = runs
-                    .op_at(e[1])
-                    .ok_or_else(|| format!("unit {u}: a wait for {}, no op's target", e[1]))?;
+                    .op_at(target)
+                    .ok_or_else(|| format!("unit {u}: a wait for {target}, no op's target"))?;
                 runs.kept_by(k)
             };
             match run {
                 Some(run) => {
-                    let mut kept = e;
-                    kept[1] = runs.targets[run];
-                    out.stream.push(kept);
+                    barrier.target = runs.targets[run];
+                    out.stream.push(barrier.encode());
                     marks.push(Mark { at, run, arrives });
                 }
                 None => out.removed += 1,
@@ -293,7 +288,9 @@ fn stand_for(
                 idle.insert(mark.at);
                 continue;
             }
-            stream[mark.at][BARRIER_STANDS_FOR] = (h + 1 - accounted) as u32;
+            words::Barrier::edit(&mut stream[mark.at], |b| {
+                b.stands_for = (h + 1 - accounted) as u32
+            });
         }
         accounted = h + 1;
     }

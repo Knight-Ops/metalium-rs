@@ -10,6 +10,7 @@ use crate::{
     },
 };
 use std::collections::BTreeMap;
+use tt_isa::dm::words;
 use tt_isa::{
     adc::{self, Coordinates, Targets, Xy},
     backend::{self, Before, ConfigWords},
@@ -213,28 +214,26 @@ pub(crate) fn build(
             }
             let mut read = Vec::new();
             for (&src, &index) in &sources {
-                read.push([
-                    record::READ_RUN,
-                    src as u32,
-                    1,
-                    (layout.a_at + index as u64 * TILE_SLOT) as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ]);
+                read.push(
+                    record::ReadRun {
+                        first: src as u32,
+                        count: 1,
+                        at: (layout.a_at + index as u64 * TILE_SLOT) as u32,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: 0,
+                        rt: 0,
+                    }
+                    .encode(),
+                );
                 read.extend(source.tensor_ref().encode());
             }
-            let mut write = vec![[
-                record::WRITE_RUN,
-                tile as u32,
-                1,
-                layout.out_at as u32,
-                0,
-                0,
-                0,
-                0,
-            ]];
+            let mut write = vec![record::WriteRun {
+                first: tile as u32,
+                count: 1,
+                at: layout.out_at as u32,
+                ct: 0,
+            }
+            .encode()];
             write.extend(out.tensor_ref().encode());
             vec![
                 Step::List {
@@ -419,7 +418,7 @@ pub(crate) fn build_planes(
     origin: [usize; 2],
     dims: [usize; 2],
 ) -> Result<Work> {
-    use tt_isa::dm::{op, LIST_MAX};
+    use tt_isa::dm::LIST_MAX;
     let [rows, cols] = plane_geometry(source, shape, origin, dims)?;
     // All three scratch slots, output slots and semaphores have overlapping
     // declared lifetimes. Scratch is bounded independently of global planes.
@@ -441,56 +440,64 @@ pub(crate) fn build_planes(
             groups.entry(f.tile).or_default().push(f);
         }
         let mut read = vec![
-            [op::FILL, 0, 1 | (1 << 8), zero as u32, 0, 0, 0, 0],
-            [
-                op::COPY_WORDS,
-                (zero + TILE_DATA + 4) as u32,
-                (stage + TILE_DATA) as u32,
-                1024,
-                0,
-                4,
-                0,
-                0,
-            ],
+            words::Fill {
+                op: words::FillOp::Words,
+                value: 0,
+                valid: 1 | (1 << 8),
+                dst: zero as u32,
+            }
+            .encode(),
+            words::L1Copy {
+                op: words::CopyOp::Words,
+                src: (zero + TILE_DATA + 4) as u32,
+                dst: (stage + TILE_DATA) as u32,
+                count: 1024,
+                src_stride: 0,
+                dst_stride: 4,
+                reps: 0,
+                steps: words::RepSteps::NONE,
+            }
+            .encode(),
         ];
         for (src, fs) in groups {
-            read.push([
-                record::READ_RUN,
-                src as u32,
-                1,
-                layout.a_at as u32,
-                0,
-                0,
-                0,
-                0,
-            ]);
+            read.push(
+                record::ReadRun {
+                    first: src as u32,
+                    count: 1,
+                    at: layout.a_at as u32,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 0,
+                    rt: 0,
+                }
+                .encode(),
+            );
             read.extend(source.tensor_ref().encode());
             for f in fs {
-                read.push([
-                    op::COPY_WORDS,
-                    (layout.a_at + TILE_DATA + f.word as u64 * 4) as u32,
-                    (stage + TILE_DATA + f.slab as u64 * 64) as u32,
-                    f.count as u32,
-                    4,
-                    4,
-                    0,
-                    0,
-                ]);
+                read.push(
+                    words::L1Copy {
+                        op: words::CopyOp::Words,
+                        src: (layout.a_at + TILE_DATA + f.word as u64 * 4) as u32,
+                        dst: (stage + TILE_DATA + f.slab as u64 * 64) as u32,
+                        count: f.count as u32,
+                        src_stride: 4,
+                        dst_stride: 4,
+                        reps: 0,
+                        steps: words::RepSteps::NONE,
+                    }
+                    .encode(),
+                );
             }
         }
         // At most 64 source reads (three records each), 64 fragments and two
         // zeroing records: well within the existing mover list limit.
         assert!(read.len() <= LIST_MAX as usize);
-        let mut write = vec![[
-            record::WRITE_RUN,
-            tile as u32,
-            1,
-            layout.out_at as u32,
-            0,
-            0,
-            0,
-            0,
-        ]];
+        let mut write = vec![record::WriteRun {
+            first: tile as u32,
+            count: 1,
+            at: layout.out_at as u32,
+            ct: 0,
+        }
+        .encode()];
         write.extend(out.tensor_ref().encode());
         jobs.push(vec![
             Step::List {

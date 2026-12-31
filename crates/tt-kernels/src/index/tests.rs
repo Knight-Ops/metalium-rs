@@ -9,6 +9,7 @@ use crate::job::records;
 use crate::tensor::{BlockOperand, DramAlloc};
 use std::collections::HashMap;
 use tt_isa::dm::face_index;
+use tt_isa::dm::op;
 use tt_isa::dm::record;
 
 /// GDDR and one unit's L1 as bytes, and the movers' entries a segment scatter's jobs make, run

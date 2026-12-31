@@ -1,6 +1,6 @@
 //! Rows packed into whole tiles: one row, several, stacks of them, and a row split into tiles.
 
-use tt_isa::dm::{TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{words, TILE_DATA, TILE_SLOT};
 use tt_isa::dram::DramRange;
 use tt_isa::format::TileFormat;
 
@@ -262,16 +262,15 @@ pub(crate) fn stack_writes(
         let (dst, r) = (stack.tile(0, kk * rows / 32), (kk * rows % 32) as u64);
         [0, 1].map(|half| {
             let to = (2 * (r / 16) + half) * face + (r % 16) * line;
-            [
-                tt_isa::dm::op::WRITE,
-                dst.channel().index() as u32,
-                0,
-                (dst.offset() + TILE_DATA + to) as u32,
-                (at + q as u64 * step + half * face + shift) as u32,
-                (rows as u64 * line) as u32,
-                0,
-                0,
-            ]
+            words::Move {
+                op: words::MoveOp::Write,
+                channel: dst.channel().index() as u32,
+                port: 0,
+                offset: (dst.offset() + TILE_DATA + to) as u32,
+                l1: (at + q as u64 * step + half * face + shift) as u32,
+                len: (rows as u64 * line) as u32,
+            }
+            .encode()
         })
     };
     tiles.enumerate().flat_map(write).collect()
@@ -284,7 +283,6 @@ pub(crate) fn stack_writes(
 /// (`matmul::BlockStreamLayout::a_offset`). Data movement alone (a read and two writes a tile), so bit
 /// for bit; rows past `t`'s are what its padding holds.
 pub fn stack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<Work> {
-    use tt_isa::dm::op;
     let rows = stack_height(t.rows).filter(|_| t.elem == Elem::BF16 && t.cols % 32 == 0);
     let Some(rows) = rows.filter(|_| t.cols > 0) else {
         return Err(TensorError::Shape(format!(
@@ -304,16 +302,15 @@ pub fn stack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result
                 .enumerate()
                 .map(|(q, kk)| {
                     let src = t.tile(0, kk);
-                    [
-                        op::READ,
-                        src.channel().index() as u32,
-                        (kk % tt_isa::dram::PORTS as usize) as u32,
-                        (src.offset() + TILE_DATA) as u32,
-                        (stage + q as u64 * TILE_SLOT) as u32,
-                        ((16 + rows as u64 + 1) * line) as u32,
-                        0,
-                        0,
-                    ]
+                    words::Move {
+                        op: words::MoveOp::Read,
+                        channel: src.channel().index() as u32,
+                        port: (kk % tt_isa::dram::PORTS as usize) as u32,
+                        offset: (src.offset() + TILE_DATA) as u32,
+                        l1: (stage + q as u64 * TILE_SLOT) as u32,
+                        len: ((16 + rows as u64 + 1) * line) as u32,
+                    }
+                    .encode()
                 })
                 .collect();
             vec![Step::Transfer {
@@ -352,7 +349,6 @@ pub(crate) fn face_row_jobs(
     units: usize,
     what: &'static str,
 ) -> Result<Vec<Job>> {
-    use tt_isa::dm::op;
     let group: usize = if also.is_some() { 32 } else { 64 };
     let row_bytes = face_row_bytes(t, what)?;
     let face = 16 * row_bytes;
@@ -368,16 +364,17 @@ pub(crate) fn face_row_jobs(
                 // Row `r` of faces `2 (r / 16)` and the next: the first's rows from `r` on, then
                 // the second's row `r` (row 0: face 0 whole, then face 1's first row).
                 let from = TILE_DATA + 2 * (r / 16) * face + (r % 16) * row_bytes;
-                read.push([
-                    op::READ,
-                    src.channel().index() as u32,
-                    (kk % tt_isa::dram::PORTS as usize) as u32,
-                    (src.offset() + from) as u32,
-                    (slot + from) as u32,
-                    (face + row_bytes) as u32,
-                    0,
-                    0,
-                ]);
+                read.push(
+                    words::Move {
+                        op: words::MoveOp::Read,
+                        channel: src.channel().index() as u32,
+                        port: (kk % tt_isa::dram::PORTS as usize) as u32,
+                        offset: (src.offset() + from) as u32,
+                        l1: (slot + from) as u32,
+                        len: (face + row_bytes) as u32,
+                    }
+                    .encode(),
+                );
                 for (half, to) in (0..2u64)
                     .flat_map(|half| [Some(dst(item, half)), also.map(|f| f(item, half))])
                     .enumerate()
@@ -386,16 +383,17 @@ pub(crate) fn face_row_jobs(
                     let Some(Some((to, at))) = to else {
                         continue;
                     };
-                    write.push([
-                        op::WRITE,
-                        to.channel().index() as u32,
-                        0,
-                        (to.offset() + at) as u32,
-                        (slot + from + half * face) as u32,
-                        row_bytes as u32,
-                        0,
-                        0,
-                    ]);
+                    write.push(
+                        words::Move {
+                            op: words::MoveOp::Write,
+                            channel: to.channel().index() as u32,
+                            port: 0,
+                            offset: (to.offset() + at) as u32,
+                            l1: (slot + from + half * face) as u32,
+                            len: row_bytes as u32,
+                        }
+                        .encode(),
+                    );
                 }
             }
             vec![Step::Transfer {

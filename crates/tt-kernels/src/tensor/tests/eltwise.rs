@@ -133,7 +133,15 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
             let reads = tile_of(&entries[3..6]);
             assert_eq!(reads.len(), 1);
             let want = tile_of(&[
-                [record::READ_RUN, (first / ct) as u32, 1, 0, 0, 1, 0, 0],
+                record::ReadRun {
+                    first: (first / ct) as u32,
+                    count: 1,
+                    at: 0,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 1,
+                    rt: 0,
+                }
+                .encode(),
                 b_ref[0],
                 b_ref[1],
             ]);
@@ -197,7 +205,15 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
             let mut out = Vec::new();
             expanded(
                 &[
-                    [record::READ_RUN, t as u32, 1, 0, 0, ct as u32, 0, 0],
+                    record::ReadRun {
+                        first: t as u32,
+                        count: 1,
+                        at: 0,
+                        flags: record::ReadRunFlags::empty(),
+                        ct: ct as u32,
+                        rt: 0,
+                    }
+                    .encode(),
                     b_ref[0],
                     b_ref[1],
                 ],

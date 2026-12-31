@@ -51,7 +51,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tt_isa::dataflow::{Action, Stream};
-use tt_isa::dm::{op, record, MCAST_LEN_MAX};
+use tt_isa::dm::{record, words, MCAST_LEN_MAX};
 
 use super::distribute::Shared;
 use super::reuse::{ByOperand, Operand, Place, Rewrite, Seats, Shares, Words};
@@ -111,7 +111,7 @@ pub(crate) fn transfer(action: Action) -> Entry {
 /// Whether `e` is the transfer stream's pop: where a sender's writer prefix ends
 /// (`session::segments::streaming_segments`).
 pub fn is_transfer_pop(e: &Entry) -> bool {
-    e[0] == op::CB && e[1] == Stream::Transfer.word() && e[2] == Action::Pop.word()
+    words::Buffer::of(e).is_some_and(|b| (b.stream, b.action) == (Stream::Transfer, Action::Pop))
 }
 
 /// RISCV NC's list for one ownership region's chunks, from each chunk's writer section: a
@@ -363,7 +363,7 @@ mod tests {
     use crate::tensor::{self, BlockStream, DramAlloc, DramTensor, Elem, Reads, Reuse, Step};
     use tt_isa::dataflow::{Action, Stream};
     use tt_isa::dm::record::{GatherFlags, GatherWord};
-    use tt_isa::dm::{credit_word, op, record, CREDIT_WORDS};
+    use tt_isa::dm::{credit_word, op, record, words, CREDIT_WORDS};
     use tt_isa::dram::Dram;
 
     /// Held by every test that builds a product: the negative controls' hooks are process-wide
@@ -426,8 +426,8 @@ mod tests {
     /// operand's tile named by the operand, its tensor reference, and its row (`A`) or column
     /// (`B`) and `K` tile, unless the record leaves that operand resident.
     fn tiles_read(e: &[[u32; 8]], at: usize, all: bool) -> Vec<(u32, Vec<u32>)> {
-        let h = e[at];
-        let word = GatherWord::from_bits(h[1]);
+        let h = record::Gather::of(&e[at]).unwrap();
+        let word = h.word;
         let kt = word.kt();
         let mut out = Vec::new();
         for (x, operand) in [Operand::A, Operand::B].into_iter().enumerate() {
@@ -435,17 +435,17 @@ mod tests {
                 continue;
             }
             let slot = operand.slot(word).unwrap() as u32;
-            let (_, reference) = operand.fields();
+            let reference = operand.reference();
             let mut name = vec![x as u32];
             name.extend(e[at + reference]);
             name.extend(e[at + reference + 1]);
             match operand {
                 Operand::A => {
-                    for i in 0..h[5] {
+                    for i in 0..h.rows {
                         for kk in 0..kt {
                             let mut v = name.clone();
-                            v.extend([h[4] + i, kk]);
-                            out.push((h[2] + (i * kt + kk) * slot, v));
+                            v.extend([h.i0 + i, kk]);
+                            out.push((h.a_at + (i * kt + kk) * slot, v));
                         }
                     }
                 }
@@ -454,15 +454,15 @@ mod tests {
                     let marks = record::RefMarks::of(&e[at + reference]);
                     let by_column = marks.contains(record::RefMarks::L1_BY_COLUMN);
                     for kk in 0..kt {
-                        for j in 0..h[7] {
+                        for j in 0..h.cols {
                             let mut v = name.clone();
-                            v.extend([h[6] + j, kk]);
+                            v.extend([h.j0 + j, kk]);
                             let index = if by_column {
                                 j * kt + kk
                             } else {
-                                kk * h[7] + j
+                                kk * h.cols + j
                             };
-                            out.push((h[3] + index * slot, v));
+                            out.push((h.b_at + index * slot, v));
                         }
                     }
                 }
@@ -952,7 +952,16 @@ mod tests {
     /// section with no prefix (an unshared chunk) keeps its place.
     #[test]
     fn a_sender_sends_a_chunk_ahead_of_its_results() {
-        let entry = |k: u32| [op::WRITE_L1, k, 0, 0, 0, 0, 0, 0];
+        let entry = |k: u32| {
+            words::L1Write {
+                x: k,
+                y: 0,
+                to: 0,
+                from: 0,
+                len: 0,
+            }
+            .encode()
+        };
         let (wait, pop) = (entry(100), entry(101));
         let tp = super::transfer(Action::Pop);
         let section = |c: u32, sends: bool| {

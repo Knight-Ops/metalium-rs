@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
 
 use crate::job::{read_tile, slot, Entry};
 use crate::tensor::{runs, DramTensor, Elem, Job, Result, Step, TensorError, TransferBatch};
@@ -209,27 +209,34 @@ impl<'a> RowSelect<'a> {
         let mut read = self.read_indices(row, &tiles);
         if count < 32 {
             let fill = if self.half() {
-                op::FILL_HALFWORDS
+                words::FillOp::Halfwords
             } else {
-                op::FILL
+                words::FillOp::Words
             };
-            let rows = fill::param(count as u32, 32);
-            let below = |k| [fill, 0, rows, slot(first, k) as u32, 0, 0, 0, 0];
+            let valid = fill::param(count as u32, 32);
+            let below = |k| {
+                words::Fill {
+                    op: fill,
+                    value: 0,
+                    valid,
+                    dst: slot(first, k) as u32,
+                }
+                .encode()
+            };
             read.extend((0..tiles.len()).map(below));
         }
         self.select_taps(row, &tiles, first, &mut read);
         let write = tiles.enumerate().map(|(k, tile)| {
             let (to, from) = (self.output.tile(row, tile), slot(first, k));
-            [
-                op::WRITE,
-                to.channel().index() as u32,
-                k as u32 % tt_isa::dram::PORTS as u32,
-                (to.offset() + TILE_DATA) as u32,
-                (from + TILE_DATA) as u32,
-                if self.half() { 2048 } else { 4096 },
-                0,
-                0,
-            ]
+            words::Move {
+                op: words::MoveOp::Write,
+                channel: to.channel().index() as u32,
+                port: k as u32 % tt_isa::dram::PORTS as u32,
+                offset: (to.offset() + TILE_DATA) as u32,
+                l1: (from + TILE_DATA) as u32,
+                len: if self.half() { 2048 } else { 4096 },
+            }
+            .encode()
         });
         TransferBatch {
             read,
@@ -273,16 +280,18 @@ impl<'a> RowSelect<'a> {
             let index_tile = usize::from(tap / 32 != self.index_rows(tiles)[0]);
             let q = (tap % 32) as u64;
             let tap_row = (q / 16 * 512 + q % 16 * 16) * 4;
-            read.push([
-                record::SELECT_ROWS,
-                (slot(self.idx, index_tile) + tap_row + index_at) as u32,
-                (count / block) as u32,
-                self.bound as u32,
-                j0 as u32,
-                (j1 - j0) as u32,
-                slot(first, k - tiles.start) as u32,
-                word.bits(),
-            ]);
+            read.push(
+                record::SelectRows {
+                    idx_at: (slot(self.idx, index_tile) + tap_row + index_at) as u32,
+                    count: (count / block) as u32,
+                    bound: self.bound as u32,
+                    j0: j0 as u32,
+                    cols: (j1 - j0) as u32,
+                    stage_at: slot(first, k - tiles.start) as u32,
+                    word,
+                }
+                .encode(),
+            );
             read.extend(self.table.tensor_ref().encode());
             k += j1 - j0;
         }

@@ -4,7 +4,7 @@ use super::*;
 
 use std::collections::BTreeSet;
 
-use tt_isa::dm::{op, record};
+use tt_isa::dm::{record, words};
 
 use super::super::access::{indexed, Access, Placed, Space};
 use crate::trace::Capture;
@@ -24,9 +24,25 @@ fn a_mesh_exchange_keeps_the_barriers_on_both_sides() {
     );
     let (cx, cy) = (coords(2)[0].0 as u32, coords(2)[0].1 as u32);
     let exchange = vec![
-        [op::CREDIT, cx, cy, bell, 1, 0, 0, 0],
-        [op::WAIT_CREDIT, arrived, 1, 0, 0, 0, 0, 0],
-        [op::CREDIT, cx, cy, arrived, 1u32.wrapping_neg(), 0, 0, 0],
+        words::Credit {
+            x: cx,
+            y: cy,
+            addr: bell,
+            value: 1,
+        }
+        .encode(),
+        words::WaitCredit {
+            addr: arrived,
+            target: 1,
+        }
+        .encode(),
+        words::Credit {
+            x: cx,
+            y: cy,
+            addr: arrived,
+            value: 1u32.wrapping_neg(),
+        }
+        .encode(),
     ];
     // A product on unit 1, the exchange on unit 0, a reader on unit 1.
     assert_eq!(
@@ -205,28 +221,34 @@ fn a_dependency_of_each_kind_keeps_its_barrier() {
     );
     // Another tile's L1: a unicast and a multicast write, read by the tile itself.
     let c = coords(3);
-    let wl1 = [
-        op::WRITE_L1,
-        c[0].0 as u32,
-        c[0].1 as u32,
-        0x8000,
-        0x1000,
-        64,
-        0,
-        0,
-    ];
-    let rl1 = [
-        op::READ_L1,
-        c[0].0 as u32,
-        c[0].1 as u32,
-        0x8000,
-        0x2000,
-        64,
-        0,
-        0,
-    ];
-    let corners = tt_isa::dm::mcast_corners(c[0], c[1]);
-    let mcast = [op::WRITE_L1_MCAST, corners, 0, 0x8000, 0x1000, 64, 0, 0];
+    let wl1 = words::L1Write {
+        x: c[0].0 as u32,
+        y: c[0].1 as u32,
+        to: 0x8000,
+        from: 0x1000,
+        len: 64,
+    }
+    .encode();
+    let rl1 = words::L1Read {
+        x: c[0].0 as u32,
+        y: c[0].1 as u32,
+        from: 0x8000,
+        to: 0x2000,
+        len: 64,
+    }
+    .encode();
+    let corners = words::Corners {
+        start: c[0],
+        end: c[1],
+    };
+    let mcast = words::L1Multicast {
+        corners,
+        to: 0x8000,
+        from: 0x1000,
+        len: 64,
+        run: 0,
+    }
+    .encode();
     assert_eq!(
         classes(
             3,
@@ -248,16 +270,14 @@ fn a_dependency_of_each_kind_keeps_its_barrier() {
         [Full]
     );
     // The multicast's rectangle stops at unit 1: unit 2's L1 is not written.
-    let rl1_2 = [
-        op::READ_L1,
-        c[2].0 as u32,
-        c[2].1 as u32,
-        0x8000,
-        0x2000,
-        64,
-        0,
-        0,
-    ];
+    let rl1_2 = words::L1Read {
+        x: c[2].0 as u32,
+        y: c[2].1 as u32,
+        from: 0x8000,
+        to: 0x2000,
+        len: 64,
+    }
+    .encode();
     let mut w2 = vec![None, None, None];
     w2[2] = Some(vec![rl1_2]);
     assert_eq!(
@@ -268,17 +288,18 @@ fn a_dependency_of_each_kind_keeps_its_barrier() {
     // (NoC #1 goes to lower columns, so 3 to 1 and 4 to 2 meet at 2 and 3), not where they
     // share none.
     let cast = |to: u8| {
-        let corners = tt_isa::dm::mcast_corners((to, 2), (to, 2));
-        Some(vec![[
-            op::WRITE_L1_MCAST,
+        let corners = words::Corners {
+            start: (to, 2),
+            end: (to, 2),
+        };
+        Some(vec![words::L1Multicast {
             corners,
-            0,
-            0x8000,
-            0x1000,
-            64,
-            0,
-            0,
-        ]])
+            to: 0x8000,
+            from: 0x1000,
+            len: 64,
+            run: 0,
+        }
+        .encode()])
     };
     let none = || vec![None; 6];
     let [mut first, mut meets, mut apart] = [none(), none(), none()];
@@ -288,7 +309,14 @@ fn a_dependency_of_each_kind_keeps_its_barrier() {
     assert_eq!(classes(6, &[first.clone(), meets]), [Full]);
     assert_eq!(classes(6, &[first, apart]), [Unneeded]);
     // Whatever the analysis cannot place depends on everything.
-    let host = [op::HOST_READ, 0, 0, 0, 0x1000, 64, 0, 0];
+    let host = words::HostMove {
+        op: words::HostOp::Read,
+        host_lo: 0,
+        host_hi: 0,
+        l1: 0x1000,
+        len: 64,
+    }
+    .encode();
     assert_eq!(
         classes(
             2,
@@ -555,8 +583,16 @@ fn fragmented_gddr_matches_reference() {
         x ^= x << 17;
         x % m.max(1)
     };
-    let gddr = |op: u32, ch: u64, at: u64, len: u64| {
-        [op, ch as u32, 0, at as u32, 0x1000, len as u32, 0, 0]
+    let gddr = |op, ch: u64, at: u64, len: u64| {
+        words::Move {
+            op,
+            channel: ch as u32,
+            port: 0,
+            offset: at as u32,
+            l1: 0x1000,
+            len: len as u32,
+        }
+        .encode()
     };
     let mut plan: Vec<Vec<Option<Vec<[u32; 8]>>>> = Vec::with_capacity(ops_n);
     for k in 0..ops_n {
@@ -565,18 +601,18 @@ fn fragmented_gddr_matches_reference() {
             let mut e = Vec::new();
             // Untracked weight read in a high address range never written.
             e.push(gddr(
-                op::READ,
+                words::MoveOp::Read,
                 u as u64 % 8,
                 0x2000_0000 + (k * n + u) as u64 * 64,
                 64,
             ));
             if k % 11 == 5 {
                 // Broad channel-wide read (indexed-style) across all units on channel 0..4.
-                e.push(gddr(op::READ, u as u64 % 4, 0x10_0000, 0x10000));
+                e.push(gddr(words::MoveOp::Read, u as u64 % 4, 0x10_0000, 0x10000));
             } else if k % 11 == 10 {
                 // Broad overwrite collapsing fragmented spans.
                 e.push(gddr(
-                    op::WRITE,
+                    words::MoveOp::Write,
                     u as u64 % 4,
                     0x10_0000 + (u as u64 / 4) * 0x4000,
                     0x4000,
@@ -588,8 +624,8 @@ fn fragmented_gddr_matches_reference() {
                 let w_len = (1 + next(8)) * 256;
                 let r_off = 0x10_0000 + next(240) * 256;
                 let r_len = (1 + next(8)) * 256;
-                e.push(gddr(op::READ, ch, r_off, r_len));
-                e.push(gddr(op::WRITE, ch, w_off, w_len));
+                e.push(gddr(words::MoveOp::Read, ch, r_off, r_len));
+                e.push(gddr(words::MoveOp::Write, ch, w_off, w_len));
             }
             if k == 23 && (u == 2 || u == 7) {
                 e.push([0xEE, 0, 0, 0, 0, 0, 0, 0]);
@@ -619,8 +655,16 @@ fn barrier_analysis_fragmented_gddr_benchmark() {
             x ^= x << 17;
             x % m.max(1)
         };
-        let gddr = |op: u32, ch: u64, at: u64, len: u64| {
-            [op, ch as u32, 0, at as u32, 0x1000, len as u32, 0, 0]
+        let gddr = |op, ch: u64, at: u64, len: u64| {
+            words::Move {
+                op,
+                channel: ch as u32,
+                port: 0,
+                offset: at as u32,
+                l1: 0x1000,
+                len: len as u32,
+            }
+            .encode()
         };
         let mut plan: Vec<Vec<Option<Vec<[u32; 8]>>>> = Vec::with_capacity(ops_n);
         for k in 0..ops_n {
@@ -630,19 +674,19 @@ fn barrier_analysis_fragmented_gddr_benchmark() {
                 let mut e = Vec::with_capacity(4);
                 // Untracked weight read.
                 e.push(gddr(
-                    op::READ,
+                    words::MoveOp::Read,
                     ch,
                     0x4000_0000 + ((k * UNITS + u) as u64) * 2048,
                     2048,
                 ));
                 if k % 10 == 9 {
                     // Broad indexed-style read spanning the entire activation arena on `ch`.
-                    e.push(gddr(op::READ, ch, 0x0100_0000, 0x0020_0000));
+                    e.push(gddr(words::MoveOp::Read, ch, 0x0100_0000, 0x0020_0000));
                 } else if k % 10 == 4 {
                     // Large contiguous write reusing a slice of the arena.
                     let slice = (u / 8) as u64;
                     e.push(gddr(
-                        op::WRITE,
+                        words::MoveOp::Write,
                         ch,
                         0x0100_0000 + slice * 0x0002_0000,
                         0x0002_0000,
@@ -653,8 +697,8 @@ fn barrier_analysis_fragmented_gddr_benchmark() {
                     let w_len = (1 + next(8)) * 256;
                     let r_off = 0x0100_0000 + next(8192) * 256;
                     let r_len = (1 + next(8)) * 256;
-                    e.push(gddr(op::READ, ch, r_off, r_len));
-                    e.push(gddr(op::WRITE, ch, w_off, w_len));
+                    e.push(gddr(words::MoveOp::Read, ch, r_off, r_len));
+                    e.push(gddr(words::MoveOp::Write, ch, w_off, w_len));
                 }
                 per.push(Some(e));
             }

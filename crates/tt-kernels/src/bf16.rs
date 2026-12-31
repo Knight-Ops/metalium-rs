@@ -2,10 +2,11 @@
 //! accident. Conversions run on Tensix; B/NC only copy the packed payload.
 //! Conversion rounds ties-even, quiets NaNs and flushes BF16 subnormals to
 //! signed zero, matching Blackhole late pack narrowing.
+use tt_isa::dm::words;
 use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{global, thcon},
-    dm::{op, TILE_DATA},
+    dm::TILE_DATA,
     dram::DramRange,
     isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
@@ -94,16 +95,19 @@ impl Bf16Tensor {
 }
 
 pub(crate) fn transfer(range: DramRange, read: bool, l1: u64, bytes: u32) -> [u32; 8] {
-    [
-        if read { op::READ } else { op::WRITE },
-        range.channel().index() as u32,
-        0,
-        (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
-        (l1 + if read { 0 } else { TILE_DATA }) as u32,
-        bytes,
-        0,
-        0,
-    ]
+    words::Move {
+        op: if read {
+            words::MoveOp::Read
+        } else {
+            words::MoveOp::Write
+        },
+        channel: range.channel().index() as u32,
+        port: 0,
+        offset: (range.offset() + if read { 0 } else { TILE_DATA }) as u32,
+        l1: (l1 + if read { 0 } else { TILE_DATA }) as u32,
+        len: bytes,
+    }
+    .encode()
 }
 
 /// Exact ties-even BF16 conversion on raw FP32 bits. Quiet NaNs retain their
@@ -525,26 +529,24 @@ fn repack_tiles(
         let mut batches = Vec::new();
         let initialise = || {
             vec![
-                [
-                    op::FILL_HALFWORDS,
-                    padding as u32,
-                    1 | (1 << 8),
-                    constant as u32,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                [
-                    op::COPY_HALFWORDS,
-                    (constant + TILE_DATA + 2) as u32,
-                    (dst + TILE_DATA) as u32,
-                    1024,
-                    0,
-                    2,
-                    0,
-                    0,
-                ],
+                words::Fill {
+                    op: words::FillOp::Halfwords,
+                    value: padding as u32,
+                    valid: 1 | (1 << 8),
+                    dst: constant as u32,
+                }
+                .encode(),
+                words::L1Copy {
+                    op: words::CopyOp::Halfwords,
+                    src: (constant + TILE_DATA + 2) as u32,
+                    dst: (dst + TILE_DATA) as u32,
+                    count: 1024,
+                    src_stride: 0,
+                    dst_stride: 2,
+                    reps: 0,
+                    steps: words::RepSteps::NONE,
+                }
+                .encode(),
             ]
         };
         for ((source, source_tile), pairs) in by_tile {

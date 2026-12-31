@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use tt_isa::backend::Gpr;
 
-use tt_isa::dm::{fill, op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{fill, record, words, TILE_DATA, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
 use crate::code::Programs;
@@ -761,29 +761,27 @@ impl PageStages<'_> {
     fn gather_page(&self, p: usize) -> Vec<Entry> {
         let (asked, at, ht) = (self.asked, self.at, self.asked.sizes().ht);
         let pid_ct = asked.of.pid.grid()[1];
-        let mut reads = vec![[
-            record::READ_RUN,
-            ((p / 32) * pid_ct) as u32,
-            1,
-            at.pid as u32,
-            0,
-            pid_ct as u32,
-            0,
-            0,
-        ]];
+        let mut reads = vec![record::ReadRun {
+            first: ((p / 32) * pid_ct) as u32,
+            count: 1,
+            at: at.pid as u32,
+            flags: record::ReadRunFlags::empty(),
+            ct: pid_ct as u32,
+            rt: 0,
+        }
+        .encode()];
         reads.extend(asked.of.pid.tensor_ref().encode());
         let tile = |t: tt_isa::dram::DramRange, port: u32, to: u64| {
             let (channel, from, len) = (t.channel().index(), t.offset(), t.len());
-            [
-                op::READ,
-                channel as u32,
-                port % tt_isa::dram::PORTS as u32,
-                from as u32,
-                to as u32,
-                len as u32,
-                0,
-                0,
-            ]
+            words::Move {
+                op: words::MoveOp::Read,
+                channel: channel as u32,
+                port: port % tt_isa::dram::PORTS as u32,
+                offset: from as u32,
+                l1: to as u32,
+                len: len as u32,
+            }
+            .encode()
         };
         reads.push(tile(asked.of.wp.tile(p, 0), 0, at.wp));
         reads.push(tile(asked.of.page_rows.tile(0, p), 1, at.row_idx));
@@ -791,28 +789,28 @@ impl PageStages<'_> {
         let mut j0 = 0;
         while j0 < ht {
             let cols = asked.sizes().tilized().min(32 - (j0 % 32)).min(ht - j0);
-            reads.push([
-                record::SELECT_ROWS,
-                at.row_idx as u32,
-                32,
-                asked.x_rows as u32,
-                (j0 / 32) as u32,
-                cols as u32,
-                at.rows as u32,
-                record::SelectRowsWord::dense(j0 as u32 % 32).bits(),
-            ]);
+            reads.push(
+                record::SelectRows {
+                    idx_at: at.row_idx as u32,
+                    count: 32,
+                    bound: asked.x_rows as u32,
+                    j0: (j0 / 32) as u32,
+                    cols: cols as u32,
+                    stage_at: at.rows as u32,
+                    word: record::SelectRowsWord::dense(j0 as u32 % 32),
+                }
+                .encode(),
+            );
             reads.extend(of_x);
             reads.extend((0..cols).map(|k| {
-                [
-                    op::TILIZE,
-                    (at.rows + k as u64 * 128) as u32,
-                    cols as u32 * 128,
-                    (slot(at.a, j0 + k) + TILE_DATA) as u32,
-                    fill::param(32, 32),
-                    0,
-                    0,
-                    0,
-                ]
+                words::Tilize {
+                    op: words::TilizeOp::Tilize,
+                    block: (at.rows + k as u64 * 128) as u32,
+                    stride: cols as u32 * 128,
+                    slot: (slot(at.a, j0 + k) + TILE_DATA) as u32,
+                    valid: fill::param(32, 32),
+                }
+                .encode()
             }));
             j0 += cols;
         }
@@ -834,20 +832,19 @@ impl PageStages<'_> {
         let q = p % 32;
         let expert = self.at.pid as u32 + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
         let mut reads = gather_of_block(block, *first, product.a, product.weights).to_vec();
-        reads[0][0] = record::GATHER_INDEXED;
-        reads.push([
-            expert,
-            0,
-            self.asked.of.block as u32,
-            bound as u32,
-            match product.routed {
+        record::Gather::edit(&mut reads[0], |g| g.op = record::GatherOp::Indexed);
+        let by = record::IndexedBy {
+            idx_at: expert,
+            r: 0,
+            block: self.asked.of.block as u32,
+            bound: bound as u32,
+            mode: match product.routed {
                 Routed::Columns => record::GATHER_INDEXED_COLUMNS,
                 Routed::Rows => record::GATHER_INDEXED_ROWS,
             },
-            skip.map_or(0, |s| s as u32),
-            0,
-            0,
-        ]);
+            skip: skip.map_or(0, |s| s as u32),
+        };
+        reads.push(by.encode());
         let kernel = Step::Kernel {
             programs: programs.clone(),
             init: vec![(block.sems.ready, 0, 15), (block.sems.free, 1, 15)],
@@ -861,16 +858,15 @@ impl PageStages<'_> {
     fn write_down(&self, p: usize, j0: usize, cols: usize) -> Result<Vec<Entry>> {
         let c_ref = self.out.tensor_ref();
         let [c0, c1] = c_ref.encode();
-        let head = [
-            record::SCATTER,
-            (self.at.out_down + TILE_DATA) as u32,
-            TILE_SLOT as u32,
-            0,
-            1,
-            j0 as u32,
-            cols as u32,
-            0,
-        ];
+        let head = record::Scatter {
+            out_at: (self.at.out_down + TILE_DATA) as u32,
+            stride: TILE_SLOT as u32,
+            i0: 0,
+            rows: 1,
+            j0: j0 as u32,
+            cols: cols as u32,
+        }
+        .encode();
         // `dense_row_writes` turns a job's scatters into row writes.
         let mut job = [vec![Step::List {
             what: "moe_fused down out",

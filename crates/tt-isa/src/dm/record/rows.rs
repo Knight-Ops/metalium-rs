@@ -149,6 +149,16 @@ impl SelectRowsWord {
             == SelectRowsFlags::DENSE.bits()
     }
 
+    /// The indices whose rows lie in one tile row of the table: 32 in face order, or as many as a slot
+    /// holds dense. (An index of a [`Self::with_block`] is counted as its rows are.)
+    pub const fn indices_a_tile_row(self) -> u32 {
+        if self.is_dense() {
+            1
+        } else {
+            32
+        }
+    }
+
     /// 1 for a table of BF16 slots, 0 for one of 32-bit datums: how far a length of 32-bit datums is
     /// shifted down.
     #[inline(always)]
@@ -191,19 +201,6 @@ impl SelectRowsWord {
             _ => (1 << Self::ASIDE_SHIFT) - 1,
         };
         block > 4 || (!dense && self.0 & low != half)
-    }
-}
-
-/// The indices whose rows lie in one tile row of the tensor of an indexed record (`head`
-/// [`SELECT_ROWS`] or [`SCATTER_ROWS`]) whose word 7 is `word`: 32 rows in face order, or as many as a
-/// slot holds dense. (An index of a [`SelectRowsWord::with_block`] is counted as its rows are.)
-pub const fn indices_a_tile_row(head: u32, word: u32) -> u32 {
-    if head == SELECT_ROWS && SelectRowsWord(word).is_dense() {
-        1
-    } else if head == SCATTER_ROWS && ScatterRowsWord(word).is_dense() {
-        1 << (word >> ScatterRowsWord::DENSE_SHIFT)
-    } else {
-        32
     }
 }
 
@@ -330,6 +327,16 @@ impl ScatterRowsWord {
 
     pub(super) const fn is_dense(self) -> bool {
         self.0 & ScatterRowsFlags::DENSE.bits() != 0
+    }
+
+    /// The indices whose rows lie in one tile row of the tensor: 32 in face order, or as many as a slot
+    /// holds dense.
+    pub const fn indices_a_tile_row(self) -> u32 {
+        if self.is_dense() {
+            1 << (self.0 >> Self::DENSE_SHIFT)
+        } else {
+            32
+        }
     }
 
     /// Whether the indices are a column ([`ScatterRowsFlags::COLUMN`]).

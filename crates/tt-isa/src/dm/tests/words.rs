@@ -39,6 +39,10 @@ macro_rules! spelled {
             let (value, words) = ($Struct { $($fields)* }, $words);
             assert_eq!(value.encode(), words, "{value:x?}");
             assert_eq!($Struct::of(&words), Some(value));
+            let (mut edited, mut other) = (words, [0xffff, 1, 1, 1, 1, 1, 1, 1]);
+            assert!($Struct::edit(&mut edited, |fields| assert_eq!(*fields, value)));
+            assert!(!$Struct::edit(&mut other, |_| unreachable!()));
+            assert_eq!((edited, other), (words, [0xffff, 1, 1, 1, 1, 1, 1, 1]));
             assert_eq!($Struct::of(&[0xffff, 1, 1, 1, 1, 1, 1, 1]), None);
             Spelled { words, again: |w| $Struct::of(w).map($Struct::encode) }
         },)*]

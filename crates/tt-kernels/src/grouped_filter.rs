@@ -24,9 +24,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::TILE_SLOT;
 
 use crate::code::{Code, Programs};
+use crate::job::{read_run, write_run};
 use crate::l1::{Placed, Requirements};
 use crate::memo::KeptPrograms;
 use crate::sfpu::kernel::{
@@ -456,15 +457,8 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
     };
 
     let out = DramTensor::alloc_elem(alloc, rows, cols, elem)?;
-    let run = |t: &DramTensor, op: u32, at: usize, n: usize, slot: u64| {
-        let r = t.tensor_ref().encode();
-        let ct = if op == record::READ_RUN {
-            t.grid()[1] as u32
-        } else {
-            0
-        };
-        let head = [op, at as u32, n as u32, slot as u32, 0, ct, 0, 0];
-        [head, r[0], r[1]]
+    let read = |t: &DramTensor, at: usize, n: usize, slot: u64| {
+        read_run(&t.tensor_ref(), at..at + n, t.grid()[1], slot)
     };
     let init = plan.l1.semaphore_init();
     let mut jobs: Vec<Job> = Vec::with_capacity(rt * ct / n);
@@ -483,26 +477,14 @@ pub fn work(alloc: &mut DramAlloc, x: &Filter<'_>, units: usize) -> Result<Work>
                 let mut list = std::mem::take(&mut first);
                 let tile = x.taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
                 let tile = row * x.projected.grid()[1] + tile;
-                list.extend(run(
-                    x.projected,
-                    record::READ_RUN,
-                    tile,
-                    1,
-                    plan.fixed(tap, 0),
-                ));
-                list.extend(run(
-                    x.fixed[tap],
-                    record::READ_RUN,
-                    col,
-                    n,
-                    plan.fixed(tap, 1),
-                ));
+                list.extend(read(x.projected, tile, 1, plan.fixed(tap, 0)));
+                list.extend(read(x.fixed[tap], col, n, plan.fixed(tap, 1)));
                 if let Some(z) = x.add.filter(|_| tap == 0) {
-                    list.extend(run(z, record::READ_RUN, at, n, plan.result(1)));
+                    list.extend(read(z, at, n, plan.result(1)));
                 }
                 reads.push(list);
             }
-            let mut writes = run(&out, record::WRITE_RUN, at, n, plan.result(1)).to_vec();
+            let mut writes = write_run(plan.result(1), &out.tensor_ref(), at..at + n).to_vec();
             if let (Some(stack), Some(height)) = (x.stack, tensor::stack_height(rows)) {
                 let from = plan.result(1) + tt_isa::dm::TILE_DATA;
                 writes.extend(tensor::stack_writes(

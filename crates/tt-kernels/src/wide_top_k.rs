@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
+use tt_isa::dm::{record, words, TILE_DATA, TILE_SLOT};
 
 use crate::code::Programs;
 use crate::memo::KeptPrograms;
@@ -126,16 +126,15 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
         let tiles = node.places.div_ceil(1024);
         let run = |tile: usize, at: u64| {
             [
-                [
-                    record::READ_RUN,
-                    tile as u32,
-                    tiles as u32,
-                    at as u32,
-                    0,
-                    1,
-                    0,
-                    0,
-                ],
+                record::ReadRun {
+                    first: tile as u32,
+                    count: tiles as u32,
+                    at: at as u32,
+                    flags: record::ReadRunFlags::empty(),
+                    ct: 1,
+                    rt: 0,
+                }
+                .encode(),
                 table[0],
                 table[1],
             ]
@@ -145,16 +144,18 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
             gather.push(layout.base_entry(first));
             // The face row that holds row `r`'s limit, to the slot's first.
             let (from, q) = (limits.tile(r / 32, 0), r % 32);
-            gather.push([
-                op::READ,
-                from.channel().index() as u32,
-                (r % tt_isa::dram::PORTS as usize) as u32,
-                (from.offset() + TILE_DATA) as u32 + (q / 16 * 2048 + q % 16 * 64) as u32,
-                (layout.limit_at + TILE_DATA) as u32,
-                64,
-                0,
-                0,
-            ]);
+            gather.push(
+                words::Move {
+                    op: words::MoveOp::Read,
+                    channel: from.channel().index() as u32,
+                    port: (r % tt_isa::dram::PORTS as usize) as u32,
+                    offset: (from.offset() + TILE_DATA) as u32
+                        + (q / 16 * 2048 + q % 16 * 64) as u32,
+                    l1: (layout.limit_at + TILE_DATA) as u32,
+                    len: 64,
+                }
+                .encode(),
+            );
         }
         let tile = r * stride + first / 1024;
         gather.extend(run(tile, layout.in_at));
@@ -163,16 +164,17 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
         }
         let mut scatter = vec![layout.compact_entry(*node, first, fill)];
         let mut write = |to: tt_isa::dram::DramRange, at: u64, from: u64, bytes: u32| {
-            scatter.push([
-                op::WRITE,
-                to.channel().index() as u32,
-                0,
-                (to.offset() + TILE_DATA + at) as u32,
-                from as u32,
-                bytes,
-                0,
-                0,
-            ])
+            scatter.push(
+                words::Move {
+                    op: words::MoveOp::Write,
+                    channel: to.channel().index() as u32,
+                    port: 0,
+                    offset: (to.offset() + TILE_DATA + at) as u32,
+                    l1: from as u32,
+                    len: bytes,
+                }
+                .encode(),
+            )
         };
         if last {
             // Sixteen ids a face row, each into row `r`.
