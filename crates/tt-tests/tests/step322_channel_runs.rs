@@ -16,6 +16,8 @@
 //! - **Through Burn:** Inkling's residual mix over 3 and 5 states traced on `Tt` equals the knob
 //!   off and eager `TtBackend` bit for bit, its scores read by runs; the scores eagerly equal the
 //!   knob off and are within step68's derived TF32 bound of burn-flex.
+//! - **Stored formats:** the same of a BF16 `S`, beside an FP32 `q` and a BF16 one: the gather names
+//!   each operand's format, and keeps `q`'s.
 //! - **Its programs:** over the mix's shapes (2 to 32 states), each unit's program cache keeps no
 //!   more distinct programs with the knob on than off (the run length is the product's shape, not
 //!   a program's), and at most 256 bytes more: the scores' unpack sets its bases once a run of
@@ -128,11 +130,12 @@ fn values(n: usize, seed: u64, special: usize) -> Vec<f32> {
 
 /// `q S^T` on the session: `q` `[1, k]`, `S` `[rows, k]`, the residual mix's scores' product.
 fn scores(s: &mut Session<LibTtsim<'_>>, q: &DramTensor, st: &DramTensor) -> Vec<u32> {
+    let route = SrcRoute::edges(q.format(), st.format()).unwrap();
     let y = s
         .matmul_dram(
             q,
             Operand::transposed(st),
-            (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
+            (route, Fidelity::HiFi4),
             1 << 40,
         )
         .unwrap();
@@ -209,6 +212,39 @@ fn the_runs_are_the_tile_reads_bit_for_bit() {
                 true => assert!(*runs > 0, "k {k} ({kt} tiles): read by runs"),
                 false => assert_eq!(*runs, 0, "k {k} ({kt} tiles): read a tile"),
             }
+        }
+    });
+}
+
+#[test]
+fn runs_of_bf16_states_are_the_tile_reads_bit_for_bit() {
+    let (k, rows) = (2304, 9);
+    with_session(|s| {
+        // Stored on the host: ttsim packs no BF16 ("BF16 late narrowing", ttsim-divergence.md).
+        let half = |n, seed| -> Vec<u16> {
+            let v = bits(&values(n, seed, 0));
+            v.iter().map(|w| (w >> 16) as u16).collect()
+        };
+        // Interleaved, as a result is: a weight's columns are not read by runs.
+        s.set_column_weights(false).unwrap();
+        let wide = s.upload(&values(k, 3, 0), 1, k).unwrap();
+        let narrow = s.upload_bf16_weight(&half(k, 3), 1, k).unwrap();
+        let st = half(rows * k, 4);
+        let st = s.upload_bf16_weight(&st, rows, k).unwrap();
+        for q in [&wide, &narrow] {
+            tensor::set_channel_runs(false);
+            let want = scores(s, q, &st);
+            tensor::set_channel_runs(true);
+            let before = tensor::channel_run_gathers();
+            let got = scores(s, q, &st);
+            let runs = tensor::channel_run_gathers() - before;
+            println!(
+                "MEASURE channel runs: {:?} q, BF16 S: {runs} gathers by runs",
+                q.format()
+            );
+            assert!(runs > 0, "{:?} q: read by runs", q.format());
+            assert!(got.iter().any(|&w| w != 0), "{:?} q: a result", q.format());
+            assert_eq!(got, want, "{:?} q: the knob on is the knob off", q.format());
         }
     });
 }
