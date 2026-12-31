@@ -74,7 +74,7 @@ unwraps = 0
 
 [crates.tt-kernels]
 clippy_allows = 4
-env_reads = 3
+env_reads = 2
 expects = 0
 many_arguments = 18
 panics = 0
