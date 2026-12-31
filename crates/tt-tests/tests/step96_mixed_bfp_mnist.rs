@@ -186,7 +186,7 @@ fn mnist_mlp_policies_keep_f32_training_state_and_replay() {
                 x,
                 y,
                 NativeStoragePolicy(policy),
-                |m, x, p| m.forward(x, p),
+                tt_mnist::precision::Mlp::forward,
                 |m| m.hidden.weight.val(),
                 name,
             );
@@ -215,7 +215,7 @@ fn mnist_cnn_policies_keep_f32_training_state_and_replay() {
                 x,
                 y,
                 NativeStoragePolicy(policy),
-                |m, x, p| m.forward_with_precision(x, p),
+                tt_mnist::cnn::Cnn::forward_with_precision,
                 |m| m.conv.weight.val(),
                 name,
             );

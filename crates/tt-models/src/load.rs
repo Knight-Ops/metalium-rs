@@ -200,7 +200,7 @@ pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
         let result = model
             .load_from(&mut store)
             .map_err(|e| LoadError::Store(format!("{}: {e}", path.display())))?;
-        problems.extend(result.errors.iter().map(|e| e.to_string()));
+        problems.extend(result.errors.iter().map(std::string::ToString::to_string));
         applied.extend(result.applied);
         missing.extend(result.missing);
         unused.extend(result.unused);

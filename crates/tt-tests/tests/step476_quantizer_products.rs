@@ -103,7 +103,9 @@ fn values(set: &[Hidden]) -> Vec<f32> {
 /// from it side by side each draw something else every run.
 fn seeded(seed: u64) -> std::sync::MutexGuard<'static, ()> {
     static DRAWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let turn = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = DRAWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Flex::seed(&FlexDevice, seed);
     turn
 }

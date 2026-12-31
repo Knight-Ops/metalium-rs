@@ -120,7 +120,9 @@ static FALLBACKS_NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Ve
 /// otherwise takes: a limit of the op, not a choice, so the composed path that runs instead is
 /// slower without anything else saying so. Each distinct reason and shape is said once.
 pub(super) fn fallback_named(why: String) {
-    let mut named = FALLBACKS_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut named = FALLBACKS_NAMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !named.contains(&why) {
         eprintln!(
             "burn-tt: attention as one op refused: {why}; composing it ({ATTENTION_COMPOSED})"
@@ -134,7 +136,7 @@ pub(super) fn fallback_named(why: String) {
 pub fn attention_fallbacks_named() -> Vec<String> {
     FALLBACKS_NAMED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
 
@@ -253,7 +255,7 @@ pub fn attention_partials<B: burn_backend::Backend>(
             attention_partials_folded(x).map(device_float)
         },
     );
-    made.map(|ys| ys.map(|y| y.float()))
+    made.map(|ys| ys.map(super::card_op::Operand::float))
 }
 
 /// A flash-style attention's whole rows as one op on the card (`module::attention_online_rows`,

@@ -151,7 +151,7 @@ fn more_tiles_than_the_chip_has_is_an_error() {
         );
         match r {
             Err(tt_kernels::session::SessionError::TooFewTiles { asked, have: h }) => {
-                assert_eq!((asked, h), (have + 1, have))
+                assert_eq!((asked, h), (have + 1, have));
             }
             Err(e) => panic!("the wrong error: {e}"),
             Ok(_) => panic!("{} tiles opened on a chip with {have}", have + 1),

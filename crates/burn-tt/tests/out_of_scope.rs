@@ -20,7 +20,11 @@ fn refusal(f: impl FnOnce()) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()
-        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(std::string::ToString::to_string)
+        })
         .expect("a refusal carries a message")
 }
 

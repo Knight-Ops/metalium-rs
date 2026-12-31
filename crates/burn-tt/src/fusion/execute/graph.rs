@@ -382,8 +382,8 @@ fn link_op(link: &Link, args: &[TtTensor]) -> TtTensor {
         return broadcast(link.op, args[0].clone(), args[1].clone());
     }
     let args: Vec<&TtTensor> = args.iter().collect();
-    crate::ops::float::float_eltwise_f32(kind, scalars.map(|s| s.get()), &args)
-        .unwrap_or_else(|| panic!("element-wise kind {:#x} refused on F32 operands", kind))
+    crate::ops::float::float_eltwise_f32(kind, scalars.map(tt_kernels::memo::Scalar::get), &args)
+        .unwrap_or_else(|| panic!("element-wise kind {kind:#x} refused on F32 operands"))
 }
 
 /// `op` of `a` and `b`, one of them broadcast: the fuser takes a link that broadcasts only of these.

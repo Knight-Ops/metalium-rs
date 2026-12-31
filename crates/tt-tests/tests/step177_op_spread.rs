@@ -193,7 +193,7 @@ fn every_spread_computes_the_hosts_bits_on_the_units_it_chose() {
                 }
                 // A share larger than any op's work: one unit for every op.
                 Spread::Work { share, .. } if share > 1 << 16 => {
-                    assert_eq!(used, 1, "{spread:?}: {lists:?}")
+                    assert_eq!(used, 1, "{spread:?}: {lists:?}");
                 }
                 Spread::Work { .. } => {}
             }

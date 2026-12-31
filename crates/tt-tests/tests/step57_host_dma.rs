@@ -91,8 +91,8 @@ fn the_mover_reads_and_writes_host_memory() {
             // SAFETY: waited for above.
             unsafe {
                 host.with_bytes(offset..offset + len, &mut |b| {
-                    assert!(b == data, "{len} B at +{offset}: the write did not land")
-                })
+                    assert!(b == data, "{len} B at +{offset}: the write did not land");
+                });
             };
             println!("{len} B at +{offset}: read and write landed");
         }

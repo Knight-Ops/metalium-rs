@@ -587,8 +587,15 @@ fn train_dp_traced_from(
                 .position(|d| *d == idx.device())
                 .expect("a rank's device");
             let mut cols = sets[r].batch(&idx).into_iter();
-            let x = cols.next().and_then(|c| c.float()).unwrap();
-            let y = cols.next().and_then(|c| c.int()).unwrap().reshape([SHARD]);
+            let x = cols
+                .next()
+                .and_then(burn_tt::resident::Column::float)
+                .unwrap();
+            let y = cols
+                .next()
+                .and_then(burn_tt::resident::Column::int)
+                .unwrap()
+                .reshape([SHARD]);
             (
                 Tensor::<Ad, 2>::from_inner(x),
                 Tensor::<Ad, 1, Int>::from_inner(y),

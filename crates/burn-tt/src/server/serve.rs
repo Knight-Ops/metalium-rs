@@ -78,7 +78,7 @@ pub(super) fn guarded<R>(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
         let message = payload
             .downcast_ref::<&str>()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "a panic with no message".into());
         let e = TtError::ServerPanicked { device, message };
@@ -166,7 +166,7 @@ impl Serve {
             }
             let _ = guarded(poison, *device, || {
                 engine.claim_thread();
-                job.run(&mut **engine, ids)
+                job.run(&mut **engine, ids);
             });
         }
         for f in forwarders {

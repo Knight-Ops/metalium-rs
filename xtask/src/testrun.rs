@@ -143,7 +143,7 @@ pub fn list_all(bins: &[Built], include_ignored: bool) -> Result<Vec<Vec<String>
     let next = AtomicUsize::new(0);
     type Listed = Option<Result<Vec<String>, String>>;
     let lists: Mutex<Vec<Listed>> = Mutex::new(bins.iter().map(|_| None).collect());
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     std::thread::scope(|scope| {
         for _ in 0..jobs.min(bins.len()) {
             scope.spawn(|| loop {

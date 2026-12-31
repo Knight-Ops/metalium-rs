@@ -252,8 +252,7 @@ fn describes(root: &std::path::Path, rel: &str) -> Result<syntax::Chips, String>
     };
     let twin = root.join(other_tree).join(rest);
     let shared = std::fs::read_to_string(&twin)
-        .map(|t| t.contains(&format!("This document is shared with the {name} tree")))
-        .unwrap_or(false);
+        .is_ok_and(|t| t.contains(&format!("This document is shared with the {name} tree")));
     Ok(if shared { own.with(other) } else { own })
 }
 

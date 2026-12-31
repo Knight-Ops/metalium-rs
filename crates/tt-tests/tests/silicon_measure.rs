@@ -1249,7 +1249,7 @@ fn m22_zero_flags_cleared_before_the_move() {
                 }
                 match unpacker {
                     Unpacker::SrcA => {
-                        math.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap())
+                        math.push(encode::Mova2D::ZERO.move8_rows(1).encode().unwrap());
                     }
                     Unpacker::SrcB => {
                         for r in 0..2 {

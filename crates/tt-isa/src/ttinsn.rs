@@ -596,24 +596,24 @@ mod tests {
             assert!(execute(&m, |_| {}).is_err(), "{what} was executed");
         };
         refused("a word with low bits 11 that is no skeleton word", &|m| {
-            m[1] = 0x0000_0013
+            m[1] = 0x0000_0013;
         });
         refused("a stray RISC-V instruction (lw)", &|m| m[2] = 0x0002_a283);
         refused("a non-table Tensix word", &|m| {
-            m[5] = rotate(0x3f00_0000).unwrap()
+            m[5] = rotate(0x3f00_0000).unwrap();
         });
         assert_eq!(good[bne1], bne(T1, -5 * 4));
         assert_eq!(good[bne0], bne(T0, -16 * 4));
         refused("a branch one word short", &|m| m[bne1] = bne(T1, -4 * 4));
         refused("a branch one word long", &|m| m[bne1] = bne(T1, -6 * 4));
         refused("a branch on the wrong counter", &|m| {
-            m[bne0] = bne(T1, -16 * 4)
+            m[bne0] = bne(T1, -16 * 4);
         });
         refused("a foreign counter register", &|m| {
-            m[set0] = addi(7, ZERO, 3)
+            m[set0] = addi(7, ZERO, 3);
         });
         refused("the inner loop counting on t0", &|m| {
-            m[set1] = addi(T0, ZERO, 5)
+            m[set1] = addi(T0, ZERO, 5);
         });
         refused("a decrement by two", &|m| m[dec1] = addi(T1, T1, -2));
         refused("a count of zero", &|m| m[set0] = addi(T0, ZERO, 0));

@@ -193,7 +193,11 @@ fn trace_shape(key: &str, trace: &burn_tt::TracedInference) {
         let r = by.entry(o.label).or_default();
         r.0 += 1;
         r.1 += ran(o);
-        r.2 += o.entries.iter().map(|e| e.len()).sum::<usize>();
+        r.2 += o
+            .entries
+            .iter()
+            .map(std::iter::ExactSizeIterator::len)
+            .sum::<usize>();
     }
     let mut rows: Vec<_> = by.into_iter().collect();
     rows.sort_by_key(|&(label, (n, _, _))| (std::cmp::Reverse(n), label));
@@ -966,9 +970,7 @@ fn smollm2_decode_with_the_embedding_lookup() {
 #[test]
 #[ignore = "a benchmark: cargo xtask bench --filter silicon_bench_models"]
 fn traced_generation() {
-    let max_len: usize = std::env::var("TT_GEN_MAX_LEN")
-        .map(|v| v.parse().unwrap())
-        .unwrap_or(512);
+    let max_len: usize = std::env::var("TT_GEN_MAX_LEN").map_or(512, |v| v.parse().unwrap());
     // The model (`TT_GEN_MODEL`): its preset and the weights `cargo xtask fetch-weights` puts in
     // place. burn-flex's baseline takes `TT_GEN_FLEX_SAMPLES` samples (SmolLM2-1.7B on the host
     // takes about a minute a sample; 0 leaves the baseline out), and each generation `TT_GEN_NEW`
@@ -1039,9 +1041,10 @@ fn traced_generation() {
     }
     // The chunk sizes a prompt is fed in (`TT_GEN_BUCKETS`; default the cache's,
     // `Shapes::for_cache`).
-    let buckets: Vec<usize> = std::env::var("TT_GEN_BUCKETS")
-        .map(|v| v.split(',').map(|b| b.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|_| tt_models::generate::Shapes::for_cache(max_len).chunks);
+    let buckets: Vec<usize> = std::env::var("TT_GEN_BUCKETS").map_or_else(
+        |_| tt_models::generate::Shapes::for_cache(max_len).chunks,
+        |v| v.split(',').map(|b| b.trim().parse().unwrap()).collect(),
+    );
     let run = GenRun {
         name,
         config,
@@ -1216,7 +1219,7 @@ fn traced_batched_generation() {
                     match &first {
                         None => first = Some(ids),
                         Some(f) if !skip_a => {
-                            assert_eq!(f, &ids, "batch {batch}: a prefill's tokens")
+                            assert_eq!(f, &ids, "batch {batch}: a prefill's tokens");
                         }
                         Some(_) => {}
                     }
@@ -1256,7 +1259,7 @@ fn traced_batched_generation() {
                     match &chosen {
                         None => chosen = Some(tokens),
                         Some(c) if !skip_a => {
-                            assert_eq!(c, &tokens, "batch {batch}: a pass's tokens")
+                            assert_eq!(c, &tokens, "batch {batch}: a pass's tokens");
                         }
                         Some(_) => {}
                     }
@@ -2408,7 +2411,7 @@ fn traced_generation_stream_ceiling() {
                 match &first {
                     None => first = Some(out.tokens.clone()),
                     Some(t) if free_ops.is_empty() && !no_exchanges => {
-                        assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}")
+                        assert_eq!(&out.tokens, t, "{len}-token prompt, generation {i}");
                     }
                     Some(_) => {}
                 }

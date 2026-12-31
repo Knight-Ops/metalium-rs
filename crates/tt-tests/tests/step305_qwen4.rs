@@ -518,7 +518,7 @@ fn probe_streams_by_layer_against_the_emulation() {
         let mut state = model.state(64, burn::tensor::DType::F32, device);
         let mut seen = Vec::new();
         let last = model.streams_each(ids, &mut state, &mut |_, x| {
-            seen.push(x.clone().into_data().to_vec::<f32>().unwrap())
+            seen.push(x.clone().into_data().to_vec::<f32>().unwrap());
         });
         seen.push(last.into_data().to_vec::<f32>().unwrap());
         // The last position's logits, from a fresh state.

@@ -160,7 +160,7 @@ fn profile(ops: &Tsv, replays: &Tsv) -> BTreeMap<String, Trace> {
         if t.phases.is_empty() {
             t.phases = phases.iter().map(|p| (p.to_string(), 0.0)).collect();
         }
-        for (name, us) in t.phases.iter_mut() {
+        for (name, us) in &mut t.phases {
             *us += n(name);
         }
     }

@@ -399,7 +399,7 @@ fn workspace_root() -> PathBuf {
 unsafe extern "C" fn dma_read_unexpected(paddr: u64, dst: *mut core::ffi::c_void, size: u32) {
     let done = host::with_region(paddr, u64::from(size), |bytes| {
         // SAFETY: libttsim hands a buffer of `size` bytes to fill.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, size as usize) }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), size as usize) }
     });
     if done.is_none() {
         fatal_unexpected_dma("read", paddr, size)
@@ -410,7 +410,7 @@ unsafe extern "C" fn dma_write_unexpected(paddr: u64, src: *const core::ffi::c_v
     let done = host::with_region(paddr, u64::from(size), |bytes| {
         // SAFETY: libttsim hands `size` bytes to take.
         unsafe {
-            std::ptr::copy_nonoverlapping(src as *const u8, bytes.as_mut_ptr(), size as usize)
+            std::ptr::copy_nonoverlapping(src.cast::<u8>(), bytes.as_mut_ptr(), size as usize);
         }
     });
     if done.is_none() {
@@ -432,12 +432,19 @@ pub mod host {
 
     /// Run `f` on the bytes `[paddr, paddr + len)` of the region holding them.
     pub(crate) fn with_region(paddr: u64, len: u64, f: impl FnOnce(&mut [u8])) -> Option<()> {
-        let regions = REGIONS.lock().unwrap_or_else(|p| p.into_inner());
+        let regions = REGIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (base, bytes) = regions.iter().find(|(base, b)| {
-            let n = b.lock().unwrap_or_else(|p| p.into_inner()).len() as u64;
+            let n = b
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len() as u64;
             paddr >= *base && paddr + len <= base + n
         })?;
-        let mut b = bytes.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = bytes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = (paddr - base) as usize;
         f(&mut b[at..at + len as usize]);
         Some(())
@@ -452,13 +459,15 @@ pub mod host {
     impl SimHostMemory {
         pub fn new(len: usize) -> Self {
             let len = len.max(1).next_multiple_of(4096);
-            let mut next = NEXT.lock().unwrap_or_else(|p| p.into_inner());
+            let mut next = NEXT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let base = *next;
             *next += (len as u64).next_multiple_of(1 << 30);
             let bytes = Arc::new(Mutex::new(vec![0u8; len]));
             REGIONS
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((base, bytes.clone()));
             SimHostMemory { base, bytes }
         }
@@ -469,10 +478,16 @@ pub mod host {
             self.base
         }
         fn len(&self) -> usize {
-            self.bytes.lock().unwrap_or_else(|p| p.into_inner()).len()
+            self.bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
         }
         unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8])) {
-            f(&mut self.bytes.lock().unwrap_or_else(|p| p.into_inner())[range])
+            f(&mut self
+                .bytes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[range]);
         }
     }
 
@@ -480,7 +495,7 @@ pub mod host {
         fn drop(&mut self) {
             REGIONS
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(base, _)| *base != self.base);
         }
     }

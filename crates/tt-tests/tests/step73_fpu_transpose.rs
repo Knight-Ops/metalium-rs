@@ -79,7 +79,7 @@ fn run(datums: &[u32], format: u32, transposes: usize, base: u32, expected: &[u3
         for (i, (&got, &want)) in got.iter().zip(expected).enumerate() {
             assert_eq!(got, want, "format {format}, base {base}, transposes {transposes}, datum {i}: {got:08x} vs {want:08x}");
         }
-    })
+    });
 }
 
 #[test]

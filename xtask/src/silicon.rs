@@ -103,7 +103,7 @@ fn parse(args: &Args) -> Result<Opts, String> {
     let profile = args.has("--profile");
     let mut filters: Vec<String> = args.all("--filter").map(String::from).collect();
     if args.has("--smoke") {
-        filters.extend(SMOKE.iter().map(|s| s.to_string()));
+        filters.extend(SMOKE.iter().map(std::string::ToString::to_string));
     }
     let mut features: Vec<String> = args.all("--feature").map(String::from).collect();
     if profile {
@@ -421,7 +421,10 @@ impl<'a> Run<'a> {
     }
 
     fn line(&self, what: &str) -> Result<(), String> {
-        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
+        let mut log = self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         log.line(&format!("{} boot={} {what}", unix_secs(), self.boot))
     }
 
@@ -542,7 +545,7 @@ pub(crate) fn preflight(devices: &[u16]) -> Result<(), String> {
     let param = "/sys/module/tenstorrent/parameters/auto_reset_timeout";
     match std::fs::read_to_string(param).map(|v| v.trim().to_string()) {
         Ok(v) if v == "0" => {
-            println!("auto_reset_timeout=0: a hung NoC wedges the card, not the host")
+            println!("auto_reset_timeout=0: a hung NoC wedges the card, not the host");
         }
         Ok(v) => println!(
             "note: auto_reset_timeout={v} -- the ARC watchdog is armed, so a hung NoC \

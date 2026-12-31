@@ -181,7 +181,9 @@ fn the_preset_is_the_checkpoints_shape() {
     ignore = "needs the weights: cargo xtask fetch-weights --model muse-glimmer-1.5, then --features tt-models/weights"
 )]
 fn the_first_four_layers_load_and_reproduce_the_reference_implementation() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (model, loaded) =
         Glimmer::<Flex>::muse_glimmer_1_5(4, Precision::F32, &FlexDevice).unwrap();
     // Four layers of 12 tensors (four norms, five attention matrices, three MLP ones), the table,
@@ -244,7 +246,9 @@ fn streamed(shell: &Glimmer<Flex>, ids: &[i32]) -> Vec<Vec<f32>> {
     ignore = "needs the weights: cargo xtask fetch-weights --model muse-glimmer-1.5, then --features tt-models/weights"
 )]
 fn the_whole_model_streamed_reproduces_the_reference_implementation() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (shell, loaded) =
         Glimmer::<Flex>::muse_glimmer_1_5(0, Precision::F32, &FlexDevice).unwrap();
     assert_eq!(loaded.applied, 3, "{loaded:?}");

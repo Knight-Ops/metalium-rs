@@ -231,7 +231,7 @@ impl Transport for LibTtsim<'_> {
                 self.paddr(bar, offset),
                 dst.as_mut_ptr().cast(),
                 dst.len() as u32,
-            )
+            );
         };
         Ok(())
     }
@@ -248,7 +248,7 @@ impl Transport for LibTtsim<'_> {
                 self.paddr(bar, offset),
                 src.as_ptr().cast(),
                 src.len() as u32,
-            )
+            );
         };
         Ok(())
     }

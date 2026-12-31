@@ -61,7 +61,7 @@ fn replied(r: &mut Reply<'_>, ids: &[u32]) -> Delta {
 )]
 fn smollm2_s_prompts_are_huggingface_s_ids() {
     let text = open(Model::Smollm2_1_7bInstruct);
-    for c in smollm2_1_7b::CASES.iter() {
+    for c in &smollm2_1_7b::CASES {
         assert_eq!(ids(&text, c.chat, &Map::new()), c.prompt, "{:?}", c.chat);
     }
     // The end of a turn ends a reply.
@@ -75,7 +75,7 @@ fn smollm2_s_prompts_are_huggingface_s_ids() {
 )]
 fn smollm2_s_replies_stream_as_they_decode() {
     let text = open(Model::Smollm2_1_7bInstruct);
-    for c in smollm2_1_7b::CASES.iter() {
+    for c in &smollm2_1_7b::CASES {
         let prompt: Vec<u32> = c.prompt.iter().map(|&t| t as u32).collect();
         let reply: Vec<u32> = c
             .continuation
@@ -104,7 +104,7 @@ fn inkling_s_prompts_are_huggingface_s_ids() {
     // The prompt set was templated with `reasoning_effort="none"`.
     let mut vars = Map::new();
     vars.insert("reasoning_effort".into(), "none".into());
-    for c in inkling_2_mini::CASES.iter() {
+    for c in &inkling_2_mini::CASES {
         assert_eq!(ids(&text, c.chat, &vars), c.prompt, "{:?}", c.chat);
     }
     // Without it, the template's default effort: a different system line.
@@ -139,7 +139,7 @@ fn inkling_s_replies_split_into_reasoning_and_content() {
     assert_eq!(got.content, "It is Paris.");
 
     // HuggingFace's own replies: each part's text, by field, and the end id ends them.
-    for c in inkling_2_mini::CASES.iter() {
+    for c in &inkling_2_mini::CASES {
         let reply: Vec<u32> = c.continuation.iter().map(|&t| t as u32).collect();
         let cut = reply
             .iter()

@@ -151,7 +151,7 @@ fn name_of(ids: &[i32], taps: &[usize]) -> String {
         .iter()
         .copied()
         .chain(taps)
-        .flat_map(|id| id.to_le_bytes())
+        .flat_map(i32::to_le_bytes)
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });

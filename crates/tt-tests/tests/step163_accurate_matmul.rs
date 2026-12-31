@@ -339,9 +339,9 @@ fn nan_and_infinity_follow_ieee() {
                     assert!(g.is_nan(), "seed {seed} entry {i}: {g}, want NaN");
                 } else if w.is_infinite() {
                     if w > 0.0 {
-                        pos += 1
+                        pos += 1;
                     } else {
-                        neg += 1
+                        neg += 1;
                     }
                     assert_eq!(g, w, "seed {seed} entry {i}");
                 } else {

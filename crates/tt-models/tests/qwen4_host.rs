@@ -20,7 +20,9 @@ use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 static PAGES: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 fn pages() -> std::sync::RwLockReadGuard<'static, ()> {
-    PAGES.read().unwrap_or_else(|e| e.into_inner())
+    PAGES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The n-gram table's 128 parts are found in the shards, and they hold exactly the rows the hash
@@ -409,7 +411,7 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     // position and its five largest logits within the guard above. The set's closest top-1
     // margin is 0.023, so no position is a tie at this model's error.
     let mut worst = 0f32;
-    for case in tt_models::prompt_sets::qwen4_35b_a3b::CASES.iter() {
+    for case in &tt_models::prompt_sets::qwen4_35b_a3b::CASES {
         let n = case.continuation.len();
         let mut ids: Vec<u32> = case.prompt.iter().map(|&t| t as u32).collect();
         ids.extend(case.continuation[..n - 1].iter().map(|&t| t as u32));
@@ -443,7 +445,9 @@ fn the_whole_model_reproduces_the_reference_implementation() {
     ignore = "needs --features tt-models/weights"
 )]
 fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
-    let _pages = PAGES.write().unwrap_or_else(|e| e.into_inner());
+    let _pages = PAGES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use std::time::Instant;
     use tt_models::prompt_sets::qwen4_35b_a3b::CASES;
     use tt_models::qwen4::ple::NgramRows;

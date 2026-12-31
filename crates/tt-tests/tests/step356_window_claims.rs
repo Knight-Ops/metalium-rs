@@ -98,7 +98,7 @@ impl Transport for Unarbitrated {
         self.0.host_memory(len)
     }
     fn tick(&mut self, n: u32) {
-        self.0.tick(n)
+        self.0.tick(n);
     }
     fn is_simulated(&self) -> bool {
         self.0.is_simulated()

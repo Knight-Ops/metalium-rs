@@ -76,7 +76,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .parse()
                     .ok()
                     .filter(|&n: &f64| (0.0..1e6).contains(&n))
-                    .ok_or_else(bad)?
+                    .ok_or_else(bad)?;
             }
             "--read" => pace.read = speed()?,
             "--write" => pace.write = speed()?,

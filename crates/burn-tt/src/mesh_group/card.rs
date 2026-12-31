@@ -43,16 +43,25 @@ struct TurnState {
 impl Turns {
     /// The state once `free` holds of it, then changed by `take`.
     fn wait(&self, free: impl Fn(&TurnState) -> bool, take: impl FnOnce(&mut TurnState)) {
-        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !free(&s) {
-            s = self.changed.wait(s).unwrap_or_else(|p| p.into_inner());
+            s = self
+                .changed
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         take(&mut s);
     }
 
     /// Change the state and wake who waits on it.
     fn set(&self, f: impl FnOnce(&mut TurnState)) {
-        f(&mut self.state.lock().unwrap_or_else(|p| p.into_inner()));
+        f(&mut self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner));
         self.changed.notify_all();
     }
 
@@ -140,7 +149,7 @@ impl SplitBuffers<'_> {
         f: impl FnOnce(&mut DramBuffers) -> Result<R, TtError>,
     ) -> Result<R, TtError> {
         let of = self.0.get(c).ok_or_else(|| no_card(c))?;
-        let mut of = of.lock().unwrap_or_else(|p| p.into_inner());
+        let mut of = of.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut of)
     }
 }
@@ -191,7 +200,11 @@ impl<T: Bus + Send> SessionSlot for MeshCard<T> {
         Some(self)
     }
     fn usable(&mut self) -> Result<(), TtError> {
-        let state = self.turns.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .turns
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.stopped.clone().map_or(Ok(()), Err)
     }
 }
@@ -517,7 +530,10 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
             let Some(i) = on.iter().position(|&of| of == c) else {
                 return Ok(());
             };
-            let read = ready[i].lock().unwrap_or_else(|p| p.into_inner()).take();
+            let read = ready[i]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             let read = read.expect("read above, taken once");
             buffers.with(c, |b| b.put_read(s, read, contents[i]))
         });
@@ -622,7 +638,7 @@ pub fn serve<T: Bus + Send>(
                             let turn = turns.alone();
                             e.claim_thread();
                             turn
-                        })
+                        });
                     })
                     .map_err(|e| {
                         TtError::Device(format!("could not start {device}'s thread: {e}"))

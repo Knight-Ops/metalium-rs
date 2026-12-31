@@ -80,12 +80,11 @@ fn a_second_process_is_refused_while_the_first_lives_and_succeeds_after() {
     let mut line = String::new();
     loop {
         line.clear();
-        if out.read_line(&mut line).expect("read the holder") == 0 {
-            panic!(
-                "the holder exited without taking the card: {:?}",
-                child.wait()
-            );
-        }
+        assert!(
+            out.read_line(&mut line).expect("read the holder") != 0,
+            "the holder exited without taking the card: {:?}",
+            child.wait()
+        );
         if line.trim() == "HELD" {
             break;
         }

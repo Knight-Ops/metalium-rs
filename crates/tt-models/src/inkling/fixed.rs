@@ -309,7 +309,7 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
 
     fn fresh_state(&self, cache: &InklingCache<B>) -> Vec<Tensor<B, 4>> {
         let mut state = cache.kv.state();
-        state.extend(cache.convs.iter().map(|s| s.zeros_like()));
+        state.extend(cache.convs.iter().map(burn::Tensor::zeros_like));
         state
     }
 

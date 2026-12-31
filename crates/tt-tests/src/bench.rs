@@ -125,7 +125,7 @@ impl Conditions {
     /// (`NoC/README.md`), and 1350 MHz is the busy AICLK here (divergence
     /// row N). Raw: a 16 KiB packet's header flit costs 1/257 of it.
     pub fn noc_link(&self) -> Peak {
-        let mhz = self.aiclk_mhz.map(f64::from).unwrap_or(self.counter_mhz);
+        let mhz = self.aiclk_mhz.map_or(self.counter_mhz, f64::from);
         Peak {
             name: "noc_link",
             bytes_per_sec: 64.0 * mhz * 1e6,

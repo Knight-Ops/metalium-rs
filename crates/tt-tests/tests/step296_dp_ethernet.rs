@@ -763,7 +763,7 @@ fn a_pair_trace_keeps_the_exchange_barriers_at_twelve_tiles() {
             for lag in [None, Some(0), Some(1)] {
                 run(d, lag);
             }
-        })
+        });
     });
     assert!(
         unordered.is_err(),

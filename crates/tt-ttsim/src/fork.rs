@@ -112,7 +112,9 @@ static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// thread forks while it runs. Any number may run at once; a fork waits for all
 /// of them.
 pub fn outside_fork<R>(f: impl FnOnce() -> R) -> R {
-    let _shared = GATE.read().unwrap_or_else(|p| p.into_inner());
+    let _shared = GATE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f()
 }
 
@@ -168,7 +170,9 @@ fn fork_once<F: FnOnce()>(
 
     // No thread is inside `outside_fork` while this is held, so no library
     // lock those threads take is held across the fork.
-    let exclusive = GATE.write().unwrap_or_else(|p| p.into_inner());
+    let exclusive = GATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Nor is any thread printing (`GATE`'s note). Taken after `GATE`: work inside
     // `outside_fork` may print.
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
@@ -279,7 +283,7 @@ fn wait_for(
             };
             let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
             // SAFETY: `p` is one valid pollfd.
-            match unsafe { libc::poll(&mut p, 1, ms) } {
+            match unsafe { libc::poll(&raw mut p, 1, ms) } {
                 n if n > 0 => break true,
                 0 => continue,
                 _ => {
@@ -299,7 +303,7 @@ fn wait_for(
             unsafe { libc::kill(pid, libc::SIGABRT) };
             let mut status = 0;
             // SAFETY: as below.
-            unsafe { libc::waitpid(pid, &mut status, 0) };
+            unsafe { libc::waitpid(pid, &raw mut status, 0) };
             return Err(ForkError::TimedOut(limit));
         }
     }
@@ -307,7 +311,7 @@ fn wait_for(
     loop {
         // SAFETY: `pid` is a live (or exited, unreaped) child of this process;
         // `status` is a valid pointer to an int.
-        if unsafe { libc::waitpid(pid, &mut status, 0) } != -1 {
+        if unsafe { libc::waitpid(pid, &raw mut status, 0) } != -1 {
             return Ok(status);
         }
         let e = io::Error::last_os_error();
@@ -355,7 +359,7 @@ mod tests {
                 let _lock = LIBRARY.lock().unwrap();
                 held.send(()).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(200));
-            })
+            });
         });
         wait.recv().unwrap();
         let r = fork_scope(|| {
@@ -378,7 +382,7 @@ mod tests {
         static STOP: AtomicBool = AtomicBool::new(false);
         // Oversubscribed, as a loaded suite is: a thread preempted inside the
         // lock holds it for a time slice, not a microsecond.
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 3;
+        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get) * 3;
         let churn: Vec<_> = (0..threads)
             .map(|_| {
                 std::thread::spawn(|| {

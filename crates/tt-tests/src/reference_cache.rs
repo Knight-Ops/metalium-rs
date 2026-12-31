@@ -76,7 +76,7 @@ impl Key {
         self = self.bytes(&(files.len() as u64).to_le_bytes());
         for f in files {
             let m = std::fs::metadata(&f).ok();
-            let len = m.as_ref().map_or(0, |m| m.len());
+            let len = m.as_ref().map_or(0, std::fs::Metadata::len);
             let mtime = m
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())

@@ -4266,8 +4266,8 @@ impl ModuleOps<TtBackend> for TtBackend {
             "rfft",
             [
                 format!("signal={}", crate::unsupported::context(&signal)),
-                format!("dim={:?}", dim),
-                format!("n={:?}", n),
+                format!("dim={dim:?}"),
+                format!("n={n:?}"),
             ]
             .join("; "),
         )
@@ -4284,8 +4284,8 @@ impl ModuleOps<TtBackend> for TtBackend {
             [
                 format!("spectrum_re={}", crate::unsupported::context(&spectrum_re)),
                 format!("spectrum_im={}", crate::unsupported::context(&spectrum_im)),
-                format!("dim={:?}", dim),
-                format!("n={:?}", n),
+                format!("dim={dim:?}"),
+                format!("n={n:?}"),
             ]
             .join("; "),
         )
@@ -4678,7 +4678,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "quantize",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("scheme={:?}", scheme),
+                format!("scheme={scheme:?}"),
                 format!("qparams={}", crate::unsupported::context(&qparams)),
             ]
             .join("; "),
@@ -4690,7 +4690,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "dequantize",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("dtype={:?}", dtype),
+                format!("dtype={dtype:?}"),
             ]
             .join("; "),
         )
@@ -4712,7 +4712,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_reshape",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("shape={:?}", shape),
+                format!("shape={shape:?}"),
             ]
             .join("; "),
         )
@@ -4731,7 +4731,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_expand",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("shape={:?}", shape),
+                format!("shape={shape:?}"),
             ]
             .join("; "),
         )
@@ -4746,8 +4746,8 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_swap_dims",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("dim1={:?}", dim1),
-                format!("dim2={:?}", dim2),
+                format!("dim1={dim1:?}"),
+                format!("dim2={dim2:?}"),
             ]
             .join("; "),
         )
@@ -4758,7 +4758,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_permute",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("axes={:?}", axes),
+                format!("axes={axes:?}"),
             ]
             .join("; "),
         )
@@ -4769,7 +4769,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_flip",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("axes={:?}", axes),
+                format!("axes={axes:?}"),
             ]
             .join("; "),
         )
@@ -4784,7 +4784,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_select",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("dim={:?}", dim),
+                format!("dim={dim:?}"),
                 format!("indices={}", crate::unsupported::context(&indices)),
             ]
             .join("; "),
@@ -4796,7 +4796,7 @@ impl QTensorOps<TtBackend> for TtBackend {
             "q_slice",
             [
                 format!("tensor={}", crate::unsupported::context(&tensor)),
-                format!("slices={:?}", slices),
+                format!("slices={slices:?}"),
             ]
             .join("; "),
         )

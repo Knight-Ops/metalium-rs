@@ -1026,8 +1026,8 @@ fn qwen4_masked_attention_by_length() {
                     Stats::of(us),
                 );
             }
-        })
-    })
+        });
+    });
 }
 
 /// Screen (docs/guide/attention.md): Qwen4's full-attention core at a 1,024-row
@@ -1236,6 +1236,6 @@ fn qwen4_attention_core_at_a_chunk() {
             kv * m * live * lb * 4,
             l / lb
         );
-        })
-    })
+        });
+    });
 }

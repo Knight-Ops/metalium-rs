@@ -226,7 +226,7 @@ impl<B: Backend> PleLayer<B> {
             After::Inputs => *state = x,
             After::Advanced => {
                 debug_assert_eq!(state.dims()[1], past);
-                crate::short_conv::advance(state, &padded, t)
+                crate::short_conv::advance(state, &padded, t);
             }
         }
         y

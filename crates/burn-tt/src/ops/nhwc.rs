@@ -120,7 +120,9 @@ pub(crate) fn cached_metadata(
     let key = (device, what, key);
     let mut stale = Vec::new();
     if let Some(serial) = serial {
-        let mut guard = GEOMETRY.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = GEOMETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let map = guard.get_or_insert_with(HashMap::new);
         if let Some((s, t)) = map.get(&key) {
             if *s == serial {
@@ -146,7 +148,7 @@ pub(crate) fn cached_metadata(
     if let Some(serial) = serial {
         GEOMETRY
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(HashMap::new)
             .insert(key, (serial, t.clone()));
     }

@@ -791,9 +791,8 @@ fn sfpu_pipeline_sweep() {
     // `SWEEP_SHARE_PERCENT` scales `tensor::PIPELINE_SHARE` and
     // `REDUCE_PIPELINE_SHARE`: below 100, ops the constants keep serial
     // overlap, which is how their values are chosen.
-    let share: usize = std::env::var("SWEEP_SHARE_PERCENT")
-        .map(|v| v.trim().parse().unwrap())
-        .unwrap_or(100);
+    let share: usize =
+        std::env::var("SWEEP_SHARE_PERCENT").map_or(100, |v| v.trim().parse().unwrap());
     tt_kernels::tensor::set_pipeline_share_percent(share);
     let shapes: [[usize; 2]; 6] = [
         [64, 784],
@@ -1107,7 +1106,7 @@ fn host_time_per_op() {
                 report(&format!("{key}, build"), "us/op", "host", Stats::of(build));
                 let h = s.host_times().clone();
                 let per = |d: std::time::Duration| d.as_secs_f64() * 1e6 / OPS as f64;
-                for (stage, t) in h.stages.iter() {
+                for (stage, t) in &h.stages {
                     if t.count == 0 {
                         continue;
                     }

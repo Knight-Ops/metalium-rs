@@ -145,7 +145,7 @@ fn replayed(dir: Option<&std::path::Path>, last: u64, moved: bool, alone: bool) 
 fn a_pair_s_build_put_back_replays_as_the_one_that_was_made() {
     let at = std::env::temp_dir().join(format!("tt-pair-builds-{}", std::process::id()));
     let dir = Some(at.as_path());
-    let kept = || std::fs::read_dir(at.join("snapshots")).map_or(0, |d| d.count());
+    let kept = || std::fs::read_dir(at.join("snapshots")).map_or(0, std::iter::Iterator::count);
     let (want, _) = replayed(None, 2, false, false);
     assert!(want.iter().any(|w| w << 1 != 0), "states of zeros");
     assert_eq!(

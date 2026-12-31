@@ -214,7 +214,7 @@ fn a_chunks_rows_read_each_key_block_once_a_job() {
         // not fit one list: 20 rows, eight heads over two, blocks of 64 (192 positions).
         let c = case(&d, 8, 2, 32, 192, 20, [16, 192], 13, false);
         same_bits_fewer_jobs(&c, None);
-    })
+    });
 }
 
 #[test]
@@ -253,5 +253,5 @@ fn chosen_blocks_are_read_once_a_job() {
             ..c0
         };
         same_bits_fewer_jobs(&c, Some(&blocks));
-    })
+    });
 }

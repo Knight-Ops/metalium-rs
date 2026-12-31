@@ -92,9 +92,7 @@ where
         // The trace's split results hold this replay's columns a card: split again.
         for (id, p) in self.split_outputs.get(&trace).cloned().unwrap_or_default() {
             match self.placed.get(&id) {
-                Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. }))
-                    if *ids == p.ids =>
-                {
+                Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) if *ids == p.ids => {
                     self.placed.insert(id, Placed::Pending(p));
                 }
                 _ => {}

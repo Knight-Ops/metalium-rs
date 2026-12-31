@@ -67,7 +67,7 @@ struct Pair<'a> {
 }
 
 fn pair(f: impl FnOnce(&mut Pair<'_>)) {
-    pair_on(Niu::Noc1, f)
+    pair_on(Niu::Noc1, f);
 }
 
 fn pair_on(niu: Niu, f: impl FnOnce(&mut Pair<'_>)) {
@@ -310,7 +310,7 @@ fn lanes(p: &mut Pair<'_>, lanes: &[(Link, Ends)], len: u32, what: &str) {
 }
 
 fn run(f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) {
-    run_on(Niu::Noc1, f, what)
+    run_on(Niu::Noc1, f, what);
 }
 
 fn run_on(niu: Niu, f: impl Fn(&mut Pair<'_>) -> Vec<(Link, Ends)>, what: &str) {

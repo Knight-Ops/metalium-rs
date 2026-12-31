@@ -157,7 +157,7 @@ fn decode_products_against_their_weight_stream() {
                         tiles = s.probe_stream(&w, units, order, WINDOW).unwrap();
                     });
                     let used: Vec<usize> = (0..units).filter(|&u| !tiles[u].is_empty()).collect();
-                    for &u in [used[0], *used.last().unwrap()].iter() {
+                    for &u in &[used[0], *used.last().unwrap()] {
                         landed(&mut s, &w, u, &tiles[u]);
                     }
                     println!(

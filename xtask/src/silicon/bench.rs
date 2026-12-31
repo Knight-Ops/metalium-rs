@@ -38,7 +38,8 @@ pub fn bench(args: &Args) -> Result<(), String> {
         o.timeout = Duration::from_secs(900);
     }
     if o.filters.is_empty() {
-        o.filters.extend(BENCH.iter().map(|s| s.to_string()));
+        o.filters
+            .extend(BENCH.iter().map(std::string::ToString::to_string));
     }
     let Some((stamp, results)) = run_opts(&o)? else {
         return Ok(());

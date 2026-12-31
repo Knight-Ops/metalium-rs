@@ -360,7 +360,11 @@ fn shapes_that_do_not_broadcast_are_refused_by_name() {
         let message = message
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| message.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| {
+                message
+                    .downcast_ref::<&str>()
+                    .map(std::string::ToString::to_string)
+            })
             .unwrap();
         assert!(
             message.contains("float_remainder")

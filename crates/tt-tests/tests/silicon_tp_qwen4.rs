@@ -129,7 +129,7 @@ fn emulated_key(layers: usize, numerics: burn_tt::Numerics) -> tt_tests::referen
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut k = tt_tests::reference_cache::Key::new("qwen4-emulated")
         .bytes(format!("{layers} {numerics:?}").as_bytes());
-    for c in CASES.iter() {
+    for c in &CASES {
         let words = |t: &[i32]| t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         k = k.bytes(&words(c.prompt)).bytes(&words(c.continuation));
     }
@@ -244,7 +244,7 @@ fn forced(
 ) -> (Vec<Vec<Vec<f32>>>, Vec<f64>) {
     let mut got = Vec::new();
     let mut prompts = Vec::new();
-    for c in CASES.iter() {
+    for c in &CASES {
         let n = c.continuation.len();
         let t0 = std::time::Instant::now();
         let mut rows = vec![prefill(c.prompt)];
@@ -517,7 +517,7 @@ fn probe_reference_arithmetic_on_the_stored_values() {
         burn_tt::set_capture_reuse(d, true).unwrap();
         let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
         let mut got = Vec::new();
-        for c in CASES.iter() {
+        for c in &CASES {
             let n = c.continuation.len();
             let mut rows = vec![g.prefill(c.prompt).unwrap()];
             for i in 0..n - 1 {

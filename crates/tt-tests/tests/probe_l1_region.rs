@@ -688,7 +688,7 @@ fn p3_big_multicasts() {
                 let to = mcast_window().start as u32 + (s / 4) as u32 * dm::MCAST_LEN_MAX;
                 let tiles = rect_tiles(RECTS[s % 4]);
                 // Two corners and a middle tile of the rectangle.
-                for &at in [tiles[0], tiles[tiles.len() / 2], tiles[tiles.len() - 1]].iter() {
+                for &at in &[tiles[0], tiles[tiles.len() / 2], tiles[tiles.len() - 1]] {
                     let got = read_back(d, &w, at, to, mcast_len() as usize);
                     assert!(
                         got == sources[s],

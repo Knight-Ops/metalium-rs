@@ -207,7 +207,10 @@ impl<B: Backend> FixedShapeCache<B> for HybridCache<B> {
     /// The keys and values, `[k0, v0, ...]` of the attention layers, then
     /// [`HybridCache::recurrent`].
     fn state(&self) -> Vec<Tensor<B, 4>> {
-        let mut state = self.kv.as_ref().map_or_else(Vec::new, |kv| kv.state());
+        let mut state = self
+            .kv
+            .as_ref()
+            .map_or_else(Vec::new, super::super::kv_cache::FixedCache::state);
         state.extend(self.recurrent.iter().cloned());
         state
     }

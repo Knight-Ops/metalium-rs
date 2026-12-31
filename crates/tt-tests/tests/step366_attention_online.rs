@@ -306,8 +306,8 @@ fn a_chunks_rows_are_their_blocks_combined_within_the_bound() {
                 named.iter().any(|w| w.starts_with("online attention")),
                 "the refusal was not named: {named:?}"
             );
-        })
-    })
+        });
+    });
 }
 
 /// The balance (`Session::attention_online`): six chains on four units,
@@ -339,8 +339,8 @@ fn chains_split_over_the_units_are_combined_within_the_bound() {
                 "{}: a merge without its last piece gave the same rows",
                 c.what
             );
-        })
-    })
+        });
+    });
 }
 
 /// The online steps' SFPU trim (`tt_kernels::attention::OnlineTrim`, always taken): the scale
@@ -396,6 +396,6 @@ fn the_trimmed_steps_hold_the_bound_and_their_negative_controls_do_not() {
                     assert!(changed > 0, "{}: {what} left the bits", c.what);
                 }
             }
-        })
-    })
+        });
+    });
 }

@@ -214,7 +214,11 @@ type Spread = Box<dyn Fn(u32) -> (usize, u32)>;
 /// through all three of its ports, and every channel in turn.
 fn sweep(one: &mut One<'_>, kind: u32) {
     let name = if kind == op::READ { "read" } else { "write" };
-    let chans: Vec<u8> = one.dram.channels().map(|c| c.index()).collect();
+    let chans: Vec<u8> = one
+        .dram
+        .channels()
+        .map(tt_isa::dram::DramChannel::index)
+        .collect();
     let n = chans.len();
     if kind == op::WRITE {
         let src = pattern(L1_SPAN as usize, 3);
@@ -730,7 +734,7 @@ fn fleet_on(d: &mut Dev<'static>, mover: dm::Mover) -> Fleet {
     // Every span here is the mover's own stamps, which only an image built with
     // the `profile` feature carries: without it a run reads empty traces.
     assert!(
-        movers.iter().all(|m| m.stamps()),
+        movers.iter().all(tt_kernels::dm::DataMover::stamps),
         "the mover image cannot stamp: run with `cargo xtask bench --feature profile`"
     );
     let (offset, skew_bound) = skew(d, &w, &movers, &c);
@@ -774,7 +778,7 @@ fn skew(
         // The counter, less where the host's clock says tile 0's would be.
         v as f64 - (h + h2) / 2.0 * c.cycles_per_us()
     };
-    let tiles: Vec<_> = movers.iter().map(|m| m.tile()).collect();
+    let tiles: Vec<_> = movers.iter().map(tt_kernels::dm::DataMover::tile).collect();
     let fwd: Vec<f64> = tiles.iter().map(|&t| sample(d, t)).collect();
     let mut rev: Vec<f64> = tiles.iter().rev().map(|&t| sample(d, t)).collect();
     rev.reverse();
@@ -1121,7 +1125,11 @@ impl Shape {
 /// every channel, so no two tiles touch the same bytes.
 fn agg_list(fleet: &Fleet, tile: usize, n: usize, mix: Mix, shape: Shape) -> Vec<Entry> {
     let Shape { entries, len } = shape;
-    let chans: Vec<u8> = fleet.dram.channels().map(|c| c.index()).collect();
+    let chans: Vec<u8> = fleet
+        .dram
+        .channels()
+        .map(tt_isa::dram::DramChannel::index)
+        .collect();
     let nc = chans.len() as u32;
     let coord = fleet.movers[0].tile();
     let mut list = vec![[
@@ -2685,7 +2693,11 @@ fn copy_entry() -> u32 {
 /// to the same place above [`COPY_DST`].
 fn copy_lists(f: &Fleet, t: usize, n: usize, copy: CopyScheme) -> (Vec<Entry>, Vec<Entry>) {
     use tt_isa::dataflow::{Action, Stream};
-    let chans: Vec<u8> = f.dram.channels().map(|c| c.index()).collect();
+    let chans: Vec<u8> = f
+        .dram
+        .channels()
+        .map(tt_isa::dram::DramChannel::index)
+        .collect();
     let nc_ = chans.len() as u32;
     let coord = f.movers[0].tile();
     let piece = copy_entry();

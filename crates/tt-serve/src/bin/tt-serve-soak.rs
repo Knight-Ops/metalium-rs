@@ -625,7 +625,7 @@ async fn soak(args: Args) -> Result<usize, String> {
     let (mut from, mut unwell) = (start, 0);
     let mut last = false;
     while !last {
-        last = users.iter().all(|u| u.is_finished());
+        last = users.iter().all(tokio::task::JoinHandle::is_finished);
         if !last {
             tokio::time::sleep(Duration::from_secs(1).min(window)).await;
         }
@@ -637,7 +637,7 @@ async fn soak(args: Args) -> Result<usize, String> {
             ));
             // Gone, not busy: what the users are waiting for will not come.
             if unwell == 3 {
-                users.iter().for_each(|u| u.abort());
+                users.iter().for_each(tokio::task::JoinHandle::abort);
                 break;
             }
         } else {

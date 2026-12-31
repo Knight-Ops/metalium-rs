@@ -106,7 +106,9 @@ impl<T: Transport> Device<T> {
         // Poisoning needs a panic inside `Pool::release` or the few lines below
         // that hold the lock, none of which can panic; recover rather than
         // propagate a panic from an unrelated thread.
-        self.pool.lock().unwrap_or_else(|e| e.into_inner())
+        self.pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Refuse a window handed out by a different `Device`: its index means a

@@ -143,7 +143,7 @@ impl HostMemory for HostBuffer {
         );
         // SAFETY: mapped, initialised bytes inside the pages this value owns (checked above). On
         // the host `&mut self` is their only borrow, and the caller keeps the card from them.
-        f(unsafe { std::slice::from_raw_parts_mut(self.pages.ptr.add(range.start), range.len()) })
+        f(unsafe { std::slice::from_raw_parts_mut(self.pages.ptr.add(range.start), range.len()) });
     }
 }
 

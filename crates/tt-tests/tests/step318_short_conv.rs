@@ -195,7 +195,7 @@ fn step<B: Backend>(
                 Probe::Model => short_conv::advance(state, &w, t),
                 Probe::Short => {
                     *state = burn_tt::conv_state_shift(state, &w, t - 1)
-                        .unwrap_or_else(|| w.clone().narrow(1, t - 1, kernel - 1))
+                        .unwrap_or_else(|| w.clone().narrow(1, t - 1, kernel - 1));
                 }
                 Probe::Skip => {}
             }

@@ -98,7 +98,7 @@ impl<B: Backend> Conv<B> {
         let taps = self
             .taps
             .as_ref()
-            .map_or_else(|| taps_of(&self.weight), |t| t.val());
+            .map_or_else(|| taps_of(&self.weight), burn::module::Param::val);
         let kernel = taps.dims()[1];
         crate::short_conv::residual(x, state, taps, None, ((kernel + 1) as f64).sqrt(), carry)
     }

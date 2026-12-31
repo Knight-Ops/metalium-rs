@@ -364,7 +364,7 @@ mod mover {
                 "{diff} elements differ from the single-chip product"
             );
             assert!(single.iter().any(|&v| v != 0.0));
-            for c in fab.chips.iter_mut() {
+            for c in &mut fab.chips {
                 scrub(c.device());
             }
         }) {

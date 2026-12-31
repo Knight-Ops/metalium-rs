@@ -325,8 +325,7 @@ mod tests {
             );
             let end = sections
                 .get(i + 1)
-                .map(|(_, b, _)| *b)
-                .unwrap_or(CONFIG_WORDS_PER_BANK as u16);
+                .map_or(CONFIG_WORDS_PER_BANK as u16, |(_, b, _)| *b);
             for (field, f) in *fields {
                 assert!(
                     f.addr32() >= *base && f.addr32() < end,

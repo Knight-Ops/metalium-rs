@@ -106,7 +106,12 @@ fn measure(s: &mut Card, x: &DramTensor, w: &DramTensor) -> Point {
     let units = op.entries.iter().filter(|r| !r.is_empty()).count().max(1);
     let entries_a_unit = op.bytes.reads as f64 / units as f64;
     // Its stream's entries a unit: a narrower block is more jobs, each its own entries.
-    let stream_a_unit = op.entries.iter().map(|r| r.len()).sum::<usize>() as f64 / units as f64;
+    let stream_a_unit = op
+        .entries
+        .iter()
+        .map(std::iter::ExactSizeIterator::len)
+        .sum::<usize>() as f64
+        / units as f64;
     let (t1, tn) = (replay_us(s, one), replay_us(s, many));
     s.replay(one).unwrap();
     s.sync().unwrap();

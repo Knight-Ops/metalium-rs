@@ -1108,7 +1108,9 @@ fn streaming_collects_profile_events_without_affecting_results() {
             match profile.to_chrome_trace() {
                 Ok(exported) => assert!(exported.contains("buffer credit")),
                 Err(error) => {
-                    eprintln!("MEASURE dataflow timestamp_export=false roles={roles} error={error}")
+                    eprintln!(
+                        "MEASURE dataflow timestamp_export=false roles={roles} error={error}"
+                    );
                 }
             }
             assert_eq!(

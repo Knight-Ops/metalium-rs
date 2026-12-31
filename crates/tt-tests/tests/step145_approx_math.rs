@@ -321,7 +321,7 @@ fn hold_mode<T: tt_device::Transport>(s: &mut Session<T>, mode: MathMode, shapes
 #[test]
 fn approx_programs_are_the_interpreter_and_within_their_bounds() {
     with_session(open, |s| {
-        hold_mode(s, MathMode::Approx, &[[37, 70], [64, 128]])
+        hold_mode(s, MathMode::Approx, &[[37, 70], [64, 128]]);
     });
 }
 
@@ -627,7 +627,7 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
         assert_eq!(y.pad(), Pad::Undefined, "exp(0) != 0");
         y.set_pad(Pad::Zero);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pad_is_honest(s, &y, "forged exp")
+            pad_is_honest(s, &y, "forged exp");
         }));
         assert!(caught.is_err(), "a false zero-padding claim went unnoticed");
         y.set_pad(Pad::Undefined);

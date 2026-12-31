@@ -364,7 +364,7 @@ impl HostMemory for VecHostMemory {
         self.bytes.len()
     }
     unsafe fn with_bytes(&mut self, range: Range<usize>, f: &mut dyn FnMut(&mut [u8])) {
-        f(&mut self.bytes[range])
+        f(&mut self.bytes[range]);
     }
 }
 

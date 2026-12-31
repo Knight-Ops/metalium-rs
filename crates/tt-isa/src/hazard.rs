@@ -450,7 +450,7 @@ pub fn check(
                 kind,
                 producer,
                 consumer: name,
-            })
+            });
         };
 
         // Rules whose consumer is this instruction.
@@ -537,7 +537,7 @@ pub fn check(
         }
 
         // Effects of this instruction.
-        for g in gap.iter_mut() {
+        for g in &mut gap {
             *g = g.saturating_add(1);
         }
         let issued = issues_to(i, class);

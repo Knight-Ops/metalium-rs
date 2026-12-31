@@ -425,7 +425,9 @@ pub(crate) fn current_section() -> &'static str {
     if !sections_on() {
         return "";
     }
-    *CURRENT.lock().unwrap_or_else(|e| e.into_inner())
+    *CURRENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Make `name` the section of the ops `B` queues from here on, in order with them: under
@@ -433,7 +435,11 @@ pub(crate) fn current_section() -> &'static str {
 /// `TtBackend`, set it here; on any other backend, nothing (no burn-tt records to name).
 fn publish<B: burn_backend::Backend>(device: &B::Device, name: &'static str) {
     use std::any::{Any, TypeId};
-    let set = move || *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    let set = move || {
+        *CURRENT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name
+    };
     let Some(device) = (device as &dyn Any).downcast_ref::<TtDevice>() else {
         return;
     };

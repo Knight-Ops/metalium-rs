@@ -84,7 +84,10 @@ impl<B: Backend> Qwen35<B> {
         }
         let (at_all, recurrent) = cache.fixed_at(cfg, &at, t, len, true);
 
-        let kv = cache.kv.as_ref().map_or_else(Vec::new, |kv| kv.state());
+        let kv = cache
+            .kv
+            .as_ref()
+            .map_or_else(Vec::new, super::super::kv_cache::FixedCache::state);
         let (mut kv_new, mut rec_new) = (Vec::with_capacity(kv.len()), Vec::new());
         let (mut kv_at, mut rec_at) = (0, 0);
         for layer in &self.layers {

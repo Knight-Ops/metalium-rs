@@ -57,7 +57,7 @@ fn main() {
         Model::Transformer => transformer_benchmark(&a),
         Model::Mlp | Model::Cnn => mnist(&a),
     };
-    done.unwrap_or_else(|e| fail(&e, 1))
+    done.unwrap_or_else(|e| fail(&e, 1));
 }
 
 fn fail(why: &str, code: i32) -> ! {

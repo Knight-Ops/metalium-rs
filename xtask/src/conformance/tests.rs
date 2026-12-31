@@ -4,7 +4,7 @@ use super::expected::{outcome, Outcome, CATEGORIES, SLOW};
 use super::*;
 
 fn parse_args(args: &[&str]) -> Result<Opts, String> {
-    parse(&COMMAND.parse(args.iter().map(|s| s.to_string()))?)
+    parse(&COMMAND.parse(args.iter().map(std::string::ToString::to_string))?)
 }
 
 /// A `slow` entry must pass (within its own limit): a timeout, a hang, fails the run as any
@@ -150,7 +150,7 @@ fn a_run_is_held_against_the_list() {
         category: category.into(),
         reason: reason.into(),
         timeout_secs: None,
-        tests: tests.iter().map(|t| t.to_string()).collect(),
+        tests: tests.iter().map(std::string::ToString::to_string).collect(),
     };
     let ran = |full: &str, verdict: Verdict| Ran {
         full: full.into(),

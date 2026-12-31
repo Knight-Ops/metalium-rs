@@ -543,7 +543,7 @@ fn cache_arm(dev: &mut harness::Dev<'_>, arm: CacheArm) -> Vec<u32> {
                 matrix_debug::src_b_cache_probe(banks, arm)
                     .unwrap()
                     .as_slice(),
-            )
+            );
         }),
     );
     run_on(dev, &programs, &[(STAGE_A, &sa), (STAGE_B, &sb)])

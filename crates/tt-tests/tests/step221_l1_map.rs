@@ -208,7 +208,7 @@ fn check_gaps<T: tt_device::Transport>(s: &mut Session<T>, tiles: &[NocCoord<Noc
 fn the_gaps_of_the_l1_map_are_what_fixed_does_not_hold() {
     let g = gaps();
     let free: u64 = g.iter().map(|r| r.end - r.start).sum();
-    let held: u64 = FIXED.iter().map(|b| b.len()).sum();
+    let held: u64 = FIXED.iter().map(tt_isa::l1::Region::len).sum();
     assert_eq!(free + held, CAPTURE_ONLY.len() + MAILBOXES.len());
     assert!(g.iter().all(|r| r.start % 4 == 0 && r.end % 4 == 0));
     assert!(free > 0, "something to poison");

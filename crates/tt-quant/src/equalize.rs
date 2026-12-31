@@ -247,7 +247,7 @@ mod tests {
                 let (before, after) = (share(&model), share(&same));
                 match m.kind {
                     "self_attn.q_proj" | "self_attn.k_proj" => {
-                        assert!((after / before - 1.0).abs() < 1e-9, "{}", m.kind)
+                        assert!((after / before - 1.0).abs() < 1e-9, "{}", m.kind);
                     }
                     kind => assert!(after < 0.5 * before, "{kind}: {after} against {before}"),
                 }

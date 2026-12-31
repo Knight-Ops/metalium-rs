@@ -124,7 +124,7 @@ fn bool_bits(t: Tensor<Flex, 2, Bool>) -> Vec<u32> {
 /// The device's bits against Flex's: the same, or for an op that multiplies
 /// a NaN by class and a denormal flushed to its sign's zero.
 fn assert_flex(got: &[u32], want: &[u32], products: bool, what: &str) {
-    assert_flex_or(got, want, want, products, what)
+    assert_flex_or(got, want, want, products, what);
 }
 
 /// [`assert_flex`] for an op that may multiply: its lanes whose input `x` is
@@ -135,7 +135,7 @@ fn assert_flex(got: &[u32], want: &[u32], products: bool, what: &str) {
 /// the raw `x` and computes on the flushed one. Elsewhere Flex's answer, or its
 /// answer on flushed operands (`flushed`) where an intermediate is a denormal.
 fn assert_flex_or(got: &[u32], want: &[u32], flushed: &[u32], products: bool, what: &str) {
-    assert_flex_on(got, want, flushed, products, None, what)
+    assert_flex_on(got, want, flushed, products, None, what);
 }
 
 fn assert_flex_on(

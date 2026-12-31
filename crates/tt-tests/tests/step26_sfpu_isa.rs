@@ -126,7 +126,7 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.mad(LReg::L0, LReg::L3, LReg::L1, LReg::L2);
         }),
         ("negated mad", |p| {
-            p.nmad(LReg::L0, LReg::L1, LReg::L0, LReg::L2)
+            p.nmad(LReg::L0, LReg::L1, LReg::L0, LReg::L2);
         }),
         ("mad into its own operand, then used", |p| {
             p.mad(LReg::L0, LReg::L1, LReg::L1, LReg::L1);
@@ -150,7 +150,7 @@ fn cases() -> Vec<(&'static str, Body)> {
                 Cond::Gte0(LReg::L1),
                 |p| p.mul(LReg::L0, LReg::L1, LReg::L2),
                 |p| p.sub(LReg::L1, LReg::L0, LReg::L2),
-            )
+            );
         }),
         ("exponent and mantissa, added as integers", |p| {
             p.exponent(LReg::L0, true, LReg::L3);
@@ -158,10 +158,10 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.iadd(LReg::L3, LReg::L2);
         }),
         ("an undebiased exponent", |p| {
-            p.exponent(LReg::L1, false, LReg::L2)
+            p.exponent(LReg::L1, false, LReg::L2);
         }),
         ("set the exponent", |p| {
-            p.set_exponent(LReg::L0, 127, LReg::L2)
+            p.set_exponent(LReg::L0, 127, LReg::L2);
         }),
         ("scale by 2^5 then 2^20", |p| {
             p.scale_by_pow2(LReg::L0, 5, LReg::L3);
@@ -178,7 +178,7 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.mov(LReg::L0, LReg::L2);
         }),
         ("an immediate integer add", |p| {
-            p.iadd_imm(LReg::L0, -1000, LReg::L2)
+            p.iadd_imm(LReg::L0, -1000, LReg::L2);
         }),
         ("a logical right shift by a register", |p| {
             p.loadi_bits(LReg::L3, (-7i32) as u32);
@@ -186,7 +186,7 @@ fn cases() -> Vec<(&'static str, Body)> {
             p.shr_by(LReg::L3, LReg::L2);
         }),
         ("an approximate reciprocal", |p| {
-            p.approx_recip(LReg::L0, LReg::L2)
+            p.approx_recip(LReg::L0, LReg::L2);
         }),
         ("nested scopes, every condition", |p| {
             p.mov(LReg::L1, LReg::L2);
@@ -417,7 +417,7 @@ fn cases_10_2a() -> Vec<Case> {
             |p| {
                 p.mov(LReg::L1, LReg::L2);
                 p.if_(Cond::LessEq(LReg::L0, LReg::L1), |p| {
-                    p.mov(LReg::L0, LReg::L2)
+                    p.mov(LReg::L0, LReg::L2);
                 });
             },
             Format::Int32,

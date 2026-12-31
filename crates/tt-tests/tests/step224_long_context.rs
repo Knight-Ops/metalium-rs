@@ -133,7 +133,7 @@ fn traces_build_and_fit_at_long_context() {
                         eprintln!("  {key}: row gathers {labels:?}");
                     }
                     assert!(over.is_empty(), "over budget:\n{}", over.join("\n"));
-                })
+                });
             });
             if run.is_err() {
                 failed.push(format!("{what}, {max_len} positions"));

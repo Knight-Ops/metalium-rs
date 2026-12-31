@@ -139,7 +139,7 @@ fn a_starved_mvmul_wedges_the_tile_and_the_feeder_releases_it() {
                 assert!(
                     roles.contains(&tt_isa::tensix::Core::T1),
                     "the math role: {roles:?}"
-                )
+                );
             }
             Err(e) => panic!("not the wedge: {e}"),
             Ok(_) => panic!("vacuous: the reset alone released the starved MVMUL"),

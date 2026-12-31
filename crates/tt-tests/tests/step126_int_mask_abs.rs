@@ -493,7 +493,11 @@ fn int_cast_is_identity_for_i32_and_refuses_other_widths_by_name() {
             let message = payload
                 .downcast_ref::<String>()
                 .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(std::string::ToString::to_string)
+                })
                 .expect("a refusal carries a message");
             assert!(
                 message.contains("unsupported operation int_cast")

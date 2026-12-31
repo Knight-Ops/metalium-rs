@@ -49,7 +49,7 @@ where
             }
         }
         let ids = match self.placed.get(&values.id) {
-            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) => *ids,
             _ => self.rep_ids_mapped(values.id, "a write of a state placed by heads")?,
         };
         both(|c| {
@@ -204,7 +204,7 @@ where
             }
         }
         let qs = match self.placed.get(&q) {
-            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) => *ids,
             _ => self.rep_ids_mapped(q, "attention's queries")?,
         };
         let masks = self.rep_ids_mapped(mask, "attention's mask")?;
@@ -299,7 +299,7 @@ where
             }
         }
         let a_ids = match self.placed.get(&a) {
-            Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
+            Some(Placed::Rep(ids) | Placed::Pending(Pending { ids, .. })) => *ids,
             Some(Placed::Rows(r)) => {
                 for ((ba, _), &c) in items.iter().zip(&card_of) {
                     let [h, _] = a_extent(ba);

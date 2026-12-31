@@ -305,7 +305,11 @@ fn unsupported_cases_fail_explicitly_naming_the_operation_and_dtype() {
                 Err(payload) => payload
                     .downcast_ref::<String>()
                     .cloned()
-                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .or_else(|| {
+                        payload
+                            .downcast_ref::<&str>()
+                            .map(std::string::ToString::to_string)
+                    })
                     .unwrap_or_default(),
             }
         };

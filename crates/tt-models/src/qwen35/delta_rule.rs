@@ -104,7 +104,7 @@ pub fn delta_rule_chunkwise<B: Backend>(
     x: DeltaTokens<B>,
     block: usize,
 ) -> Tensor<B, 4> {
-    delta_rule_chunkwise_with(s, x, block, |a, b| a.matmul(b))
+    delta_rule_chunkwise_with(s, x, block, burn::Tensor::matmul)
 }
 
 /// The largest diagonal block [`delta_rule_chunkwise`]'s [`unit_lower_inverse`] inverts by its

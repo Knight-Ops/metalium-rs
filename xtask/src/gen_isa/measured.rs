@@ -436,8 +436,7 @@ fn gates(
 pub fn gate_exists(root: &Path) -> impl Fn(&str, &str) -> bool + '_ {
     move |file, name| {
         std::fs::read_to_string(root.join(file))
-            .map(|text| text.contains(&format!("fn {name}(")))
-            .unwrap_or(false)
+            .is_ok_and(|text| text.contains(&format!("fn {name}(")))
     }
 }
 
@@ -529,9 +528,17 @@ pub fn apply(
             (
                 Provenance::Measured {
                     evidence,
-                    moved: m.moved.iter().map(|s| s.to_string()).collect(),
+                    moved: m
+                        .moved
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect(),
                     dropped: m.dropped.iter().map(|(s, _)| s.to_string()).collect(),
-                    widened: m.widened.iter().map(|s| s.to_string()).collect(),
+                    widened: m
+                        .widened
+                        .iter()
+                        .map(std::string::ToString::to_string)
+                        .collect(),
                     worded,
                 },
                 page,

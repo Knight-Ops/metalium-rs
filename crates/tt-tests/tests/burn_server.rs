@@ -231,9 +231,7 @@ impl MatmulOps for FailingMatmul {
         _: burn_tt::MatmulArg,
         _: burn_tt::MatmulArg,
     ) -> Result<(burn_tt::BufferId, [usize; 2]), TtError> {
-        if self.panics {
-            panic!("the engine blew up");
-        }
+        assert!(!self.panics, "the engine blew up");
         Err(TtError::Device("the tile hung".into()))
     }
 }
@@ -387,7 +385,9 @@ struct Registry(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 fn registry() -> Registry {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+    let turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reset_default_engine();
     Registry(turn)
 }

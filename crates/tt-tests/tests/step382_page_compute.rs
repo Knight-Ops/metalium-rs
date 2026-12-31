@@ -285,7 +285,11 @@ fn a_page_computes_for() {
                             assert!(extra[2] > 0 && extra[2] % tile == 0, "its id's tile");
                         }
                         Form::Compute => {
-                            assert_eq!([all.a, all.b, all.read, all.reads], [0; 4], "reads nothing")
+                            assert_eq!(
+                                [all.a, all.b, all.read, all.reads],
+                                [0; 4],
+                                "reads nothing"
+                            );
                         }
                     }
                     // `up` is `gate` again.

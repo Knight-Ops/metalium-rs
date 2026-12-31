@@ -333,7 +333,11 @@ fn traffic(t: &Json) -> String {
         parts.join(", "),
     );
     for r in w["read"].arr() {
-        let b: Vec<f64> = r["bytes"].arr().iter().map(|b| b.num()).collect();
+        let b: Vec<f64> = r["bytes"]
+            .arr()
+            .iter()
+            .map(super::super::json::Reading::num)
+            .collect();
         let (first, again) = (b.first().unwrap_or(&0.0), b.get(1).unwrap_or(&0.0));
         if first + again > 0.0 {
             s += &format!(

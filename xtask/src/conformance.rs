@@ -176,7 +176,7 @@ fn parse(args: &Args) -> Result<Opts, String> {
     let (default_jobs, default_secs) = match lane {
         Lane::Silicon => (1, 600),
         _ => (
-            std::thread::available_parallelism().map_or(4, |n| n.get()),
+            std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
             120,
         ),
     };

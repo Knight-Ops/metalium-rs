@@ -46,7 +46,7 @@ impl<B: Backend> LlamaCache<B> {
 
     /// Replace the state with what a step returned.
     pub fn set_state(&mut self, state: Vec<Tensor<B, 4>>) {
-        self.kv.set_state(state)
+        self.kv.set_state(state);
     }
 
     pub fn kv(&self) -> &FixedCache<B> {
@@ -67,7 +67,7 @@ impl<B: Backend> FixedShapeCache<B> for LlamaCache<B> {
         self.kv.state()
     }
     fn set_state(&mut self, state: Vec<Tensor<B, 4>>) {
-        self.kv.set_state(state)
+        self.kv.set_state(state);
     }
     fn running(&self) -> Vec<usize> {
         Vec::new()

@@ -145,7 +145,7 @@ pub(super) fn args(mut rest: impl Iterator<Item = String>) -> Result<Args, Strin
             "--out" => a.out = Some(PathBuf::from(value)),
             "--checkpoint" => a.checkpoint = Some(PathBuf::from(value)),
             "--model" => {
-                a.model = Model::named(&value).ok_or(format!("no model {value}\n\n{USAGE}"))?
+                a.model = Model::named(&value).ok_or(format!("no model {value}\n\n{USAGE}"))?;
             }
             "--layers" => a.layers = Some(count()?),
             "--only" => a.only = Some(value),

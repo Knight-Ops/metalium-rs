@@ -325,14 +325,19 @@ static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new()
 /// refusal said; a model can lose much of its time to the composition's copies. Dev-facing.
 #[doc(hidden)]
 pub fn rms_norm_grouped_refusals() -> Vec<String> {
-    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Says once that the grouped norm of `shape` in groups of `group` is composed, and why: `here`
 /// where burn-tt composes it (with reshape copies), else the caller does.
 fn refused(shape: &[usize], group: usize, why: &str, here: bool) {
     let line = format!("rms_norm_grouped of {shape:?} in groups of {group}: {why}");
-    let mut said = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !said.contains(&line) {
         let then = if here {
             "burn-tt composes it of Burn ops instead, with reshape copies"

@@ -327,7 +327,7 @@ fn the_three_paths_move_the_same_rows_bit_for_bit() {
                     // At least one entry a face row; whole tile rows in order are read a tile at
                     // a time (the gather's whole-tile read, `step416_expand_once`).
                     Path::Gather if pick == Pick::TileRows => {
-                        assert!(8 * entries <= c.face_rows(), "{entries} entries")
+                        assert!(8 * entries <= c.face_rows(), "{entries} entries");
                     }
                     Path::Gather => assert!(entries >= c.face_rows(), "{entries} entries"),
                     // A record per tile group: far fewer entries than face rows (at these
@@ -419,7 +419,7 @@ fn measure<T: tt_device::Transport>(s: &mut Session<T>, path: Path, c: &Case) ->
     );
     let mut outs = Vec::new();
     let traced = tt_tests::bench::trace_slope_us(s, TRACE_REPS, WARMUPS, SAMPLES, |s| {
-        outs.push(run(s, path, c))
+        outs.push(run(s, path, c));
     });
     // The replays wrote every copy's output: the last is checked.
     validate(s, outs.last().unwrap(), c, path);

@@ -29,7 +29,7 @@ impl std::fmt::Debug for Custom {
 
 impl Operation<TtFusionRuntime> for Custom {
     fn execute(&self, handles: &mut HandleContainer<TtHandle>) {
-        (self.run)(&self.desc, handles)
+        (self.run)(&self.desc, handles);
     }
 }
 
@@ -50,7 +50,10 @@ pub(crate) fn register(
         .collect();
     let desc = CustomOpIr {
         id,
-        inputs: inputs.into_iter().map(|t| t.into_ir()).collect(),
+        inputs: inputs
+            .into_iter()
+            .map(burn_fusion::FusionTensor::into_ir)
+            .collect(),
         outputs: outs,
     };
     client.register(

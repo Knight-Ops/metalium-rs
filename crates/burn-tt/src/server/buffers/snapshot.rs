@@ -77,7 +77,9 @@ impl DramBuffers {
         s: &mut Session<T>,
     ) -> Result<tt_kernels::lease::Restored, TtError> {
         let plans = self.route_plans.values();
-        let plans = plans.flat_map(|p| p.tensors()).map(|t| &t.placement);
+        let plans = plans
+            .flat_map(tt_kernels::route::RoutePlan::tensors)
+            .map(|t| &t.placement);
         let held: Vec<_> = self.held().into_iter().chain(plans).collect();
         Ok(s.restoring(&held)?)
     }

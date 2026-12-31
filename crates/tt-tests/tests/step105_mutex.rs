@@ -216,7 +216,11 @@ fn labelled(label: impl std::fmt::Display, f: impl FnOnce(&mut harness::Dev<'_>)
         let text = payload
             .downcast_ref::<String>()
             .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(std::string::ToString::to_string)
+            })
             .unwrap_or_else(|| "(non-text panic)".into());
         panic!("[{label}] {text}");
     }
@@ -507,7 +511,7 @@ fn uncontended_in(thread: usize, mutex: Mutex, mode: PollMode, verbose: bool) {
         mutex.index()
     );
     labelled(label, |dev| {
-        uncontended_on(dev, thread, mutex, mode, verbose)
+        uncontended_on(dev, thread, mutex, mode, verbose);
     });
 }
 

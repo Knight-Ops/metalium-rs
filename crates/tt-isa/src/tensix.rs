@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn default_reset_pcs_are_in_l1_and_do_not_overlap() {
-        let mut pcs = Core::ALL.map(|c| c.default_reset_pc());
+        let mut pcs = Core::ALL.map(super::Core::default_reset_pc);
         pcs.sort_unstable();
         assert_eq!(pcs, [0x0_0000, 0x0_6000, 0x0_A000, 0x0_E000, 0x1_2000]);
         assert!(pcs.iter().all(|&pc| u64::from(pc) < L1_SIZE));

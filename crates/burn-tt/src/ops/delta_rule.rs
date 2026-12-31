@@ -350,7 +350,7 @@ pub fn delta_wy<B: burn_backend::Backend>(
     {
         return None;
     }
-    let dims @ [nb, vh, _, vd] = block_dims(s.dims(), rows.map(|x| x.dims()))?;
+    let dims @ [nb, vh, _, vd] = block_dims(s.dims(), rows.map(burn_tensor::Tensor::dims))?;
     let out = [1, vh, nb * tt_kernels::delta_blocks::BLOCK, vd];
     let made = card_op(
         "burn-tt:delta_wy",
@@ -460,7 +460,7 @@ fn wy_raw<B: burn_backend::Backend>(
     {
         return None;
     }
-    let dims @ [t, _, vh, _, vd] = raw_dims(s.dims(), rows.map(|x| x.dims()))?;
+    let dims @ [t, _, vh, _, vd] = raw_dims(s.dims(), rows.map(burn_tensor::Tensor::dims))?;
     let made = card_op(
         "burn-tt:delta_wy_raw",
         [

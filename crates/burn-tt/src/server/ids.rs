@@ -331,7 +331,7 @@ static DIMS: Mutex<Option<HashMap<BufferName, [usize; 2]>>> = Mutex::new(None);
 pub(super) fn dims_of(id: BufferName) -> [usize; 2] {
     *DIMS
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_with(HashMap::new)
         .get(&id)
         .unwrap_or_else(|| panic!("buffer {id} has no recorded shape"))
@@ -345,14 +345,18 @@ pub(crate) fn name_buffer(dims: [usize; 2]) -> BufferName {
 pub(super) fn name(dims: [usize; 2]) -> BufferName {
     let id = BufferName(NEXT_ID.fetch_add(1, Ordering::Relaxed));
     DIMS.lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_or_insert_with(HashMap::new)
         .insert(id, dims);
     id
 }
 
 pub(super) fn forget(id: BufferName) {
-    if let Some(m) = DIMS.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+    if let Some(m) = DIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
         m.remove(&id);
     }
 }

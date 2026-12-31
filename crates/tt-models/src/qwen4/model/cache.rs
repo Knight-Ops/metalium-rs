@@ -72,7 +72,11 @@ impl<B: Backend> Qwen4Cache<B> {
     /// keys, the n-gram layer's convolution inputs, then the held updates.
     pub(super) fn own_state(&self) -> Vec<Tensor<B, 4>> {
         let mut state = self.hybrid.state();
-        state.extend(self.index_keys.iter().flat_map(|c| c.state()));
+        state.extend(
+            self.index_keys
+                .iter()
+                .flat_map(crate::kv_cache::FixedCache::state),
+        );
         state.extend(self.pooled.iter().cloned());
         state.extend(self.ple.iter().cloned());
         state.extend(self.held.iter().cloned());

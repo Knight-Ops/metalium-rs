@@ -78,7 +78,7 @@ fn a_capture_that_downloads_to_the_host_is_refused_and_ends() {
             })
         }));
         assert!(
-            refused.is_err() || refused.as_ref().is_ok_and(|r| r.is_err()),
+            refused.is_err() || refused.as_ref().is_ok_and(std::result::Result::is_err),
             "a host download was captured"
         );
         // Not left capturing: an ordinary capture works.

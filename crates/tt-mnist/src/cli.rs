@@ -207,7 +207,7 @@ impl Flags {
                 }
                 "--cards" => f.topology = Topology::parse(&value()?).map_err(|e| e.to_string())?,
                 "--tiles" => {
-                    f.tiles = Some(burn_tt::parse_tiles(&value()?).map_err(|e| e.to_string())?)
+                    f.tiles = Some(burn_tt::parse_tiles(&value()?).map_err(|e| e.to_string())?);
                 }
                 "--epochs" => f.epochs = number(value()?)?,
                 "--steps" => f.steps = Some(number(value()?)?),

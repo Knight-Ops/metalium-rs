@@ -401,7 +401,7 @@ fn reduced_run_matches_the_golden(config: Config) {
                     burn_tt::tensor_traffic(),
                     burn_tt::device_traffic(d).expect("the engine reports its traffic"),
                     burn_tt::take_transfers(),
-                ))
+                ));
             })
         });
         let ((tt, _), ..) = training;

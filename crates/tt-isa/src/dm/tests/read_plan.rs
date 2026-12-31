@@ -199,7 +199,7 @@ fn an_unchecked_read_is_the_checked_one_where_the_checks_pass() {
                 let unchecked = plan.read_unchecked(channel, port, 0x4000, 0x2_0000, 2112);
                 match checked {
                     Ok(Some(r)) => {
-                        assert_eq!(unchecked, Some(r), "{usable:#x} {channel} {port}")
+                        assert_eq!(unchecked, Some(r), "{usable:#x} {channel} {port}");
                     }
                     _ => assert_eq!(unchecked, None, "{usable:#x} {channel} {port}"),
                 }

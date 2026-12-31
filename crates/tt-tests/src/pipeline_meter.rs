@@ -182,9 +182,10 @@ pub fn pipeline<T: Transport>(
                             unit: b.unit,
                             at: tile.map_or((0, 0), |t| (t.x(), t.y())),
                             stats: b.stats(),
-                            channels: info
-                                .unit_bytes(b.unit)
-                                .map_or([0; CHANNELS], |b| b.span_channels()),
+                            channels: info.unit_bytes(b.unit).map_or(
+                                [0; CHANNELS],
+                                tt_kernels::profile_mode::OpBytes::span_channels,
+                            ),
                         }
                     })
                     .collect();

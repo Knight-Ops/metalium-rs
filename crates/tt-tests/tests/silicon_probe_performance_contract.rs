@@ -472,7 +472,7 @@ fn decode_products() {
                     let (b, b_dec) = operand(&mut s, fb, true, &bv, k, n);
                     let mut outs = Vec::new();
                     let us = trace_slope_us(&mut s, DECODE_REPS, WARMUPS, SAMPLES, |s| {
-                        outs.push(product(s, &a, &b, fidelity))
+                        outs.push(product(s, &a, &b, fidelity));
                     });
                     let got = s.download(outs.last().unwrap()).unwrap();
                     check_exact(&what, &got, &a_dec, &b_dec, [m, k, n]);
@@ -501,7 +501,7 @@ fn decode_products() {
                         Skip::A.set();
                         let mut outs = Vec::new();
                         let us = trace_slope_us(&mut s, DECODE_REPS, WARMUPS, SAMPLES, |s| {
-                            outs.push(product(s, &a, &b, fidelity))
+                            outs.push(product(s, &a, &b, fidelity));
                         });
                         let (_, [read, read_a, _]) =
                             traced_reads(&mut s, |s| product(s, &a, &b, fidelity));
@@ -677,7 +677,7 @@ fn prefill(skip_reload: bool) {
                     skip.set();
                     let mut outs = Vec::new();
                     let us = trace_slope_us(&mut s, PREFILL_REPS, 1, SAMPLES, |s| {
-                        outs.push(product_as(s, &a, &b, fidelity, out))
+                        outs.push(product_as(s, &a, &b, fidelity, out));
                     });
                     let (units, [read, read_a, read_b]) =
                         traced_reads(&mut s, |s| product_as(s, &a, &b, fidelity, out));
@@ -1007,7 +1007,7 @@ fn prefill_map() {
                         c.block,
                         c.reuse,
                         block_units(&q, c.block)
-                    )
+                    );
                 };
                 println!(
                     "MAP {what} reach: {} blocks, {} timed ({copies} copies)",

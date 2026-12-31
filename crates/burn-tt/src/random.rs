@@ -42,27 +42,33 @@ fn streams() -> &'static Mutex<HashMap<TtDevice, Stream>> {
 pub(crate) fn seed(device: TtDevice, seed: u64) {
     streams()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(device, Stream::new(seed));
 }
 
 /// The 64-bit base of the device's next draw: `splitmix64` of the seed and the
 /// number of draws since it was set.
 pub(crate) fn next_base(device: TtDevice) -> u64 {
-    let mut streams = streams().lock().unwrap_or_else(|e| e.into_inner());
+    let mut streams = streams()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stream = streams.entry(device).or_insert_with(|| Stream::new(0));
     stream.draws += 1;
     splitmix64(stream.seed ^ splitmix64(stream.draws))
 }
 
 pub(crate) fn float(device: TtDevice, shape: Shape, distribution: Distribution) -> TensorData {
-    let mut streams = streams().lock().unwrap_or_else(|e| e.into_inner());
+    let mut streams = streams()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rng = &mut streams.entry(device).or_insert_with(|| Stream::new(0)).host;
     TensorData::random::<f32, _, _>(shape, distribution, rng)
 }
 
 pub(crate) fn int(device: TtDevice, shape: Shape, distribution: Distribution) -> TensorData {
-    let mut streams = streams().lock().unwrap_or_else(|e| e.into_inner());
+    let mut streams = streams()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rng = &mut streams.entry(device).or_insert_with(|| Stream::new(0)).host;
     TensorData::random::<i32, _, _>(shape, distribution, rng)
 }

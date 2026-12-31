@@ -434,7 +434,7 @@ fn misses(stream: &[Instruction]) -> Vec<Finding> {
     let mut f = Vec::new();
     hazard::check(stream.iter().copied(), true, |x| {
         if x.kind.is_miss() {
-            f.push(x)
+            f.push(x);
         }
     });
     f
@@ -603,7 +603,7 @@ fn an_unpacker_write_read_by_sfpload_in_one_thread_needs_its_wait() {
         let mut v = Vec::new();
         hazard::check(s.iter().copied(), false, |x| {
             if x.kind.is_miss() {
-                v.push(x)
+                v.push(x);
             }
         });
         v

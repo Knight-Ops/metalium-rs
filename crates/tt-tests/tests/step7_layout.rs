@@ -34,10 +34,10 @@ fn source(dtype: HostDtype, count: usize) -> Vec<u8> {
         match dtype {
             HostDtype::F32 => out.extend_from_slice(&bits.to_le_bytes()),
             HostDtype::Bf16 => {
-                out.extend_from_slice(&tt_isa::tile::fp32_to_bf16_round(bits).to_le_bytes())
+                out.extend_from_slice(&tt_isa::tile::fp32_to_bf16_round(bits).to_le_bytes());
             }
             HostDtype::F16 => {
-                out.extend_from_slice(&tt_isa::tile::fp32_to_fp16(bits).unwrap().to_le_bytes())
+                out.extend_from_slice(&tt_isa::tile::fp32_to_fp16(bits).unwrap().to_le_bytes());
             }
         }
     }

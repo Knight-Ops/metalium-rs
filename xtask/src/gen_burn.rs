@@ -451,7 +451,7 @@ pub fn check_overridden(
         let Some((_, methods)) = traits.iter().find(|(t, _)| t == tr) else {
             return Err(format!("OVERRIDDEN names `{tr}`, which is not an op trait"));
         };
-        for n in names.iter() {
+        for n in *names {
             if !seen.insert((*tr, *n)) {
                 return Err(format!("`{tr}::{n}` is overridden in two lists"));
             }

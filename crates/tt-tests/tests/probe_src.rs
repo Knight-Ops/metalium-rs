@@ -431,13 +431,13 @@ fn movb2d_move4_rows_is_bit_13_on_blackhole() {
     };
 
     run(blackhole & 0x00ff_ffff, &|dst| {
-        expect(4, "measured Move4Rows", dst)
+        expect(4, "measured Move4Rows", dst);
     });
 
     // The Wormhole bit is a one-row move with address modifier 1, whose entry
     // the thread-state reset left zero: row 0 and nothing else.
     run(wormhole & 0x00ff_ffff, &|dst| {
-        expect(1, "Wormhole bit 14", dst)
+        expect(1, "Wormhole bit 14", dst);
     });
 }
 
