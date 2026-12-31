@@ -4,18 +4,19 @@
 use tt_isa::dm::record::{self, GatherFlags};
 use tt_isa::dm::words;
 
+use crate::probe::{Meter, Probe, Switch};
 use crate::tensor::error::{Result, TensorError};
-use crate::tensor::DramTensor;
 
 /// A development probe (`docs/guide/matmul.md`, the bound on reading `A` once a
 /// product): every GDDR matmul block is gathered [`record::GatherFlags::A_RESIDENT`], reading only `B`.
 /// **The products are wrong** (`A`'s slots hold whatever they held); only their time means anything.
-static PROBE_SKIP_A: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROBE_SKIP_A: Switch = Switch::off();
 
 /// Turn [`PROBE_SKIP_A`] on or off, process-wide. Dev-facing: a timing bound, never a result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_a_reads(on: bool) {
-    PROBE_SKIP_A.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_A.set(on);
 }
 
 /// A development probe (`docs/guide/matmul.md`, `silicon_probe_pair_cost`): a
@@ -23,31 +24,31 @@ pub fn probe_skip_a_reads(on: bool) {
 /// the slots hold. What is left is the kernels and their handshakes. A routed or grouped product's
 /// gathers go too, their index's read with them ([`ChosenBlocks::route`], `step382`). **The products are
 /// wrong**; only their time means anything.
-static PROBE_SKIP_BLOCK_GATHERS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_SKIP_BLOCK_GATHERS: Switch = Switch::off();
 
 /// Turn [`PROBE_SKIP_BLOCK_GATHERS`] on or off, process-wide. Dev-facing: a timing bound, never a
 /// result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_block_gathers(on: bool) {
-    PROBE_SKIP_BLOCK_GATHERS.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_BLOCK_GATHERS.set(on);
 }
 
 pub(crate) fn probing_skip_block_gathers() -> bool {
-    PROBE_SKIP_BLOCK_GATHERS.load(std::sync::atomic::Ordering::Relaxed)
+    PROBE_SKIP_BLOCK_GATHERS.on()
 }
 
 /// [`PROBE_SKIP_A`] for the products of a [`BatchedProduct`] alone (attention's `Q K^T` and
 /// `P V`): the bound on sharing a batched product's `A` reads (`roadmap.md`, "F4b's leftovers").
 /// **The products are wrong**; only their time means anything.
-static PROBE_SKIP_BATCHED_A: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_SKIP_BATCHED_A: Switch = Switch::off();
 
 /// Turn [`PROBE_SKIP_BATCHED_A`] on or off, process-wide. Dev-facing: a timing bound, never a
 /// result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_batched_a_reads(on: bool) {
-    PROBE_SKIP_BATCHED_A.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_BATCHED_A.set(on);
 }
 
 thread_local! {
@@ -58,43 +59,39 @@ thread_local! {
 /// [`PROBE_SKIP_BATCHED_A`] for a batched product's re-reads alone: `A` gathered by the first
 /// column block of each row strip, skipped by the rest. What a pull of `A` could save at best (its
 /// copies made free); the products are wrong.
-static PROBE_SKIP_BATCHED_A_REREADS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_SKIP_BATCHED_A_REREADS: Switch = Switch::off();
 
 /// Turn [`PROBE_SKIP_BATCHED_A_REREADS`] on or off, process-wide. Dev-facing: a timing bound,
 /// never a result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_batched_a_rereads(on: bool) {
-    PROBE_SKIP_BATCHED_A_REREADS.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_BATCHED_A_REREADS.set(on);
 }
 
 pub(crate) fn probing_skip_a_rereads() -> bool {
-    PROBE_SKIP_BATCHED_A_REREADS.load(std::sync::atomic::Ordering::Relaxed)
-        && LOWERING_BATCHED.with(std::cell::Cell::get)
+    PROBE_SKIP_BATCHED_A_REREADS.on() && LOWERING_BATCHED.with(std::cell::Cell::get)
 }
 
 /// [`PROBE_SKIP_BATCHED_A`]'s twin for `B`: a batched product's `B` (attention's keys and values)
 /// not read ([`record::GatherFlags::B_RESIDENT`]), the bound on what a narrower KV cache can save
 /// (`roadmap.md`, "A BF16 KV cache"). **The products are wrong**; only their time means anything.
-static PROBE_SKIP_BATCHED_B: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_SKIP_BATCHED_B: Switch = Switch::off();
 
 /// Turn [`PROBE_SKIP_BATCHED_B`] on or off, process-wide. Dev-facing: a timing bound, never a
 /// result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_batched_b_reads(on: bool) {
-    PROBE_SKIP_BATCHED_B.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_BATCHED_B.set(on);
 }
 
 pub(crate) fn probing_skip_batched_b() -> bool {
-    PROBE_SKIP_BATCHED_B.load(std::sync::atomic::Ordering::Relaxed)
-        && LOWERING_BATCHED.with(std::cell::Cell::get)
+    PROBE_SKIP_BATCHED_B.on() && LOWERING_BATCHED.with(std::cell::Cell::get)
 }
 
 pub(crate) fn probing_skip_a() -> bool {
-    PROBE_SKIP_A.load(std::sync::atomic::Ordering::Relaxed)
-        || (PROBE_SKIP_BATCHED_A.load(std::sync::atomic::Ordering::Relaxed)
-            && LOWERING_BATCHED.with(std::cell::Cell::get))
+    PROBE_SKIP_A.on() || (PROBE_SKIP_BATCHED_A.on() && LOWERING_BATCHED.with(std::cell::Cell::get))
 }
 
 /// A development probe (`docs/guide/matmul.md`, the stream fully ahead of the
@@ -102,17 +99,17 @@ pub(crate) fn probing_skip_a() -> bool {
 /// only `B`, [`record::GatherFlags::A_RESIDENT`]), and the session prefetches nothing. What is left of a
 /// step is its products' compute, control and barriers and the small ops: the step with its weight
 /// stream made free. **The products are wrong**; only their time means anything.
-static PROBE_SKIP_WEIGHTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_SKIP_WEIGHTS: Switch = Switch::off();
 
 /// Turn [`PROBE_SKIP_WEIGHTS`] on or off, process-wide. Dev-facing: a timing bound, never a result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_weight_reads(on: bool) {
-    PROBE_SKIP_WEIGHTS.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_SKIP_WEIGHTS.set(on);
 }
 
 pub(crate) fn probing_skip_weights() -> bool {
-    PROBE_SKIP_WEIGHTS.load(std::sync::atomic::Ordering::Relaxed)
+    PROBE_SKIP_WEIGHTS.on()
 }
 
 /// A gather list with its `B`-only `GATHER` left out under [`PROBE_SKIP_WEIGHTS`] (only where `A`
@@ -140,26 +137,23 @@ pub(crate) fn probe_gather(
 /// ([`record::GatherFlags::PREFETCH`]) is left as it is. The scratch holds whatever GDDR held: **the
 /// products are wrong**; only their time means anything. The reads run under B's own cap
 /// (`TT_IN_FLIGHT_CAP`), not the stream's. 0 is off.
-static PROBE_CONTIGUOUS_B: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_CONTIGUOUS_B: Probe<u32> = Probe::unset();
 /// [`PROBE_CONTIGUOUS_B`]'s bytes moved to plain reads, and left read ahead, since it was set.
-static PROBE_CONTIGUOUS_BYTES: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+static PROBE_CONTIGUOUS_BYTES: [Meter; 2] = [Meter::zero(), Meter::zero()];
 
 /// Turn [`PROBE_CONTIGUOUS_B`] on with entries of `entry_bytes` (a positive multiple of 64), or
 /// off, process-wide; zeroes its byte counts. Dev-facing: a timing bound, never a result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_contiguous_b(entry_bytes: Option<u32>) {
-    use std::sync::atomic::Ordering::SeqCst;
-    let entry = entry_bytes.unwrap_or(0);
+    let entry = entry_bytes.filter(|&n| n != 0);
     assert!(
-        entry % tt_isa::dram::ALIGN as u32 == 0,
-        "a contiguous read's entry is whole 64-byte units: {entry}"
+        entry.is_none_or(|n| u64::from(n) % tt_isa::dram::ALIGN == 0),
+        "a contiguous read's entry is whole 64-byte units: {entry:?}"
     );
-    PROBE_CONTIGUOUS_B.store(entry, SeqCst);
+    PROBE_CONTIGUOUS_B.set(entry);
     for c in &PROBE_CONTIGUOUS_BYTES {
-        c.store(0, SeqCst);
+        c.reset();
     }
 }
 
@@ -167,17 +161,13 @@ pub fn probe_contiguous_b(entry_bytes: Option<u32>) {
 /// counted as ops are queued (an op queued twice, as a capture's run and its trace's, counts once
 /// each time).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_contiguous_b_bytes() -> [u64; 2] {
-    PROBE_CONTIGUOUS_BYTES
-        .each_ref()
-        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    PROBE_CONTIGUOUS_BYTES.each_ref().map(Meter::count)
 }
 
 pub(crate) fn probing_contiguous_b() -> Option<u32> {
-    match PROBE_CONTIGUOUS_B.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        n => Some(n),
-    }
+    PROBE_CONTIGUOUS_B.get()
 }
 
 /// What [`PROBE_CONTIGUOUS_B`] does with a `GATHER` record's header: `Some((B's bytes, its first
@@ -192,7 +182,7 @@ pub(crate) fn contiguous_b_bytes(header: &record::Gather) -> Result<Option<(u64,
         Ok(u64::from(word.kt()) * u64::from(header.cols) * slot)
     };
     if word.contains(GatherFlags::PREFETCH) {
-        PROBE_CONTIGUOUS_BYTES[1].fetch_add(bytes()?, std::sync::atomic::Ordering::Relaxed);
+        PROBE_CONTIGUOUS_BYTES[1].add(bytes()?);
         return Ok(None);
     }
     if !word.contains(GatherFlags::STREAM) {
@@ -243,6 +233,7 @@ pub(crate) fn contiguous_b_reads(
     }
     let mut reads = Vec::new();
     let mut at = 0u64;
+    // `off + at` and `len` fit 32 bits, checked above.
     while at < bytes {
         let len = (bytes - at).min(u64::from(entry));
         reads.push(
@@ -251,63 +242,62 @@ pub(crate) fn contiguous_b_reads(
                 channel,
                 port: (reads.len() % 3) as u32,
                 offset: (off + at) as u32,
-                l1: (u64::from(b_at) + at) as u32,
+                l1: crate::l1::address(u64::from(b_at) + at),
                 len: len as u32,
             }
             .encode(),
         );
         at += len;
     }
-    PROBE_CONTIGUOUS_BYTES[0].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    PROBE_CONTIGUOUS_BYTES[0].add(bytes);
     Ok(reads)
 }
 
 /// Phase C1's negative control (`step268_column_weights`): a weight laid by column named with its
 /// channels rotated by one, so each column is read from the next column's channel. Host paths
 /// (writes, downloads) still address it by [`Placement::slot`].
-pub(in crate::tensor) static PROBE_COLUMN_SHIFT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(in crate::tensor) static PROBE_COLUMN_SHIFT: Switch = Switch::off();
 
 /// Turn [`PROBE_COLUMN_SHIFT`] on or off (a gate's control, never a result).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_column_shift(on: bool) {
-    PROBE_COLUMN_SHIFT.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_COLUMN_SHIFT.set(on);
 }
 
 /// Native BF16's negative control (`step270_native_bf16`): one tensor of BF16 slots (its
-/// allocation's serial plus one; 0 for none) named with no slot, as every reference was before
+/// allocation's serial) named with no slot, as every reference was before
 /// slots were named, so a run steps it at FP32 slots and reads other tiles' bytes. Host paths
 /// (writes, downloads) still address it by [`Placement::slot`].
-pub(in crate::tensor) static PROBE_UNNAMED_SLOT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub(in crate::tensor) static PROBE_UNNAMED_SLOT: Probe<u64> = Probe::unset();
 
 /// Name `t`'s BF16 slots as none ([`PROBE_UNNAMED_SLOT`]), or stop (`None`): a gate's control,
 /// never a result.
 #[doc(hidden)]
-pub fn probe_unnamed_slot(t: Option<&DramTensor>) {
-    let v = t.map_or(0, |t| t.placement.serial + 1);
-    PROBE_UNNAMED_SLOT.store(v, std::sync::atomic::Ordering::SeqCst);
+#[cfg(any(test, feature = "test-probes"))]
+pub fn probe_unnamed_slot(t: Option<&crate::tensor::DramTensor>) {
+    PROBE_UNNAMED_SLOT.set(t.map(|t| t.placement.serial));
 }
 
 /// Whether [`probe_unnamed_slot`] is on: ops then read outside the tensors they declare.
 pub(crate) fn probing_unnamed_slot() -> bool {
-    PROBE_UNNAMED_SLOT.load(std::sync::atomic::Ordering::Relaxed) != 0
+    PROBE_UNNAMED_SLOT.get().is_some()
 }
 
 /// A gate's negative control (`step229_block_stream_product`): a blocked product's chunks take
 /// their `K` ranges last first, so each output tile's chain is accumulated out of order. **The
 /// products are wrong** wherever the order matters.
-static PROBE_REVERSE_CHUNKS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_REVERSE_CHUNKS: Switch = Switch::off();
 
 /// Turn [`PROBE_REVERSE_CHUNKS`] on or off, process-wide. A gate's control, never a result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_reverse_chunks(on: bool) {
-    PROBE_REVERSE_CHUNKS.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE_REVERSE_CHUNKS.set(on);
 }
 
 pub(crate) fn probing_reverse_chunks() -> bool {
-    PROBE_REVERSE_CHUNKS.load(std::sync::atomic::Ordering::SeqCst)
+    PROBE_REVERSE_CHUNKS.on()
 }
 
 /// Whether a one-row product's transposed `B` of one tile row (`A S^T`, `S` an interleaved
@@ -342,19 +332,19 @@ pub fn channel_run_gathers() -> u64 {
     CHANNEL_RUN_GATHERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static PROBE_CHANNEL_RUNS_UNPERMUTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PROBE_CHANNEL_RUNS_UNPERMUTED: Switch = Switch::off();
 
 /// A negative control for gates: with [`CHANNEL_RUNS`] on, the gathers still read `B` a channel's
 /// run a request (its slots in run order), but the kernel names `B`'s tiles in `K` order, as
 /// though they lay so. **Results wrong.** Process-wide, read as a product is built; never for
 /// real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_channel_runs_unpermuted(on: bool) {
-    PROBE_CHANNEL_RUNS_UNPERMUTED.store(on, std::sync::atomic::Ordering::Relaxed);
+    PROBE_CHANNEL_RUNS_UNPERMUTED.set(on);
 }
 
 /// Whether [`probe_channel_runs_unpermuted`] is on.
 pub(crate) fn probing_channel_runs_unpermuted() -> bool {
-    PROBE_CHANNEL_RUNS_UNPERMUTED.load(std::sync::atomic::Ordering::Relaxed)
+    PROBE_CHANNEL_RUNS_UNPERMUTED.on()
 }

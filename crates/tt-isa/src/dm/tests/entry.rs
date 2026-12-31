@@ -461,7 +461,7 @@ fn retired_peer_ops_are_refused() {
 }
 
 #[test]
-fn list_entries_decode_and_refuse() {
+fn a_move_decodes_with_its_transform() {
     let e = Entry::decode(
         ALL,
         [
@@ -542,7 +542,11 @@ fn list_entries_decode_and_refuse() {
             ..
         }
     ));
-    // A fill: a slot inside L1 and a region, nothing else.
+}
+
+/// A fill names a slot inside L1 and a region, nothing else; a copy, halfwords that lie in it.
+#[test]
+fn a_fill_and_a_copy_decode_and_refuse() {
     let fill = [
         op::FILL,
         0xff80_0000,
@@ -625,7 +629,11 @@ fn list_entries_decode_and_refuse() {
         Err(MoverError::OP)
     );
     assert_eq!((fill::extent(0), fill::extent(7)), (32, 7));
-    // A kernel entry names a non-zero generation; a wait takes nothing.
+}
+
+/// A kernel entry names a non-zero generation, and programs inside the cache or none.
+#[test]
+fn a_kernel_entry_decodes_and_refuses() {
     assert_eq!(
         Entry::decode(ALL, [op::KERNEL, 7, 0, 0, 0, 0, 0, 0]),
         Ok(Entry::Kernel {
@@ -685,6 +693,10 @@ fn list_entries_decode_and_refuse() {
         Entry::decode(ALL, [op::KERNEL, 0, 0, 0, 0, 0, 0, 0]),
         Err(MoverError::GENERATION)
     );
+}
+
+#[test]
+fn a_wait_names_the_prefetch_or_nothing() {
     assert_eq!(
         Entry::decode(ALL, [op::WAIT, 0, 0, 0, 0, 0, 0, 0]),
         Ok(Entry::Wait { prefetch: false })
@@ -702,32 +714,41 @@ fn list_entries_decode_and_refuse() {
 #[test]
 fn every_refusal_has_its_code() {
     let dec = |u, op, ch, p, off, l1, len| Descriptor::decode(u, op, ch, p, off, l1, len);
-    assert_eq!(dec(ALL, 3, 0, 0, 0, 0x2_0000, 16), Err(error::OP));
-    assert_eq!(dec(ALL, op::READ, 0, 0, 0, 0x2_0000, 0), Err(error::LENGTH));
-    assert_eq!(dec(ALL, op::READ, 0, 3, 0, 0x2_0000, 16), Err(error::PORT));
-    assert_eq!(dec(ALL, op::READ, 8, 0, 0, 0x2_0000, 16), Err(error::RANGE));
+    assert_eq!(dec(ALL, 3, 0, 0, 0, 0x2_0000, 16), Err(MoverError::OP));
+    assert_eq!(
+        dec(ALL, op::READ, 0, 0, 0, 0x2_0000, 0),
+        Err(MoverError::LENGTH)
+    );
+    assert_eq!(
+        dec(ALL, op::READ, 0, 3, 0, 0x2_0000, 16),
+        Err(MoverError::PORT)
+    );
+    assert_eq!(
+        dec(ALL, op::READ, 8, 0, 0, 0x2_0000, 16),
+        Err(MoverError::RANGE)
+    );
     // A channel the chip did not report cannot be named.
     assert_eq!(
         dec(0xFE, op::READ, 0, 0, 0, 0x2_0000, 16),
-        Err(error::RANGE)
+        Err(MoverError::RANGE)
     );
     assert_eq!(
         dec(ALL, op::READ, 0, 0, 0xFEFF_FFF0, 0x2_0000, 32),
-        Err(error::RANGE)
+        Err(MoverError::RANGE)
     );
     // C64 for reads, C16 for writes.
     assert_eq!(
         dec(ALL, op::READ, 0, 0, 0x20, 0x2_0000, 16),
-        Err(error::ALIGNMENT)
+        Err(MoverError::ALIGNMENT)
     );
     assert_eq!(
         dec(ALL, op::READ, 0, 0, 0x10, 0x2_0000, 16),
-        Err(error::ALIGNMENT)
+        Err(MoverError::ALIGNMENT)
     );
     assert!(dec(ALL, op::WRITE, 0, 0, 0x10, 0x2_0010, 16).is_ok());
     assert_eq!(
         dec(ALL, op::WRITE, 0, 0, 0x8, 0x2_0000, 16),
-        Err(error::ALIGNMENT)
+        Err(MoverError::ALIGNMENT)
     );
     // L1 ends at 1.5 MiB.
     assert_eq!(
@@ -740,6 +761,6 @@ fn every_refusal_has_its_code() {
             crate::tensix::L1_SIZE as u32 - 64,
             128
         ),
-        Err(error::ALIGNMENT)
+        Err(MoverError::ALIGNMENT)
     );
 }

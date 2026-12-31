@@ -21,7 +21,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -363,7 +363,10 @@ impl Soak {
         if self.args.model.starts_with("muse-glimmer") || self.args.model.starts_with("qwen4") {
             body["reasoning_effort"] = json!("low");
         }
-        for (k, v) in more.as_object().expect("an object") {
+        for (k, v) in more
+            .as_object()
+            .expect("each caller adds an object's settings")
+        {
             body[k] = v.clone();
         }
         body
@@ -373,13 +376,18 @@ impl Soak {
         self.body(json!([{"role": "user", "content": content}]), more)
     }
 
+    /// What the users write. One that panicked is a failure of the soak, not the end of the others.
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn fail(&self, what: String) {
         eprintln!("SOAK FAILURE: {what}");
-        self.shared.lock().unwrap().failures.push(what);
+        self.shared().failures.push(what);
     }
 
     fn done(&self, kind: &'static str, t: Option<&Timed>) {
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared();
         let s = &mut *s;
         for tally in [&mut s.window, &mut s.all] {
             *tally.done.entry(kind).or_default() += 1;
@@ -394,18 +402,18 @@ impl Soak {
         // Two bytes a token are fewer than any prompt here has, and a reply has 400 tokens at most.
         let long = body["messages"].to_string().len() / 2 + 400 > self.args.same_to;
         if long {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared();
             s.long = s.long.map(|n| n + 1);
         }
         let got = self.client.chat(body, None).await;
         if long {
-            self.shared.lock().unwrap().long[0] -= 1;
+            self.shared().long[0] -= 1;
         }
         match got {
             Ok(t) => {
                 self.done(kind, Some(&t));
                 let text = format!("{} {}", t.reply.reasoning, t.reply.content);
-                let codes = self.shared.lock().unwrap().codes.clone();
+                let codes = self.shared().codes.clone();
                 if let Some(code) = codes.iter().find(|&&c| Some(c) != own && names(&text, c)) {
                     self.fail(format!(
                         "{kind}: another conversation's {code} in {:?}",
@@ -423,7 +431,7 @@ impl Soak {
 
     /// How many long requests have begun, where none is under way.
     fn no_long(&self) -> Option<u64> {
-        let [now, ever] = self.shared.lock().unwrap().long;
+        let [now, ever] = self.shared().long;
         (now == 0).then_some(ever)
     }
 
@@ -432,7 +440,7 @@ impl Soak {
         if before.is_some() && self.no_long() == before {
             return self.fail(what);
         }
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared();
         s.window.differed += 1;
         s.all.differed += 1;
     }
@@ -498,7 +506,7 @@ impl Soak {
                 .collect::<String>()
         };
         let secret = format!("cobalt-{code}");
-        self.shared.lock().unwrap().codes.push(code);
+        self.shared().codes.push(code);
         let mut messages = vec![json!({"role": "user", "content": format!(
             "The password of the lighthouse is {secret}. {}\n\nWhat is the password of the lighthouse? \
              Answer in one short sentence.", filler(0)
@@ -644,7 +652,7 @@ async fn soak(args: Args) -> Result<usize, String> {
             unwell = 0;
         }
         if last || from.elapsed() >= window {
-            let mut tally = std::mem::take(&mut s.shared.lock().unwrap().window);
+            let mut tally = std::mem::take(&mut s.shared().window);
             let what = format!(
                 "{:.0} min{}",
                 start.elapsed().as_secs_f64() / 60.0,
@@ -660,7 +668,7 @@ async fn soak(args: Args) -> Result<usize, String> {
             _ => {}
         }
     }
-    let mut shared = s.shared.lock().unwrap();
+    let mut shared = s.shared();
     shared.all.print("in all", start.elapsed());
     println!("SOAK {} failures", shared.failures.len());
     Ok(shared.failures.len())
@@ -673,9 +681,11 @@ fn main() {
     });
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()
-        .expect("a runtime");
-    match rt.block_on(soak(args)) {
+        .build();
+    let failures = rt
+        .map_err(|e| format!("starting the runtime: {e}"))
+        .and_then(|rt| rt.block_on(soak(args)));
+    match failures {
         Ok(0) => {}
         Ok(_) => std::process::exit(1),
         Err(e) => {
@@ -837,16 +847,16 @@ mod tests {
             shared: Mutex::default(),
         };
         let counts = |s: &Soak| {
-            let s = s.shared.lock().unwrap();
+            let s = s.shared();
             (s.failures.len() as u64, s.all.differed)
         };
         s.repeated(0).await;
         assert_eq!(counts(&s), (1, 0), "no long request");
-        s.shared.lock().unwrap().long = [1, 1];
+        s.shared().long = [1, 1];
         s.repeated(0).await;
         assert_eq!(counts(&s), (1, 1), "beside one");
         // One that came and went while the reply was made.
-        s.shared.lock().unwrap().long = [0, 1];
+        s.shared().long = [0, 1];
         let before = s.no_long();
         s.reply("a long one", &s.ask(&"x".repeat(3000), json!({})), None)
             .await;

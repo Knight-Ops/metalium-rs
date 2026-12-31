@@ -18,33 +18,15 @@ use burn_tensor::{Int, Tensor};
 use super::card_op::{card_op, card_op_or, float, int, on_card};
 use crate::tensor::{DramRef, TtTensor};
 
-/// Whether the state shift is written in place ([`set_conv_one_op`]): on; off only for gates'
-/// comparisons.
-fn knob() -> &'static std::sync::atomic::AtomicBool {
-    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    &ON
-}
-
-/// Turn the in-place state shift off (or back on), process-wide: off, the state is the
-/// window's row view and a traced step writes it back after the step, as before it. For gates'
-/// comparisons only.
-#[doc(hidden)]
-pub fn set_conv_one_op(on: bool) {
-    knob().store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Whether the in-place state shift is on ([`set_conv_one_op`]).
-#[doc(hidden)]
-pub fn conv_one_op() -> bool {
-    knob().load(std::sync::atomic::Ordering::SeqCst)
-}
-
 /// `state` (`[n, past, c]`) written in place with rows `from..from + past` of each batch row of
 /// `window` (`[n, w, c]`), as one op, when the open capture owns `state` and both are 32-bit
 /// buffers on the card. `None` for anything else, nothing queued: the caller takes the
 /// window's rows as a view.
 pub(crate) fn shift_tt(state: &TtTensor, window: &TtTensor, from: usize) -> Option<TtTensor> {
-    if !conv_one_op() || state.device != window.device || state.dtype() != window.dtype() {
+    if !crate::switches::conv_one_op()
+        || state.device != window.device
+        || state.dtype() != window.dtype()
+    {
         return None;
     }
     let (ss, ws) = (state.shape().to_vec(), window.shape().to_vec());
@@ -107,7 +89,7 @@ fn rows_of(window: TtTensor, from: usize, past: usize) -> TtTensor {
 /// where a traced step owns the state (its replay then needs no write-back), on `TtBackend` and
 /// `Tt`. Call it after the step's last read of `state` (the window's `cat`) and, for the fewest
 /// barriers, after the arithmetic that reads the window: the shift then joins the run its next
-/// op begins. `None` on another backend, with the shift turned off ([`set_conv_one_op`]) or for
+/// op begins. `None` on another backend, with the shift turned off ([`crate::set_conv_one_op`]) or for
 /// a dtype or rank it does not take: the caller narrows the window.
 pub fn conv_state_shift<B: burn_backend::Backend>(
     state: &Tensor<B, 3>,
@@ -116,7 +98,7 @@ pub fn conv_state_shift<B: burn_backend::Backend>(
 ) -> Option<Tensor<B, 3>> {
     let [n, past, c] = state.dims();
     let [wn, w, wc] = window.dims();
-    if !conv_one_op()
+    if !crate::switches::conv_one_op()
         || state.dtype() != window.dtype()
         || !matches!(state.dtype(), DType::F32 | DType::BF16)
         || n != wn
@@ -137,26 +119,6 @@ pub fn conv_state_shift<B: burn_backend::Backend>(
     made.map(|[y]| y.float())
 }
 
-/// Whether a prompt chunk's short convolution runs as one op ([`causal_conv`]): on; off
-/// only for gates' comparisons.
-fn conv_knob() -> &'static std::sync::atomic::AtomicBool {
-    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    &ON
-}
-
-/// Turn the one-op causal convolution off (or back on), process-wide: off, [`causal_conv`]
-/// declines and the caller composes it. For gates' comparisons only.
-#[doc(hidden)]
-pub fn set_causal_conv(on: bool) {
-    conv_knob().store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Whether the one-op causal convolution is on ([`set_causal_conv`]).
-#[doc(hidden)]
-pub fn causal_conv_on() -> bool {
-    conv_knob().load(std::sync::atomic::Ordering::SeqCst)
-}
-
 pub use tt_kernels::causal_conv::Epilogue as ConvEpilogue;
 
 /// `epilogue` of the causal depthwise convolution of `x` (`[1, t, c]`) after the `past = (k -
@@ -166,7 +128,7 @@ pub use tt_kernels::causal_conv::Epilogue as ConvEpilogue;
 /// the composition `cat`, slices, `x * tap` and `acc + product` a tap, then the epilogue's ops
 /// (`silu`; or `(y + x) / scale`). The window is never materialized. The state is read, not
 /// advanced. All F32, one sequence, 2..=4 taps carrying at most 32 rows; `None` for anything else,
-/// on another backend, or with the op turned off ([`set_causal_conv`]): the caller composes it.
+/// on another backend, or with the op turned off ([`crate::set_causal_conv`]): the caller composes it.
 pub fn causal_conv<B: burn_backend::Backend>(
     x: &Tensor<B, 3>,
     state: &Tensor<B, 3>,
@@ -177,7 +139,7 @@ pub fn causal_conv<B: burn_backend::Backend>(
     let [n, t, c] = x.dims();
     let [sn, past, sc] = state.dims();
     let [wn, k, wc] = taps.dims();
-    let fits = causal_conv_on()
+    let fits = crate::switches::causal_conv_on()
         && n == 1
         && sn == 1
         && wn == 1
@@ -201,7 +163,7 @@ pub fn causal_conv<B: burn_backend::Backend>(
         [(&[1, t, c], DType::F32)],
         move |[x, state, taps]| {
             let device = x.device;
-            if !causal_conv_on()
+            if !crate::switches::causal_conv_on()
                 || state.device != device
                 || taps.device != device
                 || ![x, state, taps].iter().all(|t| t.is_stored_f32())
@@ -318,7 +280,7 @@ impl<B: burn_backend::Backend> WindowRows<B> {
 /// (`Session::conv_carry`): `x` read where it lies, a column slice of a joined projection
 /// included, its indices made once a chunk ([`WindowRows::new`]). Bit for bit the window's row
 /// select and the composition of `select`s and `mask_where`: the same datums, moved. `None` on
-/// another backend, with the one-op convolution turned off ([`set_causal_conv`]), or for a shape
+/// another backend, with the one-op convolution turned off ([`crate::set_causal_conv`]), or for a shape
 /// or dtype it does not take: the caller composes it.
 pub fn window_rows<B: burn_backend::Backend>(
     state: &Tensor<B, 3>,
@@ -328,7 +290,7 @@ pub fn window_rows<B: burn_backend::Backend>(
     let [n, t, c] = x.dims();
     let [sn, past, sc] = state.dims();
     let index = rows.index.as_ref()?;
-    let fits = causal_conv_on()
+    let fits = crate::switches::causal_conv_on()
         && n == 1
         && sn == 1
         && sc == c

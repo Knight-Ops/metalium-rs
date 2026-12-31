@@ -57,7 +57,9 @@ pub use merge::{attention_bounded_divide, attention_bounded_merge};
 use roles::{binary_with, block_programs, BlockOf};
 pub use shape::{fits, shape, shape_of_rows, shortened};
 use shape::{plan, Slots};
-pub use share::{copies, probe_copies, CopyFault};
+#[cfg(any(test, feature = "test-probes"))]
+pub use share::probe_copies;
+pub use share::{copies, CopyFault};
 use share::{parts, reads_of, restore, shared_reads, Counts, Part, SHARED};
 
 /// The largest `|score|` (after the scale) a caller may bring: `e^60 < 2^87`, so a sum of 2^20 of

@@ -1,21 +1,23 @@
 //! Programs in the units' caches: a segment's stored form, its fused form, and its place there.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tt_device::{Device, Transport};
+use tt_device::{Device, Transport, Window};
 use tt_isa::dm::words;
 use tt_isa::isa::Instruction;
+use tt_isa::noc::{Noc0, NocCoord};
 
 use super::host_dma::with_words_le_bytes;
 use super::probes::PROBE_SKIP_STREAM_RESTORE;
-use super::program_bytes::{op_programs_charge, program_meter_charge};
+use super::program_bytes::ProgramMeters;
 use super::segments::Segment;
 use super::unit::running;
-use super::{program_meter, Session, Unit};
+use super::{Session, Unit};
 use crate::code::Programs;
 use crate::memo::MemoCache;
-use crate::runtime::RunError;
+use crate::probe::{Meter, Switch};
+use crate::program_cache::ProgramCache;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceError};
 
@@ -51,7 +53,7 @@ pub(super) fn stored_program(
     const MOST: usize = 3 * 2048;
     static MEMO: MemoCache<Key, Arc<StoredProgram>> = MemoCache::bounded("stored programs", MOST);
     // 0 pushed, 1 fused, 2 fused and mutated ([`probe_fuse_mutation`]).
-    let fuse = match (fuse && t == 1, PROBE_FUSE_MUTATION.load(Ordering::Relaxed)) {
+    let fuse = match (fuse && t == 1, PROBE_FUSE_MUTATION.on()) {
         (false, _) => 0u8,
         (true, false) => 1,
         (true, true) => 2,
@@ -148,15 +150,16 @@ pub fn fused_placements() -> u64 {
 }
 
 /// Where the last fused program was placed, on whichever unit placed it last.
-static LAST_FUSED_AT: AtomicU64 = AtomicU64::new(0);
+static LAST_FUSED_AT: Meter = Meter::zero();
 
 /// [`LAST_FUSED_AT`]: a gate's evidence that two fused programs ran from one address.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_last_fused_at() -> u64 {
-    LAST_FUSED_AT.load(Ordering::Relaxed)
+    LAST_FUSED_AT.count()
 }
 
-static PROBE_FUSE_MUTATION: AtomicBool = AtomicBool::new(false);
+static PROBE_FUSE_MUTATION: Switch = Switch::off();
 
 /// A gate's negative control, never for use: fused code built from now on has the immediate of
 /// every `SFPLOADI` (the constants its program loads) changed in its lowest bit, after the host's
@@ -165,8 +168,9 @@ static PROBE_FUSE_MUTATION: AtomicBool = AtomicBool::new(false);
 /// gate's outputs.) A gate that compares fused against pushed results must then see them differ, which
 /// shows the card ran the fused code. The kernel's synchronisation is left as it was.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_fuse_mutation(on: bool) {
-    PROBE_FUSE_MUTATION.store(on, Ordering::Relaxed);
+    PROBE_FUSE_MUTATION.set(on);
 }
 
 /// [`probe_fuse_mutation`]'s change.
@@ -193,20 +197,27 @@ fn fused_form(code: &crate::code::Code) -> Option<Vec<u32>> {
 /// has finished. If fragmentation leaves no room beside what is pinned, the
 /// cache starts again from empty: ownership grouping keeps programs within
 /// the region, so they always fit a fresh one. With `fuse`, a program that has a fused form is
-/// placed as that; `label` names the op in the program meter and in a refusal.
+/// placed as that; `label` names the op in `meters`, the open capture's, and in a refusal.
 pub(super) fn place_programs<T: Transport>(
     dev: &mut Device<T>,
     unit: &mut Unit,
     seg: &Segment,
     fuse: bool,
     label: &'static str,
+    mut meters: Option<&mut ProgramMeters>,
 ) -> Result<Vec<[(u32, u32); 3]>, PlaceError> {
-    use crate::program_cache::{CacheError, Placed};
     let in_flight = !unit.queued.is_empty();
     let tile = unit.tile;
     let roles = running(unit.resident.as_ref(), tile).map_err(PlaceError::Failed)?;
     let window = roles.window();
-    let cache = &mut unit.programs;
+    let mut placer = Placer {
+        dev,
+        window,
+        tile,
+        cache: &mut unit.programs,
+        in_flight,
+        meters: meters.as_deref_mut(),
+    };
     let use_map = seg.programs.len() > 8;
     for attempt in 0..2 {
         let mut placed: Vec<[(u32, u32); 3]> = Vec::with_capacity(seg.programs.len());
@@ -237,38 +248,14 @@ pub(super) fn place_programs<T: Transport>(
                     hash: h,
                     ..
                 } = *stored;
-                // A trace's programs may make room only once nothing queued can run them: a
-                // replay restores them (`Session::replay`).
-                let placed_here = cache.place_hashed_evicting(words, h, !in_flight);
-                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
-                    program_meter_charge(
-                        tile,
-                        h,
-                        (words.len() as u64 * 4).next_multiple_of(16),
-                        label,
-                    );
-                    op_programs_charge(tile, h, (words.len() as u64 * 4).next_multiple_of(16));
-                }
-                let at = match placed_here {
-                    Ok(Placed::Hit(at)) => at,
-                    Ok(Placed::Upload(at)) => {
-                        with_words_le_bytes(words, |bytes| dev.l1_write(window, tile, at, bytes))
-                            .map_err(|e| PlaceError::Failed(e.into()))?;
-                        at
-                    }
-                    Ok(Placed::Bypass) => {
-                        return Err(PlaceError::Failed(TensorError::Shape(
-                            "a resident list names a program too large to cache".into(),
-                        )))
-                    }
-                    Err(CacheError::Full { .. }) => {
-                        full = true;
-                        break 'kernels;
-                    }
+                let too_large = "a resident list names a program too large to cache";
+                let Some(at) = placer.place(words, h, label, too_large)? else {
+                    full = true;
+                    break 'kernels;
                 };
                 if len_word & tt_isa::ttinsn::FUSED != 0 {
                     FUSED_PLACED.fetch_add(1, Ordering::Relaxed);
-                    LAST_FUSED_AT.store(at, Ordering::Relaxed);
+                    LAST_FUSED_AT.note(at);
                 }
                 p[t] = (crate::l1::address(at), len_word);
             }
@@ -278,52 +265,9 @@ pub(super) fn place_programs<T: Transport>(
             placed.push(p);
         }
         if !full && seg.streaming {
-            let capacity = seg.entries[0][3];
-            let mut scripts = [(0u32, 0u32); 3];
-            for (role, script) in scripts.iter_mut().enumerate() {
-                let mut words = vec![
-                    tt_isa::dataflow::VERSION,
-                    placed.len() as u32,
-                    capacity,
-                    role as u32,
-                ];
-                for programs in &placed {
-                    words.extend([programs[role].0, programs[role].1, 0, 0]);
-                }
-                let length = words.len() as u32 | tt_isa::dataflow::STREAMED;
-                let words: Arc<[u32]> = words.into();
-                let hash = crate::program_cache::hash(&words);
-                // As the kernels' programs above: another trace's held scripts may make room once
-                // nothing queued can run them (a replay restores them, as it does its programs).
-                let placed_here = cache.place_hashed_evicting(&words, hash, !in_flight);
-                if matches!(placed_here, Ok(Placed::Hit(_) | Placed::Upload(_))) {
-                    let bytes = (words.len() as u64 * 4).next_multiple_of(16);
-                    program_meter_charge(tile, hash, bytes, "(list scripts)");
-                    op_programs_charge(tile, hash, bytes);
-                }
-                let address = match placed_here {
-                    Ok(Placed::Hit(address)) => address,
-                    Ok(Placed::Upload(address)) => {
-                        with_words_le_bytes(&words, |bytes| {
-                            dev.l1_write(window, tile, address, bytes)
-                        })
-                        .map_err(|error| PlaceError::Failed(error.into()))?;
-                        address
-                    }
-                    Err(CacheError::Full { .. }) => {
-                        full = true;
-                        break;
-                    }
-                    _ => {
-                        return Err(PlaceError::Failed(TensorError::Shape(
-                            "streaming program does not fit the resident cache".into(),
-                        )))
-                    }
-                };
-                *script = (crate::l1::address(address), length);
-            }
-            if !full {
-                return Ok(vec![scripts]);
+            match placer.place_scripts(&placed, seg.entries[0][3])? {
+                Some(scripts) => return Ok(vec![scripts]),
+                None => full = true,
             }
         }
         if !full {
@@ -336,14 +280,99 @@ pub(super) fn place_programs<T: Transport>(
         if in_flight {
             return Err(PlaceError::Full);
         }
-        cache.unpin_all();
+        placer.cache.unpin_all();
         if attempt == 0 {
             // All but what a trace holds, which its replays run.
-            cache.clear_unheld();
+            placer.cache.clear_unheld();
         }
     }
-    // Cleared of everything no trace holds and still refused: say what the
-    // traces leave and what the list asked for.
+    Err(refused_for_room(unit, seg, fuse, label, meters.as_deref()))
+}
+
+/// Where a list's programs are put: a tile's program cache, and the tile it mirrors.
+struct Placer<'a, T: Transport> {
+    dev: &'a mut Device<T>,
+    window: &'a Window,
+    tile: NocCoord<Noc0>,
+    cache: &'a mut ProgramCache,
+    /// Whether lists are queued on the tile, which may run what a trace holds: such programs make
+    /// room only once nothing queued can run them (a replay puts them back, `Session::replay`).
+    in_flight: bool,
+    meters: Option<&'a mut ProgramMeters>,
+}
+
+impl<T: Transport> Placer<'_, T> {
+    /// `words` resident on the tile, pinned: where, or `None` if the cache has no room beside what
+    /// is pinned. `label` names the op they are for in the meters, `too_large` what is refused of
+    /// words no empty cache would take.
+    fn place(
+        &mut self,
+        words: &Arc<[u32]>,
+        hash: u64,
+        label: &'static str,
+        too_large: &str,
+    ) -> Result<Option<u64>, PlaceError> {
+        use crate::program_cache::{CacheError, Placed};
+        let placed = (self.cache).place_hashed_evicting(words, hash, !self.in_flight);
+        let at = match placed {
+            Ok(Placed::Hit(at) | Placed::Upload(at)) => at,
+            Ok(Placed::Bypass) => {
+                return Err(PlaceError::Failed(TensorError::Shape(too_large.into())))
+            }
+            Err(CacheError::Full { .. }) => return Ok(None),
+        };
+        if let Some(m) = &mut self.meters {
+            m.segment(self.tile, hash, words.len(), label);
+        }
+        if matches!(placed, Ok(Placed::Upload(_))) {
+            with_words_le_bytes(words, |bytes| {
+                self.dev.l1_write(self.window, self.tile, at, bytes)
+            })
+            .map_err(|e| PlaceError::Failed(e.into()))?;
+        }
+        Ok(Some(at))
+    }
+
+    /// Each role's script of a streaming list whose kernels are `placed`: what it runs of each, in
+    /// order. `None` as [`Placer::place`].
+    fn place_scripts(
+        &mut self,
+        placed: &[[(u32, u32); 3]],
+        capacity: u32,
+    ) -> Result<Option<[(u32, u32); 3]>, PlaceError> {
+        let mut scripts = [(0u32, 0u32); 3];
+        for (role, script) in scripts.iter_mut().enumerate() {
+            let mut words = vec![
+                tt_isa::dataflow::VERSION,
+                placed.len() as u32,
+                capacity,
+                role as u32,
+            ];
+            for programs in placed {
+                words.extend([programs[role].0, programs[role].1, 0, 0]);
+            }
+            let length = words.len() as u32 | tt_isa::dataflow::STREAMED;
+            let words: Arc<[u32]> = words.into();
+            let hash = crate::program_cache::hash(&words);
+            let too_large = "streaming program does not fit the resident cache";
+            let Some(at) = self.place(&words, hash, "(list scripts)", too_large)? else {
+                return Ok(None);
+            };
+            *script = (crate::l1::address(at), length);
+        }
+        Ok(Some(scripts))
+    }
+}
+
+/// `seg`, refused for room by a cache cleared of everything no trace holds: what the traces leave,
+/// and what the list asked for.
+fn refused_for_room(
+    unit: &Unit,
+    seg: &Segment,
+    fuse: bool,
+    label: &'static str,
+    meters: Option<&ProgramMeters>,
+) -> PlaceError {
     let mut seen = std::collections::HashSet::new();
     let mut needed = 0u64;
     for programs in &seg.programs {
@@ -351,14 +380,18 @@ pub(super) fn place_programs<T: Transport>(
             if program.is_empty() {
                 continue;
             }
-            let stored = stored_program(programs, t, fuse, label).map_err(PlaceError::Failed)?;
+            let stored = match stored_program(programs, t, fuse, label) {
+                Ok(stored) => stored,
+                Err(e) => return PlaceError::Failed(e),
+            };
             if seen.insert(stored.hash) {
                 needed += (stored.words.len() as u64 * 4).next_multiple_of(16);
             }
         }
     }
-    let room = cache.room();
-    let (largest, metered) = program_meter(tile);
+    let room = unit.programs.room();
+    let tile = unit.tile;
+    let (largest, metered) = meters.map_or_else(Default::default, |m| m.largest(tile));
     let largest: Vec<String> = largest.iter().map(|(b, op)| format!("{op} {b}")).collect();
     let why = format!(
         "a list's programs do not fit the program cache of the unit at {tile:?}: the list needs \
@@ -372,7 +405,7 @@ pub(super) fn place_programs<T: Transport>(
         room.who(),
         largest.join(", ")
     );
-    Err(PlaceError::Failed(room_refusal(&room, needed, why)))
+    PlaceError::Failed(room_refusal(&room, needed, why))
 }
 
 /// `refused`, a capture's list refused for room, with why no program segment was begun
@@ -496,7 +529,7 @@ impl<T: Transport> Session<T> {
                 .encode(),
             );
         }
-        if copies.is_empty() || PROBE_SKIP_STREAM_RESTORE.load(Ordering::Relaxed) {
+        if copies.is_empty() || PROBE_SKIP_STREAM_RESTORE.on() {
             return;
         }
         let n = copies.len();
@@ -530,7 +563,12 @@ impl<T: Transport> Session<T> {
         let hash = crate::program_cache::hash(&words);
         let mut segmented = false;
         for attempt in 0..3 {
-            let Session { dev, units, .. } = self;
+            let Session {
+                dev,
+                units,
+                capture,
+                ..
+            } = self;
             let unit = &mut units[u];
             let w = running(unit.resident.as_ref(), unit.tile)?.window();
             // Drained, a trace's programs may make room (a replay restores them).
@@ -538,20 +576,8 @@ impl<T: Transport> Session<T> {
                 .programs
                 .place_hashed_evicting(&words, hash, attempt >= 1)
             {
-                Ok(Placed::Hit(at)) => {
-                    op_programs_charge(
-                        unit.tile,
-                        hash,
-                        (words.len() as u64 * 4).next_multiple_of(16),
-                    );
-                    at
-                }
+                Ok(Placed::Hit(at)) => at,
                 Ok(Placed::Upload(at)) => {
-                    op_programs_charge(
-                        unit.tile,
-                        hash,
-                        (words.len() as u64 * 4).next_multiple_of(16),
-                    );
                     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     dev.l1_write(w, unit.tile, at, &bytes)?;
                     at
@@ -579,6 +605,9 @@ impl<T: Transport> Session<T> {
                     )))
                 }
             };
+            if let Some(c) = capture {
+                c.programs.setup(unit.tile, hash, words.len());
+            }
             return Ok(at);
         }
         unreachable!("the last attempt returns")
@@ -590,7 +619,8 @@ impl<T: Transport> Session<T> {
     /// program run at an address another one's code was run from (`docs/guide/kernel-fusion.md`:
     /// the runner invalidates its instruction cache first).
     #[doc(hidden)]
-    pub fn probe_forget_programs(&mut self) -> Result<(), RunError> {
+    #[cfg(any(test, feature = "test-probes"))]
+    pub fn probe_forget_programs(&mut self) -> Result<(), crate::runtime::RunError> {
         self.sync_run()?;
         for unit in &mut self.units {
             unit.programs.unpin_all();
@@ -650,6 +680,7 @@ impl<T: Transport> Session<T> {
     /// nothing: a gate's way to have a capture's programs lie apart, as what a measurement or an
     /// eager op leaves between them does.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_place_filler(
         &mut self,
         u: usize,

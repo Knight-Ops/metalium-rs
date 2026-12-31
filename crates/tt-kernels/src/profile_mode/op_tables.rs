@@ -37,11 +37,29 @@ pub(super) fn words_pushed(push: u64, words: u64) -> String {
     }
 }
 
+/// What some of a trace's covered ops took and moved.
+#[derive(Default)]
+struct Sum {
+    ops: u64,
+    span: u64,
+    barrier: u64,
+    bytes: OpBytes,
+}
+
+impl Sum {
+    fn add(&mut self, o: &OpInfo, m: &OpTime) {
+        self.ops += 1;
+        self.span += m.span;
+        self.barrier += m.barrier;
+        self.bytes.add(&o.bytes);
+    }
+}
+
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / 1e6
+}
+
 impl ProfileReport {
-    /// A trace's ops charged to the model code's sections (`burn_tt::profile::section`), then its
-    /// costliest call sites (a section and an op's label) by time and by entries. Written only
-    /// where some op was queued inside a section. Time is the covered ops' median spans; entries
-    /// and bytes count every op, covered or not.
     /// A trace's GDDR traffic (counted when it was stored, in the profile mode) against its covered
     /// ops' median spans: by label, then the step budget -- its bytes at [`CARD_READ_GBPS`] against
     /// its time, the products (ops that gathered a `B` operand) apart from everything else.
@@ -60,24 +78,15 @@ impl ProfileReport {
         if covered.iter().all(|(o, _)| o.bytes == OpBytes::default()) {
             return;
         }
-        #[derive(Default)]
-        struct Sum {
-            ops: u64,
-            span: u64,
-            barrier: u64,
-            bytes: OpBytes,
-        }
-        impl Sum {
-            fn add(&mut self, o: &OpInfo, m: &OpTime) {
-                self.ops += 1;
-                self.span += m.span;
-                self.barrier += m.barrier;
-                self.bytes.add(&o.bytes);
-            }
-        }
-        let mb = |b: u64| b as f64 / 1e6;
+        self.label_bytes(out, &covered);
+        self.step_budget(out, t.ops.len(), &covered);
+        self.product_endpoints(out, &covered);
+    }
+
+    /// The covered ops' traffic by label, the most bytes first.
+    fn label_bytes(&self, out: &mut String, covered: &[(&OpInfo, &OpTime)]) {
         let mut labels: BTreeMap<&str, Sum> = BTreeMap::new();
-        for (o, m) in &covered {
+        for (o, m) in covered {
             labels.entry(o.label).or_default().add(o, m);
         }
         let mut labels: Vec<_> = labels.into_iter().collect();
@@ -110,8 +119,13 @@ impl ProfileReport {
                 gbps(b.read + b.write - b.ahead, self.us(s.span)),
             );
         }
+    }
+
+    /// The step budget: the covered ops' bytes at [`CARD_READ_GBPS`] against their time, of a trace
+    /// of `ops` ops.
+    fn step_budget(&self, out: &mut String, ops: usize, covered: &[(&OpInfo, &OpTime)]) {
         let (mut products, mut rest, mut all) = (Sum::default(), Sum::default(), Sum::default());
-        for (o, m) in &covered {
+        for (o, m) in covered {
             all.add(o, m);
             if o.bytes.b > 0 {
                 products.add(o, m);
@@ -129,7 +143,7 @@ impl ProfileReport {
              | part | ops | us | MB moved | entries | GB/s | us at {CARD_READ_GBPS} GB/s | us over it |\n\
              |---|--:|--:|--:|--:|--:|--:|--:|",
             covered.len(),
-            t.ops.len(),
+            ops,
             self.us(all.span),
             mb(all.bytes.read),
             mb(all.bytes.write),
@@ -158,9 +172,12 @@ impl ProfileReport {
                 self.us(s.span) - floor(moved),
             );
         }
-        // Where the products' reads land: by label, their in-span reads by channel and NoC #0
-        // endpoint, each against an even share (1.00: every channel, or each of the 16 endpoints
-        // NoC #0 owns, read alike).
+    }
+
+    /// Where the products' reads land: by label, their in-span reads by channel and NoC #0
+    /// endpoint, each against an even share (1.00: every channel, or each of the 16 endpoints
+    /// NoC #0 owns, read alike).
+    fn product_endpoints(&self, out: &mut String, covered: &[(&OpInfo, &OpTime)]) {
         let mut by_label: BTreeMap<&str, (u64, OpBytes)> = BTreeMap::new();
         for (o, m) in covered.iter().filter(|(o, _)| o.bytes.b > 0) {
             let e = by_label.entry(o.label).or_default();
@@ -170,7 +187,9 @@ impl ProfileReport {
         if !by_label.is_empty() {
             let _ = writeln!(
                 out,
-                "\nWhere the products read in their spans (by channel and NoC #0 endpoint;                  busiest against an even share, 1.00 even):\n\n                 | label | us | span MB | busiest channel | its share | busiest endpoint | its share |\n\
+                "\nWhere the products read in their spans (by channel and NoC #0 endpoint; \
+                 busiest against an even share, 1.00 even):\n\n\
+                 | label | us | span MB | busiest channel | its share | busiest endpoint | its share |\n\
                  |---|--:|--:|--:|--:|--:|--:|"
             );
             for (label, (span, b)) in &by_label {

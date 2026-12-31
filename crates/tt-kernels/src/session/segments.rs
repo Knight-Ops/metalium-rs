@@ -1,6 +1,6 @@
 //! Cutting an op's steps into the segments a unit's command queues take ([`Segment`]).
 
-use super::linking::{admitted, execution_groups, Item};
+use super::linking::{admitted, execution_groups, Block, Item};
 use crate::code::Programs;
 use crate::job::records;
 use crate::runtime;
@@ -506,9 +506,6 @@ pub(super) fn streaming_segments(
     steps: Vec<Step>,
     cache: u64,
 ) -> Result<Vec<Segment>, TensorError> {
-    use crate::channel::Channel;
-    use tt_isa::dataflow::{Action, Release, Stream};
-
     let mut result = Vec::new();
     // Consecutive standalone transfers share one control list (and one queue
     // commit), as `control_segments` lays them out; consecutive `Transfer`s
@@ -564,114 +561,8 @@ pub(super) fn streaming_segments(
         if !transfers.is_empty() {
             result.extend(transfer_segments(std::mem::take(&mut transfers)));
         }
-        let capacity: u16 = if blocks[0].half.is_some() { 2 } else { 1 };
-        let (input, output) = (
-            Channel::local(0, Stream::Input, capacity),
-            Channel::local(0, Stream::Output, capacity),
-        );
-        let mut segment = Segment {
-            streaming: true,
-            resident: true,
-            ..Default::default()
-        };
-        let mut reader = vec![placeholder(words::KernelOp::Launch)];
-        let mut sections = Vec::with_capacity(blocks.len());
-        let depth = capacity as usize;
-        // Only a gather at least `depth` batches in reuses a slot, against a
-        // scatter at least `depth` batches before the end: a region of
-        // `depth` batches or fewer (one block per unit, often) needs none.
-        let batches = blocks.len();
-        let mut touched = Vec::with_capacity(batches);
-        let (mut reserved, mut sent) = (0, 0);
-        for (index, block) in blocks.iter().enumerate() {
-            let batch = BatchTouch::of(
-                (index >= depth).then_some(&block.gather.1),
-                (index + depth < batches).then_some(&block.scatter.1),
-                (reserved, sent),
-            );
-            reserved += transfer_credits(&block.gather.1, Action::Reserve);
-            sent += transfer_credits(&block.scatter.1, Action::Pop);
-            touched.push(batch);
-        }
-        for (index, block) in blocks.into_iter().enumerate() {
-            if segment.what.is_empty() {
-                segment.what = block.gather.0;
-            }
-            last_what = block.scatter.0;
-            segment.init = block.init;
-            segment.mop = block.mop;
-            segment.programs.push(block.programs);
-            // Before this batch's gather reuses its slot, the batch that last
-            // used the slot must be packed: whatever L1 T2 wrote, it has
-            // stopped. The staging layout keeps a gather off the outputs of
-            // the batches since (the other half), but a batch up to that one
-            // -- NC may lag `2 * depth - 1` behind, by the output credits --
-            // must also be released if this gather lands on what its scatter
-            // reads, as an unknown footprint is taken to. Disjoint, the gather
-            // overlaps NC's writes. What a multicast sender's batch sends ahead of its
-            // results, the transfer stream's reserve may already guard ([`BatchTouch`]).
-            let reuse = (index + 1).saturating_sub(depth);
-            let released = ((index + 1).saturating_sub(2 * depth)..reuse)
-                .rev()
-                .find(|&k| touched[index].waits_for(&touched[k]))
-                .map_or(0, |k| k + 1);
-            if released > 0 {
-                reader.push(
-                    words::Released {
-                        target: released as u32,
-                        which: Release::Written,
-                    }
-                    .encode(),
-                );
-            }
-            if reuse > released {
-                reader.push(
-                    words::Released {
-                        target: reuse as u32,
-                        which: Release::Packed,
-                    }
-                    .encode(),
-                );
-            }
-            reader.push(input.credit(Action::Reserve));
-            reader.extend(block.gather.1);
-            reader.push(input.credit(Action::Push));
-            // A planned capture keeps a list whose every write it dropped as a `WAIT`
-            // (`Session::apply_plan`); NC's section only writes, and its credits keep the
-            // batch's place.
-            sections.push(
-                block
-                    .scatter
-                    .1
-                    .into_iter()
-                    .filter(|e| *e != words::Wait::MOVES.encode())
-                    .collect(),
-            );
-            segment.steps += 3;
-        }
-        // A multicast sender's entries for a chunk (`tile_op::multicast`), up to its transfer
-        // pop, run a chunk ahead of the results: strip `c + 1` goes out before NC waits for chunk
-        // `c`'s output.
-        let writer = crate::tile_op::multicast::writer_list(
-            sections,
-            output.credit(Action::Wait),
-            output.credit(Action::Pop),
-        );
-        segment.kernels.push(1);
-        segment.waits.push((reader.len() + 1, 0));
-        reader.push(words::KernelWait { generation: 0 }.encode());
-        segment.entries.push(
-            words::Pair {
-                reader: reader.len() as u32,
-                writer: writer.len() as u32,
-                capacity: u32::from(capacity),
-                barriers: 0,
-            }
-            .encode(),
-        );
-        segment.entries.extend(reader);
-        segment.entries.extend(writer);
-        result.push(segment);
+        last_what = blocks.last().map_or(last_what, |b| b.scatter.0);
+        result.push(ownership_region(blocks));
     }
     if !control.is_empty() {
         result.extend(control_segments(control));
@@ -680,6 +571,121 @@ pub(super) fn streaming_segments(
         result.extend(transfer_segments(transfers));
     }
     Ok(result)
+}
+
+/// `blocks`, at least one, as one ownership region: B's section gathers for the roles, the roles
+/// compute, NC's section scatters, each batch's hand-overs by credits.
+fn ownership_region(blocks: Vec<Block>) -> Segment {
+    use crate::channel::Channel;
+    use tt_isa::dataflow::{Action, Release, Stream};
+
+    let capacity: u16 = if blocks[0].half.is_some() { 2 } else { 1 };
+    let (input, output) = (
+        Channel::local(0, Stream::Input, capacity),
+        Channel::local(0, Stream::Output, capacity),
+    );
+    let mut segment = Segment {
+        streaming: true,
+        resident: true,
+        ..Default::default()
+    };
+    let mut reader = vec![placeholder(words::KernelOp::Launch)];
+    let mut sections = Vec::with_capacity(blocks.len());
+    let depth = capacity as usize;
+    // Only a gather at least `depth` batches in reuses a slot, against a
+    // scatter at least `depth` batches before the end: a region of
+    // `depth` batches or fewer (one block per unit, often) needs none.
+    let batches = blocks.len();
+    let mut touched = Vec::with_capacity(batches);
+    let (mut reserved, mut sent) = (0, 0);
+    for (index, block) in blocks.iter().enumerate() {
+        let batch = BatchTouch::of(
+            (index >= depth).then_some(&block.gather.1),
+            (index + depth < batches).then_some(&block.scatter.1),
+            (reserved, sent),
+        );
+        reserved += transfer_credits(&block.gather.1, Action::Reserve);
+        sent += transfer_credits(&block.scatter.1, Action::Pop);
+        touched.push(batch);
+    }
+    for (index, block) in blocks.into_iter().enumerate() {
+        if segment.what.is_empty() {
+            segment.what = block.gather.0;
+        }
+        segment.init = block.init;
+        segment.mop = block.mop;
+        segment.programs.push(block.programs);
+        // Before this batch's gather reuses its slot, the batch that last
+        // used the slot must be packed: whatever L1 T2 wrote, it has
+        // stopped. The staging layout keeps a gather off the outputs of
+        // the batches since (the other half), but a batch up to that one
+        // -- NC may lag `2 * depth - 1` behind, by the output credits --
+        // must also be released if this gather lands on what its scatter
+        // reads, as an unknown footprint is taken to. Disjoint, the gather
+        // overlaps NC's writes. What a multicast sender's batch sends ahead of its
+        // results, the transfer stream's reserve may already guard ([`BatchTouch`]).
+        let reuse = (index + 1).saturating_sub(depth);
+        let released = ((index + 1).saturating_sub(2 * depth)..reuse)
+            .rev()
+            .find(|&k| touched[index].waits_for(&touched[k]))
+            .map_or(0, |k| k + 1);
+        if released > 0 {
+            reader.push(
+                words::Released {
+                    target: released as u32,
+                    which: Release::Written,
+                }
+                .encode(),
+            );
+        }
+        if reuse > released {
+            reader.push(
+                words::Released {
+                    target: reuse as u32,
+                    which: Release::Packed,
+                }
+                .encode(),
+            );
+        }
+        reader.push(input.credit(Action::Reserve));
+        reader.extend(block.gather.1);
+        reader.push(input.credit(Action::Push));
+        // A planned capture keeps a list whose every write it dropped as a `WAIT`
+        // (`Session::apply_plan`); NC's section only writes, and its credits keep the
+        // batch's place.
+        sections.push(
+            block
+                .scatter
+                .1
+                .into_iter()
+                .filter(|e| *e != words::Wait::MOVES.encode())
+                .collect(),
+        );
+        segment.steps += 3;
+    }
+    // A multicast sender's entries for a chunk (`tile_op::multicast`), up to its transfer
+    // pop, run a chunk ahead of the results: strip `c + 1` goes out before NC waits for chunk
+    // `c`'s output.
+    let writer = crate::tile_op::multicast::writer_list(
+        sections,
+        output.credit(Action::Wait),
+        output.credit(Action::Pop),
+    );
+    segment.kernels.push(1);
+    segment.waits.push((reader.len() + 1, 0));
+    reader.push(words::KernelWait { generation: 0 }.encode());
+    segment.entries.push(
+        words::Pair {
+            reader: reader.len() as u32,
+            writer: writer.len() as u32,
+            capacity: u32::from(capacity),
+            barriers: 0,
+        }
+        .encode(),
+    );
+    segment.entries.extend(reader);
+    segment.entries.extend(writer);
+    segment
 }
 
 /// One entry, or one whole op record (`tt_isa::dm::record`), which a list

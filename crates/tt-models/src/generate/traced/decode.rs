@@ -108,12 +108,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         choose_among(trace.output_tensor(0)?, [0, 1], allowed, sampler, draws)
     }
 
-    /// The tokens a [`Self::round`] takes, 0 where the model has none.
-    pub fn round_tokens(&self) -> usize {
-        self.model.held_rows()
-    }
-
-    /// Feed `tokens` ([`Self::round_tokens`] of them: the last token chosen, then guesses at those
+    /// Feed `tokens` (as many as the model's `held_rows`: the last token chosen, then guesses at those
     /// after it) from `position` on and return the greedy choice after each. Those from the first
     /// wrong guess on are the caller's to refuse, by feeding what follows from an earlier position:
     /// the next round's or step's `position` says how many of these were kept.

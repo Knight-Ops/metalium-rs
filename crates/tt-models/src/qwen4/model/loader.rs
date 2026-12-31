@@ -241,7 +241,11 @@ impl<B: Backend> Qwen4<B> {
 
     pub(super) fn guesser(&self) -> Option<&Mtp<B>> {
         let guesser = self.guesser.as_ref()?;
-        Some(guesser.downcast_ref().expect("a guesser of this backend"))
+        Some(
+            guesser
+                .downcast_ref()
+                .expect("`set_guesser` takes this backend's alone"),
+        )
     }
 
     /// The host reference of [`Qwen4::pretrained_for_inference`]: the same values in F32, every
@@ -253,7 +257,10 @@ impl<B: Backend> Qwen4<B> {
         let mut model = crate::quant::apply(self, &storage_plan(numerics), &crate::quant::Emulated);
         model.delta_blocks = delta_blocks(numerics);
         if let Some(format) = experts_format(numerics) {
-            let bank = model.bank.as_ref().expect("a bank");
+            let bank = model
+                .bank
+                .as_ref()
+                .expect("a model of `pretrained`, its experts in a bank");
             model.bank = Some(Arc::new(bank.rounded(format)));
         }
         model
@@ -285,7 +292,11 @@ impl<B: burn_tt::storage::StorageBackend> Qwen4<B> {
     /// (`burn_tt::tp::place_experts`, before its stored format lays it out). A layer's three F32
     /// matrices pass through the host one at a time. An error where a card refuses a matrix.
     pub fn with_dense_experts(mut self, format: Format, halves: bool) -> Result<Self, LoadError> {
-        let bank = self.bank.take().expect("a bank to read the experts from");
+        let bank = self.bank.take().ok_or_else(|| {
+            LoadError::Store(
+                "no expert bank to read the experts from: a model of `pretrained`".into(),
+            )
+        })?;
         let device = self.device();
         self.zeros = halves_or_none(halves);
         let layout = self.layout();

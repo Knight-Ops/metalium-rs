@@ -10,7 +10,7 @@ use burn::tensor::{DType, Tensor};
 
 use super::cache::Write;
 use super::config::LlamaConfig;
-use crate::nn::{linear, project, read_to, repeat_kv, write_at};
+use crate::nn::{linear, project, read_to, repeat_kv, split_columns, write_at, JoinableMlp};
 use crate::rope::Rope;
 
 pub(super) fn rms_norm<B: Backend>(cfg: &LlamaConfig, device: &B::Device) -> RmsNorm<B> {
@@ -61,16 +61,6 @@ pub struct SelfAttn<B: Backend> {
     pub(super) qkv: Option<Linear<B>>,
 }
 
-#[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    /// The two projections as loaded; `None` once fused into [`Mlp::gate_up`].
-    pub(super) gate_proj: Option<Linear<B>>,
-    pub(super) up_proj: Option<Linear<B>>,
-    pub(super) down_proj: Linear<B>,
-    /// `gate|up` as one `[hidden, 2 ff]` matrix ([`Llama::fused`]), as `qkv` is.
-    pub(super) gate_up: Option<Linear<B>>,
-}
-
 /// The projections `parts` as one matrix, their weights concatenated along the outputs, the parts
 /// themselves dropped: the fused matrix is the only copy of their weights. `None`, and `parts`
 /// untouched, unless every part is present, of one dtype and without a bias.
@@ -99,37 +89,12 @@ pub(super) fn part<B: Backend>(p: Option<&Linear<B>>) -> &Linear<B> {
     p.expect("a projection fused away is read only through its fused matrix")
 }
 
-/// `x @ W` for the fused `whole`, split back into the parts' outputs, `widths` columns each, the
-/// product in `stream` ([`project_into`]).
-fn project_split<B: Backend, const N: usize>(
-    x: Tensor<B, 3>,
-    whole: &Linear<B>,
-    widths: [usize; N],
-    stream: DType,
-) -> [Tensor<B, 3>; N] {
-    split(project_into(x, whole, stream), widths)
-}
-
-/// `y`'s column blocks of `widths`, left to right: views of it.
-pub(super) fn split<B: Backend, const N: usize>(
-    y: Tensor<B, 3>,
-    widths: [usize; N],
-) -> [Tensor<B, 3>; N] {
-    let [n, t, _] = y.dims();
-    let mut at = 0;
-    widths.map(|w| {
-        let part = y.clone().slice([0..n, 0..t, at..at + w]);
-        at += w;
-        part
-    })
-}
-
 #[derive(Module, Debug)]
 pub struct Layer<B: Backend> {
     input_layernorm: RmsNorm<B>,
     pub(super) self_attn: SelfAttn<B>,
     post_attention_layernorm: RmsNorm<B>,
-    pub(super) mlp: Mlp<B>,
+    pub(super) mlp: JoinableMlp<B>,
 }
 
 /// A named activation boundary: what each of a layer's products reads passes through it
@@ -188,12 +153,7 @@ impl<B: Backend> Layer<B> {
                 qkv: None,
             },
             post_attention_layernorm: rms_norm(cfg, device),
-            mlp: Mlp {
-                gate_proj: Some(linear(h, cfg.ff, device)),
-                up_proj: Some(linear(h, cfg.ff, device)),
-                down_proj: linear(cfg.ff, h, device),
-                gate_up: None,
-            },
+            mlp: JoinableMlp::new(h, cfg.ff, device),
         }
     }
 
@@ -236,7 +196,7 @@ impl<B: Backend> Layer<B> {
             |p: Tensor<B, 3>, count: usize| p.reshape([n, t, count, head_dim]).swap_dims(1, 2);
         let (qw, kvw) = (cfg.heads * head_dim, kv_heads * head_dim);
         let [q, k, v] = match &a.qkv {
-            Some(qkv) => project_split(h, qkv, [qw, kvw, kvw], stream),
+            Some(qkv) => split_columns(project_into(h, qkv, stream), [qw, kvw, kvw]),
             None => [
                 project_into(h.clone(), part(a.q_proj.as_ref()), stream),
                 project_into(h.clone(), part(a.k_proj.as_ref()), stream),
@@ -311,13 +271,7 @@ impl<B: Backend> Layer<B> {
             normed_as(&self.post_attention_layernorm, x.clone(), operand),
         );
         let m = &self.mlp;
-        let [gate, up] = match &m.gate_up {
-            Some(gate_up) => project_split(h, gate_up, [cfg.ff, cfg.ff], stream),
-            None => [
-                project_into(h.clone(), part(m.gate_proj.as_ref()), stream),
-                project_into(h, part(m.up_proj.as_ref()), stream),
-            ],
-        };
+        let [gate, up] = m.gate_and_up(h, |x, w| project_into(x, w, stream));
         let hidden = match operand {
             // Rounded once where it is made (`burn_tt::silu_mul_as`): the F32 product then the cast,
             // bit for bit but under the performance contract, whose BF16 one has a shorter exponential.

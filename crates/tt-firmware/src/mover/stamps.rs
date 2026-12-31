@@ -8,7 +8,7 @@ use super::{rd, wr, IS_NC};
 use crate::M;
 use tt_firmware::{noc, LocalCell};
 use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
-use tt_isa::dm::{self, op};
+use tt_isa::dm::{self, op, MoverError};
 
 /// Record `event` through the tile's timestamper, if this list is traced
 /// (`M.at(dm::TRACE)`). One 128-bit event per store, so the mover's events and the
@@ -45,7 +45,7 @@ pub(super) fn entry_stamp(word: TraceWord, head: &[u32; 8]) -> u32 {
     }
 }
 
-/// [`entry_stamp`] in a traced list, once in the image for the list's loop and [`run_loop`]'s.
+/// [`entry_stamp`] in a traced list, once in the image for the list's loop and `list::run_loop`'s.
 #[cold]
 #[inline(never)]
 fn entry_stamp_now(word: TraceWord, op: u32, w1: u32, w2: u32, w3: u32) -> u32 {
@@ -136,7 +136,7 @@ pub(super) static TRACE_DEPTH: LocalCell<u32> = LocalCell::new(0);
 pub(super) static TRACE_BARRIERS: LocalCell<u32> = LocalCell::new(0);
 #[link_section = ".local"]
 pub(super) static TRACE_WINDOW: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
-/// A replay ([`call`]) is running: its chunks are lists of one stamped scope, not each its own.
+/// A replay ([`super::replay::call`]) is running: its chunks are lists of one stamped scope, not each its own.
 #[link_section = ".local"]
 pub(super) static IN_CALL: LocalCell<bool> = LocalCell::new(false);
 
@@ -223,8 +223,8 @@ pub(super) fn begin_trace_scope(count: u32) {
 pub(super) fn end_trace_scope(
     me: (u8, u8),
     count: u32,
-    result: Result<(), u32>,
-) -> Result<(), u32> {
+    result: Result<(), MoverError>,
+) -> Result<(), MoverError> {
     let result = settle_end(me, result);
     if result.is_ok() {
         trace(true, tt_isa::mailbox::trace::LIST_END, count);
@@ -242,7 +242,7 @@ pub(super) fn count_barrier(wait: u32, stands_for: u32) {
     TRACE_BARRIERS.set(TRACE_BARRIERS.get() + counted);
 }
 
-/// Begin a traced list ([`run_entries_based`]): whether it is the outermost, a stamped scope of its
+/// Begin a traced list ([`super::list::run_entries_based`]): whether it is the outermost, a stamped scope of its
 /// own ([`begin_trace_scope`]), whose begin is stamped with the bytes read so far.
 #[cold]
 #[inline(never)]
@@ -263,8 +263,8 @@ pub(super) fn list_end(
     me: (u8, u8),
     outer: bool,
     count: u32,
-    result: Result<(), u32>,
-) -> Result<(), u32> {
+    result: Result<(), MoverError>,
+) -> Result<(), MoverError> {
     TRACE_DEPTH.set(TRACE_DEPTH.get() - 1);
     if outer {
         end_trace_scope(me, count, result)

@@ -2,8 +2,6 @@
 //!
 //! A comment here that names the module docs means [`super`]'s.
 
-use std::sync::atomic::Ordering::Relaxed;
-
 use tt_device::Transport;
 use tt_kernels::mesh::Begin;
 use tt_kernels::session::Session;
@@ -72,7 +70,7 @@ where
         let s1: Vec<&DramTensor> = sent1.iter().collect();
         let i0: Vec<&DramTensor> = into0.iter().collect();
         let i1: Vec<&DramTensor> = into1.iter().collect();
-        if PARK_AT.load(Relaxed) == self.exchanges + 1 {
+        if PARK_AT.get() == Some(self.exchanges + 1) {
             self.mesh.park_receiver(1)?;
             *PARKED
                 .lock()
@@ -91,12 +89,12 @@ where
         }
         // The pick's stays: its ids index the embedding on the next step (a stale one would
         // be refused there by its bound check).
-        let exchanged = match NO_EXCHANGES.on() && p.made != PICK {
+        let exchanged = match (self.no_exchanges || NO_EXCHANGES.on()) && p.made != PICK {
             true => self.mesh.null_exchange(),
             false => self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1]),
         };
-        for c in 0..2 {
-            self.mesh.card(c).set_op_label(was[c]);
+        for (c, label) in was.into_iter().enumerate() {
+            self.mesh.card(c).set_op_label(label);
         }
         exchanged?;
         self.exchanges += 1;

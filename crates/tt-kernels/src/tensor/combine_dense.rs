@@ -10,9 +10,11 @@ use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use super::error::{Result, TensorError};
 use super::work::{runs, Job, Step};
 use super::{DramTensor, Elem};
-use crate::code::Programs;
+use crate::code::{Code, Loop, Programs};
+use crate::emit;
 use crate::job::{face_row, read_bytes, read_part, slot, write_part, Entry};
 use crate::memo::KeptPrograms;
+use crate::probe::Probe;
 
 #[cfg(test)]
 mod tests;
@@ -29,29 +31,26 @@ const COMBINE_PICK_ROW: u32 = crate::sfpu::kernel::B_ROW;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CombineProbe {
     /// The op as built.
-    Off = 0,
+    Off,
     /// The unpacker reads each pick's block with `Tileize_mode` off: 1,024 contiguous datums
     /// from its first, not 32 rows at the pitch.
-    TileizeOff = 1,
+    TileizeOff,
     /// The packer packs the row-major sum as it lies (a plain pack), not in face order.
-    FaceOrderOff = 2,
+    FaceOrderOff,
 }
 
-static PROBE_COMBINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBE_COMBINE: Probe<CombineProbe> = Probe::unset();
 
 /// Turn a [`combine_dense_jobs`] control on, or off with [`CombineProbe::Off`]. Process-wide;
 /// a gate's negative control only (**results wrong**).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_combine_dense(p: CombineProbe) {
-    PROBE_COMBINE.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+    PROBE_COMBINE.set(p);
 }
 
 fn probing_combine() -> CombineProbe {
-    match PROBE_COMBINE.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => CombineProbe::TileizeOff,
-        2 => CombineProbe::FaceOrderOff,
-        _ => CombineProbe::Off,
-    }
+    PROBE_COMBINE.get().unwrap_or(CombineProbe::Off)
 }
 
 /// One half of [`combine_dense_jobs`]' double-buffered staging: the picks' index tile, its
@@ -247,34 +246,22 @@ fn combine_roles(
 
     // One tile column's adds, repeated a column.
     let add = crate::sfpu::ops::add_code_at(COMBINE_SUM_ROW, COMBINE_PICK_ROW, COMBINE_SUM_ROW);
-    let mut math = crate::code::Code::plain(vec![dp::state_id()]);
-    let block = math.ins.len() as u32;
-    math = math.then(crate::code::Code::plain(
-        sync::take(unpacked, Before::SFPU).to_vec(),
-    ));
+    let mut math = Code::plain(vec![dp::state_id()]);
+    let block = math.ins.len();
+    math.ins.extend(sync::take(unpacked, Before::SFPU));
     for j in 1..k {
         if j > 1 {
-            math = math.then(crate::code::Code::plain(
-                sync::take(unpacked, Before::SFPU).to_vec(),
-            ));
+            math.ins.extend(sync::take(unpacked, Before::SFPU));
         }
-        math = math.then(add.clone());
+        math.append(&add);
         let next = if j + 1 < k { pick_free } else { computed };
-        math = math.then(crate::code::Code::plain(
-            sync::post_after(Unit::Sfpu, next).to_vec(),
-        ));
+        math.ins.extend(sync::post_after(Unit::Sfpu, next));
     }
     if k == 1 {
-        math = math.then(crate::code::Code::plain(
-            sync::post_after(Unit::Sfpu, computed).to_vec(),
-        ));
+        math.ins.extend(sync::post_after(Unit::Sfpu, computed));
     }
     if w > 1 {
-        math.loops.push(crate::code::Loop {
-            start: block,
-            len: math.ins.len() as u32 - block,
-            count: w as u32,
-        });
+        math.loops.push(Loop::since(block, &math.ins, w));
     }
 
     let mut pack = vec![dp::state_id()];
@@ -299,25 +286,18 @@ fn combine_roles(
             } else {
                 // The configuration stands; only the output moves (`pack_with_config` drains
                 // the last column's `PACR`s first).
-                words
-                    .set(
-                        tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
-                        dp::pack_dest_units(to),
-                    )
-                    .unwrap();
+                emit::built(words.set(
+                    tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
+                    dp::pack_dest_units(to),
+                ));
             }
             pack.extend(dp::pack_with_config(&words, &dp::pack_face_order_body(1)));
         }
         pack.extend(sync::post_after(Unit::Packer, free));
     }
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let loops = [Vec::new(), math.loops, Vec::new()];
-    let code = [unpack, math.ins, pack];
-    for (t, (c, l)) in code.iter().zip(&loops).enumerate() {
-        crate::code::check(l, c.len() as u32)
-            .map_err(|e| TensorError::Shape(format!("a dense combine's role {t} program: {e}")))?;
-    }
-    Ok((code, loops))
+    crate::code::looped([Code::plain(unpack), math, Code::plain(pack)])
+        .map_err(|(t, e)| TensorError::Shape(format!("a dense combine's role {t} program: {e}")))
 }
 
 /// One block of [`combine_dense_jobs`]: token tile row `ti`, tile columns `j0..j0 + w` (within

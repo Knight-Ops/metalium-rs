@@ -19,6 +19,7 @@ use super::{fits, kernels, plan_slots, shape_error, slices, Slots, BLOCK};
 use crate::job::{push_block, read_tiles, write_tiles, Entry, ListNames};
 use crate::matmul::Arithmetic;
 use crate::memo::{Keep, KeptPrograms};
+use crate::probe::Probe;
 use crate::sfpu::kernel as sk;
 use crate::sfpu_roles::SfpuRoles;
 use crate::tensor::{share_semaphore_init, DramAlloc, DramTensor, Job, Result, Step, Work};
@@ -27,19 +28,15 @@ use crate::tensor::{share_semaphore_init, DramAlloc, DramTensor, Job, Result, St
 /// solve: what [`raw_kernels`] runs before a block's recurrence.
 const WIDE_KERNELS: usize = 12;
 
-/// Gate-only: whether [`delta_blocks_split`] runs (1), never (2), or where it pays (0).
-static SPLIT_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether [`delta_blocks_split`] runs; where it pays, if unset.
+static SPLIT_PROBE: Probe<bool> = Probe::unset();
 
 /// Force the raw rule's two stages on or off, or `None` for the choice. The same bits either way:
 /// for gates and timing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_delta_split(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(true) => 1,
-        Some(false) => 2,
-    };
-    SPLIT_PROBE.store(v, std::sync::atomic::Ordering::Relaxed);
+    SPLIT_PROBE.set(on);
 }
 
 /// The wide stage's tiles of a (value head, block), in one tile row of the tensor between the
@@ -164,11 +161,7 @@ fn build_recurrence(keep: &Keep, tiles: [usize; 2], how: Arithmetic) -> Result<V
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
 pub(crate) fn split_pays(nb: usize, jobs: usize, units: usize) -> bool {
-    match SPLIT_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => nb >= 2 && jobs < units,
-    }
+    SPLIT_PROBE.get().unwrap_or(nb >= 2 && jobs < units)
 }
 
 /// Whether both of [`delta_blocks_split`]'s stages fit L1 for heads of `[kd, vd]` whose recurrence

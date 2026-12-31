@@ -142,6 +142,7 @@ impl Applied {
     }
 
     /// Forget what [`Applied::touches`] found: the plan changed.
+    #[cfg(any(test, feature = "test-probes"))]
     pub(crate) fn forget_touches(&mut self) {
         self.touched = Default::default();
         *self
@@ -231,9 +232,8 @@ impl Applied {
                     head[0]
                 ));
             }
-            for (m, at) in moves.iter().zip(located) {
+            for (&m, at) in moves.iter().zip(located) {
                 let (t, tile, byte) = at.expect("checked");
-                let (from, len) = (m.l1, m.len);
                 if self.dropped(t) {
                     if !m.op.writes() {
                         return Err(format!(
@@ -242,112 +242,125 @@ impl Applied {
                     }
                     continue;
                 }
-                if m.op == words::MoveOp::Read {
-                    // A held tensor is read from the reader's holder; any other from its own copy.
-                    let src = match self.plan.held.get(&t) {
-                        Some(h) => *h.of.get(&u).ok_or_else(|| {
-                            format!("op {k}: unit {u} reads held tensor {t} from no holder")
-                        })?,
-                        None => u,
-                    };
-                    let held = crate::l1::address(self
-                        .address(t, src, tile)
-                        .ok_or_else(|| format!("op {k}: unit {u} reads tile {tile} of tensor {t}, which the plan has unit {src} not hold"))?
-                        + byte);
-                    let (x, y) = self.coords[src];
-                    let mut done = 0;
-                    while done < len {
-                        let len = (len - done).min(tt_isa::noc::niu::MAX_REQUEST_BYTES);
-                        let read = words::L1Read {
-                            x: u32::from(x),
-                            y: u32::from(y),
-                            from: held + done,
-                            to: m.l1 + done,
-                            len,
-                        };
-                        push_read(&mut out, read);
-                        done += len;
-                    }
-                } else if let Some(h) = self.plan.held.get(&t) {
-                    let before = out.len();
-                    for &v in &h.holders {
-                        let Some(at) = self.address(t, v, tile) else {
-                            continue;
-                        };
-                        let (x, y) = self.coords[v];
-                        let to = crate::l1::address(at + byte);
-                        out.push(
-                            words::L1Write {
-                                x: u32::from(x),
-                                y: u32::from(y),
-                                to,
-                                from,
-                                len,
-                            }
-                            .encode(),
-                        );
-                    }
-                    if out.len() == before {
-                        return Err(format!(
-                            "op {k}: tile {tile} of held tensor {t} has no holder"
-                        ));
-                    }
-                } else {
-                    for (at, units) in self.holders(t, tile) {
-                        let to = crate::l1::address(at + byte);
-                        let me = units.contains(&u).then_some(u);
-                        if me.is_some() {
-                            let (x, y) = self.coords[u];
-                            out.push(
-                                words::L1Write {
-                                    x: u32::from(x),
-                                    y: u32::from(y),
-                                    to,
-                                    from,
-                                    len,
-                                }
-                                .encode(),
-                            );
-                        }
-                        let others: Vec<(u8, u8)> = units
-                            .iter()
-                            .filter(|&&v| v != u)
-                            .map(|&v| self.coords[v])
-                            .collect();
-                        // A tile few units read goes to each by unicast: many producers'
-                        // path-reserved multicasts serialize (2e), and a unicast to a neighbour
-                        // costs no more than one to a rectangle of two.
-                        let rects = if others.len() <= UNICAST_READERS {
-                            others.iter().map(|&t| (t, t)).collect()
-                        } else {
-                            rectangles(&others)
-                        };
-                        for (s, e) in rects {
-                            out.push(if s == e {
-                                words::L1Write {
-                                    x: u32::from(s.0),
-                                    y: u32::from(s.1),
-                                    to,
-                                    from,
-                                    len,
-                                }
-                                .encode()
-                            } else {
-                                words::L1Multicast {
-                                    corners: words::Corners { start: s, end: e },
-                                    to,
-                                    from,
-                                    len,
-                                    run: 0,
-                                }
-                                .encode()
-                            });
-                        }
-                    }
+                let at = (t, tile, byte);
+                match m.op {
+                    words::MoveOp::Read => self.read_resident(&mut out, k, u, m, at)?,
+                    _ => self.write_resident(&mut out, k, u, m, at)?,
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Push unit `u`'s read `m` of resident tensor `t`, `byte` bytes into its tile `tile`, in op `k`:
+    /// from the reader's holder if the tensor is held, else from its own copy.
+    fn read_resident(
+        &self,
+        out: &mut Vec<[u32; 8]>,
+        k: usize,
+        u: usize,
+        m: words::Move,
+        (t, tile, byte): (usize, u32, u64),
+    ) -> Result<(), String> {
+        // A held tensor is read from the reader's holder; any other from its own copy.
+        let src = match self.plan.held.get(&t) {
+            Some(h) => *h
+                .of
+                .get(&u)
+                .ok_or_else(|| format!("op {k}: unit {u} reads held tensor {t} from no holder"))?,
+            None => u,
+        };
+        let held = crate::l1::address(self
+            .address(t, src, tile)
+            .ok_or_else(|| format!("op {k}: unit {u} reads tile {tile} of tensor {t}, which the plan has unit {src} not hold"))?
+            + byte);
+        let (x, y) = self.coords[src];
+        let mut done = 0;
+        while done < m.len {
+            let len = (m.len - done).min(tt_isa::noc::niu::MAX_REQUEST_BYTES);
+            let read = words::L1Read {
+                x: u32::from(x),
+                y: u32::from(y),
+                from: held + done,
+                to: m.l1 + done,
+                len,
+            };
+            push_read(out, read);
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Push unit `u`'s write `m` of resident tensor `t`, `byte` bytes into its tile `tile`, in op
+    /// `k`: to each holder of the tile if the tensor is held, else to every unit that reads it.
+    fn write_resident(
+        &self,
+        out: &mut Vec<[u32; 8]>,
+        k: usize,
+        u: usize,
+        m: words::Move,
+        (t, tile, byte): (usize, u32, u64),
+    ) -> Result<(), String> {
+        let (from, len) = (m.l1, m.len);
+        let write = |(x, y): (u8, u8), to| {
+            words::L1Write {
+                x: u32::from(x),
+                y: u32::from(y),
+                to,
+                from,
+                len,
+            }
+            .encode()
+        };
+        if let Some(h) = self.plan.held.get(&t) {
+            let before = out.len();
+            for &v in &h.holders {
+                let Some(at) = self.address(t, v, tile) else {
+                    continue;
+                };
+                out.push(write(self.coords[v], crate::l1::address(at + byte)));
+            }
+            if out.len() == before {
+                return Err(format!(
+                    "op {k}: tile {tile} of held tensor {t} has no holder"
+                ));
+            }
+            return Ok(());
+        }
+        for (at, units) in self.holders(t, tile) {
+            let to = crate::l1::address(at + byte);
+            if units.contains(&u) {
+                out.push(write(self.coords[u], to));
+            }
+            let others: Vec<(u8, u8)> = units
+                .iter()
+                .filter(|&&v| v != u)
+                .map(|&v| self.coords[v])
+                .collect();
+            // A tile few units read goes to each by unicast: many producers'
+            // path-reserved multicasts serialize, and a unicast to a neighbour
+            // costs no more than one to a rectangle of two.
+            let rects = if others.len() <= UNICAST_READERS {
+                others.iter().map(|&t| (t, t)).collect()
+            } else {
+                rectangles(&others)
+            };
+            for (s, e) in rects {
+                out.push(if s == e {
+                    write(s, to)
+                } else {
+                    words::L1Multicast {
+                        corners: words::Corners { start: s, end: e },
+                        to,
+                        from,
+                        len,
+                        run: 0,
+                    }
+                    .encode()
+                });
+            }
+        }
+        Ok(())
     }
 }
 

@@ -1,6 +1,7 @@
 //! The link's transmit queue: its commands, and the waits for it.
 
 use super::{fail, rd, wr, WAIT_POLLS};
+use tt_isa::eth::mover::EthMoverError;
 use tt_isa::eth::{self, mover};
 
 /// The command that sends L1 bytes to the partner's L1.
@@ -19,13 +20,13 @@ pub(super) fn txq_free() -> bool {
 }
 
 /// Wait for TXQ `DATA_QUEUE` to be ready for a command, bounded
-/// ([`mover::error::LINK`]).
+/// ([`EthMoverError::LINK`]).
 pub(super) fn txq_idle() {
     let mut polls = 0u32;
     while !txq_free() {
         polls += 1;
         if polls > WAIT_POLLS {
-            fail(mover::error::LINK);
+            fail(EthMoverError::LINK);
         }
     }
 }

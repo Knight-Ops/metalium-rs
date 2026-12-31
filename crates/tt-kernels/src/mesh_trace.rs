@@ -113,16 +113,6 @@ struct MeshTrace {
     matmuls: Vec<u64>,
 }
 
-/// What a mesh trace holds, for gates and diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MeshTraceInfo {
-    /// Phases (one session trace per chip that ran work between transfers).
-    pub phases: usize,
-    pub transfers: usize,
-    /// Session traces held, per chip.
-    pub segments: Vec<usize>,
-}
-
 struct MeshCapture {
     steps: Vec<Step>,
     matmuls: Vec<u64>,
@@ -216,21 +206,6 @@ impl<T: Transport> Fabric<T> {
                     let _ = session.release_trace(id);
                 }
             }
-        }
-    }
-
-    /// Drop an open mesh capture and everything it recorded (a panic in the
-    /// captured closure, an error in an op): no trace is made.
-    pub fn abort_mesh_trace(&mut self) {
-        if let Some(cap) = self.mesh.capture.take() {
-            for step in cap.steps {
-                if let Step::Phase(segments) = step {
-                    for (chip, id) in segments {
-                        let _ = self.chips[chip].session().release_trace(id);
-                    }
-                }
-            }
-            self.close_all_discarding();
         }
     }
 
@@ -408,28 +383,6 @@ impl<T: Transport> Fabric<T> {
             },
         );
         Ok(id)
-    }
-
-    /// What mesh trace `id` holds.
-    pub fn mesh_trace_info(&self, id: u64) -> Option<MeshTraceInfo> {
-        let trace = self.mesh.traces.get(&id)?;
-        let mut info = MeshTraceInfo {
-            phases: 0,
-            transfers: 0,
-            segments: vec![0; self.chips.len()],
-        };
-        for step in &trace.steps {
-            match step {
-                Step::Phase(segments) => {
-                    info.phases += 1;
-                    for &(chip, _) in segments {
-                        info.segments[chip] += 1;
-                    }
-                }
-                Step::Transfer(_) => info.transfers += 1,
-            }
-        }
-        Some(info)
     }
 
     /// Run mesh trace `id` again, in the capture's order: each phase's segments

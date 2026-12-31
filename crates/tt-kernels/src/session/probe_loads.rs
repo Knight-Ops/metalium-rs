@@ -4,7 +4,7 @@ use tt_device::Transport;
 use tt_isa::dm::words;
 
 use super::probes::PROBE_ROW_MISROUTE;
-use super::{ProbeWrites, Session, StreamOrder, RESET_BUDGET};
+use super::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, Step, TensorError};
 
 /// Where [`Session::probe_row_delivery`] keeps its row on each unit (byte addresses in `DATA`).
@@ -19,6 +19,28 @@ pub struct RowLayout {
     pub dst: u64,
     /// The twin's slots' bytes.
     pub bytes: u64,
+}
+
+/// How [`Session::probe_stream`] deals a tensor's tiles over its units.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamOrder {
+    /// Unit `u` reads columns `u, u + units, ..`, each down its tile rows: how an `m = 1`
+    /// product deals its `B`, a column a job.
+    Columns,
+    /// Each unit reads one contiguous share of the tiles, row-major: consecutive tiles, so
+    /// consecutive channels.
+    Rows,
+}
+
+/// What a [`Session::probe_multicast`] sends: multicasts to the receivers' rectangles, their
+/// acknowledgements settled once a strip (`run`, as a product's sender does) or after each request;
+/// or a unicast write to each receiver.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeWrites {
+    Multicast { run: bool },
+    Unicast,
 }
 
 impl<T: Transport> Session<T> {
@@ -483,7 +505,7 @@ impl<T: Transport> Session<T> {
                 return e;
             }
             let mut from = holder_of[&u];
-            if PROBE_ROW_MISROUTE.load(std::sync::atomic::Ordering::Relaxed) {
+            if PROBE_ROW_MISROUTE.on() {
                 let k = reading
                     .iter()
                     .position(|&r| r == from)

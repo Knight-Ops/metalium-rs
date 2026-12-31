@@ -12,7 +12,8 @@ pub(super) fn strip_generation_tags(template: &str) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{%") {
-        let Some(len) = rest[start..].find("%}") else {
+        // Of `{%}` the `%` opens the tag, and does not end it too.
+        let Some(len) = rest[start + 2..].find("%}").map(|n| n + 2) else {
             break;
         };
         let tag = &rest[start + 2..start + len];
@@ -211,7 +212,9 @@ mod tests {
             strip_generation_tags(t),
             "{%- if x -%}{{- r -}}{%- endif -%}a"
         );
-        assert_eq!(strip_generation_tags("{{ a }} {% b"), "{{ a }} {% b");
+        for same in ["{{ a }} {% b", "a{%}", "a{%} b %}c"] {
+            assert_eq!(strip_generation_tags(same), same);
+        }
     }
 
     #[test]

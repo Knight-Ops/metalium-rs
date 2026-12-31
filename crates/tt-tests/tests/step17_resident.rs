@@ -1,7 +1,7 @@
 //! Phase 9 gate: resident role firmware computes what reset-per-run does.
 //!
-//! `session::matmul_on` resets the tile and loads three images before every
-//! chunk -- the path every gate so far has trusted. `Session::matmul` resets
+//! `reset_product::matmul_reset_per_run` resets the tile and loads three images
+//! before every chunk. `Session::matmul` resets
 //! once, when the session opens, and leaves the images running
 //! (`runtime::Resident`, `mailbox::GENERATION`). The claim is that nothing a
 //! kernel reads is inherited from the one before, so the two are bit-identical:
@@ -12,9 +12,10 @@
 use tt_device::Transport;
 use tt_kernels::matmul::{Fidelity, HostProduct, SrcRoute};
 use tt_kernels::runtime::{Kernel, Schedule};
-use tt_kernels::session::{matmul_on, Session, TileChoice};
+use tt_kernels::session::{Session, TileChoice};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::BUDGET;
+use tt_tests::reset_product::matmul_reset_per_run;
 use tt_ttsim::fork_scope;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
@@ -76,8 +77,9 @@ fn reference<T: tt_device::Transport>(
     let images = *s.images();
     let how = (ROUTE, fid).into();
     let product = HostProduct { a, b, mkn, how };
-    let c = matmul_on(s.device(), tile, &images, product, BUDGET).unwrap_or_else(|e| panic!("{e}"));
-    // `matmul_on` leaves every core held; bring the resident roles back.
+    let c = matmul_reset_per_run(s.device(), tile, &images, product, BUDGET)
+        .unwrap_or_else(|e| panic!("{e}"));
+    // That leaves every core held; bring the resident roles back.
     s.prepare().unwrap_or_else(|e| panic!("{e}"));
     c
 }

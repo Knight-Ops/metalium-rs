@@ -12,9 +12,10 @@ use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::tile::L1Format;
 
 use crate::code::Programs;
+use crate::l1::Requirements;
 use crate::matmul::{ResidentBlock, SrcRoute};
 use crate::runtime::SemaphoreInit;
-use crate::tensor::{block_ref, DramTensor, Job, Result, Step};
+use crate::tensor::{block_ref, DramTensor, Job, Result, Step, TensorError};
 
 /// One entry of a data-mover list, or one of a record's.
 pub(crate) type Entry = [u32; 8];
@@ -88,6 +89,29 @@ pub(crate) fn in_rounds<J: Default + Clone>(lists: Vec<Vec<J>>, units: usize) ->
         }
     }
     laid
+}
+
+/// Where the L1 `regions` of a kernel of B's and NC's alone start, each `(name, bytes)`. `what` is whose
+/// they are, as an error says it. The mover does not check that the slots a row record names
+/// (`record::SELECT_ROWS`, `record::SCATTER_ROWS`) are in the data arena: they come from here, and here
+/// they are checked.
+pub(crate) fn transfer_scratch<const N: usize>(
+    what: &str,
+    regions: [(&'static str, u64); N],
+) -> Result<[u32; N]> {
+    let mut req = Requirements::new(1);
+    let bufs = regions.map(|(name, bytes)| req.scratch(name, bytes, tt_isa::dram::ALIGN, 0..1));
+    let layout = req
+        .plan(crate::l1::arena())
+        .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let at = bufs.map(|buf| layout.addr(buf));
+    let inside = |(&at, (_, bytes)): (&u32, (_, u64))| tt_isa::l1::DATA.contains(at.into(), bytes);
+    if !at.iter().zip(regions).all(inside) {
+        return Err(TensorError::Shape(format!(
+            "{what} slots are outside the data arena"
+        )));
+    }
+    Ok(at)
 }
 
 /// The L1 address of the `n`-th tile slot ([`SLOT_BYTES`]) from `base`.

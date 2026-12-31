@@ -5,7 +5,7 @@
 //! * **No `ebreak` on panic.** `ebreak` halts the core and requires an external
 //!   agent to resume it, so it cannot back Rust's abort path — a panicking core
 //!   would simply stop, indistinguishable from one that never started. Instead
-//!   [`panic`] publishes [`status::PANICKED`] and a code to the L1 mailbox, then
+//!   [`panic()`] publishes [`status::PANICKED`] and a code to the L1 mailbox, then
 //!   spins, so the host can report *why* rather than timing out.
 //! * **No `fence.i`.** Zifencei is not implemented and `fence.i` executes as a
 //!   `nop`. This runtime never needs it: code is written to L1 before reset is

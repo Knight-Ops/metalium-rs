@@ -11,6 +11,7 @@ use tt_isa::noc::niu::Niu;
 use super::error::{LinkError, Result};
 use super::ring::RingGeometry;
 use super::{Dir, Link, Mover};
+use crate::probe::Probe;
 
 #[cfg(doc)]
 use super::Signal;
@@ -22,19 +23,18 @@ pub type LinkEnd<'a, T> = (&'a mut Device<T>, &'a Window);
 /// or sequence number from a previous run cannot be mistaken for a new one.
 const MAILBOX_SPAN: usize = (mover::ring::END - tt_isa::eth::MAILBOX_BASE) as usize;
 
-static PROBE_SEQ_START: std::sync::Mutex<Option<[u32; 2]>> = std::sync::Mutex::new(None);
+static PROBE_SEQ_START: Probe<[u32; 2]> = Probe::unset();
 
 /// Start every later queue-mode [`Mover`] of this process at `starts`
 /// (`[a -> b, b -> a]`, each nonzero) instead of at random (`None`): the
 /// simulator gates' way to a start near the wrap. Never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_seq_start(starts: Option<[u32; 2]>) {
     if let Some(s) = starts {
         assert!(s.iter().all(|&s| s != 0), "a start is never 0");
     }
-    *PROBE_SEQ_START
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = starts;
+    PROBE_SEQ_START.set(starts);
 }
 
 /// Each direction's start for a new session of a mover: random and nonzero, so
@@ -43,10 +43,7 @@ pub fn probe_seq_start(starts: Option<[u32; 2]>) {
 /// The host's clock, the process, a count of this process's starts and a
 /// stack address, spread by SplitMix64.
 fn session_starts() -> [u32; 2] {
-    if let Some(s) = *PROBE_SEQ_START
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
+    if let Some(s) = PROBE_SEQ_START.get() {
         return s;
     }
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -74,9 +71,7 @@ fn session_starts() -> [u32; 2] {
 /// [`session_starts`] for a window, whose numbers do not skip 0: in the lower half, since a session
 /// that passed 0 in its first lap would take a place still empty for that record.
 fn window_starts() -> [u32; 2] {
-    let probe = *PROBE_SEQ_START
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let probe = PROBE_SEQ_START.get();
     probe.unwrap_or_else(|| session_starts().map(|s| (s >> 1).max(1)))
 }
 
@@ -253,6 +248,7 @@ impl Mover {
     /// H1's failure on purpose. Anything else on NoC #0 on silicon risks a
     /// hung E1 and a base firmware that drops its link (reset the cards after).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn start_noc0_negative_control<T: Transport, U: Transport>(
         a: LinkEnd<'_, T>,
         b: LinkEnd<'_, U>,

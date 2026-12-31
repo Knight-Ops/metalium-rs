@@ -1,6 +1,6 @@
 //! [`Qwen4`] over a growing [`State`]: the host model's pass, its routed experts among it.
 
-use burn::tensor::activation::sigmoid;
+use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
@@ -12,7 +12,7 @@ use crate::generate::{eager_tokens, EagerDecoder, Generation};
 use crate::llama::Precision;
 use crate::moe::{bank_experts, dense_experts, routed_experts_swiglu, softmax_routing, swiglu};
 use crate::nn::{project, read_to, write_at, KeyValues};
-use crate::qwen35::{LayerState, Qwen35Config};
+use crate::qwen35::LayerState;
 use crate::rope::Rope;
 use crate::short_conv::After;
 use burn_tt::profile::section;
@@ -147,7 +147,7 @@ impl<B: Backend> Qwen4<B> {
             (None, chunks) => dense_experts(self.layout(), chunks, flat, &routing, &swiglu),
         };
         let _shared = section::<B>(&dev, "shared");
-        let shared = moe.shared_expert.forward(x.clone()).cast(DType::F32);
+        let shared = moe.shared_expert.forward(x.clone(), silu).cast(DType::F32);
         let gate = sigmoid(project(x, &moe.shared_expert_gate).cast(DType::F32));
         routed.reshape([n, t, h]) + gate * shared
     }
@@ -278,11 +278,6 @@ impl<B: Backend> Qwen4<B> {
         let x = self.mixed(self.streams(tokens, state)).reshape([t, h]);
         x.matmul(self.head_weight())
     }
-
-    /// The mixer configuration, for gates that compare layer by layer.
-    pub fn mixer_config(&self) -> &Qwen35Config {
-        &self.config.mixer
-    }
 }
 
 impl<B: Backend> EagerDecoder<B> for Qwen4<B> {
@@ -337,10 +332,8 @@ fn compare_router<B: Backend>(
 ) {
     let sfpu = burn_tt::row_products(flat, weight).expect("the SFPU's products take the router");
     let [rows, experts] = logits.dims();
-    let (a, b) = (
-        logits.clone().into_data().to_vec::<f32>().unwrap(),
-        sfpu.into_data().to_vec::<f32>().unwrap(),
-    );
+    let values = |t: Tensor<B, 2>| t.into_data().to_vec::<f32>().expect("F32 logits");
+    let (a, b) = (values(logits.clone()), values(sfpu));
     let order = |row: &[f32]| {
         let mut i: Vec<usize> = (0..experts).collect();
         i.sort_by(|&x, &y| row[y].total_cmp(&row[x]).then(x.cmp(&y)));

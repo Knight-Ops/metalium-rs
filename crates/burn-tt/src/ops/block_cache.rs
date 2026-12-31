@@ -271,7 +271,7 @@ fn runs(device: crate::TtDevice, x: ChosenShape, cache: DType) -> bool {
         d: x.d,
         scale: 1.0,
     };
-    super::ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+    crate::switches::attention_rows()
         && crate::numerics::reorders(device)
         && super::module::has_attention_kernels(device)
         && tt_kernels::chosen_attention::fits(&shape, x.ids, elem)

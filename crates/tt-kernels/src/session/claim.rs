@@ -31,6 +31,7 @@ impl<T: Transport> Session<T> {
             place: (c.applied.as_ref())
                 .filter(|_| c.planned)
                 .map(|a| Place::at_op(a.decisions.clone(), c.ops.len())),
+            counts_products: self.profiling.mode.is_some() || self.settings.count_trace_bytes,
         });
         self.claim.install(plan.unwrap_or(CapturePlan::NONE));
     }

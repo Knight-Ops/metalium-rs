@@ -17,7 +17,7 @@ use bitflags::bitflags;
 /// `j0..j0 + cols` of `X`, into the slot `j - j0` from `stage_at` -- two
 /// 64-byte face-row reads a tile column, as `tensor::gather_rows` makes them,
 /// except that the source tile is found here, from the index the card holds.
-/// The mover refuses an index at or past `bound` ([`super::error::DOMAIN`])
+/// The mover refuses an index at or past `bound` ([`MoverError::DOMAIN`])
 /// before it issues a read, the contract of [`op::INDEX_PICK`] (which reads
 /// the index as `u32`, so a negative one is refused too). Rows `count..32` of
 /// each output tile are left as the slot held them.
@@ -45,7 +45,7 @@ use bitflags::bitflags;
 ///
 /// The one record whose expansion depends on L1 data: the reader the caller
 /// gives [`expand_reads`] says what an index word holds. The host's
-/// [`expand`] has no L1, reads every index as `0` and so checks the record's
+/// [`expand()`] has no L1, reads every index as `0` and so checks the record's
 /// geometry (alignment, range) and nothing about the indices.
 pub const SELECT_ROWS: u32 = 0x18;
 words! {
@@ -216,7 +216,7 @@ impl SelectRowsWord {
 /// holds. Every other datum of `X` is left as it was.
 ///
 /// An index at or past `bound`, or a negative one (read as `u32`), is
-/// [`super::error::DOMAIN`] before any write is issued. When two of the
+/// [`MoverError::DOMAIN`] before any write is issued. When two of the
 /// record's indices name one row, **the later one's row is written** and the
 /// earlier one's is not: writes to one address through different ports are not
 /// ordered, so the record, not the NoC, decides. Between records the writer's
@@ -245,7 +245,7 @@ impl SelectRowsWord {
 /// form those make. As with [`SELECT_ROWS`], the
 /// slots are not checked against the data arena here
 /// (`tt_kernels::index::scatter_rows_jobs` places them from its plan); each
-/// write's L1 range is checked as any write's is. The host's [`expand`] reads
+/// write's L1 range is checked as any write's is. The host's [`expand()`] reads
 /// every index as `0`, so it checks the geometry only.
 pub const SCATTER_ROWS: u32 = 0x1A;
 words! {
@@ -401,8 +401,8 @@ pub(super) fn select_bf16_rows(
     table: &TensorRef,
     index: &mut dyn FnMut(u32) -> u32,
     [idx_at, count, j0, cols, stage_at, word]: [u32; 6],
-    emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: &mut dyn FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     let aside = SelectRowsWord(word).aside();
     let slot = table.slot_bytes();
     let word = |r: u32| idx_at + SLOT_DATA + (r / 16 * 256 + r % 16) * 4;

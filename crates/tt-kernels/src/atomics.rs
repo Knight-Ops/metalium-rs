@@ -365,16 +365,8 @@ pub struct Launch<N: NocId> {
     read_back: Vec<(u64, usize)>,
 }
 
-/// Start `spec` on `tile`: backend released, semaphores initialised by a setup
-/// run, every role programmed, guarded roles armed, and all three released
-/// together.
-pub fn start<T: Transport, N: NocId>(
-    dev: &mut Device<T>,
-    tile: NocCoord<N>,
-    images: &RoleImages<'_>,
-    spec: &Spec<'_>,
-    setup_budget: Budget,
-) -> Result<Launch<N>, AtomicsError> {
+/// Refuse what the roles of `images` cannot run of `spec`.
+fn check(images: &RoleImages<'_>, spec: &Spec<'_>) -> Result<(), AtomicsError> {
     for (thread, role) in spec.roles.iter().enumerate() {
         let len = match role {
             RoleProgram::Idle => 0,
@@ -415,6 +407,41 @@ pub fn start<T: Transport, N: NocId>(
                 .to_string(),
         ));
     }
+    Ok(())
+}
+
+/// The setup run's program, which initialises the semaphores.
+///
+/// Every one of the eight is initialised, those the spec names to its value
+/// and the rest to zero (maximum 15): nothing a run reads may depend on what
+/// an earlier program or process left in the Sync Unit.
+fn semaphore_setup(spec: &Spec<'_>) -> Result<Vec<Instruction>, AtomicsError> {
+    let mut initial = [(0u8, 15u8); Semaphore::COUNT as usize];
+    for &(sem, value, max) in spec.semaphores {
+        initial[sem.index() as usize] = (value, max);
+    }
+    let mut setup = Vec::new();
+    for (index, &(value, max)) in initial.iter().enumerate() {
+        let sem = Semaphore::new(index as u8).expect("below the semaphore count");
+        setup.push(
+            tt_isa::sync::init(sem, value, max)
+                .map_err(|e| AtomicsError::Refused(format!("semaphore init: {e:?}")))?,
+        );
+    }
+    Ok(setup)
+}
+
+/// Start `spec` on `tile`: backend released, semaphores initialised by a setup
+/// run, every role programmed, guarded roles armed, and all three released
+/// together.
+pub fn start<T: Transport, N: NocId>(
+    dev: &mut Device<T>,
+    tile: NocCoord<N>,
+    images: &RoleImages<'_>,
+    spec: &Spec<'_>,
+    setup_budget: Budget,
+) -> Result<Launch<N>, AtomicsError> {
+    check(images, spec)?;
     let simulated = dev.transport().is_simulated();
     let push_window = if simulated {
         mailbox::SIM_PUSH_WINDOW
@@ -444,24 +471,6 @@ pub fn start<T: Transport, N: NocId>(
             dev.write(&w, tile, mb.program(), &word_bytes(&words))?;
             Ok(())
         };
-    // The semaphores first, on thread 0, completed before any role starts: a
-    // semaphore outlives the program that last used it on silicon.
-    //
-    // Every one of the eight is initialised, those the spec names to its value
-    // and the rest to zero (maximum 15): nothing a run reads may depend on what
-    // an earlier program or process left in the Sync Unit.
-    let mut initial = [(0u8, 15u8); Semaphore::COUNT as usize];
-    for &(sem, value, max) in spec.semaphores {
-        initial[sem.index() as usize] = (value, max);
-    }
-    let mut setup = Vec::new();
-    for (index, &(value, max)) in initial.iter().enumerate() {
-        let sem = Semaphore::new(index as u8).expect("below the semaphore count");
-        setup.push(
-            tt_isa::sync::init(sem, value, max)
-                .map_err(|e| AtomicsError::Refused(format!("semaphore init: {e:?}")))?,
-        );
-    }
     // The guard block of every role -- armed or not -- is cleared whole, with a
     // read-back fence, before anything runs: its semaphore snapshot, arming and
     // breadcrumb words survive between processes on silicon, and an unguarded
@@ -478,7 +487,9 @@ pub fn start<T: Transport, N: NocId>(
             )));
         }
     }
-    stage_role(dev, 0, &setup)?;
+    // The semaphores first, on thread 0, completed before any role starts: a
+    // semaphore outlives the program that last used it on silicon.
+    stage_role(dev, 0, &semaphore_setup(spec)?)?;
     let (core0, image0, at0) = images[0];
     dev.load_and_start(&w, tile, core0, image0, at0)?;
     let mb0 = Mailbox::of(0);

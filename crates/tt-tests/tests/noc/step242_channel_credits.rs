@@ -348,9 +348,9 @@ fn one_credit_too_few_stalls_and_never_races() {
             "the page never sent was copied"
         );
         // The abort cancels the wait; the list fails with its code.
-        channel::cancel(d, &w, t, dm::error::PEER).unwrap();
+        channel::cancel(d, &w, t, dm::MoverError::PEER.word()).unwrap();
         match rig.consumers[0].wait_for(d, &w, held) {
-            Err(DmError::Queued { code, .. }) => assert_eq!(code, dm::error::PEER),
+            Err(DmError::Queued { code, .. }) => assert_eq!(code, dm::MoverError::PEER.word()),
             other => panic!("the cancelled wait gave {other:?}"),
         }
         channel::prepare(d, &w, t, &[]).unwrap();
@@ -387,22 +387,22 @@ fn a_malformed_credit_is_refused() {
             (
                 "a credit of nothing",
                 [op::CREDIT, x, y, received(), 0, 0, 0, 0],
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
             ),
             (
                 "a credit into a mover's mailbox",
                 [op::CREDIT, x, y, dm::BARRIER_COUNTER as u32, 1, 0, 0, 0],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
             ),
             (
                 "a misaligned credit word",
                 [op::CREDIT, x, y, received() + 2, 1, 0, 0, 0],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
             ),
             (
                 "the non-memory column",
                 [op::CREDIT, 8, y, received(), 1, 0, 0, 0],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
             ),
             (
                 "a wait on the streams' counters",
@@ -416,7 +416,7 @@ fn a_malformed_credit_is_refused() {
                     0,
                     0,
                 ],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
             ),
         ];
         for (what, e, code) in raw {

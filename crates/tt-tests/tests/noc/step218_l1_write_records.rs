@@ -26,7 +26,7 @@
 //!   run ending the list, each leave every tile of the rectangle holding the bytes when the list
 //!   ends, and the unicasts after a run land too.
 //! - **A multicast's acknowledgement wait is cancellable and named** (`dataflow::ACK_WAIT`,
-//!   `dm::error::ACKS`): with the streams' abort word set, NC's wait for a 64 KiB multicast's
+//!   `dm::MoverError::ACKS`): with the streams' abort word set, NC's wait for a 64 KiB multicast's
 //!   acknowledgements ends in `ACKS` instead of spinning, its wait reason `ACK_WAIT` and
 //!   `dm::ACK_WAIT` holding the sixteen a 2x2 rectangle owes four requests (a case that never
 //!   enters the wait fails as "wait not reached", never passes); the same list with the
@@ -206,7 +206,7 @@ fn the_host_refuses_what_its_session_does_not_own() {
         let r = nc.run_list(d, &w, &[e(PEERS[0].0, PEERS[0].1, to)]);
         assert_eq!(
             refused(r, "a write before any tile was named"),
-            dm::error::RANGE
+            dm::MoverError::RANGE.word()
         );
         // A coordinate no Tensix tile has is no tile to name.
         let r = nc.set_l1_writes(L1Writes {
@@ -241,7 +241,7 @@ fn the_host_refuses_what_its_session_does_not_own() {
         ];
         for (what, entry) in cases {
             let r = nc.run_list(d, &w, &[entry]);
-            assert_eq!(refused(r, what), dm::error::RANGE, "{what}");
+            assert_eq!(refused(r, what), dm::MoverError::RANGE.word(), "{what}");
         }
         // What it admits, it runs.
         nc.run_list(d, &w, &[e(PEERS[1].0, PEERS[1].1, to)])
@@ -250,7 +250,10 @@ fn the_host_refuses_what_its_session_does_not_own() {
         // RISCV B writes no L1 of another tile.
         let mut b = start(d, &w, GATE_TILE, Mover::B);
         let r = b.run_list(d, &w, &[e(PEERS[0].0, PEERS[0].1, to)]);
-        assert_eq!(refused(r, "WRITE_L1 on B"), dm::error::DIRECTION);
+        assert_eq!(
+            refused(r, "WRITE_L1 on B"),
+            dm::MoverError::DIRECTION.word()
+        );
         b.stop(d, &w).unwrap();
     });
 }
@@ -265,31 +268,31 @@ fn the_tile_refuses_a_malformed_write_by_itself() {
             (
                 "the non-memory column",
                 [op::WRITE_L1, 8, y, to, SRC, 64, 0, 0],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::NC,
             ),
             (
                 "the DRAM column",
                 [op::WRITE_L1, 0, y, to, SRC, 64, 0, 0],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::NC,
             ),
             (
                 "a length of none",
                 [op::WRITE_L1, x, y, to, SRC, 0, 0, 0],
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
                 Mover::NC,
             ),
             (
                 "past one request",
                 [op::WRITE_L1, x, y, to - 32768, SRC, 16384 + 16, 0, 0],
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
                 Mover::NC,
             ),
             (
                 "below DATA",
                 [op::WRITE_L1, x, y, 0x1_0000, SRC, 64, 0, 0],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
             ),
             (
@@ -304,19 +307,19 @@ fn the_tile_refuses_a_malformed_write_by_itself() {
                     0,
                     0,
                 ],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
             ),
             (
                 "addresses not congruent mod 16",
                 [op::WRITE_L1, x, y, to + 8, SRC, 64, 0, 0],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
             ),
             (
                 "the entry on B",
                 [op::WRITE_L1, x, y, to, SRC, 64, 0, 0],
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::B,
             ),
         ];
@@ -511,7 +514,7 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
         ] {
             let r = nc.run_list(d, &w, &[[op::WRITE_L1_MCAST, c, 0, to, SRC, 64, 0, 0]]);
             assert!(
-                matches!(r, Err(DmError::Invalid(e)) if e.word() == dm::error::RANGE),
+                matches!(r, Err(DmError::Invalid(e)) if e == dm::MoverError::RANGE),
                 "the host took {what}: {r:?}"
             );
         }
@@ -590,7 +593,7 @@ fn a_multicasts_acknowledgement_wait_is_cancelled_by_the_abort_word_and_named() 
         );
         assert_eq!(expected, owed, "dm::ACK_WAIT's expected count");
         assert!(
-            matches!(r, Err(DmError::Mover(code)) if code == dm::error::ACKS),
+            matches!(r, Err(DmError::Mover(code)) if code == dm::MoverError::ACKS.word()),
             "the abort word did not end the wait as ACKS: {r:?}"
         );
         assert_eq!(d.read32(&w, nc.tile(), reason).unwrap(), ACK_WAIT);
@@ -623,31 +626,31 @@ fn the_tile_refuses_a_multicast_it_cannot_count_or_should_not_send() {
             (
                 "a bit word 6 does not define",
                 undefined,
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
                 Niu::Noc1,
             ),
             (
                 "a rectangle of itself alone",
                 mc(gate, gate),
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Niu::Noc1,
             ),
             (
                 "a reversed rectangle",
                 mc(RECT.1, RECT.0),
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Niu::Noc1,
             ),
             (
                 "across the non-memory column",
                 mc((7, 4), (10, 4)),
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Niu::Noc1,
             ),
             (
                 "through NoC #0",
                 mc(RECT.0, RECT.1),
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Niu::Noc0,
             ),
         ];
@@ -771,7 +774,7 @@ fn the_host_refuses_a_read_its_session_does_not_own() {
         let r = b.run_list(d, &w, &[e(PEERS[0].0, PEERS[0].1, from)]);
         assert_eq!(
             refused(r, "a read before any tile was named"),
-            dm::error::RANGE
+            dm::MoverError::RANGE.word()
         );
         let end = window().end - 8192;
         b.set_l1_writes(L1Writes {
@@ -794,7 +797,7 @@ fn the_host_refuses_a_read_its_session_does_not_own() {
         ];
         for (what, entry) in cases {
             let r = b.run_list(d, &w, &[entry]);
-            assert_eq!(refused(r, what), dm::error::RANGE, "{what}");
+            assert_eq!(refused(r, what), dm::MoverError::RANGE.word(), "{what}");
         }
         b.run_list(d, &w, &[e(PEERS[1].0, PEERS[1].1, from)])
             .unwrap();
@@ -802,7 +805,10 @@ fn the_host_refuses_a_read_its_session_does_not_own() {
         // RISCV NC reads no L1 of another tile.
         let mut nc = start(d, &w, GATE_TILE, Mover::NC);
         let r = nc.run_list(d, &w, &[e(PEERS[0].0, PEERS[0].1, from)]);
-        assert_eq!(refused(r, "READ_L1 on NC"), dm::error::DIRECTION);
+        assert_eq!(
+            refused(r, "READ_L1 on NC"),
+            dm::MoverError::DIRECTION.word()
+        );
         nc.stop(d, &w).unwrap();
     });
 }
@@ -817,37 +823,37 @@ fn the_tile_refuses_a_malformed_read_by_itself() {
             (
                 "the non-memory column",
                 [op::READ_L1, 8, y, from, DST, 64, 0, 0],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::B,
             ),
             (
                 "a length of none",
                 [op::READ_L1, x, y, from, DST, 0, 0, 0],
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
                 Mover::B,
             ),
             (
                 "the remote side below DATA",
                 [op::READ_L1, x, y, 0x1_0000, DST, 64, 0, 0],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::B,
             ),
             (
                 "the local side below DATA",
                 [op::READ_L1, x, y, from, 0x1_0000, 64, 0, 0],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::B,
             ),
             (
                 "addresses not congruent mod 16",
                 [op::READ_L1, x, y, from + 8, DST, 64, 0, 0],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::B,
             ),
             (
                 "the entry on NC",
                 [op::READ_L1, x, y, from, DST, 64, 0, 0],
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::NC,
             ),
         ];

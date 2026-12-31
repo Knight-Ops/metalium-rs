@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use safetensors::View;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use tt_models::load::{LoadError, MappedFile};
 
 /// An error, with the file or directory it is about.
 pub fn at<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ {
@@ -55,11 +56,13 @@ fn whole<E: Display>(
     std::fs::rename(&part, path).map_err(at(path))
 }
 
-pub fn map(path: &Path) -> Result<memmap2::Mmap, String> {
-    let file = std::fs::File::open(path).map_err(at(path))?;
-    // SAFETY: nothing changes a file that is mapped. This module's are renamed into place whole,
-    // and a pinned checkpoint is read-only.
-    unsafe { memmap2::Mmap::map(&file) }.map_err(at(path))
+/// The safetensors file `path`, read where it lies.
+pub fn map(path: &Path) -> Result<MappedFile, String> {
+    MappedFile::open(path).map_err(|e| match e {
+        // What a run before this one makes, not `fetch-weights`.
+        LoadError::NotFetched(_) => at(path)("there is no such file"),
+        e => e.to_string(),
+    })
 }
 
 /// F32 values as a file has them.

@@ -65,7 +65,7 @@ pub fn nnls_at_most(a: &[Vec<f64>], b: &[f64], n: usize, terms: usize) -> Vec<f6
         for c in 0..k {
             let p = (c..k)
                 .max_by(|&u, &v| m[u][c].abs().total_cmp(&m[v][c].abs()))
-                .unwrap();
+                .expect("column c is one of k");
             m.swap(c, p);
             let d = m[c][c];
             if d.abs() <= 1e-10 {

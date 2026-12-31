@@ -359,13 +359,7 @@ fn transpose_kdt_step(
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
 
-    let roles = [unpack, math, pack];
-    let loops = [Vec::new(), Vec::new(), Vec::new()];
-    for t in 0..3 {
-        crate::code::check(&loops[t], roles[t].len() as u32)
-            .map_err(|e| shape_error(format!("transpose_kdt role {t}: {e}")))?;
-    }
-    Ok(Step::kernel(keep.programs((roles, loops)), init, None))
+    Ok(Step::kernel(keep.plain([unpack, math, pack]), init, None))
 }
 
 /// The 17 kernels of [`delta_blocks_raw`] that no head's column is in.

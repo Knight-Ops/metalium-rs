@@ -16,7 +16,7 @@
 //! - **Negative controls:** a page whose doorbell credit is withheld does not go
 //!   (the wait is `RingStalled`, naming the doorbell, and the destination keeps
 //!   its sentinel), and goes once credited; a record for the wrong page, or
-//!   naming the wrong slot, stops the receiver with `error::RING_ORDER` (forged
+//!   naming the wrong slot, stops the receiver with `EthMoverError::RING_ORDER` (forged
 //!   by the host, ttsim only); the host refuses malformed pages and a reload of
 //!   a busy ring, and `Ring::check_send` a producer that credits early.
 
@@ -328,7 +328,7 @@ fn a_record_out_of_order_stops_the_receiver() {
                 .unwrap();
             match m.wait_ring((a, wa), (b, wb), Dir::AToB, 1) {
                 Err(LinkError::Mover { code }) => {
-                    assert_eq!(code, mover::error::RING_ORDER, "{what}");
+                    assert_eq!(code, mover::EthMoverError::RING_ORDER.word(), "{what}");
                 }
                 other => panic!("{what}: {other:?}"),
             }

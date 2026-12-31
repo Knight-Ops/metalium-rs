@@ -1,5 +1,15 @@
 //! What a session is opened and tuned with: how ops spread over the units, where a prefetch waits, the thresholds
 //! measured on the card, and the environment settings read at open.
+//!
+//! What two sessions of a process may set apart is a field of the session's settings. A few switches are the
+//! process's instead, each a `static` beside the code it changes, set by a free `set_*`: how a product's or a
+//! row's programs are built (`matmul::{set_pair_order, set_dst_subblocks, set_block_loops, set_trim_rows}`), how
+//! an op's jobs are dealt (`tensor::{set_col_once, set_pipeline_share_percent, set_channel_runs}`), and which
+//! form an op takes (`tensor::{set_row_twins, set_column_blocks, set_gather_pad_zero}`,
+//! [`set_row_stat_apply`]). A field would not hold them: programs are built once a process, by builders that
+//! have no session, and `burn-tt` routes by some of them on threads that have none. Only gates move one, to
+//! compare the two forms; what a builder takes from them is in its programs' key (`memo::KeptPrograms`), so that
+//! moving one never finds the other form's programs.
 
 /// How many of a session's units an op runs on ([`Session::set_spread`]).
 ///
@@ -134,7 +144,6 @@ pub fn row_stat_apply_fits(rows: usize, cols: usize) -> bool {
     (1..=32).contains(&rows) && (2..=32 * ROW_STAT_APPLY_TILES).contains(&cols)
 }
 
-/// [`row_stat_apply`]: 0 unread, 1 on, 2 off.
 static ROW_STAT_APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether a small multi-row statistic and its apply run as one op
@@ -175,18 +184,6 @@ pub(super) fn prefetch_cap(large_pieces: bool) -> Option<u32> {
 /// The longest piece of a stored trace cut into pieces (`Session::place_pieces`): 8 MiB, so a
 /// unit's 60-73 MB stream at 1,024-row chunks takes ~9 `CALL` lists of a mover's 16 queue slots.
 pub const TRACE_PIECE_BYTES: u64 = 8 << 20;
-
-/// How [`Session::probe_stream`] deals a tensor's tiles over its units.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamOrder {
-    /// Unit `u` reads columns `u, u + units, ..`, each down its tile rows: how an `m = 1`
-    /// product deals its `B`, a column a job.
-    Columns,
-    /// Each unit reads one contiguous share of the tiles, row-major: consecutive tiles, so
-    /// consecutive channels.
-    Rows,
-}
 
 impl Spread {
     /// The units an op with `work` (as [`Spread::Work`] counts it) runs on, of `units`.

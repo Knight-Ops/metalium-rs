@@ -55,9 +55,9 @@ profile = ["tt-firmware-images/profile", "burn-tt/profile"]
 tt-isa.workspace = true
 tt-device.workspace = true
 tt-layout.workspace = true
-tt-kernels.workspace = true
+tt-kernels = { workspace = true, features = ["test-probes"] }
 tt-firmware-images.workspace = true
-burn-tt.workspace = true
+burn-tt = { workspace = true, features = ["test-probes"] }
 burn.workspace = true
 burn-flex.workspace = true
 tt-ttsim.workspace = true

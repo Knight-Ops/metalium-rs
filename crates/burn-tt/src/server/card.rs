@@ -159,6 +159,14 @@ pub(crate) fn card_engine_with_elementwise<O: crate::opener::CardOpener>(
                 lists.len(),
                 lists.iter().max().copied().unwrap_or(0)
             );
+            // What the process keeps of the kernels it built, every card's: a cache that is larger after a
+            // longer run of the same work has a key that does not come back.
+            let mut kept = tt_kernels::memo::counts();
+            kept.sort_by_key(|&(_, entries)| std::cmp::Reverse(entries));
+            eprintln!("  kept      {} caches", kept.len());
+            for (cache, entries) in kept {
+                eprintln!("    {entries:>6}  {cache}");
+            }
         }
         match profile {
             Some(ProfileTo::Mode(dir)) => dir.write(device.chip, engine.profile_mode(None)),

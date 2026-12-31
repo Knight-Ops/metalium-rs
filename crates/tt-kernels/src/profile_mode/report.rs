@@ -4,14 +4,15 @@ use std::fmt::Write as _;
 
 use super::attribute::OpTime;
 use super::bytes::{CHANNELS, READ_SIZES};
+use super::coverage::ThinCoverage;
 use super::op_tables::{section_tables, words_pushed};
 use super::reads::READ_BINS;
-use super::samples::OpInfo;
+use super::samples::{OpInfo, TraceSamples};
 use super::windows::WINDOW_EVENTS;
 use super::{breakdown, entries, gbps, limits, mover, products, traffic, units, ProfileReport};
 
 #[cfg(doc)]
-use super::{attribute_entries, Detail, TraceSamples};
+use super::{attribute_entries, Detail};
 
 impl ProfileReport {
     /// [`Detail::Full`]: every trace op's entries on unit 0 by kind, one line a kind, averaged over
@@ -86,120 +87,137 @@ impl ProfileReport {
         }
         let thin = self.thin_coverage();
         for (&id, t) in &self.traces {
-            let medians = t.medians();
-            let sum = t.covered_spans();
-            let _ = writeln!(out, "## Trace {}\n", name(id));
-            self.coverage_lines(&mut out, t, sum);
-            let _ = writeln!(
-                out,
-                "{} ops, {} replays ({} overflowed, {} of them timed on unit 0 \
-                 alone), {} ops covered; {:.1} us a replay (the covered ops' median spans, \
-                 summed).\n",
-                t.ops.len(),
-                t.replays,
-                t.overflowed,
-                t.spans_only,
-                t.covered(),
-                self.us(sum)
-            );
-            let _ = writeln!(
-                out,
-                "Windows sized from at most {} stamps for the whole trace on its busiest unit \
-                 (largest op {}), {WINDOW_EVENTS} a window. Units' replays whose barriers did not \
-                 line up: {}.\n",
-                t.stamps.iter().sum::<u32>(),
-                t.stamps.iter().max().copied().unwrap_or(0),
-                t.unit_mismatches,
-            );
-            if let Some(thin) = thin.iter().find(|c| c.trace == id) {
-                let _ = writeln!(out, "**Warning: {thin}**\n");
-            }
-            self.traffic_line(&mut out, t);
-            self.reads_line(&mut out, t);
-            self.wall_lines(&mut out, t, sum);
-            self.layers_table(&mut out, t);
-            let parts = t.breakdowns();
-            self.breakdown_table(
-                &mut out,
-                t.ops
-                    .iter()
-                    .zip(&parts)
-                    .zip(&t.by_op)
-                    .filter_map(|((o, b), op)| Some((o.label, (*b)?, op.times.len()))),
-            );
-            self.left_out_line(
-                &mut out,
-                t,
-                "the table above and the parts and kernel tables below",
-            );
-            self.pieces_table(&mut out, t);
-            self.plans_table(&mut out, t);
-            self.units_table(&mut out, t, self.replay_wall_us(id));
-            self.reloads_table(&mut out, t, name);
-            self.phases_table(&mut out, t);
-            self.entries_table(&mut out, t);
-            self.traffic_table(&mut out, t);
-            self.pairs_table(&mut out, t);
-            self.limits_table(&mut out, t);
-            self.mover_table(&mut out, t);
-            self.channels_table(&mut out, t);
-            self.hot_table(&mut out, t);
-            self.copies_table(&mut out, t);
-            self.rereads_table(&mut out, t);
-            self.hidden_table(&mut out, t);
-            self.sizes_table(&mut out, t);
-            let spans: Vec<Option<u64>> =
-                medians.iter().map(|m| m.as_ref().map(|m| m.span)).collect();
-            section_tables(&mut out, &t.ops, &spans, |c| self.us(c));
-            self.bytes_tables(&mut out, t, &medians);
-            self.floor_table(&mut out, t, &medians);
-            self.reads_table(&mut out, t, &medians);
-            self.tails_table(&mut out, t, &medians);
-            self.skew_table(&mut out, t);
-            self.products_table(&mut out, t, &medians);
-            self.push_table(&mut out, t);
-            self.left_out_line(
-                &mut out,
-                t,
-                "the math role's table above (push, push-bound, drain)",
-            );
-            self.pipeline_table(&mut out, t);
-            self.counter_table(&mut out, t);
-            let mut top: Vec<(usize, &OpTime)> = medians
-                .iter()
-                .enumerate()
-                .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
-                .collect();
-            top.sort_by_key(|(_, m)| std::cmp::Reverse(m.span));
-            let _ = writeln!(
-                out,
-                "\nCostliest ops:\n\n| op | label | what | units | us | barrier | kernels | control | fetch | writer | prefetch | not stamped |\n|--:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
-            );
-            for (i, m) in top.into_iter().take(25) {
-                let o = &t.ops[i];
-                let _ = writeln!(
-                    out,
-                    "| {i} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |",
-                    o.label,
-                    o.what,
-                    o.units,
-                    self.us(m.span),
-                    self.us(m.barrier),
-                    self.us(m.kernels),
-                    self.us(m.control),
-                    self.us(m.fetch),
-                    self.us(m.writer),
-                    self.us(m.prefetch),
-                    self.us(m.data)
-                );
-            }
-            out.push('\n');
+            let thin = thin.iter().find(|c| c.trace == id);
+            self.trace_summary(&mut out, id, t, thin, name);
         }
         out.push_str(&self.waits_summary(name));
         if let Some(release) = self.release_summary(name) {
             out.push_str(&release);
         }
         out
+    }
+
+    /// Trace `t`'s part of the summary. `thin` is what too few replays leave uncovered of it.
+    fn trace_summary(
+        &self,
+        out: &mut String,
+        id: u64,
+        t: &TraceSamples,
+        thin: Option<&ThinCoverage>,
+        name: &dyn Fn(u64) -> String,
+    ) {
+        let medians = t.medians();
+        let sum = t.covered_spans();
+        let _ = writeln!(out, "## Trace {}\n", name(id));
+        self.coverage_lines(out, t, sum);
+        let _ = writeln!(
+            out,
+            "{} ops, {} replays ({} overflowed, {} of them timed on unit 0 \
+             alone), {} ops covered; {:.1} us a replay (the covered ops' median spans, \
+             summed).\n",
+            t.ops.len(),
+            t.replays,
+            t.overflowed,
+            t.spans_only,
+            t.covered(),
+            self.us(sum)
+        );
+        let _ = writeln!(
+            out,
+            "Windows sized from at most {} stamps for the whole trace on its busiest unit \
+             (largest op {}), {WINDOW_EVENTS} a window. Units' replays whose barriers did not \
+             line up: {}.\n",
+            t.stamps.iter().sum::<u32>(),
+            t.stamps.iter().max().copied().unwrap_or(0),
+            t.unit_mismatches,
+        );
+        if let Some(thin) = thin {
+            let _ = writeln!(out, "**Warning: {thin}**\n");
+        }
+        self.traffic_line(out, t);
+        self.reads_line(out, t);
+        self.wall_lines(out, t, sum);
+        self.layers_table(out, t);
+        let parts = t.breakdowns();
+        self.breakdown_table(
+            out,
+            t.ops
+                .iter()
+                .zip(&parts)
+                .zip(&t.by_op)
+                .filter_map(|((o, b), op)| Some((o.label, (*b)?, op.times.len()))),
+        );
+        self.left_out_line(
+            out,
+            t,
+            "the table above and the parts and kernel tables below",
+        );
+        self.pieces_table(out, t);
+        self.plans_table(out, t);
+        self.units_table(out, t, self.replay_wall_us(id));
+        self.reloads_table(out, t, name);
+        self.phases_table(out, t);
+        self.entries_table(out, t);
+        self.traffic_table(out, t);
+        self.pairs_table(out, t);
+        self.limits_table(out, t);
+        self.mover_table(out, t);
+        self.channels_table(out, t);
+        self.hot_table(out, t);
+        self.copies_table(out, t);
+        self.rereads_table(out, t);
+        self.hidden_table(out, t);
+        self.sizes_table(out, t);
+        let spans: Vec<Option<u64>> = medians.iter().map(|m| m.as_ref().map(|m| m.span)).collect();
+        section_tables(out, &t.ops, &spans, |c| self.us(c));
+        self.bytes_tables(out, t, &medians);
+        self.floor_table(out, t, &medians);
+        self.reads_table(out, t, &medians);
+        self.tails_table(out, t, &medians);
+        self.skew_table(out, t);
+        self.products_table(out, t, &medians);
+        self.push_table(out, t);
+        self.left_out_line(
+            out,
+            t,
+            "the math role's table above (push, push-bound, drain)",
+        );
+        self.pipeline_table(out, t);
+        self.counter_table(out, t);
+        self.costliest_table(out, t, &medians);
+        out.push('\n');
+    }
+
+    /// The covered ops that take longest.
+    fn costliest_table(&self, out: &mut String, t: &TraceSamples, medians: &[Option<OpTime>]) {
+        let mut top: Vec<(usize, &OpTime)> = medians
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.as_ref().map(|m| (i, m)))
+            .collect();
+        top.sort_by_key(|(_, m)| std::cmp::Reverse(m.span));
+        let _ = writeln!(
+            out,
+            "\nCostliest ops:\n\n| op | label | what | units | us | barrier | kernels | control | fetch | writer | prefetch | not stamped |\n|--:|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+        );
+        for (i, m) in top.into_iter().take(25) {
+            let o = &t.ops[i];
+            let _ = writeln!(
+                out,
+                "| {i} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} |",
+                o.label,
+                o.what,
+                o.units,
+                self.us(m.span),
+                self.us(m.barrier),
+                self.us(m.kernels),
+                self.us(m.control),
+                self.us(m.fetch),
+                self.us(m.writer),
+                self.us(m.prefetch),
+                self.us(m.data)
+            );
+        }
     }
 
     /// Every op, one line each, tab-separated: eager ops in order, then each trace's ops by index

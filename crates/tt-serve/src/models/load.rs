@@ -42,7 +42,7 @@ pub fn with_decoder<R>(
     let mut served = None;
     let serve: Serve<'_> = Box::new(|g, ready| served = Some(f(g, ready)));
     (config.model.spec().load)(config, serve)?;
-    Ok(served.expect("a model that loads is served"))
+    Ok(served.expect("`Load` serves the model, or is an error"))
 }
 
 /// The cards of `layout`, stage by stage.

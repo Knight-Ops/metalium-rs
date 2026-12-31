@@ -38,6 +38,9 @@ fn halves_at(np: usize) -> [usize; 2] {
     }
 }
 
+/// Each card's part of a product's `B`, and the columns of the whole that it makes.
+type Dealt = [Option<(DramTensor, Ranges)>; 2];
+
 impl<T: Transport> TpEngine<T>
 where
     Session<T>: Send,
@@ -265,6 +268,75 @@ where
         Ok((id, [m, n]))
     }
 
+    /// `B`'s columns ([`Self::product`]) and each card's part of it, one tensor of its parts side by side with the
+    /// whole's columns that its product's columns go to, in order: one product a card. `None` where both cards
+    /// compute the whole. `m`: the product's rows.
+    fn dealt(&self, b: BufferId, tb: bool, m: usize) -> Result<Option<(usize, Dealt)>, TtError> {
+        let mut dealt: Dealt = Default::default();
+        let n;
+        match self.placed.get(&b).cloned() {
+            Some(Placed::Parts(p)) => {
+                if tb {
+                    return Err(TtError::unsupported(
+                        "tensor parallelism: a split weight read transposed",
+                    ));
+                }
+                if m > 32 {
+                    return Err(TtError::unsupported(format!(
+                        "tensor parallelism: a split weight's product of {m} rows (at most 32: a \
+                         decode row or a chunk's)"
+                    )));
+                }
+                n = p.cols;
+                for c in 0..2 {
+                    if let Some(first) = p.cards[c].first() {
+                        let runs = match ONE_TILE_OFF.on() {
+                            // The negative control: a card's second part one tile column on.
+                            true => p.cards[c]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, x)| (x.col0 + 32 * usize::from(i == 1), x.cols))
+                                .collect(),
+                            false => p.cards[c].iter().map(|x| (x.col0, x.cols)).collect(),
+                        };
+                        dealt[c] = Some((self.bufs[c].operand(first.id)?, runs));
+                    }
+                }
+            }
+            Some(Placed::Rep(b_ids)) => {
+                let tb0 = self.bufs[0].operand(b_ids[0])?;
+                let rows_b = tb0.rows;
+                let wide = tb && rows_b >= TRANSPOSED_SPLIT_MIN && !WHOLE.on();
+                if !(wide && m <= 32 && tb0.placement.layout() == Layout::Interleaved) {
+                    return Ok(None);
+                }
+                // The transposed table's rows are the product's columns: each card's rows as a
+                // view, no weight moved.
+                n = rows_b;
+                for c in 0..2 {
+                    let whole = self.bufs[c].operand(b_ids[c])?;
+                    if let Some(&(r0, w)) = deal(&[rows_b], c).first() {
+                        let view = whole.rows_view(r0, w).map_err(TtError::from)?;
+                        dealt[c] = Some((view, vec![(r0, w)]));
+                    }
+                }
+            }
+            Some(Placed::Pending(_)) => unreachable!("gathered above"),
+            Some(Placed::RowParts(_)) => unreachable!("a row-parallel product above"),
+            Some(Placed::Halves(_)) => unreachable!("summed above"),
+            Some(Placed::Experts(x)) => return Err(experts_refused(&x, "a product")),
+            Some(Placed::Local(l)) => return Err(local_refused(&l, "a product's B")),
+            Some(Placed::Rows(_)) => {
+                return Err(TtError::unsupported(format!(
+                    "tensor parallelism: buffer {b} holds each card's rows of attention by head, \
+                     not a product's `B`"
+                )))
+            }
+            None => return Err(TtError::Device(format!("no device buffer {b}"))),
+        }
+        Ok(Some((n, dealt)))
+    }
+
     /// `op(A) @ op(B)` with a result of `out`: split over the cards where `B` is (module docs),
     /// else on both cards whole.
     pub(super) fn product(
@@ -305,82 +377,21 @@ where
             })?;
         let ta0 = self.bufs[0].operand(a_ids[0])?;
         let m = if ta { ta0.cols } else { ta0.rows };
-        // Each card's `B` (one tensor of its parts side by side) and the whole's columns its
-        // product's columns go to, in order: one product a card.
-        let mut dealt: [Option<(DramTensor, Ranges)>; 2] = Default::default();
-        let n;
         self.gather_for(b, "a product's B")?;
-        match self.placed.get(&b).cloned() {
-            Some(Placed::Parts(p)) => {
-                if tb {
-                    return Err(TtError::unsupported(
-                        "tensor parallelism: a split weight read transposed",
-                    ));
-                }
-                if m > 32 {
-                    return Err(TtError::unsupported(format!(
-                        "tensor parallelism: a split weight's product of {m} rows (at most 32: a \
-                         decode row or a chunk's)"
-                    )));
-                }
-                n = p.cols;
-                for c in 0..2 {
-                    if let Some(first) = p.cards[c].first() {
-                        let runs = match ONE_TILE_OFF.on() {
-                            // The negative control: a card's second part one tile column on.
-                            true => p.cards[c]
-                                .iter()
-                                .enumerate()
-                                .map(|(i, x)| (x.col0 + 32 * usize::from(i == 1), x.cols))
-                                .collect(),
-                            false => p.cards[c].iter().map(|x| (x.col0, x.cols)).collect(),
-                        };
-                        dealt[c] = Some((self.bufs[c].operand(first.id)?, runs));
-                    }
-                }
-            }
-            Some(Placed::Rep(b_ids)) => {
-                let tb0 = self.bufs[0].operand(b_ids[0])?;
-                let rows_b = tb0.rows;
-                let wide = tb && rows_b >= TRANSPOSED_SPLIT_MIN && !WHOLE.on();
-                if !(wide && m <= 32 && tb0.placement.layout() == Layout::Interleaved) {
-                    let r = self.each("float_matmul", |bf, s, mp| {
-                        let a = MatmulArg {
-                            id: mp.id(a)?,
-                            transposed: ta,
-                        };
-                        let b = MatmulArg {
-                            id: mp.id(b)?,
-                            transposed: tb,
-                        };
-                        bf.matmul_as(s, a, b, (route, fidelity).into(), budget, out)
-                    })?;
-                    return self.rep(r);
-                }
-                // The transposed table's rows are the product's columns: each card's rows as a
-                // view, no weight moved.
-                n = rows_b;
-                for c in 0..2 {
-                    let whole = self.bufs[c].operand(b_ids[c])?;
-                    if let Some(&(r0, w)) = deal(&[rows_b], c).first() {
-                        let view = whole.rows_view(r0, w).map_err(TtError::from)?;
-                        dealt[c] = Some((view, vec![(r0, w)]));
-                    }
-                }
-            }
-            Some(Placed::Pending(_)) => unreachable!("gathered above"),
-            Some(Placed::RowParts(_)) => unreachable!("a row-parallel product above"),
-            Some(Placed::Halves(_)) => unreachable!("summed above"),
-            Some(Placed::Experts(x)) => return Err(experts_refused(&x, "a product")),
-            Some(Placed::Local(l)) => return Err(local_refused(&l, "a product's B")),
-            Some(Placed::Rows(_)) => {
-                return Err(TtError::unsupported(format!(
-                    "tensor parallelism: buffer {b} holds each card's rows of attention by head, \
-                     not a product's `B`"
-                )))
-            }
-            None => return Err(TtError::Device(format!("no device buffer {b}"))),
-        }
+        let Some((n, dealt)) = self.dealt(b, tb, m)? else {
+            let r = self.each("float_matmul", |bf, s, mp| {
+                let a = MatmulArg {
+                    id: mp.id(a)?,
+                    transposed: ta,
+                };
+                let b = MatmulArg {
+                    id: mp.id(b)?,
+                    transposed: tb,
+                };
+                bf.matmul_as(s, a, b, (route, fidelity).into(), budget, out)
+            })?;
+            return self.rep(r);
+        };
         let k = if ta { ta0.rows } else { ta0.cols };
         let made = op_name(&format!("product {m}x{k}x{n}"));
         let (id, whole) = self.destination(m, n, out)?;

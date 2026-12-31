@@ -2,29 +2,28 @@
 
 use super::{fail, rd, wr, Nic, TXN, WAIT_POLLS};
 use tt_firmware::noc;
-use tt_isa::eth::mover;
-use tt_isa::eth::mover::queue;
+use tt_isa::eth::mover::{queue, EthMoverError};
 use tt_isa::noc::niu::{Command, Endpoint, TxnId, MAX_REQUEST_BYTES};
 
 /// Issue `cmd` under [`TXN`]; `refused` is the error code of a request the NIU's rules refuse.
-pub(super) fn issue(n: Nic, cmd: &Command, refused: u32) {
+pub(super) fn issue(n: Nic, cmd: &Command, refused: EthMoverError) {
     issue_under(n, cmd, TXN, refused);
 }
 
 /// Issue `cmd` under `id`.
 pub(super) fn issue_as(n: Nic, cmd: &Command, id: TxnId) {
-    issue_under(n, cmd, id, mover::error::ALIGNMENT);
+    issue_under(n, cmd, id, EthMoverError::ALIGNMENT);
 }
 
 /// Issue `cmd` under `id` through `n`, after waiting (bounded,
-/// [`mover::error::NOC_CMD`]) for the initiator to be free.
-fn issue_under(n: Nic, cmd: &Command, id: TxnId, refused: u32) {
+/// [`EthMoverError::NOC_CMD`]) for the initiator to be free.
+fn issue_under(n: Nic, cmd: &Command, id: TxnId, refused: EthMoverError) {
     let ctrl = n.niu.base() + tt_isa::noc::niu::initiator::CMD_CTRL;
     let mut polls = 0u32;
     while rd(ctrl) & 1 != 0 {
         polls += 1;
         if polls > WAIT_POLLS {
-            fail(mover::error::NOC_CMD);
+            fail(EthMoverError::NOC_CMD);
         }
     }
     if noc::issue(n.niu, cmd, n.me, id).is_err() {
@@ -39,12 +38,12 @@ pub(super) fn drain(n: Nic) {
 
 /// Wait for every request under `id` on `n`'s NIU to complete.
 pub(super) fn drain_id(n: Nic, id: TxnId) {
-    drain_or(n, id, mover::error::NOC);
+    drain_or(n, id, EthMoverError::NOC);
 }
 
 /// Wait for every request under `id` on `n`'s NIU to complete, bounded: `code`, the count left in
 /// [`queue::NOC_STUCK`].
-pub(super) fn drain_or(n: Nic, id: TxnId, code: u32) {
+pub(super) fn drain_or(n: Nic, id: TxnId, code: EthMoverError) {
     let mut polls = 0u32;
     loop {
         let left = noc::outstanding(n.niu, id);
@@ -87,7 +86,7 @@ pub(super) fn noc_issue(
         issue(
             me,
             &copy(tile, done, l, n, into_local),
-            mover::error::ALIGNMENT,
+            EthMoverError::ALIGNMENT,
         );
         *in_flight += 1;
         if *in_flight >= BATCH_REQUESTS {
@@ -131,6 +130,6 @@ pub(super) fn endpoint(xy: u32, addr: u32) -> Endpoint {
 pub(super) fn txn(id: u32) -> TxnId {
     match TxnId::new(id as u8) {
         Some(t) => t,
-        None => fail(mover::error::RING),
+        None => fail(EthMoverError::RING),
     }
 }

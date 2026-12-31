@@ -35,6 +35,194 @@ pub(super) enum Pending {
     },
 }
 
+/// A replay's stamps, for the ops of its trace they time.
+struct ReplayStamps<'a> {
+    /// One stream a unit, unit 0 first.
+    units: &'a [Vec<TraceEvent>],
+    /// The window stamped; `hi` is 0 for none.
+    lo: u32,
+    hi: u32,
+    /// The first op timed.
+    first: usize,
+    /// The ops attributed before it: with `lo == 0` the attribution starts at op 0, timed from the
+    /// replay's start, which a window that starts timing at op 1 leaves out.
+    lead: usize,
+    detail: Detail,
+}
+
+impl ReplayStamps<'_> {
+    fn unit0(&self) -> &[TraceEvent] {
+        self.units.first().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl TraceSamples {
+    /// Record a replay whole, overflowed or not: an overflowed unit's stream is empty, so the others
+    /// still give their walls.
+    fn record_replay(
+        &mut self,
+        lo: u32,
+        hi: u32,
+        units: &[Vec<TraceEvent>],
+        rows: &[waits::UnitRows],
+        overflow: &[u16],
+    ) {
+        let estimated = match (lo, hi) {
+            (0, 0) => self.stamps.iter().sum(),
+            _ => self.stamps[lo as usize..(hi as usize).min(self.stamps.len())]
+                .iter()
+                .sum(),
+        };
+        let walls: Vec<(u16, (u64, u64))> = units
+            .iter()
+            .enumerate()
+            .filter_map(|(u, e)| Some((u as u16, replay_wall(e)?)))
+            .collect();
+        let unit0 = walls.iter().find(|(u, _)| *u == 0).map(|&(_, w)| w);
+        self.replay_records.push(ReplayRecord {
+            lo,
+            hi,
+            estimated,
+            overflowed: overflow.to_vec(),
+            wall: unit0.map(|(_, w)| w),
+            wall_max: walls
+                .iter()
+                .map(|&(u, (_, w))| (u, w))
+                .max_by_key(|&(_, w)| w),
+            lead: unit0.map(|(l, _)| l),
+            ..Default::default()
+        });
+        self.see_rows(rows, units, overflow);
+        if overflow.is_empty() {
+            self.keep_raw(lo, hi, units, rows);
+        }
+    }
+
+    /// The one op of a window timed whole: its span and nothing else. The replay's record holds
+    /// every span it attributed, a lead from the replay's start too, which lie one after another
+    /// within its wall.
+    fn time_whole(&mut self, s: &ReplayStamps<'_>) {
+        let ops = attribute_replay(s.unit0(), s.lo, s.detail);
+        let span = ops.get(s.lead).map(|o| o.span);
+        if let (Some(span), Some(op)) = (span, self.by_op.get_mut(s.first)) {
+            op.whole.push(span);
+            if let Some(r) = self.replay_records.last_mut() {
+                r.spans = ops.iter().map(|o| o.span).sum();
+                r.ops = ops.len() as u32;
+            }
+        }
+    }
+
+    /// A replay of one unit and no barriers, as a whole charged to its first op.
+    fn time_as_one(&mut self, s: &ReplayStamps<'_>) {
+        if let (Some(time), Some(op)) =
+            (attribute_eager(s.unit0(), s.detail), self.by_op.first_mut())
+        {
+            if let Some(r) = self.replay_records.last_mut() {
+                r.ops = 1;
+                r.spans = time.span;
+            }
+            op.times.push(time);
+        }
+    }
+
+    /// The ops' spans, and their entries' costs, on unit 0: how many it timed, from the first on.
+    fn time_ops(&mut self, s: &ReplayStamps<'_>) -> usize {
+        let (mut ops, mut spans) = (0u32, 0u64);
+        // The ops this replay timed on unit 0, from `first` on.
+        let mut timed = 0usize;
+        let timed_ops = attribute_replay(s.unit0(), s.lo, s.detail)
+            .into_iter()
+            .skip(s.lead);
+        for (k, time) in timed_ops.enumerate() {
+            if let Some(op) = self.by_op.get_mut(s.first + k) {
+                ops += 1;
+                timed = k + 1;
+                spans += time.span;
+                op.times.push(time);
+            }
+        }
+        if let Some(r) = self.replay_records.last_mut() {
+            r.ops = ops;
+            r.spans = spans;
+        }
+        if s.detail == Detail::Full {
+            let costs = attribute_entries(s.unit0(), s.lo).into_iter().skip(s.lead);
+            for (k, costs) in costs.enumerate() {
+                if let Some(op) = self.by_op.get_mut(s.first + k) {
+                    for (kind, c) in costs {
+                        let sum = op.entries.entry(kind).or_default();
+                        sum.count += c.count;
+                        sum.cycles += c.cycles;
+                        sum.gap += c.gap;
+                    }
+                }
+            }
+        }
+        timed
+    }
+
+    /// What the whole card read over each op.
+    fn time_card_reads(&mut self, s: &ReplayStamps<'_>) {
+        let marks: Vec<Option<UnitReads>> = s
+            .units
+            .iter()
+            .enumerate()
+            .map(|(u, events)| {
+                let seq = self.unit_barriers.get(u).filter(|s| !s.is_empty())?;
+                unit_reads(events, seq, s.lo, s.hi)
+            })
+            .collect();
+        if let Some(seq0) = self.unit_barriers.first() {
+            for (k, bins) in card_reads(&marks, seq0, s.first, s.lo) {
+                if let Some(op) = self.by_op.get_mut(k) {
+                    op.reads.push(bins);
+                }
+            }
+        }
+    }
+
+    /// Each unit's part of each op, and what the op's barrier cost with nobody late, for the
+    /// `timed` ops from the first on.
+    fn time_units(&mut self, s: &ReplayStamps<'_>, timed: usize) {
+        // This replay's units by op, for what its barriers cost with nobody late.
+        let mut replay: BTreeMap<usize, Vec<UnitTime>> = BTreeMap::new();
+        for (u, events) in s.units.iter().enumerate() {
+            let Some(seq) = self.unit_barriers.get(u).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            match unit_times(events, seq, u as u16, s.lo, s.hi) {
+                Some(times) => {
+                    for (k, time) in times {
+                        if let Some(op) = self.by_op.get_mut(k) {
+                            op.units.push(time);
+                            replay.entry(k).or_default().push(time);
+                        }
+                    }
+                }
+                None => self.unit_mismatches += 1,
+            }
+        }
+        for (k, times) in replay {
+            if times.len() < self.ops.get(k).map_or(0, |o| o.units) {
+                self.release_incomplete += u32::from(s.detail == Detail::Release);
+                continue;
+            }
+            if (s.first..s.first + timed).contains(&k) {
+                if let Some(last) = self.by_op[k].times.last_mut() {
+                    last.release = times.iter().map(|u| u.wait).min();
+                }
+            }
+            if s.detail != Detail::Release {
+                continue;
+            }
+            if let (Some(r), Some(op)) = (ReleaseSample::of(&times), self.by_op.get_mut(k)) {
+                op.releases.push(r);
+            }
+        }
+    }
+}
+
 /// The profile mode's state in a session: see the module documentation.
 #[derive(Debug)]
 pub struct Profiler {
@@ -141,7 +329,7 @@ impl Profiler {
             bare: w.bare,
             lead_bare: w.lead_bare,
         });
-        if PROBE_WINDOW_UNFLAGGED.load(std::sync::atomic::Ordering::Relaxed) {
+        if PROBE_WINDOW_UNFLAGGED.on() {
             return (lo as u32) | ((end as u32) << 16);
         }
         let flags = match (w.bare, w.lead_bare) {
@@ -215,41 +403,11 @@ impl Profiler {
         let mut overflow = std::mem::take(&mut self.overflow);
         // An eager op's rows are dropped with it: its barriers are not a trace's.
         let rows = std::mem::take(&mut self.rows);
-        // Every replay is recorded whole, overflowed or not: an overflowed unit's stream is empty,
-        // so the others still give their walls.
         if let Some(Pending::Replay { trace, lo, hi, .. }) = self.pending {
             if let Some(t) = self.traces.get_mut(&trace) {
                 overflow.sort_unstable();
                 overflow.dedup();
-                let estimated = match (lo, hi) {
-                    (0, 0) => t.stamps.iter().sum(),
-                    _ => t.stamps[lo as usize..(hi as usize).min(t.stamps.len())]
-                        .iter()
-                        .sum(),
-                };
-                let walls: Vec<(u16, (u64, u64))> = units
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(u, e)| Some((u as u16, replay_wall(e)?)))
-                    .collect();
-                let unit0 = walls.iter().find(|(u, _)| *u == 0).map(|&(_, w)| w);
-                t.replay_records.push(ReplayRecord {
-                    lo,
-                    hi,
-                    estimated,
-                    overflowed: overflow.clone(),
-                    wall: unit0.map(|(_, w)| w),
-                    wall_max: walls
-                        .iter()
-                        .map(|&(u, (_, w))| (u, w))
-                        .max_by_key(|&(_, w)| w),
-                    lead: unit0.map(|(l, _)| l),
-                    ..Default::default()
-                });
-                t.see_rows(&rows, units, &overflow);
-                if overflow.is_empty() {
-                    t.keep_raw(lo, hi, units, &rows);
-                }
+                t.record_replay(lo, hi, units, &rows, &overflow);
                 self.last_replay = Some(trace);
             }
         }
@@ -304,122 +462,31 @@ impl Profiler {
                     t.overflowed += 1;
                     t.spans_only += 1;
                 }
-                let unit0 = units.first().map_or(&[][..], Vec::as_slice);
-                // With `lo == 0` the attribution starts at op 0, timed from the replay's start: a
-                // window that starts timing at op 1 leaves it out.
-                let lead = usize::from(lo == 0 && first > 0);
+                let stamps = ReplayStamps {
+                    units,
+                    lo,
+                    hi,
+                    first,
+                    lead: usize::from(lo == 0 && first > 0),
+                    detail,
+                };
                 if bare {
-                    // Its one op, timed whole: its span and nothing else. The replay's record
-                    // holds every span it attributed, a lead from the replay's start too, which
-                    // lie one after another within its wall.
-                    let ops = attribute_replay(unit0, lo, detail);
-                    let span = ops.get(lead).map(|o| o.span);
-                    if let (Some(span), Some(op)) = (span, t.by_op.get_mut(first)) {
-                        op.whole.push(span);
-                        if let Some(r) = t.replay_records.last_mut() {
-                            r.spans = ops.iter().map(|o| o.span).sum();
-                            r.ops = ops.len() as u32;
-                        }
-                    }
+                    t.time_whole(&stamps);
                     return;
                 }
-                if t.segmented {
-                    let (mut ops, mut spans) = (0u32, 0u64);
-                    // The ops this replay timed on unit 0, from `first` on.
-                    let mut timed = 0usize;
-                    let timed_ops = attribute_replay(unit0, lo, detail).into_iter().skip(lead);
-                    for (k, time) in timed_ops.enumerate() {
-                        if let Some(op) = t.by_op.get_mut(first + k) {
-                            ops += 1;
-                            timed = k + 1;
-                            spans += time.span;
-                            op.times.push(time);
-                        }
-                    }
-                    if let Some(r) = t.replay_records.last_mut() {
-                        r.ops = ops;
-                        r.spans = spans;
-                    }
-                    if detail == Detail::Full {
-                        let costs = attribute_entries(unit0, lo).into_iter().skip(lead);
-                        for (k, costs) in costs.enumerate() {
-                            if let Some(op) = t.by_op.get_mut(first + k) {
-                                for (kind, c) in costs {
-                                    let s = op.entries.entry(kind).or_default();
-                                    s.count += c.count;
-                                    s.cycles += c.cycles;
-                                    s.gap += c.gap;
-                                }
-                            }
-                        }
-                    }
-                    if spans_only {
-                        return;
-                    }
-                    let marks: Vec<Option<UnitReads>> = units
-                        .iter()
-                        .enumerate()
-                        .map(|(u, events)| {
-                            let seq = t.unit_barriers.get(u).filter(|s| !s.is_empty())?;
-                            unit_reads(events, seq, lo, hi)
-                        })
-                        .collect();
-                    if let Some(seq0) = t.unit_barriers.first() {
-                        for (k, bins) in card_reads(&marks, seq0, first, lo) {
-                            if let Some(op) = t.by_op.get_mut(k) {
-                                op.reads.push(bins);
-                            }
-                        }
-                    }
-                    if self.options.logs_nc() {
-                        t.pipelines(units, lo, hi);
-                    }
-                    // This replay's units by op, for what its barriers cost with nobody late.
-                    let mut replay: BTreeMap<usize, Vec<UnitTime>> = BTreeMap::new();
-                    for (u, events) in units.iter().enumerate() {
-                        let Some(seq) = t.unit_barriers.get(u).filter(|s| !s.is_empty()) else {
-                            continue;
-                        };
-                        match unit_times(events, seq, u as u16, lo, hi) {
-                            Some(times) => {
-                                for (k, time) in times {
-                                    if let Some(op) = t.by_op.get_mut(k) {
-                                        op.units.push(time);
-                                        replay.entry(k).or_default().push(time);
-                                    }
-                                }
-                            }
-                            None => t.unit_mismatches += 1,
-                        }
-                    }
-                    for (k, times) in replay {
-                        if times.len() < t.ops.get(k).map_or(0, |o| o.units) {
-                            t.release_incomplete += u32::from(detail == Detail::Release);
-                            continue;
-                        }
-                        if (first..first + timed).contains(&k) {
-                            if let Some(s) = t.by_op[k].times.last_mut() {
-                                s.release = times.iter().map(|u| u.wait).min();
-                            }
-                        }
-                        if detail != Detail::Release {
-                            continue;
-                        }
-                        if let (Some(r), Some(op)) = (ReleaseSample::of(&times), t.by_op.get_mut(k))
-                        {
-                            op.releases.push(r);
-                        }
-                    }
-                } else if let (Some(time), Some(op)) =
-                    (attribute_eager(unit0, detail), t.by_op.first_mut())
-                {
-                    // One unit and no barriers: the replay as a whole, charged to its first op.
-                    if let Some(r) = t.replay_records.last_mut() {
-                        r.ops = 1;
-                        r.spans = time.span;
-                    }
-                    op.times.push(time);
+                if !t.segmented {
+                    t.time_as_one(&stamps);
+                    return;
                 }
+                let timed = t.time_ops(&stamps);
+                if spans_only {
+                    return;
+                }
+                t.time_card_reads(&stamps);
+                if self.options.logs_nc() {
+                    t.pipelines(units, lo, hi);
+                }
+                t.time_units(&stamps, timed);
             }
             None => {}
         }

@@ -17,5 +17,10 @@ tt-kmd.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 
+[features]
+# What a gate sets to make a rule wrong, to load the card or to watch a run (`src/probe.rs`). Only the
+# test crates turn it on: a build without it holds none of it.
+test-probes = []
+
 [lints]
 workspace = true

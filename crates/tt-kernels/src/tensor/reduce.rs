@@ -312,8 +312,7 @@ fn chunk_group() -> Option<usize> {
                 let per_out = (two[r] - one[r]).max(1);
                 (max - (one[r] - per_out)) / per_out
             })
-            .min()
-            .unwrap();
+            .fold(usize::MAX, usize::min);
         Some(64.min(by_slots).min(by_program).max(1))
     })
 }

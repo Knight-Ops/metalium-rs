@@ -146,9 +146,9 @@ impl Slots {
         // those, by its format flags.
         let slot = if col_tiles == 0
             && self.slot_bytes == tt_isa::dm::BF16_TILE_SLOT
-            && PROBE_UNNAMED_SLOT.load(std::sync::atomic::Ordering::Relaxed) != self.serial + 1
+            && PROBE_UNNAMED_SLOT.get() != Some(self.serial)
         {
-            tt_isa::dm::BF16_TILE_SLOT as u32
+            crate::l1::address(tt_isa::dm::BF16_TILE_SLOT)
         } else {
             0
         };
@@ -166,7 +166,7 @@ impl Slots {
             r.base[i] = *b as u32;
         }
         // The control: the card reads by the reference's layout, so a rotated one misreads.
-        if col_tiles != 0 && PROBE_COLUMN_SHIFT.load(std::sync::atomic::Ordering::Relaxed) {
+        if col_tiles != 0 && PROBE_COLUMN_SHIFT.on() {
             let n = self.channels.len();
             r.channels[..n].rotate_left(1);
             r.base[..n].rotate_left(1);

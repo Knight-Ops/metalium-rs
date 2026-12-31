@@ -14,7 +14,7 @@ use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use std::{panic, vec, vec::Vec};
 
 /// Of the same cases every run, so that a failure is found again from what it prints.
-fn runner(cases: u32) -> TestRunner {
+pub(super) fn runner(cases: u32) -> TestRunner {
     TestRunner::new_with_rng(
         Config {
             cases,

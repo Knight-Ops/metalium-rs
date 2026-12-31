@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
-use tt_isa::eth::mover::{event as ev, MAX_LEN};
+use tt_isa::eth::mover::{Event, MAX_LEN};
 use tt_kernels::link::{discover, Dest, Dir, EthEvent, Link, Mover, Source};
 use tt_tests::bench::{report, report_rate, with_cards, Conditions, Peak, Stats, REPS};
 use tt_tests::data::pattern;
@@ -31,14 +31,14 @@ const SIZES: [u32; 6] = [16, 4 << 10, 16 << 10, 32 << 10, 64 << 10, 128 << 10];
 const STREAM: usize = 32;
 
 /// The cycle of `event` for `seq` in `trace`.
-fn at(trace: &[EthEvent], event: u32, seq: u32) -> Option<u32> {
+fn at(trace: &[EthEvent], event: Event, seq: u32) -> Option<u32> {
     trace
         .iter()
         .find(|e| e.event == event && e.seq == seq)
         .map(|e| e.cycles)
 }
 
-fn span(trace: &[EthEvent], from: u32, to: u32, seq: u32) -> Option<f64> {
+fn span(trace: &[EthEvent], from: Event, to: Event, seq: u32) -> Option<f64> {
     Some(f64::from(
         at(trace, to, seq)?.wrapping_sub(at(trace, from, seq)?),
     ))
@@ -112,9 +112,9 @@ fn e1_mhz(p: &mut Pair<'_>) -> f64 {
     let t = m.take_trace(p.a, &p.wa, l.a).unwrap();
     m.set_trace(p.a, &p.wa, l.a, false).unwrap();
     park(p, l);
-    let c = at(&t, ev::SEND_PICKUP, second)
+    let c = at(&t, Event::SEND_PICKUP, second)
         .unwrap()
-        .wrapping_sub(at(&t, ev::SEND_PICKUP, first).unwrap());
+        .wrapping_sub(at(&t, Event::SEND_PICKUP, first).unwrap());
     f64::from(c) / ((h1 - h0).as_secs_f64() * 1e6)
 }
 
@@ -128,16 +128,20 @@ fn steps(sent: &[EthEvent], got: &[EthEvent], seq: u32, tensix: bool) -> Vec<(&'
     let s = |a, b| span(sent, a, b, seq).expect("a sender step is missing");
     let r = |a, b| span(got, a, b, seq).expect("a receiver step is missing");
     let data_from = if tensix {
-        ev::NOC_IN_DONE
+        Event::NOC_IN_DONE
     } else {
-        ev::SEND_PICKUP
+        Event::SEND_PICKUP
     };
-    let ack_from = if tensix { ev::NOC_OUT_DONE } else { ev::LANDED };
+    let ack_from = if tensix {
+        Event::NOC_OUT_DONE
+    } else {
+        Event::LANDED
+    };
     let mut v = Vec::new();
     if tensix {
         v.push((
             "1 send: NoC read Tensix -> TX stage",
-            s(ev::SEND_PICKUP, ev::NOC_IN_DONE),
+            s(Event::SEND_PICKUP, Event::NOC_IN_DONE),
         ));
     }
     v.extend([
@@ -145,38 +149,38 @@ fn steps(sent: &[EthEvent], got: &[EthEvent], seq: u32, tensix: bool) -> Vec<(&'
         // the wire carries them. Delivery is in step 4, behind the record.
         (
             "2 send: data commands taken by the TX queue",
-            s(data_from, ev::DATA_SENT),
+            s(data_from, Event::DATA_SENT),
         ),
         (
             "3 send: record onto the link",
-            s(ev::DATA_SENT, ev::RECORD_SENT),
+            s(Event::DATA_SENT, Event::RECORD_SENT),
         ),
         (
             "4 send: record sent -> ack seen",
-            s(ev::RECORD_SENT, ev::ACK_SEEN),
+            s(Event::RECORD_SENT, Event::ACK_SEEN),
         ),
         (
             "5 recv: record seen -> landed",
-            r(ev::RECORD_SEEN, ev::LANDED),
+            r(Event::RECORD_SEEN, Event::LANDED),
         ),
     ]);
     if tensix {
         v.push((
             "6 recv: NoC write RX land -> Tensix",
-            r(ev::LANDED, ev::NOC_OUT_DONE),
+            r(Event::LANDED, Event::NOC_OUT_DONE),
         ));
     }
-    let recv = r(ev::RECORD_SEEN, ev::ACK_SENT);
+    let recv = r(Event::RECORD_SEEN, Event::ACK_SENT);
     v.extend([
-        ("7 recv: ack onto the link", r(ack_from, ev::ACK_SENT)),
+        ("7 recv: ack onto the link", r(ack_from, Event::ACK_SENT)),
         ("8 recv: record seen -> ack sent", recv),
         (
             "9 both flights: record + ack across the cable",
-            s(ev::RECORD_SENT, ev::ACK_SEEN) - recv,
+            s(Event::RECORD_SENT, Event::ACK_SEEN) - recv,
         ),
         (
             "A send: whole, pickup -> ack seen",
-            s(ev::SEND_PICKUP, ev::ACK_SEEN),
+            s(Event::SEND_PICKUP, Event::ACK_SEEN),
         ),
     ]);
     v
@@ -351,9 +355,9 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
             };
             let t = m.take_trace(d, w, end).unwrap();
             let (first, last) = (firsts[k], seqs[k]);
-            let c = at(&t, ev::ACK_SEEN, last)
+            let c = at(&t, Event::ACK_SEEN, last)
                 .unwrap()
-                .wrapping_sub(at(&t, ev::SEND_PICKUP, first).unwrap());
+                .wrapping_sub(at(&t, Event::SEND_PICKUP, first).unwrap());
             if rep > 0 {
                 per_stream[k].push(f64::from(c) / p.mhz);
             }

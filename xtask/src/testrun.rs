@@ -9,13 +9,12 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::cmd;
 use crate::json::{self, Reading};
+use crate::util::in_parallel;
 
 pub mod pool;
 
@@ -186,27 +185,8 @@ pub fn list(exe: &Path, include_ignored: bool) -> Result<Vec<String>, String> {
 /// [`list`] for every binary, several at a time (each is two process starts, and a
 /// selection is a few hundred binaries); the result is in `bins`' order.
 pub fn list_all(bins: &[Built], include_ignored: bool) -> Result<Vec<Vec<String>>, String> {
-    let next = AtomicUsize::new(0);
-    type Listed = Option<Result<Vec<String>, String>>;
-    let lists: Mutex<Vec<Listed>> = Mutex::new(bins.iter().map(|_| None).collect());
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    std::thread::scope(|scope| {
-        for _ in 0..jobs.min(bins.len()) {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some(b) = bins.get(i) else {
-                    return;
-                };
-                let l = list(&b.exe, include_ignored);
-                lists.lock().unwrap()[i] = Some(l);
-            });
-        }
-    });
-    lists
-        .into_inner()
-        .unwrap()
+    in_parallel(None, bins, |b| list(&b.exe, include_ignored))
         .into_iter()
-        .map(|l| l.expect("every binary was listed"))
         .collect()
 }
 

@@ -11,6 +11,7 @@ use crate::job::{
     ListNames,
 };
 use crate::matmul::{Fidelity, LiveRows};
+use crate::probe::{Meter, Probe};
 use crate::tensor::{block_ref, DramAlloc, DramTensor, Elem, Job, Result, Work};
 
 /// One block of one key/value head for [`attention_partials`]: `q`, the first of its query rows
@@ -121,10 +122,8 @@ pub const PARTIALS_MAX_ROUNDS: usize = 8;
 /// least four jobs (the deal's balance), at most [`PARTIALS_MAX_ROUNDS`], at least one; or the
 /// gate's override ([`probe_partials_rounds`]).
 fn partials_rounds(items: usize, units: usize) -> usize {
-    match PARTIALS_ROUNDS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => (items / (4 * units.max(1))).clamp(1, PARTIALS_MAX_ROUNDS),
-        n => n,
-    }
+    let most = (items / (4 * units.max(1))).clamp(1, PARTIALS_MAX_ROUNDS);
+    PARTIALS_ROUNDS.get().unwrap_or(most)
 }
 
 /// `items` in jobs: those that read one block of keys and values (the same `k`, `v`, columns and
@@ -147,23 +146,25 @@ fn rounds_of_a_block(items: &[BlockItem], rounds: usize) -> Vec<Vec<&BlockItem>>
 }
 
 /// The last [`attention_partials`]' items (high half) and jobs (low half), for a gate.
-static PARTIALS_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PARTIALS_LAST: Meter = Meter::zero();
 
 /// The last [`attention_partials`] built in this process: its items and its jobs. Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_partials_last() -> (usize, usize) {
-    let x = PARTIALS_LAST.load(std::sync::atomic::Ordering::Relaxed);
+    let x = PARTIALS_LAST.count();
     ((x >> 32) as usize, (x & 0xffff_ffff) as usize)
 }
 
-/// [`probe_partials_rounds`]' override, 0 for none.
-static PARTIALS_ROUNDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// [`probe_partials_rounds`]' override.
+static PARTIALS_ROUNDS: Probe<usize> = Probe::unset();
 
 /// Fix [`attention_partials`]' rounds a job (`None`: its own rule again), for a gate that compares
 /// one round a job with several. Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_partials_rounds(rounds: Option<usize>) {
-    PARTIALS_ROUNDS.store(rounds.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    PARTIALS_ROUNDS.set(rounds);
 }
 
 /// A flash-style attention's block part, as one op: for each item, a key/value head's `m` query
@@ -235,10 +236,7 @@ pub fn attention_partials(
     // eight groups, 256), each of which read the block again as a job of its own (screen
     // `1797872768`: read-bound at ~2.6 GB/s a unit).
     let groups = rounds_of_a_block(items, partials_rounds(items.len(), units));
-    PARTIALS_LAST.store(
-        (items.len() as u64) << 32 | groups.len() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    PARTIALS_LAST.note((items.len() as u64) << 32 | groups.len() as u64);
     let mut jobs = Vec::with_capacity(groups.len());
     for group in groups {
         let mut job = Job::new();

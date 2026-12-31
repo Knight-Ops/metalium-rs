@@ -377,14 +377,14 @@ pub(crate) fn copy_into(src: &BfpTensor, dst: &BfpTensor) -> Result<Vec<Job>> {
                         true,
                         0,
                         layout.a_at,
-                        src.format.slot_bytes() as u32,
+                        crate::l1::address(src.format.slot_bytes()),
                     )],
                     write: vec![transfer(
                         dst.slot(t),
                         false,
                         0,
                         layout.a_at,
-                        dst.format.slot_bytes() as u32,
+                        crate::l1::address(dst.format.slot_bytes()),
                     )],
                 }],
             }]

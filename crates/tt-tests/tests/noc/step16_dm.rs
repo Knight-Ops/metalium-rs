@@ -123,7 +123,10 @@ fn b_does_not_write_gddr() {
             polls += 1;
             assert!(polls < 1_000_000, "the mover did not answer");
         }
-        assert_eq!(d.read32(&w, t, dm::ERROR).unwrap(), dm::error::DIRECTION);
+        assert_eq!(
+            d.read32(&w, t, dm::ERROR).unwrap(),
+            dm::MoverError::DIRECTION.word()
+        );
         let mut back = vec![0u8; 64];
         d.dram_read(&w4, r, &mut back).unwrap();
         assert!(back == before, "B's refused write landed");
@@ -161,7 +164,10 @@ fn a_bad_descriptor_is_refused_on_both_sides_and_the_mover_survives() {
             polls += 1;
             assert!(polls < 1_000_000, "the mover did not answer");
         }
-        assert_eq!(d.read32(&w, t, dm::ERROR).unwrap(), dm::error::OP);
+        assert_eq!(
+            d.read32(&w, t, dm::ERROR).unwrap(),
+            dm::MoverError::OP.word()
+        );
         // Put the sequence back in step with the host-side mover, then prove it
         // still works.
         d.write32(&w, t, dm::SEQ, 0).unwrap();

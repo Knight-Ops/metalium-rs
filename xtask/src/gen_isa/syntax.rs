@@ -204,111 +204,205 @@ pub fn parse_page(path: &str, source: &str, describes: Chips) -> Result<Option<P
     if !source.contains(DIAGRAM) {
         return Ok(None);
     }
-    let fail = |text: &str, why: &str| {
-        let text: String = text.chars().take(160).collect();
-        format!("{path}: {why}: `{text}`")
+    let mut reader = Reader {
+        page: Page {
+            path: path.to_string(),
+            diagrams: Vec::new(),
+            syntaxes: Vec::new(),
+            worded: Vec::new(),
+        },
+        heads: Headings::of_page(describes),
+        intro: String::new(),
     };
-
-    // `(level, title, chips)`: what each open heading says about the chips, narrowed by a
-    // "does not have" sentence under it.
-    let mut heads: Vec<(usize, String, Chips)> = vec![(1, String::new(), describes)];
-    let mut diagrams: Vec<Embedded> = Vec::new();
-    let mut syntaxes: Vec<Syntax> = Vec::new();
-    let mut worded = Vec::new();
-    // The last paragraph, which introduces a diagram or block that follows it. Items in a
-    // row share it.
-    let mut intro = String::new();
-
-    let mut lines = source.lines().peekable();
+    let mut lines = source.lines();
     while let Some(line) = lines.next() {
+        let level = line.bytes().take_while(|&b| b == b'#').count();
         if line.starts_with("```") {
             let mut block = String::new();
             loop {
                 let l = lines
                     .next()
-                    .ok_or_else(|| fail(line, "a code block is never closed"))?;
+                    .ok_or_else(|| fail(path, line, "a code block is never closed"))?;
                 if l.starts_with("```") {
                     break;
                 }
                 block.push_str(l);
                 block.push('\n');
             }
-            if title(&heads) == "Syntax" {
-                let (named, _) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
-                syntaxes.push(Syntax {
-                    calls: parse_block(path, &block)?,
-                    chips: named.unwrap_or_else(|| chips(&heads)),
-                    section: section(&heads),
-                    explicit: named.is_some(),
-                });
-            }
-            continue;
-        }
-        let level = line.bytes().take_while(|&b| b == b'#').count();
-        if level > 1 && line.as_bytes().get(level) == Some(&b' ') {
-            let text = line[level..].trim();
-            heads.retain(|(l, ..)| *l < level);
-            let within = chips(&heads);
-            let own = match heading_chips(text) {
-                Some(own) => own,
-                None if text.contains(" only)") => {
-                    return Err(fail(text, "a heading limits itself in a form not known"))
-                }
-                None => within,
-            };
-            heads.push((level, text.to_string(), own));
-            intro.clear();
-            continue;
-        }
-        if let Some(at) = line.find(DIAGRAM) {
+            reader.code(&block)?;
+        } else if level > 1 && line.as_bytes().get(level) == Some(&b' ') {
+            reader.heading(level, line[level..].trim())?;
+        } else if let Some(at) = line.find(DIAGRAM) {
             let key = line[at + DIAGRAM.len()..]
                 .split_once(".svg")
-                .ok_or_else(|| fail(line, "an embedded diagram is not an SVG"))?
+                .ok_or_else(|| fail(path, line, "an embedded diagram is not an SVG"))?
                 .0;
-            let (named, also) = introduced(&intro).map_err(|why| fail(&intro, &why))?;
-            diagrams.push(Embedded {
-                key: key.to_string(),
-                chips: named.unwrap_or_else(|| chips(&heads)),
-                also,
-                rewidths: rewidths(&intro),
-                section: section(&heads),
-                explicit: named.is_some(),
-            });
-            continue;
+            reader.diagram(key)?;
+        } else if !line.trim().is_empty() && !line.starts_with('#') {
+            // The pages keep each paragraph on one line.
+            reader.paragraph(line.trim())?;
         }
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
+    }
+    let mut page = reader.page;
+    page.settle_implied_chips();
+    page.check_names()?;
+    Ok(Some(page))
+}
 
-        // An ordinary paragraph (the pages keep each on one line).
-        intro = line.trim().to_string();
-        if let Some(lacking) = lacks(&intro).map_err(|why| fail(&intro, &why))? {
-            let top = heads.last_mut().unwrap();
-            top.2 = top.2.without(lacking);
+/// What is wrong with a page, and the text it is wrong in.
+fn fail(path: &str, text: &str, why: &str) -> String {
+    let text: String = text.chars().take(160).collect();
+    format!("{path}: {why}: `{text}`")
+}
+
+struct Heading {
+    level: usize,
+    title: String,
+    /// What it says about the chips, narrowed by a "does not have" sentence under it.
+    chips: Chips,
+}
+
+/// The headings a line is under.
+struct Headings {
+    /// The page itself, which has no title and is never closed.
+    page: Heading,
+    open: Vec<Heading>,
+}
+
+impl Headings {
+    fn of_page(chips: Chips) -> Self {
+        Headings {
+            page: Heading {
+                level: 1,
+                title: String::new(),
+                chips,
+            },
+            open: Vec::new(),
         }
-        let Some((named, rest)) = on(&intro) else {
-            continue;
+    }
+
+    fn last(&self) -> &Heading {
+        self.open.last().unwrap_or(&self.page)
+    }
+
+    fn last_mut(&mut self) -> &mut Heading {
+        self.open.last_mut().unwrap_or(&mut self.page)
+    }
+
+    /// Close those a heading of `level` ends.
+    fn close(&mut self, level: usize) {
+        self.open.retain(|h| h.level < level);
+    }
+
+    /// The headings above an item, less the `Syntax` or `Encoding` it is directly under:
+    /// what a diagram and its syntax block have in common.
+    fn section(&self) -> String {
+        self.open
+            .iter()
+            .map(|h| h.title.as_str())
+            .filter(|t| !matches!(*t, "" | "Syntax" | "Encoding"))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+/// A page, as far as it is read.
+struct Reader {
+    page: Page,
+    heads: Headings,
+    /// The last paragraph, which introduces a diagram or block that follows it. Items in a
+    /// row share it.
+    intro: String,
+}
+
+impl Reader {
+    fn fail(&self, text: &str, why: &str) -> String {
+        fail(&self.page.path, text, why)
+    }
+
+    /// The chips the introduction gives the next item to, and whether as a further form.
+    fn introduced(&self) -> Result<(Option<Chips>, bool), String> {
+        introduced(&self.intro).map_err(|why| self.fail(&self.intro, &why))
+    }
+
+    /// A code block, which counts under a `Syntax` heading.
+    fn code(&mut self, block: &str) -> Result<(), String> {
+        if self.heads.last().title != "Syntax" {
+            return Ok(());
+        }
+        let (named, _) = self.introduced()?;
+        self.page.syntaxes.push(Syntax {
+            calls: parse_block(&self.page.path, block)?,
+            chips: named.unwrap_or_else(|| self.heads.last().chips),
+            section: self.heads.section(),
+            explicit: named.is_some(),
+        });
+        Ok(())
+    }
+
+    fn heading(&mut self, level: usize, title: &str) -> Result<(), String> {
+        self.heads.close(level);
+        let chips = match heading_chips(title) {
+            Some(own) => own,
+            None if title.contains(" only)") => {
+                return Err(self.fail(title, "a heading limits itself in a form not known"))
+            }
+            None => self.heads.last().chips,
         };
-        match title(&heads) {
-            "Syntax" if !intro.ends_with(':') => match rest.split_once("the syntax is `TT") {
+        self.heads.open.push(Heading {
+            level,
+            title: title.to_string(),
+            chips,
+        });
+        self.intro.clear();
+        Ok(())
+    }
+
+    fn diagram(&mut self, key: &str) -> Result<(), String> {
+        let (named, also) = self.introduced()?;
+        self.page.diagrams.push(Embedded {
+            key: key.to_string(),
+            chips: named.unwrap_or_else(|| self.heads.last().chips),
+            also,
+            rewidths: rewidths(&self.intro),
+            section: self.heads.section(),
+            explicit: named.is_some(),
+        });
+        Ok(())
+    }
+
+    /// An ordinary paragraph: it may say which chips lack what it stands under, or give a syntax or a layout in words.
+    fn paragraph(&mut self, text: &str) -> Result<(), String> {
+        self.intro = text.to_string();
+        if let Some(lacking) = lacks(text).map_err(|why| self.fail(text, &why))? {
+            let under = self.heads.last_mut();
+            under.chips = under.chips.without(lacking);
+        }
+        let Some((named, rest)) = on(text) else {
+            return Ok(());
+        };
+        match self.heads.last().title.as_str() {
+            "Syntax" if !text.ends_with(':') => match rest.split_once("the syntax is `TT") {
                 Some((_, call)) => {
                     let call = call
                         .split_once('`')
-                        .ok_or_else(|| fail(&intro, "a macro in a sentence is never closed"))?
+                        .ok_or_else(|| self.fail(text, "a macro in a sentence is never closed"))?
                         .0;
-                    syntaxes.push(Syntax {
-                        calls: vec![parse_call(path, &format!("TT{call}"))?],
+                    self.page.syntaxes.push(Syntax {
+                        calls: vec![parse_call(&self.page.path, &format!("TT{call}"))?],
                         chips: named,
-                        section: section(&heads),
+                        section: self.heads.section(),
                         explicit: true,
                     });
                 }
                 None if named == Chips::QUASAR || rest.starts_with("there is no syntax to") => {}
-                None => return Err(fail(&intro, "a syntax given in words that are not known")),
+                None => {
+                    return Err(self.fail(text, "a syntax given in words that are not known"));
+                }
             },
             "Encoding" if named.has(Chips::BLACKHOLE) => {
-                if let Some(fields) = in_words(rest).map_err(|why| fail(&intro, &why))? {
-                    worded.push(Worded {
+                if let Some(fields) = in_words(rest).map_err(|why| self.fail(text, &why))? {
+                    self.page.worded.push(Worded {
                         chips: named,
                         fields,
                     });
@@ -316,75 +410,56 @@ pub fn parse_page(path: &str, source: &str, describes: Chips) -> Result<Option<P
             }
             _ => {}
         }
+        Ok(())
     }
+}
 
-    // A block that names no chip stands for all the page describes but those that another
-    // of its section is given for instead.
-    let replaced = |s: &str| {
-        diagrams
-            .iter()
-            .filter(|d| d.explicit && !d.also && d.section == s)
-            .fold(Chips::NONE, |c, d| c.with(d.chips))
-    };
-    let taken: Vec<Chips> = diagrams.iter().map(|d| replaced(&d.section)).collect();
-    for (d, taken) in diagrams.iter_mut().zip(taken) {
-        if !d.explicit {
-            d.chips = d.chips.without(taken);
-        }
-    }
-    let taken: Vec<Chips> = syntaxes
-        .iter()
-        .map(|s| {
-            syntaxes
+impl Page {
+    /// A block that names no chip stands for all the page describes but those that another
+    /// of its section is given for instead.
+    fn settle_implied_chips(&mut self) {
+        let replaced = |s: &str| {
+            self.diagrams
                 .iter()
-                .filter(|o| o.explicit && o.section == s.section)
-                .fold(Chips::NONE, |c, o| c.with(o.chips))
-        })
-        .collect();
-    for (s, taken) in syntaxes.iter_mut().zip(taken) {
-        if !s.explicit {
-            s.chips = s.chips.without(taken);
+                .filter(|d| d.explicit && !d.also && d.section == s)
+                .fold(Chips::NONE, |c, d| c.with(d.chips))
+        };
+        let taken: Vec<Chips> = self.diagrams.iter().map(|d| replaced(&d.section)).collect();
+        for (d, taken) in self.diagrams.iter_mut().zip(taken) {
+            if !d.explicit {
+                d.chips = d.chips.without(taken);
+            }
+        }
+        let replaced = |section: &str| {
+            self.syntaxes
+                .iter()
+                .filter(|s| s.explicit && s.section == section)
+                .fold(Chips::NONE, |c, s| c.with(s.chips))
+        };
+        let taken: Vec<Chips> = self.syntaxes.iter().map(|s| replaced(&s.section)).collect();
+        for (s, taken) in self.syntaxes.iter_mut().zip(taken) {
+            if !s.explicit {
+                s.chips = s.chips.without(taken);
+            }
         }
     }
 
-    // The key's own suffix is a naming habit, not a statement, so it decides nothing; but
-    // where the two disagree, one of them has been misread.
-    for d in &diagrams {
-        let wormhole = d.chips.has(Chips::WORMHOLE);
-        if (d.key.ends_with("_BH") && (wormhole || !d.chips.has(Chips::BLACKHOLE)))
-            || (d.key.ends_with("_Quasar") && d.chips != Chips::QUASAR)
-        {
-            return Err(format!(
-                "{path}: `{}` is read as being for {:?}, which its name contradicts",
-                d.key, d.chips
-            ));
+    /// A key's own suffix is a naming habit, not a statement, so it decides nothing; but
+    /// where the two disagree, one of them has been misread.
+    fn check_names(&self) -> Result<(), String> {
+        for d in &self.diagrams {
+            let wormhole = d.chips.has(Chips::WORMHOLE);
+            if (d.key.ends_with("_BH") && (wormhole || !d.chips.has(Chips::BLACKHOLE)))
+                || (d.key.ends_with("_Quasar") && d.chips != Chips::QUASAR)
+            {
+                return Err(format!(
+                    "{}: `{}` is read as being for {:?}, which its name contradicts",
+                    self.path, d.key, d.chips
+                ));
+            }
         }
+        Ok(())
     }
-    Ok(Some(Page {
-        path: path.to_string(),
-        diagrams,
-        syntaxes,
-        worded,
-    }))
-}
-
-fn title(heads: &[(usize, String, Chips)]) -> &str {
-    &heads.last().unwrap().1
-}
-
-fn chips(heads: &[(usize, String, Chips)]) -> Chips {
-    heads.last().unwrap().2
-}
-
-/// The headings above an item, less the `Syntax` or `Encoding` it is directly under:
-/// what a diagram and its syntax block have in common.
-fn section(heads: &[(usize, String, Chips)]) -> String {
-    heads
-        .iter()
-        .map(|(_, t, _)| t.as_str())
-        .filter(|t| !t.is_empty() && !matches!(*t, "Syntax" | "Encoding"))
-        .collect::<Vec<_>>()
-        .join(" / ")
 }
 
 /// `Blackhole`, or `Zaamo operations (Blackhole only)`.
@@ -529,7 +604,11 @@ fn in_words(text: &str) -> Result<Option<Vec<WordedField>>, String> {
                 .or_else(|| bits.strip_prefix("bit "))?;
             let (high, low) = bits.split_once(':').unwrap_or((bits, bits));
             let (high, low): (u8, u8) = (high.parse().ok()?, low.parse().ok()?);
-            Some((name.to_string(), low, high.checked_sub(low)? + 1))
+            Some((
+                name.to_string(),
+                low,
+                high.checked_sub(low)?.checked_add(1)?,
+            ))
         });
         fields.push(field.ok_or_else(|| {
             format!("a layout in words has the clause `{clause}`, whose form is not known")

@@ -177,9 +177,10 @@ fn inside(c: &TtTensor, extent: usize, bool_dtype: burn_backend::BoolDType) -> T
     )
 }
 
-fn taps(d: &Dims, x: &TtTensor, offset: &TtTensor) -> Taps {
-    let device = x.device;
-    let bd = bool_dtype(device);
+/// Where each sample reads its plane, `[P, 1]` each: its row, its column, and where its plane starts in the
+/// table ([`read_corners`]).
+fn sample_points(d: &Dims, offset: &TtTensor) -> [TtTensor; 3] {
+    let device = offset.device;
     let column = |values: Vec<f32>| constant(device, values, [d.p, 1]);
 
     // The offsets, one h and one w per sample: [P, 1].
@@ -219,6 +220,38 @@ fn taps(d: &Dims, x: &TtTensor, offset: &TtTensor) -> Taps {
     );
     let sh = float::float_add(offsets(0), base(0));
     let sw = float::float_add(offsets(1), base(1));
+    [sh, sw, plane]
+}
+
+/// What each corner reads of `x` at its row of the table ([`Taps::index`]), `[P, cg]` each.
+fn read_corners(d: &Dims, x: &TtTensor, index: &[TtTensor; 4]) -> [TtTensor; 4] {
+    let device = x.device;
+    // x as `[n, group, h, w]` rows of one offset group's channels, then a row of zeros.
+    let z = zero(device);
+    let sources = (0..=d.rows)
+        .flat_map(|r| {
+            (0..d.cg).map(move |ch| {
+                if r == d.rows {
+                    return (1, 0);
+                }
+                let (q, w) = (r / d.w, r % d.w);
+                let (q, h) = (q / d.h, q % d.h);
+                let (n, og) = (q / d.groups, q % d.groups);
+                (0, ((n * d.channels + og * d.cg + ch) * d.h + h) * d.w + w)
+            })
+        })
+        .collect();
+    let table = mapped_native(&[x, &z], sources, vec![d.rows + 1, d.cg]);
+    index.each_ref().map(|i| {
+        let at = float::float_into_int(i.clone(), IntDType::I32);
+        let at = expanded(&at, [d.p, d.cg].into(), "deform_conv2d gather indices");
+        gather_native(0, table.clone(), at)
+    })
+}
+
+fn taps(d: &Dims, x: &TtTensor, offset: &TtTensor) -> Taps {
+    let bd = bool_dtype(x.device);
+    let [sh, sw, plane] = sample_points(d, offset);
 
     // Flex: a sample on or past the plane's border, in either axis, is zero.
     let valid = bool::bool_and(
@@ -280,28 +313,7 @@ fn taps(d: &Dims, x: &TtTensor, offset: &TtTensor) -> Taps {
     };
     let index = [corner(0, 0), corner(0, 1), corner(1, 0), corner(1, 1)];
 
-    // x as `[n, group, h, w]` rows of one offset group's channels, then a row of zeros.
-    let z = zero(device);
-    let sources = (0..=d.rows)
-        .flat_map(|r| {
-            (0..d.cg).map(move |ch| {
-                if r == d.rows {
-                    return (1, 0);
-                }
-                let (q, w) = (r / d.w, r % d.w);
-                let (q, h) = (q / d.h, q % d.h);
-                let (n, og) = (q / d.groups, q % d.groups);
-                (0, ((n * d.channels + og * d.cg + ch) * d.h + h) * d.w + w)
-            })
-        })
-        .collect();
-    let table = mapped_native(&[x, &z], sources, vec![d.rows + 1, d.cg]);
-    let value = index.each_ref().map(|i| {
-        let at = float::float_into_int(i.clone(), IntDType::I32);
-        let at = expanded(&at, [d.p, d.cg].into(), "deform_conv2d gather indices");
-        gather_native(0, table.clone(), at)
-    });
-
+    let value = read_corners(d, x, &index);
     let weight = [
         float::float_mul(hh.clone(), hw.clone()),
         float::float_mul(hh.clone(), lw.clone()),
@@ -403,6 +415,108 @@ pub fn deform_conv2d(
     })
 }
 
+/// The gradient of the columns ([`columns`]), `grad * weights^T` a group and a chunk, laid back out as `[P, cg]`.
+fn column_gradient(d: &Dims, g: &Geometry<2>, weight: &TtTensor, grad: &TtTensor) -> TtTensor {
+    let chunks = g.positions().div_ceil(PATCH_ROWS);
+    let mut products = Vec::new();
+    for group in 0..g.options.groups {
+        let weights = float::float_transpose(g.weights(weight, group));
+        for first in (0..g.positions()).step_by(PATCH_ROWS) {
+            let count = PATCH_ROWS.min(g.positions() - first);
+            products.push(float::float_matmul(
+                g.gradients(grad, group, first, count),
+                weights.clone(),
+            ));
+        }
+    }
+    let sources = (0..d.p)
+        .flat_map(|p| {
+            let (n, og, tap, cell) = d.sample(p);
+            (0..d.cg).map(move |ch| {
+                let c = og * d.cg + ch;
+                let (group, ic) = (c / g.w[1], c % g.w[1]);
+                let pos = n * d.cells + cell;
+                (
+                    group * chunks + pos / PATCH_ROWS,
+                    (pos % PATCH_ROWS) * g.k() + ic * d.taps + tap,
+                )
+            })
+        })
+        .collect();
+    let refs: Vec<_> = products.iter().collect();
+    mapped_native(&refs, sources, vec![d.p, d.cg])
+}
+
+/// The gradient of the offsets, `[n, groups * taps * 2, oh, ow]`: `value_grad` times the derivative of the
+/// bilinear value with respect to each coordinate, as Flex.
+fn offset_gradient(d: &Dims, t: &Taps, value_grad: &TtTensor, [oh, ow]: [usize; 2]) -> TtTensor {
+    let [v1, v2, v3, v4] = t.value.clone();
+    let diff = |a: &TtTensor, b: &TtTensor| float::float_sub(a.clone(), b.clone());
+    let along = |lhs: TtTensor, rhs: TtTensor, first: &TtTensor, second: &TtTensor| {
+        float::float_add(
+            float::float_mul(lhs, first.clone()),
+            float::float_mul(rhs, second.clone()),
+        )
+    };
+    let grad_h = along(diff(&v3, &v1), diff(&v4, &v2), &t.hw, &t.lw);
+    let grad_w = along(diff(&v2, &v1), diff(&v4, &v3), &t.hh, &t.lh);
+    let reduced = |g: TtTensor| float::float_sum_dim(float::float_mul(value_grad.clone(), g), 1);
+    let (gh, gw) = (reduced(grad_h), reduced(grad_w));
+    let sources = (0..d.n)
+        .flat_map(|n| {
+            (0..d.groups * d.taps * 2).flat_map(move |channel| {
+                let (og, rest) = (channel / (d.taps * 2), channel % (d.taps * 2));
+                let (tap, axis) = (rest / 2, rest % 2);
+                (0..d.cells)
+                    .map(move |cell| (axis, ((n * d.groups + og) * d.taps + tap) * d.cells + cell))
+            })
+        })
+        .collect();
+    mapped_native(
+        &[&gh, &gw],
+        sources,
+        vec![d.n, d.groups * d.taps * 2, oh, ow],
+    )
+}
+
+/// The gradient of `x`, of `x_shape`: `value_grad` times each corner's weight at the row it read, summed over
+/// samples by one matmul.
+fn input_gradient(d: &Dims, t: &Taps, value_grad: TtTensor, x_shape: Vec<usize>) -> TtTensor {
+    let device = value_grad.device;
+    let width = d.rows + 1;
+    let iota = constant(device, (0..width).map(|r| r as f32).collect(), [1, width]);
+    let zeros = native_zeros([d.p, width].into(), &device, DType::F32)
+        .expect("native deform_conv2d one-hot zeros");
+    let bd = bool_dtype(device);
+    let hot = |c: usize| {
+        let at = expanded(
+            &t.index[c],
+            [d.p, width].into(),
+            "deform_conv2d one-hot rows",
+        );
+        let hit = float::float_equal(at, iota.clone(), bd);
+        float::float_mul(
+            float::float_mask_fill(zeros.clone(), hit, 1.0f32.into()),
+            t.weight[c].clone(),
+        )
+    };
+    let matrix = float::float_add(
+        float::float_add(float::float_add(hot(0), hot(1)), hot(2)),
+        hot(3),
+    );
+    let table = float::float_matmul(float::float_transpose(matrix), value_grad);
+    let sources = (0..x_shape.iter().product::<usize>())
+        .map(|flat| {
+            let (q, w) = (flat / d.w, flat % d.w);
+            let (q, h) = (q / d.h, q % d.h);
+            let (n, c) = (q / d.channels, q % d.channels);
+            let row = ((n * d.groups + c / d.cg) * d.h + h) * d.w + w;
+            (0, row * d.cg + c % d.cg)
+        })
+        .collect();
+    mapped_native(&[&table], sources, x_shape)
+}
+
 pub fn deform_conv2d_backward(
     x: TtTensor,
     offset: TtTensor,
@@ -436,7 +550,6 @@ pub fn deform_conv2d_backward(
         &g,
         &options,
     );
-    let device = x.device;
     let t = taps(&d, &x, &offset);
     let cols = columns(&d, &t, mask.clone());
 
@@ -444,36 +557,7 @@ pub fn deform_conv2d_backward(
         patches(&d, &g, &cols, group, first, count)
     });
 
-    // Gradient of the columns, `grad * weights^T` per group and chunk, laid back out as [P, cg].
-    let chunks = g.positions().div_ceil(PATCH_ROWS);
-    let mut products = Vec::new();
-    for group in 0..g.options.groups {
-        let weights = float::float_transpose(g.weights(&weight, group));
-        for first in (0..g.positions()).step_by(PATCH_ROWS) {
-            let count = PATCH_ROWS.min(g.positions() - first);
-            products.push(float::float_matmul(
-                g.gradients(&grad, group, first, count),
-                weights.clone(),
-            ));
-        }
-    }
-    let sources = (0..d.p)
-        .flat_map(|p| {
-            let (n, og, tap, cell) = d.sample(p);
-            let (d, g) = (&d, &g);
-            (0..d.cg).map(move |ch| {
-                let c = og * d.cg + ch;
-                let (group, ic) = (c / g.w[1], c % g.w[1]);
-                let pos = n * d.cells + cell;
-                (
-                    group * chunks + pos / PATCH_ROWS,
-                    (pos % PATCH_ROWS) * g.k() + ic * d.taps + tap,
-                )
-            })
-        })
-        .collect();
-    let refs: Vec<_> = products.iter().collect();
-    let column_grad = mapped_native(&refs, sources, vec![d.p, d.cg]);
+    let column_grad = column_gradient(&d, &g, &weight, &grad);
 
     // The mask scales the columns, so it also takes the gradient of the unscaled value.
     let (mask_grad, value_grad) = match mask {
@@ -489,69 +573,8 @@ pub fn deform_conv2d_backward(
         None => (None, column_grad),
     };
 
-    // Offsets: the derivative of the bilinear value with respect to each coordinate, as Flex.
-    let [v1, v2, v3, v4] = t.value.clone();
-    let diff = |a: &TtTensor, b: &TtTensor| float::float_sub(a.clone(), b.clone());
-    let along = |lhs: TtTensor, rhs: TtTensor, first: &TtTensor, second: &TtTensor| {
-        float::float_add(
-            float::float_mul(lhs, first.clone()),
-            float::float_mul(rhs, second.clone()),
-        )
-    };
-    let grad_h = along(diff(&v3, &v1), diff(&v4, &v2), &t.hw, &t.lw);
-    let grad_w = along(diff(&v2, &v1), diff(&v4, &v3), &t.hh, &t.lh);
-    let reduced = |g: TtTensor| float::float_sum_dim(float::float_mul(value_grad.clone(), g), 1);
-    let (gh, gw) = (reduced(grad_h), reduced(grad_w));
-    let sources = (0..d.n)
-        .flat_map(|n| {
-            let d = &d;
-            (0..d.groups * d.taps * 2).flat_map(move |channel| {
-                let (og, rest) = (channel / (d.taps * 2), channel % (d.taps * 2));
-                let (tap, axis) = (rest / 2, rest % 2);
-                (0..d.cells)
-                    .map(move |cell| (axis, ((n * d.groups + og) * d.taps + tap) * d.cells + cell))
-            })
-        })
-        .collect();
-    let offset_grad = mapped_native(
-        &[&gh, &gw],
-        sources,
-        vec![d.n, d.groups * d.taps * 2, g.y[2], g.y[3]],
-    );
-
-    // x: each corner's weight at the row it read, summed over samples by one matmul.
-    let width = d.rows + 1;
-    let iota = constant(device, (0..width).map(|r| r as f32).collect(), [1, width]);
-    let zeros = native_zeros([d.p, width].into(), &device, DType::F32)
-        .expect("native deform_conv2d one-hot zeros");
-    let bd = bool_dtype(device);
-    let hot = |c: usize| {
-        let at = expanded(
-            &t.index[c],
-            [d.p, width].into(),
-            "deform_conv2d one-hot rows",
-        );
-        let hit = float::float_equal(at, iota.clone(), bd);
-        float::float_mul(
-            float::float_mask_fill(zeros.clone(), hit, 1.0f32.into()),
-            t.weight[c].clone(),
-        )
-    };
-    let matrix = float::float_add(
-        float::float_add(float::float_add(hot(0), hot(1)), hot(2)),
-        hot(3),
-    );
-    let table = float::float_matmul(float::float_transpose(matrix), value_grad);
-    let sources = (0..x_shape.iter().product::<usize>())
-        .map(|flat| {
-            let (q, w) = (flat / d.w, flat % d.w);
-            let (q, h) = (q / d.h, q % d.h);
-            let (n, c) = (q / d.channels, q % d.channels);
-            let row = ((n * d.groups + c / d.cg) * d.h + h) * d.w + w;
-            (0, row * d.cg + c % d.cg)
-        })
-        .collect();
-    let x_grad = mapped_native(&[&table], sources, x_shape);
+    let offset_grad = offset_gradient(&d, &t, &value_grad, [g.y[2], g.y[3]]);
+    let x_grad = input_gradient(&d, &t, value_grad, x_shape);
 
     DeformConv2dBackward {
         x_grad: cast_native(x_grad, dtype),

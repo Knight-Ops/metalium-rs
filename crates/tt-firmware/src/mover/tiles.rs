@@ -79,6 +79,8 @@ pub(super) fn fill(v: u32, param: u32, dst: u64, halfwords: bool) {
 }
 
 #[inline(never)]
+// An `Entry::CopyWords`' fields, as they are: a struct or an array of them lays `exec`, whose code is
+// hot, out anew.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn copy_words(
     mut src: u32,

@@ -3,6 +3,7 @@
 use super::{Block, Chain};
 use crate::between_units::{copy_from, At, CreditSlot};
 use crate::job::Entry;
+use crate::probe::Probe;
 
 /// Units that share one's reads of the keys and values: it reads them from GDDR, the others copy them
 /// from its L1. 960 rows over 263,040 keys (card 0): 46.9 ms alone (`1798094379`), 27.9 in fours
@@ -26,28 +27,26 @@ pub fn copies() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyFault {
     /// It reads a unit that holds other keys.
-    WrongHolder = 1,
+    WrongHolder,
     /// It does not wait for its holder's reads.
-    BeforeReady = 2,
+    BeforeReady,
     /// It is taken long after its holder's reads, whose next ones must still wait for it.
-    Late = 3,
+    Late,
 }
 
-static FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static FAULT: Probe<CopyFault> = Probe::unset();
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_copies(fault: Option<CopyFault>) {
-    FAULT.store(
-        fault.map_or(0, |f| f as u8),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    FAULT.set(fault);
 }
 
 /// Times a late copy ([`CopyFault::Late`]) first reads its block from GDDR.
 const LATE: usize = 6;
 
 fn faulty(fault: CopyFault) -> bool {
-    FAULT.load(std::sync::atomic::Ordering::Relaxed) == fault as u8
+    FAULT.get() == Some(fault)
 }
 
 /// A unit's part in a group whose units read the same keys and values, block for block.

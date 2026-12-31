@@ -12,26 +12,6 @@ use super::card_op::{card_op, float};
 use crate::server::{BufferName, DeltaJobs};
 use crate::tensor::{DramRef, TtTensor};
 
-/// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on; off only for gates'
-/// comparisons.
-fn knob() -> &'static std::sync::atomic::AtomicBool {
-    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-    &ON
-}
-
-/// Turn the one-op delta rule off (or back on), process-wide: off, the model composes it. For
-/// gates' comparisons only.
-#[doc(hidden)]
-pub fn set_delta_rule_one_op(on: bool) {
-    knob().store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Whether the one-op delta rule is on ([`set_delta_rule_one_op`]).
-#[doc(hidden)]
-pub fn delta_rule_one_op() -> bool {
-    knob().load(std::sync::atomic::Ordering::SeqCst)
-}
-
 /// A buffer the server names, and its dims.
 type Made = (BufferName, [usize; 2]);
 
@@ -55,11 +35,11 @@ fn rule_dims(
     ok.then_some([t, vh, kh, kd, vd])
 }
 
-/// Whether one of the rules may run on `operands`: on ([`set_delta_rule_one_op`]), on one device,
+/// Whether one of the rules may run on `operands`: on ([`crate::set_delta_rule_one_op`]), on one device,
 /// which has GDDR execution.
 fn runs_on(operands: &[TtTensor]) -> bool {
     let device = operands[0].device;
-    delta_rule_one_op()
+    crate::switches::delta_rule_one_op()
         && operands.iter().all(|t| t.device == device)
         && crate::server::supports_dram(device)
 }
@@ -183,7 +163,7 @@ fn rule_on_device(x: &[TtTensor; 6], [t, vh, kh, kd, vd]: [usize; 5]) -> Option<
 /// `[1, t, vh]` (a chunk's padding rows decay 1 and write 0), all F32. Returns the outputs
 /// `[1, t, vh, vd]` and the next state, bit for bit the composition
 /// `qwen35::GatedDeltaNet::forward` runs. `None` on another backend, with the op turned off
-/// ([`set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the caller composes.
+/// ([`crate::set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the caller composes.
 pub fn delta_rule<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,
     q: &burn_tensor::Tensor<B, 4>,
@@ -200,7 +180,7 @@ pub fn delta_rule<B: burn_backend::Backend>(
         decay.dtype(),
         beta.dtype(),
     ];
-    if dtypes != [DType::F32; 6] || !delta_rule_one_op() {
+    if dtypes != [DType::F32; 6] || !crate::switches::delta_rule_one_op() {
         return None;
     }
     let (rows, scales) = ([q.dims(), k.dims(), v.dims()], [decay.dims(), beta.dims()]);
@@ -328,7 +308,7 @@ pub struct DeltaWy<B: burn_backend::Backend> {
 /// `[1, vh, kd, vd]`, and the WY form's wide part (`tt_models::qwen35::delta_wy_wide`). Returns the outputs `[1, vh, nb 32, vd]` (head-major, as the operands) and the next state.
 /// A head's value columns may be split over several jobs on the card
 /// (`tt_kernels::delta_blocks::slices`), bit for bit the same. `None` on another backend, with the
-/// one-op rule turned off ([`set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the
+/// one-op rule turned off ([`crate::set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the
 /// caller composes.
 pub fn delta_wy<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,
@@ -346,7 +326,7 @@ pub fn delta_wy<B: burn_backend::Backend>(
     let rows = [a, rw, ru, qg, p, kdt, gamma];
     if s.dtype() != DType::F32
         || rows.iter().any(|x| x.dtype() != DType::F32)
-        || !delta_rule_one_op()
+        || !crate::switches::delta_rule_one_op()
     {
         return None;
     }
@@ -456,7 +436,7 @@ fn wy_raw<B: burn_backend::Backend>(
     let rows = [q, k, v, g, beta];
     if s.dtype() != DType::F32
         || rows.iter().any(|x| x.dtype() != DType::F32)
-        || !delta_rule_one_op()
+        || !crate::switches::delta_rule_one_op()
     {
         return None;
     }

@@ -630,9 +630,11 @@ fn a_product_with_a_bf16_result_is_its_f32_product_rounded() {
                 1 << 40,
                 Elem::BF16,
             )
-            .unwrap_err()
-            .to_string();
-        assert!(refused.contains("K-blocked"), "{refused}");
+            .unwrap_err();
+        assert!(
+            matches!(refused, tt_kernels::tensor::TensorError::NarrowKBlocks(_)),
+            "{refused}"
+        );
         set_dst_subblocks(true);
         println!(
             "MEASURE native bf16 products: {} cases, {rounded} datums changed by rounding",

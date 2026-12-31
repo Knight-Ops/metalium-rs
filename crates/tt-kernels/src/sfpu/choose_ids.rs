@@ -21,7 +21,7 @@
 //!
 //! The keys leave `Dst` after step 1, packed while step 2 only reads them.
 
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{self, Before};
 use tt_isa::compact::Compact;
 use tt_isa::dm::words::{Fill, FillOp};
 use tt_isa::dm::TILE_SLOT;
@@ -33,8 +33,7 @@ use super::choose::{self, At, Order, CUT_ROUNDS, LAST, NONE};
 use super::{Cond, Format, LReg, LoopPolicy, Program};
 use crate::code::Code;
 use crate::datapath::{
-    clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
-    tile_unpack_config, unpack_datums_to_dst, unpack_tile_to_dst,
+    pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_datums_to_dst, unpack_tile_to_dst,
 };
 use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
@@ -268,11 +267,7 @@ pub fn plan_layout_in(node: Node, arena: tt_isa::l1::Region) -> Result<Layout, P
 /// [`math`]; the keys, then the flags, out of the same rows.
 pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
     let n = choose::tiles(node.places);
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     for t in 0..n {
         unpack.extend(unpack_tile_to_dst(slot(layout.in_at, t), 64 * t as u32));
     }

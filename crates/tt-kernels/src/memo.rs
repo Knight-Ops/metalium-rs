@@ -183,13 +183,10 @@ impl Keep {
 /// every hit.
 pub(crate) struct KeptPrograms<K, V>(MemoCache<(K, u64, u32), Made<V>>);
 
-/// The process-wide settings and probes of the Matrix Unit's and the SFPU's shared code, which every
-/// op's builder may read. An op's own are in its key.
+/// The process-wide settings and probes of the Matrix Unit's shared code, which every op's builder
+/// may read. An op's own are in its key.
 fn settings() -> u32 {
-    let matmul = crate::matmul::program_settings();
-    let sfpu = crate::sfpu::program_probes();
-    debug_assert!(matmul < 1 << 28 && sfpu < 1 << 4);
-    matmul | sfpu << 28
+    crate::matmul::program_settings()
 }
 
 /// What a build made and planned.
@@ -356,6 +353,7 @@ mod check {
 /// Whether kept programs are built again on every hit and compared ([`KeptPrograms`]), in a build with debug
 /// assertions: for gates. Without them it does nothing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_check_kept(on: bool) {
     #[cfg(debug_assertions)]
     check::ON.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -365,6 +363,7 @@ pub fn probe_check_kept(on: bool) {
 /// A gate's negative control, never for use: every cache used so far starts again from empty, so
 /// that each op builds its programs as if none were kept.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_forget_kept() {
     let used = registry().clone();
     used.into_iter().for_each(Counted::forget);
@@ -373,6 +372,7 @@ pub fn probe_forget_kept() {
 /// A cache's name and how many entries it holds.
 trait Counted: Sync {
     fn count(&'static self) -> (&'static str, usize);
+    #[cfg(any(test, feature = "test-probes"))]
     fn forget(&'static self);
 }
 
@@ -381,6 +381,7 @@ impl<K: Eq + Hash + Send, V: Clone + Send> Counted for MemoCache<K, V> {
         (self.name, self.lock().len())
     }
 
+    #[cfg(any(test, feature = "test-probes"))]
     fn forget(&'static self) {
         self.lock().clear();
     }
@@ -394,7 +395,7 @@ fn registry() -> MutexGuard<'static, Vec<&'static dyn Counted>> {
 }
 
 /// The entries of each cache used so far, by name: whether a long run's caches settle. Only one that
-/// keeps growing needs a bound.
+/// keeps growing needs a bound. `burn-tt` prints them as a card detaches (`TT_HOST_TIMES=1`).
 pub fn counts() -> Vec<(&'static str, usize)> {
     let used = registry().clone();
     let mut counts: Vec<_> = used.into_iter().map(Counted::count).collect();

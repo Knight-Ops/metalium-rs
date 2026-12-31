@@ -123,7 +123,7 @@ fn nc_does_not_read_gddr() {
         }
         assert_eq!(
             d.read32(&w, t, at(dm::ERROR)).unwrap(),
-            dm::error::DIRECTION
+            dm::MoverError::DIRECTION.word()
         );
         let mut back = [0u8; 64];
         d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
@@ -152,7 +152,10 @@ fn nc_refuses_a_bad_descriptor_and_survives() {
             polls += 1;
             assert!(polls < 1_000_000, "NC's mover did not answer");
         }
-        assert_eq!(d.read32(&w, t, at(dm::ERROR)).unwrap(), dm::error::OP);
+        assert_eq!(
+            d.read32(&w, t, at(dm::ERROR)).unwrap(),
+            dm::MoverError::OP.word()
+        );
         d.write32(&w, t, at(dm::SEQ), 0).unwrap();
         d.write32(&w, t, at(dm::DONE), 0).unwrap();
         let ch = dram.channel(0).unwrap();

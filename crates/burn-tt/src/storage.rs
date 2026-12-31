@@ -254,8 +254,8 @@ impl<B: StorageBackend, C: burn_autodiff::checkpoint::strategy::CheckpointStrate
         format: StorageFormat,
         device: &Self::Device,
     ) -> Result<Self::FloatTensorPrimitive, TtError> {
-        let stored = B::from_source(source, format, device)?;
-        Ok(<Self as burn_backend::AutodiffBackend>::from_inner(stored))
+        // `AutodiffBackend::from_inner`, which burn's `distributed` gives only a `DistributedBackend`.
+        B::from_source(source, format, device).map(<Self::FloatTensorPrimitive>::new)
     }
     fn with_storage(t: Self::FloatTensorPrimitive, f: StorageFormat) -> Self::FloatTensorPrimitive {
         use burn_autodiff::ops::{unary, Backward, Ops};

@@ -8,7 +8,7 @@ use crate::dram::Dram;
 /// are [`Descriptor::decode`]'s and [`crate::noc::niu::DramMove::new`]'s for a read on NoC #0,
 /// with the port B's NoC owns ([`crate::dram::DramChannel::port_for`]); the request is that
 /// move's only one, word for word, and a refusal is the code the mover gives the same entry
-/// (`DramMove`'s refusals are [`error::ALIGNMENT`] there). What it does not make (not a `READ`,
+/// (`DramMove`'s refusals are [`MoverError::ALIGNMENT`] there). What it does not make (not a `READ`,
 /// no bytes, or more than one request) it leaves to that path.
 ///
 /// A matmul block's gather issues one such read a tile; through the path that decodes each into

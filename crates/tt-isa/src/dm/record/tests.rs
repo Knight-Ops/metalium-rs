@@ -109,14 +109,17 @@ fn records_have_their_lengths_and_refuse_what_they_should() {
     // A zero extent, a wrong length, and a plain entry are all refused.
     let mut zero = rec;
     zero[0][4] = 0;
-    assert_eq!(expand(&zero, |_| Ok(())), Err(crate::dm::error::LENGTH));
-    assert_eq!(expand(&rec[..2], |_| Ok(())), Err(crate::dm::error::OP));
+    assert_eq!(expand(&zero, |_| Ok(())), Err(MoverError::LENGTH));
+    assert_eq!(expand(&rec[..2], |_| Ok(())), Err(MoverError::OP));
     assert_eq!(
         expand(&[[op::READ, 0, 0, 0, 0, 0, 0, 0]], |_| Ok(())),
-        Err(crate::dm::error::OP)
+        Err(MoverError::OP)
     );
     // `emit`'s error stops the expansion.
-    assert_eq!(expand(&rec, |_| Err(42)), Err(42));
+    assert_eq!(
+        expand(&rec, |_| Err(MoverError::ROLE)),
+        Err(MoverError::ROLE)
+    );
 }
 /// A [`GatherWord`] of `flags` alone.
 pub(super) const fn flagged(flags: GatherFlags) -> GatherWord {
@@ -214,7 +217,7 @@ pub(super) fn by_column(n: u8, ct: u32, col_tiles: u32, first: u32) -> TensorRef
     x
 }
 
-pub(super) fn expanded_reads(rec: &[[u32; 8]]) -> Result<Vec<[u32; 8]>, u32> {
+pub(super) fn expanded_reads(rec: &[[u32; 8]]) -> Result<Vec<[u32; 8]>, MoverError> {
     let mut reads = Vec::new();
     expand_reads(
         rec,

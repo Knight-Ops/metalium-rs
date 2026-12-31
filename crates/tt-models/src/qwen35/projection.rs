@@ -1,4 +1,4 @@
-//! Projections joined into one matrix, and a joined product cut into its parts.
+//! Projections joined into one matrix.
 
 use burn::module::Param;
 use burn::nn::Linear;
@@ -42,16 +42,4 @@ pub(super) fn concat<B: Backend>(parts: &[Linear<B>]) -> Linear<B> {
         }),
         bias: None,
     }
-}
-
-/// `y`'s last dimension cut at the column offsets `at` (ascending, the first 0) into `N` parts.
-pub(super) fn split_columns<B: Backend, const N: usize>(
-    y: Tensor<B, 3>,
-    at: [usize; N],
-) -> [Tensor<B, 3>; N] {
-    let [n, t, w] = y.dims();
-    std::array::from_fn(|i| {
-        let end = if i + 1 < N { at[i + 1] } else { w };
-        y.clone().slice([0..n, 0..t, at[i]..end])
-    })
 }

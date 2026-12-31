@@ -42,8 +42,7 @@ pub(crate) fn replacing(new: Vec<TtTensor>, state: &[TtTensor]) -> Result<Update
             state.len()
         ));
     }
-    let like = |a: &TtTensor, b: &TtTensor| a.shape() == b.shape() && a.dtype() == b.dtype();
-    match new.iter().zip(state).position(|(n, s)| !like(n, s)) {
+    match new.iter().zip(state).position(|(n, s)| !n.is_like(s)) {
         Some(i) => Err(format!(
             "new state {i} is {:?} {:?}, the state {:?} {:?}",
             new[i].shape(),

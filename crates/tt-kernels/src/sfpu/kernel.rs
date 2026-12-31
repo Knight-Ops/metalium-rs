@@ -28,6 +28,7 @@ use tt_isa::isa::{Bits, Instruction};
 use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 
+use crate::code::{Code, Loop};
 use crate::datapath::{
     config_program, pack_tile_from_dst, state_id, thread_config, tile_unpack_config,
     unpack_datums_to_dst, unpack_tile_to_dst, TILE_DATUMS, UNPACK,
@@ -325,6 +326,7 @@ impl Layout {
 
 /// Most tiles a run may have: a slot per operand and one for the output, each,
 /// in the data arena.
+#[cfg(test)]
 pub fn max_tiles(operands: Operands) -> usize {
     max_tiles_in(operands, crate::l1::arena().len())
 }
@@ -361,7 +363,7 @@ pub fn roles_code(
     layout: &Layout,
     operands: Operands,
     math: &crate::code::Code,
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+) -> crate::code::LoopedRoles {
     roles_code_as(layout, operands, math, Formats::FP32)
 }
 
@@ -372,7 +374,7 @@ pub fn roles_code_as(
     operands: Operands,
     math: &crate::code::Code,
     formats: Formats,
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+) -> crate::code::LoopedRoles {
     roles_code_validated(layout, operands, math, false, formats)
 }
 
@@ -382,7 +384,7 @@ pub(crate) fn roles_code_validated(
     math: &crate::code::Code,
     checked: bool,
     formats: Formats,
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+) -> crate::code::LoopedRoles {
     assert!(
         !formats.input.packed() || widened_rows(operands).is_some(),
         "{operands:?} has no packed form"
@@ -522,64 +524,74 @@ fn roles_looped(
     checked: bool,
     formats: Formats,
 ) -> Option<crate::code::LoopedRoles> {
-    use crate::code::Loop;
-    use crate::datapath::{pack_dest_units, pack_tile_from_dst_gpr, unpack_datums_to_dst_gpr};
-    use tt_isa::backend::set_gpr;
-    let tiles = layout.tiles as u32;
-    if tiles < 2 {
+    if layout.tiles < 2 {
         return None;
     }
     // Runs of `per` tiles, an item's `B` each ([`Layout::b_per`]): the tile's block repeats
     // `per` times inside a block that first moves `B` to the next item's, repeated an item.
     let per = b_per(layout);
-    if per.is_some_and(|p| tiles as usize % p != 0) {
+    if per.is_some_and(|p| layout.tiles % p != 0) {
         return None;
     }
-    let s = layout.sems;
-    let stride = crate::datapath::tile_base_units(TILE_SLOT);
-    debug_assert_eq!(u64::from(stride) * 16, TILE_SLOT);
-    // Each stepped GPR starts a slot before its first tile: the block adds first.
-    let back = |units: u32| units.checked_sub(stride).expect("a slot below the arena");
-    let input = formats.input;
-    let base = |slot: u32| crate::datapath::slot_base_units(input.tile().l1(), slot);
+    crate::code::looped([
+        looped_unpack(layout, operands, formats.input, per)?,
+        math_role(layout, operands, math, formats.input),
+        looped_pack(layout, checked, formats),
+    ])
+    .ok()
+}
 
-    let bf16 = input.packed();
-    let mut unpack = unpack_prelude(layout, input);
-    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
-    set(&mut unpack, UNPACK_STRIDE_GPR, stride);
-    if bf16 {
-        set(&mut unpack, CHUNK_STRIDE_GPR, (CHUNK_BYTES / 16) as u32);
-        set(&mut unpack, NO_STEP_GPR, 0);
-    }
-    set(&mut unpack, A_GPR, back(base(layout.a_at)));
-    let step = Some(UNPACK_STRIDE_GPR);
-    // `B` held once is read from one slot: never stepped.
-    let b_step = if layout.b_once { None } else { step };
-    // Moved a slot on at each item's start, when an item has one slot of its own.
-    let b_start = |b: u32| {
-        if layout.b_once && per.is_none() {
-            base(b)
-        } else {
-            back(base(b))
-        }
+/// A slot in the 16-byte units an unpacker and the packer address L1 in.
+const SLOT_STEP: u32 = (TILE_SLOT / 16) as u32;
+
+/// `units` a slot back: where a stepped GPR starts, as the tile's block adds first.
+fn a_slot_before(units: u32) -> u32 {
+    units
+        .checked_sub(SLOT_STEP)
+        .expect("a slot below the arena")
+}
+
+/// [`roles_looped`]'s unpack role. `None` for operands that are not an item's `B` each.
+fn looped_unpack(
+    layout: &Layout,
+    operands: Operands,
+    input: Input,
+    per: Option<usize>,
+) -> Option<Code> {
+    let base = |slot: u32| crate::datapath::slot_base_units(input.tile().l1(), slot);
+    let set = |p: &mut Vec<Instruction>, gpr: Gpr, at: u32| {
+        p.extend(backend::set_gpr(gpr, a_slot_before(base(at))));
     };
+    let mut unpack = unpack_prelude(layout, input);
+    unpack.extend(backend::set_gpr(UNPACK_STRIDE_GPR, SLOT_STEP));
+    if input.packed() {
+        let step = (CHUNK_BYTES / 16) as u32;
+        unpack.extend(backend::set_gpr(CHUNK_STRIDE_GPR, step));
+        unpack.extend(backend::set_gpr(NO_STEP_GPR, 0));
+    }
+    set(&mut unpack, A_GPR, layout.a_at);
     match (operands, layout.b_at) {
-        (Operands::Binary | Operands::ColBroadcast, Some(b)) => set(&mut unpack, B_GPR, b_start(b)),
+        // Held once, `B` is read from one slot and never stepped. It is moved a slot on at each
+        // item's start, when an item has one slot of its own.
+        (Operands::Binary | Operands::ColBroadcast, Some(b)) if layout.b_once && per.is_none() => {
+            unpack.extend(backend::set_gpr(B_GPR, base(b)));
+        }
+        (Operands::Binary | Operands::ColBroadcast, Some(b)) => set(&mut unpack, B_GPR, b),
         (Operands::Ternary, Some(b)) => {
-            set(&mut unpack, B_GPR, back(base(b)));
+            set(&mut unpack, B_GPR, b);
             let c = layout.c_at.expect("a ternary layout has C slots");
-            set(&mut unpack, C_GPR, back(base(c)));
+            set(&mut unpack, C_GPR, c);
         }
         (Operands::RowBroadcast, Some(b)) => {
             // Row 0 of faces 0 and 1: datums 0..16 and 256..272. Stepped a tile
             // whatever `b_once` says, as `roles_unrolled` reads it.
-            set(&mut unpack, B_GPR, back(base(b)));
-            set(&mut unpack, B_FACE1_GPR, back(base(b + 4 * 256)));
+            set(&mut unpack, B_GPR, b);
+            set(&mut unpack, B_FACE1_GPR, b + 4 * 256);
         }
         (Operands::Unary, _) => {}
         _ => panic!("{operands:?} with no B slots"),
     }
-    let item_block = unpack.len() as u32;
+    let item_block = unpack.len();
     if per.is_some() {
         unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
         match (operands, layout.b_at) {
@@ -587,55 +599,42 @@ fn roles_looped(
             (Operands::Binary | Operands::ColBroadcast, Some(_)) if layout.b_once => {
                 unpack.push(backend::add_gprs(B_GPR, UNPACK_STRIDE_GPR, B_GPR));
             }
-            (Operands::Binary | Operands::ColBroadcast, Some(b)) => {
-                set(&mut unpack, B_GPR, back(base(b)));
-            }
+            (Operands::Binary | Operands::ColBroadcast, Some(b)) => set(&mut unpack, B_GPR, b),
             (Operands::RowBroadcast, Some(b)) => {
-                set(&mut unpack, B_GPR, back(base(b)));
-                set(&mut unpack, B_FACE1_GPR, back(base(b + 4 * 256)));
+                set(&mut unpack, B_GPR, b);
+                set(&mut unpack, B_FACE1_GPR, b + 4 * 256);
             }
             _ => return None,
         }
     }
-    let unpack_block = unpack.len() as u32;
-    if bf16 {
-        // Each operand's tile in chunks: the chunk's base is the tile's (stepped a tile first,
-        // unless held once) plus 256 bytes a chunk.
-        let mut tiles = vec![(A_GPR, step)];
-        match operands {
-            Operands::Binary | Operands::ColBroadcast => tiles.push((B_GPR, b_step)),
-            Operands::Ternary => tiles.extend([(B_GPR, step), (C_GPR, step)]),
-            _ => {}
-        }
-        for (gpr, step) in tiles {
-            for c in 0..input.pieces().0 {
-                unpack.extend(sync::take(s.free, Before::UNPACKER));
-                let mut adds = Vec::new();
-                if c == 0 {
-                    if let Some(stride) = step {
-                        adds.push((gpr, stride, gpr));
-                    }
-                    adds.push((CHUNK_GPR, NO_STEP_GPR, gpr));
-                } else {
-                    adds.push((CHUNK_GPR, CHUNK_STRIDE_GPR, CHUNK_GPR));
-                }
-                unpack.extend(crate::datapath::unpack_src_chunk_gpr(
-                    &adds,
-                    CHUNK_GPR,
-                    input.pieces().1,
-                    piece(input, 0).0,
-                ));
-                unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
-            }
-        }
+    let tile_block = unpack.len();
+    unpack.extend(if input.packed() {
+        stepped_chunks(layout, operands, input)
     } else {
-        unpack.extend(sync::take(s.free, Before::UNPACKER));
-        unpack.extend(unpack_datums_to_dst_gpr(A_GPR, step, TILE_DATUMS, A_ROW));
-    }
+        stepped_tiles(layout, operands)
+    });
+    let tiles = layout.tiles;
+    let mut loops = vec![Loop::since(tile_block, &unpack, per.unwrap_or(tiles))];
+    loops.extend(per.map(|per| Loop::since(item_block, &unpack, tiles / per)));
+    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    Some(Code { ins: unpack, loops })
+}
+
+/// What steps `B`'s base a tile: nothing where one slot holds it for all of them.
+fn b_step(layout: &Layout) -> Option<Gpr> {
+    (!layout.b_once).then_some(UNPACK_STRIDE_GPR)
+}
+
+/// A tile's FP32 operands into `Dst`, each base stepped a slot first.
+fn stepped_tiles(layout: &Layout, operands: Operands) -> Vec<Instruction> {
+    use crate::datapath::unpack_datums_to_dst_gpr;
+    let step = Some(UNPACK_STRIDE_GPR);
+    let mut unpack: Vec<Instruction> = sync::take(layout.sems.free, Before::UNPACKER).into();
+    unpack.extend(unpack_datums_to_dst_gpr(A_GPR, step, TILE_DATUMS, A_ROW));
     match operands {
-        _ if bf16 => {}
         Operands::Binary | Operands::ColBroadcast => {
-            unpack.extend(unpack_datums_to_dst_gpr(B_GPR, b_step, TILE_DATUMS, B_ROW));
+            let step = b_step(layout);
+            unpack.extend(unpack_datums_to_dst_gpr(B_GPR, step, TILE_DATUMS, B_ROW));
         }
         Operands::Ternary => {
             unpack.extend(unpack_datums_to_dst_gpr(B_GPR, step, TILE_DATUMS, B_ROW));
@@ -646,92 +645,106 @@ fn roles_looped(
                 for r in 0..4 {
                     // Each face row's base steps once a tile, at its first unpack.
                     let step = if r == 0 { step } else { None };
-                    unpack.extend(unpack_datums_to_dst_gpr(
-                        gpr,
-                        step,
-                        16,
-                        B_ROW + 4 * face + r,
-                    ));
+                    let row = B_ROW + 4 * face + r;
+                    unpack.extend(unpack_datums_to_dst_gpr(gpr, step, 16, row));
                 }
             }
         }
         Operands::Unary => {}
     }
-    if !bf16 {
-        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
-    }
-    let mut unpack_loops = vec![Loop {
-        start: unpack_block,
-        len: unpack.len() as u32 - unpack_block,
-        count: per.map_or(tiles, |p| p as u32),
-    }];
-    if let Some(p) = per {
-        unpack_loops.push(Loop {
-            start: item_block,
-            len: unpack.len() as u32 - item_block,
-            count: tiles / p as u32,
-        });
-    }
+    unpack.extend(sync::post_after(Unit::Unpacker0, layout.sems.unpacked));
+    unpack
+}
 
-    let mut m = math_prelude(bf16);
-    let block = m.len() as u32;
-    if bf16 {
-        m.extend(widen_math(operands, input, s));
+/// A tile's packed operands into `SrcA`, each in chunks: a chunk's base is the tile's (stepped a tile
+/// first, unless held once) plus 256 bytes a chunk.
+fn stepped_chunks(layout: &Layout, operands: Operands, input: Input) -> Vec<Instruction> {
+    let step = Some(UNPACK_STRIDE_GPR);
+    let mut tiles = vec![(A_GPR, step)];
+    match operands {
+        Operands::Binary | Operands::ColBroadcast => tiles.push((B_GPR, b_step(layout))),
+        Operands::Ternary => tiles.extend([(B_GPR, step), (C_GPR, step)]),
+        _ => {}
+    }
+    let mut unpack = Vec::new();
+    for (gpr, step) in tiles {
+        for c in 0..input.pieces().0 {
+            unpack.extend(sync::take(layout.sems.free, Before::UNPACKER));
+            let mut adds = Vec::new();
+            if c == 0 {
+                adds.extend(step.map(|stride| (gpr, stride, gpr)));
+                adds.push((CHUNK_GPR, NO_STEP_GPR, gpr));
+            } else {
+                adds.push((CHUNK_GPR, CHUNK_STRIDE_GPR, CHUNK_GPR));
+            }
+            unpack.extend(crate::datapath::unpack_src_chunk_gpr(
+                &adds,
+                CHUNK_GPR,
+                input.pieces().1,
+                piece(input, 0).0,
+            ));
+            unpack.extend(sync::post_after(Unit::Unpacker0, layout.sems.unpacked));
+        }
+    }
+    unpack
+}
+
+/// The math role: `math` on each of the run's tiles.
+fn math_role(layout: &Layout, operands: Operands, math: &Code, input: Input) -> Code {
+    let mut m = Code::plain(math_prelude(input.packed()));
+    math_tiles(&mut m, layout, operands, (math, layout.tiles), input);
+    m
+}
+
+/// Adds `math` run on each of the next `tiles` tiles.
+fn math_tiles(
+    m: &mut Code,
+    layout: &Layout,
+    operands: Operands,
+    (math, tiles): (&Code, usize),
+    input: Input,
+) {
+    let (block, outer) = (m.ins.len(), m.loops.len());
+    if input.packed() {
+        m.ins.extend(widen_math(operands, input, layout.sems));
     } else {
-        m.extend(sync::take(s.unpacked, Before::SFPU));
+        m.ins.extend(sync::take(layout.sems.unpacked, Before::SFPU));
     }
-    let at = m.len() as u32;
-    m.extend_from_slice(&math.ins);
-    m.extend(sync::post_after(Unit::Sfpu, s.computed));
-    let mut math_loops = vec![Loop {
-        start: block,
-        len: m.len() as u32 - block,
-        count: tiles,
-    }];
-    math_loops.extend(math.loops.iter().map(|l| Loop {
-        start: l.start + at,
-        ..*l
-    }));
+    m.append(math);
+    m.ins
+        .extend(sync::post_after(Unit::Sfpu, layout.sems.computed));
+    if tiles > 1 {
+        m.loops.insert(outer, Loop::since(block, &m.ins, tiles));
+    }
+}
 
+/// [`roles_looped`]'s pack role.
+fn looped_pack(layout: &Layout, checked: bool, formats: Formats) -> Code {
+    use crate::datapath::{pack_dest_units, pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as};
+    let step = Some(PACK_STRIDE_GPR);
+    let to = |at: u32| a_slot_before(pack_dest_units(at + SLOT_DATA));
     let mut pack = vec![state_id()];
-    set(&mut pack, PACK_STRIDE_GPR, stride);
-    let out = |at: u32| back(pack_dest_units(at + SLOT_DATA));
-    set(&mut pack, OUT_GPR, out(layout.out_at));
+    pack.extend(backend::set_gpr(PACK_STRIDE_GPR, SLOT_STEP));
+    pack.extend(backend::set_gpr(OUT_GPR, to(layout.out_at)));
     if checked {
-        set(
-            &mut pack,
-            STATUS_GPR,
-            out(layout.c_at.expect("domain status slots")),
-        );
+        let status = layout.c_at.expect("domain status slots");
+        pack.extend(backend::set_gpr(STATUS_GPR, to(status)));
     }
-    let pack_block = pack.len() as u32;
-    pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.extend(crate::datapath::pack_tile_from_dst_gpr_as(
+    let block = pack.len();
+    pack.extend(sync::take(layout.sems.computed, Before::PACKER));
+    pack.extend(pack_tile_from_dst_gpr_as(
         OUT_GPR,
-        Some(PACK_STRIDE_GPR),
+        step,
         OUT_ROW,
         formats.pack(),
     ));
     if checked {
-        pack.extend(pack_tile_from_dst_gpr(
-            STATUS_GPR,
-            Some(PACK_STRIDE_GPR),
-            C_ROW,
-        ));
+        pack.extend(pack_tile_from_dst_gpr(STATUS_GPR, step, C_ROW));
     }
-    pack.extend(sync::post_after(Unit::Packer, s.free));
-    let pack_loop = Loop {
-        start: pack_block,
-        len: pack.len() as u32 - pack_block,
-        count: tiles,
-    };
-
-    unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    pack.extend(sync::post_after(Unit::Packer, layout.sems.free));
+    let loops = vec![Loop::since(block, &pack, layout.tiles)];
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let code = [unpack, m, pack];
-    let loops = [unpack_loops, math_loops, vec![pack_loop]];
-    let fits = (0..3).all(|t| crate::code::check(&loops[t], code[t].len() as u32).is_ok());
-    fits.then_some((code, loops))
+    Code { ins: pack, loops }
 }
 
 /// [`roles_code_as`] with a program of its own for each stretch of the run: `math` is each stretch's
@@ -741,10 +754,9 @@ fn roles_looped(
 pub(crate) fn roles_staged(
     layout: &Layout,
     operands: Operands,
-    math: &[(crate::code::Code, usize)],
+    math: &[(Code, usize)],
     formats: Formats,
 ) -> Option<crate::code::LoopedRoles> {
-    use crate::code::{Code, Loop};
     assert_eq!(
         math.iter().map(|m| m.1).sum::<usize>(),
         layout.tiles,
@@ -753,39 +765,25 @@ pub(crate) fn roles_staged(
     let any = Code::plain(vec![tt_isa::sfpu::nop()]);
     let ([unpack, _, pack], [unpack_loops, _, pack_loops]) =
         roles_looped(layout, operands, &any, false, formats)?;
-    let input = formats.input;
-    let bf16 = input.packed();
-    let mut m = math_prelude(bf16);
-    let mut loops = Vec::new();
+    let mut m = Code::plain(math_prelude(formats.input.packed()));
     for (code, tiles) in math.iter().filter(|m| m.1 > 0) {
-        let block = m.len() as u32;
-        if bf16 {
-            m.extend(widen_math(operands, input, layout.sems));
-        } else {
-            m.extend(sync::take(layout.sems.unpacked, Before::SFPU));
-        }
-        let at = m.len() as u32;
-        m.extend_from_slice(&code.ins);
-        m.extend(sync::post_after(Unit::Sfpu, layout.sems.computed));
-        if *tiles > 1 {
-            loops.push(Loop {
-                start: block,
-                len: m.len() as u32 - block,
-                count: *tiles as u32,
-            });
-        }
-        loops.extend(code.loops.iter().map(|l| Loop {
-            start: l.start + at,
-            ..*l
-        }));
+        math_tiles(&mut m, layout, operands, (code, *tiles), formats.input);
     }
-    let code = [unpack, m, pack];
-    let loops = [unpack_loops, loops, pack_loops];
-    let fits = (0..3).all(|t| {
-        crate::code::check(&loops[t], code[t].len() as u32).is_ok()
-            && code[t].len() <= tt_isa::mailbox::PROGRAM_MAX as usize
-    });
-    fits.then_some((code, loops))
+    let unpack = Code {
+        ins: unpack,
+        loops: unpack_loops,
+    };
+    let pack = Code {
+        ins: pack,
+        loops: pack_loops,
+    };
+    let roles = crate::code::looped([unpack, m, pack]).ok()?;
+    let most = tt_isa::mailbox::PROGRAM_MAX as usize;
+    roles
+        .0
+        .iter()
+        .all(|role| role.len() <= most)
+        .then_some(roles)
 }
 
 /// The roles with every tile's unpack and pack written out, its addresses
@@ -796,8 +794,7 @@ fn roles_unrolled(
     math: &crate::code::Code,
     checked: bool,
     formats: Formats,
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
-    use crate::code::Loop;
+) -> crate::code::LoopedRoles {
     let s = layout.sems;
     let per = b_per(layout);
     // Tile `n`'s `B` slot ([`Layout::b_per`]); a row broadcast steps a tile whatever `b_once`
@@ -813,8 +810,6 @@ fn roles_unrolled(
     let bf16 = input.packed();
 
     let mut unpack = unpack_prelude(layout, input);
-    let mut m = math_prelude(bf16);
-    let mut math_loops = Vec::new();
     let mut pack = vec![state_id()];
     for n in 0..layout.tiles {
         if bf16 {
@@ -873,29 +868,6 @@ fn roles_unrolled(
             unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
         }
 
-        if n == 0 {
-            let block = m.len() as u32;
-            if bf16 {
-                m.extend(widen_math(operands, input, s));
-            } else {
-                m.extend(sync::take(s.unpacked, Before::SFPU));
-            }
-            let at = m.len() as u32;
-            m.extend_from_slice(&math.ins);
-            m.extend(sync::post_after(Unit::Sfpu, s.computed));
-            if layout.tiles > 1 {
-                math_loops.push(Loop {
-                    start: block,
-                    len: m.len() as u32 - block,
-                    count: layout.tiles as u32,
-                });
-            }
-            math_loops.extend(math.loops.iter().map(|l| Loop {
-                start: l.start + at,
-                ..*l
-            }));
-        }
-
         pack.extend(sync::take(s.computed, Before::PACKER));
         pack.extend(crate::datapath::pack_tile_from_dst_as(
             slot(layout.out_at, n) + SLOT_DATA,
@@ -912,7 +884,11 @@ fn roles_unrolled(
     }
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    ([unpack, m, pack], [Vec::new(), math_loops, Vec::new()])
+    let math = math_role(layout, operands, math, input);
+    (
+        [unpack, math.ins, pack],
+        [Vec::new(), math.loops, Vec::new()],
+    )
 }
 
 #[cfg(test)]

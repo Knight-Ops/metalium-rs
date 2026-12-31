@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::{run_one, Selected, Verdict};
 use crate::silicon::Log;
-use crate::util::unix_secs;
+use crate::util::{in_parallel, unix_secs};
 
 /// A test that was run.
 pub struct Ran {
@@ -74,39 +74,25 @@ pub struct Pool<'a> {
 impl Pool<'_> {
     /// Run `selection`, starting its tests in `order`; the results are in `selection`'s order.
     pub fn run(&self, selection: &[Selected], order: &[usize]) -> Vec<Ran> {
-        let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
-        let results: Mutex<Vec<Option<Ran>>> =
-            Mutex::new((0..selection.len()).map(|_| None).collect());
         let mut env: Vec<(&str, String)> = self.env.clone();
         // One test per CPU already: burn-flex's rayon pool in each would make that N x N threads.
         if self.jobs > 1 {
             env.push(("RAYON_NUM_THREADS", "1".into()));
         }
-        std::thread::scope(|scope| {
-            for _ in 0..self.jobs.min(selection.len()) {
-                scope.spawn(|| loop {
-                    let Some(&i) = order.get(next.fetch_add(1, Ordering::SeqCst)) else {
-                        return;
-                    };
-                    let ran = self.run_test(i, &selection[i], &env);
-                    if self.tell_failures && ran.verdict != Verdict::Pass {
-                        println!("{:<7} {:>7.1}s  {}", ran.verdict, ran.secs, ran.full);
-                    }
-                    results.lock().unwrap()[i] = Some(ran);
-                    let n = done.fetch_add(1, Ordering::SeqCst) + 1;
-                    if n % 200 == 0 || n == selection.len() {
-                        println!("  {n}/{}", selection.len());
-                    }
-                });
+        let mut ran = in_parallel(Some(self.jobs), order, |&i| {
+            let ran = self.run_test(i, &selection[i], &env);
+            if self.tell_failures && ran.verdict != Verdict::Pass {
+                println!("{:<7} {:>7.1}s  {}", ran.verdict, ran.secs, ran.full);
             }
+            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if n % 200 == 0 || n == selection.len() {
+                println!("  {n}/{}", selection.len());
+            }
+            (i, ran)
         });
-        results
-            .into_inner()
-            .unwrap()
-            .into_iter()
-            .map(|r| r.expect("every test ran"))
-            .collect()
+        ran.sort_by_key(|(i, _)| *i);
+        ran.into_iter().map(|(_, ran)| ran).collect()
     }
 
     /// Run the selection's test `i`.
@@ -118,7 +104,10 @@ impl Pool<'_> {
         let started = Instant::now();
         let note = |line: String| {
             if let Some(log) = self.log {
-                let _ = log.lock().unwrap().line(&format!("{} {line}", unix_secs()));
+                let mut log = log.lock().expect("no thread panics as it writes a line");
+                if let Err(e) = log.line(&format!("{} {line}", unix_secs())) {
+                    eprintln!("not logged: {line}: {e}");
+                }
             }
         };
         note(format!("START {full}"));

@@ -189,7 +189,7 @@ pub fn bank_experts<B: Backend>(
         .into_data()
         .convert::<f32>()
         .to_vec::<f32>()
-        .unwrap();
+        .expect("converted to F32");
     let wanted: Vec<usize> = (0..e)
         .filter(|&j| (0..t).any(|i| weights[i * e + j] != 0.0))
         .collect();
@@ -445,17 +445,7 @@ pub const GROUPED_ROWS: usize = 32;
 /// ascending expert id, from F32 zero, and on two cards each card's sum of its own experts' picks
 /// is added over the cards, card 0's first (`burn_tt::sum_cards`). Not the routed form's bits: its
 /// `down` is one chain over a token's 8 blocks. `None` where the card does not take it.
-pub fn grouped_experts<B: Backend>(
-    layout: ExpertLayout,
-    experts: &DenseExperts<B>,
-    x: Tensor<B, 2>,
-    routing: &Routing<B>,
-    act: &dyn Fn(Tensor<B, 2>, Tensor<B, 2>) -> Tensor<B, 2>,
-) -> Option<Tensor<B, 2>> {
-    grouped_experts_inner(layout, experts, x, routing, act, false)
-}
-
-fn grouped_experts_inner<B: Backend>(
+fn grouped_experts<B: Backend>(
     layout: ExpertLayout,
     experts: &DenseExperts<B>,
     x: Tensor<B, 2>,
@@ -610,8 +600,7 @@ fn routed_experts_inner<B: Backend>(
     }
     let block = ff / 32;
     if t >= probe::grouped_rows() {
-        if let Some(y) = grouped_experts_inner(layout, experts, x.clone(), routing, act, is_swiglu)
-        {
+        if let Some(y) = grouped_experts(layout, experts, x.clone(), routing, act, is_swiglu) {
             return Some(y);
         }
     }

@@ -19,6 +19,7 @@ use crate::code::{Code, Loop};
 use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
 use crate::emit;
 use crate::loops::Item;
+use crate::probe::Probe;
 use crate::tile_op::dst::{DstPlan, RowPlan, Subblock};
 use std::ops::Range;
 use tt_isa::backend::{Before, ConfigWord, ConfigWords, Gpr};
@@ -61,17 +62,10 @@ pub enum DstMutation {
     Overlap,
 }
 
-impl DstMutation {
-    const ALL: [DstMutation; 3] = [
-        DstMutation::None,
-        DstMutation::ClearBoth,
-        DstMutation::Overlap,
-    ];
-}
-
-static DST_MUTATION: Choice<DstMutation> = Choice::unset(&DstMutation::ALL);
+static DST_MUTATION: Probe<DstMutation> = Probe::unset();
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_dst_mutation(m: DstMutation) {
     DST_MUTATION.set(m);
 }
@@ -191,14 +185,10 @@ fn block_rows(
 ) {
     let (periods, left) = (rows / period, rows % period);
     if periods > 0 {
-        let start = code.ins.len() as u32;
+        let start = code.ins.len();
         code.ins.extend(of(0..period));
         if periods > 1 {
-            code.loops.push(Loop {
-                start,
-                len: code.ins.len() as u32 - start,
-                count: periods as u32,
-            });
+            code.loops.push(Loop::since(start, &code.ins, periods));
         }
     }
     code.ins.extend(of(0..left));

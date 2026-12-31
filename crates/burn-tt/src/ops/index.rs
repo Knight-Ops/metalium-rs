@@ -342,30 +342,6 @@ fn reshaped_as(t: &TtTensor, shape: Vec<usize>) -> TtTensor {
     super::float::reshaped_strided(t, &shape.clone().into()).unwrap_or_else(|| restack(t, shape))
 }
 
-/// Whether a one-row write whose values lie as a row's segments takes the segment scatter
-/// ([`scatter_row_segments_native`]): on, always, outside gates. Kept only
-/// so step309 can compare against the repack and row scatter it replaces, which stays the path of
-/// every write it does not take.
-static ROW_SEGMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-fn row_segments() -> &'static std::sync::atomic::AtomicBool {
-    &ROW_SEGMENTS
-}
-
-/// Turn the segment scatter of a KV cache's write off (or back on), process-wide: off, values
-/// that lie as a row's segments are repacked into the row and row-scattered, as before it. For
-/// gates' comparisons only.
-#[doc(hidden)]
-pub fn set_kv_write_fused(on: bool) {
-    row_segments().store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Whether the segment scatter of a KV cache's write is on ([`set_kv_write_fused`]).
-#[doc(hidden)]
-pub fn kv_write_fused() -> bool {
-    row_segments().load(std::sync::atomic::Ordering::SeqCst)
-}
-
 /// `scatter_nd(Assign)` of one row written in place from values that lie as that row's segments
 /// (`Session::scatter_row_segments_into`): a decode step's keys or values as a per-head norm or
 /// RoPE leaves them, `[1, kv_heads, head_dim]` stored as `[kv_heads, head_dim]`, written into a
@@ -384,7 +360,7 @@ fn scatter_row_segments_native(
     values: &TtTensor,
     nd: &Nd,
 ) -> Option<TtTensor> {
-    if !kv_write_fused() || nd.k != 1 || nd.n != 1 {
+    if !crate::switches::kv_write_fused() || nd.k != 1 || nd.n != 1 {
         return None;
     }
     let width = *values.shape().to_vec().last()?;

@@ -62,6 +62,15 @@ enum FuserState {
     },
 }
 
+impl ElementWiseFuser {
+    /// The operation offered is no part of a pattern begun here.
+    fn close(&mut self) {
+        self.state = FuserState::Closed {
+            num_ops: self.len() + 1,
+        };
+    }
+}
+
 impl OperationFuser<TtOptimization> for ElementWiseFuser {
     fn fuse(&mut self, operation: &OperationIr) {
         // burn-fusion keeps offering a block's operations while any other fuser is open; a
@@ -82,11 +91,7 @@ impl OperationFuser<TtOptimization> for ElementWiseFuser {
                         num_ops: 1,
                     };
                 }
-                _ => {
-                    self.state = FuserState::Closed {
-                        num_ops: self.len() + 1,
-                    };
-                }
+                _ => self.close(),
             },
             OperationIr::NumericFloat(
                 _dtype,
@@ -119,11 +124,7 @@ impl OperationFuser<TtOptimization> for ElementWiseFuser {
                         num_ops: 1,
                     };
                 }
-                _ => {
-                    self.state = FuserState::Closed {
-                        num_ops: self.len() + 1,
-                    };
-                }
+                _ => self.close(),
             },
             OperationIr::BaseFloat(BaseOperationIr::MaskFill(MaskFillOpIr {
                 tensor,
@@ -164,11 +165,7 @@ impl OperationFuser<TtOptimization> for ElementWiseFuser {
                         num_ops: num_ops + 1,
                     };
                 }
-                _ => {
-                    self.state = FuserState::Closed {
-                        num_ops: self.len() + 1,
-                    };
-                }
+                _ => self.close(),
             },
             OperationIr::Drop(dropped) => match &mut self.state {
                 FuserState::AddLowerEqual {
@@ -182,17 +179,9 @@ impl OperationFuser<TtOptimization> for ElementWiseFuser {
                 FuserState::LowerEqual { mask, num_ops, .. } if dropped.id == mask.id => {
                     *num_ops += 1;
                 }
-                _ => {
-                    self.state = FuserState::Closed {
-                        num_ops: self.len() + 1,
-                    };
-                }
+                _ => self.close(),
             },
-            _ => {
-                self.state = FuserState::Closed {
-                    num_ops: self.len() + 1,
-                };
-            }
+            _ => self.close(),
         }
     }
 

@@ -48,6 +48,7 @@
 //!   evicted that it does not cover are given to nothing until [`ProgramCache::unpin_all`], since a
 //!   list queued before the copy may still run from them.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -169,6 +170,11 @@ pub struct ProgramCache {
     /// used: at the same count the cache is as it was, but for what [`ProgramCache::unpin_all`]
     /// and [`ProgramCache::replay_settled`] do, which repeat themselves.
     edits: u64,
+    /// Moved on by those two: at the same `edits` and `quiet_edits` the cache is as it was.
+    quiet_edits: u64,
+    /// The last [`ProgramCache::fingerprint`] and the `edits` and `quiet_edits` it was taken at. No
+    /// part of the cache's state.
+    taken: Cell<Option<Taken>>,
     /// Nothing is pinned or fenced ([`ProgramCache::unpin_all`] ran last).
     idle: bool,
     /// Whether anything may be protected: [`ProgramCache::protected_across`] costs nothing where
@@ -189,6 +195,14 @@ pub struct ProgramCache {
     /// what [`ProgramCache::free_run`] evicts next. A list to be made again when empty, and no part of the cache's
     /// state.
     least_used: Vec<(u64, u64, u64)>,
+}
+
+/// A fingerprint, and the counts of the cache it is of ([`ProgramCache::taken`]).
+#[derive(Clone, Copy)]
+struct Taken {
+    edits: u64,
+    quiet_edits: u64,
+    fingerprint: u64,
 }
 
 /// Is a role program of `words` words cached on a tile, rather than run from
@@ -224,6 +238,8 @@ impl ProgramCache {
             clears: 0,
             changes: 0,
             edits: 0,
+            quiet_edits: 0,
+            taken: Cell::new(None),
             idle: true,
             any_protected: false,
             log: None,
@@ -426,6 +442,7 @@ impl ProgramCache {
     }
 
     /// Bytes fenced ([`ProgramCache::restore_queued`]) until nothing queued runs.
+    #[cfg(test)]
     pub fn fenced_bytes(&self) -> u64 {
         self.fenced.iter().map(|&(_, l)| l).sum()
     }
@@ -433,6 +450,7 @@ impl ProgramCache {
     /// Nothing in flight names any program any more: the fenced bytes are free again too.
     pub fn unpin_all(&mut self) {
         self.note(|_| Event::UnpinAll);
+        self.quiet_edits += 1;
         self.idle = true;
         for r in &mut self.resident {
             r.pinned = false;
@@ -471,6 +489,7 @@ impl ProgramCache {
     }
 
     /// Bytes reserved ([`ProgramCache::set_reserving`]).
+    #[cfg(test)]
     pub fn reserved_bytes(&self) -> u64 {
         self.resident
             .iter()
@@ -539,6 +558,7 @@ impl ProgramCache {
     }
 
     /// Bytes of programs resident.
+    #[cfg(test)]
     pub fn resident_bytes(&self) -> u64 {
         self.resident.iter().map(|r| r.words.len() as u64 * 4).sum()
     }

@@ -222,6 +222,8 @@ pub(crate) struct Capture {
     pub(crate) discard_if_planned: bool,
     /// While it applies a plan: its tensors' GDDR slots so far, grown as it allocates.
     pub(crate) index: crate::residency::Index,
+    /// The programs its units were given, by the ops that asked for them first.
+    pub(crate) programs: crate::session::ProgramMeters,
     /// Whether its own tensors' freed slots go to later allocations of it
     /// (`Session::set_capture_reuse`, `docs/guide/l1-residency.md`).
     pub(crate) reuse: bool,

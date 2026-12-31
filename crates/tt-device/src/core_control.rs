@@ -260,7 +260,8 @@ impl<T: Transport> Device<T> {
         self.write32(window, tile, stub_at, stub[0])?;
         self.write32(window, tile, stub_at + 4, stub[1])?;
         if !self.transport().is_simulated() {
-            let (override_reg, bit) = core.reset_pc_override().expect("NC has an override");
+            let (override_reg, bit) =
+                const { Core::NC.reset_pc_override().expect("NC has an override") };
             let current = self.read32(window, tile, override_reg)?;
             if current & bit != 0 {
                 self.write32(window, tile, override_reg, current & !bit)?;

@@ -428,8 +428,7 @@ impl<T: Transport> Mesh<T> {
                     }
                 }
                 let (entries, pieces) = list_size(held.iter().chain(new));
-                let probe = PROBE_LIST_PIECES.load(std::sync::atomic::Ordering::Relaxed);
-                if pieces > probe {
+                if let Some(probe) = PROBE_LIST_PIECES.get().filter(|&most| pieces > most) {
                     return Err(MeshError::Refused(format!(
                         "a mesh trace's exchanges outgrow one loaded list (the probe's {probe} \
                          pieces): card {s}'s sender would hold {entries} entries and {pieces} \

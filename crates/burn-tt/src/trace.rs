@@ -24,10 +24,11 @@ mod shared_state;
 mod training;
 
 pub use device::{
-    clear_unprotected_programs, gddr_free_bytes, host_stage_times, probe_captures, probe_nc_waits,
-    probe_program_log, probe_restored_bytes, set_capture_reuse, set_count_trace_bytes,
-    set_l1_region, set_profile_buffer, set_residency,
+    clear_unprotected_programs, gddr_free_bytes, host_stage_times, set_capture_reuse,
+    set_count_trace_bytes, set_l1_region, set_profile_buffer, set_residency,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use device::{probe_captures, probe_nc_waits, probe_program_log, probe_restored_bytes};
 pub use inference::TracedInference;
 pub use shared_state::{Copied, SetFootprint, SharedStateTraces};
 pub(crate) use training::listed;
@@ -221,28 +222,16 @@ pub fn may_build() -> Result<(), TtError> {
     }
 }
 
-/// Whether a capture with state named up front writes it in place
-/// ([`set_state_in_place`]); on unless a gate turns it off.
-static STATE_IN_PLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Turn off (or back on) writing a capture's state in place, process-wide: off, a
-/// [`SharedStateTraces`] capture copies its cache and writes it back after the step, as
-/// [`TracedInference::capture_with_state`] does. For gates' negative controls. Dev-facing.
-#[doc(hidden)]
-pub fn set_state_in_place(on: bool) {
-    STATE_IN_PLACE.store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// The buffers a capture owns as its state while its step runs ([`server::donate`]), given
 /// back when it is dropped, so an error or a panic inside the step cannot leave one donated.
 #[derive(Default)]
 pub(crate) struct Donation(Vec<server::BufferName>);
 
 impl Donation {
-    /// `state`'s own buffers, where a capture writes its state in place ([`set_state_in_place`]).
+    /// `state`'s own buffers, where a capture writes its state in place ([`crate::set_state_in_place`]).
     pub(crate) fn of(state: &[TtTensor]) -> Self {
         let mut donation = Donation::default();
-        if STATE_IN_PLACE.load(std::sync::atomic::Ordering::SeqCst) {
+        if crate::switches::state_in_place() {
             for t in state {
                 donation.give(t.to_dram().buffer.id);
             }

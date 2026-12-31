@@ -20,7 +20,7 @@
 //! so its blocks begin a new packet (`session::linking::execution_groups` joins only alternating halves):
 //! B starts it only once NC has written the last pass's output, which pass 2 and 3 read back.
 
-use tt_isa::backend::{self, Before, ConfigWords, Gpr};
+use tt_isa::backend::{self, Before, Gpr};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
 use tt_isa::l1::SLOT_DATA;
@@ -28,9 +28,8 @@ use tt_isa::sync::{self, Semaphore, Unit};
 
 use crate::code::{Code, Loop, LoopedRoles, Programs};
 use crate::datapath::{
-    clear_unpacker0_adcs, config_program, pack_dest_units, pack_tile_from_dst,
-    pack_tile_from_dst_gpr, state_id, thread_config, tile_base_units, tile_unpack_config,
-    unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
+    pack_dest_units, pack_tile_from_dst, pack_tile_from_dst_gpr, state_id, tile_base_units,
+    tile_unpack_prelude, unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
 };
 use crate::job::{read_run, write_run};
 use crate::l1::{PlanError, Requirements};
@@ -209,48 +208,45 @@ pub fn roles(
     scale: f32,
 ) -> LoopedRoles {
     assert!((1..=l.kq).contains(&tiles) && h < 2);
-    let s = l.sems;
-    let stride = tile_base_units(TILE_SLOT);
-    let back = |units: u32| units - stride;
-    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(backend::set_gpr(gpr, v));
-    let repeat = |loops: &mut Vec<Loop>, start: usize, end: usize, count: usize| {
-        if count > 1 {
-            loops.push(Loop {
-                start: start as u32,
-                len: (end - start) as u32,
-                count: count as u32,
-            });
-        }
-    };
-
     // What each kernel unpacks once, first: the statistics the pass reads, and the accumulator
     // a later chunk continues from.
-    let mut once: Vec<(u32, u32)> = match pass {
+    let stats: Vec<(u32, u32)> = match pass {
         Pass::Max => vec![],
         Pass::Sum | Pass::SumOut => vec![(l.max, MAX_ROW)],
         Pass::Out => vec![(l.max, MAX_ROW), (l.sum, SUM_ROW)],
         Pass::Div => vec![(l.sum, SUM_ROW)],
     };
-    let stats: Vec<u32> = once.iter().map(|&(_, r)| r).collect();
-    if pass.statistic().is_some() && !first {
-        once.push((l.acc, OUT_ROW));
-    }
+    let carried = (pass.statistic().is_some() && !first).then_some((l.acc, OUT_ROW));
+    let mut once = stats.clone();
+    once.extend(carried);
+    let stats: Vec<u32> = stats.iter().map(|&(_, row)| row).collect();
+    crate::code::looped([
+        unpack_role(l, pass, h, tiles, &once),
+        math_role(l.sems, pass, tiles, [first, last], scale, &stats),
+        pack_role(l, pass, h, tiles, last),
+    ])
+    .unwrap_or_else(|(t, e)| panic!("softmax roles' loops, role {t}: {e}"))
+}
 
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, l.x[h]);
-    unpack.extend(config_program(&words));
-    for &(at, row) in &once {
+/// A tile's slot, as the roles' addresses step.
+fn stride() -> u32 {
+    tile_base_units(TILE_SLOT)
+}
+
+/// The unpack role: `once`'s tiles, each to its row of `Dst`, then the chunk's.
+fn unpack_role(l: &Layout, pass: Pass, h: usize, tiles: usize, once: &[(u32, u32)]) -> Code {
+    let s = l.sems;
+    let mut unpack = tile_unpack_prelude(l.x[h]);
+    for &(at, row) in once {
         unpack.extend(unpack_tile_to_dst(at, row));
     }
     if !once.is_empty() {
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    set(&mut unpack, UNPACK_STRIDE_GPR, stride);
-    set(&mut unpack, X_GPR, back(tile_base_units(l.x[h])));
-    set(&mut unpack, MASK_GPR, back(tile_base_units(l.mask[h])));
-    let mut unpack_loops = Vec::new();
+    let before = |at: u32| tile_base_units(at) - stride();
+    unpack.extend(backend::set_gpr(UNPACK_STRIDE_GPR, stride()));
+    unpack.extend(backend::set_gpr(X_GPR, before(l.x[h])));
+    unpack.extend(backend::set_gpr(MASK_GPR, before(l.mask[h])));
     let block = unpack.len();
     unpack.extend(sync::take(s.consumed, Before::UNPACKER));
     let step = Some(UNPACK_STRIDE_GPR);
@@ -259,79 +255,86 @@ pub fn roles(
         unpack.extend(unpack_datums_to_dst_gpr(MASK_GPR, step, TILE_DATUMS, B_ROW));
     }
     unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
-    repeat(&mut unpack_loops, block, unpack.len(), tiles);
+    let loops = Vec::from_iter(repeated(block, &unpack, tiles));
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    Code { ins: unpack, loops }
+}
 
-    let mut m = vec![state_id()];
-    let mut math_loops = Vec::new();
-    if !once.is_empty() {
-        m.extend(sync::take(s.unpacked, Before::SFPU));
-        m.extend(math::statistics(&stats));
+/// What a role wrote from `start` on as a loop of `count`, if it runs more than once.
+fn repeated(start: usize, ins: &[Instruction], count: usize) -> Option<Loop> {
+    (count > 1).then(|| Loop::since(start, ins, count))
+}
+
+/// The math role: `pass` over the chunk's tiles, once the statistics in `stats`' rows are unpacked.
+fn math_role(
+    s: Semaphores,
+    pass: Pass,
+    tiles: usize,
+    [first, last]: [bool; 2],
+    scale: f32,
+    stats: &[u32],
+) -> Code {
+    let mut m = Code::plain(vec![state_id()]);
+    if !stats.is_empty() || pass.statistic().is_some() && !first {
+        m.ins.extend(sync::take(s.unpacked, Before::SFPU));
+        m.ins.extend(math::statistics(stats));
     }
-    let code = |first_tile: bool| -> Code {
-        match pass {
+    let tile = |m: &mut Code, first_tile: bool| {
+        m.ins.extend(sync::take(s.unpacked, Before::SFPU));
+        if pass.writes_tiles() {
+            m.ins.extend(sync::take(s.free, Before::SFPU));
+        }
+        m.append(&match pass {
             Pass::Max => math::scale_mask_max(scale, first_tile),
             Pass::Sum => math::sub_exp_sum(first_tile),
             Pass::Out => math::sub_exp_div(),
             Pass::SumOut => math::sub_exp_sum_out(first_tile),
             Pass::Div => math::div_by_sum(),
-        }
-    };
-    let tile = |m: &mut Vec<Instruction>, loops: &mut Vec<Loop>, code: &Code| {
-        m.extend(sync::take(s.unpacked, Before::SFPU));
+        });
+        m.ins.extend(sync::post_after(Unit::Sfpu, s.consumed));
         if pass.writes_tiles() {
-            m.extend(sync::take(s.free, Before::SFPU));
-        }
-        let at = m.len() as u32;
-        m.extend_from_slice(&code.ins);
-        loops.extend(code.loops.iter().map(|l| Loop {
-            start: l.start + at,
-            ..*l
-        }));
-        m.extend(sync::post_after(Unit::Sfpu, s.consumed));
-        if pass.writes_tiles() {
-            m.extend(sync::post_after(Unit::Sfpu, s.computed));
+            m.ins.extend(sync::post_after(Unit::Sfpu, s.computed));
         }
     };
     // A statistic's first tile is copied, the rest combined in.
     let copies = first && pass.statistic().is_some();
     if copies {
-        tile(&mut m, &mut math_loops, &code(true));
+        tile(&mut m, true);
     }
     let rest = tiles - usize::from(copies);
     if rest > 0 {
-        let block = m.len();
-        let mut inner = Vec::new();
-        tile(&mut m, &mut inner, &code(false));
-        repeat(&mut math_loops, block, m.len(), rest);
-        math_loops.extend(inner);
+        let (block, outer) = (m.ins.len(), m.loops.len());
+        tile(&mut m, false);
+        if let Some(whole) = repeated(block, &m.ins, rest) {
+            m.loops.insert(outer, whole);
+        }
     }
     if let Some(of) = pass.statistic() {
         if last {
-            m.extend(math::finish(of));
+            m.ins.extend(math::finish(of));
         }
-        m.extend(sync::take(s.free, Before::SFPU));
-        m.extend(sync::post_after(Unit::Sfpu, s.computed));
+        m.ins.extend(sync::take(s.free, Before::SFPU));
+        m.ins.extend(sync::post_after(Unit::Sfpu, s.computed));
     }
+    m
+}
 
+/// The pack role: a tile out per tile in, if the pass writes them, then its statistic: `last`, where
+/// the passes after read it, or where the next chunk continues it.
+fn pack_role(l: &Layout, pass: Pass, h: usize, tiles: usize, last: bool) -> Code {
+    let s = l.sems;
     let mut pack = vec![state_id()];
-    let mut pack_loops = Vec::new();
+    let mut loops = Vec::new();
     if pass.writes_tiles() {
-        set(&mut pack, PACK_STRIDE_GPR, stride);
-        set(
-            &mut pack,
-            OUT_GPR,
-            back(pack_dest_units(l.out[h] + SLOT_DATA)),
-        );
+        let first = pack_dest_units(l.out[h] + SLOT_DATA);
+        pack.extend(backend::set_gpr(PACK_STRIDE_GPR, stride()));
+        pack.extend(backend::set_gpr(OUT_GPR, first - stride()));
         let block = pack.len();
         pack.extend(sync::take(s.computed, Before::PACKER));
-        pack.extend(pack_tile_from_dst_gpr(
-            OUT_GPR,
-            Some(PACK_STRIDE_GPR),
-            pass.out_row(),
-        ));
+        let step = Some(PACK_STRIDE_GPR);
+        pack.extend(pack_tile_from_dst_gpr(OUT_GPR, step, pass.out_row()));
         pack.extend(sync::post_after(Unit::Packer, s.free));
-        repeat(&mut pack_loops, block, pack.len(), tiles);
+        loops.extend(repeated(block, &pack, tiles));
     }
     if let Some(of) = pass.statistic() {
         let to = match (last, of) {
@@ -344,15 +347,7 @@ pub fn roles(
         pack.extend(sync::post_after(Unit::Packer, s.free));
     }
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-
-    let code = [unpack, m, pack];
-    let loops = [unpack_loops, math_loops, pack_loops];
-    for t in 0..3 {
-        if let Err(e) = crate::code::check(&loops[t], code[t].len() as u32) {
-            panic!("softmax roles' loops, role {t}: {e}");
-        }
-    }
-    (code, loops)
+    Code { ins: pack, loops }
 }
 
 /// [`roles`] as a kernel's programs: they name only L1 addresses, so every job of every op with the

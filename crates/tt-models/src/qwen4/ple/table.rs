@@ -49,6 +49,46 @@ pub enum TablePlacement {
     Auto,
 }
 
+impl TablePlacement {
+    /// Whether the table of `bytes` in `files` is read into the host's memory; an error where it has to be, and
+    /// there is no room.
+    fn in_ram(self, files: &[PathBuf], bytes: u64) -> Result<bool, LoadError> {
+        match self {
+            TablePlacement::Storage => Ok(false),
+            TablePlacement::Ram => match available_memory() {
+                Some(free) if free < bytes + RAM_HEADROOM => Err(LoadError::Store(format!(
+                    "TT_NGRAM_TABLE=ram: the n-gram table is {:.1} GB, but the host has {:.1} GB \
+                         available (keeping {:.0} GB free); use TT_NGRAM_TABLE=storage",
+                    bytes as f64 / 1e9,
+                    free as f64 / 1e9,
+                    RAM_HEADROOM as f64 / 1e9
+                ))),
+                _ => Ok(true),
+            },
+            TablePlacement::Auto => {
+                let rotational = files.iter().any(|f| on_rotational_disk(f) == Some(true));
+                let free = available_memory();
+                let fits = free.is_some_and(|free| free >= bytes + RAM_HEADROOM);
+                if rotational {
+                    eprintln!(
+                        "n-gram table: on a rotational disk; {} ({:.1} GB, {:.1} GB available; \
+                         TT_NGRAM_TABLE=storage|ram chooses)",
+                        if fits {
+                            "reading it into RAM"
+                        } else {
+                            "too large for the available memory, so read from the disk: each cold \
+                             row costs a seek"
+                        },
+                        bytes as f64 / 1e9,
+                        free.unwrap_or(0) as f64 / 1e9
+                    );
+                }
+                Ok(rotational && fits)
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for NgramTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NgramTable")
@@ -152,41 +192,7 @@ impl NgramTable {
         }
         let parts: Vec<(usize, usize)> = found.iter().map(|f| (f.1, f.2)).collect();
         let bytes = (parts.len() * part_rows * dim) as u64;
-        let ram = match placement {
-            TablePlacement::Storage => false,
-            TablePlacement::Ram => match available_memory() {
-                Some(free) if free < bytes + RAM_HEADROOM => {
-                    return Err(LoadError::Store(format!(
-                        "TT_NGRAM_TABLE=ram: the n-gram table is {:.1} GB, but the host has {:.1} GB \
-                         available (keeping {:.0} GB free); use TT_NGRAM_TABLE=storage",
-                        bytes as f64 / 1e9,
-                        free as f64 / 1e9,
-                        RAM_HEADROOM as f64 / 1e9
-                    )));
-                }
-                _ => true,
-            },
-            TablePlacement::Auto => {
-                let rotational = files.iter().any(|f| on_rotational_disk(f) == Some(true));
-                let free = available_memory();
-                let fits = free.is_some_and(|free| free >= bytes + RAM_HEADROOM);
-                if rotational {
-                    eprintln!(
-                        "n-gram table: on a rotational disk; {} ({:.1} GB, {:.1} GB available; \
-                         TT_NGRAM_TABLE=storage|ram chooses)",
-                        if fits {
-                            "reading it into RAM"
-                        } else {
-                            "too large for the available memory, so read from the disk: each cold \
-                             row costs a seek"
-                        },
-                        bytes as f64 / 1e9,
-                        free.unwrap_or(0) as f64 / 1e9
-                    );
-                }
-                rotational && fits
-            }
-        };
+        let ram = placement.in_ram(files, bytes)?;
         let (resident, awake) = if ram {
             (Some(read_parts(files, &parts, part_rows * dim)?), None)
         } else {

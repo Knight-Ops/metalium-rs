@@ -19,7 +19,7 @@
 //! counts among the `k` largest but is never chosen itself, as a descending sort's threshold and an
 //! IEEE comparison have it ([`reference`]).
 
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{self, Before};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::{Bits, Instruction};
 use tt_isa::l1::SLOT_DATA;
@@ -28,9 +28,8 @@ use tt_isa::sync::{self, Semaphore, Unit};
 use super::{Cond, Format, LReg, LoopPolicy, Program, ROW_LOOP_ADDR_MOD};
 use crate::code::{Code, Loop};
 use crate::datapath::{
-    addr_mod_entry, clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id,
-    thread_config, thread_entry, tile_unpack_config, unpack_datums_to_dst, unpack_tile_to_dst,
-    CLEAR_DST_RWC,
+    addr_mod_entry, pack_tile_from_dst, state_id, thread_entry, tile_unpack_prelude,
+    unpack_datums_to_dst, unpack_tile_to_dst, CLEAR_DST_RWC,
 };
 use crate::emit;
 use crate::job::slot;
@@ -363,11 +362,7 @@ pub fn plan_layout_in(tiles: usize, arena: tt_isa::l1::Region) -> Result<Layout,
 /// read) into `Dst`, [`math`], the result's tiles out of the scores' rows.
 pub fn roles(layout: &Layout, cols: usize, k: usize) -> crate::code::LoopedRoles {
     let n = tiles(cols);
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     for t in 0..n {
         unpack.extend(unpack_tile_to_dst(slot(layout.in_at, t), 64 * t as u32));
     }

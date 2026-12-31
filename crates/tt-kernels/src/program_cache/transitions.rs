@@ -1,6 +1,6 @@
 //! What a trace's replay leaves of the cache, kept once and put back whole.
 
-use super::{CacheStats, ProgramCache, Resident};
+use super::{CacheStats, ProgramCache, Resident, Taken};
 use crate::free_list::IntervalFreeList;
 
 /// What one replay of a segmented trace does to a cache that the same trace's last replay left, with
@@ -28,14 +28,14 @@ pub struct Settled {
 
 impl Settled {
     /// The bytes it keeps on the host, about.
+    #[cfg(test)]
     pub fn host_bytes(&self) -> u64 {
         (self.uses.len() * 16 + (self.free.run_count() + self.fenced.len()) * 16) as u64
     }
 
     /// For a gate: the same with its last used program's use forgotten and its fences dropped, as a
     /// wrong record would have it.
-    #[doc(hidden)]
-    pub fn probe_wrong(&mut self) {
+    pub(crate) fn probe_wrong(&mut self) {
         if let Some((_, u)) = self.uses.iter_mut().rev().find(|(_, u)| u.is_some()) {
             *u = None;
         }
@@ -76,8 +76,7 @@ impl Transition {
 
     /// For a gate: the same with the last program the walk used forgotten, as a wrong record would
     /// have it.
-    #[doc(hidden)]
-    pub fn probe_wrong(&mut self) {
+    pub(crate) fn probe_wrong(&mut self) {
         let start = self.start;
         if let Some(r) = (self.end.resident.iter_mut())
             .filter(|r| r.last_use > start)
@@ -165,6 +164,7 @@ impl ProgramCache {
     }
 
     /// Nothing is pinned or fenced: [`ProgramCache::unpin_all`] would change nothing.
+    #[cfg(test)]
     pub fn idle(&self) -> bool {
         self.idle
     }
@@ -238,6 +238,8 @@ impl ProgramCache {
             clears,
             changes: _,
             edits: _,
+            quiet_edits: _,
+            taken: _,
             idle,
             any_protected,
             log: _,
@@ -270,6 +272,7 @@ impl ProgramCache {
         self.clock += clock - t.start;
         self.changes += t.changes;
         self.edits += t.edits;
+        self.quiet_edits += 1;
         self.stats.add(t.stats);
         self.clears = *clears;
         self.idle = *idle;
@@ -294,7 +297,29 @@ impl ProgramCache {
     /// order they are listed in does not count. Not the clock, the last uses themselves, the
     /// counts of edits and changes, or the statistics: two caches of one fingerprint place, evict
     /// and restore alike. By rank, a program no replay touches does not age the fingerprint.
+    ///
+    /// A replay asks for it to find its record and again to check that the record is still this
+    /// cache's: the second is the first again unless a call that may have changed the cache came
+    /// between.
     pub fn fingerprint(&self) -> u64 {
+        let (edits, quiet_edits) = (self.edits, self.quiet_edits);
+        if let Some(t) = self.taken.get() {
+            if (t.edits, t.quiet_edits) == (edits, quiet_edits) {
+                return t.fingerprint;
+            }
+        }
+        let fingerprint = self.fingerprint_anew();
+        self.taken.set(Some(Taken {
+            edits,
+            quiet_edits,
+            fingerprint,
+        }));
+        fingerprint
+    }
+
+    /// [`ProgramCache::fingerprint`] from the cache's contents, whatever was taken before: to check
+    /// that one against.
+    pub(crate) fn fingerprint_anew(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.region.base, self.region.end).hash(&mut h);
@@ -349,6 +374,7 @@ impl ProgramCache {
                 r.pinned = true;
             }
         }
+        self.quiet_edits += 1;
         self.clock += s.clock;
         self.changes += s.changes;
         self.stats.add(s.stats);

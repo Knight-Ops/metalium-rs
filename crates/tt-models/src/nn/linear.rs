@@ -30,3 +30,15 @@ pub(crate) fn project<B: Backend>(x: Tensor<B, 3>, linear: &Linear<B>) -> Tensor
         linear.forward(x.cast(weight)).cast(stream)
     }
 }
+
+/// `y`'s last dimension cut into parts of `widths` columns, left to right: a joined product's results.
+pub(crate) fn split_columns<B: Backend, const N: usize>(
+    y: Tensor<B, 3>,
+    widths: [usize; N],
+) -> [Tensor<B, 3>; N] {
+    let mut at = 0;
+    widths.map(|w| {
+        at += w;
+        y.clone().narrow(2, at - w, w)
+    })
+}

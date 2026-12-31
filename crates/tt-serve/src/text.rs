@@ -139,6 +139,71 @@ pub struct Suggested {
     pub top_k: Option<usize>,
 }
 
+impl Controls {
+    /// `family`'s, whose ids `need` looks up.
+    fn of(
+        family: Family,
+        need: impl Fn(&str) -> Result<u32, TextError>,
+    ) -> Result<Self, TextError> {
+        Ok(match family {
+            Family::Plain => Controls::default(),
+            Family::Think | Family::ThinkLiteral => Controls {
+                think_open: Some(need("<think>")?),
+                think_close: Some(need("</think>")?),
+                call_open: Some(need("<tool_call>")?),
+                call_close: Some(need("</tool_call>")?),
+                ..Controls::default()
+            },
+            Family::Channels => Controls {
+                content: vec![need("<|content_text|>")?, need("<|content_tool_error|>")?],
+                reasoning: vec![need("<|content_thinking|>")?],
+                call_open: Some(need("<|content_invoke_tool_json|>")?),
+                hidden: [
+                    "<|message_model|>",
+                    "<|message_user|>",
+                    "<|message_system|>",
+                    "<|message_tool|>",
+                    "<|end_message|>",
+                    "<|content_invoke_tool_json|>",
+                    "<|content_invoke_tool_text|>",
+                    "<|content_xml|>",
+                    "<|content_image|>",
+                ]
+                .iter()
+                .map(|t| need(t))
+                .collect::<Result<_, _>>()?,
+                ..Controls::default()
+            },
+            Family::Recipients => Controls {
+                header: Some([need("<|start|>")?, need("<|message|>")?, need("<|eom|>")?]),
+                ..Controls::default()
+            },
+        })
+    }
+}
+
+/// The chat template of the text files in `files`, those of the checkpoint `dir`: `chat_template.jinja`, which
+/// `transformers` prefers, else `tokenizer_config.json`'s (`config`), of several the one named `default`.
+fn chat_template(files: &Path, dir: &Path, config: &Json) -> Result<String, TextError> {
+    match std::fs::read_to_string(files.join("chat_template.jinja")) {
+        Ok(t) => Ok(t),
+        Err(_) => match config.get("chat_template") {
+            Some(Json::String(t)) => Ok(t.clone()),
+            Some(Json::Array(named)) => named
+                .iter()
+                .find(|t| t.get("name").and_then(Json::as_str) == Some("default"))
+                .and_then(|t| t.get("template")?.as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| err("tokenizer_config.json: no template named `default`")),
+            _ => Err(err(format!(
+                "{}: no chat template (chat_template.jinja or tokenizer_config.json's \
+                     chat_template)",
+                dir.display()
+            ))),
+        },
+    }
+}
+
 impl Text {
     /// The text files of the checkpoint in `dir` (`vendor/weights/<model>/`), or in its
     /// `tokenizer-compat/` where it has one (Qwen4, whose own tokenizer is code): `tokenizer.json`,
@@ -164,25 +229,7 @@ impl Text {
         // Where one begins another the longer is the one read, as the tokenizer does.
         added.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
         let config = read_json(&files.join("tokenizer_config.json"))?;
-        let template = match std::fs::read_to_string(files.join("chat_template.jinja")) {
-            Ok(t) => t,
-            Err(_) => match config.get("chat_template") {
-                Some(Json::String(t)) => t.clone(),
-                Some(Json::Array(named)) => named
-                    .iter()
-                    .find(|t| t.get("name").and_then(Json::as_str) == Some("default"))
-                    .and_then(|t| t.get("template")?.as_str())
-                    .ok_or_else(|| err("tokenizer_config.json: no template named `default`"))?
-                    .to_owned(),
-                _ => {
-                    return Err(err(format!(
-                        "{}: no chat template (chat_template.jinja or tokenizer_config.json's \
-                         chat_template)",
-                        dir.display()
-                    )))
-                }
-            },
-        };
+        let template = chat_template(files, dir, &config)?;
         let bos_token = token_string(config.get("bos_token"));
         let eos_token = token_string(config.get("eos_token"));
 
@@ -222,43 +269,9 @@ impl Text {
             )));
         }
 
-        let need = |t: &str| {
+        let controls = Controls::of(family, |t| {
             id(t).ok_or_else(|| err(format!("{}: the tokenizer has no `{t}`", dir.display())))
-        };
-        let controls = match family {
-            Family::Plain => Controls::default(),
-            Family::Think | Family::ThinkLiteral => Controls {
-                think_open: Some(need("<think>")?),
-                think_close: Some(need("</think>")?),
-                call_open: Some(need("<tool_call>")?),
-                call_close: Some(need("</tool_call>")?),
-                ..Controls::default()
-            },
-            Family::Channels => Controls {
-                content: vec![need("<|content_text|>")?, need("<|content_tool_error|>")?],
-                reasoning: vec![need("<|content_thinking|>")?],
-                call_open: Some(need("<|content_invoke_tool_json|>")?),
-                hidden: [
-                    "<|message_model|>",
-                    "<|message_user|>",
-                    "<|message_system|>",
-                    "<|message_tool|>",
-                    "<|end_message|>",
-                    "<|content_invoke_tool_json|>",
-                    "<|content_invoke_tool_text|>",
-                    "<|content_xml|>",
-                    "<|content_image|>",
-                ]
-                .iter()
-                .map(|t| need(t))
-                .collect::<Result<_, _>>()?,
-                ..Controls::default()
-            },
-            Family::Recipients => Controls {
-                header: Some([need("<|start|>")?, need("<|message|>")?, need("<|eom|>")?]),
-                ..Controls::default()
-            },
-        };
+        })?;
         Ok(Text {
             tokenizer,
             literal,

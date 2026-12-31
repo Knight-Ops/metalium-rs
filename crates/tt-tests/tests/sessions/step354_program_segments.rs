@@ -423,7 +423,7 @@ fn a_failed_replay_s_records_are_never_used_again() {
         let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
         let mut stop = |at, value| dev.write32(&w, tile, at, value).unwrap();
         stop(tt_isa::dm::QUEUE_ERROR_AT, 1);
-        stop(tt_isa::dm::QUEUE_ERROR, tt_isa::dm::error::OP);
+        stop(tt_isa::dm::QUEUE_ERROR, tt_isa::dm::MoverError::OP.word());
         let failed = s.replay(a).and_then(|()| s.sync());
         assert!(failed.is_err(), "the stopped queue was not reported");
         let kept = (s.kept_replays(), s.moved_replays());

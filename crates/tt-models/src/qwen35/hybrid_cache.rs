@@ -189,11 +189,6 @@ impl<B: Backend> HybridCache<B> {
         self.kv.as_ref()
     }
 
-    /// The DeltaNets' convolution inputs and recurrent states, `[conv0, s0, conv1, s1, ...]`.
-    pub fn recurrent(&self) -> &[Tensor<B, 4>] {
-        &self.recurrent
-    }
-
     fn kv_tensors(&self) -> usize {
         self.kv.as_ref().map_or(0, |kv| 2 * kv.layers())
     }

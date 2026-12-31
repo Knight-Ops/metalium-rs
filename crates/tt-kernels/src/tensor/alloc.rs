@@ -1,6 +1,9 @@
 //! The GDDR allocator ([`DramAlloc`]): free space by channel, snapshots of it, and the pool a
 //! trace's ops share.
 
+// Addresses and lengths of card memory become words here: a cast that could cut one is checked.
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
+
 use std::sync::Arc;
 
 use tt_isa::dm::TILE_SLOT;

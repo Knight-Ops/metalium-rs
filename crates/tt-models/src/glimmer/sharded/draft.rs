@@ -24,10 +24,11 @@ use super::super::dflash::DFlashConfig;
 use super::cache::{Index, Pass};
 use super::layer::bounded;
 use super::norm::{ScaledNorm, TILE_ROWS};
-use super::product::{cast, product, product_as, split, swiglu, Part};
+use super::product::{cast, product, product_as, swiglu, Part};
 use super::{ShardedCache, ShardedGlimmer, State, Storage, Weights, STEP_ROWS};
 use crate::generate::{float_input, input, TracedBackend};
 use crate::load::{may_load, LoadError};
+use crate::nn::split_columns;
 use crate::parallel::ShardSpec;
 use crate::rope::Rope;
 
@@ -426,7 +427,7 @@ impl<B: Backend> ShardedDraft<B> {
     ) -> [Tensor<B, 2>; 2] {
         let (kv, d) = (self.kv, self.config.head_dim);
         let t = h.dims()[1] / n;
-        let [k, v] = split(product(h, &layer.kv), [kv * d, kv * d]);
+        let [k, v] = split_columns(product(h, &layer.kv), [kv * d, kv * d]);
         // The heads of a sequence one after another, as one head's rows: whole tiles of a block's.
         let apart = |x: Tensor<B, 3>| {
             let x = x.reshape([n, t, kv, d]).swap_dims(1, 2);
@@ -682,6 +683,19 @@ impl<B: Backend> ShardedGlimmer<B> {
                 xs[s] = filters[s].apply(1, parts, Some(&xs[s]), DType::F32);
             }
         }
+        (self.walked(draft, last, m, &blocks, xs), state)
+    }
+
+    /// The tokens a round checks, by the draft's last streams `xs` (`[1, m, hidden]` a shard).
+    fn walked(
+        &self,
+        draft: &ShardedDraft<B>,
+        last: &[Tensor<B, 1, Int>],
+        m: usize,
+        blocks: &[&Block<B>],
+        xs: Vec<Tensor<B, 3>>,
+    ) -> Vec<Tensor<B, 2, Int>> {
+        let cfg = &draft.config;
         // Each shard's likeliest tokens of its share of the vocabulary, then of all of them.
         let k = cfg.candidates;
         let mut hidden = Vec::new();
@@ -716,8 +730,7 @@ impl<B: Backend> ShardedGlimmer<B> {
                 let (values, ids) = (best.clone().narrow(1, 0, k), best.narrow(1, k, k));
                 draft.shards[s].walk(cfg, blocks[s], last[s].clone(), values, ids.int(), h)
             });
-        let tokens = tokens.collect();
-        (tokens, state)
+        tokens.collect()
     }
 
     /// A round of `r` tokens a sequence (of [`STEP_ROWS`], more than one): the draft's `r - 1` after

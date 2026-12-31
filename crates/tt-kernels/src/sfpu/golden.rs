@@ -399,7 +399,7 @@ fn reductions(line: &mut impl FnMut(String, Vec<u32>)) {
     for (first, last) in [(true, false), (false, false), (false, true), (true, true)] {
         for column in [0, 1, 6, 17, 31] {
             for valid in [3, 32] {
-                let p = reduce::accumulate_products_of_column(first, last, valid, column);
+                let p = reduce::accumulate_products_of_column(first, last, valid, column, None);
                 words.extend(plain_words(&p));
             }
         }
@@ -425,6 +425,7 @@ fn reductions(line: &mut impl FnMut(String, Vec<u32>)) {
                 rows,
                 rt,
                 valid: 9,
+                fault: None,
             },
             &runs,
             slots,

@@ -1,21 +1,26 @@
 //! The roles of a sum of products: a matrix by a column, accumulated in order.
 
-use tt_isa::backend::{self, Before, ConfigWords, Gpr};
+use tt_isa::backend::{self, set_gpr, Before, Gpr};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
-use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
+use tt_isa::l1::SLOT_BYTES;
 use tt_isa::sync::{self, Unit};
 
+use crate::code::{Code, Loop};
 use crate::datapath::{
-    clear_unpacker0_adcs, config_program, state_id, thread_config, tile_unpack_config,
+    state_id, tile_base_units, tile_unpack_prelude, unpack_datums_to_dst_gpr, TILE_DATUMS,
 };
 use crate::l1::Requirements;
 use crate::runtime::SemaphoreInit;
 
-use super::super::kernel::{A_ROW, OUT_ROW};
+use super::super::kernel::{A_ROW, B_ROW, OUT_ROW};
 use super::super::{Format, LReg, Program};
-use super::math::{accumulate_products_counted, lane_counter_set, lane_counter_step};
-use super::{declare_semaphores, ReduceSemaphores, OUT_GPR, PACK_SLOT_GPR, SLOT_GPR};
+use super::math::{
+    accumulate_products_counted, lane_counter_set, lane_counter_step, ProductsFault,
+};
+use super::{
+    declare_semaphores, math_inputs, math_outputs, pack_outputs, ReduceSemaphores, SLOT_GPR,
+};
 
 /// A run of a job's columns of `x` one program takes ([`roles_products_lanes`]): `count`
 /// columns of face `face`'s even (`odd` false) or odd columns, from lane `lane`, a lane apart
@@ -76,6 +81,8 @@ pub struct LanesChunk<'a> {
     pub rt: usize,
     /// Rows of the matrix's last tile row.
     pub valid: u32,
+    /// A gate's fault in its programs, if any.
+    pub fault: Option<ProductsFault>,
 }
 
 /// [`roles_products`] for several columns of `x` in one kernel: each of `runs`' columns in turn
@@ -94,52 +101,39 @@ pub fn roles_products_lanes(
     slots: u32,
     finish: &[Instruction],
 ) -> crate::code::LoopedRoles {
-    use super::kernel::B_ROW;
-    use crate::code::Loop;
-    use crate::datapath::{
-        pack_dest_units, pack_tile_from_dst_gpr, tile_base_units, unpack_datums_to_dst_gpr,
-        TILE_DATUMS,
-    };
-    use tt_isa::backend::set_gpr;
-    let LanesChunk {
-        half: h,
-        prior,
-        tiles,
-        rows,
-        rt,
-        valid,
-    } = chunk;
-    assert_eq!(tiles.len(), rows.len(), "a tile pair a row");
+    let per = chunk.rows.len() + usize::from(chunk.prior);
+    assert_eq!(chunk.tiles.len(), chunk.rows.len(), "a tile pair a row");
     assert!(!runs.is_empty() && runs.len() <= 2);
-    let per = rows.len() + usize::from(prior);
     assert!(per >= 3, "a first input, a repeated middle, a last");
-    assert!(layout.w_at[h] % 16 == 0 && layout.x_at[h] % 16 == 0);
-    let columns: u32 = runs.iter().map(|r| r.count).sum();
-    let slot = tile_base_units(TILE_SLOT);
-    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
-    let s = layout.sems;
+    let columns = runs.iter().map(|r| r.count as usize).sum();
+    crate::code::looped([
+        unpack_lanes(layout, &chunk, slots, columns),
+        math_lanes(layout.sems, &chunk, runs, finish),
+        pack_outputs(layout.sems, slots, Some(columns)),
+    ])
+    .unwrap_or_else(|(t, e)| {
+        panic!("role {t} of a products kernel of {columns} columns: {e:?}");
+    })
+}
 
-    // Unpack: a column's prior (stepped a slot each column) and the chunk's tiles, repeated.
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.w_at[h]);
-    unpack.extend(config_program(&words));
-    if prior {
-        set(&mut unpack, PRODUCT_STEP_GPR, slot);
-        set(
-            &mut unpack,
-            PRODUCT_PRIOR_GPR,
-            tile_base_units(slots) - slot,
-        );
+/// The unpack role of [`roles_products_lanes`]: a column's prior, stepped a slot each column, and the
+/// chunk's tiles, repeated.
+fn unpack_lanes(
+    layout: &ProductsLayout,
+    chunk: &LanesChunk<'_>,
+    slots: u32,
+    columns: usize,
+) -> Code {
+    let s = layout.sems;
+    let mut unpack = products_unpack_prelude(layout, chunk.half);
+    if chunk.prior {
+        let slot = tile_base_units(TILE_SLOT);
+        unpack.extend(set_gpr(PRODUCT_STEP_GPR, slot));
+        let first = tile_base_units(slots) - slot;
+        unpack.extend(set_gpr(PRODUCT_PRIOR_GPR, first));
     }
-    let read = |p: &mut Vec<Instruction>, gpr: Gpr, at: u32, row: u32| {
-        p.push(backend::wait_for_unpacker0(Before::CONFIG));
-        p.extend(set_gpr(gpr, tile_base_units(at)));
-        p.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
-    };
-    let column = unpack.len() as u32;
-    if prior {
+    let column = unpack.len();
+    if chunk.prior {
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
         unpack.extend(unpack_datums_to_dst_gpr(
             PRODUCT_PRIOR_GPR,
@@ -149,105 +143,81 @@ pub fn roles_products_lanes(
         ));
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    for &[w, x] in tiles {
-        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
-        read(&mut unpack, PRODUCT_W_GPR, w, A_ROW);
-        read(&mut unpack, PRODUCT_X_GPR, x, B_ROW);
-        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
-    }
-    let unpack_loops = vec![Loop {
-        start: column,
-        len: unpack.len() as u32 - column,
-        count: columns,
-    }];
+    unpack_pairs(&mut unpack, s, chunk.tiles);
+    let loops = vec![Loop::since(column, &unpack, columns)];
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    Code { ins: unpack, loops }
+}
 
-    // Math: each run's columns, its lane counter stepped after each.
-    let mut math = vec![state_id()];
-    let mut math_loops = Vec::new();
+/// The math role of [`roles_products_lanes`]: each run's columns, its lane counter stepped after each.
+fn math_lanes(
+    s: ReduceSemaphores,
+    chunk: &LanesChunk<'_>,
+    runs: &[LaneRun],
+    finish: &[Instruction],
+) -> Code {
+    let mut math = Code::plain(vec![state_id()]);
     for run in runs {
         let input = |r: usize| {
-            let v = if r + 1 == rt { valid } else { 32 };
-            accumulate_products_counted(r == 0, r + 1 == rt, v, run.face, run.odd)
+            let last = r + 1 == chunk.rt;
+            let valid = if last { chunk.valid } else { 32 };
+            accumulate_products_counted(r == 0, last, valid, (run.face, run.odd), chunk.fault)
         };
-        let mut inputs: Vec<Vec<Instruction>> = Vec::with_capacity(per);
-        if prior {
-            inputs.push(products_prior());
-        }
-        inputs.extend(rows.clone().map(input));
-        assert!(
-            inputs[1..per - 1].iter().all(|p| *p == inputs[1]),
-            "a first input, a repeated middle, a last"
-        );
-        math.extend(lane_counter_set(run.lane));
-        let column = math.len() as u32;
-        let compute = |m: &mut Vec<Instruction>, n: usize| {
-            m.extend(sync::take(s.unpacked, Before::SFPU));
-            if n == 0 {
-                m.extend(sync::take(s.packed, Before::SFPU));
-            }
-            m.extend_from_slice(&inputs[n]);
-            m.extend(sync::post_after(Unit::Sfpu, s.consumed));
-        };
-        compute(&mut math, 0);
-        for count in middle_counts(per) {
-            let middle = math.len() as u32;
-            compute(&mut math, 1);
-            math_loops.push(Loop {
-                start: middle,
-                len: math.len() as u32 - middle,
-                count,
-            });
-        }
-        compute(&mut math, per - 1);
-        math.extend_from_slice(finish);
-        math.extend(sync::post_after(Unit::Sfpu, s.computed));
-        math.extend(lane_counter_step());
-        math_loops.push(Loop {
-            start: column,
-            len: math.len() as u32 - column,
-            count: run.count,
-        });
+        let inputs: Vec<Vec<Instruction>> = (chunk.prior.then(products_prior).into_iter())
+            .chain(chunk.rows.clone().map(input))
+            .collect();
+        assert_one_middle(&inputs);
+        math.ins.extend(lane_counter_set(run.lane));
+        let column = math.ins.len();
+        math_inputs(&mut math, s, &inputs);
+        math.ins.extend_from_slice(finish);
+        math.ins.extend(sync::post_after(Unit::Sfpu, s.computed));
+        math.ins.extend(lane_counter_step(chunk.fault));
+        let columns = run.count as usize;
+        (math.loops).push(Loop::since(column, &math.ins, columns));
     }
+    math
+}
 
-    // Pack: each column's accumulator to its slot, stepped a slot each column.
-    let mut pack = vec![state_id()];
-    set(&mut pack, PACK_SLOT_GPR, slot);
-    set(
-        &mut pack,
-        OUT_GPR,
-        pack_dest_units(slots + SLOT_DATA) - slot,
+/// The unpack role's start, configured on half `h`'s slots.
+fn products_unpack_prelude(layout: &ProductsLayout, h: usize) -> Vec<Instruction> {
+    assert!(layout.w_at[h] % 16 == 0 && layout.x_at[h] % 16 == 0);
+    tile_unpack_prelude(layout.w_at[h])
+}
+
+/// Each input's two tiles where its chunk's reads landed them (`tensor::sum_products_rows` groups a
+/// chunk's reads by channel, so a tile's slot is not its row's): one absolute address a tile, the
+/// role unrolled (a few instructions an input).
+fn unpack_pairs(unpack: &mut Vec<Instruction>, s: ReduceSemaphores, tiles: &[[u32; 2]]) {
+    for &[w, x] in tiles {
+        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
+        unpack_at(unpack, PRODUCT_W_GPR, w, A_ROW);
+        unpack_at(unpack, PRODUCT_X_GPR, x, B_ROW);
+        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
+    }
+}
+
+/// The tile in the slot at `at`, by way of `gpr`, into `Dst` from `row`.
+fn unpack_at(unpack: &mut Vec<Instruction>, gpr: Gpr, at: u32, row: u32) {
+    // The last unpack done with the register before it moves (as a stepped base waits).
+    unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
+    unpack.extend(set_gpr(gpr, tile_base_units(at)));
+    unpack.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
+}
+
+fn assert_one_middle(inputs: &[Vec<Instruction>]) {
+    let per = inputs.len();
+    assert!(
+        per >= 3 && inputs[1..per - 1].iter().all(|p| *p == inputs[1]),
+        "a first input, a repeated middle, a last"
     );
-    let column = pack.len() as u32;
-    pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr(
-        OUT_GPR,
-        Some(PACK_SLOT_GPR),
-        OUT_ROW,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, s.packed));
-    let pack_loops = vec![Loop {
-        start: column,
-        len: pack.len() as u32 - column,
-        count: columns,
-    }];
-    pack.push(backend::wait_for_packer(Before::EVERYTHING));
-
-    let code = [unpack, math, pack];
-    let loops = [unpack_loops, math_loops, pack_loops];
-    for t in 0..3 {
-        if let Err(e) = crate::code::check(&loops[t], code[t].len() as u32) {
-            panic!("role {t} of a products kernel of {columns} columns: {e:?}");
-        }
-    }
-    (code, loops)
 }
 
 /// The middle inputs of [`roles_looped`](super::roles_looped)'s output, `per - 2` (none for one or two), as the
 /// counts of sibling loops each within what one loop counts (`mailbox::loops`).
-pub(super) fn middle_counts(per: usize) -> Vec<u32> {
+pub(super) fn middle_counts(per: usize) -> Vec<usize> {
     let most = 1 << tt_isa::mailbox::loops::COUNT_BITS;
-    let mut left = (per as u32).saturating_sub(2);
+    let mut left = per.saturating_sub(2);
     let mut counts = Vec::new();
     while left > 0 {
         let n = left.min(most);
@@ -362,100 +332,26 @@ pub fn roles_products(
     pack_at: u32,
     inputs: &[Vec<Instruction>],
     finish: &[Instruction],
-) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
-    use super::kernel::B_ROW;
-    use crate::code::Loop;
-    use crate::datapath::{
-        pack_dest_units, pack_tile_from_dst_gpr, tile_base_units, unpack_datums_to_dst_gpr,
-        TILE_DATUMS,
-    };
-    use tt_isa::backend::set_gpr;
-    let per = inputs.len();
-    assert!(
-        per >= 3 && inputs[1..per - 1].iter().all(|p| *p == inputs[1]),
-        "a first input, a repeated middle, a last"
-    );
-    assert!(layout.w_at[h] % 16 == 0 && layout.x_at[h] % 16 == 0);
-    let slot = tile_base_units(TILE_SLOT);
-    let set = |p: &mut Vec<Instruction>, gpr: Gpr, v: u32| p.extend(set_gpr(gpr, v));
-    let s = layout.sems;
-
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.w_at[h]);
-    unpack.extend(config_program(&words));
+) -> crate::code::LoopedRoles {
+    assert_one_middle(inputs);
     assert_eq!(
         tiles.len() + usize::from(prior.is_some()),
-        per,
+        inputs.len(),
         "an input a tile pair"
     );
-    // Each input's two tiles where its chunk's reads landed them (`tensor::sum_products_rows`
-    // groups a chunk's reads by channel, so a tile's slot is not its row's): one absolute address
-    // a tile, the role unrolled (a few instructions an input).
-    let read = |p: &mut Vec<Instruction>, gpr: Gpr, at: u32, row: u32| {
-        // The last unpack done with the register before it moves (as a stepped base waits).
-        p.push(backend::wait_for_unpacker0(Before::CONFIG));
-        p.extend(set_gpr(gpr, tile_base_units(at)));
-        p.extend(unpack_datums_to_dst_gpr(gpr, None, TILE_DATUMS, row));
-    };
+    let s = layout.sems;
+    let mut unpack = products_unpack_prelude(layout, h);
     if let Some(prior_at) = prior {
         unpack.extend(sync::take(s.consumed, Before::UNPACKER));
-        read(&mut unpack, PRODUCT_PRIOR_GPR, prior_at, A_ROW);
+        unpack_at(&mut unpack, PRODUCT_PRIOR_GPR, prior_at, A_ROW);
         unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
     }
-    for &[w, x] in tiles {
-        unpack.extend(sync::take(s.consumed, Before::UNPACKER));
-        read(&mut unpack, PRODUCT_W_GPR, w, A_ROW);
-        read(&mut unpack, PRODUCT_X_GPR, x, B_ROW);
-        unpack.extend(sync::post_after(Unit::Unpacker0, s.unpacked));
-    }
+    unpack_pairs(&mut unpack, s, tiles);
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
-
-    let mut math = vec![state_id()];
-    let mut math_loops = Vec::new();
-    let compute = |m: &mut Vec<Instruction>, n: usize| {
-        m.extend(sync::take(s.unpacked, Before::SFPU));
-        if n == 0 {
-            m.extend(sync::take(s.packed, Before::SFPU));
-        }
-        m.extend_from_slice(&inputs[n]);
-        m.extend(sync::post_after(Unit::Sfpu, s.consumed));
-    };
-    compute(&mut math, 0);
-    for count in middle_counts(per) {
-        let middle = math.len() as u32;
-        compute(&mut math, 1);
-        math_loops.push(Loop {
-            start: middle,
-            len: math.len() as u32 - middle,
-            count,
-        });
-    }
-    compute(&mut math, per - 1);
-    math.extend_from_slice(finish);
-    math.extend(sync::post_after(Unit::Sfpu, s.computed));
-
-    let mut pack = vec![state_id()];
-    set(&mut pack, PACK_SLOT_GPR, slot);
-    set(
-        &mut pack,
-        OUT_GPR,
-        pack_dest_units(pack_at + SLOT_DATA) - slot,
-    );
-    pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr(
-        OUT_GPR,
-        Some(PACK_SLOT_GPR),
-        OUT_ROW,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, s.packed));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let code = [unpack, math, pack];
-    let loops = [Vec::new(), math_loops, Vec::new()];
-    for t in 0..3 {
-        crate::code::check(&loops[t], code[t].len() as u32)
-            .unwrap_or_else(|e| panic!("role {t} of a product chunk: {e:?}"));
-    }
-    (code, loops)
+    crate::code::looped([
+        Code::plain(unpack),
+        math_outputs(s, inputs, finish, None),
+        pack_outputs(s, pack_at, None),
+    ])
+    .unwrap_or_else(|(t, e)| panic!("role {t} of a product chunk: {e:?}"))
 }

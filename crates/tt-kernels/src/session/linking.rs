@@ -65,133 +65,23 @@ pub(crate) fn linked_groups(
     jobs: &[tensor::Job],
     units: usize,
 ) -> Result<Option<LinkedGroups>, TensorError> {
-    use tt_isa::dm::{op, words, CREDITS, CREDITS_END, LIST_MAX};
-    // The mesh's arrival word (`crate::mesh::ARRIVED`) is waited on by one unit's op alone,
-    // filled from another card: not a link between this op's units.
-    let mesh = tt_isa::dm::credit_word(crate::mesh::ARRIVED);
-    let linked = jobs.iter().flatten().any(|step| match step {
-        Step::List { entries, .. } => entries.iter().any(|e| {
-            words::WaitCredit::of(e).is_some_and(|w| {
-                w.addr != mesh && (CREDITS..CREDITS_END).contains(&u64::from(w.addr))
-            })
-        }),
-        _ => false,
-    });
-    if !linked {
+    if !waits_between_units(jobs) {
         return Ok(None);
     }
-    let refuse = |why: &str| Err(TensorError::Shape(format!("a linked op: {why}")));
-    // A job's list read ahead, and its chunks.
-    let split = |job: &'_ [Step]| -> usize {
-        usize::from(
-            matches!(job.first(), Some(Step::List { what, .. }) if *what == tensor::BUSY_PREFETCH),
-        )
-    };
-    let mut leads = false;
-    let mut chunks = None;
-    let mut uneven = false;
-    let mut widest = 0usize;
-    for (j, job) in jobs.iter().enumerate().filter(|(_, j)| !j.is_empty()) {
-        let (lead, job) = job.split_at(split(job));
-        if let Some(Step::List { entries, .. }) = lead.first() {
-            if j >= units {
-                return refuse("a list read ahead of a job not its unit's first");
-            }
-            if entries.iter().any(|e| e[0] == op::WAIT_CREDIT) {
-                return refuse("a list read ahead waits on a unit");
-            }
-            leads = true;
-        }
-        if job.len() % 3 != 0 {
-            return refuse("a job is not whole chunks");
-        }
-        uneven |= *chunks.get_or_insert(job.len() / 3) != job.len() / 3;
-        for block in job.chunks(3) {
-            let (Step::List { entries: g, .. }, Step::Kernel { .. }, Step::List { entries: s, .. }) =
-                (&block[0], &block[1], &block[2])
-            else {
-                return refuse("a chunk is not a gather, a kernel and a scatter");
-            };
-            widest = widest.max(g.len() + s.len());
-        }
-    }
-    let Some(chunks) = chunks else {
+    let Some(shape) = LinkedShape::of(jobs, units)? else {
         return Ok(None);
     };
-    if uneven {
-        // Jobs of different chunk counts cannot be cut at the same chunks: only whole, a unit's
-        // one job in one list, so that all any unit waits for is in the first round.
-        let entries = |job: &tensor::Job| -> usize {
-            let lists = job.iter().map(|step| match step {
-                Step::List { entries, .. } => entries.len(),
-                _ => 0,
-            });
-            lists.sum::<usize>() + job.len() / 3 * LINKED_CHUNK + LINKED_LIST
-        };
-        let whole =
-            |job: &tensor::Job| entries(job) <= LIST_MAX as usize && job.len() / 3 <= GROUP_MAX;
-        if leads || jobs.len() > units || !jobs.iter().all(whole) {
-            return refuse("its jobs have different chunk counts, and are not one list each");
-        }
-        let mut out: Vec<Vec<Option<Vec<Step>>>> = jobs
-            .iter()
-            .map(|job| {
-                (!job.is_empty())
-                    .then(|| Some(job.clone()))
-                    .into_iter()
-                    .collect()
-            })
-            .collect();
-        out.resize(units, Vec::new());
-        return Ok(Some(out));
+    if shape.uneven {
+        return whole_jobs(jobs, units, shape.leads).map(Some);
     }
-    let per = (LIST_MAX as usize - LINKED_LIST) / (widest + LINKED_CHUNK);
-    let k = per.clamp(1, GROUP_MAX);
-    // Not inside a weight-stream product's subblock: its later chunks go with its first, as many
-    // subblocks a list as the entries of the unit with the most leave room for.
-    let held = |c: usize| {
-        jobs.iter().any(|job| {
-            matches!(job.get(3 * c), Some(Step::List { what, .. })
-                if *what == crate::matmul::weight_stream::HELD)
-        })
-    };
-    let mut cuts: Vec<usize> = (0..chunks).step_by(k).collect();
-    // Nor by the widest chunk where a job's first is far wider than the rest.
-    let summed = jobs.iter().flatten().any(
-        |step| matches!(step, Step::List { what, .. } if *what == crate::attention_bounded::GATHER),
-    );
-    if summed || (0..chunks).any(held) {
-        let entries = |job: &tensor::Job, c: usize| -> usize {
-            let lists = job[3 * c..3 * c + 3].iter().map(|step| match step {
-                Step::List { entries, .. } => entries.len(),
-                _ => 0,
-            });
-            lists.sum::<usize>() + LINKED_CHUNK
-        };
-        let starts: Vec<usize> = (0..chunks).filter(|&c| !held(c)).chain([chunks]).collect();
-        let fits = |a: usize, b: usize| {
-            let whole = |job: &tensor::Job| {
-                (a..b).map(|c| entries(job, c)).sum::<usize>() + LINKED_LIST <= LIST_MAX as usize
-            };
-            b - a <= GROUP_MAX && jobs.iter().filter(|j| !j.is_empty()).all(whole)
-        };
-        cuts = vec![0];
-        for w in starts.windows(2) {
-            let from = *cuts.last().expect("the first");
-            if !fits(from, w[1]) {
-                if w[0] == from || !fits(w[0], w[1]) {
-                    return refuse("a subblock's chunks do not fit one list");
-                }
-                cuts.push(w[0]);
-            }
-        }
-    }
+    let leads = shape.leads;
+    let mut cuts = shape.cuts(jobs)?;
     let groups = cuts.len();
-    cuts.push(chunks);
+    cuts.push(shape.chunks);
     let mut out: Vec<Vec<Option<Vec<Step>>>> = vec![Vec::new(); units];
     for (j, job) in jobs.iter().enumerate() {
         let unit = &mut out[j % units];
-        let (lead, job) = job.split_at(split(job));
+        let (lead, job) = split_lead(job);
         if leads && j < units {
             unit.push((!lead.is_empty()).then(|| lead.to_vec()));
         }
@@ -211,6 +101,174 @@ pub(crate) fn linked_groups(
         }
     }
     Ok(Some(out))
+}
+
+fn refused_link(why: &str) -> TensorError {
+    TensorError::Shape(format!("a linked op: {why}"))
+}
+
+/// Whether a list of `jobs` waits on a credit another of the op's units gives.
+fn waits_between_units(jobs: &[tensor::Job]) -> bool {
+    use tt_isa::dm::{words, CREDITS, CREDITS_END};
+    // The mesh's arrival word (`crate::mesh::ARRIVED`) is waited on by one unit's op alone,
+    // filled from another card: not a link between this op's units.
+    let mesh = tt_isa::dm::credit_word(crate::mesh::ARRIVED);
+    jobs.iter().flatten().any(|step| match step {
+        Step::List { entries, .. } => entries.iter().any(|e| {
+            words::WaitCredit::of(e).is_some_and(|w| {
+                w.addr != mesh && (CREDITS..CREDITS_END).contains(&u64::from(w.addr))
+            })
+        }),
+        _ => false,
+    })
+}
+
+/// A job's list read ahead, if it leads with one, and its chunks.
+fn split_lead(job: &[Step]) -> (&[Step], &[Step]) {
+    let leads =
+        matches!(job.first(), Some(Step::List { what, .. }) if *what == tensor::BUSY_PREFETCH);
+    job.split_at(usize::from(leads))
+}
+
+/// The mover entries of `steps`' lists.
+fn list_entries(steps: &[Step]) -> usize {
+    let lists = steps.iter().map(|step| match step {
+        Step::List { entries, .. } => entries.len(),
+        _ => 0,
+    });
+    lists.sum()
+}
+
+/// The chunks a linked op's jobs are made of ([`linked_groups`]).
+struct LinkedShape {
+    /// A job's, the first one's where they differ.
+    chunks: usize,
+    /// Whether two jobs differ in chunks.
+    uneven: bool,
+    /// Whether a unit's first job leads with a list read ahead.
+    leads: bool,
+    /// The most entries a chunk's two lists hold.
+    widest: usize,
+}
+
+impl LinkedShape {
+    /// `None` where no job has a step.
+    fn of(jobs: &[tensor::Job], units: usize) -> Result<Option<Self>, TensorError> {
+        use tt_isa::dm::op;
+        let mut leads = false;
+        let mut chunks = None;
+        let mut uneven = false;
+        let mut widest = 0usize;
+        for (j, job) in jobs.iter().enumerate().filter(|(_, j)| !j.is_empty()) {
+            let (lead, job) = split_lead(job);
+            if let Some(Step::List { entries, .. }) = lead.first() {
+                if j >= units {
+                    return Err(refused_link(
+                        "a list read ahead of a job not its unit's first",
+                    ));
+                }
+                if entries.iter().any(|e| e[0] == op::WAIT_CREDIT) {
+                    return Err(refused_link("a list read ahead waits on a unit"));
+                }
+                leads = true;
+            }
+            if job.len() % 3 != 0 {
+                return Err(refused_link("a job is not whole chunks"));
+            }
+            uneven |= *chunks.get_or_insert(job.len() / 3) != job.len() / 3;
+            for block in job.chunks(3) {
+                let (
+                    Step::List { entries: g, .. },
+                    Step::Kernel { .. },
+                    Step::List { entries: s, .. },
+                ) = (&block[0], &block[1], &block[2])
+                else {
+                    return Err(refused_link(
+                        "a chunk is not a gather, a kernel and a scatter",
+                    ));
+                };
+                widest = widest.max(g.len() + s.len());
+            }
+        }
+        Ok(chunks.map(|chunks| Self {
+            chunks,
+            uneven,
+            leads,
+            widest,
+        }))
+    }
+
+    /// The chunks the groups begin at, the same in every job of `jobs`.
+    fn cuts(&self, jobs: &[tensor::Job]) -> Result<Vec<usize>, TensorError> {
+        use tt_isa::dm::LIST_MAX;
+        let chunks = self.chunks;
+        // Not inside a weight-stream product's subblock: its later chunks go with its first, as many
+        // subblocks a list as the entries of the unit with the most leave room for.
+        let held = |c: usize| {
+            jobs.iter().any(|job| {
+                matches!(job.get(3 * c), Some(Step::List { what, .. })
+                    if *what == crate::matmul::weight_stream::HELD)
+            })
+        };
+        // Nor by the widest chunk where a job's first is far wider than the rest.
+        let summed = jobs.iter().flatten().any(
+            |step| matches!(step, Step::List { what, .. } if *what == crate::attention_bounded::GATHER),
+        );
+        if !summed && !(0..chunks).any(held) {
+            let per = (LIST_MAX as usize - LINKED_LIST) / (self.widest + LINKED_CHUNK);
+            return Ok((0..chunks).step_by(per.clamp(1, GROUP_MAX)).collect());
+        }
+        let entries =
+            |job: &tensor::Job, c: usize| list_entries(&job[3 * c..3 * c + 3]) + LINKED_CHUNK;
+        let starts: Vec<usize> = (0..chunks).filter(|&c| !held(c)).chain([chunks]).collect();
+        let fits = |a: usize, b: usize| {
+            let whole = |job: &tensor::Job| {
+                (a..b).map(|c| entries(job, c)).sum::<usize>() + LINKED_LIST <= LIST_MAX as usize
+            };
+            b - a <= GROUP_MAX && jobs.iter().filter(|j| !j.is_empty()).all(whole)
+        };
+        let mut cuts = vec![0];
+        for w in starts.windows(2) {
+            let from = *cuts.last().expect("the first");
+            if !fits(from, w[1]) {
+                if w[0] == from || !fits(w[0], w[1]) {
+                    return Err(refused_link("a subblock's chunks do not fit one list"));
+                }
+                cuts.push(w[0]);
+            }
+        }
+        Ok(cuts)
+    }
+}
+
+/// Jobs of different chunk counts cannot be cut at the same chunks: only whole, a unit's one job in
+/// one list, so that all any unit waits for is in the first round.
+fn whole_jobs(
+    jobs: &[tensor::Job],
+    units: usize,
+    leads: bool,
+) -> Result<LinkedGroups, TensorError> {
+    let whole = |job: &tensor::Job| {
+        let chunks = job.len() / 3;
+        let entries = list_entries(job) + chunks * LINKED_CHUNK + LINKED_LIST;
+        entries <= tt_isa::dm::LIST_MAX as usize && chunks <= GROUP_MAX
+    };
+    if leads || jobs.len() > units || !jobs.iter().all(whole) {
+        return Err(refused_link(
+            "its jobs have different chunk counts, and are not one list each",
+        ));
+    }
+    let mut out: LinkedGroups = jobs
+        .iter()
+        .map(|job| {
+            (!job.is_empty())
+                .then(|| Some(job.clone()))
+                .into_iter()
+                .collect()
+        })
+        .collect();
+    out.resize(units, Vec::new());
+    Ok(out)
 }
 
 pub(super) fn execution_groups(steps: Vec<Step>, cache: u64) -> Vec<Item> {

@@ -131,6 +131,7 @@ fn capture(n: usize, ops: &[Vec<Option<Vec<[u32; 8]>>>]) -> Capture {
         plan_key: None,
         discard_if_planned: false,
         index: Default::default(),
+        programs: Default::default(),
         reuse: false,
         pooled: Vec::new(),
         pool: Default::default(),

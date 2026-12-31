@@ -1883,7 +1883,7 @@ fn a_windows_refusals_and_a_record_out_of_order() {
         a.tick(300_000);
         assert_eq!(
             b.read32(wb, link(0).b.coord(), mover::ERROR).unwrap(),
-            mover::error::RECORD_SEQ
+            mover::EthMoverError::RECORD_SEQ.word()
         );
     });
 }

@@ -12,8 +12,8 @@ use tt_kernels::profile_mode::{CounterTable, Detail, ProfileOptions, WindowFrom}
 use tt_kernels::session::{Session, Spread, Tilize};
 
 use crate::error::TtError;
-use crate::ops::SoftmaxRows;
 use crate::profile::ProfileDir;
+use crate::switches::SoftmaxRows;
 
 /// The variable `name`, if it is set to text.
 pub(crate) fn env(name: &str) -> Option<String> {
@@ -50,7 +50,7 @@ pub(crate) struct BurnTtConfig {
     /// (`crate::ops::rms_norm`).
     pub(crate) rms_norm_scaled: bool,
     /// `TT_SOFTMAX_ROWS`: which rows take attention's softmax as one op, until
-    /// `crate::ops::set_softmax_rows`.
+    /// `crate::switches::set_softmax_rows`.
     pub(crate) softmax_rows: SoftmaxRows,
 }
 
@@ -126,7 +126,8 @@ pub(crate) struct SessionConfig {
     /// `TT_TILIZE=card`: tensors take the tile layout on the card's movers rather than the host's
     /// cores (`Session::set_tilize`); `host`, the default, is faster on every size measured.
     tilize: Tilize,
-    /// `TT_HOST_TIMES=1`: say where the server thread's time went when the card detaches.
+    /// `TT_HOST_TIMES=1`: say where the server thread's time went, and what the kernels' caches hold, when
+    /// the card detaches.
     pub(crate) host_times: bool,
 }
 
@@ -183,8 +184,8 @@ impl SessionConfig {
 /// How the tensor-parallel engine runs ([`crate::tp`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TpConfig {
-    /// `TT_TP_EXCHANGES`: `none`, a meter, leaves the exchanges out
-    /// ([`crate::tp::probe_no_exchanges`]); `all` runs them.
+    /// `TT_TP_EXCHANGES`: `none`, a meter, leaves the exchanges out;
+    /// `all` runs them.
     pub(crate) no_exchanges: Option<bool>,
     /// `TT_TP_RESERVE_TILES`: tiles a card's gather reserve grows by at least.
     pub(crate) reserve_tiles: usize,

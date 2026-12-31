@@ -5,6 +5,7 @@ use std::time::Instant;
 use tt_device::core_control::CYCLES_PER_POLL;
 use tt_device::{Device, Transport, Window};
 use tt_isa::eth::{mover, EthTile};
+use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 
 use super::error::{LinkError, Result};
@@ -82,11 +83,6 @@ pub struct RingState {
 }
 
 impl Mover {
-    /// The ring's geometry, if this mover runs one.
-    pub fn ring_geometry(&self) -> Option<RingGeometry> {
-        self.ring
-    }
-
     /// Load `pages` into `dir`'s ring: the sender's TX entries on chip `s`
     /// (`from`), the receiver's RX entries on the other (`to`). The ring's next
     /// page is the list's first, and page `k` after it is entry `k % len`,
@@ -123,113 +119,7 @@ impl Mover {
                 "a ring holds 1..=ring::MAX_ENTRIES pages",
             ));
         }
-        let word = |v: &mut Vec<u8>, w: u32| v.extend_from_slice(&w.to_le_bytes());
-        let (mut tx_entries, mut rx_entries) = (Vec::new(), Vec::new());
-        let (mut tx_pieces, mut rx_pieces) = (Vec::new(), Vec::new());
-        let (mut ntx, mut nrx) = (0u32, 0u32);
-        let requests = |lens: &mut dyn Iterator<Item = u32>| -> u32 {
-            lens.map(|l| l.div_ceil(tt_isa::noc::niu::MAX_REQUEST_BYTES))
-                .sum()
-        };
-        for p in pages {
-            let pulled = match &p.fill {
-                Fill::Pieces(ps) => requests(&mut ps.iter().map(|x| x.2)),
-                Fill::Pushed => 0,
-            };
-            if pulled > r::MAX_PAGE_REQUESTS
-                || requests(&mut p.out.iter().map(|x| x.1)) > r::MAX_PAGE_REQUESTS
-            {
-                return Err(LinkError::Invalid(
-                    "a page's pieces take over 128 NoC requests",
-                ));
-            }
-            if p.len == 0 || p.len % 16 != 0 || p.len > g.slot_bytes {
-                return Err(LinkError::Invalid(
-                    "a page is whole 16-byte units, at most a slot",
-                ));
-            }
-            let in_page = |off: u32, len: u32| {
-                len > 0
-                    && len % 16 == 0
-                    && off % 16 == 0
-                    && off.checked_add(len).is_some_and(|e| e <= p.len)
-            };
-            let first = ntx;
-            if let Fill::Pieces(ps) = &p.fill {
-                if ps.is_empty() || ps.len() > r::MAX_PAGE_PIECES as usize {
-                    return Err(LinkError::Invalid("a pulled page has 1..=64 pieces"));
-                }
-                for &(src, off, len) in ps {
-                    if !in_page(off, len) {
-                        return Err(LinkError::Invalid("a piece outside its page"));
-                    }
-                    if let Source::Dram(range) = src {
-                        if range.offset() % 64 != u64::from(off % 64) {
-                            return Err(LinkError::Invalid(
-                                "a GDDR piece's offset is congruent with its slot offset mod 64",
-                            ));
-                        }
-                    }
-                    if matches!(src, Source::Staged) {
-                        return Err(LinkError::Invalid(
-                            "a ring piece reads a Tensix tile or GDDR",
-                        ));
-                    }
-                    let (sx, sy, sa) = source_words(src, len, self.niu)?;
-                    check_lengths(len, sa, 0)?;
-                    for v in [mover::queue::xy(sx as u8, sy as u8), sa, off, len] {
-                        word(&mut tx_pieces, v);
-                    }
-                    ntx += 1;
-                }
-            }
-            let n = ntx - first;
-            for v in [first, n, p.len, 0, 0, 0, 0, 0] {
-                word(&mut tx_entries, v);
-            }
-            let first = nrx;
-            if p.out.len() > r::MAX_PAGE_PIECES as usize {
-                return Err(LinkError::Invalid(
-                    "a page is written out in at most 64 pieces",
-                ));
-            }
-            for &(off, len, dst) in &p.out {
-                if !in_page(off, len) || matches!(dst, Dest::Landed) {
-                    return Err(LinkError::Invalid(
-                        "a write-out outside its page, or to no place",
-                    ));
-                }
-                let (dx, dy, da) = dest_words(dst, len, self.niu)?;
-                check_lengths(len, 0, da)?;
-                for v in [off, len, mover::queue::xy(dx as u8, dy as u8), da] {
-                    word(&mut rx_pieces, v);
-                }
-                nrx += 1;
-            }
-            let (sig, sig_addr) = signal_words(p.signal, self.niu)?;
-            if matches!(p.signal, Signal::PartnerReady | Signal::Ethernet(_)) {
-                return Err(LinkError::Invalid(
-                    "a ring page signals a Tensix credit word or nothing",
-                ));
-            }
-            for v in [first, nrx - first, p.len, sig, sig_addr, 0, 0, 0] {
-                word(&mut rx_entries, v);
-            }
-        }
-        // Each side's tables in the descriptors' region: the TX side from its
-        // start, the RX side down from its end, refused where they would meet
-        // the other direction's on the same E1.
-        let region = r::DESCRIPTORS;
-        let tx_entry_at = region.start;
-        let tx_piece_at = tx_entry_at + tx_entries.len() as u64;
-        let tx_end = tx_piece_at + tx_pieces.len() as u64;
-        let rx_piece_at = region.end - rx_pieces.len() as u64;
-        let rx_entry_at = rx_piece_at - rx_entries.len() as u64;
-        if tx_end > region.end || rx_entry_at < region.start {
-            return Err(LinkError::Invalid(
-                "the pages' descriptors exceed ring::DESCRIPTORS",
-            ));
-        }
+        let tables = RingTables::of(pages, g.slot_bytes, self.niu)?;
         let (fx, faddr) = match freed {
             None => (mover::NO_TILE, 0),
             Some((c, addr)) => {
@@ -244,8 +134,63 @@ impl Mover {
                 (u32::from(c.x()), u32::from(c.y()), addr)
             }
         };
-        // Idle: everything filled is sent and written out.
         let (ct, cr) = (tx.coord(), rx.coord());
+        let sent = self.idle_ring((&mut *ds, ws), ct, (&mut *dr, wr), cr)?;
+        tables.refuse_overlap((&mut *ds, ws), ct, (&mut *dr, wr), cr)?;
+        // The receiver first, so no record finds it without its entries.
+        dr.write32(wr, cr, r::RX_LEN, 0)?;
+        let _ = dr.read32(wr, cr, r::RX_LEN)?;
+        dr.eth_write_fenced(wr, rx, tables.rx_entry_at, &tables.rx_entries)?;
+        if !tables.rx_pieces.is_empty() {
+            dr.eth_write_fenced(wr, rx, tables.rx_piece_at, &tables.rx_pieces)?;
+        }
+        for (addr, v) in [
+            (r::RX_ENTRY_AT, tables.rx_entry_at as u32),
+            (r::RX_PIECE_AT, tables.rx_piece_at as u32),
+            (r::RX_PIECE_N, tables.nrx),
+        ] {
+            dr.write32(wr, cr, addr, v)?;
+        }
+        dr.write32(wr, cr, r::RX_BASE, sent)?;
+        let _ = dr.read32(wr, cr, r::RX_BASE)?;
+        dr.write32(wr, cr, r::RX_LEN, pages.len() as u32)?;
+        let _ = dr.read32(wr, cr, r::RX_LEN)?;
+        ds.write32(ws, ct, r::TX_LEN, 0)?;
+        let _ = ds.read32(ws, ct, r::TX_LEN)?;
+        ds.eth_write_fenced(ws, tx, tables.tx_entry_at, &tables.tx_entries)?;
+        if !tables.tx_pieces.is_empty() {
+            ds.eth_write_fenced(ws, tx, tables.tx_piece_at, &tables.tx_pieces)?;
+        }
+        for (addr, v) in [
+            (r::TX_ENTRY_AT, tables.tx_entry_at as u32),
+            (r::TX_PIECE_AT, tables.tx_piece_at as u32),
+            (r::TX_PIECE_N, tables.ntx),
+            (mover::queue::DOORBELL_X, bx),
+            (mover::queue::DOORBELL_Y, by),
+            (mover::queue::DOORBELL_ADDR, baddr),
+            (r::TX_FREED_XY, fx),
+            (r::TX_FREED_ADDR, faddr),
+            (r::TX_BASE, sent),
+        ] {
+            ds.write32(ws, ct, addr, v)?;
+        }
+        let _ = ds.read32(ws, ct, r::TX_BASE)?;
+        ds.write32(ws, ct, r::TX_LEN, pages.len() as u32)?;
+        let _ = ds.read32(ws, ct, r::TX_LEN)?;
+        Ok(sent)
+    }
+
+    /// The pages the ring from `ct` to `cr` has sent, all it was given: refused while one is on its
+    /// way, or rung for.
+    fn idle_ring<T: Transport, U: Transport>(
+        &self,
+        (ds, ws): LinkEnd<'_, T>,
+        ct: NocCoord<Noc0>,
+        (dr, wr): LinkEnd<'_, U>,
+        cr: NocCoord<Noc0>,
+    ) -> Result<u32> {
+        use mover::ring as r;
+        // Idle: everything filled is sent and written out.
         let sent = ds.read32(ws, ct, r::TX_SENT)?;
         let filled = ds.read32(ws, ct, r::TX_FILLED)?;
         let done = dr.read32(wr, cr, r::RX_DONE)?;
@@ -268,63 +213,6 @@ impl Mover {
                 ));
             }
         }
-        // The other direction's tables on the same E1s, if loaded.
-        if dr.read32(wr, cr, r::TX_LEN)? != 0 {
-            let end = u64::from(dr.read32(wr, cr, r::TX_PIECE_AT)?)
-                + u64::from(dr.read32(wr, cr, r::TX_PIECE_N)?) * r::PIECE_BYTES;
-            if end > rx_entry_at {
-                return Err(LinkError::Invalid(
-                    "the receiver's descriptors would meet its own ring's",
-                ));
-            }
-        }
-        if ds.read32(ws, ct, r::RX_LEN)? != 0
-            && u64::from(ds.read32(ws, ct, r::RX_ENTRY_AT)?) < tx_end
-        {
-            return Err(LinkError::Invalid(
-                "the sender's descriptors would meet its partner ring's",
-            ));
-        }
-        // The receiver first, so no record finds it without its entries.
-        dr.write32(wr, cr, r::RX_LEN, 0)?;
-        let _ = dr.read32(wr, cr, r::RX_LEN)?;
-        dr.eth_write_fenced(wr, rx, rx_entry_at, &rx_entries)?;
-        if !rx_pieces.is_empty() {
-            dr.eth_write_fenced(wr, rx, rx_piece_at, &rx_pieces)?;
-        }
-        for (addr, v) in [
-            (r::RX_ENTRY_AT, rx_entry_at as u32),
-            (r::RX_PIECE_AT, rx_piece_at as u32),
-            (r::RX_PIECE_N, nrx),
-        ] {
-            dr.write32(wr, cr, addr, v)?;
-        }
-        dr.write32(wr, cr, r::RX_BASE, sent)?;
-        let _ = dr.read32(wr, cr, r::RX_BASE)?;
-        dr.write32(wr, cr, r::RX_LEN, pages.len() as u32)?;
-        let _ = dr.read32(wr, cr, r::RX_LEN)?;
-        ds.write32(ws, ct, r::TX_LEN, 0)?;
-        let _ = ds.read32(ws, ct, r::TX_LEN)?;
-        ds.eth_write_fenced(ws, tx, tx_entry_at, &tx_entries)?;
-        if !tx_pieces.is_empty() {
-            ds.eth_write_fenced(ws, tx, tx_piece_at, &tx_pieces)?;
-        }
-        for (addr, v) in [
-            (r::TX_ENTRY_AT, tx_entry_at as u32),
-            (r::TX_PIECE_AT, tx_piece_at as u32),
-            (r::TX_PIECE_N, ntx),
-            (mover::queue::DOORBELL_X, bx),
-            (mover::queue::DOORBELL_Y, by),
-            (mover::queue::DOORBELL_ADDR, baddr),
-            (r::TX_FREED_XY, fx),
-            (r::TX_FREED_ADDR, faddr),
-            (r::TX_BASE, sent),
-        ] {
-            ds.write32(ws, ct, addr, v)?;
-        }
-        let _ = ds.read32(ws, ct, r::TX_BASE)?;
-        ds.write32(ws, ct, r::TX_LEN, pages.len() as u32)?;
-        let _ = ds.read32(ws, ct, r::TX_LEN)?;
         Ok(sent)
     }
 
@@ -415,5 +303,178 @@ impl Mover {
             land_stalls: q(r::RX_LAND_STALLS)?,
             queue_busy: q(r::TX_QUEUE_BUSY)?,
         })
+    }
+}
+
+/// A list of ring pages as both ends' descriptors, and where each table lies in
+/// [`mover::ring::DESCRIPTORS`].
+struct RingTables {
+    tx_entries: Vec<u8>,
+    tx_pieces: Vec<u8>,
+    rx_entries: Vec<u8>,
+    rx_pieces: Vec<u8>,
+    /// The pieces in each side's table.
+    ntx: u32,
+    nrx: u32,
+    tx_entry_at: u64,
+    tx_piece_at: u64,
+    rx_entry_at: u64,
+    rx_piece_at: u64,
+}
+
+impl RingTables {
+    /// `pages`, each and each of its pieces checked, for slots of `slot_bytes`.
+    fn of(pages: &[RingPage], slot_bytes: u32, niu: Niu) -> Result<Self> {
+        use mover::ring as r;
+        let word = |v: &mut Vec<u8>, w: u32| v.extend_from_slice(&w.to_le_bytes());
+        let (mut tx_entries, mut rx_entries) = (Vec::new(), Vec::new());
+        let (mut tx_pieces, mut rx_pieces) = (Vec::new(), Vec::new());
+        let (mut ntx, mut nrx) = (0u32, 0u32);
+        let requests = |lens: &mut dyn Iterator<Item = u32>| -> u32 {
+            lens.map(|l| l.div_ceil(tt_isa::noc::niu::MAX_REQUEST_BYTES))
+                .sum()
+        };
+        for p in pages {
+            let pulled = match &p.fill {
+                Fill::Pieces(ps) => requests(&mut ps.iter().map(|x| x.2)),
+                Fill::Pushed => 0,
+            };
+            if pulled > r::MAX_PAGE_REQUESTS
+                || requests(&mut p.out.iter().map(|x| x.1)) > r::MAX_PAGE_REQUESTS
+            {
+                return Err(LinkError::Invalid(
+                    "a page's pieces take over 128 NoC requests",
+                ));
+            }
+            if p.len == 0 || p.len % 16 != 0 || p.len > slot_bytes {
+                return Err(LinkError::Invalid(
+                    "a page is whole 16-byte units, at most a slot",
+                ));
+            }
+            let in_page = |off: u32, len: u32| {
+                len > 0
+                    && len % 16 == 0
+                    && off % 16 == 0
+                    && off.checked_add(len).is_some_and(|e| e <= p.len)
+            };
+            let first = ntx;
+            if let Fill::Pieces(ps) = &p.fill {
+                if ps.is_empty() || ps.len() > r::MAX_PAGE_PIECES as usize {
+                    return Err(LinkError::Invalid("a pulled page has 1..=64 pieces"));
+                }
+                for &(src, off, len) in ps {
+                    if !in_page(off, len) {
+                        return Err(LinkError::Invalid("a piece outside its page"));
+                    }
+                    if let Source::Dram(range) = src {
+                        if range.offset() % 64 != u64::from(off % 64) {
+                            return Err(LinkError::Invalid(
+                                "a GDDR piece's offset is congruent with its slot offset mod 64",
+                            ));
+                        }
+                    }
+                    if matches!(src, Source::Staged) {
+                        return Err(LinkError::Invalid(
+                            "a ring piece reads a Tensix tile or GDDR",
+                        ));
+                    }
+                    let (sx, sy, sa) = source_words(src, len, niu)?;
+                    check_lengths(len, sa, 0)?;
+                    for v in [mover::queue::xy(sx as u8, sy as u8), sa, off, len] {
+                        word(&mut tx_pieces, v);
+                    }
+                    ntx += 1;
+                }
+            }
+            let n = ntx - first;
+            for v in [first, n, p.len, 0, 0, 0, 0, 0] {
+                word(&mut tx_entries, v);
+            }
+            let first = nrx;
+            if p.out.len() > r::MAX_PAGE_PIECES as usize {
+                return Err(LinkError::Invalid(
+                    "a page is written out in at most 64 pieces",
+                ));
+            }
+            for &(off, len, dst) in &p.out {
+                if !in_page(off, len) || matches!(dst, Dest::Landed) {
+                    return Err(LinkError::Invalid(
+                        "a write-out outside its page, or to no place",
+                    ));
+                }
+                let (dx, dy, da) = dest_words(dst, len, niu)?;
+                check_lengths(len, 0, da)?;
+                for v in [off, len, mover::queue::xy(dx as u8, dy as u8), da] {
+                    word(&mut rx_pieces, v);
+                }
+                nrx += 1;
+            }
+            let (sig, sig_addr) = signal_words(p.signal, niu)?;
+            if matches!(p.signal, Signal::PartnerReady | Signal::Ethernet(_)) {
+                return Err(LinkError::Invalid(
+                    "a ring page signals a Tensix credit word or nothing",
+                ));
+            }
+            for v in [first, nrx - first, p.len, sig, sig_addr, 0, 0, 0] {
+                word(&mut rx_entries, v);
+            }
+        }
+        // Each side's tables in the descriptors' region: the TX side from its
+        // start, the RX side down from its end, refused where they would meet
+        // the other direction's on the same E1.
+        let region = r::DESCRIPTORS;
+        let tx_entry_at = region.start;
+        let tx_piece_at = tx_entry_at + tx_entries.len() as u64;
+        let tx_end = tx_piece_at + tx_pieces.len() as u64;
+        let rx_piece_at = region.end - rx_pieces.len() as u64;
+        let rx_entry_at = rx_piece_at - rx_entries.len() as u64;
+        if tx_end > region.end || rx_entry_at < region.start {
+            return Err(LinkError::Invalid(
+                "the pages' descriptors exceed ring::DESCRIPTORS",
+            ));
+        }
+        Ok(RingTables {
+            tx_entries,
+            tx_pieces,
+            rx_entries,
+            rx_pieces,
+            ntx,
+            nrx,
+            tx_entry_at,
+            tx_piece_at,
+            rx_entry_at,
+            rx_piece_at,
+        })
+    }
+
+    /// Refuse tables that would meet those of the other direction's ring on the same E1s, if one
+    /// is loaded: the receiver `cr`'s and the sender `ct`'s.
+    fn refuse_overlap<T: Transport, U: Transport>(
+        &self,
+        (ds, ws): LinkEnd<'_, T>,
+        ct: NocCoord<Noc0>,
+        (dr, wr): LinkEnd<'_, U>,
+        cr: NocCoord<Noc0>,
+    ) -> Result<()> {
+        use mover::ring as r;
+        // The other direction's tables on the same E1s, if loaded.
+        if dr.read32(wr, cr, r::TX_LEN)? != 0 {
+            let end = u64::from(dr.read32(wr, cr, r::TX_PIECE_AT)?)
+                + u64::from(dr.read32(wr, cr, r::TX_PIECE_N)?) * r::PIECE_BYTES;
+            if end > self.rx_entry_at {
+                return Err(LinkError::Invalid(
+                    "the receiver's descriptors would meet its own ring's",
+                ));
+            }
+        }
+        if ds.read32(ws, ct, r::RX_LEN)? != 0
+            && u64::from(ds.read32(ws, ct, r::RX_ENTRY_AT)?)
+                < self.tx_piece_at + self.tx_pieces.len() as u64
+        {
+            return Err(LinkError::Invalid(
+                "the sender's descriptors would meet its partner ring's",
+            ));
+        }
+        Ok(())
     }
 }

@@ -78,6 +78,12 @@ op](../../docs/guide/adding-an-op.md).
 `atomics` and `source_banks` are guarded runners for diagnostics, `hazard_corpus` holds the private builders to the hazard
 checker. Most feature modules add their own `impl Session` block.
 
+**What is public.** A module that is `pub` in `lib.rs` is the crate's API. Those that only the gates of `tt-tests` check
+directly (`datapath`, `tile_op`, `residency` and more) are public under the feature `test-probes` and private without it,
+so that a build of this crate alone names what no op uses. So are the `probe_*` functions, which make a rule wrong for a
+negative control or leave work out for a timing bound (`probe.rs`). Only the test crates turn the feature on; check a
+change here with both `cargo clippy -p tt-kernels` and the workspace's.
+
 ### Inside `session`
 
 `session.rs` has the struct and what it is made of; the parts are in `session/`:

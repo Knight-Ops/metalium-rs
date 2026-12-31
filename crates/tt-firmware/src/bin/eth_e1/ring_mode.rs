@@ -5,7 +5,7 @@ use super::requests::{copy, drain, drain_id, endpoint, issue, issue_as, txn};
 use super::transfer::{doorbell, signal};
 use super::{fail, quiesced, rd, reached, stamp, wr, Nic};
 use tt_firmware::{cycles, mailbox_word, noc, publish};
-use tt_isa::eth::mover::{event, queue, ring};
+use tt_isa::eth::mover::{queue, ring, EthMoverError, Event};
 use tt_isa::eth::{self, mover};
 use tt_isa::mailbox::offset;
 use tt_isa::noc::niu::{Command, MAX_REQUEST_BYTES};
@@ -26,7 +26,7 @@ fn geometry() -> Geometry {
         || slot > ring::SLOT_MAX
         || u64::from(depth) * u64::from(slot) > ring::SLOTS_BYTES
     {
-        fail(mover::error::RING);
+        fail(EthMoverError::RING);
     }
     Geometry { depth, slot }
 }
@@ -60,7 +60,7 @@ fn tables(len_at: u64, base_at: u64, entry_at: u64, piece_at: u64, piece_n: u64)
         || !in_descriptors(entries, len, ring::ENTRY_BYTES)
         || !in_descriptors(pieces, pieces_n, ring::PIECE_BYTES)
     {
-        fail(mover::error::RING);
+        fail(EthMoverError::RING);
     }
     Tables {
         len,
@@ -78,7 +78,7 @@ fn entry_of(t: &Tables, page: u32) -> (u32, [u32; 5]) {
     let at = u64::from(t.entries) + u64::from(i) * ring::ENTRY_BYTES;
     let w = [rd(at), rd(at + 4), rd(at + 8), rd(at + 12), rd(at + 16)];
     if w[1] > ring::MAX_PAGE_PIECES || w[0].checked_add(w[1]).is_none_or(|e| e > t.pieces_n) {
-        fail(mover::error::RING);
+        fail(EthMoverError::RING);
     }
     (i, w)
 }
@@ -86,7 +86,7 @@ fn entry_of(t: &Tables, page: u32) -> (u32, [u32; 5]) {
 /// A page's or a piece's bytes in its slot: nonzero whole 16-byte units.
 fn check_in_slot(off: u32, len: u32, slot: u32) {
     if len == 0 || len % 16 != 0 || off % 16 != 0 || off.checked_add(len).is_none_or(|e| e > slot) {
-        fail(mover::error::RING);
+        fail(EthMoverError::RING);
     }
 }
 
@@ -189,7 +189,7 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
     };
     if acked != t.acked {
         t.end_span(acked);
-        stamp(tracing, event::ACK_SEEN, acked);
+        stamp(tracing, Event::ACK_SEEN, acked);
         let [xy, addr] = t.freed;
         if xy & 0xFF != mover::NO_TILE {
             let cmd = Command::AtomicIncrement {
@@ -197,7 +197,7 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
                 value: acked.wrapping_sub(t.acked),
                 ret_local: queue::ATOMIC_RETURN as u32,
             };
-            issue(me, &cmd, mover::error::SIGNAL);
+            issue(me, &cmd, EthMoverError::SIGNAL);
             drain(me);
         }
         t.acked = acked;
@@ -235,7 +235,7 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
         if f.wrapping_add(1) == t.span[0] {
             wr(ring::SPAN_START, cycles());
         }
-        stamp(tracing, event::SEND_PICKUP, f.wrapping_add(1));
+        stamp(tracing, Event::SEND_PICKUP, f.wrapping_add(1));
         t.page[(f % g.depth) as usize] = [i, e[2]];
         let slot = slot_of(ring::TX_SLOTS, g, f);
         let id = txn(u32::from(ring::READ_TXN_BASE) + f % ring::READ_TXNS);
@@ -244,7 +244,7 @@ fn tx_fill(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) {
             let (xy, addr, off, plen) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
             check_in_slot(off, plen, e[2]);
             if addr % 16 != 0 {
-                fail(mover::error::ALIGNMENT);
+                fail(EthMoverError::ALIGNMENT);
             }
             let mut done = 0;
             while done < plen {
@@ -275,7 +275,7 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
         t.record = false;
         t.sent = s.wrapping_add(t.batch);
         wr(ring::TX_SENT, t.sent);
-        stamp(tracing, event::RECORD_SENT, t.sent);
+        stamp(tracing, Event::RECORD_SENT, t.sent);
         return true;
     }
     if s == t.fill {
@@ -313,7 +313,7 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
         }
         t.batch = n;
         t.bytes = bytes;
-        stamp(tracing, event::NOC_IN_DONE, s.wrapping_add(n));
+        stamp(tracing, Event::NOC_IN_DONE, s.wrapping_add(n));
         if t.probe == 2 {
             // The read probe: the pages' reads have landed; nothing is sent.
             t.sent = s.wrapping_add(n);
@@ -339,7 +339,7 @@ fn tx_send(me: Nic, g: Geometry, t: &mut Tx, tracing: bool) -> bool {
     let last = s.wrapping_add(n - 1);
     let [i, _] = t.page[(s % g.depth) as usize];
     let len = t.page[(last % g.depth) as usize][1];
-    stamp(tracing, event::DATA_SENT, s.wrapping_add(n));
+    stamp(tracing, Event::DATA_SENT, s.wrapping_add(n));
     if t.probe != 0 {
         // The probe: no record, the slots free at once.
         t.sent = s.wrapping_add(n);
@@ -393,17 +393,17 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
             // A whole record from a later page than this one is out of
             // order; an earlier one (the slot's last batch, or none) waits.
             if w0 == w7 && w0 != 0 && (w0.wrapping_sub(seq) as i32) > 0 {
-                fail(mover::error::RING_ORDER);
+                fail(EthMoverError::RING_ORDER);
             }
             break;
         }
         let (i, _) = entry_of(&r.tables, r.seen);
         if rd(at + 8) != i || u64::from(rd(at + 12)) != slot_of(ring::RX_SLOTS, g, r.seen) {
-            fail(mover::error::RING_ORDER);
+            fail(EthMoverError::RING_ORDER);
         }
         let n = rd(at + 16);
         if n == 0 || n > g.depth - r.seen % g.depth {
-            fail(mover::error::RING);
+            fail(EthMoverError::RING);
         }
         check_in_slot(0, rd(at + 4), g.slot);
         for k in 0..n {
@@ -412,7 +412,7 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
             r.page[(page % g.depth) as usize] = [e[0], e[1], e[3], e[4]];
         }
         r.seen = r.seen.wrapping_add(n);
-        stamp(tracing, event::RECORD_SEEN, r.seen);
+        stamp(tracing, Event::RECORD_SEEN, r.seen);
         wr(ring::RX_SEEN, r.seen);
     }
     // Everything accepted before the records just seen is in L1 once the RX
@@ -422,7 +422,7 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
             || rd(eth::rxq_base(eth::DATA_QUEUE) + eth::rxq::OUTSTANDING_WR_CNT) == 0;
         if committed {
             r.landed = r.seen;
-            stamp(tracing, event::LANDED, r.landed);
+            stamp(tracing, Event::LANDED, r.landed);
         } else {
             wr(
                 ring::RX_LAND_STALLS,
@@ -439,7 +439,7 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
             let (off, plen, xy, addr) = (rd(at), rd(at + 4), rd(at + 8), rd(at + 12));
             check_in_slot(off, plen, g.slot);
             if addr % 16 != 0 {
-                fail(mover::error::ALIGNMENT);
+                fail(EthMoverError::ALIGNMENT);
             }
             let mut done = 0;
             while done < plen {
@@ -459,7 +459,7 @@ fn rx_step(me: Nic, g: Geometry, r: &mut Rx, tracing: bool) {
         }
         let [_, _, word, addr] = r.page[(r.done % g.depth) as usize];
         r.done = r.done.wrapping_add(1);
-        stamp(tracing, event::NOC_OUT_DONE, r.done);
+        stamp(tracing, Event::NOC_OUT_DONE, r.done);
         // After its writes (and every earlier page's) are acknowledged.
         signal(me, word, addr);
     }
@@ -477,7 +477,7 @@ fn rx_ack(r: &mut Rx, tracing: bool) -> bool {
     publish();
     txq_send(ring::ACK_STAGE, ring::TX_ACKED, 16);
     r.ack_sent = r.done;
-    stamp(tracing, event::ACK_SENT, r.done);
+    stamp(tracing, Event::ACK_SENT, r.done);
     true
 }
 

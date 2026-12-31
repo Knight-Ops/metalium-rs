@@ -14,21 +14,21 @@ use super::raw_kernels::raw_kernels;
 use super::{fits, plan_slots, shape_error, slices, tiles_needed, write_rows, Slots, BLOCK};
 use crate::job::{push_block, read_tiles, slot, write_tiles, Entry, ListNames};
 use crate::matmul::{self, Arithmetic, SrcRoute, Staging};
+use crate::probe::Switch;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Work};
 
-static RAW_PROBE_SKIP_DECAY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static RAW_PROBE_SKIP_DECAY: Switch = Switch::off();
 
 /// Gate-only negative control for [`delta_blocks_raw`]: skips multiplying `A`/`P` by their
 /// decay masks (`strict`/`lower`) and leaves `grow`/`tail` as raw `exp` bypass.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_delta_wy_raw(skip_decay: bool) {
-    RAW_PROBE_SKIP_DECAY.store(skip_decay, std::sync::atomic::Ordering::Relaxed);
+    RAW_PROBE_SKIP_DECAY.set(skip_decay);
 }
 
-#[doc(hidden)]
-pub fn probing_raw() -> bool {
-    RAW_PROBE_SKIP_DECAY.load(std::sync::atomic::Ordering::Relaxed)
+pub(super) fn probing_raw() -> bool {
+    RAW_PROBE_SKIP_DECAY.on()
 }
 
 #[derive(Copy, Clone, Debug)]

@@ -39,6 +39,7 @@
 //! not either); **sparse** where each unit of the next op depends on some, not all, of the units
 //! since; **full** otherwise.
 
+use crate::probe::{Probe, Switch};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -55,7 +56,6 @@ pub(crate) mod reference;
 #[cfg(test)]
 mod tests;
 
-pub use access::{credit_word_owner, CreditWord};
 pub(crate) use analysis::analyse;
 #[cfg(test)]
 use analysis::unread;
@@ -192,13 +192,14 @@ impl Analysis {
     }
 }
 
-static UNCHECKED_PARTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNCHECKED_PARTS: Switch = Switch::off();
 
 /// A negative control for [`check_parts`]: joined ops' parts are not held to their moves, so a
 /// capture whose parts race is stored. **Results may be wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_unchecked_parts(on: bool) {
-    UNCHECKED_PARTS.store(on, std::sync::atomic::Ordering::Relaxed);
+    UNCHECKED_PARTS.set(on);
 }
 
 /// A development probe: `TT_PROBE_BARRIERS=<dir>` analyses every stored trace's capture as it ends
@@ -224,17 +225,18 @@ pub(crate) fn write_probe(id: u64, a: &Analysis) {
     let _ = std::fs::write(dir.join(format!("barriers-{id}.tsv")), a.tsv());
 }
 
-static MESH_WORDS_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MESH_WORDS_LOCAL: Switch = Switch::off();
 
 /// A negative control: the mesh's bell and arrival words analysed as the unit's own L1, as
 /// before run `1795981347`, so the barriers on either side of an exchange op are pruned like any
 /// other's. **The results are wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_mesh_words_local(on: bool) {
-    MESH_WORDS_LOCAL.store(on, std::sync::atomic::Ordering::Relaxed);
+    MESH_WORDS_LOCAL.set(on);
 }
 
-static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+static UNORDERED: Probe<Vec<&'static str>> = Probe::unset();
 
 /// A timing bound (`docs/learnings/dataflow-compiler.md`, H5): the barriers on either side of
 /// every captured op labelled in `labels` are dropped, needed or not, so each unit runs into the
@@ -242,28 +244,29 @@ static UNORDERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Ve
 /// ops could overlap with today's placement. **Timing only: the results are wrong.**
 /// Process-wide; empty turns it off. Never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_unorder(labels: &[&'static str]) {
-    *UNORDERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = labels.to_vec();
+    UNORDERED.set(labels.to_vec());
 }
 
-static IGNORE_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IGNORE_DECLARED: Switch = Switch::off();
 
 /// A negative control: ops' declared tensors are not checked against their moves, so an op whose
 /// tensors an outside agent moves (the mesh's exchange) is pruned past unless its credit words
 /// say otherwise ([`probe_mesh_words_local`] turns that off too). **The results are wrong.**
 /// Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_ignore_declared(on: bool) {
-    IGNORE_DECLARED.store(on, std::sync::atomic::Ordering::SeqCst);
+    IGNORE_DECLARED.set(on);
 }
 
-static PRUNE_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRUNE_ALL: Switch = Switch::off();
 
 /// A negative control for the barrier pruning's gate: prune every captured barrier but a trace's
 /// last, whatever its data needs. Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_prune_every_barrier(on: bool) {
-    PRUNE_ALL.store(on, std::sync::atomic::Ordering::SeqCst);
+    PRUNE_ALL.set(on);
 }

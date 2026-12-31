@@ -68,7 +68,7 @@ where
             Some(out)
         };
         let mut cols: [Vec<(usize, usize)>; 2] = Default::default();
-        for c in 0..2 {
+        for (c, cols) in cols.iter_mut().enumerate() {
             let Some(ca) = inside(&pa, a, c) else {
                 return Ok(None);
             };
@@ -78,7 +78,7 @@ where
             {
                 return Ok(None);
             }
-            cols[c] = ca;
+            *cols = ca;
         }
         let covered: usize = cols.iter().flatten().map(|&(_, w)| w).sum();
         if covered != a.dims[1] {
@@ -488,7 +488,7 @@ where
                 }
             }
         }
-        FUSED_ADDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FUSED_ADDS.add(1);
         self.rep([out[0], out[1]]).map(Some)
     }
 

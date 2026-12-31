@@ -1,6 +1,9 @@
 //! Free space in one address range: what the GDDR allocator keeps a channel, a program cache a
 //! unit's L1, and a session's shared scratch a channel.
 
+// Addresses and lengths of card memory become words here: a cast that could cut one is checked.
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
+
 use std::collections::BTreeMap;
 
 use crate::codec::{Reader, Writer};
@@ -31,6 +34,7 @@ impl IntervalFreeList {
         self.0.range(..end).map(|(&at, &len)| (at, len))
     }
 
+    #[cfg(test)]
     pub(crate) fn run_count(&self) -> usize {
         self.0.len()
     }

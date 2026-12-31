@@ -16,6 +16,7 @@ implies. The usual 32x32 tile of four 16x16 faces is `Layout::tt_metal_32x32`.
 | `TensorView`, `TensorViewMut` | Strided views of host bytes, the shape in which Burn hands tensors over |
 | `HostDtype` | `F32`, `Bf16`, `F16` |
 | `PadValue` | What fills a ragged edge. Only `Zero`: right for a sum, wrong for a minimum |
+| `fp32::{tilize_tiles, detilize_rows}` | A contiguous matrix of 32-bit values to FP32 tiles and back, a face row at a time and over any run of tiles: what `tt-kernels` deals to its threads for an upload or a download |
 | `bfp::{pack_tiles, pack_source}` | FP32 to BFP8, BFP4 or BFP2, bit for bit as the card's packer does it, so that a weight can be uploaded packed |
 
 The strided views are in `view`, element types and their conversion in `convert`, and a matrix read block by block from a
@@ -33,6 +34,7 @@ cargo test -p tt-layout
 - `tests/roundtrip.rs`: tilize then detilize is the identity, over generated shapes.
 - `tests/placement.rs`: every datum lands on the byte the unpacker would fetch it from. The round trip cannot see a
   transposed face order, because both directions would agree on it.
+- `tests/fp32.rs`: `fp32` makes and reads the tiles that `tilize` and `detilize` do, at every partial tile.
 
 ## Rules
 

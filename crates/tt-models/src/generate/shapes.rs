@@ -224,7 +224,7 @@ impl Shapes {
                 "chunk sizes {chunks:?} for a cache of {max_len} positions"
             )));
         }
-        // A chunk writes its rows only (`FixedCache::chunk_write`), so none may fall past the
+        // A chunk writes its rows only (`FixedCache::chunk_write_within`), so none may fall past the
         // cache: [`schedule`] starts every chunk but the last on a multiple of the largest, and
         // the last at most the largest long, so a cache a multiple of the largest holds them all.
         if max_len % largest != 0 {

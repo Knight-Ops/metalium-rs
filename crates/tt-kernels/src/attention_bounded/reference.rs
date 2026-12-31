@@ -37,7 +37,8 @@ pub fn exp(x: &[f32], scale: f32) -> Vec<f32> {
 
 fn binary(kind: SfpuOp, a: &[f32], b: &[f32]) -> Vec<f32> {
     assert_eq!(a.len(), b.len());
-    let (_, code) = code_for_rows(kind, [0.0; 2], Broadcast::None, 32).unwrap();
+    let (_, code) = code_for_rows(kind, [0.0; 2], Broadcast::None, 32)
+        .expect("the kind has a program for whole tiles");
     let code = code.expand();
     tiles(a.len(), |at, len| {
         let mut v = Vector::new();

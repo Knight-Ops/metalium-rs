@@ -206,14 +206,14 @@ fn the_host_refuses_what_no_ring_names() {
         for e in [write, credit] {
             assert_eq!(
                 refused(nc.run_list(d, &w, &[e]), "no tile named"),
-                dm::error::RANGE
+                dm::MoverError::RANGE.word()
             );
         }
         nc.set_eth_writes(EthWrites::of(&[b]).unwrap()).unwrap();
         for e in [write, credit] {
             assert_eq!(
                 refused(nc.run_list(d, &w, &[e]), "a tile not named"),
-                dm::error::RANGE
+                dm::MoverError::RANGE.word()
             );
         }
         nc.set_eth_writes(EthWrites::of(&[a]).unwrap()).unwrap();
@@ -222,7 +222,7 @@ fn the_host_refuses_what_no_ring_names() {
             for e in [write, credit] {
                 assert_eq!(
                     refused(nc.run_list(d, &w, &[e]), "NoC #0"),
-                    dm::error::DIRECTION,
+                    dm::MoverError::DIRECTION.word(),
                     "{noc:?}"
                 );
             }
@@ -231,11 +231,11 @@ fn the_host_refuses_what_no_ring_names() {
         let mut b_mover = start(d, &w, GATE_TILE, Mover::B);
         assert!(matches!(
             b_mover.set_eth_writes(EthWrites::of(&[a]).unwrap()),
-            Err(DmError::Invalid(e)) if e.word() == dm::error::DIRECTION
+            Err(DmError::Invalid(e)) if e == dm::MoverError::DIRECTION
         ));
         assert_eq!(
             refused(b_mover.run_list(d, &w, &[credit]), "a credit on B"),
-            dm::error::DIRECTION
+            dm::MoverError::DIRECTION.word()
         );
         b_mover.stop(d, &w).unwrap();
         // No translated coordinate, no name: ttsim's E12 and E13 (raw X 7, 10).
@@ -266,91 +266,91 @@ fn the_tile_refuses_an_ethernet_entry_by_itself() {
             (
                 "a write through NoC #0",
                 write(x, y, slot),
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::NC,
                 WriteNoc::Noc0,
             ),
             (
                 "a credit through NoC #0",
                 credit(ready_word),
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::NC,
                 WriteNoc::Noc0,
             ),
             (
                 "a write, writes alternating",
                 write(x, y, slot),
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::NC,
                 WriteNoc::Alternate,
             ),
             (
                 "a credit on B",
                 credit(ready_word),
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::B,
                 WriteNoc::Noc0,
             ),
             (
                 "a write on B",
                 write(x, y, slot),
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::B,
                 WriteNoc::Noc0,
             ),
             (
                 "into the RX slots",
                 write(x, y, ring::RX_SLOTS as u32),
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
                 n1,
             ),
             (
                 "into the mailbox",
                 write(x, y, ring::READY as u32),
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
                 n1,
             ),
             (
                 "into firmware L1",
                 write(x, y, 0x7_2000),
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
                 n1,
             ),
             (
                 "across the TX slots' end",
                 write(x, y, (ring::RX_SLOTS - 32) as u32),
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
                 n1,
             ),
             (
                 "a credit of another word",
                 credit(ring::TX_ACKED as u32),
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::NC,
                 n1,
             ),
             (
                 "left of the row",
                 write(19, y, slot),
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::NC,
                 n1,
             ),
             (
                 "below the row",
                 write(x, 24, slot),
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::NC,
                 n1,
             ),
             (
                 "a read of one",
                 [op::READ_L1, x, y, slot, SRC, 64, 0, 0],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::B,
                 WriteNoc::Noc0,
             ),

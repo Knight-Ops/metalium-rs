@@ -10,13 +10,13 @@
 # On a merge conflict keep either side, then run `--tighten` on the merged tree.
 
 [crates.burn-tt]
-clippy_allows = 2
+clippy_allows = 1
 env_reads = 0
 expects = 0
 many_arguments = 2
 panics = 0
 undocumented_unsafe = 0
-unwraps = 1
+unwraps = 0
 
 [crates.burn-tt-conformance]
 clippy_allows = 26
@@ -30,7 +30,7 @@ unwraps = 0
 [crates.tt-device]
 clippy_allows = 0
 env_reads = 0
-expects = 6
+expects = 4
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
@@ -47,21 +47,21 @@ unwraps = 0
 
 [crates.tt-firmware]
 clippy_allows = 0
-env_reads = 4
+env_reads = 3
 expects = 0
-many_arguments = 8
+many_arguments = 6
 panics = 0
 undocumented_unsafe = 0
-unwraps = 2
+unwraps = 0
 
 [crates.tt-firmware-images]
 clippy_allows = 0
-env_reads = 9
+env_reads = 7
 expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 10
+unwraps = 0
 
 [crates.tt-isa]
 clippy_allows = 2
@@ -73,13 +73,13 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-kernels]
-clippy_allows = 3
+clippy_allows = 1
 env_reads = 2
 expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 31
+unwraps = 0
 
 [crates.tt-kmd]
 clippy_allows = 0
@@ -111,16 +111,16 @@ unwraps = 0
 [crates.tt-models]
 clippy_allows = 1
 env_reads = 0
-expects = 3
+expects = 2
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 5
+unwraps = 0
 
 [crates.tt-quant]
 clippy_allows = 0
 env_reads = 0
-expects = 1
+expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
@@ -129,11 +129,11 @@ unwraps = 0
 [crates.tt-serve]
 clippy_allows = 0
 env_reads = 0
-expects = 5
+expects = 3
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 10
+unwraps = 0
 
 [crates.tt-tests]
 clippy_allows = 14
@@ -142,7 +142,7 @@ expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 148
+unwraps = 0
 
 [crates.tt-ttsim]
 clippy_allows = 0
@@ -169,7 +169,7 @@ expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 70
+unwraps = 0
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.

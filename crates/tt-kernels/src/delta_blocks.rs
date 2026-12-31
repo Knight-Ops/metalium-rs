@@ -57,7 +57,7 @@ use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::sfpu::SfpuOp;
-use crate::tensor::{DramAlloc, DramTensor, Elem, Result, Step, TensorError, Work};
+use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, Work};
 
 mod raw;
 mod raw_kernels;
@@ -65,8 +65,12 @@ mod split;
 #[cfg(test)]
 mod tests;
 
-pub use raw::{delta_blocks_raw, fits_raw, probe_delta_wy_raw, probing_raw};
-pub use split::{delta_blocks_split, probe_delta_split, SplitWork};
+#[cfg(any(test, feature = "test-probes"))]
+pub use raw::probe_delta_wy_raw;
+pub use raw::{delta_blocks_raw, fits_raw};
+#[cfg(any(test, feature = "test-probes"))]
+pub use split::probe_delta_split;
+pub use split::{delta_blocks_split, SplitWork};
 pub(crate) use split::{fits_split, split_pays};
 
 /// The rows of a block: one tile.
@@ -367,6 +371,34 @@ impl DeltaBlocks<'_> {
             dims: [kd, vd],
             how,
         } = self;
+        self.check()?;
+        let [kt, vt] = [kd / 32, vd / 32];
+        let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
+        let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
+        let fresh = match s_out {
+            Some(_) => None,
+            None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
+        };
+        let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
+        let steps = kernels([kt, vt], how)?;
+        let heads = items.iter();
+        let jobs = heads.map(|it| self.head(it, [&out, s_out], &at, &steps));
+        let jobs = jobs.collect::<Result<Vec<Job>>>()?;
+        let desc =
+            crate::graph::OpDesc::new("delta_wy", [s, w, u, qg, p, kdt, gamma, a], [&out, s_out]);
+        Ok((Work { desc, out, jobs }, fresh))
+    }
+
+    /// Refuses operands, blocks and arithmetic the op does not take.
+    fn check(&self) -> Result<()> {
+        let DeltaBlocks {
+            operands: [s, w, u, qg, p, kdt, gamma, a],
+            s_out,
+            items,
+            out_dims: [out_rows, out_cols],
+            dims: [kd, vd],
+            how,
+        } = *self;
         if let Some(t) = s_out {
             t.expect("the delta rule's state written", Elem::F32)?;
             if [t.rows, t.cols] != [s.rows, s.cols] {
@@ -394,7 +426,6 @@ impl DeltaBlocks<'_> {
         if !fits([kd, vd]) {
             return Err(shape_error(format!("a [{kd}, {vd}] state")));
         }
-        let [kt, vt] = [kd / 32, vd / 32];
         // A job's state is whole tiles of a head's: the state's width is one head's, of which a job
         // takes all or a slice.
         if s.cols % vd != 0 {
@@ -419,81 +450,78 @@ impl DeltaBlocks<'_> {
         {
             return Err(shape_error(format!("head {h}'s block {x:?}: its outputs")));
         }
-        let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
-        let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
-        let fresh = match s_out {
-            Some(_) => None,
-            None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
-        };
-        let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
-        let jobs = {
-            let steps = kernels([kt, vt], how)?;
-            let mut jobs = Vec::with_capacity(items.len());
-            for it in items {
-                let blocks = it.blocks.len();
-                let mut job = Vec::with_capacity(3 * steps.len() * blocks);
-                for (i, x) in it.blocks.iter().enumerate() {
-                    let mut gather: Vec<Entry> = Vec::new();
-                    if i == 0 {
-                        // The state, a run of whole tiles, once: it stays in L1 through the blocks.
-                        gather.extend(read_tiles(s, it.s, [kd, vd], at.s, "a head's state")?);
-                    }
-                    // `W`'s and `U`'s right-hand sides, one run, and `A`.
-                    gather.extend(read_tiles(w, x.w, [BLOCK, kd], at.r, "a block's W")?);
-                    gather.extend(read_tiles(
-                        u,
-                        x.u,
-                        [BLOCK, vd],
-                        slot(at.r, kt),
-                        "a block's U",
-                    )?);
-                    gather.extend(read_tiles(a, x.a, [BLOCK, BLOCK], at.a, "a block's A")?);
-                    gather.extend(read_tiles(qg, x.qg, [BLOCK, kd], at.qg, "a block's Qg")?);
-                    gather.extend(read_tiles(
-                        kdt,
-                        x.kdt,
-                        [kd, BLOCK],
-                        at.kdt,
-                        "a block's Kd^T",
-                    )?);
-                    gather.extend(read_tiles(p, x.p, [BLOCK, BLOCK], at.p, "a block's P")?);
-                    gather.extend(read_tiles(
-                        gamma,
-                        x.gamma,
-                        [BLOCK, gamma.cols.min(BLOCK)],
-                        at.gamma,
-                        "a block's gamma",
-                    )?);
-                    // The block's outputs; after the last, the state.
-                    let mut writes: Vec<Entry> = Vec::new();
-                    writes.extend(write_tiles(
-                        &out,
-                        x.o,
-                        [BLOCK, vd],
-                        at.o,
-                        "a block's outputs",
-                    )?);
-                    if i + 1 == blocks {
-                        writes.extend(write_rows(
-                            s_out,
-                            it.s,
-                            [kd, vd],
-                            at.s,
-                            "a head's state written",
-                        )?);
-                    }
-                    // A block's gather comes after the previous block's kernels (as `delta_rule`'s
-                    // tokens': `Session::execution_groups`, `op::RELEASED`), so it may refill the
-                    // block's slots.
-                    push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
-                }
-                crate::tensor::share_semaphore_init(&mut job);
-                jobs.push(job);
+        Ok(())
+    }
+
+    /// The job of head `it`: a gather, the kernels `steps` and a scatter for each of its blocks.
+    fn head(
+        &self,
+        it: &Item,
+        [out, s_out]: [&DramTensor; 2],
+        at: &Slots,
+        steps: &[Step],
+    ) -> Result<Job> {
+        let [s, w, u, qg, p, kdt, gamma, a] = self.operands;
+        let [kd, vd] = self.dims;
+        let kt = kd / 32;
+        let blocks = it.blocks.len();
+        let mut job = Vec::with_capacity(3 * steps.len() * blocks);
+        for (i, x) in it.blocks.iter().enumerate() {
+            let mut gather: Vec<Entry> = Vec::new();
+            if i == 0 {
+                // The state, a run of whole tiles, once: it stays in L1 through the blocks.
+                gather.extend(read_tiles(s, it.s, [kd, vd], at.s, "a head's state")?);
             }
-            jobs
-        };
-        let desc =
-            crate::graph::OpDesc::new("delta_wy", [s, w, u, qg, p, kdt, gamma, a], [&out, s_out]);
-        Ok((Work { desc, out, jobs }, fresh))
+            // `W`'s and `U`'s right-hand sides, one run, and `A`.
+            gather.extend(read_tiles(w, x.w, [BLOCK, kd], at.r, "a block's W")?);
+            gather.extend(read_tiles(
+                u,
+                x.u,
+                [BLOCK, vd],
+                slot(at.r, kt),
+                "a block's U",
+            )?);
+            gather.extend(read_tiles(a, x.a, [BLOCK, BLOCK], at.a, "a block's A")?);
+            gather.extend(read_tiles(qg, x.qg, [BLOCK, kd], at.qg, "a block's Qg")?);
+            gather.extend(read_tiles(
+                kdt,
+                x.kdt,
+                [kd, BLOCK],
+                at.kdt,
+                "a block's Kd^T",
+            )?);
+            gather.extend(read_tiles(p, x.p, [BLOCK, BLOCK], at.p, "a block's P")?);
+            gather.extend(read_tiles(
+                gamma,
+                x.gamma,
+                [BLOCK, gamma.cols.min(BLOCK)],
+                at.gamma,
+                "a block's gamma",
+            )?);
+            // The block's outputs; after the last, the state.
+            let mut writes: Vec<Entry> = Vec::new();
+            writes.extend(write_tiles(
+                out,
+                x.o,
+                [BLOCK, vd],
+                at.o,
+                "a block's outputs",
+            )?);
+            if i + 1 == blocks {
+                writes.extend(write_rows(
+                    s_out,
+                    it.s,
+                    [kd, vd],
+                    at.s,
+                    "a head's state written",
+                )?);
+            }
+            // A block's gather comes after the previous block's kernels (as `delta_rule`'s
+            // tokens': `Session::execution_groups`, `op::RELEASED`), so it may refill the
+            // block's slots.
+            push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
+        }
+        crate::tensor::share_semaphore_init(&mut job);
+        Ok(job)
     }
 }

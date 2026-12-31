@@ -6,7 +6,7 @@ pub const NONE: u32 = 0;
 
 // Word 12 is retired, never to be reused: cards and logs of older images hold it as the code of a
 // host-encoded read that failed its checksum.
-crate::codes::error_codes! {
+crate::codes::word_codes! {
     /// A mover's refusal, or what stopped it. The host's checks give the same refusals before
     /// anything is sent.
     pub struct MoverError;
@@ -52,6 +52,8 @@ crate::codes::error_codes! {
     /// ([`ABORT_TILE`](crate::eth::mover::ABORT_TILE)): the abort word's code is the error.
     E1_ANOMALY_ABORT = crate::eth::mover::ANOMALY_ABORT;
 }
+
+impl core::error::Error for MoverError {}
 
 /// An error word's name, for reports ([`MoverError::name`]).
 pub const fn name(word: u32) -> &'static str {

@@ -156,7 +156,7 @@ fn the_tile_refuses_a_malformed_repeated_copy_by_itself() {
             (
                 "one repetition",
                 [op::COPY_WORDS, SRC, DST, 8, 4, 4, 1, steps(64, 64)],
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
                 Mover::B,
             ),
             (
@@ -171,37 +171,37 @@ fn the_tile_refuses_a_malformed_repeated_copy_by_itself() {
                     dm::op::COPY_REPS_MAX + 1,
                     steps(4, 4),
                 ],
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
                 Mover::B,
             ),
             (
                 "steps without repetitions",
                 [op::COPY_WORDS, SRC, DST, 8, 4, 4, 0, steps(64, 64)],
-                dm::error::OP,
+                dm::MoverError::OP.word(),
                 Mover::B,
             ),
             (
                 "a word step of 2",
                 [op::COPY_WORDS, SRC, DST, 8, 4, 4, 2, steps(2, 64)],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::B,
             ),
             (
                 "a halfword step of 1",
                 [op::COPY_HALFWORDS, SRC, DST, 8, 2, 2, 2, steps(64, 1)],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::B,
             ),
             (
                 "the last repetition past the arena",
                 [op::COPY_WORDS, past, DST, 16, 4, 4, 16, steps(64, 64)],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::B,
             ),
             (
                 "a copy on NC",
                 [op::COPY_WORDS, SRC, DST, 8, 4, 4, 2, steps(64, 64)],
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::NC,
             ),
         ];

@@ -12,7 +12,7 @@ use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::job::{read_bytes, slot, write_run};
 use crate::memo::KeptPrograms;
-use crate::sfpu::reduce::{LaneRun, LanesChunk, ProductsLayout};
+use crate::sfpu::reduce::{products_fault, LaneRun, LanesChunk, ProductsFault, ProductsLayout};
 
 /// Reads of the tiles whose GDDR slots are `slots` into L1 slots from `at` on, in as few reads as
 /// their placement allows: the tiles grouped by channel, each run of consecutive slots on one
@@ -320,6 +320,8 @@ struct ProductsChunk {
     first: bool,
     /// It holds the last, of which this many rows are the matrix's: it finishes the sums.
     last: Option<u32>,
+    /// A gate's fault in its programs, if any.
+    fault: Option<ProductsFault>,
 }
 
 impl ProductsChunk {
@@ -329,6 +331,7 @@ impl ProductsChunk {
             rows: tiles.len(),
             first: tiles.start == 0,
             last: (tiles.end == rt).then_some(valid),
+            fault: products_fault(),
         }
     }
 
@@ -368,6 +371,7 @@ fn products_programs(
                 last.is_some(),
                 last.unwrap_or(32),
                 column,
+                chunk.fault,
             ));
         }
         let pack_at = match chunk.last {
@@ -420,6 +424,7 @@ fn lanes_programs(
                 rows,
                 rt,
                 valid: chunk.last.unwrap_or(32),
+                fault: chunk.fault,
             },
             &runs,
             slots,

@@ -65,20 +65,19 @@
 
 mod network;
 
+use std::ops::Range;
 use std::sync::Arc;
 use tt_device::Transport;
-use tt_isa::backend::{self, Before, ConfigWords};
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::backend::{self, Before};
+use tt_isa::dm::record::TensorRef;
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
 use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Unit};
 
 use crate::code::Programs;
-use crate::datapath::{
-    clear_unpacker0_adcs, config_program, pack_tile_from_dst, state_id, thread_config,
-    tile_unpack_config, unpack_tile_to_dst,
-};
-use crate::job::slot;
+use crate::datapath::{pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_tile_to_dst};
+use crate::job::{read_run, slot, write_run, Entry};
 use crate::l1::Requirements;
 use crate::memo::KeptPrograms;
 use crate::session::Session;
@@ -248,11 +247,7 @@ pub fn roles(
     math: &[Instruction],
 ) -> [Vec<Instruction>; 3] {
     let s = layout.sems;
-    let mut unpack = thread_config();
-    unpack.extend(clear_unpacker0_adcs());
-    let mut words = ConfigWords::new();
-    tile_unpack_config(&mut words, layout.in_at);
-    unpack.extend(config_program(&words));
+    let mut unpack = tile_unpack_prelude(layout.in_at);
     let mut m = vec![state_id()];
     let mut pack = vec![state_id()];
     unpack.extend(sync::take(s.free, Before::UNPACKER));
@@ -290,6 +285,20 @@ fn programs(spec: Spec, kernel: Kernel) -> Result<Arc<(Layout, Programs)>, Tenso
         let programs = keep.plain(roles(&layout, inputs, outputs, &math));
         Ok(Arc::new((layout, programs)))
     })
+}
+
+/// `run` of each of `tensors`' tiles in tile rows `tiles` of column `cb` of `ct`, a tensor's together,
+/// with how many came before it.
+fn tile_runs(
+    tensors: &[&DramTensor],
+    tiles: &[usize],
+    [ct, cb]: [usize; 2],
+    run: impl Fn(&TensorRef, Range<usize>, usize) -> [Entry; 3],
+) -> Vec<Entry> {
+    let each = (tensors.iter()).flat_map(|t| tiles.iter().map(move |r| (t, r * ct + cb)));
+    each.enumerate()
+        .flat_map(|(i, (t, tile))| run(&t.tensor_ref(), tile..tile + 1, i))
+        .collect()
 }
 
 /// What a sort produced.
@@ -336,30 +345,6 @@ impl<T: Transport> Session<T> {
         } else {
             None
         };
-        let run = |tensor: &DramTensor, tile: usize, at: u32, write: bool| {
-            let r = tensor.tensor_ref().encode();
-            let (first, count) = (tile as u32, 1);
-            let head = if write {
-                record::WriteRun {
-                    first,
-                    count,
-                    at,
-                    ct: 0,
-                }
-                .encode()
-            } else {
-                record::ReadRun {
-                    first,
-                    count,
-                    at,
-                    flags: record::ReadRunFlags::empty(),
-                    ct: 0,
-                    rt: 0,
-                }
-                .encode()
-            };
-            [head, r[0], r[1]]
-        };
         keys.set_pad(Pad::Undefined);
         if let Some(i) = &indices {
             i.set_pad(Pad::Undefined);
@@ -374,44 +359,25 @@ impl<T: Transport> Session<T> {
             // A job a pass and column block: a stage's passes are independent.
             let mut jobs = Vec::new();
             for cb in 0..ct {
-                let tile_of = |t: usize| t * ct + cb;
                 for pass in stage {
                     let (layout, programs) = &*kernels[&pass.kernel()];
-                    let slot_in = |i: usize| slot(layout.in_at, i);
-                    let slot_out = |i: usize| slot(layout.out_at, i);
-                    let mut gather = Vec::new();
-                    let mut scatter = Vec::new();
-                    // The tiles a pass reads and writes: keys, then indices; the
-                    // first stage reads the planes, every later one the results.
-                    match *pass {
-                        Pass::Local { tile, .. } => {
-                            gather.extend(run(planes, tile_of(tile), slot_in(0), false));
-                            scatter.extend(run(&keys, tile_of(tile), slot_out(0), true));
-                            if let Some(i) = &indices {
-                                scatter.extend(run(i, tile_of(tile), slot_out(1), true));
-                            }
-                        }
-                        Pass::Merge { tile, .. } => {
-                            gather.extend(run(&keys, tile_of(tile), slot_in(0), false));
-                            scatter.extend(run(&keys, tile_of(tile), slot_out(0), true));
-                            if let Some(i) = &indices {
-                                gather.extend(run(i, tile_of(tile), slot_in(1), false));
-                                scatter.extend(run(i, tile_of(tile), slot_out(1), true));
-                            }
-                        }
-                        Pass::Cross { lo, hi, .. } => {
-                            for (i, t) in [lo, hi].into_iter().enumerate() {
-                                gather.extend(run(&keys, tile_of(t), slot_in(i), false));
-                                scatter.extend(run(&keys, tile_of(t), slot_out(i), true));
-                            }
-                            if let Some(x) = &indices {
-                                for (i, t) in [lo, hi].into_iter().enumerate() {
-                                    gather.extend(run(x, tile_of(t), slot_in(2 + i), false));
-                                    scatter.extend(run(x, tile_of(t), slot_out(2 + i), true));
-                                }
-                            }
-                        }
-                    }
+                    // A local sort reads the planes and makes the indices; the passes after it read
+                    // what the ones before them wrote.
+                    let sources = match pass {
+                        Pass::Local { .. } => &[planes][..],
+                        Pass::Merge { .. } | Pass::Cross { .. } => &results,
+                    };
+                    let (tiles, count) = match *pass {
+                        Pass::Local { tile, .. } | Pass::Merge { tile, .. } => ([tile; 2], 1),
+                        Pass::Cross { lo, hi, .. } => ([lo, hi], 2),
+                    };
+                    let tiles = &tiles[..count];
+                    let mut gather = tile_runs(sources, tiles, [ct, cb], |t, tile, i| {
+                        read_run(t, tile, 0, slot(layout.in_at, i))
+                    });
+                    let scatter = tile_runs(&results, tiles, [ct, cb], |t, tile, i| {
+                        write_run(slot(layout.out_at, i), t, tile)
+                    });
                     if n > 0 {
                         // A later stage reads what an earlier one wrote to GDDR:
                         // its own unit's writes drained too, should it be the writer.

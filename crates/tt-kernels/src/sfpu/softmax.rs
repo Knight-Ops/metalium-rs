@@ -254,6 +254,9 @@ fn reference_in(
         }
     };
     let code = |c: crate::code::Code| c.expand();
+    let run = |v: &mut Vector, program: &[Instruction]| {
+        v.run(program).expect("the interpreter runs the pass");
+    };
     let (mut s, mut p) = (vec![0.0; rows * cols], vec![0.0; rows * cols]);
     let mut e_out = vec![0.0; rows * cols];
     let (mut max, mut sum) = (vec![0.0; rows], vec![0.0; rows]);
@@ -277,23 +280,23 @@ fn reference_in(
                     v.put_tile(*row as usize, t);
                 }
                 let rows: Vec<u32> = stats.iter().map(|(r, _)| *r).collect();
-                v.run(&statistics(&rows)).unwrap();
+                run(&mut v, &statistics(&rows));
                 if let Some(a) = &acc {
                     v.put_tile(OUT_ROW as usize, a);
                 }
                 for j in c0..(c0 + chunk).min(ct) {
                     per_tile(&mut v, j);
-                    v.run(&program(j == 0)).unwrap();
+                    run(&mut v, &program(j == 0));
                     after(&v, j);
                 }
                 if c0 + chunk >= ct {
                     if let Some(f) = &fin {
-                        v.run(f).unwrap();
+                        run(&mut v, f);
                     }
                 }
                 acc = Some(v.tile(OUT_ROW as usize));
             }
-            acc.unwrap()
+            acc.expect("a row has a chunk")
         };
         let m = pass(
             &[],

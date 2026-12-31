@@ -2,8 +2,6 @@
 
 use super::*;
 
-use crate::dm::error::RANGE;
-
 /// `x` with BF16 slots ([`TensorRef::slot`]).
 fn bf16(x: TensorRef) -> TensorRef {
     TensorRef {
@@ -12,7 +10,7 @@ fn bf16(x: TensorRef) -> TensorRef {
     }
 }
 
-fn entries<const READS: bool>(rec: &[[u32; 8]]) -> Result<Vec<[u32; 8]>, u32> {
+fn entries<const READS: bool>(rec: &[[u32; 8]]) -> Result<Vec<[u32; 8]>, MoverError> {
     let mut out = Vec::new();
     let push = |e| {
         out.push(e);
@@ -86,7 +84,7 @@ fn a_run_steps_and_sizes_bf16_slots_as_their_own() {
     for flags in [ReadRunFlags::BROADCAST_COL, ReadRunFlags::TRANSPOSED] {
         let mut rec = run(&half, READ_RUN);
         rec[0][4] = flags.bits();
-        assert_eq!(entries::<true>(&rec), Err(RANGE), "{flags:?}");
+        assert_eq!(entries::<true>(&rec), Err(MoverError::RANGE), "{flags:?}");
     }
 }
 
@@ -118,14 +116,18 @@ fn records_that_move_fp32_tiles_refuse_bf16_slots() {
     ] {
         assert_eq!(
             expand(&[head, x0, x1], |_| Ok(())),
-            Err(RANGE),
+            Err(MoverError::RANGE),
             "op {:#x}",
             head[0]
         );
     }
     // A gather's operand: a BF16 slot needs the BF16 format flag.
     let fp32 = b_gather(PLAIN, 2, 0, 2, &half, false);
-    assert_eq!(expanded_reads(&fp32), Err(RANGE), "an FP32 B in BF16 slots");
+    assert_eq!(
+        expanded_reads(&fp32),
+        Err(MoverError::RANGE),
+        "an FP32 B in BF16 slots"
+    );
     let named = b_gather(bf16_b(), 2, 0, 2, &half, false);
     let unnamed = b_gather(bf16_b(), 2, 0, 2, &t(2, 2), false);
     assert_eq!(expanded_reads(&named), expanded_reads(&unnamed));

@@ -126,8 +126,8 @@ where
     }
     fn set_trace_name(&mut self, trace: EngineTrace, name: String) {
         if let Some(t) = self.traces.get(&trace) {
-            for c in 0..2 {
-                self.card_names[c].insert(t.traces()[c].raw(), name.clone());
+            for (names, trace) in self.card_names.iter_mut().zip(t.traces()) {
+                names.insert(trace.raw(), name.clone());
             }
         }
         self.trace_names.insert(trace, name);

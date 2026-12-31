@@ -223,8 +223,7 @@ fn a_read_plan_makes_what_the_general_path_makes() {
         if e[0] != op::READ || e[5] == 0 || e[5] > niu::MAX_REQUEST_BYTES {
             return Ok(None);
         }
-        let d = Descriptor::decode(usable, e[0], e[1], e[2], e[3], e[4], e[5])
-            .map_err(MoverError::from_word)?;
+        let d = Descriptor::decode(usable, e[0], e[1], e[2], e[3], e[4], e[5])?;
         let port = d.range.channel().port_for(Niu::Noc0, d.port);
         let mv = DramMove::new(d.range, port, d.l1, false, me, txn, Niu::Noc0)
             .map_err(|_| MoverError::ALIGNMENT)?;
