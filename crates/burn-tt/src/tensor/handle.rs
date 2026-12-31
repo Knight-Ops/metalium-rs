@@ -1,29 +1,44 @@
 //! The handle burn-fusion keeps a tensor by.
 
+use burn_backend::{Shape, TensorMetadata};
+
 use super::{TtQTensor, TtTensor};
 
-#[cfg(feature = "fusion")]
 #[derive(Clone, Debug)]
 pub enum TtHandle {
     Tensor(TtTensor),
     Quantized(TtQTensor),
 }
 
-#[cfg(feature = "fusion")]
 impl From<TtTensor> for TtHandle {
     fn from(t: TtTensor) -> Self {
         TtHandle::Tensor(t)
     }
 }
 
-#[cfg(feature = "fusion")]
 impl From<TtQTensor> for TtHandle {
     fn from(q: TtQTensor) -> Self {
         TtHandle::Quantized(q)
     }
 }
 
-#[cfg(feature = "fusion")]
+impl TtTensor {
+    pub(crate) fn reshaped(self, shape: Shape) -> Self {
+        if self.shape() == shape {
+            self
+        } else {
+            crate::ops::reshaped(self, shape)
+        }
+    }
+}
+
+impl TtQTensor {
+    pub(crate) fn reshaped(mut self, shape: Shape) -> Self {
+        self.shape = shape;
+        self
+    }
+}
+
 impl burn_ir::BackendIr for crate::TtBackend {
     type Handle = TtHandle;
 

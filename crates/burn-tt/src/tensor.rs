@@ -477,23 +477,6 @@ impl QTensorPrimitive for TtQTensor {
     }
 }
 
-impl TtTensor {
-    pub(crate) fn reshaped(self, shape: Shape) -> Self {
-        if self.shape() == shape {
-            self
-        } else {
-            crate::ops::reshaped(self, shape)
-        }
-    }
-}
-
-impl TtQTensor {
-    pub(crate) fn reshaped(mut self, shape: Shape) -> Self {
-        self.shape = shape;
-        self
-    }
-}
-
 /// How a tensor of `shape` is laid out on the device: the matrix
 /// `[product of the leading dimensions, last dimension]`, rank 1 as one row.
 /// Row-major order is the same either way, so a reshape that keeps this

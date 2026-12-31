@@ -3,6 +3,8 @@
 mod arith;
 mod compare;
 mod fused;
+#[cfg(feature = "fusion")]
+mod fuser_ops;
 mod matmul;
 mod reduce;
 mod shape;
@@ -32,9 +34,11 @@ pub use compare::{
     float_lower_equal, float_lower_equal_elem, float_mask_fill, float_mask_where, float_not_equal,
     float_not_equal_elem, float_scale_mask_fill,
 };
-pub use fused::{
+pub use fused::{float_rms_norm, float_silu_mul, float_sub_exp};
+#[cfg(feature = "fusion")]
+pub use fuser_ops::{
     float_add_relu, float_chain_f32, float_eltwise_f32, float_eltwise_f32_as, float_l2_clip,
-    float_mul_add, float_rms_norm, float_silu_mul, float_sub_exp, l2_clip_applies,
+    float_mul_add, l2_clip_applies,
 };
 pub use matmul::float_matmul;
 pub use reduce::{

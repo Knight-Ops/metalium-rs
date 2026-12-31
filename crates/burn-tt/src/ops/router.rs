@@ -99,6 +99,7 @@ pub fn top_k_pick_normalize<B: burn_backend::Backend>(
 /// rows and I32 indices on a device that keeps tensors in GDDR, the element-wise ops in the
 /// matrix mode, or a shape `tt_kernels::tensor::pick_normalize_fits` or the pick refuses. The
 /// knob is not read here.
+#[cfg(feature = "fusion")]
 pub(crate) fn pick_normalize_native(
     x: &TtTensor,
     ids: &TtTensor,
@@ -153,6 +154,7 @@ pub(crate) fn pick_normalize_native(
 /// separate ops run them on plain F32 in the SFPU mode, the product never written. `None` where
 /// those would not run so (not plain F32 on a device that keeps tensors in GDDR, the matrix
 /// mode), or where `tt_kernels::tensor::sum_products_fits` refuses the shape.
+#[cfg(feature = "fusion")]
 pub(crate) fn sum_products_native(x: &TtTensor, w: &TtTensor) -> Option<TtTensor> {
     let (xs, ws) = (x.shape().to_vec(), w.shape().to_vec());
     let plain = |t: &TtTensor| {

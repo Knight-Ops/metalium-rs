@@ -101,6 +101,7 @@ pub(crate) use matmul::{
     bf16_matmul, bfp_matmul, matrix_float_op, packed_weight_matmul_as, packed_weight_matmul_into,
     wide_matmul,
 };
+#[cfg(feature = "fusion")]
 pub(crate) use router::{pick_normalize_native, sum_products_native};
 pub(crate) use storage_cast::{
     bfp_compute_input, bfp_compute_result, bfp_result_storage, cast_native, float_compute_dtype,
