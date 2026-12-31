@@ -6,7 +6,7 @@
 //! Each unit pins its own slice via `Transport::host_memory_read_only` (the
 //! host IOMMU's read-only mapping, no reserved hugepage or iATU window), writes
 //! an index 0 into its L1, and runs a `LOOP` of `GATHER_HOST` records: one
-//! record expands on the tile into `kt` `HOST_READ`s of `cols * 640` bytes
+//! record expands on the tile into `kt` `HOST_READ`s of `cols * slot` bytes
 //! each, read from host memory into the tile's L1.
 //!
 //! `cargo xtask bench --include-ignored --filter silicon_bench_host_gather`

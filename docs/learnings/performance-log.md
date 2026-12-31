@@ -17890,3 +17890,31 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
     traced prefill (2.74 tok/s) is >2,000x slower than rapidtt's long-text prefill
     (5,770-8,845 tok/s). The remaining gap is device-side per-op/segment latency, not the host
     weight read.
+
+- **NemoChonk performance follow-ups: native transposed BF16 weights and column-major host gathers**
+  (2026-12-31, card 0, real checkpoint, performance contract ADR 0008):
+  - **Changes:** `packed_weight_matmul_into` now lets a transposed BF16-stored `B` take the
+    kernel's `GATHER_B_UNPACK_TRANSPOSE` path (passing `MatmulArg::transpose_of`) instead of
+    widening the whole weight to F32 on every projection; `push_prefetched_jobs` leaves a
+    gather in place when `ahead::split` declines it (instead of asserting); `GATHER_HOST`
+    reads column-major host storage in the plan's by-column L1 order, so each column of a
+    gather is one contiguous `kt * slot` host read; NemoChonk's host expert store is
+    column-major by tile and its GDP conv taps stay F32.
+  - **Final measurements:** whole-step traced host experts, `TT_TILES=all`, run `1798730245`:
+    staging 47.25 GiB in 33.9 s; one capture for 37 positions in 35.3 s; prefill 4 tokens
+    0.77 s; 32 decode tokens 6.12 s = **0.191 s/token (5.23 tok/s)**; greedy tokens start
+    `[1594, 2296, 53648, ...]`, matching the fixed eager baseline. Final eager baseline run
+    `1798731130`: prefill 4 tokens 21.24 s, decode 2 tokens 9.79 s = 4.90 s/token (0.204
+    tok/s), greedy `[1594, 2296]`. Traced decode is 25.6x faster than eager.
+  - **Profile after the changes** (run `1798730405`, `TT_RESIDENCY=0`, 9 replays, 103 of 3,272
+    ops timed): memory traffic per replay fell from 55.81 GB to **22.37 GB** (weights/inputs
+    read 10.59 GB, values the trace made read back 4.72 GB, written 7.03 GB; 43.7 ms at full
+    GDDR speed). The two host-routed products remain the largest timed ops: gate
+    `matmul_routed_host` ~1.08 ms (96 units), down `matmul_routed_host` ~1.20 ms (24 units,
+    one job per output tile column).
+  - **Rapidtt comparison:** rapidtt is 132-138 tok/s (7.2-7.6 ms/token; 147 published), so
+    our traced decode is **~25-26x slower** and eager is ~650x slower; traced prefill
+    (5.2 tok/s) is >1,000x slower than rapidtt's 5,770-8,845 tok/s. Silicon gates on the
+    final build: `probe_nemochonk_ops` 7/7 (`1798731321`), `step57_host_dma` 3/3
+    (`1798731264`), `step481_host_gather` 2/2 (`1798731269`), `step482_host_routed_matmul`
+    2/2 (`1798731275`), `step483_burn_host_matmul` 1/1 (`1798731278`).
