@@ -244,7 +244,7 @@ fn run_opts(o: &Opts) -> Result<Option<(u64, Vec<Finished>)>, String> {
     let binaries = build(
         &root,
         o.release,
-        &select(&o.features, &targets(&root, &CRATES, &o.filters)),
+        &select(&o.features, targets(&root, &CRATES, &o.filters).as_deref()),
     )?;
     let mut tests = Vec::new();
     for (b, names) in binaries.iter().zip(list_all(&binaries, o.include_ignored)?) {
@@ -503,7 +503,7 @@ const CRATES: [&str; 3] = ["tt-tests", "burn-tt-conformance", "tt-mnist"];
 /// feature (and any experiment features the caller asked for), the Burn
 /// conformance suite built for silicon too, whose smoke subset `SMOKE` lists, and
 /// `tt-mnist`'s benchmarks; only the test binaries `targets` names, if it names any.
-fn select(features: &[String], targets: &Option<Vec<String>>) -> Vec<String> {
+fn select(features: &[String], targets: Option<&[String]>) -> Vec<String> {
     let features: Vec<String> = std::iter::once("silicon".to_string())
         .chain(features.iter().cloned())
         .map(|f| format!("tt-tests/{f}"))
@@ -521,7 +521,7 @@ fn select(features: &[String], targets: &Option<Vec<String>>) -> Vec<String> {
         "--features".into(),
         features.join(","),
     ];
-    for t in targets.iter().flatten() {
+    for t in targets.unwrap_or_default() {
         select.extend(["--test".into(), t.clone()]);
     }
     select

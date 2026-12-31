@@ -428,7 +428,7 @@ impl<T: Transport> Session<T> {
             .as_ref()
             .ok_or_else(|| TensorError::Shape("GDDR is not enabled".into()))?;
         let unit = &mut units[u];
-        let roles = running(&unit.resident, unit.tile)?;
+        let roles = running(unit.resident.as_ref(), unit.tile)?;
         let window = roles.window();
         let mut nc = DataMover::start_on(
             dev,

@@ -129,8 +129,8 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// The products of `x` (`[1, t, hidden]`): the convolution's inputs, the output gate, the
     /// write strength's and the decay's logits.
     fn project_in(&self, cfg: &Qwen35Config, x: Tensor<B, 3>) -> [Tensor<B, 3>; 4] {
-        fn part<B: Backend>(p: &Option<Linear<B>>) -> &Linear<B> {
-            p.as_ref().expect("the in-projections, fused or apart")
+        fn part<B: Backend>(p: Option<&Linear<B>>) -> &Linear<B> {
+            p.expect("the in-projections, fused or apart")
         }
         match &self.in_proj {
             Some(w) => {
@@ -139,10 +139,10 @@ impl<B: Backend> GatedDeltaNet<B> {
                 split_columns(project(x, w), [0, c, c + v, c + v + vh])
             }
             None => [
-                project(x.clone(), part(&self.in_proj_qkv)),
-                project(x.clone(), part(&self.in_proj_z)),
-                project(x.clone(), part(&self.in_proj_b)),
-                project(x, part(&self.in_proj_a)),
+                project(x.clone(), part(self.in_proj_qkv.as_ref())),
+                project(x.clone(), part(self.in_proj_z.as_ref())),
+                project(x.clone(), part(self.in_proj_b.as_ref())),
+                project(x, part(self.in_proj_a.as_ref())),
             ],
         }
     }
@@ -150,7 +150,7 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// `x` (`[1, t, heads, k_dim]`, F32) L2-normed over `k_dim` and times `scale`: one op on the
     /// card where `gamma` (`scale / k_dim^0.5` as a row) is made (an RMS norm with `1e-6 / k_dim`),
     /// else the composition.
-    fn unit(x: Tensor<B, 4>, gamma: &Option<Param<Tensor<B, 1>>>, scale: f64) -> Tensor<B, 4> {
+    fn unit(x: Tensor<B, 4>, gamma: Option<&Param<Tensor<B, 1>>>, scale: f64) -> Tensor<B, 4> {
         let width = x.dims()[3];
         if let Some(gamma) = gamma {
             if let Some(y) = burn_tt::rms_norm(&x, &gamma.val(), 1e-6 / width as f64) {
@@ -449,7 +449,7 @@ impl<B: Backend> GatedDeltaNet<B> {
             {
                 return y;
             }
-            Self::unit(x.reshape([n, t, kh, kd]), gamma, scale).reshape([n, t, key_dim])
+            Self::unit(x.reshape([n, t, kh, kd]), gamma.as_ref(), scale).reshape([n, t, key_dim])
         };
         let q_scale = (kd as f64).powf(-0.5);
         Updates {

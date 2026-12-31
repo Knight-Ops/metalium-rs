@@ -193,7 +193,7 @@ impl<T: Transport> Session<T> {
                     ))
                 })?;
                 if let crate::program_cache::Placed::Upload(at) = placed {
-                    let w = running(&unit.resident, unit.tile)?.window();
+                    let w = running(unit.resident.as_ref(), unit.tile)?.window();
                     let bytes: Vec<u8> = p.words.iter().flat_map(|w| w.to_le_bytes()).collect();
                     dev.l1_write(w, unit.tile, at, &bytes)?;
                 }
@@ -204,7 +204,7 @@ impl<T: Transport> Session<T> {
             let mut wrong = (!same).then_some("the cache's list of them");
             if verify && same {
                 for p in programs {
-                    let w = running(&unit.resident, unit.tile)?.window();
+                    let w = running(unit.resident.as_ref(), unit.tile)?.window();
                     let mut bytes = vec![0u8; p.words.len() * 4];
                     dev.l1_read(w, unit.tile, p.at, &mut bytes)?;
                     let words = bytes
@@ -304,7 +304,11 @@ impl<T: Transport> Session<T> {
         let generations: Vec<Option<u32>> = self
             .units
             .iter()
-            .map(|u| u.resident.as_ref().map(|r| r.generation()))
+            .map(|u| {
+                u.resident
+                    .as_ref()
+                    .map(crate::runtime::Resident::generation)
+            })
             .collect();
         let protected = self
             .units

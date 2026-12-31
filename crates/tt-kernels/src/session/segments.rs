@@ -379,10 +379,7 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
 }
 
 /// Whether two sorted, merged footprints share a byte (unknown ones do).
-fn footprints_meet(
-    a: &Option<Vec<std::ops::Range<u64>>>,
-    b: &Option<Vec<std::ops::Range<u64>>>,
-) -> bool {
+fn footprints_meet(a: Option<&[std::ops::Range<u64>]>, b: Option<&[std::ops::Range<u64>]>) -> bool {
     let (Some(a), Some(b)) = (a, b) else {
         return true;
     };
@@ -485,8 +482,8 @@ impl BatchTouch {
 
     /// Whether this batch's gather must wait until NC has finished with `earlier`.
     pub(super) fn waits_for(&self, earlier: &Self) -> bool {
-        let [before, after] = &self.gather;
-        let [ahead, results] = &earlier.scatter;
+        let [before, after] = self.gather.each_ref().map(Option::as_deref);
+        let [ahead, results] = earlier.scatter.each_ref().map(Option::as_deref);
         let guarded = earlier.sent <= self.popped;
         footprints_meet(before, results)
             || footprints_meet(after, results)

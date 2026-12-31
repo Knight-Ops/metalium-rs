@@ -314,7 +314,7 @@ struct Mma {
 }
 
 /// The columns `cols` deals, or every `every`.
-fn cols_of(cols: &Option<Vec<Range<usize>>>, every: usize) -> Cols<'_> {
+fn cols_of(cols: Option<&[Range<usize>]>, every: usize) -> Cols<'_> {
     match cols {
         Some(runs) => Cols::Runs(runs),
         None => Cols::Every(every),
@@ -624,7 +624,7 @@ impl Microkernel for Mma {
                 ..
             } => Blocks {
                 rows: block[0],
-                cols: cols_of(cols, block[1]),
+                cols: cols_of(cols.as_deref(), block[1]),
                 pipelined: *staging == Staging::SlotsHalf,
             },
             Schedule::KBlocks { .. } => Blocks {
@@ -634,7 +634,7 @@ impl Microkernel for Mma {
             },
             Schedule::Stream { cols, .. } => Blocks {
                 rows: 1,
-                cols: cols_of(cols, 1),
+                cols: cols_of(cols.as_deref(), 1),
                 pipelined: false,
             },
         })
@@ -743,7 +743,7 @@ impl Plan {
             // A column a job: the plan's runs' columns, in order, or every column.
             let cols = self.col_runs.as_ref().map(|runs| {
                 runs.iter()
-                    .flat_map(|r| r.clone())
+                    .flat_map(Clone::clone)
                     .map(|j| j..j + 1)
                     .collect()
             });
