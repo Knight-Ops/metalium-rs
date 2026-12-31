@@ -24,10 +24,11 @@ use super::super::dflash::DFlashConfig;
 use super::cache::{Index, Pass};
 use super::layer::bounded;
 use super::norm::{ScaledNorm, TILE_ROWS};
-use super::product::{cast, product, product_as, split, swiglu, Part};
+use super::product::{cast, product, product_as, swiglu, Part};
 use super::{ShardedCache, ShardedGlimmer, State, Storage, Weights, STEP_ROWS};
 use crate::generate::{float_input, input, TracedBackend};
 use crate::load::{may_load, LoadError};
+use crate::nn::split_columns;
 use crate::parallel::ShardSpec;
 use crate::rope::Rope;
 
@@ -426,7 +427,7 @@ impl<B: Backend> ShardedDraft<B> {
     ) -> [Tensor<B, 2>; 2] {
         let (kv, d) = (self.kv, self.config.head_dim);
         let t = h.dims()[1] / n;
-        let [k, v] = split(product(h, &layer.kv), [kv * d, kv * d]);
+        let [k, v] = split_columns(product(h, &layer.kv), [kv * d, kv * d]);
         // The heads of a sequence one after another, as one head's rows: whole tiles of a block's.
         let apart = |x: Tensor<B, 3>| {
             let x = x.reshape([n, t, kv, d]).swap_dims(1, 2);

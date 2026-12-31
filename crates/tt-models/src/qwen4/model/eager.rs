@@ -1,6 +1,6 @@
 //! [`Qwen4`] over a growing [`State`]: the host model's pass, its routed experts among it.
 
-use burn::tensor::activation::sigmoid;
+use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
@@ -147,7 +147,7 @@ impl<B: Backend> Qwen4<B> {
             (None, chunks) => dense_experts(self.layout(), chunks, flat, &routing, &swiglu),
         };
         let _shared = section::<B>(&dev, "shared");
-        let shared = moe.shared_expert.forward(x.clone()).cast(DType::F32);
+        let shared = moe.shared_expert.forward(x.clone(), silu).cast(DType::F32);
         let gate = sigmoid(project(x, &moe.shared_expert_gate).cast(DType::F32));
         routed.reshape([n, t, h]) + gate * shared
     }

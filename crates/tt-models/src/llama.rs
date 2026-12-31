@@ -41,7 +41,7 @@ mod load;
 pub use cache::{KvCache, LlamaCache};
 pub use config::{LlamaConfig, Precision, SMOLLM2_135M, SMOLLM2_1_7B_INSTRUCT};
 use layer::{normed, part, rms_norm};
-pub use layer::{ActFn, Layer, Mlp, SelfAttn};
+pub use layer::{ActFn, Layer, SelfAttn};
 
 #[derive(Module, Debug)]
 pub struct Llama<B: Backend> {

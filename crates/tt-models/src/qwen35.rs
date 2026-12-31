@@ -67,7 +67,7 @@ pub use fixed::UnmaskedPadding;
 pub use hybrid_cache::HybridCache;
 pub(crate) use hybrid_cache::Kept;
 pub(crate) use layer::FixedAt;
-pub use layer::{Layer, Mlp};
+pub use layer::Layer;
 pub use norm::GatedNorm;
 
 /// What one layer keeps between steps.

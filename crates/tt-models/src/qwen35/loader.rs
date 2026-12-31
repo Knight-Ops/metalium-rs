@@ -104,7 +104,7 @@ impl<B: Backend> Qwen35<B> {
             if let Some(net) = &mut layer.linear_attn {
                 net.prepare(&cfg);
             }
-            layer.mlp.fuse();
+            super::layer::join(&mut layer.mlp);
         }
         self.norm.shift();
         self
