@@ -84,6 +84,7 @@ cargo xtask sim                       # every test, on the simulator; --filter f
 cargo test --doc --workspace
 cargo test --workspace --features tt-tests/silicon --no-run
 cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings
+cargo xtask check-features            # clippy on the builds --workspace does not make; a new feature gets a line
 cargo xtask check-no-sim-in-ship
 cargo xtask check-no-flex-in-backend
 cargo xtask check-quality

@@ -41,7 +41,7 @@ TT_BLESS=1 cargo xtask silicon --release --device 0 \
 | Where | What |
 |---|---|
 | `prek` on commit | By the files changed: formatting, clippy (workspace, silicon feature, firmware in both builds, conformance suite), firmware image sizes, generators' `--check`, the ship and no-Flex checks |
-| `prek` on push | `cargo xtask miri`, if a crate it proves something of changed and its toolchain, or any nightly with Miri, is installed |
+| `prek` on push | `cargo xtask check-features`, the builds that `--workspace` does not make; `cargo xtask miri`, if a crate it proves something of changed and its toolchain, or any nightly with Miri, is installed |
 | CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, Miri, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
 | CI on `main`, nightly and on request | Also a build of the silicon-only suite, all of `cargo xtask sim --package tt-tests`, and the conformance suite |
 

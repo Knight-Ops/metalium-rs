@@ -150,6 +150,10 @@ jobs:
       - name: Clippy (conformance suite, silicon build)
         run: cargo clippy -p burn-tt-conformance --all-targets --features silicon
 
+      # The shipped crates without the gates' features, and features that no step above builds.
+      - name: Clippy (feature sets)
+        run: cargo xtask check-features
+
       # Clippy has checked the same code. What only a build can find is a constant that fails in one instance of a
       # generic, or a symbol that does not link: rare, and seven minutes, so not on a pull request.
       - name: Build the silicon-only suite
