@@ -46,9 +46,9 @@ pub mod trace_mode;
 /// instruction RAM (`BabyRISCV/README.md`) -- so the image runs in place.
 pub mod nc;
 
-/// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TOTALS`]): one row a
+/// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TraceFlags::TOTALS`]): one row a
 /// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do.
-/// A record pays two clock reads for its own sum, and with [`trace_mode::ENTRIES`] every entry the sums
+/// A record pays two clock reads for its own sum, and with [`trace_mode::TraceFlags::ENTRIES`] every entry the sums
 /// time by what it is ([`b_totals::of_entry`]) does; what B does to add them up falls between
 /// entries, in no sum. Word 0 counts the rows and word 1 the
 /// rows that did not fit; the host zeroes both when it reads them.

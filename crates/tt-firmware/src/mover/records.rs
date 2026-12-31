@@ -79,8 +79,7 @@ pub(super) fn run_record(me: (u8, u8), usable: u32, at: u64, n: usize) -> Result
             n = 5;
         }
         let word = record::GatherWord::from_bits(rec[0][1]);
-        let prefetch =
-            rec[0][0] == record::GATHER && word.contains(record::GatherFlags::PREFETCH);
+        let prefetch = rec[0][0] == record::GATHER && word.contains(record::GatherFlags::PREFETCH);
         if prefetch {
             // `B` alone: queued for the waits ahead, behind one prefetch at most.
             if let Some(c) = record::PrefetchCursor::new(&rec[..n])? {

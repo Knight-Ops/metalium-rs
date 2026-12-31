@@ -104,7 +104,7 @@ impl<T: Transport> Session<T> {
             ..
         } = self;
         let (buffer, bytes) = profiling.buffer;
-        let word = if on { profiling.trace_word() } else { 0 };
+        let word = if on { profiling.trace_word().bits() } else { 0 };
         for unit in units.iter_mut() {
             let Some(r) = unit.resident.as_mut() else {
                 continue;

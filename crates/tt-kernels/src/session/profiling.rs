@@ -1,6 +1,7 @@
 //! The profile mode and the timestamper streams: starting, draining and attributing the units' stamps.
 
 use tt_device::{Device, Transport, TransportError};
+use tt_isa::dm::trace_mode::TraceWord;
 use tt_isa::noc::Noc0;
 
 use super::dataflow::{clear_nc_log, nc_log_words, take_nc_log, take_totals, write_counter_table};
@@ -63,10 +64,12 @@ const FIXED_BUFFER: (u64, u64) = (
 impl Profiling {
     /// The mover's `tt_isa::dm::TRACE` word: the profile mode's detail, or every entry for a bare
     /// [`Session::profile_start`].
-    pub(super) fn trace_word(&self) -> u32 {
+    pub(super) fn trace_word(&self) -> TraceWord {
         self.mode
             .as_ref()
-            .map_or(tt_isa::dm::trace_mode::FULL, |p| p.options.trace_mode())
+            .map_or(TraceWord::new(tt_isa::dm::trace_mode::FULL), |p| {
+                p.options.trace_word()
+            })
     }
 
     /// The counter table every unit's NC samples and its generation, where the mode asks for one.
@@ -351,7 +354,7 @@ impl<T: Transport> Session<T> {
             }
             dev.write(r.window(), unit.tile, tt_isa::dm::BATCH_LOG, &[0; 8])?;
             // NC's entry log starts empty and disarmed: B arms it pair by pair
-            // (`dm::trace_mode::NC_LOG`).
+            // (`TraceFlags::NC_LOG`).
             clear_nc_log(dev, r.window(), unit.tile)?;
             // The counters NC samples at each logged pair: the table, then its generation, which
             // NC takes up at its next sample (the profile's start clock, odd, so never 0).
@@ -359,7 +362,7 @@ impl<T: Transport> Session<T> {
                 write_counter_table(dev, r.window(), unit.tile, &table, generation)?;
             }
             if unit.mover.is_some() {
-                dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, trace_word)?;
+                dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE, trace_word.bits())?;
                 dev.write32(r.window(), unit.tile, tt_isa::dm::TRACE_WINDOW, 0)?;
             }
             let counter_at_start = dev.wall_clock(r.window(), unit.tile)?;
