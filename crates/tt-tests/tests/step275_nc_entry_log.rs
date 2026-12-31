@@ -254,7 +254,7 @@ fn the_pipeline_detail_tells_the_senders() {
         let t = report.traces.values().next().expect("one trace");
         assert_eq!(t.overflowed, 0);
         assert!(
-            t.whole.iter().all(Vec::is_empty),
+            t.by_op.iter().all(|op| op.whole.is_empty()),
             "the product outgrew a window: make it smaller"
         );
         assert_eq!(t.pipe_dropped, [0; 7], "a pair not told");
