@@ -115,7 +115,7 @@ fn resident_index_selection_checks_every_slot_and_geometry() {
         ];
         assert!(matches!(
             Entry::decode(0xff, valid),
-            Ok(Entry::IndexPick { .. })
+            Ok(Entry::IndexPick(_))
         ));
         for (field, value) in [
             (4, 0),
