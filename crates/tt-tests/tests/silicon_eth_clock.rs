@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 use tt_device::tlb::WindowKind;
-use tt_isa::eth::mover::event;
+use tt_isa::eth::mover::Event;
 use tt_kernels::link::{discover, Dest, Dir, Mover, Source};
 use tt_tests::bench::{report, with_cards, Stats};
 
@@ -48,12 +48,12 @@ fn e1_counts_cycles_through_a_traced_send() {
         let kinds =
             |v: &[tt_kernels::link::EthEvent]| v.iter().map(|e| e.event).collect::<Vec<_>>();
         let send = [
-            event::SEND_PICKUP,
-            event::DATA_SENT,
-            event::RECORD_SENT,
-            event::ACK_SEEN,
+            Event::SEND_PICKUP,
+            Event::DATA_SENT,
+            Event::RECORD_SENT,
+            Event::ACK_SEEN,
         ];
-        let recv = [event::RECORD_SEEN, event::LANDED, event::ACK_SENT];
+        let recv = [Event::RECORD_SEEN, Event::LANDED, Event::ACK_SENT];
         assert_eq!(kinds(&sent), [send, send].concat(), "the sender's steps");
         assert_eq!(kinds(&got), [recv, recv].concat(), "the receiver's steps");
         for v in [&sent, &got] {

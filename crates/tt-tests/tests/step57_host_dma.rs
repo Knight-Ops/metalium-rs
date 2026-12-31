@@ -10,7 +10,7 @@
 
 use tt_device::tlb::WindowKind;
 use tt_device::Transport;
-use tt_isa::dm::{error, op};
+use tt_isa::dm::{op, MoverError};
 use tt_kernels::dm::{DataMover, DmError};
 use tt_tests::backend::GATE_TILE;
 use tt_tests::harness::{in_device, tile};
@@ -101,9 +101,12 @@ fn the_mover_reads_and_writes_host_memory() {
         for (bad, code) in [
             (
                 entry(op::HOST_WRITE, 0xF800_0000_0000_0000, L1_AT, 64),
-                error::OP,
+                MoverError::OP.word(),
             ),
-            (entry(op::HOST_READ, base + 16, L1_AT, 64), error::ALIGNMENT),
+            (
+                entry(op::HOST_READ, base + 16, L1_AT, 64),
+                MoverError::ALIGNMENT.word(),
+            ),
         ] {
             let e = m.enqueue(d, &w, &[bad]).unwrap_err();
             assert!(

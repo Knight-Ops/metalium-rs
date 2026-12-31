@@ -27,7 +27,6 @@
 
 use super::MAILBOX_BASE as M;
 pub use error::EthMoverError;
-pub use event::Event;
 
 /// This tile's raw NoC #0 coordinate, written by the host before release:
 /// core identity is not discoverable at run time.
@@ -169,38 +168,35 @@ pub const TRACE_RING: u64 = 0x8000;
 pub const TRACE_EVENTS: u32 = 1024;
 pub const TRACE_RECORD_BYTES: u64 = 16;
 
-/// What the mover records ([`TRACE`]), in the order a send and its
-/// receive pass through them.
-pub mod event {
-    crate::codes::word_codes! {
-        /// A step of a send or of a receive.
-        pub struct Event;
+crate::codes::word_codes! {
+    /// A step of a send or of a receive, which the mover records ([`TRACE`]): in the order the two
+    /// pass through them.
+    pub struct Event;
 
-        /// The sender saw a new send descriptor.
-        SEND_PICKUP = 1;
-        /// The sender's NoC read of the Tensix source into `TX_STAGE` landed
-        /// (only for a Tensix source).
-        NOC_IN_DONE = 2;
-        /// The data's TT-link commands have all been latched by the TX queue.
-        DATA_SENT = 3;
-        /// The record's TT-link command has been latched; `SENT` follows.
-        RECORD_SENT = 4;
-        /// The receiver saw a whole new record.
-        RECORD_SEEN = 5;
-        /// The receiver's RX queue had no writes outstanding: the data is in
-        /// its L1.
-        LANDED = 6;
-        /// The receiver's NoC write into the Tensix destination completed
-        /// (only for a Tensix destination).
-        NOC_OUT_DONE = 7;
-        /// The receiver's acknowledgement has been latched by its TX queue.
-        ACK_SENT = 8;
-        /// The sender saw the acknowledgement arrive.
-        ACK_SEEN = 9;
-        /// Not traced, a [`super::queue::PHASE`] only: reading a remote
-        /// doorbell over the NoC.
-        DOORBELL = 10;
-    }
+    /// The sender saw a new send descriptor.
+    SEND_PICKUP = 1;
+    /// The sender's NoC read of the Tensix source into `TX_STAGE` landed
+    /// (only for a Tensix source).
+    NOC_IN_DONE = 2;
+    /// The data's TT-link commands have all been latched by the TX queue.
+    DATA_SENT = 3;
+    /// The record's TT-link command has been latched; `SENT` follows.
+    RECORD_SENT = 4;
+    /// The receiver saw a whole new record.
+    RECORD_SEEN = 5;
+    /// The receiver's RX queue had no writes outstanding: the data is in
+    /// its L1.
+    LANDED = 6;
+    /// The receiver's NoC write into the Tensix destination completed
+    /// (only for a Tensix destination).
+    NOC_OUT_DONE = 7;
+    /// The receiver's acknowledgement has been latched by its TX queue.
+    ACK_SENT = 8;
+    /// The sender saw the acknowledgement arrive.
+    ACK_SEEN = 9;
+    /// Not traced, a [`queue::PHASE`] only: reading a remote
+    /// doorbell over the NoC.
+    DOORBELL = 10;
 }
 
 /// `ERROR` codes.
@@ -260,7 +256,7 @@ pub mod error {
 
     impl core::error::Error for EthMoverError {}
 
-    /// An `ERROR` word's name, for reports ([`EthMoverError::name`]; `mover::event` codes share
+    /// An `ERROR` word's name, for reports ([`EthMoverError::name`]; [`Event`]s share
     /// some numbers: this names `ERROR` words only).
     pub const fn name(word: u32) -> &'static str {
         EthMoverError::from_word(word).name()
@@ -333,7 +329,7 @@ pub mod queue {
     pub const POLL: u64 = M + 0x240;
     /// Diagnostics of an E1 that stopped,
     /// written by E1, read by `Mover::state`. The step the loop is in: a
-    /// [`super::event`] code, 0 between steps.
+    /// [`super::Event`], 0 between steps.
     pub const PHASE: u64 = M + 0x250;
     /// Requests still outstanding when a NoC wait gave up
     /// ([`super::EthMoverError::NOC`]).

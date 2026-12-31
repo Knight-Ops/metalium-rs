@@ -41,11 +41,6 @@ macro_rules! word_codes {
             }
         }
 
-        $(
-            #[doc = concat!("[`", stringify!($name), "::", stringify!($code), "`] as its word.")]
-            pub const $code: u32 = $name::$code.word();
-        )+
-
         impl core::fmt::Display for $name {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 write!(f, "code {}, {}", self.word(), self.name())

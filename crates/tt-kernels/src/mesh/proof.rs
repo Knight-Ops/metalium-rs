@@ -46,7 +46,7 @@ pub enum ProofFault {
     /// Before link `n`'s proof is posted, a whole record out of sequence
     /// (one number ahead of the next) TT-link-written from its sending tile
     /// into the receiver's inbox, as an earlier session's would land: the
-    /// receiving E1 stops (`mover::error::RECORD_SEQ`), and the proof names it.
+    /// receiving E1 stops (`mover::EthMoverError::RECORD_SEQ`), and the proof names it.
     Anomaly(usize),
 }
 

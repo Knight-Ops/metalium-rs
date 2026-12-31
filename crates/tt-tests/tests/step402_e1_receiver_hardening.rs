@@ -177,7 +177,7 @@ fn an_old_sessions_record_is_stopped_and_the_unchecked_image_forwards_it() {
                 assert_eq!(
                     (st.error, st.received, st.anomalies, st.anomaly),
                     (
-                        mover::error::RECORD_SEQ,
+                        mover::EthMoverError::RECORD_SEQ.word(),
                         START,
                         1,
                         [mover::next_seq(START), 1]
@@ -275,7 +275,7 @@ fn a_record_that_skips_one_is_an_anomaly() {
         assert_eq!(
             (st.error, st.received, st.anomalies, st.anomaly),
             (
-                mover::error::RECORD_SEQ,
+                mover::EthMoverError::RECORD_SEQ.word(),
                 START,
                 1,
                 [mover::next_seq(START), skip]
@@ -315,7 +315,7 @@ fn an_ack_of_zero_is_ignored_and_stale_or_future_ones_are_anomalies() {
         assert_eq!(
             (st.error, st.acked, st.anomalies, st.anomaly),
             (
-                mover::error::ACK_SEQ,
+                mover::EthMoverError::ACK_SEQ.word(),
                 three,
                 1,
                 [three, mover::next_seq(START)]
@@ -334,7 +334,12 @@ fn an_ack_of_zero_is_ignored_and_stale_or_future_ones_are_anomalies() {
         let st = Mover::state(a, wa, l.a).unwrap();
         assert_eq!(
             (st.error, st.acked, st.anomalies, st.anomaly),
-            (mover::error::ACK_SEQ, one, 1, [one, mover::next_seq(one)]),
+            (
+                mover::EthMoverError::ACK_SEQ.word(),
+                one,
+                1,
+                [one, mover::next_seq(one)]
+            ),
             "an acknowledgement of no send: {st:?}"
         );
     });
@@ -640,7 +645,7 @@ fn an_anomaly_ends_the_exchange_with_its_code() {
             why.contains(&format!(
                 "link 0's receiver on card 1 stopped with code {} (RECORD_SEQ), expected {:#x}, \
                  got {skip:#x}",
-                mover::error::RECORD_SEQ,
+                mover::EthMoverError::RECORD_SEQ.word(),
                 received + 1
             )),
             "{why}"
@@ -763,7 +768,7 @@ fn a_window_stops_an_old_sessions_record_that_an_equal_start_takes() {
                 assert_eq!(
                     (st.error, st.anomalies, st.anomaly, st.received, abort),
                     (
-                        mover::error::RECORD_SEQ,
+                        mover::EthMoverError::RECORD_SEQ.word(),
                         1,
                         [start + 1, OLD],
                         start,
@@ -812,7 +817,12 @@ fn a_window_takes_only_the_counts_of_what_it_sent() {
             match named {
                 Some(got) => assert_eq!(
                     (st.error, st.anomalies, st.anomaly, abort),
-                    (mover::error::ACK_SEQ, 1, [SENT, got], mover::ANOMALY_ABORT),
+                    (
+                        mover::EthMoverError::ACK_SEQ.word(),
+                        1,
+                        [SENT, got],
+                        mover::ANOMALY_ABORT
+                    ),
                     "{counts:x?}: {st:?}"
                 ),
                 None => {
@@ -925,7 +935,7 @@ fn an_abort_cleared_by_a_later_packet_still_ends_the_exchange_named() {
             why.contains(&format!(
                 "link 0's receiver on card 1 stopped with code {} (RECORD_SEQ), expected {:#x}, \
                  got {skip:#x}",
-                mover::error::RECORD_SEQ,
+                mover::EthMoverError::RECORD_SEQ.word(),
                 received + 1
             )) && why.contains("none of its units aborted"),
             "{why}"
@@ -960,7 +970,11 @@ fn an_ack_anomaly_the_partner_is_not_told_of_still_ends_its_exchange_named() {
         let st = end_state(mesh, 1, 1);
         assert_eq!(
             (st.error, st.anomalies, st.anomaly),
-            (mover::error::ACK_SEQ, 1, [sender.sent, ahead]),
+            (
+                mover::EthMoverError::ACK_SEQ.word(),
+                1,
+                [sender.sent, ahead]
+            ),
             "{st:?}"
         );
         assert_eq!(abort_word(mesh, 1), mover::ANOMALY_ABORT, "card 1 aborted");
@@ -977,7 +991,7 @@ fn an_ack_anomaly_the_partner_is_not_told_of_still_ends_its_exchange_named() {
             why.contains(&format!(
                 "link 1's sender on card 1 stopped with code {} (ACK_SEQ), expected {:#x}, got \
                  {ahead:#x}",
-                mover::error::ACK_SEQ,
+                mover::EthMoverError::ACK_SEQ.word(),
                 sender.sent
             )) && why.contains("none of its units aborted"),
             "{why}"

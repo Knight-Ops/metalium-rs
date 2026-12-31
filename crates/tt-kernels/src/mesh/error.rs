@@ -55,7 +55,7 @@ pub enum MeshError {
     LinkProof { failed: Vec<String>, ends: String },
     /// Card `card`'s sync failed and an E1 of the mesh had stopped on a record
     /// or an acknowledgement out of sequence rather than take it
-    /// (`mover::error::RECORD_SEQ`, `ACK_SEQ`): usually card `card`'s own,
+    /// (`mover::EthMoverError::RECORD_SEQ`, `ACK_SEQ`): usually card `card`'s own,
     /// which cancelled its exchange waits (`mover::ANOMALY_ABORT` in the abort
     /// word of the unit that faces the neighbour). `why` names the E1, its code and the numbers. The mesh's senders are not usable after it
     /// ([`MeshError::Stopped`]).

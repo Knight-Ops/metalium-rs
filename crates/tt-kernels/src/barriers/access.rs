@@ -306,7 +306,7 @@ const EDGE_TILE_ROWS: u32 = 16;
 ///
 /// Of a table's tile rows only the first and last [`EDGE_TILE_ROWS`] are taken: a channel's
 /// addresses grow with the tile row (these records read interleaved tables only, tile `t` at slot
-/// `t / n` of channel `t % n`; one laid by column is refused, `error::LAYOUT`), and which channels
+/// `t / n` of channel `t % n`; one laid by column is refused, `MoverError::LAYOUT`), and which channels
 /// a tile row touches repeats every `n / gcd(ct, n)` tile rows, at most 8; so each channel's first
 /// touch is among the first tile rows and its last among the last. Every tile row was taken: a
 /// chunk's row select from Qwen4's 248,320-row table expanded each record ~15,500 times, 17 s of

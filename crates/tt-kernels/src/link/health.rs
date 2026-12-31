@@ -6,12 +6,12 @@ use tt_isa::eth::{mover, EthTile};
 use super::error::{LinkError, Result};
 use super::Mover;
 
-/// One step an E1 mover recorded ([`mover::event`]), for send or record
+/// One step an E1 mover recorded ([`mover::Event`]), for send or record
 /// `seq`, at `cycles` of that E1's own 32-bit counter -- which wraps, so
 /// spans are `b.cycles.wrapping_sub(a.cycles)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EthEvent {
-    pub event: u32,
+    pub event: mover::Event,
     pub seq: u32,
     pub cycles: u32,
 }
@@ -36,9 +36,9 @@ pub struct EndState {
     pub limit: u32,
     pub ready: u32,
     pub signalled: u32,
-    /// The step the loop is in (`mover::event`; 0 between steps).
+    /// The step the loop is in (`mover::Event`; 0 between steps).
     pub phase: u32,
-    /// Requests outstanding when a NoC wait gave up (`mover::error::NOC`).
+    /// Requests outstanding when a NoC wait gave up (`mover::EthMoverError::NOC`).
     pub noc_stuck: u32,
     /// The last signal's returned old value, the signals whose old value was
     /// not the last plus one, and the first such `[previous, returned]`.
@@ -267,7 +267,7 @@ impl Mover {
             .map(|r| {
                 let word = |i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
                 EthEvent {
-                    event: word(0),
+                    event: mover::Event::from_word(word(0)),
                     seq: word(4),
                     cycles: word(8),
                 }

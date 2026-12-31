@@ -35,7 +35,7 @@ use std::time::Instant;
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
-use tt_isa::eth::mover::{self, event as ev};
+use tt_isa::eth::mover::{self, Event};
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{Dest, Dir, Doorbell, Link, LinkError, Mover, Signal, Source, Transfer};
 use tt_tests::bench::{pattern, report, with_cards, Conditions, Stats};
@@ -300,7 +300,7 @@ fn traced_hops(p: &mut Pair<'_>, m: &Mover, l: Link) -> Stats {
     m.set_trace(p.a, &p.wa, l.a, false).unwrap();
     let picks: Vec<u32> = t
         .iter()
-        .filter(|e| e.event == ev::SEND_PICKUP)
+        .filter(|e| e.event == Event::SEND_PICKUP)
         .map(|e| e.cycles)
         .collect();
     assert_eq!(picks.len(), TRACED as usize + 2, "every pickup traced");

@@ -27,7 +27,9 @@ impl<T: Transport> Mesh<T> {
     /// `card` (`mover::queue::ANOMALY_PREV` / `ANOMALY_OLD`); empty otherwise.
     pub(super) fn anomaly_numbers(&mut self, l: usize, card: usize, code: u32) -> String {
         use tt_isa::eth::mover;
-        if code != mover::error::RECORD_SEQ && code != mover::error::ACK_SEQ {
+        if code != mover::EthMoverError::RECORD_SEQ.word()
+            && code != mover::EthMoverError::ACK_SEQ.word()
+        {
             return String::new();
         }
         let end = self.lanes[l].end_on(card);
@@ -230,7 +232,9 @@ impl<T: Transport> Mesh<T> {
                 let Ok(st) = Mover::state(k.session.device(), &k.window, end) else {
                     continue;
                 };
-                if st.error == mover::error::RECORD_SEQ || st.error == mover::error::ACK_SEQ {
+                if st.error == mover::EthMoverError::RECORD_SEQ.word()
+                    || st.error == mover::EthMoverError::ACK_SEQ.word()
+                {
                     stopped.push(format!(
                         "link {l}'s {} on card {card} stopped with code {} ({}), expected \
                          {:#x}, got {:#x}",

@@ -626,7 +626,7 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
         same(&select(&mut b, &good).unwrap(), &want, "after a refusal");
         let left = b.movers_found()[0].expect("unit 0's mover started");
         assert!(
-            left[5] == dm::error::DOMAIN && left[6] != 0 && left[6] == left[3],
+            left[5] == dm::MoverError::DOMAIN.word() && left[6] != 0 && left[6] == left[3],
             "unit 0's mover found the refusal's stopped queue: {left:x?}"
         );
         // Every word stale, on every tile.
@@ -666,7 +666,7 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
         let dev = c.device();
         let w = dev.alloc_window(WindowKind::TwoMib).unwrap();
         dev.write32(&w, tile, dm::QUEUE_ERROR_AT, 0).unwrap();
-        dev.write32(&w, tile, dm::QUEUE_ERROR, dm::error::DIRECTION)
+        dev.write32(&w, tile, dm::QUEUE_ERROR, dm::MoverError::DIRECTION.word())
             .unwrap();
         drop(w);
         let err = select(&mut c, &good).expect_err("a stale queue error");
