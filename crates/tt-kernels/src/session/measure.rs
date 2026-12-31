@@ -7,7 +7,7 @@ use super::{Session, UNREPAIRED_SEGMENTS};
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::tensor::{self, Arithmetic, Operand, Product, TensorError};
 
-/// [`Session::probe_block_scores`]: a candidate's block, reuse and measured time, us, to the
+/// `Session::probe_block_scores`: a candidate's block, reuse and measured time, us, to the
 /// score compared. A one-tile-row candidate that is no block has the block `[0, 0, 0]`.
 pub type BlockScores = fn([usize; 3], tensor::Reuse, f64) -> f64;
 
@@ -447,7 +447,7 @@ impl<T: Transport> Session<T> {
     /// keep the one of least median for the process ([`tensor::measured_choice`]). Only in a capture, which is paused for it
     /// ([`Session::paused`]), and not in one applying a plan: its plan pass measured what it
     /// plans. An eager product runs `Auto`'s block ([`tensor::BlockStream::Measured`]). Not on ttsim, whose times say nothing (but see
-    /// [`Session::probe_block_scores`]). A measurement that fails keeps `Auto`'s block.
+    /// `Session::probe_block_scores`). A measurement that fails keeps `Auto`'s block.
     pub(super) fn measure_product(&mut self, product: Product<'_>, budget: u64, units: usize) {
         let Ok(Some(q)) = self.block_question(product, units) else {
             return;

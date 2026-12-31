@@ -7,7 +7,7 @@ use super::probes::PROBE_ROW_MISROUTE;
 use super::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, Step, TensorError};
 
-/// Where [`Session::probe_row_delivery`] keeps its row on each unit (byte addresses in `DATA`).
+/// Where `Session::probe_row_delivery` keeps its row on each unit (byte addresses in `DATA`).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowLayout {
@@ -21,7 +21,7 @@ pub struct RowLayout {
     pub bytes: u64,
 }
 
-/// How [`Session::probe_stream`] deals a tensor's tiles over its units.
+/// How `Session::probe_stream` deals a tensor's tiles over its units.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamOrder {
@@ -33,7 +33,7 @@ pub enum StreamOrder {
     Rows,
 }
 
-/// What a [`Session::probe_multicast`] sends: multicasts to the receivers' rectangles, their
+/// What a `Session::probe_multicast` sends: multicasts to the receivers' rectangles, their
 /// acknowledgements settled once a strip (`run`, as a product's sender does) or after each request;
 /// or a unicast write to each receiver.
 #[doc(hidden)]

@@ -385,7 +385,7 @@ pub(crate) fn face_row_jobs(
 /// never a result.
 static PROBE_SPLIT_ROW: Probe<SplitRowProbe> = Probe::unset();
 
-/// A [`split_row`] control ([`probe_split_row`]).
+/// A [`split_row`] control (`probe_split_row`).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitRowProbe {

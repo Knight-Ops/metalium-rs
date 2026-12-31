@@ -302,7 +302,7 @@ impl<T: Transport> Session<T> {
     /// them then also takes an even share of the columns its own units would read in the
     /// product's span ([`tensor::dealt_runs`]), instead of waiting for the product's barrier. Only
     /// which unit holds a column moves: bit for bit either way. On by default (`TT_EVEN_DEAL=0`
-    /// at open turns it off); a development probe's weights ([`tensor::probe_deal`]) take
+    /// at open turns it off); a development probe's weights (`tensor::probe_deal`) take
     /// precedence.
     pub fn set_even_deal(&mut self, on: bool) {
         self.settings.even_deal = on;

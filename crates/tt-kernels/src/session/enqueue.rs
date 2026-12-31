@@ -172,7 +172,7 @@ impl<T: Transport> Session<T> {
         result
     }
 
-    /// [`tensor::probe_contiguous_b`]: each unit's weight streams (`GatherFlags::STREAM`, `B` only) as
+    /// `tensor::probe_contiguous_b`: each unit's weight streams (`GatherFlags::STREAM`, `B` only) as
     /// plain reads of `entry` bytes from a scratch region of their size, contiguous in channel
     /// `u % 8` (the chip's channels in order), allocated the first time the unit's record is seen
     /// and outside any capture's log and pool (never freed). A read ahead is left as it is.

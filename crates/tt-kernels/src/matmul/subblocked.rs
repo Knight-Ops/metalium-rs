@@ -80,7 +80,7 @@ pub(super) fn dst_mutation() -> DstMutation {
 
 #[cfg(test)]
 thread_local! {
-    /// A host test's own [`probe_dst_mutation`], on its own thread.
+    /// A host test's own `probe_dst_mutation`, on its own thread.
     pub(crate) static MUTATION_HERE: std::cell::Cell<Option<DstMutation>> = const { std::cell::Cell::new(None) };
 }
 

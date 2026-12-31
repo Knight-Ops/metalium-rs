@@ -2,7 +2,7 @@
 
 use crate::probe::{Probe, Switch};
 
-/// Which of a job's kernels run ([`probe_stages`]): bit `s` for kernel `s`. All where unset.
+/// Which of a job's kernels run (`probe_stages`): bit `s` for kernel `s`. All where unset.
 static PROBE_STAGES: Probe<u32> = Probe::unset();
 
 pub(super) fn stages() -> u32 {
@@ -42,7 +42,7 @@ impl Stage {
     }
 }
 
-/// The kernels a job runs under [`probe_stages`].
+/// The kernels a job runs under `probe_stages`.
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug)]
 pub enum Stages<'a> {
@@ -68,7 +68,7 @@ pub fn probe_stages(kept: Stages<'_>) {
     PROBE_STAGES.set(mask);
 }
 
-/// Whether every job's reads are left out ([`probe_skip_gathers`]).
+/// Whether every job's reads are left out (`probe_skip_gathers`).
 pub(super) static PROBE_SKIP_GATHERS: Switch = Switch::off();
 
 /// Leave out every job's reads (its query rows, keys, mask and values), its kernels and writes
@@ -81,7 +81,7 @@ pub fn probe_skip_gathers(on: bool) {
     PROBE_SKIP_GATHERS.set(on);
 }
 
-/// Whether every job's mask read is left out ([`probe_skip_mask`]).
+/// Whether every job's mask read is left out (`probe_skip_mask`).
 pub(super) static PROBE_SKIP_MASK: Switch = Switch::off();
 
 /// Leave out every job's read of the mask (its `READ_RUN` of `nt` tiles), everything else kept,
@@ -94,7 +94,7 @@ pub fn probe_skip_mask(on: bool) {
     PROBE_SKIP_MASK.set(on);
 }
 
-/// Whether each head's positions run as two halves on two units ([`probe_split`]).
+/// Whether each head's positions run as two halves on two units (`probe_split`).
 static PROBE_SPLIT: Switch = Switch::off();
 
 /// Run each head whose positions are an even number of tiles as two jobs, each over half of
@@ -108,7 +108,7 @@ pub fn probe_split(on: bool) {
     PROBE_SPLIT.set(on);
 }
 
-/// Most heads a job of [`attention_rows`] runs ([`probe_heads_a_job`]).
+/// Most heads a job of [`attention_rows`] runs (`probe_heads_a_job`).
 ///
 /// [`attention_rows`]: super::attention_rows
 pub(super) static PROBE_HEADS_A_JOB: Probe<usize> = Probe::unset();
@@ -122,7 +122,7 @@ pub fn probe_heads_a_job(cap: usize) {
     PROBE_HEADS_A_JOB.set((cap != 0).then_some(cap));
 }
 
-/// How many jobs a head runs as under [`probe_split`]: 2 for an even number of position tiles.
+/// How many jobs a head runs as under `probe_split`: 2 for an even number of position tiles.
 pub(super) fn runs_a_head(l: usize) -> usize {
     let nt = l / 32;
     if PROBE_SPLIT.on() && nt >= 2 && nt % 2 == 0 {

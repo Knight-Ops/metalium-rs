@@ -10,11 +10,11 @@ use crate::trace::{op_name, Capture, OpRecord};
 use super::{Analysis, Class, PRUNE_ALL, UNORDERED};
 
 /// The barriers [`analyse`] found unneeded, as `keep` (one per op: is the barrier after it kept?
-/// the last op's always is). With [`probe_prune_every_barrier`] on (a negative control), every
+/// the last op's always is). With `probe_prune_every_barrier` on (a negative control), every
 /// barrier but the last is dropped, needed or not.
 ///
 /// [`analyse`]: super::analyse
-/// [`probe_prune_every_barrier`]: super::probe_prune_every_barrier
+/// `probe_prune_every_barrier`: super::probe_prune_every_barrier
 pub(crate) fn keep_from(a: &Analysis) -> Vec<bool> {
     let all = PRUNE_ALL.on();
     let unordered = UNORDERED.get().unwrap_or_default();

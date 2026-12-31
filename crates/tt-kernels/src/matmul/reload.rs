@@ -86,7 +86,7 @@ impl PriorLoad {
 }
 
 /// The handshake of [`PriorLoad::tiles`] without its tiles
-/// ([`probe_skip_reload`](super::probe_skip_reload)).
+/// (`probe_skip_reload`).
 pub(super) fn no_tiles(sems: ReloadSemaphores) -> Vec<Instruction> {
     let mut p = sync::take(sems.cleared, Before::UNPACKER).to_vec();
     p.extend(sync::post_after(Unit::Unpacker0, sems.loaded));

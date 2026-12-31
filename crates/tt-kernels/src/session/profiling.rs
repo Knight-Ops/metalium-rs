@@ -28,7 +28,7 @@ pub(super) struct Profiling {
     /// Where each unit's stream goes, and its bytes ([`Session::set_profile_buffer`]): the fixed
     /// trace buffer unless moved.
     pub(super) buffer: (u64, u64),
-    /// The last counter table generation a probe set ([`Session::probe_counter_words`]).
+    /// The last counter table generation a probe set (`Session::probe_counter_words`).
     #[cfg(any(test, feature = "test-probes"))]
     pub(super) counter_generation: u32,
     /// The profile mode's: the programs the replay being queued put back.

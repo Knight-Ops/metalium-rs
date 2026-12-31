@@ -14,7 +14,7 @@
 //!   tensor's slots to a later one, so an access is charged to the tensor that held its address
 //!   when its op was queued ([`Index`], `crate::trace::OpRecord::allocs`).
 //! - **The period** is the one the space report finds: the ops' signatures repeat every layer
-//!   ([`period`]). A tensor read or written at the same place of two repeats (the same op of the
+//!   (`period`). A tensor read or written at the same place of two repeats (the same op of the
 //!   layer, the same of its tensors) gets the same address in both, so every repeat of a layer runs
 //!   at the same L1 addresses: a tensor that crosses a layer's end (the residual stream) is pinned
 //!   at both ends, and one the head makes for the first layer where the last layer made the next's.
@@ -73,7 +73,7 @@ static PLANS: std::sync::Mutex<Vec<(Graph, Plan)>> = std::sync::Mutex::new(Vec::
 
 /// A development probe (`docs/guide/l1-residency.md`): every capture plans its
 /// graph as it ends, with an L1 path assumed for every op, prints the plan (`RESIDENCY ...`) and
-/// keeps it for [`take_plans`]. Nothing is made resident. Process-wide; dev-facing.
+/// keeps it for `take_plans`. Nothing is made resident. Process-wide; dev-facing.
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub fn probe_residency_plan(on: bool) {
@@ -100,7 +100,7 @@ pub(crate) fn probing() -> bool {
     PROBE.on()
 }
 
-/// The graphs and plans [`probe_residency_plan`] made since the last call, in capture order.
+/// The graphs and plans `probe_residency_plan` made since the last call, in capture order.
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub fn take_plans() -> Vec<(Graph, Plan)> {
@@ -111,14 +111,14 @@ pub fn take_plans() -> Vec<(Graph, Plan)> {
     )
 }
 
-/// Plan capture `c`, ending ([`probe_residency_plan`]), print it and keep it.
+/// Plan capture `c`, ending (`probe_residency_plan`), print it and keep it.
 pub(crate) fn probe(c: &Capture, allocs: &[Slots]) {
     let g = Graph::from_capture(c, allocs);
     let plan = Plan::make(&g, tt_isa::l1::DATA.end, |_, _| true);
     keep(g, plan);
 }
 
-/// Print a plan of `g` ([`probe_residency_plan`]) and keep it for [`take_plans`].
+/// Print a plan of `g` (`probe_residency_plan`) and keep it for `take_plans`.
 pub(crate) fn keep(g: Graph, plan: Plan) {
     eprint!("{}", plan.report(&g));
     PLANS
@@ -357,7 +357,7 @@ pub enum Rows {
     /// Phase 2's: a copy on every unit that reads it, written by each producer to itself and by
     /// multicast to every rectangle of the others. ~250 us a multiply on the 1.7B (2e).
     Multicast,
-    /// A copy on `h` of its readers ([`holders`]), each producer writing its tiles to each
+    /// A copy on `h` of its readers (`holders`), each producer writing its tiles to each
     /// by unicast, each reader pulling what it reads from its holder (`op::READ_L1`). Only for a
     /// row every reader reads alike ([`Tensor::read_alike`]), so a holder's copy serves each, or
     /// rows a few groups of units read, each alike ([`Tensor::grouped_rows`]), `h` holders a group.
@@ -376,7 +376,7 @@ pub const HOLDERS: usize = 2;
 /// read by one unit (the residual add, `silu_mul`) or two (RoPE's tile and its partner).
 pub const UNICAST_READERS: usize = 4;
 
-/// The holders of a [`Rows::Held`] tensor ([`holders`]).
+/// The holders of a [`Rows::Held`] tensor (`holders`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Held {
     /// The units that hold it, ascending.

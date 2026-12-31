@@ -126,7 +126,7 @@ impl Mover {
     /// `dir`'s start: its first send is numbered `mover::next_seq` of it, and
     /// each later one the next (`mover::seq_count` counts them); a window's
     /// `k`th transfer (`queue::ISSUED`) is numbered this plus `k`. Random for
-    /// each mover ([`probe_seq_start`] fixes it), never 0; 0 in ring mode.
+    /// each mover (`probe_seq_start` fixes it), never 0; 0 in ring mode.
     pub fn start_seq(&self, dir: Dir) -> u32 {
         self.start[self.end(dir).1]
     }

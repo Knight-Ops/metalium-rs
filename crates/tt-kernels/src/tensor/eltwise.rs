@@ -206,7 +206,7 @@ pub(crate) fn f32_result_formats(op: &str, out: Elem) -> Result<crate::sfpu::ker
 }
 
 /// How a result asked for as BF16 is made: [`Out::Bf16`](crate::sfpu::kernel::Out::Bf16), or
-/// what [`probe_bf16_result`] names for a gate.
+/// what `probe_bf16_result` names for a gate.
 pub(crate) fn bf16_result() -> crate::sfpu::kernel::Out {
     let out = PROBE_BF16_RESULT.get();
     out.unwrap_or(crate::sfpu::kernel::Out::Bf16)

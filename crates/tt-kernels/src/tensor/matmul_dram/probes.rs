@@ -279,7 +279,7 @@ pub fn probe_unnamed_slot(t: Option<&crate::tensor::DramTensor>) {
     PROBE_UNNAMED_SLOT.set(t.map(|t| t.placement.serial));
 }
 
-/// Whether [`probe_unnamed_slot`] is on: ops then read outside the tensors they declare.
+/// Whether `probe_unnamed_slot` is on: ops then read outside the tensors they declare.
 pub(crate) fn probing_unnamed_slot() -> bool {
     PROBE_UNNAMED_SLOT.get().is_some()
 }
@@ -344,7 +344,7 @@ pub fn probe_channel_runs_unpermuted(on: bool) {
     PROBE_CHANNEL_RUNS_UNPERMUTED.set(on);
 }
 
-/// Whether [`probe_channel_runs_unpermuted`] is on.
+/// Whether `probe_channel_runs_unpermuted` is on.
 pub(crate) fn probing_channel_runs_unpermuted() -> bool {
     PROBE_CHANNEL_RUNS_UNPERMUTED.on()
 }

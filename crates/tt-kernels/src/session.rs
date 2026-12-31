@@ -231,7 +231,7 @@ struct DramState {
     /// 2026-12-15: a gather after the trace read its padding from a freed row).
     capture_zero_rows: Vec<(u64, usize, tensor::Elem, DramTensor)>,
     capture_softmax_masks: Vec<(u64, [usize; 2], DramTensor)>,
-    /// [`tensor::probe_contiguous_b`]'s scratch: each weight stream's region, by the unit that reads
+    /// `tensor::probe_contiguous_b`'s scratch: each weight stream's region, by the unit that reads
     /// it and the record's header (its slots zeroed) and `B` reference, as `(channel, offset)`.
     /// Kept, never freed, for as long as GDDR is: an op lowered again reads the same bytes.
     contiguous_b: std::collections::HashMap<ContiguousKey, (u32, u64)>,

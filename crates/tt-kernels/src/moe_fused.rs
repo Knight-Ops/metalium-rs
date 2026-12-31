@@ -54,7 +54,7 @@ const UNPACK_STRIDE_GPR: Gpr = Gpr::R35;
 const OUT_GPR: Gpr = Gpr::R36;
 const PACK_STRIDE_GPR: Gpr = Gpr::R37;
 
-/// What a gate leaves out of Phase 3, which must show in its **results** ([`probe_moe_fused`]).
+/// What a gate leaves out of Phase 3, which must show in its **results** (`probe_moe_fused`).
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MoeFault {
@@ -64,7 +64,7 @@ pub enum MoeFault {
     DropUp,
 }
 
-/// [`probe_moe_fused`]'s setting.
+/// `probe_moe_fused`'s setting.
 static FAULT: Probe<MoeFault> = Probe::unset();
 
 /// Phase 3 with `fault` in it, or as it is (`None`, the default): a gate's negative controls.

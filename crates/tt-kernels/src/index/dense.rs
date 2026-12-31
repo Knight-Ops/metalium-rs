@@ -99,7 +99,7 @@ pub enum DenseBuild {
     Packer,
 }
 
-/// A [`dense_rows_jobs`] control ([`probe_dense_rows`]): a negative control for its gates.
+/// A [`dense_rows_jobs`] control (`probe_dense_rows`): a negative control for its gates.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseRowsProbe {

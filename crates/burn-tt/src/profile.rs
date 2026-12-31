@@ -396,7 +396,7 @@ pub fn sections_on() -> bool {
     probe.unwrap_or_else(|| crate::config::BurnTtConfig::get().sections)
 }
 
-/// [`probe_sections`]'s override of the environment's.
+/// `probe_sections`'s override of the environment's.
 static SECTIONS_PROBE: tt_kernels::probe::Probe<bool> = tt_kernels::probe::Probe::unset();
 
 /// Turn sections off or on whatever `TT_SECTIONS` says (`None`: the environment's again), for a

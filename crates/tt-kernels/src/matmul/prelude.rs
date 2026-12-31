@@ -94,14 +94,14 @@ pub fn probe_late_math(nops: u32, clear: bool) {
     LATE_MATH.set(LateMath { nops, clear });
 }
 
-/// What [`probe_late_math`] asks of a conversion's math role: a part of the key of its programs.
+/// What `probe_late_math` asks of a conversion's math role: a part of the key of its programs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct LateMath {
     nops: u32,
     clear: bool,
 }
 
-/// What [`probe_late_math`] last asked.
+/// What `probe_late_math` last asked.
 pub(crate) fn late_math() -> LateMath {
     LATE_MATH.get().unwrap_or_default()
 }

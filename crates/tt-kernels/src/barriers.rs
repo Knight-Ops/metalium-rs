@@ -253,7 +253,7 @@ static IGNORE_DECLARED: Switch = Switch::off();
 
 /// A negative control: ops' declared tensors are not checked against their moves, so an op whose
 /// tensors an outside agent moves (the mesh's exchange) is pruned past unless its credit words
-/// say otherwise ([`probe_mesh_words_local`] turns that off too). **The results are wrong.**
+/// say otherwise (`probe_mesh_words_local` turns that off too). **The results are wrong.**
 /// Process-wide; never for real work.
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]

@@ -27,7 +27,7 @@ pub struct LinkProof {
 }
 
 /// A forged failure of the bring-up proof, for the simulator's negative
-/// controls ([`probe_link_proof`]): ttsim models neither link resets nor
+/// controls (`probe_link_proof`): ttsim models neither link resets nor
 /// TT-link sequence numbers (divergence rows 56, 62), so a lost direction is
 /// forged on the E1s instead. Never for real work.
 #[doc(hidden)]

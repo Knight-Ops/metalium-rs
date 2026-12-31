@@ -622,7 +622,7 @@ impl Strips<'_> {
 }
 
 /// Whose statistic piece `n` of `left` takes: its own, but in a gate's negative control
-/// ([`probe_norm_tail_wrong_statistic`]).
+/// (`probe_norm_tail_wrong_statistic`).
 fn statistic_of(left: &[Left], n: usize) -> Left {
     if !TAIL_WRONG_STATISTIC.on() {
         return left[n];

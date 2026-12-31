@@ -371,7 +371,7 @@ mod tests {
     use tt_isa::dram::Dram;
 
     /// Held by every test that builds a product: the negative controls' hooks are process-wide
-    /// ([`super::probe_misroute`], [`super::probe_overwait`]).
+    /// (`super::probe_misroute`, `super::probe_overwait`).
     static PROBES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn probes() -> std::sync::MutexGuard<'static, ()> {

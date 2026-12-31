@@ -122,7 +122,7 @@ pub const RESERVE_TILES: usize = 1024;
 /// table read as the head): narrower ones run on both cards whole.
 pub const TRANSPOSED_SPLIT_MIN: usize = 4096;
 
-/// A card's part of a tensor split by columns ([`TpEngine::probe_parts`]).
+/// A card's part of a tensor split by columns (`TpEngine::probe_parts`).
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,7 +330,7 @@ pub struct TpEngine<T: Transport> {
     /// Every gather but the pick's is its op alone, without the transfer (`TT_TP_EXCHANGES=none`, a
     /// meter: the step's compute with the exchanges taken out in place). The results are wrong.
     no_exchanges: bool,
-    /// While the exchange meter is armed ([`probe_exchange_meter`]): each trace's replays so
+    /// While the exchange meter is armed (`probe_exchange_meter`): each trace's replays so
     /// far and its last one metered, by name.
     metered: Option<std::collections::BTreeMap<String, (u32, tt_kernels::mesh::MeteredReplay)>>,
     /// Each card's local expert ids of a routed product's ids buffer ([`TpEngine::local_ids`]),

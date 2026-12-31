@@ -33,7 +33,7 @@
 //!   of such a split tensor may then read `s.reshape([.., k, 1])`, `s` an operand `[.., k]` from
 //!   outside, as a column-block operand: at execution `s` is spread
 //!   ([`tt_kernels::tensor::spread_cols`]) and read beside each of `w`'s blocks of tiles
-//!   ([`tt_kernels::tile_op::eltwise_spread`]), the same op over `s` broadcast. A mixture of
+//!   (`tt_kernels::tile_op::eltwise_spread`), the same op over `s` broadcast. A mixture of
 //!   experts' `act(g, u).reshape([t, k, ff]) * w.reshape([t, k, 1])` and the reshape back are then
 //!   one op with the activation, which writes what the `down` product reads. A split is taken only
 //!   after a graph that already pays and only where column blocks read it next; otherwise the

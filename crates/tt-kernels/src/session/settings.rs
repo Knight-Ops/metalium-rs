@@ -56,7 +56,7 @@ pub(super) struct Settings {
     pub(super) block_stream: tensor::BlockStream,
     /// [`Session::set_operand_reuse`].
     pub(super) reuse: tensor::Reuse,
-    /// [`Session::probe_block_scores`].
+    /// `Session::probe_block_scores`.
     pub(super) block_scores: Option<BlockScores>,
     /// Whether a block-cache miss is measured ([`Session::set_measurement`]); off, it is recorded
     /// as unanswered and runs what a failed measurement runs.
