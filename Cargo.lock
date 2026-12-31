@@ -5448,7 +5448,6 @@ dependencies = [
  "burn-flex",
  "burn-tt",
  "gemm",
- "memmap2",
  "rayon",
  "safetensors 0.7.0",
  "serde",

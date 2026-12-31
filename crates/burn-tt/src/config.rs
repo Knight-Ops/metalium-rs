@@ -12,8 +12,8 @@ use tt_kernels::profile_mode::{CounterTable, Detail, ProfileOptions, WindowFrom}
 use tt_kernels::session::{Session, Spread, Tilize};
 
 use crate::error::TtError;
-use crate::ops::SoftmaxRows;
 use crate::profile::ProfileDir;
+use crate::switches::SoftmaxRows;
 
 /// The variable `name`, if it is set to text.
 pub(crate) fn env(name: &str) -> Option<String> {
@@ -50,7 +50,7 @@ pub(crate) struct BurnTtConfig {
     /// (`crate::ops::rms_norm`).
     pub(crate) rms_norm_scaled: bool,
     /// `TT_SOFTMAX_ROWS`: which rows take attention's softmax as one op, until
-    /// `crate::ops::set_softmax_rows`.
+    /// `crate::switches::set_softmax_rows`.
     pub(crate) softmax_rows: SoftmaxRows,
 }
 

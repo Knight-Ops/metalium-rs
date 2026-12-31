@@ -188,7 +188,7 @@ impl Open {
         let served = self.rt.block_on(self.serving);
         // What the runtime's tasks still hold of the queue goes with it.
         drop(self.rt);
-        let ended = engine.join().expect("joining a thread does not panic");
+        let ended = engine.join().and_then(|joined| joined);
         let ended = ended.map_err(|_| ServeError::Panicked)?;
         served.map_err(io::Error::other)??;
         ended.map_err(|e| ServeError::Engine(e.into()))

@@ -93,8 +93,8 @@ where
             true => self.mesh.null_exchange(),
             false => self.mesh.exchange_many_into([&s0, &s1], [&i0, &i1]),
         };
-        for c in 0..2 {
-            self.mesh.card(c).set_op_label(was[c]);
+        for (c, label) in was.into_iter().enumerate() {
+            self.mesh.card(c).set_op_label(label);
         }
         exchanged?;
         self.exchanges += 1;

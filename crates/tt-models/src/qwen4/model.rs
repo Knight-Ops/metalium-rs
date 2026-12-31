@@ -41,9 +41,9 @@ use super::ple::{NgramContext, NgramHash, NgramRows, PleLayer, SyntheticTable};
 use super::qsa::QsaIndexer;
 use super::Qwen4Config;
 use crate::moe::{DenseExperts, ExpertLayout};
-use crate::nn::linear;
+use crate::nn::{linear, JoinableMlp};
 use crate::quant::Format;
-use crate::qwen35::{GatedAttention, GatedDeltaNet, LayerState, Mlp};
+use crate::qwen35::{GatedAttention, GatedDeltaNet, LayerState};
 
 pub use cache::{Passed, Qwen4Cache};
 pub(in crate::qwen4) use loader::{dense_layer, VectorsToF32};
@@ -55,7 +55,7 @@ pub(in crate::qwen4) use loader::{dense_layer, VectorsToF32};
 pub struct SparseMoe<B: Backend> {
     /// The router, `[hidden, experts]`.
     pub(crate) gate: Linear<B>,
-    pub(crate) shared_expert: Mlp<B>,
+    pub(crate) shared_expert: JoinableMlp<B>,
     /// `[hidden, 1]`.
     pub(crate) shared_expert_gate: Linear<B>,
     /// Every expert, one chunk ([`ExpertLayout`]), or none.
@@ -208,7 +208,7 @@ impl<B: Backend> Layer<B> {
             mlp_hyper_connection: hc(true),
             mlp: SparseMoe {
                 gate: linear(m.hidden, cfg.experts, device),
-                shared_expert: Mlp::new(m.hidden, cfg.shared_ff, device),
+                shared_expert: JoinableMlp::new(m.hidden, cfg.shared_ff, device),
                 shared_expert_gate: linear(m.hidden, 1, device),
                 dense: match experts {
                     true => {

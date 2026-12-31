@@ -10,9 +10,10 @@ use burn_tt::{BoundedBias, BoundedKeys};
 use super::super::GlimmerConfig;
 use super::cache::{Access, Seen};
 use super::norm::{ScaledNorm, TILE_ROWS};
-use super::product::{cast, product, split, swiglu, Part};
+use super::product::{cast, product, swiglu, Part};
 use super::weights::{projection, Storage, Weights, HELD};
 use crate::load::{may_load, LoadError};
+use crate::nn::split_columns;
 use crate::parallel::ShardSpec;
 use crate::rope::Rope;
 
@@ -167,12 +168,12 @@ impl<B: Backend> ShardLayer<B> {
         let Heads { q: qh, kv, d } = shard.heads;
         let kv_dtype = cache_k.dtype();
         let projected = product(h, &self.qkvg);
-        let [qk, v, gate] = split(projected, [(qh + kv) * d, kv * d, qh * d]);
+        let [qk, v, gate] = split_columns(projected, [(qh + kv) * d, kv * d, qh * d]);
         if let Seen::Stepped { bias, fill } = &access.seen {
             // Each key/value head's queries, then its keys, a row each of whole tiles, a head's `t`
             // together: normed and turned together, and one block of queries.
             let groups = qh / kv;
-            let [q, k] = split(qk, [qh * d, kv * d]);
+            let [q, k] = split_columns(qk, [qh * d, kv * d]);
             // `[n, t, h d]` as `[n, h, t, d]`, and back.
             let apart = |x: Tensor<B, 3>, h: usize| match t {
                 1 => x.reshape([n, h, 1, d]),
@@ -211,7 +212,7 @@ impl<B: Backend> ShardLayer<B> {
             return (part.product(context, &self.o), new);
         }
         // Each head normed and turned where its projection left it.
-        let [q, k] = split(shard.qk_norm.grouped(qk, d), [qh * d, kv * d]);
+        let [q, k] = split_columns(shard.qk_norm.grouped(qk, d), [qh * d, kv * d]);
         let heads = |x: Tensor<B, 3>, h: usize| x.reshape([n, t, h, d]).swap_dims(1, 2);
         let rows = |x: Tensor<B, 4>, h: usize| x.swap_dims(1, 2).reshape([n, t, h * d]);
         let (q, k) = match rope {

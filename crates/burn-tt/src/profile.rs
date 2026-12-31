@@ -430,21 +430,21 @@ pub(crate) fn current_section() -> &'static str {
 /// `Fusion<TtBackend>`, drain the device's fusion stream and set it on the stream's thread; on
 /// `TtBackend`, set it here; on any other backend, nothing (no burn-tt records to name).
 fn publish<B: burn_backend::Backend>(device: &B::Device, name: &'static str) {
-    use std::any::{Any, TypeId};
+    use crate::ops::card_op::{is, tt_device};
     let set = move || {
         *CURRENT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
     };
-    let Some(device) = (device as &dyn Any).downcast_ref::<TtDevice>() else {
+    let Some(device) = tt_device::<B>(device) else {
         return;
     };
     #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<burn_fusion::Fusion<crate::TtBackend>>() {
-        burn_fusion::get_client::<crate::TtBackend>(device).sync(set);
+    if is::<B, crate::Tt>() {
+        burn_fusion::get_client::<crate::TtBackend>(&device).sync(set);
         return;
     }
-    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+    if is::<B, crate::TtBackend>() {
         let _ = device;
         set();
     }

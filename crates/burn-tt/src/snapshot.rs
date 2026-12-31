@@ -215,10 +215,10 @@ impl Point {
         }
     }
 
-    fn put(&self, kept: Stored, sets: &[Vec<String>]) -> Result<Restored, String> {
-        let whole = || "it is not one whole snapshot".to_string();
-        let Stored { head, contents } = kept;
-        let mut r = Reader(&head);
+    /// What `head` says of a snapshot with `contents` bytes of cards: refused where it is not one of the state
+    /// this build began with, or not of one of `sets`' traces.
+    fn read(&self, head: &[u8], contents: usize, sets: &[Vec<String>]) -> Result<Head, String> {
+        let mut r = Reader(head);
         let start = r.bytes().ok_or_else(whole)?;
         if start != self.start {
             let same = start.iter().zip(&self.start).take_while(|(a, b)| a == b);
@@ -244,7 +244,7 @@ impl Point {
         if !traces.iter().all(on_cards) {
             return Err(whole());
         }
-        if cards.iter().map(|c| c.bytes).sum::<usize>() != contents.len() {
+        if cards.iter().map(|c| c.bytes).sum::<usize>() != contents {
             return Err(whole());
         }
         let mut names: Vec<&String> = traces.iter().map(|t| &t.name).collect();
@@ -257,6 +257,22 @@ impl Point {
         if !sets.iter().any(wanted) {
             return Err(format!("it has the traces {names:?}, for one of {sets:?}"));
         }
+        Ok(Head {
+            cards,
+            group_traces,
+            tensors,
+            traces,
+        })
+    }
+
+    fn put(&self, kept: Stored, sets: &[Vec<String>]) -> Result<Restored, String> {
+        let Stored { head, contents } = kept;
+        let Head {
+            cards,
+            group_traces,
+            tensors,
+            traces,
+        } = self.read(&head, contents.len(), sets)?;
         // Every buffer named here before the engine has it: a drop then frees it there.
         let mut bound = Vec::with_capacity(cards.len());
         let mut buffers = HashMap::new();
@@ -623,6 +639,19 @@ impl Kept {
         let dram = DramRef::of(buffer, self.transposed, generation);
         TtTensor::on_device(dram, Shape::from(self.shape), self.dtype, device)
     }
+}
+
+/// The refusal of a file that is cut or damaged.
+fn whole() -> String {
+    "it is not one whole snapshot".to_string()
+}
+
+/// What a snapshot says of itself before its cards' bytes.
+struct Head {
+    cards: Vec<CardPart>,
+    group_traces: Vec<u8>,
+    tensors: Vec<Kept>,
+    traces: Vec<KeptTrace>,
 }
 
 struct KeptTrace {

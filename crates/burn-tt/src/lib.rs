@@ -56,6 +56,7 @@ mod scope;
 mod server;
 pub mod snapshot;
 pub mod storage;
+mod switches;
 mod tensor;
 mod topology;
 pub mod tp;
@@ -68,6 +69,8 @@ pub use error::TtError;
 pub use host_rows::{rows_from_host, rows_to_host, TileRows};
 pub use matmul_mode::MatmulMode;
 pub use numerics::{numerics, Numerics};
+#[doc(hidden)]
+pub use ops::attention_fallbacks_named;
 pub use ops::block_cache::{
     attention_chosen, attention_chosen_runs, block_cache_shape, blocks_fit, take_blocks,
     write_block_cache, ChosenShape,
@@ -79,8 +82,6 @@ pub use ops::chosen::{
     TOP_PAIRS,
 };
 pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from, DeltaWy};
-#[doc(hidden)]
-pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
 pub use ops::index::write_rows;
 #[doc(hidden)]
@@ -95,8 +96,6 @@ pub use ops::rounded::{
 };
 pub use ops::sandwich::{sum_norm_add, sum_norm_add_on, NormScale, StreamSum};
 pub use ops::short_conv::{causal_conv, conv_state_shift, window_rows, ConvEpilogue, WindowRows};
-#[doc(hidden)]
-pub use ops::short_conv::{causal_conv_on, conv_one_op, set_causal_conv, set_conv_one_op};
 pub use ops::sigmoid::sigmoid;
 pub use ops::{
     attention_bounded, attention_bounded_folded, attention_bounded_on, attention_online,
@@ -104,15 +103,9 @@ pub use ops::{
     attention_sinks_folded, combine_dense, fold_row, hyper_read_mix, hyper_write_norm, leave_out,
     matmul_grouped, matmul_grouped_dense, matmul_routed, matmul_routed_pair, moe_grouped_fused,
     route_pages, routed_rows_max, row_products, select_dense, set_accurate_matmul_slicing,
-    set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
-    set_softmax_rows_auto, set_softmax_short, sum_cards, top_k_ids, top_k_pick_normalize,
-    BoundedBias, BoundedKeys, DenseRows, Pages, PartialAttention, ATTENTION_COMPOSED,
-    ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
-};
-#[doc(hidden)]
-pub use ops::{
-    attention_fallbacks_named, kv_write_fused, pick_normalize, route_joined, set_kv_write_fused,
-    set_pick_normalize, set_route_joined,
+    set_exact_matmul_chunk_products, sum_cards, top_k_ids, top_k_pick_normalize, BoundedBias,
+    BoundedKeys, DenseRows, Pages, PartialAttention, ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
+    BOUNDED_MASKED,
 };
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
@@ -136,6 +129,13 @@ pub use server::{
     GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
     PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
 };
+#[doc(hidden)]
+pub use switches::{
+    causal_conv_on, conv_one_op, delta_rule_one_op, kv_write_fused, pick_normalize, route_joined,
+    set_argmax_row, set_attention_rows, set_causal_conv, set_conv_one_op, set_delta_rule_one_op,
+    set_kv_write_fused, set_pick_normalize, set_route_joined, set_softmax_rows,
+    set_softmax_rows_auto, set_softmax_short, set_split_row, set_state_in_place,
+};
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;
@@ -143,7 +143,7 @@ pub use tensor::{TtQTensor, TtTensor};
 #[doc(hidden)]
 pub use trace::{
     clear_unprotected_programs, gddr_free_bytes, host_stage_times, set_capture_reuse,
-    set_count_trace_bytes, set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
+    set_count_trace_bytes, set_l1_region, set_profile_buffer, set_residency,
 };
 pub use trace::{
     may_build, overwrite, stop_builds, tensors_read_by, Copied, SetFootprint, SharedStateTraces,
@@ -160,8 +160,6 @@ pub use tt_kernels::sfpu::candidates::{
 pub use tt_kernels::sfpu::SfpuOp;
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
-#[doc(hidden)]
-pub use views::set_split_row;
 
 #[cfg(feature = "fusion")]
 pub type Tt = burn_fusion::Fusion<TtBackend>;

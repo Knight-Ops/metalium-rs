@@ -246,6 +246,13 @@ fn make(r: &Request<'_>) -> Result<(), String> {
             log.display()
         ));
     }
+    if !dir.join("plan.json").exists() {
+        println!(
+            "{test} writes no plan; what it printed is in {}",
+            log.display()
+        );
+        return Ok(());
+    }
     let plan = read_plan(&dir)?;
     println!(
         "plan: done in {:.0} s\n\n{}",

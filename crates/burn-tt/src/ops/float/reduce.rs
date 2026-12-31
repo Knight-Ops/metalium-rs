@@ -44,7 +44,7 @@ fn argextreme(tensor: TtTensor, dim: usize, out_dtype: IntDType, minimum: bool) 
         [rows, cols] => dim == 1 && (rows <= 32 || cols <= 32 * tt_kernels::tensor::ARGMAX_RUN_MAX),
         _ => false,
     };
-    if row && ARGMAX_ROW.load(std::sync::atomic::Ordering::Relaxed) {
+    if row && crate::switches::argmax_row() {
         let device = tensor.device;
         let tensor = if minimum { float_neg(tensor) } else { tensor };
         let _part = crate::report::part("argmax/row");
@@ -62,9 +62,7 @@ fn argextreme(tensor: TtTensor, dim: usize, out_dtype: IntDType, minimum: bool) 
         );
     }
     // More long rows than a tile row: a tile row at a time, each read where it lies.
-    if ARGMAX_ROW.load(std::sync::atomic::Ordering::Relaxed)
-        && matches!(shape[..], [rows, _] if rows > 32 && dim == 1)
-    {
+    if crate::switches::argmax_row() && matches!(shape[..], [rows, _] if rows > 32 && dim == 1) {
         let parts = (0..shape[0]).step_by(32).map(|first| {
             let end = shape[0].min(first + 32);
             let rows = [(first..end).into(), (0..shape[1]).into()];

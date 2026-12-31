@@ -1,7 +1,6 @@
-//! One decoder layer ([`Layer`]) with its [`Mlp`], and what a fixed-shape pass shares among the layers.
+//! One decoder layer ([`Layer`]) with its feed-forward, and what a fixed-shape pass shares among the layers.
 
 use burn::module::Module;
-use burn::nn::Linear;
 use burn::tensor::activation::silu;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Bool, Tensor};
@@ -9,20 +8,11 @@ use burn::tensor::{Bool, Tensor};
 use super::attention::{GatedAttention, Reads};
 use super::config::Qwen35Config;
 use super::delta_net::GatedDeltaNet;
-use super::projection::{concat, split_columns};
+use super::projection::concat;
 use super::LayerState;
 use crate::kv_cache::FixedWrite;
-use crate::nn::{linear, project, CenteredNorm};
+use crate::nn::{CenteredNorm, JoinableMlp};
 use crate::rope::Rope;
-
-#[derive(Module, Debug)]
-pub struct Mlp<B: Backend> {
-    gate_proj: Option<Linear<B>>,
-    up_proj: Option<Linear<B>>,
-    down_proj: Linear<B>,
-    /// `gate|up` as one `[hidden, 2 ff]` matrix, the two then `None` ([`Qwen35::prepared`]).
-    pub(super) gate_up: Option<Linear<B>>,
-}
 
 /// One decoder layer: exactly one of `linear_attn` and `self_attn` is present
 /// ([`Qwen35Config::is_full`]).
@@ -32,39 +22,13 @@ pub struct Layer<B: Backend> {
     pub(super) linear_attn: Option<GatedDeltaNet<B>>,
     pub(super) self_attn: Option<GatedAttention<B>>,
     pub(super) post_attention_layernorm: CenteredNorm<B>,
-    pub(super) mlp: Mlp<B>,
+    pub(super) mlp: JoinableMlp<B>,
 }
 
-impl<B: Backend> Mlp<B> {
-    /// A SwiGLU MLP of inner width `ff`.
-    pub(crate) fn new(hidden: usize, ff: usize, device: &B::Device) -> Self {
-        Self {
-            gate_proj: Some(linear(hidden, ff, device)),
-            up_proj: Some(linear(hidden, ff, device)),
-            down_proj: linear(ff, hidden, device),
-            gate_up: None,
-        }
-    }
-
-    pub(crate) fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
-        let (gate, up) = match (&self.gate_up, &self.gate_proj, &self.up_proj) {
-            (Some(gate_up), _, _) => {
-                let y = project(x, gate_up);
-                let ff = y.dims()[2] / 2;
-                let [gate, up] = split_columns(y, [0, ff]);
-                (gate, up)
-            }
-            (None, Some(gate), Some(up)) => (project(x.clone(), gate), project(x, up)),
-            _ => unreachable!("the MLP's products, fused or apart"),
-        };
-        project(silu(gate) * up, &self.down_proj)
-    }
-
-    /// `gate|up` as one product.
-    pub(crate) fn fuse(&mut self) {
-        if let (Some(gate), Some(up)) = (self.gate_proj.take(), self.up_proj.take()) {
-            self.gate_up = Some(concat(&[gate, up]));
-        }
+/// `mlp`'s `gate|up` as one product.
+pub(super) fn join<B: Backend>(mlp: &mut JoinableMlp<B>) {
+    if let (Some(gate), Some(up)) = (mlp.gate_proj.take(), mlp.up_proj.take()) {
+        mlp.gate_up = Some(concat(&[gate, up]));
     }
 }
 
@@ -76,7 +40,7 @@ impl<B: Backend> Layer<B> {
             linear_attn: (!full).then(|| GatedDeltaNet::new(cfg, device)),
             self_attn: full.then(|| GatedAttention::new(cfg, device)),
             post_attention_layernorm: CenteredNorm::new(cfg.hidden, cfg.eps, device),
-            mlp: Mlp::new(cfg.hidden, cfg.ff, device),
+            mlp: JoinableMlp::new(cfg.hidden, cfg.ff, device),
         }
     }
 
@@ -100,7 +64,7 @@ impl<B: Backend> Layer<B> {
         };
         let x = x + mixed;
         let h = self.post_attention_layernorm.forward(x.clone());
-        x + self.mlp.forward(h)
+        x + self.mlp.forward(h, silu)
     }
 
     /// [`Self::forward`] over a [`HybridCache`]: the layer's state tensors in (`state`, its two:
@@ -131,7 +95,7 @@ impl<B: Backend> Layer<B> {
         };
         let x = x + mixed;
         let h = self.post_attention_layernorm.forward(x.clone());
-        (x + self.mlp.forward(h), state)
+        (x + self.mlp.forward(h, silu), state)
     }
 }
 

@@ -1,6 +1,6 @@
 //! [`Qwen4`] over a growing [`State`]: the host model's pass, its routed experts among it.
 
-use burn::tensor::activation::sigmoid;
+use burn::tensor::activation::{sigmoid, silu};
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
@@ -147,7 +147,7 @@ impl<B: Backend> Qwen4<B> {
             (None, chunks) => dense_experts(self.layout(), chunks, flat, &routing, &swiglu),
         };
         let _shared = section::<B>(&dev, "shared");
-        let shared = moe.shared_expert.forward(x.clone()).cast(DType::F32);
+        let shared = moe.shared_expert.forward(x.clone(), silu).cast(DType::F32);
         let gate = sigmoid(project(x, &moe.shared_expert_gate).cast(DType::F32));
         routed.reshape([n, t, h]) + gate * shared
     }
@@ -332,10 +332,8 @@ fn compare_router<B: Backend>(
 ) {
     let sfpu = burn_tt::row_products(flat, weight).expect("the SFPU's products take the router");
     let [rows, experts] = logits.dims();
-    let (a, b) = (
-        logits.clone().into_data().to_vec::<f32>().unwrap(),
-        sfpu.into_data().to_vec::<f32>().unwrap(),
-    );
+    let values = |t: Tensor<B, 2>| t.into_data().to_vec::<f32>().expect("F32 logits");
+    let (a, b) = (values(logits.clone()), values(sfpu));
     let order = |row: &[f32]| {
         let mut i: Vec<usize> = (0..experts).collect();
         i.sort_by(|&x, &y| row[y].total_cmp(&row[x]).then(x.cmp(&y)));

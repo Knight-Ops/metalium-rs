@@ -10,9 +10,11 @@ use burn::tensor::{Bool, Int, Tensor};
 
 use super::config::Qwen35Config;
 use super::layer::FixedAt;
-use super::projection::{concat, split_columns};
+use super::projection::concat;
 use crate::chosen_keys::{ChosenKeys, BY_ROW};
-use crate::nn::{linear, project, read_to, repeat_kv, write_at, CenteredNorm, KeyValues};
+use crate::nn::{
+    linear, project, read_to, repeat_kv, split_columns, write_at, CenteredNorm, KeyValues,
+};
 use crate::rope::Rope;
 
 /// Full attention with q/k norms, partial rotary embeddings and a sigmoid output gate.
@@ -52,7 +54,7 @@ impl<B: Backend> GatedAttention<B> {
         match (&self.qkv, &self.q_proj, &self.k_proj, &self.v_proj) {
             (Some(w), ..) => {
                 let (q, kv) = (2 * cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
-                split_columns(project(x, w), [0, q, q + kv])
+                split_columns(project(x, w), [q, kv, kv])
             }
             (None, Some(q), Some(k), Some(v)) => {
                 [project(x.clone(), q), project(x.clone(), k), project(x, v)]

@@ -217,7 +217,7 @@ pub(crate) const SOFTMAX: Pattern = Pattern {
     ],
     ends: &[(5, ChainKind::Softmax)],
     keep: &[],
-    gate: Some(crate::ops::softmax_short),
+    gate: Some(crate::switches::softmax_short),
     passes: Some(scales),
 };
 
@@ -238,7 +238,7 @@ pub(crate) const SCALED_SOFTMAX: Pattern = Pattern {
     ],
     ends: &[(6, ChainKind::Softmax)],
     keep: &[],
-    gate: Some(crate::ops::softmax_short),
+    gate: Some(crate::switches::softmax_short),
     passes: None,
 };
 
@@ -257,7 +257,7 @@ pub(crate) const PICK_NORMALIZE: Pattern = Pattern {
     ],
     ends: &[(4, ChainKind::PickNormalize), (5, ChainKind::PickNormalize)],
     keep: &[],
-    gate: Some(crate::ops::pick_normalize),
+    gate: Some(crate::switches::pick_normalize),
     passes: None,
 };
 
@@ -271,7 +271,7 @@ pub(crate) const PICK_RENORMALIZE: Pattern = Pattern {
     ],
     ends: &[(3, ChainKind::PickNormalize)],
     keep: &[],
-    gate: Some(crate::ops::pick_normalize),
+    gate: Some(crate::switches::pick_normalize),
     passes: None,
 };
 
@@ -284,7 +284,7 @@ pub(crate) const SUM_PRODUCTS: Pattern = Pattern {
     steps: &[Step::Mul(Arg::Input(0), Arg::Input(1)), Step::SumRows],
     ends: &[(2, ChainKind::SumProducts)],
     keep: &[],
-    gate: Some(crate::ops::route_joined),
+    gate: Some(crate::switches::route_joined),
     passes: None,
 };
 

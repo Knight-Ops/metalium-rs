@@ -2,6 +2,8 @@
 
 mod attention;
 mod eltwise;
+#[cfg(feature = "fusion")]
+mod fused;
 mod matmul;
 mod moe;
 mod reduce;
@@ -11,6 +13,8 @@ mod transfer;
 
 pub(crate) use attention::*;
 pub(crate) use eltwise::*;
+#[cfg(feature = "fusion")]
+pub(crate) use fused::*;
 pub(crate) use matmul::*;
 pub(crate) use moe::*;
 pub(crate) use reduce::*;

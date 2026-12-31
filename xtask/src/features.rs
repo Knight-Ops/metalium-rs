@@ -18,6 +18,11 @@ const BUILDS: &[&str] = &[
     "--package tt-serve --all-targets --features weights",
     // The program `glimmer-acceptance`.
     "--package tt-models --bins --features oracle",
+    // The backend without its fusion, without `std`, and with the features that no shipped crate turns on.
+    "--package burn-tt --all-targets --no-default-features",
+    "--package burn-tt --all-targets --no-default-features --features fusion",
+    "--package burn-tt --all-targets --no-default-features --features std,distributed",
+    "--package burn-tt --all-targets --features distributed,profile",
 ];
 
 /// The shipped crates as a user builds them: no gate beside them, and no feature that only a gate turns on.

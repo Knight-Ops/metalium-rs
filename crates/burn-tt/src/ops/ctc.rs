@@ -69,8 +69,6 @@ fn backward<B: Backend>(
 ) -> FloatTensor<B> {
     let [max_input_length, batch_size, num_classes] = log_probs.shape().dims::<3>();
     let max_target_len = targets.shape().dims::<2>()[1];
-    let max_l_prime_len = 2 * max_target_len + 1;
-    let device = B::float_device(&log_probs);
     let int_dtype: IntDType = targets.dtype().into();
 
     let alpha = AlphaCtx::<B>::compute(
@@ -82,24 +80,8 @@ fn backward<B: Backend>(
     );
     let nll = extract_loss::<B>(&alpha, target_lengths.clone());
 
-    // The reversed problem. Time: `t -> input_length - 1 - t`, clamped (the steps past a sample's
-    // input length are masked everywhere and read any valid row).
-    let t_index = B::int_expand(
-        B::int_reshape(
-            B::int_arange(0..max_input_length as i64, &device, int_dtype),
-            Shape::new([max_input_length, 1]),
-        ),
-        Shape::new([max_input_length, batch_size]),
-    );
-    let il_tn = B::int_expand(
-        B::int_reshape(input_lengths.clone(), Shape::new([1, batch_size])),
-        Shape::new([max_input_length, batch_size]),
-    );
-    let reversed_t = B::int_clamp(
-        B::int_sub(B::int_sub_scalar(il_tn, 1.into()), t_index),
-        0.into(),
-        (max_input_length as i64 - 1).max(0).into(),
-    );
+    // The reversed problem: each sample's steps and labels from its last to its first.
+    let reversed_t = reversed_steps::<B>(&input_lengths, max_input_length, int_dtype);
     let reversed_log_probs = B::float_gather(
         0,
         log_probs.clone(),
@@ -111,27 +93,9 @@ fn backward<B: Backend>(
             Shape::new([max_input_length, batch_size, num_classes]),
         ),
     );
-    // Labels: `j -> target_length - 1 - j`, clamped.
-    let reversed_targets = if max_target_len == 0 {
-        targets.clone()
-    } else {
-        let j = B::int_expand(
-            B::int_reshape(
-                B::int_arange(0..max_target_len as i64, &device, int_dtype),
-                Shape::new([1, max_target_len]),
-            ),
-            Shape::new([batch_size, max_target_len]),
-        );
-        let tl = B::int_expand(
-            B::int_reshape(target_lengths.clone(), Shape::new([batch_size, 1])),
-            Shape::new([batch_size, max_target_len]),
-        );
-        let index = B::int_clamp(
-            B::int_sub(B::int_sub_scalar(tl, 1.into()), j),
-            0.into(),
-            (max_target_len as i64 - 1).into(),
-        );
-        B::int_gather(1, targets.clone(), index)
+    let reversed_targets = match max_target_len {
+        0 => targets.clone(),
+        _ => reversed_labels::<B>(&targets, &target_lengths),
     };
     let alpha_reversed = AlphaCtx::<B>::compute(
         reversed_log_probs,
@@ -141,10 +105,87 @@ fn backward<B: Backend>(
         blank,
     );
 
-    // `beta[t, n, s] = alpha_reversed[input_length - 1 - t, n, 2 target_length - s]`.
+    let beta = beta_of::<B>(alpha_reversed.full, reversed_t, target_lengths, int_dtype);
+
+    ctc_grad_from_alpha_beta_default::<B>(
+        log_probs,
+        targets,
+        input_lengths,
+        grad_loss,
+        alpha.full,
+        beta,
+        nll,
+        blank,
+    )
+}
+
+/// `t -> input_length - 1 - t` of each sample, `[steps, samples]`, clamped: the steps past a sample's input
+/// length are masked everywhere and read any valid row.
+fn reversed_steps<B: Backend>(
+    input_lengths: &IntTensor<B>,
+    max_input_length: usize,
+    int_dtype: IntDType,
+) -> IntTensor<B> {
+    let [batch_size] = input_lengths.shape().dims::<1>();
+    let device = B::int_device(input_lengths);
+    let t_index = B::int_expand(
+        B::int_reshape(
+            B::int_arange(0..max_input_length as i64, &device, int_dtype),
+            Shape::new([max_input_length, 1]),
+        ),
+        Shape::new([max_input_length, batch_size]),
+    );
+    let il_tn = B::int_expand(
+        B::int_reshape(input_lengths.clone(), Shape::new([1, batch_size])),
+        Shape::new([max_input_length, batch_size]),
+    );
+    B::int_clamp(
+        B::int_sub(B::int_sub_scalar(il_tn, 1.into()), t_index),
+        0.into(),
+        (max_input_length as i64 - 1).max(0).into(),
+    )
+}
+
+/// `targets` (`[samples, labels]`, at least one label) with label `j` read at `target_length - 1 - j`, clamped.
+fn reversed_labels<B: Backend>(
+    targets: &IntTensor<B>,
+    target_lengths: &IntTensor<B>,
+) -> IntTensor<B> {
+    let [batch_size, max_target_len] = targets.shape().dims::<2>();
+    let device = B::int_device(targets);
+    let int_dtype: IntDType = targets.dtype().into();
+    let j = B::int_expand(
+        B::int_reshape(
+            B::int_arange(0..max_target_len as i64, &device, int_dtype),
+            Shape::new([1, max_target_len]),
+        ),
+        Shape::new([batch_size, max_target_len]),
+    );
+    let tl = B::int_expand(
+        B::int_reshape(target_lengths.clone(), Shape::new([batch_size, 1])),
+        Shape::new([batch_size, max_target_len]),
+    );
+    let index = B::int_clamp(
+        B::int_sub(B::int_sub_scalar(tl, 1.into()), j),
+        0.into(),
+        (max_target_len as i64 - 1).into(),
+    );
+    B::int_gather(1, targets.clone(), index)
+}
+
+/// Beta from the reversed problem's alpha:
+/// `beta[t, n, s] = alpha_reversed[input_length - 1 - t, n, 2 target_length - s]`.
+fn beta_of<B: Backend>(
+    alpha_reversed: FloatTensor<B>,
+    reversed_t: IntTensor<B>,
+    target_lengths: IntTensor<B>,
+    int_dtype: IntDType,
+) -> FloatTensor<B> {
+    let [max_input_length, batch_size, max_l_prime_len] = alpha_reversed.shape().dims::<3>();
+    let device = B::int_device(&reversed_t);
     let by_time = B::float_gather(
         0,
-        alpha_reversed.full,
+        alpha_reversed,
         B::int_expand(
             B::int_reshape(reversed_t, Shape::new([max_input_length, batch_size, 1])),
             Shape::new([max_input_length, batch_size, max_l_prime_len]),
@@ -191,18 +232,7 @@ fn backward<B: Backend>(
             Shape::new([max_input_length, batch_size, max_l_prime_len]),
         ),
     );
-    let beta = B::float_mask_fill(beta, beyond, f32::NEG_INFINITY.into());
-
-    ctc_grad_from_alpha_beta_default::<B>(
-        log_probs,
-        targets,
-        input_lengths,
-        grad_loss,
-        alpha.full,
-        beta,
-        nll,
-        blank,
-    )
+    B::float_mask_fill(beta, beyond, f32::NEG_INFINITY.into())
 }
 
 /// The state of the alpha recursion that the gradient reads.
@@ -214,7 +244,7 @@ struct AlphaCtx<B: Backend> {
 }
 
 impl<B: Backend> AlphaCtx<B> {
-    /// Burn's `AlphaCtx::compute`, unchanged but for the fields it keeps.
+    /// Burn's `AlphaCtx::compute`, unchanged but for the fields it keeps, and in one piece to be compared with it.
     fn compute(
         log_probs: FloatTensor<B>,
         targets: &IntTensor<B>,

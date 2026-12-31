@@ -14,6 +14,7 @@ use safetensors::tensor::{Dtype, TensorView};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 use tt_layout::bfp::BfpFormat;
+use tt_models::load::MappedFile;
 use tt_models::quant::{bfp_round_trip, Format};
 
 use crate::calibrate::Moment;
@@ -105,7 +106,7 @@ pub struct Bank {
 
 /// One matrix of a bank in one format, read from its file as it is asked for.
 pub struct Held {
-    map: memmap2::Mmap,
+    map: MappedFile,
     at: usize,
     /// `[inputs, outputs]`, and the other way around.
     pub dims: [usize; 2],
@@ -140,16 +141,16 @@ fn index_file(dir: &Path) -> PathBuf {
     dir.join("index.json")
 }
 
-/// GPTQ's matrix `m` in `format`, of a layer's file.
+/// GPTQ's matrix `m` in `format`, of a layer's file, and its dims.
 fn matrix<'a>(
     layer: &SafeTensors<'a>,
     m: &Matrix,
     format: BfpFormat,
-) -> Result<(&'a [u8], [usize; 2]), String> {
+) -> Result<(TensorView<'a>, [usize; 2]), String> {
     let name = format!("{}/{}", m.name, format_name(format));
     let t = layer.tensor(&name).map_err(|e| format!("{name}: {e}"))?;
     match (t.dtype(), t.shape()) {
-        (Dtype::BF16, &[k, n]) => Ok((t.data(), [k, n])),
+        (Dtype::BF16, &[k, n]) => Ok((t, [k, n])),
         (dtype, dims) => Err(format!("{name} is {dtype:?} {dims:?}, not a BF16 matrix")),
     }
 }
@@ -271,11 +272,9 @@ impl Bank {
     pub fn held(&self, m: &Matrix, format: BfpFormat) -> Result<Held, String> {
         let path = layer_file(&self.dir, m.layer);
         let map = files::map(&path)?;
-        let (at, dims) = {
-            let layer = SafeTensors::deserialize(&map).map_err(at(&path))?;
-            let (data, dims) = matrix(&layer, m, format).map_err(at(&path))?;
-            (data.as_ptr() as usize - map.as_ptr() as usize, dims)
-        };
+        let layer = map.tensors().map_err(|e| e.to_string())?;
+        let (t, dims) = matrix(&layer, m, format).map_err(at(&path))?;
+        let at = map.offset(&t);
         let turned = [dims[1], dims[0]];
         Ok(Held {
             map,
@@ -305,10 +304,10 @@ impl Bank {
         for (layer, wanted) in by_layer {
             let path = layer_file(&self.dir, layer);
             let map = files::map(&path)?;
-            let layer = SafeTensors::deserialize(&map).map_err(at(&path))?;
+            let layer = map.tensors().map_err(|e| e.to_string())?;
             for (m, format) in wanted {
-                let (data, dims) = matrix(&layer, m, format).map_err(at(&path))?;
-                out.insert(m.name.clone(), tensor(widen(data), dims));
+                let (t, dims) = matrix(&layer, m, format).map_err(at(&path))?;
+                out.insert(m.name.clone(), tensor(widen(t.data()), dims));
             }
         }
         Ok(out)
