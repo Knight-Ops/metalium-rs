@@ -7,23 +7,26 @@ use super::*;
 /// each to `emit` in order, and stop at the first error either returns.
 ///
 /// The host's expansion, for validation: it has no L1, so a [`SELECT_ROWS`]
-/// or [`SCATTER_ROWS`] index reads as `0` (see there).
+/// or [`SCATTER_ROWS`] index reads as `0` (see there). It takes any words: a record whose own sums
+/// would pass a word is refused before it expands ([`bounds::check`]), which the movers' expansions
+/// ([`expand_reads_into`], [`expand_writes`]) leave to it.
 pub fn expand(
     rec: &[[u32; 8]],
     emit: impl FnMut([u32; 8]) -> Result<(), MoverError>,
 ) -> Result<(), MoverError> {
+    bounds::check(rec)?;
     let mut zero = |_| 0;
     match rec.first() {
         Some(h) if h[0] == GATHER_INDEXED => {
             let g = indexed_gather(rec, &mut zero)?;
+            bounds::check(&g)?;
             expand_for::<true, true>(&g, &mut zero, &mut Entries(emit))
         }
         _ => expand_for::<true, true>(rec, &mut zero, &mut Entries(emit)),
     }
 }
 
-/// [`expand`] of the reading records only ([`Direction::Read`]): what RISCV
-/// B's firmware calls, so the writing records' code is not in its image. A
+/// [`expand`] of the reading records only ([`Direction::Read`]), of a record [`expand`] takes. A
 /// writing record is [`MoverError::DIRECTION`]. `index` reads the L1 word
 /// at an address, for [`SELECT_ROWS`]; the caller has made the indices
 /// visible (waited for the reads that fetched them) before it calls.

@@ -3,6 +3,7 @@ use super::*;
 mod entry;
 mod loops;
 mod read_plan;
+mod record_words;
 mod tile_to_tile;
 mod words;
 

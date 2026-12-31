@@ -16,6 +16,7 @@
 //! below, followed by two entries per tensor; [`len`] says how many entries in
 //! all. Records sit in a list among plain entries, and a list never splits one.
 
+mod bounds;
 mod by_column;
 mod expand;
 mod gather;
