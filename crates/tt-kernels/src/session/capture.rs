@@ -62,27 +62,9 @@ impl<T: Transport> Session<T> {
             if let (Some((generation, program)), Some((_, dst_fmt)), Some(at)) =
                 (&setup, &kernel_descriptors, setup_at)
             {
-                // As the host staged it (`Resident::begin`): thread 0 alone,
-                // the others given nothing to run.
-                out.poke_descriptor(
-                    0,
-                    &tt_isa::mailbox::Descriptor {
-                        thread_index: 0,
-                        dst_access_fmt: *dst_fmt,
-                        push_window,
-                        ..Default::default()
-                    },
-                );
-                let (at, len) = (crate::l1::address(at), program.len() as u32);
-                let rel = generation.wrapping_sub(base);
-                out.stream.push(
-                    words::Kernel {
-                        op: words::KernelOp::Run,
-                        generation: rel,
-                        programs: [(at, len), (at, 0), (at, 0)],
-                    }
-                    .encode(),
-                );
+                let program = (crate::l1::address(at), program.len() as u32);
+                let generation = generation.wrapping_sub(base);
+                record_setup(&mut out, *dst_fmt, push_window, generation, program);
             }
             if let Some((descriptors, _)) = &kernel_descriptors {
                 for (t, d) in descriptors.iter().enumerate() {
@@ -97,67 +79,14 @@ impl<T: Transport> Session<T> {
                 }
             })?;
             if seg.streaming {
-                for programs in &seg.programs {
-                    for role in 0..3 {
-                        if programs.roles()[role].is_empty() {
-                            continue;
-                        }
-                        let stored = stored_program(
-                            programs,
-                            role,
-                            self.settings.ttinsn,
-                            self.next_op.label,
-                        )?;
-                        let Ok(crate::program_cache::Placed::Hit(address)) = self.units[u]
-                            .programs
-                            .place_hashed(&stored.words, stored.hash)
-                        else {
-                            return Err(TensorError::Shape(
-                                "stream body disappeared during capture".into(),
-                            ));
-                        };
-                        let programs = &mut self.units[u].programs;
-                        if programs.hold(address) {
-                            programs.protect(address);
-                            held.push((programs.generation(), address));
-                        }
-                    }
-                }
+                self.hold_stream_bodies(u, seg, &mut held)?;
                 crate::dm::check_pair(&relative).map_err(|code| {
                     TensorError::Shape(format!(
                         "captured `{}` breaks the ownership rules: mover error {code}",
                         seg.what
                     ))
                 })?;
-                // The sections are stored with the stream when the capture ends, so a
-                // trace takes one region a unit (`store_stream`); the offsets are
-                // filled in then.
-                let writer_at = 1 + relative[0][1] as usize;
-                let mut counts = [0u32; 2];
-                for (i, part) in [&relative[1..writer_at], &relative[writer_at..]]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let words = trace::chunked(part);
-                    out.sections_composition
-                        .add(&trace::Composition::of(part, words.len()));
-                    counts[i] = words.len() as u32;
-                    out.pending_sections.push(words);
-                }
-                out.sections.extend(counts);
-                out.pair_calls.push(out.stream.len());
-                out.stream.push(
-                    words::PairCall {
-                        read_channel: 0,
-                        read_offset: 0,
-                        read_count: counts[0],
-                        write_channel: 0,
-                        write_offset: 0,
-                        write_count: counts[1],
-                        capacity: relative[0][3],
-                    }
-                    .encode(),
-                );
+                record_pair(&mut out, &relative);
             } else {
                 out.stream.extend(relative);
             }
@@ -174,6 +103,35 @@ impl<T: Transport> Session<T> {
         out.held_programs.extend(held);
         self.capture_mut()?.units[u] = out;
         result
+    }
+
+    /// Hold, for the open capture, the programs streaming `seg` names on unit `u`: its scripts name
+    /// them, no entry does. Those not held before go to `held`, each with its cache's generation.
+    fn hold_stream_bodies(
+        &mut self,
+        u: usize,
+        seg: &Segment,
+        held: &mut Vec<(u64, u64)>,
+    ) -> Result<(), TensorError> {
+        let programs = &mut self.units[u].programs;
+        for kernel in &seg.programs {
+            for role in (0..3).filter(|&role| !kernel.roles()[role].is_empty()) {
+                let stored =
+                    stored_program(kernel, role, self.settings.ttinsn, self.next_op.label)?;
+                let Ok(crate::program_cache::Placed::Hit(address)) =
+                    programs.place_hashed(&stored.words, stored.hash)
+                else {
+                    return Err(TensorError::Shape(
+                        "stream body disappeared during capture".into(),
+                    ));
+                };
+                if programs.hold(address) {
+                    programs.protect(address);
+                    held.push((programs.generation(), address));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The capture in progress, for what only a capture does.
@@ -377,4 +335,64 @@ impl<T: Transport> Session<T> {
     pub fn probe_captures(&self) -> u64 {
         self.traces.begun()
     }
+}
+
+/// Record a setup run, `program`'s address and words, as the host staged it (`Resident::begin`):
+/// thread 0 alone, the others given nothing to run.
+fn record_setup(
+    out: &mut trace::UnitCapture,
+    dst_access_fmt: u32,
+    push_window: u32,
+    generation: u32,
+    program: (u32, u32),
+) {
+    out.poke_descriptor(
+        0,
+        &tt_isa::mailbox::Descriptor {
+            thread_index: 0,
+            dst_access_fmt,
+            push_window,
+            ..Default::default()
+        },
+    );
+    let (at, _) = program;
+    out.stream.push(
+        words::Kernel {
+            op: words::KernelOp::Run,
+            generation,
+            programs: [program, (at, 0), (at, 0)],
+        }
+        .encode(),
+    );
+}
+
+/// Record the packet `pair`. Its sections are stored with the stream when the capture ends, so that
+/// a trace takes one region a unit (`store_stream`); the call's offsets are filled in then.
+fn record_pair(out: &mut trace::UnitCapture, pair: &[[u32; 8]]) {
+    let writer_at = 1 + pair[0][1] as usize;
+    let mut counts = [0u32; 2];
+    for (count, part) in counts
+        .iter_mut()
+        .zip([&pair[1..writer_at], &pair[writer_at..]])
+    {
+        let words = trace::chunked(part);
+        out.sections_composition
+            .add(&trace::Composition::of(part, words.len()));
+        *count = words.len() as u32;
+        out.pending_sections.push(words);
+    }
+    out.sections.extend(counts);
+    out.pair_calls.push(out.stream.len());
+    out.stream.push(
+        words::PairCall {
+            read_channel: 0,
+            read_offset: 0,
+            read_count: counts[0],
+            write_channel: 0,
+            write_offset: 0,
+            write_count: counts[1],
+            capacity: pair[0][3],
+        }
+        .encode(),
+    );
 }
