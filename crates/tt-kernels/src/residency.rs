@@ -37,6 +37,7 @@ mod delivery;
 mod fit;
 mod from_capture;
 mod index;
+mod kinds;
 mod planner;
 #[cfg(test)]
 mod reference;
@@ -52,6 +53,7 @@ pub use check::Hazard;
 pub use delivery::{holders, rectangles, RowScheme};
 pub(crate) use from_capture::entries_with_sections;
 pub(crate) use index::Index;
+pub use kinds::Kinds;
 pub use planner::cap;
 pub(crate) use repeats::signatures;
 pub use repeats::{period, Period};
@@ -142,90 +144,9 @@ pub struct Use {
     /// `SCATTER` expands to. Not a product's `GATHER`, a padding fill, a row select or scatter, a
     /// transposing or broadcasting read.
     pub plain: bool,
-    /// The kinds of move that touched it ([`access`], a bit each): what a planner allowing more
-    /// than plain moves would have to redirect. Development census only (`l1-dataflow` Phase 0).
-    pub kinds: u16,
-}
-
-/// The kinds of move a [`Use`] records ([`Use::kinds`]), a bit each.
-#[doc(hidden)]
-pub mod access {
-    /// A move [`super::Use::plain`] counts as plain.
-    pub const PLAIN: u16 = 1 << 0;
-    /// A product's `GATHER` reading its `A` operand.
-    pub const GATHER_A: u16 = 1 << 1;
-    /// A product's `GATHER` reading its `B` operand (a weight stream's, or any other).
-    pub const GATHER_B: u16 = 1 << 2;
-    /// A broadcasting read: a tile row or column met by a whole tensor (`READ_RUN_BROADCAST_ROW` or `_COL`,
-    /// `READ_BROADCAST_COL`).
-    pub const BROADCAST: u16 = 1 << 3;
-    /// A transposing read (`READ_TRANSPOSED`, `READ_RUN_TRANSPOSED`).
-    pub const TRANSPOSED: u16 = 1 << 4;
-    /// A `READ_RUN` with other flags (a column of tiles for a reduction over rows).
-    pub const COLUMN: u16 = 1 << 5;
-    /// A padding fill and its write back (`FILL_PAD`, `PAD_WRITE`).
-    pub const PAD: u16 = 1 << 6;
-    /// Rows an index chooses (`SELECT_ROWS`, `SCATTER_ROWS`, `GATHER_INDEXED`, `POKE_RUN`).
-    pub const ROWS: u16 = 1 << 7;
-    /// Anything else.
-    pub const OTHER: u16 = 1 << 8;
-    /// Each bit's name, in bit order.
-    pub const NAMES: [&str; 9] = [
-        "plain",
-        "gather A",
-        "gather B",
-        "broadcast",
-        "transposed",
-        "column",
-        "pad",
-        "rows",
-        "other",
-    ];
-
-    /// The kind of move `w`, plain or expanded from the record `head`.
-    pub fn of(head: Option<[u32; 8]>, w: [u32; 8]) -> u16 {
-        use tt_isa::dm::{op, record};
-        match head {
-            None => match w[0] {
-                op::READ | op::WRITE => PLAIN,
-                op::READ_TRANSPOSED => TRANSPOSED,
-                op::READ_BROADCAST_COL => BROADCAST,
-                _ => OTHER,
-            },
-            Some(h) => match h[0] {
-                record::READ_RUN => match h[4] {
-                    0 => PLAIN,
-                    f if f & (record::READ_RUN_BROADCAST_ROW | record::READ_RUN_BROADCAST_COL)
-                        != 0 =>
-                    {
-                        BROADCAST
-                    }
-                    f if f & record::READ_RUN_TRANSPOSED != 0 => TRANSPOSED,
-                    _ => COLUMN,
-                },
-                record::WRITE_RUN | record::SCATTER => PLAIN,
-                // `A` goes to `a_at` (`h[2]`), `B` to `b_at` (`h[3]`): which side of the higher one
-                // the read lands on says which operand it is.
-                record::GATHER => {
-                    let b = match h[3] >= h[2] {
-                        true => w[4] >= h[3],
-                        false => w[4] < h[2],
-                    };
-                    if b {
-                        GATHER_B
-                    } else {
-                        GATHER_A
-                    }
-                }
-                record::FILL_PAD | record::PAD_WRITE => PAD,
-                record::SELECT_ROWS
-                | record::SCATTER_ROWS
-                | record::GATHER_INDEXED
-                | record::POKE_RUN => ROWS,
-                _ => OTHER,
-            },
-        }
-    }
+    /// The kinds of move that touched it: what a planner allowing more than plain moves would
+    /// have to redirect. Read by the tests' census only.
+    pub kinds: Kinds,
 }
 
 impl Use {

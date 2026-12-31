@@ -407,8 +407,8 @@ impl ProfileReport {
         }
         let mut labels: BTreeMap<(&str, &str), Sum> = BTreeMap::new();
         let mut all = Sum::default();
-        for (o, w) in t.ops.iter().zip(&t.waits) {
-            let Some(m) = w.middle() else { continue };
+        for (o, op) in t.ops.iter().zip(&t.by_op) {
+            let Some(m) = op.waits.middle() else { continue };
             let Some(req) = Requests::on(o, m.unit) else {
                 continue;
             };
@@ -671,7 +671,7 @@ mod tests {
     /// The table reads each op on the unit its row says worked longest, not on another.
     #[test]
     fn the_requests_table_reads_the_slowest_unit() {
-        use super::super::waits::{OpWork, UnitWork};
+        use super::super::waits::UnitWork;
         let read = |len| [op::READ, 0, 0, 0x1000, 0x2_0000, len, 0, 0];
         let (mut slow, mut other) = (OpBytes::default(), OpBytes::default());
         slow.count(&[read(64), read(64), read(64)]);
@@ -690,14 +690,8 @@ mod tests {
             sums,
             ..UnitWork::default()
         };
-        let t = TraceSamples {
-            ops: vec![op],
-            waits: vec![OpWork {
-                slowest: vec![work],
-                ..OpWork::default()
-            }],
-            ..TraceSamples::default()
-        };
+        let mut t = TraceSamples::of(vec![op]);
+        t.by_op[0].waits.slowest.push(work);
         let mut out = String::new();
         ProfileReport::default().requests_table(&mut out, &t);
         assert!(

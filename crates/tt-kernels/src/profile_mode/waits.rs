@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use tt_device::trace::TraceEvent;
 use tt_isa::dm::{b_totals as bt, op, trace_mode};
 
-use super::{median, mover, Event, OpTime, ProfileReport, TraceSamples, UnitBarrier};
+use super::{median, mover, Event, OpSamples, OpTime, ProfileReport, TraceSamples, UnitBarrier};
 
 /// One row B wrote ([`bt::ROW_WORDS`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -400,7 +400,8 @@ impl TraceSamples {
         let told = |u: &UnitWork| {
             let (apart, s) = (u.clocks.apart()?, u.stamped?);
             let work = u.busy - u64::from(apart);
-            let mut fetched = self.samples[k]
+            let mut fetched = self.by_op[k]
+                .times
                 .iter()
                 .filter(|o| owned(o) == work)
                 .map(|o| o.fetch + o.read_ahead + o.patch);
@@ -410,14 +411,15 @@ impl TraceSamples {
                 .all(|f| f == first)
                 .then(|| s[Stamped::Control as usize].checked_sub(first))?
         };
-        self.waits[k].unit0.iter().filter_map(told).collect()
+        self.by_op[k].waits.unit0.iter().filter_map(told).collect()
     }
 
     /// Each op's whole time, the median over the replays that stamped it.
     fn op_spans(&self) -> Vec<Option<u64>> {
-        self.samples
+        let spans = |op: &OpSamples| -> Vec<u64> { op.times.iter().map(|o| o.span).collect() };
+        self.by_op
             .iter()
-            .map(|s| (!s.is_empty()).then(|| median(s.iter().map(|o| o.span).collect())))
+            .map(|op| (!op.times.is_empty()).then(|| median(spans(op))))
             .collect()
     }
 
@@ -443,13 +445,14 @@ impl TraceSamples {
     /// stamps: in a replay both told, known by the work to the cycle, each class is the same.
     pub fn cross_check(&self) -> CrossCheck {
         let mut out = CrossCheck::default();
-        for (k, (w, samples)) in self.waits.iter().zip(&self.samples).enumerate() {
-            for u in &w.unit0 {
+        for (k, op) in self.by_op.iter().enumerate() {
+            for u in &op.waits.unit0 {
                 let (Some(apart), Some(s)) = (u.clocks.apart(), u.stamped) else {
                     continue;
                 };
                 let part = |p: Stamped| s[p as usize];
-                let least = samples
+                let least = op
+                    .times
                     .iter()
                     .filter(|o| owned(o) == u.busy - u64::from(apart))
                     .map(|o| {
@@ -505,8 +508,8 @@ impl TraceSamples {
             }
         }
         for (k, replay) in ops {
-            if let Some(w) = self.waits.get_mut(k) {
-                w.add(&replay);
+            if let Some(op) = self.by_op.get_mut(k) {
+                op.waits.add(&replay);
             }
         }
     }
@@ -688,7 +691,8 @@ impl ProfileReport {
         for (&id, t) in &self.traces {
             let source = name(id);
             let spans = t.op_spans();
-            for (i, (o, w)) in t.ops.iter().zip(&t.waits).enumerate() {
+            for (i, (o, op)) in t.ops.iter().zip(&t.by_op).enumerate() {
+                let w = &op.waits;
                 let Some(m) = w.middle() else { continue };
                 let _ = write!(
                     out,
@@ -749,8 +753,8 @@ impl ProfileReport {
             let mut all = Parts::default();
             let mut classes: BTreeMap<(&str, &str), Parts> = BTreeMap::new();
             let (mut twice, mut untimed) = (0usize, 0usize);
-            for (k, w) in t.waits.iter().enumerate() {
-                let Some(m) = w.middle() else { continue };
+            for (k, op) in t.by_op.iter().enumerate() {
+                let Some(m) = op.waits.middle() else { continue };
                 // No replay stamped it, but the rows need no stamp: its slowest unit's time.
                 untimed += usize::from(spans[k].is_none());
                 let span = spans[k].unwrap_or(m.busy);
@@ -904,8 +908,8 @@ impl ProfileReport {
     pub fn waits_counted_twice(&self) -> usize {
         self.traces
             .values()
-            .flat_map(|t| &t.waits)
-            .flat_map(|w| &w.slowest)
+            .flat_map(|t| &t.by_op)
+            .flat_map(|op| &op.waits.slowest)
             .filter(|w| w.rest().is_some_and(|r| r < 0))
             .count()
     }
@@ -955,8 +959,7 @@ mod tests {
         const OPS: usize = 40;
         let seq: Vec<_> = (0..OPS as u32).map(arrive).collect();
         let mut t = TraceSamples {
-            samples: vec![Vec::new(); OPS],
-            waits: vec![OpWork::default(); OPS],
+            by_op: vec![OpSamples::default(); OPS],
             ..Default::default()
         };
         for replay in 0..8 {
@@ -992,10 +995,10 @@ mod tests {
                 .into_iter()
                 .enumerate()
             {
-                t.samples[k].push(o);
+                t.by_op[k].times.push(o);
             }
             for (k, w) in unit_work(0, &rows, &seq, Some(&events)).unwrap() {
-                t.waits[k].add(&[w]);
+                t.by_op[k].waits.add(&[w]);
             }
         }
         t
@@ -1011,7 +1014,10 @@ mod tests {
             Twins::of(&launching).unwrap()
         };
         let sound = chain(usize::MAX, |_| {});
-        assert!(sound.samples[2..38].iter().flatten().all(|o| o.fetch > 0));
+        assert!(sound.by_op[2..38]
+            .iter()
+            .flat_map(|op| &op.times)
+            .all(|o| o.fetch > 0));
         assert_eq!(twins(&sound).unlike, []);
         assert_eq!((twins(&sound).at[0], twins(&sound).at[4]), (400, 439));
         assert_eq!(sound.cross_check().differ, 0);
@@ -1050,12 +1056,8 @@ mod tests {
             }
         };
         let report = |hidden| {
-            let t = TraceSamples {
-                ops: vec![crate::profile_mode::OpInfo::default()],
-                waits: vec![op(hidden)],
-                samples: vec![Vec::new()],
-                ..TraceSamples::default()
-            };
+            let mut t = TraceSamples::of(vec![crate::profile_mode::OpInfo::default()]);
+            t.by_op[0].waits = op(hidden);
             let p = ProfileReport {
                 traces: [(1, t)].into(),
                 ..ProfileReport::default()

@@ -362,7 +362,7 @@ impl ProfileReport {
                 u.effective,
                 100.0 * u.idle / (u.span as f64 * f64::from(u.units)).max(1.0),
                 100.0 * u.idle / idle,
-                t.samples[i].len(),
+                t.by_op[i].times.len(),
                 if o.other_card {
                     "to wait for the other card"
                 } else {

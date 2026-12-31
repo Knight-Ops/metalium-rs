@@ -11,37 +11,36 @@ use crate::trace::UnitCapture;
 /// A move's kind: a gather's operand by where it lands, a run's by its flags, an index's rows.
 #[test]
 fn a_moves_kind_is_told_by_its_record() {
-    use access::*;
     use tt_isa::dm::{op, record};
     let read = |to: u32| [op::READ, 0, 0, 0, to, 64, 0, 0];
     // `A` lands at 0x1000 and up, `B` at 0x8000 and up; and the other way round.
     let mut gather = [0u32; 8];
     gather[0] = record::GATHER;
     (gather[2], gather[3]) = (0x1000, 0x8000);
-    assert_eq!(of(Some(gather), read(0x1040)), GATHER_A);
-    assert_eq!(of(Some(gather), read(0x8040)), GATHER_B);
+    assert_eq!(Kinds::of(Some(gather), read(0x1040)), Kinds::GATHER_A);
+    assert_eq!(Kinds::of(Some(gather), read(0x8040)), Kinds::GATHER_B);
     (gather[2], gather[3]) = (0x8000, 0x1000);
-    assert_eq!(of(Some(gather), read(0x8040)), GATHER_A);
-    assert_eq!(of(Some(gather), read(0x1040)), GATHER_B);
+    assert_eq!(Kinds::of(Some(gather), read(0x8040)), Kinds::GATHER_A);
+    assert_eq!(Kinds::of(Some(gather), read(0x1040)), Kinds::GATHER_B);
     let mut run = [0u32; 8];
     run[0] = record::READ_RUN;
     for (flags, kind) in [
-        (0, PLAIN),
-        (1, BROADCAST),
-        (2, BROADCAST),
-        (8, TRANSPOSED),
-        (4, COLUMN),
+        (0, Kinds::PLAIN),
+        (1, Kinds::BROADCAST),
+        (2, Kinds::BROADCAST),
+        (8, Kinds::TRANSPOSED),
+        (4, Kinds::COLUMN),
     ] {
         run[4] = flags;
-        assert_eq!(of(Some(run), read(0)), kind, "flags {flags}");
+        assert_eq!(Kinds::of(Some(run), read(0)), kind, "flags {flags}");
     }
     let mut rows = [0u32; 8];
     rows[0] = record::SELECT_ROWS;
-    assert_eq!(of(Some(rows), read(0)), ROWS);
-    assert_eq!(of(None, read(0)), PLAIN);
+    assert_eq!(Kinds::of(Some(rows), read(0)), Kinds::ROWS);
+    assert_eq!(Kinds::of(None, read(0)), Kinds::PLAIN);
     assert_eq!(
-        of(None, [op::READ_TRANSPOSED, 0, 0, 0, 0, 64, 0, 0]),
-        TRANSPOSED
+        Kinds::of(None, [op::READ_TRANSPOSED, 0, 0, 0, 0, 64, 0, 0]),
+        Kinds::TRANSPOSED
     );
 }
 

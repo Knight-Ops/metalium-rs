@@ -270,7 +270,7 @@ fn an_op_too_big_for_a_window_is_timed_whole_by_its_barriers() {
     p.drained(&[bare(), bare()]);
     let t = &p.traces[&7];
     assert_eq!(
-        t.whole[1],
+        t.by_op[1].whole,
         [230 - 145],
         "op 1, from op 0's barrier to its own"
     );
@@ -295,7 +295,7 @@ fn an_op_too_big_for_a_window_is_timed_whole_by_its_barriers() {
         2,
         "op 0's, up to its barrier"
     );
-    assert!(t.samples.iter().all(Vec::is_empty), "nothing of its parts");
+    assert_eq!(t.covered(), 0, "nothing of its parts");
     assert_eq!(t.whole_medians(), [None, Some(85), None]);
     assert_eq!(t.covered_spans(), 85);
     let report = ProfileReport {
@@ -341,9 +341,9 @@ fn an_op_too_big_for_a_window_is_timed_whole_by_its_barriers() {
     assert_eq!(trace_window(p.next_window(7)), (0, 3, LEAD));
     p.drained(&[bare(), bare()]);
     let t = &p.traces[&7];
-    assert!(t.samples[0].is_empty());
+    assert!(t.by_op[0].times.is_empty());
     assert_eq!(
-        t.samples[1].iter().map(|o| o.span).collect::<Vec<_>>(),
+        t.by_op[1].times.iter().map(|o| o.span).collect::<Vec<_>>(),
         [85]
     );
     let mut p = three_ops();
@@ -351,7 +351,8 @@ fn an_op_too_big_for_a_window_is_timed_whole_by_its_barriers() {
     assert_eq!(trace_window(p.next_window(7)), (0, 1, 0));
     p.drained(&[bare(), bare()]);
     assert_eq!(
-        p.traces[&7].samples[0]
+        p.traces[&7].by_op[0]
+            .times
             .iter()
             .map(|o| o.span)
             .collect::<Vec<_>>(),
@@ -434,8 +435,8 @@ fn a_partial_profile_says_what_it_covers() {
     p.next_window(7);
     p.drained(&[replay(), replay()]);
     // `replay` stamps all three ops, the window only the first.
-    for ops in &mut p.traces.get_mut(&7).unwrap().samples[1..] {
-        ops.clear();
+    for op in &mut p.traces.get_mut(&7).unwrap().by_op[1..] {
+        op.times.clear();
     }
     let report = |p: &Profiler| ProfileReport {
         ticks_per_us: 1.0,
@@ -511,7 +512,7 @@ fn a_replay_that_overflowed_on_another_unit_is_timed_on_unit_0() {
     assert_eq!(r.overflowed, vec![1]);
     assert_eq!((r.wall, r.ops), (Some(151), 3));
     assert!(
-        t.units.iter().all(Vec::is_empty),
+        t.by_op.iter().all(|op| op.units.is_empty()),
         "no unit's work from a partial replay"
     );
     let report = ProfileReport {

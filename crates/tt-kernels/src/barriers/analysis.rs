@@ -10,7 +10,7 @@ use super::footprint::{build_tracked_segments, footprint, SpaceAccess};
 use super::memory::{
     merge_intervals, overlaps_any, space_index, DepAcc, SpaceMemory, Units, MAX_SPACES,
 };
-use super::{Analysis, Class, OpDeps, IGNORE_DECLARED, NONE};
+use super::{latest_of, Analysis, Class, OpDeps, IGNORE_DECLARED};
 
 /// One dependency edge discovered by a per-space walk: in `op`, `unit` must follow `peer`'s `dep_op`.
 #[derive(Clone, Copy)]
@@ -117,9 +117,9 @@ pub(crate) fn analyse(
     let all_edges: Vec<Vec<DepEdge>> = if active_spaces.is_empty() {
         Vec::new()
     } else {
-        let mut bucket_of = [u16::MAX; MAX_SPACES];
+        let mut bucket_of = [None; MAX_SPACES];
         for (b, &s) in active_spaces.iter().enumerate() {
-            bucket_of[s] = b as u16;
+            bucket_of[s] = Some(b);
         }
         let n_buckets = active_spaces.len();
         let bucket_chunk =
@@ -140,14 +140,13 @@ pub(crate) fn analyse(
                                     continue;
                                 }
                                 let s = space_index(space);
-                                let b = bucket_of[s];
-                                if b == u16::MAX {
+                                let Some(b) = bucket_of[s] else {
                                     continue;
-                                }
+                                };
                                 if !write && !overlaps_any(&tracked[s], lo, hi) {
                                     continue;
                                 }
-                                local[usize::from(b)].push(SpaceAccess {
+                                local[b].push(SpaceAccess {
                                     op,
                                     unit,
                                     write,
@@ -184,12 +183,11 @@ pub(crate) fn analyse(
         edges.retain(|e| !e.is_empty());
         edges
     };
-    // The latest op each unit ran so far (`NONE`: none): what "everything" means for an unplaced
-    // move.
-    let mut latest: Vec<u32> = vec![NONE; n_units];
+    // The latest op each unit ran so far: what "everything" means for an unplaced move.
+    let mut latest: Vec<Option<u32>> = vec![None; n_units];
     let mut deps_all: Vec<OpDeps> = Vec::with_capacity(feet.len());
     let mut floor_of: Vec<Option<u32>> = Vec::with_capacity(feet.len());
-    let mut floors: Vec<Vec<u32>> = Vec::new();
+    let mut floors: Vec<Vec<Option<u32>>> = Vec::new();
     let mut cursors: Vec<usize> = vec![0; all_edges.len()];
     let mut unit_accs: Vec<DepAcc> = vec![DepAcc::default(); n_units];
     for (k, per) in feet.iter().enumerate() {
@@ -211,22 +209,19 @@ pub(crate) fn analyse(
         // An unplaced move follows every unit's latest op, and every unit of `k` with an unplaced
         // move must be recorded at `k32` in the new floor so later ops (even on one of those
         // units) wait for all the other units with unplaced moves in `k`.
-        let mut floor: Option<Vec<u32>> = None;
+        let mut floor: Option<Vec<Option<u32>>> = None;
         for (&u, accs) in per {
             if !accs.iter().any(|a| matches!(a, Access::Unknown)) {
                 continue;
             }
-            floor.get_or_insert_with(|| latest.clone())[usize::from(u)] = k32;
+            floor.get_or_insert_with(|| latest.clone())[usize::from(u)] = Some(k32);
             let ui = usize::from(u);
             if !active_units.contains(u) {
                 active_units.insert(u);
                 unit_accs[ui].clear();
             }
-            for (p, &j) in latest.iter().enumerate() {
-                let p = p as u16;
-                if j != NONE && p != u {
-                    unit_accs[ui].need(p, j);
-                }
+            for (p, j) in latest_of(&latest).filter(|&(p, _)| p != u) {
+                unit_accs[ui].need(p, j);
             }
         }
         if let Some(floor) = floor {
@@ -244,7 +239,7 @@ pub(crate) fn analyse(
             op_deps.push((u, d));
         }
         for &u in per.keys() {
-            latest[usize::from(u)] = k32;
+            latest[usize::from(u)] = Some(k32);
         }
         deps_all.push(op_deps);
     }
@@ -264,11 +259,8 @@ pub(crate) fn analyse(
         let floor: Units = match floor_of[k] {
             Some(f) => {
                 let mut set = Units::default();
-                for (p, &j) in floors[f as usize].iter().enumerate() {
-                    if j != NONE && j >= start {
-                        set.insert(p as u16);
-                    }
-                }
+                let ran = latest_of(&floors[f as usize]).filter(|&(_, j)| j >= start);
+                ran.for_each(|(p, _)| set.insert(p));
                 set
             }
             None => Units::default(),

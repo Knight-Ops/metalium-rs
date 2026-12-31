@@ -4,6 +4,14 @@ use super::*;
 
 use crate::profile_mode::op_tables::section_tables;
 
+/// An op of which only its units' times were told.
+fn of_units(units: Vec<UnitTime>) -> OpSamples {
+    OpSamples {
+        units,
+        ..OpSamples::default()
+    }
+}
+
 /// The sections' table: sums by section, costliest span first, untimed ops counted but not
 /// timed, crossings summed, no section named `(no section)`; nothing when no op names one.
 #[test]
@@ -107,9 +115,9 @@ fn f3s_ceiling_counts_the_writer_waits_the_next_op_need_not_wait_for() {
             // Unit 0 arrives last; both leave theirs alone.
             info(vec![(0, [1, 1]), (1, [1, 1])]),
         ],
-        units: vec![
-            vec![unit(0, 50, 40), unit(1, 0, 30)],
-            vec![unit(0, 0, 20), unit(1, 9, 10)],
+        by_op: vec![
+            of_units(vec![unit(0, 50, 40), unit(1, 0, 30)]),
+            of_units(vec![unit(0, 0, 20), unit(1, 9, 10)]),
         ],
         ..TraceSamples::default()
     };
@@ -230,11 +238,11 @@ fn the_products_table_sets_a_units_reads_against_its_span() {
                 ..OpInfo::default()
             },
         ],
-        units: vec![
-            vec![unit(0, 10, 4), unit(1, 12, 5)],
-            vec![unit(0, 200, 150), unit(1, 100, 80)],
-            vec![unit(0, 8, 6), unit(1, 7, 5)],
-            vec![unit(0, 5, 0), unit(1, 5, 0)],
+        by_op: vec![
+            of_units(vec![unit(0, 10, 4), unit(1, 12, 5)]),
+            of_units(vec![unit(0, 200, 150), unit(1, 100, 80)]),
+            of_units(vec![unit(0, 8, 6), unit(1, 7, 5)]),
+            of_units(vec![unit(0, 5, 0), unit(1, 5, 0)]),
         ],
         ..TraceSamples::default()
     };
@@ -291,7 +299,7 @@ fn the_products_table_sets_a_units_reads_against_its_span() {
     let mut none = String::new();
     let small = TraceSamples {
         ops: vec![t.ops[3].clone()],
-        units: vec![t.units[3].clone()],
+        by_op: vec![t.by_op[3].clone()],
         ..TraceSamples::default()
     };
     report.products_table(&mut none, &small, &[Some(time(9, 2))]);

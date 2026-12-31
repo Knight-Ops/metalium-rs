@@ -6,7 +6,8 @@ use tt_isa::noc::{Noc0, NocCoord};
 use super::error::{on, MeshError, Result};
 use super::meter::ExchangeRecord;
 use super::transfers::{list_size, slot_bytes, transfers_many, PROBE_LIST_PIECES};
-use super::{pair, ring, Mesh, ARRIVED, BELL};
+use super::{pair, ring, Mesh, ARRIVED, BELL, STREAM_ABORT};
+use crate::channel::cancel;
 use crate::graph::OpDesc;
 use crate::link::{Entry, LinkError, RingShape, Signal};
 use crate::session::Session;
@@ -63,7 +64,7 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// Refused once the senders stopped at a failed replay
+    /// Refused once the senders stopped at a failed replay or exchange
     /// ([`MeshError::Stopped`]).
     pub fn usable(&self) -> Result<()> {
         match &self.stopped {
@@ -462,7 +463,7 @@ impl<T: Transport> Mesh<T> {
         }
         self.hold(tensors);
         let mut parts: Vec<_> = descs.into_iter().zip(entries).map(Some).collect();
-        self.on_every(|m, c| {
+        self.on_every(lists, |m, c| {
             let (desc, entries) = parts[c].take().expect("each card's op once");
             m.ring_and_wait(c, "mesh exchange", entries, lists, desc)
         })
@@ -475,12 +476,17 @@ impl<T: Transport> Mesh<T> {
         }
     }
 
-    /// Run `f` for each card in turn, with any sync a card's session
-    /// would make at once (the profile mode, batching off) held until all
-    /// have issued: each card's part of an exchange waits for its
+    /// Run `f` for each card in turn, its part of an exchange of `lists`, with any sync a card's
+    /// session would make at once (the profile mode, batching off) held until all
+    /// have issued: each card's part waits for its
     /// neighbours' data, so a card that synced before they issued would wait
-    /// out its deadline (`Session::defer_sync`).
-    fn on_every(&mut self, mut f: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {
+    /// out its deadline (`Session::defer_sync`). Where a card does not issue, those that did are
+    /// let go ([`Mesh::part_from`]).
+    fn on_every(
+        &mut self,
+        lists: &[Vec<Entry>],
+        mut f: impl FnMut(&mut Self, usize) -> Result<()>,
+    ) -> Result<()> {
         for c in &mut self.cards {
             c.session.defer_sync(true);
         }
@@ -489,7 +495,8 @@ impl<T: Transport> Mesh<T> {
         for c in 0..self.len() {
             issued = f(self, c);
             self.last_issue[c] = Some((std::time::Instant::now(), issued.is_ok()));
-            if issued.is_err() {
+            if let Err(e) = &issued {
+                self.part_from(c, lists, e.to_string());
                 break;
             }
         }
@@ -503,6 +510,25 @@ impl<T: Transport> Mesh<T> {
             }
         }
         issued.and(finished)
+    }
+
+    /// Card `failed` did not issue its part of the exchange of `lists` (`why`), nor will those after
+    /// it: cancel ([`STREAM_ABORT`]) what each card before it waits for from them, so that its sync
+    /// says so rather than wait out its deadline. Where such a card sends to one of them or receives
+    /// from it, the counts of the two no longer agree, and the mesh stops ([`MeshError::Stopped`]).
+    fn part_from(&mut self, failed: usize, lists: &[Vec<Entry>], why: String) {
+        for (lane, list) in self.lanes.iter().zip(lists) {
+            let [from, to] = [lane.from, lane.to].map(|c| c < failed);
+            if list.is_empty() || from == to {
+                continue;
+            }
+            if to {
+                let card = &mut self.cards[lane.to];
+                let unit = card.words[card.side(lane.from)];
+                let _ = cancel(card.session.device(), &card.window, unit, STREAM_ABORT);
+            }
+            self.stopped = Some(format!("card {failed} did not issue its exchange: {why}"));
+        }
     }
 
     pub(super) fn load(&mut self, l: usize, list: &[Entry]) -> Result<()> {
@@ -585,7 +611,7 @@ impl<T: Transport> Mesh<T> {
         self.hold(f.tensors);
         let (what, lists) = ("mesh exchanges, folded", f.lists);
         let mut parts: Vec<_> = f.descs.into_iter().zip(f.entries).map(Some).collect();
-        self.on_every(|m, c| {
+        self.on_every(&lists, |m, c| {
             let (desc, entries) = parts[c].take().expect("each card's op once");
             let desc = desc.unwrap_or_else(|| OpDesc::new(what, [], []).moved_by("E1"));
             m.ring_and_wait(c, what, entries, &lists, desc)

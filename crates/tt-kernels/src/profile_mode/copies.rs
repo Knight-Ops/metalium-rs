@@ -101,11 +101,7 @@ mod tests {
             ..OpInfo::default()
         };
         let report = |ops: Vec<OpInfo>| {
-            let t = TraceSamples {
-                samples: vec![Vec::new(); ops.len()],
-                ops,
-                ..TraceSamples::default()
-            };
+            let t = TraceSamples::of(ops);
             let mut out = String::new();
             ProfileReport::default().copies_table(&mut out, &t);
             out

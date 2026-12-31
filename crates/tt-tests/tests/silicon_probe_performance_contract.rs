@@ -906,11 +906,12 @@ fn copy_spans(
         v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
     };
     let spans: Vec<f64> = t
-        .samples
+        .by_op
         .iter()
-        .map(|reps| {
+        .map(|op| {
             median(
-                reps.iter()
+                op.times
+                    .iter()
                     .map(|r| r.span as f64 / report.ticks_per_us)
                     .collect(),
             )

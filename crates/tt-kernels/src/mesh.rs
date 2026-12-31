@@ -105,7 +105,7 @@ pub struct Mesh<T: Transport> {
     fold: Option<Fold>,
     /// The next [`MeshTrace`] number.
     next_trace: u64,
-    /// Why the senders stopped, after a replay failed
+    /// Why the senders stopped, after a replay or an exchange failed
     /// ([`MeshError::Stopped`]): `None` while they are usable.
     stopped: Option<String>,
     /// The threads that run the cards' parts of [`Mesh::each_card`] past card

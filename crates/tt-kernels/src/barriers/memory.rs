@@ -147,11 +147,6 @@ impl Readers {
     }
 
     #[inline]
-    fn clear(&mut self) {
-        *self = Self::Empty;
-    }
-
-    #[inline]
     fn has(&self, u: u16, k: u32) -> bool {
         match self {
             Self::Empty => false,
@@ -249,6 +244,15 @@ struct Seg {
 }
 
 impl Seg {
+    /// A segment to `end` that op `k` on unit `u` wrote, read by none since.
+    fn written(end: u64, u: u16, k: u32) -> Self {
+        Self {
+            end,
+            writer: Some((u, k)),
+            readers: Readers::Empty,
+        }
+    }
+
     #[inline]
     fn has_read(&self, u: u16, k: u32) -> bool {
         self.writer == Some((u, k)) || self.readers.has(u, k)
@@ -291,12 +295,12 @@ impl SpaceMemory {
 
     /// Split so that a segment starts at `at`, if one strictly covers it.
     fn split(map: &mut BTreeMap<u64, Seg>, at: u64) {
-        let Some((&start, seg)) = map.range(..at).next_back() else {
+        let Some((_, seg)) = map.range_mut(..at).next_back() else {
             return;
         };
         if seg.end > at {
             let right = seg.clone();
-            map.get_mut(&start).unwrap().end = at;
+            seg.end = at;
             map.insert(at, right);
         }
     }
@@ -338,15 +342,13 @@ impl SpaceMemory {
             return;
         }
         if write {
-            if let Some((&s, seg)) = self.map.range(..=lo).next_back() {
+            if let Some((&s, seg)) = self.map.range_mut(..=lo).next_back() {
                 if seg.end >= hi {
                     if seg.writer == Some((u, k)) && seg.readers.is_empty() {
                         return;
                     }
                     if s == lo && seg.end == hi {
-                        let seg = self.map.get_mut(&s).unwrap();
-                        seg.writer = Some((u, k));
-                        seg.readers.clear();
+                        *seg = Seg::written(hi, u, k);
                         return;
                     }
                 }
@@ -357,43 +359,29 @@ impl SpaceMemory {
             for (&s, seg) in self.map.range(lo..hi) {
                 self.scratch.push((s, seg.end));
             }
-            match self.scratch.len() {
-                0 => {}
-                1 => {
-                    let seg = self.map.get_mut(&self.scratch[0].0).unwrap();
-                    seg.writer = Some((u, k));
-                    seg.readers.clear();
+            // Segments that touch become one, which takes the first one's place.
+            let mut i = 0;
+            while i < self.scratch.len() {
+                let (start, mut end) = self.scratch[i];
+                i += 1;
+                while i < self.scratch.len() && self.scratch[i].0 == end {
+                    self.map.remove(&self.scratch[i].0);
+                    end = self.scratch[i].1;
+                    i += 1;
                 }
-                _ => {
-                    let mut i = 0;
-                    while i < self.scratch.len() {
-                        let span_start = self.scratch[i].0;
-                        let mut span_end = self.scratch[i].1;
-                        let mut j = i + 1;
-                        while j < self.scratch.len() && self.scratch[j].0 == span_end {
-                            span_end = self.scratch[j].1;
-                            self.map.remove(&self.scratch[j].0);
-                            j += 1;
-                        }
-                        let seg = self.map.get_mut(&span_start).unwrap();
-                        seg.end = span_end;
-                        seg.writer = Some((u, k));
-                        seg.readers.clear();
-                        i = j;
-                    }
-                }
+                self.map.insert(start, Seg::written(end, u, k));
             }
             return;
         }
 
         // Read (`write == false`): avoid splitting a covering segment that already records `(u, k)`.
-        if let Some((&s, seg)) = self.map.range(..=lo).next_back() {
+        if let Some((&s, seg)) = self.map.range_mut(..=lo).next_back() {
             if seg.end >= hi {
                 if seg.has_read(u, k) {
                     return;
                 }
                 if s == lo && seg.end == hi {
-                    self.map.get_mut(&s).unwrap().readers.set(u, k);
+                    seg.readers.set(u, k);
                     return;
                 }
             }
@@ -447,7 +435,8 @@ impl SpaceMemory {
                 self.map.remove(&rm);
             }
             for (ks, new_end) in merges {
-                self.map.get_mut(&ks).unwrap().end = new_end;
+                let first = self.map.get_mut(&ks);
+                first.expect("a run's first segment stays").end = new_end;
             }
         }
     }
