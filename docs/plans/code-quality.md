@@ -38,9 +38,9 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | Category | Current state |
 |---|---|
 | **God files** | Files that do several jobs: `cargo xtask check-quality --list` names every file over 1,000 lines, and `xtask/quality-ratchet.toml` holds those over 2,500 with a reason each. |
-| **Soundness & safety (P0)** | No known gap. Undocumented `unsafe`: 21 on the host. |
+| **Soundness & safety (P0)** | No known gap. Every `unsafe` has its proof, which Clippy (`undocumented_unsafe_blocks`, denied) and `check-quality` hold. |
 | **Duplication** | `tt-models` has an `Mlp` in four files (`vit.rs`, `llama/layer.rs`, `nn/mlp.rs`, `qwen35/layer.rs`). |
-| **Lints & CI gaps** | Three lints of `[workspace.lints]` still at `allow`, by sites on the host: `elided_lifetimes_in_paths` (90), `undocumented_unsafe_blocks` (25), `unsafe_op_in_unsafe_fn` (0, denied there); the lints that single places allow, by crate, are in `xtask/quality-ratchet.toml` (30 functions of host crates and firmware ask for more than seven arguments, tests not counted); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
+| **Lints & CI gaps** | One lint of `[workspace.lints]` still at `allow`: `unused_workspace_dependencies` (until a crate uses `bitflags`); the lints that single places allow, by crate, are in `xtask/quality-ratchet.toml` (30 functions of host crates and firmware ask for more than seven arguments, tests not counted); 245 functions over the 120 lines of `clippy.toml` (`too_many_lines`, off). |
 | **Panics, config & globals** | Outside tests, 572 `.unwrap()`s (319 in `tt-kernels`, 150 in `tt-tests`, 75 in `xtask`), 16 `.expect()`s and no `panic!()` where outside input is read, and 53 `env::var` reads outside `config.rs` (none in `burn-tt`, 3 in `tt-kernels`); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
 | **Tests & tooling drag** | `tt-tests` builds **459 standalone integration test binaries** (208k LOC; 41–107 GB `target/debug`, forcing CI to delete ~20 GB of runner SDKs) with **169 copy-pasted `with_session` helpers**; `xtask` (19.9k LOC) has 8 manual CLI parsers, 3 JSON parsers (one with a UTF-8 slice panic), 27 `Command::new` sites, and missing card lock in `conformance --silicon`. |
 
@@ -101,9 +101,8 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope:**
   - The shared argument types are there: `tensor::{Operand, Product, ProductJobs, Routes, Grouped, RoutedProduct,
     GroupedProduct, BatchedProduct}`, `matmul::{Arithmetic, KernelForm}`, `attention::{Operands, Rows, Partials,
-    OnlineHeads}`, `moe_fused::Experts`, `link::LinkEnd`. `burn-tt`'s server passes them on. 15 functions outside `sfpu/`
-    still ask for more than seven arguments: those named in `W2.A`, `W2.B` and `W2.D`, and the host's
-    reference in `grouped_filter.rs`.
+    OnlineHeads}`, `moe_fused::Experts`, `link::LinkEnd`. `burn-tt`'s server passes them on. No function outside `sfpu/`
+    asks for more than seven arguments.
   - Print `memo::counts()` with `TT_HOST_TIMES` at the end of a serving run. Those of kernel
     programs have a bound (`memo::MOST`); another gets one only if it keeps growing.
 - **Gate:** `cargo test -p tt-kernels`, clippy clean.
@@ -124,18 +123,16 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 
 ## Wave 2 — `tt-kernels` god-file decomposition, borrow splitting & trait convergence (4 parallel agents)
 
-### `W2.A` — `Session`'s states, long functions and arguments
+### `W2.A` — `Session`'s states and long functions
 - **Owned files:** `crates/tt-kernels/src/session.rs` (the struct, its modules and re-exports) and `crates/tt-kernels/src/session/**`.
 - **Scope:**
   - Gate the `probe_*` fault injectors behind `#[cfg(any(test, feature = "test-probes"))]`.
-  - Five functions still ask for more than seven arguments: `matmul_on` (`session/submit.rs`), `matmul_weight_stream`, `matmul_dram_batched_with`, `delta_rule_with` and `delta_blocks_with` (`session/ops/`). No group among theirs has a meaning of its own yet.
   - `ProgramCache::fingerprint` (`crates/tt-kernels/src/program_cache/transitions.rs`) is computed twice for a unit of a replay after another trace's, once to find the record and once to check it, which is 8 of the 12 allocations such a unit costs (`crates/tt-dummy/tests/replay_allocations.rs`).
 - **Gate:** Byte-identical `TT_PROBE_TRACE_DIGEST=1`, `cargo test -p tt-kernels`, silicon decode bench confirming reduced replay host time.
 
-### `W2.B` — `tensor/`: the last long argument lists
+### `W2.B` — `tensor/`: its probes
 - **Owned files:** `crates/tt-kernels/src/tensor.rs`, `crates/tt-kernels/src/tensor/**` (the products are in `tensor/matmul_dram/`).
 - **Scope:**
-  - Give `rope_blocks_into`, `rms_divide`, `upload_bits`, `sfpu_eltwise`, `sfpu_eltwise_as`, `sfpu_programs` and `reduce_programs` types for what their callers in `session/` and `tile_op/` pass together.
   - Gate the `PROBE_*` statics behind `test-probes`.
 - **Gate:** `cargo test -p tt-kernels` + byte-identical `TT_PROBE_TRACE_DIGEST=1`.
 
@@ -150,7 +147,6 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 - **Scope:**
   - `block_jobs` (`tile_op/lower.rs`, 354L), `diagnostic_impl` (`source_banks.rs`, 303L) and `eltwise_spread` (`tile_op/sfpu.rs`, 235L) are each still one function: cut them where a stage has a name.
   - `matmul/host_tilize.rs` knows FP32's face order beside `tt-layout`, whose own path goes datum by datum: move the fast path (`tilize_serial`, `detilize_band`) there, and leave the threads here.
-  - `tile_op::matmul()` (ten arguments, its callers in `tensor/`) and `matmul::matmul` (nine) still allow `too_many_arguments`.
   - Converge matmul entry onto `TileOp`/`Microkernel` (retiring `matmul_on`'s host-staged path per `roadmap.md`).
 - **Gate:** `cargo test -p tt-kernels` + matmul simulator/silicon gates.
 

@@ -265,7 +265,7 @@ impl ProgramCache {
     /// anything runs it. `None` for a cache of another region.
     pub(crate) fn read_from(
         &self,
-        r: &mut Reader,
+        r: &mut Reader<'_>,
         programs: &[(Arc<[u32]>, u64)],
     ) -> Option<ProgramCache> {
         let mut c = ProgramCache::new(self.region);

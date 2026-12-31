@@ -20,6 +20,8 @@
 //! - [`watch`]: a log line and counts of each request, and the limits it is held to;
 //! - [`stop`]: how the server ends, by its process's signals.
 
+#![forbid(unsafe_code)]
+
 pub mod api;
 pub mod engine;
 pub mod grammar;

@@ -5,6 +5,8 @@
 //!
 //! Asking and scoring are two commands, so that the cards are held only while a model answers.
 
+#![forbid(unsafe_code)]
+
 mod judge;
 mod tasks;
 

@@ -129,7 +129,7 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, RESET_BUDGET)
     }
 
-    /// Element-wise `a (op) b` in GDDR, on the SFPU ([`tensor::sfpu_eltwise`]).
+    /// Element-wise `a (op) b` in GDDR, on the SFPU ([`tensor::SfpuEltwise`]).
     /// An op with no SFPU program is refused: the data mover does no
     /// arithmetic.
     pub fn eltwise(
@@ -182,21 +182,28 @@ impl<T: Transport> Session<T> {
             false => a.rows,
         };
         let twin = self.new_twin(rows, a.cols, out_elem)?;
+        let asked = tensor::SfpuEltwise {
+            op,
+            a,
+            b,
+            c,
+            twin: twin.as_ref(),
+            out,
+        };
         let alloc = &mut self.dram_state()?.alloc;
         // The SFPU's, or refused: the mover only moves data.
-        let work =
-            match tensor::sfpu_eltwise_as(alloc, op, a, b, c, units, overlap, twin.as_ref(), out) {
-                Ok(Some(work)) => work,
-                other => {
-                    if let Some(twin) = twin {
-                        self.free(twin)?;
-                    }
-                    other?;
-                    return Err(TensorError::Shape(format!(
-                        "element-wise {kind:#x} with {bcast:?}: no SFPU program computes it"
-                    )));
+        let work = match asked.work(alloc, units, overlap) {
+            Ok(Some(work)) => work,
+            other => {
+                if let Some(twin) = twin {
+                    self.free(twin)?;
                 }
-            };
+                other?;
+                return Err(TensorError::Shape(format!(
+                    "element-wise {kind:#x} with {bcast:?}: no SFPU program computes it"
+                )));
+            }
+        };
         let out = self.execute_on(work, units, RESET_BUDGET)?;
         self.keep_twin(&out, twin);
         out.set_pad(match tensor::eltwise_rows(kind, a.rows) {
@@ -211,7 +218,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// [`Session::eltwise3`] over blocks of resident tensors
-    /// ([`tensor::sfpu_eltwise_blocks`]): each operand read where it lies, at
+    /// (`tile_op::eltwise_as`): each operand read where it lies, at
     /// its parent's row stride, the result a new tensor of `a`'s block's dims.
     pub fn eltwise_blocks(
         &mut self,

@@ -16,13 +16,18 @@ use tt_ttsim_sys::Lib;
 ///
 /// # Safety
 ///
-/// The caller is inside a forked child that is expected to die.
+/// The caller is inside a forked child that is expected to die: this is the only
+/// `init` of its process, and no other thread calls the library.
 unsafe fn raw_simulator() -> Lib {
     let path = std::env::var_os(tt_ttsim::LIB_PATH_ENV)
         .map(std::path::PathBuf::from)
         .unwrap_or_else(tt_ttsim::default_lib_path);
+    // SAFETY: the path is the pinned libttsim, or the build `TT_TTSIM_LIB` names in its place.
     let lib = unsafe { Lib::load(&path) }.expect("load libttsim");
+    // SAFETY: the callbacks have the signatures the library declares, are functions of this
+    // program and so outlive it, and go in before `init`, as they must.
     unsafe { (lib.set_pci_dma_mem_callbacks)(noop_dma_rd, noop_dma_wr) };
+    // SAFETY: the callbacks are in, and by this function's contract nothing initialized it before.
     unsafe { (lib.init)() };
     lib
 }
@@ -34,6 +39,7 @@ unsafe extern "C" fn noop_dma_wr(_p: u64, _s: *const core::ffi::c_void, _n: u32)
 #[track_caller]
 fn is_fatal(what: &str, body: impl FnOnce(&Lib)) {
     let outcome = fork_scope(|| {
+        // SAFETY: in the child `fork_scope` made, once, and the parent never opens the library.
         let lib = unsafe { raw_simulator() };
         body(&lib);
         // Reaching here means libttsim accepted the access.
@@ -56,6 +62,8 @@ fn reading_an_undecoded_bar0_offset_is_fatal() {
         let mut buf = [0u8; 4];
         // 0x1A00_0000 is the reserved span between the TLB windows and the config
         // array -- a plausible-looking offset that is not decoded.
+        // SAFETY: `buf` holds the four bytes, should the read be accepted. That it is refused, which
+        // ends this child, is what is asserted.
         unsafe { (lib.pci_mem_rd_bytes)(0x1_0000_0000 + 0x1A00_0000, buf.as_mut_ptr().cast(), 4) };
         std::hint::black_box(buf);
     });
@@ -65,6 +73,7 @@ fn reading_an_undecoded_bar0_offset_is_fatal() {
 fn reading_a_write_only_tlb_config_register_is_fatal() {
     is_fatal("TLB config read-back", |lib| {
         let mut buf = [0u8; 4];
+        // SAFETY: as in `reading_an_undecoded_bar0_offset_is_fatal`.
         unsafe { (lib.pci_mem_rd_bytes)(0x1_0000_0000 + 0x1FC0_0000, buf.as_mut_ptr().cast(), 4) };
         std::hint::black_box(buf);
     });
@@ -74,6 +83,7 @@ fn reading_a_write_only_tlb_config_register_is_fatal() {
 fn straddling_a_window_boundary_is_fatal() {
     is_fatal("2 MiB window straddle", |lib| {
         let mut buf = [0u8; 8];
+        // SAFETY: as in `reading_an_undecoded_bar0_offset_is_fatal`, with eight bytes.
         unsafe {
             (lib.pci_mem_rd_bytes)(
                 0x1_0000_0000 + (2 * 1024 * 1024 - 4),
@@ -90,6 +100,7 @@ fn reading_config_space_past_0x3c_is_fatal() {
     // This is why `ConfigOffset` is a closed enum: the obvious "walk the capability
     // list" or "dump config space" routine would land here.
     is_fatal("config space beyond 0x3C", |lib| {
+        // SAFETY: no pointer is passed. At worst the library ends this child, which is asserted.
         let v = unsafe { (lib.pci_config_rd32)(0, 0x40) };
         std::hint::black_box(v);
     });
@@ -103,6 +114,7 @@ fn tile_access_backdoor_is_unsupported_on_blackhole() {
     // optimisation.
     is_fatal("libttsim_tile_rd_bytes", |lib| {
         let mut buf = [0u8; 4];
+        // SAFETY: as in `reading_an_undecoded_bar0_offset_is_fatal`.
         unsafe { (lib.tile_rd_bytes)(1, 2, 0, buf.as_mut_ptr().cast(), 4) };
         std::hint::black_box(buf);
     });

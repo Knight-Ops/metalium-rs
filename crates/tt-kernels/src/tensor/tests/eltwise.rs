@@ -5,7 +5,7 @@ use tt_isa::dram::Dram;
 
 use super::expanded;
 use crate::tensor::alloc::DramAlloc;
-use crate::tensor::eltwise::{block_repeats, broadcast_of, sfpu_eltwise, Eltwise};
+use crate::tensor::eltwise::{block_repeats, broadcast_of, Eltwise, SfpuEltwise};
 use crate::tensor::work::{runs, Step};
 use crate::tensor::{DramTensor, Elem};
 use crate::tile_op::distribute::{pipelined_runs, row_runs, set_col_once, Overlap};
@@ -116,9 +116,13 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
         (5, Overlap::Captured),
         (4, Overlap::Fresh),
     ] {
-        let work = sfpu_eltwise(&mut alloc, op, &a, Some(&b), None, units, overlap, None)
-            .unwrap()
-            .unwrap();
+        let work = SfpuEltwise {
+            b: Some(&b),
+            ..SfpuEltwise::new(op, &a)
+        }
+        .work(&mut alloc, units, overlap)
+        .unwrap()
+        .unwrap();
         for job in &work.jobs {
             let Step::List { entries, .. } = &job[0] else {
                 panic!("a job begins with its gather")
@@ -145,16 +149,11 @@ fn a_column_broadcast_reads_its_row_s_tile_once_a_run() {
     }
     let _held = super::SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
     let was = set_col_once(false);
-    let work = sfpu_eltwise(
-        &mut alloc,
-        op,
-        &a,
-        Some(&b),
-        None,
-        5,
-        Overlap::Captured,
-        None,
-    );
+    let work = SfpuEltwise {
+        b: Some(&b),
+        ..SfpuEltwise::new(op, &a)
+    }
+    .work(&mut alloc, 5, Overlap::Captured);
     set_col_once(was);
     let work = work.unwrap().unwrap();
     for job in &work.jobs {
@@ -212,9 +211,13 @@ fn a_block_broadcast_reads_b_s_tile_rows_again_down_a() {
             (3, Overlap::Fresh),
             (5, Overlap::Captured),
         ] {
-            let work = sfpu_eltwise(&mut alloc, op, &a, Some(&b), None, units, overlap, None)
-                .unwrap()
-                .unwrap();
+            let work = SfpuEltwise {
+                b: Some(&b),
+                ..SfpuEltwise::new(op, &a)
+            }
+            .work(&mut alloc, units, overlap)
+            .unwrap()
+            .unwrap();
             for job in &work.jobs {
                 let Step::List { entries, .. } = &job[0] else {
                     panic!("a job begins with its gather")

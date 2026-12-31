@@ -24,12 +24,13 @@ extern "C" {
 }
 
 fn page(x: u32, y: u32, z: u32) -> u32 {
-    // Safe: a function of three integers, from the specification's own page, whose only
-    // state is a thread-local naming the architecture.
+    // SAFETY: `build.rs` compiles it with the signature declared above. It takes and returns
+    // integers, and its only state is a thread-local naming the architecture, which it sets.
     unsafe { mad_blackhole(x, y, z) }
 }
 
 fn page_wormhole(x: u32, y: u32, z: u32) -> u32 {
+    // SAFETY: as `mad_blackhole` in `page`.
     unsafe { mad_wormhole(x, y, z) }
 }
 

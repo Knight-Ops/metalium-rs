@@ -35,7 +35,7 @@ pub(crate) struct Reads<'a> {
     pub block_stream: BlockStream,
     /// Whether a blocked product's units share their reads of `A`, and of `B` ([`Reuse`]).
     pub reuse: Reuse,
-    /// How the result is packed (`tile_op::matmul()`): FP32, or a BF16 result (roadmap W1).
+    /// How the result is packed (`tile_op::matmul::TileProduct`): FP32, or a BF16 result (roadmap W1).
     pub out: crate::matmul::Out,
 }
 

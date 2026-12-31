@@ -5,6 +5,7 @@
 //! `tt_kernels::runtime::run` loads; the rest serve the gates in
 //! `tt-tests`, and live here so that the firmware is built in one place.
 
+#![forbid(unsafe_code)]
 #![no_std]
 
 use tt_isa::tensix::Core;

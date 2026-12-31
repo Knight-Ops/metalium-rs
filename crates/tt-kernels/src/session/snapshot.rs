@@ -112,7 +112,7 @@ struct Tables {
 }
 
 impl Tables {
-    fn read(r: &mut Reader, of: &Restored) -> Option<Tables> {
+    fn read(r: &mut Reader<'_>, of: &Restored) -> Option<Tables> {
         Some(Tables {
             twins: Twins::read_from(r, of)?,
             zero_rows: r.all(|r| {
@@ -142,7 +142,10 @@ impl Tables {
 
 /// A free space's ranges and where the next narrow weight starts, as [`Session::snapshot_state`]
 /// begins.
-fn read_alloc(r: &mut Reader, of: &[tt_isa::dram::DramChannel]) -> Option<(FreeSnapshot, usize)> {
+fn read_alloc(
+    r: &mut Reader<'_>,
+    of: &[tt_isa::dram::DramChannel],
+) -> Option<(FreeSnapshot, usize)> {
     Some((FreeSnapshot::read_from(r, of)?, r.size()?))
 }
 
@@ -724,15 +727,15 @@ fn write_unit(t: &UnitTrace, generation: u64, w: &mut Writer, programs: &mut Pro
 }
 
 fn read_unit(
-    r: &mut Reader,
+    r: &mut Reader<'_>,
     of: &Restored,
     known: &[(Arc<[u32]>, u64)],
     generation: u64,
 ) -> Option<UnitTrace> {
-    fn three(r: &mut Reader) -> Option<[u32; 3]> {
+    fn three(r: &mut Reader<'_>) -> Option<[u32; 3]> {
         Some([r.u32()?, r.u32()?, r.u32()?])
     }
-    let named = |r: &mut Reader| {
+    let named = |r: &mut Reader<'_>| {
         let at = r.u64()?;
         let (words, hash) = known.get(r.size()?)?.clone();
         Some((at, words, hash))
@@ -791,7 +794,7 @@ fn read_unit(
 /// A trace [`Session::write_trace`] wrote, on units of the cache `generations`, and whether it exchanges
 /// with the other card.
 fn read_trace(
-    r: &mut Reader,
+    r: &mut Reader<'_>,
     of: &Restored,
     known: &[(Arc<[u32]>, u64)],
     generations: &[u64],
@@ -802,7 +805,7 @@ fn read_trace(
     let barriers = r.u32()?;
     let free_at_end = FreeSnapshot::read_from(r, of.channels())?;
     let freed = r.all(|r| Slots::read_from(r, of.channels()))?;
-    let ranges = |r: &mut Reader| r.all(|r| Some((r.size()?, r.u64()?, r.u64()?)));
+    let ranges = |r: &mut Reader<'_>| r.all(|r| Some((r.size()?, r.u64()?, r.u64()?)));
     let (scratch, exchanged) = (ranges(r)?, ranges(r)?);
     if r.size()? != generations.len() {
         return None;

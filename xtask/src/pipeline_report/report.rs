@@ -58,7 +58,7 @@ pub(super) fn report(ops: &[Op], names: &[String], units: Option<&str>, model: &
 type Rows<'a> = [(&'a Op, Fit)];
 
 /// What the ideal deal, in whole columns where a column shows, takes off the class's slowest units, ms a step.
-fn saving(rows: &Rows) -> f64 {
+fn saving(rows: &Rows<'_>) -> f64 {
     rows.iter()
         .map(|(_, x)| x.slowest - x.whole.unwrap_or(x.ideal))
         .sum::<f64>()
@@ -75,7 +75,7 @@ fn figure(v: f64, digits: usize) -> String {
 }
 
 /// A class's line of the table.
-fn class_row(c: &str, rows: &Rows, saving: f64) -> String {
+fn class_row(c: &str, rows: &Rows<'_>, saving: f64) -> String {
     let m = |f: &dyn Fn(&Fit) -> f64| median(rows.iter().map(|(_, x)| f(x)).collect());
     let known =
         |f: &dyn Fn(&Fit) -> Option<f64>| median(rows.iter().filter_map(|(_, x)| f(x)).collect());
@@ -103,7 +103,7 @@ fn class_row(c: &str, rows: &Rows, saving: f64) -> String {
 
 /// The rank correlation of the units' residuals from one op of the class to the next, over the units of the common
 /// share in both.
-fn position(rows: &Rows) -> f64 {
+fn position(rows: &Rows<'_>) -> f64 {
     median(
         rows.windows(2)
             .filter_map(|w| {
@@ -123,7 +123,7 @@ fn position(rows: &Rows) -> f64 {
 }
 
 /// A modal unit's own spread over replays, to hold against [`between`].
-fn chance(rows: &Rows) -> f64 {
+fn chance(rows: &Rows<'_>) -> f64 {
     median(
         rows.iter()
             .flat_map(|(op, f)| {
@@ -137,7 +137,7 @@ fn chance(rows: &Rows) -> f64 {
 }
 
 /// The spread of residuals between an op's modal units.
-fn between(rows: &Rows) -> f64 {
+fn between(rows: &Rows<'_>) -> f64 {
     median(
         rows.iter()
             .map(|(_, f)| {
@@ -155,7 +155,7 @@ fn between(rows: &Rows) -> f64 {
 }
 
 /// The batches of a unit.
-fn batches(rows: &Rows) -> f64 {
+fn batches(rows: &Rows<'_>) -> f64 {
     median(
         rows.iter()
             .filter_map(|(op, _)| {
@@ -171,7 +171,7 @@ fn batches(rows: &Rows) -> f64 {
 }
 
 /// The units that are an op's slowest most often, with how often.
-fn slowest_often(rows: &Rows) -> String {
+fn slowest_often(rows: &Rows<'_>) -> String {
     let mut often: BTreeMap<u16, u32> = BTreeMap::new();
     for (_, f) in rows {
         *often.entry(f.slowest_unit).or_default() += 1;
@@ -187,7 +187,7 @@ fn slowest_often(rows: &Rows) -> String {
 }
 
 /// A class's units, each over all its ops.
-fn class_units(name: &str, rows: &Rows) -> String {
+fn class_units(name: &str, rows: &Rows<'_>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,

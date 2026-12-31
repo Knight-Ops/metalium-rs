@@ -73,13 +73,13 @@ undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-kernels]
-clippy_allows = 4
+clippy_allows = 3
 env_reads = 3
 expects = 0
-many_arguments = 18
+many_arguments = 3
 panics = 0
-undocumented_unsafe = 1
-unwraps = 319
+undocumented_unsafe = 0
+unwraps = 317
 
 [crates.tt-kmd]
 clippy_allows = 0
@@ -141,7 +141,7 @@ env_reads = 15
 expects = 0
 many_arguments = 0
 panics = 0
-undocumented_unsafe = 6
+undocumented_unsafe = 0
 unwraps = 150
 
 [crates.tt-ttsim]
@@ -150,7 +150,7 @@ env_reads = 4
 expects = 0
 many_arguments = 0
 panics = 0
-undocumented_unsafe = 12
+undocumented_unsafe = 0
 unwraps = 0
 
 [crates.tt-ttsim-sys]
@@ -159,7 +159,7 @@ env_reads = 0
 expects = 0
 many_arguments = 0
 panics = 0
-undocumented_unsafe = 2
+undocumented_unsafe = 0
 unwraps = 0
 
 [crates.xtask]

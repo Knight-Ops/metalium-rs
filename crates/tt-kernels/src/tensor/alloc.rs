@@ -34,7 +34,7 @@ impl FreeSnapshot {
     }
 
     /// What [`FreeSnapshot::write_to`] wrote, for a chip of the channels `of`.
-    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<FreeSnapshot> {
+    pub(crate) fn read_from(r: &mut Reader<'_>, of: &[DramChannel]) -> Option<FreeSnapshot> {
         let channels = r.all(Reader::u64)?;
         let ours = of.iter().map(|c| u64::from(c.index()));
         let free = r.all(IntervalFreeList::read_from)?;

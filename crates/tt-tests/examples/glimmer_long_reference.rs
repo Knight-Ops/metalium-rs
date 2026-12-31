@@ -15,6 +15,8 @@
 //! The layers stream from the checkpoint one at a time, so it holds one layer and the two texts'
 //! hidden states and keys. Its time goes with the tokens: 30B parameters, twice, a token.
 
+#![forbid(unsafe_code)]
+
 use std::time::Instant;
 
 use burn::tensor::{DType, Int, Tensor, TensorData};

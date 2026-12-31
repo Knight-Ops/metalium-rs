@@ -1,4 +1,4 @@
-//! RMSNorm up to its scale as one op for a decode row (`Session::rms_norm`, `tensor::rms_divide`;
+//! RMSNorm up to its scale as one op for a decode row (`Session::rms_norm`, `tensor::RmsDivide`;
 //! `docs/guide/kernel-fusion.md`): every unit computes the statistic itself from the row's packed
 //! twin and divides its own tiles by it, where the statistic ran on one unit as an op of its own
 //! and the 63 units of the `DIV` after it waited on that op's barrier.

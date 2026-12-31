@@ -133,7 +133,7 @@ impl Job<'_> {
 
 /// Training op by op.
 pub(super) fn train<B: AutodiffBackend>(
-    job: &Job,
+    job: &Job<'_>,
     device: &B::Device,
     report: impl Fn(usize, f32),
 ) -> Run {
@@ -144,7 +144,7 @@ pub(super) fn train<B: AutodiffBackend>(
 }
 
 fn train_by<B: AutodiffBackend, O: Optimizer<Classifier<B>, B>>(
-    job: &Job,
+    job: &Job<'_>,
     device: &B::Device,
     mut optim: O,
     report: impl Fn(usize, f32),

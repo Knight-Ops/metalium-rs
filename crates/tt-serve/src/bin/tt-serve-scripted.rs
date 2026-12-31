@@ -1,6 +1,8 @@
 //! `tt-serve` with written replies in place of a model, and no card: to try a client against the server,
 //! or the server's protocols against a client (`tt_serve::scripted`).
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};

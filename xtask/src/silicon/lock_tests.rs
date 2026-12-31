@@ -130,7 +130,7 @@ fn multi_card_tests(src: &str) -> Vec<String> {
             if multi[i] {
                 continue;
             }
-            let calls = |g: &Func| {
+            let calls = |g: &Func<'_>| {
                 [format!("{}(", g.name), format!("{}::<", g.name)]
                     .iter()
                     .any(|c| {

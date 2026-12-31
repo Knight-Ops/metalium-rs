@@ -108,7 +108,7 @@ impl Slots {
     }
 
     /// What [`Slots::write_to`] wrote, its channels among `of`, the chip's.
-    pub(crate) fn read_from(r: &mut Reader, of: &[DramChannel]) -> Option<Slots> {
+    pub(crate) fn read_from(r: &mut Reader<'_>, of: &[DramChannel]) -> Option<Slots> {
         Some(Slots {
             channels: r.all(|r| {
                 let c = r.u64()?;

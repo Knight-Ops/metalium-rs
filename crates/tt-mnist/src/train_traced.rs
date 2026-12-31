@@ -24,7 +24,7 @@ type Ad = Autodiff<TtBackend>;
 /// GDDR) replayed from a trace: the first steps run op by op, one is captured, and from there on the host only
 /// notes what the step computes with (`TracedTrainingStep`), while the card runs the step before.
 pub(super) fn train_traced(
-    job: &Job,
+    job: &Job<'_>,
     device: &TtDevice,
     batches: Batches,
     report: impl Fn(usize, f32),
@@ -36,7 +36,7 @@ pub(super) fn train_traced(
 }
 
 fn train_by<O>(
-    job: &Job,
+    job: &Job<'_>,
     device: &TtDevice,
     batches: Batches,
     optim: O,

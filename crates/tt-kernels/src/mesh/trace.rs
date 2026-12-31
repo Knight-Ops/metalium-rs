@@ -415,25 +415,25 @@ impl<T: Transport> Mesh<T> {
 
     /// The trace [`Mesh::write_trace`] wrote, of a mesh [`Mesh::joined`] as this one, once each card has its
     /// half (`Session::put_read`). `None` where `r` is not whole.
-    pub fn read_trace(&mut self, r: &mut Reader) -> Result<Option<MeshTrace>> {
+    pub fn read_trace(&mut self, r: &mut Reader<'_>) -> Result<Option<MeshTrace>> {
         let mut channels = Vec::new();
         for (c, card) in self.cards.iter_mut().enumerate() {
             channels.push(card.session.dram_channels().map_err(on(c))?);
         }
         let (n, lanes) = (self.lanes.len(), &self.lanes);
-        let read = |r: &mut Reader| {
+        let read = |r: &mut Reader<'_>| {
             let of = r.all(|r| {
                 let c = r.size().filter(|&c| c < channels.len())?;
                 Some((c, TraceId::from_raw(r.u64()?)))
             })?;
             let (cards, traces) = of.into_iter().unzip();
-            let place = |r: &mut Reader, c: usize| {
+            let place = |r: &mut Reader<'_>, c: usize| {
                 let (channel, at) = (r.u64()?, r.u64()?);
                 let mut of = channels[c].iter();
                 let channel = of.find(|k| u64::from(k.index()) == channel)?;
                 Some((*channel, at))
             };
-            let list = |r: &mut Reader, lane: &Lane| {
+            let list = |r: &mut Reader<'_>, lane: &Lane| {
                 r.all(|r| {
                     let pieces = r.all(|r| {
                         let (from, to, len) = (place(r, lane.from)?, place(r, lane.to)?, r.u64()?);
@@ -451,9 +451,11 @@ impl<T: Transport> Mesh<T> {
             let lists = lists?;
             let exchanges = r.all(|r| {
                 let label = r.text()?.into();
-                let counts = |r: &mut Reader| (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>();
+                let counts =
+                    |r: &mut Reader<'_>| (0..n).map(|_| r.u32()).collect::<Option<Vec<_>>>();
                 let (transfers, pieces) = (counts(r)?, counts(r)?);
-                let sizes = |r: &mut Reader| (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>();
+                let sizes =
+                    |r: &mut Reader<'_>| (0..n).map(|_| r.u64()).collect::<Option<Vec<_>>>();
                 let (bytes, tensor_bytes) = (sizes(r)?, sizes(r)?);
                 Some(ExchangeRecord {
                     label,

@@ -125,16 +125,18 @@ impl Case {
 
     fn predicted(&self) -> Vec<f32> {
         let parts: Vec<&[f32]> = self.parts.iter().map(|p| &p[..]).collect();
-        reference::grouped_filter(
-            &parts,
-            self.cols,
-            (&self.projected, 4 * self.cols / GROUP),
-            self.taps(),
-            [&self.fixed[0], &self.fixed[1]],
-            self.add.as_deref(),
-            self.block,
-            self.bf16,
-        )
+        let filter = reference::Filter {
+            parts: &parts,
+            cols: self.cols,
+            projected: &self.projected,
+            width: 4 * self.cols / GROUP,
+            taps: self.taps(),
+            fixed: [&self.fixed[0], &self.fixed[1]],
+            add: self.add.as_deref(),
+            block: self.block,
+            bf16: self.bf16,
+        };
+        filter.run()
     }
 
     fn run<T: tt_device::Transport>(

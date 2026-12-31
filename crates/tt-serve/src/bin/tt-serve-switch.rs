@@ -1,6 +1,8 @@
 //! `tt-serve-switch`: several models behind one address, one of them on the cards at a time
 //! (`tt_serve::switch`).
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;

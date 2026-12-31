@@ -50,6 +50,14 @@ fn an_op_asked_for_again_names_the_same_programs() {
         cap: 1.0,
     };
     let block = |t| BlockOperand::whole(t);
+    let rope = tensor::Rope {
+        x: block(&x),
+        cos: block(&cos),
+        sin: block(&sin),
+        head: 64,
+        out: Elem::F32,
+        into: None,
+    };
     type Op<'a> = (
         &'a str,
         Box<dyn Fn(&mut DramAlloc) -> Result<Vec<Job>> + 'a>,
@@ -59,15 +67,15 @@ fn an_op_asked_for_again_names_the_same_programs() {
         (
             "rope",
             Box::new(|a| {
-                tensor::rope_blocks(a, block(&x), block(&cos), block(&sin), 64, 8, Elem::F32)
-                    .map(jobs)
+                let out = Elem::F32;
+                tensor::Rope { out, ..rope }.work(a, 8).map(jobs)
             }),
         ),
         (
             "rope to BF16",
             Box::new(|a| {
-                tensor::rope_blocks(a, block(&x), block(&cos), block(&sin), 64, 8, Elem::BF16)
-                    .map(jobs)
+                let out = Elem::BF16;
+                tensor::Rope { out, ..rope }.work(a, 8).map(jobs)
             }),
         ),
         ("rms", Box::new(|a| tensor::sfpu_rms(a, &x, 1e-5).map(jobs))),
@@ -78,8 +86,15 @@ fn an_op_asked_for_again_names_the_same_programs() {
         (
             "rms norm of a packed row",
             Box::new(|a| {
-                tensor::rms_divide(a, &row, &packed, Some(&gamma), 1e-5, 8, None, Elem::BF16)
-                    .map(jobs)
+                let norm = tensor::RmsDivide {
+                    a: &row,
+                    packed: &packed,
+                    gamma: Some(&gamma),
+                    eps: 1e-5,
+                    out: Elem::BF16,
+                    twin: None,
+                };
+                norm.work(a, 8).map(jobs)
             }),
         ),
         (

@@ -18,7 +18,7 @@ use crate::tensor::padding::Pad;
 use crate::tensor::work::{Job, Step};
 use crate::tensor::{DramTensor, Elem};
 use crate::tile_op::distribute::Overlap;
-use crate::tile_op::matmul::{result_elem, Schedule, Side};
+use crate::tile_op::matmul::{result_elem, Schedule, Side, TileProduct};
 
 /// How an index on the card moves a product's `B` ([`record::GATHER_INDEXED`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -238,7 +238,7 @@ impl RoutedProduct<'_> {
         c: &DramTensor,
         first: usize,
     ) -> Result<(Vec<Job>, TileDesc)> {
-        let Arithmetic { route, fidelity } = self.on.how;
+        let route = self.on.how.route;
         let kt = self.a.cols / 32;
         let nt = self.result_cols(b).div_ceil(32);
         let packed = match self.a.rows {
@@ -251,18 +251,13 @@ impl RoutedProduct<'_> {
             elem: Elem::of_operand(packed),
             live_rows: false,
         };
-        let mut op = crate::tile_op::matmul(
-            whole(self.a, route.packed_a()),
-            whole(b, route.packed_b()),
-            [1, kt * 32, nt * 32],
-            route,
-            fidelity,
-            false,
-            Some(packed),
-            self.schedule([kt, nt])?,
-            self.on.out,
-            matmul::PackLayout::Tiles,
-        )?;
+        let (a, b) = (whole(self.a, route.packed_a()), whole(b, route.packed_b()));
+        let product = TileProduct {
+            packed_a: Some(packed),
+            out: self.on.out,
+            ..TileProduct::new(a, b, [1, kt * 32, nt * 32], self.on.how)
+        };
+        let mut op = product.cut(self.schedule([kt, nt])?)?;
         op.results[0].layout = crate::tile_op::Layout::Tiles(c.tensor_ref());
         let (mut jobs, access) = op.jobs_described(self.on.units, Overlap::Off, first)?;
         let chosen = ChosenBlocks {

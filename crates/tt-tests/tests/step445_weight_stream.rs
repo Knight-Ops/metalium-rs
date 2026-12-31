@@ -17,7 +17,7 @@
 use tt_isa::dm::{credit_word, CREDIT_WORDS};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
-use tt_kernels::matmul::weight_stream::{self, Feed, Shape};
+use tt_kernels::matmul::weight_stream::{self, Feed, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
@@ -201,7 +201,15 @@ fn check<T: tt_device::Transport>(
         .matmul_dram_as(a, b, (SrcRoute::Tf32FromFp32, fidelity), BUDGET * 40, out)
         .unwrap();
     let got = runs_again(s, what, |s| {
-        s.matmul_weight_stream(a, b, shape, fidelity, out, feed, BUDGET * 40)
+        let product = Streamed {
+            a,
+            b,
+            shape,
+            feed,
+            fidelity,
+            out,
+        };
+        s.matmul_weight_stream(product, BUDGET * 40)
             .unwrap_or_else(|e| panic!("{what} {tiles:?} {shape:?} {feed:?}: {e}"))
     });
     let [w, g] = [&want, &got].map(|t| match out {
@@ -300,9 +308,15 @@ fn a_misrouted_chunk_changes_the_product() {
         let b = s.upload(&b, k * 32, n * 32).unwrap();
         let mut run = |misroute: bool| {
             weight_stream::probe_misroute(misroute);
-            let c = s
-                .matmul_weight_stream(&a, &b, shape, Fidelity::HiFi2, Elem::F32, feed, BUDGET * 40)
-                .unwrap();
+            let product = Streamed {
+                a: &a,
+                b: &b,
+                shape,
+                feed,
+                fidelity: Fidelity::HiFi2,
+                out: Elem::F32,
+            };
+            let c = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
             weight_stream::probe_misroute(false);
             let v = s.download(&c).unwrap();
             s.free(c).unwrap();
@@ -630,16 +644,16 @@ fn a_stream_with_work_left_out_still_ends() {
             let (a, b) = operands(s, tiles, TileFormat::BFP8);
             let mut run = |feed: Feed, p: Probe| {
                 weight_stream::probe(p);
+                let product = Streamed {
+                    a: &a,
+                    b: &b,
+                    shape,
+                    feed,
+                    fidelity: Fidelity::HiFi2,
+                    out: Elem::F32,
+                };
                 let c = s
-                    .matmul_weight_stream(
-                        &a,
-                        &b,
-                        shape,
-                        Fidelity::HiFi2,
-                        Elem::F32,
-                        feed,
-                        BUDGET * 40,
-                    )
+                    .matmul_weight_stream(product, BUDGET * 40)
                     .unwrap_or_else(|e| panic!("{tiles:?} {shape:?} {feed:?} {p:?}: {e}"));
                 let v = s.download(&c).unwrap();
                 s.free(c).unwrap();

@@ -136,7 +136,7 @@ fn shape_error(what: impl std::fmt::Display) -> TensorError {
     TensorError::Shape(format!("delta rule: {what}"))
 }
 
-/// Whether [`delta_rule`] takes a state of `[kd, vd]`: whole tiles, a job's slots inside the data
+/// Whether [`DeltaRule`] takes a state of `[kd, vd]`: whole tiles, a job's slots inside the data
 /// arena, and each kernel's plan placed.
 pub fn fits([kd, vd]: [usize; 2]) -> bool {
     let [kt, vt] = [kd / 32, vd / 32];
@@ -309,120 +309,140 @@ fn token_gather(
     gather
 }
 
-/// The delta rule over the tokens and value heads of `items` (see the module documentation), as
-/// one op: each head's state through L1 once for all its tokens, in order; each token's output
-/// row into a new `[out_rows, out_cols]` F32 tensor (its padding undefined), each head's state into `s_out` where given (`s` itself, in
-/// place), else into a new tensor of `s`'s shape, returned beside the work. Every operand F32;
-/// `dims` is `[kd, vd]`, [`fits`]. Each head a job.
-pub fn delta_rule(
-    alloc: &mut DramAlloc,
-    [s, q, k, v, decay, beta]: [&DramTensor; 6],
-    s_out: Option<&DramTensor>,
-    items: &[Item],
-    [out_rows, out_cols]: [usize; 2],
-    [kd, vd]: [usize; 2],
-    how: Arithmetic,
-) -> Result<(Work, Option<DramTensor>)> {
-    if let Some(t) = s_out {
-        t.expect("the delta rule's state written", Elem::F32)?;
-        if [t.rows, t.cols] != [s.rows, s.cols] {
-            return Err(shape_error(format!(
-                "a [{}, {}] state written to [{}, {}]",
-                s.rows, s.cols, t.rows, t.cols
-            )));
-        }
-    }
-    for (t, what) in [
-        (s, "state"),
-        (q, "queries"),
-        (k, "keys"),
-        (v, "values"),
-        (decay, "decay"),
-        (beta, "write strength"),
-    ] {
-        t.expect(&format!("the delta rule's {what}"), Elem::F32)?;
-    }
-    if how.route != SrcRoute::Tf32FromFp32 {
-        return Err(shape_error(format!("route {:?}", how.route)));
-    }
-    if !fits([kd, vd]) {
-        return Err(shape_error(format!("a [{kd}, {vd}] state")));
-    }
-    let [kt, vt] = [kd / 32, vd / 32];
-    // A head's state is a run of whole tiles: the state's width is one head's.
-    if s.cols != vd {
-        return Err(shape_error(format!(
-            "a [{}, {}] state, for heads {vd} wide",
-            s.rows, s.cols
-        )));
-    }
-    if items.is_empty() {
-        return Err(shape_error("no heads"));
-    }
-    let row_fits =
-        |t: &DramTensor, [r, c]: [usize; 2], n: usize| r < t.rows && c % 32 == 0 && c + n <= t.cols;
-    let one = |t: &DramTensor, [r, c]: [usize; 2]| r < t.rows && c < t.cols;
-    for (h, it) in items.iter().enumerate() {
-        if it.tokens.is_empty() {
-            return Err(shape_error(format!("head {h} has no tokens")));
-        }
-        for (i, x) in it.tokens.iter().enumerate() {
-            if !row_fits(q, x.q, kd)
-                || !row_fits(k, x.k, kd)
-                || !row_fits(v, x.v, vd)
-                || !(x.o[0] < out_rows && x.o[1] % 32 == 0 && x.o[1] + vd <= out_cols)
-                || !one(decay, x.decay)
-                || !one(beta, x.beta)
-            {
+/// The delta rule over the tokens of several value heads (see the module documentation), every operand
+/// F32.
+#[derive(Clone, Copy)]
+pub struct DeltaRule<'a> {
+    /// `[s, q, k, v, decay, beta]`.
+    pub operands: [&'a DramTensor; 6],
+    /// Where each head's state is written (`s` itself, in place), if not into a new tensor of `s`'s
+    /// shape.
+    pub s_out: Option<&'a DramTensor>,
+    /// The value heads, a job each.
+    pub items: &'a [Item],
+    /// The output's `[rows, cols]`.
+    pub out_dims: [usize; 2],
+    /// A head's state, `[kd, vd]` ([`fits`]).
+    pub dims: [usize; 2],
+    pub how: Arithmetic,
+}
+
+impl DeltaRule<'_> {
+    /// One op: each head's state through L1 once for all its tokens, in order; each token's output
+    /// row into a new tensor (its padding undefined). The state's new tensor, if it has one, is
+    /// returned beside the work.
+    pub fn work(self, alloc: &mut DramAlloc) -> Result<(Work, Option<DramTensor>)> {
+        let DeltaRule {
+            operands: [s, q, k, v, decay, beta],
+            s_out,
+            items,
+            out_dims: [out_rows, out_cols],
+            dims: [kd, vd],
+            how,
+        } = self;
+        if let Some(t) = s_out {
+            t.expect("the delta rule's state written", Elem::F32)?;
+            if [t.rows, t.cols] != [s.rows, s.cols] {
                 return Err(shape_error(format!(
-                    "head {h}'s token {i}'s operands {x:?}"
+                    "a [{}, {}] state written to [{}, {}]",
+                    s.rows, s.cols, t.rows, t.cols
                 )));
             }
         }
-    }
-    let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
-    let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
-    let fresh = match s_out {
-        Some(_) => None,
-        None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
-    };
-    let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
-    let jobs = {
-        let steps = kernels([kt, vt], how)?;
-        let mut jobs = Vec::with_capacity(items.len());
-        for it in items {
-            let state = read_tiles(s, it.s, [kd, vd], at.a, "a head's state")?;
-            let state_out = write_tiles(s_out, it.s, [kd, vd], at.a, "a head's state written")?;
-            let tokens = it.tokens.len();
-            let mut job = Vec::with_capacity(3 * steps.len() * tokens);
-            for (i, x) in it.tokens.iter().enumerate() {
-                // The state, a run of whole tiles, once: it stays in L1 through the tokens.
-                let mut gather = if i == 0 { state.to_vec() } else { Vec::new() };
-                gather.extend(token_gather([q, k, v, decay, beta], x, at, [kt, vt]));
-                // The token's output row, two 64-byte face rows a tile; after the last, the state.
-                let mut writes: Vec<Entry> = Vec::new();
-                let [or, oc] = x.o;
-                for j in 0..vt {
-                    let dst = out.tile(or / 32, oc / 32 + j);
-                    for half in 0..2 {
-                        let from = slot(at.o, j) + face_row(0, half);
-                        writes.push(write_face_row(from, dst, [or % 32, half]));
-                    }
-                }
-                if i + 1 == tokens {
-                    writes.extend(state_out);
-                }
-                // A token's gather comes after the previous token's kernels: within a job, a
-                // block's gather waits for the previous block's unpack to retire and its pack
-                // (and, for word copies, its writer's writes) to finish
-                // (`Session::execution_groups`, `op::RELEASED`), so it may refill the row slots.
-                push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
-            }
-            crate::tensor::share_semaphore_init(&mut job);
-            jobs.push(job);
+        for (t, what) in [
+            (s, "state"),
+            (q, "queries"),
+            (k, "keys"),
+            (v, "values"),
+            (decay, "decay"),
+            (beta, "write strength"),
+        ] {
+            t.expect(&format!("the delta rule's {what}"), Elem::F32)?;
         }
-        jobs
-    };
-    let desc = crate::graph::OpDesc::new("delta_rule", [s, q, k, v, decay, beta], [&out, s_out]);
-    Ok((Work { desc, out, jobs }, fresh))
+        if how.route != SrcRoute::Tf32FromFp32 {
+            return Err(shape_error(format!("route {:?}", how.route)));
+        }
+        if !fits([kd, vd]) {
+            return Err(shape_error(format!("a [{kd}, {vd}] state")));
+        }
+        let [kt, vt] = [kd / 32, vd / 32];
+        // A head's state is a run of whole tiles: the state's width is one head's.
+        if s.cols != vd {
+            return Err(shape_error(format!(
+                "a [{}, {}] state, for heads {vd} wide",
+                s.rows, s.cols
+            )));
+        }
+        if items.is_empty() {
+            return Err(shape_error("no heads"));
+        }
+        let row_fits = |t: &DramTensor, [r, c]: [usize; 2], n: usize| {
+            r < t.rows && c % 32 == 0 && c + n <= t.cols
+        };
+        let one = |t: &DramTensor, [r, c]: [usize; 2]| r < t.rows && c < t.cols;
+        for (h, it) in items.iter().enumerate() {
+            if it.tokens.is_empty() {
+                return Err(shape_error(format!("head {h} has no tokens")));
+            }
+            for (i, x) in it.tokens.iter().enumerate() {
+                if !row_fits(q, x.q, kd)
+                    || !row_fits(k, x.k, kd)
+                    || !row_fits(v, x.v, vd)
+                    || !(x.o[0] < out_rows && x.o[1] % 32 == 0 && x.o[1] + vd <= out_cols)
+                    || !one(decay, x.decay)
+                    || !one(beta, x.beta)
+                {
+                    return Err(shape_error(format!(
+                        "head {h}'s token {i}'s operands {x:?}"
+                    )));
+                }
+            }
+        }
+        let at = plan_slots([kt, vt]).ok_or_else(|| shape_error("a job does not fit L1"))?;
+        let out = DramTensor::alloc(alloc, out_rows, out_cols)?;
+        let fresh = match s_out {
+            Some(_) => None,
+            None => Some(DramTensor::alloc(alloc, s.rows, s.cols)?),
+        };
+        let s_out = s_out.or(fresh.as_ref()).expect("a state to write");
+        let jobs = {
+            let steps = kernels([kt, vt], how)?;
+            let mut jobs = Vec::with_capacity(items.len());
+            for it in items {
+                let state = read_tiles(s, it.s, [kd, vd], at.a, "a head's state")?;
+                let state_out = write_tiles(s_out, it.s, [kd, vd], at.a, "a head's state written")?;
+                let tokens = it.tokens.len();
+                let mut job = Vec::with_capacity(3 * steps.len() * tokens);
+                for (i, x) in it.tokens.iter().enumerate() {
+                    // The state, a run of whole tiles, once: it stays in L1 through the tokens.
+                    let mut gather = if i == 0 { state.to_vec() } else { Vec::new() };
+                    gather.extend(token_gather([q, k, v, decay, beta], x, at, [kt, vt]));
+                    // The token's output row, two 64-byte face rows a tile; after the last, the state.
+                    let mut writes: Vec<Entry> = Vec::new();
+                    let [or, oc] = x.o;
+                    for j in 0..vt {
+                        let dst = out.tile(or / 32, oc / 32 + j);
+                        for half in 0..2 {
+                            let from = slot(at.o, j) + face_row(0, half);
+                            writes.push(write_face_row(from, dst, [or % 32, half]));
+                        }
+                    }
+                    if i + 1 == tokens {
+                        writes.extend(state_out);
+                    }
+                    // A token's gather comes after the previous token's kernels: within a job, a
+                    // block's gather waits for the previous block's unpack to retire and its pack
+                    // (and, for word copies, its writer's writes) to finish
+                    // (`Session::execution_groups`, `op::RELEASED`), so it may refill the row slots.
+                    push_block(&mut job, LISTS, gather, steps.iter().cloned(), writes);
+                }
+                crate::tensor::share_semaphore_init(&mut job);
+                jobs.push(job);
+            }
+            jobs
+        };
+        let desc =
+            crate::graph::OpDesc::new("delta_rule", [s, q, k, v, decay, beta], [&out, s_out]);
+        Ok((Work { desc, out, jobs }, fresh))
+    }
 }

@@ -221,7 +221,7 @@ impl Restored {
     }
 
     /// What [`Slots::write_to`] wrote of a placement, held.
-    pub(crate) fn placement(&self, r: &mut Reader) -> Option<Placement> {
+    pub(crate) fn placement(&self, r: &mut Reader<'_>) -> Option<Placement> {
         let slots = Slots::read_from(r, &self.channels)?;
         let mut leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         let known = leases.get(&slots.serial());
@@ -243,7 +243,7 @@ impl Restored {
     }
 
     /// The same of one that another tensor read before it, or held here, holds: not held by this.
-    pub(crate) fn weak(&self, r: &mut Reader) -> Option<WeakPlacement> {
+    pub(crate) fn weak(&self, r: &mut Reader<'_>) -> Option<WeakPlacement> {
         let slots = Slots::read_from(r, &self.channels)?;
         let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
         let (lease, padding) = leases.get(&slots.serial())?.clone();

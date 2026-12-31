@@ -3,7 +3,7 @@
 //! numeric contract, so that distribution, blocking, allocation, channels, the role split and
 //! lowering are written once for every op (its H6).
 //!
-//! - [`TileOp`] is the description. Its constructors ([`eltwise`], [`reduce`], [`matmul()`]) check what a client accepts
+//! - [`TileOp`] is the description. Its constructors ([`eltwise`], [`reduce`], [`matmul::TileProduct`]) check what a client accepts
 //!   and build it; nothing past them names a client.
 //! - [`Microkernel`] is the only op-specific code a pass calls: how many items a run of the body
 //!   holds, what L1 a run needs, and its role programs over the L1 it was given.
@@ -37,7 +37,6 @@ mod reduce;
 pub mod reuse;
 mod sfpu;
 
-pub(crate) use matmul::matmul;
 pub use reduce::reduce;
 pub use sfpu::{cast, eltwise, eltwise_as, eltwise_spread, eltwise_with_number};
 

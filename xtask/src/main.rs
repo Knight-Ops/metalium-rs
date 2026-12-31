@@ -4,6 +4,8 @@
 //! `serde_json` is the one dependency. For a handful of calls it runs `curl`, `sha256sum` and `rustfmt` rather
 //! than pulling an HTTP stack, a hash crate and a formatter into the workspace.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use cli::{Args, Command};

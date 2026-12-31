@@ -479,7 +479,7 @@ fn manifests_and_files_outside_the_count_are_problems() {
         |path| path == "crates/a/src/code.inc",
     )
     .unwrap();
-    assert_eq!(found.crates["a"].of(Metric::ClippyAllows), 1);
+    assert_eq!(found.crates["a"].of(Metric::ClippyAllows), 2);
     let expected = [
         "crates/a/src/lib.rs:1: brings in crates/a/src/code.inc",
         "stray.rs: not in a crate",

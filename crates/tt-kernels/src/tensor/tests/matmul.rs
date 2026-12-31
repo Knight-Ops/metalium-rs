@@ -39,21 +39,15 @@ fn matmul_records_expand_to_the_old_lists() {
         for (sa, ta, sb, tb) in cases {
             for units in [1, 3, 8] {
                 let [(mut a1, t1), (mut a2, t2)] = pair(&dram, &[sa, sb]);
-                let route = SrcRoute::Tf32FromFp32;
-                let f = Fidelity::HiFi4;
-                let got = super::matmul_dram(
-                    &mut a1,
-                    super::Product::new(
-                        super::Operand::new(&t1[0], ta),
-                        super::Operand::new(&t1[1], tb),
-                        (route, f),
-                    ),
-                    super::ProductJobs::on(units, PLAIN),
-                )
-                .unwrap()
-                .0;
-                let want = reference::matmul_dram(&mut a2, &t2[0], ta, &t2[1], tb, route, f, units)
-                    .unwrap();
+                let how = (SrcRoute::Tf32FromFp32, Fidelity::HiFi4);
+                let [got, want] = [&t1, &t2].map(|t| {
+                    let [a, b] =
+                        [(&t[0], ta), (&t[1], tb)].map(|(t, tr)| super::Operand::new(t, tr));
+                    super::Product::new(a, b, how)
+                });
+                let on = super::ProductJobs::on(units, PLAIN);
+                let (got, _) = super::matmul_dram(&mut a1, got, on).unwrap();
+                let want = reference::matmul_dram(&mut a2, want, units).unwrap();
                 assert_eq!(got.out, want.out);
                 same_jobs(
                     &got.jobs,

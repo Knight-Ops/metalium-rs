@@ -19,7 +19,7 @@ use crate::tensor::{self, BlockOperand, DramTensor, Eltwise, Number, Result, Ten
 /// ([`BlockOperand`]: each operand's tiles read where they lie, at its parent's row stride), the
 /// result a new tensor of `a`'s block's dims; with `twin`, a one-row result's data rows also
 /// written packed (`tensor::packed_twin_writes`). `None` when the op has no SFPU program.
-/// Integer division is refused here: it reads whole tensors (`tensor::sfpu_eltwise`).
+/// Integer division is refused here: it reads whole tensors (`tensor::SfpuEltwise`).
 pub fn eltwise(
     op: Eltwise,
     a: BlockOperand<'_>,
@@ -400,17 +400,17 @@ impl Microkernel for Sfpu {
         };
         // Only `B` is ever one tile a run (a column's broadcast, a number).
         let b_once = held.get(1).copied().unwrap_or(false);
-        let (layout, programs) = tensor::sfpu_programs(
-            self.op,
-            self.bcast,
-            self.operands,
+        let run = tensor::SfpuRun {
+            op: self.op.key(),
+            bcast: self.bcast,
+            operands: self.operands,
             len,
             half,
-            self.rows,
+            rows: self.rows,
             b_once,
-            self.formats,
-            l1,
-        )?;
+            formats: self.formats,
+        };
+        let (layout, programs) = run.programs(l1);
         Ok(RunCode {
             operands: [Some(layout.a_at), layout.b_at, layout.c_at],
             prior: None,

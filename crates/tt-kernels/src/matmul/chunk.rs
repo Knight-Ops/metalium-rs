@@ -3,6 +3,7 @@
 use super::layout::{plan_layout_route, Slots, Staging};
 use super::live_rows::LiveRows;
 use super::src_route::SrcRoute;
+use super::staging::HostProduct;
 use super::{programs, Fidelity};
 use crate::memo::MemoCache;
 use tt_isa::tile::L1Format;
@@ -181,9 +182,8 @@ fn plan_uncached(
     }
 }
 
-/// `A[m, k] @ B[k, n]`, row-major, in as many runs of `run` as [`plan`] says,
-/// each on a row-major block `A[mi, ki] @ B[ki, nj]` given as `(a, b, [rows,
-/// inner, cols])`.
+/// `product`, row-major, in as many runs of `run` as [`plan`] says, each a block
+/// `A[mi, ki] @ B[ki, nj]` as a product of its own.
 ///
 /// When `K` is split, the partial products are summed on the host in FP32, in
 /// `K` order, **which is not the accumulation order of one run** -- the device
@@ -191,16 +191,14 @@ fn plan_uncached(
 /// unsplit one unless every partial sum is exact. [`plan`] keeps `K` whole
 /// whenever it can.
 pub fn matmul_chunked<E>(
-    a: &[f32],
-    b: &[f32],
-    [m, k, n]: [usize; 3],
-    route: SrcRoute,
-    fidelity: Fidelity,
-    mut run: impl FnMut(&[f32], &[f32], [usize; 3]) -> Result<Vec<f32>, E>,
+    product: HostProduct<'_>,
+    mut run: impl FnMut(HostProduct<'_>) -> Result<Vec<f32>, E>,
 ) -> Result<Vec<f32>, E>
 where
     E: From<crate::runtime::RunError>,
 {
+    let HostProduct { a, b, mkn, how } = product;
+    let [m, k, n] = mkn;
     assert_eq!(a.len(), m * k, "A is not [m, k]");
     assert_eq!(b.len(), k * n, "B is not [k, n]");
     let mut c = vec![0f32; m * n];
@@ -212,7 +210,7 @@ where
     }
     let ChunkShape {
         tiles: [mc, kc, nc],
-    } = plan([m, k, n], route, fidelity).ok_or(crate::runtime::RunError::DoesNotFit {
+    } = plan(mkn, how.route, how.fidelity).ok_or(crate::runtime::RunError::DoesNotFit {
         what: "a single-tile matmul",
         bytes: 0,
         limit: 0,
@@ -230,7 +228,12 @@ where
                 let sub_b: Vec<f32> = (k0..k0 + inner)
                     .flat_map(|r| b[r * n + j0..r * n + j0 + cols].iter().copied())
                     .collect();
-                let part = run(&sub_a, &sub_b, [rows, inner, cols])?;
+                let part = run(HostProduct {
+                    a: &sub_a,
+                    b: &sub_b,
+                    mkn: [rows, inner, cols],
+                    how,
+                })?;
                 for r in 0..rows {
                     for q in 0..cols {
                         let dst = &mut c[(i0 + r) * n + j0 + q];

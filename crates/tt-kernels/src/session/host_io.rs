@@ -135,8 +135,8 @@ impl<T: Transport> Session<T> {
         self.upload_src(Src::F32(values), rows, cols, crate::tensor::Elem::F32)
     }
 
-    /// Upload a row-major `[rows, cols]` matrix of `elem` datums, as their
-    /// bits (`DramTensor::upload_bits`).
+    /// Upload a row-major `[rows, cols]` matrix of `elem` datums, as their bits: an `I32`'s two's
+    /// complement, a `Bool`'s `0` or `1` (anything else refused).
     pub fn upload_bits(
         &mut self,
         values: &[u32],

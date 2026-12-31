@@ -22,7 +22,7 @@
 
 use burn::tensor::{backend::Backend, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, SharedStateTraces, TileChoice, TtBackend, TtTensor};
-use tt_kernels::delta_blocks::{sliced, slices, Block, Item};
+use tt_kernels::delta_blocks::{sliced, slices, Block, DeltaBlocks, Item};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::Spread;
 use tt_models::delta_bound::{
@@ -509,12 +509,14 @@ fn a_head_s_slices_are_the_whole_head_bit_for_bit() {
             s.set_spread(Spread::Fixed(units));
             let (o, st) = s
                 .delta_blocks_with(
-                    [&ss, &rw, &ru, &qg, &pp, &kdt, &gamma, &a],
-                    None,
-                    items,
-                    [vh * tp, vd],
-                    [kd, width],
-                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                    DeltaBlocks {
+                        operands: [&ss, &rw, &ru, &qg, &pp, &kdt, &gamma, &a],
+                        s_out: None,
+                        items,
+                        out_dims: [vh * tp, vd],
+                        dims: [kd, width],
+                        how: (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into(),
+                    },
                     1 << 40,
                 )
                 .unwrap();

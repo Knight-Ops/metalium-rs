@@ -558,69 +558,90 @@ pub mod reference {
         t
     }
 
-    /// The filter of `parts` (`[rows, cols]` each) by the coefficients `projected` (rows of the width
-    /// given), whose taps' groups start at `taps`, and `fixed` (a row each), `add` added; rounded to
-    /// BF16 where `bf16`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn grouped_filter(
-        parts: &[&[f32]],
-        cols: usize,
-        (projected, width): (&[f32], usize),
-        taps: [usize; 2],
-        fixed: [&[f32]; 2],
-        add: Option<&[f32]>,
-        block: usize,
-        bf16: bool,
-    ) -> Vec<f32> {
-        let rows = parts[0].len() / cols;
-        let shape = Shape {
-            block: block as u32,
-            add: add.is_some(),
-            bf16,
-        };
-        let fixed = fixed.map(|f| f.repeat(32));
-        let mut out = vec![0f32; rows * cols];
-        for at in 0..rows.div_ceil(32) * (cols / 32) {
-            let (row, col) = (at / (cols / 32), at % (cols / 32));
-            let live = (rows - 32 * row).min(32) as u32;
-            let mut v = Vector::new();
-            let run = |v: &mut Vector, code: Code| {
-                v.run(&code.expand())
-                    .unwrap_or_else(|e| panic!("a filter's pass: {e}"));
+    /// [`super::Filter`] of tensors the host holds, row-major.
+    pub struct Filter<'a> {
+        /// `x`, or the two parts of it, rows of `cols` each.
+        pub parts: &'a [&'a [f32]],
+        pub cols: usize,
+        /// `k`, rows of `width`.
+        pub projected: &'a [f32],
+        pub width: usize,
+        /// The first column of each tap's groups.
+        pub taps: [usize; 2],
+        /// `f`, a row each.
+        pub fixed: [&'a [f32]; 2],
+        /// `z`.
+        pub add: Option<&'a [f32]>,
+        /// Rows of a block.
+        pub block: usize,
+        /// The result rounded to BF16.
+        pub bf16: bool,
+    }
+
+    impl Filter<'_> {
+        /// The result's rows.
+        pub fn run(&self) -> Vec<f32> {
+            let &Filter {
+                parts,
+                cols,
+                projected,
+                width,
+                taps,
+                fixed,
+                add,
+                block,
+                bf16,
+            } = self;
+            let rows = parts[0].len() / cols;
+            let shape = Shape {
+                block: block as u32,
+                add: add.is_some(),
+                bf16,
             };
-            let mut x = tile(parts[0], cols, row, col);
-            if let [_, b] = parts {
-                v.put_tile(A_ROW as usize, &x);
-                v.put_tile(B_ROW as usize, &tile(b, cols, row, col));
-                run(&mut v, sum_code(live));
-                x = v.tile(OUT_ROW as usize);
-            }
-            let mut acc = add.map(|z| tile(z, cols, row, col));
-            for tap in 0..2 {
-                let k = taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
-                v.put_tile(B_ROW as usize, &tile(projected, width, row, k));
-                run(&mut v, hold_code(live));
-                if tap == 1 {
-                    // A row down: a face's row of data on, the first what lies before the tile.
-                    x = [&[0x7fc0_beef_u32; GROUP], &x[..1024 - GROUP]].concat();
+            let fixed = fixed.map(|f| f.repeat(32));
+            let mut out = vec![0f32; rows * cols];
+            for at in 0..rows.div_ceil(32) * (cols / 32) {
+                let (row, col) = (at / (cols / 32), at % (cols / 32));
+                let live = (rows - 32 * row).min(32) as u32;
+                let mut v = Vector::new();
+                let run = |v: &mut Vector, code: Code| {
+                    v.run(&code.expand())
+                        .unwrap_or_else(|e| panic!("a filter's pass: {e}"));
+                };
+                let mut x = tile(parts[0], cols, row, col);
+                if let [_, b] = parts {
+                    v.put_tile(A_ROW as usize, &x);
+                    v.put_tile(B_ROW as usize, &tile(b, cols, row, col));
+                    run(&mut v, sum_code(live));
+                    x = v.tile(OUT_ROW as usize);
                 }
-                v.put_tile(A_ROW as usize, &x);
-                v.put_tile(B_ROW as usize, &tile(&fixed[tap], cols, 0, col));
-                if let Some(acc) = &acc {
-                    v.put_tile(C_ROW as usize, acc);
+                let mut acc = add.map(|z| tile(z, cols, row, col));
+                for tap in 0..2 {
+                    let k = taps[tap] / 32 + col / TILES_A_COEFFICIENT_TILE;
+                    v.put_tile(B_ROW as usize, &tile(projected, width, row, k));
+                    run(&mut v, hold_code(live));
+                    if tap == 1 {
+                        // A row down: a face's row of data on, the first what lies before the tile.
+                        x = [&[0x7fc0_beef_u32; GROUP], &x[..1024 - GROUP]].concat();
+                    }
+                    v.put_tile(A_ROW as usize, &x);
+                    v.put_tile(B_ROW as usize, &tile(&fixed[tap], cols, 0, col));
+                    if let Some(acc) = &acc {
+                        v.put_tile(C_ROW as usize, acc);
+                    }
+                    run(&mut v, pass_code(live, pass(shape, tap, col)));
+                    acc = Some(v.tile(OUT_ROW as usize));
                 }
-                run(&mut v, pass_code(live, pass(shape, tap, col)));
-                acc = Some(v.tile(OUT_ROW as usize));
-            }
-            let acc = acc.expect("two taps");
-            for r in 0..live as usize {
-                for c in 0..32 {
-                    let to = (32 * row + r) * cols + 32 * col + c;
-                    out[to] = f32::from_bits(acc[face_index(r, c)]);
+                let acc = acc.expect("two taps");
+                for r in 0..live as usize {
+                    for c in 0..32 {
+                        let to = (32 * row + r) * cols + 32 * col + c;
+                        out[to] = f32::from_bits(acc[face_index(r, c)]);
+                    }
                 }
             }
+            out
         }
-        out
     }
 }
 

@@ -179,7 +179,7 @@ impl std::ops::Deref for MappedFile {
 pub fn load_safetensors<B: Backend, M: Module<B>>(
     model: &mut M,
     path: &Path,
-    layout: &Layout,
+    layout: &Layout<'_>,
 ) -> Result<Loaded, LoadError> {
     load_safetensors_shards(model, &[path.to_path_buf()], layout)
 }
@@ -191,7 +191,7 @@ pub fn load_safetensors<B: Backend, M: Module<B>>(
 pub fn load_safetensors_shards<B: Backend, M: Module<B>>(
     model: &mut M,
     paths: &[PathBuf],
-    layout: &Layout,
+    layout: &Layout<'_>,
 ) -> Result<Loaded, LoadError> {
     if let Some(absent) = paths.iter().find(|p| !p.exists()) {
         return Err(LoadError::NotFetched(absent.clone()));
@@ -745,7 +745,7 @@ mod tests {
 
     /// A file of `(name, dtype, shape, bytes)` tensors.
     fn write_raw(path: &Path, tensors: &[(&str, safetensors::Dtype, Vec<usize>, Vec<u8>)]) {
-        let views: Vec<(String, safetensors::tensor::TensorView)> = tensors
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = tensors
             .iter()
             .map(|(n, d, s, b)| {
                 let view = safetensors::tensor::TensorView::new(*d, s.clone(), b).unwrap();

@@ -47,7 +47,7 @@ impl Bf16Tensor {
     /// As `DramTensor::read_from`.
     #[doc(hidden)]
     pub fn read_from(
-        r: &mut crate::codec::Reader,
+        r: &mut crate::codec::Reader<'_>,
         of: &crate::lease::Restored,
     ) -> Option<Bf16Tensor> {
         Some(Bf16Tensor {

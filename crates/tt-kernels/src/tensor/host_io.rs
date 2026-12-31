@@ -3,50 +3,12 @@
 use tt_device::{Device, Transport, Window};
 use tt_isa::dm::{TILE_DATA, TILE_SLOT};
 
-use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
 use super::padding::Pad;
 use super::{DramTensor, Elem};
 use crate::matmul;
 
 impl DramTensor {
-    /// Upload row-major `values`: tilized on the host once, then one bulk
-    /// write per channel.
-    pub fn upload<T: Transport>(
-        dev: &mut Device<T>,
-        w: &Window,
-        alloc: &mut DramAlloc,
-        values: &[f32],
-        rows: usize,
-        cols: usize,
-    ) -> Result<Self> {
-        let bits: Vec<u32> = values.iter().map(|v| v.to_bits()).collect();
-        Self::upload_bits(dev, w, alloc, &bits, rows, cols, Elem::F32)
-    }
-
-    /// Upload row-major datums of `elem`, as their bits: an `I32`'s two's
-    /// complement, a `Bool`'s `0` or `1` (anything else refused).
-    #[allow(clippy::too_many_arguments)]
-    pub fn upload_bits<T: Transport>(
-        dev: &mut Device<T>,
-        w: &Window,
-        alloc: &mut DramAlloc,
-        values: &[u32],
-        rows: usize,
-        cols: usize,
-        elem: Elem,
-    ) -> Result<Self> {
-        if values.len() != rows * cols {
-            return Err(TensorError::Shape(format!(
-                "{} values for a [{rows}, {cols}] tensor",
-                values.len()
-            )));
-        }
-        let t = Self::alloc_elem(alloc, rows, cols, elem)?;
-        t.write_bits(dev, w, values)?;
-        Ok(t)
-    }
-
     /// Overwrite every datum of this tensor, in its own slots: a trace's input
     /// between replays (`crate::trace`). The padding becomes zero, as an
     /// upload's. A view (rows of another tensor) is refused: its slots are

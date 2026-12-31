@@ -16,6 +16,7 @@ use crate::matmul::{
 };
 use crate::runtime::SemaphoreInit;
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, TensorError, Work};
+use crate::tile_op::matmul::result_elem;
 use crate::tile_op::multicast::transfer;
 use tt_isa::dataflow::Action;
 use tt_isa::dm::record::TensorRef;
@@ -167,13 +168,14 @@ pub(super) fn place(s: Shape, k_part: usize, slots: Slots) -> tensor::Result<Pla
 
 /// A product to stream: what is multiplied, how it is cut and what is made of it.
 #[derive(Clone, Copy)]
-pub(crate) struct Streamed<'a> {
-    pub(crate) a: &'a DramTensor,
-    pub(crate) b: &'a DramTensor,
-    pub(crate) shape: Shape,
-    pub(crate) feed: Feed,
-    pub(crate) fidelity: Fidelity,
-    pub(crate) out: Out,
+pub struct Streamed<'a> {
+    pub a: &'a DramTensor,
+    pub b: &'a DramTensor,
+    pub shape: Shape,
+    pub feed: Feed,
+    pub fidelity: Fidelity,
+    /// The result's element: F32, BF16 or BFP8.
+    pub out: Elem,
 }
 
 impl Streamed<'_> {
@@ -185,11 +187,13 @@ impl Streamed<'_> {
         tiles: &[At],
         into: Option<&DramTensor>,
     ) -> tensor::Result<Work> {
+        let out = tensor::dense_product_out(self.out, "a weight-stream product")?;
         let (route, cut) = self.cut(tiles)?;
         let place = place(self.shape, cut.k_part, cut.slots)?;
-        let c = self.result(alloc, into)?;
+        let c = self.result(alloc, result_elem(out), into)?;
         let lists = Lists {
             product: self,
+            out,
             cut,
             seats: seats(tiles, cut.strips),
             tiles,
@@ -280,18 +284,14 @@ impl Streamed<'_> {
         Ok((route, cut))
     }
 
-    /// The tensor the product is written to.
+    /// The tensor of `elem` the product is written to.
     fn result(
         &self,
         alloc: &mut DramAlloc,
+        elem: Elem,
         into: Option<&DramTensor>,
     ) -> tensor::Result<DramTensor> {
         let (rows, cols) = (self.a.rows, self.b.cols);
-        let elem = match self.out {
-            Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
-            Out::Bfp8 => Elem::BFP8,
-            Out::Fp32 | Out::Bf16AsFp32 => Elem::F32,
-        };
         match into {
             Some(t) if [t.rows, t.cols] == [rows, cols] && t.elem == elem => Ok(t.alias()),
             Some(t) => refused(format!(
@@ -416,6 +416,8 @@ impl Moves {
 /// What every unit's lists are made from.
 struct Lists<'a> {
     product: Streamed<'a>,
+    /// What the last kernel of a subblock packs.
+    out: Out,
     cut: Cut,
     /// The units in the order [`seats`] has them, and each one's tile.
     seats: Vec<usize>,
@@ -572,7 +574,7 @@ impl Unit<'_> {
     fn code(&self, chunk: &Chunk) -> ChunkCode {
         let Lists { cut, at, probe, .. } = self.of;
         let out = match self.makes_the_product() {
-            true => self.of.product.out,
+            true => self.of.out,
             false => Out::Fp32,
         };
         ChunkCode {
@@ -756,7 +758,7 @@ impl Unit<'_> {
 
     /// `chunk`'s subblock to its tiles of the product.
     fn write_result(&self, chunk: &Chunk, write: &mut Vec<Entry>) {
-        let (out, from) = (self.of.product.out, self.of.at.out);
+        let (out, from) = (self.of.out, self.of.at.out);
         let (i0, rows, cols) = (self.rows.start, self.rows.len(), chunk.cols);
         if out == Out::Bfp8 {
             // Slots no record names (`TensorRef::slot`): a write a tile.

@@ -80,11 +80,12 @@ fn product(a: &[f32], b: &[f32], mkn: [usize; 3], route: SrcRoute, fidelity: Fid
             dev,
             harness::tensix_tile(),
             &tt_tests::firmware::ROLES,
-            a,
-            b,
-            mkn,
-            route,
-            fidelity,
+            matmul::HostProduct {
+                a,
+                b,
+                mkn,
+                how: (route, fidelity).into(),
+            },
             harness::BUDGET,
         )
         .unwrap_or_else(|e| panic!("{e}"));

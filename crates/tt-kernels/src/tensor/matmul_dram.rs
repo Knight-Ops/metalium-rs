@@ -10,7 +10,7 @@ use super::work::{blocks, Work};
 use super::{DramTensor, Elem};
 use crate::matmul::{Arithmetic, PackLayout, Staging};
 use crate::tile_op::distribute::Overlap;
-use crate::tile_op::matmul::{result_elem, Plan, Schedule};
+use crate::tile_op::matmul::{result_elem, Plan, Schedule, TileProduct};
 use block_model::{blocked_paths_model, chunk_plan, other_form, planned_product, BlockStreamShape};
 use block_stream::{block_question, block_stream_plan, measured_fits};
 use k_blocks::packed_k_block;
@@ -288,7 +288,7 @@ fn block_stream_work(
     pick: BlockPick,
     (shape, layout): (BlockStreamShape, crate::matmul::BlockStreamLayout),
 ) -> Result<Work> {
-    let Arithmetic { route, fidelity } = product.how;
+    let route = product.how.route;
     let (units, reads, reuse) = (on.units, on.reads, pick.reuse);
     let [m, k, n] = product.mkn();
     let tiles = [m, k, n].map(|n| n.div_ceil(32));
@@ -303,21 +303,15 @@ fn block_stream_work(
         .stacked_a
         .zip(stack_height(m))
         .filter(|_| matches!(reuse, Reuse::Off | Reuse::Auto) && stacks(layout.tiles[1]));
-    let mut op = crate::tile_op::matmul(
-        side(product.a),
-        side(product.b),
-        [m, k, n],
-        route,
-        fidelity,
-        reads.unpack_b && route.unpacks_transposed_b(),
-        None,
-        Schedule::BlockStream {
-            tiles: layout.tiles,
-            stacked: stack.map(|(s, rows)| (s.tensor_ref(), rows)),
-        },
-        reads.out,
-        PackLayout::Tiles,
-    )?;
+    let whole = TileProduct {
+        unpack_b: reads.unpack_b && route.unpacks_transposed_b(),
+        out: reads.out,
+        ..TileProduct::new(side(product.a), side(product.b), [m, k, n], product.how)
+    };
+    let mut op = whole.cut(Schedule::BlockStream {
+        tiles: layout.tiles,
+        stacked: stack.map(|(s, rows)| (s.tensor_ref(), rows)),
+    })?;
     op.share = crate::tile_op::reuse::share(reuse, on.tiles);
     if let (1, Some(share)) = (tiles[0], &mut op.share) {
         // As a whole-`K` one-row product's ([`thin_share`]).

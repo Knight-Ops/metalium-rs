@@ -7,9 +7,10 @@
 //! - It has no types. `x.unwrap()` counts whatever `x` is; `x.expect(a, b)` does not, because a method with two arguments
 //!   is not the standard one.
 //! - Code behind any `cfg` other than `test` counts, compiled or not, and a macro's body counts once, not per use.
-//! - `clippy::undocumented_unsafe_blocks` is the model for `undocumented_unsafe`, and differs a little. Clippy sees only
-//!   what one build compiles. It accepts a comment above the statement for a block one expression deep, this for any
-//!   depth of parentheses. This asks for words after `SAFETY:`.
+//! - `clippy::undocumented_unsafe_blocks` is denied, and `undocumented_unsafe` counts beside it what it cannot see:
+//!   Clippy sees only what one build compiles, so not another architecture's code nor, on a machine without the pinned
+//!   specification, the tests against its models. It accepts a comment above the statement for a block one expression
+//!   deep, this for any depth of parentheses. This asks for words after `SAFETY:`.
 //!
 //! Inline `#[cfg(test)]` modules count toward a file's length: the remedy for a long file is to move them out.
 
@@ -532,8 +533,7 @@ fn manifest(texts: &Texts, path: &str) -> Result<toml::Document, String> {
     toml::parse(text).map_err(|e| format!("{path}: {e}"))
 }
 
-/// The lines of a manifest's `[lints]` tables that allow a Clippy lint, `undocumented_unsafe_blocks` aside: Clippy has it
-/// off by default, and [`Metric::UndocumentedUnsafe`] counts what it would find.
+/// The lines of a manifest's `[lints]` tables that allow a Clippy lint.
 fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
     manifest
         .entries
@@ -541,11 +541,10 @@ fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
         .filter(|e| {
             let path = e.path();
             let lint = path.strip_prefix(&["workspace"]).unwrap_or(&path);
-            let is_clippy = match lint {
-                ["lints", "clippy", name, ..] => *name != "undocumented_unsafe_blocks",
-                ["lints", "rust", "warnings", ..] => true,
-                _ => false,
-            };
+            let is_clippy = matches!(
+                lint,
+                ["lints", "clippy", _, ..] | ["lints", "rust", "warnings", ..]
+            );
             is_clippy && e.value.contains("\"allow\"")
         })
         .map(|e| e.line)

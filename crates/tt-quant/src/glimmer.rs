@@ -664,7 +664,7 @@ mod tests {
     /// are the mix's, and what it leaves in BFP8 and the norms are the file's.
     fn written_over_its_files_a_mix_is_itself(
         dir: &std::path::Path,
-        base: &InMemory,
+        base: &InMemory<'_>,
         bank: &Bank,
         matrices: &[Matrix],
     ) {

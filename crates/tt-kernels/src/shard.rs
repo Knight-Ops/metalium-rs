@@ -21,52 +21,33 @@ use tt_device::{Device, Transport, TransportError, Window};
 use tt_isa::noc::{Noc0, NocCoord};
 
 use crate::link::{Dest, Dir, Link, LinkError, Mover, Source};
-use crate::matmul::{self, Arithmetic, MATMUL_OUT, MATMUL_STAGE};
+use crate::matmul::{self, Arithmetic, HostProduct, MATMUL_OUT, MATMUL_STAGE};
 use crate::runtime::{self, Kernel, RoleImages, RunError, Schedule};
 use crate::session::{reset_thread_state, reset_tile, Session, TileChoice};
 use crate::tensor::{Operand, Product};
 
 /// Why a sharded matmul failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ShardError {
-    Run(RunError),
-    Link(LinkError),
+    #[error("{0}")]
+    Run(#[from] RunError),
+    #[error("{0}")]
+    Link(#[from] LinkError),
     /// A chip with no route to chip 0.
+    #[error("chip {0} has no Ethernet route to chip 0")]
     Unreachable(usize),
     /// A request the fabric refuses: operands of the wrong length, a staged native operation that
     /// does not fit the tile's L1 arena, links that join no two of its chips, a host-staged kernel
     /// where the chips hold sessions.
+    #[error("{0}")]
     Shape(String),
 }
 
-impl From<RunError> for ShardError {
-    fn from(e: RunError) -> Self {
-        ShardError::Run(e)
-    }
-}
-impl From<LinkError> for ShardError {
-    fn from(e: LinkError) -> Self {
-        ShardError::Link(e)
-    }
-}
 impl From<TransportError> for ShardError {
     fn from(e: TransportError) -> Self {
         ShardError::Run(RunError::Transport(e))
     }
 }
-
-impl std::fmt::Display for ShardError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ShardError::Run(e) => write!(f, "{e}"),
-            ShardError::Link(e) => write!(f, "{e}"),
-            ShardError::Unreachable(c) => write!(f, "chip {c} has no Ethernet route to chip 0"),
-            ShardError::Shape(s) => write!(f, "{s}"),
-        }
-    }
-}
-
-impl std::error::Error for ShardError {}
 
 /// Where a relayed piece (at most `mover::MAX_LEN`) waits on an intermediate
 /// chip, in its relay tile; and where returning pieces land on chip 0.
@@ -631,13 +612,11 @@ impl<T: Transport> Fabric<T> {
         Ok(out)
     }
 
-    /// One chunk (`[rows, inner, cols]`, fitting one run) on `chip`.
+    /// One chunk (fitting one run) on `chip`.
     fn run_on(
         &mut self,
         chip: usize,
-        [a, b]: [&[f32]; 2],
-        [m, k, n]: [usize; 3],
-        Arithmetic { route, fidelity }: Arithmetic,
+        chunk: HostProduct<'_>,
         budget: u64,
     ) -> Result<Vec<f32>, ShardError> {
         let images = self.images;
@@ -649,28 +628,19 @@ impl<T: Transport> Fabric<T> {
         }
         if chip == 0 {
             let c = &mut self.chips[0];
-            return Ok(matmul::matmul(
-                c.device(),
-                tile,
-                &images,
-                a,
-                b,
-                [m, k, n],
-                route,
-                fidelity,
-                budget,
-            )?);
+            return Ok(matmul::matmul(c.device(), tile, &images, chunk, budget)?);
         }
-        let (in_fmt, out_fmt) = route.formats();
-        let staged = matmul::stage_matmul(a, b, m, k, n, in_fmt)?;
+        let HostProduct { a, b, mkn, how } = chunk;
+        let (in_fmt, out_fmt) = how.route.formats();
+        let staged = matmul::stage_matmul(a, b, mkn, (in_fmt, in_fmt))?;
         self.deliver(chip, MATMUL_STAGE as u32, &staged.a)?;
         self.deliver(chip, staged.b_at as u32, &staged.b)?;
         let [unpack, math, pack] =
-            matmul::matmul_roles(&staged.outputs, staged.sems, in_fmt, out_fmt, fidelity);
+            matmul::matmul_roles(&staged.outputs, staged.sems, in_fmt, out_fmt, how.fidelity);
         let kernel = Kernel::new([&unpack, &math, &pack], Schedule::Concurrent(&staged.init));
         runtime::run(self.chips[chip].device(), tile, &images, &kernel, budget)?;
         let packed = self.collect(chip, MATMUL_OUT as u32, staged.out_bytes())?;
-        Ok(matmul::detilize_packed(&packed, m, n))
+        Ok(matmul::detilize_packed(&packed, staged.m, staged.n))
     }
 
     /// `A[m, k] @ B[k, n]`, row-major, with `B`'s columns split across every
@@ -713,11 +683,13 @@ impl<T: Transport> Fabric<T> {
             let bj: Vec<f32> = (0..k)
                 .flat_map(|r| b[r * n + j0..r * n + j1].iter().copied())
                 .collect();
-            let Arithmetic { route, fidelity } = how;
-            let cj =
-                matmul::matmul_chunked(a, &bj, [m, k, w], route, fidelity, |sa, sb, shape| {
-                    self.run_on(chip, [sa, sb], shape, how, budget)
-                })?;
+            let share = HostProduct {
+                a,
+                b: &bj,
+                mkn: [m, k, w],
+                how,
+            };
+            let cj = matmul::matmul_chunked(share, |chunk| self.run_on(chip, chunk, budget))?;
             for r in 0..m {
                 c[r * n + j0..r * n + j1].copy_from_slice(&cj[r * w..(r + 1) * w]);
             }

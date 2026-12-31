@@ -41,17 +41,7 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         h_elem: tensor::Elem,
     ) -> Result<crate::index::DenseRows, TensorError> {
-        let h_out = match h_elem {
-            tensor::Elem::F32 => crate::matmul::Out::Fp32,
-            tensor::Elem::BF16 => tensor::bf16_result(),
-            other => {
-                return Err(TensorError::Elem {
-                    op: "moe_grouped_fused h_elem".into(),
-                    got: other,
-                    wants: tensor::Elem::F32,
-                })
-            }
-        };
+        let h_out = tensor::product_out(h_elem, "moe_grouped_fused h_elem")?;
         let route_gu = SrcRoute::edges(tt_isa::format::TileFormat::FP32, of.gate.format())
             .ok_or_else(|| {
                 TensorError::Shape(format!(

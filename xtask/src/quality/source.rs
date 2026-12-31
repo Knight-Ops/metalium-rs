@@ -569,7 +569,7 @@ enum Line {
 struct Lines(Vec<Line>);
 
 impl Lines {
-    fn new(lx: &Lexed) -> Self {
+    fn new(lx: &Lexed<'_>) -> Self {
         let mut lines = vec![Line::Transparent; lx.src.lines().count() + 2];
         for (i, c) in lx.comments.iter().enumerate() {
             lines[c.line..c.last_line].fill(Line::Code);
@@ -589,7 +589,7 @@ impl Lines {
     }
 
     /// Whether the comment right above `line` says `SAFETY:` and then something.
-    fn safety_above(&self, lx: &Lexed, line: usize) -> bool {
+    fn safety_above(&self, lx: &Lexed<'_>, line: usize) -> bool {
         let mut said = false;
         let mut in_comment = false;
         for &above in self.0[..line].iter().skip(1).rev() {

@@ -2,7 +2,7 @@
 
 Host access to one Blackhole chip, written against the `Transport` trait, so that the simulator (`tt-ttsim`), a card
 (`tt-kmd`) and the planning dummy (`tt-dummy`) share one code path. No `unsafe` of its own, only the
-contract of `HostMemory::with_bytes`, which its callers keep; depends only on `tt-isa`.
+contract of `HostMemory::with_bytes`, which its callers keep; of this repository it depends only on `tt-isa`.
 
 ## What it provides
 

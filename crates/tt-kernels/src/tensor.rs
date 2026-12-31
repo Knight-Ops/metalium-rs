@@ -87,7 +87,7 @@ pub(crate) use eltwise::{
 };
 pub use eltwise::{
     block_repeats, broadcast_of, eltwise_rows, probe_bf16_result, probe_tile_casts, reduction_rows,
-    sfpu_eltwise, sfpu_eltwise_as, BlockOperand, Eltwise,
+    BlockOperand, Eltwise, SfpuEltwise,
 };
 pub use error::{Result, TensorError};
 pub use gather::{
@@ -100,8 +100,8 @@ pub use host_dma::{
     TILIZE_CHUNK,
 };
 pub use layout::{Layout, Slots};
-pub use matmul_dram::batched::{block_fits, Block};
-pub(crate) use matmul_dram::batched::{block_ref, BatchedJobs, BatchedProduct};
+pub use matmul_dram::batched::{block_fits, BatchedProduct, Block};
+pub(crate) use matmul_dram::batched::{block_ref, BatchedJobs};
 pub(crate) use matmul_dram::block_model::count_products;
 pub use matmul_dram::block_model::{
     block_stream_model, blocked_paths_model, BlockStreamShape, ProductPlan, Rival, BLOCK_SIDE_MAX,
@@ -166,8 +166,9 @@ pub use pick_normalize::{
     pick_normalize_fits, pick_normalize_rows, probe_pick_normalize_scale_first,
     PICK_NORMALIZE_TILES,
 };
+pub(crate) use product::{dense_product_out, product_out};
 pub use product::{Operand, Product};
-pub(crate) use programs::{reduce_group, reduce_programs, sfpu_group, sfpu_programs};
+pub(crate) use programs::{reduce_group, sfpu_group, ReduceRun, SfpuRun};
 pub(crate) use reduce::{chunk_programs, Chunk};
 pub use reduce::{
     reduce_split_partials, reduce_splits, reduce_then_fits, sfpu_reduce, sfpu_reduce_then,
@@ -178,9 +179,9 @@ pub use repack::{
     row_twins, set_column_blocks, set_row_twins, spread_cols,
 };
 pub(crate) use repack::{fold_copies, whole_source_tile};
-pub use rope::{rope_blocks, rope_blocks_into};
+pub use rope::Rope;
 pub use row_normalize::{
-    rms_divide, row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped,
+    row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped, RmsDivide,
     RowSource,
 };
 pub use row_statistic::{
@@ -305,7 +306,7 @@ impl std::ops::Deref for DramTensor {
 }
 
 /// What [`WeakTensor::write_to`] writes before the placement.
-fn read_header(r: &mut Reader) -> Option<(usize, usize, Elem, Pad, [bool; 2])> {
+fn read_header(r: &mut Reader<'_>) -> Option<(usize, usize, Elem, Pad, [bool; 2])> {
     let (rows, cols) = (r.size()?, r.size()?);
     let elem = match r.size()? {
         0 => Elem::F32,
@@ -368,7 +369,7 @@ impl WeakTensor {
     }
 
     /// What it wrote, of a tensor `of` knows a holder of.
-    pub(crate) fn read_from(r: &mut Reader, of: &Restored) -> Option<WeakTensor> {
+    pub(crate) fn read_from(r: &mut Reader<'_>, of: &Restored) -> Option<WeakTensor> {
         let (rows, cols, elem, pad, padding) = read_header(r)?;
         let placement = of.weak(r)?;
         read_padding(placement.padding(), padding);
@@ -410,7 +411,7 @@ impl DramTensor {
 
     /// What [`DramTensor::write_to`] wrote, held as `of` holds a snapshot's tensors.
     #[doc(hidden)]
-    pub fn read_from(r: &mut Reader, of: &Restored) -> Option<DramTensor> {
+    pub fn read_from(r: &mut Reader<'_>, of: &Restored) -> Option<DramTensor> {
         let (rows, cols, elem, pad, padding) = read_header(r)?;
         let placement = of.placement(r)?;
         read_padding(placement.padding(), padding);

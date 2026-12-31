@@ -2,7 +2,7 @@
 
 use super::jobs::{freed, Streamed, SENT};
 use crate::job::Entry;
-use crate::matmul::{Fidelity, Out};
+use crate::matmul::Fidelity;
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Step};
 use tt_isa::dm::{credit_word, op, record};
 use tt_isa::format::TileFormat;
@@ -36,7 +36,7 @@ fn built([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> tensor::Result<Built> {
         shape: s,
         feed,
         fidelity: Fidelity::HiFi2,
-        out: Out::Fp32,
+        out: Elem::F32,
     };
     let work = product.work(&mut alloc, &tiles, None)?;
     Ok((work.jobs, tiles))
@@ -353,7 +353,7 @@ fn a_chosen_cut_builds_and_its_lists_are_cut() {
             shape: s,
             feed: Feed::Stream,
             fidelity,
-            out: Out::Bf16,
+            out: Elem::BF16,
         };
         let work = product.work(&mut alloc, &tiles, None);
         let work = work.unwrap_or_else(|e| panic!("[{m}, {k}, {n}] {s:?}: {e}"));

@@ -74,39 +74,18 @@ pub struct Lib {
 }
 
 /// Why loading `libttsim.so` failed.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// `dlopen` failed.
-    Open(libloading::Error),
+    #[error("could not dlopen libttsim: {0}")]
+    Open(#[source] libloading::Error),
     /// `dlopen` succeeded but a required entry point was missing, which means
     /// the file is not a `libttsim.so` of the expected vintage.
+    #[error("libttsim is missing required entry point `{name}`: {source}")]
     MissingSymbol {
         name: &'static str,
         source: libloading::Error,
     },
-}
-
-impl std::fmt::Display for LoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LoadError::Open(e) => write!(f, "could not dlopen libttsim: {e}"),
-            LoadError::MissingSymbol { name, source } => {
-                write!(
-                    f,
-                    "libttsim is missing required entry point `{name}`: {source}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for LoadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            LoadError::Open(e) => Some(e),
-            LoadError::MissingSymbol { source, .. } => Some(source),
-        }
-    }
 }
 
 impl Lib {
@@ -121,11 +100,15 @@ impl Lib {
     /// The path must name a genuine `libttsim.so`. Loading an arbitrary shared
     /// object runs its initializers.
     pub unsafe fn load(path: impl AsRef<OsStr>) -> Result<Self, LoadError> {
+        // SAFETY: the caller promises a genuine libttsim.so, whose initializers are its own.
         let library = unsafe { Library::new(path) }.map_err(LoadError::Open)?;
 
         /// Resolve one symbol, naming it in the error rather than losing it.
         macro_rules! sym {
             ($name:literal) => {{
+                // SAFETY: the symbol's type is that of the `Lib` field it is stored in, written
+                // from `libttsim_api.md` for the function of that name. The pointer copied out
+                // of the `Symbol` stays good because `_library` is kept beside it.
                 let s: Symbol<'_, _> = unsafe { library.get(concat!($name, "\0").as_bytes()) }
                     .map_err(|source| LoadError::MissingSymbol {
                         name: $name,

@@ -133,7 +133,7 @@ fn render(
     );
     for (tr, methods) in traits {
         let hand = gen_burn::hand_methods(overridden, tr);
-        let rows: Vec<Row> = methods
+        let rows: Vec<Row<'_>> = methods
             .iter()
             .map(|m| Row {
                 name: &m.name,

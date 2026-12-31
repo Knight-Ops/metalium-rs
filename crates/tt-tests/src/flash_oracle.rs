@@ -51,7 +51,7 @@ fn product(x: &[f32], rows: usize, k: usize, y: &[f32], cols: usize) -> Vec<f32>
 }
 
 /// The masked, scaled scores `[m, l]`: `q K^T` (a key's `d` in order), then `SCALE_MASK_FILL`.
-pub fn scores(h: &Head) -> Vec<f32> {
+pub fn scores(h: &Head<'_>) -> Vec<f32> {
     let (m, d, l) = (h.m, h.d, h.l());
     // `K^T`: `[d, l]`.
     let kt: Vec<f32> = (0..d * l).map(|i| h.k[(i % l) * d + i / l]).collect();
@@ -80,7 +80,7 @@ fn reduce_clamped(op: ReduceOp, clamp: f32, x: &[f32], m: usize, n: usize) -> Ve
 /// `softmax(scores) V` for one head, as today's op and the composition compute it: the row
 /// maximum (clamped at `-f32::MAX`), `SUB_EXP` against it, the row sum (clamped at the least
 /// normal), `DIV`, then `P V` (a value column's positions in order). `[m, dv]`.
-pub fn unsplit(h: &Head) -> Vec<f32> {
+pub fn unsplit(h: &Head<'_>) -> Vec<f32> {
     let (m, l) = (h.m, h.l());
     let t = scores(h);
     let max = reduce_clamped(ReduceOp::Max, -f32::MAX, &t, m, l);

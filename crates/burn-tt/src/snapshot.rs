@@ -503,7 +503,7 @@ struct CardPart {
 }
 
 impl CardPart {
-    fn read(r: &mut Reader) -> Option<Self> {
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(CardPart {
             state: r.bytes()?.to_vec(),
             made: r.all(|r| Some((r.u64()?, [r.size()?, r.size()?], r.size()?)))?,
@@ -589,7 +589,7 @@ impl Kept {
         w.all(&self.shape, |w, &n| w.len(n));
     }
 
-    fn read(r: &mut Reader) -> Option<Self> {
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(Kept {
             card: r.size()?,
             engine: r.u64()?,
@@ -627,7 +627,7 @@ struct KeptTrace {
 }
 
 impl KeptTrace {
-    fn read(r: &mut Reader) -> Option<Self> {
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(KeptTrace {
             name: r.text()?.into(),
             id: EngineTrace(r.u64()?),

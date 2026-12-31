@@ -185,19 +185,24 @@ pub struct Ring {
 }
 
 /// Why a channel or its lowering is refused.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ChannelError {
     /// A ring that cannot be lowered: no consumers, depth 0, a page that is not whole 16-byte
     /// units, broadcast consumers that are not one rectangle.
+    #[error("{0}")]
     Invalid(String),
     /// A producer write that lands outside the slot of the page it is writing.
+    #[error("entry {entry} writes page {page} outside its slot")]
     OutsideSlot { page: u32, entry: usize },
     /// A write into the slot of `page` before its consumers have freed the page the slot held.
+    #[error("entry {entry} writes page {page} before its slot's last page is freed")]
     NotFreed { page: u32, entry: usize },
     /// A write into the slot of `page` after a consumer has already been credited for it: the
     /// consumer may be reading what is being written.
+    #[error("entry {entry} writes page {page} after its consumers were credited for it")]
     WriteAfterCredit { page: u32, entry: usize },
     /// A credit for `page` before all of its bytes were written.
+    #[error("entry {entry} credits page {page} with {written} of its {bytes} bytes written")]
     Unwritten {
         page: u32,
         written: u64,
@@ -206,48 +211,13 @@ pub enum ChannelError {
     },
     /// A graph whose rates admit no repeating schedule: channel `channel` (an index into the
     /// graph's) cannot carry what its producer makes as often as its consumer takes it.
+    #[error("channel {channel}'s rates admit no repeating schedule")]
     Unbalanced { channel: usize },
     /// A graph that stops before one iteration completes: every process in `blocked` waits for
     /// data or room no other process can give.
+    #[error("the graph deadlocks: {blocked:?} each wait for data or room")]
     Deadlock { blocked: Vec<(usize, Endpoint)> },
 }
-
-impl std::fmt::Display for ChannelError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ChannelError::Invalid(why) => f.write_str(why),
-            ChannelError::OutsideSlot { page, entry } => {
-                write!(f, "entry {entry} writes page {page} outside its slot")
-            }
-            ChannelError::NotFreed { page, entry } => write!(
-                f,
-                "entry {entry} writes page {page} before its slot's last page is freed"
-            ),
-            ChannelError::WriteAfterCredit { page, entry } => write!(
-                f,
-                "entry {entry} writes page {page} after its consumers were credited for it"
-            ),
-            ChannelError::Unwritten {
-                page,
-                written,
-                bytes,
-                entry,
-            } => write!(
-                f,
-                "entry {entry} credits page {page} with {written} of its {bytes} bytes written"
-            ),
-            ChannelError::Unbalanced { channel } => {
-                write!(f, "channel {channel}'s rates admit no repeating schedule")
-            }
-            ChannelError::Deadlock { blocked } => write!(
-                f,
-                "the graph deadlocks: {blocked:?} each wait for data or room"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ChannelError {}
 
 const MAX_REQUEST: u32 = tt_isa::noc::niu::MAX_REQUEST_BYTES;
 
