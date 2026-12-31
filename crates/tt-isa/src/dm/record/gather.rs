@@ -353,8 +353,9 @@ pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
 /// reads and L1 slots. `B` is read from GDDR, and not by a prefetch (its reads are issued here,
 /// after the index is read): [`GatherFlags::B_RESIDENT`] and [`GatherFlags::PREFETCH`] are
 /// [`super::error::RANGE`], and so is [`GatherFlags::B_TRANSPOSED`] but with
-/// [`GatherFlags::B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and
-/// [`expand_reads`] reads it with the caller's reader.
+/// [`GatherFlags::B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As
+/// [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and [`expand_reads`] reads it
+/// with the caller's reader.
 ///
 /// **Skipped blocks** (word 5 of the sixth row, `skip`; 0: none, every index below `bound` read;
 /// `docs/guide/mixture-of-experts.md`): an index at or past `skip` (`1..=bound`) names a block

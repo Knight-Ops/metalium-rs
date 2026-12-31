@@ -142,7 +142,7 @@ expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 6
-unwraps = 150
+unwraps = 149
 
 [crates.tt-ttsim]
 clippy_allows = 0
