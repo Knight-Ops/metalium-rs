@@ -487,7 +487,7 @@ mod tests {
                     .map(|k| {
                         let tap = plan.taps[k * plan.positions + p];
                         tap.src.map_or(0.0, |i| {
-                            (0..plan.factors).fold(x[i], |v, f| v * tap.factors[f] as f64)
+                            (0..plan.factors).fold(x[i], |v, f| v * f64::from(tap.factors[f]))
                         })
                     })
                     .sum()

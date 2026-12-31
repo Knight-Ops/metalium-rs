@@ -38,8 +38,8 @@ fn a_table_issued_many_times_lands_its_bytes_and_no_others() {
         let data: Vec<(u8, Vec<u8>)> = dram
             .channels()
             .map(|ch| {
-                let bytes = pattern(SPAN as usize, 7 + 2 * ch.index() as u32);
-                d.dram_write(&w4, ch.range(BASE, SPAN as u64).unwrap(), &bytes)
+                let bytes = pattern(SPAN as usize, 7 + 2 * u32::from(ch.index()));
+                d.dram_write(&w4, ch.range(BASE, u64::from(SPAN)).unwrap(), &bytes)
                     .unwrap();
                 (ch.index(), bytes)
             })
@@ -59,7 +59,15 @@ fn a_table_issued_many_times_lands_its_bytes_and_no_others() {
                             false => at(i),
                         };
                         let (port, to) = ((i % 3) as u8, L1 + i * step);
-                        request(&dram, t, channel(i).0, port, BASE + from as u64, to, len)
+                        request(
+                            &dram,
+                            t,
+                            channel(i).0,
+                            port,
+                            BASE + u64::from(from),
+                            to,
+                            len,
+                        )
                     })
                     .collect()
             };
@@ -88,7 +96,7 @@ fn a_table_issued_many_times_lands_its_bytes_and_no_others() {
                 let got = got.map(|()| repetitions(d, &w, t, reps));
                 hold(d, &w, t);
                 let mut back = vec![0u8; WINDOW as usize];
-                d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
+                d.l1_read(&w, t, u64::from(L1), &mut back).unwrap();
                 (got, back)
             };
             for cap in [8, 32] {
@@ -127,7 +135,16 @@ fn the_shipped_records_lists_pass_the_check_and_land_their_bytes() {
             ("GATHER_INDEXED", indexed as Make),
         ] {
             // Every unit of the largest grid, and as the card sends it: behind a barrier.
-            let barrier = [op::BARRIER, 1, t.x() as u32, t.y() as u32, 0, 0, 0, 0];
+            let barrier = [
+                op::BARRIER,
+                1,
+                u32::from(t.x()),
+                u32::from(t.y()),
+                0,
+                0,
+                0,
+                0,
+            ];
             for unit in 0..120 {
                 let list = [vec![barrier], make(&data, unit).list].concat();
                 m.check_list(&list)
@@ -136,7 +153,7 @@ fn the_shipped_records_lists_pass_the_check_and_land_their_bytes() {
             for unit in [0, 119] {
                 let work = make(&data, unit);
                 for &(at, v) in &work.index {
-                    d.write32(&data.w, t, at as u64, v).unwrap();
+                    d.write32(&data.w, t, u64::from(at), v).unwrap();
                 }
                 m.submit_list(d, &data.w, &work.list).unwrap();
                 m.wait(d, &data.w).unwrap();
@@ -146,7 +163,7 @@ fn the_shipped_records_lists_pass_the_check_and_land_their_bytes() {
                 );
                 // The control: one index changed.
                 let (at, v) = *work.index.last().unwrap();
-                d.write32(&data.w, t, at as u64, v ^ 1).unwrap();
+                d.write32(&data.w, t, u64::from(at), v ^ 1).unwrap();
                 m.submit_list(d, &data.w, &work.list).unwrap();
                 m.wait(d, &data.w).unwrap();
                 assert!(
@@ -166,7 +183,16 @@ fn the_banded_reads_lists_pass_the_check_and_land_their_bytes() {
         let t = tile(d, GATE_TILE.0, GATE_TILE.1);
         let mut m =
             DataMover::start(d, &data.w, t, &data.dram, tt_firmware_images::DM_B.1).unwrap();
-        let barrier = [op::BARRIER, 1, t.x() as u32, t.y() as u32, 0, 0, 0, 0];
+        let barrier = [
+            op::BARRIER,
+            1,
+            u32::from(t.x()),
+            u32::from(t.y()),
+            0,
+            0,
+            0,
+            0,
+        ];
         for (name, k, slot, tiles) in BANDS {
             for unit in 0..120 {
                 let list = [vec![barrier], band(&data, unit, k, slot, tiles).list].concat();
@@ -175,8 +201,13 @@ fn the_banded_reads_lists_pass_the_check_and_land_their_bytes() {
             }
             for unit in [0, 119] {
                 let mut work = band(&data, unit, k, slot, tiles);
-                d.l1_write(&data.w, t, L1 as u64, &vec![0xA5; (tiles * slot) as usize])
-                    .unwrap();
+                d.l1_write(
+                    &data.w,
+                    t,
+                    u64::from(L1),
+                    &vec![0xA5; (tiles * slot) as usize],
+                )
+                .unwrap();
                 m.submit_list(d, &data.w, &work.list).unwrap();
                 m.wait(d, &data.w).unwrap();
                 assert!(
@@ -189,9 +220,9 @@ fn the_banded_reads_lists_pass_the_check_and_land_their_bytes() {
                     let c = data
                         .dram
                         .channels()
-                        .position(|ch| ch.index() as u32 == e[1])
+                        .position(|ch| u32::from(ch.index()) == e[1])
                         .unwrap();
-                    e[1] = data.dram.channels().nth((c + 1) % 8).unwrap().index() as u32;
+                    e[1] = u32::from(data.dram.channels().nth((c + 1) % 8).unwrap().index());
                 }
                 m.submit_list(d, &data.w, &work.list).unwrap();
                 m.wait(d, &data.w).unwrap();

@@ -514,7 +514,7 @@ impl Strips<'_> {
             gather.push(
                 words::Move {
                     op: words::MoveOp::Read,
-                    channel: tile.channel().index() as u32,
+                    channel: u32::from(tile.channel().index()),
                     port: 0,
                     offset: tile.offset() as u32,
                     l1: at.w as u32,

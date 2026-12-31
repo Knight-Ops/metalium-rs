@@ -123,7 +123,7 @@ fn each_batch_is_recorded_once_in_the_protocols_order() {
             println!("{what}: {batches} batches; T0 {n0}, T2 {n2}");
             assert!(batches >= 2, "{what}: a pipeline, not one batch");
             assert_eq!(
-                (*n0 as u64, *n2 as u64),
+                (u64::from(*n0), u64::from(*n2)),
                 (batches, batches),
                 "{what}: the counts"
             );
@@ -145,7 +145,8 @@ fn each_batch_is_recorded_once_in_the_protocols_order() {
         let batches = product(s, 8192, 64, true);
         let tables = s.probe_batch_tables().unwrap();
         assert_ne!(
-            tables[0][0].0 as u64, batches,
+            u64::from(tables[0][0].0),
+            batches,
             "the control must run another count"
         );
         assert_eq!(Some(tables), kept, "tables written though not asked for");

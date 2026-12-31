@@ -275,13 +275,13 @@ pub fn bfp_round_trip(values: &[f32], cols: usize, format: Format) -> Vec<f32> {
                 .map(|v| (v.to_bits() >> 23) as u8)
                 .max()
                 .expect("a block has values");
-            let quantum = 2.0f64.powi(exponent as i32 - 127 - 6);
+            let quantum = 2.0f64.powi(i32::from(exponent) - 127 - 6);
             for (value, dst) in block.iter().zip(dst) {
                 let bits = value.to_bits() & 0xffff_0000;
                 let scaled = if bits & 0x7f80_0000 == 0 {
                     0.0
                 } else {
-                    f32::from_bits(bits).abs() as f64 / quantum
+                    f64::from(f32::from_bits(bits).abs()) / quantum
                 };
                 let magnitude = (scaled.round().min(127.0) as u8) >> (8 - width);
                 let datum = if magnitude == 0 {
@@ -297,7 +297,7 @@ pub fn bfp_round_trip(values: &[f32], cols: usize, format: Format) -> Vec<f32> {
                 *dst = if decoded & 0x7f80 == 0 {
                     0.0
                 } else {
-                    f32::from_bits((decoded as u32) << 16)
+                    f32::from_bits(u32::from(decoded) << 16)
                 };
             }
         }
@@ -553,12 +553,12 @@ mod tests {
             let width = format.bfp_width().unwrap() as i32;
             for (block, (src, dst)) in v.chunks(16).zip(once.chunks(16)).enumerate() {
                 let exp = src.iter().map(|x| (x.to_bits() >> 23) as u8).max().unwrap();
-                let quantum = 2.0f64.powi(exp as i32 - 127 - (width - 2));
+                let quantum = 2.0f64.powi(i32::from(exp) - 127 - (width - 2));
                 for (a, b) in src.iter().zip(dst) {
                     // step92's finite-input bound, the same one the packer is held to.
-                    let bound = (*a as f64).abs() / 128.0 + quantum + 2.0f64.powi(-126);
+                    let bound = f64::from(*a).abs() / 128.0 + quantum + 2.0f64.powi(-126);
                     assert!(
-                        (*a as f64 - *b as f64).abs() <= bound,
+                        (f64::from(*a) - f64::from(*b)).abs() <= bound,
                         "{format:?} block {block}: {a} became {b}, bound {bound}"
                     );
                 }
@@ -573,7 +573,7 @@ mod tests {
             let r = bfp_round_trip(&v, 32, f);
             v.iter()
                 .zip(&r)
-                .map(|(a, b)| ((a - b) as f64).powi(2))
+                .map(|(a, b)| f64::from(a - b).powi(2))
                 .sum()
         };
         let (e8, e4, e2) = (err(Format::Bfp8), err(Format::Bfp4), err(Format::Bfp2));

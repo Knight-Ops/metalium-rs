@@ -97,7 +97,7 @@ fn fill_pad_touches_each_edge_tile_once() {
                         let vc = if j == ct - 1 { c % 32 } else { 0 };
                         if vr != 0 || vc != 0 {
                             let s = t.tile(i, j);
-                            let key = (s.channel().index() as u32, s.offset() as u32);
+                            let key = (u32::from(s.channel().index()), s.offset() as u32);
                             want.insert(
                                 key,
                                 fill::param(

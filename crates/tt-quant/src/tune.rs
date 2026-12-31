@@ -137,7 +137,7 @@ pub fn tune<M: Whole>(
             .par_iter()
             .map(|&i| {
                 let y = m.layer(index, inputs[i].clone()).0;
-                strayed(y, outputs[i].clone()).into_scalar() as f64
+                f64::from(strayed(y, outputs[i].clone()).into_scalar())
             })
             .collect();
         each.iter().sum::<f64>() / each.len() as f64

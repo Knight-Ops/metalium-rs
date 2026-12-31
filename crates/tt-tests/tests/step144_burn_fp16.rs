@@ -250,7 +250,7 @@ fn narrowing_casts_match_the_oracle_from_f32_int_bool_and_bf16() {
         resident(&out);
         let got = bits16(out.into_data(), DType::F16);
         for (b, g) in bf.iter().zip(&got) {
-            assert_eq!(*g, oracle_to_f16((*b as u32) << 16), "bf16 {b:#06x}");
+            assert_eq!(*g, oracle_to_f16(u32::from(*b) << 16), "bf16 {b:#06x}");
         }
     });
 }

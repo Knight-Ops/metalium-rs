@@ -48,11 +48,11 @@ fn relative(host: &[f32], device: &[f32]) -> (f64, f64) {
     assert_eq!(host.len(), device.len());
     assert!(device.iter().all(|v| v.is_finite()), "a non-finite output");
     let n = host.len() as f64;
-    let rms = (host.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / n).sqrt();
+    let rms = (host.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / n).sqrt();
     let diffs = host
         .iter()
         .zip(device)
-        .map(|(&a, &b)| (a as f64 - b as f64).abs());
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs());
     let worst = diffs.clone().fold(0f64, f64::max);
     let spread = (diffs.map(|d| d * d).sum::<f64>() / n).sqrt();
     (worst / rms, spread / rms)

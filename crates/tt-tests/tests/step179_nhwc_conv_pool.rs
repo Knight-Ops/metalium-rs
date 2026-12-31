@@ -67,7 +67,7 @@ fn oracle(
         for oc in 0..ys[1] {
             for r in 0..ys[2] {
                 for c in 0..ys[3] {
-                    let mut s = bias.map_or(0.0, |b| b[oc] as f64);
+                    let mut s = bias.map_or(0.0, |b| f64::from(b[oc]));
                     for ic in 0..xs[1] {
                         for kr in 0..ws[2] {
                             for kc in 0..ws[3] {
@@ -85,7 +85,7 @@ fn oracle(
                                 let xi =
                                     ((n * xs[1] + ic) * xs[2] + ir as usize) * xs[3] + icl as usize;
                                 let wi = ((oc * ws[1] + ic) * ws[2] + kr) * ws[3] + kc;
-                                s += x[xi] as f64 * w[wi] as f64;
+                                s += f64::from(x[xi]) * f64::from(w[wi]);
                             }
                         }
                     }

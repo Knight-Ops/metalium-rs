@@ -647,13 +647,13 @@ fn mover_read_shapes() {
         let base = 64u64 << 20;
         let data = pattern(TOTAL as usize, 7);
         for ch in &chans {
-            d.dram_write(&w4, ch.range(base, TOTAL as u64).unwrap(), &data)
+            d.dram_write(&w4, ch.range(base, u64::from(TOTAL)).unwrap(), &data)
                 .unwrap();
         }
         let entry = |ch: usize, port: u32, off: u32, l1: u32, len: u32| {
             [
                 op::READ,
-                chans[ch].index() as u32,
+                u32::from(chans[ch].index()),
                 port,
                 (base as u32) + off,
                 l1,
@@ -710,14 +710,14 @@ fn mover_read_shapes() {
                 list.len(),
                 dt,
                 mbps(TOTAL as usize, dt),
-                dt.as_secs_f64() * 1e6 / (TOTAL / 4096) as f64
+                dt.as_secs_f64() * 1e6 / f64::from(TOTAL / 4096)
             );
         }
         // The bytes arrived: the last 256 KiB of the 4K-one-port case.
         m.submit_list(d, &w, &cases[0].1).unwrap();
         m.wait(d, &w).unwrap();
         let mut back = vec![0u8; L1_SPAN as usize];
-        d.l1_read(&w, t, L1 as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(L1), &mut back).unwrap();
         let tail = &data[(TOTAL - L1_SPAN) as usize..];
         assert!(back == tail, "the reads did not land");
         m.stop(d, &w).unwrap();

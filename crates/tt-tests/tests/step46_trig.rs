@@ -133,8 +133,8 @@ fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
         assert_eq!(got, want, "{what}");
         return;
     }
-    let (g, w) = (got as f64, want as f64);
-    let tol = (rel + 1.2e-7) * w.abs() + abs + f32::MIN_POSITIVE as f64;
+    let (g, w) = (f64::from(got), f64::from(want));
+    let tol = (rel + 1.2e-7) * w.abs() + abs + f64::from(f32::MIN_POSITIVE);
     assert!(
         (g - w).abs() <= tol,
         "{what}: {got:e} vs Flex {want:e}: {:e} > {tol:e}",

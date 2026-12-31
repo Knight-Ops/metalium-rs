@@ -27,7 +27,7 @@ pub fn place(req: &Arc<Requirements>, half: Option<u8>) -> Result<Placed> {
     static MEMO: PlannedMemo<(u64, Option<u8>), Placed> = PlannedMemo::new("placed runs");
     MEMO.get_or_try_build((req.id(), half), || {
         let (region, by) = match half {
-            Some(h) => (l1::half_arena(), h as u64 * l1::half()),
+            Some(h) => (l1::half_arena(), u64::from(h) * l1::half()),
             None => (l1::arena(), 0),
         };
         let (plan, planned) = l1::planned_by(|| req.plan(region));

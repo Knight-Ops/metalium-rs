@@ -301,8 +301,8 @@ fn the_unary_ops_are_flex_s() {
                 );
             }
             for ns in [0.01f32, -2.0] {
-                let w = bits(activation::leaky_relu(fa.clone(), ns as f64));
-                let z = bits(activation::leaky_relu(fz.clone(), ns as f64));
+                let w = bits(activation::leaky_relu(fa.clone(), f64::from(ns)));
+                let z = bits(activation::leaky_relu(fz.clone(), f64::from(ns)));
                 case(
                     op(LEAKY_RELU, ns, 0.0),
                     w,

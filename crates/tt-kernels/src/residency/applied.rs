@@ -259,8 +259,8 @@ impl Applied {
                     while done < len {
                         let len = (len - done).min(tt_isa::noc::niu::MAX_REQUEST_BYTES);
                         let read = words::L1Read {
-                            x: x as u32,
-                            y: y as u32,
+                            x: u32::from(x),
+                            y: u32::from(y),
                             from: held as u32 + done,
                             to: m.l1 + done,
                             len,
@@ -278,8 +278,8 @@ impl Applied {
                         let to = (at + byte) as u32;
                         out.push(
                             words::L1Write {
-                                x: x as u32,
-                                y: y as u32,
+                                x: u32::from(x),
+                                y: u32::from(y),
                                 to,
                                 from,
                                 len,
@@ -300,8 +300,8 @@ impl Applied {
                             let (x, y) = self.coords[u];
                             out.push(
                                 words::L1Write {
-                                    x: x as u32,
-                                    y: y as u32,
+                                    x: u32::from(x),
+                                    y: u32::from(y),
                                     to,
                                     from,
                                     len,
@@ -325,8 +325,8 @@ impl Applied {
                         for (s, e) in rects {
                             out.push(if s == e {
                                 words::L1Write {
-                                    x: s.0 as u32,
-                                    y: s.1 as u32,
+                                    x: u32::from(s.0),
+                                    y: u32::from(s.1),
                                     to,
                                     from,
                                     len,

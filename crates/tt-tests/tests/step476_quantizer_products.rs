@@ -30,7 +30,10 @@ type Hidden = Tensor<Flex, 3>;
 /// `|a - b| / |b|`.
 fn off(a: &[f32], b: &[f32]) -> f64 {
     let sum = |f: &dyn Fn(f64, f64) -> f64| -> f64 {
-        let each = a.iter().zip(b).map(|(a, b)| f(*a as f64, *b as f64));
+        let each = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| f(f64::from(*a), f64::from(*b)));
         each.sum::<f64>().sqrt()
     };
     sum(&|a, b| (a - b).powi(2)) / sum(&|_, b| b * b)
@@ -45,7 +48,7 @@ fn felt(a: &[f32], b: &[f32], h: &[f32], k: usize) -> f64 {
     let e: Vec<f64> = a
         .iter()
         .zip(b)
-        .map(|(a, b)| *a as f64 - *b as f64)
+        .map(|(a, b)| f64::from(*a) - f64::from(*b))
         .collect();
     // `L^-1 E`, then `L^-1 (L^-1 E)^T`.
     let under = |m: &[f64]| {

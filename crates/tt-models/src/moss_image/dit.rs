@@ -318,7 +318,7 @@ impl<B: Backend> Dit<B> {
     fn sinusoid(&self, timestep: f32, device: &B::Device) -> Tensor<B, 2> {
         let half = self.config.freq_dim / 2;
         let phase: Vec<f64> = (0..half)
-            .map(|k| timestep as f64 * 10000f64.powf(-(k as f64) / half as f64))
+            .map(|k| f64::from(timestep) * 10000f64.powf(-(k as f64) / half as f64))
             .collect();
         let values: Vec<f32> = phase
             .iter()

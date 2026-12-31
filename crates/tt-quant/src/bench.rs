@@ -104,19 +104,23 @@ fn forced<M: Whole>(model: &M, case: &Case) -> Vec<Vec<f32>> {
 /// The KL divergence of `q` from `p`, given as logits, and the loss of `next` under each.
 pub fn divergence(p: &[f32], q: &[f32], next: usize) -> (f64, f64, f64) {
     let log_sum = |v: &[f32]| {
-        let most = v.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x)) as f64;
-        most + v.iter().map(|&x| (x as f64 - most).exp()).sum::<f64>().ln()
+        let most = f64::from(v.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x)));
+        most + v
+            .iter()
+            .map(|&x| (f64::from(x) - most).exp())
+            .sum::<f64>()
+            .ln()
     };
     let (sp, sq) = (log_sum(p), log_sum(q));
     let kl = p
         .iter()
         .zip(q)
         .map(|(&a, &b)| {
-            let (a, b) = (a as f64 - sp, b as f64 - sq);
+            let (a, b) = (f64::from(a) - sp, f64::from(b) - sq);
             a.exp() * (a - b)
         })
         .sum();
-    (kl, sp - p[next] as f64, sq - q[next] as f64)
+    (kl, sp - f64::from(p[next]), sq - f64::from(q[next]))
 }
 
 impl<'a> Judge<'a> {

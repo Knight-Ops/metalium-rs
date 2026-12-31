@@ -593,7 +593,7 @@ fn builders_refuse_bad_arguments_before_any_word() {
             0,
             ROWS_OUT,
             BeyondL1 {
-                end: ROWS_OUT + 31 * MAX_PACK_OUT_STRIDE_BYTES as u64 + 128,
+                end: ROWS_OUT + 31 * u64::from(MAX_PACK_OUT_STRIDE_BYTES) + 128,
             },
         ),
     ] {

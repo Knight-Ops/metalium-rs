@@ -199,7 +199,7 @@ fn layer_and_rms_backwards_match_independent_analytic_derivatives() {
                 ),
             ] {
                 for (got, want) in got.iter().zip(want) {
-                    assert!((*got as f64 - want).abs() <= bound, "{got} vs {want}");
+                    assert!((f64::from(*got) - want).abs() <= bound, "{got} vs {want}");
                 }
             }
             if let Some(db) = gradients.2 {

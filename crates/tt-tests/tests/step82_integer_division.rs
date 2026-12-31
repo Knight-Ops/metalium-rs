@@ -141,9 +141,9 @@ fn integer_division_and_python_remainder_are_native_and_full_width() {
         assert_native_model(&report);
         assert_eq!(tensor_traffic().downloads, before.downloads);
         assert!(q.clone().into_primitive().computed_on_device());
-        let div = |a: i32, b: i32| (a as i64 / b as i64) as i32;
+        let div = |a: i32, b: i32| (i64::from(a) / i64::from(b)) as i32;
         let rem = |a: i32, b: i32| {
-            let (a, b) = (a as i64, b as i64);
+            let (a, b) = (i64::from(a), i64::from(b));
             (((a % b) + b) % b) as i32
         };
         assert_eq!(

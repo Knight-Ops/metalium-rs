@@ -346,7 +346,7 @@ pub fn validate(fused: &[u32]) -> Result<u64, Refusal> {
                 if body == index {
                     return Err(Refusal::Branch { index });
                 }
-                if back <= MAX_BACK as i64 {
+                if back <= i64::from(MAX_BACK) {
                     if next
                         != Some(Word::Branch {
                             reg,
@@ -359,7 +359,7 @@ pub fn validate(fused: &[u32]) -> Result<u64, Refusal> {
                 } else {
                     let far = fused.get(index + 2).copied().map(read);
                     if next != Some(Word::Exit { reg })
-                        || back + 4 > MAX_JUMP as i64
+                        || back + 4 > i64::from(MAX_JUMP)
                         || far
                             != Some(Word::Jump {
                                 offset: -(back + 4) as i32,
@@ -369,7 +369,7 @@ pub fn validate(fused: &[u32]) -> Result<u64, Refusal> {
                     }
                     index += 2;
                 }
-                pushed = before + pushed * count as u64;
+                pushed = before + pushed * u64::from(count);
                 depth = d;
             }
             Word::Ret if index + 1 == fused.len() && depth == 0 => return Ok(pushed),
@@ -397,7 +397,7 @@ pub fn execute(fused: &[u32], mut push: impl FnMut(u32)) -> Result<(), Refusal> 
             Word::Decrement { reg } => regs[reg as usize] = regs[reg as usize].wrapping_sub(1),
             Word::Branch { reg, offset } => {
                 if regs[reg as usize] != 0 {
-                    pc = (pc as i64 + offset as i64 / 4) as usize;
+                    pc = (pc as i64 + i64::from(offset) / 4) as usize;
                     continue;
                 }
             }
@@ -408,7 +408,7 @@ pub fn execute(fused: &[u32], mut push: impl FnMut(u32)) -> Result<(), Refusal> 
                 }
             }
             Word::Jump { offset } => {
-                pc = (pc as i64 + offset as i64 / 4) as usize;
+                pc = (pc as i64 + i64::from(offset) / 4) as usize;
                 continue;
             }
             Word::Ret => return Ok(()),

@@ -449,8 +449,9 @@ fn ttsim_models_the_native_conversions() {
         // unconverted, so the unassisted SrcA route is not a widening on it.
         let patterns = [0x3c00u16, 0xbc00, 0x7bff, 0x7c00, 0x0400, 0x0001, 0x8000];
         for (&h, g) in patterns.iter().zip(native_widen(s, &patterns)) {
-            let sign = (h as u32 & 0x8000) << 16;
-            let unconverted = sign | (((h as u32 >> 10) & 0x1f) << 23) | ((h as u32 & 0x3ff) << 13);
+            let sign = (u32::from(h) & 0x8000) << 16;
+            let unconverted =
+                sign | (((u32::from(h) >> 10) & 0x1f) << 23) | ((u32::from(h) & 0x3ff) << 13);
             assert_eq!(g, unconverted, "SrcRaw {h:#06x}");
             if h & 0x7fff != 0 {
                 assert_ne!(g, oracle_to_f32(h), "SrcRaw is not IEEE on ttsim: {h:#06x}");

@@ -118,7 +118,7 @@ impl fmt::Display for Report {
                 0 => "-".into(),
                 b if b < 1 << 10 => format!("{b} B"),
                 b if b < 1 << 20 => format!("{:.1} KiB", b as f64 / 1024.0),
-                b => format!("{:.1} MiB", b as f64 / (1 << 20) as f64),
+                b => format!("{:.1} MiB", b as f64 / f64::from(1 << 20)),
             }
         }
         writeln!(

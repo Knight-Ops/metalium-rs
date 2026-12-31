@@ -153,7 +153,7 @@ fn name_of(ids: &[i32], taps: &[usize]) -> String {
         .chain(taps)
         .flat_map(|id| id.to_le_bytes())
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
     format!("target-{hash:016x}-{}.safetensors", ids.len())
 }
@@ -299,7 +299,7 @@ fn measure(
                 agreeing(drafts, truth)
             } else {
                 let (accepted, out) = drawn(k, truth, p, q, || splitmix(&mut state[walk]));
-                foreign += out as usize;
+                foreign += usize::from(out);
                 accepted
             }
         },

@@ -159,7 +159,7 @@ fn round(value: f32) -> f32 {
     // Independent f64 grid quantization rather than the SFPU's bit bias.
     let exponent = ((bits >> 23) & 255) as i32 - 127;
     let quantum = 2f64.powi(exponent.max(-126) - 7);
-    let rounded = (value.abs() as f64 / quantum).round_ties_even() * quantum;
+    let rounded = (f64::from(value.abs()) / quantum).round_ties_even() * quantum;
     let bits = if rounded < 2f64.powi(-126) {
         sign
     } else {

@@ -189,7 +189,7 @@ pub(crate) fn contiguous_b_bytes(header: &record::Gather) -> Result<Option<(u64,
         |code| TensorError::Shape(format!("a gather's flags ({:#x}): {code}", word.bits()));
     let bytes = || -> Result<u64> {
         let slot = word.b_format().map_err(refuse)?.slot_bytes();
-        Ok(word.kt() as u64 * header.cols as u64 * slot)
+        Ok(u64::from(word.kt()) * u64::from(header.cols) * slot)
     };
     if word.contains(GatherFlags::PREFETCH) {
         PROBE_CONTIGUOUS_BYTES[1].fetch_add(bytes()?, std::sync::atomic::Ordering::Relaxed);
@@ -220,23 +220,23 @@ pub(crate) fn contiguous_b_reads(
 ) -> Result<Vec<[u32; 8]>> {
     let align = tt_isa::dram::ALIGN;
     let listed = tt_isa::l1::LISTED;
-    let end = b_at as u64 + bytes;
-    if entry == 0 || entry as u64 % align != 0 {
+    let end = u64::from(b_at) + bytes;
+    if entry == 0 || u64::from(entry) % align != 0 {
         return Err(TensorError::Shape(format!(
             "a contiguous read of {entry} bytes"
         )));
     }
-    if (b_at as u64) < listed.base || end > listed.end {
+    if u64::from(b_at) < listed.base || end > listed.end {
         return Err(TensorError::Shape(format!(
             "a weight stream's slots {b_at:#x}..{end:#x} leave the listed L1"
         )));
     }
-    if off % align != b_at as u64 % align {
+    if off % align != u64::from(b_at) % align {
         return Err(TensorError::Shape(format!(
             "GDDR {off:#x} and L1 {b_at:#x} differ mod {align}"
         )));
     }
-    if off + bytes > u32::MAX as u64 + 1 {
+    if off + bytes > u64::from(u32::MAX) + 1 {
         return Err(TensorError::Shape(format!(
             "a scratch region past a 32-bit offset ({off:#x} + {bytes})"
         )));
@@ -244,14 +244,14 @@ pub(crate) fn contiguous_b_reads(
     let mut reads = Vec::new();
     let mut at = 0u64;
     while at < bytes {
-        let len = (bytes - at).min(entry as u64);
+        let len = (bytes - at).min(u64::from(entry));
         reads.push(
             words::Move {
                 op: words::MoveOp::Read,
                 channel,
                 port: (reads.len() % 3) as u32,
                 offset: (off + at) as u32,
-                l1: (b_at as u64 + at) as u32,
+                l1: (u64::from(b_at) + at) as u32,
                 len: len as u32,
             }
             .encode(),

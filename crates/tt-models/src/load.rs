@@ -424,7 +424,7 @@ impl<B: Backend> ModuleMapper<B> for FromShards<'_> {
             u16::from_le_bytes([bytes[at], bytes[at + 1]])
         };
         let data = if width == 2 && widened {
-            let wide = |k| f32::from_bits((half(k) as u32) << 16);
+            let wide = |k| f32::from_bits(u32::from(half(k)) << 16);
             TensorData::new(decode_par(bytes.len() / 2, r.max(1), wide), want)
         } else if width == 2 {
             let kept = |k| burn::tensor::bf16::from_bits(half(k));

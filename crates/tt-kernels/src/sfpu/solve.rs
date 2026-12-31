@@ -201,7 +201,7 @@ mod tests {
             let got = v.tile(OUT_ROW as usize);
             let want = model(&x, &a);
             assert_eq!(got, want, "seed {seed}");
-            let f = |v: &[u32], r: usize, c: usize| f32::from_bits(v[at(r, c)]) as f64;
+            let f = |v: &[u32], r: usize, c: usize| f64::from(f32::from_bits(v[at(r, c)]));
             for r in 0..N {
                 for c in 0..N {
                     let back: f64 =

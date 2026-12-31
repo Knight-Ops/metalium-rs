@@ -116,7 +116,7 @@ pub(super) fn i32_to_float(p: &mut Program, n: LReg, t: LReg, c: LReg) {
 /// near the range's ends) carries a large bound: `4.3e-5` at `|z| = 88`.
 pub fn pow_bound(x: f32, y: f32) -> f64 {
     // `0 ln 0` and the like: a special value, exact.
-    let z = (y as f64 * (x.abs() as f64).ln()).abs();
+    let z = (f64::from(y) * f64::from(x.abs()).ln()).abs();
     let z = if z.is_finite() { z } else { 0.0 };
     z * (LOG_BOUND + 1.0 / 16_777_216.0) * 1.01 + EXP_BOUND
 }

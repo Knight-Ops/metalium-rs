@@ -558,14 +558,14 @@ impl ProfileReport {
                     acc[1] += w;
                     *n += 1;
                 }
-                acc[2] += w * free as f64 / of as f64;
+                acc[2] += w * f64::from(free) / f64::from(of);
             }
         };
         for (k, (o, m)) in t.ops.iter().zip(medians).enumerate() {
             let Some(m) = m else { continue };
             ops += 1;
             span += m.span;
-            known += !o.writes_unread.is_empty() as usize;
+            known += usize::from(!o.writes_unread.is_empty());
             add(&mut zero, m.writer, o.writes_unread(0), &mut free_ops[0]);
             if let Some(l) = units.get(k).and_then(|us| us.iter().min_by_key(|u| u.wait)) {
                 add(

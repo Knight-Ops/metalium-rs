@@ -120,7 +120,7 @@ fn close(got: f32, want: f32, rel: f64, what: &str) {
             "{what}: sign of {got:e}"
         );
     } else {
-        let r = (got as f64 - want as f64).abs() / want.abs() as f64;
+        let r = (f64::from(got) - f64::from(want)).abs() / f64::from(want.abs());
         assert!(r <= rel + 1.2e-7, "{what}: {got:e} vs Flex {want:e}: {r:e}");
     }
 }
@@ -239,11 +239,11 @@ fn pow_is_its_program_within_its_bound() {
                 let what = format!("pow({:e}, {:e}) [{r}, {c}]", xv[i], yv[i]);
                 // Within the bound of the range's ends either side may round
                 // over (`ops::tests::transcendental` holds those lanes).
-                let w = want[i] as f64;
+                let w = f64::from(want[i]);
                 let b2 = 1.0 + 2.0 * pow_bound(xv[i], yv[i]);
                 if w.is_finite()
-                    && (w.abs() * b2 > f32::MAX as f64
-                        || (w != 0.0 && w.abs() < f32::MIN_POSITIVE as f64 * b2))
+                    && (w.abs() * b2 > f64::from(f32::MAX)
+                        || (w != 0.0 && w.abs() < f64::from(f32::MIN_POSITIVE) * b2))
                 {
                     assert!(!model[i].is_nan(), "{what}: NaN at the range's end");
                     continue;

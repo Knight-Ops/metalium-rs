@@ -100,7 +100,7 @@ struct Ctx {
 impl Ctx {
     fn rd(&self, x: f64) -> f64 {
         if self.arm.round() {
-            x as f32 as f64
+            f64::from(x as f32)
         } else {
             x
         }
@@ -227,7 +227,7 @@ fn sequential(h: &Head) -> (Mat, Mat) {
 /// Matrix Unit products (the outer product `k^T delta` has one term, exact before its F32 add).
 fn sequential_card(h: &Head) -> (Mat, Mat) {
     let (t, kd, vd) = (h.q.r, h.k.c, h.v.c);
-    let r = |x: f64| x as f32 as f64;
+    let r = |x: f64| f64::from(x as f32);
     let mut s = h.s.clone();
     let mut out = Mat::zeros(t, vd);
     for i in 0..t {
@@ -365,7 +365,7 @@ fn head(seed: u64, t: usize, mix: f64, beta_lo: f64, g_lo: f64) -> Head {
         v: uniform(s, r * c, lo, hi),
     };
     let f32ize = |mut m: Mat| {
-        m.v.iter_mut().for_each(|x| *x = *x as f32 as f64);
+        m.v.iter_mut().for_each(|x| *x = f64::from(*x as f32));
         m
     };
     let q = f32ize(unit_rows(
@@ -380,7 +380,11 @@ fn head(seed: u64, t: usize, mix: f64, beta_lo: f64, g_lo: f64) -> Head {
             .for_each(|(a, b)| *a = (1.0 - mix) * *a + mix * b);
     }
     let k = f32ize(unit_rows(k, 1.0));
-    let f32v = |v: Vec<f64>| v.into_iter().map(|x| x as f32 as f64).collect::<Vec<_>>();
+    let f32v = |v: Vec<f64>| {
+        v.into_iter()
+            .map(|x| f64::from(x as f32))
+            .collect::<Vec<_>>()
+    };
     Head {
         q,
         k,

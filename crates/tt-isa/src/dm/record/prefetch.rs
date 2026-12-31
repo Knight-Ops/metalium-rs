@@ -60,7 +60,7 @@ impl PrefetchCursor {
         }
         let (_, cols) = (extent(rows)?, extent(cols)?);
         let (_, b) = (tensor_any(rec, 1)?, tensor_any(rec, 3)?);
-        if !slot_agrees(&b, slot as u64) {
+        if !slot_agrees(&b, u64::from(slot)) {
             return Err(MoverError::RANGE);
         }
         let span = gather_span(rec, &b, word, b_at, kt, j0, cols, slot)?;
@@ -111,9 +111,9 @@ impl Iterator for PrefetchCursor {
         let (kk, j) = (self.next / self.cols, self.next % self.cols);
         self.next += 1;
         let at = if self.unpacked {
-            self.b.tile_in(self.j0 + j, kk, self.slot as u64)
+            self.b.tile_in(self.j0 + j, kk, u64::from(self.slot))
         } else {
-            self.b.tile_in(kk, self.j0 + j, self.slot as u64)
+            self.b.tile_in(kk, self.j0 + j, u64::from(self.slot))
         };
         Some(at.map_err(u32::from).map(|(ch, off)| {
             Move {

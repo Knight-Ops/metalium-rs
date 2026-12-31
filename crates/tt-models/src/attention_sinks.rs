@@ -352,7 +352,7 @@ mod tests {
             mask: Tensor::from_data(TensorData::new(mask, [1, 1, t, l]), &dev),
             bias: f(&bias, [1, h, t, l]),
             sink: f(&sink, [1, h, t, 1]),
-            scale: scale as f64,
+            scale: f64::from(scale),
         })
         .into_data()
         .to_vec::<f32>()

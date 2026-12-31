@@ -84,14 +84,14 @@ impl Compact {
             return Err(MoverError::LENGTH);
         }
         let places = if c.count > c.keep { c.count } else { c.keep };
-        let bytes = places.div_ceil(1024) as u64 * TILE_SLOT;
+        let bytes = u64::from(places.div_ceil(1024)) * TILE_SLOT;
         for (at, optional) in [(c.flags, false), (c.keys, true), (c.ids, true)] {
             if optional && at == 0 {
                 continue;
             }
             if at % 16 != 0
-                || (at as u64) < crate::l1::LISTED.base
-                || at as u64 + bytes > crate::l1::LISTED.end
+                || u64::from(at) < crate::l1::LISTED.base
+                || u64::from(at) + bytes > crate::l1::LISTED.end
             {
                 return Err(MoverError::ALIGNMENT);
             }

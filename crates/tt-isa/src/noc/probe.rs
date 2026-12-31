@@ -176,10 +176,13 @@ mod tests {
     #[test]
     fn the_regions_are_disjoint_and_clear_of_the_image_and_mailbox() {
         let regions = [
-            (SCRIPT, REQUESTS + MAX_REQUESTS as u64 * REQUEST_STRIDE),
-            (RESULTS, RESULTS + MAX_REQUESTS as u64 * RESULT_STRIDE),
+            (SCRIPT, REQUESTS + u64::from(MAX_REQUESTS) * REQUEST_STRIDE),
+            (RESULTS, RESULTS + u64::from(MAX_REQUESTS) * RESULT_STRIDE),
             (STAGE, STAGE + 4),
-            (SNAPSHOTS, SNAPSHOTS + MAX_REQUESTS as u64 * SNAPSHOT_STRIDE),
+            (
+                SNAPSHOTS,
+                SNAPSHOTS + u64::from(MAX_REQUESTS) * SNAPSHOT_STRIDE,
+            ),
             (DATA, DATA + 0x1000),
         ];
         for (i, a) in regions.iter().enumerate() {

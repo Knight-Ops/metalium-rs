@@ -50,7 +50,7 @@ fn every_units_reads_land_in_the_ops_spans_on_unit_0s_clock() {
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].0, 0);
     // 6.25 cycles an eighth of op 0: six whole eighths at 100 B a cycle, then 2.5 cycles.
-    let part = b as f64 * 6.25 / 40.0;
+    let part = f64::from(b) * 6.25 / 40.0;
     assert_eq!(
         got[0].1.own, got[0].1.all,
         "op 0's reads are its own unit's"
@@ -60,7 +60,7 @@ fn every_units_reads_land_in_the_ops_spans_on_unit_0s_clock() {
     for (i, &v) in got[0].1.all.iter().enumerate() {
         let want = match i {
             0..=5 => part,
-            6 => b as f64 * 2.5 / 40.0,
+            6 => f64::from(b) * 2.5 / 40.0,
             _ => 0.0,
         };
         assert!(

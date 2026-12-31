@@ -673,10 +673,10 @@ pub mod host {
         }
         // value = m * 2^e with m an integer.
         let (m, e): (u128, i32) = if a >> 23 == 0 {
-            (a as u128, -149)
+            (u128::from(a), -149)
         } else {
             (
-                ((a & 0x7f_ffff) | 0x80_0000) as u128,
+                u128::from((a & 0x7f_ffff) | 0x80_0000),
                 (a >> 23) as i32 - 150,
             )
         };
@@ -701,15 +701,15 @@ pub mod host {
 
     /// FP32 bits of an IEEE binary16 (NaN keeps sign and payload, made quiet).
     pub fn f16_to_f32(h: u16) -> u32 {
-        let sign = (h as u32 & 0x8000) << 16;
+        let sign = (u32::from(h) & 0x8000) << 16;
         let e = (h >> 10) & 0x1f;
-        let m = h as u32 & 0x3ff;
+        let m = u32::from(h) & 0x3ff;
         match e {
             // m * 2^-24 is exact in FP32 (a normal number, or zero).
             0 => sign | (m as f32 * f32::from_bits(0x3380_0000)).to_bits(),
             31 if m == 0 => sign | 0x7f80_0000,
             31 => sign | 0x7fc0_0000 | (m << 13),
-            _ => sign | (((e as u32) + 112) << 23) | (m << 13),
+            _ => sign | ((u32::from(e) + 112) << 23) | (m << 13),
         }
     }
 }
@@ -808,7 +808,7 @@ mod tests {
     fn narrow_matches_independent_binary16_conversion() {
         let values = corpus();
         for (i, (got, &x)) in run(&narrow(), &values).into_iter().zip(&values).enumerate() {
-            assert_eq!(got, f32_to_f16(x) as u32, "{i}: input {x:#010x}");
+            assert_eq!(got, u32::from(f32_to_f16(x)), "{i}: input {x:#010x}");
         }
     }
 
@@ -839,20 +839,20 @@ mod tests {
         let got = run(&narrow_with(false), &values);
         for t in [0x3f80_3000u32, 0x3f80_1001, 0x33c0_0000, 0x3300_0001] {
             let at = values.iter().position(|&x| x == t).unwrap();
-            assert_ne!(got[at], f32_to_f16(t) as u32, "{t:#010x} must differ");
+            assert_ne!(got[at], u32::from(f32_to_f16(t)), "{t:#010x} must differ");
         }
         for t in [0x3f80_0fffu32, 0x3f80_1000] {
             let at = values.iter().position(|&x| x == t).unwrap();
             assert_eq!(
                 got[at],
-                f32_to_f16(t) as u32,
+                u32::from(f32_to_f16(t)),
                 "{t:#010x} rounds down anyway"
             );
         }
         let wrong = got
             .iter()
             .zip(&values)
-            .filter(|(g, &x)| **g != f32_to_f16(x) as u32)
+            .filter(|(g, &x)| **g != u32::from(f32_to_f16(x)))
             .count();
         assert!(wrong > values.len() / 8, "{wrong}");
     }
@@ -892,9 +892,9 @@ mod tests {
         for (i, (&got, &x)) in q.iter().zip(&values).enumerate() {
             let h = f32_to_f16(x);
             let expected = match (h >> 10) & 0x1f {
-                0 if h & 0x3ff != 0 => (h & 0x8000) as u32 * 0x10000, // flushed subnormal
-                31 if h & 0x3ff == 0 => ((h as u32 & 0x8000) << 16) | 0x4780_0000,
-                31 => ((h as u32 & 0x8000) << 16) | 0x47c0_0000,
+                0 if h & 0x3ff != 0 => u32::from(h & 0x8000) * 0x10000, // flushed subnormal
+                31 if h & 0x3ff == 0 => ((u32::from(h) & 0x8000) << 16) | 0x4780_0000,
+                31 => ((u32::from(h) & 0x8000) << 16) | 0x47c0_0000,
                 _ => f16_to_f32(h),
             };
             // Subnormals that round up to 2^-14 are already normal in `h`.

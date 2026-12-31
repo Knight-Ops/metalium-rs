@@ -104,8 +104,11 @@ fn close(got: f32, want: f32, ulps: u32, what: &str) {
     } else if want.is_infinite() || want == 0.0 {
         assert_eq!(got.to_bits(), want.to_bits(), "{what}: {got} vs {want}");
     } else {
-        let d = (got.to_bits() as i64 - want.to_bits() as i64).unsigned_abs();
-        assert!(d <= ulps as u64, "{what}: {got:e} vs {want:e}, {d} ulps");
+        let d = (i64::from(got.to_bits()) - i64::from(want.to_bits())).unsigned_abs();
+        assert!(
+            d <= u64::from(ulps),
+            "{what}: {got:e} vs {want:e}, {d} ulps"
+        );
     }
 }
 

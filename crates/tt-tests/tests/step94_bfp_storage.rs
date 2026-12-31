@@ -81,7 +81,7 @@ fn bfp_product(
 
 fn block(row: &[f32], bits: u32) -> (u8, Vec<u8>) {
     let exp = row.iter().map(|x| (x.to_bits() >> 23) as u8).max().unwrap();
-    let quantum = 2f64.powi(exp as i32 - 133);
+    let quantum = 2f64.powi(i32::from(exp) - 133);
     let data = row
         .iter()
         .map(|x| {
@@ -89,9 +89,9 @@ fn block(row: &[f32], bits: u32) -> (u8, Vec<u8>) {
             let scaled = if xbits & 0x7f800000 == 0 {
                 0.0
             } else if xbits & 0x7f800000 == 0x7f800000 {
-                64.0 + ((xbits >> 16) & 127) as f64 / 2.0
+                64.0 + f64::from((xbits >> 16) & 127) / 2.0
             } else {
-                f32::from_bits(xbits).abs() as f64 / quantum
+                f64::from(f32::from_bits(xbits).abs()) / quantum
             };
             let mag = (scaled.round().min(127.0) as u8) >> (8 - bits);
             if mag == 0 {
@@ -117,7 +117,7 @@ fn integer_block(values: &[f32], width: u32) -> (u8, Vec<u8>) {
         .map(|v| {
             let word = v.to_bits();
             let exponent = ((word >> 23) & 255) as u8;
-            let shift = (shared - exponent) as u32 + 1;
+            let shift = u32::from(shared - exponent) + 1;
             let significand = 128 + ((word >> 16) & 127);
             let magnitude = if exponent == 0 || shift >= 9 {
                 0
@@ -179,7 +179,11 @@ fn expected(
                     let r = tr * 32 + i / 256 / 2 * 16 + i % 256 / 16;
                     let c = tc * 32 + i / 256 % 2 * 16 + i % 16;
                     if r < rows && c < cols {
-                        decoded[r * cols + c] = if d & 0x7f80 == 0 { 0 } else { (d as u32) << 16 };
+                        decoded[r * cols + c] = if d & 0x7f80 == 0 {
+                            0
+                        } else {
+                            u32::from(d) << 16
+                        };
                     }
                 }
             }
@@ -607,9 +611,9 @@ fn transposed_mixed_products_separate_decode_and_compression_error() {
                             // This corpus lives on a dyadic grid whose integer sum
                             // fits 24 significand bits: every product/add is exact.
                             value += x * y;
-                            let (a, b) = (a[r * k + q] as f64, b[q * n + c] as f64);
+                            let (a, b) = (f64::from(a[r * k + q]), f64::from(b[q * n + c]));
                             baseline += a * b;
-                            let (dx, dy) = ((x as f64 - a).abs(), (y as f64 - b).abs());
+                            let (dx, dy) = ((f64::from(x) - a).abs(), (f64::from(y) - b).abs());
                             // |(a+da)(b+db)-ab| <= |a|db+|b|da+da*db.
                             bound += a.abs() * dy + b.abs() * dx + dx * dy;
                         }
@@ -622,7 +626,7 @@ fn transposed_mixed_products_separate_decode_and_compression_error() {
                 let got = s.download(&out).unwrap();
                 assert_eq!(got, want);
                 for (got, (base, bound)) in got.into_iter().zip(compression) {
-                    assert!((got as f64 - base).abs() <= bound);
+                    assert!((f64::from(got) - base).abs() <= bound);
                 }
                 s.free(out).unwrap();
                 s.free_bfp(ap).unwrap();

@@ -148,7 +148,7 @@ pub(super) fn accumulate_with(
             // What the lane index in `L6` must stay below for the lane to
             // hold data in this row group and half.
             let t = match axis {
-                Axis::Cols => v - (o & 2 != 0) as i32 - 16 * ((g / 4) % 2) as i32,
+                Axis::Cols => v - i32::from(o & 2 != 0) - 16 * ((g / 4) % 2) as i32,
                 Axis::Rows => v - 4 * (g % 4) as i32 - 16 * (g / 8) as i32,
             };
             if t <= 0 {

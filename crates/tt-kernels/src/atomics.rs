@@ -291,7 +291,7 @@ impl GuardedProgram {
         Guard::of(Mailbox::of(self.thread as u32)).arm_writes(
             self.spec.deadline_polls,
             self.spec.grace_polls,
-            self.complete.index() as u32,
+            u32::from(self.complete.index()),
             self.spec.mode,
         )
     }
@@ -695,7 +695,7 @@ impl<N: NocId> Launch<N> {
                 });
             }
             dev.tick(CYCLES_PER_POLL);
-            waited += CYCLES_PER_POLL as u64;
+            waited += u64::from(CYCLES_PER_POLL);
         }
     }
 

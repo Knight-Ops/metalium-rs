@@ -73,10 +73,10 @@ fn the_retired_laid_for_reader_mark_reads_a_tile_at_a_time() {
 /// (`docs/guide/storage-formats.md`): column `c` on channel `c % n`, its
 /// row `r` at slot `(c / n) * col_tiles + r` there.
 fn by_column_oracle(x: &TensorRef, r: u32, c: u32, slot: u32) -> (u32, u32) {
-    let n = x.n as u32;
+    let n = u32::from(x.n);
     let k = (c % n) as usize;
     (
-        x.channels[k] as u32,
+        u32::from(x.channels[k]),
         x.base[k] + ((c / n) * x.col_tiles + r) * slot,
     )
 }
@@ -516,7 +516,7 @@ fn a_b_laid_by_column_read_by_column_comes_in_large_pieces() {
                 let c = (first % ct) + j0 + k as u32 % cols;
                 assert_eq!(
                     r[1],
-                    b.channels[(c % n as u32) as usize] as u32,
+                    u32::from(b.channels[(c % u32::from(n)) as usize]),
                     "{what}: channel"
                 );
             }

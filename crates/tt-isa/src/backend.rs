@@ -749,7 +749,7 @@ mod tests {
         let insn = write_span(Gpr::R4, span).unwrap();
         assert_eq!(insn.operand("Is128Bit"), Some(1));
         assert_eq!(insn.operand("InputReg"), Some(4));
-        assert_eq!(insn.operand("CfgIndex"), Some(span.addr32() as u32));
+        assert_eq!(insn.operand("CfgIndex"), Some(u32::from(span.addr32())));
     }
 
     /// `WRCFG.md` masks both indices with `& ~3` rather than refusing, so an
@@ -762,7 +762,7 @@ mod tests {
             write_span(Gpr::R5, span),
             Err(EncodeError::Misaligned128 {
                 gpr: 5,
-                index: span.addr32() as u32
+                index: u32::from(span.addr32())
             })
         );
     }
@@ -887,8 +887,8 @@ mod tests {
 
         let insn = entry.encode().unwrap();
         assert_eq!(insn.def().key(), "SETC16");
-        assert_eq!(insn.operand("CfgIndex"), Some(a.addr32() as u32));
-        assert_eq!(insn.operand("NewValue"), Some(entry.value() as u32));
+        assert_eq!(insn.operand("CfgIndex"), Some(u32::from(a.addr32())));
+        assert_eq!(insn.operand("NewValue"), Some(u32::from(entry.value())));
     }
 
     #[test]

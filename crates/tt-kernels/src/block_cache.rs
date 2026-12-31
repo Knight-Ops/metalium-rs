@@ -268,11 +268,11 @@ pub fn write_blocks(
     let rows = req.scratch("block write rows", 2 * run, 64, 0..1);
     let plan = req.plan(crate::l1::arena()).map_err(shape_error)?;
     let [idx, tiles, rows] = [idx, tiles, rows].map(|b| plan.addr(b));
-    let ports = tt_isa::dram::PORTS as u32;
+    let ports = u32::from(tt_isa::dram::PORTS);
     let read = |range: tt_isa::dram::DramRange, skip: u64, len: u64, to: u64, port: usize| {
         words::Move {
             op: words::MoveOp::Read,
-            channel: range.channel().index() as u32,
+            channel: u32::from(range.channel().index()),
             port: port as u32 % ports,
             offset: (range.offset() + skip) as u32,
             l1: (to + skip) as u32,
@@ -424,7 +424,7 @@ pub fn take_blocks(
     let tiles = req.scratch("block take tiles", 2 * dt as u64 * slot, 64, 0..1);
     let plan = req.plan(crate::l1::arena()).map_err(shape_error)?;
     let [idx, raw, tiles] = [idx, raw, tiles].map(|b| plan.addr(b));
-    let ports = tt_isa::dram::PORTS as u32;
+    let ports = u32::from(tt_isa::dram::PORTS);
     let kernels: Vec<Step> = (0..2u64)
         .map(|half| {
             let first = raw + half * raw_bytes + TILE_DATA;
@@ -455,7 +455,7 @@ pub fn take_blocks(
                             let skip = TILE_DATA + f as u64 * 1024;
                             words::Move {
                                 op: words::MoveOp::Read,
-                                channel: from.channel().index() as u32,
+                                channel: u32::from(from.channel().index()),
                                 port: f as u32 % ports,
                                 offset: (from.offset() + skip) as u32,
                                 l1: (idx + skip) as u32,
@@ -477,7 +477,7 @@ pub fn take_blocks(
                             let to = out.tile(h * rows + i, c);
                             words::Move {
                                 op: words::MoveOp::Write,
-                                channel: to.channel().index() as u32,
+                                channel: u32::from(to.channel().index()),
                                 port: c as u32 % ports,
                                 offset: (to.offset() + TILE_DATA) as u32,
                                 l1: (tiles + (half * dt as u64 + c as u64) * slot + TILE_DATA)

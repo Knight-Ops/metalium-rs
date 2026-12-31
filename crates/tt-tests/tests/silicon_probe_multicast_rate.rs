@@ -81,7 +81,7 @@ fn multicast_rate_by_sender_end() {
                     };
                     let once = time(REPEATS);
                     let twice = time(2 * REPEATS);
-                    us.push((twice - once) / REPEATS as f64);
+                    us.push((twice - once) / f64::from(REPEATS));
                 }
                 let us = median(us);
                 println!(
@@ -89,7 +89,7 @@ fn multicast_rate_by_sender_end() {
                     if high { "high" } else { "low" },
                     tiles[sender],
                     receivers.len(),
-                    STRIP as f64 / us / 1e3
+                    f64::from(STRIP) / us / 1e3
                 );
             }
         }
@@ -151,10 +151,10 @@ fn multicast_rate() {
                         };
                         let once = time(REPEATS);
                         let twice = time(2 * REPEATS);
-                        us.push((twice - once) / REPEATS as f64);
+                        us.push((twice - once) / f64::from(REPEATS));
                     }
                     let us = median(us);
-                    let gbps = STRIP as f64 / us / 1e3;
+                    let gbps = f64::from(STRIP) / us / 1e3;
                     println!(
                         "MCAST {target} {kind} {piece}: {us:.2} us a strip, {gbps:.1} GB/s a \
                          receiver, {:.1} GB/s delivered",

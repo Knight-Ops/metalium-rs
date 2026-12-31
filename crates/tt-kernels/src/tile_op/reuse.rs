@@ -322,7 +322,7 @@ fn gather(at: Place, head: &Header, record: &[Entry], operand: Operand) -> Resul
     let slot = operand
         .slot(word)
         .map_err(|e| TensorError::Shape(format!("operand reuse: a gather's format ({e})")))?;
-    let bytes = extent as u64 * word.kt() as u64 * slot;
+    let bytes = u64::from(extent) * u64::from(word.kt()) * slot;
     Ok(Gather {
         at,
         strip: Strip {
@@ -1002,8 +1002,10 @@ mod tests {
                     for operand in [Operand::A, Operand::B] {
                         let [at, _, extent] = operand.span(&g);
                         let s = strip(p, pc[u], operand);
-                        let bytes =
-                            (extent as u64 * word.kt() as u64 * operand.slot(word).unwrap()) as u32;
+                        let bytes = (u64::from(extent)
+                            * u64::from(word.kt())
+                            * operand.slot(word).unwrap())
+                            as u32;
                         for off in (0..bytes).step_by(piece as usize) {
                             if !word.contains(operand.resident()) {
                                 slots[u].insert(at + off, s.clone());

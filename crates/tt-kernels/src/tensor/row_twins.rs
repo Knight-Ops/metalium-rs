@@ -191,7 +191,7 @@ pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u64
             (0..2u64).map(move |half| {
                 words::Move {
                     op: words::MoveOp::Write,
-                    channel: dst.channel().index() as u32,
+                    channel: u32::from(dst.channel().index()),
                     port: 0,
                     offset: (dst.offset()
                         + TILE_DATA

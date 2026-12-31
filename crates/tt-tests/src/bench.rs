@@ -466,7 +466,7 @@ impl UnitStream {
             shift,
             at,
         };
-        if s.at.base + s.extent() > u32::MAX as u64 {
+        if s.at.base + s.extent() > u64::from(u32::MAX) {
             return refuse(format!(
                 "{} bytes a channel from {:#x}: past a read's 32-bit offset",
                 s.extent(),
@@ -478,7 +478,7 @@ impl UnitStream {
 
     /// The bytes a unit reads: whole entries.
     pub fn bytes(&self) -> u64 {
-        self.entries as u64 * self.len as u64
+        u64::from(self.entries) * u64::from(self.len)
     }
 
     /// The index (into the channels' list) of the channel unit `t` reads.
@@ -488,7 +488,7 @@ impl UnitStream {
 
     /// Where unit `t`'s entry `i` reads in its channel.
     pub fn offset(&self, t: usize, i: u32) -> u64 {
-        self.at.base + (t / UNIT_STREAM_CHANNELS) as u64 * self.bytes() + (i * self.len) as u64
+        self.at.base + (t / UNIT_STREAM_CHANNELS) as u64 * self.bytes() + u64::from(i * self.len)
     }
 
     /// The ring's slots.
@@ -518,7 +518,7 @@ impl UnitStream {
             UNIT_STREAM_CHANNELS,
             "the layout deals over eight channels"
         );
-        let ch = channels[self.channel(t)] as u32;
+        let ch = u32::from(channels[self.channel(t)]);
         (0..self.entries)
             .map(|i| {
                 [
@@ -699,7 +699,10 @@ mod tests {
             let i = i as u32;
             assert_eq!(e[0], tt_isa::dm::op::READ);
             assert_eq!((e[1], e[2]), (0, i % 3));
-            assert_eq!(e[3] as u64, AT.base + 2 * 81_920 + (i * 16_384) as u64);
+            assert_eq!(
+                u64::from(e[3]),
+                AT.base + 2 * 81_920 + u64::from(i * 16_384)
+            );
             assert_eq!((e[4], e[5]), (AT.l1 + i * 16_384, 16_384));
         }
         assert_eq!(s.last(), 0..5);

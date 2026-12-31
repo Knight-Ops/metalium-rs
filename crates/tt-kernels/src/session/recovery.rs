@@ -382,7 +382,7 @@ impl<T: Transport> Session<T> {
             } {
                 if simulated {
                     dev.tick(CYCLES_PER_POLL);
-                    ticks += CYCLES_PER_POLL as u64;
+                    ticks += u64::from(CYCLES_PER_POLL);
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }

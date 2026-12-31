@@ -114,7 +114,7 @@ impl Sampling {
         assert!(self.top_k >= 1 && likeliest.len() >= self.top_k);
         assert!(likeliest.windows(2).all(|w| w[0].1 >= w[1].1), "in order");
         let top = &likeliest[..self.top_k];
-        let p = softmax(top.iter().map(|&(_, l)| l as f64 / self.temperature));
+        let p = softmax(top.iter().map(|&(_, l)| f64::from(l) / self.temperature));
         let mut before = 0.0;
         let kept: Law = top
             .iter()
@@ -134,7 +134,7 @@ impl Sampling {
     /// `top_p` applied to it.
     pub fn draft(&self, candidates: &[i32], scores: &[f32]) -> Law {
         assert_eq!(candidates.len(), scores.len());
-        let q = softmax(scores.iter().map(|&s| s as f64 / self.temperature));
+        let q = softmax(scores.iter().map(|&s| f64::from(s) / self.temperature));
         candidates.iter().copied().zip(q).collect()
     }
 }
@@ -379,9 +379,9 @@ mod tests {
             sum += accepted;
         }
         // The count's variance is below 4^2 / 4; five standard errors.
-        let mean = sum as f64 / n as f64;
+        let mean = sum as f64 / f64::from(n);
         assert!(
-            (mean - exact).abs() < 5.0 * 2.0 / (n as f64).sqrt(),
+            (mean - exact).abs() < 5.0 * 2.0 / f64::from(n).sqrt(),
             "{mean}"
         );
 

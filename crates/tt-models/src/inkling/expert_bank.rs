@@ -45,7 +45,7 @@ pub(super) fn e8m0(s: u8) -> f32 {
         (1..255).contains(&s),
         "an MXFP8 scale of {s}: not a normal power of two"
     );
-    f32::from_bits((s as u32) << 23)
+    f32::from_bits(u32::from(s) << 23)
 }
 
 /// The experts packed in the memory-mapped file.

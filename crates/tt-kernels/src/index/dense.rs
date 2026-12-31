@@ -404,7 +404,7 @@ pub(super) fn dense_rows_jobs_shifted(
     let (wmax, plan) = dense_width().ok_or_else(|| {
         TensorError::Shape("a dense rows copy: one tile column's two halves do not fit".into())
     })?;
-    let ports = tt_isa::dram::PORTS as u32;
+    let ports = u32::from(tt_isa::dram::PORTS);
     // The packer form's programs, by half and width.
     let mut programs: std::collections::BTreeMap<(usize, usize), Programs> = Default::default();
     let mut jobs = Vec::new();
@@ -419,7 +419,7 @@ pub(super) fn dense_rows_jobs_shifted(
                     let src = table.tile(tr, j0 + c);
                     words::Move {
                         op: words::MoveOp::Read,
-                        channel: src.channel().index() as u32,
+                        channel: u32::from(src.channel().index()),
                         port: ((j0 + c) % tt_isa::dram::PORTS as usize) as u32,
                         offset: src.offset() as u32,
                         l1: (half.tiles + c as u64 * TILE_SLOT) as u32,
@@ -436,7 +436,7 @@ pub(super) fn dense_rows_jobs_shifted(
                     let to = dense.tile(32 * tr + i, j0 / 32);
                     words::Move {
                         op: words::MoveOp::Write,
-                        channel: to.channel().index() as u32,
+                        channel: u32::from(to.channel().index()),
                         port: i as u32 % ports,
                         offset: (to.offset() + TILE_DATA + (j0 % 32) as u64 * 128) as u32,
                         l1: (half.rows + i as u64 * pitch) as u32,
@@ -566,7 +566,7 @@ pub(crate) fn select_dense_jobs(
         let mut read = vec![
             words::Move {
                 op: words::MoveOp::Read,
-                channel: range.channel().index() as u32,
+                channel: u32::from(range.channel().index()),
                 port: 0,
                 offset: range.offset() as u32,
                 l1: idx as u32,
@@ -602,8 +602,8 @@ pub(crate) fn select_dense_jobs(
                 let to = output.tile(oi, j0 + k);
                 words::Move {
                     op: words::MoveOp::Write,
-                    channel: to.channel().index() as u32,
-                    port: k as u32 % tt_isa::dram::PORTS as u32,
+                    channel: u32::from(to.channel().index()),
+                    port: k as u32 % u32::from(tt_isa::dram::PORTS),
                     offset: (to.offset() + TILE_DATA) as u32,
                     l1: slot(k) as u32,
                     len: 4096,

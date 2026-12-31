@@ -606,7 +606,8 @@ fn eager_softmax_is_the_knob_off_and_within_flex() {
                 .iter()
                 .zip(&want)
                 .map(|(g, w)| {
-                    (*g as f64 - *w as f64).abs() / (*w as f64).abs().max(f32::MIN_POSITIVE as f64)
+                    (f64::from(*g) - f64::from(*w)).abs()
+                        / f64::from(*w).abs().max(f64::from(f32::MIN_POSITIVE))
                 })
                 .fold(0.0f64, f64::max);
             assert!(
@@ -950,7 +951,7 @@ fn programs_placed(
                 .into_iter()
                 .filter_map(|e| match e {
                     Event::Place { hash, words, .. } => {
-                        Some((hash, (words as u64 * 4).next_multiple_of(16)))
+                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
                     }
                     _ => None,
                 })

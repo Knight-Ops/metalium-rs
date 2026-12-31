@@ -266,14 +266,14 @@ mod tests {
     fn every_field_is_in_bounds_for_its_variable() {
         for (name, f) in generated::ALL_CONFIG_FIELDS {
             assert!(
-                (f.addr32() as u32) < CONFIG_WORDS_PER_BANK,
+                u32::from(f.addr32()) < CONFIG_WORDS_PER_BANK,
                 "{name}: Config index {} exceeds {CONFIG_WORDS_PER_BANK}",
                 f.addr32()
             );
         }
         for (name, f) in generated::ALL_THREAD_CONFIG_FIELDS {
             assert!(
-                (f.addr32() as u32) < THD_STATE_SIZE,
+                u32::from(f.addr32()) < THD_STATE_SIZE,
                 "{name}: ThreadConfig index {} exceeds {THD_STATE_SIZE}",
                 f.addr32()
             );
@@ -350,7 +350,7 @@ mod tests {
             // insert disagree about where the field starts.
             assert_eq!(
                 f.mask().trailing_zeros(),
-                f.shamt() as u32,
+                u32::from(f.shamt()),
                 "{name}: mask {:#x} does not start at shift {}",
                 f.mask(),
                 f.shamt()
@@ -366,7 +366,7 @@ mod tests {
         }
         for (name, f) in generated::ALL_THREAD_CONFIG_FIELDS {
             assert_ne!(f.mask(), 0, "{name} has an empty mask");
-            assert_eq!(f.mask().trailing_zeros(), f.shamt() as u32, "{name}");
+            assert_eq!(f.mask().trailing_zeros(), u32::from(f.shamt()), "{name}");
         }
     }
 
@@ -416,22 +416,22 @@ mod tests {
         // Bank 1 begins one whole bank later.
         assert_eq!(
             f.riscv_address(ConfigBank::Bank1),
-            TENSIX_CFG_BASE + (CONFIG_WORDS_PER_BANK as u64) * 4
+            TENSIX_CFG_BASE + u64::from(CONFIG_WORDS_PER_BANK) * 4
         );
         // ConfigDualWrite follows both banks.
         assert_eq!(
             f.riscv_dual_write_address(),
-            TENSIX_CFG_BASE + 2 * (CONFIG_WORDS_PER_BANK as u64) * 4
+            TENSIX_CFG_BASE + 2 * u64::from(CONFIG_WORDS_PER_BANK) * 4
         );
         // ThreadConfig follows all three, with 4-byte entries.
         let t = ThreadConfigField::new(0, 0, 0xFFFF);
         assert_eq!(
             t.riscv_read_address(0),
-            TENSIX_CFG_BASE + 3 * (CONFIG_WORDS_PER_BANK as u64) * 4
+            TENSIX_CFG_BASE + 3 * u64::from(CONFIG_WORDS_PER_BANK) * 4
         );
         assert_eq!(
             t.riscv_read_address(1) - t.riscv_read_address(0),
-            (THD_STATE_SIZE as u64) * 4
+            u64::from(THD_STATE_SIZE) * 4
         );
     }
 

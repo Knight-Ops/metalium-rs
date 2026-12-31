@@ -237,13 +237,15 @@ struct Stats {
 fn matches(got: &[f32], want: &Stats, guard: f64, what: &str) {
     assert_eq!(got.len(), want.n, "{what}: element count");
     let n = got.len();
-    let mean = got.iter().map(|&v| v as f64).sum::<f64>() / n as f64;
-    let rms = (got.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / n as f64).sqrt();
-    let picks: Vec<f64> = (0..16).map(|k| got[k * n / 16 + n / 32] as f64).collect();
+    let mean = got.iter().map(|&v| f64::from(v)).sum::<f64>() / n as f64;
+    let rms = (got.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / n as f64).sqrt();
+    let picks: Vec<f64> = (0..16)
+        .map(|k| f64::from(got[k * n / 16 + n / 32]))
+        .collect();
     let worst = picks
         .iter()
         .zip(want.samples)
-        .map(|(g, w)| (g - w as f64).abs())
+        .map(|(g, w)| (g - f64::from(w)).abs())
         .chain([(mean - want.mean).abs(), (rms - want.rms).abs()])
         .fold(0f64, f64::max)
         / want.rms;

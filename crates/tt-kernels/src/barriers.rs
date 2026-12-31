@@ -178,7 +178,7 @@ impl Analysis {
                 .get(k)
                 .into_iter()
                 .flatten()
-                .map(|(u, &free)| format!("{u}:{}", free as u8))
+                .map(|(u, &free)| format!("{u}:{}", u8::from(free)))
                 .collect();
             let _ = writeln!(
                 out,

@@ -46,7 +46,7 @@ fn packet(reads: &[[u32; 8]], writes: &[[u32; 8]], trailer: Option<[u32; 8]>) ->
         reader.len() as u32,
         writer.len() as u32,
         1,
-        trailer.is_some() as u32,
+        u32::from(trailer.is_some()),
         0,
         0,
         0,
@@ -91,8 +91,8 @@ fn work_after_a_barrier_sees_another_tile_s_work_before_it() {
             [
                 op::BARRIER,
                 target,
-                ta.x() as u32,
-                ta.y() as u32,
+                u32::from(ta.x()),
+                u32::from(ta.y()),
                 0,
                 0,
                 0,
@@ -101,15 +101,15 @@ fn work_after_a_barrier_sees_another_tile_s_work_before_it() {
         };
         for round in 1..=3u32 {
             let region = ch
-                .range(0x40_0000 + round as u64 * 0x1_0000, LEN as u64)
+                .range(0x40_0000 + u64::from(round) * 0x1_0000, u64::from(LEN))
                 .unwrap();
             d.dram_write(&w4, region, &vec![0u8; LEN as usize]).unwrap();
             let data = pattern(round);
-            d.l1_write(&w, tb, L1_AT as u64, &data).unwrap();
+            d.l1_write(&w, tb, u64::from(L1_AT), &data).unwrap();
             let entry = |o: u32| {
                 [
                     o,
-                    ch.index() as u32,
+                    u32::from(ch.index()),
                     0,
                     region.offset() as u32,
                     L1_AT,
@@ -132,7 +132,7 @@ fn work_after_a_barrier_sees_another_tile_s_work_before_it() {
             a.wait(d, &w).unwrap();
             b.wait_for(d, &w, n).unwrap();
             let mut back = vec![0u8; LEN as usize];
-            d.l1_read(&w, ta, L1_AT as u64, &mut back).unwrap();
+            d.l1_read(&w, ta, u64::from(L1_AT), &mut back).unwrap();
             assert!(
                 back == data,
                 "round {round}: A read before B's write landed"
@@ -167,7 +167,10 @@ fn queued_lists_run_in_order_without_waiting() {
             .unwrap();
         nc.set_write_noc(d, &w, WriteNoc::Noc1).unwrap();
         let ch = dram.channels().next().unwrap();
-        let region = |k: u32| ch.range(0x80_0000 + k as u64 * 0x2000, LEN as u64).unwrap();
+        let region = |k: u32| {
+            ch.range(0x80_0000 + u64::from(k) * 0x2000, u64::from(LEN))
+                .unwrap()
+        };
         let data = pattern(99);
         d.dram_write(&w4, region(0), &data).unwrap();
         let lists = 40u32;
@@ -179,7 +182,16 @@ fn queued_lists_run_in_order_without_waiting() {
         for k in 0..lists {
             let (from, to) = (region(k), region(k + 1));
             let e = |o: u32, r: tt_isa::dram::DramRange| {
-                [o, ch.index() as u32, 0, r.offset() as u32, L1_AT, LEN, 0, 0]
+                [
+                    o,
+                    u32::from(ch.index()),
+                    0,
+                    r.offset() as u32,
+                    L1_AT,
+                    LEN,
+                    0,
+                    0,
+                ]
             };
             // B reads, NC writes (a transfer packet, which B reports done once
             // NC's write is acknowledged: what orders the next list after

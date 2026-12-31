@@ -208,7 +208,7 @@ fn the_pack_role_configures_each_output_as_a_whole_rewrite_would() {
             for config in &seen[k * pacrs..(k + 1) * pacrs] {
                 for &(addr, value) in whole.words() {
                     assert_eq!(
-                        config.get(&(addr as u32)),
+                        config.get(&u32::from(addr)),
                         Some(&value),
                         "{tiles:?} output {k} word {addr}"
                     );

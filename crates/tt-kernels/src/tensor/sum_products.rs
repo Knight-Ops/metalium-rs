@@ -21,7 +21,7 @@ use crate::sfpu::reduce::{LaneRun, LanesChunk, ProductsLayout};
 /// tiles is a few spans (a matrix of 4 tile columns over 8 channels: its even rows on one channel,
 /// its odd on another, each run consecutive); a placement without runs is a read a tile.
 fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8]>, Vec<u64>)> {
-    let max = tt_isa::noc::niu::MAX_REQUEST_BYTES as u64;
+    let max = u64::from(tt_isa::noc::niu::MAX_REQUEST_BYTES);
     let mut order: Vec<usize> = (0..slots.len()).collect();
     order.sort_by_key(|&k| (slots[k].channel().index(), slots[k].offset()));
     let mut addr = vec![0u64; slots.len()];
@@ -54,7 +54,7 @@ fn span_reads(slots: &[tt_isa::dram::DramRange], at: u64) -> Result<(Vec<[u32; 8
             entries.push(
                 words::Move {
                     op: words::MoveOp::Read,
-                    channel: first.channel().index() as u32,
+                    channel: u32::from(first.channel().index()),
                     port: (entries.len() % tt_isa::dram::PORTS as usize) as u32,
                     offset: (first.offset() + done) as u32,
                     l1: (next + done) as u32,

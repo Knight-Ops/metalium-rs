@@ -256,7 +256,7 @@ fn build(
     let slot = placement.slot(0);
     let mut gather = vec![words::Move {
         op: words::MoveOp::Read,
-        channel: slot.channel().index() as u32,
+        channel: u32::from(slot.channel().index()),
         port: 0,
         offset: slot.offset() as u32,
         l1: layout.a_at as u32,
@@ -378,7 +378,7 @@ pub(crate) fn transpose_block(
     let slot = input.placement.slot(0);
     let mut gather = vec![words::Move {
         op: words::MoveOp::Read,
-        channel: slot.channel().index() as u32,
+        channel: u32::from(slot.channel().index()),
         port: 0,
         offset: slot.offset() as u32,
         l1: layout.a_at as u32,

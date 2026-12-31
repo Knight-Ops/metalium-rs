@@ -135,7 +135,7 @@ pub(super) fn transfer_segments(steps: Vec<Step>) -> Vec<Segment> {
             words::Pair {
                 reader: p.reader.len() as u32,
                 writer: p.writer.len() as u32,
-                capacity: p.depth as u32,
+                capacity: u32::from(p.depth),
                 barriers: 0,
             }
             .encode(),
@@ -200,7 +200,7 @@ pub(super) fn transfer_segments(steps: Vec<Step>) -> Vec<Segment> {
             // The counters start at zero with the packet, so the first `depth`
             // batches' reserves cannot wait: left out, each is 32 bytes less
             // through uncached PCIe writes on every tile.
-            if p.sent >= depth as u32 {
+            if p.sent >= u32::from(depth) {
                 p.reader.push(credit(Action::Reserve, depth));
             }
             p.reader.extend(batch.read);
@@ -297,7 +297,7 @@ fn close_segment(cur: &mut Segment, out: &mut Vec<Segment>) {
 /// keeps a region's slot reuse waiting for NC's release.
 fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Range<u64>>> {
     use tt_isa::dm::{op, record, Entry, Transform, TILE_SLOT};
-    let slots = |at: u32, n: u64| at as u64..at as u64 + n * TILE_SLOT;
+    let slots = |at: u32, n: u64| u64::from(at)..u64::from(at) + n * TILE_SLOT;
     let mut ranges = Vec::new();
     let mut index = 0;
     while index < entries.len() {
@@ -309,31 +309,31 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
         if count > 1 {
             entries.get(index..index + count)?;
             if let (Some(run), true) = (record::ReadRun::of(&head), gather) {
-                ranges.push(slots(run.at, run.count as u64));
+                ranges.push(slots(run.at, u64::from(run.count)));
             } else if let (Some(run), false) = (record::WriteRun::of(&head), gather) {
-                ranges.push(slots(run.at, run.count as u64));
+                ranges.push(slots(run.at, u64::from(run.count)));
             } else if let (Some(g), true) = (record::Gather::of(&head), gather) {
                 if g.op != record::GatherOp::Gather {
                     return None;
                 }
-                let (word, kt) = (g.word, g.word.kt() as u64);
+                let (word, kt) = (g.word, u64::from(g.word.kt()));
                 // A resident `A` is not written: its slots hold what an earlier gather read.
                 // A packed operand's tiles are slots of its format in L1.
                 if !word.contains(record::GatherFlags::A_RESIDENT) {
                     let a = word.a_format().map_or(TILE_SLOT, |f| f.slot_bytes());
-                    let at = g.a_at as u64;
-                    ranges.push(at..at + g.rows as u64 * kt * a);
+                    let at = u64::from(g.a_at);
+                    ranges.push(at..at + u64::from(g.rows) * kt * a);
                 }
                 // A resident `B` likewise (`record::GatherFlags::B_RESIDENT`: copied there).
                 if !word.contains(record::GatherFlags::B_RESIDENT) {
                     let b = word.b_format().map_or(TILE_SLOT, |f| f.slot_bytes());
-                    let at = g.b_at as u64;
-                    ranges.push(at..at + kt * g.cols as u64 * b);
+                    let at = u64::from(g.b_at);
+                    ranges.push(at..at + kt * u64::from(g.cols) * b);
                 }
             } else if let (Some(s), false) = (record::Scatter::of(&head), gather) {
-                let outputs = s.rows as u64 * s.cols as u64;
-                let stride = (s.stride as u64).max(TILE_SLOT);
-                ranges.push(s.out_at as u64..s.out_at as u64 + outputs * stride);
+                let outputs = u64::from(s.rows) * u64::from(s.cols);
+                let stride = u64::from(s.stride).max(TILE_SLOT);
+                ranges.push(u64::from(s.out_at)..u64::from(s.out_at) + outputs * stride);
             } else {
                 return None;
             }
@@ -347,20 +347,20 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                     if transform != Transform::None {
                         len = len.max(TILE_SLOT);
                     }
-                    ranges.push(descriptor.l1 as u64..descriptor.l1 as u64 + len);
+                    ranges.push(u64::from(descriptor.l1)..u64::from(descriptor.l1) + len);
                 }
                 Entry::Fill { dst, .. } if gather => ranges.push(slots(dst, 1)),
                 // A copy from another tile lands where a read would (`tile_op::reuse`); a credit
                 // and its wait touch one word of the credit words or a channel's, no slot.
                 Entry::L1Read { to, len, .. } if gather => {
-                    ranges.push(to as u64..to as u64 + len as u64)
+                    ranges.push(u64::from(to)..u64::from(to) + u64::from(len))
                 }
                 Entry::Credit { .. } | Entry::WaitCredit { .. } => {}
                 // A stream's credit touches its counters, no slot; a multicast sender's writes
                 // read its own slots (`tile_op::multicast`).
                 Entry::Buffer { .. } => {}
                 Entry::L1Multicast { from, len, .. } if !gather => {
-                    ranges.push(from as u64..from as u64 + len as u64)
+                    ranges.push(u64::from(from)..u64::from(from) + u64::from(len))
                 }
                 _ => return None,
             }
@@ -659,7 +659,7 @@ pub(super) fn streaming_segments(
             words::Pair {
                 reader: reader.len() as u32,
                 writer: writer.len() as u32,
-                capacity: capacity as u32,
+                capacity: u32::from(capacity),
                 barriers: 0,
             }
             .encode(),

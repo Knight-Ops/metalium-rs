@@ -298,7 +298,7 @@ fn a_page_computes_for() {
                     let ms = us / more as f64 / 1e3;
                     // 16 `MVMUL`s a tile pair a phase, one a cycle.
                     let pairs = o.shape.block_tiles() as f64;
-                    let floor = pairs * 16.0 * phases as f64 / GHZ / 1e6;
+                    let floor = pairs * 16.0 * f64::from(phases) / GHZ / 1e6;
                     println!(
                         "MEASURE page {form:?} {arm} {:?}: {ms:.3} ms a page, {:.1} ns a tile \
                          pair (the MVMULs alone {floor:.3} ms); a page reads A {} B {} other {} \

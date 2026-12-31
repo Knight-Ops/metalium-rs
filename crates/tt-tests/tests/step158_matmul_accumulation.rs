@@ -165,7 +165,7 @@ fn random_operands_equal_the_model_bit_for_bit() {
                     "k {k} row {r}: error {} over the bound {bound}",
                     f64::from(got[r]) - e
                 );
-                inexact_exact_arithmetic += (e as f32 != got[r]) as usize;
+                inexact_exact_arithmetic += usize::from(e as f32 != got[r]);
             }
         }
         // The control: the effect is large here, so equality with the model is a real finding.
@@ -310,7 +310,7 @@ fn burn_conv3d_cases_are_this_rounding() {
                                     (f64::from(plain[i]) - exact(&row, &col)).abs() <= bound,
                                     "{name} output {i}: over the bound"
                                 );
-                                inexact += (exact(&row, &col) as f32 != plain[i]) as usize;
+                                inexact += usize::from(exact(&row, &col) as f32 != plain[i]);
                                 i += 1;
                             }
                         }

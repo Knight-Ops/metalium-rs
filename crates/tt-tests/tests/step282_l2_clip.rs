@@ -122,7 +122,7 @@ fn an_l2_clip_is_tt_backends_ops_bit_for_bit() {
     with_device(Config::default(), |d| {
         for (shape, specials) in SHAPES {
             let n: usize = shape.iter().product();
-            let v = values(n, n as u32 + specials as u32, specials);
+            let v = values(n, n as u32 + u32::from(specials), specials);
             for t in [22.627416997969522, 8.0, 4.0, 2.0, 0.03, 150.0] {
                 let what = format!("{shape:?}, t {t}, specials {specials}");
                 let want = bits(lowered(tensor::<TtBackend>(&v, shape, &d), t));

@@ -133,7 +133,7 @@ fn the_sort_kernel_is_stable_and_exact_on_the_device() {
                             descending,
                             indices,
                         };
-                        let cols = problems(elem, 70, n, lcg_word(&mut seed) as u64);
+                        let cols = problems(elem, 70, n, u64::from(lcg_word(&mut seed)));
                         let (bits, [rows, ncols]) = planes(&cols, n, 0xdead_beef);
                         let input = s.upload_bits(&bits, rows, ncols, elem).unwrap();
                         let out = s.sort_planes(&input, spec).unwrap();

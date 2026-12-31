@@ -47,7 +47,7 @@ fn the_ngram_table_is_the_one_the_hash_addresses() {
     );
     // A row is not all zeros: the rows are trained values, and the scale is finite and non-zero.
     assert!(rows[..128].iter().any(|&b| b & 0x7fff != 0));
-    let scale = f32::from_bits((table.scale() as u32) << 16);
+    let scale = f32::from_bits(u32::from(table.scale()) << 16);
     assert!(scale.is_finite() && scale != 0.0, "{scale}");
 }
 
@@ -497,7 +497,7 @@ fn the_cold_probe_evicts_the_rows_and_times_the_lookups() {
                 let hashed = us(t);
                 let rows = table.lookup(&ids);
                 let looked = us(t);
-                let wide = rows.iter().map(|&b| f32::from_bits((b as u32) << 16));
+                let wide = rows.iter().map(|&b| f32::from_bits(u32::from(b) << 16));
                 std::hint::black_box(wide.collect::<Vec<f32>>());
                 [hashed, looked, us(t)]
             })

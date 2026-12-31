@@ -66,13 +66,13 @@ impl<N: NocId> DataMover<N> {
         for (f, &word) in found.iter_mut().zip(FOUND_WORDS.iter()) {
             *f = d.read32(w, tile, mover.at(word))?;
         }
-        d.write32(w, tile, mover.at(dm::MY_X), tile.x() as u32)?;
-        d.write32(w, tile, mover.at(dm::MY_Y), tile.y() as u32)?;
-        d.write32(w, tile, mover.at(dm::USABLE), dram.usable_mask() as u32)?;
+        d.write32(w, tile, mover.at(dm::MY_X), u32::from(tile.x()))?;
+        d.write32(w, tile, mover.at(dm::MY_Y), u32::from(tile.y()))?;
+        d.write32(w, tile, mover.at(dm::USABLE), u32::from(dram.usable_mask()))?;
         // L1 survives between processes, and so does every word of the mover's own: a stale
         // `TRACE` from a profiled run would have the mover store to a timestamper ttsim does not
         // model; the queue's words, its slots and its single descriptor are written whole.
-        let slots = (0..dm::QUEUE_LEN as u64).map(|i| dm::QUEUE_SLOTS + 4 * i);
+        let slots = (0..u64::from(dm::QUEUE_LEN)).map(|i| dm::QUEUE_SLOTS + 4 * i);
         for word in FOUND_WORDS
             .iter()
             .copied()

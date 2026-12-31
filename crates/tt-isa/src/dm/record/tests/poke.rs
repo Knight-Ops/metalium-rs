@@ -14,7 +14,7 @@ fn poked(rec: &[[u32; 8]; 2]) -> Result<Vec<(u32, u32)>, u32> {
 
 /// The mailbox of role 1, whose words are the ones a trace pokes.
 fn mailbox_word(k: u32) -> u32 {
-    (crate::mailbox::role::Mailbox::of(1).base() + 0x1C + 4 * k as u64) as u32
+    (crate::mailbox::role::Mailbox::of(1).base() + 0x1C + 4 * u64::from(k)) as u32
 }
 
 #[test]

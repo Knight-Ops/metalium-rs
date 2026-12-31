@@ -41,7 +41,7 @@ impl Card {
                     if let Some(m) = Move::of(e).filter(|m| m.op == MoveOp::Read) {
                         // A tile's header and padding hold nothing the cases set.
                         for i in 0..m.len {
-                            let at = (m.channel, m.offset as u64 + i as u64);
+                            let at = (m.channel, u64::from(m.offset) + u64::from(i));
                             let v = *self.gddr.get(&at).unwrap_or(&0x5a);
                             self.l1.insert(m.l1 + i, v);
                         }
@@ -70,7 +70,8 @@ impl Card {
                         let m = Move::of(&e).filter(|m| m.op == MoveOp::Write).unwrap();
                         for i in 0..m.len {
                             let v = self.l1[&(m.l1 + i)];
-                            self.gddr.insert((m.channel, m.offset as u64 + i as u64), v);
+                            self.gddr
+                                .insert((m.channel, u64::from(m.offset) + u64::from(i)), v);
                         }
                     }
                 }
@@ -91,7 +92,7 @@ impl Card {
     fn at(t: &DramTensor, [r, c]: [usize; 2]) -> (u32, u64) {
         let range = t.tile(r / 32, c / 32);
         (
-            range.channel().index() as u32,
+            u32::from(range.channel().index()),
             range.offset() + TILE_DATA + (face_index(r % 32, c % 32) * Self::bytes(t)) as u64,
         )
     }
@@ -438,7 +439,7 @@ fn run_dense_mover(table: &DramTensor, jobs: &[Job]) -> HashMap<(u32, u64), u32>
     for tr in 0..rt {
         for j in 0..ct {
             let t = table.tile(tr, j);
-            let ch = t.channel().index() as u32;
+            let ch = u32::from(t.channel().index());
             // The header: not a datum.
             for k in 0..TILE_DATA / 4 {
                 gddr.insert((ch, t.offset() + 4 * k), 0);
@@ -464,7 +465,7 @@ fn run_dense_mover(table: &DramTensor, jobs: &[Job]) -> HashMap<(u32, u64), u32>
                     assert_eq!(m.len % 4, 0);
                     for k in 0..m.len / 4 {
                         // A slot's bytes past its datums hold nothing the copy keeps.
-                        let at = (m.channel, m.offset as u64 + 4 * k as u64);
+                        let at = (m.channel, u64::from(m.offset) + 4 * u64::from(k));
                         let v = gddr.get(&at).copied().unwrap_or(0);
                         l1.insert(m.l1 + 4 * k, v);
                     }
@@ -491,7 +492,7 @@ fn run_dense_mover(table: &DramTensor, jobs: &[Job]) -> HashMap<(u32, u64), u32>
                 );
                 for k in 0..m.len / 4 {
                     let v = *l1.get(&(m.l1 + 4 * k)).expect("a write of what B laid out");
-                    let at = (m.channel, m.offset as u64 + 4 * k as u64);
+                    let at = (m.channel, u64::from(m.offset) + 4 * u64::from(k));
                     assert!(out.insert(at, v).is_none(), "{at:?} written twice");
                 }
             }
@@ -510,7 +511,7 @@ fn todays_places(table: &DramTensor, dense: &DramTensor) -> HashMap<(u32, u64), 
         for c in 0..32 * ct {
             let to = dense.tile(r, c / 1024);
             let at = to.offset() + TILE_DATA + 4 * (c % 1024) as u64;
-            want.insert((to.channel().index() as u32, at), datum_id(r, c));
+            want.insert((u32::from(to.channel().index()), at), datum_id(r, c));
         }
     }
     want

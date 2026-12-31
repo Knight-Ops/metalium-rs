@@ -73,8 +73,8 @@ impl TelemetryTable {
     pub fn read<T: Transport>(dev: &mut Device<T>, window: &Window) -> Result<Self> {
         let arc = arc::arc_tile();
 
-        let base = dev.read32(window, arc, arc::TELEMETRY_PTR)? as u64;
-        let data = dev.read32(window, arc, arc::TELEMETRY_DATA)? as u64;
+        let base = u64::from(dev.read32(window, arc, arc::TELEMETRY_PTR)?);
+        let data = u64::from(dev.read32(window, arc, arc::TELEMETRY_DATA)?);
 
         // The header is two dwords: a version, then an entry count.
         if !arc::is_within_csm(base, 8) || !arc::is_within_csm(data, 4) {
@@ -92,17 +92,17 @@ impl TelemetryTable {
         let num_entries = dev.read32(window, arc, base + 4)?;
         let tags = base + 8;
         if num_entries > arc::TELEMETRY_MAX_ENTRIES
-            || !arc::is_within_csm(tags, num_entries as u64 * 4)
+            || !arc::is_within_csm(tags, u64::from(num_entries) * 4)
         {
             return Err(malformed("the entry count does not fit the CSM"));
         }
 
         let mut entries = Vec::with_capacity(num_entries as usize);
-        for i in 0..num_entries as u64 {
+        for i in 0..u64::from(num_entries) {
             let entry = dev.read32(window, arc, tags + i * 4)?;
             let tag_id = (entry & 0xFFFF) as u16;
             let offset = (entry >> 16) & 0xFFFF;
-            let address = data + offset as u64 * 4;
+            let address = data + u64::from(offset) * 4;
             // The driver skips a bad entry rather than failing the whole table
             // (`blackhole.c:517-521`); one unusable tag should not cost us the
             // ones we need.

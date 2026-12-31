@@ -61,22 +61,22 @@ impl BSpan {
             return Err(MoverError::RANGE);
         }
         let bytes = kt.checked_mul(slot).ok_or(MoverError::RANGE)?;
-        let (n, slot64) = (b.n as u32, slot as u64);
-        let col_bytes = b.col_tiles as u64 * slot64;
+        let (n, slot64) = (u32::from(b.n), u64::from(slot));
+        let col_bytes = u64::from(b.col_tiles) * slot64;
         // Each channel's furthest byte is in its last column of the block.
         for k in 0..cols.min(n) {
             let c = c0 + cols - 1 - k;
-            let end = b.base[(c % n) as usize] as u64
-                + (c / n) as u64 * col_bytes
-                + r0 as u64 * slot64
-                + bytes as u64;
-            if end > u32::MAX as u64 + 1 {
+            let end = u64::from(b.base[(c % n) as usize])
+                + u64::from(c / n) * col_bytes
+                + u64::from(r0) * slot64
+                + u64::from(bytes);
+            if end > u64::from(u32::MAX) + 1 {
                 return Err(MoverError::RANGE);
             }
         }
         Ok(BSpan {
             ch: c0,
-            off: r0 as u64 * slot64,
+            off: u64::from(r0) * slot64,
             l1: b_at,
             runs: cols,
             bytes,
@@ -101,14 +101,14 @@ impl BSpan {
     pub(super) fn read_by_column(&self, b: &TensorRef, n: u32) -> [u32; 8] {
         let (run, piece) = (n % self.runs, n / self.runs);
         let at = piece * self.piece;
-        let (c, nb) = (self.ch + run, b.n as u32);
+        let (c, nb) = (self.ch + run, u32::from(b.n));
         let k = (c % nb) as usize;
-        let column = b.base[k] as u64 + (c / nb) as u64 * self.stride;
+        let column = u64::from(b.base[k]) + u64::from(c / nb) * self.stride;
         Move {
             op: MoveOp::Read,
-            channel: b.channels[k] as u32,
+            channel: u32::from(b.channels[k]),
             port: n % PORTS,
-            offset: (column + self.off + at as u64) as u32,
+            offset: (column + self.off + u64::from(at)) as u32,
             l1: self.l1 + run * self.bytes + at,
             len: (self.bytes - at).min(self.piece),
         }
@@ -194,7 +194,7 @@ fn walk_by_column(
     w: &ColumnWalk,
     emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
-    let (n, by_column) = (x.n as u32, x.col_tiles != 0);
+    let (n, by_column) = (u32::from(x.n), x.col_tiles != 0);
     if n == 0 {
         return Err(super::error::RANGE);
     }
@@ -250,7 +250,7 @@ fn walk_by_column(
             let to = w.at + (o * w.inner + k) * w.slot;
             emit([
                 op,
-                x.channels[at] as u32,
+                u32::from(x.channels[at]),
                 port,
                 off + data,
                 to + data,

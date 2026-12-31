@@ -298,7 +298,10 @@ fn credits<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<u32> {
     let words = tiles
         .iter()
         .flat_map(|&t| (0..tt_isa::dm::CREDIT_WORDS).map(move |i| (t, i)))
-        .map(|(t, i)| d.read32(&w, t, tt_isa::dm::credit_word(i) as u64).unwrap())
+        .map(|(t, i)| {
+            d.read32(&w, t, u64::from(tt_isa::dm::credit_word(i)))
+                .unwrap()
+        })
         .collect();
     d.free_window(w);
     words

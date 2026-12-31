@@ -50,14 +50,15 @@ fn start(d: &mut Dev<'_>, w: &Window, mover: Mover) -> DataMover<Noc0> {
 
 fn prepare(d: &mut Dev<'_>, w: &Window, source: &[u8]) {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    d.l1_write(w, t, SRC as u64, source).unwrap();
-    d.l1_write(w, t, DST as u64, &[POISON; DST_LEN]).unwrap();
+    d.l1_write(w, t, u64::from(SRC), source).unwrap();
+    d.l1_write(w, t, u64::from(DST), &[POISON; DST_LEN])
+        .unwrap();
 }
 
 fn destination(d: &mut Dev<'_>, w: &Window) -> Vec<u8> {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
     let mut back = vec![0u8; DST_LEN];
-    d.l1_read(w, t, DST as u64, &mut back).unwrap();
+    d.l1_read(w, t, u64::from(DST), &mut back).unwrap();
     back
 }
 
@@ -129,7 +130,7 @@ fn looped_copy_matches_flat_on_enqueue_and_call_replay() {
             .unwrap();
         let call = [
             op::CALL,
-            ch.index() as u32,
+            u32::from(ch.index()),
             0,
             loop_list.len() as u32,
             0,
@@ -164,18 +165,18 @@ fn looped_poke_advances_value_and_generation_step() {
             [op::POKE, gen_addr, 100, 0, 0, 0, 0, 0],
         ];
         let mut b = start(d, &w, Mover::B);
-        d.write32(&w, t, target_addr as u64, 0).unwrap();
-        d.write32(&w, t, gen_addr as u64, 0).unwrap();
-        d.write32(&w, t, ack_addr as u64, 0).unwrap();
+        d.write32(&w, t, u64::from(target_addr), 0).unwrap();
+        d.write32(&w, t, u64::from(gen_addr), 0).unwrap();
+        d.write32(&w, t, u64::from(ack_addr), 0).unwrap();
         b.run_list(d, &w, &loop_list).unwrap();
         // After 4 iterations: 10 + 3*7 = 31, and 100 + 3*1 = 103.
-        assert_eq!(d.read32(&w, t, target_addr as u64).unwrap(), 31);
-        assert_eq!(d.read32(&w, t, gen_addr as u64).unwrap(), 103);
+        assert_eq!(d.read32(&w, t, u64::from(target_addr)).unwrap(), 31);
+        assert_eq!(d.read32(&w, t, u64::from(gen_addr)).unwrap(), 103);
         // Negative control: mutating gen_addr delta to 0 yields 100.
         let mut ctrl = loop_list;
         ctrl[1][3] = 0;
         b.run_list(d, &w, &ctrl).unwrap();
-        assert_eq!(d.read32(&w, t, gen_addr as u64).unwrap(), 100);
+        assert_eq!(d.read32(&w, t, u64::from(gen_addr)).unwrap(), 100);
         b.stop(d, &w).unwrap();
     });
 }

@@ -439,7 +439,7 @@ fn a_region_encoded_in_place_is_the_old_construction() {
             end = align(end + section.len() as u64 * dm::ENTRY_BYTES);
         }
         let len = end.next_multiple_of(dm::TILE_SLOT) as usize;
-        let (channel, base) = (case % 8, 0x4_0000 + 64 * case as u64);
+        let (channel, base) = (case % 8, 0x4_0000 + 64 * u64::from(case));
         let want = region_reference(&uc, channel, base, &offsets, len);
         let mut got = vec![0xa5u8; len];
         let new: Vec<_> = offsets.iter().map(|&at| SectionAt::New(at)).collect();

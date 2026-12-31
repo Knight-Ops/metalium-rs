@@ -151,8 +151,13 @@ impl<T: Transport> Mesh<T> {
                     "reading card {s}'s unit {u} credit words BELL and ARRIVED"
                 ));
                 let d = session.device();
-                let bell = word(d, window, *words, tt_isa::dm::credit_word(BELL) as u64);
-                let arrived = word(d, window, *words, tt_isa::dm::credit_word(ARRIVED) as u64);
+                let bell = word(d, window, *words, u64::from(tt_isa::dm::credit_word(BELL)));
+                let arrived = word(
+                    d,
+                    window,
+                    *words,
+                    u64::from(tt_isa::dm::credit_word(ARRIVED)),
+                );
                 say(format!(
                     "card {s}'s unit {u} BELL {bell}, ARRIVED {arrived}"
                 ));

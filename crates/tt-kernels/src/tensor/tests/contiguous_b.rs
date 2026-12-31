@@ -18,7 +18,11 @@ fn a_contiguous_weight_stream_tiles_its_slots_exactly() {
         let (ch, off) = (5u32, 0x40_0000u64);
         let reads = contiguous_b_reads(b_at, bytes, (ch, off), entry).unwrap();
         let what = format!("{kt} x {cols} slots in {entry}-byte reads");
-        assert_eq!(reads.len() as u64, bytes.div_ceil(entry as u64), "{what}");
+        assert_eq!(
+            reads.len() as u64,
+            bytes.div_ceil(u64::from(entry)),
+            "{what}"
+        );
         let mut at = 0u64;
         for (i, r) in reads.iter().enumerate() {
             let want = words::Move {

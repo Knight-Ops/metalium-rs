@@ -42,7 +42,7 @@ fn capture(n: usize, ops: &[Vec<Option<Vec<[u32; 8]>>>]) -> Capture {
             target: t,
             x: 1,
             y: 2,
-            wait_only: wait as u32,
+            wait_only: u32::from(wait),
             stands_for: stands,
             release: 1,
         }

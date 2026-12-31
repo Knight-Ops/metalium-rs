@@ -200,7 +200,7 @@ fn a_narrow_grid_by_column_takes_a_channel_a_column_and_its_bytes_once() {
             assert_eq!(TensorRef::decode(x.encode()), Ok(x), "{what}");
             for (i, ch) in p.channels.iter().enumerate() {
                 assert_eq!(x.channels[i], ch.index(), "{what}: channel {i}");
-                assert_eq!(x.base[i] as u64, p.base[i], "{what}: base {i}");
+                assert_eq!(u64::from(x.base[i]), p.base[i], "{what}: base {i}");
             }
             a.free(&p);
         }

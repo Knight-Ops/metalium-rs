@@ -132,13 +132,13 @@ fn src_transpose_face_converts_and_replays_changed_values() {
                 for row in 0..16 {
                     for col in 0..16 {
                         let values = &current[col * 16..col * 16 + 16];
-                        let sum: f64 = values.iter().map(|&x| x as f64).sum();
-                        let magnitude: f64 = values.iter().map(|&x| (x as f64).abs()).sum();
+                        let sum: f64 = values.iter().map(|&x| f64::from(x)).sum();
+                        let magnitude: f64 = values.iter().map(|&x| f64::from(x).abs()).sum();
                         // Step68's TF32 operand and four-phase accumulation
                         // bound also covers fractional/cancelling products.
                         let gamma = 64.0 * 2f64.powi(-23) / (1.0 - 64.0 * 2f64.powi(-23));
                         let bound = (2f64.powi(-9) + (1.0 + 2f64.powi(-9)) * gamma) * magnitude;
-                        assert!((got[row * 16 + col] as f64 - sum).abs() <= bound);
+                        assert!((f64::from(got[row * 16 + col]) - sum).abs() <= bound);
                     }
                 }
                 s.write(&input, &vec![2.0; 256]).unwrap();

@@ -155,7 +155,7 @@ fn inputs(split: &mnist::Split, d: &burn_tt::TtDevice) -> (Tensor<AD, 2>, Tensor
             TensorData::new(
                 split.labels[..4]
                     .iter()
-                    .map(|&v| v as i32)
+                    .map(|&v| i32::from(v))
                     .collect::<Vec<_>>(),
                 [4],
             ),

@@ -222,7 +222,7 @@ impl Mover {
             Doorbell::Ready => (mover::NO_TILE, 0, 0),
             Doorbell::Tensix(c, addr) => {
                 check_credit_word(c, addr)?;
-                (c.x() as u32, c.y() as u32, addr)
+                (u32::from(c.x()), u32::from(c.y()), addr)
             }
         };
         let c = tile.coord();

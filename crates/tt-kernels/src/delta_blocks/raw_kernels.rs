@@ -310,7 +310,7 @@ fn transpose_kdt_step(
             crate::datapath::unpack_src_transposed_config(
                 &mut words,
                 crate::datapath::flat_descriptor(256),
-                src + src_f as u64 * 1024,
+                src + u64::from(src_f) * 1024,
                 route.formats().1,
             )
             .map_err(|e| shape_error(format!("transpose_kdt config: {e:?}")))?;

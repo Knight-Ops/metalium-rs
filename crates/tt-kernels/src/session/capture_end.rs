@@ -286,7 +286,7 @@ impl<T: Transport> Session<T> {
             for (op, unread) in capture.ops.iter_mut().zip(&found.unread) {
                 op.writes_unread = unread
                     .iter()
-                    .map(|(&u, &free)| (u, [free as u16, 1]))
+                    .map(|(&u, &free)| (u, [u16::from(free), 1]))
                     .collect();
             }
         }

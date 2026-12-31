@@ -226,7 +226,7 @@ impl<N: NocId> DataMover<N> {
             self.wait_for(d, w, oldest)?;
         };
         self.write_entries(d, w, first, entries)?;
-        let slot = self.mover.at(dm::QUEUE_SLOTS) + (self.head % dm::QUEUE_LEN) as u64 * 4;
+        let slot = self.mover.at(dm::QUEUE_SLOTS) + u64::from(self.head % dm::QUEUE_LEN) * 4;
         d.write32(w, self.tile, slot, dm::queue_slot(first, n))?;
         self.head = self.head.wrapping_add(1);
         d.write32(w, self.tile, self.mover.at(dm::QUEUE_HEAD), self.head)?;
@@ -246,7 +246,7 @@ impl<N: NocId> DataMover<N> {
         self.bytes.clear();
         self.bytes
             .extend(entries.iter().flatten().flat_map(|v| v.to_le_bytes()));
-        let at = self.mover.list + first as u64 * dm::ENTRY_BYTES;
+        let at = self.mover.list + u64::from(first) * dm::ENTRY_BYTES;
         Ok(d.l1_write(w, self.tile, at, &self.bytes)?)
     }
 

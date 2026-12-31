@@ -242,15 +242,15 @@ mod tests {
         for (group, row) in values.chunks_exact(16).enumerate() {
             let exponent = row.iter().map(|v| (v.to_bits() >> 23) as u8).max().unwrap();
             result[image.header_bytes() + group] = exponent;
-            let quantum = 2.0f64.powi(exponent as i32 - 127 - 6);
+            let quantum = 2.0f64.powi(i32::from(exponent) - 127 - 6);
             for (col, value) in row.iter().enumerate() {
                 let bits = value.to_bits() & 0xffff0000;
                 let scaled = if bits & 0x7f800000 == 0 {
                     0.0
                 } else if bits & 0x7f800000 == 0x7f800000 {
-                    64.0 + ((bits >> 16) & 127) as f64 / 2.0
+                    64.0 + f64::from((bits >> 16) & 127) / 2.0
                 } else {
-                    f32::from_bits(bits).abs() as f64 / quantum
+                    f64::from(f32::from_bits(bits).abs()) / quantum
                 };
                 let magnitude = scaled.round().min(127.0) as u8;
                 let width = format.l1().datum_bits();

@@ -168,7 +168,7 @@ pub(crate) fn write_bytes(from: u64, tile: DramRange, part: Range<u64>, turn: us
 fn move_bytes(op: words::MoveOp, tile: DramRange, part: Range<u64>, turn: usize, l1: u64) -> Entry {
     words::Move {
         op,
-        channel: tile.channel().index() as u32,
+        channel: u32::from(tile.channel().index()),
         port: (turn % tt_isa::dram::PORTS as usize) as u32,
         offset: (tile.offset() + part.start) as u32,
         l1: l1 as u32,

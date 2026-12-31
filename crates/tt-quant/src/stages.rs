@@ -288,7 +288,7 @@ impl Whole for Llama<Flex> {
         grads.from = Some(&from);
         model.visit(&mut grads);
         let found = std::mem::take(&mut grads.found);
-        (loss.into_scalar() as f64, found)
+        (f64::from(loss.into_scalar()), found)
     }
 
     fn site(&self, index: usize, x: Tensor<Flex, 3>, site: &str) -> Tensor<Flex, 3> {

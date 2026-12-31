@@ -85,7 +85,7 @@ pub(crate) fn pick_many_jobs(
             } else {
                 words::MoveOp::Write
             },
-            channel: range.channel().index() as u32,
+            channel: u32::from(range.channel().index()),
             port: 0,
             offset: range.offset() as u32,
             l1: at as u32,

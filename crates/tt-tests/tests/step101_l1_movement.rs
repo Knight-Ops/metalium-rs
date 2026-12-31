@@ -49,7 +49,7 @@ fn complete_load(g: &mut [u32; 64], memory: &[u8], at: usize, data: usize, bytes
     for i in 0..bytes {
         let r = data + i / 4;
         let shift = i % 4 * 8;
-        g[r] = (g[r] & !(255 << shift)) | ((memory[at + i] as u32) << shift);
+        g[r] = (g[r] & !(255 << shift)) | (u32::from(memory[at + i]) << shift);
     }
 }
 #[test]

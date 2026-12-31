@@ -420,7 +420,7 @@ impl Transport for Kmd {
         let r = self.allocate_tlb(kind.size())?;
         u16::try_from(r.index).map_err(|_| tt_device::TransportError::OutOfBounds {
             bar: kind.bar(),
-            offset: r.index as u64,
+            offset: u64::from(r.index),
             len: kind.size(),
         })
     }

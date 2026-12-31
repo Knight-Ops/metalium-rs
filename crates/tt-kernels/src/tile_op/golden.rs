@@ -42,7 +42,7 @@ pub(crate) fn fnv(words: impl IntoIterator<Item = u32>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for w in words {
         for b in w.to_le_bytes() {
-            h ^= b as u64;
+            h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
@@ -207,7 +207,7 @@ fn compact(full: &str) -> String {
 
 fn fnv_bytes(mut h: u64, line: &str) -> u64 {
     for b in line.bytes().chain(*b"\n") {
-        h ^= b as u64;
+        h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
@@ -700,11 +700,11 @@ impl Product {
 fn reads_label(r: &Reads<'_>) -> String {
     format!(
         "thin {} resident {} unpack_b {} stream_k {} stream_prefetch {} prefetch_units {:?} block {:?}",
-        r.thin as u8,
-        r.resident_a as u8,
-        r.unpack_b as u8,
-        r.stream_k as u8,
-        r.stream_prefetch as u8,
+        u8::from(r.thin),
+        u8::from(r.resident_a),
+        u8::from(r.unpack_b),
+        u8::from(r.stream_k),
+        u8::from(r.stream_prefetch),
         r.prefetch_units,
         r.block_stream,
     )

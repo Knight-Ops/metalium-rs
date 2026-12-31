@@ -110,7 +110,7 @@ pub fn roles_products_lanes(
     } = chunk;
     assert_eq!(tiles.len(), rows.len(), "a tile pair a row");
     assert!(!runs.is_empty() && runs.len() <= 2);
-    let per = rows.len() + prior as usize;
+    let per = rows.len() + usize::from(prior);
     assert!(per >= 3, "a first input, a repeated middle, a last");
     assert!(layout.w_at[h] % 16 == 0 && layout.x_at[h] % 16 == 0);
     let columns: u32 = runs.iter().map(|r| r.count).sum();
@@ -385,7 +385,7 @@ pub fn roles_products(
     tile_unpack_config(&mut words, layout.w_at[h]);
     unpack.extend(config_program(&words));
     assert_eq!(
-        tiles.len() + prior.is_some() as usize,
+        tiles.len() + usize::from(prior.is_some()),
         per,
         "an input a tile pair"
     );

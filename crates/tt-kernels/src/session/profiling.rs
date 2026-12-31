@@ -565,7 +565,7 @@ impl<T: Transport> Session<T> {
                     units: o
                         .entries
                         .iter()
-                        .filter(|r| r.len() > o.barrier as usize)
+                        .filter(|r| r.len() > usize::from(o.barrier))
                         .count(),
                     bytes: o.bytes,
                     unit_bytes: o.unit_bytes.clone(),

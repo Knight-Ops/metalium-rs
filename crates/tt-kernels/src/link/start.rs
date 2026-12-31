@@ -125,8 +125,8 @@ fn start_end<T: Transport>(
         mb[i..i + 4].copy_from_slice(&v.to_le_bytes());
     };
     let c = t.coord();
-    put(&mut mb, mover::MY_X, c.x() as u32);
-    put(&mut mb, mover::MY_Y, c.y() as u32);
+    put(&mut mb, mover::MY_X, u32::from(c.x()));
+    put(&mut mb, mover::MY_Y, u32::from(c.y()));
     put(
         &mut mb,
         mover::LANDING_WAIT,
@@ -197,7 +197,7 @@ pub fn park_quiesced<T: Transport>(d: &mut Device<T>, w: &Window, t: EthTile) ->
             break false;
         }
         d.tick(CYCLES_PER_POLL);
-        ticks += CYCLES_PER_POLL as u64;
+        ticks += u64::from(CYCLES_PER_POLL);
     };
     d.park_e1(w, t)?;
     Ok(acked)

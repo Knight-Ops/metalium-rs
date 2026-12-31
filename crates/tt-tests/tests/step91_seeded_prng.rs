@@ -132,7 +132,7 @@ fn seed_register_advance_and_predication() {
                     &w,
                     tile,
                     tt_isa::tensix::CFGREG_RD_CNTL,
-                    tt_isa::cfg::generated::global::PRNG_SEED_Seed_Val.addr32() as u32,
+                    u32::from(tt_isa::cfg::generated::global::PRNG_SEED_Seed_Val.addr32()),
                 )
                 .unwrap();
                 harness::advance(dev, 64);

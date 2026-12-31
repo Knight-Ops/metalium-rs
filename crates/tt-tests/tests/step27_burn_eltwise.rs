@@ -294,13 +294,13 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                     } else {
                         tt_kernels::sfpu::ops::LOG_BOUND
                     };
-                    let rel = (gf as f64 - wf as f64).abs() / (wf as f64).abs();
+                    let rel = (f64::from(gf) - f64::from(wf)).abs() / f64::from(wf).abs();
                     assert!(
                         rel <= bound + 1.2e-7,
                         "{name}: element {i}: {gf:e} vs {wf:e}"
                     );
                 } else {
-                    let ulps = (*g as i64 - *w as i64).unsigned_abs();
+                    let ulps = (i64::from(*g) - i64::from(*w)).unsigned_abs();
                     assert!(
                         ulps <= 1,
                         "{name}: element {i}: {gf:e} vs {wf:e}, {ulps} ulps"

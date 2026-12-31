@@ -59,12 +59,13 @@ fn softmax_bound(n: f64) -> f64 {
 fn log_softmax_bound(n: f64, w: f32) -> f64 {
     LOG_BOUND * n.ln().max(1.0)
         + 2.0 * ((n - 1.0) * U + EXP_BOUND)
-        + 2.0 * U * (w as f64).abs().max(1.0) * 2.0
+        + 2.0 * U * f64::from(w).abs().max(1.0) * 2.0
 }
 
 fn within_softmax(ours: &[f32], flex: &[f32], bound: f64) -> bool {
     ours.iter().zip(flex).all(|(s, w)| {
-        let rel = (*s as f64 - *w as f64).abs() / (*w as f64).abs().max(f32::MIN_POSITIVE as f64);
+        let rel = (f64::from(*s) - f64::from(*w)).abs()
+            / f64::from(*w).abs().max(f64::from(f32::MIN_POSITIVE));
         rel <= bound || (*s == 0.0 && w.abs() < f32::MIN_POSITIVE * 4.0)
     })
 }
@@ -72,7 +73,7 @@ fn within_softmax(ours: &[f32], flex: &[f32], bound: f64) -> bool {
 fn within_log_softmax(ours: &[f32], flex: &[f32], n: f64) -> bool {
     ours.iter()
         .zip(flex)
-        .all(|(s, w)| (*s as f64 - *w as f64).abs() <= log_softmax_bound(n, *w))
+        .all(|(s, w)| (f64::from(*s) - f64::from(*w)).abs() <= log_softmax_bound(n, *w))
 }
 
 /// Softmax, log-softmax and softmin of a `shape` tensor over `dim`, on the device with no host

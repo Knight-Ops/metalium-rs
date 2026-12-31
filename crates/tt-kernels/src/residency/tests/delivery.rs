@@ -121,8 +121,8 @@ fn a_held_row_is_written_to_its_holders_and_read_from_them() {
             assert_eq!(
                 *e,
                 words::L1Write {
-                    x: x as u32,
-                    y: y as u32,
+                    x: u32::from(x),
+                    y: u32::from(y),
                     to: (at(v) + byte) as u32,
                     from: w.l1,
                     len: 64
@@ -140,8 +140,8 @@ fn a_held_row_is_written_to_its_holders_and_read_from_them() {
         assert_eq!(
             out,
             [words::L1Read {
-                x: x as u32,
-                y: y as u32,
+                x: u32::from(x),
+                y: u32::from(y),
                 from: at(holder) as u32,
                 to: 0x5_0000,
                 len: 2 * SLOT as u32
@@ -203,7 +203,7 @@ fn each_group_s_row_is_held_by_its_own_readers() {
             assert_eq!(tile as usize, row);
             for (e, v) in pair.iter().zip(holders) {
                 let to = (a.address(0, v, tile).unwrap() + byte) as u32;
-                let x = a.coords[v].0 as u32;
+                let x = u32::from(a.coords[v].0);
                 assert_eq!(
                     *e,
                     words::L1Write {
@@ -277,8 +277,8 @@ fn a_scatter_writes_into_its_readers_l1() {
     let to = |u: usize, tile: u32, from: u32| {
         let (x, y) = a.coords[u];
         words::L1Write {
-            x: x as u32,
-            y: y as u32,
+            x: u32::from(x),
+            y: u32::from(y),
             to: at(u, tile) + 16,
             from,
             len: 4096,
@@ -312,8 +312,8 @@ fn a_scatter_writes_into_its_readers_l1() {
     assert_eq!(
         a.rewrite(&index, 1, 5, &read).unwrap(),
         [words::L1Read {
-            x: x as u32,
-            y: y as u32,
+            x: u32::from(x),
+            y: u32::from(y),
             from: at(5, 3),
             to: 0x5_0000,
             len: SLOT as u32

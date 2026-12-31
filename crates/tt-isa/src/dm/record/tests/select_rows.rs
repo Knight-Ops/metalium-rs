@@ -26,11 +26,11 @@ fn select_rows_reads_the_face_rows_of_each_index() {
         for j in 0..cols {
             let (ch, off) = table.tile(v / 32, j0 + j).unwrap();
             for h in 0..2usize {
-                let from = off as u64
+                let from = u64::from(off)
                     + TILE_DATA
                     + 4 * crate::dm::face_index((v % 32) as usize, 16 * h) as u64;
-                let to = STAGE as u64
-                    + j as u64 * TILE_SLOT
+                let to = u64::from(STAGE)
+                    + u64::from(j) * TILE_SLOT
                     + TILE_DATA
                     + 4 * crate::dm::face_index(r, 16 * h) as u64;
                 let n = want.len() as u32;

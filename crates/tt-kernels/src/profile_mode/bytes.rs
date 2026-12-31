@@ -415,7 +415,8 @@ impl OpBytes {
                 let by_index = crate::trace::placed_by_index(head[0]);
                 let a_slots = gather.map(|g| {
                     let word = g.word;
-                    let (a_at, rows, kt) = (g.a_at as u64, g.rows as u64, word.kt() as u64);
+                    let (a_at, rows, kt) =
+                        (u64::from(g.a_at), u64::from(g.rows), u64::from(word.kt()));
                     if word.contains(record::GatherFlags::A_RESIDENT) {
                         return 0..0;
                     }

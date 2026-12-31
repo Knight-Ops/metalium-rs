@@ -67,18 +67,18 @@ impl ReadPlan {
             return Ok(None);
         }
         // `Descriptor::decode`'s checks, in its order.
-        if port >= crate::dram::PORTS as u32 {
+        if port >= u32::from(crate::dram::PORTS) {
             return Err(MoverError::PORT);
         }
         let channel = match u8::try_from(channel)
             .ok()
             .and_then(|c| Dram::from_usable_mask(self.usable).channel(c))
         {
-            Some(c) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => c,
+            Some(c) if u64::from(offset) + u64::from(len) <= crate::dram::CHANNEL_BYTES => c,
             _ => return Err(MoverError::RANGE),
         };
-        if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
-            || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
+        if u64::from(offset ^ l1) % crate::dram::ALIGN != 0
+            || u64::from(l1) + u64::from(len) > crate::tensix::L1_SIZE
         {
             return Err(MoverError::ALIGNMENT);
         }
@@ -107,7 +107,7 @@ impl ReadPlan {
     /// The endpoint words of every channel and port this plan reads through ([`ReadTable`],
     /// its chip's alone): made once, then each read is [`ReadPlan::read_from`].
     pub fn table(&self) -> ReadTable {
-        ReadTable::new(self.usable as u32)
+        ReadTable::new(u32::from(self.usable))
     }
 
     /// [`ReadPlan::read`], word for word and refusal for refusal, its endpoint looked up in
@@ -127,11 +127,11 @@ impl ReadPlan {
         if len == 0 || len > niu::MAX_REQUEST_BYTES {
             return Ok(None);
         }
-        if port >= crate::dram::PORTS as u32 {
+        if port >= u32::from(crate::dram::PORTS) {
             return Err(MoverError::PORT);
         }
         let hi = match table.hi.get(channel as usize) {
-            Some(ports) if offset as u64 + len as u64 <= crate::dram::CHANNEL_BYTES => {
+            Some(ports) if u64::from(offset) + u64::from(len) <= crate::dram::CHANNEL_BYTES => {
                 ports[port as usize]
             }
             _ => return Err(MoverError::RANGE),
@@ -139,8 +139,8 @@ impl ReadPlan {
         if hi == 0 {
             return Err(MoverError::RANGE);
         }
-        if (offset ^ l1) as u64 % crate::dram::ALIGN != 0
-            || l1 as u64 + len as u64 > crate::tensix::L1_SIZE
+        if u64::from(offset ^ l1) % crate::dram::ALIGN != 0
+            || u64::from(l1) + u64::from(len) > crate::tensix::L1_SIZE
         {
             return Err(MoverError::ALIGNMENT);
         }

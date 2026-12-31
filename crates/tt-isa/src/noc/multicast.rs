@@ -220,10 +220,10 @@ impl Tree {
 
     /// The routers, as `17 * row + column`.
     pub fn routers(&self) -> impl Iterator<Item = u32> + '_ {
-        (0..GRID_ROWS as u32).flat_map(move |y| {
-            (0..GRID_COLUMNS as u32)
+        (0..u32::from(GRID_ROWS)).flat_map(move |y| {
+            (0..u32::from(GRID_COLUMNS))
                 .filter(move |x| self.0[y as usize] >> x & 1 != 0)
-                .map(move |x| y * GRID_COLUMNS as u32 + x)
+                .map(move |x| y * u32::from(GRID_COLUMNS) + x)
         })
     }
 }

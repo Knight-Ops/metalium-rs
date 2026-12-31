@@ -31,7 +31,9 @@ pub fn request(
     len: u32,
 ) -> DramRequest {
     let ch = dram.channel(channel).expect("a channel the chip has");
-    let range = ch.range(offset, len as u64).expect("inside the channel");
+    let range = ch
+        .range(offset, u64::from(len))
+        .expect("inside the channel");
     let me = (tile.x(), tile.y());
     let mv = DramMove::new(
         range,
@@ -85,7 +87,7 @@ pub fn load(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, run: &Run<'_>) {
         (rl::COUNT, run.requests.len() as u32),
         (rl::PASSES, run.passes),
         (rl::CAP, run.cap),
-        (rl::TXN, TXN as u32),
+        (rl::TXN, u32::from(TXN)),
         (rl::RET_END, run.window.end),
         (rl::REPS, run.reps),
     ] {
@@ -147,7 +149,7 @@ pub fn repetitions(
     tile: NocCoord<Noc0>,
     reps: u32,
 ) -> Vec<(u32, u32)> {
-    (0..reps as u64)
+    (0..u64::from(reps))
         .map(|r| {
             (
                 d.read32(w, tile, rl::CYCLES + 4 * r).unwrap(),

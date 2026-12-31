@@ -101,7 +101,7 @@ impl<'a> Runs<'a> {
         let mut runs = 0usize;
         for &kept in keep {
             of.push(runs);
-            runs += kept as usize;
+            runs += usize::from(kept);
         }
         let mut units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); runs];
         let mut last = BTreeMap::new();

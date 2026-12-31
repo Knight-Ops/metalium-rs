@@ -220,8 +220,8 @@ impl<T: Transport> Session<T> {
                                 .extents()
                                 .next()
                                 .expect("a placement on one channel");
-                            dram.contiguous_b.insert(key, (channel as u32, off));
-                            (channel as u32, off)
+                            dram.contiguous_b.insert(key, (u32::from(channel), off));
+                            (u32::from(channel), off)
                         }
                     };
                     out.extend(tensor::contiguous_b_reads(b_at, bytes, region, entry)?);

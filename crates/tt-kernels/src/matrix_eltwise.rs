@@ -428,7 +428,7 @@ pub(crate) fn build(
                 let slot = p.slot(tile);
                 words::Move {
                     op: words::MoveOp::Read,
-                    channel: slot.channel().index() as u32,
+                    channel: u32::from(slot.channel().index()),
                     port: 0,
                     offset: slot.offset() as u32,
                     l1: at as u32,

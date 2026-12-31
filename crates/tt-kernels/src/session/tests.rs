@@ -303,7 +303,7 @@ fn transfers_are_kernelless_packets_that_pass_the_ownership_rules() {
         let packet = &segments[0];
         assert!(packet.streaming && packet.kernels.is_empty() && packet.programs.is_empty());
         assert_eq!(packet.steps, 2);
-        assert_eq!(packet.entries[0][3], depth as u32);
+        assert_eq!(packet.entries[0][3], u32::from(depth));
         assert_eq!(
             tt_isa::dataflow::packet_length(packet.entries[0]),
             Ok(packet.entries.len())

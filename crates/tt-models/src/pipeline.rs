@@ -299,7 +299,7 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
                 let held = units().map(|f| f.cache_held_bytes).max().unwrap_or(0);
                 let cache = units().map(|f| f.cache_bytes).max().unwrap_or(0);
                 let gddr: u64 = units().map(|f| f.gddr_bytes).sum();
-                let restores: u64 = units().map(|f| f.stream_restores as u64).sum();
+                let restores: u64 = units().map(|f| u64::from(f.stream_restores)).sum();
                 out += &format!(
                     "FIT card {card}, {name}: {held} of {cache} program bytes on the fullest unit, \
                      {:.2} GB of trace, {restores} program restores a replay\n",

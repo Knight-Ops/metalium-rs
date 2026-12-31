@@ -542,7 +542,7 @@ impl ProfileReport {
                     "{source}\t{i}\t{}\t{}\t{}\t{}\t{last:.2}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{flight:.3}",
                     o.label,
                     o.what,
-                    median(rs.iter().map(|r| r.units as u64).collect()),
+                    median(rs.iter().map(|r| u64::from(r.units)).collect()),
                     rs.len(),
                     m(|r| r.wait),
                     m(|r| r.drain),

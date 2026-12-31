@@ -340,13 +340,13 @@ fn within(got: &[f32], want: &[f32], rel: impl Fn(usize) -> f64, what: &str) {
             // Within the bound of the range's ends the device may round over:
             // an infinity for a near-`MAX`, a zero for a near-`MIN_POSITIVE`.
             let b2 = 1.0 + 2.0 * (rel(i) + 1.2e-7);
-            let wa = (w as f64).abs();
-            if (wa * b2 > f32::MAX as f64 && g == w.signum() * f32::INFINITY)
-                || (wa < f32::MIN_POSITIVE as f64 * b2 && g == 0.0)
+            let wa = f64::from(w).abs();
+            if (wa * b2 > f64::from(f32::MAX) && g == w.signum() * f32::INFINITY)
+                || (wa < f64::from(f32::MIN_POSITIVE) * b2 && g == 0.0)
             {
                 continue;
             }
-            let r = (g as f64 - w as f64).abs() / (w as f64).abs();
+            let r = (f64::from(g) - f64::from(w)).abs() / f64::from(w).abs();
             assert!(
                 r <= rel(i) + 1.2e-7,
                 "{what}: element {i}: {g:e} vs Flex {w:e}: {r:e}"
@@ -479,8 +479,8 @@ fn close(got: f32, want: f32, rel: f64, abs: f64, what: &str) {
         assert_eq!(got, want, "{what}");
         return;
     }
-    let (g, w) = (got as f64, want as f64);
-    let tol = (rel + 1.2e-7) * w.abs() + abs + f32::MIN_POSITIVE as f64;
+    let (g, w) = (f64::from(got), f64::from(want));
+    let tol = (rel + 1.2e-7) * w.abs() + abs + f64::from(f32::MIN_POSITIVE);
     assert!(
         (g - w).abs() <= tol,
         "{what}: {got:e} vs Flex {want:e}: {:e} > {tol:e}",
@@ -571,7 +571,7 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
             &none,
             "silu",
         );
-        let gelu_abs = |i: usize| (xv[i] as f64).abs() * u;
+        let gelu_abs = |i: usize| f64::from(xv[i]).abs() * u;
         let got = vals(resident("gelu", || activation::gelu(x.clone())), "gelu");
         check(
             &got,
@@ -597,7 +597,8 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
             }),
             "gelu_backward",
         );
-        let gb_abs = |i: usize| gelu_backward_bound(xv[i], gv[i]) + (gv[i] as f64).abs() * 2.0 * u;
+        let gb_abs =
+            |i: usize| gelu_backward_bound(xv[i], gv[i]) + f64::from(gv[i]).abs() * 2.0 * u;
         check(&got, &want_gb, 0.0, &gb_abs, "gelu_backward");
         // Exact: the same `s`, Flex's order of roundings.
         let sv = host(activation::sigmoid(fx.clone()));
@@ -662,8 +663,8 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
         // moves `s (1 - s)` by at most that (`|1 - 2s| <= 1`), on top of both
         // sides' three roundings.
         let sig_abs = |i: usize| {
-            let s = sv[i] as f64;
-            (gv[i] as f64).abs() * s * SIGMOID_BOUND * 1.01
+            let s = f64::from(sv[i]);
+            f64::from(gv[i]).abs() * s * SIGMOID_BOUND * 1.01
         };
         check(
             &grad(false),
@@ -681,7 +682,7 @@ fn exp_family_activations_stay_on_the_card_within_their_bounds() {
 /// ln(1 + w))|` -- 42 at `x = -0.99` -- and adds its own ulp. The device works
 /// on `|x|` (odd symmetry), where `k <= 1`.
 fn flex_atanh_error(x: f32) -> f64 {
-    let x = x as f64;
+    let x = f64::from(x);
     let w = 2.0 * x / (1.0 - x);
     let k = (w / ((1.0 + w) * w.ln_1p())).abs();
     let k = if k.is_finite() { k } else { 1.0 };
@@ -762,7 +763,7 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
                 got[i],
                 want[i],
                 ATANH_BOUND,
-                flex_atanh_error(wv[i]) * (want[i] as f64).abs(),
+                flex_atanh_error(wv[i]) * f64::from(want[i]).abs(),
                 &format!("atanh({:e})", wv[i]),
             );
         }
@@ -812,7 +813,7 @@ fn hyperbolics_and_log_sigmoid_stay_on_the_card_within_their_bounds() {
                 got[i],
                 want[i],
                 SIGMOID_BOUND + 2.0 * u,
-                (gv[i] as f64).abs() * f32::MIN_POSITIVE as f64,
+                f64::from(gv[i]).abs() * f64::from(f32::MIN_POSITIVE),
                 &format!("autodiff log_sigmoid({:e})", xv[i]),
             );
         }

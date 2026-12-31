@@ -284,9 +284,9 @@ fn erf_taylor(p: &mut Program, d: LReg) {
     let coeff: Vec<f32> = (0..=8)
         .map(|n| {
             if n > 0 {
-                fact *= n as f64;
+                fact *= f64::from(n);
             }
-            (two_rtpi * if n % 2 == 0 { 1.0 } else { -1.0 } / (fact * (2 * n + 1) as f64)) as f32
+            (two_rtpi * if n % 2 == 0 { 1.0 } else { -1.0 } / (fact * f64::from(2 * n + 1))) as f32
         })
         .collect();
     p.loadi(d, coeff[8]);
@@ -359,7 +359,7 @@ pub const GELU_BOUND: f64 = 12.5 / 16_777_216.0;
 /// product's rounding.
 pub fn gelu_backward_bound(x: f32, g: f32) -> f64 {
     let u = 1.0 / 16_777_216.0;
-    let (x, g) = (x as f64, (g as f64).abs());
+    let (x, g) = (f64::from(x), f64::from(g).abs());
     let phi = (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
     let cdf = 0.5 * libm::erfc(-x / std::f64::consts::SQRT_2);
     let d = cdf + x * phi;
@@ -388,7 +388,7 @@ pub fn gelu_exp_program(p: &mut Program, spill: u32) {
     use LReg as R;
     let (s_a, s_lo, s_x2, s_x) = (spill, spill + 64, spill + 128, spill + 192);
     let c = std::f32::consts::FRAC_1_SQRT_2;
-    let c_tail = (std::f64::consts::FRAC_1_SQRT_2 - c as f64) as f32;
+    let c_tail = (std::f64::consts::FRAC_1_SQRT_2 - f64::from(c)) as f32;
     let (c_hi, c_lo) = split12_host(c);
     p.store(R::L0, Format::Int32, s_x);
     // Dekker's product `x c = v_hi + err`, `x` split (`x_hi`, `x_lo`), `c`'s

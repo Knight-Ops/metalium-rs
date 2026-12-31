@@ -29,7 +29,7 @@ pub fn check_program_restore(mover: Mover, usable: u32, reads: &[[u32; 8]]) -> R
                 descriptor,
                 transform: Transform::None,
             } if tt_isa::l1::PROGRAM_CACHE
-                .contains(descriptor.l1 as u64, descriptor.range.len()) => {}
+                .contains(u64::from(descriptor.l1), descriptor.range.len()) => {}
             _ => return Err(DmError::Invalid(MoverError::RANGE)),
         }
     }
@@ -45,7 +45,7 @@ fn contained(
     len: u64,
 ) -> std::result::Result<(), MoverError> {
     let mode = config::process().containment;
-    if mode == Containment::Off || arena.contains(l1 as u64, len) {
+    if mode == Containment::Off || arena.contains(u64::from(l1), len) {
         return Ok(());
     }
     if mode == Containment::Report {
@@ -79,11 +79,11 @@ fn decode_contained(
         } => {
             let width = if halfwords { 2u64 } else { 4u64 };
             for (at, stride, step) in [(src, src_stride, src_rep), (dst, dst_stride, dst_rep)] {
-                let end = at as u64
-                    + (reps - 1) as u64 * step as u64
-                    + (count - 1) as u64 * stride as u64
+                let end = u64::from(at)
+                    + u64::from(reps - 1) * u64::from(step)
+                    + u64::from(count - 1) * u64::from(stride)
                     + width;
-                if (at as u64) < arena.base || end > arena.end {
+                if u64::from(at) < arena.base || end > arena.end {
                     return Err(MoverError::RANGE);
                 }
             }
@@ -115,7 +115,7 @@ impl<N: NocId> DataMover<N> {
         if entries.is_empty() || entries.len() > dm::LIST_MAX as usize {
             return Err(DmError::Invalid(MoverError::LENGTH));
         }
-        let usable = self.usable as u32;
+        let usable = u32::from(self.usable);
         if let Some(pair) = words::Pair::of(&entries[0]) {
             if self.mover != Mover::B
                 || tt_isa::dataflow::packet_length(entries[0]).map_err(DmError::Invalid)?
@@ -221,7 +221,7 @@ impl<N: NocId> DataMover<N> {
 
     /// [`DataMover::enqueue_program_restore`]'s check ([`check_program_restore`]).
     pub fn check_program_restore(&self, reads: &[[u32; 8]]) -> Result<()> {
-        check_program_restore(self.mover, self.usable as u32, reads)
+        check_program_restore(self.mover, u32::from(self.usable), reads)
     }
 }
 
@@ -360,7 +360,7 @@ pub fn check_pair(entries: &[[u32; 8]]) -> std::result::Result<(), MoverError> {
                         stream,
                         action,
                         capacity: c,
-                    } if c as u32 == capacity
+                    } if u32::from(c) == capacity
                         && Channel::of(stream, c)
                             .is_some_and(|ch| ch.permits(endpoint(writer), action)) => {}
                     Entry::Buffer { .. } => return Err(MoverError::OP),

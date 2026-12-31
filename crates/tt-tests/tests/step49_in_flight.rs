@@ -48,7 +48,7 @@ fn more_requests_than_the_counter_holds_all_land_with_and_without_waiting() {
         let data: Vec<Vec<u8>> = chans
             .iter()
             .map(|c| {
-                let p = pattern(per, c.index() as u32 + 1);
+                let p = pattern(per, u32::from(c.index()) + 1);
                 d.dram_write(&w4, c.range(DRAM_AT, per as u64).unwrap(), &p)
                     .unwrap();
                 p
@@ -61,7 +61,7 @@ fn more_requests_than_the_counter_holds_all_land_with_and_without_waiting() {
                 let off = DRAM_AT as u32 + (i / n) * LEN;
                 [
                     op::READ,
-                    chans[(i % n) as usize].index() as u32,
+                    u32::from(chans[(i % n) as usize].index()),
                     0,
                     off,
                     L1_AT + i * LEN,
@@ -73,7 +73,7 @@ fn more_requests_than_the_counter_holds_all_land_with_and_without_waiting() {
             .collect();
         let check = |d: &mut tt_tests::harness::Dev<'_>, what: &str| {
             let mut back = vec![0u8; (ENTRIES * LEN) as usize];
-            d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+            d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
             for i in 0..ENTRIES as usize {
                 let (c, k) = (i % n as usize, i / n as usize * LEN as usize);
                 assert!(
@@ -88,7 +88,7 @@ fn more_requests_than_the_counter_holds_all_land_with_and_without_waiting() {
             (tt_isa::dm::TILE_IN_FLIGHT_CAP, "the tile movers' cap"),
             (1, "a cap of one"),
         ] {
-            d.write(&w, t, L1_AT as u64, &zero).unwrap();
+            d.write(&w, t, u64::from(L1_AT), &zero).unwrap();
             m.set_in_flight_cap(d, &w, cap).unwrap();
             let before = m.throttle(d, &w).unwrap();
             m.run_list(d, &w, &list).unwrap();

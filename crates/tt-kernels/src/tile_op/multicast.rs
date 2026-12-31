@@ -694,7 +694,7 @@ mod tests {
                     if (0..CREDIT_WORDS).any(|i| credit_word(i) == to) {
                         let value = credits[u][word(from)];
                         for (y, x) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))) {
-                            credits[unit_of(x as u32, y as u32)][word(to)] = value;
+                            credits[unit_of(u32::from(x), u32::from(y))][word(to)] = value;
                         }
                     } else {
                         let got: Vec<(u32, Vec<u32>)> = slots[u]
@@ -703,7 +703,7 @@ mod tests {
                             .collect();
                         for y in y0..=y1 {
                             for x in x0..=x1 {
-                                let t = unit_of(x as u32, y as u32);
+                                let t = unit_of(u32::from(x), u32::from(y));
                                 assert_ne!(t, u, "a sender multicasts into its own rectangle");
                                 for (a, v) in &got {
                                     slots[t].insert(a - from + to, v.clone());

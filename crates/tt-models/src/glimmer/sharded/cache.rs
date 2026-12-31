@@ -310,7 +310,7 @@ impl<B: Backend> ShardedGlimmer<B> {
                         .collect(),
                     counted: [batch, batch * TILE_ROWS]
                         .into_iter()
-                        .take(1 + self.draft.is_some() as usize)
+                        .take(1 + usize::from(self.draft.is_some()))
                         .map(|columns| {
                             let rows = 0..longest as usize;
                             let rows = rows.flat_map(|i| std::iter::repeat_n(i as f32, columns));

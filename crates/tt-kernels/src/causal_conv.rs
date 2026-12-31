@@ -848,7 +848,7 @@ pub fn build_carry(
         let ss = xs + CARRY_TILES as u64 * TILE_SLOT;
         let mut read = vec![words::Move {
             op: words::MoveOp::Read,
-            channel: index_tile.channel().index() as u32,
+            channel: u32::from(index_tile.channel().index()),
             port: 0,
             offset: index_tile.offset() as u32,
             l1: idx as u32,
@@ -891,8 +891,8 @@ pub fn build_carry(
                 let to = out.tile(0, j0 + k);
                 words::Move {
                     op: words::MoveOp::Write,
-                    channel: to.channel().index() as u32,
-                    port: k as u32 % tt_isa::dram::PORTS as u32,
+                    channel: u32::from(to.channel().index()),
+                    port: k as u32 % u32::from(tt_isa::dram::PORTS),
                     offset: (to.offset() + TILE_DATA) as u32,
                     l1: (xk + TILE_DATA) as u32,
                     len: 4096,
@@ -1032,7 +1032,7 @@ mod tests {
                     let k = (0..256)
                         .find(|&k| {
                             work.out.tile(0, k).offset() as u32 + TILE_DATA as u32 == w[3]
-                                && work.out.tile(0, k).channel().index() as u32 == w[1]
+                                && u32::from(work.out.tile(0, k).channel().index()) == w[1]
                         })
                         .expect("an output tile");
                     written[k] += 1;

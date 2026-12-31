@@ -231,7 +231,7 @@ impl Simulator {
                 let hi = unsafe {
                     (self.lib.pci_config_rd32)(chip_bdf(chip), bar.config_offset_hi() as u32)
                 };
-                let found = ((hi as u64) << 32) | ((lo & !0xF) as u64);
+                let found = (u64::from(hi) << 32) | u64::from(lo & !0xF);
                 let expected = chip_bar_base(chip, bar);
                 if found != expected {
                     return Err(OpenError::BarMismatch {
@@ -397,7 +397,7 @@ fn workspace_root() -> PathBuf {
 /// generic fatal error. The baseline performs no DMA; reaching here means the
 /// device tried to touch host memory, which is a bug in the code that programmed it.
 unsafe extern "C" fn dma_read_unexpected(paddr: u64, dst: *mut core::ffi::c_void, size: u32) {
-    let done = host::with_region(paddr, size as u64, |bytes| {
+    let done = host::with_region(paddr, u64::from(size), |bytes| {
         // SAFETY: libttsim hands a buffer of `size` bytes to fill.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, size as usize) }
     });
@@ -407,7 +407,7 @@ unsafe extern "C" fn dma_read_unexpected(paddr: u64, dst: *mut core::ffi::c_void
 }
 
 unsafe extern "C" fn dma_write_unexpected(paddr: u64, src: *const core::ffi::c_void, size: u32) {
-    let done = host::with_region(paddr, size as u64, |bytes| {
+    let done = host::with_region(paddr, u64::from(size), |bytes| {
         // SAFETY: libttsim hands `size` bytes to take.
         unsafe {
             std::ptr::copy_nonoverlapping(src as *const u8, bytes.as_mut_ptr(), size as usize)

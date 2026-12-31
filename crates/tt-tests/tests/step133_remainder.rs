@@ -94,7 +94,7 @@ const HAND: &[(u32, u32, u32)] = &[
 /// `fmod` exact: through `f64`, where every `f32` is a number and the result is
 /// representable.
 fn fmod32(a: f32, b: f32) -> f32 {
-    ((a as f64) % (b as f64)) as f32
+    (f64::from(a) % f64::from(b)) as f32
 }
 
 /// Flex's formula by another route.

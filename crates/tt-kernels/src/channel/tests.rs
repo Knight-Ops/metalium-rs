@@ -14,7 +14,7 @@ fn a_local_credit_is_the_streams_cb_entry_and_passes_its_ownership_rule() {
                     words::Buffer {
                         stream,
                         action,
-                        capacity: depth as u32
+                        capacity: u32::from(depth)
                     }
                     .encode()
                 );

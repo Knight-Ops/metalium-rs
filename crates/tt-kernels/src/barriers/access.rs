@@ -130,7 +130,7 @@ pub(super) fn signals_agent(w: [u32; 8]) -> bool {
 fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
     // Bytes of the L1 of the tile at `(x, y)`.
     let of_l1 = |(x, y): (u32, u32), at: u32, len: u32, write: bool| {
-        let is_it = |&(ux, uy): &(u8, u8)| (ux as u32, uy as u32) == (x, y);
+        let is_it = |&(ux, uy): &(u8, u8)| (u32::from(ux), u32::from(uy)) == (x, y);
         (units.iter().position(is_it)).map_or(Access::Unknown, |u| Access::Range {
             space: Space::L1(u as u16),
             lo: u64::from(at),

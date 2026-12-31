@@ -34,7 +34,7 @@ fn to_bf16(value: f64) -> u16 {
 }
 
 fn from_bf16(bits: u16) -> f64 {
-    f32::from_bits((bits as u32) << 16) as f64
+    f64::from(f32::from_bits(u32::from(bits) << 16))
 }
 
 /// Distance, relative to the value, from `v` to the nearest BF16 rounding boundary (a midpoint).
@@ -227,7 +227,8 @@ fn every_padding_mode_equals_the_f64_oracle_rounded_once() {
                 if *g != want {
                     // One step, and only where the oracle sits on a rounding boundary.
                     assert!(
-                        boundary_distance(*e) < 1e-5 && (*g as i32 - want as i32).abs() == 1,
+                        boundary_distance(*e) < 1e-5
+                            && (i32::from(*g) - i32::from(want)).abs() == 1,
                         "{padding:?} element {i}: got {} want {} (f64 {e})",
                         from_bf16(*g),
                         from_bf16(want)

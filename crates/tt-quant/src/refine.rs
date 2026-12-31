@@ -235,7 +235,7 @@ pub fn refine<M: Whole>(
         let off: Vec<f64> = entering
             .par_iter()
             .zip(&original)
-            .map(|(x, want)| strayed(x.clone(), want.clone()).into_scalar() as f64)
+            .map(|(x, want)| f64::from(strayed(x.clone(), want.clone()).into_scalar()))
             .collect();
         eprintln!(
             "layer {layer}: off by {:.3e}{tuned} in {:.1?}, {rounding:.1?} of it rounding",
@@ -262,7 +262,7 @@ mod tests {
         };
         let each = set.iter().map(|s| {
             let far = strayed(run(other, s), run(model, s)).into_scalar();
-            far as f64
+            f64::from(far)
         });
         each.sum::<f64>() / set.len() as f64
     }

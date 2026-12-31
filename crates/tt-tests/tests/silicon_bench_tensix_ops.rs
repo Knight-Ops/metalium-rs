@@ -348,22 +348,27 @@ mod norm_bench {
             let mean = if rms {
                 0.0
             } else {
-                row.iter().map(|v| *v as f64).sum::<f64>() / n
+                row.iter().map(|v| f64::from(*v)).sum::<f64>() / n
             };
-            let c: Vec<f64> = row.iter().map(|v| *v as f64 - mean).collect();
+            let c: Vec<f64> = row.iter().map(|v| f64::from(*v) - mean).collect();
             let var = c.iter().map(|c| c * c).sum::<f64>() / n;
-            let d = (var + EPS as f64).sqrt();
+            let d = (var + f64::from(EPS)).sqrt();
             let mean_h = if rms {
                 0.0
             } else {
-                h.iter().map(|v| *v as f64).sum::<f64>() / n
+                h.iter().map(|v| f64::from(*v)).sum::<f64>() / n
             };
-            let mean_hc = h.iter().zip(&c).map(|(h, c)| *h as f64 * c).sum::<f64>() / n;
+            let mean_hc = h
+                .iter()
+                .zip(&c)
+                .map(|(h, c)| f64::from(*h) * c)
+                .sum::<f64>()
+                / n;
             for j in 0..cols {
                 y[r * cols + j] = c[j] / d;
-                dx[r * cols + j] = (h[j] as f64 - mean_h) / d - c[j] * mean_hc / (d * d * d);
-                dgamma[j] += h[j] as f64 * c[j] / d;
-                dbeta[j] += h[j] as f64;
+                dx[r * cols + j] = (f64::from(h[j]) - mean_h) / d - c[j] * mean_hc / (d * d * d);
+                dgamma[j] += f64::from(h[j]) * c[j] / d;
+                dbeta[j] += f64::from(h[j]);
             }
         }
         [y, dx, dgamma, dbeta]
@@ -443,13 +448,13 @@ mod norm_bench {
         let device = x.device();
         if rms {
             let mut m = RmsNormConfig::new(cols)
-                .with_epsilon(EPS as f64)
+                .with_epsilon(f64::from(EPS))
                 .init::<B>(&device);
             m.gamma = Param::from_tensor(gamma);
             m.forward(x)
         } else {
             let mut m = LayerNormConfig::new(cols)
-                .with_epsilon(EPS as f64)
+                .with_epsilon(f64::from(EPS))
                 .init::<B>(&device);
             m.gamma = Param::from_tensor(gamma);
             m.beta = Some(Param::from_tensor(beta));
@@ -482,7 +487,7 @@ mod norm_bench {
         assert_eq!(got.len(), want.len(), "{what}");
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             assert!(
-                (*g as f64 - *w as f64).abs() <= bound,
+                (f64::from(*g) - f64::from(*w)).abs() <= bound,
                 "{what}[{i}]: {g} vs {w} (bound {bound:e})"
             );
         }
@@ -492,7 +497,7 @@ mod norm_bench {
         assert_eq!(got.len(), want.len(), "{what}");
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
             assert!(
-                (*g as f64 - *w).abs() <= bound,
+                (f64::from(*g) - *w).abs() <= bound,
                 "{what}[{i}]: {g} vs exact {w} (bound {bound:e})"
             );
         }

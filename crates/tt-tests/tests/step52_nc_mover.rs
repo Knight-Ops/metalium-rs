@@ -58,10 +58,13 @@ fn nc_writes_every_channel_on_either_noc() {
                 m.set_write_noc(d, &w, noc).unwrap();
                 for port in 0..PORTS {
                     let r = ch
-                        .range(DRAM_AT + port as u64 * 0x10_0000 + 0x40_0000, LEN as u64)
+                        .range(
+                            DRAM_AT + u64::from(port) * 0x10_0000 + 0x40_0000,
+                            LEN as u64,
+                        )
                         .unwrap();
-                    let data = pattern(LEN, (k * 3) as u32 + port as u32 + 100);
-                    d.l1_write(&w, t, L1_AT as u64, &data).unwrap();
+                    let data = pattern(LEN, (k * 3) as u32 + u32::from(port) + 100);
+                    d.l1_write(&w, t, u64::from(L1_AT), &data).unwrap();
                     m.write(d, &w, L1_AT, r, port).unwrap();
                     let mut back = vec![0u8; LEN];
                     d.dram_read(&w4, r, &mut back).unwrap();
@@ -90,7 +93,7 @@ fn nc_does_not_read_gddr() {
         let ch = dram.channel(0).unwrap();
         let r = ch.range(DRAM_AT + 0x40, 64).unwrap();
         d.dram_write(&w4, r, &pattern(64, 3)).unwrap();
-        d.l1_write(&w, t, L1_AT as u64, &[0u8; 64]).unwrap();
+        d.l1_write(&w, t, u64::from(L1_AT), &[0u8; 64]).unwrap();
         let e = m.read(d, &w, r, 0, L1_AT).unwrap_err();
         assert!(
             matches!(e, DmError::Invalid(dm::MoverError::DIRECTION)),
@@ -134,7 +137,7 @@ fn nc_does_not_read_gddr() {
             dm::error::DIRECTION
         );
         let mut back = [0u8; 64];
-        d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
         assert_eq!(back, [0u8; 64], "the refused read landed");
         d.write32(&w, t, at(dm::SEQ), 0).unwrap();
         d.write32(&w, t, at(dm::DONE), 0).unwrap();
@@ -190,14 +193,14 @@ fn nc_lands_more_requests_than_the_counter_holds() {
         let t = m.tile();
         let ch = dram.channels().next().unwrap();
         let data = pattern((ENTRIES * SMALL) as usize, 5);
-        d.l1_write(&w, t, L1_AT as u64, &data).unwrap();
+        d.l1_write(&w, t, u64::from(L1_AT), &data).unwrap();
         let region = ch.range(DRAM_AT, data.len() as u64).unwrap();
         let list: Vec<[u32; 8]> = (0..ENTRIES)
             .map(|i| {
                 let at = DRAM_AT as u32 + i * SMALL;
                 [
                     op::WRITE,
-                    ch.index() as u32,
+                    u32::from(ch.index()),
                     i % 3,
                     at,
                     L1_AT + i * SMALL,
@@ -239,8 +242,8 @@ fn b_reads_while_nc_writes_on_the_same_tile() {
         let write_l1 = L1_AT + (N * LEN) as u32;
         let src = pattern(N * LEN, 21);
         let out = pattern(N * LEN, 22);
-        d.l1_write(&w, t, write_l1 as u64, &out).unwrap();
-        d.l1_write(&w, t, read_l1 as u64, &vec![0u8; N * LEN])
+        d.l1_write(&w, t, u64::from(write_l1), &out).unwrap();
+        d.l1_write(&w, t, u64::from(read_l1), &vec![0u8; N * LEN])
             .unwrap();
         let range = |i: usize, base: u64| {
             chans[i % chans.len()]
@@ -254,7 +257,7 @@ fn b_reads_while_nc_writes_on_the_same_tile() {
             d.dram_write(&w4, r, &src[i * LEN..][..LEN]).unwrap();
             reads.push([
                 op::READ,
-                r.channel().index() as u32,
+                u32::from(r.channel().index()),
                 (i % 3) as u32,
                 r.offset() as u32,
                 read_l1 + (i * LEN) as u32,
@@ -265,7 +268,7 @@ fn b_reads_while_nc_writes_on_the_same_tile() {
             let o = range(i, DRAM_AT + (64 << 20));
             writes.push([
                 op::WRITE,
-                o.channel().index() as u32,
+                u32::from(o.channel().index()),
                 (i % 3) as u32,
                 o.offset() as u32,
                 write_l1 + (i * LEN) as u32,
@@ -279,7 +282,7 @@ fn b_reads_while_nc_writes_on_the_same_tile() {
         b.wait_for(d, &w, rn).unwrap();
         nc.wait_for(d, &w, wn).unwrap();
         let mut back = vec![0u8; N * LEN];
-        d.l1_read(&w, t, read_l1 as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(read_l1), &mut back).unwrap();
         assert!(back == src, "B's reads did not land");
         for i in 0..N {
             let mut back = vec![0u8; LEN];

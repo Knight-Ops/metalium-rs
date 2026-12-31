@@ -107,13 +107,16 @@ fn every_tile_reads_on_noc0_and_writes_on_either_noc_and_nothing_hangs() {
         let coord = movers[0].tile();
         // Entry i of tile t uses channel (i + t) % nc, its (i / nc)-th 64 KiB
         // of the tile's MiB there.
-        let at = |base: u64, t: usize, i: u32| base + ((t as u64) << 20) + ((i / nc) * LEN) as u64;
+        let at =
+            |base: u64, t: usize, i: u32| base + ((t as u64) << 20) + u64::from((i / nc) * LEN);
         let ch_of = |t: usize, i: u32| chans[((i + t as u32) % nc) as usize];
         // Every tile's read source, written once.
         for t in 0..n {
             let p = pattern((PAIRS * LEN) as usize, t as u32 + 1);
             for i in 0..PAIRS {
-                let r = ch_of(t, i).range(at(READ_BASE, t, i), LEN as u64).unwrap();
+                let r = ch_of(t, i)
+                    .range(at(READ_BASE, t, i), u64::from(LEN))
+                    .unwrap();
                 d.dram_write(&w4, r, &p[(i * LEN) as usize..][..LEN as usize])
                     .unwrap();
             }
@@ -122,8 +125,8 @@ fn every_tile_reads_on_noc0_and_writes_on_either_noc_and_nothing_hangs() {
             let mut l = vec![[
                 op::BARRIER,
                 n as u32 * (round + 1),
-                coord.x() as u32,
-                coord.y() as u32,
+                u32::from(coord.x()),
+                u32::from(coord.y()),
                 0,
                 0,
                 0,
@@ -131,7 +134,7 @@ fn every_tile_reads_on_noc0_and_writes_on_either_noc_and_nothing_hangs() {
             ]];
             let mut writes = Vec::new();
             for i in 0..PAIRS {
-                let ch = ch_of(t, i).index() as u32;
+                let ch = u32::from(ch_of(t, i).index());
                 // Port hints rotate all three; the mover maps each onto one
                 // its NIU owns.
                 let port = (i + t as u32) % 3;
@@ -171,7 +174,7 @@ fn every_tile_reads_on_noc0_and_writes_on_either_noc_and_nothing_hangs() {
                 .collect();
             for &t in &sample {
                 let p = pattern((PAIRS * LEN) as usize, round * 1000 + t as u32);
-                d.l1_write(&w, movers[t].tile(), L1_WRITE as u64, &p)
+                d.l1_write(&w, movers[t].tile(), u64::from(L1_WRITE), &p)
                     .unwrap();
             }
             for m in &writers {
@@ -228,7 +231,7 @@ fn every_tile_reads_on_noc0_and_writes_on_either_noc_and_nothing_hangs() {
                 let tile = movers[t].tile();
                 let want_read = pattern((PAIRS * LEN) as usize, t as u32 + 1);
                 let mut got = vec![0u8; (PAIRS * LEN) as usize];
-                d.l1_read(&w, tile, L1_READ as u64, &mut got).unwrap();
+                d.l1_read(&w, tile, u64::from(L1_READ), &mut got).unwrap();
                 assert!(
                     got == want_read,
                     "round {round}: tile {t}'s reads did not land"
@@ -236,7 +239,9 @@ fn every_tile_reads_on_noc0_and_writes_on_either_noc_and_nothing_hangs() {
                 let want = pattern((PAIRS * LEN) as usize, round * 1000 + t as u32);
                 for i in 0..PAIRS {
                     let mut back = vec![0u8; LEN as usize];
-                    let r = ch_of(t, i).range(at(WRITE_BASE, t, i), LEN as u64).unwrap();
+                    let r = ch_of(t, i)
+                        .range(at(WRITE_BASE, t, i), u64::from(LEN))
+                        .unwrap();
                     d.dram_read(&w4, r, &mut back).unwrap();
                     assert!(
                         back[..] == want[(i * LEN) as usize..][..LEN as usize],
@@ -249,7 +254,8 @@ fn every_tile_reads_on_noc0_and_writes_on_either_noc_and_nothing_hangs() {
                 break;
             }
         }
-        let gib = (round as f64 * n as f64 * 2.0 * (PAIRS * LEN) as f64) / (1u64 << 30) as f64;
+        let gib =
+            (f64::from(round) * n as f64 * 2.0 * f64::from(PAIRS * LEN)) / (1u64 << 30) as f64;
         println!(
             "MEASURE stress: {round} rounds on {n} tiles in {:.1?}, {gib:.1} GiB moved, every sampled byte intact",
             started.elapsed()

@@ -550,8 +550,8 @@ fn probe_streams_by_layer_against_the_emulation() {
         let rel = |g: &[f32], w: &[f32]| -> f64 {
             let (mut d2, mut w2) = (0f64, 0f64);
             for (&a, &b) in g.iter().zip(w) {
-                d2 += ((a - b) as f64).powi(2);
-                w2 += (b as f64).powi(2);
+                d2 += f64::from(a - b).powi(2);
+                w2 += f64::from(b).powi(2);
             }
             (d2 / w2).sqrt()
         };

@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn costs_read_back_are_the_costs_written() {
         let costs: Vec<f64> = (1..10_000)
-            .map(|i| (i as f64).sqrt() * 1e-3 / 7.0)
+            .map(|i| f64::from(i).sqrt() * 1e-3 / 7.0)
             .collect();
         let text = serde_json::to_vec_pretty(&costs).unwrap();
         let read: Vec<f64> = serde_json::from_slice(&text).unwrap();

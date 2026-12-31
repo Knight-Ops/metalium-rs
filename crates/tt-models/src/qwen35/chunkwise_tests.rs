@@ -121,12 +121,12 @@ fn worst(
             .flat_map(|r| {
                 out[(r * c.vh + h) * c.vd..(r * c.vh + h + 1) * c.vd]
                     .iter()
-                    .map(|&x| x as f64)
+                    .map(|&x| f64::from(x))
             })
             .collect();
         let got_s: Vec<f64> = state[h * c.kd * c.vd..(h + 1) * c.kd * c.vd]
             .iter()
-            .map(|&x| x as f64)
+            .map(|&x| f64::from(x))
             .collect();
         worst = worst
             .max(o.worst_against(&got_o).0)
@@ -175,14 +175,14 @@ fn apart(
                 .flat_map(|r| {
                     all[(r * c.vh + h) * c.vd..(r * c.vh + h + 1) * c.vd]
                         .iter()
-                        .map(|&x| x as f64)
+                        .map(|&x| f64::from(x))
                 })
                 .collect()
         };
         let state = |all: &[f32]| -> Vec<f64> {
             all[h * c.kd * c.vd..(h + 1) * c.kd * c.vd]
                 .iter()
-                .map(|&x| x as f64)
+                .map(|&x| f64::from(x))
                 .collect()
         };
         for (bound, x, y) in [

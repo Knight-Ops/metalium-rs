@@ -775,8 +775,8 @@ impl PageStages<'_> {
             let (channel, from, len) = (t.channel().index(), t.offset(), t.len());
             words::Move {
                 op: words::MoveOp::Read,
-                channel: channel as u32,
-                port: port % tt_isa::dram::PORTS as u32,
+                channel: u32::from(channel),
+                port: port % u32::from(tt_isa::dram::PORTS),
                 offset: from as u32,
                 l1: to as u32,
                 len: len as u32,

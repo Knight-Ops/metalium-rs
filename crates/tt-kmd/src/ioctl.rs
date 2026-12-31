@@ -190,7 +190,7 @@ pub fn set_noc_cleanup<N: NocId>(
         y: tile.y(),
         noc: N::INDEX,
         addr,
-        data: data as u64,
+        data: u64::from(data),
         ..Default::default()
     };
     call(fd, abi::SET_NOC_CLEANUP, &mut arg)

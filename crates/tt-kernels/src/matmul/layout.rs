@@ -325,8 +325,8 @@ fn plan_slots(
         // (`plan_uncached`) tries a shorter K-block as it does for L1.
         PlanError::TooManyPages { name, pages, max } => RunError::DoesNotFit {
             what: name,
-            bytes: pages as u64 * TILE_SLOT,
-            limit: max as u64 * TILE_SLOT,
+            bytes: u64::from(pages) * TILE_SLOT,
+            limit: u64::from(max) * TILE_SLOT,
         },
         e => panic!("the matmul's own requirements are invalid: {e}"),
     })?;

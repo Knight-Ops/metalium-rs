@@ -106,7 +106,7 @@ fn close(got: f32, want: f32, rel: f64, what: &str) {
             "{what}: sign"
         );
     } else {
-        let d = (got as f64 - want as f64).abs() / (want as f64).abs();
+        let d = (f64::from(got) - f64::from(want)).abs() / f64::from(want).abs();
         assert!(d <= rel, "{what}: {got:e} vs {want:e}, {d:e} relative");
     }
 }

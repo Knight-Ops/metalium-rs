@@ -71,7 +71,7 @@ fn gamma_q(a: f64, x: f64) -> f64 {
         let mut d = 1.0 / b;
         let mut h = d;
         for i in 1..100_000 {
-            let an = -(i as f64) * (i as f64 - a);
+            let an = -f64::from(i) * (f64::from(i) - a);
             b += 2.0;
             d = an * d + b;
             if d.abs() < tiny {
@@ -148,7 +148,7 @@ pub fn ks_p(sample: &mut [f64], cdf: impl Fn(f64) -> f64) -> f64 {
     let l = (n.sqrt() + 0.12 + 0.11 / n.sqrt()) * d;
     let mut p = 0.0;
     for j in 1..=100 {
-        let term = (-2.0 * (j * j) as f64 * l * l).exp();
+        let term = (-2.0 * f64::from(j * j) * l * l).exp();
         p += if j % 2 == 1 { term } else { -term };
         if term < 1e-18 {
             break;

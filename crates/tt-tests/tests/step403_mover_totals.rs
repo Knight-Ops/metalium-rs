@@ -55,7 +55,7 @@ fn start(d: &mut Dev<'_>, w: &Window) -> DataMover<Noc0> {
 /// The tile alone at its barrier number `n`, from 1.
 fn barrier(n: u32) -> [u32; 8] {
     let (x, y) = GATE_TILE;
-    [op::BARRIER, n, x as u32, y as u32, 0, 0, 0, 0]
+    [op::BARRIER, n, u32::from(x), u32::from(y), 0, 0, 0, 0]
 }
 
 /// An entry whose own time goes to entry sum `s` (`bt::of_entry`).
@@ -82,7 +82,7 @@ fn rows(d: &mut Dev<'_>, w: &Window) -> (Vec<Row>, u32) {
     let used = d.read32(w, t, dm::BATCH_LOG).unwrap();
     let lost = d.read32(w, t, dm::BATCH_LOG + 4).unwrap();
     let words: Vec<u32> = (0..used * bt::ROW_WORDS)
-        .map(|k| d.read32(w, t, bt::row(0) + 4 * k as u64).unwrap())
+        .map(|k| d.read32(w, t, bt::row(0) + 4 * u64::from(k)).unwrap())
         .collect();
     (Row::parse(&words), lost)
 }
@@ -124,7 +124,7 @@ fn a_row_holds_what_the_mover_did_before_its_barrier() {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let t = tile(d, GATE_TILE.0, GATE_TILE.1);
         let mut b = start(d, &w);
-        d.l1_write(&w, t, SRC as u64, &[7; 8192]).unwrap();
+        d.l1_write(&w, t, u64::from(SRC), &[7; 8192]).unwrap();
         let list = |from: u32| {
             [
                 barrier(from),
@@ -206,7 +206,7 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
         };
         let (tx, ty) = GATE_TILE;
         let word = end as u32 - 64;
-        let credit = [op::CREDIT, tx as u32, ty as u32, word, 1, 0, 0, 0];
+        let credit = [op::CREDIT, u32::from(tx), u32::from(ty), word, 1, 0, 0, 0];
         let mut list = vec![barrier(1)];
         list.extend(read(record::ReadRunFlags::empty(), TILES));
         list.push(barrier(2));
@@ -347,7 +347,7 @@ fn what_an_entry_costs_alone() {
             ..Default::default()
         })
         .unwrap();
-        let (x, y) = (GATE_TILE.0 as u32, GATE_TILE.1 as u32);
+        let (x, y) = (u32::from(GATE_TILE.0), u32::from(GATE_TILE.1));
         let gddr = |i: u32| (300u32 << 20) + 0x200_0000 + i * 8192;
         let read = |i: u32, len: u32| [op::READ, i % 8, 0, gddr(i), DST + i % 8 * 8192, len, 0, 0];
         let near = |i: u32, len: u32| {

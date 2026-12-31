@@ -201,12 +201,12 @@ fn the_filter_is_causal_and_its_definition() {
             for ch in 0..h {
                 let mut want = 0f64;
                 for tap in 0..2.min(i + 1) {
-                    let fixed = base[(side * 2 + tap) * h + ch] as f64;
+                    let fixed = f64::from(base[(side * 2 + tap) * h + ch]);
                     let at = (i * 4 + side * 2 + tap) * groups + ch / TOY.conv_group;
-                    want += (fixed + cs[at] as f64) * xs[(i - tap) * h + ch] as f64;
+                    want += (fixed + f64::from(cs[at])) * f64::from(xs[(i - tap) * h + ch]);
                 }
                 // Five roundings of terms below ten.
-                let diff = (got[i * h + ch] as f64 - want).abs();
+                let diff = (f64::from(got[i * h + ch]) - want).abs();
                 assert!(diff < 5.0 * 10.0 * f64::powi(2.0, -24), "{diff:e}");
             }
         }
@@ -323,12 +323,12 @@ fn the_walk_is_the_selectors_definition() {
             let score = |b: usize| {
                 let pair: f64 = (0..r)
                     .map(|c| {
-                        before[previous * r + c] as f64
-                            * h[i * r + c] as f64
-                            * after[b * r + c] as f64
+                        f64::from(before[previous * r + c])
+                            * f64::from(h[i * r + c])
+                            * f64::from(after[b * r + c])
                     })
                     .sum();
-                row[b] as f64 + pair
+                f64::from(row[b]) + pair
             };
             let best = order[..TOY.candidates]
                 .iter()
@@ -414,7 +414,7 @@ fn a_right_draft_is_taken_whole() {
             (position + 1..=position + k)
                 .map(|i| {
                     let right = *self.all.get(i).unwrap_or(&0);
-                    (right + self.wrong as i32) % TINY.vocab as i32
+                    (right + i32::from(self.wrong)) % TINY.vocab as i32
                 })
                 .collect()
         }

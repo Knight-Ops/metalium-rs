@@ -131,7 +131,7 @@ fn rms_norm_composed(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     let normed = float::float_rms_norm(&x, eps).unwrap_or_else(|| {
         let squares = TtBackend::float_mul(x.clone(), x.clone());
         let mean = TtBackend::float_mean_dim(squares, rank - 1);
-        let shifted = TtBackend::float_add_scalar(mean, (eps as f64).into());
+        let shifted = TtBackend::float_add_scalar(mean, f64::from(eps).into());
         let rms = TtBackend::float_sqrt(shifted);
         TtBackend::float_div(x, rms)
     });
@@ -164,7 +164,7 @@ fn rms_norm_bf16(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
     } else {
         let squares = TtBackend::float_mul(wide.clone(), wide);
         let mean = TtBackend::float_mean_dim(squares, rank - 1);
-        let shifted = TtBackend::float_add_scalar(mean, (eps as f64).into());
+        let shifted = TtBackend::float_add_scalar(mean, f64::from(eps).into());
         TtBackend::float_sqrt(shifted)
     };
     let rms = crate::ops::cast_native(stat, DType::BF16);
@@ -357,7 +357,7 @@ fn rms_norm_grouped_composed(x: TtTensor, gamma: TtTensor, group: usize, eps: f3
     let grouped = TtBackend::float_reshape(x, [rows, cols / group, group].into());
     let squares = TtBackend::float_mul(grouped.clone(), grouped.clone());
     let mean = TtBackend::float_mean_dim(squares, 2);
-    let shifted = TtBackend::float_add_scalar(mean, (eps as f64).into());
+    let shifted = TtBackend::float_add_scalar(mean, f64::from(eps).into());
     let rms = TtBackend::float_sqrt(shifted);
     let normed = TtBackend::float_div(grouped, rms);
     let normed = TtBackend::float_reshape(normed, shape.into());

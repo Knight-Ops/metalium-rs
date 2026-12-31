@@ -112,7 +112,7 @@ fn units(own: &[Job], streamed: &[Job]) -> Vec<Unit> {
                 loads: loads.then_some(subblock),
                 packs,
             });
-            subblock += packs as usize;
+            subblock += usize::from(packs);
             sections.push(w.clone());
         }
         unit.nc = writer_list(
@@ -244,7 +244,7 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
                 let m = L1Multicast::of(&e).unwrap();
                 let ((x0, y0), (x1, y1)) = (m.corners.start, m.corners.end);
                 for (y, x) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))) {
-                    let t = at(x as u32, y as u32);
+                    let t = at(u32::from(x), u32::from(y));
                     // The NIU leaves the sender out.
                     if t == u {
                         continue;
@@ -261,7 +261,7 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
             op::WRITE_L1 | record::SCATTER => {
                 // A partial of several requests is one write of the subblock.
                 let first = p == 0 || list[p - 1][0] != op::WRITE_L1;
-                wrote[u] += first as usize;
+                wrote[u] += usize::from(first);
                 if out[u] != wrote[u] {
                     return Err(format!(
                         "unit {u} writes subblock {} for {}",

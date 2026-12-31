@@ -97,7 +97,11 @@ impl Event {
                 words,
                 held_too,
                 result,
-            } => format!("place\t{hash}\t{words}\t{}\t{}", *held_too as u8, o(result)),
+            } => format!(
+                "place\t{hash}\t{words}\t{}\t{}",
+                u8::from(*held_too),
+                o(result)
+            ),
             Event::Restore {
                 hash,
                 words,
@@ -106,7 +110,7 @@ impl Event {
                 result,
             } => format!(
                 "restore\t{hash}\t{words}\t{at}\t{}\t{}",
-                *evict as u8,
+                u8::from(*evict),
                 o(result)
             ),
             Event::RestoreQueued {
@@ -120,7 +124,7 @@ impl Event {
             Event::Protect { hash, at } => format!("protect\t{hash}\t{at}"),
             Event::UnprotectAll => "unprotect_all".into(),
             Event::UnpinAll => "unpin_all".into(),
-            Event::Reserving(on) => format!("reserving\t{}", *on as u8),
+            Event::Reserving(on) => format!("reserving\t{}", u8::from(*on)),
             Event::UnreserveAll => "unreserve_all".into(),
             Event::ClearUnheld => "clear_unheld".into(),
             Event::ClearUnprotected => "clear_unprotected".into(),
@@ -134,7 +138,8 @@ impl Event {
                 pinned,
             } => format!(
                 "resident\t{hash}\t{words}\t{at}\t{held}\t{}\t{}",
-                *protected as u8, *pinned as u8
+                u8::from(*protected),
+                u8::from(*pinned)
             ),
         }
     }

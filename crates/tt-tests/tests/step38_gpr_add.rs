@@ -61,7 +61,7 @@ fn run_and_read(dev: &mut Dev<'_>, program: &[Instruction]) -> u32 {
         Err(WaitError::Panicked { code }) => panic!("firmware panicked, code {code}"),
         Err(e) => panic!("{e}"),
     }
-    dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, WORD as u32)
+    dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, u32::from(WORD))
         .unwrap();
     // "a few cycles later" (`BackendConfiguration.md`).
     advance(dev, 64);

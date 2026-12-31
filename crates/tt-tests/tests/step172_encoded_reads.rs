@@ -117,7 +117,8 @@ fn a_read_cannot_be_aimed_at_the_movers_own_l1() {
         }
         m.run_list(d, &w, &[plain(0, 0, off, L1_AT, 4096)]).unwrap();
         let mut back = [0u8; 4096];
-        d.l1_read(&w, m.tile(), L1_AT as u64, &mut back).unwrap();
+        d.l1_read(&w, m.tile(), u64::from(L1_AT), &mut back)
+            .unwrap();
         assert!(back[..] == data[..], "the control read did not land");
         m.stop(d, &w).unwrap();
     });
@@ -140,13 +141,13 @@ fn plain_reads_are_sent_and_run_as_plain_reads() {
         let list: Vec<[u32; 8]> = (0..READS)
             .map(|i| plain(2, 0, base as u32 + i * 4096, L1_AT + i * 4096, 4096))
             .collect();
-        d.l1_write(&w, t, L1_AT as u64, &vec![POISON; total])
+        d.l1_write(&w, t, u64::from(L1_AT), &vec![POISON; total])
             .unwrap();
         m.run_list(d, &w, &list).unwrap();
         let mut back = vec![0u8; total];
-        d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
         assert!(back == data);
-        for i in 0..READS as u64 {
+        for i in 0..u64::from(READS) {
             let first = d
                 .read32(&w, t, m.mover().list + i * dm::ENTRY_BYTES)
                 .unwrap();
@@ -179,7 +180,8 @@ fn the_retired_op_is_refused_by_the_host_and_by_the_card() {
         let mut m = start(d, &w, Mover::B);
         let t = m.tile();
         let data = source(d, &w, &w4);
-        d.l1_write(&w, t, L1_AT as u64, &[POISON; 4096]).unwrap();
+        d.l1_write(&w, t, u64::from(L1_AT), &[POISON; 4096])
+            .unwrap();
         // The host refuses it first, with the code the card gives.
         let r = m.run_list(d, &w, &[retired()]);
         assert!(
@@ -194,7 +196,7 @@ fn the_retired_op_is_refused_by_the_host_and_by_the_card() {
             "the card answered {r:?}"
         );
         let mut back = [0u8; 4096];
-        d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
         assert!(
             back.iter().all(|&b| b == POISON),
             "the card ran the retired op"
@@ -204,7 +206,7 @@ fn the_retired_op_is_refused_by_the_host_and_by_the_card() {
         let mut m = start(d, &w, Mover::B);
         m.run_list(d, &w, &[plain(0, 0, GOOD_AT as u32, L1_AT, 4096)])
             .unwrap();
-        d.l1_read(&w, t, L1_AT as u64, &mut back).unwrap();
+        d.l1_read(&w, t, u64::from(L1_AT), &mut back).unwrap();
         assert!(back[..] == data[..]);
         m.stop(d, &w).unwrap();
     });

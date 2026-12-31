@@ -346,14 +346,14 @@ mod tests {
         for hi in 0x0080u32..0x7e80 {
             for lo in [0u32, 0x8000, 0xffff] {
                 let x = (hi << 16) | lo;
-                let r = f32::from_bits(approx_recip(x)) as f64 * f32::from_bits(x) as f64;
+                let r = f64::from(f32::from_bits(approx_recip(x))) * f64::from(f32::from_bits(x));
                 assert!(0.9944 < r && r < 1.0054, "{x:#x}: {r}");
             }
         }
         for hi in 0x0080u32..0x4000 {
             let x = (hi << 16) | 0x1234;
-            let e = (f32::from_bits(x) as f64).exp();
-            let r = f32::from_bits(approx_exp(x)) as f64 / e;
+            let e = f64::from(f32::from_bits(x)).exp();
+            let r = f64::from(f32::from_bits(approx_exp(x))) / e;
             assert!(0.9922 < r && r < 1.016, "{x:#x}: {r}");
         }
     }

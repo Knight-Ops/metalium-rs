@@ -88,7 +88,7 @@ fn column_reads(b: &DramTensor, chunk: &Chunk, at: u64, slot: u64) -> Vec<Entry>
             reads.push(
                 words::Move {
                     op: words::MoveOp::Read,
-                    channel: from.channel().index() as u32,
+                    channel: u32::from(from.channel().index()),
                     port: (j + k / most) as u32 % 2,
                     offset: from.offset() as u32,
                     l1: (at + (j * chunk.count + k) as u64 * slot) as u32,
@@ -760,7 +760,7 @@ impl Unit<'_> {
                 let to = self.of.c.tile(i0 + t / cols, chunk.j0 + t % cols);
                 words::Move {
                     op: words::MoveOp::Write,
-                    channel: to.channel().index() as u32,
+                    channel: u32::from(to.channel().index()),
                     port: 0,
                     offset: (to.offset() + tile.data_offset()) as u32,
                     l1: (slot(from, t) + tile.data_offset()) as u32,

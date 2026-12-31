@@ -142,12 +142,12 @@ impl NgramHash {
                 self.vocab
             );
             // `shifted[p]`: the token `p` back, EOS once an EOS lies within `p` back.
-            let mut shifted = vec![token as u64; n];
+            let mut shifted = vec![u64::from(token); n];
             let mut cut = false;
             for p in 1..n {
                 let back = context.previous[n - 1 - p];
                 cut |= back == self.eos;
-                shifted[p] = if cut { self.eos } else { back } as u64;
+                shifted[p] = u64::from(if cut { self.eos } else { back });
             }
             let mut mixed = shifted[0] * self.multipliers[0];
             for order in 2..=n {

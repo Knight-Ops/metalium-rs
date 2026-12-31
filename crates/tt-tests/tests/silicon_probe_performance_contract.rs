@@ -283,12 +283,12 @@ fn accuracy(
 ) -> (f64, f64) {
     let dot = |x: &[f32], y: &[f32], i: usize, j: usize| -> f64 {
         (0..k)
-            .map(|q| x[i * k + q] as f64 * y[q * n + j] as f64)
+            .map(|q| f64::from(x[i * k + q]) * f64::from(y[q * n + j]))
             .sum()
     };
     let (mut got, mut src, mut dec) = (Vec::new(), Vec::new(), Vec::new());
     for (i, j) in samples(m, n) {
-        got.push(out[i * n + j] as f64);
+        got.push(f64::from(out[i * n + j]));
         src.push(dot(a, b, i, j));
         dec.push(dot(a_dec, b_dec, i, j));
     }

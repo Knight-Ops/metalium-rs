@@ -38,7 +38,9 @@ fn at(trace: &[EthEvent], event: u32, seq: u32) -> Option<u32> {
 }
 
 fn span(trace: &[EthEvent], from: u32, to: u32, seq: u32) -> Option<f64> {
-    Some(at(trace, to, seq)?.wrapping_sub(at(trace, from, seq)?) as f64)
+    Some(f64::from(
+        at(trace, to, seq)?.wrapping_sub(at(trace, from, seq)?),
+    ))
 }
 
 struct Pair<'a> {
@@ -112,7 +114,7 @@ fn e1_mhz(p: &mut Pair<'_>) -> f64 {
     let c = at(&t, ev::SEND_PICKUP, second)
         .unwrap()
         .wrapping_sub(at(&t, ev::SEND_PICKUP, first).unwrap());
-    c as f64 / ((h1 - h0).as_secs_f64() * 1e6)
+    f64::from(c) / ((h1 - h0).as_secs_f64() * 1e6)
 }
 
 fn park(p: &mut Pair<'_>, l: Link) {
@@ -204,7 +206,9 @@ fn mover_breakdown() {
                 let data = pattern(size as usize, size);
                 if tensix {
                     p.a.write(&p.wa, ta, 0x8_0000, &data).unwrap();
-                    let _ = p.a.read32(&p.wa, ta, 0x8_0000 + size as u64 - 4).unwrap();
+                    let _ =
+                        p.a.read32(&p.wa, ta, 0x8_0000 + u64::from(size) - 4)
+                            .unwrap();
                 } else {
                     m.stage(p.a, &p.wa, Dir::AToB, &data).unwrap();
                 }
@@ -235,7 +239,7 @@ fn mover_breakdown() {
                 for (k, v) in &by {
                     let key = format!("eth 1 link {path} {size:>6} B: {}", &k[2..]);
                     if k.starts_with('A') {
-                        report_rate(&key, "device", size as f64, us(v), Some(&link));
+                        report_rate(&key, "device", f64::from(size), us(v), Some(&link));
                     } else {
                         report(&key, "us", "device", us(v));
                     }
@@ -243,7 +247,7 @@ fn mover_breakdown() {
                 report_rate(
                     &format!("eth 1 link {path} {size:>6} B: host send -> ack"),
                     "host",
-                    size as f64,
+                    f64::from(size),
                     Stats::of_durations(host),
                     Some(&link),
                 );
@@ -260,7 +264,7 @@ fn mover_breakdown() {
             // between sizes, the fixed per-transfer cost cancelled. Staged,
             // that is the link's own rate.
             for w in whole.windows(2).filter(|w| w[0].0 >= 16 << 10) {
-                let (b, us) = ((w[1].0 - w[0].0) as f64, w[1].1 - w[0].1);
+                let (b, us) = (f64::from(w[1].0 - w[0].0), w[1].1 - w[0].1);
                 report_rate(
                     &format!(
                         "eth 1 link {path}: per-byte rate, {} -> {} B",
@@ -274,12 +278,12 @@ fn mover_breakdown() {
             }
             // And the fixed cost: the whole send extrapolated to no bytes.
             let (s1, s2) = (whole[whole.len() - 2], whole[whole.len() - 1]);
-            let per_byte = (s2.1 - s1.1) / (s2.0 - s1.0) as f64;
+            let per_byte = (s2.1 - s1.1) / f64::from(s2.0 - s1.0);
             report(
                 &format!("eth 1 link {path}: fixed cost per transfer (intercept)"),
                 "us",
                 "device",
-                Stats::of([s2.1 - per_byte * s2.0 as f64]),
+                Stats::of([s2.1 - per_byte * f64::from(s2.0)]),
             );
         }
         park(p, l);
@@ -350,7 +354,7 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
                 .unwrap()
                 .wrapping_sub(at(&t, ev::SEND_PICKUP, first).unwrap());
             if rep > 0 {
-                per_stream[k].push(c as f64 / p.mhz);
+                per_stream[k].push(f64::from(c) / p.mhz);
             }
         }
         // Each receiver's ring too, so it never fills.

@@ -809,7 +809,7 @@ fn f32_values(n: usize, salt: u32, special: bool) -> Vec<f32> {
                 p
             };
             let low = [0, 0x8000, 0x7fff, 0x1234, 0x18000][i % 5] & 0xffff;
-            f32::from_bits((p as u32) << 16 | low)
+            f32::from_bits(u32::from(p) << 16 | low)
         })
         .collect()
 }

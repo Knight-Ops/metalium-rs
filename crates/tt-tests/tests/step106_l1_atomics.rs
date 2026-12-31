@@ -740,7 +740,7 @@ mod silicon_gates {
                         p.extend(backend::set_gpr(Gpr::new(r).unwrap(), seed_value(r)));
                     }
                     p.push(
-                        tt_isa::isa::generated::encode::atswap(single, mask as u32, reg, ADDR)
+                        tt_isa::isa::generated::encode::atswap(single, u32::from(mask), reg, ADDR)
                             .unwrap(),
                     );
                     p.push(atomic::consume());

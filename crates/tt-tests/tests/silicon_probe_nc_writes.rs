@@ -49,7 +49,7 @@ fn nc_writes_against_records() {
         let src: Vec<u8> = (0..64)
             .flat_map(|s| pattern(SLOT as usize, 100 + s))
             .collect();
-        d.l1_write(&w, t, L1 as u64, &src).unwrap();
+        d.l1_write(&w, t, u64::from(L1), &src).unwrap();
         let channels: [u8; 8] = core::array::from_fn(|c| chans[c].index());
         let x = TensorRef {
             n: 8,
@@ -70,7 +70,7 @@ fn nc_writes_against_records() {
                 .map(|k| {
                     [
                         op::WRITE,
-                        chans[(k % 8) as usize].index() as u32,
+                        u32::from(chans[(k % 8) as usize].index()),
                         0,
                         base + (k / 8) * SLOT + DATA,
                         L1 + (k % 64) * SLOT + DATA,
@@ -133,19 +133,19 @@ fn nc_writes_against_records() {
                 m.submit_list(d, &w, &list).unwrap();
                 m.wait(d, &w).unwrap();
                 rerun(d);
-                let range_len = per_channel as u64;
+                let range_len = u64::from(per_channel);
                 let poison = vec![0xA5u8; per_channel as usize];
                 let samples: Vec<f64> = (0..REPS)
                     .map(|_| {
                         for ch in &chans {
-                            d.dram_write(&w4, ch.range(base as u64, range_len).unwrap(), &poison)
+                            d.dram_write(&w4, ch.range(u64::from(base), range_len).unwrap(), &poison)
                                 .unwrap();
                         }
                         let dt = rerun(d).saturating_sub(empty);
                         let mut back: Vec<Vec<u8>> = Vec::new();
                         for ch in &chans {
                             let mut b = vec![0u8; per_channel as usize];
-                            d.dram_read(&w4, ch.range(base as u64, range_len).unwrap(), &mut b)
+                            d.dram_read(&w4, ch.range(u64::from(base), range_len).unwrap(), &mut b)
                                 .unwrap();
                             back.push(b);
                         }
@@ -167,7 +167,7 @@ fn nc_writes_against_records() {
                                 "{name} N={n}: tile {k} wrote its header"
                             );
                         }
-                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / n as f64
+                        dt.as_secs_f64() * 1e6 * CYCLES_PER_US / f64::from(n)
                     })
                     .collect();
                 // The list the card ran is the form under test.

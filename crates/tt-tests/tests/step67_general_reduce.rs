@@ -69,11 +69,11 @@ fn every_axis_of_ragged_rank_n_and_permuted_views_is_native() {
                         .unwrap();
                     for (g, w) in got.iter().zip(want) {
                         assert!(
-                            (*g as f64 - w as f64).abs()
+                            (f64::from(*g) - f64::from(w)).abs()
                                 <= ((3.0 + 1.0 / 16_777_216.0)
                                     / 16_777_216.0
                                     / (1.0 - 1.0 / 16_777_216.0))
-                                    * (w as f64).abs()
+                                    * f64::from(w).abs()
                         );
                     }
                 }

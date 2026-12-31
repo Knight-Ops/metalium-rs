@@ -859,7 +859,7 @@ impl MacroConfig {
                 Source::Template(t) => {
                     let tpl = self.template[t as usize].ok_or(MacroError::TemplateMissing {
                         macro_index: m,
-                        template: t as u32,
+                        template: u32::from(t),
                     })?;
                     tpl.def()?.mnemonic()
                 }

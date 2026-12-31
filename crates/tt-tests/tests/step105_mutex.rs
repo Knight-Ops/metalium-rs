@@ -703,7 +703,7 @@ fn calibrate(mode: PollMode) {
             let seconds = (now.0 - last.0).as_secs_f64();
             println!(
                 "POLLRATE {mode:?} {:.1} polls/s (live count {} -> {} over {seconds:.3} s)",
-                (now.1 - last.1) as f64 / seconds,
+                f64::from(now.1 - last.1) / seconds,
                 last.1,
                 now.1
             );

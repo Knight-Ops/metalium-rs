@@ -134,7 +134,7 @@ impl<T: Transport> Device<T> {
                 if tlb::window_kind(index) != Some(kind) || index == KERNEL_RESERVED_WINDOW {
                     return Err(TransportError::OutOfBounds {
                         bar: kind.bar(),
-                        offset: index as u64,
+                        offset: u64::from(index),
                         len: kind.size(),
                     });
                 }

@@ -432,7 +432,7 @@ impl Requirements {
         } = ring;
         self.buffer(BufferSpec {
             name,
-            bytes: page * pages as u64,
+            bytes: page * u64::from(pages),
             align,
             live,
             kind: Kind::Cb {
@@ -641,7 +641,7 @@ impl Requirements {
         }
         let mut init: Vec<SemaphoreInit> = Vec::new();
         for (s, &n) in self.sems.iter().zip(&sems) {
-            if !init.iter().any(|(sem, ..)| sem.index() as u32 == n) {
+            if !init.iter().any(|(sem, ..)| u32::from(sem.index()) == n) {
                 let sem = Semaphore::new(n as u8).expect("one of eight");
                 init.push((sem, s.initial, tt_isa::sync::MAX_VALUE));
             }
@@ -933,8 +933,8 @@ mod tests {
             let stages = 1 + next(4) as u32;
             let mut r = Requirements::new(stages);
             for _ in 0..1 + next(8) {
-                let s = next(stages as u64) as u32;
-                let e = s + 1 + next((stages - s) as u64) as u32;
+                let s = next(u64::from(stages)) as u32;
+                let e = s + 1 + next(u64::from(stages - s)) as u32;
                 let align = [16, 64, SLOT][next(3) as usize];
                 if next(2) == 0 {
                     r.scratch("s", align * (1 + next(20)), align, s..e);
@@ -951,7 +951,7 @@ mod tests {
                 }
             }
             for _ in 0..next(6) {
-                let s = next(stages as u64) as u32;
+                let s = next(u64::from(stages)) as u32;
                 r.semaphore("m", next(3) as u8, s..s + 1);
             }
             r

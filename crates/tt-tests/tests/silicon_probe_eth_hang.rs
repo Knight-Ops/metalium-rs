@@ -217,7 +217,7 @@ fn lanes(p: &mut Pair<'_>, lanes: &[(Link, Ends)], len: u32, what: &str) {
         let mut movers = Vec::new();
         let mut data = Vec::new();
         for &(l, ends) in lanes {
-            let d = pattern(len as usize, len ^ rep as u32 ^ l.a.x() as u32);
+            let d = pattern(len as usize, len ^ rep as u32 ^ u32::from(l.a.x()));
             let (fwd, back) = match ends {
                 Ends::Tensix { ta, tb, off } => {
                     p.a.write(&p.wa, ta, u64::from(SRC + off), &d).unwrap();

@@ -359,10 +359,10 @@ impl Words {
     /// Encode `f`, truncating to field widths (callers use [`Config`], which checks).
     pub fn from_fields(f: &Fields) -> Words {
         let mut w = Words::default();
-        w.set(FIELDS[0], f.search_enable as u32);
-        w.set(FIELDS[1], f.tag_alloc as u32);
-        w.set(FIELDS[2], f.tag_inv as u32);
-        w.set(FIELDS[3], f.tag_inv_all as u32);
+        w.set(FIELDS[0], u32::from(f.search_enable));
+        w.set(FIELDS[1], u32::from(f.tag_alloc));
+        w.set(FIELDS[2], u32::from(f.tag_inv));
+        w.set(FIELDS[3], u32::from(f.tag_inv_all));
         w.set(FIELDS[4], f.tag_width);
         w.set(FIELDS[5], f.tag_value as u32);
         w.set(FIELDS[6], (f.tag_value >> 32) as u32);
@@ -370,7 +370,7 @@ impl Words {
         w.set(FIELDS[8], f.end_addr);
         w.set(FIELDS[9], f.valid_start_addr);
         w.set(FIELDS[10], f.valid_end_addr);
-        w.set(FIELDS[11], f.data_valid_chk as u32);
+        w.set(FIELDS[11], u32::from(f.data_valid_chk));
         w.set(FIELDS[12], f.data_valid_start_addr);
         w.set(FIELDS[13], f.data_valid_offset);
         w

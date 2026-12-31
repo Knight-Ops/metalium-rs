@@ -625,7 +625,7 @@ impl Draws {
             .with_min_len(4096)
             .map(|i| {
                 let bits = Self::mix(base.wrapping_add(Self::GOLDEN.wrapping_mul(i as u64 + 1)));
-                let u = (bits as f64 + 0.5) / (1u64 << 24) as f64;
+                let u = (f64::from(bits) + 0.5) / (1u64 << 24) as f64;
                 (-(-u.ln()).ln()) as f32
             })
             .collect()

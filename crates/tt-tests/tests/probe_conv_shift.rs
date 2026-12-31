@@ -221,7 +221,7 @@ fn set_adc(channel: u32, xyzw: u32, value: u32) -> Instruction {
 fn run_words(path: Path, run: RunSpec, slot: u32) -> Vec<Instruction> {
     match path {
         Path::Config => unpack_datums_to_dst(
-            WINDOW_AT + run.z as u64 * TILE_BYTES,
+            WINDOW_AT + u64::from(run.z) * TILE_BYTES,
             run.first,
             run.count,
             slot + run.dst_row,
@@ -262,7 +262,7 @@ fn pack_program(n: u32) -> Vec<Instruction> {
     let mut p = vec![state_id()];
     for i in 0..n {
         p.extend(pack_tile_from_dst(
-            OUT + i as u64 * TILE_BYTES,
+            OUT + u64::from(i) * TILE_BYTES,
             i * SLOT_ROWS,
         ));
     }
@@ -534,7 +534,7 @@ fn silicon_shift_cost() {
                 "MEASURE conv_shift {name}: {N} output tiles, {runs_a_tile} runs and {} words a tile \
                  ({pushed} pushed), push {push} cycles, retire +{retire}, {:.1} cycles a tile, {bits}",
                 body.len(),
-                (push + retire) as f64 / N as f64
+                (push + retire) as f64 / f64::from(N)
             );
         }
         // Every variant is timed before a wrong one fails the test.

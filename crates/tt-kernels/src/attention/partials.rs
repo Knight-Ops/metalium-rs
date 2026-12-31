@@ -95,7 +95,7 @@ fn rebased_ref(
     if x.col_tiles != 0 {
         return Err(shape_error(format!("{what}: laid by column")));
     }
-    let n = x.n as u32;
+    let n = u32::from(x.n);
     let ct = x.ct;
     let row_start = x.first - x.first % ct.max(1);
     let slot = match x.slot {

@@ -77,15 +77,15 @@ fn instruction_cache_size_by_timing() {
             println!("MEASURE icache {core:?}: size, straight-line cycles/pass, cycles/byte, jump-chain cycles/pass, cycles/jump");
             for k in 0..SIZES {
                 let mut r = |i: u64| d.read32(&w, t, results + k as u64 * 12 + i * 4).unwrap();
-                let (size, line, jump) = (r(0), r(1) as f64 / PASSES, r(2) as f64 / PASSES);
+                let (size, line, jump) = (r(0), f64::from(r(1)) / PASSES, f64::from(r(2)) / PASSES);
                 assert!(size > 0);
                 if line == 0.0 {
                     continue; // past this core's blocks
                 }
                 println!(
                     "MEASURE icache {core:?} {size:>5} B  line {line:9.1} ({:5.2}/B)  jump {jump:9.1} ({:5.2}/jump)",
-                    line / size as f64,
-                    jump / (size as f64 / 32.0)
+                    line / f64::from(size),
+                    jump / (f64::from(size) / 32.0)
                 );
             }
             d.set_core_reset(&w, t, core, true).unwrap();
@@ -151,14 +151,14 @@ fn instruction_cache_geometry_by_aliasing() {
                 let mut k_bytes = 0;
                 for n in 0..8u64 {
                     let (k, nn, cycles) = row(kk * 8 + n);
-                    assert_eq!(nn as u64, n + 1);
+                    assert_eq!(u64::from(nn), n + 1);
                     k_bytes = k;
                     if cycles == 0 {
                         line.push_str("      -");
                     } else {
                         line.push_str(&format!(
                             " {:6.2}",
-                            cycles as f64 / (WAY_ROUNDS * nn as f64)
+                            f64::from(cycles) / (WAY_ROUNDS * f64::from(nn))
                         ));
                     }
                 }
@@ -171,11 +171,11 @@ fn instruction_cache_geometry_by_aliasing() {
                 if cycles == 0 {
                     continue;
                 }
-                let calls = (footprint / step) as f64 * LINE_ROUNDS;
+                let calls = f64::from(footprint / step) * LINE_ROUNDS;
                 println!(
                     "MEASURE icache-line {core:?} footprint {footprint:>5} step {step:>3} {}: {:6.2}",
                     if down { "down" } else { "up  " },
-                    cycles as f64 / calls
+                    f64::from(cycles) / calls
                 );
             }
             d.set_core_reset(&w, t, core, true).unwrap();

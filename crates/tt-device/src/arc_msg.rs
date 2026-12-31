@@ -75,14 +75,14 @@ impl<T: Transport> Device<T> {
             )));
         }
         let tile = arc::arc_tile();
-        let control = self.read32(window, tile, queue::CONTROL_PTR)? as u64;
+        let control = u64::from(self.read32(window, tile, queue::CONTROL_PTR)?);
         if !arc::is_within_csm(control, 8) {
             return Err(arc_error(format!(
                 "queue control block at {control:#x} is outside the CSM"
             )));
         }
-        let base_addr = self.read32(window, tile, control)? as u64;
-        let entries = (self.read32(window, tile, control + 4)? & 0xFF) as u64;
+        let base_addr = u64::from(self.read32(window, tile, control)?);
+        let entries = u64::from(self.read32(window, tile, control + 4)? & 0xFF);
         if entries == 0 {
             return Err(arc_error(
                 "the firmware publishes zero queue entries".into(),
@@ -99,9 +99,9 @@ impl<T: Transport> Device<T> {
         let deadline = Instant::now() + timeout;
 
         // Wait for room, then write the request.
-        let wptr = self.read32(window, tile, word(queue::REQUEST_WPTR))? as u64;
+        let wptr = u64::from(self.read32(window, tile, word(queue::REQUEST_WPTR))?);
         loop {
-            let rptr = self.read32(window, tile, word(queue::REQUEST_RPTR))? as u64;
+            let rptr = u64::from(self.read32(window, tile, word(queue::REQUEST_RPTR))?);
             if (wptr as i64 - rptr as i64).unsigned_abs() % (2 * entries) != entries {
                 break;
             }
@@ -125,9 +125,9 @@ impl<T: Transport> Device<T> {
         self.write32(window, tile, queue::FW_INT, queue::FW_INT_VAL)?;
 
         // Wait for the response.
-        let rptr = self.read32(window, tile, word(queue::RESPONSE_RPTR))? as u64;
+        let rptr = u64::from(self.read32(window, tile, word(queue::RESPONSE_RPTR))?);
         loop {
-            let resp_wptr = self.read32(window, tile, word(queue::RESPONSE_WPTR))? as u64;
+            let resp_wptr = u64::from(self.read32(window, tile, word(queue::RESPONSE_WPTR))?);
             if resp_wptr != rptr {
                 break;
             }

@@ -181,11 +181,14 @@ fn footprint_of_passes<T: tt_device::Transport>(
             sec.len(),
             "unit {u}"
         );
-        assert!(fp.gddr_bytes >= fp.stream.entries as u64 * 32, "unit {u}");
+        assert!(
+            fp.gddr_bytes >= u64::from(fp.stream.entries) * 32,
+            "unit {u}"
+        );
         // The stream and its sections share one region: their entries, each part from a 64-byte
         // boundary, rounded up to whole slots once (not a slot a section).
         let parts = sec.len() as u64 + 1;
-        let packed = fp.stream.entries as u64 * 32 + 64 * parts;
+        let packed = u64::from(fp.stream.entries) * 32 + 64 * parts;
         assert!(
             fp.gddr_bytes <= packed.next_multiple_of(tt_isa::dm::TILE_SLOT),
             "unit {u}: {} GDDR bytes for {} entries in {} sections",
@@ -199,7 +202,7 @@ fn footprint_of_passes<T: tt_device::Transport>(
         assert!(fp.programs > 0 && fp.program_bytes > 0, "unit {u}");
         // A replay's movers restore its programs from a copy of each in GDDR, each from a 64-byte
         // boundary plus its address's residue, rounded up to whole slots once.
-        let most = fp.program_bytes + 128 * fp.programs as u64;
+        let most = fp.program_bytes + 128 * u64::from(fp.programs);
         assert!(
             fp.program_store_bytes >= fp.program_bytes
                 && fp.program_store_bytes <= most.next_multiple_of(tt_isa::dm::TILE_SLOT),
@@ -222,8 +225,8 @@ fn footprint_of_passes<T: tt_device::Transport>(
             fp.stream.entries,
             fp.top_level_entries,
             fp.stream.padding,
-            100.0 * fp.stream.padding as f64 / fp.stream.entries as f64,
-            fp.stream.entries as u64 * 32,
+            100.0 * f64::from(fp.stream.padding) / f64::from(fp.stream.entries),
+            u64::from(fp.stream.entries) * 32,
             fp.gddr_bytes / 1024,
             fp.programs,
             fp.program_bytes / 1024,
@@ -340,8 +343,8 @@ fn a_long_section_pays_chunk_padding_in_entries_and_bytes() {
              {} programs {} KiB held; {}",
             fp.stream.entries,
             fp.stream.padding,
-            100.0 * fp.stream.padding as f64 / fp.stream.entries as f64,
-            fp.stream.entries as u64 * 32 / 1024,
+            100.0 * f64::from(fp.stream.padding) / f64::from(fp.stream.entries),
+            u64::from(fp.stream.entries) * 32 / 1024,
             fp.gddr_bytes / 1024,
             fp.programs,
             fp.program_bytes / 1024,

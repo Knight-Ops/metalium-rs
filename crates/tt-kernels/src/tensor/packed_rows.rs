@@ -264,7 +264,7 @@ pub(crate) fn stack_writes(
             let to = (2 * (r / 16) + half) * face + (r % 16) * line;
             words::Move {
                 op: words::MoveOp::Write,
-                channel: dst.channel().index() as u32,
+                channel: u32::from(dst.channel().index()),
                 port: 0,
                 offset: (dst.offset() + TILE_DATA + to) as u32,
                 l1: (at + q as u64 * step + half * face + shift) as u32,
@@ -304,7 +304,7 @@ pub fn stack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result
                     let src = t.tile(0, kk);
                     words::Move {
                         op: words::MoveOp::Read,
-                        channel: src.channel().index() as u32,
+                        channel: u32::from(src.channel().index()),
                         port: (kk % tt_isa::dram::PORTS as usize) as u32,
                         offset: (src.offset() + TILE_DATA) as u32,
                         l1: (stage + q as u64 * TILE_SLOT) as u32,
@@ -367,7 +367,7 @@ pub(crate) fn face_row_jobs(
                 read.push(
                     words::Move {
                         op: words::MoveOp::Read,
-                        channel: src.channel().index() as u32,
+                        channel: u32::from(src.channel().index()),
                         port: (kk % tt_isa::dram::PORTS as usize) as u32,
                         offset: (src.offset() + from) as u32,
                         l1: (slot + from) as u32,
@@ -386,7 +386,7 @@ pub(crate) fn face_row_jobs(
                     write.push(
                         words::Move {
                             op: words::MoveOp::Write,
-                            channel: to.channel().index() as u32,
+                            channel: u32::from(to.channel().index()),
                             port: 0,
                             offset: (to.offset() + at) as u32,
                             l1: (slot + from + half * face) as u32,
@@ -545,7 +545,7 @@ pub fn split_row(
     let out = DramTensor::alloc_elem(alloc, rows, w, t.elem)?;
     let probe = PROBE_SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed);
     // The twin's control ([`probe_twin_row_shift`]): each face row one twin row on, in its face.
-    let shift = PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    let shift = usize::from(PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed));
     // The source tiles that hold a value it takes (with a stride wider than `w`, a head's other
     // columns may fill whole tiles).
     let tiles = s.tiles();

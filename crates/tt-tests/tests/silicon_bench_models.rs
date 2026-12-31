@@ -155,7 +155,7 @@ fn measure(key: &str, mut forward: impl FnMut() -> Vec<f32>) -> Vec<f32> {
 fn trace_shape(key: &str, trace: &burn_tt::TracedInference) {
     let ops = trace.ops().unwrap();
     let ran = |o: &tt_kernels::trace::OpRecord| {
-        let fixed = o.barrier as usize;
+        let fixed = usize::from(o.barrier);
         o.entries.iter().filter(|r| r.len() > fixed).count()
     };
     let barriers = ops.iter().filter(|o| o.barrier).count();
@@ -1585,7 +1585,7 @@ fn weight_bytes<B: burn::tensor::backend::Backend>(m: &Llama<B>) -> f64 {
                 Format::Bfp2 => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / f64::from(TileFormat::TILE_DATUMS);
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1619,7 +1619,7 @@ fn qwen_step_bytes<B: burn::tensor::backend::Backend>(
                 (2, Format::Bfp2) => TileFormat::BFP2,
                 _ => TileFormat::FP32,
             };
-            let datum = format.data_bytes() as f64 / TileFormat::TILE_DATUMS as f64;
+            let datum = format.data_bytes() as f64 / f64::from(TileFormat::TILE_DATUMS);
             self.2 += p.val().shape().num_elements() as f64 * datum;
         }
     }
@@ -1712,13 +1712,13 @@ fn traced_generation_on<B: tt_models::generate::TracedBackend>(
                 let real: u64 = units
                     .iter()
                     .flatten()
-                    .map(|u| u.stream.entries as u64 * 32)
+                    .map(|u| u64::from(u.stream.entries) * 32)
                     .sum();
                 let sections: u64 = units
                     .iter()
                     .flatten()
                     .map(|u| {
-                        2 * *u.stream.heads.get(&tt_isa::dm::op::PAIR_CALL).unwrap_or(&0) as u64
+                        2 * u64::from(*u.stream.heads.get(&tt_isa::dm::op::PAIR_CALL).unwrap_or(&0))
                     })
                     .sum();
                 let unit_traces = units.iter().flatten().count();
@@ -1961,11 +1961,11 @@ fn report_nc_waits(waits: &[[u32; 8]], len: usize, new: usize) {
     line += &format!(
         " B pump turns max {} a step, longest {:.1} us;",
         turns as usize / new,
-        longest as f64 / 1350.0
+        f64::from(longest) / 1350.0
     );
     for (k, name) in names.iter().enumerate() {
-        let sum: f64 = busy.iter().map(|w| w[k] as f64).sum();
-        let max = busy.iter().map(|w| w[k]).max().unwrap_or(0) as f64;
+        let sum: f64 = busy.iter().map(|w| f64::from(w[k])).sum();
+        let max = f64::from(busy.iter().map(|w| w[k]).max().unwrap_or(0));
         line += &format!(
             " {name} mean {:.1} max {:.1};",
             us(sum / busy.len().max(1) as f64),

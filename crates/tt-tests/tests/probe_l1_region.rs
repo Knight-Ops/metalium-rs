@@ -251,7 +251,7 @@ fn timed(
     }
     let began = Instant::now();
     for (m, _) in &queued {
-        d.write32(w, m.tile(), start_word() as u64, 1).unwrap();
+        d.write32(w, m.tile(), u64::from(start_word()), 1).unwrap();
     }
     for (m, n) in queued {
         m.release_held(n);
@@ -323,8 +323,8 @@ fn reads(holder: (u8, u8), total: u32, len: u32) -> Vec<[u32; 8]> {
             let off = (i * len) % area();
             [
                 op::READ_L1,
-                holder.0 as u32,
-                holder.1 as u32,
+                u32::from(holder.0),
+                u32::from(holder.1),
                 SRC + off,
                 DST + off,
                 len,
@@ -339,7 +339,7 @@ fn reader(d: &mut Dev<'_>, w: &Window, at: (u8, u8), holders: &[(u8, u8)]) -> Da
     let mut b = start(d, w, at, Mover::B);
     b.set_l1_writes(L1Writes {
         tiles: holders.to_vec(),
-        window: SRC as u64..(SRC + AREA) as u64,
+        window: u64::from(SRC)..u64::from(SRC + AREA),
         ..Default::default()
     })
     .unwrap();
@@ -350,13 +350,14 @@ fn reader(d: &mut Dev<'_>, w: &Window, at: (u8, u8), holders: &[(u8, u8)]) -> Da
 /// check after an arm sees only what that arm landed.
 fn poison(d: &mut Dev<'_>, w: &Window, at: (u8, u8), addr: u32, len: usize) {
     let t = tile(d, at.0, at.1);
-    d.l1_write(w, t, addr as u64, &vec![0xA5u8; len]).unwrap();
+    d.l1_write(w, t, u64::from(addr), &vec![0xA5u8; len])
+        .unwrap();
 }
 
 fn read_back(d: &mut Dev<'_>, w: &Window, at: (u8, u8), addr: u32, len: usize) -> Vec<u8> {
     let t = tile(d, at.0, at.1);
     let mut v = vec![0u8; len];
-    d.l1_read(w, t, addr as u64, &mut v).unwrap();
+    d.l1_read(w, t, u64::from(addr), &mut v).unwrap();
     v
 }
 
@@ -370,7 +371,7 @@ fn p2_peer_reads_fanned_out() {
         for (i, at) in std::iter::once(HOLDER).chain(ROW).enumerate() {
             let t = tile(d, at.0, at.1);
             let src = pattern(AREA as usize, 0x4000 + i as u32);
-            d.l1_write(&w, t, SRC as u64, &src).unwrap();
+            d.l1_write(&w, t, u64::from(SRC), &src).unwrap();
             sources.push(src);
         }
         let mut fan: Vec<DataMover<Noc0>> = READERS
@@ -500,7 +501,7 @@ fn p2b_groups_of_four_each_reading_the_other_three() {
             for (i, at) in group.iter().enumerate() {
                 let t = tile(d, at.0, at.1);
                 let src = pattern(AREA as usize, 0x5000 + 16 * i as u32 + name.len() as u32);
-                d.l1_write(&w, t, SRC as u64, &src).unwrap();
+                d.l1_write(&w, t, u64::from(SRC), &src).unwrap();
                 sources.push(src);
             }
             let mut movers: Vec<DataMover<Noc0>> = group
@@ -606,7 +607,7 @@ fn mcast_len() -> u32 {
 }
 fn mcast_window() -> std::ops::Range<u64> {
     let top = tt_isa::l1::DATA.end - WORDS_LEN;
-    top - 2 * dm::MCAST_LEN_MAX as u64..top
+    top - 2 * u64::from(dm::MCAST_LEN_MAX)..top
 }
 /// Each sender sends its 256 KiB this many times a sample: 512 KiB.
 const MCAST_ROUNDS: u32 = 2;
@@ -642,7 +643,7 @@ fn p3_big_multicasts() {
             .unwrap();
             nc.set_write_noc(d, &w, Niu::Noc1).unwrap();
             let src = pattern(mcast_len() as usize, 0x7000 + s as u32);
-            d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
+            d.l1_write(&w, nc.tile(), u64::from(SRC), &src).unwrap();
             senders.push(nc);
             sources.push(src);
         }
@@ -737,8 +738,8 @@ fn chain_lists(rounds: u32) -> [Vec<[u32; 8]>; 4] {
         [
             [
                 op::WRITE_L1,
-                to.0 as u32,
-                to.1 as u32,
+                u32::from(to.0),
+                u32::from(to.1),
                 in_slot(),
                 from,
                 HOP_LEN,
@@ -747,8 +748,8 @@ fn chain_lists(rounds: u32) -> [Vec<[u32; 8]>; 4] {
             ],
             [
                 op::CREDIT,
-                to.0 as u32,
-                to.1 as u32,
+                u32::from(to.0),
+                u32::from(to.1),
                 arrived_word(),
                 1,
                 0,
@@ -785,8 +786,8 @@ fn chain_lists(rounds: u32) -> [Vec<[u32; 8]>; 4] {
         for &to in &c[..3] {
             lists[3].push([
                 op::CREDIT,
-                to.0 as u32,
-                to.1 as u32,
+                u32::from(to.0),
+                u32::from(to.1),
                 released_word(),
                 1,
                 0,
@@ -820,7 +821,7 @@ fn p4_a_rows_handoffs() {
             .collect();
         let src = pattern(HOP_LEN as usize, 0x9100);
         let t0 = tile(d, CHAIN[0].0, CHAIN[0].1);
-        d.l1_write(&w, t0, SRC as u64, &src).unwrap();
+        d.l1_write(&w, t0, u64::from(SRC), &src).unwrap();
         for &u in &CHAIN {
             poison(d, &w, u, in_slot(), (HOP_LEN + STAT_LEN) as usize);
         }
@@ -831,7 +832,7 @@ fn p4_a_rows_handoffs() {
             let lists = ncs.iter_mut().zip(lists).collect();
             let t = timed(d, &w, lists);
             if rep > 0 || !ON_SILICON {
-                samples.push(us(t) / n as f64);
+                samples.push(us(t) / f64::from(n));
             }
         }
         let got = read_back(d, &w, CHAIN[3], in_slot(), HOP_LEN as usize);
@@ -880,8 +881,8 @@ fn p4_a_rows_handoffs() {
                     [
                         op::BARRIER,
                         4 * i,
-                        CHAIN[0].0 as u32,
-                        CHAIN[0].1 as u32,
+                        u32::from(CHAIN[0].0),
+                        u32::from(CHAIN[0].1),
                         0,
                         0,
                         1,
@@ -892,7 +893,7 @@ fn p4_a_rows_handoffs() {
             let lists = bs.iter_mut().map(|m| (m, list.clone())).collect();
             let t = timed(d, &w, lists);
             if rep > 0 || !ON_SILICON {
-                samples.push(us(t) / barriers as f64);
+                samples.push(us(t) / f64::from(barriers));
             }
         }
         report(

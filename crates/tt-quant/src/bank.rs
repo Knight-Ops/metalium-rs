@@ -123,7 +123,7 @@ impl Held {
         let at = self.at + 2 * (row * n + from);
         let words = self.map[at..at + 2 * out.len()].chunks_exact(2);
         for (o, w) in out.iter_mut().zip(words) {
-            *o = f32::from_bits((u16::from_le_bytes([w[0], w[1]]) as u32) << 16);
+            *o = f32::from_bits(u32::from(u16::from_le_bytes([w[0], w[1]])) << 16);
         }
     }
 }
@@ -336,6 +336,6 @@ pub fn bf16(values: &[f32]) -> Vec<u8> {
 fn widen(bytes: &[u8]) -> Vec<f32> {
     bytes
         .par_chunks_exact(2)
-        .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
         .collect()
 }

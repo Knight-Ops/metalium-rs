@@ -283,7 +283,7 @@ pub fn program(address: u32, length: u32) -> bool {
         && length & (paramed | fused) != (paramed | fused)
         && address % 16 == 0
         && words <= mailbox::PROGRAM_MAX
-        && l1::PROGRAM_CACHE.contains(address as u64, words as u64 * 4)
+        && l1::PROGRAM_CACHE.contains(u64::from(address), u64::from(words) * 4)
 }
 pub fn packet_length(header: [u32; 8]) -> Result<usize, MoverError> {
     if header[0] != dm::op::PAIR
@@ -297,10 +297,10 @@ pub fn packet_length(header: [u32; 8]) -> Result<usize, MoverError> {
         return Err(MoverError::OP);
     }
     let length = 1u64
-        + Pair::reader(&header) as u64
-        + Pair::writer(&header) as u64
-        + Pair::barriers(&header) as u64;
-    if length > dm::LIST_MAX as u64 {
+        + u64::from(Pair::reader(&header))
+        + u64::from(Pair::writer(&header))
+        + u64::from(Pair::barriers(&header));
+    if length > u64::from(dm::LIST_MAX) {
         return Err(MoverError::LENGTH);
     }
     Ok(length as usize)
@@ -318,7 +318,7 @@ pub const fn dead(value: u32, bound: u32) -> bool {
 /// the batch's counts stay the host's. The host places the word in an earlier batch's gather,
 /// which landed before that batch was pushed.
 pub fn gate(gate_at: u32, bound: u32) -> bool {
-    gate_at == 0 && bound == 0 || gate_at % 4 == 0 && l1::LISTED.contains(gate_at as u64, 4)
+    gate_at == 0 && bound == 0 || gate_at % 4 == 0 && l1::LISTED.contains(u64::from(gate_at), 4)
 }
 
 #[cfg(test)]

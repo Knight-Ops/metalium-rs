@@ -115,7 +115,7 @@ impl Vector {
                 [(s << 31) | ((e + 112) << 23) | (m << 13); 32]
             }
             2 => [imm; 32],
-            4 => [imm as u16 as i16 as i32 as u32; 32],
+            4 => [i32::from(imm as u16 as i16) as u32; 32],
             8 => old.map(|x| (imm << 16) | (x & 0xffff)),
             10 => old.map(|x| (x & 0xffff_0000) | imm),
             _ => return Err(site.undefined("SFPLOADI with an undefined Mod0")),

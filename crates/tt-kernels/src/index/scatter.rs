@@ -526,8 +526,8 @@ pub(crate) fn zero_tile_row_jobs(out: &DramTensor, tile_row: usize) -> Result<Ve
                     let to = out.tile(tile_row, j);
                     words::Move {
                         op: words::MoveOp::Write,
-                        channel: to.channel().index() as u32,
-                        port: k as u32 % tt_isa::dram::PORTS as u32,
+                        channel: u32::from(to.channel().index()),
+                        port: k as u32 % u32::from(tt_isa::dram::PORTS),
                         offset: (to.offset() + TILE_DATA) as u32,
                         l1: (zero + TILE_DATA) as u32,
                         len: 4096,

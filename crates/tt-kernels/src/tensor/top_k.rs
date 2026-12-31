@@ -534,8 +534,8 @@ pub fn top_k_candidates(alloc: &mut DramAlloc, a: &DramTensor) -> Result<Work> {
             let from = a.tile(tr, t);
             words::Move {
                 op: words::MoveOp::Read,
-                channel: from.channel().index() as u32,
-                port: n as u32 % tt_isa::dram::PORTS as u32,
+                channel: u32::from(from.channel().index()),
+                port: n as u32 % u32::from(tt_isa::dram::PORTS),
                 offset: from.offset() as u32,
                 l1: (layout.in_at + n as u64 * TILE_SLOT) as u32,
                 len: TILE_SLOT as u32,

@@ -241,7 +241,7 @@ impl Mover {
             Doorbell::Ready => (mover::NO_TILE, 0, 0),
             Doorbell::Tensix(c, addr) => {
                 check_credit_word(c, addr)?;
-                (c.x() as u32, c.y() as u32, addr)
+                (u32::from(c.x()), u32::from(c.y()), addr)
             }
         };
         // Idle: everything filled is sent and written out.
@@ -390,7 +390,7 @@ impl Mover {
             }
             ds.tick(CYCLES_PER_POLL / 2);
             dr.tick(CYCLES_PER_POLL / 2);
-            ticks += CYCLES_PER_POLL as u64;
+            ticks += u64::from(CYCLES_PER_POLL);
         }
     }
 

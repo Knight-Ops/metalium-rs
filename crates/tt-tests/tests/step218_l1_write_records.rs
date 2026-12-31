@@ -128,15 +128,15 @@ fn writes_to(peer: (u8, u8), src: &[u8], skew: u32) -> (Vec<[u32; 8]>, Vec<u8>) 
     for len in LENS {
         list.push([
             op::WRITE_L1,
-            peer.0 as u32,
-            peer.1 as u32,
+            u32::from(peer.0),
+            u32::from(peer.1),
             to,
             from,
             len,
             0,
             0,
         ]);
-        let at = (to as u64 - (window().start - GUARD)) as usize;
+        let at = (u64::from(to) - (window().start - GUARD)) as usize;
         let s = (from - SRC) as usize;
         want[at..at + len as usize].copy_from_slice(&src[s..s + len as usize]);
         from += len.next_multiple_of(64);
@@ -162,7 +162,7 @@ fn writes_land_in_each_peers_window_on_both_nocs() {
         .unwrap();
         let src = pattern(64 << 10, 0x218);
         let gate = nc.tile();
-        d.l1_write(&w, gate, SRC as u64, &src).unwrap();
+        d.l1_write(&w, gate, u64::from(SRC), &src).unwrap();
         let mut written = 0;
         for (niu, skew) in [(Niu::Noc1, 0), (Niu::Noc0, 16), (Niu::Noc1, 48)] {
             nc.set_write_noc(d, &w, niu).unwrap();
@@ -207,7 +207,18 @@ fn the_host_refuses_what_its_session_does_not_own() {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let mut nc = start(d, &w, Mover::NC);
         let to = window().start as u32;
-        let e = |x: u8, y: u8, to: u32| [op::WRITE_L1, x as u32, y as u32, to, SRC, 4160, 0, 0];
+        let e = |x: u8, y: u8, to: u32| {
+            [
+                op::WRITE_L1,
+                u32::from(x),
+                u32::from(y),
+                to,
+                SRC,
+                4160,
+                0,
+                0,
+            ]
+        };
         let refused = |r: Result<(), DmError>, what: &str| match r {
             Err(DmError::Invalid(e)) => e.word(),
             other => panic!("the host took {what}: {other:?}"),
@@ -269,7 +280,7 @@ fn the_host_refuses_what_its_session_does_not_own() {
 fn the_tile_refuses_a_malformed_write_by_itself() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let (x, y) = (PEERS[0].0 as u32, PEERS[0].1 as u32);
+        let (x, y) = (u32::from(PEERS[0].0), u32::from(PEERS[0].1));
         let to = window().start as u32;
         let bad: [(&str, [u32; 8], u32, Mover); 8] = [
             (
@@ -369,12 +380,21 @@ fn the_tile_takes_a_write_into_the_trace_arena() {
         let mut nc = start(d, &w, Mover::NC);
         let src = pattern(4096, 0x2218);
         let gate = nc.tile();
-        d.l1_write(&w, gate, SRC as u64, &src).unwrap();
+        d.l1_write(&w, gate, u64::from(SRC), &src).unwrap();
         let (x, y) = PEERS[0];
         let peer = tile(d, x, y);
         for at in [CAPTURE_ONLY.base, PROGRAMS.end - 4096] {
             d.l1_write(&w, peer, at, &[POISON; 4096]).unwrap();
-            let entry = [op::WRITE_L1, x as u32, y as u32, at as u32, SRC, 4096, 0, 0];
+            let entry = [
+                op::WRITE_L1,
+                u32::from(x),
+                u32::from(y),
+                at as u32,
+                SRC,
+                4096,
+                0,
+                0,
+            ];
             let n = nc.enqueue_raw(d, &w, &[entry]).unwrap();
             nc.wait_for(d, &w, n).unwrap();
             let mut got = vec![0u8; 4096];
@@ -407,7 +427,7 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
         .unwrap();
         nc.set_write_noc(d, &w, Niu::Noc1).unwrap();
         let src = pattern(64 << 10, 0x2181);
-        d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
+        d.l1_write(&w, nc.tile(), u64::from(SRC), &src).unwrap();
         let corners = Corners {
             start: RECT.0,
             end: RECT.1,
@@ -426,7 +446,7 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
             let (mut from, mut to) = (SRC + skew, window().start as u32 + skew);
             for len in LENS.into_iter().chain([LINKED]) {
                 list.push([op::WRITE_L1_MCAST, corners, 0, to, from, len, 0, 0]);
-                let at = (to as u64 - base) as usize;
+                let at = (u64::from(to) - base) as usize;
                 let s = (from - SRC) as usize;
                 want_rect[at..at + len as usize].copy_from_slice(&src[s..s + len as usize]);
                 from += len.next_multiple_of(64);
@@ -475,7 +495,7 @@ fn a_multicast_lands_in_every_tile_of_its_rectangle() {
             let got = read_back(d, &w, t);
             let mut want = vec![POISON; (WINDOW_LEN + GUARD) as usize];
             if t != gate {
-                let at = (to as u64 - base) as usize;
+                let at = (u64::from(to) - base) as usize;
                 want[at..at + len as usize].copy_from_slice(&src[..len as usize]);
             }
             assert!(
@@ -544,7 +564,7 @@ fn a_multicasts_acknowledgement_wait_is_cancelled_by_the_abort_word_and_named() 
         let requests = len.div_ceil(tt_isa::noc::niu::MAX_REQUEST_BYTES);
         let owed = requests * rect_tiles().len() as u32;
         let src = pattern(len as usize, 0x2182);
-        d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
+        d.l1_write(&w, nc.tile(), u64::from(SRC), &src).unwrap();
         let to = window().start as u32;
         let corners = Corners {
             start: RECT.0,
@@ -685,13 +705,13 @@ fn sources() -> [(u8, u8); 3] {
 fn read_dst(d: &mut Dev<'_>, w: &Window) -> Vec<u8> {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
     let mut back = vec![0u8; DST_LEN];
-    d.l1_read(w, t, DST as u64, &mut back).unwrap();
+    d.l1_read(w, t, u64::from(DST), &mut back).unwrap();
     back
 }
 
 fn poison_dst(d: &mut Dev<'_>, w: &Window) {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    d.l1_write(w, t, DST as u64, &vec![POISON; DST_LEN])
+    d.l1_write(w, t, u64::from(DST), &vec![POISON; DST_LEN])
         .unwrap();
 }
 
@@ -724,8 +744,8 @@ fn a_read_pulls_a_peers_window() {
                 let (mut from, mut to) =
                     (window().start as u32 + skew, DST + k as u32 * span + skew);
                 for len in LENS {
-                    list.push([op::READ_L1, x as u32, y as u32, from, to, len, 0, 0]);
-                    let s = (from as u64 - window().start) as usize;
+                    list.push([op::READ_L1, u32::from(x), u32::from(y), from, to, len, 0, 0]);
+                    let s = (u64::from(from) - window().start) as usize;
                     let at = (to - DST) as usize;
                     want[at..at + len as usize].copy_from_slice(&held[k][s..s + len as usize]);
                     from += len.next_multiple_of(64);
@@ -753,7 +773,18 @@ fn the_host_refuses_a_read_its_session_does_not_own() {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
         let mut b = start(d, &w, Mover::B);
         let from = window().start as u32;
-        let e = |x: u8, y: u8, from: u32| [op::READ_L1, x as u32, y as u32, from, DST, 4160, 0, 0];
+        let e = |x: u8, y: u8, from: u32| {
+            [
+                op::READ_L1,
+                u32::from(x),
+                u32::from(y),
+                from,
+                DST,
+                4160,
+                0,
+                0,
+            ]
+        };
         let refused = |r: Result<(), DmError>, what: &str| match r {
             Err(DmError::Invalid(e)) => e.word(),
             other => panic!("the host took {what}: {other:?}"),
@@ -801,7 +832,7 @@ fn the_host_refuses_a_read_its_session_does_not_own() {
 fn the_tile_refuses_a_malformed_read_by_itself() {
     in_device(|d| {
         let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let (x, y) = (PEERS[0].0 as u32, PEERS[0].1 as u32);
+        let (x, y) = (u32::from(PEERS[0].0), u32::from(PEERS[0].1));
         let from = window().start as u32;
         let bad: [(&str, [u32; 8], u32, Mover); 6] = [
             (
@@ -874,7 +905,7 @@ fn a_run_of_multicasts_lands_before_the_next_entry() {
         .unwrap();
         nc.set_write_noc(d, &w, Niu::Noc1).unwrap();
         let src = pattern(64 << 10, 0x2183);
-        d.l1_write(&w, nc.tile(), SRC as u64, &src).unwrap();
+        d.l1_write(&w, nc.tile(), u64::from(SRC), &src).unwrap();
         let corners = Corners {
             start: RECT.0,
             end: RECT.1,
@@ -909,7 +940,7 @@ fn a_run_of_multicasts_lands_before_the_next_entry() {
                 for (len, run) in LENS.into_iter().zip(marked) {
                     let w6 = if run { dm::MCAST_RUN_ACKS } else { 0 };
                     list.push([op::WRITE_L1_MCAST, corners, 0, to, from, len, w6, 0]);
-                    let at = (to as u64 - base) as usize;
+                    let at = (u64::from(to) - base) as usize;
                     let s = (from - SRC) as usize;
                     want_rect[at..at + len as usize].copy_from_slice(&src[s..s + len as usize]);
                     from += len.next_multiple_of(64);

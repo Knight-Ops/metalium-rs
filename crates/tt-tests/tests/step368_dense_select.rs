@@ -645,7 +645,7 @@ fn a_new_session_starts_its_movers_from_nothing_left_behind() {
                 for (&word, &v) in tt_kernels::dm::FOUND_WORDS.iter().zip(&planted) {
                     dev.write32(&w, tile, mover.at(word), v).unwrap();
                 }
-                for i in 0..dm::QUEUE_LEN as u64 {
+                for i in 0..u64::from(dm::QUEUE_LEN) {
                     dev.write32(&w, tile, mover.at(dm::QUEUE_SLOTS + 4 * i), 0xdead_beef)
                         .unwrap();
                 }

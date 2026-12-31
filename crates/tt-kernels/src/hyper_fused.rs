@@ -156,13 +156,13 @@ fn read_run(t: &DramTensor, first: usize, count: usize, at: u64) -> Vec<[u32; 8]
 
 /// Build `op::WRITE` entries writing `count` consecutive tiles from `at` into `t` starting at `(tr, col0)`.
 fn write_tiles(t: &DramTensor, tr: usize, col0: usize, count: usize, at: u64) -> Vec<[u32; 8]> {
-    let ports = tt_isa::dram::PORTS as u32;
+    let ports = u32::from(tt_isa::dram::PORTS);
     (0..count)
         .map(|k| {
             let to = t.tile(tr, col0 + k);
             words::Move {
                 op: words::MoveOp::Write,
-                channel: to.channel().index() as u32,
+                channel: u32::from(to.channel().index()),
                 port: k as u32 % ports,
                 offset: (to.offset() + TILE_DATA) as u32,
                 l1: (at + k as u64 * TILE_SLOT + TILE_DATA) as u32,

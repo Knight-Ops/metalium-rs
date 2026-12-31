@@ -237,7 +237,7 @@ mod silicon {
     /// nominal 1 GHz: the gates only need *some* time to pass, not a measured
     /// amount, and no gate may draw a timing conclusion from this.
     pub fn advance(_dev: &mut Dev<'_>, cycles: u32) {
-        std::thread::sleep(std::time::Duration::from_nanos(cycles as u64));
+        std::thread::sleep(std::time::Duration::from_nanos(u64::from(cycles)));
     }
 
     /// A device backed by a real card.

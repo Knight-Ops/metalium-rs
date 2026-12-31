@@ -98,7 +98,7 @@ pub trait Sink {
     ) -> Result<(), u32> {
         let mut port = port0 % PORTS;
         for k in 0..count {
-            let (ch, off) = cursor.next_with_slot(len as u64)?;
+            let (ch, off) = cursor.next_with_slot(u64::from(len))?;
             self.read(ch, port, off, to + k * len, len)?;
             port = if port + 1 == PORTS { 0 } else { port + 1 };
         }
@@ -390,12 +390,12 @@ fn expand_for<const READS: bool, const WRITES: bool>(
                 }
                 let slot = at + n * TILE_SLOT as u32;
                 let (ch, off) = match run.as_mut() {
-                    Some(r) => r.next_with_slot(whole as u64)?,
+                    Some(r) => r.next_with_slot(u64::from(whole))?,
                     None if transposed => x.tile(j, i)?,
                     None => x.tile_in(
                         if row { 0 } else { i },
                         if col { 0 } else { j },
-                        whole as u64,
+                        u64::from(whole),
                     )?,
                 };
                 let op = if col && !flags.contains(ReadRunFlags::AS_IT_LIES) {

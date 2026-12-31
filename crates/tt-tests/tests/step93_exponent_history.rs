@@ -85,7 +85,7 @@ fn clear_resets_histogram_and_maximum() {
             let got: Vec<_> = fields
                 .iter()
                 .map(|f| {
-                    dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, f.addr32() as u32)
+                    dev.write32(&w, tile, tensix::CFGREG_RD_CNTL, u32::from(f.addr32()))
                         .unwrap();
                     harness::advance(dev, 64);
                     dev.read32(&w, tile, tensix::CFGREG_RDDATA).unwrap()

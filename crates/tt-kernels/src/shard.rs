@@ -605,7 +605,7 @@ impl<T: Transport> Fabric<T> {
             dev.read(
                 window,
                 relay,
-                RELAY_AT as u64,
+                u64::from(RELAY_AT),
                 &mut out[off..off + n as usize],
             )?;
         }

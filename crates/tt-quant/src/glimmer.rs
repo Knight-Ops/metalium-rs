@@ -559,7 +559,7 @@ mod tests {
             v.iter_mut().for_each(|v| *v /= size);
         };
         for row in x.chunks(k) {
-            let mut v = row.iter().map(|&v| v as f64).collect();
+            let mut v = row.iter().map(|&v| f64::from(v)).collect();
             clear(&mut v, &basis);
             basis.push(v);
         }

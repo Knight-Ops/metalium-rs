@@ -147,7 +147,7 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
             gather.push(
                 words::Move {
                     op: words::MoveOp::Read,
-                    channel: from.channel().index() as u32,
+                    channel: u32::from(from.channel().index()),
                     port: (r % tt_isa::dram::PORTS as usize) as u32,
                     offset: (from.offset() + TILE_DATA) as u32
                         + (q / 16 * 2048 + q % 16 * 64) as u32,
@@ -167,7 +167,7 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
             scatter.push(
                 words::Move {
                     op: words::MoveOp::Write,
-                    channel: to.channel().index() as u32,
+                    channel: u32::from(to.channel().index()),
                     port: 0,
                     offset: (to.offset() + TILE_DATA + at) as u32,
                     l1: from as u32,
@@ -184,7 +184,7 @@ pub fn level(alloc: &mut DramAlloc, from: Level<'_>, k: usize, fill: u32) -> Res
                 write(
                     out.tile(r / 32, run / 2),
                     face * 1024 + q % 16 * 64,
-                    layout.flags_at + tt_isa::compact::run_at(run as u32) as u64,
+                    layout.flags_at + u64::from(tt_isa::compact::run_at(run as u32)),
                     64,
                 );
             }
