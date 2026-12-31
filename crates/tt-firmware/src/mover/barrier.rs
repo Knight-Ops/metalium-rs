@@ -197,7 +197,7 @@ fn release(me: (u8, u8), target: u32) -> Result<(), MoverError> {
 
 /// Whether this image has split barriers (`dm::SPLIT_BARRIERS`): RISCV B's, but not the gather
 /// probe's (`dm_b_probe`, whose slot has no room): there the word is ignored. A profiled B stamps
-/// the wait it defers into the next op ([`split_wait_mark`], `dm::SPLIT_WAIT`).
+/// the wait it defers into the next op (`barrier_stamps::split_wait_mark`, `dm::SPLIT_WAIT`).
 pub(super) const SPLIT_BUILT: bool = !IS_NC && !GATHER_PROBE;
 
 /// Split barriers, this list's setting. In local data RAM, set before the first list.

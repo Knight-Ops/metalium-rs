@@ -80,7 +80,7 @@ fn nc_log_clock(at: u32, tag: u32, now: u32) {
 }
 
 /// Before NC runs an entry (its words 0 to 3 and 6) of a list traced or logged (`word`,
-/// [`trace_word`]): its begin stamped, with [`entry_stamp`]'s answer returned, then, in the log, the
+/// [`trace_word`]): its begin stamped, with [`super::stamps::entry_stamp`]'s answer returned, then, in the log, the
 /// multicast run it ends ([`nc_log_settled`]) and the entry itself (`dm::nc_log::tag_for`). One
 /// call, so a list that is neither pays one test an entry.
 #[cold]
@@ -173,7 +173,7 @@ pub(super) struct Counters {
     sampled: LocalCell<bool>,
 }
 
-/// In local data RAM, emptied before the first list ([`empty_pump`]).
+/// In local data RAM, emptied before the first list ([`super::prefetch::empty_pump`]).
 #[link_section = ".local"]
 pub(super) static COUNTERS: Counters = Counters {
     generation: LocalCell::new(0),

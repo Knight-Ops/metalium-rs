@@ -3,7 +3,7 @@
 //! The expansion is the movers' hot code and adds without checking: a tile's number, its offset past
 //! its slot's header, a slot's address in L1. Every entry it makes is checked where it is decoded, but
 //! a sum that wrapped would be checked as the address it wrapped to. So the host checks the sums here,
-//! once a record, before it sends one ([`expand`]), and the movers' images hold none of this.
+//! once a record, before it sends one ([`expand()`]), and the movers' images hold none of this.
 
 use super::*;
 

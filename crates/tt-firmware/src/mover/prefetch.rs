@@ -27,7 +27,7 @@ pub(super) static OUTER: LocalCell<Option<(u64, u32)>> = LocalCell::new(None);
 pub(super) static SCANNED: LocalCell<u32> = LocalCell::new(0);
 
 /// The ID RISCV B's reads go out on: `TXN`, or `PREFETCH_TXN` while a prefetch record expands
-/// ([`run_record`]). In local data RAM, set before the first list.
+/// ([`super::records::run_record`]). In local data RAM, set before the first list.
 #[link_section = ".local"]
 pub(super) static READ_TXN: LocalCell<TxnId> = LocalCell::new(TXN);
 

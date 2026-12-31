@@ -583,7 +583,7 @@ fn drain(niu: Niu, txn: TxnId) {
 }
 
 /// Wait for the initiator whose command register is `command` to be free for a read of `txn`'s.
-/// In a `profile` image a wait is clocked ([`register`]), but only where the first look finds the
+/// In a `profile` image a wait is clocked (`register`), but only where the first look finds the
 /// register busy: a free one costs what it does without.
 ///
 /// # Safety
@@ -658,7 +658,7 @@ pub fn register(txn: TxnId) -> u32 {
     REGISTER[txn.index()].get()
 }
 
-/// [`register`] counts `txn`'s waits from 0 again.
+/// `register` counts `txn`'s waits from 0 again.
 #[cfg(feature = "profile")]
 #[inline(always)]
 pub fn clear_register(txn: TxnId) {

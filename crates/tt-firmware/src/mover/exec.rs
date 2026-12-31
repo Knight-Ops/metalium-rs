@@ -495,6 +495,6 @@ fn check_flags(slot: u32, rows: u32, cols: u32) -> Result<(), MoverError> {
     Ok(())
 }
 
-/// What [`exec`] returns for a valid `CALL`, which only [`run_list_at`] runs:
+/// What [`exec`] returns for a valid `CALL`, which only [`super::list::run_list_at`] runs:
 /// no `dm::error` code.
 pub(super) const IS_CALL: MoverError = MoverError::from_word(u32::MAX);

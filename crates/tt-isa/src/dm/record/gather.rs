@@ -376,7 +376,7 @@ pub(super) const fn thin_bytes(slot: u32, r: u32) -> u32 {
 /// after the index is read): [`GatherFlags::B_RESIDENT`] and [`GatherFlags::PREFETCH`] are
 /// [`MoverError::RANGE`], and so is [`GatherFlags::B_TRANSPOSED`] but with
 /// [`GatherFlags::B_UNPACK_TRANSPOSE`] (its tiles read as they lie) in [`GATHER_INDEXED_ROWS`]. As
-/// [`SELECT_ROWS`], the host's [`expand`] reads the index as `0`, and [`expand_reads`] reads it
+/// [`SELECT_ROWS`], the host's [`expand()`] reads the index as `0`, and [`expand_reads`] reads it
 /// with the caller's reader.
 ///
 /// **Skipped blocks** (word 5 of the sixth row, `skip`; 0: none, every index below `bound` read;
@@ -438,7 +438,7 @@ pub const GATHER_INDEXED_COLUMNS: u32 = 0;
 pub const GATHER_INDEXED_ROWS: u32 = 1;
 
 /// [`GATHER_INDEXED`] as the [`GATHER`] its index makes (`index` reads an L1 word), or its
-/// refusal before any read. [`expand`] and [`expand_reads`] resolve one so; [`expand_reads_into`]'s
+/// refusal before any read. [`expand()`] and [`expand_reads`] resolve one so; [`expand_reads_into`]'s
 /// caller resolves it first (the B mover, in its own copy of the record), so the expansion's code,
 /// every model's gathers among it, is the same with or without it.
 pub fn indexed_gather(

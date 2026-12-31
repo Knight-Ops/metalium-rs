@@ -11,7 +11,7 @@ use tt_isa::dm::{self, op, Descriptor, MoverError};
 use tt_isa::noc::niu::{Command, DramMove, Niu, TxnId};
 
 /// Where writes go out, and this tile's coordinate as NoC #1 names it: set
-/// per list by [`list_settings`], read per write. With `alternate`, `niu`
+/// per list by [`super::list_settings`], read per write. With `alternate`, `niu`
 /// flips after each write entry (`dm::write_noc::ALTERNATE`). NC's only, as
 /// its writes are. In local data RAM, as the `noc` module's state is.
 #[derive(Copy, Clone)]
@@ -54,7 +54,7 @@ pub(super) fn settle_multicasts() -> Result<(), MoverError> {
 }
 
 /// Wait until `niu`'s write-acknowledgement counter has counted `expected` since `before`: NC's run
-/// of multicasts ([`settle_multicasts`]), or B's last barrier release ([`release`]). An
+/// of multicasts ([`settle_multicasts`]), or B's last barrier release (`barrier::release`). An
 /// acknowledgement that never comes must not leave the mover spinning where nothing names it, so
 /// it polls the streams' abort word through a fence, as a credit wait does (the host's cancel,
 /// `tt_kernels::channel`); a role's panic cannot hold an acknowledgement back, so unlike a credit

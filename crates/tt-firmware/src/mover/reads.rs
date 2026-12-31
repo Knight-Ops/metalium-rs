@@ -58,7 +58,7 @@ impl PlannedReads {
 }
 
 /// B's read endpoints ([`dm::ReadTable`], the chip's alone, whatever the tile or read ID): made
-/// in [`firmware_main`] for the chip's usable channels and read in place by every record's tile
+/// in [`super::firmware_main`] for the chip's usable channels and read in place by every record's tile
 /// reads ([`read_table`]). In local data RAM: B has no data cache, and a table kept in L1 and
 /// copied into each record's sink cost Inkling 2 Mini's decode step 0.4 ms (2026-11-28,
 /// `docs/learnings/performance-log.md`).
@@ -66,14 +66,14 @@ impl PlannedReads {
 pub(super) static READ_TABLE: LocalCell<dm::ReadTable> = LocalCell::new(dm::ReadTable::EMPTY);
 
 /// The read table for `usable` ([`READ_TABLE`]): one word compared, and remade only for other
-/// channels than it was made for (never, after [`firmware_main`]'s).
+/// channels than it was made for (never, after [`super::firmware_main`]'s).
 #[inline(always)]
 pub(super) fn read_table(usable: u32) -> &'static dm::ReadTable {
     // SAFETY: not held past this line.
     if unsafe { READ_TABLE.borrow() }.usable() != usable {
         remake_read_table(usable);
     }
-    // SAFETY: the cell is written only just above and in [`firmware_main`], before the first list. A
+    // SAFETY: the cell is written only just above and in [`super::firmware_main`], before the first list. A
     // record's sink asks for the channels every list runs with, so none is remade while one reads it.
     unsafe { READ_TABLE.borrow() }
 }
@@ -176,7 +176,7 @@ impl record::Sink for PlannedReads {
     }
 }
 
-/// A list's `READ_L1` entry `w` on RISCV B, first thing in [`exec`]: decoded by its own arm of
+/// A list's `READ_L1` entry `w` on RISCV B, first thing in [`super::exec::exec`]: decoded by its own arm of
 /// `Entry::decode` (`Entry::decode_l1`, so the two refuse alike), then [`read_l1_at`].
 #[link_section = ".text.hot"]
 #[inline(never)]

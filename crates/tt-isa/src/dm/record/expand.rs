@@ -26,7 +26,7 @@ pub fn expand(
     }
 }
 
-/// [`expand`] of the reading records only ([`Direction::Read`]), of a record [`expand`] takes. A
+/// [`expand()`] of the reading records only ([`Direction::Read`]), of a record [`expand()`] takes. A
 /// writing record is [`MoverError::DIRECTION`]. `index` reads the L1 word
 /// at an address, for [`SELECT_ROWS`]; the caller has made the indices
 /// visible (waited for the reads that fetched them) before it calls.
@@ -55,7 +55,7 @@ pub fn expand_reads_into(
     expand_for::<true, false>(rec, &mut index, sink)
 }
 
-/// [`expand`] of the writing records only: what RISCV NC's firmware calls.
+/// [`expand()`] of the writing records only: what RISCV NC's firmware calls.
 /// `index` reads the L1 word at an address, for [`SCATTER_ROWS`]; the caller
 /// has made the indices visible before it calls.
 pub fn expand_writes(

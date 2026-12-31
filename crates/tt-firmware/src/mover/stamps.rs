@@ -45,7 +45,7 @@ pub(super) fn entry_stamp(word: TraceWord, head: &[u32; 8]) -> u32 {
     }
 }
 
-/// [`entry_stamp`] in a traced list, once in the image for the list's loop and [`run_loop`]'s.
+/// [`entry_stamp`] in a traced list, once in the image for the list's loop and `list::run_loop`'s.
 #[cold]
 #[inline(never)]
 fn entry_stamp_now(word: TraceWord, op: u32, w1: u32, w2: u32, w3: u32) -> u32 {
@@ -136,7 +136,7 @@ pub(super) static TRACE_DEPTH: LocalCell<u32> = LocalCell::new(0);
 pub(super) static TRACE_BARRIERS: LocalCell<u32> = LocalCell::new(0);
 #[link_section = ".local"]
 pub(super) static TRACE_WINDOW: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
-/// A replay ([`call`]) is running: its chunks are lists of one stamped scope, not each its own.
+/// A replay ([`super::replay::call`]) is running: its chunks are lists of one stamped scope, not each its own.
 #[link_section = ".local"]
 pub(super) static IN_CALL: LocalCell<bool> = LocalCell::new(false);
 
@@ -242,7 +242,7 @@ pub(super) fn count_barrier(wait: u32, stands_for: u32) {
     TRACE_BARRIERS.set(TRACE_BARRIERS.get() + counted);
 }
 
-/// Begin a traced list ([`run_entries_based`]): whether it is the outermost, a stamped scope of its
+/// Begin a traced list ([`super::list::run_entries_based`]): whether it is the outermost, a stamped scope of its
 /// own ([`begin_trace_scope`]), whose begin is stamped with the bytes read so far.
 #[cold]
 #[inline(never)]

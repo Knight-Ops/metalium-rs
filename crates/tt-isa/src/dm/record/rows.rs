@@ -45,7 +45,7 @@ use bitflags::bitflags;
 ///
 /// The one record whose expansion depends on L1 data: the reader the caller
 /// gives [`expand_reads`] says what an index word holds. The host's
-/// [`expand`] has no L1, reads every index as `0` and so checks the record's
+/// [`expand()`] has no L1, reads every index as `0` and so checks the record's
 /// geometry (alignment, range) and nothing about the indices.
 pub const SELECT_ROWS: u32 = 0x18;
 words! {
@@ -245,7 +245,7 @@ impl SelectRowsWord {
 /// form those make. As with [`SELECT_ROWS`], the
 /// slots are not checked against the data arena here
 /// (`tt_kernels::index::scatter_rows_jobs` places them from its plan); each
-/// write's L1 range is checked as any write's is. The host's [`expand`] reads
+/// write's L1 range is checked as any write's is. The host's [`expand()`] reads
 /// every index as `0`, so it checks the geometry only.
 pub const SCATTER_ROWS: u32 = 0x1A;
 words! {

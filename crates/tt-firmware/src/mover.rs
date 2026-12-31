@@ -66,11 +66,11 @@ const RELEASE_TXN: TxnId = noc::txn(5);
 /// `dm::WAIT_PREFETCH`, and before a list is reported done.
 const PREFETCH_TXN: TxnId = noc::txn(dm::TXN_PREFETCH);
 
-/// RISCV B's trace fetches read ahead ([`fetch_ahead`]): drained only by B, before it runs the
+/// RISCV B's trace fetches read ahead (`prefetch::fetch_ahead`): drained only by B, before it runs the
 /// chunk they bring and at a list's end.
 const FETCH_TXN: TxnId = noc::txn(dm::TXN_FETCH);
 
-/// This mover's credits ([`credit`]): apart from its moves', so the wait for a credit's response
+/// This mover's credits ([`writes::credit`]): apart from its moves', so the wait for a credit's response
 /// is for the credit alone, and from the other mover's, since an ID's count is the tile's NIU's.
 const CREDIT_TXN: TxnId = noc::txn(if IS_NC {
     dm::TXN_CREDIT_NC

@@ -145,7 +145,7 @@ impl TensorRef {
         }
     }
 
-    /// The bytes of a tile's data, after its [`TILE_DATA`] header: 4,096 for FP32, 2,048 for BF16.
+    /// The bytes of a tile's data, after its [`crate::dm::TILE_DATA`] header: 4,096 for FP32, 2,048 for BF16.
     pub(super) const fn data_bytes(&self) -> u32 {
         if self.slot == 0 {
             4096
