@@ -9,8 +9,8 @@ use crate::emit;
 use tt_isa::adc::Targets;
 use tt_isa::backend::{Before, ConfigWords, ThreadConfigEntry};
 use tt_isa::constant;
-use tt_isa::isa::generated::{defs, encode};
-use tt_isa::isa::Instruction;
+use tt_isa::isa::generated::{defs, encode, typed};
+use tt_isa::isa::{Bits, Instruction};
 use tt_isa::tile::L1Format;
 
 /// Release every Tensix semaphore: `SEMINIT` each to `Value` 1, `Max` 2.
@@ -24,12 +24,9 @@ use tt_isa::tile::L1Format;
 /// reset runs first. Every kernel initialises the semaphores it uses in its own
 /// setup, so nothing depends on these values.
 pub fn release_semaphores() -> Vec<Instruction> {
-    (0..8)
-        .map(|i| {
-            let sem = tt_isa::sync::Semaphore::new(i).expect("eight semaphores");
-            tt_isa::sync::init(sem, 1, 2).expect("four-bit fields")
-        })
-        .collect()
+    tt_isa::sync::Semaphore::ALL
+        .map(|sem| tt_isa::sync::init(sem, 1, 2).expect("four-bit fields"))
+        .to_vec()
 }
 
 /// Hand both banks of `SrcA` and of `SrcB` to the Matrix Unit, by four plain
@@ -127,40 +124,39 @@ pub fn vector_unit_reset() -> Vec<Instruction> {
 
 /// [`vector_unit_reset`] but for the flag stack: what ttsim runs too.
 pub fn vector_unit_registers() -> Vec<Instruction> {
-    use tt_isa::sfpu::{self, load_macro};
-    const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
-    const LANE_CONFIG: u32 = 15;
+    use tt_isa::sfpu::{self, load_macro, ConfigLReg, Destination};
+    const VALUE: Bits<4> = Bits::ONE; // `MOD1_IMM16_IS_VALUE`
+    const LANE_CONFIG: Bits<4> = Bits::of::<15>();
+    // `SFPCONFIG` from `LReg[0]`.
+    let config = |target| typed::sfpconfig(Bits::ZERO, target, Bits::ZERO);
     // What an earlier program scheduled, then every lane enabled: `SFPCONFIG` heeds the flags.
     let mut p = load_macro::drain().to_vec();
     p.push(constant!(encode::sfpencc(2, 0, 2 | 8)));
     // `LaneConfig` first, from the instruction's own zero: its `ROW_MASK` could keep a value
     // loaded into `LReg[0]` out of the lanes `SFPCONFIG` reads.
     p.extend([
-        constant!(encode::sfpconfig(0, LANE_CONFIG, VALUE)),
+        typed::sfpconfig(Bits::ZERO, LANE_CONFIG, VALUE),
         sfpu::nop(),
     ]);
     p.extend_from_slice(emit::built(load_macro::MacroConfig::teardown()).as_slice());
     for (l, bits) in [
-        (11, 0xbf80_0000), // -1.0
-        (12, 0x3b00_0000), // 1 / 512
-        (13, 0xbf2c_c4c7), // -0.67487759
-        (14, 0xbeb0_8ff9), // -0.34484843
+        (ConfigLReg::L11, 0xbf80_0000), // -1.0
+        (ConfigLReg::L12, 0x3b00_0000), // 1 / 512
+        (ConfigLReg::L13, 0xbf2c_c4c7), // -0.67487759
+        (ConfigLReg::L14, 0xbeb0_8ff9), // -0.34484843
     ] {
-        p.extend(emit::built(sfpu::load_f32(0, bits)));
-        p.extend([
-            sfpu::nop(),
-            emit::built(encode::sfpconfig(0, l, 0)),
-            sfpu::nop(),
-        ]);
+        p.extend(Destination::ALL[0].load_bits(bits));
+        p.extend([sfpu::nop(), config(l.lreg().operand()), sfpu::nop()]);
     }
-    for l in 0..8 {
-        p.extend(emit::built(sfpu::load_f32(l, 0)));
+    for l in Destination::ALL {
+        p.extend(l.load_bits(0));
     }
     p.push(sfpu::nop());
     // From `LReg[0]`'s zero: the macros' instruction templates, which no immediate reaches, and
     // `LaneConfig` whole, whose top two bits an immediate leaves.
-    for target in [0, 1, 2, 3, LANE_CONFIG] {
-        p.extend([emit::built(encode::sfpconfig(0, target, 0)), sfpu::nop()]);
+    let templates = [Bits::ZERO, Bits::ONE, Bits::of::<2>(), Bits::of::<3>()];
+    for target in templates.into_iter().chain([LANE_CONFIG]) {
+        p.extend([config(target), sfpu::nop()]);
     }
     p
 }
@@ -181,9 +177,9 @@ pub fn vector_unit_registers() -> Vec<Instruction> {
 /// `d` scopes left over sees `d` pushes past them, whose effect the page gives.
 pub fn empty_flag_stack() -> Vec<Instruction> {
     use tt_isa::sfpu;
-    const VALUE: u32 = 1; // `MOD1_IMM16_IS_VALUE`
-    const DISABLE_BACKDOOR_LOAD: u32 = 1 << 1;
-    let lane_config = |v| [emit::built(encode::sfpconfig(v, 15, VALUE)), sfpu::nop()];
+    const VALUE: Bits<4> = Bits::ONE; // `MOD1_IMM16_IS_VALUE`
+    const DISABLE_BACKDOOR_LOAD: Bits<16> = Bits::of::<{ 1 << 1 }>();
+    let lane_config = |v| [typed::sfpconfig(v, Bits::of::<15>(), VALUE), sfpu::nop()];
     let every_lane = constant!(encode::sfpencc(2, 0, 2 | 8));
     // Flags clear and heeded: every lane off.
     let mut p = vec![constant!(encode::sfpencc(1, 0, 2 | 8))];
@@ -193,10 +189,10 @@ pub fn empty_flag_stack() -> Vec<Instruction> {
         p.push(every_lane);
         p.extend(lane_config(DISABLE_BACKDOOR_LOAD));
         p.push(constant!(encode::sfppopc(0, 1))); // the flags of the top entry, which stays
-        p.extend(lane_config(0));
+        p.extend(lane_config(Bits::ZERO));
         p.push(constant!(encode::sfppopc(12, 0)));
     }
     p.push(every_lane);
-    p.extend(lane_config(0));
+    p.extend(lane_config(Bits::ZERO));
     p
 }

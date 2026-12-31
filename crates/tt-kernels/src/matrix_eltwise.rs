@@ -406,6 +406,7 @@ pub(crate) fn build(
 ) -> Result<Work> {
     let l = kernel::plan_layout(1, kernel::Operands::Binary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
+    let b_at = l.b_at.expect("a binary op has a second operand");
     let programs = programs(config);
     let out = DramTensor::alloc_elem(alloc, dims[0], dims[1], Elem::F32)?;
     out.set_pad(Pad::Undefined);
@@ -421,7 +422,7 @@ pub(crate) fn build(
             SrcBroadcast::Column => tile / cols,
             SrcBroadcast::Scalar => 0,
         };
-        let gather = [(a, tile, l.a_at), (b, rhs_tile, l.b_at.unwrap())]
+        let gather = [(a, tile, l.a_at), (b, rhs_tile, b_at)]
             .map(|(p, tile, at)| {
                 let slot = p.slot(tile);
                 [

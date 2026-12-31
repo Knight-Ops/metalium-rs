@@ -15,7 +15,7 @@ use tt_isa::{
     backend::{self, Before, ConfigWords},
     cfg::generated::{alu, thcon, unpack1},
     dm::{record, TILE_DATA, TILE_SLOT},
-    isa::{generated::encode, Instruction},
+    isa::{Bits, Instruction},
     sync::{self, Unit},
 };
 
@@ -90,22 +90,20 @@ fn runs(source: &DramTensor, origin: [usize; 2], dims: [usize; 2], tile: usize) 
 }
 
 fn cursor_rows(program: &mut Vec<Instruction>, mut input: usize, mut output: usize) {
+    let step = |left: usize| Bits::<3>::low(left.min(7) as u32);
     while input != 0 || output != 0 {
-        let (a, b) = (input.min(7), output.min(7));
-        program.push(
-            adc::advance_cursor(
-                Targets::UNPACKER0,
-                Coordinates::ROWS,
-                Xy {
-                    y0: a as u32,
-                    y1: b as u32,
-                    ..Xy::default()
-                },
-            )
-            .unwrap(),
-        );
-        input -= a;
-        output -= b;
+        let (a, b) = (step(input), step(output));
+        program.push(adc::advance_cursor(
+            Targets::UNPACKER0,
+            Coordinates::ROWS,
+            Xy {
+                y0: a,
+                y1: b,
+                ..Xy::default()
+            },
+        ));
+        input -= a.get() as usize;
+        output -= b.get() as usize;
     }
 }
 
@@ -127,8 +125,8 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     let mut words = ConfigWords::new();
     emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
     math.extend(datapath::config_program(&words));
-    math.push(encode::Setrwc::ZERO.dst(1).dst_val(0).encode().unwrap());
-    math.push(encode::zeroacc(3, 0, 0, 0).unwrap());
+    math.push(datapath::CLEAR_DST_RWC);
+    math.push(datapath::CLEAR_DST);
     math.extend(sync::post_after(Unit::Matrix, sems.computed));
 
     let mut unpack = datapath::thread_config();
@@ -159,17 +157,14 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
                 // Counter mutation must follow retirement, not merely issue.
                 unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
                 if r + 1 < count {
-                    unpack.push(
-                        adc::increment(
-                            Targets::UNPACKER0,
-                            Xy {
-                                y0: 1,
-                                y1: 1,
-                                ..Xy::default()
-                            },
-                        )
-                        .unwrap(),
-                    );
+                    unpack.push(adc::increment(
+                        Targets::UNPACKER0,
+                        Xy {
+                            y0: Bits::ONE,
+                            y1: Bits::ONE,
+                            ..Xy::default()
+                        },
+                    ));
                 }
             }
             remaining -= count;
@@ -187,26 +182,7 @@ fn roles(layout: &kernel::Layout, runs: &[Run]) -> [Vec<Instruction>; 3] {
     unpack.extend(sync::post_after(Unit::Unpacker0, sems.unpacked));
     let mut pack = vec![datapath::state_id()];
     pack.extend(sync::take(sems.unpacked, Before::EVERYTHING));
-    pack.push(
-        encode::Setadcxy::ZERO
-            .pk(1)
-            .x0(1)
-            .x1(1)
-            .y0(1)
-            .y1(1)
-            .encode()
-            .unwrap(),
-    );
-    pack.push(
-        encode::Setadczw::ZERO
-            .pk(1)
-            .z0(1)
-            .z1(1)
-            .w0(1)
-            .w1(1)
-            .encode()
-            .unwrap(),
-    );
+    pack.extend(datapath::clear_adcs(Targets::PACKERS));
     pack.extend(datapath::pack_tile_from_dst(layout.out_at + TILE_DATA, 0));
     pack.extend(sync::post_after(Unit::Packer, sems.free));
     [unpack, math, pack]
@@ -330,21 +306,27 @@ fn plane_geometry(
     source.expect("ADC plane copy", Elem::F32)?;
     let [w, z, y, x] = shape;
     let rows = w.checked_mul(z).and_then(|n| n.checked_mul(y));
-    let out_rows = dims[0].checked_mul(dims[1]).and_then(|n| n.checked_mul(y));
+    let refused = || {
+        TensorError::Shape(
+            "ADC plane copy requires matching nonempty F32 storage and an in-bounds W/Z rectangle"
+                .into(),
+        )
+    };
+    let out_rows = dims[0]
+        .checked_mul(dims[1])
+        .and_then(|n| n.checked_mul(y))
+        .filter(|n| n.checked_mul(x).is_some())
+        .ok_or_else(refused)?;
     if shape.contains(&0)
         || dims.contains(&0)
         || rows != Some(source.rows)
         || x != source.cols
         || origin[0].checked_add(dims[0]).is_none_or(|n| n > w)
         || origin[1].checked_add(dims[1]).is_none_or(|n| n > z)
-        || out_rows.and_then(|n| n.checked_mul(x)).is_none()
     {
-        return Err(TensorError::Shape(
-            "ADC plane copy requires matching nonempty F32 storage and an in-bounds W/Z rectangle"
-                .into(),
-        ));
+        return Err(refused());
     }
-    Ok([out_rows.unwrap(), x])
+    Ok([out_rows, x])
 }
 
 fn fragments(
@@ -390,12 +372,10 @@ fn plane_roles(layout: &kernel::Layout) -> [Vec<Instruction>; 3] {
         datapath::flat_descriptor(16).with_z_dim(8),
         layout.a_at + TILE_SLOT,
     );
-    words
-        .set(unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 64)
-        .unwrap();
-    words
-        .set(unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Wstride, 512)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Zstride, 64),
+        (unpack1::UNP0_ADDR_CTRL_ZW_REG_1_Wstride, 512),
+    ]));
     unpack.extend(datapath::config_program(&words));
     unpack.extend(datapath::clear_unpacker0_adcs());
     unpack.push(datapath::set_adc_x_unpack(0, 15));
@@ -404,32 +384,26 @@ fn plane_roles(layout: &kernel::Layout) -> [Vec<Instruction>; 3] {
             unpack.push(datapath::unpack_instruction());
             unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
             if z != 7 {
-                unpack.push(
-                    adc::increment_zw(
-                        Targets::UNPACKER0,
-                        adc::Zw {
-                            z0: 1,
-                            z1: 1,
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap(),
-                );
+                unpack.push(adc::increment_zw(
+                    Targets::UNPACKER0,
+                    adc::Zw {
+                        z0: Bits::ONE,
+                        z1: Bits::ONE,
+                        ..Default::default()
+                    },
+                ));
             }
         }
         if w != 7 {
-            unpack.push(
-                adc::advance_cursor_zw(
-                    Targets::UNPACKER0,
-                    adc::ZwCoordinates::ALL,
-                    adc::Zw {
-                        w0: 1,
-                        w1: 1,
-                        ..Default::default()
-                    },
-                )
-                .unwrap(),
-            );
+            unpack.push(adc::advance_cursor_zw(
+                Targets::UNPACKER0,
+                adc::ZwCoordinates::ALL,
+                adc::Zw {
+                    w0: Bits::ONE,
+                    w1: Bits::ONE,
+                    ..Default::default()
+                },
+            ));
         }
     }
     unpack.extend(datapath::clear_unpacker0_adcs());

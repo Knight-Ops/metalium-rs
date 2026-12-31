@@ -160,12 +160,7 @@ pub(crate) fn quantize_code(row: u32, scope: Scope) -> crate::code::Code {
 /// chain is done (roadmap W1). From `Dst` row counter zero, as its row loops step it.
 pub(crate) fn quantize_items(row: u32, rows: u32) -> Vec<crate::loops::Item> {
     let code = quantize_code(row, Scope::rows(rows.min(32)));
-    let mut items = vec![crate::loops::Item::I(
-        tt_isa::isa::generated::encode::Setrwc::ZERO
-            .dst(1)
-            .encode()
-            .unwrap(),
-    )];
+    let mut items = vec![crate::loops::Item::I(datapath::CLEAR_DST_RWC)];
     items.extend(crate::loops::items_of(&code));
     items
 }

@@ -1,4 +1,5 @@
 //! XY-counter copies: independent raw-bit indexing oracle and resident execution.
+use tt_isa::isa::Bits;
 use tt_kernels::{
     matmul::Fidelity,
     session::{Session, TileChoice},
@@ -176,7 +177,7 @@ fn simulator_refuses_empty_cursor_mask() {
     assert!(!harness::survives(|dev| {
         let program = [
             tt_kernels::datapath::state_id(),
-            adc::advance_cursor(Targets::UNPACKER0, Coordinates::default(), Xy::default()).unwrap(),
+            adc::advance_cursor(Targets::UNPACKER0, Coordinates::default(), Xy::default()),
         ];
         harness::run(dev, &Run::new(&program).dump_rows(0));
     }));
@@ -237,36 +238,30 @@ fn check_xy_masks(masks: std::ops::Range<u32>) {
                 unpack.push(backend::wait_for_matrix(Before::EVERYTHING));
                 unpack.extend(dp::clear_unpacker0_adcs());
                 unpack.push(dp::set_adc_x_unpack(0, 15));
-                unpack.push(
-                    adc::increment(
-                        target,
-                        Xy {
-                            x0: 7,
-                            y0: 7,
-                            x1: 7,
-                            y1: 7,
-                        },
-                    )
-                    .unwrap(),
-                );
-                unpack.push(
-                    adc::advance_cursor(
-                        target,
-                        Coordinates {
-                            x0: selected[0],
-                            y0: selected[1],
-                            x1: selected[2],
-                            y1: selected[3],
-                        },
-                        Xy {
-                            x0: 1,
-                            y0: 2,
-                            x1: 3,
-                            y1: 4,
-                        },
-                    )
-                    .unwrap(),
-                );
+                unpack.push(adc::increment(
+                    target,
+                    Xy {
+                        x0: Bits::of::<7>(),
+                        y0: Bits::of::<7>(),
+                        x1: Bits::of::<7>(),
+                        y1: Bits::of::<7>(),
+                    },
+                ));
+                unpack.push(adc::advance_cursor(
+                    target,
+                    Coordinates {
+                        x0: selected[0],
+                        y0: selected[1],
+                        x1: selected[2],
+                        y1: selected[3],
+                    },
+                    Xy {
+                        x0: Bits::ONE,
+                        y0: Bits::of::<2>(),
+                        x1: Bits::of::<3>(),
+                        y1: Bits::of::<4>(),
+                    },
+                ));
                 if target_bits & 1 != 0 {
                     model.apply(false, [true; 4], [7; 4]);
                     model.apply(true, selected, [1, 2, 3, 4]);
@@ -316,8 +311,7 @@ fn check_xy_masks(masks: std::ops::Range<u32>) {
                         .iter()
                         .rposition(|i| i.def().mnemonic() == "ADDRCRXY")
                         .unwrap();
-                    restore[cursor] =
-                        adc::advance_cursor(target, Coordinates::ALL, Xy::default()).unwrap();
+                    restore[cursor] = adc::advance_cursor(target, Coordinates::ALL, Xy::default());
                     let restored = harness::run(
                         dev,
                         &Run::roles(Roles {
@@ -346,13 +340,12 @@ fn check_xy_masks(masks: std::ops::Range<u32>) {
                     mutant[cursor] = adc::increment(
                         target,
                         Xy {
-                            x0: 1,
-                            y0: 2,
-                            x1: 3,
-                            y1: 4,
+                            x0: Bits::ONE,
+                            y0: Bits::of::<2>(),
+                            x1: Bits::of::<3>(),
+                            y1: Bits::of::<4>(),
                         },
-                    )
-                    .unwrap();
+                    );
                     let bad = harness::run(
                         dev,
                         &Run::roles(Roles {
@@ -409,11 +402,10 @@ fn large_live_row_increments_match_documented_addressing() {
         adc::increment(
             Targets::UNPACKER0,
             Xy {
-                y0: 7,
+                y0: Bits::of::<7>(),
                 ..Xy::default()
             },
-        )
-        .unwrap(),
+        ),
         1171,
     ));
     unpack.push(dp::unpack_instruction());
@@ -715,30 +707,24 @@ fn unpacker1_and_packer_targets_select_their_own_counters() {
                     .unwrap(),
             );
             unpack.push(dp::set_adc_x(dp::Unpacker::SrcB, 0, 15));
-            unpack.push(
-                adc::increment(
-                    target,
-                    Xy {
-                        y0: 7,
-                        ..Xy::default()
-                    },
-                )
-                .unwrap(),
-            );
-            unpack.push(
-                adc::advance_cursor(
-                    target,
-                    Coordinates {
-                        y0: true,
-                        ..Coordinates::default()
-                    },
-                    Xy {
-                        y0: 2,
-                        ..Xy::default()
-                    },
-                )
-                .unwrap(),
-            );
+            unpack.push(adc::increment(
+                target,
+                Xy {
+                    y0: Bits::of::<7>(),
+                    ..Xy::default()
+                },
+            ));
+            unpack.push(adc::advance_cursor(
+                target,
+                Coordinates {
+                    y0: true,
+                    ..Coordinates::default()
+                },
+                Xy {
+                    y0: Bits::of::<2>(),
+                    ..Xy::default()
+                },
+            ));
             let (i, banks) = Banks::after_reset().unpack_b(dp::UNPACK);
             unpack.push(i);
             unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING));
@@ -797,30 +783,24 @@ fn unpacker1_and_packer_targets_select_their_own_counters() {
             pack.extend(dp::config_program(&words));
             pack.extend(dp::pack_rows(4));
             let last = pack.pop().unwrap();
-            pack.push(
-                adc::increment(
-                    target,
-                    Xy {
-                        y0: 7,
-                        ..Xy::default()
-                    },
-                )
-                .unwrap(),
-            );
-            pack.push(
-                adc::advance_cursor(
-                    target,
-                    Coordinates {
-                        y0: true,
-                        ..Coordinates::default()
-                    },
-                    Xy {
-                        y0: 4,
-                        ..Xy::default()
-                    },
-                )
-                .unwrap(),
-            );
+            pack.push(adc::increment(
+                target,
+                Xy {
+                    y0: Bits::of::<7>(),
+                    ..Xy::default()
+                },
+            ));
+            pack.push(adc::advance_cursor(
+                target,
+                Coordinates {
+                    y0: true,
+                    ..Coordinates::default()
+                },
+                Xy {
+                    y0: Bits::of::<4>(),
+                    ..Xy::default()
+                },
+            ));
             pack.push(last);
             pack.push(backend::wait_for_packer(Before::EVERYTHING));
             let out = harness::run(
@@ -896,30 +876,24 @@ fn adc_mutations_are_local_to_the_issuing_thread() {
     unpack.extend(sync::post_after(sync::Unit::Unpacker0, copied));
     let mut math = vec![dp::state_id()];
     math.extend(sync::take(ready, Before::EVERYTHING));
-    math.push(
-        adc::increment(
-            Targets::UNPACKER0,
-            Xy {
-                y0: 7,
-                ..Xy::default()
-            },
-        )
-        .unwrap(),
-    );
-    math.push(
-        adc::advance_cursor(
-            Targets::UNPACKER0,
-            Coordinates {
-                y0: true,
-                ..Coordinates::default()
-            },
-            Xy {
-                y0: 4,
-                ..Xy::default()
-            },
-        )
-        .unwrap(),
-    );
+    math.push(adc::increment(
+        Targets::UNPACKER0,
+        Xy {
+            y0: Bits::of::<7>(),
+            ..Xy::default()
+        },
+    ));
+    math.push(adc::advance_cursor(
+        Targets::UNPACKER0,
+        Coordinates {
+            y0: true,
+            ..Coordinates::default()
+        },
+        Xy {
+            y0: Bits::of::<4>(),
+            ..Xy::default()
+        },
+    ));
     math.push(backend::nop());
     math.push(sync::post(mutated));
     let mut pack = vec![dp::state_id()];

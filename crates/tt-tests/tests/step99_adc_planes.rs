@@ -1,4 +1,5 @@
 //! Z/W counters and resident planes: independent state/address and raw-bit oracles.
+use tt_isa::isa::Bits;
 use tt_kernels::{
     matmul::Fidelity,
     session::{Session, TileChoice},
@@ -213,8 +214,7 @@ fn simulator_refuses_empty_cursor_mask() {
     assert!(!harness::survives(|dev| {
         let program = [
             tt_kernels::datapath::state_id(),
-            adc::advance_cursor_zw(Targets::UNPACKER0, ZwCoordinates::default(), Zw::default())
-                .unwrap(),
+            adc::advance_cursor_zw(Targets::UNPACKER0, ZwCoordinates::default(), Zw::default()),
         ];
         harness::run(dev, &Run::new(&program).dump_rows(0));
     }));
@@ -275,36 +275,30 @@ fn check_zw_masks(masks: std::ops::Range<u32>) {
                     unpack.push(backend::wait_for_matrix(Before::EVERYTHING));
                     unpack.extend(dp::clear_unpacker0_adcs());
                     unpack.push(dp::set_adc_x_unpack(0, 15));
-                    unpack.push(
-                        adc::increment_zw(
-                            target,
-                            Zw {
-                                z0: inc,
-                                w0: inc,
-                                z1: inc,
-                                w1: inc,
-                            },
-                        )
-                        .unwrap(),
-                    );
-                    unpack.push(
-                        adc::advance_cursor_zw(
-                            target,
-                            ZwCoordinates {
-                                z0: selected[0],
-                                w0: selected[1],
-                                z1: selected[2],
-                                w1: selected[3],
-                            },
-                            Zw {
-                                z0: 1,
-                                w0: 2,
-                                z1: 3,
-                                w1: 4,
-                            },
-                        )
-                        .unwrap(),
-                    );
+                    unpack.push(adc::increment_zw(
+                        target,
+                        Zw {
+                            z0: Bits::new(inc).unwrap(),
+                            w0: Bits::new(inc).unwrap(),
+                            z1: Bits::new(inc).unwrap(),
+                            w1: Bits::new(inc).unwrap(),
+                        },
+                    ));
+                    unpack.push(adc::advance_cursor_zw(
+                        target,
+                        ZwCoordinates {
+                            z0: selected[0],
+                            w0: selected[1],
+                            z1: selected[2],
+                            w1: selected[3],
+                        },
+                        Zw {
+                            z0: Bits::ONE,
+                            w0: Bits::of::<2>(),
+                            z1: Bits::of::<3>(),
+                            w1: Bits::of::<4>(),
+                        },
+                    ));
                     if target_bits & 1 != 0 {
                         model.apply(false, [true; 4], [inc; 4]);
                         model.apply(true, selected, [1, 2, 3, 4]);
@@ -348,8 +342,7 @@ fn check_zw_masks(masks: std::ops::Range<u32>) {
                             .rposition(|i| i.def().mnemonic() == "ADDRCRZW")
                             .unwrap();
                         restore[cursor] =
-                            adc::advance_cursor_zw(target, ZwCoordinates::ALL, Zw::default())
-                                .unwrap();
+                            adc::advance_cursor_zw(target, ZwCoordinates::ALL, Zw::default());
                         let restored = harness::run(
                             dev,
                             &Run::roles(Roles {
@@ -378,13 +371,12 @@ fn check_zw_masks(masks: std::ops::Range<u32>) {
                         mutant[cursor] = adc::increment_zw(
                             target,
                             Zw {
-                                z0: 1,
-                                w0: 2,
-                                z1: 3,
-                                w1: 4,
+                                z0: Bits::ONE,
+                                w0: Bits::of::<2>(),
+                                z1: Bits::of::<3>(),
+                                w1: Bits::of::<4>(),
                             },
-                        )
-                        .unwrap();
+                        );
                         let bad = harness::run(
                             dev,
                             &Run::roles(Roles {
@@ -470,30 +462,24 @@ fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
                     .unwrap(),
             );
             unpack.push(dp::set_adc_x(dp::Unpacker::SrcB, 0, 15));
-            unpack.push(
-                adc::increment_zw(
-                    target,
-                    Zw {
-                        z0: 7,
-                        ..Zw::default()
-                    },
-                )
-                .unwrap(),
-            );
-            unpack.push(
-                adc::advance_cursor_zw(
-                    target,
-                    ZwCoordinates {
-                        z0: true,
-                        ..ZwCoordinates::default()
-                    },
-                    Zw {
-                        z0: 2,
-                        ..Zw::default()
-                    },
-                )
-                .unwrap(),
-            );
+            unpack.push(adc::increment_zw(
+                target,
+                Zw {
+                    z0: Bits::of::<7>(),
+                    ..Zw::default()
+                },
+            ));
+            unpack.push(adc::advance_cursor_zw(
+                target,
+                ZwCoordinates {
+                    z0: true,
+                    ..ZwCoordinates::default()
+                },
+                Zw {
+                    z0: Bits::of::<2>(),
+                    ..Zw::default()
+                },
+            ));
             let (i, banks) = Banks::after_reset().unpack_b(dp::UNPACK);
             unpack.push(i);
             unpack.push(backend::wait_for_unpacker1(Before::EVERYTHING));
@@ -576,30 +562,24 @@ fn zw_unpacker1_and_packer_targets_select_their_own_counters() {
             pack.extend(dp::config_program(&words));
             pack.extend(dp::pack_rows(4));
             let last = pack.pop().unwrap();
-            pack.push(
-                adc::increment_zw(
-                    target,
-                    Zw {
-                        z0: 7,
-                        ..Zw::default()
-                    },
-                )
-                .unwrap(),
-            );
-            pack.push(
-                adc::advance_cursor_zw(
-                    target,
-                    ZwCoordinates {
-                        z0: true,
-                        ..ZwCoordinates::default()
-                    },
-                    Zw {
-                        z0: 4,
-                        ..Zw::default()
-                    },
-                )
-                .unwrap(),
-            );
+            pack.push(adc::increment_zw(
+                target,
+                Zw {
+                    z0: Bits::of::<7>(),
+                    ..Zw::default()
+                },
+            ));
+            pack.push(adc::advance_cursor_zw(
+                target,
+                ZwCoordinates {
+                    z0: true,
+                    ..ZwCoordinates::default()
+                },
+                Zw {
+                    z0: Bits::of::<4>(),
+                    ..Zw::default()
+                },
+            ));
             pack.push(last);
             pack.push(backend::wait_for_packer(Before::EVERYTHING));
             let out = harness::run(
@@ -678,30 +658,24 @@ fn zw_mutations_are_local_to_the_issuing_thread() {
     unpack.extend(sync::post_after(sync::Unit::Unpacker0, copied));
     let mut math = vec![dp::state_id()];
     math.extend(sync::take(ready, Before::EVERYTHING));
-    math.push(
-        adc::increment_zw(
-            Targets::UNPACKER0,
-            Zw {
-                z0: 7,
-                ..Zw::default()
-            },
-        )
-        .unwrap(),
-    );
-    math.push(
-        adc::advance_cursor_zw(
-            Targets::UNPACKER0,
-            ZwCoordinates {
-                z0: true,
-                ..ZwCoordinates::default()
-            },
-            Zw {
-                z0: 4,
-                ..Zw::default()
-            },
-        )
-        .unwrap(),
-    );
+    math.push(adc::increment_zw(
+        Targets::UNPACKER0,
+        Zw {
+            z0: Bits::of::<7>(),
+            ..Zw::default()
+        },
+    ));
+    math.push(adc::advance_cursor_zw(
+        Targets::UNPACKER0,
+        ZwCoordinates {
+            z0: true,
+            ..ZwCoordinates::default()
+        },
+        Zw {
+            z0: Bits::of::<4>(),
+            ..Zw::default()
+        },
+    ));
     math.push(backend::nop());
     math.push(sync::post(mutated));
     let mut pack = vec![dp::state_id()];
@@ -813,18 +787,18 @@ fn input_masks_eight_bits_but_output_uses_thirteen_bits() {
                     let n = left.min(7);
                     let by = if w {
                         Zw {
-                            w0: n,
-                            w1: n,
+                            w0: Bits::new(n).unwrap(),
+                            w1: Bits::new(n).unwrap(),
                             ..Default::default()
                         }
                     } else {
                         Zw {
-                            z0: n,
-                            z1: n,
+                            z0: Bits::new(n).unwrap(),
+                            z1: Bits::new(n).unwrap(),
                             ..Default::default()
                         }
                     };
-                    unpack.push(adc::increment_zw(Targets::UNPACKER0, by).unwrap());
+                    unpack.push(adc::increment_zw(Targets::UNPACKER0, by));
                     left -= n;
                 }
                 unpack.push(dp::unpack_instruction());
@@ -906,33 +880,27 @@ fn traversal_negative_controls_disagree_with_oracle() {
                     unpack.push(dp::unpack_instruction());
                     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
                     if z == 0 && mutant != 1 {
-                        unpack.push(
-                            adc::increment_zw(
-                                Targets::UNPACKER0,
-                                Zw {
-                                    z0: 1,
-                                    z1: 1,
-                                    ..Default::default()
-                                },
-                            )
-                            .unwrap(),
-                        );
+                        unpack.push(adc::increment_zw(
+                            Targets::UNPACKER0,
+                            Zw {
+                                z0: Bits::ONE,
+                                z1: Bits::ONE,
+                                ..Default::default()
+                            },
+                        ));
                     }
                 }
                 if w == 0 {
                     let by = Zw {
-                        w0: 1,
-                        w1: 1,
+                        w0: Bits::ONE,
+                        w1: Bits::ONE,
                         ..Default::default()
                     };
-                    unpack.push(
-                        if mutant == 3 {
-                            adc::increment_zw(Targets::UNPACKER0, by)
-                        } else {
-                            adc::advance_cursor_zw(Targets::UNPACKER0, ZwCoordinates::ALL, by)
-                        }
-                        .unwrap(),
-                    );
+                    unpack.push(if mutant == 3 {
+                        adc::increment_zw(Targets::UNPACKER0, by)
+                    } else {
+                        adc::advance_cursor_zw(Targets::UNPACKER0, ZwCoordinates::ALL, by)
+                    });
                 }
             }
             let pack = dp::pack_tile_from_dst(dp::OUT, 0);

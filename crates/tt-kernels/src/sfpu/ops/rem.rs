@@ -56,7 +56,8 @@
 
 use super::super::kernel::{A_ROW, B_ROW, OUT_ROW, SPILL_ROW};
 use super::super::{Cond, Format, LReg, Program, Scope};
-use tt_isa::isa::generated::encode;
+use tt_isa::isa::generated::typed;
+use tt_isa::isa::Bits;
 
 const L0: LReg = LReg::L0;
 const L1: LReg = LReg::L1;
@@ -106,24 +107,34 @@ pub enum Divisor {
 /// `SFPPUSHC`/`SFPPOPC` without the builder's scope: the builder's flag
 /// predicate would be `SFPSETCC`, here it is `SFPIADD`'s own condition code.
 fn push(p: &mut Program) {
-    p.raw(encode::sfppushc(0, 0).unwrap());
+    p.raw(typed::sfppushc(Bits::ZERO, Bits::ZERO));
 }
 
 fn pop(p: &mut Program) {
-    p.raw(encode::sfppopc(0, 0).unwrap());
+    p.raw(typed::sfppopc(Bits::ZERO, Bits::ZERO));
 }
 
 /// `d = c + imm`, lanes kept (flag `>= 0` of the result) among those enabled.
 fn iadd_imm_keep_nonneg(p: &mut Program, c: LReg, imm: i32, d: LReg) {
     assert!((-2048..2048).contains(&imm));
     // `SFPIADD_MOD1_ARG_IMM | SFPIADD_MOD1_CC_GTE0`.
-    p.raw(encode::sfpiadd(imm as u32 & 0xfff, c.index(), d.index(), 1 | 8).unwrap());
+    p.raw(typed::sfpiadd(
+        Bits::low(imm as u32),
+        c.operand(),
+        d.operand(),
+        Bits::of::<{ 1 | 8 }>(),
+    ));
 }
 
 /// `d = c + d`, lanes kept where the result is negative.
 fn iadd_keep_neg(p: &mut Program, c: LReg, d: LReg) {
     // `SFPIADD_MOD1_ARG_LREG_DST | SFPIADD_MOD1_CC_LT0`.
-    p.raw(encode::sfpiadd(0, c.index(), d.index(), 0).unwrap());
+    p.raw(typed::sfpiadd(
+        Bits::ZERO,
+        c.operand(),
+        d.operand(),
+        Bits::ZERO,
+    ));
 }
 
 /// The program: one row-group loop over the tile.

@@ -44,6 +44,18 @@ impl Semaphore {
     /// How many there are (`SyncUnit.md`: `Semaphores[8]`).
     pub const COUNT: u8 = 8;
 
+    /// Each of them, by index.
+    pub const ALL: [Semaphore; Self::COUNT as usize] = [
+        Semaphore(0),
+        Semaphore(1),
+        Semaphore(2),
+        Semaphore(3),
+        Semaphore(4),
+        Semaphore(5),
+        Semaphore(6),
+        Semaphore(7),
+    ];
+
     /// Semaphore `index`, if there is one.
     pub const fn new(index: u8) -> Option<Semaphore> {
         if index < Self::COUNT {

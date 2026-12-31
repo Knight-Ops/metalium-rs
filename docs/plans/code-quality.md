@@ -84,7 +84,7 @@ The numbers group the work by layer; the barrier at a layer's end lists the chec
 - **Scope**, each once `tt-firmware` takes the type:
   - `Descriptor::decode`, `record::Sink`, `record::expand*` and `PrefetchCursor`'s items refuse with a bare `u32`; give them `MoverError`, which is one word and compiles to the same code. The bare-word constants `dm::error::*` and `eth::mover::error::*` then go.
   - Remove the empty `profile` feature, which `tt-firmware` and `tt-firmware-images` still pass on.
-- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed layer in `tt-kernels/src/sfpu`. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path.
+- **Left on purpose:** `expand_for` (`dm/record/expand.rs`) stays one function: a function a record, all `#[inline(always)]`, made both movers' images larger and moved their hot code. `L1Addr`, `MoverEntry` and enums for op and status words have no user that they would make safer: the words are matched beside raw list and L1 words. The `u32` encoders of `sfpu.rs` stay beside the typed ones (`LReg::store`, `Destination`): a gate also encodes what they refuse. A `READ` or `WRITE` with words 6 or 7 set is not refused: the check would sit on the movers' hottest path.
 - **Gate:** `cargo test -p tt-isa`, `cargo clippy -p tt-isa --all-targets -- -D warnings`, `cargo xtask gen-isa --check`, `cargo xtask gen-cfg --check`, `cargo xtask fw-size`.
 
 ### `W1.B` — `tt-firmware` & `tt-firmware-images`: `tt-isa`'s types in the mover
@@ -148,7 +148,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
 - **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,datapath/**,fpu.rs,source_banks.rs}`.
 - **Scope:**
-  - `block_jobs` (`tile_op/lower.rs`, 354L), `diagnostic_impl` (`source_banks.rs`, 303L) and `eltwise_spread` (`tile_op/sfpu.rs`, 235L) are each still one function: cut them where a stage has a name.
+  - `block_jobs` (`tile_op/lower.rs`, 354L) and `eltwise_spread` (`tile_op/sfpu.rs`, 235L) are each still one function: cut them where a stage has a name.
   - `matmul/host_tilize.rs` knows FP32's face order beside `tt-layout`, whose own path goes datum by datum: move the fast path (`tilize_serial`, `detilize_band`) there, and leave the threads here.
   - `tile_op::matmul()` (ten arguments, its callers in `tensor/`) and `matmul::matmul` (nine) still allow `too_many_arguments`.
   - Converge matmul entry onto `TileOp`/`Microkernel` (retiring `matmul_on`'s host-staged path per `roadmap.md`).

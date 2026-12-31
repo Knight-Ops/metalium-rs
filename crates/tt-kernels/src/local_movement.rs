@@ -197,7 +197,7 @@ impl Local {
                     && (dst + offset) % n == 0
                     && src.is_none_or(|s| (s + offset) % n == 0)
             })
-            .unwrap();
+            .expect("a byte is always aligned");
             self.scalar(src.map(|s| s + offset), dst + offset, width);
             offset += u64::from(width.bytes());
         }

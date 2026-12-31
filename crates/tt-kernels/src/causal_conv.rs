@@ -28,7 +28,7 @@ use tt_isa::{
     backend::{self, set_gpr, Before, ConfigWord, ConfigWords, Gpr},
     cfg::generated::{thcon, unpack1},
     dm::{record, TILE_DATA, TILE_SLOT},
-    isa::{generated::encode, Instruction},
+    isa::{generated::typed, Bits, Instruction},
     sync::{self, Unit},
 };
 
@@ -39,6 +39,7 @@ use crate::{
         pack_tile_from_dst_gpr, set_adc_x_unpack, state_id, thread_config, tile_base_units,
         unpack_config, unpack_instruction, DST_BASE,
     },
+    emit,
     l1::Requirements,
     memo::{KeptPrograms, Scalar},
     sfpu::{
@@ -291,15 +292,16 @@ fn tap_runs(kernel: usize) -> Vec<Run> {
     out
 }
 
-/// `SETADC` of one unpacker-0 counter: `channel`, `xyzw` 0..4 for X, Y, Z, W.
-fn set_adc(channel: u32, xyzw: u32, value: u32) -> Instruction {
-    encode::Setadc::ZERO
-        .u0(1)
-        .channel(channel)
-        .xyzw(xyzw)
-        .new_value(value)
-        .encode()
-        .unwrap()
+/// `SETADC` of one unpacker-0 counter of `channel`: `xyzw` is 0 to 3 for X, Y, Z, W.
+fn set_adc(channel: Bits<1>, xyzw: Bits<2>, value: u32) -> Instruction {
+    typed::Setadc {
+        u0: Bits::ONE,
+        channel,
+        xyzw,
+        new_value: Bits::new(value).expect("a counter takes eighteen bits"),
+        ..typed::Setadc::ZERO
+    }
+    .encode()
 }
 
 /// One run's four words: the datums, the `Dst` row, the slot, the unpack. Back to back with the
@@ -307,8 +309,8 @@ fn set_adc(channel: u32, xyzw: u32, value: u32) -> Instruction {
 fn run_words(r: Run) -> [Instruction; 4] {
     [
         set_adc_x_unpack(r.first, r.first + r.count - 1),
-        set_adc(1, 1, r.dst_row),
-        set_adc(0, 2, r.z),
+        set_adc(Bits::ONE, Bits::ONE, r.dst_row),
+        set_adc(Bits::ZERO, Bits::of::<2>(), r.z),
         unpack_instruction(),
     ]
 }
@@ -433,19 +435,12 @@ pub fn roles(
     unpack.extend(clear_unpacker0_adcs());
     let mut words = ConfigWords::new();
     unpack_config(&mut words, flat_descriptor(SLOT_DATUMS), layout.taps_at);
-    words
-        .set(unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 64)
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (unpack1::UNP0_ADDR_CTRL_XY_REG_1_Ystride, 64),
+        (thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE),
+    ]));
     unpack.extend(config_program(&words));
-    unpack.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    unpack.push(backend::wait_for_config(Before::UNPACKER));
     unpack.extend(clear_unpacker0_adcs());
     set(&mut unpack, UNPACK_STRIDE_GPR, stride);
     set(
