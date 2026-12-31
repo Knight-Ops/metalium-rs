@@ -4,6 +4,7 @@ use burn_tensor::{Int, Tensor};
 
 use super::card_op::{burn_float, card_op, card_op_or, device_float, float};
 use super::*;
+use crate::config::BurnTtConfig;
 
 /// A router's choice and its weights as one op, `(ids, weights)`: the ascending indices of each
 /// row's `k` largest elements of `select` ([`top_k_ids`]), and `source`'s elements at them divided
@@ -207,8 +208,7 @@ pub fn row_products<B: burn_backend::Backend>(
     w: &Tensor<B, 2>,
 ) -> Option<Tensor<B, 2>> {
     // `TT_ROW_PRODUCTS=0`: off, the caller's composition (`docs/guide/matmul.md`).
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("TT_ROW_PRODUCTS").as_deref() == Ok("0")) {
+    if !BurnTtConfig::get().row_products {
         return None;
     }
     let ([t, h], [h2, e]) = (x.dims(), w.dims());

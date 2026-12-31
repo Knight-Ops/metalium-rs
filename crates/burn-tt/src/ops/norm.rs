@@ -4,11 +4,14 @@
 //! puts in a block of its own, so on `Tt` the product by `gamma` was an op after the norm. One op
 //! on a decode row here, bit for bit the composition `(x / sqrt(mean(x x) + eps)) * gamma`.
 
+use crate::server::Float;
 use burn_backend::DType;
 use burn_tensor::Tensor;
 
 use super::card_op::{card_op_always, card_op_or, float as operand, on_card};
 use super::*;
+use crate::config::BurnTtConfig;
+use crate::server::NormBlocks;
 use crate::TtTensor;
 
 /// Norms scaled inside the norm's op since the process started ([`rms_norm_count`]).
@@ -74,7 +77,7 @@ pub(crate) fn rms_norm_native_as(
         d.buffer.id,
         Some(g.buffer.id),
         eps,
-        out == DType::BF16,
+        Float::of(out),
     );
     NATIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Some(device_result_shaped(
@@ -207,16 +210,9 @@ pub(crate) fn rms_norm_tt_as(x: TtTensor, gamma: TtTensor, eps: f32, out: DType)
     made
 }
 
-/// Whether [`rms_norm`] takes the norm (`TT_RMS_NORM_SCALED=0` declines it, so a model runs its
-/// module: the measurement's baseline). Read once.
-fn scaled_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("TT_RMS_NORM_SCALED").as_deref() != Ok("0"))
-}
-
 /// Burn's `RmsNorm` with its scale, `x / sqrt(mean(x x) + eps) * gamma` over the last dimension,
 /// as one op on `TtBackend` and `Tt` (a decode row; elsewhere the norm and the product), bit for
-/// bit `RmsNorm::forward` there. `None` on any other backend: the caller runs the module. The
+/// bit `RmsNorm::forward` there. `None` on any other backend, or with `TT_RMS_NORM_SCALED=0`: the caller runs the module. The
 /// manual fusion of an op every pre-norm model runs, where burn-fusion's blocks keep a fuser from
 /// seeing the scale.
 pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
@@ -227,7 +223,9 @@ pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
     // `RmsNorm::forward` takes a half type's statistic in F32 and casts it back: that composition
     // is the module's own, which a BF16 pair takes as it is (`rms_norm_bf16`).
     let pair = (x.dtype(), gamma.dtype());
-    if !matches!(pair, (DType::F32, DType::F32) | (DType::BF16, DType::BF16)) || !scaled_on() {
+    if !matches!(pair, (DType::F32, DType::F32) | (DType::BF16, DType::BF16))
+        || !BurnTtConfig::get().rms_norm_scaled
+    {
         return None;
     }
     let eps = eps as f32;
@@ -306,14 +304,8 @@ fn rms_norm_grouped_native(
     if [g.buffer.rows, g.buffer.cols] != [1, cols] || d.buffer.cols != cols || d.transposed {
         return Err("x or gamma is not stored as rows of the tensor's own width".into());
     }
-    let (id, dims) = crate::server::rms_norm_grouped(
-        x.device,
-        d.buffer.id,
-        Some(g.buffer.id),
-        group,
-        eps,
-        false,
-    );
+    let (id, dims) =
+        crate::server::rms_norm_grouped(x.device, d.buffer.id, Some(g.buffer.id), group, eps);
     GROUPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(device_result_shaped(
         x.device,
@@ -601,9 +593,7 @@ fn rms_norm_heads_native(x: &TtTensor, gamma: &TtTensor, eps: f32) -> Option<TtT
     let (id, dims) = crate::server::rms_norm_blocks(
         x.device,
         v.src.buffer.id,
-        rows,
-        width,
-        at,
+        NormBlocks { rows, width, at },
         Some(g.buffer.id),
         eps,
     );

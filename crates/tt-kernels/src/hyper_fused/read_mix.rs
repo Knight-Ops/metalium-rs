@@ -429,7 +429,7 @@ impl MixBlock<'_> {
     fn read_w(&self) -> Vec<Entry> {
         let Operands { m_low, w_up, .. } = self.of;
         let ht = self.of.tiles()[0];
-        let a = unread_row(m_low, m_low.cols, Elem::F32);
+        let a = unread_row(m_low, m_low.cols);
         let streams = self.kernels.iter().enumerate();
         streams
             .flat_map(|(s, k)| gather_of_block(&k.block, s * ht + self.j0, a, w_up))

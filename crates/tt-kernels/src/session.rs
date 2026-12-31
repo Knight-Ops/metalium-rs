@@ -109,7 +109,7 @@ mod unit;
 mod unit_queue;
 
 pub use crate::config::refuse_retired_settings;
-pub use bringup::{tensix_grid, TileChoice, ALL_BABIES_HELD};
+pub use bringup::{tensix_grid, OpenFailed, TileChoice, ALL_BABIES_HELD};
 pub use dataflow::{BatchTable, DataflowProgress, DataflowStats};
 pub use error::SessionError;
 pub use host_io::Tilize;

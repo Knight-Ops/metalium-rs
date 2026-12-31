@@ -21,6 +21,7 @@ use crate::sfpu::kernel::{Formats, Operands};
 use crate::sfpu::norm::{self, Statistic};
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce;
+use crate::sfpu::SfpuOp;
 
 /// The element-wise kernels after a statistic's: a run of a row's tiles by the statistic, then the
 /// products by a scale if there is one.
@@ -50,8 +51,8 @@ impl AppliedAt {
 impl Applied {
     /// `kind` of `rows` rows by their column, and with `scale` (how its tiles meet the rows'), the
     /// products by it.
-    fn new(kind: u32, rows: usize, scale: Option<Broadcast>, last: Formats) -> Self {
-        let over_rows = |kind: u32, bcast: Broadcast| RowsOp {
+    fn new(kind: SfpuOp, rows: usize, scale: Option<Broadcast>, last: Formats) -> Self {
+        let over_rows = |kind: SfpuOp, bcast: Broadcast| RowsOp {
             bcast,
             rows: eltwise_rows(kind, rows),
             ..RowsOp::whole(kind)

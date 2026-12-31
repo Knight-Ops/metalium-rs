@@ -28,6 +28,7 @@ use tt_isa::l1::PROGRAMS;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -54,7 +55,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

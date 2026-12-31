@@ -3,7 +3,7 @@
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::TopKOps;
-use crate::server::{BufferId, DramBuffers, SortedBuffers};
+use crate::server::{BufferId, DramBuffers, NormBlocks, SortedBuffers};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
 
@@ -194,14 +194,11 @@ impl DramBuffers {
     }
 
     /// A grouped RMSNorm over each group's block of `src` (`Session::rms_norm_grouped_blocks_as`).
-    #[allow(clippy::too_many_arguments)]
     pub fn rms_norm_blocks<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         src: BufferId,
-        rows: usize,
-        width: usize,
-        at: &[[usize; 2]],
+        of: &NormBlocks,
         gamma: Option<BufferId>,
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -211,7 +208,14 @@ impl DramBuffers {
             None => None,
         };
         let c = s
-            .rms_norm_grouped_blocks_as(&ta, rows, width, at, tg.as_ref(), eps, Elem::F32)
+            .rms_norm_grouped_blocks_as(
+                &ta,
+                [of.rows, of.width],
+                &of.at,
+                tg.as_ref(),
+                eps,
+                Elem::F32,
+            )
             .map_err(TtError::from)?;
         Ok(self.insert_any(c))
     }

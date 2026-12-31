@@ -35,22 +35,6 @@ use tt_isa::isa::Instruction;
 /// The rows and columns of the tile solved.
 pub const N: usize = 32;
 
-std::thread_local! {
-    static WRONG_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Gate-only negative control of [`program`]: each step's `a_ij` broadcast from the lane beside
-/// column `j`'s (another column of `A`), on this thread, which the solve's gate must catch.
-#[doc(hidden)]
-pub fn probe_wrong_lane(on: bool) {
-    WRONG_LANE.with(|r| r.set(on));
-}
-
-/// Whether [`probe_wrong_lane`] is on, on this thread (the key of every kept program holds it).
-pub(super) fn probing() -> bool {
-    WRONG_LANE.with(|r| r.get())
-}
-
 /// The `Dst` address of row group `g` (rows `4 g .. 4 g + 4`) of the eight-column block `block`
 /// (face column `block / 2`, odd columns if `block` is odd) of the tile at `base`.
 fn group_at(base: u32, g: usize, block: usize) -> u32 {
@@ -65,7 +49,18 @@ fn block_of(j: usize) -> (usize, u32) {
 
 /// The math program: `Y = (I + A)^-1 X` (see the module documentation).
 pub fn program() -> Vec<Instruction> {
-    let wrong = WRONG_LANE.with(|r| r.get());
+    with_lane_off_by(0)
+}
+
+/// Gate-only negative control of [`program`]: each step's `a_ij` broadcast from the lane beside
+/// column `j`'s (another column of `A`), which the solve's gate must catch.
+#[doc(hidden)]
+pub fn wrong_lane_program() -> Vec<Instruction> {
+    with_lane_off_by(1)
+}
+
+/// [`program`], each step's `a_ij` broadcast from the lane `off` past column `j`'s.
+fn with_lane_off_by(off: u32) -> Vec<Instruction> {
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
     // `y_j` of the four eight-column blocks, and what a step computes with.
     let held = [LReg::L0, LReg::L1, LReg::L2, LReg::L3];
@@ -92,7 +87,7 @@ pub fn program() -> Vec<Instruction> {
         p.transpose4();
         // `2 (lane & 7) - 2 lane_j`: zero only in column `j`'s lane of each lane row.
         let (ablock, lane) = block_of(j);
-        let lane = if wrong { (lane + 1) % 8 } else { lane };
+        let lane = (lane + off) % 8;
         p.loadi_bits(column, 14);
         p.and(LReg::LANE_X2, column, column);
         if lane > 0 {
@@ -272,9 +267,7 @@ mod tests {
     #[test]
     fn the_wrong_lane_is_seen() {
         let (x, a) = tiles(7);
-        probe_wrong_lane(true);
-        let prog = program();
-        probe_wrong_lane(false);
+        let prog = wrong_lane_program();
         let mut v = Vector::new();
         v.put_tile(A_ROW as usize, &x);
         v.put_tile(B_ROW as usize, &a);

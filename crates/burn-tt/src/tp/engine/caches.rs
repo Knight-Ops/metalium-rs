@@ -2,7 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::engine::CacheOps;
-use crate::server::{BufferId, DramBuffers};
+use crate::server::{BufferId, DramBuffers, Update};
 use crate::tp::run::Map;
 use crate::tp::TpEngine;
 use tt_device::Transport;
@@ -14,34 +14,22 @@ where
 {
     fn causal_conv(
         &mut self,
-        x: BufferId,
+        operands: [BufferId; 3],
         x_cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        taps: BufferId,
         dilation: usize,
         epilogue: tt_kernels::causal_conv::Epilogue,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("causal_conv", |bf, s, m| {
-            bf.causal_conv(
-                s,
-                m.id(x)?,
-                x_cols,
-                m.id(state)?,
-                m.id(taps)?,
-                dilation,
-                epilogue,
-            )
+            bf.causal_conv(s, m.each(operands)?, x_cols, dilation, epilogue)
         })
     }
     fn conv_carry(
         &mut self,
-        x: BufferId,
+        operands: [BufferId; 3],
         x_cols: Option<tt_kernels::causal_conv::Cols>,
-        state: BufferId,
-        index: BufferId,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("conv_carry", |bf, s, m| {
-            bf.conv_carry(s, m.id(x)?, x_cols, m.id(state)?, m.id(index)?)
+            bf.conv_carry(s, m.each(operands)?, x_cols)
         })
     }
     fn attention_chosen(
@@ -65,16 +53,12 @@ where
         buffers: [BufferId; 3],
         heads: &[[usize; 2]],
         d: usize,
-        into: bool,
+        update: Update,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let mut write = |bf: &mut DramBuffers, s: &mut Session<T>, m: &Map<'_>| {
-            let mut b = buffers;
-            for x in &mut b {
-                *x = m.id(*x)?;
-            }
-            bf.write_blocks(s, b, heads, d, into)
+            bf.write_blocks(s, m.each(buffers)?, heads, d, update)
         };
-        if into {
+        if update == Update::InPlace {
             let [(_, dims), _] = self.each("a cache's write", &mut write)?;
             return Ok((buffers[0], dims));
         }

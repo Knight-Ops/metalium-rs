@@ -11,6 +11,7 @@ use burn::tensor::{activation, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
 use tt_kernels::tensor::Operand;
 use tt_tests::backend::GATE_TILE;
@@ -130,7 +131,7 @@ fn every_kind_matches_flex_bit_for_bit() {
                 let b = s.upload(&bv, r, c).unwrap();
                 let bias = s.upload(&row, 1, c).unwrap();
                 let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
-                let cases: Vec<(&str, u32, f32, bool, Vec<u32>)> = vec![
+                let cases: Vec<(&str, SfpuOp, f32, bool, Vec<u32>)> = vec![
                     ("add", kind::ADD, 0.0, false, bits(fa.clone() + fb.clone())),
                     ("sub", kind::SUB, 0.0, false, bits(fa.clone() - fb.clone())),
                     ("mul", kind::MUL, 0.0, false, bits(fa.clone() * fb.clone())),

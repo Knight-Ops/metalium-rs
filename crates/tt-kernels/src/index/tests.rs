@@ -5,6 +5,7 @@ use super::dense::{
 use super::scatter::{scatter_row_segments_jobs, scatter_rows_jobs, Repeats};
 use super::select::{select_width, SELECT_TILES};
 use super::*;
+use crate::job::records;
 use crate::tensor::{BlockOperand, DramAlloc};
 use std::collections::HashMap;
 use tt_isa::dm::face_index;
@@ -55,10 +56,7 @@ impl Card {
                         other => panic!("a read entry {other:#x}"),
                     }
                 }
-                let mut at = 0;
-                while at < b.write.len() {
-                    let n = record::len(b.write[at][0]);
-                    let rec = &b.write[at..at + n];
+                for rec in records(&b.write) {
                     let mut writes = Vec::new();
                     record::expand_writes(
                         rec,
@@ -75,7 +73,6 @@ impl Card {
                             self.gddr.insert((e[1], e[3] as u64 + i as u64), v);
                         }
                     }
-                    at += n;
                 }
             }
         }

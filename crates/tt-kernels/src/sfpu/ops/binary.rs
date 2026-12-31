@@ -227,12 +227,11 @@ const STAGE_ROWS: [u32; 3] = [
     super::kernel::SPILL_ROW + 64,
 ];
 
-/// Whether `kind`'s whole-tile program is [staged](staged_at) into replayed row loops.
-pub fn is_staged(kind: u32) -> bool {
-    matches!(
-        SfpuOp::try_from(kind),
-        Ok(SfpuOp::Binary(BinaryOp::SubExp | BinaryOp::Div))
-    )
+impl SfpuOp {
+    /// Whether its whole-tile program is [staged](staged_at) into replayed row loops.
+    pub fn is_staged(self) -> bool {
+        matches!(self, SfpuOp::Binary(BinaryOp::SubExp | BinaryOp::Div))
+    }
 }
 
 /// `op`'s whole-tile program as row loops short enough to replay, where its body is not

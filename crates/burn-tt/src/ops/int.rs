@@ -8,6 +8,7 @@ use super::*;
 use burn_backend::{BoolDType, Scalar};
 use num_traits::ToPrimitive;
 use tt_kernels::sfpu::reduce::ReduceOp;
+use tt_kernels::sfpu::SfpuOp;
 
 kinds::moves_words! {
     empty: int_empty, swap_dims: int_swap_dims;
@@ -21,7 +22,7 @@ kinds::moves_plain_words! {
 }
 
 /// `kind` of two tensors, one of which may be a row, a column or a block of the other's.
-fn binary(op: &str, kind: u32, lhs: &TtTensor, rhs: &TtTensor) -> TtTensor {
+fn binary(op: &str, kind: SfpuOp, lhs: &TtTensor, rhs: &TtTensor) -> TtTensor {
     device_eltwise(kind, 0.0, lhs, Some(rhs)).unwrap_or_else(|| {
         let operands = format_args!("lhs=({}), rhs=({})", context(lhs), context(rhs));
         fail(op, operands)
@@ -29,7 +30,7 @@ fn binary(op: &str, kind: u32, lhs: &TtTensor, rhs: &TtTensor) -> TtTensor {
 }
 
 /// `kind` of a tensor and a scalar, which wraps to I32 as Flex's `as i32` does.
-fn with_scalar(op: &str, kind: u32, lhs: &TtTensor, rhs: Scalar) -> TtTensor {
+fn with_scalar(op: &str, kind: SfpuOp, lhs: &TtTensor, rhs: Scalar) -> TtTensor {
     let Some(value) = rhs.to_i64() else {
         let why = format_args!("lhs=({}), rhs={rhs:?} is not an integer", context(lhs));
         fail(op, why)

@@ -13,11 +13,11 @@ use std::path::PathBuf;
 
 use tt_device::Device;
 use tt_isa::noc::{Noc0, NocCoord};
-use tt_kernels::link::Link;
+use tt_kernels::link::{Link, Mover};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::matmul_on;
 use tt_kernels::shard::{Chip, Fabric};
-use tt_ttsim::{fork_scope, Simulator};
+use tt_ttsim::{fork_scope, LibTtsim, Simulator};
 
 const BUDGET: u64 = 4_000_000;
 
@@ -155,6 +155,57 @@ fn the_four_chip_ring_routes_chip_2_through_a_neighbour() {
         assert_eq!(fab.route(1), Some(&[0, 1][..]));
         assert_eq!(fab.route(3), Some(&[0, 3][..]));
         assert_eq!(fab.route(2).map(<[usize]>::len), Some(3));
+    });
+    if let Err(e) = r {
+        panic!("{e}");
+    }
+}
+
+/// A fabric one of whose sessions does not open parks the E1s of every chip when it is dropped, that
+/// chip's too: only the device given to the session reaches them.
+#[test]
+fn a_fabric_whose_session_does_not_open_parks_its_e1s() {
+    use tt_device::tlb::WindowKind;
+    // An Ethernet tile: a session computes on none.
+    let no_tensix = NocCoord::new(1, 1).unwrap();
+    let r = fork_scope(|| {
+        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
+        let link = x2_links()[0].2;
+        // How far an E1's loop gets in a while: nowhere once it is parked.
+        let beats = |d: &mut Device<LibTtsim<'_>>, end| {
+            let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+            let before = Mover::state(d, &w, end).unwrap().heartbeat;
+            d.tick(100_000);
+            before.abs_diff(Mover::state(d, &w, end).unwrap().heartbeat)
+        };
+        let ends = [link.a, link.b];
+        for failing in 0..2 {
+            let chips = (sim.transports().into_iter().enumerate())
+                .map(|(c, t)| {
+                    let compute = if c == failing { no_tensix } else { at(3, 4) };
+                    Chip::new(Device::open(t).unwrap(), compute, at(6, 7)).unwrap()
+                })
+                .collect();
+            let mut fabric = Fabric::new(
+                chips,
+                &x2_links(),
+                tt_firmware_images::ROLES,
+                tt_firmware_images::ETH_E1,
+            )
+            .unwrap();
+            let (b, nc) = (tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1);
+            let opened = fabric.enable_resident(b, nc);
+            assert!(opened.is_err(), "chip {failing} computes on no Tensix tile");
+            // The control: both E1s run until the fabric goes.
+            for (chip, end) in fabric.chips.iter_mut().zip(ends) {
+                assert!(beats(chip.device(), end) > 0, "chip {failing} fails");
+            }
+            drop(fabric);
+            for (t, end) in sim.transports().into_iter().zip(ends) {
+                let left = beats(&mut Device::open(t).unwrap(), end);
+                assert_eq!(left, 0, "{end:?} runs on: chip {failing} failed");
+            }
+        }
     });
     if let Err(e) = r {
         panic!("{e}");

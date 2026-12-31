@@ -15,7 +15,7 @@ use crate::profile::intern;
 use crate::server::engine::BufferOps;
 #[cfg(doc)]
 use crate::server::engine::PlacementOps;
-use crate::server::BufferId;
+use crate::server::{BufferId, RoutedProduct};
 
 impl Experts {
     /// Whether `what`, a product of `mode` over blocks of `block` tiles, reads its `B` as these are dealt.
@@ -168,18 +168,15 @@ where
     /// at once (`A` of `t` rows, ids rows `row..row + t`): each card's product of the `t` rows is one
     /// op, and `down`'s `[t, N]` halves cross as one exchange (at most 16 rows,
     /// [`TpEngine::partials_as_halves`]), not one a row.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn routed_by_expert(
         &mut self,
         a: BufferId,
         x: Experts,
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: Routed,
+        of: RoutedProduct,
         fidelity: Fidelity,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        x.read_by(mode, block, "a routed product")?;
+        x.read_by(of.mode, of.block, "a routed product")?;
         let local = self.local_ids(ids, x.held)?;
         let a_ids = match self.placed.get(&a) {
             Some(Placed::Local(l)) => l.ids,
@@ -188,9 +185,7 @@ where
         let mut r = [(BufferId::MAX, [0usize; 2]); 2];
         for c in 0..2 {
             let s = self.mesh.card(c);
-            match self.bufs[c].matmul_routed(
-                s, a_ids[c], x.ids[c], local[c], row_k, block, mode, fidelity,
-            ) {
+            match self.bufs[c].matmul_routed(s, a_ids[c], x.ids[c], local[c], of, fidelity) {
                 Ok(p) => r[c] = p,
                 Err(e) => {
                     if c == 1 {
@@ -207,7 +202,7 @@ where
                 r[0].1, r[1].1
             )));
         }
-        self.routed_result([r[0].0, r[1].0], r[0].1, row_k[1], block, mode)
+        self.routed_result([r[0].0, r[1].0], r[0].1, of)
     }
 
     /// Each card's routed product `p` of `k` experts, held as [`TpEngine::routed_by_expert`] says.
@@ -215,9 +210,7 @@ where
         &mut self,
         p: [BufferId; 2],
         [m, n]: [usize; 2],
-        k: usize,
-        block: usize,
-        mode: Routed,
+        RoutedProduct { k, block, mode, .. }: RoutedProduct,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         match mode {
             Routed::Columns => {
@@ -236,20 +229,17 @@ where
     /// [`TpEngine::routed_by_expert`] of several matrices dealt alike (a layer's `gate` and
     /// `up`) as one joined op on each card (`Session::matmul_routed_many`): the card-local ids
     /// once, each product's result each card's own, as each alone would make it.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn routed_by_expert_many(
         &mut self,
         a: BufferId,
         xs: &[Experts],
         ids: BufferId,
-        row_k: [usize; 2],
-        block: usize,
-        mode: Routed,
+        of: RoutedProduct,
         fidelity: Fidelity,
     ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         let held = xs.first().map_or(0, |x| x.held);
         for x in xs {
-            x.read_by(mode, block, "routed products as one op")?;
+            x.read_by(of.mode, of.block, "routed products as one op")?;
             if x.held != held {
                 return Err(TtError::unsupported(format!(
                     "tensor parallelism: routed products as one op over {held} and {} experts a \
@@ -267,9 +257,7 @@ where
         for c in 0..2 {
             let s = self.mesh.card(c);
             let bs: Vec<BufferId> = xs.iter().map(|x| x.ids[c]).collect();
-            match self.bufs[c]
-                .matmul_routed_many(s, a_ids[c], &bs, local[c], row_k, block, mode, fidelity)
-            {
+            match self.bufs[c].matmul_routed_many(s, a_ids[c], &bs, local[c], of, fidelity) {
                 Ok(p) => r[c] = p,
                 Err(e) => {
                     if c == 1 {
@@ -298,7 +286,7 @@ where
         let mut out = Vec::with_capacity(xs.len());
         let mut pairs = r0.into_iter().zip(r1);
         while let Some(((i0, dims), (i1, _))) = pairs.next() {
-            match self.routed_result([i0, i1], dims, row_k[1], block, mode) {
+            match self.routed_result([i0, i1], dims, of) {
                 Ok(m) => out.push(m),
                 Err(e) => {
                     for (i, _) in out {

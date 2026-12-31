@@ -78,7 +78,7 @@ pub use ops::chosen::{
     block_rows, select_blocks, top_k_candidates, top_k_of_pairs, top_k_pairs, wide_top_k_ids,
     TOP_PAIRS,
 };
-pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from};
+pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from, DeltaWy};
 #[doc(hidden)]
 pub use ops::delta_rule::{delta_rule_one_op, set_delta_rule_one_op};
 pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
@@ -106,8 +106,8 @@ pub use ops::{
     route_pages, routed_rows_max, row_products, select_dense, set_accurate_matmul_slicing,
     set_argmax_row, set_attention_rows, set_exact_matmul_chunk_products, set_softmax_rows,
     set_softmax_rows_auto, set_softmax_short, sum_cards, top_k_ids, top_k_pick_normalize,
-    BoundedBias, BoundedKeys, DenseRows, Pages, ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
-    BOUNDED_MASKED,
+    BoundedBias, BoundedKeys, DenseRows, Pages, PartialAttention, ATTENTION_COMPOSED,
+    ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
 };
 #[doc(hidden)]
 pub use ops::{
@@ -125,12 +125,16 @@ pub use scope::{accurate_matmul, exact_matmul, with_matmul_mode, with_numerics};
 pub use server::engine;
 pub use server::{
     attach, attach_together, device_traffic, mesh_execution, AttachGuard, BlockArg, BoundedSegment,
-    BufferId, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, EngineTrace, GenericTraceRun,
-    InputPayload, KmdEngine, MeshEngine, OutputKind, OutputPayload, PowArg, RowGroup, Serve,
-    SessionBox, SessionSlot, SortedBuffers, TraceRun,
+    BufferId, BufferName, CardEngine, DramBuffers, Elem, Engine, EngineSnapshot, EngineTrace,
+    GenericTraceRun, InputPayload, KmdEngine, MatmulArg, MeshEngine, OutputKind, OutputPayload,
+    PowArg, RowGroup, Serve, SessionBox, SessionSlot, SortedBuffers, TraceRun,
 };
 #[doc(hidden)]
-pub use server::{one_card_unused, GroupedFilter, Zeros};
+pub use server::{
+    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, Float, GroupedFilter,
+    GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
+    PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
+};
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]
 pub use tensor::TtHandle;
@@ -150,6 +154,7 @@ pub use tt_kernels::cache::available_memory;
 pub use tt_kernels::sfpu::candidates::{
     first_largest as first_of_candidates, largest as largest_of_candidates,
 };
+pub use tt_kernels::sfpu::SfpuOp;
 pub use tt_kernels::startup;
 pub use tt_kernels::tensor::Routed;
 #[doc(hidden)]

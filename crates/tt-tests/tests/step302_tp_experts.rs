@@ -21,7 +21,7 @@
 
 use burn_tt::engine::{BufferOps, EltwiseOps, MatmulOps, MoeOps, PlacementOps};
 use burn_tt::tp::TpEngine;
-use burn_tt::BufferId;
+use burn_tt::{BufferId, RoutedProduct};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
 use tt_kernels::link::Link;
@@ -82,6 +82,16 @@ const HELD: usize = EXPERTS / 2;
 const K: usize = 2;
 const BLOCK: usize = FF / 32;
 const BLOCKS: usize = EXPERTS + 2;
+
+/// A product with the first `K` experts that row 0 names.
+fn picks(mode: Routed) -> RoutedProduct {
+    RoutedProduct {
+        row: 0,
+        k: K,
+        block: BLOCK,
+        mode,
+    }
+}
 
 /// `[E0..h, Z, Eh..2h, Z]`'s block of expert `e`.
 fn block_of(e: usize) -> usize {
@@ -172,11 +182,8 @@ fn mul() -> Eltwise {
 /// One token's experts: `gate`, `up`, `gate * up`, `down`, on the weights `w` (0 replicated, 1
 /// dealt) with `ids`.
 fn experts(e: &mut E<'_>, l: &Layer, w: usize, ids: BufferId) -> BufferId {
-    let routed = |e: &mut E<'_>, a, b, mode| {
-        e.matmul_routed(a, b, ids, [0, K], BLOCK, mode, None)
-            .unwrap()
-            .0
-    };
+    let routed =
+        |e: &mut E<'_>, a, b, mode| e.matmul_routed(a, b, ids, picks(mode), None).unwrap().0;
     let g = routed(e, l.x, l.gate[w], Routed::Columns);
     let u = routed(e, l.x, l.up[w], Routed::Columns);
     let a = e.eltwise_op(mul(), g, Some(u), None).unwrap().0;
@@ -267,11 +274,8 @@ fn experts_dealt_by_expert_are_the_one_card_oracles_bit_for_bit() {
 /// Each token's routed experts for `x` (`[t, HIDDEN]`) with the ids `ids` (`[t, K]`), the `t`
 /// tokens through each routed product at once: `gate`, `up`, `gate * up`, `down`.
 fn experts_rows(e: &mut E<'_>, l: &Layer, w: usize, x: BufferId, ids: BufferId) -> BufferId {
-    let routed = |e: &mut E<'_>, a, b, mode| {
-        e.matmul_routed(a, b, ids, [0, K], BLOCK, mode, None)
-            .unwrap()
-            .0
-    };
+    let routed =
+        |e: &mut E<'_>, a, b, mode| e.matmul_routed(a, b, ids, picks(mode), None).unwrap().0;
     let g = routed(e, x, l.gate[w], Routed::Columns);
     let u = routed(e, x, l.up[w], Routed::Columns);
     let a = e.eltwise_op(mul(), g, Some(u), None).unwrap().0;
@@ -402,7 +406,7 @@ fn each_cards_own_values_and_dealt_experts_are_refused_elsewhere_by_name() {
         let l = layer(e);
         let i = ids(e, &[0, 3]);
         let g = e
-            .matmul_routed(l.x, l.gate[1], i, [0, K], BLOCK, Routed::Columns, None)
+            .matmul_routed(l.x, l.gate[1], i, picks(Routed::Columns), None)
             .unwrap()
             .0;
         let read = e.download(g).unwrap_err().to_string();
@@ -410,10 +414,10 @@ fn each_cards_own_values_and_dealt_experts_are_refused_elsewhere_by_name() {
         let w = e
             .upload(&fractions(9, K * FF * HIDDEN), K * FF, HIDDEN)
             .unwrap();
-        let product = e.matmul_dram(g, false, w, false).unwrap_err().to_string();
+        let product = e.matmul_dram(g.into(), w.into()).unwrap_err().to_string();
         assert!(product.contains("differ per card"), "{product}");
         let plain = e
-            .matmul_dram(l.x, false, l.gate[1], false)
+            .matmul_dram(l.x.into(), l.gate[1].into())
             .unwrap_err()
             .to_string();
         assert!(plain.contains("dealt by expert"), "{plain}");

@@ -121,10 +121,10 @@ impl<K: Eq + Hash + Send, V: Clone + Send> PlannedMemo<K, V> {
 /// The programs that hold one are built again for each value, so it is a part of its own in the key
 /// and in the builder's arguments.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Scalar(u32);
+pub struct Scalar(u32);
 
 impl Scalar {
-    pub(crate) fn get(self) -> f32 {
+    pub fn get(self) -> f32 {
         f32::from_bits(self.0)
     }
 }

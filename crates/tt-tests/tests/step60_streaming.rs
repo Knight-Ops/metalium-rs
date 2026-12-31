@@ -11,6 +11,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
 use tt_tests::harness::BUDGET;
@@ -119,7 +120,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 fn default_ownership_covers_every_sfpu_kind() {
     use std::collections::HashSet;
     use tt_kernels::sfpu::kernel::Operands;
-    use tt_kernels::sfpu::ops::{self, kind_sfpu, reference_op, Broadcast};
+    use tt_kernels::sfpu::ops::{reference_op, Broadcast};
     use tt_kernels::tensor::Elem;
     for count in [1, 2] {
         with_tiles(count, |session| {
@@ -139,11 +140,13 @@ fn default_ownership_covers_every_sfpu_kind() {
                 let host_int = vec![f32::from_bits(2); width * width];
                 let mut classes = HashSet::new();
                 let mut overlapped = 0;
-                for operation in (1..=kind::LAST).chain(0x100..=kind_sfpu::LAST) {
-                    let Some(operands) = ops::operands(operation) else {
+                for &operation in SfpuOp::ALL {
+                    // ttsim refuses most of its modes, and the PRNG's has no reference: `step81`'s.
+                    if matches!(operation, SfpuOp::HardwareRound(..)) {
                         continue;
-                    };
-                    let signature = ops::elems(operation);
+                    }
+                    let operands = operation.operands();
+                    let signature = operation.sig();
                     if width > 64 && !classes.insert((operands, signature.inputs)) {
                         continue;
                     }
@@ -180,8 +183,9 @@ fn default_ownership_covers_every_sfpu_kind() {
                     if operands == Operands::Ternary {
                         inputs.push(host(2));
                     }
+                    // A precise session runs an approximate operation as its precise twin.
                     let expected = bits(&reference_op(
-                        operation,
+                        session.math_mode().lower(operation),
                         [0.125, 0.5],
                         Broadcast::None,
                         &inputs,

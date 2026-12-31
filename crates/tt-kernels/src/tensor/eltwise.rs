@@ -11,13 +11,14 @@ use super::work::{Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, Scalar};
+use crate::sfpu::op_kind::SfpuOp;
 use crate::tile_op::distribute::Overlap;
 
-/// What an element-wise op ([`sfpu_eltwise`]) computes: a `crate::kind` or
-/// `sfpu::ops::kind_sfpu` op, and its scalar where it takes one.
+/// What an element-wise op ([`sfpu_eltwise`]) computes: the operation (its constants are `crate::kind`'s,
+/// `sfpu::ops::kind_sfpu`'s and `sfpu::approx::kind`'s), and its scalar where it takes one.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Eltwise {
-    pub kind: u32,
+    pub kind: SfpuOp,
     pub scalar: f32,
     /// A second immediate, for the kinds that take two (`CLAMP`'s bounds,
     /// `HARD_SIGMOID`'s slope and offset); `0.0` for the rest.
@@ -26,7 +27,7 @@ pub struct Eltwise {
 
 impl Eltwise {
     /// The kind, and the numbers the caller gives it, as parts of a key.
-    pub(crate) fn key(self) -> (u32, Scalar, Scalar) {
+    pub(crate) fn key(self) -> (SfpuOp, Scalar, Scalar) {
         (self.kind, self.scalar.into(), self.scalar2.into())
     }
 }
@@ -36,28 +37,20 @@ impl Eltwise {
 /// shape, one row (`[1, cols]`), one column (`[rows, 1]`) or a block of whole
 /// tile rows repeated down `a`'s (`[R, cols]`, `R` a multiple of 32 dividing
 /// `a`'s rows), the last three only for the kinds that take one
-/// (`sfpu::ops::broadcasts`). Refuses anything else.
+/// ([`SfpuOp::broadcasts`]). Refuses anything else.
 pub fn broadcast_of(
     op: Eltwise,
     a: &DramTensor,
     b: Option<&DramTensor>,
-) -> Result<(u32, crate::sfpu::ops::Broadcast)> {
+) -> Result<(SfpuOp, crate::sfpu::ops::Broadcast)> {
     use crate::kind;
     use crate::sfpu::kernel::Operands;
-    use crate::sfpu::ops::{broadcasts, Broadcast};
+    use crate::sfpu::ops::Broadcast;
     eltwise_formats(
         op.kind,
         &[Some(a), b].into_iter().flatten().collect::<Vec<_>>(),
     )?;
-    let binary = match crate::sfpu::ops::operands(op.kind) {
-        Some(o) => o != Operands::Unary,
-        None => {
-            return Err(TensorError::Shape(format!(
-                "no element-wise op {:#x}",
-                op.kind
-            )))
-        }
-    };
+    let binary = op.kind.operands() != Operands::Unary;
     let shape = |t: &DramTensor| (t.rows, t.cols);
     if let Some(r) = crate::sfpu::chain::get(op.kind).and_then(|c| c.reduces()) {
         reduction_rows(&r, &[Some(a), b].into_iter().flatten().collect::<Vec<_>>())?;
@@ -77,13 +70,13 @@ pub fn broadcast_of(
             }
         }
         (true, Some(b)) if shape(b) == shape(a) => Ok((op.kind, Broadcast::None)),
-        (true, Some(b)) if broadcasts(op.kind) && shape(b) == (1, a.cols) => {
+        (true, Some(b)) if op.kind.broadcasts() && shape(b) == (1, a.cols) => {
             Ok((op.kind, Broadcast::Row))
         }
-        (true, Some(b)) if broadcasts(op.kind) && shape(b) == (a.rows, 1) => {
+        (true, Some(b)) if op.kind.broadcasts() && shape(b) == (a.rows, 1) => {
             Ok((op.kind, Broadcast::Col))
         }
-        (true, Some(b)) if broadcasts(op.kind) && block_repeats(a, b).is_some() => {
+        (true, Some(b)) if op.kind.broadcasts() && block_repeats(a, b).is_some() => {
             Ok((op.kind, Broadcast::Block))
         }
         (true, Some(b)) => Err(TensorError::Shape(format!(
@@ -121,8 +114,8 @@ pub fn block_repeats(a: &DramTensor, b: &DramTensor) -> Option<usize> {
 }
 
 /// The element type `kind`'s output has.
-pub(crate) fn output_elem(kind: u32) -> Elem {
-    crate::sfpu::ops::elems(kind).out
+pub(crate) fn output_elem(kind: SfpuOp) -> Elem {
+    kind.sig().out
 }
 
 /// How an element-wise op of `kind` holds its operands and its result, given them (roadmap W1,
@@ -132,12 +125,12 @@ pub(crate) fn output_elem(kind: u32) -> Elem {
 /// rounds its result once as `bf16::compress` does: bit for bit that composition. Refuses a BF16
 /// operand beside another type, and one for a kind that takes another type.
 pub(crate) fn eltwise_formats(
-    kind: u32,
+    kind: SfpuOp,
     operands: &[&DramTensor],
 ) -> Result<crate::sfpu::kernel::Formats> {
     use crate::sfpu::kernel::{Formats, Out};
     let name = || format!("element-wise op {kind:#x}");
-    let sig = crate::sfpu::ops::elems(kind);
+    let sig = kind.sig();
     if !operands.iter().any(|t| t.elem == Elem::BF16) {
         for (t, &want) in operands.iter().zip(sig.inputs) {
             t.expect(&name(), want)?;
@@ -170,7 +163,7 @@ pub(crate) fn eltwise_formats(
 /// for bit the F32 op and then `bf16::compress`'s narrowing, with no F32 result written between
 /// (a norm's or an activation's output that a product reads as its BF16 `A`). Refuses any other.
 pub(crate) fn eltwise_formats_as(
-    kind: u32,
+    kind: SfpuOp,
     operands: &[&DramTensor],
     out: Option<Elem>,
 ) -> Result<crate::sfpu::kernel::Formats> {
@@ -223,7 +216,7 @@ pub(crate) fn bf16_result() -> crate::sfpu::kernel::Out {
 }
 
 /// The element type of `kind`'s result held as `formats` says.
-pub(crate) fn result_elem(kind: u32, formats: crate::sfpu::kernel::Formats) -> Elem {
+pub(crate) fn result_elem(kind: SfpuOp, formats: crate::sfpu::kernel::Formats) -> Elem {
     use crate::sfpu::kernel::Out;
     match formats.out {
         Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
@@ -303,7 +296,7 @@ pub fn sfpu_eltwise_as(
     out: Option<Elem>,
 ) -> Result<Option<Work>> {
     let (kind, bcast) = broadcast_of(op, a, b)?;
-    if crate::sfpu::integer::divides(kind) {
+    if kind.divides() {
         if out.is_some_and(|e| e != output_elem(kind)) {
             return Err(TensorError::Shape(
                 "integer division makes its own type alone".into(),
@@ -364,10 +357,10 @@ impl<'a> BlockOperand<'a> {
 
 /// The rows of each tile an element-wise op on a tensor of `rows` rows computes
 /// ([`crate::sfpu::ops::code_for_rows`]): a single tile row's own rows (a decode step's `[1, W]`
-/// activation is one of 32) where [`crate::sfpu::ops::row_limited_at`], else 32. Below 32 the
+/// activation is one of 32) where [`SfpuOp::row_limited_at`], else 32. Below 32 the
 /// output's padding rows are whatever `Dst` held: `Pad::Undefined`.
-pub fn eltwise_rows(kind: u32, rows: usize) -> u32 {
-    if rows < 32 && crate::sfpu::ops::row_limited_at(kind, rows as u32) {
+pub fn eltwise_rows(kind: SfpuOp, rows: usize) -> u32 {
+    if rows < 32 && kind.row_limited_at(rows as u32) {
         rows as u32
     } else {
         32
@@ -398,10 +391,11 @@ fn sfpu_divide(
     // actual unary/binary role signature never gathers or unpacks a C input.
     let layout = kernel::plan_layout(1, kernel::Operands::Ternary)
         .map_err(|e| TensorError::Shape(e.to_string()))?;
-    static KEPT: KeptPrograms<(u32, Scalar, Scalar), Programs> =
+    static KEPT: KeptPrograms<(SfpuOp, Scalar, Scalar), Programs> =
         KeptPrograms::new("integer division programs");
     let programs = KEPT.get_or_build(op.key(), &layout, |keep, &(kind, a, b), layout| {
-        let (operands, code) = ops::code2(kind, [a.get(), b.get()]).expect("integer division");
+        let (operands, code) =
+            ops::code_for(kind, [a.get(), b.get()], Broadcast::None).expect("integer division");
         let formats = kernel::Formats::FP32;
         keep.programs(kernel::roles_code_validated(
             layout, operands, &code, true, formats,

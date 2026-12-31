@@ -538,11 +538,8 @@ fn a_product_with_a_bf16_result_is_its_f32_product_rounded() {
             let product = |s: &mut Session<_>, out: Elem| {
                 s.matmul_dram_as(
                     &a,
-                    false,
                     &b,
-                    false,
-                    SrcRoute::Tf32FromFp32,
-                    Fidelity::HiFi4,
+                    (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                     1 << 40,
                     out,
                 )
@@ -628,11 +625,8 @@ fn a_product_with_a_bf16_result_is_its_f32_product_rounded() {
         let refused = s
             .matmul_dram_as(
                 &a,
-                false,
                 &b,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 1 << 40,
                 Elem::BF16,
             )
@@ -707,11 +701,8 @@ fn a_bf16_row_keeps_a_bf16_twin() {
         let product = |s: &mut Session<_>, a: &DramTensor| {
             s.matmul_dram_as(
                 a,
-                false,
                 &w,
-                false,
-                SrcRoute::Tf32FromFp32,
-                Fidelity::HiFi4,
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
                 1 << 40,
                 Elem::BF16,
             )

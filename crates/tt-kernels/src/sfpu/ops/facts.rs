@@ -29,7 +29,7 @@ pub(crate) struct Facts {
     /// Takes a broadcast second operand.
     pub broadcasts: bool,
     pub rows: RowLimit,
-    /// May be a link of a chain ([`super::super::chain::linkable`]).
+    /// May be a link of a chain ([`SfpuOp::links`]).
     pub links: bool,
 }
 
@@ -153,8 +153,9 @@ impl SfpuOp {
         }
     }
 
-    /// Whether it is built for tiles of `rows` rows: fewer than 32, and within its [`RowLimit`].
-    pub(crate) fn row_limited_at(self, rows: u32) -> bool {
+    /// Whether its program is built for tiles of `rows` rows ([`super::code_for_rows`]): fewer than 32, and as many as
+    /// it computes apart from the others ([`RowLimit`]).
+    pub fn row_limited_at(self, rows: u32) -> bool {
         match self.facts().rows {
             RowLimit::None => false,
             RowLimit::Few => rows <= LONG_ROWS,

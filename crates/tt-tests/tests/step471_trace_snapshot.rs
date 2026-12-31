@@ -24,6 +24,7 @@ use tt_kernels::kind;
 use tt_kernels::lease::Restored;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Snapshot, TileChoice};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Placement};
 use tt_kernels::trace::TraceId;
 use tt_tests::harness::BUDGET;
@@ -94,7 +95,7 @@ fn weights(s: &mut S, order: [usize; 3]) -> [DramTensor; 3] {
     out.map(Option::unwrap)
 }
 
-fn ew(s: &mut S, kind: u32, a: &DramTensor, b: Option<&DramTensor>) -> DramTensor {
+fn ew(s: &mut S, kind: SfpuOp, a: &DramTensor, b: Option<&DramTensor>) -> DramTensor {
     let op = Eltwise {
         scalar2: 0.0,
         kind,

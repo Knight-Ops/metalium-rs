@@ -65,6 +65,7 @@ use crate::code::{Code, Programs};
 use crate::memo::KeptPrograms;
 use crate::session::Session;
 use crate::sfpu::kernel::{plan_layout, roles_code, Layout, Operands, OUT_ROW};
+use crate::sfpu::SfpuOp;
 use crate::sfpu::{Format, LReg, Program};
 use crate::tensor::{DramTensor, Elem, Pad, Step, TensorError};
 
@@ -323,11 +324,6 @@ pub enum Stream {
     IntWord = 6,
 }
 
-/// [`Stream::Unit`] by the name `burn-tt`'s `server/buffers/transfer.rs` has for it.
-pub mod role {
-    pub const UNIT: super::Stream = super::Stream::Unit;
-}
-
 /// The largest range an integer `Uniform(lo, hi)` takes: the multiply-shift is
 /// on the 23-bit uniform, so a larger range would leave values unreachable.
 pub const INT_RANGE_MAX: u64 = 1 << 23;
@@ -437,7 +433,7 @@ impl<T: Transport> Session<T> {
     /// One element-wise step, freeing its input.
     fn random_step(
         &mut self,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: DramTensor,
         b: Option<&DramTensor>,

@@ -9,7 +9,7 @@
 use burn_backend::{DType, Shape, TensorMetadata};
 
 use super::card_op::{card_op, float};
-use crate::server::BufferId;
+use crate::server::{BufferName, DeltaJobs};
 use crate::tensor::{DramRef, TtTensor};
 
 /// Whether the delta rule runs as one op ([`set_delta_rule_one_op`]): on; off only for gates'
@@ -33,7 +33,7 @@ pub fn delta_rule_one_op() -> bool {
 }
 
 /// A buffer the server names, and its dims.
-type Made = (BufferId, [usize; 2]);
+type Made = (BufferName, [usize; 2]);
 
 /// The dims [`delta_rule`] takes, `[t, vh, kh, kd, vd]`, from its operands' shapes.
 fn rule_dims(
@@ -79,14 +79,14 @@ fn plain(d: &DramRef, x: &TtTensor) -> bool {
 /// A rule's outputs, `out`, and the state after it. The state `s`, held in `held`, is written where
 /// it lies if the open capture owns it (a replay then does so too) and `in_place` is not refused;
 /// with `in_place` `None`, and elsewhere, the next state is a buffer of its own that `fresh` makes.
-/// Both take `items`, the op's jobs.
-fn advance<const D: usize, I: Clone>(
+/// Both take the op's `jobs`.
+fn advance<const D: usize, J: Clone>(
     s: &TtTensor,
     held: &DramRef,
     out: [usize; D],
-    items: I,
-    in_place: Option<impl FnOnce(I) -> Result<(Made, u64), crate::TtError>>,
-    fresh: impl FnOnce(I) -> [Made; 2],
+    jobs: J,
+    in_place: Option<impl FnOnce(J) -> Result<(Made, u64), crate::TtError>>,
+    fresh: impl FnOnce(J) -> [Made; 2],
 ) -> [TtTensor; 2] {
     let tensor = |(id, dims): Made, shape: Shape| {
         super::device_result_shaped(s.device, id, dims, shape, DType::F32)
@@ -95,7 +95,7 @@ fn advance<const D: usize, I: Clone>(
         || held.buffer.parent.is_none() && crate::server::donated_since(held.buffer.id).is_some();
     let written = in_place
         .filter(|_| own())
-        .and_then(|write| write(items.clone()).ok());
+        .and_then(|write| write(jobs.clone()).ok());
     let made = match written {
         Some((o, generation)) => {
             let state = DramRef::of(held.buffer.clone(), false, generation);
@@ -105,7 +105,7 @@ fn advance<const D: usize, I: Clone>(
             ]
         }
         None => {
-            let [o, state] = fresh(items);
+            let [o, state] = fresh(jobs);
             [tensor(o, out.into()), tensor(state, s.shape())]
         }
     };
@@ -159,14 +159,18 @@ fn rule_on_device(x: &[TtTensor; 6], [t, vh, kh, kd, vd]: [usize; 5]) -> Option<
         return None;
     }
     let (device, ids) = (x[0].device, d.each_ref().map(|d| d.buffer.id));
-    let (out, state) = ([t * vh, vd], [kd, vd]);
-    let write = |items| crate::server::delta_rule_in_place(device, ids, items, out, state);
-    let fresh = |items| crate::server::delta_rule(device, ids, items, out, state);
+    let jobs = DeltaJobs {
+        items,
+        out: [t * vh, vd],
+        dims: [kd, vd],
+    };
+    let write = |jobs| crate::server::delta_rule_in_place(device, ids, jobs);
+    let fresh = |jobs| crate::server::delta_rule(device, ids, jobs);
     Some(advance(
         &x[0],
         &d[0],
         [1, t, vh, vd],
-        items,
+        jobs,
         Some(write),
         fresh,
     ))
@@ -277,44 +281,68 @@ fn blocks_on_device(x: &[TtTensor; 8], [nb, vh, kd, vd]: [usize; 4]) -> Option<[
         })
         .collect();
     let (device, ids) = (x[0].device, d.each_ref().map(|d| d.buffer.id));
-    let (out, state) = ([vh * rows, vd], [kd, vd]);
-    let write = |items| crate::server::delta_blocks_in_place(device, ids, items, out, state);
-    let fresh = |items| crate::server::delta_blocks(device, ids, items, out, state);
+    let jobs = DeltaJobs {
+        items,
+        out: [vh * rows, vd],
+        dims: [kd, vd],
+    };
+    let write = |jobs| crate::server::delta_blocks_in_place(device, ids, jobs);
+    let fresh = |jobs| crate::server::delta_blocks(device, ids, jobs);
     Some(advance(
         &x[0],
         &d[0],
         [1, vh, rows, vd],
-        items,
+        jobs,
         Some(write),
         fresh,
     ))
+}
+
+/// The chunkwise delta rule's wide part, what [`delta_wy`] solves and runs a chunk's blocks of
+/// [`tt_kernels::delta_blocks::BLOCK`] rows from: all F32, block `b` of head `h` its rows
+/// `b 32 .. b 32 + 32` of `[1, vh, nb 32, _]`.
+#[derive(Clone, Debug)]
+pub struct DeltaWy<B: burn_backend::Backend> {
+    /// `strictly_lower(beta K K^T exp(G_i - G_j))`, `[1, vh, nb 32, 32]`: zero on and above each
+    /// block's diagonal.
+    pub a: burn_tensor::Tensor<B, 4>,
+    /// `beta K exp(G)`, `[1, vh, nb 32, kd]`: `W`'s right-hand side.
+    pub rw: burn_tensor::Tensor<B, 4>,
+    /// `beta V`, `[1, vh, nb 32, vd]`: `U`'s right-hand side.
+    pub ru: burn_tensor::Tensor<B, 4>,
+    /// `[1, vh, nb 32, kd]`.
+    pub qg: burn_tensor::Tensor<B, 4>,
+    /// `[1, vh, nb 32, 32]`.
+    pub p: burn_tensor::Tensor<B, 4>,
+    /// Each block's `Kd^T` stacked, `[1, vh, nb kd, 32]`.
+    pub kdt: burn_tensor::Tensor<B, 4>,
+    /// `[1, vh, nb 32, 1]`: each block's value on its 32 rows.
+    pub gamma: burn_tensor::Tensor<B, 4>,
 }
 
 /// The chunkwise delta rule as one fused op a chunk (the WY form's `T` and its products in F32,
 /// `docs/learnings/prefill-prior-art.md` section 1), on `TtBackend` and `Tt`: for each value head and each
 /// block of [`tt_kernels::delta_blocks::BLOCK`] rows in order, `(I + A) [W | U] = [beta K exp(G) |
 /// beta V]` solved by forward substitution on the SFPU (`tt_kernels::sfpu::solve`), then
-/// `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. From the WY form's wide part
-/// (`tt_models::qwen35::delta_wy_wide`), all F32: `s` is `[1, vh, kd, vd]`, `a` is `[1, vh, nb 32, 32]`, each block's `strictly_lower(beta K K^T exp(G_i - G_j))`
-/// (zero on and above its diagonal), `rw` `[1, vh, nb 32, kd]` and `ru` `[1, vh, nb 32, vd]` the
-/// right-hand sides, `qg` `[1, vh, nb 32, kd]`, `p` `[1, vh, nb 32, 32]`, `kdt` `[1, vh, nb kd,
-/// 32]` (each block's `Kd^T` stacked) and `gamma` `[1, vh, nb 32, 1]` (each block's value on its 32
-/// rows). Returns the outputs `[1, vh, nb 32, vd]` (head-major, as the operands) and the next state.
+/// `V' = U - W S`, `O = Qg S + P V'`, `S = gamma S + Kd^T V'`. From the state `s`, F32
+/// `[1, vh, kd, vd]`, and the WY form's wide part (`tt_models::qwen35::delta_wy_wide`). Returns the outputs `[1, vh, nb 32, vd]` (head-major, as the operands) and the next state.
 /// A head's value columns may be split over several jobs on the card
 /// (`tt_kernels::delta_blocks::slices`), bit for bit the same. `None` on another backend, with the
 /// one-op rule turned off ([`set_delta_rule_one_op`]) or for shapes or dtypes it does not take: the
 /// caller composes.
-#[allow(clippy::too_many_arguments)]
 pub fn delta_wy<B: burn_backend::Backend>(
     s: &burn_tensor::Tensor<B, 4>,
-    a: &burn_tensor::Tensor<B, 4>,
-    rw: &burn_tensor::Tensor<B, 4>,
-    ru: &burn_tensor::Tensor<B, 4>,
-    qg: &burn_tensor::Tensor<B, 4>,
-    p: &burn_tensor::Tensor<B, 4>,
-    kdt: &burn_tensor::Tensor<B, 4>,
-    gamma: &burn_tensor::Tensor<B, 4>,
+    x: &DeltaWy<B>,
 ) -> Option<(burn_tensor::Tensor<B, 4>, burn_tensor::Tensor<B, 4>)> {
+    let DeltaWy {
+        a,
+        rw,
+        ru,
+        qg,
+        p,
+        kdt,
+        gamma,
+    } = x;
     let rows = [a, rw, ru, qg, p, kdt, gamma];
     if s.dtype() != DType::F32
         || rows.iter().any(|x| x.dtype() != DType::F32)

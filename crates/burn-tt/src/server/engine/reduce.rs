@@ -1,7 +1,7 @@
 //! [`ReduceOps`]: reductions and norms.
 
 use crate::error::TtError;
-use crate::server::{unsupported, BufferId, SessionBacked};
+use crate::server::{unsupported, BufferId, NormBlocks, SessionBacked};
 use tt_kernels::tensor::Elem;
 
 /// Reductions, and the norms and softmaxes built on them.
@@ -97,14 +97,13 @@ pub trait ReduceOps {
     }
     /// A grouped RMSNorm (`tt_kernels::session::Session::rms_norm_grouped_as`): each row's
     /// columns in groups of `group`, each divided by its own `sqrt(mean(g g) + eps)`, then times
-    /// `gamma` (`[1, cols]`) if given; rounded once to BF16 where `bf16`.
+    /// `gamma` (`[1, cols]`) if given.
     fn rms_norm_grouped(
         &mut self,
         _a: BufferId,
         _gamma: Option<BufferId>,
         _group: usize,
         _eps: f32,
-        _bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -115,9 +114,7 @@ pub trait ReduceOps {
     fn rms_norm_blocks(
         &mut self,
         _src: BufferId,
-        _rows: usize,
-        _width: usize,
-        _at: Vec<[usize; 2]>,
+        _of: &NormBlocks,
         _gamma: Option<BufferId>,
         _eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
@@ -213,22 +210,18 @@ impl<E: SessionBacked> ReduceOps for E {
         gamma: Option<BufferId>,
         group: usize,
         eps: f32,
-        bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        let out = if bf16 { Elem::BF16 } else { Elem::F32 };
-        bufs.rms_norm_grouped(session, a, gamma, group, eps, out)
+        bufs.rms_norm_grouped(session, a, gamma, group, eps, Elem::F32)
     }
     fn rms_norm_blocks(
         &mut self,
         src: BufferId,
-        rows: usize,
-        width: usize,
-        at: Vec<[usize; 2]>,
+        of: &NormBlocks,
         gamma: Option<BufferId>,
         eps: f32,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.rms_norm_blocks(session, src, rows, width, &at, gamma, eps)
+        bufs.rms_norm_blocks(session, src, of, gamma, eps)
     }
 }

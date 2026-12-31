@@ -30,6 +30,7 @@ use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{self, kind_sfpu};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Eltwise, Pad};
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
@@ -80,7 +81,7 @@ fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
     }
 }
 
-fn op(kind: u32, scalar: f32) -> Eltwise {
+fn op(kind: SfpuOp, scalar: f32) -> Eltwise {
     Eltwise {
         kind,
         scalar,
@@ -124,19 +125,22 @@ fn row_limited_ops_are_the_models_bit_for_bit_over_primed_l1() {
     with_session(|s| {
         for cols in [2048usize, 70] {
             for &(kind, scalar, seconds) in &cases {
-                assert!(ops::row_limited_at(kind, 1));
+                assert!(kind.row_limited_at(1));
                 for &second in seconds {
                     for rows in [1usize, 3, 5, 8, 17] {
-                        let limited = ops::row_limited_at(kind, rows as u32);
+                        let limited = kind.row_limited_at(rows as u32);
                         let label = format!("{kind:#x} {second:?} [{rows}, {cols}]");
-                        let x = floats((rows * 10_000 + cols) as u64 + kind as u64, rows * cols);
+                        let x = floats(
+                            (rows * 10_000 + cols) as u64 + u64::from(kind.number()),
+                            rows * cols,
+                        );
                         let (b_rows, b_cols) = match second {
                             Second::None => (0, 0),
                             Second::Same => (rows, cols),
                             Second::Row => (1, cols),
                             Second::Col => (rows, 1),
                         };
-                        let y = floats(7 + kind as u64, b_rows * b_cols);
+                        let y = floats(7 + u64::from(kind.number()), b_rows * b_cols);
                         let want = ops::reference(
                             kind,
                             scalar,

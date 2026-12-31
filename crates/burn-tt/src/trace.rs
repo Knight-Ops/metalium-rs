@@ -38,7 +38,7 @@ pub use training::{
 use burn_backend::TensorMetadata;
 
 use crate::error::TtError;
-use crate::server::{self, BufferId, EngineTrace};
+use crate::server::{self, BufferName, EngineTrace};
 use crate::tensor::TtTensor;
 use crate::TtDevice;
 
@@ -47,8 +47,8 @@ use crate::TtDevice;
 pub struct Trace {
     device: TtDevice,
     id: EngineTrace,
-    input: BufferId,
-    output: BufferId,
+    input: BufferName,
+    output: BufferName,
     /// The output as stored, `[rows, cols]`.
     output_dims: [usize; 2],
     /// The capture's input and output, holding their buffers.
@@ -234,7 +234,7 @@ pub fn set_state_in_place(on: bool) {
 /// The buffers a capture owns as its state while its step runs ([`server::donate`]), given
 /// back when it is dropped, so an error or a panic inside the step cannot leave one donated.
 #[derive(Default)]
-pub(crate) struct Donation(Vec<server::BufferId>);
+pub(crate) struct Donation(Vec<server::BufferName>);
 
 impl Donation {
     /// `state`'s own buffers, where a capture writes its state in place ([`set_state_in_place`]).
@@ -248,7 +248,7 @@ impl Donation {
         donation
     }
 
-    fn give(&mut self, id: server::BufferId) {
+    fn give(&mut self, id: server::BufferName) {
         server::donate(id);
         self.0.push(id);
     }

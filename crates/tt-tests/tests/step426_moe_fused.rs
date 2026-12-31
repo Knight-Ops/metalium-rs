@@ -228,16 +228,18 @@ fn check_session_case(
         let d_fused = runs_again(s, "the experts", |s| {
             s.moe_grouped_fused(
                 &x,
-                &page_rows,
-                &wp,
-                &gate,
-                &up,
-                &down,
-                &pages.page_ids,
-                block,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &page_rows,
+                    wp: &wp,
+                    pid: &pages.page_ids,
+                    gate: &gate,
+                    up: &up,
+                    down: &down,
+                    block,
+                    skip,
+                },
                 Fidelity::HiFi4,
                 c.h_elem,
-                skip,
             )
             .unwrap()
         });
@@ -495,16 +497,18 @@ fn fused_moe_negative_controls_and_overflow() {
         let err = s
             .moe_grouped_fused(
                 &x,
-                &pr,
-                &wp,
-                &g,
-                &u,
-                &d,
-                &pid,
-                ff / 32,
+                tt_kernels::moe_fused::Experts {
+                    page_rows: &pr,
+                    wp: &wp,
+                    pid: &pid,
+                    gate: &g,
+                    up: &u,
+                    down: &d,
+                    block: ff / 32,
+                    skip: None,
+                },
                 Fidelity::HiFi4,
                 Elem::F32,
-                None,
             )
             .expect_err("oversized shape must refuse");
         assert!(

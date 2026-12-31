@@ -13,6 +13,7 @@ use crate::job::{read_part, slot, write_run, Entry};
 use crate::sfpu::kernel::Formats;
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::ReduceOp;
+use crate::sfpu::SfpuOp;
 
 /// Most source tiles a row [`pick_normalize_rows`] takes: a router's scores over its experts
 /// (Inkling's 128, four tiles), its list a few entries a tile and an index.
@@ -210,7 +211,7 @@ fn normalize(
     scale: Option<f32>,
     at: &Slots,
 ) -> Result<()> {
-    let by_scalar = |kind: u32, scalar: f32| RowsOp {
+    let by_scalar = |kind: SfpuOp, scalar: f32| RowsOp {
         scalar,
         ..RowsOp::whole(kind)
     };

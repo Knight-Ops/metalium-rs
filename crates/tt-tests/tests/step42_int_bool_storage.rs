@@ -16,6 +16,7 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Elem, Eltwise, Pad, TensorError};
 use tt_tests::backend::GATE_TILE;
 use tt_ttsim::fork_scope;
@@ -185,14 +186,14 @@ fn the_logic_ops_are_the_truth_tables_with_broadcasts() {
             let b = s.upload_bits(&bv, r, c, Elem::Bool).unwrap();
             let rb = s.upload_bits(&row, 1, c, Elem::Bool).unwrap();
             let cb = s.upload_bits(&col, r, 1, Elem::Bool).unwrap();
-            let truth = |kind: u32, x: u32, y: u32| match kind {
+            let truth = |kind: SfpuOp, x: u32, y: u32| match kind {
                 kind_sfpu::BOOL_AND => x & y,
                 kind_sfpu::BOOL_OR => x | y,
                 kind_sfpu::BOOL_XOR => x ^ y,
                 _ => 1 - x,
             };
             let f = |v: &[u32]| v.iter().map(|&x| f32::from_bits(x)).collect::<Vec<f32>>();
-            let check = |s: &mut Session<_>, kind: u32, b: Option<(&_, &[u32], usize)>| {
+            let check = |s: &mut Session<_>, kind: SfpuOp, b: Option<(&_, &[u32], usize)>| {
                 let op = Eltwise {
                     scalar2: 0.0,
                     kind,

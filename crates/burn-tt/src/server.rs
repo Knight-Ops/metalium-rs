@@ -29,8 +29,11 @@ mod queue;
 mod serve;
 
 pub use args::{
-    one_card_unused, BlockArg, BoundedSegment, GenericTraceRun, GroupedFilter, InputPayload,
-    OutputKind, OutputPayload, PowArg, RowGroup, SortedBuffers, TraceRun, Zeros,
+    one_card_unused, AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment,
+    DeltaJobs, Float, GenericTraceRun, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast,
+    IndexShape, InputPayload, MatmulArg, NormBlocks, OnlineAttention, OutputKind, OutputPayload,
+    PartialsAttention, PartialsOperands, PowArg, Rounding, RoutedProduct, RowGroup, RowsAttention,
+    SortedBuffers, TraceRun, Update, Zeros,
 };
 pub use attachments::{attach, attach_together, AttachGuard};
 pub use buffers::{DramBuffers, EngineSnapshot};
@@ -52,6 +55,8 @@ pub(crate) use donation::{
     scatter_rows_into, undonate, write_blocks_into, write_generation, write_row_runs_into,
     write_state_rows, written_in_place,
 };
+pub use ids::BufferName;
+pub(crate) use ids::Ids;
 pub(crate) use ids::{name_buffer, resolved};
 pub(crate) use mesh::kmd_mesh_engine;
 pub(crate) use query::{
@@ -62,9 +67,8 @@ pub(crate) use queue::{ask, keep_past_capture, run, run_if_attached, try_run, tr
 
 use crate::error::TtError;
 
-/// A tensor kept on the device: by the engine's own numbering inside an
-/// [`Engine`]; by a process-wide number, never reused, on the caller's side
-/// of the server (`server::Ids` translates).
+/// A tensor kept on the device, by the numbering of the [`Engine`] that holds it. Its callers have
+/// a [`BufferName`], which `server::Ids` translates.
 pub type BufferId = u64;
 
 /// A trace an engine holds, by the engine's own numbering. Not the trace's number in its session,

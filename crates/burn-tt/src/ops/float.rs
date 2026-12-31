@@ -18,6 +18,7 @@ use super::*;
 use burn_backend::Scalar;
 use num_traits::ToPrimitive;
 use tt_kernels::kind;
+use tt_kernels::sfpu::SfpuOp;
 
 pub use arith::{
     float_add, float_add_scalar, float_atan2, float_div, float_div_scalar, float_mul,
@@ -131,7 +132,7 @@ fn scalar_f32(s: Scalar) -> f32 {
     s.to_f32().expect("a float scalar")
 }
 
-fn op2(kind: u32, scalar: f32, scalar2: f32) -> tt_kernels::tensor::Eltwise {
+fn op2(kind: SfpuOp, scalar: f32, scalar2: f32) -> tt_kernels::tensor::Eltwise {
     tt_kernels::tensor::Eltwise {
         kind,
         scalar,

@@ -524,17 +524,9 @@ fn grouped_experts_inner<B: Backend>(
     // `x.select(0, pages.rows)` and keeps `a_page`, `g_page`, `u_page`, `h_page` wholly in L1).
     if is_swiglu && cards < 2 && !layout.halves() && dense_combine() {
         let s = section("experts_fused");
-        if let Some(d) = burn_tt::moe_grouped_fused(
-            &x,
-            &pages.rows,
-            &wp,
-            &gate,
-            &up,
-            &down,
-            &pages.ids,
-            block,
-            unused,
-        ) {
+        if let Some(d) =
+            burn_tt::moe_grouped_fused(&x, &pages, &wp, [&gate, &up, &down], block, unused)
+        {
             drop(s);
             let _s = section("combine");
             debug_assert_eq!(d.dims()[0], p32);

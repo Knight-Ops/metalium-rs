@@ -35,6 +35,7 @@ use tt_kernels::session::{self as session, RowStatProbe, Session, TileChoice};
 use tt_kernels::sfpu::kernel::Out;
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Elem, Eltwise, Pad};
 use tt_tests::burn_device::{with_device, Config};
 use tt_ttsim::fork_scope;
@@ -145,7 +146,7 @@ fn gamma_values(cols: usize, seed: u64) -> Vec<f32> {
     g
 }
 
-fn op(kind: u32) -> Eltwise {
+fn op(kind: SfpuOp) -> Eltwise {
     Eltwise {
         kind,
         scalar: 0.0,

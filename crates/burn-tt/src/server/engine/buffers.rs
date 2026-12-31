@@ -3,7 +3,7 @@
 use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::PlacementOps;
-use crate::server::{unsupported, BlockArg, BufferId, SessionBacked};
+use crate::server::{unsupported, BlockArg, BufferId, Float, HalfCast, SessionBacked};
 use tt_kernels::tensor::Elem;
 
 /// Tensors made, read, converted between resident dtypes and forgotten.
@@ -59,16 +59,12 @@ pub trait BufferOps {
         Err(unsupported())
     }
     /// Convert between resident F32 and physical BF16 storage on Tensix.
-    fn cast_float(
-        &mut self,
-        _id: BufferId,
-        _bf16: bool,
-    ) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn cast_float(&mut self, _id: BufferId, _to: Float) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// [`BufferOps::cast_float`] of a block of a resident buffer: a new buffer of the block's dims
     /// (`Session::cast_block`).
-    fn cast_block(&mut self, _a: BlockArg, _bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn cast_block(&mut self, _a: BlockArg, _to: Float) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
     /// Put a row-major `[rows, cols]` matrix of `elem` datums on the device, as
@@ -89,11 +85,11 @@ pub trait BufferOps {
     }
     /// Forget one.
     fn free(&mut self, _id: BufferId) {}
+    /// Zeros of `elem`: 32-bit datums, or two-byte ones where it is BF16.
     fn zeros_dram(
         &mut self,
         _dims: [usize; 2],
         _elem: Elem,
-        _bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -107,12 +103,11 @@ pub trait BufferOps {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// Convert between resident F32 and physically packed IEEE binary16
-    /// (`to_f16`), on Tensix. FP16 buffers share BF16's raw two-byte storage.
+    /// Convert between resident F32 and physically packed IEEE binary16, on Tensix. FP16 buffers share BF16's raw two-byte storage.
     fn cast_f16(
         &mut self,
         _id: BufferId,
-        _to_f16: bool,
+        _how: HalfCast,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -162,13 +157,13 @@ impl<E: SessionBacked> BufferOps for E {
         let (bufs, session) = self.resident();
         bufs.download_bf16(session, id)
     }
-    fn cast_float(&mut self, id: BufferId, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn cast_float(&mut self, id: BufferId, to: Float) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.cast_float(session, id, bf16)
+        bufs.cast_float(session, id, to)
     }
-    fn cast_block(&mut self, a: BlockArg, bf16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn cast_block(&mut self, a: BlockArg, to: Float) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.cast_block(session, a, bf16)
+        bufs.cast_block(session, a, to)
     }
     fn upload_bits(
         &mut self,
@@ -192,10 +187,9 @@ impl<E: SessionBacked> BufferOps for E {
         &mut self,
         dims: [usize; 2],
         elem: Elem,
-        bf16: bool,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.zeros(session, dims, elem, bf16)
+        bufs.zeros(session, dims, elem)
     }
     fn random_dram(
         &mut self,
@@ -206,8 +200,8 @@ impl<E: SessionBacked> BufferOps for E {
         let (bufs, session) = self.resident();
         bufs.random(session, dims, draw, base)
     }
-    fn cast_f16(&mut self, id: BufferId, to_f16: bool) -> Result<(BufferId, [usize; 2]), TtError> {
+    fn cast_f16(&mut self, id: BufferId, how: HalfCast) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.cast_f16(session, id, to_f16)
+        bufs.cast_f16(session, id, how)
     }
 }

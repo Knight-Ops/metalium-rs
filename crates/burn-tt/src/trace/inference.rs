@@ -10,7 +10,7 @@ use super::{may_build, Capturing, Donation};
 use crate::error::TtError;
 use crate::mesh_group::SlotJob;
 use crate::server::{
-    self, BufferId, EngineTrace, GenericTraceRun, InputPayload, OutputKind, OutputPayload,
+    self, BufferName, EngineTrace, GenericTraceRun, InputPayload, OutputKind, OutputPayload,
 };
 use crate::storage::StorageFormat;
 use crate::tensor::TtTensor;
@@ -28,8 +28,8 @@ pub struct TracedInference {
     id: EngineTrace,
     /// The numeric contract in force while it was captured ([`Self::numerics`]).
     numerics: crate::Numerics,
-    inputs: Vec<BufferId>,
-    outputs: Vec<(BufferId, OutputKind, [usize; 2])>,
+    inputs: Vec<BufferName>,
+    outputs: Vec<(BufferName, OutputKind, [usize; 2])>,
     _held: Vec<TtTensor>,
     /// Of a trace put back from a snapshot: every buffer its build made (`crate::snapshot`).
     _made: Option<std::sync::Arc<Vec<std::sync::Arc<crate::tensor::Buffer>>>>,
@@ -317,7 +317,10 @@ impl TracedInference {
     }
 
     /// `inputs`, one for each of the trace's in order, with the buffers they are written to.
-    fn written(&self, inputs: Vec<InputPayload>) -> Result<Vec<(BufferId, InputPayload)>, TtError> {
+    fn written(
+        &self,
+        inputs: Vec<InputPayload>,
+    ) -> Result<Vec<(BufferName, InputPayload)>, TtError> {
         if inputs.len() != self.inputs.len() {
             return Err(TtError::Device(format!(
                 "expected {} inputs, got {}",
@@ -328,13 +331,13 @@ impl TracedInference {
         Ok(self.inputs.iter().copied().zip(inputs).collect())
     }
 
-    fn every_output(&self) -> Vec<(BufferId, OutputKind)> {
+    fn every_output(&self) -> Vec<(BufferName, OutputKind)> {
         let outputs = self.outputs.iter();
         outputs.map(|&(id, kind, _)| (id, kind)).collect()
     }
 
     /// The outputs `which` names, in its order.
-    fn read(&self, which: &[usize]) -> Result<Vec<(BufferId, OutputKind)>, TtError> {
+    fn read(&self, which: &[usize]) -> Result<Vec<(BufferName, OutputKind)>, TtError> {
         let named = which.iter().map(|&i| match self.outputs.get(i) {
             Some(&(id, kind, _)) => Ok((id, kind)),
             None => Err(TtError::Device(format!(
@@ -387,7 +390,7 @@ impl TracedInference {
         device: TtDevice,
         inputs: Vec<Option<InputPayload>>,
         which: &[usize],
-    ) -> Result<SlotJob, TtError> {
+    ) -> Result<SlotJob<BufferName>, TtError> {
         if self.device != device || inputs.len() != self.inputs.len() {
             return Err(TtError::Device(format!(
                 "{} inputs on {device} for a trace of {} on {}",

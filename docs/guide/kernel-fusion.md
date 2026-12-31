@@ -116,7 +116,7 @@ made without a cast.
   128, `C_ROW` 192, `SPILL_ROW` 256, and the rows chains hold results in (`chain::HOLDS`, 320 to 511). The unpacker
   writes the operands and the packer reads only `OUT_ROW`.
 - **Chains** (`sfpu::chain`) are SFPU kinds made at run time: `plan` cuts a graph wherever a run would need more than
-  three operands, a result is read outside, or the program outgrows its slot. `SUM_ROWS` sums a tile's rows as a link.
+  three operands, a result is read outside, or the program outgrows its slot. `LinkOp::SumRows` sums a tile's rows as a link.
 - **Multi-step ops** (`softmax`, `sfpu::norm`, `attention*`, `delta_*`, `moe_fused`, `hyper_fused`, `sandwich`) keep
   intermediates in L1 between kernels of one job, declared through `l1::Requirements`.
 - **Between ops**, keeping a result in L1 is not fusion: see [L1 residency](l1-residency.md).

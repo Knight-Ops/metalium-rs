@@ -60,7 +60,7 @@ pub use delta_net::GatedDeltaNet;
 pub use delta_rule::{
     delta_blocks_composed, delta_blocks_wide, delta_rule_blocks, delta_rule_chunkwise,
     delta_rule_chunkwise_with, delta_rule_composed, delta_wy_wide, unit_lower_inverse, DeltaBlocks,
-    DeltaTokens, DeltaWy, DELTA_BLOCK_ROWS, GROUPED_NORM_ROWS, POWER_BLOCK,
+    DeltaTokens, DELTA_BLOCK_ROWS, GROUPED_NORM_ROWS, POWER_BLOCK,
 };
 pub(crate) use fixed::At;
 pub use fixed::UnmaskedPadding;

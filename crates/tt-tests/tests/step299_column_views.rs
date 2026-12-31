@@ -162,7 +162,7 @@ fn operand_b(s: &mut S, case: Case, b: &[f32], c0: usize, w: usize) -> DramTenso
 }
 
 fn product(s: &mut S, a: &DramTensor, b: &DramTensor, out: Elem) -> DramTensor {
-    s.matmul_dram_as(a, false, b, false, ROUTE, Fidelity::HiFi4, BUDGET, out)
+    s.matmul_dram_as(a, b, (ROUTE, Fidelity::HiFi4), BUDGET, out)
         .unwrap()
 }
 

@@ -4,6 +4,7 @@ use tt_device::Transport;
 
 use crate::session::submit::tiles_of;
 use crate::session::{Session, RESET_BUDGET};
+use crate::sfpu::SfpuOp;
 use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
@@ -29,7 +30,7 @@ impl<T: Transport> Session<T> {
     /// own (precise) programs in this session's math mode, as the separate ops would run them.
     pub fn softmax_short_takes(&self, x: &DramTensor, scaled: bool) -> bool {
         use crate::sfpu::ops::kind_sfpu;
-        let exact = |kind: u32| {
+        let exact = |kind: SfpuOp| {
             let op = tensor::Eltwise {
                 kind,
                 scalar: 0.0,
@@ -82,7 +83,7 @@ impl<T: Transport> Session<T> {
     /// own (precise) programs in this session's math mode, as the separate ops would run them.
     pub fn pick_normalize_takes(&self, x: &DramTensor, ids: &DramTensor) -> bool {
         use crate::sfpu::ops::kind_sfpu;
-        let exact = |kind: u32| {
+        let exact = |kind: SfpuOp| {
             let op = tensor::Eltwise {
                 kind,
                 scalar: 0.0,
@@ -136,7 +137,7 @@ impl<T: Transport> Session<T> {
         k: usize,
     ) -> bool {
         use crate::sfpu::ops::kind_sfpu;
-        let exact = |kind: u32| {
+        let exact = |kind: SfpuOp| {
             let op = tensor::Eltwise {
                 kind,
                 scalar: 0.0,

@@ -97,12 +97,9 @@ fn the_broadcast_is_the_mover_s_tile() {
 /// plain program over `B` as read differs (it reads the NaN columns).
 #[test]
 fn a_column_program_is_the_plain_one_over_the_mover_s_tile() {
-    let kinds: Vec<u32> = (0..=crate::kind::LAST)
-        .chain(0x100..=kind_sfpu::LAST)
-        .filter(|&k| broadcasts(k))
-        .collect();
+    let kinds: Vec<_> = SfpuOp::ALL.iter().filter(|op| op.broadcasts()).collect();
     let mut checked = 0;
-    for &kind in &kinds {
+    for &&kind in &kinds {
         for scalars in [[0.75f32, 0.0], [0.5, -2.5]] {
             let Some((operands, _)) = code_for(kind, scalars, Broadcast::Col) else {
                 continue;

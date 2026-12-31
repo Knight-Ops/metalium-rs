@@ -46,7 +46,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 /// bit, as the programs run on the specification's functional model.
 #[test]
 fn the_fused_programs_are_the_separate_ops_bit_for_bit() {
-    let one = |kind: u32, a: &[f32], b: Option<&[f32]>| reference(kind, 0.0, a, b, 32, 32);
+    let one = |kind: SfpuOp, a: &[f32], b: Option<&[f32]>| reference(kind, 0.0, a, b, 32, 32);
     for seed in [1, 2, 3] {
         let (x, y) = (tile(seed), tile(seed + 100));
         let s = one(kind_sfpu::SIGMOID, &x, None);

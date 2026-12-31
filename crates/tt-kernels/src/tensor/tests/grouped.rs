@@ -1,5 +1,6 @@
 //! Grouped products' reads, writes and pages.
 
+use crate::job::records;
 use crate::tensor::alloc::DramAlloc;
 use crate::tensor::work::Step;
 use crate::tensor::{DramTensor, Elem};
@@ -40,16 +41,13 @@ fn grouped_products_read_a_page_once_a_unit() {
                     continue;
                 };
                 let mut plain = Vec::with_capacity(entries.len());
-                let mut i = 0;
-                while i < entries.len() {
-                    let n = record::len(entries[i][0]).max(1);
-                    if entries[i][0] == record::GATHER_INDEXED {
-                        let g = record::indexed_gather(&entries[i..i + n], &mut |_| 0).unwrap();
+                for rec in records(entries) {
+                    if rec[0][0] == record::GATHER_INDEXED {
+                        let g = record::indexed_gather(rec, &mut |_| 0).unwrap();
                         plain.extend_from_slice(&g);
                     } else {
-                        plain.extend_from_slice(&entries[i..(i + n).min(entries.len())]);
+                        plain.extend_from_slice(rec);
                     }
-                    i += n;
                 }
                 per_unit[j % units].count(&plain);
             }
@@ -143,12 +141,9 @@ fn skipped_pages_read_no_weights() {
                 let b = DramTensor::alloc_elem(&mut alloc, br, bc, bfp8).unwrap();
                 let a = DramTensor::alloc(&mut alloc, pages * 32, kk).unwrap();
                 let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
-                let work = super::GroupedProduct {
-                    skip,
-                    ..super::grouped([&a, &b, &ids], mode, ff / 32, units)
-                }
-                .work(&mut alloc)
-                .unwrap();
+                let mut product = super::grouped([&a, &b, &ids], mode, ff / 32, units);
+                product.of.skip = skip;
+                let work = product.work(&mut alloc).unwrap();
                 let counted = super::grouped_bytes(&work.jobs, units, &pid, 0);
                 for (u, n) in per_unit.iter_mut().zip(counted) {
                     *u = [u[0] + times * n.a, u[1] + times * n.b];
@@ -325,18 +320,15 @@ fn by_column_pages_take_the_same_l1_and_programs() {
                 super::Routed::Rows => (ff, [(held + 1) * ff, hidden]),
             };
             let elem = Elem::Packed(TileFormat::BFP8);
-            let mut b = DramTensor::alloc_elem(&mut alloc, br, bc, elem).unwrap();
-            b.placement = alloc.alloc_laid([br / 32, bc / 32], slot, layout).unwrap();
+            let laid = alloc.alloc_laid([br / 32, bc / 32], slot, layout).unwrap();
+            let b = DramTensor::over(laid, [br, bc], elem, crate::tensor::Pad::Zero);
             let a = DramTensor::alloc(&mut alloc, pages * 32, k).unwrap();
             let ids = DramTensor::alloc_elem(&mut alloc, pages, 1, Elem::I32).unwrap();
             let (f, skip) = (Fidelity::HiFi4, Some(held));
-            let work = super::GroupedProduct {
-                how: (route, f).into(),
-                skip,
-                ..super::grouped([&a, &b, &ids], mode, ff / 32, units)
-            }
-            .work(&mut alloc)
-            .unwrap();
+            let mut product = super::grouped([&a, &b, &ids], mode, ff / 32, units);
+            product.of.skip = skip;
+            product.on.how = (route, f).into();
+            let work = product.work(&mut alloc).unwrap();
             let (mut programs, mut at) = (BTreeSet::new(), BTreeSet::new());
             for step in work.jobs.iter().flatten() {
                 match step {
@@ -344,14 +336,9 @@ fn by_column_pages_take_the_same_l1_and_programs() {
                         programs.extend((0..3).map(|t| (t, p.code(t).stored().unwrap().0)));
                     }
                     Step::List { entries, .. } => {
-                        let mut i = 0;
-                        while i < entries.len() {
-                            let e = entries[i];
-                            if e[0] == record::GATHER_INDEXED {
-                                at.insert([e[2], e[3]]);
-                            }
-                            i += record::len(e[0]).max(1);
-                        }
+                        let heads = records(entries).map(|rec| rec[0]);
+                        let gathers = heads.filter(|e| e[0] == record::GATHER_INDEXED);
+                        at.extend(gathers.map(|e| [e[2], e[3]]));
                     }
                     Step::Transfer { .. } => {}
                 }
@@ -411,12 +398,9 @@ fn step350s_many_pages_hold_a_a_page() {
         let b = DramTensor::alloc_elem(&mut alloc, wr, wc, bfp8).unwrap();
         let pid = DramTensor::alloc_elem(&mut alloc, 12, 1, Elem::I32).unwrap();
         let route = SrcRoute::edges(a.format(), b.format()).unwrap();
-        let work = super::GroupedProduct {
-            how: (route, Fidelity::HiFi4).into(),
-            ..super::grouped([&a, &b, &pid], mode, block, 8)
-        }
-        .work(&mut alloc)
-        .unwrap();
+        let mut product = super::grouped([&a, &b, &pid], mode, block, 8);
+        product.on.how = (route, Fidelity::HiFi4).into();
+        let work = product.work(&mut alloc).unwrap();
         let held = work.jobs.iter().filter(|j| super::holds_a(j)).count();
         let breaks = work
             .jobs

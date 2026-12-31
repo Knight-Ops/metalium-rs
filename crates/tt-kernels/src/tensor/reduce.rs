@@ -10,6 +10,7 @@ use super::{DramTensor, Elem};
 use crate::code::Programs;
 use crate::memo::{KeptPrograms, MemoCache};
 use crate::sfpu::reduce::{ChunkLayout, LayoutKey};
+use crate::sfpu::SfpuOp;
 use crate::tile_op::distribute::Overlap;
 
 /// `a` reduced over `axis` by `op` on the SFPU (`crate::sfpu::reduce`):
@@ -210,7 +211,7 @@ fn long_sum_programs(c: &ChunkLayout, prior: bool, tiles: usize, valid: u32) -> 
 
 /// An exact unary kind and its scalar's bits, applied to a reduction's result before its pack
 /// ([`sfpu_reduce_then`]).
-pub type ReduceThen = Option<(u32, u32)>;
+pub type ReduceThen = Option<(SfpuOp, u32)>;
 
 /// A reduction's finishing program: the fold, then `then`'s kind in place on the result
 /// (`sfpu::ops::exact_in_place`). `None` if `then` names no exact unary kind.

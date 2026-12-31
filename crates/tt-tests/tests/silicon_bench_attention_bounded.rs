@@ -285,10 +285,12 @@ fn chunk(s: &mut Card, keys: usize) {
                 &tq,
                 &segments,
                 &chains,
-                [D, lb, D],
+                &tt_kernels::attention::OnlineHeads {
+                    dims: [D, lb, D],
+                    scale: 1.0,
+                    fidelity: Fidelity::HiFi2,
+                },
                 [ROWS, HEADS * D],
-                1.0,
-                Fidelity::HiFi2,
                 BUDGET,
             )
             .unwrap()
@@ -366,10 +368,12 @@ fn step(s: &mut Card, form: &str, keys: usize, [slots, rows]: [usize; 2]) {
                 &tq,
                 &segments,
                 &chains,
-                [D, lb, D],
+                &tt_kernels::attention::OnlineHeads {
+                    dims: [D, lb, D],
+                    scale: 1.0,
+                    fidelity: Fidelity::HiFi2,
+                },
                 [slots * t, D],
-                1.0,
-                Fidelity::HiFi2,
                 BUDGET,
             )
             .unwrap()

@@ -9,7 +9,7 @@ use crate::server::attach;
 use crate::server::engine::BufferOps;
 #[cfg(doc)]
 use crate::server::engine::EngineInfo;
-use crate::server::{BufferId, DramBuffers, Serve};
+use crate::server::{BufferId, DramBuffers, Float, Serve};
 use crate::MatmulMode;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::matrix_eltwise::ElementwiseMode;
@@ -44,9 +44,9 @@ impl<T: tt_device::Transport> MeshEngine<T> {
         // let the Burn boundary narrow the joined F32 output once.
         let mut temporary = Vec::new();
         let result = (|| {
-            let (a, _) = self.cast_float(a, false)?;
+            let (a, _) = self.cast_float(a, Float::F32)?;
             temporary.push(a);
-            let (b, _) = self.cast_float(b, false)?;
+            let (b, _) = self.cast_float(b, Float::F32)?;
             temporary.push(b);
             let a = self.buffers.get(a)?.clone();
             let b = self.buffers.get(b)?.clone();

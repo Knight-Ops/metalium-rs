@@ -222,15 +222,15 @@ fn every_credit_word_is_owned() {
     let _probes = probes_read();
     use crate::tile_op::reuse::{FREED, FREED_B, READY, READY_B};
     use tt_isa::dm::credit_word;
-    for i in [READY, FREED[0], FREED[1], READY_B, FREED_B[0], FREED_B[1]] {
+    for slot in [READY, FREED[0], FREED[1], READY_B, FREED_B[0], FREED_B[1]] {
         assert_eq!(
-            credit_owner_at(credit_word(i)),
+            credit_owner_at(slot.address()),
             Some(CreditWord::Session),
-            "{i}"
+            "{slot:?}"
         );
         assert!(!signals_agent([
             op::WAIT_CREDIT,
-            credit_word(i),
+            slot.address(),
             1,
             0,
             0,

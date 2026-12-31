@@ -1,10 +1,11 @@
 //! Element-wise ops, over whole buffers and over blocks.
 
 use crate::error::TtError;
-use crate::server::{unsupported, BlockArg, BufferId, DramBuffers, PowArg};
+use crate::server::{unsupported, BlockArg, BufferId, DramBuffers, Float, PowArg, Rounding};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::{ElementwiseMode, MatrixEltwiseOp, SrcPrecision};
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Elem, Numbers};
 
 impl DramBuffers {
@@ -101,7 +102,7 @@ impl DramBuffers {
     pub fn eltwise<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        kind: u32,
+        kind: SfpuOp,
         scalar: f32,
         a: BufferId,
         b: Option<BufferId>,
@@ -249,16 +250,19 @@ impl DramBuffers {
     pub fn eltwise_with_number<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        kind: u32,
+        kind: SfpuOp,
         a: BlockArg,
         n: (BufferId, usize),
-        bf16: bool,
+        round: Rounding,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let number = self.numbers_of(n.0)?.at(n.1).map_err(TtError::from)?;
         let narrow = self.is_bf16(a.id);
-        let out = (narrow || bf16).then_some(Elem::BF16);
+        let out = match narrow {
+            true => Some(Elem::BF16),
+            false => round.elem(),
+        };
         let wide = match narrow {
-            true => Some(self.cast_block(s, a, false)?.0),
+            true => Some(self.cast_block(s, a, Float::F32)?.0),
             false => None,
         };
         let block = match wide {
@@ -288,7 +292,7 @@ impl DramBuffers {
         cos: BlockArg,
         sin: BlockArg,
         head: usize,
-        bf16: bool,
+        out: Float,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let block = |b: BlockArg| -> Result<tt_kernels::tensor::BlockOperand<'_>, TtError> {
             Ok(tt_kernels::tensor::BlockOperand {
@@ -297,13 +301,9 @@ impl DramBuffers {
                 dims: b.dims,
             })
         };
-        let elem = match bf16 {
-            true => tt_kernels::tensor::Elem::BF16,
-            false => tt_kernels::tensor::Elem::F32,
-        };
-        let out = s
-            .rope_as(block(x)?, block(cos)?, block(sin)?, head, elem)
+        let made = s
+            .rope_as(block(x)?, block(cos)?, block(sin)?, head, out.elem())
             .map_err(TtError::from)?;
-        Ok(self.insert_any(out))
+        Ok(self.insert_any(made))
     }
 }

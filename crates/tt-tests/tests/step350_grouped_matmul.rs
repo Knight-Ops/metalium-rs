@@ -1,4 +1,4 @@
-//! A grouped product (`Session::matmul_grouped`, `tensor::matmul_grouped`;
+//! A grouped product (`Session::matmul_grouped`, `tensor::GroupedProduct`;
 //! `docs/guide/mixture-of-experts.md`): `A`'s tile rows are pages of
 //! tokens, and page `p` is multiplied by the block of a weight that row `p` of an id tensor names on
 //! the card, a mixture-of-experts layer's experts streamed once a page rather than once a token.

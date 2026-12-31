@@ -1,82 +1,63 @@
 //! Matrix products.
 
 use crate::error::TtError;
-use crate::server::{BufferId, DramBuffers};
-use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{BatchedLayout, Session};
-use tt_kernels::tensor::{Block, Elem};
+use crate::server::{Batch, BufferId, DramBuffers, MatmulArg};
+use tt_kernels::matmul::{Arithmetic, SrcRoute};
+use tt_kernels::session::Session;
+use tt_kernels::tensor::{Elem, Operand};
 
 impl DramBuffers {
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        a: BufferId,
-        a_transposed: bool,
-        b: BufferId,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: MatmulArg,
+        b: MatmulArg,
+        how: Arithmetic,
         budget: u64,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.matmul_as(
-            s,
-            a,
-            a_transposed,
-            b,
-            b_transposed,
-            route,
-            fidelity,
-            budget,
-            Elem::F32,
-        )
+        self.matmul_as(s, a, b, how, budget, Elem::F32)
     }
 
     /// [`DramBuffers::matmul`] with a result of `out` (F32, or BF16: `Session::matmul_dram_as`).
     /// A BF16 result the session has no schedule for (`K` blocked through the
     /// result) is the F32 product narrowed, which it is bit for bit.
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_as<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        a: BufferId,
-        a_transposed: bool,
-        b: BufferId,
-        b_transposed: bool,
-        route: SrcRoute,
-        fidelity: Fidelity,
+        a: MatmulArg,
+        b: MatmulArg,
+        how: Arithmetic,
         budget: u64,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if let Some(&h) = self.halves.get(&b) {
-            if a_transposed || b_transposed {
-                return Err(self.halves_refused(b));
+        if let Some(&h) = self.halves.get(&b.id) {
+            if a.transposed || b.transposed {
+                return Err(self.halves_refused(b.id));
             }
-            let (ta, lo, hi) = (self.operand(a)?, self.operand(h[0])?, self.operand(h[1])?);
+            let (ta, lo, hi) = (
+                self.operand(a.id)?,
+                self.operand(h[0])?,
+                self.operand(h[1])?,
+            );
             if ta.rows > 32 {
-                return Err(self.halves_refused(b));
+                return Err(self.halves_refused(b.id));
             }
             let c = s
-                .matmul_dram_halves_as(&ta, [&lo, &hi], (route, fidelity).into(), budget, out)
+                .matmul_dram_halves_as(&ta, [&lo, &hi], how, budget, out)
                 .map_err(TtError::from)?;
             return Ok(self.insert_any(c));
         }
-        let (ta, tb) = (self.operand(a)?, self.operand(b)?);
+        let (ta, tb) = (self.operand(a.id)?, self.operand(b.id)?);
         // A packed operand's values are exact in either `Src` type: its edge picks the route.
         let route = match (ta.elem, tb.elem) {
-            (tt_kernels::tensor::Elem::Packed(_), _) | (_, tt_kernels::tensor::Elem::Packed(_)) => {
-                SrcRoute::Tf32FromFp32
-            }
-            _ => route,
+            (Elem::Packed(_), _) | (_, Elem::Packed(_)) => SrcRoute::Tf32FromFp32,
+            _ => how.route,
         };
         let product = |s: &mut Session<T>, out| {
             s.matmul_dram_as(
-                &ta,
-                a_transposed,
-                &tb,
-                b_transposed,
-                route,
-                fidelity,
+                Operand::new(&ta, a.transposed),
+                Operand::new(&tb, b.transposed),
+                (route, how.fidelity),
                 budget,
                 out,
             )
@@ -95,31 +76,19 @@ impl DramBuffers {
         Ok(self.insert_any(c))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn matmul_batched<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         b: BufferId,
-        items: &[(Block, Block)],
-        mkn: [usize; 3],
-        route: SrcRoute,
-        fidelity: Fidelity,
+        Batch { items, mkn, layout }: Batch<'_>,
+        how: Arithmetic,
         budget: u64,
-        layout: BatchedLayout,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         // A BF16 `B` (a BF16 KV cache) is read as it lies, its edge picking the route.
         let (ta, tb) = (self.get(a)?.clone(), self.operand(b)?);
         let c = s
-            .matmul_dram_batched_with(
-                &ta,
-                &tb,
-                items,
-                mkn,
-                (route, fidelity).into(),
-                budget,
-                layout,
-            )
+            .matmul_dram_batched_with(&ta, &tb, items, mkn, how, budget, layout)
             .map_err(TtError::from)?;
         Ok(self.insert(c))
     }
