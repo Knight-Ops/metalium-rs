@@ -826,10 +826,13 @@ mod experiment {
         let mode = mode.to_le_bytes();
         let mut stage: Vec<(u64, &[u8])> = vec![(SCRATCH, &mode[..])];
         for (n, bytes) in inputs.iter().enumerate() {
-            stage.push((layout.a_at + n as u64 * tt_isa::dm::TILE_SLOT, bytes));
+            stage.push((
+                u64::from(layout.a_at) + n as u64 * tt_isa::dm::TILE_SLOT,
+                bytes,
+            ));
         }
         let out_len = tiles * tt_isa::dm::TILE_SLOT as usize;
-        let read_back = [(SCRATCH, 64usize), (layout.out_at, out_len)];
+        let read_back = [(SCRATCH, 64usize), (u64::from(layout.out_at), out_len)];
         let kernel = Kernel {
             stage: &stage,
             read_back: &read_back,
