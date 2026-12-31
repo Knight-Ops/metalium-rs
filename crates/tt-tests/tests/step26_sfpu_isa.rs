@@ -363,8 +363,9 @@ struct Case {
     body: Body,
     fmt: Format,
     /// ttsim runs it. `SFPLUTFP32` is modelled there only with `Mod1` 2 or 6,
-    /// and an encoding with `Mod1Mirror` set is refused at decode (divergence
-    /// row 70): those cases are silicon's alone.
+    /// an encoding with `Mod1Mirror` set is refused at decode (divergence
+    /// row 70), and so is `SFPARECIP` with `Mod1` 1 (row 102): those cases are
+    /// silicon's alone.
     sim: bool,
 }
 
@@ -387,6 +388,7 @@ fn program_with(policy: LoopPolicy, c: &Case) -> Program {
 /// case each, plus the Tier 2 `SFPLUTFP32` destination measured directly.
 fn cases_10_2a() -> Vec<Case> {
     use tt_isa::isa::generated::encode;
+    use tt_isa::numerics::sfpu::arecip_mod1;
     use tt_kernels::sfpu::{ConfigLReg, LutTable};
     let c = |name, prologue, body, fmt| Case {
         name,
@@ -590,6 +592,16 @@ fn cases_10_2a() -> Vec<Case> {
                 }
                 p.lut_fp32(LutTable::Fp16Six { to_four: false }, true, LReg::L7);
                 p.mov(LReg::L7, LReg::L2);
+            },
+            Format::Fp32,
+        ),
+        // `VD` holds B first: a lane whose `VB` is not negative takes `VC`, and does not keep it.
+        si(
+            "the reciprocal where VB is negative",
+            none,
+            |p| {
+                p.mov(LReg::L1, LReg::L2);
+                p.raw(encode::sfparecip(1, 0, 2, arecip_mod1::COND_RECIP).unwrap());
             },
             Format::Fp32,
         ),

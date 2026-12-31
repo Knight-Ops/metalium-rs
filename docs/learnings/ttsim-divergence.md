@@ -108,7 +108,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 99 | PRNG lanes after a restart | lane `i` = `advance^(96-2i)(seed)` | Silicon: `advance^(98-2i)(seed)`. Draws are reproducible per target only (`step140`). |
 | 100 | Restarting the PRNG | on any seed store, a `WRCFG` included, at once | Silicon: a RISC-V store, a fence and 512 NOPs; never a `WRCFG`. A read-modify-write of the seed is refused on ttsim (`reg=186`); use a full-width store (`step91`, `step141`). |
 | 101 | FP16 pack and unpack | the raw packer equals silicon's; no rounding packer; FP16 through `SrcA` is not converted | Shipped casts are SFPU programs that avoid both (`step143`). |
-| 102 | Approximate SFPU math | agrees | `SFPLE` cannot take `LReg` 12 or above first; `SFPARECIP` gives +0 for NaN and magnitudes from 2^126. Asserted when programs are built. |
+| 102 | Approximate SFPU math | agrees; `SFPARECIP` with `Mod1` 1 is refused | `SFPLE` cannot take `LReg` 12 or above first; `SFPARECIP` gives +0 for NaN and magnitudes from 2^126. Asserted when programs are built. `Mod1` 1 is silicon-only (`step26`) and unused. |
 | 104 | A GPR stepped by `ADDDMAREG`, read by the next `WRCFG` | reads the new value | Silicon can read the old one. `datapath::gpr_settled` between them. |
 | 105 | `THCON_SEC1_REG1` (word 118), unpacker 1's throttle | refused | Probed on unpacker 0 only. |
 | 106 | NIU counter 3 (`+0x20C`), and an Ethernet tile's `+0x210` | refused | Nothing reads them on ttsim; `Mover::niu` refuses there (`step290`). |

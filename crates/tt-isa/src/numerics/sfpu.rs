@@ -44,9 +44,9 @@ pub mod arecip_mod1 {
 }
 
 /// One lane of `SFPARECIP`: `c` is `LReg[VC]`, `b` is `LReg[VB]` (read only by
-/// `COND_RECIP`), `d` the lane's old `LReg[VD]` (kept by `COND_RECIP` where
-/// `b` is not negative). Any `mod1` past `EXP` acts as `EXP`.
-pub const fn arecip(mod1: u32, b: u32, c: u32, d: u32) -> u32 {
+/// `COND_RECIP`, which gives `c` itself where `b` is not negative). Any `mod1`
+/// past `EXP` acts as `EXP`.
+pub const fn arecip(mod1: u32, b: u32, c: u32) -> u32 {
     let sign = c & 0x8000_0000;
     match mod1 {
         arecip_mod1::RECIP => sign + approx_recip(c - sign),
@@ -54,7 +54,7 @@ pub const fn arecip(mod1: u32, b: u32, c: u32, d: u32) -> u32 {
             if (b as i32) < 0 {
                 approx_recip(c - sign)
             } else {
-                d
+                c
             }
         }
         _ => sign + approx_exp(c - sign),
@@ -268,9 +268,15 @@ mod tests {
         assert_eq!(approx_recip(1.0f32.to_bits()), 0.996_093_75f32.to_bits());
         assert_eq!(approx_exp(1.0f32.to_bits()), 2.703_125f32.to_bits());
         assert_eq!(
-            arecip(arecip_mod1::RECIP, 0, (-1.0f32).to_bits(), 0),
+            arecip(arecip_mod1::RECIP, 0, (-1.0f32).to_bits()),
             (-0.996_093_75f32).to_bits()
         );
+        let conditional = |b: f32| {
+            let c = (-1.0f32).to_bits();
+            f32::from_bits(arecip(arecip_mod1::COND_RECIP, b.to_bits(), c))
+        };
+        assert_eq!(conditional(-3.0), 0.996_093_75, "the reciprocal of |c|");
+        assert_eq!(conditional(3.0), -1.0, "c itself");
     }
 
     /// `SFPCAST`'s conversion is the correctly rounded one: the host's `as

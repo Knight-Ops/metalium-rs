@@ -140,13 +140,12 @@ impl Vector {
                     return Err(site.reserved(mod1));
                 }
                 let c = self.read(site, vc)?;
-                let b = if mod1 == 1 {
+                let b = if mod1 == arecip_mod1::COND_RECIP {
                     self.read(site, vb)?
                 } else {
                     [0; 32]
                 };
-                let d = self.read(site, vd)?;
-                let v = std::array::from_fn(|l| arecip(mod1, b[l], c[l], d[l]));
+                let v = std::array::from_fn(|l| arecip(mod1, b[l], c[l]));
                 self.write(vd, v, false);
             }
             Float::Round {
