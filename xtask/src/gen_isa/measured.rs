@@ -510,7 +510,8 @@ pub fn apply(
     }
 
     for m in table {
-        let d = measured.iter().find(|d| d.key == m.key).unwrap().clone();
+        let d = measured.iter().find(|d| d.key == m.key).cloned();
+        let d = d.expect("the loop above found each entry's encoding");
         let page = provenance[m.supersedes].1.clone();
         provenance.insert(
             m.supersedes.to_string(),
