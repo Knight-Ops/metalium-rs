@@ -312,7 +312,7 @@ fn naive_mod(p: &mut Program, a_at: u32, b_at: u32, out_at: u32, spill: u32) {
     p.loadi_bits(L7, 0x7f80_0000);
     scale_large_divisor(p, L0, L1, L3, L4);
     p.recip(L1, L2, L3, L4, L6);
-    divide(p, L0, L1, L2, L5, L3, L4, L7);
+    divide(p, [L0, L1], L2, L5, [L3, L4], L7);
     p.store(L5, Format::Fp32, spill);
     p.load(L0, Format::Int32, spill);
     super::super::round::body(p, super::super::round::RoundOp::Trunc);

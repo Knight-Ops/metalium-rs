@@ -168,16 +168,9 @@ pub enum SfpuOp {
 }
 
 /// A number that names no element-wise operation.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("no element-wise op {0:#x}")]
 pub struct UnknownOp(pub u32);
-
-impl std::fmt::Display for UnknownOp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "no element-wise op {:#x}", self.0)
-    }
-}
-
-impl std::error::Error for UnknownOp {}
 
 /// By its number, as messages name it.
 impl std::fmt::LowerHex for SfpuOp {

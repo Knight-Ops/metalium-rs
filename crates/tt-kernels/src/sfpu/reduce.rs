@@ -61,7 +61,8 @@ use math::accumulate_with;
 use products::middle_counts;
 
 pub use chunks::{
-    chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, ChunkLayout, ROW_CHUNK,
+    chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, Chunk, ChunkLayout,
+    ROW_CHUNK,
 };
 pub(crate) use math::combine;
 pub(super) use math::probes;
@@ -73,7 +74,7 @@ pub use math::{
 };
 pub use products::{
     lane_runs, products_lanes_requirements, products_prior, products_requirements, roles_products,
-    roles_products_lanes, LaneRun, ProductsLayout,
+    roles_products_lanes, LaneRun, LanesChunk, ProductsLayout,
 };
 pub use reference::{reference, reference_split, split_depth};
 

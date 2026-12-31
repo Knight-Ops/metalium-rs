@@ -61,9 +61,24 @@ pub fn lane_runs(cols: &[u32]) -> (Vec<LaneRun>, Vec<u32>) {
 /// GPR [`roles_products_lanes`]' unpacker steps its prior slots by.
 const PRODUCT_STEP_GPR: Gpr = SLOT_GPR;
 
+/// The tile rows every column of a [`roles_products_lanes`] kernel takes.
+#[derive(Clone, Debug)]
+pub struct LanesChunk<'a> {
+    /// The half of the layout its tiles are staged in.
+    pub half: usize,
+    /// It continues the sums an earlier chunk packed.
+    pub prior: bool,
+    /// Where each row's tile of the matrix, and of `x`, is.
+    pub tiles: &'a [[u64; 2]],
+    /// Its rows of the matrix's `rt`.
+    pub rows: std::ops::Range<usize>,
+    pub rt: usize,
+    /// Rows of the matrix's last tile row.
+    pub valid: u32,
+}
+
 /// [`roles_products`] for several columns of `x` in one kernel: each of `runs`' columns in turn
-/// takes the chunk's tile pairs (rows `rows` of the matrix's `rt`, the last of which holds
-/// `valid` rows) and, with `prior`, first the accumulator its last chunk packed. Column `i` (in
+/// takes the chunk's tile pairs and, with `prior`, first the accumulator its last chunk packed. Column `i` (in
 /// the runs' order) reads its prior from, and packs to, slot `i` from `slots`. A role's work for
 /// one column is stored once and repeated (`code::Loop`), its addresses stepped from registers and
 /// its lane from `math::LANE_COUNTER`, so a job's kernels are a few programs whatever its columns:
@@ -71,15 +86,9 @@ const PRODUCT_STEP_GPR: Gpr = SLOT_GPR;
 /// router, 158 programs on a unit an op at 512 rows).
 /// Each column's products, adds and roundings are [`accumulate_products_of_column`](super::accumulate_products_of_column)'s, in its
 /// order: bit for bit `roles_products` a column at a time.
-#[allow(clippy::too_many_arguments)]
 pub fn roles_products_lanes(
     layout: &ProductsLayout,
-    h: usize,
-    prior: bool,
-    tiles: &[[u64; 2]],
-    rows: std::ops::Range<usize>,
-    rt: usize,
-    valid: u32,
+    chunk: LanesChunk<'_>,
     runs: &[LaneRun],
     slots: u64,
     finish: &[Instruction],
@@ -91,6 +100,14 @@ pub fn roles_products_lanes(
         TILE_DATUMS,
     };
     use tt_isa::backend::set_gpr;
+    let LanesChunk {
+        half: h,
+        prior,
+        tiles,
+        rows,
+        rt,
+        valid,
+    } = chunk;
     assert_eq!(tiles.len(), rows.len(), "a tile pair a row");
     assert!(!runs.is_empty() && runs.len() <= 2);
     let per = rows.len() + prior as usize;

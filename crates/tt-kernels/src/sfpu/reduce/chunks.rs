@@ -89,17 +89,33 @@ pub fn chunk_roles(
     })
 }
 
+/// What one chunk of a chunked reduction does ([`continuation_roles`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Chunk {
+    pub op: ReduceOp,
+    pub axis: Axis,
+    /// It reloads the partial before it.
+    pub prior: bool,
+    pub tiles: usize,
+    /// Rows (or columns) of the last tile.
+    pub valid: u32,
+    /// It folds.
+    pub last: bool,
+}
+
 /// Continuation of a bounded reduction, preserving the unfolded accumulator.
-#[allow(clippy::too_many_arguments)]
 pub fn continuation_roles(
     c: &ChunkLayout,
-    op: ReduceOp,
-    axis: Axis,
-    prior: bool,
-    tiles: usize,
-    valid: u32,
-    last: bool,
+    chunk: Chunk,
 ) -> ([Vec<Instruction>; 3], [Vec<crate::code::Loop>; 3]) {
+    let Chunk {
+        op,
+        axis,
+        prior,
+        tiles,
+        valid,
+        last,
+    } = chunk;
     let mut inputs = Vec::new();
     if prior {
         let mut p = Program::new();

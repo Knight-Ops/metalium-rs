@@ -18,15 +18,12 @@ use super::FIRST_NAN;
 /// leaves `a/b * (1 + O(e_y^2))` before the last rounding -- so within half an
 /// ulp plus `~1e-13` relative, at most one ulp from the correct rounding.
 /// `r`, `t` are scratch; `inf` holds `+inf`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn divide(
     p: &mut Program,
-    a: LReg,
-    b: LReg,
+    [a, b]: [LReg; 2],
     y: LReg,
     q: LReg,
-    r: LReg,
-    t: LReg,
+    [r, t]: [LReg; 2],
     inf: LReg,
 ) {
     p.mul(a, y, q);
@@ -167,7 +164,7 @@ pub(super) fn binary_body(p: &mut Program, op: BinaryOp, a_at: u32, b_at: u32, o
         Op::Div => {
             scale_large_divisor(p, R::L0, R::L1, R::L3, R::L4);
             p.recip(R::L1, R::L2, R::L3, R::L4, R::L6);
-            divide(p, R::L0, R::L1, R::L2, R::L5, R::L3, R::L4, R::L7);
+            divide(p, [R::L0, R::L1], R::L2, R::L5, [R::L3, R::L4], R::L7);
             out = R::L5;
         }
     }
@@ -324,7 +321,7 @@ fn staged_div([a_at, b_at, out_at]: [u32; 3], [rx, ry, rz]: [u32; 3], scope: Sco
         p.load(R::L0, Int32, rx + o);
         p.load(R::L1, Int32, ry + o);
         p.load(R::L2, Int32, rz + o);
-        divide(p, R::L0, R::L1, R::L2, R::L5, R::L3, R::L4, R::L7);
+        divide(p, [R::L0, R::L1], R::L2, R::L5, [R::L3, R::L4], R::L7);
         p.store(R::L5, Fp32, out_at + o);
     });
     p.finish_code()

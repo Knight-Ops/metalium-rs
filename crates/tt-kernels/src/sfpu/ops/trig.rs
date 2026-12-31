@@ -361,7 +361,7 @@ pub fn tan_program(p: &mut Program, spill: u32) {
     p.loadi_bits(R::L6, f32::MAX.to_bits());
     p.recip(den, y, R::L0, R::L3, R::L6);
     p.loadi_bits(R::L6, 0x7f80_0000);
-    divide(p, num, den, y, q, R::L3, R::L0, R::L6);
+    divide(p, [num, den], y, q, [R::L3, R::L0], R::L6);
     // The sign: odd `q`'s negation and `x`'s.
     let (x, t, k) = (R::L0, R::L1, R::L2);
     p.load(x, Format::Int32, spill);
@@ -513,7 +513,7 @@ pub fn atan2_program(p: &mut Program, spill: u32) {
     p.loadi_bits(R::L6, f32::MAX.to_bits());
     p.recip(den, R::L7, R::L0, R::L1, R::L6);
     p.loadi_bits(R::L6, 0x7f80_0000);
-    divide(p, num, den, R::L7, R::L0, R::L1, R::L2, R::L6);
+    divide(p, [num, den], R::L7, R::L0, [R::L1, R::L2], R::L6);
     // `0/0` (and `0/x`) is `0`; `inf/inf`, `1`.
     p.if_(Cond::Eq0(num), |p| p.mov(R::ZERO, R::L0));
     p.if_(Cond::LessEq(R::L6, num), |p| p.mov(R::ONE, R::L0));
