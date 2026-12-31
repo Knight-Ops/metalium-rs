@@ -16,10 +16,10 @@ impl Kinds {
     pub const GATHER_A: Self = Self(1 << 1);
     /// A product's `GATHER` reading its `B` operand (a weight stream's, or any other).
     pub const GATHER_B: Self = Self(1 << 2);
-    /// A broadcasting read: a tile row or column met by a whole tensor (`READ_RUN_BROADCAST_ROW` or
-    /// `_COL`, `READ_BROADCAST_COL`).
+    /// A broadcasting read: a tile row or column met by a whole tensor (`ReadRunFlags::BROADCAST_ROW`
+    /// or `_COL`, `READ_BROADCAST_COL`).
     pub const BROADCAST: Self = Self(1 << 3);
-    /// A transposing read (`READ_TRANSPOSED`, `READ_RUN_TRANSPOSED`).
+    /// A transposing read (`READ_TRANSPOSED`, `ReadRunFlags::TRANSPOSED`).
     pub const TRANSPOSED: Self = Self(1 << 4);
     /// A `READ_RUN` with other flags (a column of tiles for a reduction over rows).
     pub const COLUMN: Self = Self(1 << 5);
@@ -32,7 +32,7 @@ impl Kinds {
 
     /// The kind of move `w`, plain or expanded from the record `head`.
     pub fn of(head: Option<[u32; 8]>, w: [u32; 8]) -> Self {
-        use tt_isa::dm::{op, record};
+        use tt_isa::dm::{op, record, record::ReadRunFlags};
         match head {
             None => match w[0] {
                 op::READ | op::WRITE => Self::PLAIN,
@@ -41,14 +41,14 @@ impl Kinds {
                 _ => Self::OTHER,
             },
             Some(h) => match h[0] {
-                record::READ_RUN => match h[4] {
-                    0 => Self::PLAIN,
-                    f if f & (record::READ_RUN_BROADCAST_ROW | record::READ_RUN_BROADCAST_COL)
-                        != 0 =>
+                record::READ_RUN => match ReadRunFlags::from_bits_retain(h[4]) {
+                    f if f.is_empty() => Self::PLAIN,
+                    f if f
+                        .intersects(ReadRunFlags::BROADCAST_ROW | ReadRunFlags::BROADCAST_COL) =>
                     {
                         Self::BROADCAST
                     }
-                    f if f & record::READ_RUN_TRANSPOSED != 0 => Self::TRANSPOSED,
+                    f if f.contains(ReadRunFlags::TRANSPOSED) => Self::TRANSPOSED,
                     _ => Self::COLUMN,
                 },
                 record::WRITE_RUN | record::SCATTER => Self::PLAIN,

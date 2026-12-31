@@ -9,6 +9,7 @@ use super::totals::{totals_begin, totals_row, TOTALS_BUILT};
 use super::{wall_clock, IS_NC};
 use tt_firmware::LocalCell;
 use tt_isa::dm;
+use tt_isa::dm::trace_mode::TraceFlags;
 
 /// A `BARRIER` entry's `READ_BYTES` mark, at its arrival and at its release ([`read_mark`]),
 /// stamped when the barrier meets the window. Here rather than in the list loop, which every entry
@@ -36,7 +37,7 @@ pub(super) fn barrier_meets_window(head: &[u32; 8]) -> bool {
     hi == 0 || (b < hi && b.wrapping_add(n) > lo)
 }
 
-/// Whether this barrier's phases are stamped (`dm::trace_mode::RELEASE`, the profile mode's
+/// Whether this barrier's phases are stamped (`TraceFlags::RELEASE`, the profile mode's
 /// release detail): set by its entry, only in an image with stamps, on RISCV B. In local data RAM,
 /// set before the first list.
 #[link_section = ".local"]
@@ -106,9 +107,7 @@ pub(super) fn barrier_met(head: &[u32; 8]) {
         totals_row(head);
     }
     let word = trace_word();
-    METER.set(
-        word & dm::trace_mode::RELEASE != 0 && word & dm::trace_mode::MODE != 0 && in_window(),
-    );
+    METER.set(word.contains(TraceFlags::RELEASE) && word.mode() != 0 && in_window());
 }
 
 /// B is through the `BARRIER` entry `head`, or under split barriers has arrived at it: its mark,

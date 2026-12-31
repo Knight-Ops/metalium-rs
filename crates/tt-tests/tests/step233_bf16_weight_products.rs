@@ -3,7 +3,7 @@
 //! last tile row, `K` blocks, a packed one-row `A`, a streamed `K`, 2-D blocks with `K` streamed,
 //! ragged edges, and a capture whose products read their weights ahead on idle units
 //! (`docs/guide/storage-formats.md`). Its `B` is read from BF16 slots into 2,112-byte L1
-//! slots (`record::GATHER_B_BF16`: every layout steps `B` by `SrcRoute::b_slot`, the looped
+//! slots (`record::GatherWord::b_format`: every layout steps `B` by `SrcRoute::b_slot`, the looped
 //! 2-D block kernel by a register of its own, so both block kernels are run) and unpacked as BF16
 //! (`SrcRoute::TF32_WITH_BF16_B`, gate `step232`).
 //! The control stores a weight with mantissa bits below BF16's, which the storage rounds away.

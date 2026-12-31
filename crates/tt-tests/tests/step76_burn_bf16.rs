@@ -114,7 +114,7 @@ fn a_host_bf16_tensor_cast_to_f32_is_uploaded_once_widened() {
 }
 
 /// Roadmap W1, the BF16 lookup: a BF16 table's rows (an embedding's) are selected on the card as
-/// they lie, one job (`SELECT_ROWS_BF16`), not staged through a per-element repack of the table a
+/// they lie, one job (`SelectRowsFlags::BF16`), not staged through a per-element repack of the table a
 /// token; bit for bit, every pattern the table holds.
 #[test]
 fn a_bf16_table_s_rows_are_selected_without_staging() {

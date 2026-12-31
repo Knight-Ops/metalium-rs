@@ -83,7 +83,7 @@ fn a_blocked_job_reads_its_strips_once_and_writes_its_block_once() {
             for e in entries {
                 match e[0] {
                     record::GATHER => {
-                        let count = record::gather_kt(e[1]) as usize;
+                        let count = record::GatherWord::from_bits(e[1]).kt() as usize;
                         let [rows, cols] = [e[5] as usize, e[7] as usize];
                         assert!(block.is_none_or(|b| b == [rows, cols]));
                         block = Some([rows, cols]);

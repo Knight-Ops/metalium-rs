@@ -1,7 +1,7 @@
 //! Weights laid by column (`Session::set_column_weights`, `docs/guide/storage-formats.md`,
 //! "How a weight is laid out"): a stored weight's column
 //! `c` is consecutive slots on channel `c % n`, the weight's only copy. A one-row product takes
-//! each of its columns into L1 by column, in large pieces (`record::REF_L1_BY_COLUMN`); a block
+//! each of its columns into L1 by column, in large pieces (`record::RefMarks::L1_BY_COLUMN`); a block
 //! reads it a tile at a time, as it reads an interleaved weight.
 //!
 //! The claims, for `down`'s schedule (`K` streamed in chunks) and `gate|up`'s (`K` whole), with a

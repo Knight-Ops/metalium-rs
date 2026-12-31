@@ -1045,7 +1045,7 @@ mod tests {
         let gather = [
             [
                 record::GATHER_INDEXED,
-                kt << 8,
+                record::GatherWord::new(kt).bits(),
                 0x2_0000,
                 0x6_0000,
                 0,

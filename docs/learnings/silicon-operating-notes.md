@@ -345,7 +345,7 @@ requests, each with a reservation of its own. Half of the model on that card, ch
 - **Read alignment is mod 64, for any length.** Tile slots are multiples of 64, so a partial read at the same offset
   in a GDDR slot and an L1 slot is always legal (`step190_thin_matmul`). Writes from L1 need mod 16.
 - **BF16 face rows need care.** Each is 32 bytes at 16 or 48 mod 64. A read can put it only in a row of its own
-  parity; `SELECT_ROWS_BF16` lands the others aside and copies them. A write can go to either parity (`step171`,
+  parity; `SelectRowsFlags::BF16` lands the others aside and copies them. A write can go to either parity (`step171`,
   `step273`). A packed BF16 row is 32 bytes too: lay the pieces of a packed operand so that each begins on an even row
   (`1797044812`).
 - **A trace section must start on 64 bytes.** A `PAIR_CALL` decode checks 32, but the first chunk read needs 64
@@ -380,7 +380,7 @@ unit's place among the units reading together, not on its row or channel: openin
 it.
 
 - **Two requests in flight a unit even it out**, and a product is faster for it because it waits for its slowest unit.
-  Weight streams use that cap (`record::GATHER_STREAM`, `dm::STREAM_CAP`); latency-bound reads lose about 3% and
+  Weight streams use that cap (`record::GatherFlags::STREAM`, `dm::STREAM_CAP`); latency-bound reads lose about 3% and
   keep 8.
 - Units that read whole columns laid one a channel stay in step, and at four columns a unit all of them ask channels 0
   and 4 at once. Reading the columns' pieces in turn spreads the same bytes (`1793763811`, `1793765738`).

@@ -368,9 +368,10 @@ fn mover_gather_rate() {
                 ..tensor
             }
             .encode();
-            let flags = KT << 8
-                | record::gather_a_format(L1Format::Bf16).unwrap()
-                | record::gather_b_format(L1Format::Bf16).unwrap();
+            let word = record::GatherWord::new(KT)
+                .with_a_format(L1Format::Bf16)
+                .and_then(|word| word.with_b_format(L1Format::Bf16))
+                .unwrap();
             let (a_at, b_at) = (L1, L1 + 0x1_0000);
             assert!(b_at + KT * COLS * slot <= L1 + L1_SPAN);
             let records: Vec<Entry> = (0..RECORDS)
@@ -378,7 +379,7 @@ fn mover_gather_rate() {
                     [
                         [
                             record::GATHER,
-                            flags,
+                            word.bits(),
                             a_at,
                             b_at,
                             r * ROWS,
@@ -442,16 +443,15 @@ fn mover_gather_rate() {
             // and both; the plain READs beside them for the entry path's cost. At cap 8.
             one.m.set_in_flight_cap(one.d, &one.w, 8).unwrap();
             let probe = one.m.mover().at(dm::PROBE_GATHER);
-            use tt_isa::dm::probe_gather::{MAGIC, SKIP_CHECKS, SKIP_ISSUE, SKIP_REQUEST};
-            for (what, modes) in [
-                ("as built", 0),
-                ("without its checks", SKIP_CHECKS),
-                ("without its issue", SKIP_ISSUE),
-                ("without its checks or issue", SKIP_CHECKS | SKIP_ISSUE),
-                ("without any request (the expansion alone)", SKIP_REQUEST),
+            use tt_isa::dm::probe_gather::Skip;
+            for (what, skip) in [
+                ("as built", Skip::empty()),
+                ("without its checks", Skip::CHECKS),
+                ("without its issue", Skip::ISSUE),
+                ("without its checks or issue", Skip::CHECKS | Skip::ISSUE),
+                ("without any request (the expansion alone)", Skip::REQUEST),
             ] {
-                let word = if modes == 0 { 0 } else { MAGIC | modes };
-                one.d.write32(&one.w, t, probe, word).unwrap();
+                one.d.write32(&one.w, t, probe, skip.word()).unwrap();
                 let cycles = list_cycles(one.d, &one.w, &mut one.m, &records);
                 report(
                     &format!("gather rate: a tile read {what}, cycles a {slot}-byte tile"),
@@ -467,7 +467,7 @@ fn mover_gather_rate() {
             // Roadmap W2, a by-column `B` (`tensor::Layout::ByColumn`, the weights' default): the
             // same strips with `B` laid by column, read a tile at a time (today's block products:
             // the record goes out of line, `walk_by_column`), read a column a request
-            // (`REF_L1_BY_COLUMN`, `BSpan`: the one-row products'), and resident (a multicast
+            // (`RefMarks::L1_BY_COLUMN`, `BSpan`: the one-row products'), and resident (a multicast
             // `A` sender: only `A` is read, yet the record goes out of line for `B`'s layout);
             // and the interleaved `A`-only strip for scale. Cycles a tile's worth of bytes.
             // A tensor laid by column names no slot of its own (`TensorRef::decode`): the
@@ -480,18 +480,18 @@ fn mover_gather_rate() {
             }
             .encode();
             let mut marked = by_column;
-            marked[0][4] |= record::REF_L1_BY_COLUMN;
-            let b_resident = flags | record::GATHER_B_RESIDENT;
+            record::RefMarks::L1_BY_COLUMN.add_to(&mut marked[0]);
+            let b_resident = word.with(record::GatherFlags::B_RESIDENT);
             let cases = [
                 (
                     "B by column, a tile a read",
-                    flags,
+                    word,
                     by_column,
                     ROWS * KT + KT * COLS,
                 ),
                 (
                     "B by column, a column a read",
-                    flags,
+                    word,
                     marked,
                     ROWS * KT + KT * COLS,
                 ),
@@ -503,13 +503,13 @@ fn mover_gather_rate() {
                 ),
                 ("B interleaved, resident (A only)", b_resident, b, ROWS * KT),
             ];
-            for (what, flags, b, tiles) in cases {
+            for (what, word, b, tiles) in cases {
                 let list: Vec<Entry> = (0..RECORDS)
                     .flat_map(|r| {
                         [
                             [
                                 record::GATHER,
-                                flags,
+                                word.bits(),
                                 a_at,
                                 b_at,
                                 r * ROWS,

@@ -2,8 +2,7 @@
 //!
 //! Both sides compile against this module — the host to poll, the firmware to
 //! publish — so the layout cannot drift between them. That is the whole reason
-//! `tt-isa` is `no_std` with no dependencies: it is the one crate both targets
-//! can share.
+//! `tt-isa` is `no_std`: it is the one crate both targets can share.
 //!
 //! The mailboxes sit together above the data arena and the program slots
 //! (`crate::l1`): the single-core one, the three roles', the two movers', the
@@ -415,7 +414,7 @@ pub mod trace {
     /// [`BATCH_TIME`]s: T0's [`super::ROLE_TOTAL_WORDS`], then T1's, then T2's, each in units of
     /// `1 << PUSH_UNIT_SHIFT`, rounded, saturated at [`DETAIL_MAX`].
     pub const BATCH_TOTAL: u32 = 33;
-    /// RISCV B, inside a stamped `BARRIER` entry with `crate::dm::trace_mode::RELEASE`: one phase
+    /// RISCV B, inside a stamped `BARRIER` entry with `crate::dm::trace_mode::TraceFlags::RELEASE`: one phase
     /// of the barrier, the detail `phase | cycles << RELEASE_CYCLES_SHIFT` (`cycles` saturated at
     /// [`RELEASE_CYCLES_MAX`]): [`release::ISSUE`], [`release::LANDED`], [`release::DETECT`],
     /// [`release::ACKS`], [`release::RELEASED`], [`release::SEEN`].

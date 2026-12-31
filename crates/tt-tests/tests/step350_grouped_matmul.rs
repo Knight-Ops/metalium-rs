@@ -257,7 +257,7 @@ fn grouped_rows_bfp8() {
 
 /// More pages than the session's 8 units (a unit's pages one after another, each but its first
 /// page's first block waiting for the page before), and several blocks a page (its `A` held
-/// across them, `record::GATHER_A_RESIDENT`): the layout Inkling 2 Mini's chunks take.
+/// across them, `record::GatherFlags::A_RESIDENT`): the layout Inkling 2 Mini's chunks take.
 const MANY: [u32; 12] = [3, 0, 0, 1, 2, 2, 2, 3, 1, 0, 3, 3];
 
 #[test]

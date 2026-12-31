@@ -38,7 +38,7 @@ fn a_tensor_ref_names_its_slot_and_refuses_any_other() {
         assert_eq!(TensorRef::decode(w), Err(MoverError::RANGE), "slot {bad}");
     }
     let mut by_col = x.encode();
-    by_col[0][4] = REF_BY_COLUMN;
+    RefMarks::BY_COLUMN.add_to(&mut by_col[0]);
     by_col[0][5] = 2;
     assert_eq!(
         TensorRef::decode(by_col),
@@ -77,16 +77,16 @@ fn a_run_steps_and_sizes_bf16_slots_as_their_own() {
         );
     }
     // A row broadcast and a column read as it lies are plain reads: taken.
-    for flags in [1, 2 | 16] {
+    for flags in [ReadRunFlags::BROADCAST_ROW, ReadRunFlags::COL_AS_IT_LIES] {
         let mut rec = run(&half, READ_RUN);
-        rec[0][4] = flags;
-        assert!(entries::<true>(&rec).is_ok(), "flags {flags}");
+        rec[0][4] = flags.bits();
+        assert!(entries::<true>(&rec).is_ok(), "{flags:?}");
     }
     // The moves on FP32 datums are not.
-    for flags in [2, 8] {
+    for flags in [ReadRunFlags::BROADCAST_COL, ReadRunFlags::TRANSPOSED] {
         let mut rec = run(&half, READ_RUN);
-        rec[0][4] = flags;
-        assert_eq!(entries::<true>(&rec), Err(RANGE), "flags {flags}");
+        rec[0][4] = flags.bits();
+        assert_eq!(entries::<true>(&rec), Err(RANGE), "{flags:?}");
     }
 }
 
@@ -124,10 +124,10 @@ fn records_that_move_fp32_tiles_refuse_bf16_slots() {
         );
     }
     // A gather's operand: a BF16 slot needs the BF16 format flag.
-    let fp32 = b_gather(0, 2, 0, 2, &half, false);
+    let fp32 = b_gather(PLAIN, 2, 0, 2, &half, false);
     assert_eq!(expanded_reads(&fp32), Err(RANGE), "an FP32 B in BF16 slots");
-    let named = b_gather(GATHER_B_BF16, 2, 0, 2, &half, false);
-    let unnamed = b_gather(GATHER_B_BF16, 2, 0, 2, &t(2, 2), false);
+    let named = b_gather(bf16_b(), 2, 0, 2, &half, false);
+    let unnamed = b_gather(bf16_b(), 2, 0, 2, &t(2, 2), false);
     assert_eq!(expanded_reads(&named), expanded_reads(&unnamed));
     assert!(expanded_reads(&named).is_ok());
 }

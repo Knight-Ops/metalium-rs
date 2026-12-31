@@ -104,7 +104,7 @@ pub type Moves = [u32; Move::COUNT];
 pub enum Soft {
     /// Tiles read into the scratch slot, then rearranged value by value into theirs
     /// (`READ_TRANSPOSED`, `READ_BROADCAST_COL`, and what records expand to them: a `READ_RUN`
-    /// with `READ_RUN_TRANSPOSED`, a gather's transposed F32 operand).
+    /// with `ReadRunFlags::TRANSPOSED`, a gather's transposed F32 operand).
     Rearranged,
     /// Words or halfwords copied one at a time (`COPY_WORDS`, `COPY_HALFWORDS`: their counts).
     Copied,
@@ -534,7 +534,7 @@ impl ProfileReport {
             room as f64 / reads.max(1) as f64,
         );
         // Records are timed in every profile with the sums; entries of their own only with the
-        // per-entry meter (`trace_mode::ENTRIES`), which then costs every entry.
+        // per-entry meter (`trace_mode::TraceFlags::ENTRIES`), which then costs every entry.
         let metered = cycles[4..].iter().any(|&c| c != 0);
         for (k, name) in ENTRY_NAMES.iter().enumerate() {
             let (n, m, c) = (entries[k], steps[k], cycles[k]);
@@ -570,7 +570,7 @@ impl ProfileReport {
     }
 }
 
-/// What the per-entry meter (`tt_isa::dm::trace_mode::ENTRIES`) costs B an entry, and how much of it
+/// What the per-entry meter (`tt_isa::dm::trace_mode::TraceFlags::ENTRIES`) costs B an entry, and how much of it
 /// falls inside the entry's own time: a plain read alone, 194 cycles without it (run `1797805396`),
 /// 219 of its own and 69 between entries with it (`step403_mover_totals`, card 0, run `1797911830`).
 const METER_CYCLES: u64 = 94;

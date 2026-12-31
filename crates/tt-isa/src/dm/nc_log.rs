@@ -1,5 +1,5 @@
 //! RISCV NC's entry log, in a `profile` image ([`super::nc::LOG`]): when B has armed it for a pair
-//! ([`super::trace_mode::NC_LOG`]), NC records when it began each entry of the pair's writer section, so
+//! ([`super::trace_mode::TraceFlags::NC_LOG`]), NC records when it began each entry of the pair's writer section, so
 //! the host can tell what a writer waited for, entry by entry, without the timestamper (whose
 //! stream is B's). Word 0 is the record words used after the header, word 1 the records that did
 //! not fit; the host zeroes both when it reads the log (`tt_kernels::session`).

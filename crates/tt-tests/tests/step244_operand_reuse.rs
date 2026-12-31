@@ -3,7 +3,7 @@
 //! from GDDR and credits its readers; each reader copies it from the holder's L1 (`op::READ_L1`)
 //! into the slots its own read would fill, credits the holder free, and reads only `B`. With `B`
 //! shared too, the units that take the same columns share `B`'s strips the same way
-//! (`record::GATHER_B_RESIDENT`), and a unit that copies both reads nothing from GDDR.
+//! (`record::GatherFlags::B_RESIDENT`), and a unit that copies both reads nothing from GDDR.
 //!
 //! The claims:
 //! - **A shared product is the unshared one bit for bit**, ragged in every dimension, either

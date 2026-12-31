@@ -11,6 +11,7 @@ use crate::matmul::{Fidelity, SrcRoute};
 use crate::tensor::{
     block_ref, share_semaphore_init, DramAlloc, DramTensor, Elem, Job, Result, Step, Work,
 };
+use tt_isa::dm::record::GatherWord;
 
 /// [`Softmax::Online`]'s steps as `build_kernels` lays them: the block's part (`0..part`), the
 /// combine of parity `p` (`part + p combine..`, `combine` long), the state's start (`init..`, 3
@@ -298,7 +299,7 @@ struct ChainJobs<'a> {
     out: &'a DramTensor,
     partials: Option<&'a DramTensor>,
     heads: &'a OnlineHeads,
-    b_format: u32,
+    b_format: GatherWord,
     steps: &'a [Step],
     at: Slots,
 }

@@ -18,7 +18,7 @@
 //! - **Each entry's own time is in the sum for what it is** (`bt::of_entry`), from reading it out of the
 //!   list to its end, less the other sums inside it: a record's in its record sum, a credit's in the
 //!   other entries', and a wait's in none. No other entry sum holds it. Without
-//!   `trace_mode::ENTRIES` (a plain profile's sums) only records are timed.
+//!   `TraceFlags::ENTRIES` (a plain profile's sums) only records are timed.
 //! - **What an entry costs when nothing holds it up**: lists of one kind of entry on a unit alone, 100 and
 //!   200 of them, so that the difference is the entries' own. It prints cycles an entry, its own sum
 //!   and what is in none (B adding up the sums between entries); on a card these, times a trace's
@@ -32,6 +32,7 @@
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_isa::dm::b_totals::{self as bt, What};
+use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
 use tt_isa::dm::{self, op, record, Mover};
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, L1Writes};
@@ -95,16 +96,23 @@ fn read_rows(d: &mut Dev<'_>, w: &Window) -> (Vec<Row>, u32) {
 /// no timestamper.
 fn run(d: &mut Dev<'_>, w: &Window, b: &mut DataMover<Noc0>, list: &[[u32; 8]], on: bool) {
     let word = if on {
-        dm::trace_mode::TOTALS | dm::trace_mode::ENTRIES
+        TraceWord::default().with(TraceFlags::TOTALS | TraceFlags::ENTRIES)
     } else {
-        0
+        TraceWord::default()
     };
     run_with(d, w, b, list, word);
 }
 
-fn run_with(d: &mut Dev<'_>, w: &Window, b: &mut DataMover<Noc0>, list: &[[u32; 8]], word: u32) {
+fn run_with(
+    d: &mut Dev<'_>,
+    w: &Window,
+    b: &mut DataMover<Noc0>,
+    list: &[[u32; 8]],
+    word: TraceWord,
+) {
     let t = tile(d, GATE_TILE.0, GATE_TILE.1);
-    d.write32(w, t, Mover::B.at(dm::TRACE), word).unwrap();
+    d.write32(w, t, Mover::B.at(dm::TRACE), word.bits())
+        .unwrap();
     for part in list.chunks(dm::LIST_MAX as usize) {
         b.run_list(d, w, part).unwrap();
     }
@@ -189,9 +197,9 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
         }
         .encode();
         // Four tiles of a row: as they lie, and (flag bit 3) as a transpose's, down a column.
-        let read = |flags: u32, ct: u32| {
+        let read = |flags: record::ReadRunFlags, ct: u32| {
             [
-                [record::READ_RUN, 0, TILES, DST, flags, ct, 0, 0],
+                [record::READ_RUN, 0, TILES, DST, flags.bits(), ct, 0, 0],
                 x[0],
                 x[1],
             ]
@@ -200,9 +208,9 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
         let word = end as u32 - 64;
         let credit = [op::CREDIT, tx as u32, ty as u32, word, 1, 0, 0, 0];
         let mut list = vec![barrier(1)];
-        list.extend(read(0, TILES));
+        list.extend(read(record::ReadRunFlags::empty(), TILES));
         list.push(barrier(2));
-        list.extend(read(8, 1));
+        list.extend(read(record::ReadRunFlags::TRANSPOSED, 1));
         list.push(barrier(3));
         list.push(credit);
         list.push(barrier(4));
@@ -240,7 +248,13 @@ fn a_record_and_a_credit_are_each_in_their_own_sum() {
                 _ => *e,
             })
             .collect();
-        run_with(d, &w, &mut b, &again, dm::trace_mode::TOTALS);
+        run_with(
+            d,
+            &w,
+            &mut b,
+            &again,
+            TraceWord::default().with(TraceFlags::TOTALS),
+        );
         let (records_only, lost) = read_rows(d, &w);
         assert_eq!((records_only.len(), lost), (4, 0));
         let entries = |k: usize| -> Vec<What> {
@@ -362,9 +376,9 @@ fn what_an_entry_costs_alone() {
             slot: 0,
         }
         .encode();
-        let read_run = |flags: u32, ct: u32| {
+        let read_run = |flags: record::ReadRunFlags, ct: u32| {
             vec![
-                [record::READ_RUN, 0, 4, DST, flags, ct, 0, 0],
+                [record::READ_RUN, 0, 4, DST, flags.bits(), ct, 0, 0],
                 tensor[0],
                 tensor[1],
             ]
@@ -375,12 +389,12 @@ fn what_an_entry_costs_alone() {
             (
                 "record: 4 tiles read as they lie (a move)",
                 4,
-                read_run(0, 4),
+                read_run(record::ReadRunFlags::empty(), 4),
             ),
             (
                 "record: 4 tiles read transposed (a move)",
                 4,
-                read_run(8, 1),
+                read_run(record::ReadRunFlags::TRANSPOSED, 1),
             ),
         ];
         let kinds: [Entry<'_>; 11] = [
@@ -436,7 +450,13 @@ fn what_an_entry_costs_alone() {
                 list.extend((0..n).map(entry));
                 list.push(barrier(at + 1));
                 at += 2;
-                run_with(d, &w, &mut b, &list, dm::trace_mode::TOTALS);
+                run_with(
+                    d,
+                    &w,
+                    &mut b,
+                    &list,
+                    TraceWord::default().with(TraceFlags::TOTALS),
+                );
                 let (rows, lost) = read_rows(d, &w);
                 assert_eq!((rows.len(), lost), (2, 0), "{name}");
                 busy.push(rows[1].arrived.wrapping_sub(rows[1].released));
@@ -463,7 +483,7 @@ fn what_an_entry_costs_alone() {
                         &w,
                         &mut b,
                         &list,
-                        dm::trace_mode::OPS | dm::trace_mode::TOTALS,
+                        TraceWord::new(dm::trace_mode::OPS).with(TraceFlags::TOTALS),
                     );
                     let (rows, lost) = read_rows(d, &w);
                     assert_eq!((rows.len(), lost), (2, 0), "{name}, traced");
@@ -497,7 +517,7 @@ fn what_an_entry_costs_alone() {
         }
         // The records, a move: their own time (meter on) and their whole cost (meter off).
         for (name, moves, rec) in &records {
-            let mut cost = |word: u32, at: &mut u32| -> f64 {
+            let mut cost = |flags: TraceFlags, at: &mut u32| -> f64 {
                 let mut got = Vec::new();
                 for n in [25u32, 50] {
                     d.write(&w, t, dm::BATCH_LOG, &[0; 8]).unwrap();
@@ -507,19 +527,19 @@ fn what_an_entry_costs_alone() {
                     }
                     list.push(barrier(*at + 1));
                     *at += 2;
-                    run_with(d, &w, &mut b, &list, word);
+                    run_with(d, &w, &mut b, &list, TraceWord::default().with(flags));
                     let (rows, lost) = read_rows(d, &w);
                     assert_eq!((rows.len(), lost), (2, 0), "{name}");
                     let r = &rows[1];
-                    got.push(match word & dm::trace_mode::ENTRIES {
-                        0 => r.arrived.wrapping_sub(r.released),
-                        _ => r.sums[What::Records as usize],
+                    got.push(match flags.contains(TraceFlags::ENTRIES) {
+                        false => r.arrived.wrapping_sub(r.released),
+                        true => r.sums[What::Records as usize],
                     });
                 }
                 (f64::from(got[1]) - f64::from(got[0])) / f64::from(25 * moves)
             };
-            let own = cost(dm::trace_mode::TOTALS | dm::trace_mode::ENTRIES, &mut at);
-            let whole = cost(dm::trace_mode::TOTALS, &mut at);
+            let own = cost(TraceFlags::TOTALS | TraceFlags::ENTRIES, &mut at);
+            let whole = cost(TraceFlags::TOTALS, &mut at);
             assert!(own > 0.0 && whole > 0.0, "{name}");
             eprintln!("{name}: {own:.1} | | | {whole:.1}");
         }

@@ -1,6 +1,7 @@
 //! Where a job's tiles lie in L1, which problems fit, and how heads are dealt into jobs.
 
-use tt_isa::dm::{record, TILE_SLOT};
+use tt_isa::dm::record::{GatherFlags, GatherWord};
+use tt_isa::dm::TILE_SLOT;
 use tt_isa::format::TileFormat;
 use tt_isa::tile::L1Format;
 
@@ -149,12 +150,13 @@ pub(crate) fn kv_route(kv: Elem) -> Option<SrcRoute> {
     }
 }
 
-/// The `GATHER` flags naming the format of the keys and values `route` reads as `B`: none for F32.
-pub(crate) fn kv_format(route: SrcRoute) -> std::result::Result<u32, String> {
+/// The word of a gather whose `B` has the format of the keys and values that `route` reads.
+pub(crate) fn kv_format(route: SrcRoute) -> std::result::Result<GatherWord, String> {
     match route.packed_b() {
-        Some(format) => record::gather_b_format(format.l1())
+        Some(format) => GatherWord::default()
+            .with_b_format(format.l1())
             .ok_or_else(|| format!("no gather reads a {format:?} `B`")),
-        None => Ok(0),
+        None => Ok(GatherWord::default()),
     }
 }
 
@@ -164,7 +166,7 @@ pub(crate) fn kv_format(route: SrcRoute) -> std::result::Result<u32, String> {
 pub(super) fn gathers_of_a_block(
     at: &Slots,
     [kt, nt, dvt]: [usize; 3],
-    b_format: u32,
+    b_format: GatherWord,
     queries: [Entry; 2],
     [keys, values]: [[Entry; 2]; 2],
 ) -> [[Entry; 5]; 2] {
@@ -173,14 +175,14 @@ pub(super) fn gathers_of_a_block(
         b: at.k,
         inner: kt,
         cols: nt,
-        flags: record::GATHER_B_TRANSPOSED | record::GATHER_B_UNPACK_TRANSPOSE | b_format,
+        word: b_format.with(GatherFlags::B_TRANSPOSED | GatherFlags::B_UNPACK_TRANSPOSE),
     };
     let of_values = GatherB {
         a: at.s,
         b: at.v,
         inner: nt,
         cols: dvt,
-        flags: b_format,
+        word: b_format,
     };
     [
         of_keys.record(queries, keys),

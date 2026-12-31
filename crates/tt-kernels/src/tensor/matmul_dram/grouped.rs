@@ -170,7 +170,7 @@ impl GroupedProduct<'_> {
     /// One page's product, as one unit runs it.
     ///
     /// A page's blocks all on one unit, in a row, its `A` held across them
-    /// (`record::GATHER_A_RESIDENT`, `K` whole): the page reads its `A` once and its block once.
+    /// (`record::GatherFlags::A_RESIDENT`, `K` whole): the page reads its `A` once and its block once.
     /// Its blocks dealt over the units instead read its `A` once a block (18 times a page at Inkling 2
     /// Mini's `gate`, 518 of a product's 811 MB, profile `1797668322`). Pages go to units in turn but
     /// the last ([`page_unit`]), a unit's pages one after another.

@@ -10,7 +10,7 @@
 
 use tt_device::tlb::WindowKind;
 use tt_isa::mailbox::{self, status as mbox};
-use tt_isa::noc::probe::{self, result};
+use tt_isa::noc::probe::{self, result, Flags};
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_tests::harness::Dev;
 
@@ -19,11 +19,11 @@ use tt_tests::harness::Dev;
 #[derive(Clone, Debug)]
 pub struct Req {
     pub kind: u32,
-    pub flags: u32,
+    pub flags: Flags,
     pub txn: u32,
     pub expected_acks: u32,
     pub regs: Vec<u32>,
-    /// With `probe::flag::PARTIAL`: the registers the image writes
+    /// With `probe::Flags::PARTIAL`: the registers the image writes
     /// (`probe::word::MASK`).
     pub mask: u32,
 }
@@ -56,7 +56,7 @@ fn values(regs: &[(u64, u32)]) -> Vec<u32> {
     regs.iter().map(|(_, v)| *v).collect()
 }
 
-pub fn unicast(regs: &[(u64, u32)], txn: u32, flags: u32) -> Req {
+pub fn unicast(regs: &[(u64, u32)], txn: u32, flags: Flags) -> Req {
     assert_eq!(regs.len(), 10);
     Req {
         kind: probe::kind::UNICAST,
@@ -72,14 +72,14 @@ pub fn unicast(regs: &[(u64, u32)], txn: u32, flags: u32) -> Req {
 /// `probe::REGISTERS[i]`) and leaves the rest as the previous request left them,
 /// with `PARTIAL` set so the image snapshots the initiator afterwards. `regs`
 /// still holds all ten values: the unselected ones are not written.
-pub fn partial(regs: &[(u64, u32)], mask: u32, txn: u32, flags: u32) -> Req {
+pub fn partial(regs: &[(u64, u32)], mask: u32, txn: u32, flags: Flags) -> Req {
     Req {
         mask,
-        ..unicast(regs, txn, flags | probe::flag::PARTIAL)
+        ..unicast(regs, txn, flags | Flags::PARTIAL)
     }
 }
 
-pub fn multicast(regs: &[(u64, u32)], txn: u32, flags: u32, acks: u32) -> Req {
+pub fn multicast(regs: &[(u64, u32)], txn: u32, flags: Flags, acks: u32) -> Req {
     assert_eq!(regs.len(), 11);
     Req {
         kind: probe::kind::MULTICAST,
@@ -112,7 +112,7 @@ pub fn run_probe(
         .unwrap();
     for (k, r) in reqs.iter().enumerate() {
         let at = probe::REQUESTS + k as u64 * probe::REQUEST_STRIDE;
-        let mut words = vec![r.kind, r.flags, r.txn, r.expected_acks];
+        let mut words = vec![r.kind, r.flags.bits(), r.txn, r.expected_acks];
         words.extend(&r.regs);
         words.resize((probe::word::MASK / 4) as usize, 0);
         words.push(r.mask);
@@ -176,7 +176,7 @@ pub fn write_bytes(dev: &mut Dev<'_>, tile: NocCoord<Noc0>, at: u64, bytes: &[u8
 }
 
 /// The initiator's ten words as the probe read them back after request `k`
-/// (`probe::flag::PARTIAL` requests only), in `probe::REGISTERS` order.
+/// (`probe::Flags::PARTIAL` requests only), in `probe::REGISTERS` order.
 pub fn snapshot(dev: &mut Dev<'_>, tile: NocCoord<Noc0>, k: usize) -> [u32; 10] {
     let bytes = read_bytes(
         dev,

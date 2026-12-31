@@ -18,11 +18,11 @@
 //!    (`NIU_BASE + 0x60`),
 //! 5. records the counters it saw.
 //!
-//! With `flag::PARTIAL` step 3 writes only the registers `word::MASK` selects and
+//! With `Flags::PARTIAL` step 3 writes only the registers `word::MASK` selects and
 //! the ten initiator words are read back into `probe::SNAPSHOTS` after completion:
 //! the persistence probe of `step118_mover_fast_path`.
 //!
-//! With `flag::RTZ` it records `NIU_TRANS_COUNT_RTZ_SOURCE` before and after
+//! With `Flags::RTZ` it records `NIU_TRANS_COUNT_RTZ_SOURCE` before and after
 //! (with `RTZ_CLEAR`, after first clearing the ID's bit): the polling form of the
 //! completion interrupt. It never sets `NIU_TRANS_COUNT_RTZ_CFG` or the PIC's
 //! enable bits and never reads `NIU_TRANS_COUNT_RTZ_NUM` (a read has a side
@@ -40,7 +40,7 @@ use core::ptr::{read_volatile, write_volatile};
 
 use tt_firmware::{finish, l1_read32, l1_write32, publish, spin};
 use tt_isa::noc::niu::{self, initiator, Niu, TxnId};
-use tt_isa::noc::probe::{self, flag, kind, phase, result, status, word};
+use tt_isa::noc::probe::{self, kind, phase, result, status, word, Flags};
 
 fn reg(niu: Niu, offset: u64) -> *mut u32 {
     (niu.base() + offset) as *mut u32
@@ -105,20 +105,20 @@ pub extern "Rust" fn firmware_main() -> ! {
             put(res, w, 0);
         }
         let k_kind = get(rec, word::KIND);
-        let flags = get(rec, word::FLAGS);
+        let flags = Flags::from_bits_retain(get(rec, word::FLAGS));
         let expected = get(rec, word::EXPECTED_ACKS);
         let Some(txn) = TxnId::new(get(rec, word::TXN) as u8) else {
             put(res, result::STATUS, status::BAD_RECORD);
             continue;
         };
-        let niu = if flags & flag::NOC1 != 0 {
+        let niu = if flags.contains(Flags::NOC1) {
             Niu::Noc1
         } else {
             Niu::Noc0
         };
         // The request initiator: 0, or 1 (`NIU_BASE + 0x800`) the one
-        // `noc::issue_read` uses (`flag::INITIATOR_1`).
-        let ini = if flags & flag::INITIATOR_1 != 0 {
+        // `noc::issue_read` uses (`Flags::INITIATOR_1`).
+        let ini = if flags.contains(Flags::INITIATOR_1) {
             initiator::STRIDE
         } else {
             0
@@ -150,11 +150,11 @@ pub extern "Rust" fn firmware_main() -> ! {
             put(res, result::STATUS, status::NOT_QUIESCENT);
             continue;
         }
-        if flags & flag::RTZ != 0 {
+        if flags.contains(Flags::RTZ) {
             // SAFETY: NIU configuration registers; the write clears one bit of
             // `SOURCE` and has no other effect, the read has none.
             unsafe {
-                if flags & flag::RTZ_CLEAR != 0 {
+                if flags.contains(Flags::RTZ_CLEAR) {
                     write_volatile(reg(niu, niu::TRANS_COUNT_RTZ_CLR), 1 << txn.index());
                 }
                 let src = read_volatile(reg(niu, niu::TRANS_COUNT_RTZ_SOURCE));
@@ -165,7 +165,7 @@ pub extern "Rust" fn firmware_main() -> ! {
         put(res, result::ACK_BEFORE, acks_before);
 
         let count = if multicast { 11 } else { 10 };
-        let partial = flags & flag::PARTIAL != 0;
+        let partial = flags.contains(Flags::PARTIAL);
         let mask = if partial {
             get(rec, word::MASK)
         } else {
@@ -211,12 +211,12 @@ pub extern "Rust" fn firmware_main() -> ! {
         put(res, result::POLLS, polls);
         put(res, result::ACK_AFTER, ack_received(niu));
         put(res, result::OUTSTANDING_AFTER, outstanding(niu, txn));
-        if flags & flag::RTZ != 0 {
+        if flags.contains(Flags::RTZ) {
             // SAFETY: a read-only status register.
             let src = unsafe { read_volatile(reg(niu, niu::TRANS_COUNT_RTZ_SOURCE)) };
             put(res, result::RTZ_AFTER, src);
         }
-        if done && multicast && flags & flag::NO_CLEAR == 0 {
+        if done && multicast && !flags.contains(Flags::NO_CLEAR) {
             // A broadcast leaves its ID's counter at `1 - recipients`.
             // SAFETY: write-only NIU register, one ID's bit.
             unsafe {

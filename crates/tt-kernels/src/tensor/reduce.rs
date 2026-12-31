@@ -294,7 +294,7 @@ pub fn sum_rows(
                         ((run.start + k) * rt + r0) as u32,
                         tiles as u32,
                         at as u32,
-                        record::READ_RUN_COLUMN_MAJOR,
+                        record::ReadRunFlags::COLUMN_MAJOR.bits(),
                         ct as u32,
                         rt as u32,
                         0,

@@ -71,9 +71,10 @@ burn-store = { version = "=0.21.0", default-features = false, features = ["std",
 image = { version = "=0.25.10", default-features = false }
 libloading = "0.8"
 libc = "0.2"
-# For host crates only: `tt-isa` and `tt-firmware` take no dependencies, so they write their errors and flags by hand.
+# For host crates only: `tt-isa` and `tt-firmware` write their errors by hand.
 thiserror = "2"
-bitflags = "2"
+# The one dependency of `tt-isa` (docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md), whose host users go through it.
+bitflags = { version = "2", default-features = false }
 rayon = "1.12"
 memmap2 = "0.9"
 safetensors = "0.7"
@@ -106,8 +107,7 @@ unused_extern_crates = "warn"
 elided_lifetimes_in_paths = "warn"
 
 [workspace.lints.cargo]
-# Remove once a crate uses `bitflags`.
-unused_workspace_dependencies = "allow"
+unused_workspace_dependencies = "warn"
 
 [workspace.lints.clippy]
 mut_from_ref = "deny"

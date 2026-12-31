@@ -2,7 +2,7 @@
 //! `Session::combine_dense` sums, in pick order from the first, the rows each token's picks name
 //! in a product laid dense (`Session::matmul_grouped_dense`, `Session::dense_rows`). Per block of
 //! 32 tokens by up to `w` tile columns, B reads each pick's rows in one read a row into a row-major
-//! block (`SELECT_ROWS_DENSE`), the unpacker tileizes it into `Dst` (`Tileize_mode`), the SFPU
+//! block (`SelectRowsWord::dense`), the unpacker tileizes it into `Dst` (`Tileize_mode`), the SFPU
 //! adds it to the running sum (`kind::ADD`'s program, `sfpu::ops::add_code_at`), and the packer
 //! packs the sum in face order once (`datapath::pack_face_order_body`): no pick is written out.
 //!

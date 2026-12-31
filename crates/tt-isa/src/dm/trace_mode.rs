@@ -1,4 +1,6 @@
-//! [`super::TRACE`]'s non-zero values.
+//! [`super::TRACE`]'s word: a mode and [`TraceFlags`] ([`TraceWord`]), and what the mover stamps under it.
+
+use bitflags::bitflags;
 
 /// Every list, entry and record, as the host has always asked for: two timestamper stores around each
 /// entry, which also keep a run of reads out of the tight loop (the cost of tracing: ~94 cycles an
@@ -43,31 +45,83 @@ pub const PATCH: u32 = super::op::CALL | 1 << 8;
 /// chunk has landed, and after a pair's reader section, before its wait for its writer.
 pub const READ_AHEAD: u32 = super::op::CALL | 2 << 8;
 
-/// The bits of [`super::TRACE`] that hold the mode (`FULL`, `LISTS`, `OPS`); the bits above
-/// are flags, read by B alone.
-pub const MODE: u32 = 0xff;
-/// Flag, with `OPS`: B also stamps its `WAIT_CREDIT` and `CREDIT` entries
-/// ([`ops_stamped_with`]), each with the credit word it names
-/// ([`super::entry_detail`]): the profile mode's pipeline detail, which times a reader's
-/// wait for a multicast strip and its frees.
-pub const CREDITS: u32 = 1 << 8;
-/// Flag: B arms RISCV NC's entry log ([`super::nc_log`]) for each pair whose reader section it
-/// runs inside the window, and disarms it for the others, through NC's own [`super::TRACE`]
-/// word (`Mover::NC.at(TRACE)`), whose mode bits stay zero: NC never stamps.
-pub const NC_LOG: u32 = 1 << 9;
-/// Flag, with `OPS`: B also stamps each stamped barrier's phases
-/// (`crate::mailbox::trace::RELEASE`): its arrival issued and landed, and the release, from
-/// unit 0's sight of the count through its multicast to each unit's sight of the release.
-/// The profile mode's release detail (`tt_kernels::profile_mode::Detail::Release`).
-pub const RELEASE: u32 = 1 << 10;
-/// Flag: B keeps its totals ([`super::b_totals`]), one row a barrier inside the window. Not with
-/// [`NC_LOG`] or the batch tables, whose log the rows lie in.
-pub const TOTALS: u32 = 1 << 11;
-/// Flag, with [`TOTALS`]: B also times every list entry by what it is
-/// ([`super::b_totals::of_entry`]), not only its records. Two clock reads and a sum an entry,
-/// ~94 cycles on card 0 (`step403_mover_totals`), so ops bound by their entries run slower:
-/// asked for alone (`TT_PROFILE_ENTRIES=1`), never by a plain profile.
-pub const ENTRIES: u32 = 1 << 12;
+bitflags! {
+    /// The flags beside [`super::TRACE`]'s mode, read by B alone but for [`Self::NC_LOG`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct TraceFlags: u32 {
+        /// With `OPS`: B also stamps its `WAIT_CREDIT` and `CREDIT` entries
+        /// ([`ops_stamped_with`]), each with the credit word it names
+        /// ([`super::entry_detail`]): the profile mode's pipeline detail, which times a reader's
+        /// wait for a multicast strip and its frees.
+        const CREDITS = 1 << 8;
+        /// B arms RISCV NC's entry log ([`super::nc_log`]) for each pair whose reader section it
+        /// runs inside the window, and disarms it for the others, through NC's own [`super::TRACE`]
+        /// word (`Mover::NC.at(TRACE)`), whose mode stays zero: NC never stamps.
+        const NC_LOG = 1 << 9;
+        /// With `OPS`: B also stamps each stamped barrier's phases
+        /// (`crate::mailbox::trace::RELEASE`): its arrival issued and landed, and the release, from
+        /// unit 0's sight of the count through its multicast to each unit's sight of the release.
+        /// The profile mode's release detail (`tt_kernels::profile_mode::Detail::Release`).
+        const RELEASE = 1 << 10;
+        /// B keeps its totals ([`super::b_totals`]), one row a barrier inside the window. Not with
+        /// [`Self::NC_LOG`] or the batch tables, whose log the rows lie in.
+        const TOTALS = 1 << 11;
+        /// With [`Self::TOTALS`]: B also times every list entry by what it is
+        /// ([`super::b_totals::of_entry`]), not only its records. Two clock reads and a sum an entry,
+        /// ~94 cycles on card 0 (`step403_mover_totals`), so ops bound by their entries run slower:
+        /// asked for alone (`TT_PROFILE_ENTRIES=1`), never by a plain profile.
+        const ENTRIES = 1 << 12;
+    }
+}
+
+/// [`super::TRACE`]'s word: the mode (0, [`FULL`], [`LISTS`] or [`OPS`]) in its low byte, and
+/// [`TraceFlags`] above it. The default one stamps and logs nothing. The mover passes over a bit
+/// without a name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct TraceWord(u32);
+
+impl TraceWord {
+    const MODE: u32 = 0xff;
+
+    /// The word of `mode`, no flag set.
+    pub const fn new(mode: u32) -> Self {
+        assert!(mode <= OPS);
+        Self(mode)
+    }
+
+    /// The word the mover reads.
+    pub const fn from_bits(word: u32) -> Self {
+        Self(word)
+    }
+
+    /// The word to write.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// [`FULL`], [`LISTS`], [`OPS`], or 0 where nothing is stamped.
+    pub const fn mode(self) -> u32 {
+        self.0 & Self::MODE
+    }
+
+    pub const fn flags(self) -> TraceFlags {
+        TraceFlags::from_bits_retain(self.0 & !Self::MODE)
+    }
+
+    /// Whether all of `flags` are set.
+    pub const fn contains(self, flags: TraceFlags) -> bool {
+        self.flags().contains(flags)
+    }
+
+    /// This word with `flags` set too.
+    pub const fn with(self, flags: TraceFlags) -> Self {
+        Self(self.0 | flags.bits())
+    }
+}
+
+const _: () = assert!(TraceFlags::all().bits() & TraceWord::MODE == 0 && OPS <= TraceWord::MODE);
 
 /// Is an entry headed by `op` stamped in `OPS` mode?
 pub const fn ops_stamped(op: u32) -> bool {
@@ -83,7 +137,7 @@ pub const fn ops_stamped(op: u32) -> bool {
     )
 }
 
-/// Is an entry headed by `op` stamped in `OPS` mode, with the [`CREDITS`] flag if `credits`?
+/// Is an entry headed by `op` stamped in `OPS` mode, with [`TraceFlags::CREDITS`] if `credits`?
 pub const fn ops_stamped_with(op: u32, credits: bool) -> bool {
     ops_stamped(op) || (credits && matches!(op, super::op::WAIT_CREDIT | super::op::CREDIT))
 }

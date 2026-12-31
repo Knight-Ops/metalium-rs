@@ -8,7 +8,8 @@ New here? Read [architecture.md](docs/guide/architecture.md), then the README of
 
 ## Find the right layer
 
-- `tt-isa`: dependency-free `no_std` encodings, registers, numerics and protocols, shared by host and firmware.
+- `tt-isa`: `no_std` encodings, registers, numerics and protocols, shared by host and firmware. No
+  dependency but `bitflags` ([ADR 0011](docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md)); `tt-firmware` has none.
 - `tt-device` / `tt-kmd`: `Transport`, device discovery and access, and the silicon driver binding.
 - `tt-layout`: host tilize/detilize and format conversion.
 - `tt-kernels`: program builders, `Session`, GDDR tensors, L1 planning, caches, streaming, traces, mesh execution.

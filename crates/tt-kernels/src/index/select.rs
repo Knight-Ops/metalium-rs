@@ -50,7 +50,7 @@ pub(super) const SELECT_BATCHES: usize = 64;
 ///
 /// With `block` (2, 4, 8 or 16; 1: as above) an index names that many rows, from a multiple of it
 /// on: `output`, `[n block, table.cols]`, holds block `indices[i]` at rows `i block` on, each block
-/// one read a face of a tile column (`record::select_rows_block`), and an index outside the
+/// one read a face of a tile column (`record::SelectRowsWord::with_block`), and an index outside the
 /// table's `table.rows / block` whole blocks is `DOMAIN`.
 pub(crate) fn select_rows_jobs(
     table: &DramTensor,
@@ -196,7 +196,7 @@ impl<'a> RowSelect<'a> {
 
     /// Whether the table is a BF16 one (roadmap W1, the BF16 lookup): its tiles staged at the FP32
     /// slots' stride, its rows of the other face-row parity read into an aside region first
-    /// (`record::SELECT_ROWS_BF16`), one for every record in turn: B finishes a record's copies
+    /// (`record::SelectRowsFlags::BF16`), one for every record in turn: B finishes a record's copies
     /// before it reads for the next.
     fn half(&self) -> bool {
         self.table.elem == Elem::BF16
@@ -261,10 +261,10 @@ impl<'a> RowSelect<'a> {
         let count = 32.min(self.output.rows - row * 32);
         // The first of this tile row's indices, in the index tile's row.
         let index_at = tt_isa::dm::face_index(0, row % block * (32 / block)) as u64 * 4;
-        let mut flags = record::select_rows_block(block as u32);
+        let mut word = record::SelectRowsWord::default().with_block(block as u32);
         if self.half() {
-            let aside = ((self.aside / 64) as u32) << record::SELECT_ROWS_ASIDE_SHIFT;
-            flags |= record::SELECT_ROWS_BF16 | aside;
+            word = word.with(record::SelectRowsFlags::BF16);
+            word = word.with_aside(self.aside as u32);
         }
         let mut k = tiles.start;
         while k < tiles.end {
@@ -281,7 +281,7 @@ impl<'a> RowSelect<'a> {
                 j0 as u32,
                 (j1 - j0) as u32,
                 slot(first, k - tiles.start) as u32,
-                flags,
+                word.bits(),
             ]);
             read.extend(self.table.tensor_ref().encode());
             k += j1 - j0;

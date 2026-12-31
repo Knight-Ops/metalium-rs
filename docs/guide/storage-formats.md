@@ -165,7 +165,7 @@ columns, so it reads them in large pieces. Blocks of a prompt chunk read the sam
 A tile stores a row in two pieces of 64 bytes, so picking single rows from a tiled table reads many small pieces. The
 B mover reads those at a small part of the card's bandwidth. **Dense rows** hold a table row by row instead: a slot
 has up to 1,024 consecutive 32-bit values of one row, so a pick is one read of up to 2 KB
-(`record::SELECT_ROWS_DENSE`).
+(`record::SelectRowsWord::dense`).
 
 | Call | What it does |
 |---|---|

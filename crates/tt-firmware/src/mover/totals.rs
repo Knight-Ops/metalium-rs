@@ -8,6 +8,7 @@ use super::{rd, wall_clock, wr, IS_NC, TXN};
 use crate::{GATHER_PROBE, M};
 use tt_firmware::{noc, publish, LocalCell};
 use tt_isa::dm;
+use tt_isa::dm::trace_mode::TraceFlags;
 use tt_isa::noc::niu::Niu;
 
 /// The clock NC's waits are timed from, in a profile image (`tt_isa::dataflow::NC_WAITS`); 0
@@ -234,7 +235,7 @@ pub(super) fn totals_begin() {
 #[inline(never)]
 pub(super) fn totals_row(head: &[u32; 8]) {
     use dm::b_totals as bt;
-    if trace_word() & dm::trace_mode::TOTALS == 0 || !barrier_meets_window(head) {
+    if !trace_word().contains(TraceFlags::TOTALS) || !barrier_meets_window(head) {
         return;
     }
     let arrived = wall_clock();

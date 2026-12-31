@@ -76,9 +76,8 @@ pub const BARRIER_RET: u64 = MAILBOX_BASE + 0x80;
 pub const CREDIT_RET: u64 = MAILBOX_BASE + 0x84;
 
 /// Host -> RISCV B, `dm_b_probe`'s only (a `profile` image; compiled out of every other): what a gather's tile
-/// reads skip, as [`probe_gather::MAGIC`] with [`probe_gather::SKIP_CHECKS`] and / or
-/// [`probe_gather::SKIP_ISSUE`]; anything else is ignored. Read at each record's start. A timing
-/// probe of a gather's per-tile cost (`silicon_bench_memory::mover_gather_rate`): with the
+/// reads skip, as [`probe_gather::Skip::word`]; anything else is ignored. Read at each record's start.
+/// A timing probe of a gather's per-tile cost (`silicon_bench_memory::mover_gather_rate`): with the
 /// issue skipped nothing is read, so a product run under it is wrong.
 pub const PROBE_GATHER: u64 = MAILBOX_BASE + 0x88;
 const _: () = assert!(CREDIT_RET + 4 <= PROBE_GATHER && PROBE_GATHER + 4 <= MAILBOX_BASE + 0x90);
@@ -250,9 +249,9 @@ pub const PREFETCH_CAP: u64 = MAILBOX_BASE + 0xF8;
 /// `TT_PREFETCH_CAP`): two reads in flight, where busy-unit prefetch measured best on a 1.7B decode
 /// step (18.40 ms against 18.73 at 4 and 19.08 at 8, `docs/learnings/performance-log.md`).
 pub const PREFETCH_CAP_DEFAULT: u32 = 2;
-/// Host -> RISCV B: the in-flight cap of a weight stream's reads (`record::GATHER_STREAM`),
+/// Host -> RISCV B: the in-flight cap of a weight stream's reads (`record::GatherFlags::STREAM`),
 /// read as each such record starts; 0 is [`TILE_IN_FLIGHT_CAP`]. The low 16 bits are an FP32
-/// stream's, the high 16 a stream of packed weights' (`record::gather_b_packed`: BF16, half the
+/// stream's, the high 16 a stream of packed weights' (`record::GatherWord::b_packed`: BF16, half the
 /// bytes a read, or BFP; 0 there is the low half's) ([`stream_caps`]). One cap serves every packed
 /// format until a measurement asks for one by slot size (`docs/learnings/dataflow-compiler.md` §8).
 pub const STREAM_CAP: u64 = MAILBOX_BASE + 0xFC;

@@ -47,16 +47,17 @@ fn select_rows_reads_the_face_rows_of_each_index() {
     assert_eq!(got.len(), values.len() * cols as usize * 2);
 }
 
-/// A dense table's rows ([`SELECT_ROWS_DENSE`]): one read an index, of the slot
+/// A dense table's rows ([`SelectRowsWord::dense`]): one read an index, of the slot
 /// `TensorRef::tile` names for the row and the column group, to the block row of its place.
 /// Refused: a group over two slots, one past the row, an index at the bound.
 #[test]
 fn select_rows_reads_a_dense_row_in_one_piece() {
-    for half in [0, SELECT_ROWS_BF16] {
+    for half in [0, 1] {
         dense_rows_read_in_one_piece(half);
     }
 }
 
+/// `half`: 1 for a BF16 table, 0 for an FP32 one.
 fn dense_rows_read_in_one_piece(half: u32) {
     let mut table = t(3, 2); // rows of 2 slots, 64 columns of 32 datums
     table.first = 5;
@@ -66,7 +67,11 @@ fn dense_rows_read_in_one_piece(half: u32) {
     let rec = |bound, j0, cols| {
         let mut rec = select(table, bound, values.len() as u32, j0, cols);
         rec[0][4] = j0 / 32;
-        rec[0][7] = half | SELECT_ROWS_DENSE | (j0 % 32) << SELECT_ROWS_ASIDE_SHIFT;
+        let mut word = SelectRowsWord::dense(j0 % 32);
+        if half == 1 {
+            word = word.with(SelectRowsFlags::BF16);
+        }
+        rec[0][7] = word.bits();
         rec
     };
     for (j0, cols) in [(0u32, 16u32), (16, 16), (48, 16), (33, 4), (32, 32)] {
@@ -103,17 +108,17 @@ fn dense_rows_read_in_one_piece(half: u32) {
     assert_eq!(refused(&rec(99, 0, 16)), Err(crate::dm::error::DOMAIN));
     // The flag and the table's slots agree.
     let mut other = rec(100, 0, 16);
-    other[0][7] ^= SELECT_ROWS_BF16;
+    other[0][7] ^= SelectRowsFlags::BF16.bits();
     assert_eq!(refused(&other), Err(crate::dm::error::RANGE));
 }
 
-/// Rows laid dense, `2^k` a slot ([`scatter_rows_dense`]): each index's row is one write a slot,
+/// Rows laid dense, `2^k` a slot ([`ScatterRowsWord::dense`]): each index's row is one write a slot,
 /// at the place its row has among its slot's datums in memory order, from the staged rows' own
 /// dense places; ranges and repeated indices as in face order. Refused: more than 16 rows a slot,
 /// a slot past the row, an index at the bound, a datum size the tensor does not have.
 #[test]
 fn scatter_rows_writes_dense_rows_in_one_piece() {
-    for (half, log) in [0, SCATTER_ROWS_BF16]
+    for (half, log) in [0, 1]
         .into_iter()
         .flat_map(|h| (0..=4).map(move |l| (h, l)))
     {
@@ -123,7 +128,10 @@ fn scatter_rows_writes_dense_rows_in_one_piece() {
         let (per, len, slot) = (1u32 << log, (4096 >> half) >> log, x.slot_bytes());
         let values = [0u32, 99, 7, 6, 7, 98];
         let (j0, cols, count) = (1u32, 3u32, values.len() as u32);
-        let flags = half | scatter_rows_dense(per);
+        let mut word = ScatterRowsWord::dense(per);
+        if half == 1 {
+            word = word.with(ScatterRowsFlags::BF16);
+        }
         let writes = |rec: [[u32; 8]; 3], values: &[u32]| {
             let mut got = Vec::new();
             expand_writes(&rec, l1_of(values), |e| {
@@ -141,26 +149,27 @@ fn scatter_rows_writes_dense_rows_in_one_piece() {
         };
         // Index 2 names index 4's row: the later one's is written.
         let want: Vec<_> = [0, 1, 3, 4, 5].into_iter().flat_map(row).collect();
-        let rec = |bound, flags| scatter(x, bound, count, j0, cols, flags);
+        let rec = |bound, word| scatter(x, bound, count, j0, cols, word);
+        let raw = |bits| ScatterRowsWord::from_bits(word.bits() ^ bits);
         assert_eq!(
-            writes(rec(100, flags), &values).unwrap(),
+            writes(rec(100, word), &values).unwrap(),
             want,
             "{half} {log}"
         );
-        let mut split = writes(rec(100, flags | scatter_rows_range(0..3)), &values).unwrap();
-        split.extend(writes(rec(100, flags | scatter_rows_range(3..6)), &values).unwrap());
+        let mut split = writes(rec(100, word.with_range(0..3)), &values).unwrap();
+        split.extend(writes(rec(100, word.with_range(3..6)), &values).unwrap());
         assert_eq!(split, want, "{half} {log}: two ranges");
         use crate::dm::error::{DOMAIN, RANGE};
-        assert_eq!(writes(rec(99, flags), &values), Err(DOMAIN));
+        assert_eq!(writes(rec(99, word), &values), Err(DOMAIN));
         assert_eq!(
-            writes(rec(100, flags ^ SCATTER_ROWS_BF16), &values),
+            writes(rec(100, raw(ScatterRowsFlags::BF16.bits())), &values),
             Err(RANGE)
         );
-        assert_eq!(writes(rec(100, flags | 1 << 3), &values), Err(RANGE));
-        let five = half | SCATTER_ROWS_DENSE | 5 << 24;
+        assert_eq!(writes(rec(100, raw(1 << 3)), &values), Err(RANGE));
+        let five = ScatterRowsWord::from_bits(half | ScatterRowsFlags::DENSE.bits() | 5 << 24);
         assert_eq!(writes(rec(100, five), &values), Err(RANGE));
         assert_eq!(
-            writes(scatter(x, 100, count, 3, 3, flags), &values),
+            writes(scatter(x, 100, count, 3, 3, word), &values),
             Err(RANGE)
         );
     }
@@ -184,9 +193,11 @@ fn select_rows_moves_bf16_rows_whole_through_the_aside_region() {
     let (j0, cols, count) = (1u32, 3u32, values.len() as u32);
     let aside = 0x6_0000u32;
     let [m0, m1] = table.encode();
-    let flags = SELECT_ROWS_BF16 | (aside / 64) << SELECT_ROWS_ASIDE_SHIFT;
+    let word = SelectRowsWord::default()
+        .with(SelectRowsFlags::BF16)
+        .with_aside(aside);
     let rec = [
-        [SELECT_ROWS, IDX, count, bound, j0, cols, STAGE, flags],
+        [SELECT_ROWS, IDX, count, bound, j0, cols, STAGE, word.bits()],
         m0,
         m1,
     ];
@@ -264,28 +275,30 @@ fn select_rows_moves_bf16_rows_whole_through_the_aside_region() {
     // A BF16 flag with an FP32 table, an FP32 record of a BF16 table, an undefined flag bit.
     let fp32 = t(3, 5);
     let [f0, f1] = fp32.encode();
-    for (flags, refs) in [
-        (SELECT_ROWS_BF16, [f0, f1]),
-        (0, [m0, m1]),
-        (SELECT_ROWS_BF16 | SELECT_ROWS_DENSE, [f0, f1]),
-        (SELECT_ROWS_DENSE, [m0, m1]),
-        (SELECT_ROWS_DENSE | 4, [f0, f1]),
-        (aside << 2, [f0, f1]),
+    let half = SelectRowsWord::default().with(SelectRowsFlags::BF16);
+    let dense = SelectRowsWord::dense(0);
+    for (word, refs) in [
+        (half, [f0, f1]),
+        (SelectRowsWord::default(), [m0, m1]),
+        (dense.with(SelectRowsFlags::BF16), [f0, f1]),
+        (dense, [m0, m1]),
+        (SelectRowsWord::from_bits(dense.bits() | 4), [f0, f1]),
+        (SelectRowsWord::default().with_aside(aside), [f0, f1]),
     ] {
         let rec = [
-            [SELECT_ROWS, IDX, 1, bound, 0, 1, STAGE, flags],
+            [SELECT_ROWS, IDX, 1, bound, 0, 1, STAGE, word.bits()],
             refs[0],
             refs[1],
         ];
         assert_eq!(
             expand_reads(&rec, l1_of(&[0]), |_| Ok(())),
             Err(crate::dm::error::RANGE),
-            "{flags:#x}"
+            "{word:?}"
         );
     }
 }
 
-/// Blocks of rows ([`select_rows_block`]): the reads put every datum of each block's rows in the
+/// Blocks of rows ([`SelectRowsWord::with_block`]): the reads put every datum of each block's rows in the
 /// output's rows, where the face layout says, for either datum size; each is one piece, its ends
 /// congruent mod 64, and only as many as the blocks' faces. Refused: a block of 32, more rows
 /// than a tile's, an aside region or the dense form with it, an index at the bound.
@@ -302,18 +315,22 @@ fn select_rows_reads_a_block_of_rows_in_one_piece_a_face() {
         let bound = 96 >> log;
         let values: Vec<u32> = (0..32 >> log).map(|r| (r * 5 + 2) % bound).collect();
         let (j0, cols, count) = (1u32, 3u32, values.len() as u32);
-        let flags = (half * SELECT_ROWS_BF16) | select_rows_block(size);
-        let rec = |count: u32, bound: u32, flags: u32| {
+        let mut word = SelectRowsWord::default().with_block(size);
+        if half == 1 {
+            word = word.with(SelectRowsFlags::BF16);
+        }
+        let word = word.bits();
+        let rec = |count: u32, bound: u32, word: u32| {
             let [m0, m1] = table.encode();
             [
-                [SELECT_ROWS, IDX, count, bound, j0, cols, STAGE, flags],
+                [SELECT_ROWS, IDX, count, bound, j0, cols, STAGE, word],
                 m0,
                 m1,
             ]
         };
         let mut l1 = std::collections::HashMap::<u32, (u32, u32)>::new();
         let mut reads = 0;
-        expand_reads(&rec(count, bound, flags), l1_of(&values), |e| {
+        expand_reads(&rec(count, bound, word), l1_of(&values), |e| {
             assert_eq!((e[0], e[5]), (op::READ, 16 * bytes * size));
             assert_eq!(e[3] % 64, e[4] % 64, "{e:x?}");
             for b in 0..e[5] {
@@ -344,14 +361,15 @@ fn select_rows_reads_a_block_of_rows_in_one_piece_a_face() {
             expand_reads(&rec, l1_of(&values), |_| panic!("a read")).unwrap_err()
         };
         use crate::dm::error::{DOMAIN, LENGTH, RANGE};
-        assert_eq!(refused(rec(count + 1, bound, flags)), LENGTH);
-        assert_eq!(refused(rec(0, bound, flags)), LENGTH);
-        assert_eq!(refused(rec(count, u32::MAX, flags)), LENGTH);
+        assert_eq!(refused(rec(count + 1, bound, word)), LENGTH);
+        assert_eq!(refused(rec(0, bound, word)), LENGTH);
+        assert_eq!(refused(rec(count, u32::MAX, word)), LENGTH);
         assert_eq!(
-            refused(rec(count, *values.iter().max().unwrap(), flags)),
+            refused(rec(count, *values.iter().max().unwrap(), word)),
             DOMAIN
         );
-        for bad in [5 << 4, flags | 1 << 8, flags | SELECT_ROWS_DENSE, flags ^ 1] {
+        let dense = SelectRowsFlags::DENSE.bits();
+        for bad in [5 << 4, word | 1 << 8, word | dense, word ^ 1] {
             assert_eq!(refused(rec(1, bound, bad)), RANGE, "{bad:#x}");
         }
     }
@@ -436,4 +454,24 @@ fn select_rows_refuses_what_it_should() {
     let mut none = ok;
     none[1][0] = 0;
     assert_eq!(run(&none), Err(RANGE));
+}
+
+/// The two words' bits, written out here: each flag and field has its own.
+#[test]
+fn the_words_of_indexed_rows_keep_their_bits() {
+    let half = SelectRowsFlags::BF16;
+    let aside = SelectRowsWord::default().with(half).with_aside(0x6_0040);
+    assert_eq!(aside.bits(), 1 | 0x1801 << 8);
+    assert_eq!(SelectRowsWord::dense(5).with(half).bits(), 3 | 5 << 8);
+    assert_eq!(SelectRowsWord::default().with_block(16).bits(), 4 << 4);
+    let (half, column) = (ScatterRowsFlags::BF16, ScatterRowsFlags::COLUMN);
+    let row = ScatterRowsWord::default().with_range(3..32);
+    assert_eq!(row.with(half).bits(), 1 | 3 << 8 | 32 << 16);
+    assert_eq!(row.with(column).with_range(0..1).bits(), 2 | 1 << 16);
+    assert_eq!(ScatterRowsWord::dense(8).bits(), 4 | 3 << 24);
+    // As many indices as a tile row holds, whichever record the word is of.
+    let rows = |head, word| indices_a_tile_row(head, word);
+    assert_eq!(rows(SELECT_ROWS, SelectRowsWord::dense(5).bits()), 1);
+    assert_eq!(rows(SCATTER_ROWS, ScatterRowsWord::dense(8).bits()), 8);
+    assert_eq!(rows(SCATTER_ROWS, row.with(column).bits()), 32);
 }

@@ -8,7 +8,7 @@ use super::roles::{chunk_programs, ChunkCode, Sems};
 use super::{even, Feed, Probe, Shape, BUILT, HELD, MISROUTE, PARTS, PROBE, ROWS, WIDTH};
 use crate::between_units::{copy_to, multicast, At, CreditSlot, Rect};
 use crate::code::Programs;
-use crate::job::{push_chunk, slot, Entry, ListNames, IDLE};
+use crate::job::{gather_formats, push_chunk, slot, Entry, ListNames, IDLE};
 use crate::l1::{Buf, Plan, Requirements, Sem};
 use crate::matmul::items::out_tile;
 use crate::matmul::{
@@ -19,10 +19,8 @@ use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, TensorError, Work};
 use crate::tile_op::matmul::result_elem;
 use crate::tile_op::multicast::transfer;
 use tt_isa::dataflow::Action;
-use tt_isa::dm::record::TensorRef;
+use tt_isa::dm::record::{GatherFlags, GatherWord, TensorRef};
 use tt_isa::dm::{op, record, TILE_DATA, TILE_SLOT};
-use tt_isa::format::TileFormat;
-use tt_isa::tile::L1Format;
 
 /// The credit words of a partial handed on: how many the second part's unit has been sent, and how
 /// many it has taken.
@@ -198,7 +196,7 @@ impl Streamed<'_> {
             seats: seats(tiles, cut.strips),
             tiles,
             at: Addresses::of(&place),
-            formats: formats(route),
+            formats: gather_formats(route),
             a_ref: self.a.tensor_ref(),
             b_ref: self.b.tensor_ref(),
             b_by_column: self.b.placement.layout() == tensor::Layout::ByColumn,
@@ -301,13 +299,6 @@ impl Streamed<'_> {
             None => DramTensor::alloc_elem(alloc, rows, cols, elem),
         }
     }
-}
-
-/// The formats of a gather's operands ([`record::GATHER`]'s flags).
-fn formats(route: SrcRoute) -> u32 {
-    let l1 = |f: Option<TileFormat>| f.map_or(L1Format::Fp32, |f| f.l1());
-    record::gather_a_format(l1(route.packed_a())).expect("a route's A")
-        | record::gather_b_format(l1(route.packed_b())).expect("a route's B")
 }
 
 /// A [`Shape`] over a product's tiles.
@@ -424,7 +415,7 @@ struct Lists<'a> {
     tiles: &'a [At],
     at: Addresses,
     /// The formats of a gather's operands.
-    formats: u32,
+    formats: GatherWord,
     a_ref: TensorRef,
     b_ref: TensorRef,
     b_by_column: bool,
@@ -621,13 +612,13 @@ impl Unit<'_> {
         let mut moves = Moves::default();
         let a_at = self.strip_at(chunk);
         if chunk.n == 0 {
-            let strip = self.gather(record::GATHER_B_RESIDENT, chunk, a_at);
+            let strip = self.gather(GatherFlags::B_RESIDENT, chunk, a_at);
             moves.read.extend(strip);
         }
         match product.feed {
             Feed::Own if probe.skips(probe.no_read, chunk.c) => {}
             Feed::Own => {
-                let own = self.gather(record::GATHER_A_RESIDENT, chunk, a_at);
+                let own = self.gather(GatherFlags::A_RESIDENT, chunk, a_at);
                 moves.read.extend(own);
             }
             Feed::Stream if self.sends() => {
@@ -662,17 +653,21 @@ impl Unit<'_> {
 
     /// The gather of `chunk` less the operand whose flag is `resident`: its rows of the strip, to
     /// `a_at`, or its tiles of `B`, to their ring slot.
-    fn gather(&self, resident: u32, chunk: &Chunk, a_at: u64) -> [Entry; 5] {
+    fn gather(&self, resident: GatherFlags, chunk: &Chunk, a_at: u64) -> [Entry; 5] {
         let (mut a, mut b) = (self.of.a_ref, self.of.b_ref);
         a.first += chunk.k0 as u32;
         b.first += (chunk.k0 * self.of.cut.grid[2]) as u32;
         let (a, mut b) = (a.encode(), b.encode());
         if self.of.b_by_column {
-            b[0][4] |= record::REF_L1_BY_COLUMN;
+            record::RefMarks::L1_BY_COLUMN.add_to(&mut b[0]);
         }
         let head = [
             record::GATHER,
-            self.of.formats | resident | (chunk.count as u32) << 8,
+            self.of
+                .formats
+                .with(resident)
+                .with_kt(chunk.count as u32)
+                .bits(),
             a_at as u32,
             self.of.ring_slot(chunk.c) as u32,
             self.rows.start as u32,
@@ -708,7 +703,7 @@ impl Unit<'_> {
                 let reads = column_reads(product.b, chunk, slot, bytes_a_tile);
                 moves.read.extend(reads);
             } else {
-                let reads = self.gather(record::GATHER_A_RESIDENT, chunk, a_at);
+                let reads = self.gather(GatherFlags::A_RESIDENT, chunk, a_at);
                 moves.read.extend(reads);
             }
         }

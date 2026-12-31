@@ -1,6 +1,7 @@
 //! A tensor as a record names it, and where its tiles lie.
 
 use super::*;
+use bitflags::bitflags;
 
 /// A tensor as the mover addresses it: FP32 tiles in [`TILE_SLOT`] slots,
 /// interleaved over `n` channels, row-major over a grid `ct` tiles wide --
@@ -8,7 +9,7 @@ use super::*;
 /// `t / n` of the region starting at `base` there. The same placement
 /// `tt_kernels::tensor::Placement` keeps.
 ///
-/// **By column** (`col_tiles != 0`, [`REF_BY_COLUMN`]; `docs/guide/storage-formats.md`):
+/// **By column** (`col_tiles != 0`, [`RefMarks::BY_COLUMN`]; `docs/guide/storage-formats.md`):
 /// a weight stored for its decode readers and still read by any [`GATHER`]. Tile `t`
 /// is row `r = t / ct` and column `c = t % ct` of the grid; column `c`'s `col_tiles` tiles are
 /// consecutive slots on `channels[c % n]`, from slot `(c / n) * col_tiles` of the region there,
@@ -28,44 +29,68 @@ pub struct TensorRef {
     /// [`WRITE_RUN`], [`SCATTER`] and [`GATHER`] step and size their GDDR accesses by it (a BF16
     /// tile is read whole, its 2,112 bytes, and written as its 2,048 bytes of data); L1 keeps its
     /// [`TILE_SLOT`] stride, so a kernel's slots do not move. [`SELECT_ROWS`] reads one with
-    /// [`SELECT_ROWS_BF16`]. Every other record, and the moves that work on FP32 datums
+    /// [`SelectRowsFlags::BF16`]. Every other record, and the moves that work on FP32 datums
     /// ([`op::READ_TRANSPOSED`], [`op::READ_BROADCAST_COL`]), refuse a BF16 slot
     /// ([`super::error::RANGE`]).
     pub slot: u32,
 }
 
-/// Word 4 of a tensor reference's first entry: the tensor is laid by column
-/// ([`TensorRef::col_tiles`], in word 5).
-pub const REF_BY_COLUMN: u32 = 2;
+bitflags! {
+    /// Word 4 of a tensor reference's first entry. [`Self::BY_COLUMN`] is the tensor's own
+    /// ([`TensorRef::encode`]); the others are its reader's, added to the entry
+    /// ([`Self::add_to`]). A reader passes over a mark that is not its own, and over a bit without
+    /// a name.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct RefMarks: u32 {
+        /// Retired: it marked a one-channel `B` laid out for its reader, in a two-copy weight
+        /// layout (`docs/learnings/failed-approaches.md`), and nothing sets it. An interleaved `B`
+        /// carrying it is read a tile at a time, the same bytes into the same slots the pieces
+        /// moved, so the hot arm spends nothing on it; beside a `B` laid by column it is refused
+        /// ([`super::error::LAYOUT`]).
+        const LAID_FOR_READER = 1;
+        /// The tensor is laid by column ([`TensorRef::col_tiles`], in word 5).
+        const BY_COLUMN = 2;
+        /// Of a [`GATHER`]'s `B`: this reader takes `B` into L1 by column, tile `(kk, j)` at
+        /// `b_at + (j * kt + kk) * slot`, rather than by row (`(kk * cols + j)`). Only for a `B`
+        /// laid by column ([`Self::BY_COLUMN`]), untransposed and not resident: each of its columns
+        /// is then one run in GDDR and in L1, read in large pieces ([`super::by_column::BSpan`]). A
+        /// matmul whose pairs name `B` by column reads it so
+        /// (`tt_kernels::matmul::slots_layout`); the sum's order is unchanged.
+        const L1_BY_COLUMN = 4;
+    }
+}
 
-/// Word 4 of a [`GATHER`]'s `B` reference: this reader takes `B` into L1 by column, tile
-/// `(kk, j)` at `b_at + (j * kt + kk) * slot`, rather than by row (`(kk * cols + j)`). Only for a
-/// `B` laid by column ([`REF_BY_COLUMN`]), untransposed and not resident: each of its columns is
-/// then one run in GDDR and in L1, read in large pieces ([`super::by_column::BSpan`]). A matmul whose pairs name
-/// `B` by column reads it so (`tt_kernels::matmul::slots_layout`); the sum's order is unchanged.
-pub const REF_L1_BY_COLUMN: u32 = 4;
+impl RefMarks {
+    /// The marks of the reference whose first entry is `entry`.
+    pub const fn of(entry: &[u32; 8]) -> Self {
+        Self::from_bits_retain(entry[4])
+    }
+
+    /// Mark the reference whose first entry is `entry` with these too.
+    pub const fn add_to(self, entry: &mut [u32; 8]) {
+        entry[4] |= self.bits();
+    }
+}
 
 impl TensorRef {
-    /// `[n, channels (four bits each), first, ct, flags, col_tiles, slot, 0]` and the bases:
-    /// `flags` is [`REF_BY_COLUMN`] for a tensor laid by column, else 0, as is `col_tiles`;
+    /// `[n, channels (four bits each), first, ct, marks, col_tiles, slot, 0]` and the bases:
+    /// `marks` is [`RefMarks::BY_COLUMN`] for a tensor laid by column, else 0, as is `col_tiles`;
     /// `slot` is [`TensorRef::slot`] (0 for [`TILE_SLOT`]).
     pub fn encode(&self) -> [[u32; 8]; 2] {
         let mut packed = 0u32;
         for (i, c) in self.channels.iter().enumerate() {
             packed |= ((*c as u32) & 0xF) << (4 * i);
         }
-        let flags = if self.col_tiles != 0 {
-            REF_BY_COLUMN
-        } else {
-            0
-        };
+        let mut marks = RefMarks::empty();
+        marks.set(RefMarks::BY_COLUMN, self.col_tiles != 0);
         [
             [
                 self.n as u32,
                 packed,
                 self.first,
                 self.ct,
-                flags,
+                marks.bits(),
                 self.col_tiles,
                 self.slot,
                 0,
@@ -77,13 +102,13 @@ impl TensorRef {
     /// The inverse of [`TensorRef::encode`]. `n` may be 0 only for a tensor
     /// that is never read (a record's absent operand); whether each channel is one
     /// the chip has is checked on every entry the tensor produces. Of word 4 only
-    /// [`REF_BY_COLUMN`] is the tensor's; the other bits are its reader's.
+    /// [`RefMarks::BY_COLUMN`] is the tensor's; the other bits are its reader's.
     pub fn decode(w: [[u32; 8]; 2]) -> Result<Self, MoverError> {
         let [m, base] = w;
         if m[0] > 8 || m[3] > MAX_EXTENT {
             return Err(MoverError::RANGE);
         }
-        let col_tiles = if m[4] & REF_BY_COLUMN != 0 {
+        let col_tiles = if RefMarks::of(&m).contains(RefMarks::BY_COLUMN) {
             // A column of no tiles, or a grid of no columns, names nothing.
             if m[5] == 0 || m[5] > MAX_EXTENT || m[3] == 0 {
                 return Err(MoverError::RANGE);
@@ -191,22 +216,14 @@ impl Cursor<'_> {
 
 pub(super) const PORTS: u32 = crate::dram::PORTS as u32;
 
-/// Word 4 of a tensor reference's first entry ([`TensorRef::encode`] leaves this bit 0, and
-/// [`TensorRef::decode`] does not read it). Retired: it marked a one-channel `B` laid out for its
-/// reader, in a two-copy weight layout (`docs/learnings/failed-approaches.md`), and nothing sets
-/// it. An interleaved `B` carrying it is read a tile at a time, the same bytes into the same
-/// slots the pieces moved, so the hot arm spends nothing on it; beside a `B` laid by column it is
-/// refused ([`super::error::LAYOUT`]).
-pub const REF_LAID_FOR_READER: u32 = 1;
-
-/// Whether the reference at `rec[at]` carries [`REF_LAID_FOR_READER`].
+/// Whether the reference at `rec[at]` carries [`RefMarks::LAID_FOR_READER`].
 pub(super) fn laid_for_reader(rec: &[[u32; 8]], at: usize) -> bool {
-    rec[at][4] & REF_LAID_FOR_READER != 0
+    RefMarks::of(&rec[at]).contains(RefMarks::LAID_FOR_READER)
 }
 
-/// Whether the reference at `rec[at]` carries [`REF_L1_BY_COLUMN`].
+/// Whether the reference at `rec[at]` carries [`RefMarks::L1_BY_COLUMN`].
 pub(super) fn l1_by_column(rec: &[[u32; 8]], at: usize) -> bool {
-    rec[at][4] & REF_L1_BY_COLUMN != 0
+    RefMarks::of(&rec[at]).contains(RefMarks::L1_BY_COLUMN)
 }
 
 /// The reference at `rec[at]`, interleaved: every record but a [`GATHER`]'s `B` reads only

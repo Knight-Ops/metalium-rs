@@ -364,7 +364,7 @@ fn combine_blocks([ort, ct]: [usize; 2], units: usize, wmax: usize) -> Vec<Vec<C
 /// - **B** reads the tokens' index tile (`picks`, `[t, k]` I32: a token's picks along a row),
 ///   lays each pick's column out as a row (two `COPY_WORDS` of 16 indices; the record reads its
 ///   indices along a row), then each pick's 32 rows of the block in one read a row
-///   ([`record::SELECT_ROWS_DENSE`]) into its row-major block (pitch `w 128` bytes). Rows past
+///   ([`record::SelectRowsWord::dense`]) into its row-major block (pitch `w 128` bytes). Rows past
 ///   `t` (a ragged last tile row) are read from `zero` (a zeroed tile) instead, so the sum's
 ///   padding rows are `+0.0`, as a select's are.
 /// - **T0/T1/T2** ([`combine_roles`]): each tile column's picks tileized into `Dst`, added in
@@ -444,8 +444,7 @@ pub(crate) fn combine_dense_jobs(
                     (j0 / 32) as u32,
                     w as u32,
                     (half.rows + j as u64 * block) as u32,
-                    record::SELECT_ROWS_DENSE
-                        | ((j0 % 32) as u32) << record::SELECT_ROWS_ASIDE_SHIFT,
+                    record::SelectRowsWord::dense(j0 as u32 % 32).bits(),
                 ]);
                 gather.extend(dense_ref);
             }

@@ -12,6 +12,7 @@
 //! image (0), the mailbox (`mailbox::MAILBOX_BASE`) and the other probes.
 
 use super::niu::initiator::*;
+use bitflags::bitflags;
 
 /// Script header: word 0 the number of requests (at most [`MAX_REQUESTS`]),
 /// word 1 the spin budget (polls of a completion counter before a request is
@@ -28,7 +29,7 @@ pub const RESULT_STRIDE: u64 = 0x20;
 /// One breadcrumb word, `(request << 8) | phase`, published with a fence before
 /// each phase: after a hang it names the phase that never finished.
 pub const STAGE: u64 = 0x2_1800;
-/// Register snapshots, one per request, taken only for a [`flag::PARTIAL`]
+/// Register snapshots, one per request, taken only for a [`Flags::PARTIAL`]
 /// request: the ten initiator words ([`REGISTERS`] order) read back once the
 /// request has completed, so a host gate can say which registers kept the value
 /// software wrote (`step118`).
@@ -54,7 +55,7 @@ pub const REGISTERS: [u64; 11] = [
     BRCST_EXCLUDE,
 ];
 
-/// Request record: word 0 [`kind`], word 1 [`flag`]s, word 2 the transaction
+/// Request record: word 0 [`kind`], word 1 its [`Flags`], word 2 the transaction
 /// ID, word 3 the acknowledgements a multicast expects, words 4..15 the register
 /// values in [`REGISTERS`] order.
 pub mod word {
@@ -63,7 +64,7 @@ pub mod word {
     pub const TXN: u64 = 8;
     pub const EXPECTED_ACKS: u64 = 12;
     pub const REGISTERS: u64 = 16;
-    /// With [`super::flag::PARTIAL`]: bit `i` set writes register `i` of
+    /// With [`super::Flags::PARTIAL`]: bit `i` set writes register `i` of
     /// [`super::REGISTERS`] and clear leaves it as it is. In the last word of
     /// the record, after the eleventh register.
     pub const MASK: u64 = 60;
@@ -78,29 +79,34 @@ pub mod kind {
     pub const MULTICAST: u32 = 1;
 }
 
-pub mod flag {
-    /// Issue through NoC #1's NIU.
-    pub const NOC1: u32 = 1 << 0;
-    /// Record `NIU_TRANS_COUNT_RTZ_SOURCE` before issuing and after completion
-    /// (the polling form of the completion interrupt, `Interrupts.md`).
-    pub const RTZ: u32 = 1 << 1;
-    /// With [`RTZ`]: clear the ID's `SOURCE` bit (`NIU_TRANS_COUNT_RTZ_CLR`)
-    /// before the first read, so a set bit afterwards is this request's
-    /// positive-to-zero transition and not a sticky leftover.
-    pub const RTZ_CLEAR: u32 = 1 << 3;
-    /// Do not write `NIU_BASE + 0x60` after a multicast. For the simulator,
-    /// which refuses that write (divergence row 88): the ID's counter is then
-    /// left at `1 - recipients`, which is only acceptable on a simulator that is
-    /// about to be discarded.
-    pub const NO_CLEAR: u32 = 1 << 2;
-    /// Write only the registers `word::MASK` selects, and record the initiator's
-    /// ten words in `SNAPSHOTS` after completion: the set-state / with-state
-    /// persistence probe (`step118`). The initiator is otherwise left as the
-    /// previous request left it.
-    pub const PARTIAL: u32 = 1 << 4;
-    /// Use request initiator 1 (`NIU_BASE + 0x800`, `initiator::STRIDE`) instead
-    /// of initiator 0: where `noc::issue_read` keeps its own registers.
-    pub const INITIATOR_1: u32 = 1 << 5;
+bitflags! {
+    /// A request's flags. The image passes over a bit without a name.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct Flags: u32 {
+        /// Issue through NoC #1's NIU.
+        const NOC1 = 1 << 0;
+        /// Record `NIU_TRANS_COUNT_RTZ_SOURCE` before issuing and after completion
+        /// (the polling form of the completion interrupt, `Interrupts.md`).
+        const RTZ = 1 << 1;
+        /// With [`Self::RTZ`]: clear the ID's `SOURCE` bit (`NIU_TRANS_COUNT_RTZ_CLR`)
+        /// before the first read, so a set bit afterwards is this request's
+        /// positive-to-zero transition and not a sticky leftover.
+        const RTZ_CLEAR = 1 << 3;
+        /// Do not write `NIU_BASE + 0x60` after a multicast. For the simulator,
+        /// which refuses that write (divergence row 88): the ID's counter is then
+        /// left at `1 - recipients`, which is only acceptable on a simulator that is
+        /// about to be discarded.
+        const NO_CLEAR = 1 << 2;
+        /// Write only the registers `word::MASK` selects, and record the initiator's
+        /// ten words in `SNAPSHOTS` after completion: the set-state / with-state
+        /// persistence probe (`step118`). The initiator is otherwise left as the
+        /// previous request left it.
+        const PARTIAL = 1 << 4;
+        /// Use request initiator 1 (`NIU_BASE + 0x800`, `initiator::STRIDE`) instead
+        /// of initiator 0: where `noc::issue_read` keeps its own registers.
+        const INITIATOR_1 = 1 << 5;
+    }
 }
 
 /// Result record words (bytes, from `RESULTS + k * RESULT_STRIDE`).

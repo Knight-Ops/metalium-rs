@@ -100,7 +100,7 @@ pub fn matmul_items(
 /// and with each `B` tile the transpose of the tile in its slot when `form` says so: unpacker 0
 /// transposes within each face (`Haloize_mode`, [`tt_isa::unpacker::stage_transpose`]) and `B`'s
 /// face `(k, fj)` is unpacked from the slot's face `(fj, k)`, so the mover reads the stored tile
-/// as it lies (`record::GATHER_B_UNPACK_TRANSPOSE`). The unpack converts each datum as it does
+/// as it lies (`record::GatherFlags::B_UNPACK_TRANSPOSE`). The unpack converts each datum as it does
 /// untransposed, so `SrcA` holds the same values the mover's own transpose would give it. Only
 /// `form.live`'s rows of each output tile are computed ([`LiveRows`]).
 pub(crate) fn matmul_items_reloading(

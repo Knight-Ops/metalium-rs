@@ -327,20 +327,18 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                 record::READ_RUN if gather => ranges.push(slots(head[3], head[2] as u64)),
                 record::WRITE_RUN if !gather => ranges.push(slots(head[3], head[2] as u64)),
                 record::GATHER if gather => {
-                    let kt = record::gather_kt(head[1]) as u64;
+                    let word = record::GatherWord::from_bits(head[1]);
+                    let kt = word.kt() as u64;
                     // A resident `A` is not written: its slots hold what an earlier gather read.
-                    // A packed operand's tiles are slots of its format in L1
-                    // (`record::gather_a_format`, `record::gather_b_format`).
-                    if head[1] & record::GATHER_A_RESIDENT == 0 {
-                        let a = record::gather_a_tile_format(head[1])
-                            .map_or(TILE_SLOT, |f| f.slot_bytes());
+                    // A packed operand's tiles are slots of its format in L1.
+                    if !word.contains(record::GatherFlags::A_RESIDENT) {
+                        let a = word.a_format().map_or(TILE_SLOT, |f| f.slot_bytes());
                         let at = head[2] as u64;
                         ranges.push(at..at + head[5] as u64 * kt * a);
                     }
-                    // A resident `B` likewise (`record::GATHER_B_RESIDENT`: copied there).
-                    if head[1] & record::GATHER_B_RESIDENT == 0 {
-                        let b = record::gather_b_tile_format(head[1])
-                            .map_or(TILE_SLOT, |f| f.slot_bytes());
+                    // A resident `B` likewise (`record::GatherFlags::B_RESIDENT`: copied there).
+                    if !word.contains(record::GatherFlags::B_RESIDENT) {
+                        let b = word.b_format().map_or(TILE_SLOT, |f| f.slot_bytes());
                         let at = head[3] as u64;
                         ranges.push(at..at + kt * head[7] as u64 * b);
                     }

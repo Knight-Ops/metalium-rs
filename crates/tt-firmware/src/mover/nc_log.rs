@@ -10,27 +10,27 @@ use super::writes::{settle_multicasts, MCAST_RUN};
 use super::{rd, wall_clock, wr, IS_NC, TXN};
 use crate::M;
 use tt_firmware::{noc, publish, LocalCell};
+use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
 use tt_isa::dm::{self, op};
 
 /// Whether RISCV NC logs the list it is about to run ([`dm::nc_log`]): B armed the log for the pair
 /// ([`arm_nc_log`]). Never on B, nor in an image that cannot stamp.
 #[inline(always)]
 fn nc_log_armed() -> bool {
-    STAMPS && IS_NC && trace_word() & dm::trace_mode::NC_LOG != 0
+    STAMPS && IS_NC && trace_word().contains(TraceFlags::NC_LOG)
 }
 
 /// On B, before handing NC a pair's writer section: arm NC's entry log for it if the host asked
-/// ([`dm::trace_mode::NC_LOG`]) and the pair falls inside the window (with no mode, B keeps no
+/// ([`TraceFlags::NC_LOG`]) and the pair falls inside the window (with no mode, B keeps no
 /// window: every pair), or disarm it. Cold: a store a pair, in an image that can stamp.
 #[cold]
 #[inline(never)]
 pub(super) fn arm_nc_log() {
     let word = trace_word();
-    let on =
-        word & dm::trace_mode::NC_LOG != 0 && (word & dm::trace_mode::MODE == 0 || in_window());
+    let on = word.contains(TraceFlags::NC_LOG) && (word.mode() == 0 || in_window());
     wr(
         dm::Mover::NC.at(dm::TRACE),
-        if on { dm::trace_mode::NC_LOG } else { 0 },
+        if on { TraceFlags::NC_LOG.bits() } else { 0 },
     );
 }
 
@@ -86,7 +86,7 @@ fn nc_log_clock(at: u32, tag: u32, now: u32) {
 #[cold]
 #[inline(never)]
 pub(super) fn nc_entry_noted(
-    word: u32,
+    word: TraceWord,
     op: u32,
     w1: u32,
     w2: u32,
@@ -96,10 +96,10 @@ pub(super) fn nc_entry_noted(
     use dm::nc_log as l;
     let detail = entry_detail(op, w1, w2, w3);
     let mut stamped = UNSTAMPED;
-    if word & dm::trace_mode::MODE != 0 && stamps_entry(word, op) {
+    if word.mode() != 0 && stamps_entry(word, op) {
         stamped = entry_begun(detail);
     }
-    if word & dm::trace_mode::NC_LOG != 0 {
+    if word.contains(TraceFlags::NC_LOG) {
         // `dm::nc_log::tag_for`: a credit's or a wait's argument is its detail's.
         let mut arg = dm::entry_arg(detail);
         let run = w6 == dm::MCAST_RUN_ACKS;

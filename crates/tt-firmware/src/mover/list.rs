@@ -16,6 +16,7 @@ use super::writes::settle_multicasts;
 use super::{rd, wr, IS_NC, TXN};
 use crate::M;
 use tt_firmware::{noc, LocalCell};
+use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
 use tt_isa::dm::{self, op, record};
 use tt_isa::mailbox::offset;
 
@@ -108,13 +109,13 @@ pub(super) fn run_entries_based(
 ) -> Result<(), u32> {
     use tt_isa::mailbox::trace as ev;
     let word = trace_word();
-    let mode = word & dm::trace_mode::MODE;
+    let mode = word.mode();
     let traced = mode != 0;
     // Records' own time in B's sums (`dm::b_totals::of_entry`), with the sums asked for; every
     // entry's with `ENTRIES` too, from before it is read out of the list.
-    let metered = TOTALS_BUILT && word & dm::trace_mode::TOTALS != 0;
-    let every = metered && word & dm::trace_mode::ENTRIES != 0;
-    let logged = STAMPS && IS_NC && word & dm::trace_mode::NC_LOG != 0;
+    let metered = TOTALS_BUILT && word.contains(TraceFlags::TOTALS);
+    let every = metered && word.contains(TraceFlags::ENTRIES);
+    let logged = STAMPS && IS_NC && word.contains(TraceFlags::NC_LOG);
     if logged {
         nc_log_begin();
     }
@@ -176,7 +177,7 @@ pub(super) fn run_entries_based(
             }
             let stamped = if !IS_NC {
                 entry_stamp(word, &head)
-            } else if STAMPS && word != 0 {
+            } else if STAMPS && word != TraceWord::default() {
                 // By value, as [`entry_stamp`]'s.
                 nc_entry_noted(word, head[0], head[1], head[2], head[3], head[6])?
             } else {
@@ -275,7 +276,7 @@ fn run_loop(
     i: u32,
     count: u32,
     bases: [u32; 2],
-    word: u32,
+    word: TraceWord,
     metered: bool,
     every: bool,
 ) -> Result<u32, u32> {

@@ -824,7 +824,7 @@ fn run_on_device(dev: &mut Dev<'_>, s: &Scenario) -> Result<(Outcome, noc_suppor
     let regs = request_of(s)
         .registers((me.x(), me.y()), TxnId::new(1).unwrap())
         .unwrap();
-    let res = run_probe(dev, me, &[unicast(&regs, 1, 0)], &[])?;
+    let res = run_probe(dev, me, &[unicast(&regs, 1, probe::Flags::empty())], &[])?;
     let unit: [u8; 16] = read_bytes(dev, target, u64::from(TARGET_BASE), 16)
         .try_into()
         .unwrap();

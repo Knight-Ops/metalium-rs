@@ -46,9 +46,9 @@ pub mod trace_mode;
 /// instruction RAM (`BabyRISCV/README.md`) -- so the image runs in place.
 pub mod nc;
 
-/// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TOTALS`]): one row a
+/// What RISCV B did between its barriers, in a `profile` image ([`trace_mode::TraceFlags::TOTALS`]): one row a
 /// barrier in [`BATCH_LOG`], of sums it kept in its own RAM. Sums do not outrun a buffer as stamps do.
-/// A record pays two clock reads for its own sum, and with [`trace_mode::ENTRIES`] every entry the sums
+/// A record pays two clock reads for its own sum, and with [`trace_mode::TraceFlags::ENTRIES`] every entry the sums
 /// time by what it is ([`b_totals::of_entry`]) does; what B does to add them up falls between
 /// entries, in no sum. Word 0 counts the rows and word 1 the
 /// rows that did not fit; the host zeroes both when it reads them.
@@ -80,7 +80,7 @@ pub const IMAGE_MAX: u64 = crate::l1::roles::BASE[0] - IMAGE_BASE;
 /// and NC's: the mover's `TXN`.
 pub const TXN_B: u8 = 2;
 pub const TXN_NC: u8 = 4;
-/// The NoC transaction ID of RISCV B's prefetch reads ([`record::GATHER_PREFETCH`]): apart from
+/// The NoC transaction ID of RISCV B's prefetch reads ([`record::GatherFlags::PREFETCH`]): apart from
 /// [`TXN_B`], so the entries that drain B's moves -- a kernel's launch, a barrier, a chunk's end
 /// -- leave them in flight. Only an [`op::WAIT`] with [`WAIT_PREFETCH`] drains them, which the
 /// op that reads what they bring puts before its kernel (`docs/guide/matmul.md`).

@@ -5376,6 +5376,9 @@ dependencies = [
 [[package]]
 name = "tt-isa"
 version = "0.1.0"
+dependencies = [
+ "bitflags",
+]
 
 [[package]]
 name = "tt-kernels"
