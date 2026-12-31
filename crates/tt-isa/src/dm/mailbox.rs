@@ -86,9 +86,6 @@ const _: () = assert!(CREDIT_RET + 4 <= QUEUE_HEAD);
 /// profile mode's window counts it as that many arrivals.
 pub const BARRIER_STANDS_FOR: usize = 5;
 const _: () = assert!(BARRIER_COUNTER % 16 == BARRIER_POLL % 16);
-/// The word of an `op::BARRIER` that asks for the coordinator's release (1) rather than polling
-/// its counter (0).
-pub const BARRIER_RELEASE_MODE: usize = 6;
 /// The last barrier target the coordinator released to this tile (`op::BARRIER` word 6): written
 /// by the coordinator's NoC multicast, read by this tile's B in its own L1. Zeroed by the host
 /// with the counter.

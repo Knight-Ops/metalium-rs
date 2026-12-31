@@ -90,6 +90,8 @@ struct MayUse {
     own: &'static [&'static str],
     /// Crates of the registry, at the version `[workspace.dependencies]` gives.
     external: &'static [&'static str],
+    /// The same, for its tests alone: the card's build has no `[dev-dependencies]`.
+    dev: &'static [&'static str],
 }
 
 /// The crates built for the card (docs/adr/0011-tt-isa-takes-bitflags-and-nothing-else.md).
@@ -98,11 +100,13 @@ const FEW_DEPENDENCIES: &[MayUse] = &[
         manifest: "crates/tt-isa/Cargo.toml",
         own: &[],
         external: &["bitflags"],
+        dev: &["proptest"],
     },
     MayUse {
         manifest: "crates/tt-firmware/Cargo.toml",
         own: &["tt-isa"],
         external: &[],
+        dev: &[],
     },
 ];
 
@@ -569,7 +573,7 @@ fn allowed_lints(manifest: &toml::Document) -> Vec<usize> {
         .collect()
 }
 
-/// The dependencies a manifest declares, of any kind and for any target, that `may` does not name: each with its first
+/// The dependencies a manifest declares, of any kind and for any target, that `may` does not name for it: each with its first
 /// line, in order.
 fn dependencies_past(manifest: &toml::Document, may: &MayUse) -> Vec<(usize, String)> {
     let is_kind = |s: &str| {
@@ -613,7 +617,11 @@ fn dependencies_past(manifest: &toml::Document, may: &MayUse) -> Vec<(usize, Str
         let own = may.own.contains(&name.as_str())
             && said.contains("path=")
             && !said.contains("version=");
-        let external = may.external.contains(&name.as_str()) && said.contains("workspace=true");
+        let dev = may.dev.contains(&name.as_str())
+            && inside(place.iter().map(String::as_str).collect())[0].replace('_', "-")
+                == "dev-dependencies";
+        let external =
+            (dev || may.external.contains(&name.as_str())) && said.contains("workspace=true");
         if !own && !external {
             out.push((line, name.clone()));
         }

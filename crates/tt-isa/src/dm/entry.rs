@@ -1,5 +1,10 @@
 //! A list entry decoded and checked, on the host and on the mover alike.
 
+use super::words::{
+    Barrier, Buffer, Call, CheckFlags, Corners, Credit, Fill, HostMove, HostOp, Kernel, KernelWait,
+    L1Copy, L1Multicast, L1Write, Move, PairCall, Pick, Poke, Released, SkipIf, Tilize, TilizeOp,
+    WaitCredit,
+};
 use super::*;
 
 /// What the mover does to a tile it reads before anything else sees it.
@@ -11,12 +16,6 @@ pub enum Transform {
     Transpose,
     /// [`op::READ_BROADCAST_COL`].
     BroadcastCol0,
-}
-
-/// [`op::INDEX_PICK`]'s last word: a datum of `bytes` (2 or 4), `columns` index columns and
-/// `tiles` source tiles (each 1..=32).
-pub const fn index_pick_flags(bytes: u32, columns: u32, tiles: u32) -> u32 {
-    bytes | columns << 8 | tiles << 16
 }
 
 /// The fields of an [`op::INDEX_PICK`], checked.
@@ -175,8 +174,15 @@ impl Entry {
     /// mover's own `READ_L1` path runs before its request, so the two refuse alike.
     #[inline(always)]
     pub fn decode_l1(w: [u32; 8]) -> Result<Self, MoverError> {
-        // The same five words: the remote address third, the local fourth.
-        let (x, y, to, from, len) = (w[1], w[2], w[3], w[4], w[5]);
+        // An `L1Read`'s are the same five: its remote address, `from`, third and its local one, `to`,
+        // fourth.
+        let (x, y, to, from, len) = (
+            L1Write::x(&w),
+            L1Write::y(&w),
+            L1Write::to(&w),
+            L1Write::from(&w),
+            L1Write::len(&w),
+        );
         if len == 0 || len > crate::noc::niu::MAX_REQUEST_BYTES || w[6] != 0 || w[7] != 0 {
             return Err(MoverError::LENGTH);
         }
@@ -239,6 +245,7 @@ impl Entry {
             // The hot path first: a plain read or write is most of every list
             // (`silicon_perf::mover_read_shapes` times it per entry).
             op::READ | op::WRITE => {
+                // [`Move`]'s words, by place: by name the mover's code for them is laid out anew.
                 match Descriptor::decode(usable, w[0], w[1], w[2], w[3], w[4], w[5]) {
                     Ok(descriptor) => Ok(Entry::Move {
                         descriptor,
@@ -282,7 +289,9 @@ impl Entry {
     /// [`op::CHECK_FLAGS`].
     #[inline(always)]
     fn decode_check_flags(w: [u32; 8]) -> Result<Self, MoverError> {
-        let (slot, rows, cols) = (w[1], w[2], w[3]);
+        let Some(CheckFlags { slot, rows, cols }) = CheckFlags::of(&w) else {
+            return Err(MoverError::OP);
+        };
         if !(1..=32).contains(&rows) || !(1..=32).contains(&cols) || w[4..].iter().any(|&v| v != 0)
         {
             return Err(MoverError::OP);
@@ -299,21 +308,24 @@ impl Entry {
     /// [`op::COPY_WORDS`] or [`op::COPY_HALFWORDS`].
     #[inline(always)]
     fn decode_copy_words(w: [u32; 8]) -> Result<Self, MoverError> {
-        let reps = match w[6] {
+        let reps = match L1Copy::reps(&w) {
             0 if w[7] == 0 => 1,
             0 => return Err(MoverError::OP),
-            2..=op::COPY_REPS_MAX => w[6],
+            2..=op::COPY_REPS_MAX => L1Copy::reps(&w),
             _ => return Err(MoverError::LENGTH),
         };
-        if w[3] == 0 || w[3] > 1024 {
+        if L1Copy::count(&w) == 0 || L1Copy::count(&w) > 1024 {
             return Err(MoverError::LENGTH);
         }
-        let (src_rep, dst_rep) = (w[7] & 0xffff, w[7] >> 16);
+        let (src_rep, dst_rep) = (L1Copy::steps(&w).src as u32, L1Copy::steps(&w).dst as u32);
         let width = if w[0] == op::COPY_HALFWORDS { 2 } else { 4 };
-        for (at, stride, step) in [(w[1], w[4], src_rep), (w[2], w[5], dst_rep)] {
+        for (at, stride, step) in [
+            (L1Copy::src(&w), L1Copy::src_stride(&w), src_rep),
+            (L1Copy::dst(&w), L1Copy::dst_stride(&w), dst_rep),
+        ] {
             let end = (at as u64)
                 .checked_add(((reps - 1) as u64) * (step as u64))
-                .and_then(|v| v.checked_add(((w[3] - 1) as u64) * (stride as u64)))
+                .and_then(|v| v.checked_add(((L1Copy::count(&w) - 1) as u64) * (stride as u64)))
                 .and_then(|v| v.checked_add(width as u64));
             let Some(end) = end else {
                 return Err(MoverError::ALIGNMENT);
@@ -326,11 +338,11 @@ impl Entry {
             }
         }
         Ok(Self::CopyWords {
-            src: w[1],
-            dst: w[2],
-            count: w[3],
-            src_stride: w[4],
-            dst_stride: w[5],
+            src: L1Copy::src(&w),
+            dst: L1Copy::dst(&w),
+            count: L1Copy::count(&w),
+            src_stride: L1Copy::src_stride(&w),
+            dst_stride: L1Copy::dst_stride(&w),
             reps,
             src_rep,
             dst_rep,
@@ -341,9 +353,20 @@ impl Entry {
     /// [`op::WRITE_L1_MCAST`].
     #[inline(always)]
     fn decode_l1_multicast(w: [u32; 8]) -> Result<Self, MoverError> {
-        let (to, from, len) = (w[3], w[4], w[5]);
-        let [x0, y0, x1, y1] = w[1].to_le_bytes();
-        if len == 0 || len > MCAST_LEN_MAX || w[2] != 0 || w[6] & !MCAST_RUN_ACKS != 0 || w[7] != 0
+        let (to, from, len) = (
+            L1Multicast::to(&w),
+            L1Multicast::from(&w),
+            L1Multicast::len(&w),
+        );
+        let Corners {
+            start: (x0, y0),
+            end: (x1, y1),
+        } = L1Multicast::corners(&w);
+        if len == 0
+            || len > MCAST_LEN_MAX
+            || w[2] != 0
+            || L1Multicast::run(&w) & !MCAST_RUN_ACKS != 0
+            || w[7] != 0
         {
             return Err(MoverError::LENGTH);
         }
@@ -376,14 +399,16 @@ impl Entry {
             to,
             from,
             len,
-            run: w[6] == MCAST_RUN_ACKS,
+            run: L1Multicast::run(&w) == MCAST_RUN_ACKS,
         })
     }
 
     /// [`op::CREDIT`].
     #[inline(always)]
     fn decode_credit(w: [u32; 8]) -> Result<Self, MoverError> {
-        let (x, y, addr, value) = (w[1], w[2], w[3], w[4]);
+        let Some(Credit { x, y, addr, value }) = Credit::of(&w) else {
+            return Err(MoverError::OP);
+        };
         if w[5..].iter().any(|&word| word != 0) {
             return Err(MoverError::OP);
         }
@@ -420,7 +445,9 @@ impl Entry {
     /// [`op::WAIT_CREDIT`].
     #[inline(always)]
     fn decode_wait_credit(w: [u32; 8]) -> Result<Self, MoverError> {
-        let (addr, target) = (w[1], w[2]);
+        let Some(WaitCredit { addr, target }) = WaitCredit::of(&w) else {
+            return Err(MoverError::OP);
+        };
         if w[3..].iter().any(|&word| word != 0) {
             return Err(MoverError::OP);
         }
@@ -434,20 +461,20 @@ impl Entry {
     #[inline(always)]
     fn decode_index_pick(w: [u32; 8]) -> Result<Self, MoverError> {
         let (bytes, columns, tiles) = (
-            w[7] & 0xff,
-            ((w[7] >> 8) & 0xff).max(1),
-            ((w[7] >> 16) & 0xff).max(1),
+            Pick::shape(&w).bytes(),
+            Pick::shape(&w).columns(),
+            Pick::shape(&w).tiles(),
         );
-        if w[4] == 0
-            || w[4] > i32::MAX as u32
-            || w[5] >= w[4]
-            || w[5] % 32 != 0
-            || w[6] == 0
-            || w[6] > 32
+        if Pick::bound(&w) == 0
+            || Pick::bound(&w) > i32::MAX as u32
+            || Pick::first(&w) >= Pick::bound(&w)
+            || Pick::first(&w) % 32 != 0
+            || Pick::rows(&w) == 0
+            || Pick::rows(&w) > 32
             || !matches!(bytes, 2 | 4)
             || columns > 32
             || tiles > 32
-            || w[7] >> 24 != 0
+            || Pick::shape(&w).bits() >> 24 != 0
         {
             return Err(MoverError::LENGTH);
         }
@@ -456,7 +483,11 @@ impl Entry {
         } else {
             TILE_SLOT
         };
-        for (at, len) in [(w[1], TILE_SLOT), (w[2], slot * tiles as u64), (w[3], slot)] {
+        for (at, len) in [
+            (Pick::indices(&w), TILE_SLOT),
+            (Pick::source(&w), slot * tiles as u64),
+            (Pick::output(&w), slot),
+        ] {
             if at % 64 != 0
                 || (at as u64) < crate::l1::LISTED.base
                 || at as u64 + len > crate::l1::LISTED.end
@@ -465,12 +496,12 @@ impl Entry {
             }
         }
         Ok(Self::IndexPick(IndexPick {
-            indices: w[1],
-            source: w[2],
-            output: w[3],
-            bound: w[4],
-            first: w[5],
-            rows: w[6],
+            indices: Pick::indices(&w),
+            source: Pick::source(&w),
+            output: Pick::output(&w),
+            bound: Pick::bound(&w),
+            first: Pick::first(&w),
+            rows: Pick::rows(&w),
             bytes,
             columns,
             tiles,
@@ -480,12 +511,12 @@ impl Entry {
     /// [`op::RELEASED`].
     #[inline(always)]
     fn decode_released(w: [u32; 8]) -> Result<Self, MoverError> {
-        let which = crate::dataflow::Release::decode(w[2]).ok_or(MoverError::OP)?;
-        if w[1] > u16::MAX as u32 || w[3..].iter().any(|&word| word != 0) {
+        let Released { target, which } = Released::of(&w).ok_or(MoverError::OP)?;
+        if target > u16::MAX as u32 || w[3..].iter().any(|&word| word != 0) {
             return Err(MoverError::OP);
         }
         Ok(Entry::Released {
-            target: w[1] as u16,
+            target: target as u16,
             which,
         })
     }
@@ -493,25 +524,28 @@ impl Entry {
     /// [`op::CB`].
     #[inline(always)]
     fn decode_buffer(w: [u32; 8]) -> Result<Self, MoverError> {
-        let action = crate::dataflow::Action::decode(w[2]).ok_or(MoverError::OP)?;
-        let stream = crate::dataflow::Stream::decode(w[1]).ok_or(MoverError::OP)?;
-        if w[3] == 0 || w[3] >= 0x8000 || w[4..].iter().any(|&word| word != 0) {
+        let action = Buffer::action(&w).ok_or(MoverError::OP)?;
+        let stream = Buffer::stream(&w).ok_or(MoverError::OP)?;
+        if Buffer::capacity(&w) == 0
+            || Buffer::capacity(&w) >= 0x8000
+            || w[4..].iter().any(|&word| word != 0)
+        {
             return Err(MoverError::OP);
         }
         Ok(Entry::Buffer {
             stream,
             action,
-            capacity: w[3] as u16,
+            capacity: Buffer::capacity(&w) as u16,
         })
     }
 
     /// [`op::PAIR_CALL`].
     #[inline(always)]
     fn decode_pair_call(usable: u32, w: [u32; 8]) -> Result<Self, MoverError> {
-        if w[7] == 0 || w[7] >= 0x8000 {
+        if PairCall::capacity(&w) == 0 || PairCall::capacity(&w) >= 0x8000 {
             return Err(MoverError::OP);
         }
-        for stream in [&w[1..4], &w[4..7]] {
+        for stream in PairCall::sections(&w) {
             let stream_end = stream[1] as u64 + stream[2] as u64 * ENTRY_BYTES;
             if stream[0] >= crate::dram::CHANNELS as u32
                 || usable & (1 << stream[0]) == 0
@@ -523,9 +557,17 @@ impl Entry {
             }
         }
         Ok(Entry::PairCall {
-            reader: [w[1], w[2], w[3]],
-            writer: [w[4], w[5], w[6]],
-            capacity: w[7] as u16,
+            reader: [
+                PairCall::read_channel(&w),
+                PairCall::read_offset(&w),
+                PairCall::read_count(&w),
+            ],
+            writer: [
+                PairCall::write_channel(&w),
+                PairCall::write_offset(&w),
+                PairCall::write_count(&w),
+            ],
+            capacity: PairCall::capacity(&w) as u16,
         })
     }
 
@@ -533,17 +575,28 @@ impl Entry {
     /// L1 slot inside L1.
     #[inline(always)]
     fn decode_transforming_read(usable: u32, w: [u32; 8]) -> Result<Self, MoverError> {
-        if w[5] as u64 != TILE_SLOT || w[4] % 16 != 0 {
+        if Move::len(&w) as u64 != TILE_SLOT || Move::l1(&w) % 16 != 0 {
             return Err(MoverError::LENGTH);
         }
         // The NoC half lands in the scratch slot, 64-aligned; check it so.
-        let d = Descriptor::decode(usable, op::READ, w[1], w[2], w[3], SCRATCH as u32, w[5])
-            .map_err(MoverError::from_word)?;
-        if w[4] as u64 + TILE_SLOT > crate::tensix::L1_SIZE {
+        let d = Descriptor::decode(
+            usable,
+            op::READ,
+            Move::channel(&w),
+            Move::port(&w),
+            Move::offset(&w),
+            SCRATCH as u32,
+            Move::len(&w),
+        )
+        .map_err(MoverError::from_word)?;
+        if Move::l1(&w) as u64 + TILE_SLOT > crate::tensix::L1_SIZE {
             return Err(MoverError::ALIGNMENT);
         }
         Ok(Entry::Move {
-            descriptor: Descriptor { l1: w[4], ..d },
+            descriptor: Descriptor {
+                l1: Move::l1(&w),
+                ..d
+            },
             transform: if w[0] == op::READ_TRANSPOSED {
                 Transform::Transpose
             } else {
@@ -555,27 +608,30 @@ impl Entry {
     /// [`op::KERNEL_WAIT`].
     #[inline(always)]
     fn decode_kernel_wait(w: [u32; 8]) -> Result<Self, MoverError> {
-        if w[1] == 0 || w[2..].iter().any(|&v| v != 0) {
-            return Err(if w[1] == 0 {
+        let Some(KernelWait { generation }) = KernelWait::of(&w) else {
+            return Err(MoverError::OP);
+        };
+        if generation == 0 || w[2..].iter().any(|&v| v != 0) {
+            return Err(if generation == 0 {
                 MoverError::GENERATION
             } else {
                 MoverError::OP
             });
         }
-        Ok(Entry::KernelWait { generation: w[1] })
+        Ok(Entry::KernelWait { generation })
     }
 
     /// [`op::KERNEL`] or [`op::LAUNCH`].
     #[inline(always)]
     fn decode_kernel(w: [u32; 8]) -> Result<Self, MoverError> {
         // Zero is what a resident runner reads as "not resident".
-        if w[1] == 0 {
+        if Kernel::generation(&w) == 0 {
             return Err(MoverError::GENERATION);
         }
         let cache = crate::l1::PROGRAM_CACHE;
         let mut programs = [(0, 0); 3];
         for (t, p) in programs.iter_mut().enumerate() {
-            let (at, len) = (w[2 + 2 * t], w[3 + 2 * t]);
+            let (at, len) = Kernel::program(&w, t);
             if at == 0 && len == 0 {
                 continue;
             }
@@ -594,12 +650,12 @@ impl Entry {
         }
         Ok(if w[0] == op::LAUNCH {
             Entry::Launch {
-                generation: w[1],
+                generation: Kernel::generation(&w),
                 programs,
             }
         } else {
             Entry::Kernel {
-                generation: w[1],
+                generation: Kernel::generation(&w),
                 programs,
             }
         })
@@ -609,22 +665,22 @@ impl Entry {
     #[inline(always)]
     fn decode_barrier(w: [u32; 8]) -> Result<Self, MoverError> {
         // Word 5, a wait's barriers ([`BARRIER_STANDS_FOR`]): zero on an arrival.
-        if w[2] > 0x3f
-            || w[3] > 0x3f
-            || w[4] > 1
-            || (w[4] == 0 && w[5] != 0)
-            || w[5] > 0xffff
-            || w[6] > 1
+        if Barrier::x(&w) > 0x3f
+            || Barrier::y(&w) > 0x3f
+            || Barrier::wait_only(&w) > 1
+            || (Barrier::wait_only(&w) == 0 && Barrier::stands_for(&w) != 0)
+            || Barrier::stands_for(&w) > 0xffff
+            || Barrier::release(&w) > 1
             || w[7] != 0
         {
             return Err(MoverError::OP);
         }
         Ok(Entry::Barrier {
-            target: w[1],
-            x: w[2] as u8,
-            y: w[3] as u8,
-            arrive: w[4] == 0,
-            release: w[6] == 1,
+            target: Barrier::target(&w),
+            x: Barrier::x(&w) as u8,
+            y: Barrier::y(&w) as u8,
+            arrive: Barrier::wait_only(&w) == 0,
+            release: Barrier::release(&w) == 1,
         })
     }
 
@@ -633,53 +689,68 @@ impl Entry {
     fn decode_call(usable: u32, w: [u32; 8]) -> Result<Self, MoverError> {
         // Entries are 32 bytes, read 32-byte aligned; a channel's offset
         // fits the word (`crate::dram`).
-        if w[3] == 0 || w[2] % ENTRY_BYTES as u32 != 0 || w[6] != 0 || w[7] != 0 {
+        if Call::count(&w) == 0
+            || Call::offset(&w) % ENTRY_BYTES as u32 != 0
+            || w[6] != 0
+            || w[7] != 0
+        {
             return Err(MoverError::OP);
         }
-        if w[1] >= crate::dram::CHANNELS as u32 || usable & (1 << w[1]) == 0 {
+        if Call::channel(&w) >= crate::dram::CHANNELS as u32
+            || usable & (1 << Call::channel(&w)) == 0
+        {
             return Err(MoverError::RANGE);
         }
         Ok(Entry::Call {
-            channel: w[1],
-            offset: w[2],
-            count: w[3],
-            generation_base: w[4],
-            barrier_base: w[5],
+            channel: Call::channel(&w),
+            offset: Call::offset(&w),
+            count: Call::count(&w),
+            generation_base: Call::generation_base(&w),
+            barrier_base: Call::barrier_base(&w),
         })
     }
 
     /// [`op::POKE`].
     #[inline(always)]
     fn decode_poke(w: [u32; 8]) -> Result<Self, MoverError> {
-        if !is_role_mailbox_word(w[1]) || w[3..].iter().any(|&v| v != 0) {
+        let Some(Poke { address, value }) = Poke::of(&w) else {
+            return Err(MoverError::OP);
+        };
+        if !is_role_mailbox_word(address) || w[3..].iter().any(|&v| v != 0) {
             return Err(MoverError::OP);
         }
-        Ok(Entry::Poke {
-            address: w[1],
-            value: w[2],
-        })
+        Ok(Entry::Poke { address, value })
     }
 
     /// [`op::SKIP_IF`].
     #[inline(always)]
     fn decode_skip_if(w: [u32; 8]) -> Result<Self, MoverError> {
+        let Some(SkipIf { at, bound }) = SkipIf::of(&w) else {
+            return Err(MoverError::OP);
+        };
         if w[3..].iter().any(|&v| v != 0) {
             return Err(MoverError::OP);
         }
-        if w[1] % 4 != 0 || !crate::l1::LISTED.contains(w[1] as u64, 4) {
+        if at % 4 != 0 || !crate::l1::LISTED.contains(at as u64, 4) {
             return Err(MoverError::ALIGNMENT);
         }
-        Ok(Entry::SkipIf {
-            at: w[1],
-            bound: w[2],
-        })
+        Ok(Entry::SkipIf { at, bound })
     }
 
     /// [`op::HOST_READ`] or [`op::HOST_WRITE`].
     #[inline(always)]
     fn decode_host(w: [u32; 8]) -> Result<Self, MoverError> {
-        let host = (w[2] as u64) << 32 | w[1] as u64;
-        let (l1, len) = (w[4], w[5]);
+        let Some(HostMove {
+            op,
+            host_lo,
+            host_hi,
+            l1,
+            len,
+        }) = HostMove::of(&w)
+        else {
+            return Err(MoverError::OP);
+        };
+        let host = (host_hi as u64) << 32 | host_lo as u64;
         if w[3] != 0 || w[6] != 0 || w[7] != 0 || !host_window(host) {
             return Err(MoverError::OP);
         }
@@ -687,14 +758,14 @@ impl Entry {
             return Err(MoverError::LENGTH);
         }
         let in_l1 = (l1 as u64 + len as u64) <= crate::tensix::L1_SIZE;
-        let one_word = (w[1] as u64) + len as u64 <= 1 << 32;
+        let one_word = (host_lo as u64) + len as u64 <= 1 << 32;
         if host % crate::dram::ALIGN != l1 as u64 % crate::dram::ALIGN || !in_l1 || !one_word {
             return Err(MoverError::ALIGNMENT);
         }
         Ok(Entry::Host {
-            write: w[0] == op::HOST_WRITE,
-            host_lo: w[1],
-            host_hi: w[2],
+            write: op == HostOp::Write,
+            host_lo,
+            host_hi,
             l1,
             len,
         })
@@ -703,7 +774,16 @@ impl Entry {
     /// [`op::TILIZE`] or [`op::UNTILIZE`].
     #[inline(always)]
     fn decode_tilize(w: [u32; 8]) -> Result<Self, MoverError> {
-        let (block, stride, slot, valid) = (w[1], w[2], w[3], w[4]);
+        let Some(Tilize {
+            op,
+            block,
+            stride,
+            slot,
+            valid,
+        }) = Tilize::of(&w)
+        else {
+            return Err(MoverError::OP);
+        };
         if valid & !0x1f1f != 0 || w[5..].iter().any(|&v| v != 0) {
             return Err(MoverError::OP);
         }
@@ -724,7 +804,7 @@ impl Entry {
             return Err(MoverError::ALIGNMENT);
         }
         Ok(Entry::Tilize {
-            tilize: w[0] == op::TILIZE,
+            tilize: op == TilizeOp::Tilize,
             block,
             stride,
             slot,
@@ -735,7 +815,7 @@ impl Entry {
     /// [`op::FILL`] or [`op::FILL_HALFWORDS`].
     #[inline(always)]
     fn decode_fill(w: [u32; 8]) -> Result<Self, MoverError> {
-        if w[0] == op::FILL_HALFWORDS && w[1] > u16::MAX as u32 {
+        if w[0] == op::FILL_HALFWORDS && Fill::value(&w) > u16::MAX as u32 {
             return Err(MoverError::OP);
         }
         let bytes = if w[0] == op::FILL_HALFWORDS {
@@ -744,18 +824,18 @@ impl Entry {
             TILE_SLOT
         };
         let slot = |at: u32| at % 16 == 0 && at as u64 + bytes <= crate::tensix::L1_SIZE;
-        if !slot(w[3]) {
+        if !slot(Fill::dst(&w)) {
             return Err(MoverError::ALIGNMENT);
         }
         // Only the region's bits, and nothing past them: a valid-row
         // count past 32 would walk past the tile.
-        if w[2] & !0x1f1f != 0 || w[4..].iter().any(|&v| v != 0) {
+        if Fill::valid(&w) & !0x1f1f != 0 || w[4..].iter().any(|&v| v != 0) {
             return Err(MoverError::OP);
         }
         Ok(Entry::Fill {
-            value: w[1],
-            param: w[2],
-            dst: w[3],
+            value: Fill::value(&w),
+            param: Fill::valid(&w),
+            dst: Fill::dst(&w),
             halfwords: w[0] == op::FILL_HALFWORDS,
         })
     }

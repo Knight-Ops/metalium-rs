@@ -1,6 +1,7 @@
 //! Decoding an entry: what is taken, and what each refusal is.
 
 use super::*;
+use crate::dm::words::{Corners, RepSteps};
 
 /// Word 4 of a `BARRIER` says whether the unit arrives (0, as every barrier did before
 /// the wait-only form) or only waits (1); anything else, or a word past it, is refused.
@@ -74,7 +75,11 @@ fn entries_name_the_trace_arena_and_not_the_mailboxes() {
             [op::READ_L1, 5, 4, local, at, 64, 0, 0],
             [
                 op::WRITE_L1_MCAST,
-                mcast_corners((1, 2), (2, 3)),
+                Corners {
+                    start: (1, 2),
+                    end: (2, 3),
+                }
+                .bits(),
                 0,
                 at,
                 local,
@@ -125,8 +130,8 @@ fn resident_index_selection_checks_every_slot_and_geometry() {
             (6, 0),
             (6, 33),
             (7, 1),
-            (7, index_pick_flags(bytes, 33, 1)),
-            (7, index_pick_flags(bytes, 1, 33)),
+            (7, bytes | 33 << 8 | 1 << 16),
+            (7, bytes | 1 << 8 | 33 << 16),
             (7, bytes | 1 << 24),
         ] {
             let mut invalid = valid;
@@ -165,7 +170,7 @@ fn local_word_copies_are_checked_and_reader_owned() {
         (5, u32::MAX),
         (6, 1),
         (6, op::COPY_REPS_MAX + 1),
-        (7, op::copy_rep_strides(64, 64)),
+        (7, RepSteps { src: 64, dst: 64 }.bits()),
     ] {
         let mut bad = entry;
         bad[index] = value;
@@ -180,7 +185,7 @@ fn local_word_copies_are_checked_and_reader_owned() {
         4,
         4,
         16,
-        op::copy_rep_strides(256, 64),
+        RepSteps { src: 256, dst: 64 }.bits(),
     ];
     assert_eq!(
         Entry::decode(0xff, rep),
@@ -198,7 +203,7 @@ fn local_word_copies_are_checked_and_reader_owned() {
     );
     // Misaligned rep step and overflow past LISTED are refused.
     let mut bad_align = rep;
-    bad_align[7] = op::copy_rep_strides(258, 64);
+    bad_align[7] = RepSteps { src: 258, dst: 64 }.bits();
     assert_eq!(Entry::decode(0xff, bad_align), Err(MoverError::ALIGNMENT));
     let mut bad_end = rep;
     bad_end[2] = crate::l1::LISTED.end as u32 - 64;

@@ -7,6 +7,18 @@ use bitflags::bitflags;
 /// rows, j0, cols, 0]` + `C`. Output `(i, j)`'s datums are at `out_at + (i *
 /// cols + j) * out_stride`.
 pub const SCATTER: u32 = 0x11;
+words! {
+    /// A [`SCATTER`]'s header.
+    pub struct Scatter: SCATTER {
+        1 => out_at: u32,
+        2 => stride: u32,
+        3 => i0: u32,
+        4 => rows: u32,
+        5 => j0: u32,
+        6 => cols: u32,
+    }
+}
+
 /// Set the padding of a run of a tensor's edge tiles: `[FILL_PAD, value,
 /// first, count, rows, cols, stage, rt]` + `A`, where `rows` and `cols` are
 /// the valid rows of the last tile row and columns of the last tile column
@@ -25,6 +37,20 @@ pub const FILL_PAD: u32 = 0x14;
 /// [`ReadRunFlags::TRANSPOSED`]; [`ReadRunFlags::COLUMN_MAJOR`] joins any but the last. `rt` is the
 /// column-major grid's height, 0 without one.
 pub const READ_RUN: u32 = 0x15;
+words! {
+    /// A [`READ_RUN`]'s header.
+    pub struct ReadRun: READ_RUN {
+        1 => first: u32,
+        2 => count: u32,
+        3 => at: u32,
+        4 => flags: ReadRunFlags,
+        /// The grid's width, or 0 for the tensor's own.
+        5 => ct: u32,
+        /// The column-major grid's height, or 0.
+        6 => rt: u32,
+    }
+}
+
 bitflags! {
     /// [`READ_RUN`]'s word 4. Decoded with `from_bits_retain`: the mover passes over a bit that has no name here.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,14 +77,49 @@ bitflags! {
     }
 }
 /// A run of whole tiles' datums, L1 -> GDDR: `[WRITE_RUN, first, count, at,
-/// 0, 0, 0, 0]` + `X`. Slot `n` from `at` (its datums, past the header) to
-/// tile `first + n` of `X`, row-major. What a kernel's packer wrote goes back.
+/// 0, ct, 0, 0]` + `X`. Slot `n` from `at` (its datums, past the header) to
+/// tile `first + n`, row-major over a grid `ct` tiles wide (`X`'s own when `ct` is 0). What a
+/// kernel's packer wrote goes back.
 pub const WRITE_RUN: u32 = 0x16;
+words! {
+    /// A [`WRITE_RUN`]'s header.
+    pub struct WriteRun: WRITE_RUN {
+        1 => first: u32,
+        2 => count: u32,
+        3 => at: u32,
+        /// The grid's width, or 0 for the tensor's own.
+        5 => ct: u32,
+    }
+}
+
 /// The write half of [`FILL_PAD`], on the writer: `[PAD_WRITE, value, first,
 /// count, rows, cols, stage, rt]` + `A`, the same header and tensor. Each edge
 /// tile `first..first + count`, as [`FILL_PAD`] numbers them, goes from its
 /// slot at `stage` (the reader filled it) back to its place in `A`.
 pub const PAD_WRITE: u32 = 0x17;
+ops! {
+    /// Which half of a padding a [`Pad`] heads.
+    pub enum PadOp {
+        Fill = FILL_PAD,
+        Write = PAD_WRITE,
+    }
+}
+
+words! {
+    /// A [`FILL_PAD`]'s header, and a [`PAD_WRITE`]'s.
+    pub struct Pad: enum PadOp {
+        1 => value: u32,
+        2 => first: u32,
+        3 => count: u32,
+        /// The valid rows of the last tile row, or 0 for all.
+        4 => rows: u32,
+        /// The valid columns of the last tile column, or 0 for all.
+        5 => cols: u32,
+        6 => stage: u32,
+        /// The tensor's tile rows.
+        7 => rt: u32,
+    }
+}
 
 /// [`FILL_PAD`]'s edge tiles (`WRITE` false: each read into its slot and
 /// filled) or [`PAD_WRITE`]'s (`WRITE` true: each written back from it).
@@ -66,7 +127,9 @@ pub(super) fn pad<const WRITE: bool>(
     rec: &[[u32; 8]],
     emit: &mut impl FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
-    let [_, value, first, count, rows, cols, stage, rt] = rec[0];
+    let h = &rec[0];
+    let (value, first, count) = (Pad::value(h), Pad::first(h), Pad::count(h));
+    let (rows, cols, stage, rt) = (Pad::rows(h), Pad::cols(h), Pad::stage(h), Pad::rt(h));
     let (count, rt) = (extent(count)?, extent(rt)?);
     let a = tensor(rec, 1)?;
     if a.ct == 0 || rows > 31 || cols > 31 {
@@ -89,24 +152,44 @@ pub(super) fn pad<const WRITE: bool>(
         } else {
             (e - along_row, a.ct - 1)
         };
-        let (ch, off) = a.tile(i, j)?;
+        let (channel, offset) = a.tile(i, j)?;
+        let port = n % PORTS;
         let at = stage + n * TILE_SLOT as u32;
         if WRITE {
-            emit([
-                op::WRITE,
-                ch,
-                n % PORTS,
-                off + TILE_DATA as u32,
-                at + TILE_DATA as u32,
-                4096,
-                0,
-                0,
-            ])?;
+            emit(
+                Move {
+                    op: MoveOp::Write,
+                    channel,
+                    port,
+                    offset: offset + TILE_DATA as u32,
+                    l1: at + TILE_DATA as u32,
+                    len: 4096,
+                }
+                .encode(),
+            )?;
         } else {
-            emit([op::READ, ch, n % PORTS, off, at, TILE_SLOT as u32, 0, 0])?;
+            emit(
+                Move {
+                    op: MoveOp::Read,
+                    channel,
+                    port,
+                    offset,
+                    l1: at,
+                    len: TILE_SLOT as u32,
+                }
+                .encode(),
+            )?;
             let vr = if i == rt - 1 { rows } else { 0 };
             let vc = if j == a.ct - 1 { cols } else { 0 };
-            emit([op::FILL, value, vr | vc << 8, at, 0, 0, 0, 0])?;
+            emit(
+                Fill {
+                    op: FillOp::Words,
+                    value,
+                    valid: vr | vc << 8,
+                    dst: at,
+                }
+                .encode(),
+            )?;
         }
     }
     Ok(())

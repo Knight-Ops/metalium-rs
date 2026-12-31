@@ -5378,6 +5378,7 @@ name = "tt-isa"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "proptest",
 ]
 
 [[package]]

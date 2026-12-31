@@ -35,6 +35,7 @@ pub use rows::*;
 pub use runs::*;
 pub use tensor_ref::*;
 
+use super::words::{ops, words, CopyOp, Fill, FillOp, L1Copy, Move, MoveOp, Poke, RepSteps};
 use super::{error, op, MoverError, BF16_TILE_SLOT, TILE_DATA, TILE_SLOT};
 #[cfg(test)]
 use super::{Entry, Mover};

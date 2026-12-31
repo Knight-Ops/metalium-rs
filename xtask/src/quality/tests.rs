@@ -498,8 +498,8 @@ fn manifests_and_files_outside_the_count_are_problems() {
     }
 }
 
-/// `tt-isa` may use `bitflags` at the workspace's version, however it is written, and nothing else; `tt-firmware` not even
-/// that.
+/// `tt-isa` may use `bitflags` at the workspace's version, however it is written, `proptest` in its tests, and nothing else;
+/// `tt-firmware` not even those.
 #[test]
 fn the_crates_of_the_card_use_only_what_they_may() {
     let depends_on = |manifest: &'static str, text: &str| {
@@ -515,6 +515,8 @@ fn the_crates_of_the_card_use_only_what_they_may() {
         "[dependencies]\nbitflags = { workspace = true }\n",
         "[dependencies]\nbitflags.workspace = true\n",
         "[dependencies.bitflags]\nworkspace = true\n",
+        "[dev-dependencies]\nproptest = { workspace = true }\n",
+        "[target.'cfg(unix)'.dev-dependencies]\nproptest.workspace = true\n",
     ] {
         assert!(depends_on(isa, allowed).is_empty(), "{allowed}");
     }
@@ -527,6 +529,13 @@ fn the_crates_of_the_card_use_only_what_they_may() {
             "[dependencies]\nbitflags = { package = \"libc\", version = \"0.2\" }\n",
             "bitflags",
         ),
+        ("[dependencies]\nproptest.workspace = true\n", "proptest"),
+        (
+            "[build-dependencies]\nproptest.workspace = true\n",
+            "proptest",
+        ),
+        ("[dev-dependencies]\nproptest = \"1\"\n", "proptest"),
+        ("[dev-dependencies]\nlibc.workspace = true\n", "libc"),
     ] {
         assert_eq!(depends_on(isa, refused), [name], "{refused}");
     }

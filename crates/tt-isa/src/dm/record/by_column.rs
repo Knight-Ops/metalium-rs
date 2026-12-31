@@ -104,16 +104,15 @@ impl BSpan {
         let (c, nb) = (self.ch + run, b.n as u32);
         let k = (c % nb) as usize;
         let column = b.base[k] as u64 + (c / nb) as u64 * self.stride;
-        [
-            op::READ,
-            b.channels[k] as u32,
-            n % PORTS,
-            (column + self.off + at as u64) as u32,
-            self.l1 + run * self.bytes + at,
-            (self.bytes - at).min(self.piece),
-            0,
-            0,
-        ]
+        Move {
+            op: MoveOp::Read,
+            channel: b.channels[k] as u32,
+            port: n % PORTS,
+            offset: (column + self.off + at as u64) as u32,
+            l1: self.l1 + run * self.bytes + at,
+            len: (self.bytes - at).min(self.piece),
+        }
+        .encode()
     }
 }
 
@@ -175,6 +174,7 @@ struct ColumnWalk {
     inner: u32,
     at: u32,
     slot: u32,
+    /// Its reads' op when it is read transposed. A `MoveOp` here lays the walk's code out anew.
     transposed: Option<u32>,
     thin: u32,
 }
@@ -282,8 +282,14 @@ pub(super) fn gather_by_column(
     emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
 ) -> Result<(), u32> {
     // The header and the slots as its arm checked them.
-    let [_, word, a_at, b_at, i0, rows, j0, cols] = rec[0];
-    let word = GatherWord::from_bits(word);
+    let h = &rec[0];
+    let (word, a_at, b_at) = (Gather::word(h), Gather::a_at(h), Gather::b_at(h));
+    let (i0, rows, j0, cols) = (
+        Gather::i0(h),
+        Gather::rows(h),
+        Gather::j0(h),
+        Gather::cols(h),
+    );
     let a_t = word.contains(GatherFlags::A_TRANSPOSED);
     let b_t = word.contains(GatherFlags::B_TRANSPOSED);
     let kt = word.kt();

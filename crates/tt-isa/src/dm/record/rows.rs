@@ -48,6 +48,18 @@ use bitflags::bitflags;
 /// [`expand`] has no L1, reads every index as `0` and so checks the record's
 /// geometry (alignment, range) and nothing about the indices.
 pub const SELECT_ROWS: u32 = 0x18;
+words! {
+    /// A [`SELECT_ROWS`]' header.
+    pub struct SelectRows: SELECT_ROWS {
+        1 => idx_at: u32,
+        2 => count: u32,
+        3 => bound: u32,
+        4 => j0: u32,
+        5 => cols: u32,
+        6 => stage_at: u32,
+        7 => word: SelectRowsWord,
+    }
+}
 
 bitflags! {
     /// The flags among a [`SelectRowsWord`]'s fields.
@@ -239,6 +251,18 @@ pub const fn indices_a_tile_row(head: u32, word: u32) -> u32 {
 /// write's L1 range is checked as any write's is. The host's [`expand`] reads
 /// every index as `0`, so it checks the geometry only.
 pub const SCATTER_ROWS: u32 = 0x1A;
+words! {
+    /// A [`SCATTER_ROWS`]' header.
+    pub struct ScatterRows: SCATTER_ROWS {
+        1 => idx_at: u32,
+        2 => count: u32,
+        3 => bound: u32,
+        4 => j0: u32,
+        5 => cols: u32,
+        6 => stage_at: u32,
+        7 => word: ScatterRowsWord,
+    }
+}
 
 bitflags! {
     /// The flags among a [`ScatterRowsWord`]'s fields.
@@ -399,10 +423,32 @@ pub(super) fn select_bf16_rows(
                     let from = off + face_row(v % 32, h);
                     let (got, to, aside) = at(from, r, j, h);
                     if !copies {
-                        emit([op::READ, ch, port, from, got, 32, 0, 0])?;
+                        emit(
+                            Move {
+                                op: MoveOp::Read,
+                                channel: ch,
+                                port,
+                                offset: from,
+                                l1: got,
+                                len: 32,
+                            }
+                            .encode(),
+                        )?;
                         port = if port + 1 == PORTS { 0 } else { port + 1 };
                     } else if aside {
-                        emit([super::op::COPY_HALFWORDS, got, to, 16, 2, 2, 0, 0])?;
+                        emit(
+                            L1Copy {
+                                op: CopyOp::Halfwords,
+                                src: got,
+                                dst: to,
+                                count: 16,
+                                src_stride: 2,
+                                dst_stride: 2,
+                                reps: 0,
+                                steps: RepSteps::NONE,
+                            }
+                            .encode(),
+                        )?;
                     }
                 }
             }

@@ -1,5 +1,7 @@
 //! Entries that move bytes between tiles' L1: single writes, reads and multicasts.
 
+use crate::dm::words::Corners;
+
 /// `WRITE_L1`: a Tensix coordinate, both ranges in `DATA` and congruent mod 16, at most one
 /// request, the reserved words zero; and only NC runs it.
 #[test]
@@ -115,7 +117,11 @@ fn a_multicast_sets_a_credit_word_only_whole_and_only_from_one() {
             0xFF,
             [
                 op::WRITE_L1_MCAST,
-                mcast_corners((1, 2), (3, 2)),
+                Corners {
+                    start: (1, 2),
+                    end: (3, 2),
+                }
+                .bits(),
                 0,
                 to,
                 from,
@@ -159,7 +165,11 @@ fn a_multicast_moves_a_strip_of_requests_in_one_entry() {
             0xFF,
             [
                 op::WRITE_L1_MCAST,
-                mcast_corners((1, 2), (7, 2)),
+                Corners {
+                    start: (1, 2),
+                    end: (7, 2),
+                }
+                .bits(),
                 0,
                 to,
                 from,
@@ -197,7 +207,7 @@ fn a_multicast_decodes_only_over_tensix_columns() {
             0xFF,
             [
                 op::WRITE_L1_MCAST,
-                mcast_corners(s, e),
+                Corners { start: s, end: e }.bits(),
                 0,
                 to,
                 0x4_0000,
@@ -224,7 +234,11 @@ fn a_multicast_decodes_only_over_tensix_columns() {
             0xFF,
             [
                 op::WRITE_L1_MCAST,
-                mcast_corners((1, 2), (2, 2)),
+                Corners {
+                    start: (1, 2),
+                    end: (2, 2),
+                }
+                .bits(),
                 0,
                 to,
                 0x4_0000,
