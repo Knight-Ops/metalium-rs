@@ -10,7 +10,7 @@
 //!
 //! A reply's parser ([`crate::text::Reply`]) gives a [`Format`] the text between what opens and what
 //! closes a call, and never what opens it: those are control tokens (`text::Controls`), or a message's
-//! recipient. To serve another model's calls: its [`Format`], its line in [`format`], and what opens a
+//! recipient. To serve another model's calls: its [`Format`], its line in [`format()`], and what opens a
 //! call in `Text::open`.
 
 pub(crate) mod glimmer;
