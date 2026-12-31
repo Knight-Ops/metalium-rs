@@ -2,14 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tt_isa::dm::{op, record, words};
+use tt_isa::dm::words;
 
 use crate::parallel::{par_shares, threads_for, OPS_A_THREAD};
 use crate::tensor::Slots;
 use crate::trace::Capture;
 
 use super::applied::Applied;
-use super::from_capture::{freed_inside, op_alloc_prefixes, walk, UnitUses};
+use super::from_capture::{
+    declared_tensors, freed_inside, op_alloc_prefixes, walk, walk_stream, UnitUses,
+};
 use super::index::{Index, TimedIndex};
 use super::{Kinds, Use};
 
@@ -199,12 +201,8 @@ impl Applied {
         self.verify_threads(c, allocs, threads_for(c.ops.len(), OPS_A_THREAD))
     }
 
-    pub(super) fn verify_threads(
-        &self,
-        c: &Capture,
-        allocs: &[Slots],
-        threads: usize,
-    ) -> Result<(), String> {
+    /// Whether `c`'s ops and tensors are as many and as large as the plan pass's.
+    fn shaped_alike(&self, c: &Capture, allocs: &[Slots]) -> Result<(), String> {
         if let Some(why) = &c.plan_mismatch {
             return Err(why.clone());
         }
@@ -231,6 +229,16 @@ impl Applied {
         }) {
             return Err(format!("tensor {t} is not the plan's"));
         }
+        Ok(())
+    }
+
+    pub(super) fn verify_threads(
+        &self,
+        c: &Capture,
+        allocs: &[Slots],
+        threads: usize,
+    ) -> Result<(), String> {
+        self.shaped_alike(c, allocs)?;
         if c.ops.is_empty() {
             return Ok(());
         }
@@ -257,59 +265,14 @@ impl Applied {
             };
             let index = timed.snapshot_at(op_allocs[k]);
             let mut cache = [None; 16];
-            let moved = rec.desc.reads.iter().chain(&rec.desc.writes);
-            for &(channel, base, _) in moved.flat_map(|d| &d.gddr) {
-                let at = u32::try_from(base).ok();
-                if let Some((t, _)) =
-                    at.and_then(|o| index.find_cached(channel.into(), o, &mut cache))
-                {
-                    if tracked[t] {
-                        return Err(format!(
-                            "tensor {t}, never in GDDR by the plan, is moved by {agent} at op {k}"
-                        ));
-                    }
-                }
+            let moved = declared_tensors(rec, &index, &mut cache).find(|&t| tracked[t]);
+            if let Some(t) = moved {
+                return Err(format!(
+                    "tensor {t}, never in GDDR by the plan, is moved by {agent} at op {k}"
+                ));
             }
         }
-        // Birth/death events for resident and dropped extents only; their `died` steps were
-        // computed against every allocation so reuse by non-resident tensors kills them at the
-        // exact allocation index where `Index::extend` would drop them.
-        struct LiveEvent {
-            step: usize,
-            birth: bool,
-            channel: u8,
-            base: u64,
-            end: u64,
-            tensor: usize,
-        }
-        let mut events: Vec<LiveEvent> = Vec::new();
-        for (ci, list) in timed.channels.iter().enumerate() {
-            let channel = ci as u8;
-            for e in list {
-                if !tracked[e.extent.tensor] || e.born >= e.died {
-                    continue;
-                }
-                events.push(LiveEvent {
-                    step: e.born,
-                    birth: true,
-                    channel,
-                    base: e.base,
-                    end: e.extent.end,
-                    tensor: e.extent.tensor,
-                });
-                if e.died <= max_allocs {
-                    events.push(LiveEvent {
-                        step: e.died,
-                        birth: false,
-                        channel,
-                        base: e.base,
-                        end: e.extent.end,
-                        tensor: e.extent.tensor,
-                    });
-                }
-            }
-        }
-        events.sort_unstable_by_key(|ev| (ev.step, ev.birth));
+        let events = live_events(&timed, &tracked, max_allocs);
         let calls: Vec<crate::trace::CallIndex> =
             c.units.iter().map(crate::trace::CallIndex::of).collect();
         let n_channels = timed.channels.len();
@@ -392,29 +355,8 @@ impl Applied {
                         }
                     }
                 };
-                for (u, (uc, own)) in c.units.iter().zip(&rec.entries).enumerate() {
-                    let stream = &uc.stream[own.clone()];
-                    let mut i = 0;
-                    while i < stream.len() {
-                        let head = stream[i][0];
-                        if head == op::PAIR_CALL {
-                            if let Some(p) = calls[u].get(own.start + i) {
-                                for section in uc.pending_sections.iter().skip(2 * p).take(2) {
-                                    walk(section, &mut check_move);
-                                }
-                            }
-                            i += 1;
-                            continue;
-                        }
-                        let n = record::len(head);
-                        if n > 1 {
-                            walk(&stream[i..(i + n).min(stream.len())], &mut check_move);
-                            i += n;
-                        } else {
-                            check_move(stream[i], true, Kinds::PLAIN);
-                            i += 1;
-                        }
-                    }
+                for ((uc, own), calls) in c.units.iter().zip(&rec.entries).zip(&calls) {
+                    walk_stream(uc, calls, own.clone(), &mut check_move);
                 }
             }
             first_hit
@@ -439,4 +381,42 @@ impl Applied {
         }
         Ok(())
     }
+}
+
+/// An extent of a tensor the plan keeps out of GDDR, born or dead at allocation `step`.
+struct LiveEvent {
+    step: usize,
+    birth: bool,
+    channel: u8,
+    base: u64,
+    end: u64,
+    tensor: usize,
+}
+
+/// The births and deaths, within `steps` allocations, of the extents of the `tracked` tensors, by
+/// step, deaths first. A death's step was found against every allocation, so a tensor that takes a
+/// tracked one's place ends it at the very allocation where [`Index::extend`] would.
+fn live_events(timed: &TimedIndex, tracked: &[bool], steps: usize) -> Vec<LiveEvent> {
+    let mut events: Vec<LiveEvent> = Vec::new();
+    for (ci, list) in timed.channels.iter().enumerate() {
+        for e in list {
+            if !tracked[e.extent.tensor] || e.born >= e.died {
+                continue;
+            }
+            let event = |step, birth| LiveEvent {
+                step,
+                birth,
+                channel: ci as u8,
+                base: e.base,
+                end: e.extent.end,
+                tensor: e.extent.tensor,
+            };
+            events.push(event(e.born, true));
+            if e.died <= steps {
+                events.push(event(e.died, false));
+            }
+        }
+    }
+    events.sort_unstable_by_key(|ev| (ev.step, ev.birth));
+    events
 }

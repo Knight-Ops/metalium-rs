@@ -326,30 +326,7 @@ impl Plan {
         let mut reason: Vec<Option<Reason>> = g
             .tensors
             .iter()
-            .map(|t| {
-                if t.agent {
-                    Some(Reason::Agent)
-                } else if !t.internal {
-                    Some(Reason::Output)
-                } else if !t.uses.iter().any(Use::reads) {
-                    Some(Reason::NeverRead)
-                } else if !t.uses[0].writes() {
-                    Some(Reason::ReadFirst)
-                } else if t.uses.iter().any(|u| u.reads() && u.writes()) {
-                    Some(Reason::ReadAndWritten)
-                } else if t.uses.iter().any(|u| !capable(&g.ops[u.op], u))
-                    || t.replicated()
-                        && match rows {
-                            Rows::Gddr => true,
-                            Rows::Multicast => false,
-                            Rows::Held(_) => !t.read_alike(),
-                        }
-                {
-                    Some(Reason::NoPath)
-                } else {
-                    None
-                }
-            })
+            .map(|t| own_reason(g, t, rows, capable))
             .collect();
         let dropped: BTreeSet<usize> = (0..g.tensors.len())
             .filter(|&t| {
@@ -357,28 +334,7 @@ impl Plan {
             })
             .collect();
         let mut classes = classes(g, period);
-        for members in &classes {
-            if members.len() > 1 && members.iter().any(|&t| reason[t].is_some()) {
-                for &t in members {
-                    reason[t].get_or_insert(Reason::RepeatInGddr);
-                }
-            }
-        }
-        // A class's members must live one after another.
-        for members in &classes {
-            let mut spans: Vec<(usize, usize)> = members
-                .iter()
-                .filter(|&&t| reason[t].is_none())
-                .filter_map(|&t| g.tensors[t].lifetime())
-                .collect();
-            spans.sort_unstable();
-            if spans.windows(2).any(|w| w[1].0 <= w[0].1) {
-                for &t in members {
-                    reason[t].get_or_insert(Reason::OutlivesPeriod);
-                }
-            }
-        }
-        classes.retain(|m| reason[m[0]].is_none());
+        keep_whole_classes(g, &mut classes, &mut reason);
         let stats = crate::config::process().residency_stats;
         let (started, mut fits) = (std::time::Instant::now(), 0usize);
         // Each class's lifetimes and bytes, once (`class_bytes` reads every use of its members).
@@ -391,40 +347,7 @@ impl Plan {
             .iter()
             .map(|m| m.iter().map(|&t| unit[t]).max().unwrap_or(0))
             .collect();
-        // The order the classes are left out in: each class's cost is its own, so leaving out the
-        // costliest of what is left, one at a time, takes them in one order fixed at the start
-        // (the later class first on a tie, as the index broke it).
-        let mut out: Vec<usize> = (0..classes.len()).collect();
-        match leave {
-            LeaveOut::Longest => {
-                let cost: Vec<u64> = (0..classes.len())
-                    .map(|c| {
-                        let life: usize = lives[c].iter().map(|(a, b)| b - a + 1).sum();
-                        bytes[c] * life as u64
-                    })
-                    .collect();
-                out.sort_by(|&a, &b| (cost[b], b).cmp(&(cost[a], a)));
-            }
-            LeaveOut::LeastSpared => {
-                // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
-                let of: Vec<(u128, u128)> = classes
-                    .iter()
-                    .enumerate()
-                    .map(|(c, m)| {
-                        let spared: u64 = m
-                            .iter()
-                            .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
-                            .sum();
-                        (u128::from(spared), u128::from(bytes[c].max(1)))
-                    })
-                    .collect();
-                out.sort_by(|&a, &b| {
-                    (of[a].0 * of[b].1)
-                        .cmp(&(of[b].0 * of[a].1))
-                        .then(b.cmp(&a))
-                });
-            }
-        }
+        let out = leave_order(g, &classes, &lives, &bytes, leave);
         // A fit's region is at least the bytes of the classes live at any one op (they meet
         // pairwise, so their ranges are disjoint): while that exceeds the budget no fit can fit,
         // and the class is left out without one. The first fit that fits is the plan, as when every
@@ -501,4 +424,104 @@ impl Plan {
             }
         }
     }
+}
+
+/// Why `t` cannot live in the region whatever else does, if it cannot.
+fn own_reason(
+    g: &Graph,
+    t: &Tensor,
+    rows: Rows,
+    capable: &impl Fn(&Op, &Use) -> bool,
+) -> Option<Reason> {
+    let no_rows_path = || match rows {
+        Rows::Gddr => true,
+        Rows::Multicast => false,
+        Rows::Held(_) => !t.read_alike(),
+    };
+    if t.agent {
+        Some(Reason::Agent)
+    } else if !t.internal {
+        Some(Reason::Output)
+    } else if !t.uses.iter().any(Use::reads) {
+        Some(Reason::NeverRead)
+    } else if !t.uses[0].writes() {
+        Some(Reason::ReadFirst)
+    } else if t.uses.iter().any(|u| u.reads() && u.writes()) {
+        Some(Reason::ReadAndWritten)
+    } else if t.uses.iter().any(|u| !capable(&g.ops[u.op], u)) || t.replicated() && no_rows_path() {
+        Some(Reason::NoPath)
+    } else {
+        None
+    }
+}
+
+/// Keep of `classes` those whose every member may live at the one address: a class with a member
+/// that has a `reason` against it is left out whole, each other member with a reason of its own.
+fn keep_whole_classes(g: &Graph, classes: &mut Vec<Vec<usize>>, reason: &mut [Option<Reason>]) {
+    for members in &*classes {
+        if members.len() > 1 && members.iter().any(|&t| reason[t].is_some()) {
+            for &t in members {
+                reason[t].get_or_insert(Reason::RepeatInGddr);
+            }
+        }
+    }
+    // A class's members must live one after another.
+    for members in &*classes {
+        let mut spans: Vec<(usize, usize)> = members
+            .iter()
+            .filter(|&&t| reason[t].is_none())
+            .filter_map(|&t| g.tensors[t].lifetime())
+            .collect();
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[1].0 <= w[0].1) {
+            for &t in members {
+                reason[t].get_or_insert(Reason::OutlivesPeriod);
+            }
+        }
+    }
+    classes.retain(|m| reason[m[0]].is_none());
+}
+
+/// The order the classes are left out in: each class's cost is its own, so leaving out the
+/// costliest of what is left, one at a time, takes them in one order fixed at the start
+/// (the later class first on a tie, as the index broke it).
+fn leave_order(
+    g: &Graph,
+    classes: &[Vec<usize>],
+    lives: &[Vec<(usize, usize)>],
+    bytes: &[u64],
+    leave: LeaveOut,
+) -> Vec<usize> {
+    let mut out: Vec<usize> = (0..classes.len()).collect();
+    match leave {
+        LeaveOut::Longest => {
+            let cost: Vec<u64> = (0..classes.len())
+                .map(|c| {
+                    let life: usize = lives[c].iter().map(|(a, b)| b - a + 1).sum();
+                    bytes[c] * life as u64
+                })
+                .collect();
+            out.sort_by(|&a, &b| (cost[b], b).cmp(&(cost[a], a)));
+        }
+        LeaveOut::LeastSpared => {
+            // `spared / bytes`, compared across: `spared_a * bytes_b` against the other.
+            let of: Vec<(u128, u128)> = classes
+                .iter()
+                .enumerate()
+                .map(|(c, m)| {
+                    let spared: u64 = m
+                        .iter()
+                        .map(|&t| g.tensors[t].gddr_bytes().iter().sum::<u64>())
+                        .sum();
+                    (u128::from(spared), u128::from(bytes[c].max(1)))
+                })
+                .collect();
+            out.sort_by(|&a, &b| {
+                (of[a].0 * of[b].1)
+                    .cmp(&(of[b].0 * of[a].1))
+                    .then(b.cmp(&a))
+            });
+        }
+    }
+    out
 }
