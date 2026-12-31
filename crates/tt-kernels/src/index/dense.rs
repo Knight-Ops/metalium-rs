@@ -7,6 +7,7 @@ use super::select::SELECT_BATCHES;
 use crate::code::Programs;
 use crate::job::{slot, write_bytes};
 use crate::memo::KeptPrograms;
+use crate::probe::Probe;
 use crate::tensor::{runs, DramTensor, Elem, Job, Pad, Result, Step, TensorError, TransferBatch};
 
 /// Tile columns a [`select_dense_jobs`] batch gathers: each pick's are one 2 KB read.
@@ -102,26 +103,24 @@ pub enum DenseBuild {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseRowsProbe {
     /// The copy as built.
-    Off = 0,
+    Off,
     /// Each block's tile `c` lands at column `c + 1` of the block, its last at column 0
     /// (**results wrong** wherever a block is wider than one tile).
-    ColumnShifted = 1,
+    ColumnShifted,
 }
 
-static PROBE_DENSE_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROBE_DENSE_ROWS: Probe<DenseRowsProbe> = Probe::unset();
 
 /// Turn a [`dense_rows_jobs`] control on, or off with [`DenseRowsProbe::Off`]. Process-wide; a
 /// gate's negative control only.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_dense_rows(p: DenseRowsProbe) {
-    PROBE_DENSE_ROWS.store(p as u8, std::sync::atomic::Ordering::SeqCst);
+    PROBE_DENSE_ROWS.set(p);
 }
 
 fn probing_dense_rows() -> DenseRowsProbe {
-    match PROBE_DENSE_ROWS.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => DenseRowsProbe::ColumnShifted,
-        _ => DenseRowsProbe::Off,
-    }
+    PROBE_DENSE_ROWS.get().unwrap_or(DenseRowsProbe::Off)
 }
 
 /// The `Dst` rows of [`DenseBuild::Packer`]'s two tiles in flight, so T0 unpacks the next tile

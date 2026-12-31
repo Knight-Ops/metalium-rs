@@ -180,7 +180,7 @@ pub fn packed_twin_writes(twin: &DramTensor, first: usize, count: usize, at: u32
     let row = packed_row_bytes(twin.format());
     let face = 16 * row;
     // The negative control's shift: the face row after the data row.
-    let shift = match PROBE_TWIN_ROW_SHIFT.load(std::sync::atomic::Ordering::Relaxed) {
+    let shift = match PROBE_TWIN_ROW_SHIFT.on() {
         true => row,
         false => 0,
     };

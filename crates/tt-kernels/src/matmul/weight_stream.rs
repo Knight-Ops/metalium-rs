@@ -20,6 +20,7 @@ mod jobs;
 mod roles;
 
 use crate::matmul::{Fidelity, Slots, SrcRoute};
+use crate::probe::Switch;
 use crate::tensor::{self, DramTensor};
 use jobs::place;
 use tt_isa::format::TileFormat;
@@ -46,13 +47,14 @@ pub fn built() -> u64 {
 }
 
 /// A gate's negative control: each multicast of a chunk lands one `B` tile past its slot.
-static MISROUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MISROUTE: Switch = Switch::off();
 
 /// Whether a stream's chunks land one tile past their slots (a gate's negative control: the
 /// product must then differ). Read as an op is built.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_misroute(on: bool) {
-    MISROUTE.store(on, std::sync::atomic::Ordering::Relaxed);
+    MISROUTE.set(on);
 }
 
 /// What a stream leaves out or does twice, for a timing bound. Without its reads or its multicasts the
@@ -81,19 +83,13 @@ impl Probe {
     }
 }
 
-static PROBE: std::sync::Mutex<Probe> = std::sync::Mutex::new(Probe {
-    no_read: false,
-    no_data: false,
-    alternate: false,
-    empty: 0,
-    cut: false,
-    no_setup: false,
-});
+static PROBE: crate::probe::Probe<Probe> = crate::probe::Probe::unset();
 
 /// Build the streams from now on with `p` left out, process-wide.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe(p: Probe) {
-    *PROBE.lock().unwrap() = p;
+    PROBE.set(p);
 }
 
 /// How a product is cut: what [`jobs`] builds.

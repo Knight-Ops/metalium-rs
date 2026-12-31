@@ -90,9 +90,4 @@ impl<T: Transport> Session<T> {
     pub fn set_op_section(&mut self, section: &'static str) {
         self.next_op.section = section;
     }
-
-    /// The section [`Session::set_op_section`] last set (`""` before any).
-    pub fn op_section(&self) -> &'static str {
-        self.next_op.section
-    }
 }

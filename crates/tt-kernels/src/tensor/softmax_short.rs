@@ -1,7 +1,5 @@
 //! Softmax over rows of a few tiles as one op.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use tt_isa::dm::record::TensorRef;
 
 use super::alloc::DramAlloc;
@@ -10,6 +8,7 @@ use super::programs::{placed_reduction, placed_run, RowsOp, RunSlots};
 use super::work::{scratch, Chain, Job, Step, Work};
 use super::{DramTensor, Elem};
 use crate::job::{read_run, write_run};
+use crate::probe::Switch;
 use crate::sfpu::kernel::{Formats, Operands};
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce::ReduceOp;
@@ -19,24 +18,26 @@ use crate::sfpu::SfpuOp;
 /// holds its tile row three times over in L1 (the row, `e` and the result).
 pub const SOFTMAX_SHORT_TILES: usize = 8;
 
-static PROBE_SOFTMAX_SHORT_UNZEROED: AtomicBool = AtomicBool::new(false);
+static PROBE_SOFTMAX_SHORT_UNZEROED: Switch = Switch::off();
 
 /// A negative control for gates: [`softmax_short_rows`] leaves its padding as `DIV` left it,
 /// though the session still declares it zero (`Session::softmax_short`), so a product along the
 /// softmax's columns sums it. **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_softmax_short_unzeroed(on: bool) {
-    PROBE_SOFTMAX_SHORT_UNZEROED.store(on, Ordering::Relaxed);
+    PROBE_SOFTMAX_SHORT_UNZEROED.set(on);
 }
 
-static PROBE_SOFTMAX_SHORT_ROWS_SHORT: AtomicBool = AtomicBool::new(false);
+static PROBE_SOFTMAX_SHORT_ROWS_SHORT: Switch = Switch::off();
 
 /// A negative control for gates: [`softmax_short_rows`]' row-limited programs also take a tile row of
 /// 5 to 8 live rows, at one 4-row group, one group fewer than its live rows, so its last live rows
 /// are left as `Dst` held them. **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_softmax_short_rows_short(on: bool) {
-    PROBE_SOFTMAX_SHORT_ROWS_SHORT.store(on, Ordering::Relaxed);
+    PROBE_SOFTMAX_SHORT_ROWS_SHORT.set(on);
 }
 
 /// Whether rows of `[rows, cols]` take [`softmax_short_rows`]: 2 to `32 SOFTMAX_SHORT_TILES`
@@ -216,7 +217,7 @@ impl ShortSoftmax<'_> {
                 m.rows, m.cols, m.elem
             )));
         }
-        let unzeroed = PROBE_SOFTMAX_SHORT_UNZEROED.load(Ordering::Relaxed);
+        let unzeroed = PROBE_SOFTMAX_SHORT_UNZEROED.on();
         Ok((!unzeroed).then(|| m.tensor_ref()))
     }
 
@@ -294,7 +295,7 @@ impl ShortSoftmax<'_> {
 /// in a prefill chunk's trace, and its fullest unit's program cache went from 217,716 to 237,488 of
 /// 245,760 bytes (runs `1797181578`, `1797181817`).
 fn computed_rows(rows: usize, masked: bool) -> u32 {
-    let short = PROBE_SOFTMAX_SHORT_ROWS_SHORT.load(Ordering::Relaxed);
+    let short = PROBE_SOFTMAX_SHORT_ROWS_SHORT.on();
     let most = if short { 8 } else { 4 };
     match masked && rows <= most {
         true => 4,

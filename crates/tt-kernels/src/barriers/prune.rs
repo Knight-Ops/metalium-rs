@@ -16,11 +16,8 @@ use super::{Analysis, Class, PRUNE_ALL, UNORDERED};
 /// [`analyse`]: super::analyse
 /// [`probe_prune_every_barrier`]: super::probe_prune_every_barrier
 pub(crate) fn keep_from(a: &Analysis) -> Vec<bool> {
-    let all = PRUNE_ALL.load(std::sync::atomic::Ordering::Relaxed);
-    let unordered = UNORDERED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let all = PRUNE_ALL.on();
+    let unordered = UNORDERED.get().unwrap_or_default();
     let free = |k: usize| a.ops.get(k).is_some_and(|op| unordered.contains(&op.0));
     let n = a.ops.len();
     (0..n)

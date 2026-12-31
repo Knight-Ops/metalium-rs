@@ -18,7 +18,6 @@
 //!
 //! [`tail_strips`]: stream_norm::tail_strips
 
-use std::sync::atomic::{AtomicU8, Ordering};
 use tt_isa::backend::Gpr;
 use tt_isa::l1::SLOT_DATA;
 
@@ -26,6 +25,7 @@ use tt_isa::format::TileFormat;
 
 use crate::graph::OpDesc;
 use crate::job::{slot, write_part};
+use crate::probe::Probe;
 use crate::tensor::{DramTensor, Job};
 
 mod norm_kernels;
@@ -38,10 +38,9 @@ pub(crate) use read_mix::hyper_read_mix;
 use read_mix::{mix_bytes, mix_widest};
 use stream_norm::strip_width;
 pub(crate) use stream_norm::{grouped_norm, grouped_norm_takes, hyper_write_norm, Residual};
-pub use stream_norm::{
-    norm_tails, probe_grouped_streamed, probe_norm_tail, probe_norm_tail_wrong_statistic, NormTail,
-    NormWork,
-};
+pub use stream_norm::{norm_tails, NormTail, NormWork};
+#[cfg(any(test, feature = "test-probes"))]
+pub use stream_norm::{probe_grouped_streamed, probe_norm_tail, probe_norm_tail_wrong_statistic};
 
 /// `Dst` row region holding the running sum-of-squares tile in Phase 0 of [`hyper_write_norm`].
 /// Disjoint from `A_ROW` (0..64), `B_ROW` (64..128), `OUT_ROW` (128..192), `C_ROW` (192..256),
@@ -63,9 +62,9 @@ const PACK_STRIDE_GPR: Gpr = Gpr::R38;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WriteNormFault {
     /// The product of `y` with its stream's weight.
-    SkipWeight = 1,
+    SkipWeight,
     /// The product with the scale.
-    SkipScale = 2,
+    SkipScale,
 }
 
 /// What a gate leaves out of [`hyper_read_mix`], which must show in its **results**
@@ -74,39 +73,34 @@ pub enum WriteNormFault {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ReadMixFault {
     /// The sigmoid of the logits.
-    SkipSigmoid = 1,
+    SkipSigmoid,
     /// The last stream's part of the mean.
-    DropLastStream = 2,
+    DropLastStream,
 }
 
-/// The probes' settings, 0 for none.
-static WRITE_NORM_FAULT: AtomicU8 = AtomicU8::new(0);
-static READ_MIX_FAULT: AtomicU8 = AtomicU8::new(0);
+static WRITE_NORM_FAULT: Probe<WriteNormFault> = Probe::unset();
+static READ_MIX_FAULT: Probe<ReadMixFault> = Probe::unset();
 
 /// [`hyper_write_norm`] with `fault` in it, or as it is (`None`, the default): a gate's negative controls.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_hyper_write_norm(fault: Option<WriteNormFault>) {
-    WRITE_NORM_FAULT.store(fault.map_or(0, |f| f as u8), Ordering::Relaxed);
+    WRITE_NORM_FAULT.set(fault);
 }
 
 /// [`hyper_read_mix`] with `fault` in it, or as it is (`None`, the default): a gate's negative controls.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_hyper_read_mix(fault: Option<ReadMixFault>) {
-    READ_MIX_FAULT.store(fault.map_or(0, |f| f as u8), Ordering::Relaxed);
+    READ_MIX_FAULT.set(fault);
 }
 
 fn write_norm_fault() -> Option<WriteNormFault> {
-    let set = WRITE_NORM_FAULT.load(Ordering::Relaxed);
-    [WriteNormFault::SkipWeight, WriteNormFault::SkipScale]
-        .into_iter()
-        .find(|&f| f as u8 == set)
+    WRITE_NORM_FAULT.get()
 }
 
 fn read_mix_fault() -> Option<ReadMixFault> {
-    let set = READ_MIX_FAULT.load(Ordering::Relaxed);
-    [ReadMixFault::SkipSigmoid, ReadMixFault::DropLastStream]
-        .into_iter()
-        .find(|&f| f as u8 == set)
+    READ_MIX_FAULT.get()
 }
 
 /// Single-output work returned by [`hyper_read_mix`].

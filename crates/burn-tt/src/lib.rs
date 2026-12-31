@@ -115,6 +115,7 @@ pub use ops::{
     set_pick_normalize, set_route_joined,
 };
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub use probe::{probe_free, probe_free_count};
 pub use random::Draw;
 pub use report::{
@@ -141,14 +142,16 @@ pub use tensor::TtHandle;
 pub use tensor::{TtQTensor, TtTensor};
 #[doc(hidden)]
 pub use trace::{
-    clear_unprotected_programs, gddr_free_bytes, host_stage_times, probe_captures, probe_nc_waits,
-    probe_program_log, probe_restored_bytes, set_capture_reuse, set_count_trace_bytes,
-    set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
+    clear_unprotected_programs, gddr_free_bytes, host_stage_times, set_capture_reuse,
+    set_count_trace_bytes, set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
 };
 pub use trace::{
     may_build, overwrite, stop_builds, tensors_read_by, Copied, SetFootprint, SharedStateTraces,
     StartedStep, StepKind, StepState, StepTiming, Trace, TracedInference, TracedTrainingStep,
 };
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub use trace::{probe_captures, probe_nc_waits, probe_program_log, probe_restored_bytes};
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].
 pub use tt_kernels::cache::available_memory;
 pub use tt_kernels::sfpu::candidates::{

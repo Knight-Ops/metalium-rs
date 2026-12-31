@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Graph, Kinds, Op, Rows, Tensor, Use};
+use super::{Graph, Rows};
+#[cfg(test)]
+use super::{Kinds, Op, Tensor, Use};
+#[cfg(test)]
 use crate::trace::op_name;
 
 /// A development probe (`docs/guide/l1-residency.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
@@ -23,6 +26,7 @@ fn rows_text(rows: Rows) -> String {
     }
 }
 
+#[cfg(test)]
 fn rows_parse(s: &str) -> Option<Rows> {
     match s {
         "gddr" => Some(Rows::Gddr),
@@ -99,6 +103,7 @@ impl Graph {
 
     /// A graph [`Graph::write_text`] wrote, with its budget and row delivery. Development only.
     #[doc(hidden)]
+    #[cfg(test)]
     pub fn read_text(r: impl std::io::BufRead) -> Result<(Graph, u64, Rows), String> {
         let mut g = Graph::default();
         let mut head = None;

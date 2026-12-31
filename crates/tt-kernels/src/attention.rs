@@ -40,19 +40,23 @@ mod rows;
 
 pub use online::{
     attention_online, attention_online_merge, online_fits, online_merges, online_partial_cols,
-    probe_attn_trim_wrong, probe_online_merge_drop_last, OnlineChain, OnlineHeads, OnlineMerge,
-    TrimFault,
+    OnlineChain, OnlineHeads, OnlineMerge, TrimFault,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use online::{probe_attn_trim_wrong, probe_online_merge_drop_last};
 pub use partials::{
-    attention_partials, partials_row_mask, probe_partials_last, probe_partials_rounds, BlockItem,
-    Partials, PARTIALS_EXTRA, PARTIALS_MAX_ROUNDS,
+    attention_partials, partials_row_mask, BlockItem, Partials, PARTIALS_EXTRA, PARTIALS_MAX_ROUNDS,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use partials::{probe_partials_last, probe_partials_rounds};
 pub use plan::{fits, fits_as, fits_with, items_per_job, job_units};
 pub(crate) use plan::{kv_format, kv_route};
+use probe::runs_a_head;
+#[cfg(any(test, feature = "test-probes"))]
 pub use probe::{
-    probe_heads_a_job, probe_runs, probe_skip_gathers, probe_skip_mask, probe_split, probe_stages,
-    Stage, Stages,
+    probe_heads_a_job, probe_skip_gathers, probe_skip_mask, probe_split, probe_stages,
 };
+pub use probe::{Stage, Stages};
 pub use rows::{attention_rows, RowsJobs};
 
 /// The tensors an attention reads: the queries, the keys and values of one element, and the
@@ -86,7 +90,7 @@ impl Rows<'_> {
     pub(crate) fn runs(&self) -> usize {
         match self.sinks {
             Some(_) => 1,
-            None => probe_runs(self.dims[2]),
+            None => runs_a_head(self.dims[2]),
         }
     }
 

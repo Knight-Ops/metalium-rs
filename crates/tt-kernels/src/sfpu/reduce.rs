@@ -66,14 +66,15 @@ pub use chunks::{
     chunk_requirements, chunk_roles, continuation_roles, plan_chunk_layout, Chunk, ChunkLayout,
     ROW_CHUNK,
 };
-pub(crate) use math::combine;
-pub(super) use math::probes;
 pub(in crate::sfpu) use math::sum_rows_in_order;
 pub use math::{
     accumulate, accumulate_in_order, accumulate_products_in_order, accumulate_products_of_column,
     accumulate_rows, accumulate_squares, accumulate_squares_in_order, finish, finish_rows,
-    probe_products_lane_zero, probe_products_reversed, row_offsets,
+    row_offsets, ProductsFault,
 };
+pub(crate) use math::{combine, products_fault};
+#[cfg(any(test, feature = "test-probes"))]
+pub use math::{probe_products_lane_zero, probe_products_reversed};
 pub use products::{
     lane_runs, products_lanes_requirements, products_prior, products_requirements, roles_products,
     roles_products_lanes, LaneRun, LanesChunk, ProductsLayout,

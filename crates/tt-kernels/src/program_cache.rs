@@ -426,6 +426,7 @@ impl ProgramCache {
     }
 
     /// Bytes fenced ([`ProgramCache::restore_queued`]) until nothing queued runs.
+    #[cfg(test)]
     pub fn fenced_bytes(&self) -> u64 {
         self.fenced.iter().map(|&(_, l)| l).sum()
     }
@@ -471,6 +472,7 @@ impl ProgramCache {
     }
 
     /// Bytes reserved ([`ProgramCache::set_reserving`]).
+    #[cfg(test)]
     pub fn reserved_bytes(&self) -> u64 {
         self.resident
             .iter()
@@ -539,6 +541,7 @@ impl ProgramCache {
     }
 
     /// Bytes of programs resident.
+    #[cfg(test)]
     pub fn resident_bytes(&self) -> u64 {
         self.resident.iter().map(|r| r.words.len() as u64 * 4).sum()
     }

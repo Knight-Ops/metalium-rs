@@ -203,7 +203,7 @@ impl Streamed<'_> {
             b_ref: self.b.tensor_ref(),
             b_by_column: self.b.placement.layout() == tensor::Layout::ByColumn,
             c: &c,
-            probe: *PROBE.lock().unwrap(),
+            probe: PROBE.get().unwrap_or_default(),
         };
         let mut kernels = Kernels {
             route,
@@ -719,7 +719,7 @@ impl Unit<'_> {
         let alone = self.readers == 0;
         if !alone && !probe.skips(probe.no_data, chunk.c) {
             let bytes = (chunk.cols * chunk.count) as u32 * bytes_a_tile;
-            let misrouted = MISROUTE.load(std::sync::atomic::Ordering::Relaxed);
+            let misrouted = MISROUTE.on();
             let to = slot + u32::from(misrouted) * bytes_a_tile;
             write.push(multicast(self.rect, slot, to, bytes));
         }

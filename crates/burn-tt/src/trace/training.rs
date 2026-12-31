@@ -363,11 +363,6 @@ where
         &self.state
     }
 
-    /// The state, with the trace given back.
-    pub fn into_state(self) -> S {
-        self.state
-    }
-
     /// Give the capture back, so that the next step is a new one: after a step that
     /// [`TracedTrainingStep::step`] refused with [`TtError::StepChanged`]. The numbers that had moved have slots
     /// in it.

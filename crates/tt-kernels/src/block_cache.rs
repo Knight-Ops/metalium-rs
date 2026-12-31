@@ -365,11 +365,6 @@ pub fn write_blocks(
         .collect())
 }
 
-/// The jobs [`write_blocks`] makes for `t` positions of `kv` heads.
-pub fn write_work(t: usize, kv: usize) -> usize {
-    t.div_ceil(32) * kv
-}
-
 /// The blocks `ids` (`[1, n]` I32) of every head, as an ordinary tensor of rows, `[kv n block, d]`
 /// in `cache`'s element: head `h`'s from row `h n block`, `ids`' in order. `n block` is whole tile
 /// rows. An id past the cache is the mover's `DOMAIN`.

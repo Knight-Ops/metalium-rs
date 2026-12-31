@@ -7,8 +7,8 @@
 //! caller can get wrong is checked before anything is encoded.
 
 pub(crate) use tt_isa::backend::{
-    add_gprs, set_gpr, wait_for_config, wait_for_matrix, wait_for_packer, wait_for_sfpu,
-    wait_for_unpacker0, wait_for_unpacker1, write_word,
+    add_gprs, set_gpr, wait_for_config, wait_for_matrix, wait_for_packer, wait_for_unpacker0,
+    wait_for_unpacker1, write_word,
 };
 
 use tt_isa::backend;

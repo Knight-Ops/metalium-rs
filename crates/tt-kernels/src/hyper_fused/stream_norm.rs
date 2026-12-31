@@ -12,6 +12,7 @@ use crate::code::Programs;
 use crate::graph::OpDesc;
 use crate::job::{push_block, slot, ListNames};
 use crate::l1::{Placed, Requirements};
+use crate::probe::{Probe, Switch};
 use crate::sfpu::kernel::SfpuSemaphores;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError};
 
@@ -26,28 +27,26 @@ const JOB_US: f64 = 4.0;
 const TAIL_US: f64 = 3.0;
 const TAIL_FIXED_US: f64 = 40.0;
 
-/// Gate-only: the strips an extra unit defers ([`tail_strips`]), forced. `usize::MAX`: as chosen.
-static TAIL_PROBE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// The strips an extra unit defers ([`tail_strips`]), forced; as chosen where unset.
+static TAIL_PROBE: Probe<usize> = Probe::unset();
 
 /// Force how many Phase 1 strips each unit with one job more than the others leaves to the tail
 /// ([`tail_strips`]; at most all it has; 0: no tail), or `None` for the choice. The results are the
 /// same bits either way: for gates and timing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_norm_tail(strips: Option<usize>) {
-    TAIL_PROBE.store(
-        strips.unwrap_or(usize::MAX),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    TAIL_PROBE.set(strips);
 }
 
-static TAIL_WRONG_STATISTIC: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static TAIL_WRONG_STATISTIC: Switch = Switch::off();
 
 /// A negative control for gates: a tail reads the next tile row's or group's statistic in place of
 /// its strip's own. **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_norm_tail_wrong_statistic(on: bool) {
-    TAIL_WRONG_STATISTIC.store(on, std::sync::atomic::Ordering::Relaxed);
+    TAIL_WRONG_STATISTIC.set(on);
 }
 
 static NORM_TAILS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -75,8 +74,7 @@ pub(crate) fn tail_strips(items: usize, units: usize, ht: usize, bw: usize) -> u
     let strips = ht.div_ceil(bw);
     let least = items / units;
     let most = (least + 1) * strips;
-    let forced = TAIL_PROBE.load(std::sync::atomic::Ordering::Relaxed);
-    if forced != usize::MAX {
+    if let Some(forced) = TAIL_PROBE.get() {
         return forced.min(most);
     }
     // A quarter more than a job's Phase 1: the best of the strips timed at one and at two jobs a
@@ -128,28 +126,20 @@ pub struct NormWork {
 /// [`tensor::row_statistic_apply_grouped`]: crate::tensor::row_statistic_apply_grouped
 const STREAMED_TILES: usize = 16;
 
-/// Gate-only: whether grouped norms stream (1), never (2), or as chosen (0).
-static STREAMED_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Whether grouped norms stream; as chosen where unset.
+static STREAMED_PROBE: Probe<bool> = Probe::unset();
 
 /// Force [`grouped_norm`] on or off for the grouped norms it can run, or `None` for the choice. The
 /// same bits either way: for gates and timing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_grouped_streamed(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(true) => 1,
-        Some(false) => 2,
-    };
-    STREAMED_PROBE.store(v, std::sync::atomic::Ordering::Relaxed);
+    STREAMED_PROBE.set(on);
 }
 
 /// Whether a grouped RMSNorm whose jobs are whole groups of `ht` tiles runs as [`grouped_norm`].
 pub(crate) fn grouped_norm_takes(ht: usize) -> bool {
-    let wide = match STREAMED_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => ht >= STREAMED_TILES,
-    };
+    let wide = STREAMED_PROBE.get().unwrap_or(ht >= STREAMED_TILES);
     wide && strip_width(ht, crate::l1::arena().len()).is_some()
 }
 
@@ -634,7 +624,7 @@ impl Strips<'_> {
 /// Whose statistic piece `n` of `left` takes: its own, but in a gate's negative control
 /// ([`probe_norm_tail_wrong_statistic`]).
 fn statistic_of(left: &[Left], n: usize) -> Left {
-    if !TAIL_WRONG_STATISTIC.load(std::sync::atomic::Ordering::Relaxed) {
+    if !TAIL_WRONG_STATISTIC.on() {
         return left[n];
     }
     let own = (left[n].row, left[n].group);

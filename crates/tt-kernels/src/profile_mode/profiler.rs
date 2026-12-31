@@ -141,7 +141,7 @@ impl Profiler {
             bare: w.bare,
             lead_bare: w.lead_bare,
         });
-        if PROBE_WINDOW_UNFLAGGED.load(std::sync::atomic::Ordering::Relaxed) {
+        if PROBE_WINDOW_UNFLAGGED.on() {
             return (lo as u32) | ((end as u32) << 16);
         }
         let flags = match (w.bare, w.lead_bare) {

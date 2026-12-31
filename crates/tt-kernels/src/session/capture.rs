@@ -376,6 +376,7 @@ impl<T: Transport> Session<T> {
     /// How many captures this session has begun, refused ones included. Dev-facing: a gate
     /// counting what a build captured ([`Session::begin_trace_cached`]).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_captures(&self) -> u64 {
         self.traces.begun()
     }

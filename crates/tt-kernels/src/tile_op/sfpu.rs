@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use tt_isa::dm::record::TensorRef;
 
-use super::{
-    allocate, Access, At, Dim, Iter, Layout, Microkernel, NumericContract, RunCode, TileMap, TileOp,
-};
+use super::{allocate, Access, At, Dim, Iter, Layout, Microkernel, RunCode, TileMap, TileOp};
 use crate::code::Programs;
 use crate::l1::{Placed, Requirements};
 use crate::memo::KeptPrograms;
@@ -21,19 +19,9 @@ use crate::tensor::{self, BlockOperand, DramTensor, Elem, Eltwise, Number, Resul
 /// ([`BlockOperand`]: each operand's tiles read where they lie, at its parent's row stride), the
 /// result a new tensor of `a`'s block's dims; with `twin`, a one-row result's data rows also
 /// written packed (`tensor::packed_twin_writes`). `None` when the op has no SFPU program.
-/// Integer division is refused here: it reads whole tensors (`tensor::SfpuEltwise`).
-pub fn eltwise(
-    op: Eltwise,
-    a: BlockOperand<'_>,
-    b: Option<BlockOperand<'_>>,
-    c: Option<BlockOperand<'_>>,
-    twin: Option<&DramTensor>,
-) -> Result<Option<TileOp>> {
-    eltwise_as(op, a, b, c, twin, None)
-}
-
-/// [`eltwise`] with its result's element type asked for (`tensor::eltwise_formats_as`): BF16 for
-/// an op whose result is F32 on F32 operands rounds it once before its pack.
+/// Integer division is refused here: it reads whole tensors (`tensor::SfpuEltwise`). `out` asks for
+/// the result's element type (`tensor::eltwise_formats_as`): BF16 for an op whose result is F32 on
+/// F32 operands rounds it once before its pack.
 pub fn eltwise_as(
     op: Eltwise,
     a: BlockOperand<'_>,
@@ -173,7 +161,6 @@ pub fn eltwise_spread(
             rows: tensor::eltwise_rows(op.kind, a.rows),
             formats,
         }),
-        contract: NumericContract::Program,
         ahead: Vec::new(),
         share: None,
         out: ([out_rows, a.cols], out_elem),
@@ -360,7 +347,6 @@ pub fn eltwise_with_number(
             rows: tensor::eltwise_rows(read, rows),
             formats,
         }),
-        contract: NumericContract::Program,
         ahead: Vec::new(),
         share: None,
         out: ([rows, cols], elem),
@@ -472,7 +458,6 @@ pub fn cast(a: BlockOperand<'_>, to: Elem) -> Result<TileOp> {
         operands: vec![tiles(ra, SAME, from)],
         results: vec![tiles(Default::default(), SAME, to)],
         body: Box::new(Cast { formats }),
-        contract: NumericContract::Program,
         ahead: Vec::new(),
         share: None,
         out: ([a.rows, a.cols], to),

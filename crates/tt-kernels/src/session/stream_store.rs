@@ -385,7 +385,7 @@ impl<T: Transport> Session<T> {
         let bytes: u64 = pieces.map(|p| p.range.len()).sum();
         let written = crate::startup::span(crate::startup::Stage::StreamWrite);
         written.bytes(bytes);
-        let flip = PROBE_FLIP_STAGED.load(std::sync::atomic::Ordering::Relaxed);
+        let flip = PROBE_FLIP_STAGED.on();
         let host = self
             .staging()
             .expect("staged encodes are only queued with DMA staging");

@@ -100,6 +100,7 @@ pub use samples::{
     TraceSamples,
 };
 pub(crate) use windows::outruns_a_window;
+#[cfg(any(test, feature = "test-probes"))]
 pub use windows::{probe_window_events, probe_window_unflagged};
 
 /// What a profile recorded: see the module documentation. Times are tile cycles;

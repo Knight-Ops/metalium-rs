@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::probe::Switch;
 use crate::tensor::Slots;
 use crate::trace::Capture;
 
@@ -49,51 +50,59 @@ mod text;
 mod verify;
 
 pub use applied::Applied;
+#[cfg(any(test, feature = "test-probes"))]
 pub use check::Hazard;
-pub use delivery::{holders, rectangles, RowScheme};
+pub use delivery::rectangles;
+#[cfg(any(test, feature = "test-probes"))]
+pub use delivery::{holders, RowScheme};
 pub(crate) use from_capture::entries_with_sections;
 pub(crate) use index::Index;
 pub use kinds::Kinds;
 pub use planner::cap;
+#[cfg(any(test, feature = "test-probes"))]
+pub use repeats::period;
 pub(crate) use repeats::signatures;
-pub use repeats::{period, Period};
+pub use repeats::Period;
 
 /// Addresses in the region are multiples of this: a GDDR read's congruence unit, which a tile slot
 /// read into L1 keeps.
 pub const ALIGN: u64 = tt_isa::dram::ALIGN;
 
-static PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PROBE: Switch = Switch::off();
 static PLANS: std::sync::Mutex<Vec<(Graph, Plan)>> = std::sync::Mutex::new(Vec::new());
 
 /// A development probe (`docs/guide/l1-residency.md`): every capture plans its
 /// graph as it ends, with an L1 path assumed for every op, prints the plan (`RESIDENCY ...`) and
 /// keeps it for [`take_plans`]. Nothing is made resident. Process-wide; dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_residency_plan(on: bool) {
-    PROBE.store(on, std::sync::atomic::Ordering::SeqCst);
+    PROBE.set(on);
 }
 
-static PUT_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static NO_PUT_BACK: Switch = Switch::off();
 
 /// A development probe: off, plans are what the fit alone gives, with nothing put back beside it
 /// ([`Plan::put_back`]), for the gate that holds the put-back to it
 /// (`plan_models::the_put_back_slows_no_qwen4_plan`) and, as `TT_PROBE_PUT_BACK=0`, for a card A/B in
 /// one build. Process-wide.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_put_back(on: bool) {
-    PUT_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    NO_PUT_BACK.set(!on);
 }
 
 fn putting_back() -> bool {
-    crate::config::process().put_back && PUT_BACK.load(std::sync::atomic::Ordering::Relaxed)
+    crate::config::process().put_back && !NO_PUT_BACK.on()
 }
 
 pub(crate) fn probing() -> bool {
-    PROBE.load(std::sync::atomic::Ordering::Relaxed)
+    PROBE.on()
 }
 
 /// The graphs and plans [`probe_residency_plan`] made since the last call, in capture order.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn take_plans() -> Vec<(Graph, Plan)> {
     std::mem::take(
         &mut *PLANS

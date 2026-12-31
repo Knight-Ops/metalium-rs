@@ -41,6 +41,7 @@ pub fn rectangles(tiles: &[(u8, u8)]) -> Vec<((u8, u8), (u8, u8))> {
 /// How a row that many units read whole reaches them (`docs/guide/l1-residency.md`):
 /// a product's packed `A`, RMSNorm's twin. Its producers each hold a few of its face rows; every
 /// reader needs all of them. [`crate::session::Session::probe_row_delivery`] measures each.
+#[cfg(any(test, feature = "test-probes"))]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowScheme {

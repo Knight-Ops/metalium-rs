@@ -142,6 +142,7 @@ impl Applied {
     }
 
     /// Forget what [`Applied::touches`] found: the plan changed.
+    #[cfg(any(test, feature = "test-probes"))]
     pub(crate) fn forget_touches(&mut self) {
         self.touched = Default::default();
         *self

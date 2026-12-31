@@ -538,7 +538,7 @@ impl<'a> Contracted<'a> {
         }
         match self.combine {
             Combine::InDst if self.packed() && link.half.is_none() => {
-                if let Some(entries) = ahead::split(gather, true) {
+                if let Some(entries) = ahead::split(gather) {
                     gather.push(WAIT_FOR_READS_AHEAD);
                     steps.push(Step::List {
                         what: tensor::BUSY_PREFETCH,

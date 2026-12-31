@@ -69,6 +69,7 @@ impl<T: Transport> Session<T> {
     /// its product (in a trace, no barrier between them), `Some(false)` on its own deal (the
     /// product's jobs gave some tile no single writer).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_last_dense_dealt(&self) -> Option<bool> {
         self.last_dense_dealt
     }

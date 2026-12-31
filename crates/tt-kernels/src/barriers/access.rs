@@ -111,7 +111,7 @@ pub(super) fn credit_owner_at(at: u32) -> Option<CreditWord> {
     }
     let i = ((at - tt_isa::dm::CREDITS) / 16) as u32;
     let owner = credit_word_owner(i);
-    if owner == CreditWord::Agent && MESH_WORDS_LOCAL.load(std::sync::atomic::Ordering::Relaxed) {
+    if owner == CreditWord::Agent && MESH_WORDS_LOCAL.on() {
         return Some(CreditWord::Session);
     }
     Some(owner)
