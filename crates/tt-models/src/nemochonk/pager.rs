@@ -79,6 +79,10 @@ impl<B: Backend> ExpertRing<B> {
                         .min_by_key(|(_, t)| *t)
                         .map(|(s, _)| s)?;
                     self.lru[s] = self.tick;
+                    // The old entry is gone as soon as this pick claims the slot: a
+                    // later pick of its expert must be a miss too, not a hit on this
+                    // slot, which is about to hold `e`.
+                    self.entries[s] = None;
                     out.push(s);
                     missing.push((j, e));
                 }
@@ -183,3 +187,24 @@ impl<B: Backend> ExpertRing<B> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn_flex::{Flex, FlexDevice};
+
+    /// A miss that claims a slot's expert must not leave that expert as a hit for a
+    /// later pick of the same token.
+    #[test]
+    fn a_slot_claimed_by_a_miss_is_not_a_hit_for_a_later_pick() {
+        let d = FlexDevice;
+        let z = || Tensor::<Flex, 2>::zeros([32, 32], &d);
+        let mut ring = ExpertRing::<Flex>::new(4);
+        ring.fill(0, 1, z(), z());
+        ring.fill(1, 2, z(), z());
+        ring.fill(2, 3, z(), z());
+        ring.fill(3, 4, z(), z());
+        let (slots, missing) = ring.assign(&[1, 5, 2]).unwrap();
+        assert_eq!(missing, vec![(1, 5), (2, 2)]);
+        assert_eq!(slots, vec![0, 1, 2]);
+    }
+}

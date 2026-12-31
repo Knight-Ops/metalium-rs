@@ -140,6 +140,10 @@ impl<B: Backend> PackedRing<B> {
                         .min_by_key(|(_, t)| *t)
                         .map(|(s, _)| s)?;
                     self.lru[s] = self.tick;
+                    // The old expert is gone as soon as this pick claims the slot: a
+                    // later pick of it must be a miss too, not a hit on this slot,
+                    // which is about to hold `e`.
+                    self.ids[s] = e;
                     out.push(s);
                     missing.push((j, e));
                 }
@@ -623,3 +627,29 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod assign_tests {
+    use super::*;
+    use burn_flex::{Flex, FlexDevice};
+
+    /// A miss that claims a slot's expert must not leave that expert as a hit for a
+    /// later pick of the same token.
+    #[test]
+    fn a_slot_claimed_by_a_miss_is_not_a_hit_for_a_later_pick() {
+        let d = FlexDevice;
+        let z = || Tensor::<Flex, 2>::zeros([32, 32], &d);
+        let mut ring = PackedRing::<Flex> {
+            slots: 4,
+            ff: 32,
+            latent: 32,
+            ids: vec![1, 2, 3, 4],
+            lru: vec![0; 4],
+            tick: 0,
+            gate: z(),
+            down: z(),
+        };
+        let (slots, missing) = ring.assign(&[1, 5, 2]).unwrap();
+        assert_eq!(missing, vec![(1, 5), (2, 2)]);
+        assert_eq!(slots, vec![0, 1, 2]);
+    }
+}
