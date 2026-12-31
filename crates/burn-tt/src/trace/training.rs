@@ -17,6 +17,12 @@
 //!
 //! **What a replay cannot do is refused.** Before each replay the note is compared with the capture's: the ops,
 //! their shapes and parameters, where every operand comes from, and every number that has no slot.
+//!
+//! **The state is not checked and copied as the other captures' is** (`trace/capture.rs`: `replacing`,
+//! `write_back`). Those look at tensors a step has made; here the new state is that of a noted step, which has no
+//! buffers, and it is checked before anything runs: that it would lie as the old one does, that no two of its
+//! tensors part or join, and that nobody outside keeps a view of one. Its copies are one op, into buffers that the
+//! capture names for itself, because the names in the state are other ones after every step.
 
 mod state;
 
@@ -28,6 +34,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::capture::own_buffer;
 use super::Capturing;
 use burn_backend::TensorMetadata;
 
@@ -304,14 +311,9 @@ fn on_card_alone(t: &TtTensor, device: TtDevice) -> Result<TtTensor, TtError> {
             "a trace input must be a storable tensor".into(),
         ));
     }
-    let d = t.to_dram();
-    if d.transposed || d.buffer.parent.is_some() {
-        return Err(TtError::Device(
-            "a trace input must own its buffer: not a transposed or row view".into(),
-        ));
-    }
-    server::written_in_place(d.buffer.id);
-    Ok(TtTensor::on_device(d.clone(), t.shape(), t.dtype(), device))
+    server::written_in_place(own_buffer(t, "a trace input")?);
+    let dram = t.to_dram().clone();
+    Ok(TtTensor::on_device(dram, t.shape(), t.dtype(), device))
 }
 
 impl<S, F> TracedTrainingStep<S, F>
