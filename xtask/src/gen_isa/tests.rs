@@ -1,9 +1,8 @@
 //! Mutation tests for the specification parsers.
 //!
-//! The checklist's standing rule is that a gate nobody has watched reject something
-//! is not yet evidence — this repository has shipped two vacuous gates already. A
-//! perturbation performed once by hand and described in a commit message satisfies
-//! that rule today and stops satisfying it the moment the code changes underneath.
+//! A gate nobody has watched reject something is not yet evidence, and one
+//! perturbed once by hand stops being evidence the moment the code changes
+//! underneath.
 //!
 //! So each rejection the parser is supposed to make has a test that makes it. They
 //! run against small embedded fixtures rather than the vendored tree, so they need

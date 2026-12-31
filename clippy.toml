@@ -2,5 +2,6 @@
 # `allow` with its reason is a fine answer. The firmware workspace reads this file too.
 too-many-arguments-threshold = 7
 enum-variant-size-threshold = 200
-# Takes effect where `clippy::too_many_lines` is turned on, which no build does yet.
+# For `cargo clippy -- -W clippy::too_many_lines`, which lists the functions to look at. No check fails on one:
+# `xtask/src/quality/mod.rs` says why.
 too-many-lines-threshold = 120

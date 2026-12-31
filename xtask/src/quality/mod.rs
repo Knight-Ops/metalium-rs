@@ -12,7 +12,9 @@
 //!   specification, the tests against its models. It accepts a comment above the statement for a block one expression
 //!   deep, this for any depth of parentheses. This asks for words after `SAFETY:`.
 //!
-//! Inline `#[cfg(test)]` modules count toward a file's length: the remedy for a long file is to move them out.
+//! Functions over `clippy.toml`'s 120 lines are not counted. Many are a table, one `match` or one instruction sequence and
+//! read best whole, and a ceiling on their number is met most easily by cutting one at a line.
+//! `cargo clippy --workspace -- -W clippy::too_many_lines` lists them, for a person to judge.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
