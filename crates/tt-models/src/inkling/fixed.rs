@@ -5,6 +5,7 @@ use burn::tensor::{DType, Int, Tensor};
 
 use super::attention::{KvSlot, RelativeIndex};
 use super::conv::Convs;
+use super::forward::Slot;
 use super::Inkling;
 use crate::generate::{FixedShapeCache, FixedShapeDecoder};
 use crate::kv_cache::{CacheLayout, FixedCache, FixedWrite};
@@ -164,7 +165,13 @@ impl<B: Backend> Inkling<B> {
         let below_floor = cache.max_len <= cfg.log_floor;
         // A chunk of whole tiles starts on a tile (`generate::schedule`).
         let rel = RelativeIndex::new(cfg, own, len, below_floor, true);
-        let kv = cache.kv.state();
+        let mut kv: Vec<FixedSlot<'_, B>> = (cache.kv.state().chunks(2))
+            .map(|kv| FixedSlot {
+                write,
+                k: kv[0].clone(),
+                v: kv[1].clone(),
+            })
+            .collect();
         let mut convs: Vec<Convs<B>> = cache
             .convs
             .chunks(4)
@@ -192,25 +199,15 @@ impl<B: Backend> Inkling<B> {
                 }
             })
             .collect();
-        let mut slots: Vec<FixedSlot<'_, B>> = kv
-            .chunks(2)
-            .map(|kv| FixedSlot {
-                write,
-                k: kv[0].clone(),
-                v: kv[1].clone(),
-            })
-            .collect();
-        let out = {
-            let mut boxed: Vec<Box<dyn KvSlot<B> + '_>> = slots
-                .iter_mut()
-                .map(|s| Box::new(SlotRef(s)) as Box<dyn KvSlot<B> + '_>)
-                .collect();
-            let carry = match &at {
-                FixedAt::Chunk { carry, .. } => Some(carry),
-                FixedAt::Step => None,
-            };
-            self.decode(x, &mut boxed, &mut convs, carry, &rel)
+        let carry = match &at {
+            FixedAt::Chunk { carry, .. } => Some(carry),
+            FixedAt::Step => None,
         };
+        let pass = self.pass(rel, carry);
+        let mut slots: Vec<Slot<'_, B>> = (kv.iter_mut().zip(&mut convs))
+            .map(|(kv, convs)| Slot { kv, convs })
+            .collect();
+        let (out, _) = self.decode(x, &mut slots, &pass, &[]);
         let row = match &at {
             FixedAt::Step => out.reshape([1, hidden]),
             FixedAt::Chunk { last, .. } => out
@@ -218,8 +215,8 @@ impl<B: Backend> Inkling<B> {
                 .select(0, last.clone())
                 .reshape([1, hidden]),
         };
-        let mut state = Vec::with_capacity(2 * slots.len() + 4 * convs.len());
-        for s in slots {
+        let mut state = Vec::with_capacity(2 * kv.len() + 4 * convs.len());
+        for s in kv {
             state.push(s.k);
             state.push(s.v);
         }
@@ -234,8 +231,7 @@ impl<B: Backend> Inkling<B> {
     }
 }
 
-/// Where a fixed-shape pass's tokens are. The three tensors a chunk needs used
-/// to be three `Option`s that were always all present or all absent.
+/// Where a fixed-shape pass's tokens are.
 enum FixedAt<B: Backend> {
     /// One token at its own position.
     Step,
@@ -250,15 +246,6 @@ enum FixedAt<B: Backend> {
     },
 }
 
-/// A borrowed [`FixedSlot`].
-struct SlotRef<'a, 'b, B: Backend>(&'a mut FixedSlot<'b, B>);
-
-impl<B: Backend> KvSlot<B> for SlotRef<'_, '_, B> {
-    fn store(&mut self, k: Tensor<B, 4>, v: Tensor<B, 4>) -> (Tensor<B, 4>, Tensor<B, 4>) {
-        self.0.store(k, v)
-    }
-}
-
 impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
     type Cache = InklingCache<B>;
 
@@ -266,9 +253,11 @@ impl<B: Backend> FixedShapeDecoder<B> for Inkling<B> {
         self.numerics
     }
 
-    /// All that is skipped as no parameter. A model of random weights keeps none.
+    /// All that is skipped as no parameter. A model of random weights keeps none, nor one that
+    /// computes every expert for a gate.
     fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
-        (!self.files.is_empty()).then(|| burn_tt::snapshot::Identity {
+        let kept = !self.files.is_empty() && !self.layers.iter().any(|l| l.mlp.every_expert);
+        kept.then(|| burn_tt::snapshot::Identity {
             model: format!(
                 "Inkling {:?} {:?} {} {}",
                 self.config,

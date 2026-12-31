@@ -746,7 +746,8 @@ fn glimmer_half_layers() {
         let weights = Checkpoint::muse_glimmer_1_5(depth).unwrap();
         let config = &MUSE_GLIMMER_1_5;
         let model =
-            ShardedGlimmer::<burn_tt::Tt>::lone(config, depth, &weights, &card_storage(), &d, 2);
+            ShardedGlimmer::<burn_tt::Tt>::lone(config, depth, &weights, &card_storage(), &d, 2)
+                .unwrap();
         // With `TT_GEN_ROUNDS`, the draft too, as `silicon_bench_glimmer` gives it to few layers.
         let rounds: Vec<usize> = std::env::var("TT_GEN_ROUNDS").map_or(Vec::new(), |v| {
             v.split(',').map(|r| r.trim().parse().unwrap()).collect()
@@ -761,7 +762,9 @@ fn glimmer_half_layers() {
                     ..MUSE_GLIMMER_1_5_DFLASH
                 };
                 let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
-                model.with_draft(&config, &weights, &card_storage())
+                model
+                    .with_draft(&config, &weights, &card_storage())
+                    .unwrap()
             }
         };
         let mut plan = Plan::for_context(
@@ -828,7 +831,8 @@ fn glimmer_load() {
         &card_storage(),
         &d,
         std::sync::Arc::new(RingLink),
-    );
+    )
+    .unwrap();
     let queued = t0.elapsed().as_secs_f64();
     let left = d.map(|d| burn_tt::gddr_free_bytes(d).unwrap());
     eprintln!(
@@ -887,7 +891,8 @@ fn glimmer_on_a_pair() {
         &card_storage(),
         &devices,
         std::sync::Arc::new(RingLink),
-    );
+    )
+    .unwrap();
     let rounds = list("TT_GEN_ROUNDS").unwrap_or_default();
     let model = match rounds.is_empty() {
         true => model,
@@ -899,7 +904,9 @@ fn glimmer_on_a_pair() {
                 ..MUSE_GLIMMER_1_5_DFLASH
             };
             let weights = Checkpoint::muse_glimmer_1_5_draft().unwrap();
-            model.with_draft(&config, &weights, &card_storage())
+            model
+                .with_draft(&config, &weights, &card_storage())
+                .unwrap()
         }
     };
     free("loaded");

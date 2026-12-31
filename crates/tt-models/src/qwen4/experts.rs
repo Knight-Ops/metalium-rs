@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use super::Qwen4Config;
 use crate::expert_bank::{ExpertMatrix, PackedExperts};
-use crate::fp8::dequantize_blocks_transposed;
+use crate::fp8::BlockScaled;
 use crate::load::{LoadError, MappedFile};
 
 /// FP8 weights' block of rows and columns per scale.
@@ -41,9 +41,15 @@ pub struct CheckpointExperts {
 }
 
 impl CheckpointExperts {
-    fn matrix(&self, matrix: ExpertMatrix) -> (&Packed, &[u8]) {
+    /// The matrix as the file has it, `[out, in]`.
+    fn matrix(&self, matrix: ExpertMatrix) -> BlockScaled<'_> {
         let p = &self.experts[matrix.layer - self.first][matrix.expert][matrix.proj as usize];
-        (p, &self.maps[p.file][p.offset..][..p.rows * p.cols])
+        BlockScaled {
+            values: &self.maps[p.file][p.offset..][..p.rows * p.cols],
+            size: [p.rows, p.cols],
+            scales: &p.scales,
+            block: BLOCK,
+        }
     }
 }
 
@@ -68,10 +74,9 @@ impl PackedExperts for CheckpointExperts {
         out: &mut [f32],
         stride: usize,
     ) {
-        let (p, bytes) = self.matrix(matrix);
         // The file's `[out, in]` transposed: its columns are the block's rows.
-        let size = [p.rows, p.cols];
-        dequantize_blocks_transposed(bytes, size, &p.scales, BLOCK, rows, cols, out, stride, 0);
+        self.matrix(matrix)
+            .dequantize_transposed(rows, cols, out, stride);
     }
 }
 
@@ -183,7 +188,6 @@ impl ExpertBank {
 mod tests {
     use super::*;
     use crate::expert_bank::assert_reads;
-    use crate::fp8::dequantize_blocks;
     use crate::quant::Format;
 
     /// A checkpoint of `layers` layers' FP8 experts (every byte value, or every `finite` one, scales
@@ -289,10 +293,10 @@ mod tests {
         let (bank, path) = bank(300, 96, 4, 2, false);
         // Each expert dequantised whole, then transposed.
         let by_expert = |matrix: ExpertMatrix| {
-            let (p, bytes) = bank.packed().matrix(matrix);
-            let w = dequantize_blocks(bytes, [p.rows, p.cols], &p.scales, BLOCK);
+            let packed = bank.packed().matrix(matrix);
+            let (w, [rows, cols]) = (packed.dequantized(), packed.size);
             (0..w.len())
-                .map(|i| w[i % p.rows * p.cols + i / p.rows])
+                .map(|i| w[i % rows * cols + i / rows])
                 .collect()
         };
         for layer in 0..2 {

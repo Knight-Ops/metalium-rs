@@ -63,7 +63,9 @@ fn metered_generation_of(config: TtConfig, layers: usize, meter: bool) -> Result
     let _guard = burn_tt::attach_with(d, config).map_err(|e| e.to_string())?;
     let (model, _) =
         Llama::<B>::smollm2_1_7b_instruct(layers, Precision::F32, &d).map_err(|e| e.to_string())?;
-    let model = model.for_inference(burn_tt::Numerics::Performance, Default::default());
+    let model = model
+        .for_inference(burn_tt::Numerics::Performance, Default::default())
+        .map_err(|e| e.to_string())?;
     let shapes = Shapes::new(128, &[32]);
     let g = TracedGenerator::<_, B>::new(&model, &shapes, &d).map_err(|e| e.to_string())?;
     if meter {

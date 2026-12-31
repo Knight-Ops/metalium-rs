@@ -95,7 +95,8 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
     /// table, stored once ([`WeightOptions::untied_head`] stores a head of its own
     /// beside it).
     /// For a checkpoint of BF16 values, as every one `tt-models` loads. A traced generator captures
-    /// the model's steps under its contract ([`FixedShapeDecoder::numerics`]).
+    /// the model's steps under its contract ([`FixedShapeDecoder::numerics`]). An error where a
+    /// tensor-parallel device cannot deal a projection.
     ///
     /// [`WeightOptions::mlp_bfp4`]: crate::quant::WeightOptions::mlp_bfp4
     /// [`WeightOptions::untied_head`]: crate::quant::WeightOptions::untied_head
@@ -103,7 +104,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         self,
         numerics: burn_tt::Numerics,
         options: crate::quant::WeightOptions,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let plan = crate::quant::Plan::for_numerics(numerics, options);
         self.for_inference_as(numerics, options, &plan)
     }
@@ -115,7 +116,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         numerics: burn_tt::Numerics,
         options: crate::quant::WeightOptions,
         plan: &crate::quant::Plan,
-    ) -> Self {
+    ) -> Result<Self, LoadError> {
         let stream = self.stream_dtype();
         // On a tensor-parallel device each projection is dealt over the cards before it is
         // stored (nothing on one card).
@@ -127,7 +128,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
         };
         let model = model
             .place_split()
-            .unwrap_or_else(|e| panic!("dealing the projections over the cards: {e}"));
+            .map_err(LoadError::device("dealing the projections over the cards"))?;
         let mut model = crate::quant::apply(model, plan, &crate::quant::Native);
         model.stream = Some(stream);
         // The performance contract's products read BF16 activations, each rounded once where it
@@ -142,7 +143,7 @@ impl<B: burn_tt::storage::StorageBackend> Llama<B> {
             model.kv = Some(DType::BF16);
         }
         model.numerics = Some(numerics);
-        model
+        Ok(model)
     }
 
     /// Every weight but the embedding table stored BF16, the output head untied first

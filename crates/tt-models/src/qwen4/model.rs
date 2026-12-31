@@ -24,6 +24,7 @@ mod decoder;
 mod eager;
 mod fixed;
 mod loader;
+mod pass;
 
 use std::ops::Range;
 use std::sync::Arc;

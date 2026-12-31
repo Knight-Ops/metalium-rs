@@ -304,7 +304,9 @@ mod models {
                 &d,
             )
             .unwrap();
-            let model = model.for_inference(Numerics::Performance, WeightOptions::default());
+            let model = model
+                .for_inference(Numerics::Performance, WeightOptions::default())
+                .unwrap();
             graph::probe(true);
             let g =
                 TracedGenerator::<_, TtBackend>::new(&model, &Shapes::new(128, &[64]), &d).unwrap();

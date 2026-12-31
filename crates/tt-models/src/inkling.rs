@@ -40,7 +40,7 @@
 //! (20-23), 98 GB as F32: an [`ExpertBank`] keeps them packed in the memory-mapped file and
 //! dequantises an expert, exactly as `transformers` does, when it is needed. On the host the MoE
 //! reads the routed experts from the bank (the oracle); on the card a layer's experts are three
-//! whole matrices stored in a block floating-point format ([`Inkling::with_dense_experts`]), of
+//! whole matrices stored in a block floating-point format ([`Inkling::pretrained_for_inference`]), of
 //! which each token's products read only its routed experts' blocks, chosen on the card
 //! (`burn_tt::top_k_ids`, `burn_tt::matmul_routed`; `docs/guide/mixture-of-experts.md`): bit for bit the
 //! dense form, every expert computed and the unrouted ones weighted zero, one arithmetic with the
@@ -79,7 +79,7 @@ pub use conv::{Conv, Convs, KvConv};
 pub use eager::State;
 pub use expert_bank::{CheckpointExperts, ExpertBank};
 pub use fixed::InklingCache;
-pub use moe::{moe_experts, route, set_routed_experts, DenseChunk, Moe};
+pub use moe::{moe_experts, route, DenseChunk, Moe};
 use primitives::param;
 pub use primitives::{Norm, Ones, Scale};
 pub use residual::{attention_residual, Controllers, Gate};
@@ -132,7 +132,7 @@ pub struct Inkling<B: Backend> {
     /// The scales of ones the unit norms take on the card ([`unit`]): not the checkpoint's.
     ones_hidden: Param<Tensor<B, 1>>,
     ones_head: Param<Tensor<B, 1>>,
-    /// The numeric contract the model was made for ([`Inkling::for_inference`]), or `None`.
+    /// The numeric contract the model was made for ([`Inkling::pretrained_for_inference`]), or `None`.
     #[module(skip)]
     numerics: Option<burn_tt::Numerics>,
     /// What it was loaded from ([`burn_tt::snapshot::files`]); empty where that is not known, and it keeps no
@@ -214,6 +214,7 @@ impl<B: Backend> Layer<B> {
                 gate: linear(h, cfg.experts, device),
                 gate_bias: param([cfg.experts], device),
                 dense: Vec::new(),
+                every_expert: false,
             },
             controllers: cfg.is_loop(index).then(|| Controllers {
                 attn: gate(),
@@ -292,13 +293,6 @@ impl<B: Backend> Inkling<B> {
         }
     }
 
-    fn ones(&self) -> Ones<B> {
-        Ones {
-            hidden: self.ones_hidden.val(),
-            head: self.ones_head.val(),
-        }
-    }
-
     /// The same model with what each step would otherwise make again made once: every
     /// convolution's taps as rows. A model is made prepared ([`Self::new`], [`Self::pretrained`]).
     pub fn prepared(mut self) -> Self {
@@ -354,6 +348,17 @@ impl<B: Backend> Inkling<B> {
     /// Layer `layer`'s MoE: its router and experts, for [`route`] and [`moe_experts`].
     pub fn moe(&self, layer: usize) -> &Moe<B> {
         &self.layers[layer].mlp
+    }
+
+    /// The same model with every expert of its dense matrices computed and the unrouted ones weighted
+    /// zero, where the card would read the routed ones alone: what a gate holds the routed form to. It
+    /// keeps no trace snapshot.
+    #[doc(hidden)]
+    pub fn computing_every_expert(mut self) -> Self {
+        for l in &mut self.layers {
+            l.mlp.every_expert = true;
+        }
+        self
     }
 
     /// The same model on another backend's `device`: every parameter's values copied (in the

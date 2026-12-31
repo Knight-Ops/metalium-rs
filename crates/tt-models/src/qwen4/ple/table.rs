@@ -205,7 +205,7 @@ impl NgramTable {
             (Some(read_parts(files, &parts, part_rows * dim)?), None)
         } else {
             // Rows are read at random: a fault reads its own page, not the readahead window around
-            // it (a cold step's 16 rows 4.5 -> 1.3 ms serial, `qwen4_host`, 2026-12-15).
+            // it (a cold step's 16 rows 4.5 -> 1.3 ms serial, `qwen4_host`).
             for &(file, offset) in &parts {
                 maps[file]
                     .advise_range(memmap2::Advice::Random, offset, part_rows * dim)
@@ -265,8 +265,8 @@ impl NgramTable {
     ///
     /// Every row's read is issued first (`MADV_WILLNEED` starts it without waiting), so rows
     /// not in the page cache come from the SSD together rather than one fault after another: a
-    /// cold step's 16 rows ~1.3 ms -> ~0.18 ms, a warm one ~22 -> ~31 us (`qwen4_host`,
-    /// 2026-12-15). Each byte's value is looked up ([`byte_values`]), not computed.
+    /// cold step's 16 rows ~1.3 ms -> ~0.18 ms, a warm one ~22 -> ~31 us (`qwen4_host`).
+    /// Each byte's value is looked up ([`byte_values`]), not computed.
     ///
     /// From [`Self::SPLIT_ROWS`] rows the work is split over [`Self::THREADS`] threads, each a
     /// share of the rows in order: on one thread a cold row's advice alone costs ~7.5 us (the
@@ -372,7 +372,7 @@ impl NgramRows for NgramTable {
     }
 
     /// In four threads, each a share of the rows (a 56-token prompt's 896 cold rows: 42-62 ms
-    /// chunk by chunk on the host, 13-20 ms in four threads, `qwen4_host`, 2026-12-15).
+    /// chunk by chunk on the host, 13-20 ms in four threads, `qwen4_host`).
     fn prefetch(self: std::sync::Arc<Self>, ids: Vec<u64>) {
         const THREADS: usize = 4;
         if ids.is_empty() || self.in_ram() {

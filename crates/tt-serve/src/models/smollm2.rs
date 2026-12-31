@@ -35,6 +35,7 @@ fn load(config: &EngineConfig, serve: Serve<'_>) -> Result<(), StartError> {
         let layers = SMOLLM2_1_7B_INSTRUCT.layers;
         let (m, _) = Llama::<Tt>::smollm2_1_7b_instruct(layers, Precision::F32, d)
             .map_err(StartError::loading(config, ""))?;
-        Ok(m.for_inference(Numerics::Performance, Default::default()))
+        m.for_inference(Numerics::Performance, Default::default())
+            .map_err(StartError::loading(config, ""))
     })
 }

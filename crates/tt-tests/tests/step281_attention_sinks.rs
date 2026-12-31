@@ -20,7 +20,7 @@
 
 use burn::tensor::{Bool, DType, Tensor, TensorData};
 use burn_tt::{TileChoice, TtBackend};
-use tt_models::attention_sinks::attention_sinks;
+use tt_models::attention_sinks::{attention_sinks, SinkAttention};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
 
 fn values(seed: u64, n: usize, extremes: bool) -> Vec<f32> {
@@ -70,6 +70,20 @@ struct Case {
     bias: Tensor<TtBackend, 4>,
     sink: Tensor<TtBackend, 4>,
     scale: f64,
+}
+
+impl Case {
+    fn reads(&self) -> SinkAttention<TtBackend> {
+        SinkAttention {
+            q: self.q.clone(),
+            k: self.k.clone(),
+            v: self.v.clone(),
+            mask: self.mask.clone(),
+            bias: self.bias.clone(),
+            sink: self.sink.clone(),
+            scale: self.scale,
+        }
+    }
 }
 
 /// `heads` query heads over `kv` key/value heads of `dim`, `len` positions of which the first
@@ -150,17 +164,7 @@ fn case(
 /// The attention's bits and the jobs charged to `attention/sinks`.
 fn run(c: &Case, one_op: bool) -> (Vec<u32>, u64) {
     burn_tt::set_attention_rows(one_op);
-    let call = || {
-        attention_sinks(
-            c.q.clone(),
-            c.k.clone(),
-            c.v.clone(),
-            c.mask.clone(),
-            c.bias.clone(),
-            c.sink.clone(),
-            c.scale,
-        )
-    };
+    let call = || attention_sinks(c.reads());
     let _ = bits(call());
     let (out, report) = burn_tt::with_report(call);
     burn_tt::set_attention_rows(true);
@@ -278,15 +282,15 @@ fn in_the_fusion_stream_it_is_the_composition_bit_for_bit() {
         let tt4 = |t: &Tensor<TtBackend, 4>| Tensor::<Tt, 4>::from_data(t.clone().into_data(), &d);
         let mask = Tensor::<Tt, 4, Bool>::from_data(c.mask.clone().into_data(), &d);
         let call = || {
-            attention_sinks(
-                tt4(&c.q),
-                tt4(&c.k),
-                tt4(&c.v),
-                mask.clone(),
-                tt4(&c.bias),
-                tt4(&c.sink),
-                c.scale,
-            )
+            attention_sinks(SinkAttention {
+                q: tt4(&c.q),
+                k: tt4(&c.k),
+                v: tt4(&c.v),
+                mask: mask.clone(),
+                bias: tt4(&c.bias),
+                sink: tt4(&c.sink),
+                scale: c.scale,
+            })
         };
         let bits_tt = |t: Tensor<Tt, 4>| -> Vec<u32> {
             t.into_data()

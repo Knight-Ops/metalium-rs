@@ -883,7 +883,7 @@ mod tests {
             let devices = vec![FlexDevice; shards];
             let load = || {
                 let link = Arc::new(tt_models::parallel::SameDevice);
-                ShardedGlimmer::<Flex>::new(&CFG, 2, &base, &storage, &devices, link)
+                ShardedGlimmer::<Flex>::new(&CFG, 2, &base, &storage, &devices, link).unwrap()
             };
             let run = |kept: Vec<Unit>, stop: usize| {
                 let mut last = kept.clone();

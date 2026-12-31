@@ -33,7 +33,7 @@ number.
 | [`model.rs`](model.rs) | `Qwen4`, its layers' parameters, `storage_plan`, `BLOCKS_FROM` |
 | [`model/loader.rs`](model/loader.rs) | Loading, whole or a stage; the dense experts |
 | [`model/eager.rs`](model/eager.rs) | The eager pass, the routed experts of either form |
-| [`model/cache.rs`](model/cache.rs), [`model/fixed.rs`](model/fixed.rs) | `Qwen4Cache`; the fixed-shape pass over it |
+| [`model/cache.rs`](model/cache.rs), [`model/fixed.rs`](model/fixed.rs), [`model/pass.rs`](model/pass.rs) | `Qwen4Cache`; the fixed-shape pass over it, and its layers |
 | [`model/decoder.rs`](model/decoder.rs) | What the traced runners call: `FixedShapeDecoder` and, for stages, `StagedDecoder` |
 | [`qsa.rs`](qsa.rs), [`../chosen_keys.rs`](../chosen_keys.rs) | The indexer's scores; reading chosen keys ([how it works](../../../../docs/guide/attention.md#sparse-attention-over-chosen-keys)) |
 | [`hyper.rs`](hyper.rs) | Hyper-connections and the grouped norm |
