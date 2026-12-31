@@ -286,7 +286,7 @@ fn what_a_round_refuses_leaves_no_trace() {
             got
         };
         let all_bits = |g: &[Vec<f32>]| -> Vec<Vec<u32>> {
-            g.iter().map(|v| ladder_support::bits(v)).collect()
+            g.iter().map(|v| tt_tests::compare::bits(v)).collect()
         };
         for rounds in [
             vec![1, 1, 1, 1, 1],
@@ -317,7 +317,7 @@ fn what_a_round_refuses_leaves_no_trace() {
         let largest = run(&fed, &[3], 1);
         let largest: Vec<i32> = largest[..T]
             .iter()
-            .map(|r| ladder_support::argmax(r) as i32)
+            .map(|r| tt_tests::data::argmax(r) as i32)
             .collect();
         let chosen = {
             g.prefill(&fed[..PRIMED]).unwrap();
@@ -561,8 +561,8 @@ fn probe_streams_by_layer_against_the_emulation() {
              difference {:.3e}, PCC {:.6}, top-1 {} against {}",
             rel(logits_got, logits_want),
             tt_models::prompt_sets::pearson(logits_got, logits_want),
-            ladder_support::argmax(logits_got),
-            ladder_support::argmax(logits_want)
+            tt_tests::data::argmax(logits_got),
+            tt_tests::data::argmax(logits_want)
         );
         let n = got.len() - 1;
         for (i, (g, w)) in got[..n].iter().zip(&want[..n]).enumerate() {

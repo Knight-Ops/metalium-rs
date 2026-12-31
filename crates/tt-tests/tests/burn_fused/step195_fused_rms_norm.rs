@@ -1,0 +1,292 @@
+//! RMSNorm as one op on `Tt` (`docs/guide/kernel-fusion.md`):
+//! burn-fusion's chain fuser recognises Burn's `RmsNorm` up to its scale -- `x * x`,
+//! the mean over the last dimension, `+ eps`, `sqrt`, `x / rms` -- and runs it as one kernel
+//! (`tt_kernels::sfpu::norm`) in place of five device ops and their intermediate tensors.
+//!
+//! The claims:
+//! - **Bit for bit `TtBackend`'s ops**, as Burn's `RmsNorm` module (its scale applied after, as
+//!   its own op) and as the bare normalisation: decode's `[1, 1, d]` at SmolLM2's widths, a
+//!   ragged width, several tile rows, rank 3, `eps` 1e-5 and 1e-6 (both SmolLM2 presets), over
+//!   signed zeros, subnormals, and a NaN or an infinity in one element of a row. The kernel's
+//!   own unit gate (`sfpu::norm`) holds its programs to the composed ops on the specification's
+//!   model, with a negative control on the sum's order.
+//! - **One op:** the normalisation runs as `tt_rms_norm` and runs no `float_mean_dim`,
+//!   `float_sqrt` or `float_div`.
+//! - **Negative controls**, each correct and not fused: a mean over another dimension, and a
+//!   normalisation whose `x * x` is read again afterwards. A second `eps` after the plan for the
+//!   first exists is bound at execution and used.
+
+use burn::nn::RmsNormConfig;
+use burn::tensor::backend::Backend;
+use burn::tensor::{Tensor, TensorData};
+use burn_tt::{Tt, TtBackend, TtDevice};
+use tt_tests::burn_device::{reported, with_device, Config};
+use tt_tests::compare::{assert_same_words, bits_of};
+use tt_tests::data::floats_of_three_scales;
+
+fn tensor<B: Backend<Device = TtDevice>, const D: usize>(
+    v: &[f32],
+    shape: [usize; D],
+    d: &TtDevice,
+) -> Tensor<B, D> {
+    Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
+}
+
+/// Burn's `RmsNorm::forward` up to its scale, as written there.
+fn normalise<B: Backend, const D: usize>(x: Tensor<B, D>, eps: f64) -> Tensor<B, D> {
+    let rms = (x.clone().square().mean_dim(D - 1) + eps).sqrt();
+    x / rms
+}
+
+#[test]
+fn rms_norm_is_tt_backends_ops_bit_for_bit() {
+    with_device(Config::default(), |d| {
+        let check = |what: &str, v: &[f32], shape: [usize; 3], eps: f64| {
+            let want = bits_of(normalise(tensor::<TtBackend, 3>(v, shape, &d), eps));
+            burn_tt::reset_fusion_counters();
+            let (got, ops) = reported(|| bits_of(normalise(tensor::<Tt, 3>(v, shape, &d), eps)));
+            assert_same_words(&got, &want, &format!("{what} {shape:?}, eps {eps:e}"));
+            assert_eq!(burn_tt::fused_count("tt_rms_norm"), 1, "{what}: fused");
+            let calls = |op: &str| ops.get(op).map_or(0, |s| s.0);
+            assert_eq!(calls("tt_rms_norm"), 1, "{what}: one op");
+            for op in [
+                "float_mul",
+                "float_mean_dim",
+                "float_sum_dim",
+                "float_sqrt",
+                "float_div",
+            ] {
+                assert_eq!(calls(op), 0, "{what}: ran {op}");
+            }
+        };
+        for (shape, specials) in [
+            ([1, 1, 2048], false),
+            ([1, 1, 576], true),
+            ([1, 3, 37], true),
+            ([2, 17, 96], true),
+        ] {
+            let n = shape.iter().product();
+            for eps in [1e-5, 1e-6] {
+                check(
+                    "normalised",
+                    &floats_of_three_scales(n, n as u32, specials),
+                    shape,
+                    eps,
+                );
+            }
+        }
+    });
+}
+
+/// Burn's `RmsNorm` module: the normalisation fused, its scale its own op after.
+#[test]
+fn burns_rms_norm_module_is_tt_backends() {
+    fn module<B: Backend<Device = TtDevice>>(gamma: &[f32], x: &[f32], d: &TtDevice) -> Vec<u32> {
+        let width = gamma.len();
+        let mut m = RmsNormConfig::new(width).with_epsilon(1e-5).init::<B>(d);
+        m.gamma = m.gamma.map(|_| tensor(gamma, [width], d));
+        bits_of(m.forward(tensor::<B, 3>(x, [1, 5, width], d)))
+    }
+    with_device(Config::default(), |d| {
+        let width = 576;
+        let (gamma, x) = (
+            floats_of_three_scales(width, 3, false),
+            floats_of_three_scales(5 * width, 11, true),
+        );
+        let want = module::<TtBackend>(&gamma, &x, &d);
+        burn_tt::reset_fusion_counters();
+        assert_same_words(&module::<Tt>(&gamma, &x, &d), &want, "RmsNorm");
+        assert_eq!(burn_tt::fused_count("tt_rms_norm"), 1);
+    });
+}
+
+/// The mean over dimension 1, not the last.
+fn other<B: Backend>(x: Tensor<B, 3>) -> Tensor<B, 3> {
+    let rms = (x.clone().square().mean_dim(1) + 1e-5).sqrt();
+    x / rms
+}
+
+/// The normalisation, and its `x * x` read again afterwards.
+fn kept<B: Backend>(x: Tensor<B, 3>) -> (Tensor<B, 3>, Tensor<B, 3>) {
+    let squares = x.clone().square();
+    let rms = (squares.clone().mean_dim(2) + 1e-5).sqrt();
+    (x / rms, squares)
+}
+
+#[test]
+fn near_misses_run_as_their_operations() {
+    with_device(Config::default(), |d| {
+        let shape = [3, 40, 64];
+        let x = floats_of_three_scales(shape.iter().product(), 5, true);
+        burn_tt::reset_fusion_counters();
+
+        // A second `eps` after the plan for the first: bound at execution.
+        for eps in [1e-5, 1e-6, 1e-5] {
+            assert_same_words(
+                &bits_of(normalise(tensor::<Tt, 3>(&x, shape, &d), eps)),
+                &bits_of(normalise(tensor::<TtBackend, 3>(&x, shape, &d), eps)),
+                &format!("eps {eps:e}"),
+            );
+        }
+        assert_eq!(burn_tt::fused_count("tt_rms_norm"), 3);
+
+        assert_same_words(
+            &bits_of(other(tensor::<Tt, 3>(&x, shape, &d))),
+            &bits_of(other(tensor::<TtBackend, 3>(&x, shape, &d))),
+            "mean over dimension 1",
+        );
+        let (got, got_squares) = kept(tensor::<Tt, 3>(&x, shape, &d));
+        let (want, want_squares) = kept(tensor::<TtBackend, 3>(&x, shape, &d));
+        assert_same_words(&bits_of(got), &bits_of(want), "beside its kept squares");
+        assert_same_words(
+            &bits_of(got_squares),
+            &bits_of(want_squares),
+            "the kept squares",
+        );
+        assert_eq!(burn_tt::fused_count("tt_rms_norm"), 3, "no control fuses");
+    });
+}
+
+/// `burn_tt::rms_norm` (`docs/guide/kernel-fusion.md`): Burn's `RmsNorm` with its scale as one op,
+/// called by a model where burn-fusion's blocks keep the scale from the fuser. Bit for bit the
+/// module on `TtBackend`, on `TtBackend` and on `Tt`, at a decode row of SmolLM2's widths, several
+/// rows and rank 3, over specials; a single row is the native call and runs no `float_mul`, more
+/// rows the norm's op and the product. A BF16 input is declined (the module casts its statistic). Negative control: a
+/// gamma of ones gives other bits.
+#[test]
+fn the_scaled_norm_is_one_op_and_the_module_bit_for_bit() {
+    fn module<B: Backend<Device = TtDevice>>(
+        gamma: &[f32],
+        x: &[f32],
+        shape: [usize; 3],
+        d: &TtDevice,
+    ) -> Vec<u32> {
+        let mut m = RmsNormConfig::new(gamma.len())
+            .with_epsilon(1e-5)
+            .init::<B>(d);
+        m.gamma = m.gamma.map(|_| tensor(gamma, [gamma.len()], d));
+        bits_of(m.forward(tensor::<B, 3>(x, shape, d)))
+    }
+    fn scaled<B: Backend<Device = TtDevice>>(
+        gamma: &[f32],
+        x: &[f32],
+        shape: [usize; 3],
+        d: &TtDevice,
+    ) -> Vec<u32> {
+        let g = tensor::<B, 1>(gamma, [gamma.len()], d);
+        bits_of(burn_tt::rms_norm(&tensor::<B, 3>(x, shape, d), &g, 1e-5).expect("taken"))
+    }
+    with_device(Config::default(), |d| {
+        for (shape, specials, native) in [
+            ([1, 1, 2048], false, true),
+            ([1, 1, 576], true, true),
+            ([1, 5, 576], true, false),
+            ([2, 17, 96], true, false),
+        ] {
+            let width = shape[2];
+            let n = shape.iter().product();
+            let (gamma, x) = (
+                floats_of_three_scales(width, 7, specials),
+                floats_of_three_scales(n, n as u32, specials),
+            );
+            let want = module::<TtBackend>(&gamma, &x, shape, &d);
+            let before = burn_tt::rms_norm_count();
+            let (got, ops) = reported(|| scaled::<TtBackend>(&gamma, &x, shape, &d));
+            assert_same_words(&got, &want, &format!("TtBackend {shape:?}"));
+            if native {
+                assert_eq!(burn_tt::rms_norm_count(), before + 1, "{shape:?}: native");
+                if shape[1] == 1 {
+                    let calls = |op: &str| ops.get(op).map_or(0, |s| s.0);
+                    assert_eq!(calls("float_mul"), 0, "{shape:?}: the scale inside the op");
+                }
+            }
+            assert_same_words(
+                &scaled::<Tt>(&gamma, &x, shape, &d),
+                &want,
+                &format!("Tt {shape:?}"),
+            );
+            // On a row without specials (a NaN's row is NaN whatever the scale).
+            let (ones, plain) = (
+                vec![1.0f32; width],
+                floats_of_three_scales(n, n as u32, false),
+            );
+            assert_ne!(
+                scaled::<TtBackend>(&ones, &plain, shape, &d),
+                scaled::<TtBackend>(&gamma, &plain, shape, &d),
+                "{shape:?}: the scale reaches the outputs"
+            );
+        }
+        let x = tensor::<TtBackend, 3>(&floats_of_three_scales(64, 1, false), [1, 1, 64], &d)
+            .cast(burn::tensor::DType::BF16);
+        let g = tensor::<TtBackend, 1>(&floats_of_three_scales(64, 2, false), [64], &d);
+        assert!(burn_tt::rms_norm(&x, &g, 1e-5).is_none(), "BF16 declined");
+    });
+}
+
+/// A residual sum and the norm after it on `Tt`: `s = x + h W` then `burn_tt::rms_norm(s)`, and
+/// `s` then Burn's composition up to the scale (the norm one operation into the `Add`'s block,
+/// `chain::MAX_LEAD`), at decode rows of 2048 and 576. The sum is read afterwards, and both the
+/// sum and the norm are `TtBackend`'s bit for bit; the composition is still one `tt_rms_norm`.
+/// Control: the norm of `x` alone differs. (The sum and the norm as one op, `TT_ADD_RMS_NORM`,
+/// lost and was deleted: failed-approaches.)
+#[test]
+fn a_residual_sum_and_its_norm_on_tt_are_tt_backend_s() {
+    fn run<B: Backend<Device = TtDevice>>(
+        width: usize,
+        scaled: bool,
+        specials: bool,
+        d: &TtDevice,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let x = tensor::<B, 3>(
+            &floats_of_three_scales(width, 3, specials),
+            [1, 1, width],
+            d,
+        )
+        .mul_scalar(1.0);
+        let h = tensor::<B, 3>(&floats_of_three_scales(64, 5, false), [1, 1, 64], d);
+        let w = tensor::<B, 2>(
+            &floats_of_three_scales(64 * width, 7, false),
+            [64, width],
+            d,
+        );
+        let gamma = tensor::<B, 1>(&floats_of_three_scales(width, 9, false), [width], d);
+        let s = x + h.matmul(w.unsqueeze());
+        let n = if scaled {
+            burn_tt::rms_norm(&s, &gamma, 1e-5).expect("taken")
+        } else {
+            normalise(s.clone(), 1e-5)
+        };
+        (bits_of(n), bits_of(s))
+    }
+    with_device(Config::default(), |d| {
+        for (width, scaled, specials) in [2048, 576]
+            .into_iter()
+            .flat_map(|w| [(w, true), (w, false)])
+            .flat_map(|(w, s)| [(w, s, true), (w, s, false)])
+        {
+            {
+                let what = format!("width {width}, scaled {scaled}, specials {specials}");
+                let want = run::<TtBackend>(width, scaled, specials, &d);
+                burn_tt::reset_fusion_counters();
+                let got = run::<Tt>(width, scaled, specials, &d);
+                assert_same_words(&got.0, &want.0, &format!("{what}: the norm"));
+                assert_same_words(&got.1, &want.1, &format!("{what}: the sum"));
+                if !scaled {
+                    assert_eq!(
+                        burn_tt::fused_count("tt_rms_norm"),
+                        1,
+                        "{what}: the norm one op"
+                    );
+                }
+            }
+        }
+        let x = tensor::<Tt, 3>(&floats_of_three_scales(2048, 3, false), [1, 1, 2048], &d)
+            .mul_scalar(1.0);
+        let (alone, _) = run::<Tt>(2048, false, false, &d);
+        assert_ne!(
+            bits_of(normalise(x, 1e-5)),
+            alone,
+            "the sum reaches the norm"
+        );
+    });
+}

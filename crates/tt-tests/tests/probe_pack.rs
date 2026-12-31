@@ -18,6 +18,7 @@
 use tt_isa::isa::{Bits, Instruction};
 use tt_isa::mailbox;
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
+use tt_tests::data::words;
 use tt_tests::datapath::{dst_round_trip_roles, flat_descriptor, staged_image, OUT, STAGE};
 use tt_tests::harness::{self, in_device, Roles, Run};
 
@@ -46,13 +47,6 @@ fn sentinel_bytes(words: usize) -> Vec<u8> {
         .copied()
         .cycle()
         .take(words * 4)
-        .collect()
-}
-
-fn as_words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
 
@@ -89,7 +83,7 @@ fn round_trip_with_kernel(
             .dump_rows(4)
             .read_back(&[(OUT, PACKED_DATUMS * 4)]),
     );
-    (out.dst, as_words(&out.l1[0]))
+    (out.dst, words(&out.l1[0]))
 }
 
 /// The packer reproduces `Dst` in L1, datum for datum.

@@ -41,12 +41,12 @@ pub fn request(
         to,
         false,
         me,
-        TxnId::new(TXN).unwrap(),
+        TxnId::new(TXN).expect("a transaction id"),
         Niu::Noc0,
     )
     .unwrap_or_else(|e| panic!("a request the encoder refuses: {e:?}"));
     let mut words = mv.words();
-    let first = words.next().unwrap();
+    let first = words.next().expect("the move's request");
     assert!(words.next().is_none(), "one request a read");
     first
 }
@@ -79,7 +79,8 @@ pub fn load(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, run: &Run<'_>) {
         .flat_map(|r| words(r).into_iter().chain([0]))
         .flat_map(u32::to_le_bytes)
         .collect();
-    d.l1_write(w, tile, rl::TABLE, &table).unwrap();
+    d.l1_write(w, tile, rl::TABLE, &table)
+        .expect("a write to the tile's L1");
     for (at, v) in [
         (rl::SEQ, 0),
         (rl::DONE, 0),
@@ -91,36 +92,43 @@ pub fn load(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, run: &Run<'_>) {
         (rl::RET_END, run.window.end),
         (rl::REPS, run.reps),
     ] {
-        d.write32(w, tile, at, v).unwrap();
+        d.write32(w, tile, at, v).expect("a write to the tile's L1");
     }
     for (k, v) in words(&run.requests[0]).into_iter().enumerate() {
-        d.write32(w, tile, rl::REQUEST + 4 * k as u64, v).unwrap();
+        d.write32(w, tile, rl::REQUEST + 4 * k as u64, v)
+            .expect("a write to the tile's L1");
     }
     // The window the image sums and refills starts at the request block's return address.
     d.write32(w, tile, rl::REQUEST + 8, run.window.start)
-        .unwrap();
-    d.write32(w, tile, mailbox::STATUS, 0).unwrap();
+        .expect("a write to the tile's L1");
+    d.write32(w, tile, mailbox::STATUS, 0)
+        .expect("a write to the tile's L1");
     let (core, image, at) = tt_firmware_images::READ_LOOP_B;
-    d.load_and_start(w, tile, core, image, at).unwrap();
+    d.load_and_start(w, tile, core, image, at)
+        .expect("the image starts");
     d.wait_for_status(w, tile, 1_000_000, |s| s == mbox::RUNNING)
-        .unwrap()
+        .expect("a read of the tile's status")
         .expect("the probe did not start");
 }
 
 /// Start run `seq` (1, then up) of what is loaded: each lands the window afresh, its first repetition
 /// untimed.
 pub fn go(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, seq: u32) {
-    d.write32(w, tile, rl::SEQ, seq).unwrap();
+    d.write32(w, tile, rl::SEQ, seq)
+        .expect("a write to the tile's L1");
 }
 
 /// Change how many passes a repetition makes, between runs.
 pub fn set_passes(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, passes: u32) {
-    d.write32(w, tile, rl::PASSES, passes).unwrap();
+    d.write32(w, tile, rl::PASSES, passes)
+        .expect("a write to the tile's L1");
 }
 
 /// Whether `tile` has finished run `seq`.
 pub fn finished(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, seq: u32) -> bool {
-    d.read32(w, tile, rl::DONE).unwrap() == seq
+    d.read32(w, tile, rl::DONE)
+        .expect("a read of the tile's L1")
+        == seq
 }
 
 /// Wait for `tile` to finish run `seq`; `Err` with the image's result if it refused the run.
@@ -128,8 +136,13 @@ pub fn wait(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>, seq: u32) -> Resu
     let (t0, mut polls) = (Instant::now(), 0u32);
     let simulated = d.transport().is_simulated();
     while !finished(d, w, tile, seq) {
-        if d.read32(w, tile, mailbox::STATUS).unwrap() == mbox::DONE {
-            return Err(d.read32(w, tile, mailbox::RESULT).unwrap());
+        if d.read32(w, tile, mailbox::STATUS)
+            .expect("a read of the tile's L1")
+            == mbox::DONE
+        {
+            return Err(d
+                .read32(w, tile, mailbox::RESULT)
+                .expect("a read of the tile's L1"));
         }
         polls += 1;
         let late = match simulated {
@@ -152,8 +165,10 @@ pub fn repetitions(
     (0..u64::from(reps))
         .map(|r| {
             (
-                d.read32(w, tile, rl::CYCLES + 4 * r).unwrap(),
-                d.read32(w, tile, rl::CHECKS + 4 * r).unwrap(),
+                d.read32(w, tile, rl::CYCLES + 4 * r)
+                    .expect("a read of the tile's L1"),
+                d.read32(w, tile, rl::CHECKS + 4 * r)
+                    .expect("a read of the tile's L1"),
             )
         })
         .collect()
@@ -162,13 +177,13 @@ pub fn repetitions(
 /// Hold `tile`'s core: nothing more runs until the next [`load`].
 pub fn hold(d: &mut Dev<'_>, w: &Window, tile: NocCoord<Noc0>) {
     d.set_core_reset(w, tile, tt_firmware_images::READ_LOOP_B.0, true)
-        .unwrap();
+        .expect("the core goes into reset");
 }
 
 /// The image's checksum of a window: the wrapping sum of its words.
 pub fn sum(bytes: &[u8]) -> u32 {
     bytes.chunks_exact(4).fold(0u32, |a, c| {
-        a.wrapping_add(u32::from_le_bytes(c.try_into().unwrap()))
+        a.wrapping_add(u32::from_le_bytes(c.try_into().expect("four bytes a word")))
     })
 }
 

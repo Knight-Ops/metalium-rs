@@ -6,7 +6,8 @@
 //! `silicon_probe_attention_rows`); it prints, the probes read the lines.
 
 use tt_device::Transport;
-use tt_kernels::profile_mode::{Detail, NcStats, PipeStats, ProfileOptions};
+use tt_isa::noc::{Noc0, NocCoord};
+use tt_kernels::profile_mode::{Detail, NcStats, PipeStats, ProfileOptions, TraceSamples};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::DramTensor;
 
@@ -26,19 +27,25 @@ pub fn pipeline<T: Transport>(
         detail: Detail::Pipeline,
         ..ProfileOptions::default()
     };
-    s.profile_mode(Some(options)).unwrap();
-    s.begin_trace().unwrap();
+    s.profile_mode(Some(options))
+        .expect("the profile mode changes between steps");
+    s.begin_trace().expect("a capture starts");
     let out = op(s);
-    let id = s.end_trace().unwrap();
-    s.profile_mode(None).unwrap();
-    s.profile_mode(Some(options)).unwrap();
+    let id = s.end_trace().expect("the capture is a trace");
+    s.profile_mode(None)
+        .expect("the profile mode changes between steps");
+    s.profile_mode(Some(options))
+        .expect("the profile mode changes between steps");
     for _ in 0..3 {
-        s.replay(id).unwrap();
+        s.replay(id).expect("the trace replays");
     }
-    s.sync().unwrap();
-    let report = s.profile_mode(None).unwrap().expect("the mode was on");
-    s.release_trace(id).unwrap();
-    s.free(out).unwrap();
+    s.sync().expect("the card finishes its queue");
+    let report = s
+        .profile_mode(None)
+        .expect("the profile mode changes between steps")
+        .expect("the mode was on");
+    s.release_trace(id).expect("the trace is alive");
+    s.free(out).expect("the tensor is alive");
     let us = |c: u64| c as f64 / report.ticks_per_us;
     for t in report.traces.values() {
         println!(
@@ -46,80 +53,7 @@ pub fn pipeline<T: Transport>(
             t.pipe_dropped, t.overflowed
         );
         let line = |name: &str, p: &PipeStats, n: u64| {
-            let n = n.max(1) as f64;
-            println!(
-                "MEASURE pipeline {what} {name}: {} batches, work {:.0} us, head {:.0}, ring \
-                 {:.0}, issue {:.0}, land {:.0}, starve {:.0}, kernel {:.0}, out_wait {:.0}, \
-                 tail {:.0}, pipe {:.0}, ideal {:.0}, packing tail {:.0}",
-                p.batches as f64 / n,
-                us(p.work) / n,
-                us(p.head) / n,
-                us(p.ring) / n,
-                us(p.issue) / n,
-                us(p.land) / n,
-                us(p.starve) / n,
-                us(p.kernel) / n,
-                us(p.out_wait) / n,
-                us(p.tail) / n,
-                us(p.pipe) / n,
-                us(p.ideal) / n,
-                us(p.packing_tail) / n,
-            );
-            println!(
-                "MEASURE pipeline {what} {name} B: sent {:.1}, gather {:.0} us, transfer ring {:.0}, \
-                 transfer land {:.0}, credit wait {:.0}, credit {:.0}",
-                p.sent as f64 / n,
-                us(p.gather) / n,
-                us(p.transfer_ring) / n,
-                us(p.transfer_land) / n,
-                us(p.credit_wait) / n,
-                us(p.credit) / n,
-            );
-            let c: &NcStats = &p.nc;
-            println!(
-                "MEASURE pipeline {what} {name} NC: {:.0} records ({} lost), strips {:.1}, outputs \
-                 {:.1}; transfer wait {:.0} us, credit wait {:.0}, multicast {:.0}, settle {:.0}, \
-                 credit {:.0}, copy {:.0}, transfer pop {:.0}, output wait {:.0}, write {:.0}, \
-                 output pop {:.0}, other {:.0}, idle {:.0}",
-                c.records as f64 / n,
-                c.lost,
-                c.strips as f64 / n,
-                c.outputs as f64 / n,
-                us(c.transfer_wait) / n,
-                us(c.credit_wait) / n,
-                us(c.multicast) / n,
-                us(c.settle) / n,
-                us(c.credit) / n,
-                us(c.copy) / n,
-                us(c.transfer_pop) / n,
-                us(c.output_wait) / n,
-                us(c.write) / n,
-                us(c.output_pop) / n,
-                us(c.other) / n,
-                us(c.idle) / n,
-            );
-            // Each role's pushing a word against the runner's own rate, and its time draining,
-            // waiting on its stream and retiring batches (`RoleTotals`; the kernel meter, plan
-            // K0). `c/w` at or under `PUSH_BOUND_CYCLES_A_WORD` is the role's own feed.
-            let r = &p.roles;
-            if r.any() {
-                let mut roles = format!("MEASURE pipeline {what} {name} roles:");
-                for t in 0..3 {
-                    let cw = r
-                        .cycles_a_word(t)
-                        .map_or_else(|| "-".to_string(), |c| format!("{c:.2}"));
-                    roles += &format!(
-                        " T{t} {cw} c/w ({:.0} words), push {:.0} us, drain {:.0}, wait {:.0}, \
-                         retire {:.0};",
-                        r.words[t] as f64 / n,
-                        us(r.push[t]) / n,
-                        us(r.drain[t]) / n,
-                        us(r.wait[t]) / n,
-                        us(r.retire[t]) / n,
-                    );
-                }
-                println!("{roles}");
-            }
+            print_stats(what, name, p, n, &us);
         };
         for streams in t.by_op.iter().map(|op| &op.streams) {
             let Some(sample) = streams.samples.first() else {
@@ -169,30 +103,119 @@ pub fn pipeline<T: Transport>(
             }
         }
         if ranked > 0 {
-            for (k, op) in t.by_op.iter().map(|op| &op.streams).enumerate() {
-                let Some(info) = t.ops.get(k) else {
-                    continue;
-                };
-                let units: Vec<UnitRead> = op
-                    .first
-                    .iter()
-                    .map(|b| {
-                        let tile = tiles.get(usize::from(b.unit));
-                        UnitRead {
-                            unit: b.unit,
-                            at: tile.map_or((0, 0), |t| (t.x(), t.y())),
-                            stats: b.stats(),
-                            channels: info.unit_bytes(b.unit).map_or(
-                                [0; CHANNELS],
-                                tt_kernels::profile_mode::OpBytes::span_channels,
-                            ),
-                        }
-                    })
-                    .collect();
-                for l in ranked_units(&units, ranked, &us) {
-                    println!("MEASURE pipeline {what} op {k}: {l}");
+            print_ranked(what, ranked, &tiles, t, &us);
+        }
+    }
+}
+
+/// Prints what one unit's streamed batches (or the sum of `n` units') were spent on, a unit.
+fn print_stats(what: &str, name: &str, p: &PipeStats, n: u64, us: &impl Fn(u64) -> f64) {
+    let n = n.max(1) as f64;
+    println!(
+        "MEASURE pipeline {what} {name}: {} batches, work {:.0} us, head {:.0}, ring \
+                 {:.0}, issue {:.0}, land {:.0}, starve {:.0}, kernel {:.0}, out_wait {:.0}, \
+                 tail {:.0}, pipe {:.0}, ideal {:.0}, packing tail {:.0}",
+        p.batches as f64 / n,
+        us(p.work) / n,
+        us(p.head) / n,
+        us(p.ring) / n,
+        us(p.issue) / n,
+        us(p.land) / n,
+        us(p.starve) / n,
+        us(p.kernel) / n,
+        us(p.out_wait) / n,
+        us(p.tail) / n,
+        us(p.pipe) / n,
+        us(p.ideal) / n,
+        us(p.packing_tail) / n,
+    );
+    println!(
+        "MEASURE pipeline {what} {name} B: sent {:.1}, gather {:.0} us, transfer ring {:.0}, \
+                 transfer land {:.0}, credit wait {:.0}, credit {:.0}",
+        p.sent as f64 / n,
+        us(p.gather) / n,
+        us(p.transfer_ring) / n,
+        us(p.transfer_land) / n,
+        us(p.credit_wait) / n,
+        us(p.credit) / n,
+    );
+    let c: &NcStats = &p.nc;
+    println!(
+        "MEASURE pipeline {what} {name} NC: {:.0} records ({} lost), strips {:.1}, outputs \
+                 {:.1}; transfer wait {:.0} us, credit wait {:.0}, multicast {:.0}, settle {:.0}, \
+                 credit {:.0}, copy {:.0}, transfer pop {:.0}, output wait {:.0}, write {:.0}, \
+                 output pop {:.0}, other {:.0}, idle {:.0}",
+        c.records as f64 / n,
+        c.lost,
+        c.strips as f64 / n,
+        c.outputs as f64 / n,
+        us(c.transfer_wait) / n,
+        us(c.credit_wait) / n,
+        us(c.multicast) / n,
+        us(c.settle) / n,
+        us(c.credit) / n,
+        us(c.copy) / n,
+        us(c.transfer_pop) / n,
+        us(c.output_wait) / n,
+        us(c.write) / n,
+        us(c.output_pop) / n,
+        us(c.other) / n,
+        us(c.idle) / n,
+    );
+    // Each role's pushing a word against the runner's own rate, and its time draining,
+    // waiting on its stream and retiring batches (`RoleTotals`; the kernel meter, plan
+    // K0). `c/w` at or under `PUSH_BOUND_CYCLES_A_WORD` is the role's own feed.
+    let r = &p.roles;
+    if r.any() {
+        let mut roles = format!("MEASURE pipeline {what} {name} roles:");
+        for t in 0..3 {
+            let cw = r
+                .cycles_a_word(t)
+                .map_or_else(|| "-".to_string(), |c| format!("{c:.2}"));
+            roles += &format!(
+                " T{t} {cw} c/w ({:.0} words), push {:.0} us, drain {:.0}, wait {:.0}, \
+                         retire {:.0};",
+                r.words[t] as f64 / n,
+                us(r.push[t]) / n,
+                us(r.drain[t]) / n,
+                us(r.wait[t]) / n,
+                us(r.retire[t]) / n,
+            );
+        }
+        println!("{roles}");
+    }
+}
+
+/// Prints each op's units ranked by how long their reads took to issue ([`ranked_units`]).
+fn print_ranked(
+    what: &str,
+    ranked: usize,
+    tiles: &[NocCoord<Noc0>],
+    t: &TraceSamples,
+    us: &impl Fn(u64) -> f64,
+) {
+    for (k, op) in t.by_op.iter().map(|op| &op.streams).enumerate() {
+        let Some(info) = t.ops.get(k) else {
+            continue;
+        };
+        let units: Vec<UnitRead> = op
+            .first
+            .iter()
+            .map(|b| {
+                let tile = tiles.get(usize::from(b.unit));
+                UnitRead {
+                    unit: b.unit,
+                    at: tile.map_or((0, 0), |t| (t.x(), t.y())),
+                    stats: b.stats(),
+                    channels: info.unit_bytes(b.unit).map_or(
+                        [0; CHANNELS],
+                        tt_kernels::profile_mode::OpBytes::span_channels,
+                    ),
                 }
-            }
+            })
+            .collect();
+        for l in ranked_units(&units, ranked, &us) {
+            println!("MEASURE pipeline {what} op {k}: {l}");
         }
     }
 }

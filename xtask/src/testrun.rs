@@ -26,12 +26,15 @@ pub struct Built {
     pub exe: PathBuf,
     /// The directory `cargo test` would run it from: its package's.
     pub dir: PathBuf,
+    /// Whether it is a folder of gates (`tests/<name>/main.rs`), each a module of it.
+    pub of_gates: bool,
 }
 
 /// One test to run.
 #[derive(Clone)]
 pub struct Selected {
-    /// `binary::path::name`, as it is filtered and reported.
+    /// `gate::path::name`, as it is filtered and reported. The gate is the binary, or the module of a folder of
+    /// gates: a gate keeps its name when it moves into one.
     pub full: String,
     pub bin: Built,
     /// Its name in the binary.
@@ -41,7 +44,11 @@ pub struct Selected {
 impl Selected {
     pub fn new(bin: &Built, test: String) -> Self {
         Selected {
-            full: format!("{}::{test}", bin.name),
+            full: if bin.of_gates {
+                test.clone()
+            } else {
+                format!("{}::{test}", bin.name)
+            },
             bin: bin.clone(),
             test,
         }
@@ -77,8 +84,11 @@ fn built(messages: &str) -> Result<Vec<Built>, String> {
             continue;
         }
         if let Some(exe) = message["executable"].as_str() {
+            let name = message["target"]["name"].str();
+            let source = message["target"]["src_path"].as_str().unwrap_or_default();
             v.push(Built {
-                name: message["target"]["name"].str().to_string(),
+                of_gates: Path::new(source).ends_with(format!("tests/{name}/main.rs")),
+                name: name.to_string(),
                 exe: PathBuf::from(exe),
                 dir: Path::new(message["manifest_path"].str())
                     .parent()
@@ -91,10 +101,52 @@ fn built(messages: &str) -> Result<Vec<Built>, String> {
     Ok(v)
 }
 
+/// A file of integration tests: what the first part of its tests' names says.
+pub struct Gate {
+    pub name: String,
+    pub path: PathBuf,
+    /// The binary it is built into: its own, or that of the folder it is in.
+    pub binary: String,
+}
+
+/// The gates of the crate at `dir`: `tests/<gate>.rs`, and `tests/<folder>/<gate>.rs` of each folder with a `main.rs`.
+pub fn gates(dir: &Path) -> Vec<Gate> {
+    let sources = |dir: &Path| -> Vec<(String, PathBuf)> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let named = entries.filter_map(|e| {
+            let p = e.path();
+            Some((p.file_stem()?.to_str()?.to_string(), p))
+        });
+        named.collect()
+    };
+    let rust = |p: &Path| p.extension().is_some_and(|e| e == "rs");
+    let mut found = Vec::new();
+    for (name, path) in sources(&dir.join("tests")) {
+        if rust(&path) {
+            found.push(Gate {
+                binary: name.clone(),
+                name,
+                path,
+            });
+        } else if path.join("main.rs").exists() {
+            let modules = sources(&path)
+                .into_iter()
+                .filter(|(m, p)| rust(p) && m != "main");
+            found.extend(modules.map(|(module, path)| Gate {
+                name: module,
+                path,
+                binary: name.clone(),
+            }));
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
 /// The test binaries of `crates` the filters can select from, so a filtered run builds only
-/// those (linking all of them takes minutes). A filter selects from the binaries
+/// those (linking all of them takes minutes). A filter selects from the binaries of the [`gates`]
 /// whose name contains its first `::`-separated part. `None`, build everything,
-/// when there are no filters or a filter's first part is in no binary's name: it
+/// when there are no filters or a filter's first part is in no gate's name: it
 /// may be a test path, matched in any binary.
 pub fn targets(
     root: &Path,
@@ -104,24 +156,18 @@ pub fn targets(
     if filters.is_empty() {
         return None;
     }
-    let names: Vec<String> = crates
+    let all: Vec<Gate> = crates
         .iter()
-        .flat_map(|c| std::fs::read_dir(root.join("crates").join(c).join("tests")).into_iter())
-        .flatten()
-        .filter_map(|e| {
-            let p = e.ok()?.path();
-            (p.extension()? == "rs").then_some(())?;
-            Some(p.file_stem()?.to_str()?.to_string())
-        })
+        .flat_map(|c| gates(&root.join("crates").join(c)))
         .collect();
     let mut want = std::collections::BTreeSet::new();
     for f in filters {
-        let bin = f.split("::").next().unwrap_or_default();
-        let hits: Vec<&String> = names.iter().filter(|n| n.contains(bin)).collect();
-        if bin.is_empty() || hits.is_empty() {
+        let gate = f.split("::").next().unwrap_or_default();
+        let hits: Vec<&Gate> = all.iter().filter(|g| g.name.contains(gate)).collect();
+        if gate.is_empty() || hits.is_empty() {
             return None;
         }
-        want.extend(hits.into_iter().cloned());
+        want.extend(hits.into_iter().map(|g| g.binary.clone()));
     }
     Some(want.into_iter().collect())
 }
@@ -335,6 +381,45 @@ mod tests {
         assert_eq!(names, ["step1", "step2"]);
         assert_eq!(built[0].exe, Path::new("/w/target/step1"));
         assert_eq!(built[0].dir, Path::new("/w/crates/a"));
+    }
+
+    /// A gate has the same name in a folder of gates as in a binary of its own, and a filter on it builds the folder.
+    #[test]
+    fn a_gate_keeps_its_name_in_a_folder_of_gates() {
+        let root = std::env::temp_dir().join(format!("xtask-gates-{}", std::process::id()));
+        let tests = root.join("crates/a/tests");
+        for f in [
+            "step1_alone.rs",
+            "isa/main.rs",
+            "isa/step2_moved.rs",
+            "help/mod.rs",
+        ] {
+            let p = tests.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        let wanted = |filter: &str| targets(&root, &["a"], &[filter.to_string()]);
+        assert_eq!(wanted("step2_"), Some(vec!["isa".to_string()]));
+        assert_eq!(
+            wanted("step1_alone::x"),
+            Some(vec!["step1_alone".to_string()])
+        );
+        assert_eq!(wanted("mod"), None, "a helper is no gate");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let artifact = |name: &str, source: &str| {
+            format!(
+                r#"{{"reason":"compiler-artifact","manifest_path":"/w/a/Cargo.toml","target":{{"name":"{name}","src_path":"/w/a/{source}"}},"profile":{{"test":true}},"executable":"/w/{name}"}}"#
+            )
+        };
+        let messages = [
+            artifact("isa", "tests/isa/main.rs"),
+            artifact("step1_alone", "tests/step1_alone.rs"),
+        ];
+        let bins = built(&messages.join("\n")).unwrap();
+        let full = |i: usize, test: &str| Selected::new(&bins[i], test.into()).full;
+        assert_eq!(full(0, "step2_moved::a_test"), "step2_moved::a_test");
+        assert_eq!(full(1, "a_test"), "step1_alone::a_test");
     }
 
     /// A wait counts in full while it runs, late wake-ups included, and a stop counts no more than one step.

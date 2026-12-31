@@ -15,20 +15,9 @@
 
 use tt_device::tlb::WindowKind;
 use tt_tests::backend::{open_card, scrub};
+use tt_tests::data::pattern;
 use tt_tests::harness::{assert_on_silicon, tensix_grid, tile, Dev};
 use tt_ttsim::fork_scope;
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut x = seed | 1;
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            x as u8
-        })
-        .collect()
-}
 
 #[track_caller]
 fn in_two_cards(f: impl FnOnce(&mut Dev<'_>, &mut Dev<'_>)) {

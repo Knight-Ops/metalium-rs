@@ -25,6 +25,8 @@ use tt_isa::isa::Instruction;
 use tt_isa::mailbox::{self, status};
 use tt_isa::noc::{grid, Noc0, NocCoord};
 use tt_isa::tensix::Core;
+use tt_isa::tile::{L1Format, TileImage};
+use tt_kernels::datapath::tile_descriptor;
 
 /// Re-exported so a gate can say `harness::Dev` without caring which target it
 /// is built for. [`crate::backend`] is where the choice is made.
@@ -69,7 +71,7 @@ pub fn tensix_tile() -> NocCoord<Noc0> {
         grid::is_tensix_geometry(x, y),
         "the gates' tile must be a Tensix tile"
     );
-    NocCoord::new(x, y).unwrap()
+    NocCoord::new(x, y).expect("a Tensix tile is a coordinate")
 }
 
 /// The relay tile of a multi-chip gate ([`crate::backend::RELAY_TILE`]).
@@ -79,7 +81,7 @@ pub fn relay_tile() -> NocCoord<Noc0> {
         grid::is_tensix_geometry(x, y),
         "the relay tile must be a Tensix tile"
     );
-    NocCoord::new(x, y).unwrap()
+    NocCoord::new(x, y).expect("a Tensix tile is a coordinate")
 }
 
 /// What to stage before a run and what to read after it.
@@ -259,10 +261,13 @@ impl Outcome {
 fn dst_clear_prelude(dump_rows: u32) -> Vec<Instruction> {
     use tt_isa::sfpu;
     let mut p = Vec::new();
-    p.extend(sfpu::load_f32(0, 0).unwrap());
+    p.extend(sfpu::load_f32(0, 0).expect("a constant for `L0`"));
     for group in 0..dump_rows.div_ceil(4) {
         for cols in [0, sfpu::DST_ODD_COLUMNS] {
-            p.push(sfpu::store(0, sfpu::store_format::FP32, 0, (group * 4) | cols).unwrap());
+            p.push(
+                sfpu::store(0, sfpu::store_format::FP32, 0, (group * 4) | cols)
+                    .expect("a store to `Dst`"),
+            );
         }
     }
     p.push(tt_isa::backend::wait_for_sfpu(
@@ -297,17 +302,20 @@ pub fn run(dev: &mut Dev<'_>, spec: &Run<'_>) -> Outcome {
         Some((x, y)) => crate::backend::tile(dev, x, y),
         None => tensix_tile(),
     };
-    let w: Window = dev.alloc_window(WindowKind::TwoMib).unwrap();
+    let w: Window = dev.alloc_window(WindowKind::TwoMib).expect("a free window");
 
     // The backend has to be out of reset before the coprocessor executes anything,
     // and before the core can start pushing into it.
-    dev.release_tensix_backend(&w, tile).unwrap();
+    dev.release_tensix_backend(&w, tile)
+        .expect("the tile's backend leaves reset");
 
     for (addr, data) in spec.stage {
-        dev.write(&w, tile, *addr, data).unwrap();
+        dev.write(&w, tile, *addr, data)
+            .expect("a write to the tile's L1");
     }
 
-    dev.write32(&w, tile, mailbox::STATUS, 0).unwrap();
+    dev.write32(&w, tile, mailbox::STATUS, 0)
+        .expect("a write to the tile's L1");
     assert!(!spec.trace, "tracing is for role runs");
     let push_window = if ON_SILICON {
         0
@@ -324,14 +332,15 @@ pub fn run(dev: &mut Dev<'_>, spec: &Run<'_>) -> Outcome {
         ..Default::default()
     };
     for (at, v) in d.writes(mailbox::role::Mailbox::single_core()) {
-        dev.write32(&w, tile, at, v).unwrap();
+        dev.write32(&w, tile, at, v)
+            .expect("a write to the tile's L1");
     }
     dev.write(&w, tile, mailbox::PROGRAM, &program_bytes(&program))
-        .unwrap();
+        .expect("a write to the tile's L1");
     for row in 0..spec.dump_rows {
         for col in 0..mailbox::DUMP_ROW_WORDS {
             dev.write32(&w, tile, mailbox::dump_offset(row, col), SENTINEL)
-                .unwrap();
+                .expect("a write to the tile's L1");
         }
     }
 
@@ -342,10 +351,10 @@ pub fn run(dev: &mut Dev<'_>, spec: &Run<'_>) -> Outcome {
         crate::firmware::CORPUS,
         crate::firmware::LOAD_ADDRESS,
     )
-    .unwrap();
+    .expect("the image starts");
     match dev
         .wait_for_status(&w, tile, BUDGET, |s| s == status::DONE)
-        .unwrap()
+        .expect("a read of the tile's status")
     {
         Ok(_) => {}
         Err(WaitError::Panicked { code }) => panic!("firmware panicked, code {code}"),
@@ -357,7 +366,7 @@ pub fn run(dev: &mut Dev<'_>, spec: &Run<'_>) -> Outcome {
         for col in 0..mailbox::DUMP_ROW_WORDS {
             dst.push(
                 dev.read32(&w, tile, mailbox::dump_offset(row, col))
-                    .unwrap(),
+                    .expect("a read of the tile's L1"),
             );
         }
     }
@@ -365,7 +374,8 @@ pub fn run(dev: &mut Dev<'_>, spec: &Run<'_>) -> Outcome {
     let mut l1 = Vec::new();
     for (addr, len) in spec.read_back {
         let mut buf = vec![0u8; *len];
-        dev.read(&w, tile, *addr, &mut buf).unwrap();
+        dev.read(&w, tile, *addr, &mut buf)
+            .expect("a read of the tile's L1");
         l1.push(buf);
     }
     Outcome { dst, l1, trace }
@@ -410,4 +420,15 @@ fn run_roles(dev: &mut Dev<'_>, spec: &Run<'_>, roles: Roles<'_>) -> Outcome {
         },
         Err(e) => panic!("{e}"),
     }
+}
+
+/// A tile image whose datums are `datums`, in the order the unpackers read them.
+pub fn fp32_image(datums: &[u32]) -> Vec<u8> {
+    let image = TileImage::new(tile_descriptor(), L1Format::Fp32).expect("an FP32 tile");
+    let mut bytes = vec![0u8; image.total_bytes()];
+    for (i, d) in datums.iter().enumerate() {
+        let at = image.datum_bit_offset(i) / 8;
+        bytes[at..at + 4].copy_from_slice(&d.to_le_bytes());
+    }
+    bytes
 }

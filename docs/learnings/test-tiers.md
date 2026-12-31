@@ -71,8 +71,8 @@ together.
 `cargo xtask silicon` runs one test a process, one at a time a card, and needs the card's lock
 ([handling runs](silicon-operating-notes.md#handling-the-cards-and-runs)).
 
-- It builds only the binaries a filter can select from: the part of `--filter` before `::` must be in a binary's name.
-  If it is in none, everything is built.
+- It builds only the binaries a filter can select from: the part of `--filter` before `::` must be in the name of a
+  gate, which is a file of `tests/` or of a folder of gates there. If it is in none, everything is built.
 - **`--split` runs a selection over both cards at once,** which the smoke set's length asks for. A test of one card runs on
   whichever is free, so it must open the card it is told (`TT_SILICON_DEVICE`) and pass on either. Its process holds that
   card's lock alone, so the driver's binding refuses it the other. Tests that open both cards are known by name (`TWO_CARD_BINARIES`

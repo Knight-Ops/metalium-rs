@@ -33,11 +33,12 @@ mod ladder_support;
 
 use burn::tensor::DType;
 use burn_tt::{TtBackend, TtDevice};
-use ladder_support::{assert_same, bits};
+use ladder_support::assert_same;
 use tt_models::batched::TracedBatch;
 use tt_models::generate::{FixedShapeDecoder, Shapes};
 use tt_models::llama::{Llama, LlamaConfig};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::compare::bits;
 
 const MAX_LEN: usize = 16;
 const BUCKETS: [usize; 2] = [4, 8];
@@ -66,52 +67,6 @@ fn prompt(seq: usize, len: usize, vocab: usize) -> Vec<i32> {
     (0..len)
         .map(|i| ((7 + 31 * i * i + 13 * i + 17 * seq + 5 * seq * i) % vocab) as i32)
         .collect()
-}
-
-/// `step187`'s synthetic Llamas: shapes SmolLM2 does not have, each two layers.
-fn synthetic_configs() -> Vec<(&'static str, LlamaConfig)> {
-    let base = LlamaConfig {
-        hidden: 64,
-        heads: 2,
-        kv_heads: 2,
-        head_dim: 32,
-        ff: 96,
-        vocab: 100,
-        layers: 2,
-        rope_theta: 10_000.0,
-        eps: 1e-5,
-        tied_head: true,
-    };
-    vec![
-        ("multi-head, tied, ragged vocabulary", base),
-        (
-            "grouped-query 4:1, untied",
-            LlamaConfig {
-                hidden: 128,
-                heads: 4,
-                kv_heads: 1,
-                ff: 160,
-                vocab: 64,
-                rope_theta: 100_000.0,
-                tied_head: false,
-                ..base
-            },
-        ),
-        (
-            "head width 128, ragged width, untied",
-            LlamaConfig {
-                hidden: 96,
-                heads: 2,
-                kv_heads: 1,
-                head_dim: 128,
-                ff: 200,
-                vocab: 77,
-                rope_theta: 500_000.0,
-                tied_head: false,
-                ..base
-            },
-        ),
-    ]
 }
 
 /// Build a batch, checking that its captures and warm-up ran natively (as `ladder_support::traced`
@@ -191,7 +146,7 @@ fn check(model: &Llama<TtBackend>, what: &str, batch: usize, d: &TtDevice) {
 )]
 fn synthetic_llamas_decode_in_a_batch_as_alone() {
     with_device(grid(), |d| {
-        for (what, config) in synthetic_configs() {
+        for (what, config) in ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0]) {
             let model = Llama::<TtBackend>::new(&config, &d);
             for batch in BATCHES {
                 check(&model, what, batch, &d);
@@ -209,7 +164,7 @@ fn synthetic_llamas_decode_in_a_batch_as_alone() {
 )]
 fn a_performance_contract_llama_decodes_in_a_batch_as_alone() {
     with_device(grid(), |d| {
-        for (what, config) in synthetic_configs() {
+        for (what, config) in ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0]) {
             let model = Llama::<TtBackend>::new(&config, &d)
                 .for_inference(burn_tt::Numerics::Performance, Default::default())
                 .unwrap();
@@ -235,7 +190,7 @@ fn a_performance_contract_llama_decodes_in_a_batch_as_alone() {
 )]
 fn swapped_slots_decode_each_others_context() {
     with_device(grid(), |d| {
-        let (_, config) = synthetic_configs()[1];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[1];
         let model = Llama::<TtBackend>::new(&config, &d);
         let b = batched(&model, 8, &d);
         let len = 5;
@@ -282,7 +237,7 @@ fn swapped_slots_decode_each_others_context() {
 )]
 fn a_batched_step_attending_to_too_few_positions_diverges() {
     with_device(grid(), |d| {
-        let (_, config) = synthetic_configs()[0];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[0];
         let model = Llama::<TtBackend>::new(&config, &d);
         let b = batched(&model, 8, &d);
         let len = 9;

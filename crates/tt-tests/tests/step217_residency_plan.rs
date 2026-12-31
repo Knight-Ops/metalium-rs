@@ -25,6 +25,7 @@ use burn_tt::{Tt, TtDevice};
 use tt_kernels::residency::{self, Graph, Hazard, Place, Plan};
 use tt_models::generate::{Shapes, TracedGenerator};
 use tt_models::llama::{Llama, LlamaConfig};
+use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
 
 mod ladder_support;
@@ -232,43 +233,8 @@ fn a_capture_keeps_its_region_below_every_op() {
     });
 }
 
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut tt_kernels::session::Session<tt_ttsim::LibTtsim<'_>>)) {
-    use tt_kernels::session::{Session, TileChoice};
-    if let Err(e) = tt_ttsim::fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut tt_kernels::session::Session<tt_kmd::Kmd>)) {
-    use tt_kernels::session::{Session, TileChoice};
-    if let Err(e) = tt_ttsim::fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(2),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(2, f);
 }
 
 #[test]

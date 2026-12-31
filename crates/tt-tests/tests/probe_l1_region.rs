@@ -42,8 +42,10 @@ use tt_kernels::sfpu::interp::Vector;
 use tt_kernels::sfpu::kernel::{A_ROW, OUT_ROW};
 use tt_kernels::sfpu::reduce::{accumulate_squares, finish_rows, Axis, ReduceOp};
 use tt_kernels::sfpu::{norm, Format, LReg, Program};
-use tt_tests::bench::{pattern, report, Stats, REPS};
+use tt_tests::bench::{report, Stats, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tensix_grid, tile, Dev, ON_SILICON};
+use tt_tests::mover::start;
 
 // ---------------------------------------------------------------------------------------------
 // P1: the statistic chained over units, on the specification model.
@@ -218,16 +220,6 @@ fn released_word() -> u32 {
 const SRC: u32 = 0x2_0000;
 const DST: u32 = 0x6_0000;
 const AREA: u32 = 256 << 10;
-
-fn start(d: &mut Dev<'_>, w: &Window, at: (u8, u8), mover: Mover) -> DataMover<Noc0> {
-    let dram = d.dram_grid(w).unwrap();
-    let t = tile(d, at.0, at.1);
-    let image = match mover {
-        Mover::B => tt_firmware_images::DM_B.1,
-        _ => tt_firmware_images::DM_NC.1,
-    };
-    DataMover::start_on(d, w, t, &dram, mover, image).unwrap()
-}
 
 fn gate() -> [u32; 8] {
     [op::WAIT_CREDIT, start_word(), 1, 0, 0, 0, 0, 0]

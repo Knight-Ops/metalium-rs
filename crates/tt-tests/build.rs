@@ -63,8 +63,8 @@ uint32_t mad_wormhole(uint32_t a, uint32_t b, uint32_t c) {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(have_spec_models)");
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("Cargo sets it"));
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets it"));
     let pages = manifest.join("../../vendor/tt-isa-documentation/TensixTile/TensixCoprocessor");
     build_models(&out_dir, &pages);
 }
@@ -96,7 +96,7 @@ fn build_models(out_dir: &Path, pages: &Path) {
     c += ENTRIES;
     c += "}\n";
     let src = out_dir.join("spec_models.cc");
-    std::fs::write(&src, c).unwrap();
+    std::fs::write(&src, c).expect("OUT_DIR takes a file");
     let obj = out_dir.join("spec_models.o");
     let lib = out_dir.join("libspecmodels.a");
     let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());

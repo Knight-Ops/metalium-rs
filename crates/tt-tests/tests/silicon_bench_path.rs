@@ -33,10 +33,10 @@ use tt_kernels::dm::DataMover;
 use tt_kernels::profile::DeviceProfile;
 use tt_kernels::runtime::{Kernel, Resident, Schedule};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::sfpu::SfpuOp;
 use tt_tests::backend::device_index;
 use tt_tests::bench::{on_card, report, Conditions, Stats, REPS};
 use tt_tests::harness::tensix_tile;
+use tt_tests::ops::{matmul, op};
 use tt_ttsim::fork_scope;
 
 const BUDGET: u64 = 1 << 30;
@@ -988,35 +988,28 @@ fn host_time_per_op() {
     use tt_kernels::session::HostStage;
     use tt_kernels::sfpu::ops::kind_sfpu;
     use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
-    use tt_kernels::tensor::{DramTensor, Eltwise};
+    use tt_kernels::tensor::DramTensor;
     let card = device_index();
     let counts: Vec<usize> = match std::env::var("SWEEP_TILES") {
         Ok(s) => s.split(',').map(|n| n.trim().parse().unwrap()).collect(),
         Err(_) => vec![1, 8, 32],
     };
     const OPS: usize = 50;
-    fn ew(kind: SfpuOp) -> Eltwise {
-        Eltwise {
-            kind,
-            scalar: 0.0,
-            scalar2: 0.0,
-        }
-    }
     type Op<T> = fn(&mut Session<T>, &DramTensor, &DramTensor) -> DramTensor;
     /// The op's name, `a`'s shape, `b`'s shape and the op.
     type Row = (&'static str, [usize; 2], [usize; 2], Op<tt_kmd::Kmd>);
     let ops: [Row; 6] = [
         ("add", [64, 784], [64, 784], |s, a, b| {
-            s.eltwise(ew(kind::ADD), a, Some(b)).unwrap()
+            s.eltwise(op(kind::ADD), a, Some(b)).unwrap()
         }),
         ("add", [512, 512], [512, 512], |s, a, b| {
-            s.eltwise(ew(kind::ADD), a, Some(b)).unwrap()
+            s.eltwise(op(kind::ADD), a, Some(b)).unwrap()
         }),
         ("exp", [512, 512], [1, 1], |s, a, _| {
-            s.eltwise(ew(kind_sfpu::EXP), a, None).unwrap()
+            s.eltwise(op(kind_sfpu::EXP), a, None).unwrap()
         }),
         ("add row", [512, 512], [1, 512], |s, a, b| {
-            s.eltwise(ew(kind::ADD_ROW), a, Some(b)).unwrap()
+            s.eltwise(op(kind::ADD_ROW), a, Some(b)).unwrap()
         }),
         ("sum over cols", [512, 512], [1, 1], |s, a, _| {
             s.reduce(a, ReduceOp::Sum, Axis::Cols).unwrap()
@@ -1140,8 +1133,7 @@ fn host_time_per_op() {
 #[ignore = "benchmark"]
 fn trace_replay_vs_fresh() {
     use tt_kernels::kind;
-    use tt_kernels::matmul::{Fidelity, SrcRoute};
-    use tt_kernels::tensor::{DramTensor, Eltwise};
+    use tt_kernels::tensor::DramTensor;
     let card = device_index();
     let counts: Vec<usize> = match std::env::var("SWEEP_TILES") {
         Ok(s) => s.split(',').map(|n| n.trim().parse().unwrap()).collect(),
@@ -1156,26 +1148,10 @@ fn trace_replay_vs_fresh() {
         b1: &DramTensor,
         w2: &DramTensor,
     ) -> DramTensor {
-        let mm = |s: &mut Session<tt_kmd::Kmd>, a, b| {
-            s.matmul_dram(a, b, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-                .unwrap()
-        };
-        let ew = |s: &mut Session<tt_kmd::Kmd>, kind, a, b| {
-            s.eltwise(
-                Eltwise {
-                    scalar2: 0.0,
-                    kind,
-                    scalar: 0.0,
-                },
-                a,
-                b,
-            )
-            .unwrap()
-        };
-        let h = mm(s, x, w1);
-        let hb = ew(s, kind::ADD_ROW, &h, Some(b1));
-        let r = ew(s, kind::RELU, &hb, None);
-        let y = mm(s, &r, w2);
+        let h = matmul(s, x, w1);
+        let hb = s.eltwise(op(kind::ADD_ROW), &h, Some(b1)).unwrap();
+        let r = s.eltwise(op(kind::RELU), &hb, None).unwrap();
+        let y = matmul(s, &r, w2);
         for t in [h, hb, r] {
             s.free(t).unwrap();
         }

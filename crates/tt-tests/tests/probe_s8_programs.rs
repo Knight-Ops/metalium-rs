@@ -4,52 +4,12 @@
 
 use tt_kernels::attention::{fits_with, BlockItem, Operands, Partials, Softmax};
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Elem;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::ops::programs_placed;
 
-fn with_session(f: impl FnOnce(&mut Session<LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-fn programs_placed(
-    s: &mut Session<LibTtsim<'_>>,
-    f: impl FnOnce(&mut Session<LibTtsim<'_>>),
-) -> Vec<std::collections::BTreeMap<u64, u64>> {
-    use tt_kernels::program_cache::Event;
-    let _ = s.take_program_log();
-    s.set_program_log(true);
-    f(s);
-    let log = s.take_program_log();
-    s.set_program_log(false);
-    log.into_iter()
-        .map(|events| {
-            events
-                .into_iter()
-                .filter_map(|e| match e {
-                    Event::Place { hash, words, .. } => {
-                        Some((hash, (u64::from(words) * 4).next_multiple_of(16)))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect()
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(8, f);
 }
 
 #[test]

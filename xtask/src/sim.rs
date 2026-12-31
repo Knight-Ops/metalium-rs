@@ -36,10 +36,11 @@ usage: cargo xtask sim [options]
   end of what each said, and fails if there is one. Needs `cargo xtask
   fetch-ttsim`; touches no card.
 
-  --filter S            run only tests whose `binary::test` name contains S;
-                        repeatable. S selects from the binaries whose name
-                        contains its part before `::` (only those are built); S
-                        whose part names no integration test selects from all
+  --filter S            run only tests whose `gate::test` name contains S;
+                        repeatable. S selects from the gates (files of tests/,
+                        or of a folder of gates there) whose name contains its
+                        part before `::`, and only their binaries are built; S
+                        whose part names no gate selects from all
   --package P           build and run only this package; repeatable
   --jobs N              tests at a time (default: the CPU count)
   --timeout-secs N      per-test wall-clock limit (default 1800)
@@ -223,6 +224,7 @@ fn summary(ran: &[Ran], elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testrun::gates;
 
     fn opts(line: &str) -> Result<Opts, String> {
         parse(&COMMAND.parse(line.split_whitespace().map(String::from))?)
@@ -246,11 +248,12 @@ mod tests {
     #[test]
     fn the_slow_tests_binaries_exist() {
         let crates = workspace_root().join("crates");
+        let gates = gates(&crates.join("tt-tests"));
         for (test, _) in SLOW {
             let bin = test.split("::").next().unwrap();
-            let gate = crates.join(format!("tt-tests/tests/{bin}.rs"));
             let own = crates.join(bin.replace('_', "-")).join("src/lib.rs");
-            assert!(gate.exists() || own.exists(), "{test}: no such test binary");
+            let gate = gates.iter().any(|g| g.name == bin);
+            assert!(gate || own.exists(), "{test}: no such test binary");
         }
     }
 

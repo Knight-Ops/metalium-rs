@@ -36,13 +36,14 @@ use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
 use burn::tensor::{Int, Tensor};
 use burn_tt::{TtBackend, TtDevice};
-use ladder_support::{assert_same, bits, generate, prompt, traced, traced_equals_eager};
+use ladder_support::{assert_same, generate, prompt, traced, traced_equals_eager};
 use tt_models::generate::{
     generate_fixed, FixedShapeCache, FixedShapeDecoder, GenerateError, Shapes, TracedGenerator,
 };
 use tt_models::kv_cache::FixedCache;
-use tt_models::llama::{Llama, LlamaConfig, Precision, SMOLLM2_135M};
+use tt_models::llama::{Llama, Precision, SMOLLM2_135M};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::bits;
 
 const MAX_LEN: usize = 16;
 const BUCKETS: [usize; 2] = [4, 8];
@@ -57,52 +58,6 @@ const LENGTHS: [usize; 7] = [1, 3, 4, 5, 8, 9, 12];
 /// Decode steps per prompt (the tokens chosen; one fewer are fed back).
 const STEPS: usize = 3;
 
-/// Shapes SmolLM2 does not have, each two layers.
-fn synthetic_configs() -> Vec<(&'static str, LlamaConfig)> {
-    let base = LlamaConfig {
-        hidden: 64,
-        heads: 2,
-        kv_heads: 2,
-        head_dim: 32,
-        ff: 96,
-        vocab: 100,
-        layers: 2,
-        rope_theta: 10_000.0,
-        eps: 1e-5,
-        tied_head: true,
-    };
-    vec![
-        ("multi-head, tied, ragged vocabulary", base),
-        (
-            "grouped-query 4:1, untied",
-            LlamaConfig {
-                hidden: 128,
-                heads: 4,
-                kv_heads: 1,
-                ff: 160,
-                vocab: 64,
-                rope_theta: 100_000.0,
-                tied_head: false,
-                ..base
-            },
-        ),
-        (
-            "head width 128, ragged width, untied",
-            LlamaConfig {
-                hidden: 96,
-                heads: 2,
-                kv_heads: 1,
-                head_dim: 128,
-                ff: 200,
-                vocab: 77,
-                rope_theta: 500_000.0,
-                tied_head: false,
-                ..base
-            },
-        ),
-    ]
-}
-
 /// A Llama `model`'s traced generation of every prompt length against the eager fixed-shape
 /// schedule and the growing cache.
 fn check_llama(model: &Llama<TtBackend>, what: &str, lengths: &[usize], d: &TtDevice) {
@@ -116,7 +71,7 @@ fn check_llama(model: &Llama<TtBackend>, what: &str, lengths: &[usize], d: &TtDe
 )]
 fn synthetic_llamas_generate_as_eagerly() {
     with_device(Config::default(), |d| {
-        for (what, config) in synthetic_configs() {
+        for (what, config) in ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0]) {
             let model = Llama::<TtBackend>::new(&config, &d);
             check_llama(&model, what, &LENGTHS, &d);
         }
@@ -136,7 +91,7 @@ fn synthetic_llamas_generate_as_eagerly() {
 fn a_performance_contract_llama_generates_as_eagerly() {
     use burn::tensor::DType;
     with_device(Config::default(), |d| {
-        for (what, config) in synthetic_configs() {
+        for (what, config) in ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0]) {
             let model = Llama::<TtBackend>::new(&config, &d)
                 .for_inference(burn_tt::Numerics::Performance, Default::default())
                 .unwrap();
@@ -172,7 +127,7 @@ fn a_performance_contract_llama_generates_as_eagerly() {
 )]
 fn one_driver_serves_many_prompts() {
     with_device(Config::default(), |d| {
-        let (_, config) = synthetic_configs()[1];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[1];
         let model = Llama::<TtBackend>::new(&config, &d);
         let g = traced(&model, &shapes(), &d);
         // A generation filling the cache, then shorter ones over what it left.
@@ -192,7 +147,7 @@ fn one_driver_serves_many_prompts() {
 )]
 fn chunks_over_an_unshared_cache_diverge() {
     with_device(Config::default(), |d| {
-        let (_, config) = synthetic_configs()[0];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[0];
         let model = Llama::<TtBackend>::new(&config, &d);
         let g = TracedGenerator::with_private_prefill(&model, &shapes(), &d).unwrap();
         let p = prompt(5, config.vocab);
@@ -226,7 +181,7 @@ fn chunks_over_an_unshared_cache_diverge() {
 fn a_refused_chunk_size_is_dropped_and_the_rest_generate() {
     use tt_models::generate::probe_refuse_chunks_from;
     with_device(Config::default(), |d| {
-        let (_, config) = synthetic_configs()[0];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[0];
         let model = Llama::<TtBackend>::new(&config, &d);
         let p = prompt(12, config.vocab);
         let run = |g: &TracedGenerator<'_, _, _>| {
@@ -261,7 +216,7 @@ fn a_refused_chunk_size_is_dropped_and_the_rest_generate() {
 )]
 fn requests_that_do_not_fit_are_refused_by_name() {
     with_device(Config::default(), |d| {
-        let (_, config) = synthetic_configs()[0];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[0];
         let model = Llama::<TtBackend>::new(&config, &d);
         assert!(matches!(
             TracedGenerator::new(&model, &Shapes::new(MAX_LEN, &[4, MAX_LEN + 1]), &d),
@@ -498,7 +453,7 @@ fn decode_steps_attend_only_to_the_positions_in_use() {
         let whole = Shapes::new(LONG, &BUCKETS).with_steps(&[]);
         assert_eq!(long_shapes().steps, [32, LONG]);
         assert_eq!(whole.steps, [LONG]);
-        let (_, config) = synthetic_configs()[1];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[1];
         let llama = Llama::<TtBackend>::new(&config, &d);
         let g = traced(&llama, &long_shapes(), &d);
         for (len, steps) in [(28, 10), (31, 3), (33, 2)] {
@@ -531,7 +486,7 @@ fn decode_steps_attend_only_to_the_positions_in_use() {
 )]
 fn a_step_attending_to_too_few_positions_diverges() {
     with_device(Config::default(), |d| {
-        let (_, config) = synthetic_configs()[1];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[1];
         let model = Llama::<TtBackend>::new(&config, &d);
         let g = TracedGenerator::new(&model, &long_shapes(), &d).unwrap();
         let p = prompt(36, config.vocab);
@@ -574,7 +529,7 @@ fn chunks_attend_only_to_the_positions_in_use() {
         let whole = long_shapes().with_prefixes(&[]);
         assert_eq!(shapes.prefixes, [8, 32, LONG]);
         assert_eq!(whole.prefixes, [LONG]);
-        let (_, config) = synthetic_configs()[1];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[1];
         let llama = Llama::<TtBackend>::new(&config, &d);
         let g = traced(&llama, &shapes, &d);
         let keys = g.footprint().unwrap()[0]
@@ -617,7 +572,7 @@ fn chunks_attend_only_to_the_positions_in_use() {
 )]
 fn a_chunk_attending_to_too_few_positions_diverges() {
     with_device(Config::default(), |d| {
-        let (_, config) = synthetic_configs()[1];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0, 100_000.0, 500_000.0])[1];
         let model = Llama::<TtBackend>::new(&config, &d);
         let p = prompt(16, config.vocab);
         let ids = |t: &[i32]| {

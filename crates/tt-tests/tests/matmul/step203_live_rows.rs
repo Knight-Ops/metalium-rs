@@ -1,0 +1,208 @@
+//! `docs/guide/matmul.md`, compute under the reads: a product's last tile row
+//! computes only the rows it holds (`tt_kernels::matmul::LiveRows`). An `m = 1` decode product
+//! multiplied all four faces of every tile pair (64 `MVMUL`s at HiFi4) for one row: rows 0-7
+//! need `A`'s faces `(0, k)` and the first half of `SrcB`, 16; rows 0-15 need both halves.
+//!
+//! The claims, each against the same product with the trim off (`set_trim_rows(false)`, the
+//! kernel every gate before this one held to its oracles):
+//! - **Same bits.** Every valid output is the untrimmed product's, bit for bit, across `m` of 1,
+//!   3, 8 (rows 0-7), 9, 15, 16 (rows 0-15), 17 and 33 (every row), `K` whole, ragged and
+//!   K-blocked (an accumulator reloaded), ragged `N`, `B` transposed, at HiFi4 and LoFi, and for
+//!   packed BF16 operands.
+//! - **The rows left out are zero.** `A`'s padding rows in GDDR hold NaN and `A` is read as whole
+//!   tiles, so the untrimmed product carries NaN into its rows past `m` (the control: those rows
+//!   were computed). Trimmed, rows past the computed eight or sixteen are `+0.0`, which every
+//!   padding claim allows, and the claim is unchanged.
+
+use tt_device::tlb::WindowKind;
+use tt_kernels::matmul::{set_trim_rows, Fidelity, LiveRows, SrcRoute};
+use tt_kernels::session::Session;
+use tt_kernels::tensor::Operand;
+use tt_tests::backend::{with_gate_tile, Sess};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
+use tt_tests::harness::BUDGET;
+use tt_tests::padding::{poison_rows, rows_from};
+
+const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
+
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_gate_tile(|s| {
+        // The other paths' gate: products of several tile rows would otherwise run blocked
+        // (`docs/guide/matmul.md`; `step229` gates those).
+        s.set_block_stream(tt_kernels::tensor::BlockStream::Off);
+        f(s);
+    });
+}
+
+/// The first row of the last tile row a trimmed kernel leaves out, if it leaves any: only a job
+/// of that tile row alone trims, and these shapes put a product of more than one tile row in one
+/// job (`m` = 33 computes every row).
+fn first_left_out(m: usize) -> Option<usize> {
+    if m > 32 {
+        return None;
+    }
+    match LiveRows::for_job(m, 0, 1) {
+        LiveRows::Eight => Some(8),
+        LiveRows::Sixteen => Some(16),
+        LiveRows::All => None,
+    }
+}
+
+/// `[m, k] @ op(B)` for `B` stored `[n, k]` when `b_t`, else `[k, n]`.
+struct Case {
+    m: usize,
+    k: usize,
+    n: usize,
+    b_t: bool,
+    k_block: Option<usize>,
+    fidelity: Fidelity,
+}
+
+const fn case(m: usize, k: usize, n: usize, b_t: bool, k_block: Option<usize>) -> Case {
+    Case {
+        m,
+        k,
+        n,
+        b_t,
+        k_block,
+        fidelity: Fidelity::HiFi4,
+    }
+}
+
+const CASES: &[Case] = &[
+    case(1, 64, 64, false, None),
+    case(3, 96, 45, false, None),
+    case(8, 64, 64, true, None),
+    case(9, 64, 40, false, None),
+    case(15, 70, 64, false, None),
+    case(16, 128, 32, true, None),
+    case(17, 64, 64, false, None),
+    case(33, 64, 64, false, None),
+    case(1, 192, 64, false, Some(2)),
+    case(1, 192, 40, true, Some(2)),
+    Case {
+        fidelity: Fidelity::Lo,
+        ..case(1, 64, 64, false, None)
+    },
+    Case {
+        fidelity: Fidelity::Lo,
+        ..case(12, 64, 64, false, None)
+    },
+];
+
+/// Both claims for F32 operands, case by case.
+#[test]
+fn a_last_tile_row_computes_only_its_rows() {
+    with_session(|s| {
+        let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
+        // Whole tiles, so `A`'s NaN padding rows reach the untrimmed product's padding rows.
+        s.set_thin_matmul_reads(false);
+        for (i, c) in CASES.iter().enumerate() {
+            let &Case {
+                m,
+                k,
+                n,
+                b_t,
+                k_block,
+                fidelity,
+            } = c;
+            let label =
+                format!("[{m}, {k}] @ [{k}, {n}] b_t {b_t} k_block {k_block:?} {fidelity:?}");
+            let (rows, cols) = if b_t { (n, k) } else { (k, n) };
+            let a = s.upload(&unit_floats(10 + i as u64, m * k), m, k).unwrap();
+            let b = s
+                .upload(&unit_floats(20 + i as u64, rows * cols), rows, cols)
+                .unwrap();
+            poison_rows(s, &w, &a);
+            s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
+            let product = |s: &mut Session<_>, trim: bool| {
+                set_trim_rows(trim);
+                let out = s.matmul_dram(&a, Operand::new(&b, b_t), (ROUTE, fidelity), BUDGET);
+                set_trim_rows(true);
+                out.unwrap_or_else(|e| panic!("{label}: {e}"))
+            };
+            let whole = product(s, false);
+            let want = s.download(&whole).unwrap();
+            let trimmed = product(s, true);
+            assert_same_bits(&s.download(&trimmed).unwrap(), &want, &label);
+            assert_eq!(trimmed.pad(), whole.pad(), "{label}: the claim");
+            if let Some(from) = first_left_out(m) {
+                // A ragged `K` refills `A`'s padding before the product, so only a whole one
+                // carries the NaN through.
+                if k % 32 == 0 {
+                    assert!(
+                        rows_from(s, &w, &whole, from)
+                            .iter()
+                            .any(|x| !x.is_finite()),
+                        "{label}: control: the untrimmed product computes rows {from} on"
+                    );
+                }
+                assert!(
+                    rows_from(s, &w, &trimmed, from)
+                        .iter()
+                        .all(|x| x.to_bits() == 0),
+                    "{label}: rows {from} on computed"
+                );
+            }
+            s.set_matmul_k_block_limit(None);
+            for t in [whole, trimmed, a, b] {
+                s.free(t).unwrap();
+            }
+            println!("{label}: bit for bit");
+        }
+    });
+}
+
+/// Same bits for packed BF16 operands (their own job builder), whole `K` and K-blocked.
+#[test]
+fn a_bf16_product_computes_only_its_rows() {
+    with_session(|s| {
+        let w = s.device().alloc_window(WindowKind::FourGib).unwrap();
+        let bits = |seed: u64, n: usize| -> Vec<u16> {
+            unit_floats(seed, n)
+                .iter()
+                .map(|x| (x.to_bits() >> 16) as u16)
+                .collect()
+        };
+        for (m, k, n, k_block) in [(1, 128, 64, None), (5, 96, 40, None), (1, 192, 64, Some(2))] {
+            let label = format!("BF16 [{m}, {k}] @ [{k}, {n}] k_block {k_block:?}");
+            let a = s.upload_bf16(&bits(1, m * k), m, k).unwrap();
+            let b = s.upload_bf16(&bits(2, k * n), k, n).unwrap();
+            s.set_matmul_k_block_limit(k_block.and_then(std::num::NonZeroUsize::new));
+            let product = |s: &mut Session<_>, trim: bool| {
+                set_trim_rows(trim);
+                let out = s.matmul_dram(
+                    &tt_kernels::tensor::DramTensor::from_bf16(
+                        a.clone(),
+                        tt_kernels::tensor::Pad::Zero,
+                    ),
+                    &tt_kernels::tensor::DramTensor::from_bf16(
+                        b.clone(),
+                        tt_kernels::tensor::Pad::Zero,
+                    ),
+                    (tt_kernels::matmul::SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
+                    BUDGET,
+                );
+                set_trim_rows(true);
+                out.unwrap_or_else(|e| panic!("{label}: {e}"))
+            };
+            let whole = product(s, false);
+            let want = s.download(&whole).unwrap();
+            let trimmed = product(s, true);
+            assert_same_bits(&s.download(&trimmed).unwrap(), &want, &label);
+            let from = first_left_out(m).expect("a thin product");
+            assert!(
+                rows_from(s, &w, &trimmed, from)
+                    .iter()
+                    .all(|x| x.to_bits() == 0),
+                "{label}: rows {from} on computed"
+            );
+            s.set_matmul_k_block_limit(None);
+            for t in [whole, trimmed] {
+                s.free(t).unwrap();
+            }
+            println!("{label}: bit for bit");
+        }
+    });
+}

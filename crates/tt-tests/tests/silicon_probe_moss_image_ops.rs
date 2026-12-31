@@ -12,6 +12,7 @@ use burn_tt::{TtBackend, TtDevice};
 use tt_models::moss_image::dit::{Dit, DitConfig, MOSS_IMAGE_BASE};
 use tt_models::moss_image::vae::{upsample_nearest, Vae, VaeConfig, FLUX2_VAE};
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::compare::values_of;
 
 fn ramp<B: Backend, const D: usize>(shape: [usize; D], d: &B::Device) -> Tensor<B, D> {
     let n: usize = shape.iter().product();
@@ -74,27 +75,23 @@ fn stage(name: &str, run: impl Fn(&TtDevice) -> Vec<f32> + Send, flex: Option<Ve
     });
 }
 
-fn values<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
 #[test]
 fn which_construct_the_card_refuses() {
     stage(
         "nearest upsampling (6-D broadcast)",
-        |d| values(upsample::<TtBackend>(d)),
-        Some(values(upsample::<Flex>(&FlexDevice))),
+        |d| values_of(upsample::<TtBackend>(d)),
+        Some(values_of(upsample::<Flex>(&FlexDevice))),
     );
     stage(
         "the 2 x 2 patch unfold (6-D permute)",
-        |d| values(unfold::<TtBackend>(d)),
-        Some(values(unfold::<Flex>(&FlexDevice))),
+        |d| values_of(unfold::<TtBackend>(d)),
+        Some(values_of(unfold::<Flex>(&FlexDevice))),
     );
     stage(
         "a tiny DiT forward (8 x 8 latent, 5 text tokens)",
         |d| {
             let dit = Dit::<TtBackend>::new(&TINY_DIT, d);
-            values(dit.forward(ramp([1, 128, 8, 8], d), 500.0, ramp([1, 5, 48], d), &[1]))
+            values_of(dit.forward(ramp([1, 128, 8, 8], d), 500.0, ramp([1, 5, 48], d), &[1]))
         },
         None,
     );
@@ -102,7 +99,7 @@ fn which_construct_the_card_refuses() {
         "a tiny VAE decode (16 x 16 latent tokens)",
         |d| {
             let vae = Vae::<TtBackend>::new(&TINY_VAE, d);
-            values(vae.decode(vae.unpatch(ramp([1, 128, 8, 8], d))))
+            values_of(vae.decode(vae.unpatch(ramp([1, 128, 8, 8], d))))
         },
         None,
     );
@@ -120,7 +117,7 @@ fn which_construct_the_card_refuses_at_full_width() {
                 ..MOSS_IMAGE_BASE
             };
             let dit = Dit::<TtBackend>::new(&cfg, d);
-            values(dit.forward(
+            values_of(dit.forward(
                 ramp([1, 128, 16, 16], d),
                 750.0,
                 ramp([1, 12, 4096], d),
@@ -133,7 +130,7 @@ fn which_construct_the_card_refuses_at_full_width() {
         "the FLUX.2 decoder to 256 x 256",
         |d| {
             let vae = Vae::<TtBackend>::new(&FLUX2_VAE, d);
-            values(vae.decode(vae.unpatch(ramp([1, 128, 16, 16], d))))
+            values_of(vae.decode(vae.unpatch(ramp([1, 128, 16, 16], d))))
         },
         None,
     );
@@ -150,12 +147,12 @@ fn which_decoder_operation_the_card_refuses() {
         stage(
             &format!("nearest upsampling of [1, {c}, {side}, {side}]"),
             move |d| {
-                values(upsample_nearest(ramp::<TtBackend, 4>(
+                values_of(upsample_nearest(ramp::<TtBackend, 4>(
                     [1, c, side, side],
                     d,
                 )))
             },
-            Some(values(upsample_nearest(ramp::<Flex, 4>(
+            Some(values_of(upsample_nearest(ramp::<Flex, 4>(
                 [1, c, side, side],
                 &FlexDevice,
             )))),
@@ -168,7 +165,7 @@ fn which_decoder_operation_the_card_refuses() {
                 let n = GroupNormConfig::new(32, c)
                     .with_epsilon(1e-6)
                     .init::<TtBackend>(d);
-                values(n.forward(ramp([1, c, side, side], d)))
+                values_of(n.forward(ramp([1, c, side, side], d)))
             },
             None,
         );
@@ -178,7 +175,7 @@ fn which_decoder_operation_the_card_refuses() {
                 let k = Conv2dConfig::new([c, c], [3, 3])
                     .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
                     .init::<TtBackend>(d);
-                values(k.forward(ramp([1, c, side, side], d)))
+                values_of(k.forward(ramp([1, c, side, side], d)))
             },
             None,
         );
@@ -192,7 +189,7 @@ fn which_decoder_operation_the_card_refuses() {
                 softcap: None,
                 is_causal: false,
             };
-            values(attention(x.clone(), x.clone(), x, None, None, opts))
+            values_of(attention(x.clone(), x.clone(), x, None, None, opts))
         },
         None,
     );
@@ -200,13 +197,13 @@ fn which_decoder_operation_the_card_refuses() {
         "the pixels as rows: [1, 384, 32, 32] -> [1, 1024, 384] and back",
         |d| {
             let x = ramp::<TtBackend, 4>([1, 384, 32, 32], d);
-            values(
+            values_of(
                 x.reshape([1, 384, 1024])
                     .swap_dims(1, 2)
                     .swap_dims(1, 2)
                     .reshape([1, 384, 32, 32]),
             )
         },
-        Some(values(ramp::<Flex, 4>([1, 384, 32, 32], &FlexDevice))),
+        Some(values_of(ramp::<Flex, 4>([1, 384, 32, 32], &FlexDevice))),
     );
 }

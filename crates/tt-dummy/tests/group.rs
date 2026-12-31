@@ -1,7 +1,7 @@
 //! Four dummy cards in a ring as one group, a server thread a card, as real cards are served (the
 //! simulator serves every chip on one thread): their links found and proved, a step of all four
 //! captured, and jobs of all four run while each card also runs its own. The dummy models no replay
-//! (`README.md`): `crates/tt-tests/tests/step478_mesh_group.rs` replays one on the simulator.
+//! (`README.md`): `crates/tt-tests/tests/mesh/step478_mesh_group.rs` replays one on the simulator.
 
 use burn_tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::mesh_group::{all_gather, attach_with_opener, GroupConfig, GroupStateTraces};

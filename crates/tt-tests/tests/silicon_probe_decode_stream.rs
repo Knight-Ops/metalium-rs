@@ -26,9 +26,10 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, Spread, StreamOrder, TileChoice};
 use tt_kernels::tensor::DramTensor;
 use tt_kernels::tensor::Operand;
-use tt_tests::backend::device_index;
+use tt_tests::backend::with_session;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -39,26 +40,10 @@ const REPS: usize = 8;
 /// Slots a stream's runs land in, at the top of `DATA`.
 const WINDOW: usize = 64;
 
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
 /// One op's time on the card: a trace of `REPS` against a trace of one, each built by `op`
 /// (`tt_tests::bench::trace_slope_us`).
 fn op_us(s: &mut Card, op: impl FnMut(&mut Card)) -> f64 {
     tt_tests::bench::trace_slope_us(s, REPS, WARMUPS, SAMPLES, op)
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Every tile a stream left in unit `u`'s slots equals `w`'s in GDDR.
@@ -84,12 +69,7 @@ fn landed(s: &mut Card, w: &DramTensor, u: usize, tiles: &[[usize; 2]]) {
 #[test]
 #[ignore = "benchmark"]
 fn decode_products_against_their_weight_stream() {
-    let card = device_index();
-    fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         let all = s.tiles().len();
         // The sweep sets the units itself.
         s.set_thin_stream_units(false);
@@ -101,7 +81,7 @@ fn decode_products_against_their_weight_stream() {
         );
         let product = |s: &mut Card, x: &DramTensor, w: &DramTensor| {
             s.matmul_dram(x, w, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-            .unwrap()
+                .unwrap()
         };
         for (name, k, n) in [
             ("qkv", 2048usize, 6144usize),
@@ -111,18 +91,18 @@ fn decode_products_against_their_weight_stream() {
             ("head", 2048, 49152),
             ("135M head", 576, 49152),
         ] {
-            let x = s.upload(&floats(1, k), 1, k).unwrap();
-            let w = s.upload(&floats(2, k * n), k, n).unwrap();
+            let x = s.upload(&unit_floats(1, k), 1, k).unwrap();
+            let w = s.upload(&unit_floats(2, k * n), k, n).unwrap();
             let [rt, ct] = w.grid();
             let bytes = (rt * ct) as f64 * TILE_SLOT as f64;
-            let reference = product(&mut s, &x, &w);
+            let reference = product(s, &x, &w);
             let want = s.download(&reference).unwrap();
             s.free(reference).unwrap();
             // The product's deal: how its time moves with the units it runs on.
             for units in [32usize, 48, 64, 80, 96, 104, all] {
                 s.set_spread(Spread::Fixed(units));
                 let mut last = None;
-                let us = op_us(&mut s, |s| last = Some(product(s, &x, &w)));
+                let us = op_us(s, |s| last = Some(product(s, &x, &w)));
                 let got = s.download(last.as_ref().unwrap()).unwrap();
                 assert_eq!(bits(&got), bits(&want), "{name} on {units}: a replay");
                 println!(
@@ -135,7 +115,7 @@ fn decode_products_against_their_weight_stream() {
                 if units == 64 || units == all {
                     tt_kernels::tensor::probe_skip_a_reads(true);
                     let mut skipped = Vec::new();
-                    let us_b = op_us(&mut s, |s| skipped.push(product(s, &x, &w)));
+                    let us_b = op_us(s, |s| skipped.push(product(s, &x, &w)));
                     tt_kernels::tensor::probe_skip_a_reads(false);
                     for t in skipped {
                         s.free(t).unwrap();
@@ -153,12 +133,12 @@ fn decode_products_against_their_weight_stream() {
                 }
                 for order in [StreamOrder::Columns, StreamOrder::Rows] {
                     let mut tiles = Vec::new();
-                    let us = op_us(&mut s, |s| {
+                    let us = op_us(s, |s| {
                         tiles = s.probe_stream(&w, units, order, WINDOW).unwrap();
                     });
                     let used: Vec<usize> = (0..units).filter(|&u| !tiles[u].is_empty()).collect();
                     for &u in &[used[0], *used.last().unwrap()] {
-                        landed(&mut s, &w, u, &tiles[u]);
+                        landed(s, &w, u, &tiles[u]);
                     }
                     println!(
                         "MEASURE decode-stream {name} [{k}, {n}] B alone {order:?} on {} units: \
@@ -172,8 +152,7 @@ fn decode_products_against_their_weight_stream() {
             s.free(w).unwrap();
             s.free(x).unwrap();
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }
 
 /// Each decode product with its weights stored transposed (`[n, k]`, read through the unpacker's
@@ -184,12 +163,7 @@ fn decode_products_against_their_weight_stream() {
 #[test]
 #[ignore = "benchmark"]
 fn decode_products_with_their_weights_stored_transposed() {
-    let card = device_index();
-    fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         println!(
             "BENCH {{\"kind\":\"conditions\",\"git\":\"{}\",\"release\":{},\"tiles\":{},\"warmups\":{WARMUPS},\"samples\":{SAMPLES},\"reps\":{REPS}}}",
             tt_tests::bench::git_sha(),
@@ -197,8 +171,13 @@ fn decode_products_with_their_weights_stored_transposed() {
             s.tiles().len()
         );
         let product = |s: &mut Card, x: &DramTensor, w: &DramTensor, t: bool| {
-            s.matmul_dram(x, Operand::new(w, t), (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET)
-                .unwrap()
+            s.matmul_dram(
+                x,
+                Operand::new(w, t),
+                (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
+                BUDGET,
+            )
+            .unwrap()
         };
         for (name, k, n) in [
             ("qkv", 2048usize, 6144usize),
@@ -207,18 +186,18 @@ fn decode_products_with_their_weights_stored_transposed() {
             ("down", 8192, 2048),
             ("head", 2048, 49152),
         ] {
-            let values = floats(2, k * n);
+            let values = unit_floats(2, k * n);
             let transposed: Vec<f32> = (0..n * k).map(|i| values[(i % k) * n + i / k]).collect();
-            let x = s.upload(&floats(1, k), 1, k).unwrap();
+            let x = s.upload(&unit_floats(1, k), 1, k).unwrap();
             let w = s.upload(&values, k, n).unwrap();
             let wt = s.upload(&transposed, n, k).unwrap();
             let bytes = (k / 32 * n / 32) as f64 * TILE_SLOT as f64;
-            let reference = product(&mut s, &x, &w, false);
+            let reference = product(s, &x, &w, false);
             let want = s.download(&reference).unwrap();
             s.free(reference).unwrap();
             for (layout, b, t) in [("[k, n]", &w, false), ("[n, k] transposed", &wt, true)] {
                 let mut last = None;
-                let us = op_us(&mut s, |s| last = Some(product(s, &x, b, t)));
+                let us = op_us(s, |s| last = Some(product(s, &x, b, t)));
                 let got = s.download(last.as_ref().unwrap()).unwrap();
                 assert_eq!(bits(&got), bits(&want), "{name} {layout}: a replay");
                 println!(
@@ -231,6 +210,5 @@ fn decode_products_with_their_weights_stored_transposed() {
                 s.free(t).unwrap();
             }
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }

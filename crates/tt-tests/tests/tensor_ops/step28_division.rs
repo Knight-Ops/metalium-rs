@@ -1,0 +1,110 @@
+//! Phase 10 gate (S3): reciprocal and division on the SFPU.
+//!
+//! An approximation, so the Tolerance policy applies twice
+//! (`docs/guide/adding-an-op.md`): the device is held **bit for
+//! bit** to its own program run by the interpreter
+//! (`tt_kernels::sfpu::ops::reference`), and that is held to `burn-flex`'s
+//! correctly rounded `1/x` and `a/b` within **one ulp** -- the bound derived on
+//! `Program::recip` and `ops::divide` from `SFPARECIP`'s documented seed
+//! accuracy and two Newton steps. Special values match IEEE exactly; a
+//! denormal operand or result flushes to a zero of the right sign, as all of
+//! the SFPU's arithmetic does (numerics row D), and is the one documented
+//! difference.
+
+use tt_kernels::sfpu::ops::{kind_sfpu, reference};
+use tt_kernels::tensor::Eltwise;
+use tt_tests::backend::with_gate_tile;
+use tt_tests::compare::{flex, values_of};
+use tt_tests::data::divisible_floats;
+
+/// `got` within `ulps` of `want` (a zero of either sign for a flushed
+/// denormal), NaN by class, infinities and zeros exactly.
+fn close(got: f32, want: f32, ulps: u32, what: &str) {
+    let want = if want != 0.0 && want.abs() < f32::MIN_POSITIVE {
+        0.0f32.copysign(want)
+    } else {
+        want
+    };
+    if want.is_nan() {
+        assert!(got.is_nan(), "{what}: {got} vs NaN");
+    } else if want.is_infinite() || want == 0.0 {
+        assert_eq!(got.to_bits(), want.to_bits(), "{what}: {got} vs {want}");
+    } else {
+        let d = (i64::from(got.to_bits()) - i64::from(want.to_bits())).unsigned_abs();
+        assert!(
+            d <= u64::from(ulps),
+            "{what}: {got:e} vs {want:e}, {d} ulps"
+        );
+    }
+}
+
+#[test]
+fn reciprocal_and_division_are_the_program_and_within_one_ulp_of_flex() {
+    with_gate_tile(|s| {
+        for [r, c] in [[37, 70], [96, 128]] {
+            let (av, bv) = (
+                divisible_floats(r as u64, r * c),
+                divisible_floats(c as u64 + 5, r * c),
+            );
+            let a = s.upload(&av, r, c).unwrap();
+            let b = s.upload(&bv, r, c).unwrap();
+            let (fa, fb) = (flex(&av, r, c), flex(&bv, r, c));
+            let cases = [
+                (
+                    "recip",
+                    kind_sfpu::RECIP,
+                    0.0,
+                    None,
+                    values_of(fa.clone().recip()),
+                ),
+                (
+                    "div",
+                    kind_sfpu::DIV,
+                    0.0,
+                    Some(&b),
+                    values_of(fa.clone() / fb),
+                ),
+                (
+                    "div 3.7",
+                    kind_sfpu::DIV_SCALAR,
+                    3.7,
+                    None,
+                    values_of(fa / 3.7),
+                ),
+            ];
+            for (name, kind, scalar, other, want) in cases {
+                let out = s
+                    .eltwise(
+                        Eltwise {
+                            scalar2: 0.0,
+                            kind,
+                            scalar,
+                        },
+                        &a,
+                        other,
+                    )
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let got = s.download(&out).unwrap();
+                let model = reference(kind, scalar, &av, other.map(|_| bv.as_slice()), r, c);
+                for (i, (g, m)) in got.iter().zip(&model).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        m.to_bits(),
+                        "[{r}, {c}] {name}: element {i}: device {g:e}, program {m:e}"
+                    );
+                }
+                for (i, (m, w)) in model.iter().zip(&want).enumerate() {
+                    close(
+                        *m,
+                        *w,
+                        1,
+                        &format!("[{r}, {c}] {name}: element {i} (a {}, b {})", av[i], bv[i]),
+                    );
+                }
+                s.free(out).unwrap();
+            }
+            s.free(a).unwrap();
+            s.free(b).unwrap();
+        }
+    });
+}

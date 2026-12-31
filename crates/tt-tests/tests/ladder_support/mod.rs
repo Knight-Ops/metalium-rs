@@ -8,22 +8,16 @@ use burn_tt::{TtBackend, TtDevice};
 use tt_models::generate::{
     generate_fixed, EagerDecoder, FixedShapeDecoder, Generation, Shapes, TracedGenerator,
 };
-use tt_models::llama::{Llama, Precision};
+use tt_models::llama::{Llama, LlamaConfig, Precision};
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
-
-pub fn argmax(v: &[f32]) -> usize {
-    (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
-}
+use tt_tests::compare::bits;
+use tt_tests::data::argmax;
 
 /// The top-1 logit's margin over the second.
 pub fn gap(v: &[f32]) -> f32 {
     let mut s = v.to_vec();
     s.sort_by(|a, b| b.total_cmp(a));
     s[0] - s[1]
-}
-
-pub fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// The device's predictions against the host's on the same inputs: finite, and the top-1 equal at
@@ -228,4 +222,50 @@ pub fn traced_equals_eager(
             &format!("{what}, prompt {len}, growing cache"),
         );
     }
+}
+
+/// Shapes SmolLM2 does not have, each two layers, each with its own of `rope_thetas`.
+pub fn synthetic_configs(rope_thetas: [f64; 3]) -> Vec<(&'static str, LlamaConfig)> {
+    let base = LlamaConfig {
+        hidden: 64,
+        heads: 2,
+        kv_heads: 2,
+        head_dim: 32,
+        ff: 96,
+        vocab: 100,
+        layers: 2,
+        rope_theta: rope_thetas[0],
+        eps: 1e-5,
+        tied_head: true,
+    };
+    vec![
+        ("multi-head, tied, ragged vocabulary", base),
+        (
+            "grouped-query 4:1, untied",
+            LlamaConfig {
+                hidden: 128,
+                heads: 4,
+                kv_heads: 1,
+                ff: 160,
+                vocab: 64,
+                rope_theta: rope_thetas[1],
+                tied_head: false,
+                ..base
+            },
+        ),
+        (
+            "head width 128, ragged width, untied",
+            LlamaConfig {
+                hidden: 96,
+                heads: 2,
+                kv_heads: 1,
+                head_dim: 128,
+                ff: 200,
+                vocab: 77,
+                rope_theta: rope_thetas[2],
+                tied_head: false,
+                ..base
+            },
+        ),
+    ]
 }

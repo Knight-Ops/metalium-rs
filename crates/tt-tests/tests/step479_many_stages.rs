@@ -24,6 +24,7 @@ use tt_models::pipeline::{
     Enter, Fed, Left, Schedule, ShardedDecoder, StagedDecoder, TracedPipeline,
 };
 use tt_tests::burn_device::{with_mesh_group, Config};
+use tt_tests::compare::bits;
 
 type T2 = Tensor<TtBackend, 2>;
 type Ids<const D: usize> = Tensor<TtBackend, D, Int>;
@@ -47,10 +48,6 @@ fn values(n: usize, seed: u64) -> Vec<f32> {
 fn on(seed: u64, shape: [usize; 2], d: &TtDevice) -> T2 {
     let v = values(shape[0] * shape[1], seed);
     Tensor::from_data(TensorData::new(v, shape), d).to_device(d)
-}
-
-fn word(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
 }
 
 /// Layers `span` of the decoder: a table before the first and a head after the last. A layer halves
@@ -319,9 +316,9 @@ const NEW: usize = 6;
 /// second chunk, and sampled replies.
 fn given<M: ShardedDecoder<TtBackend>>(g: &TracedPipeline<'_, M, TtBackend>) -> Vec<Vec<u32>> {
     let prompt = ids(37, 1);
-    let mut out = vec![word(&g.prefill(&prompt).unwrap())];
-    out.push(word(&g.decode(5, 37).unwrap()));
-    out.push(word(&g.decode(9, 38).unwrap()));
+    let mut out = vec![bits(&g.prefill(&prompt).unwrap())];
+    out.push(bits(&g.decode(5, 37).unwrap()));
+    out.push(bits(&g.decode(9, 38).unwrap()));
     // From the last boundary kept.
     let longer = [&prompt[..], &[5, 9], &ids(9, 4)].concat();
     let start = g.resumes(39);
@@ -329,7 +326,7 @@ fn given<M: ShardedDecoder<TtBackend>>(g: &TracedPipeline<'_, M, TtBackend>) -> 
     let greedy = Some((&Sampler::Greedy, &mut Draws::new(0)));
     let next = g.prefill_on(&longer[start..], start, greedy).unwrap();
     out.push(vec![next.unwrap() as u32]);
-    out.push(word(&g.decode(33, longer.len()).unwrap()));
+    out.push(bits(&g.decode(33, longer.len()).unwrap()));
     out.push(
         reply(g, &ids(21, 7))
             .into_iter()
@@ -359,9 +356,9 @@ fn a_decoder_gives_the_same_bits_over_one_to_four_stages() {
         let want = {
             let g = TracedGenerator::<_, TtBackend>::new(&whole, &shapes(), &d[0]).unwrap();
             let prompt = ids(37, 1);
-            let mut out = vec![word(&g.prefill(&prompt).unwrap())];
-            out.push(word(&g.decode(5, 37).unwrap()));
-            out.push(word(&g.decode(9, 38).unwrap()));
+            let mut out = vec![bits(&g.prefill(&prompt).unwrap())];
+            out.push(bits(&g.decode(5, 37).unwrap()));
+            out.push(bits(&g.decode(9, 38).unwrap()));
             out
         };
         assert!(want[0] != want[1] && want[1] != want[2]);
@@ -393,7 +390,7 @@ fn a_decoder_gives_the_same_bits_over_one_to_four_stages() {
             assert_eq!(read, Prompted::Part(16), "{n} stages");
             assert_eq!(g.resumes(36), 16);
             g.prefill_on(&ids(37, 1)[16..], 16, None).unwrap();
-            assert_eq!(word(&g.decode(5, 37).unwrap()), want[1], "{n} stages");
+            assert_eq!(bits(&g.decode(5, 37).unwrap()), want[1], "{n} stages");
 
             // The control: chunks 1 and 2 in each other's slots, on every card.
             if n > 1 {
@@ -403,7 +400,7 @@ fn a_decoder_gives_the_same_bits_over_one_to_four_stages() {
                 }
                 assert!(plan.check(5).is_err());
                 let wrong = g.probe_prefill_on(&ids(37, 1), plan).unwrap();
-                assert_ne!(word(&wrong), want[0], "{n} stages");
+                assert_ne!(bits(&wrong), want[0], "{n} stages");
             }
         }
     });
@@ -552,7 +549,7 @@ fn a_decoder_gives_the_same_bits_in_shards_and_in_stages_of_shards() {
         // The control: no part crosses.
         let alone = Shards::new(0..LAYERS, &d[..2], Box::new(EchoEach));
         let g = TracedPipeline::<_, TtBackend>::new([&alone], &shapes(), &d[..2]).unwrap();
-        assert_ne!(word(&g.prefill(&ids(37, 1)).unwrap()), want[0]);
+        assert_ne!(bits(&g.prefill(&ids(37, 1)).unwrap()), want[0]);
     });
 }
 
@@ -568,9 +565,9 @@ fn goes_back(g: &TracedPipeline<'_, Shards, TtBackend>) {
     assert_eq!(g.recalls(&one, 36), 32);
     assert_eq!(g.recall(&one, 36).unwrap(), 32);
     g.prefill_on(&one[32..], 32, None).unwrap();
-    let after = word(&g.decode(5, 37).unwrap());
+    let after = bits(&g.decode(5, 37).unwrap());
     g.prefill(&one).unwrap();
-    assert_eq!(after, word(&g.decode(5, 37).unwrap()));
+    assert_eq!(after, bits(&g.decode(5, 37).unwrap()));
 }
 
 /// What two stages of two shards give in a process of its own that keeps its builds in `dir`, and how

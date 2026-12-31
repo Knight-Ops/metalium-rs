@@ -13,22 +13,12 @@ use tt_device::Transport;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::runtime::{self, Kernel, RunError, Schedule};
 use tt_kernels::session::{reset_tile, restart_roles, unwedge_tile, Session, TileChoice};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::floats_in;
 use tt_ttsim::fork_scope;
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const BUDGET: u64 = 200_000;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
-}
 
 /// A tile away from the gate tile, so a recovery that fails costs only it.
 fn wedge_tile() -> TileChoice {
@@ -81,19 +71,12 @@ fn starved() -> Kernel<'static> {
 
 fn product<T: tt_device::Transport>(s: &mut Session<T>) -> Vec<f32> {
     let mkn = [32, 64, 32];
-    let (a, b) = (floats(9, 32 * 64), floats(10, 64 * 32));
+    let (a, b) = (
+        floats_in(9, 32 * 64, -0.5..0.5),
+        floats_in(10, 64 * 32, -0.5..0.5),
+    );
     s.matmul(&a, &b, mkn, ROUTE, Fidelity::HiFi4, BUDGET)
         .unwrap_or_else(|e| panic!("{e}"))
-}
-
-fn assert_bits(got: &[f32], want: &[f32], what: &str) {
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(
-            g.to_bits(),
-            w.to_bits(),
-            "{what}, element {i}: {g:e} against {w:e}"
-        );
-    }
 }
 
 /// The recovery on a tile that needs none -- the isolated gate before any
@@ -116,7 +99,7 @@ fn the_recovery_on_a_healthy_tile_leaves_it_healthy() {
         let r = restart_roles(dev, tile, &images).unwrap_or_else(|e| panic!("{e}"));
         r.stop(dev, &images).unwrap();
         s.prepare().unwrap_or_else(|e| panic!("{e}"));
-        assert_bits(&product(s), &want, "after an unneeded recovery");
+        assert_same_bits(&product(s), &want, "after an unneeded recovery");
     });
 }
 
@@ -158,7 +141,7 @@ fn a_starved_mvmul_wedges_the_tile_and_the_feeder_releases_it() {
         }
 
         s.prepare().unwrap_or_else(|e| panic!("{e}"));
-        assert_bits(&product(s), &want, "after recovery");
+        assert_same_bits(&product(s), &want, "after recovery");
     });
 }
 
@@ -176,6 +159,6 @@ fn a_session_recovers_a_wedged_tile_by_itself() {
             assert!(matches!(e, RunError::Wedged { .. }), "{e}");
             return;
         }
-        assert_bits(&product(s), &want, "after the session's recovery");
+        assert_same_bits(&product(s), &want, "after the session's recovery");
     });
 }

@@ -7,6 +7,7 @@ fn test(exe: &str, package: &str, name: &str) -> Selected {
         name: "bin".into(),
         exe: exe.into(),
         dir: std::env::temp_dir().join(package),
+        of_gates: false,
     };
     Selected::new(&bin, name.into())
 }

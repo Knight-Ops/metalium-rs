@@ -98,5 +98,5 @@ Each of these was tried or measured. A comment beside the code says so where one
 
 **`tt-tests`**
 
-- A gate that sets an environment variable, a switch or a probe has a test binary of its own, unless its tests run in
-  `fork_scope` children: the tests of one binary share a process, and `tt-kernels` and `burn-tt` keep state in it.
+- Which gates share a binary, and which have one of their own, is in the crate's README, "What is in `tests/`": the tests of
+  one binary share a process under `cargo test`, and `tt-kernels` and `burn-tt` keep state in it.

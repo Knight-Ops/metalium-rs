@@ -1,0 +1,146 @@
+//! A trace's streams stored by the card's DMA (`Session::end_trace`): each
+//! unit's region is encoded straight into the pinned staging ring and written to GDDR by the
+//! card (`tensor::host_bytes_upload_jobs`: B brings it in, NC writes it), not through the BAR.
+//!
+//! The claims, on four units, for a layer's forward pass (products and element-wise ops, so the
+//! streams hold `PAIR_CALL`s whose sections' addresses are filled in at the store):
+//! - **The same bytes:** the same capture stored through the BAR (host DMA off) and by the DMA,
+//!   at the same place in GDDR, reads back byte for byte the same, every unit's region whole
+//!   (stream, sections, padding and the zeros between).
+//! - **A replay queued right after the store**, with no op between, runs what was stored: its
+//!   output is the BAR-stored trace's replay and the eager pass, bit for bit.
+//!
+//! Watched failing (the simulator only, never replayed): with each region's first byte flipped
+//! in the ring after it is encoded (`probe_flip_staged_store`), the readback differs in exactly
+//! that byte of every region, so the bytes compared are the ones the DMA wrote, not what the
+//! BAR-stored trace left at the same place.
+
+use tt_kernels::session::Session;
+use tt_kernels::tensor::DramTensor;
+use tt_kernels::trace::TraceId;
+use tt_tests::backend::with_tiles;
+use tt_tests::compare::bits;
+use tt_tests::data::floats_in;
+use tt_tests::ops::relu_layer;
+
+type Regions = Vec<Option<tt_kernels::session::StoredRegion>>;
+
+/// One capture of the pass, stored with host DMA `dma`, replayed at once: its id, its output
+/// tensor, the replay's output, and its regions as read back.
+fn stored<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    w: &[DramTensor; 4],
+    dma: bool,
+) -> (TraceId, DramTensor, Vec<u32>, Regions) {
+    s.set_host_dma(dma);
+    s.begin_trace().unwrap();
+    let y = relu_layer(s, w);
+    let id = s.end_trace().unwrap();
+    s.set_host_dma(true);
+    // Queued right behind the store, nothing between.
+    s.replay(id).unwrap();
+    let out = s
+        .download(&y)
+        .unwrap()
+        .iter()
+        .map(|v| v.to_bits())
+        .collect();
+    let regions = s.probe_trace_regions(id).unwrap();
+    (id, y, out, regions)
+}
+
+#[test]
+fn a_trace_stored_by_the_dma_is_the_bar_stored_trace_byte_for_byte() {
+    with_tiles(4, |s| {
+        let (batch, input, hidden, out) = (64, 256, 128, 64);
+        let w = [
+            s.upload(&floats_in(1, batch * input, -0.5..0.5), batch, input)
+                .unwrap(),
+            s.upload(&floats_in(2, input * hidden, -0.5..0.5), input, hidden)
+                .unwrap(),
+            s.upload(&floats_in(3, hidden, -0.5..0.5), 1, hidden)
+                .unwrap(),
+            s.upload(&floats_in(4, hidden * out, -0.5..0.5), hidden, out)
+                .unwrap(),
+        ];
+        let eager = {
+            let y = relu_layer(s, &w);
+            let v = bits(&s.download(&y).unwrap());
+            s.free(y).unwrap();
+            v
+        };
+        // A capture first, released: what a first capture decides and keeps (a product's
+        // measured blocks, which move its programs in the cache) is decided before the two
+        // compared, which are then the same capture (a cold first capture's programs lay
+        // elsewhere, run `1796690821`).
+        let (warm, y_warm, ..) = stored(s, &w, true);
+        s.release_trace(warm).unwrap();
+        s.free(y_warm).unwrap();
+        s.sync().unwrap();
+        let (bar, y_bar, out_bar, regions_bar) = stored(s, &w, false);
+        assert_eq!(
+            out_bar, eager,
+            "the BAR-stored trace's replay is the eager pass"
+        );
+        let sections: usize = s.trace_sections(bar).unwrap().iter().map(Vec::len).sum();
+        assert!(
+            sections > 0,
+            "the streams hold PAIR_CALLs whose sections are filled in"
+        );
+        assert!(regions_bar.iter().flatten().count() >= 2);
+        s.release_trace(bar).unwrap();
+        s.free(y_bar).unwrap();
+        s.sync().unwrap();
+
+        let (dma, y_dma, out_dma, regions_dma) = stored(s, &w, true);
+        let at = |r: &Regions| -> Vec<Option<(u32, u64)>> {
+            r.iter()
+                .map(|u| u.as_ref().map(|(c, o, _)| (*c, *o)))
+                .collect()
+        };
+        assert_eq!(
+            at(&regions_dma),
+            at(&regions_bar),
+            "the second capture's regions are where the first's were (a precondition)"
+        );
+        for (u, (a, b)) in regions_bar.iter().zip(&regions_dma).enumerate() {
+            if let (Some((.., a)), Some((.., b))) = (a, b) {
+                let differ = (0..a.len()).filter(|&i| a[i] != b[i]).count();
+                assert_eq!(
+                    differ, 0,
+                    "unit {u}: the DMA-stored region differs from the BAR's"
+                );
+            }
+        }
+        assert_eq!(
+            out_dma, eager,
+            "the DMA-stored trace's replay is the eager pass"
+        );
+        s.release_trace(dma).unwrap();
+        s.free(y_dma).unwrap();
+        s.sync().unwrap();
+
+        #[cfg(not(feature = "silicon"))]
+        {
+            tt_kernels::session::probe_flip_staged_store(true);
+            s.begin_trace().unwrap();
+            let y = relu_layer(s, &w);
+            let flipped = s.end_trace().unwrap();
+            tt_kernels::session::probe_flip_staged_store(false);
+            let regions = s.probe_trace_regions(flipped).unwrap();
+            assert_eq!(at(&regions), at(&regions_bar));
+            for (u, (a, b)) in regions_bar.iter().zip(&regions).enumerate() {
+                if let (Some((.., a)), Some((.., b))) = (a, b) {
+                    let differ: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+                    assert_eq!(
+                        differ,
+                        [0],
+                        "unit {u}: the flipped byte, and only it, differs"
+                    );
+                }
+            }
+            s.release_trace(flipped).unwrap();
+            s.free(y).unwrap();
+        }
+    });
+}

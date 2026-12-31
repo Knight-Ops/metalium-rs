@@ -13,56 +13,13 @@
 
 #![cfg(feature = "silicon")]
 
-use tt_device::tlb::WindowKind;
 use tt_kernels::link::StreamFault;
 use tt_kernels::mesh::{probe_stream, Mesh, MeshError};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::DramTensor;
-use tt_ttsim::fork_scope;
-
-fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sessions = Vec::new();
-        for card in [0u16, 1] {
-            let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-                .unwrap_or_else(|e| panic!("card {card}: {e}"));
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
-            sessions.push(s);
-        }
-        let links = {
-            let [a, b] = &mut sessions[..] else {
-                unreachable!()
-            };
-            let (da, db) = (a.device(), b.device());
-            let wa = da.alloc_window(WindowKind::TwoMib).unwrap();
-            let wb = db.alloc_window(WindowKind::TwoMib).unwrap();
-            tt_tests::bench::wait_for_links(da, &wa, db, &wb, 2, std::time::Duration::from_secs(10))
-        };
-        let sessions: [Session<tt_kmd::Kmd>; 2] = sessions.try_into().ok().unwrap();
-        let mut mesh =
-            Mesh::new(sessions, [links[0], links[1]], tt_firmware_images::ETH_E1).unwrap();
-        f(&mut mesh);
-    }) {
-        panic!("{e}");
-    }
-}
-
-fn fractions(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
+use tt_tests::two_chips::with_mesh;
 
 /// A chain of `chain` exchanges of `[1, cols]` captured as one mesh trace, replayed `replays`
 /// times: an even chain gives each card its own start back. Returns each card's stream stats.
@@ -74,7 +31,7 @@ fn chain_replays(
     seed: u64,
 ) -> Vec<Option<tt_kernels::link::StreamStats>> {
     assert!(chain % 2 == 0);
-    let x = [fractions(seed, cols), fractions(seed + 1, cols)];
+    let x = [unit_floats(seed, cols), unit_floats(seed + 1, cols)];
     let start: Vec<DramTensor> = (0..2)
         .map(|c| mesh.card(c).upload(&x[c], 1, cols).unwrap())
         .collect();
@@ -101,7 +58,7 @@ fn chain_replays(
 /// region (64 KiB) streams through its own ring, no probe.
 #[test]
 fn streamed_sender_lists_replay_bit_for_bit() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for delay in [0, 2_000] {
             probe_stream(Some(4), None, delay);
             let stats = chain_replays(mesh, 16, 2048, 3, 60);
@@ -125,9 +82,9 @@ fn streamed_sender_lists_replay_bit_for_bit() {
 /// replay by name, and both cards' cancelled exchange waits report it rather than hang.
 #[test]
 fn a_stalled_stream_fails_by_name() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         let cols = 2048;
-        let x = [fractions(80, cols), fractions(81, cols)];
+        let x = [unit_floats(80, cols), unit_floats(81, cols)];
         let start: Vec<DramTensor> = (0..2)
             .map(|c| mesh.card(c).upload(&x[c], 1, cols).unwrap())
             .collect();

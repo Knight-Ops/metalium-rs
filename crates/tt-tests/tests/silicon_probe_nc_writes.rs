@@ -22,7 +22,8 @@ use tt_device::tlb::WindowKind;
 use tt_isa::dm::record::{self, TensorRef};
 use tt_isa::dm::{self, op, Mover};
 use tt_kernels::dm::{DataMover, WriteNoc};
-use tt_tests::bench::{median, on_card, pattern, report, Stats, REPS};
+use tt_tests::bench::{median, on_card, report, Stats, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::Dev;
 
 /// Source slots in L1: the writer's tile slots, 64 of them (0x2_0000 on, as the reads' destinations are).

@@ -23,9 +23,9 @@ use tt_kernels::attention_bounded::{shape, shape_of_rows, Bias, Block, Chain, Se
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad, Reuse};
-use tt_tests::backend::device_index;
+use tt_tests::backend::with_session;
 use tt_tests::bench::{report as record, trace_slope_us, Stats};
-use tt_ttsim::fork_scope;
+use tt_tests::data::bf16_floats;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -45,20 +45,6 @@ const STARTS: &str = "tiles,0";
 fn list(name: &str, default: &str) -> Vec<String> {
     let v = std::env::var(name).unwrap_or_else(|_| default.into());
     v.split(',').map(|x| x.trim().to_string()).collect()
-}
-
-/// Uniform on `[-amplitude, amplitude]`, BF16 numbers.
-fn values(seed: u64, n: usize, amplitude: f32) -> Vec<f32> {
-    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let x = ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 * amplitude;
-            f32::from_bits(x.to_bits() & 0xffff_0000)
-        })
-        .collect()
 }
 
 /// By column where the keys start at a channel (`start`), else a tile a channel in turn.
@@ -239,8 +225,8 @@ fn blocks(segment: usize, keys: usize, lb: usize, row: usize, col: usize) -> Vec
 
 fn chunk(s: &mut Card, keys: usize) {
     // Scores of deviation 3.9, as a norm of 3.87 sqrt(d) on both sides brings.
-    let q = values(1, HEADS * ROWS * D, 0.6);
-    let [k, v] = [2, 3].map(|n| values(n, (keys + ROWS) * D, 1.7));
+    let q = bf16_floats(1, HEADS * ROWS * D, 0.6);
+    let [k, v] = [2, 3].map(|n| bf16_floats(n, (keys + ROWS) * D, 1.7));
     let seen = |key: usize, t: usize| key >= 7 && (key < keys || key - keys <= t);
     let mask = |s: bool| if s { 0.0 } else { MASKED };
     let one: Vec<f32> = (0..keys).map(|key| mask(seen(key, 0))).collect();
@@ -317,8 +303,8 @@ fn chunk(s: &mut Card, keys: usize) {
 /// column a sequence for a step's one row, a column a row of a tile for a round's several.
 fn step(s: &mut Card, form: &str, keys: usize, [slots, rows]: [usize; 2]) {
     let t = rows * 32;
-    let q = values(1, slots * t * D, 0.6);
-    let [k, v] = [2, 3].map(|n| values(n, slots * keys * D, 1.7));
+    let q = bf16_floats(1, slots * t * D, 0.6);
+    let [k, v] = [2, 3].map(|n| bf16_floats(n, slots * keys * D, 1.7));
     let cols = if rows == 1 { 1 } else { 32 };
     // Sequence `n` has written all but `n` of its keys, its row `r` sees `r` fewer.
     let seen = |key: usize, n: usize, r: usize| key + n + r % cols < keys;
@@ -401,11 +387,7 @@ fn step(s: &mut Card, form: &str, keys: usize, [slots, rows]: [usize; 2]) {
 #[test]
 #[ignore = "benchmark"]
 fn attention_bounded_at_a_model_s_shapes() {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(device_index(), tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         let numbers = |name: &str, default: &str| -> Vec<usize> {
             let all = list(name, default);
@@ -414,7 +396,7 @@ fn attention_bounded_at_a_model_s_shapes() {
         for form in list("TT_ATTN_FORMS", "chunk,step,round") {
             for keys in numbers("TT_ATTN_KEYS", "4800,17280,66240,263040") {
                 if form == "chunk" {
-                    chunk(&mut s, keys);
+                    chunk(s, keys);
                     continue;
                 }
                 let rows = match form.as_str() {
@@ -424,12 +406,10 @@ fn attention_bounded_at_a_model_s_shapes() {
                 };
                 for slots in numbers("TT_ATTN_SLOTS", "4") {
                     for &rows in &rows {
-                        step(&mut s, &form, keys, [slots, rows]);
+                        step(s, &form, keys, [slots, rows]);
                     }
                 }
             }
         }
-    }) {
-        panic!("{e}");
-    }
+    });
 }

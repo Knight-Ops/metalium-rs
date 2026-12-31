@@ -146,6 +146,7 @@ mod tests {
             name: "bin".into(),
             exe: exe.into(),
             dir: std::env::temp_dir(),
+            of_gates: false,
         };
         Selected::new(&bin, name.into())
     }

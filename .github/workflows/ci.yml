@@ -136,10 +136,6 @@ jobs:
       - name: Clippy (silicon build)
         run: cargo clippy --workspace --all-targets --features tt-tests/silicon
 
-      # Gates of the profiling mode compile with both features only.
-      - name: Clippy (silicon build, profile)
-        run: cargo clippy -p tt-tests --all-targets --features tt-tests/silicon,tt-tests/profile
-
       - name: Cache the pinned Burn test suite
         uses: actions/cache@v4
         with:

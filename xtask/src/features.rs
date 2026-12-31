@@ -23,6 +23,10 @@ const BUILDS: &[&str] = &[
     "--package burn-tt --all-targets --no-default-features --features fusion",
     "--package burn-tt --all-targets --no-default-features --features std,distributed",
     "--package burn-tt --all-targets --features distributed,profile",
+    // The gates for the cards with the profile's in them (`cargo xtask silicon --profile`).
+    "--package tt-tests --all-targets --features silicon,profile",
+    // The gate that writes the push experiment's programs, with the experiment's firmware.
+    "--package tt-tests --test probe_ttinsn_push --features silicon,ttinsn-experiment",
 ];
 
 /// The shipped crates as a user builds them: no gate beside them, and no feature that only a gate turns on.

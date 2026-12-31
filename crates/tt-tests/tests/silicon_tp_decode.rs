@@ -28,9 +28,10 @@
 mod ladder_support;
 
 use burn_tt::{TtConfig, TtDevice};
-use ladder_support::{argmax, bits};
 use tt_models::generate::{Shapes, TracedGenerator};
 use tt_models::llama::{Llama, Precision, SMOLLM2_1_7B_INSTRUCT};
+use tt_tests::compare::bits;
+use tt_tests::data::argmax;
 
 /// "What is the capital of France?" in the model's chat template (`step188`'s).
 const CHAT: [i32; 37] = [
@@ -169,46 +170,7 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
             "MEASURE tp megatron decode: fused {:?}",
             burn_tt::fused_counts()
         );
-        let steps: Vec<_> = meters
-            .iter()
-            .filter(|m| m.trace.starts_with("Step("))
-            .collect();
-        assert!(!steps.is_empty(), "no decode step trace metered");
-        for step in steps {
-            let labels: Vec<&str> = step
-                .last
-                .exchanges
-                .iter()
-                .map(|e| e.label.as_str())
-                .collect();
-            let partials = labels
-                .iter()
-                .filter(|l| l.ends_with("dense partials, read by the halves' sum"))
-                .count();
-            // The greedy pick on the tied head's halves, where the step captures it.
-            let picks = labels
-                .iter()
-                .filter(|l| l.ends_with("read by the pick's choice"))
-                .count();
-            assert_eq!(
-                partials,
-                2 * layers,
-                "{}: two partials a layer: {labels:?}",
-                step.trace
-            );
-            assert!(
-                picks <= 1 && partials + picks == labels.len(),
-                "{}: an exchange neither a row-parallel product's partials nor the pick's: \
-                 {labels:?}",
-                step.trace
-            );
-            println!(
-                "MEASURE tp megatron decode: {} holds {} exchanges ({partials} partials, {picks} \
-                 pick)",
-                step.trace,
-                labels.len()
-            );
-        }
+        only_the_two_partials(&meters, layers);
         assert_eq!(
             split_tokens, tokens,
             "the greedy tokens: Megatron against the oracle"
@@ -242,34 +204,10 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
                 false => format!("{tokens:?} against {default_tokens:?}"),
             }
         );
-        let (flex, _) = Llama::<burn_flex::Flex>::smollm2_1_7b_instruct(
-            SMOLLM2_1_7B_INSTRUCT.layers,
-            Precision::F32,
-            &burn_flex::FlexDevice,
-        )
-        .unwrap();
-        for (name, rows, toks) in [
+        against_burn_flex(&[
             ("megatron (the oracle)", &two, &tokens),
             ("one card's default", &default, &default_tokens),
-        ] {
-            let forced = flex.forced(&CHAT, toks, Precision::F32, &burn_flex::FlexDevice);
-            assert_eq!(
-                argmax(&forced.logits[0]),
-                argmax(&rows[0]),
-                "{name}: the prompt's next token against burn-flex"
-            );
-            let agree = forced
-                .logits
-                .iter()
-                .zip(rows.iter())
-                .filter(|(f, t)| argmax(f) == argmax(t))
-                .count();
-            println!(
-                "MEASURE tp megatron, {name}, against burn-flex F32: top-1 equal at {agree} of {} \
-                 positions (performance contract)",
-                forced.logits.len().min(rows.len())
-            );
-        }
+        ]);
 
         // Negative controls, two layers: card 1's half of the first dealt weight doubled; card
         // 1's `K` half one tile column off.
@@ -293,5 +231,81 @@ fn the_megatron_decode_is_the_one_card_oracles_bit_for_bit() {
         );
     }) {
         panic!("{e}");
+    }
+}
+
+/// Each decode step's exchanges are the partials of `o` and `down`, two a layer, and at most the greedy pick's.
+fn only_the_two_partials(meters: &[burn_tt::tp::TraceMeter], layers: usize) {
+    let steps: Vec<_> = meters
+        .iter()
+        .filter(|m| m.trace.starts_with("Step("))
+        .collect();
+    assert!(!steps.is_empty(), "no decode step trace metered");
+    for step in steps {
+        let labels: Vec<&str> = step
+            .last
+            .exchanges
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect();
+        let partials = labels
+            .iter()
+            .filter(|l| l.ends_with("dense partials, read by the halves' sum"))
+            .count();
+        // The greedy pick on the tied head's halves, where the step captures it.
+        let picks = labels
+            .iter()
+            .filter(|l| l.ends_with("read by the pick's choice"))
+            .count();
+        assert_eq!(
+            partials,
+            2 * layers,
+            "{}: two partials a layer: {labels:?}",
+            step.trace
+        );
+        assert!(
+            picks <= 1 && partials + picks == labels.len(),
+            "{}: an exchange neither a row-parallel product's partials nor the pick's: \
+                 {labels:?}",
+            step.trace
+        );
+        println!(
+            "MEASURE tp megatron decode: {} holds {} exchanges ({partials} partials, {picks} \
+                 pick)",
+            step.trace,
+            labels.len()
+        );
+    }
+}
+
+/// A run by its name: its logits and its tokens.
+type Run<'a> = (&'a str, &'a [Vec<f32>], &'a [i32]);
+
+/// Each run's tokens against burn-flex in F32 fed the same tokens.
+fn against_burn_flex(runs: &[Run<'_>]) {
+    let (flex, _) = Llama::<burn_flex::Flex>::smollm2_1_7b_instruct(
+        SMOLLM2_1_7B_INSTRUCT.layers,
+        Precision::F32,
+        &burn_flex::FlexDevice,
+    )
+    .unwrap();
+    for &(name, rows, toks) in runs {
+        let forced = flex.forced(&CHAT, toks, Precision::F32, &burn_flex::FlexDevice);
+        assert_eq!(
+            argmax(&forced.logits[0]),
+            argmax(&rows[0]),
+            "{name}: the prompt's next token against burn-flex"
+        );
+        let agree = forced
+            .logits
+            .iter()
+            .zip(rows.iter())
+            .filter(|(f, t)| argmax(f) == argmax(t))
+            .count();
+        println!(
+            "MEASURE tp megatron, {name}, against burn-flex F32: top-1 equal at {agree} of {} \
+                 positions (performance contract)",
+            forced.logits.len().min(rows.len())
+        );
     }
 }

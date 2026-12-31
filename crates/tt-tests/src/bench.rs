@@ -26,20 +26,6 @@ pub fn median(mut v: Vec<Duration>) -> Duration {
     v[v.len() / 2]
 }
 
-/// Xorshift bytes: no two 4-byte words of a buffer alike in practice, so a move
-/// that lands at the wrong offset does not compare equal.
-pub fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
-
 /// The median and spread of a set of samples.
 #[derive(Copy, Clone, Debug)]
 pub struct Stats {
@@ -337,13 +323,13 @@ pub fn replay_us<T: tt_device::Transport>(
     let mut v: Vec<f64> = (0..warmups + samples)
         .map(|_| {
             let t = std::time::Instant::now();
-            s.replay(trace).unwrap();
-            s.sync().unwrap();
+            s.replay(trace).expect("the trace replays");
+            s.sync().expect("the card finishes its queue");
             t.elapsed().as_secs_f64() * 1e6
         })
         .skip(warmups)
         .collect();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(|a, b| a.partial_cmp(b).expect("times are numbers"));
     v[v.len() / 2]
 }
 
@@ -360,11 +346,11 @@ pub fn trace_slope_us<T: tt_device::Transport>(
 ) -> f64 {
     assert!(reps > 1, "a slope needs at least two copies");
     let mut trace = |s: &mut tt_kernels::session::Session<T>, n: usize| {
-        s.begin_trace().unwrap();
+        s.begin_trace().expect("a capture starts");
         for _ in 0..n {
             op(s);
         }
-        s.end_trace().unwrap()
+        s.end_trace().expect("the capture is a trace")
     };
     let one = trace(s, 1);
     let many = trace(s, reps);
@@ -372,8 +358,8 @@ pub fn trace_slope_us<T: tt_device::Transport>(
         replay_us(s, one, warmups, samples),
         replay_us(s, many, warmups, samples),
     );
-    s.release_trace(one).unwrap();
-    s.release_trace(many).unwrap();
+    s.release_trace(one).expect("the trace is alive");
+    s.release_trace(many).expect("the trace is alive");
     (tn - t1) / (reps - 1) as f64
 }
 
@@ -580,19 +566,19 @@ mod silicon {
         /// counter against the host over 100 ms.
         pub fn measure(d: &mut Dev<'_>, card: u16, tile: NocCoord<Noc0>) -> Conditions {
             use tt_isa::arc::tag;
-            let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-            let table = TelemetryTable::read(d, &w).unwrap();
-            let mut read = |t| table.read_tag(d, &w, t).unwrap();
+            let w = d.alloc_window(WindowKind::TwoMib).expect("a free window");
+            let table = TelemetryTable::read(d, &w).expect("the telemetry table");
+            let mut read = |t| table.read_tag(d, &w, t).expect("the telemetry table");
             let aiclk_mhz = read(tag::AICLK);
             let gddr_mts = read(tag::GDDR_SPEED);
             let gddr_channels = read(tag::ENABLED_GDDR).map(u32::count_ones);
             // Bracketed by host reads either side, so the PCIe round trip is
             // in both ends and cancels.
             let over = Duration::from_millis(100);
-            let c0 = d.wall_clock(&w, tile).unwrap();
+            let c0 = d.wall_clock(&w, tile).expect("the tile's clock");
             let h0 = std::time::Instant::now();
             std::thread::sleep(over);
-            let c1 = d.wall_clock(&w, tile).unwrap();
+            let c1 = d.wall_clock(&w, tile).expect("the tile's clock");
             let host_us = h0.elapsed().as_secs_f64() * 1e6;
             Conditions {
                 card,
@@ -621,12 +607,16 @@ pub fn wait_for_links<T: tt_device::Transport, U: tt_device::Transport>(
     want: usize,
     timeout: std::time::Duration,
 ) -> Vec<tt_kernels::link::Link> {
-    let (ga, gb) = (a.ethernet_grid(wa).unwrap(), b.ethernet_grid(wb).unwrap());
+    let (ga, gb) = (
+        a.ethernet_grid(wa).expect("the chip's Ethernet tiles"),
+        b.ethernet_grid(wb).expect("the chip's Ethernet tiles"),
+    );
     let started = std::time::Instant::now();
     let mut attempts = 0u32;
     loop {
         attempts += 1;
-        let links = tt_kernels::link::discover(a, wa, &ga, b, wb, &gb).unwrap();
+        let links =
+            tt_kernels::link::discover(a, wa, &ga, b, wb, &gb).expect("the chips are linked");
         if links.len() >= want {
             if attempts > 1 {
                 println!(

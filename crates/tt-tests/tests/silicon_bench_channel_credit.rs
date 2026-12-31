@@ -31,8 +31,10 @@ use tt_isa::noc::Noc0;
 use tt_kernels::channel::{self, Ring, Slots};
 use tt_kernels::dm::{DataMover, L1Writes};
 use tt_tests::backend::{device_index, GATE_TILE};
-use tt_tests::bench::{on_card, pattern, report, Conditions, Stats, REPS};
+use tt_tests::bench::{on_card, report, Conditions, Stats, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
+use tt_tests::mover::start;
 
 const PRODUCER: (u8, u8) = GATE_TILE;
 const CONSUMER: (u8, u8) = (GATE_TILE.0 + 1, GATE_TILE.1);
@@ -79,16 +81,6 @@ struct Pair {
     p_b: DataMover<Noc0>,
     c_b: DataMover<Noc0>,
     c_nc: DataMover<Noc0>,
-}
-
-fn start(d: &mut Dev<'_>, w: &Window, at: (u8, u8), mover: Mover) -> DataMover<Noc0> {
-    let dram = d.dram_grid(w).unwrap();
-    let t = tile(d, at.0, at.1);
-    let image = match mover {
-        Mover::B => tt_firmware_images::DM_B.1,
-        _ => tt_firmware_images::DM_NC.1,
-    };
-    DataMover::start_on(d, w, t, &dram, mover, image).unwrap()
 }
 
 fn pair(d: &mut Dev<'_>, w: &Window) -> Pair {

@@ -1112,45 +1112,83 @@ fn serves_users(label: &str, config: EngineConfig, cases: &'static [Case], effor
                     tokens as f64 / secs
                 );
             }
-            println!("the first: {:?}", alone[0]);
-            println!("the long prompt's: {:?}", long.0[0]);
-            assert!(alone[0].reply.content.contains("Paris"), "{:?}", alone[0]);
-            assert!(alone[2].reply.content.contains("408"), "{:?}", alone[2]);
-            assert_eq!(beside.0, alone, "greedy replies beside each other");
-            assert_eq!(
-                long.0[1..],
-                alone[1..],
-                "greedy replies beside a long prompt"
-            );
-            let found = &long.0[0].reply.content;
-            assert!(found.contains("cobalt-4417"), "{:?}", long.0[0]);
-            assert_eq!(
-                from_slot.0[0], long.0[0],
-                "a long prompt gone on from its slot and read whole beside the others"
-            );
-            assert_eq!(resumed.0, from_slot.0, "gone on from the staging cache");
-            for t in &turns {
-                assert!(t.0[0].reply.content.contains("cobalt-4417"), "{t:?}");
-            }
-            // The time to a reply's first tokens is a prompt's, most of it: a turn that starts over
-            // takes longer than its first did.
-            for (first, second) in [(0, 2), (1, 3)] {
-                let [first, second] = [first, second].map(|t| &turns[t]);
-                let per_token = beside.1 / beside.0.iter().map(|s| s.tokens).max().unwrap() as f64;
-                let reading = |t: &(Vec<Answered>, f64)| t.1 - per_token * t.0[0].tokens as f64;
-                assert!(
-                    reading(second) < reading(first) / 2.0,
-                    "a second turn read its prompt in {:.2} s, the first in {:.2}",
-                    reading(second),
-                    reading(first)
-                );
-            }
-            assert_eq!(drawn.0[0], drawn.0[1], "a seeded reply twice");
-            assert_ne!(drawn.0[0], drawn.0[2], "another seed, the same reply");
+            let given = Given {
+                alone: &alone,
+                beside: &beside,
+                long: &long,
+                from_slot: &from_slot,
+                resumed: &resumed,
+                turns: &turns,
+                drawn: &drawn,
+            };
+            given.check();
         })
         .unwrap();
     }) {
         panic!("{e}");
+    }
+}
+
+/// Replies asked for at once, and the seconds until all were there.
+type Together = (Vec<Answered>, f64);
+
+/// What [`serves_users`]' client was answered.
+struct Given<'a> {
+    alone: &'a [Answered],
+    beside: &'a Together,
+    long: &'a Together,
+    from_slot: &'a Together,
+    resumed: &'a Together,
+    turns: &'a [Together],
+    drawn: &'a Together,
+}
+
+impl Given<'_> {
+    fn check(&self) {
+        let Self {
+            alone,
+            beside,
+            long,
+            from_slot,
+            resumed,
+            turns,
+            drawn,
+        } = *self;
+        println!("the first: {:?}", alone[0]);
+        println!("the long prompt's: {:?}", long.0[0]);
+        assert!(alone[0].reply.content.contains("Paris"), "{:?}", alone[0]);
+        assert!(alone[2].reply.content.contains("408"), "{:?}", alone[2]);
+        assert_eq!(beside.0, alone, "greedy replies beside each other");
+        assert_eq!(
+            long.0[1..],
+            alone[1..],
+            "greedy replies beside a long prompt"
+        );
+        let found = &long.0[0].reply.content;
+        assert!(found.contains("cobalt-4417"), "{:?}", long.0[0]);
+        assert_eq!(
+            from_slot.0[0], long.0[0],
+            "a long prompt gone on from its slot and read whole beside the others"
+        );
+        assert_eq!(resumed.0, from_slot.0, "gone on from the staging cache");
+        for t in turns {
+            assert!(t.0[0].reply.content.contains("cobalt-4417"), "{t:?}");
+        }
+        // The time to a reply's first tokens is a prompt's, most of it: a turn that starts over
+        // takes longer than its first did.
+        for (first, second) in [(0, 2), (1, 3)] {
+            let [first, second] = [first, second].map(|t| &turns[t]);
+            let per_token = beside.1 / beside.0.iter().map(|s| s.tokens).max().unwrap() as f64;
+            let reading = |t: &Together| t.1 - per_token * t.0[0].tokens as f64;
+            assert!(
+                reading(second) < reading(first) / 2.0,
+                "a second turn read its prompt in {:.2} s, the first in {:.2}",
+                reading(second),
+                reading(first)
+            );
+        }
+        assert_eq!(drawn.0[0], drawn.0[1], "a seeded reply twice");
+        assert_ne!(drawn.0[0], drawn.0[2], "another seed, the same reply");
     }
 }
 

@@ -7,6 +7,7 @@
 //! bench builds, and stops before generating: every value is garbage on a dummy.
 
 use burn_tt::TtDevice;
+use serde_json::json;
 use tt_kernels::profile_mode::entries::{Core, Kind};
 use tt_kernels::profile_mode::mover::Soft;
 
@@ -388,7 +389,6 @@ impl CostModel {
 /// The trace's GDDR bytes by who wrote them (`read`, each [first read in an op, read again]) and by
 /// who reads them after.
 fn traffic_json(rows: &[OpRow]) -> serde_json::Value {
-    use serde_json::json;
     use tt_kernels::profile_mode::traffic::{Source, Traffic};
     let mut all = Traffic::default();
     rows.iter().for_each(|r| all.add(&r.traffic));
@@ -927,7 +927,6 @@ pub fn write_plan(
     report: &burn_tt::startup::Report,
     cost: &CostModel,
 ) -> std::io::Result<Vec<std::path::PathBuf>> {
-    use serde_json::json;
     std::fs::create_dir_all(dir)?;
     let notes = capture_notes(report);
     let mut written = Vec::new();
@@ -952,63 +951,9 @@ pub fn write_plan(
             .find(|r| !r.thread.starts_with("mesh card"))
             .or_else(|| stored.first())
             .copied();
-        let cards: Vec<serde_json::Value> = stored
-            .iter()
-            .map(|r| {
-                json!({
-                    "thread": r.thread,
-                    "pass": r.pass,
-                    "digest": r.digest.map(|d| format!("{d:016x}")),
-                    "units": r.units,
-                    "entries": r.entries,
-                    "entries_max": r.entries_max,
-                    "top_level": r.top_level,
-                    "gddr_bytes": r.gddr_bytes,
-                    "programs_max": r.programs_max,
-                })
-            })
-            .collect();
-        // Each unit's slots by core and kind, summed over the ops: what its `entries` hold less its
-        // own stream's padding and closing wait.
-        let mut kinds =
-            vec![tt_kernels::profile_mode::entries::Kinds::default(); t.footprint.len()];
-        for (u, b) in t.ops.iter().flat_map(|op| &op.unit_bytes) {
-            if let Some(k) = kinds.get_mut(usize::from(*u)) {
-                tt_kernels::profile_mode::entries::add(k, b);
-            }
-        }
-        let units: Vec<serde_json::Value> = t
-            .footprint
-            .iter()
-            .enumerate()
-            .filter_map(|(u, f)| f.as_ref().map(|f| (u, f)))
-            .map(|(u, f)| {
-                let counted = kinds[u].iter().flatten().sum::<u64>();
-                json!({
-                    "unit": u,
-                    "entries": f.stream.entries,
-                    "padding": f.stream.padding,
-                    "in_no_op": i64::from(f.stream.entries)
-                        - i64::from(f.top_level_padding)
-                        - i64::from(f.closing_entries)
-                        - counted as i64,
-                    "kinds": kinds_json(&kinds[u]),
-                    "top_level_entries": f.top_level_entries,
-                    "top_level_padding": f.top_level_padding,
-                    "closing_entries": f.closing_entries,
-                    "gddr_bytes": f.gddr_bytes,
-                    "program_store_bytes": f.program_store_bytes,
-                    "programs": f.programs,
-                    "program_bytes": f.program_bytes,
-                    "cache_held_bytes": f.cache_held_bytes,
-                    "cache_bytes": f.cache_bytes,
-                    "stream_restores": f.stream_restores,
-                    "stream_restore_bytes": f.stream_restore_bytes,
-                    "store_by_residue_bytes": f.store_by_residue_bytes,
-                    "store_by_hash_bytes": f.store_by_hash_bytes,
-                })
-            })
-            .collect();
+        let cards = cards_json(&stored);
+
+        let units = units_json(t);
         // Slots the streams hold that no op was counted with: none, or the kinds miss something.
         let in_no_op: i64 = units.iter().filter_map(|u| u["in_no_op"].as_i64()).sum();
         let held_max = t
@@ -1025,17 +970,7 @@ pub fn write_plan(
             .filter(|(n, _, _)| n.as_deref() == Some(t.name.as_str()))
             .map(|(_, l, d)| json!({ "kind": l, "detail": d }))
             .collect();
-        // What the program stores would hold keyed by hash once across the card's units.
-        let store_by_hash_card: u64 = {
-            let mut seen = std::collections::HashSet::new();
-            t.footprint
-                .iter()
-                .flatten()
-                .flat_map(|f| &f.store_hashes)
-                .filter(|(h, _)| seen.insert(*h))
-                .map(|&(_, b)| u64::from(b))
-                .sum()
-        };
+        let store_by_hash_card = store_by_hash_card(t);
         let summary = json!({
             "trace": t.name,
             "id": t.id,
@@ -1119,6 +1054,81 @@ pub fn write_plan(
     std::fs::write(&path, serde_json::to_string_pretty(&plan)? + "\n")?;
     written.push(path);
     Ok(written)
+}
+
+/// What each unit holds of a trace, as JSON: its stream's entries by core and kind, its bytes and its programs.
+fn units_json(t: &TracePlan) -> Vec<serde_json::Value> {
+    // Each unit's slots by core and kind, summed over the ops: what its `entries` hold less its
+    // own stream's padding and closing wait.
+    let mut kinds = vec![tt_kernels::profile_mode::entries::Kinds::default(); t.footprint.len()];
+    for (u, b) in t.ops.iter().flat_map(|op| &op.unit_bytes) {
+        if let Some(k) = kinds.get_mut(usize::from(*u)) {
+            tt_kernels::profile_mode::entries::add(k, b);
+        }
+    }
+    t.footprint
+        .iter()
+        .enumerate()
+        .filter_map(|(u, f)| f.as_ref().map(|f| (u, f)))
+        .map(|(u, f)| {
+            let counted = kinds[u].iter().flatten().sum::<u64>();
+            json!({
+                "unit": u,
+                "entries": f.stream.entries,
+                "padding": f.stream.padding,
+                "in_no_op": i64::from(f.stream.entries)
+                    - i64::from(f.top_level_padding)
+                    - i64::from(f.closing_entries)
+                    - counted as i64,
+                "kinds": kinds_json(&kinds[u]),
+                "top_level_entries": f.top_level_entries,
+                "top_level_padding": f.top_level_padding,
+                "closing_entries": f.closing_entries,
+                "gddr_bytes": f.gddr_bytes,
+                "program_store_bytes": f.program_store_bytes,
+                "programs": f.programs,
+                "program_bytes": f.program_bytes,
+                "cache_held_bytes": f.cache_held_bytes,
+                "cache_bytes": f.cache_bytes,
+                "stream_restores": f.stream_restores,
+                "stream_restore_bytes": f.stream_restore_bytes,
+                "store_by_residue_bytes": f.store_by_residue_bytes,
+                "store_by_hash_bytes": f.store_by_hash_bytes,
+            })
+        })
+        .collect()
+}
+
+/// What the program stores of a trace would hold keyed by hash once across the card's units.
+fn store_by_hash_card(t: &TracePlan) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    t.footprint
+        .iter()
+        .flatten()
+        .flat_map(|f| &f.store_hashes)
+        .filter(|(h, _)| seen.insert(*h))
+        .map(|&(_, b)| u64::from(b))
+        .sum()
+}
+
+/// The stored records of a trace, a card's each.
+fn cards_json(stored: &[&burn_tt::startup::TraceRecord]) -> Vec<serde_json::Value> {
+    stored
+        .iter()
+        .map(|r| {
+            json!({
+                "thread": r.thread,
+                "pass": r.pass,
+                "digest": r.digest.map(|d| format!("{d:016x}")),
+                "units": r.units,
+                "entries": r.entries,
+                "entries_max": r.entries_max,
+                "top_level": r.top_level,
+                "gddr_bytes": r.gddr_bytes,
+                "programs_max": r.programs_max,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

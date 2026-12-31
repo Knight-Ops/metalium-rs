@@ -22,7 +22,10 @@ pub fn round_trip(v: &[f32], rows: usize, cols: usize) -> Vec<f32> {
         let tile = &packed[(r / 32 * ct + c / 32) * bytes..][..bytes];
         let (r, c) = (r % 32, c % 32);
         let datum = (r / 16 * 2 + c / 16) * 256 + r % 16 * 16 + c % 16;
-        let exponent = tile[image.exponent_byte_offset(datum).unwrap() - header];
+        let exponent = tile[image
+            .exponent_byte_offset(datum)
+            .expect("a BFP image has exponents")
+            - header];
         let bits = tile[image.datum_bit_offset(datum) / 8 - header];
         *x = f32::from_bits(u32::from(bfp8_to_bf16(bits, exponent)) << 16);
     }

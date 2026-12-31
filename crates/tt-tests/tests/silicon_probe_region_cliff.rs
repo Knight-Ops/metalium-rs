@@ -30,9 +30,10 @@ use tt_kernels::matmul::{Fidelity, SrcRoute, Staging};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
 use tt_kernels::trace::TraceId;
-use tt_tests::backend::device_index;
+use tt_tests::backend::with_session;
+use tt_tests::compare::bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -42,22 +43,6 @@ const SAMPLES: usize = 9;
 const REPS: usize = 8;
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
 const FIDELITY: Fidelity = Fidelity::HiFi4;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
 
 /// The median of `SAMPLES` host-timed `replay` + `sync`, after `WARMUPS`, in microseconds.
 fn replay_us(s: &mut Card, trace: TraceId) -> f64 {
@@ -134,12 +119,7 @@ fn measure(s: &mut Card, x: &DramTensor, w: &DramTensor) -> Point {
 #[test]
 #[ignore = "benchmark"]
 fn region_cliff_of_the_one_row_products() {
-    let card = device_index();
-    fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         // The region alone: no residency plan, which would size its own.
         s.set_residency(0);
         s.set_count_trace_bytes(true);
@@ -160,13 +140,13 @@ fn region_cliff_of_the_one_row_products() {
             ("Qwen2.5-1.5B down", 8960, 1536),
             ("8B down", 14336, 4096),
         ] {
-            let x = s.upload(&floats(1, k), 1, k).unwrap();
-            let w = s.upload(&floats(2, k * n), k, n).unwrap();
-            let reference = product(&mut s, &x, &w);
+            let x = s.upload(&unit_floats(1, k), 1, k).unwrap();
+            let w = s.upload(&unit_floats(2, k * n), k, n).unwrap();
+            let reference = product(s, &x, &w);
             let want = bits(&s.download(&reference).unwrap());
             s.free(reference).unwrap();
             s.set_l1_region(0);
-            let base = measure(&mut s, &x, &w);
+            let base = measure(s, &x, &w);
             assert_eq!(base.bits, want, "{name}: no region");
             let limit = (DATA.end - base.need) / 64 * 64;
             let mut regions: Vec<u64> = [0u64, 32 << 10, 64 << 10, 96 << 10, 128 << 10]
@@ -185,7 +165,7 @@ fn region_cliff_of_the_one_row_products() {
                         ..base
                     }
                 } else {
-                    measure(&mut s, &x, &w)
+                    measure(s, &x, &w)
                 };
                 assert_eq!(p.bits, want, "{name} under a region of {region}: a replay");
                 let (chunk, _) = tt_kernels::matmul::probe_plan_at(
@@ -211,6 +191,5 @@ fn region_cliff_of_the_one_row_products() {
             s.free(w).unwrap();
             s.free(x).unwrap();
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }

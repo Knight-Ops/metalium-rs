@@ -142,7 +142,7 @@ expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 148
+unwraps = 0
 
 [crates.tt-ttsim]
 clippy_allows = 0
@@ -169,7 +169,7 @@ expects = 0
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0
-unwraps = 1
+unwraps = 0
 
 # Names in backticks in the documentation that are no files of this repository, and where the files are. A name ends a
 # path; one that ends in `/` starts it.

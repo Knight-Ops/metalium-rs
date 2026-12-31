@@ -27,19 +27,8 @@ use tt_isa::dm::{self, op, Mover};
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::Noc0;
 use tt_kernels::dm::{DataMover, WriteNoc};
+use tt_tests::data::pattern;
 use tt_tests::harness::{in_device, tensix_grid, tile};
-
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
-    let mut s = seed | 1;
-    (0..len)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 17;
-            s ^= s << 5;
-            s as u8
-        })
-        .collect()
-}
 
 const LEN: u32 = 65536;
 /// Reads and writes per tile per round: 384 KiB each way, both halves inside

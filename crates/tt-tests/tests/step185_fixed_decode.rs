@@ -28,7 +28,8 @@
 use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, OutputPayload, TracedInference, TtBackend, TtTensor};
 use tt_models::llama::{Llama, Precision, SMOLLM2_135M};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::burn_device::{assert_native_model, float_primitive, with_device, Config};
+use tt_tests::compare::bits;
 
 /// "The capital of France is Paris", tokenised with the model's own tokenizer.
 const TOKENS: [i32; 6] = [504, 3575, 282, 4649, 314, 7042];
@@ -43,18 +44,7 @@ fn layers() -> usize {
     }
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 fn float(t: Tensor<TtBackend, 4>) -> TtTensor {
-    match t.into_primitive() {
-        TensorPrimitive::Float(t) => t,
-        TensorPrimitive::QFloat(_) => unreachable!(),
-    }
-}
-
-fn float2(t: Tensor<TtBackend, 2>) -> TtTensor {
     match t.into_primitive() {
         TensorPrimitive::Float(t) => t,
         TensorPrimitive::QFloat(_) => unreachable!(),
@@ -187,7 +177,7 @@ fn capture(
     pp.ensure_resident();
     let old: Vec<TtTensor> = cache.state().into_iter().map(float).collect();
     TracedInference::capture_with_state(&[&xp, &pp], || {
-        let y = float2(m.step_fixed(x.clone(), pos.clone(), &mut cache, dtype));
+        let y = float_primitive(m.step_fixed(x.clone(), pos.clone(), &mut cache, dtype));
         let new: Vec<TtTensor> = cache.state().into_iter().map(float).collect();
         let updates = if stateful {
             new.into_iter().zip(old.iter().cloned()).collect()
@@ -369,7 +359,13 @@ fn a_traced_chunk_replays_at_the_next_start() {
         lp.ensure_resident();
         let old: Vec<TtTensor> = cache.state().into_iter().map(float).collect();
         let (trace, first) = TracedInference::capture_with_state(&[&xp, &sp, &lp], || {
-            let y = float2(m.step_chunk(x.clone(), start.clone(), last.clone(), &mut cache, dtype));
+            let y = float_primitive(m.step_chunk(
+                x.clone(),
+                start.clone(),
+                last.clone(),
+                &mut cache,
+                dtype,
+            ));
             let new = cache.state().into_iter().map(float);
             (vec![y], new.zip(old.iter().cloned()).collect())
         })

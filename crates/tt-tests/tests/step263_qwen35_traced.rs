@@ -164,8 +164,8 @@ fn eager_and_control(
             generate_fixed(&UnmaskedPadding(model), &prompts[0], STEPS, shapes, d).unwrap();
         let want = &traced[0];
         assert_eq!(
-            ladder_support::bits(&unmasked.logits[0]),
-            ladder_support::bits(&want.logits[0]),
+            tt_tests::compare::bits(&unmasked.logits[0]),
+            tt_tests::compare::bits(&want.logits[0]),
             "without the mask, the prompt's own logits are unchanged"
         );
         let moved = unmasked.logits[1..]

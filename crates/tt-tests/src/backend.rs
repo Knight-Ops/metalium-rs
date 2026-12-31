@@ -11,6 +11,7 @@
 //! [`Device`]: tt_device::Device
 
 use tt_device::Device;
+use tt_kernels::session::{Session, TileChoice};
 
 /// Which Tensix tile the shared gates use.
 ///
@@ -40,6 +41,26 @@ pub fn assert_on_silicon() {
     );
 }
 
+/// Run `f` against a session on `tiles`, as [`try_session`] opens it. A failure in it panics with its message.
+#[track_caller]
+pub fn with_session(tiles: TileChoice, f: impl FnOnce(&mut Sess<'_>)) {
+    if let Err(e) = try_session(tiles, f) {
+        panic!("{e}");
+    }
+}
+
+/// [`with_session`] on `n` Tensix tiles of the session's choice.
+#[track_caller]
+pub fn with_tiles(n: usize, f: impl FnOnce(&mut Sess<'_>)) {
+    with_session(TileChoice::Count(n), f);
+}
+
+/// [`with_session`] on [`GATE_TILE`] alone.
+#[track_caller]
+pub fn with_gate_tile(f: impl FnOnce(&mut Sess<'_>)) {
+    with_session(TileChoice::Exactly(GATE_TILE.0, GATE_TILE.1), f);
+}
+
 #[cfg(feature = "silicon")]
 pub use silicon::*;
 #[cfg(not(feature = "silicon"))]
@@ -50,7 +71,7 @@ mod simulator {
     use super::*;
     use tt_isa::noc::grid::Tensix;
     use tt_isa::noc::{Noc0, NocCoord};
-    use tt_ttsim::{fork_scope, Simulator};
+    use tt_ttsim::{fork_scope, ForkError, Simulator};
 
     /// Which Tensix tiles the simulator has: all of them.
     ///
@@ -83,7 +104,7 @@ mod simulator {
             Tensix::FULL.contains(x, y),
             "({x},{y}) is not a Tensix coordinate"
         );
-        NocCoord::new(x, y).unwrap()
+        NocCoord::new(x, y).expect("a tile of the grid")
     }
 
     /// Run `f` against a fresh simulator, inside a fork.
@@ -110,34 +131,30 @@ mod simulator {
     /// *and* that a control of the same shape survives.
     pub fn survives(f: impl FnOnce(&mut Dev<'_>)) -> bool {
         fork_scope(|| {
-            let mut sim = Simulator::open().unwrap();
-            let mut dev = Device::open(sim.transport()).unwrap();
+            let mut sim = Simulator::open().expect("the simulator opens");
+            let mut dev = Device::open(sim.transport()).expect("a device on the simulator");
             f(&mut dev);
         })
         .is_ok()
     }
 
-    /// The session a gate gets from [`with_session`].
-    pub type Sess<'a> = tt_kernels::session::Session<tt_ttsim::LibTtsim<'a>>;
+    /// The session a gate gets from [`try_session`].
+    pub type Sess<'a> = Session<tt_ttsim::LibTtsim<'a>>;
 
-    /// Run `f` against a fresh session on `tile` with GDDR streaming enabled
+    /// Run `f` against a fresh session on `tiles` with GDDR streaming enabled
     /// (`Session::enable_dram` with the shipped reader and writer), inside one
-    /// `fork_scope`. A failure of the scope panics with its message.
-    pub fn with_session(tile: tt_kernels::session::TileChoice, f: impl FnOnce(&mut Sess<'_>)) {
-        if let Err(e) = fork_scope(|| {
-            let mut sim = tt_ttsim::Simulator::open().unwrap();
-            let dev = Device::open(sim.transport()).unwrap();
-            let mut s =
-                tt_kernels::session::Session::open(dev, tt_firmware_images::ROLES, tile, |_, _| {
-                    Ok(None)
-                })
-                .unwrap();
+    /// `fork_scope`, whose failure it returns.
+    pub fn try_session(tiles: TileChoice, f: impl FnOnce(&mut Sess<'_>)) -> Result<(), ForkError> {
+        fork_scope(|| {
+            let mut sim =
+                Simulator::open().unwrap_or_else(|e| panic!("could not open simulator: {e}"));
+            let dev = Device::open(sim.transport()).unwrap_or_else(|e| panic!("{e}"));
+            let mut s = Session::open(dev, tt_firmware_images::ROLES, tiles, |_, _| Ok(None))
+                .expect("a session on the simulator");
             s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
+                .expect("GDDR streaming on the session");
             f(&mut s);
-        }) {
-            panic!("{e}");
-        }
+        })
     }
 }
 
@@ -148,7 +165,7 @@ mod silicon {
     use tt_isa::noc::{Noc0, NocCoord};
     use tt_isa::tensix;
     use tt_kmd::Kmd;
-    use tt_ttsim::fork_scope;
+    use tt_ttsim::{fork_scope, ForkError};
 
     /// Which Tensix tiles this card has, read from its ARC.
     ///
@@ -203,7 +220,7 @@ mod silicon {
             grid.enabled_column_count(),
             grid.columns().collect::<Vec<_>>()
         );
-        let coord = NocCoord::new(x, y).unwrap();
+        let coord = NocCoord::new(x, y).expect("a tile of the grid");
         let claimed = CLAIMED.with(|c| {
             c.borrow()
                 .iter()
@@ -363,7 +380,7 @@ mod silicon {
     /// does not remove it.
     pub fn scrub(dev: &mut Dev<'_>) {
         let (x, y) = GATE_TILE;
-        let mut tiles: Vec<NocCoord<Noc0>> = vec![NocCoord::new(x, y).unwrap()];
+        let mut tiles: Vec<NocCoord<Noc0>> = vec![NocCoord::new(x, y).expect("a tile of the grid")];
         let index = dev.chip().0;
         tiles.extend(CLAIMED.with(|c| {
             c.borrow()
@@ -430,25 +447,19 @@ mod silicon {
         .is_ok()
     }
 
-    /// The session a gate gets from [`with_session`].
-    pub type Sess<'a> = tt_kernels::session::Session<Kmd>;
+    /// The session a gate gets from [`try_session`].
+    pub type Sess<'a> = Session<Kmd>;
 
-    /// Run `f` against a session on this card's `tile` with GDDR streaming
+    /// Run `f` against a session on this card's `tiles` with GDDR streaming
     /// enabled (`Session::enable_dram` with the shipped reader and writer),
-    /// inside one `fork_scope`. A failure of the scope panics with its message.
-    pub fn with_session(tile: tt_kernels::session::TileChoice, f: impl FnOnce(&mut Sess<'_>)) {
-        if let Err(e) = fork_scope(|| {
-            let mut s = tt_kernels::session::Session::open_card(
-                device_index(),
-                tt_firmware_images::ROLES,
-                tile,
-            )
-            .unwrap_or_else(|e| panic!("{e}"));
+    /// inside one `fork_scope`, whose failure it returns.
+    pub fn try_session(tiles: TileChoice, f: impl FnOnce(&mut Sess<'_>)) -> Result<(), ForkError> {
+        fork_scope(|| {
+            let mut s = Session::open_card(device_index(), tt_firmware_images::ROLES, tiles)
+                .unwrap_or_else(|e| panic!("{e}"));
             s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
+                .expect("GDDR streaming on the session");
             f(&mut s);
-        }) {
-            panic!("{e}");
-        }
+        })
     }
 }

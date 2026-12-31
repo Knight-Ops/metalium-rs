@@ -8,7 +8,7 @@ gate, and what it leaves out and why. Read it before adding an encoding or askin
 - Which Burn method runs as which op: [burn-op-coverage.md](../guide/burn-op-coverage.md),
   [burn-op-notes.md](../guide/burn-op-notes.md).
 
-Gates are `crates/tt-tests/tests/step<N>_*.rs`. "Silicon only" means that ttsim refuses the form, so the gate proves
+Gates are the files `step<N>_*.rs` under `crates/tt-tests/tests/`. "Silicon only" means that ttsim refuses the form, so the gate proves
 nothing under plain `cargo test`.
 
 ## Where an encoding comes from

@@ -96,7 +96,7 @@ Say what the change deliberately does not handle.
 
 ## 5. Gate it
 
-Write `crates/tt-tests/tests/stepNNN_<what>.rs` as [adding-an-op.md](adding-an-op.md#the-gate) describes. What
+Write `crates/tt-tests/tests/burn_ops/stepNNN_<what>.rs` as [adding-an-op.md](adding-an-op.md#the-gate) describes. What
 conformance work has taught in addition:
 
 - **Demand equality where the arithmetic allows it.** Choose data so that every product and sum is exact (small

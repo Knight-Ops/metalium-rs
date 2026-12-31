@@ -9,22 +9,12 @@ use burn_tt::{
     InputPayload, NormScale, Numerics, StreamSum, TileChoice, TracedInference, TtBackend,
 };
 use tt_tests::burn_device::{with_device, Config};
+use tt_tests::data::floats_in;
 
 const COLS: usize = 6656;
 /// Ops in a trace, each the next one's stream.
 const OPS: usize = 40;
 const SAMPLES: usize = 9;
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    let mut next = || {
-        s = s
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (s >> 40) as f32 / (1u64 << 24) as f32 * 4.0 - 2.0
-    };
-    (0..n).map(|_| next()).collect()
-}
 
 #[test]
 #[ignore = "benchmark"]
@@ -35,13 +25,13 @@ fn a_stream_s_sum_and_norms() {
     };
     with_device(config, |d| {
         let scale = |seed| {
-            let v = floats(seed, COLS).repeat(32);
+            let v = floats_in(seed, COLS, -2.0..2.0).repeat(32);
             Tensor::<TtBackend, 2>::from_data(TensorData::new(v, [32, COLS]), (&d, DType::F32))
         };
         let (g, h) = (scale(1), scale(2));
         for rows in [1, 4, 8, 16, 32, 128, 960] {
             let stream = |seed| {
-                let v = TensorData::new(floats(seed, rows * COLS), [1, rows, COLS]);
+                let v = TensorData::new(floats_in(seed, rows * COLS, -2.0..2.0), [1, rows, COLS]);
                 Tensor::<TtBackend, 3>::from_data(v, (&d, DType::F32))
             };
             let [a, b] = [3, 4].map(|s| stream(s).with_storage(StorageFormat::Bfp8));
@@ -66,7 +56,7 @@ fn a_stream_s_sum_and_norms() {
             let (trace, _) = burn_tt::with_numerics(Numerics::Performance, || {
                 TracedInference::capture(&[&input], || vec![last()]).unwrap()
             });
-            let values = floats(5, rows * COLS);
+            let values = floats_in(5, rows * COLS, -2.0..2.0);
             let mut times: Vec<f64> = (0..SAMPLES)
                 .map(|_| {
                     let r = trace.run_timed(vec![InputPayload::F32(values.clone())]);

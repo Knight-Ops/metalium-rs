@@ -1,0 +1,742 @@
+//! Healthy-bank explicit publication; no recovery or opcode sweeps.
+use tt_isa::{
+    backend::{self, Before, Until},
+    isa::generated::encode,
+    matrix::Banks,
+    tile::{L1Format, TileImage},
+};
+use tt_kernels::datapath::UNPACK;
+use tt_kernels::source_banks::{self, Clear, Handover, Selection};
+use tt_tests::harness::{self, Roles, Run};
+use tt_tests::source_banks::{data, expected, Physical};
+
+fn run(
+    dev: &mut harness::Dev<'_>,
+    handover: Handover,
+    formats: [u32; 4],
+    multipart: bool,
+    changed: bool,
+) -> Vec<u32> {
+    let mut result = vec![];
+    for round in 0..4 {
+        for operand in [Selection::A, Selection::B] {
+            for block in 0..4 {
+                let mut p = source_banks::handover_diagnostic(
+                    handover, formats, multipart, round, operand, block,
+                );
+                if !cfg!(feature = "silicon") {
+                    // Known simulator refusal (row 36), independent of NOP
+                    // semantics. Simulator thread configuration starts at zero.
+                    p.unpack.retain(|i| {
+                        !(i.def().key() == "SETC16" && i.operand("CfgIndex") == Some(6))
+                    });
+                }
+                let image =
+                    TileImage::new(tt_kernels::datapath::flat_descriptor(512), L1Format::Fp32)
+                        .unwrap();
+                let mut stage = vec![0; image.total_bytes()];
+                for (i, bits) in input(changed).into_iter().enumerate() {
+                    let offset = image.datum_bit_offset(i) / 8;
+                    stage[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                }
+                let out = harness::run(
+                    dev,
+                    &Run::roles(Roles {
+                        unpack: &p.unpack,
+                        math: &p.math,
+                        pack: &[],
+                    })
+                    .concurrent(&p.init)
+                    .stage(&[(p.input, &stage)])
+                    .dump_rows(16),
+                );
+                result.extend((0..256).map(|i| out.dst_at(i / 16, i % 16)));
+            }
+        }
+    }
+    result
+}
+fn input(changed: bool) -> Vec<u32> {
+    let mut bits = data();
+    if changed {
+        for b in &mut bits[16..] {
+            *b ^= 1 << 31;
+        }
+    }
+    bits
+}
+fn want(formats: [u32; 4], changed: bool) -> Vec<u32> {
+    expected(&input(changed), Clear::None, Selection::Both, formats, None)
+}
+#[test]
+fn handover_encoding_wait_order_and_independent_state_model() {
+    for operand in 0..2 {
+        let (seq, _) = if operand == 0 {
+            let (_, b) = Banks::after_reset().unpack_a_partial(UNPACK);
+            let (seq, _) = b.handover_a();
+            (seq, ())
+        } else {
+            let (_, b) = Banks::after_reset().unpack_b_partial(UNPACK);
+            let (seq, _) = b.handover_b();
+            (seq, ())
+        };
+        assert_eq!(
+            seq[0],
+            backend::stallwait(
+                Before::EVERYTHING,
+                Until::from_bits_retain(1 << (operand + 1))
+            )
+        );
+        assert_eq!(
+            seq[1],
+            backend::stallwait(
+                Before::EVERYTHING,
+                Until::from_bits_retain(1 << (operand + 5))
+            )
+        );
+        assert_eq!(seq[2], encode::unpacr_nop_setdvalid(operand).unwrap());
+        assert_eq!(seq[2].operand("WhichUnpacker"), Some(operand));
+        assert_eq!(seq[2].word(), 0x430001e9 | (operand << 23));
+        assert_eq!((seq[2].word() >> 8) & 15, 1);
+        assert_eq!((seq[2].word() >> 6) & 3, 3);
+        assert_eq!((seq[2].word() >> 5) & 1, 1);
+        assert_eq!((seq[2].word() >> 2) & 3, 2);
+        assert_eq!(seq[2].word() & 3, 1);
+        // Preserve the WH encoder for host characterization only. It selects
+        // stream-pop on BH and must never be used by the checked handover.
+        let wh = encode::wormhole::unpacr_nop_setdvalid(operand).unwrap();
+        assert_eq!(wh.word(), 0x43000007 | (operand << 23));
+        assert_ne!(seq[2].word(), wh.word());
+        let mut p = Physical::default();
+        for format in [4, 5, 5, 4] {
+            p.fill(operand as usize, &data(), format, false);
+            p.row[operand as usize] = 48;
+            p.handover(operand as usize, format, 1);
+            assert_eq!(p.row[operand as usize], 16);
+            assert_eq!(
+                p.implied[operand as usize][p.matrix[operand as usize]],
+                format
+            );
+            p.release(operand as usize);
+        }
+        assert_eq!(p.unpack, [0, 0]);
+        assert_eq!(p.matrix, [0, 0]);
+    }
+    assert!(encode::unpacr_nop_setdvalid(2).is_err());
+    // Wrong format and wrong row mapping are meaningful oracle mutants.
+    assert_ne!(want([4; 4], false), want([5; 4], false));
+    let w = want([4; 4], false);
+    let mut wrong_row = w.clone();
+    wrong_row.rotate_left(16);
+    assert_ne!(wrong_row, w);
+}
+#[test]
+fn regular_unpacr_control() {
+    harness::in_device(|dev| {
+        assert_eq!(
+            run(dev, Handover::Regular, [4; 4], false, false),
+            want([4; 4], false)
+        );
+    });
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn explicit_a_healthy_bank() {
+    harness::in_device(|dev| {
+        assert_eq!(
+            run(dev, Handover::Explicit(Selection::A), [4; 4], false, false),
+            want([4; 4], false)
+        );
+    });
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn explicit_b_healthy_bank() {
+    harness::in_device(|dev| {
+        assert_eq!(
+            run(dev, Handover::Explicit(Selection::B), [4; 4], false, false),
+            want([4; 4], false)
+        );
+    });
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn explicit_both_formats_multipart_replay_and_data_mutant() {
+    harness::in_device(|dev| {
+        for formats in if cfg!(feature = "silicon") {
+            vec![[4, 5, 4, 5], [5, 4, 5, 4]]
+        } else {
+            vec![[4; 4]]
+        } {
+            for multipart in [false, true] {
+                let control = run(dev, Handover::Regular, formats, multipart, false);
+                assert_eq!(control, want(formats, false));
+                let explicit = run(
+                    dev,
+                    Handover::Explicit(Selection::Both),
+                    formats,
+                    multipart,
+                    false,
+                );
+                assert_eq!(explicit, control);
+                let changed = run(
+                    dev,
+                    Handover::Explicit(Selection::Both),
+                    formats,
+                    multipart,
+                    true,
+                );
+                assert_eq!(changed, want(formats, true));
+                assert_ne!(
+                    changed, explicit,
+                    "changed staged data must fail the original expectation"
+                );
+            }
+        }
+    });
+}
+
+// Bisect setup independently of bank publication and of the concurrent loop.
+// Kept isolated so the runner can stop after any failing boundary.
+#[test]
+fn bisect_configuration_only() {
+    harness::in_device(|dev| {
+        let mut p =
+            source_banks::handover_diagnostic(Handover::Regular, [4; 4], false, 0, Selection::A, 0);
+        let end = p
+            .unpack
+            .iter()
+            .position(|i| i.def().key() == "UNPACR_NOP_ZEROSRC_BH")
+            .unwrap();
+        p.unpack.truncate(end);
+        if !cfg!(feature = "silicon") {
+            p.unpack
+                .retain(|i| !(i.def().key() == "SETC16" && i.operand("CfgIndex") == Some(6)));
+        }
+        harness::run(
+            dev,
+            &Run::roles(Roles {
+                unpack: &p.unpack,
+                math: &[],
+                pack: &[],
+            })
+            .dump_rows(0),
+        );
+    });
+}
+
+fn bisect_one_bank(handover: Handover) {
+    bisect_one_bank_with_waits(handover, None, None);
+}
+
+// Independent raw research inputs from official Blackhole LLK revision
+// 201312fe7960b3711a420e2d655d420a39b0230e. Mode 0x102 is the failed delay-only
+// hypothesis. Mode 0x1e9 is measured non-clearing DVALID publication.
+// All stream controls are zero. Do not use the Wormhole skeleton.
+fn llk_candidate(
+    mut seq: [tt_isa::isa::Instruction; 3],
+    mode: u32,
+) -> [tt_isa::isa::Instruction; 3] {
+    let which = seq[2].operand("WhichUnpacker").unwrap();
+    let word = 0x43000000 | mode | (which << 23);
+    eprintln!("Blackhole LLK candidate word={word:08x}");
+    seq[2] = tt_isa::isa::Instruction::new(word, seq[2].def());
+    seq
+}
+
+fn bisect_one_bank_with_waits(handover: Handover, wait_only: Option<Selection>, llk: Option<u32>) {
+    use tt_isa::{
+        backend::ConfigWords,
+        cfg::generated::{alu, thread},
+    };
+    use tt_kernels::{
+        datapath::{self, Unpacker},
+        l1::Requirements,
+    };
+    let mut req = Requirements::new(1);
+    let image = TileImage::new(datapath::flat_descriptor(512), L1Format::Fp32).unwrap();
+    let buffer = req.scratch("bisect source", image.total_bytes() as u64, 16, 0..1);
+    let plan = req.plan(tt_isa::l1::DATA).unwrap();
+    let input = plan.addr(buffer);
+    let mut staged = vec![0; image.total_bytes()];
+    for i in 0..16 {
+        let offset = image.datum_bit_offset(i) / 8;
+        staged[offset..offset + 4].copy_from_slice(&((i + 1) as f32).to_le_bytes());
+    }
+    let mut up = datapath::src_thread_config();
+    if cfg!(feature = "silicon") {
+        up.push(datapath::thread_entry(thread::SRCB_SET_Base, 0));
+    }
+    let mut cfg = ConfigWords::new();
+    for operand in [Unpacker::SrcA, Unpacker::SrcB] {
+        datapath::unpack_src_config(&mut cfg, operand, datapath::flat_descriptor(512), input, 4);
+        up.push(datapath::set_adc_x(operand, 0, 15));
+    }
+    cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+    up.extend(datapath::config_program(&cfg));
+    up.push(backend::wait_for_config(Before::EVERYTHING));
+    let regular = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
+    let (i, b) = Banks::after_reset().unpack_a_partial(regular);
+    up.push(i);
+    let (i, b) = b.unpack_b_partial(regular);
+    up.push(i);
+    // The only change from the surviving regular control: the two waits from
+    // the checked handover helper, with regular FlipSrc still publishing data.
+    // This separates C1/C5 and C2/C6 from the unverified NOP word.
+    if let Some(selected) = wait_only {
+        let (busy, owner) = match selected {
+            Selection::A => (Until::UNPACKER0_BUSY, Until::SRCA_NOT_UNPACKER),
+            Selection::B => (Until::UNPACKER1_BUSY, Until::SRCB_NOT_UNPACKER),
+            Selection::Both => unreachable!("one operand per bisect boundary"),
+        };
+        up.push(backend::stallwait(Before::EVERYTHING, busy));
+        up.push(backend::stallwait(Before::EVERYTHING, owner));
+    }
+    let b = if matches!(handover, Handover::Explicit(Selection::A | Selection::Both)) {
+        let (seq, b) = b.handover_a();
+        up.extend(if let Some(mode) = llk {
+            llk_candidate(seq, mode)
+        } else {
+            seq
+        });
+        b
+    } else {
+        let (i, b) = b.unpack_a(regular);
+        up.push(i);
+        b
+    };
+    let mut b = if matches!(handover, Handover::Explicit(Selection::B | Selection::Both)) {
+        let (seq, b) = b.handover_b();
+        up.extend(if let Some(mode) = llk {
+            llk_candidate(seq, mode)
+        } else {
+            seq
+        });
+        b
+    } else {
+        let (i, b) = b.unpack_b(regular);
+        up.push(i);
+        b
+    };
+    up.push(backend::wait_for_unpacker0(Before::EVERYTHING));
+    up.push(backend::wait_for_unpacker1(Before::EVERYTHING));
+    let mut math = tt_kernels::matmul::math_prelude();
+    let (i, next) = b.mova2d(encode::Mova2D::ZERO.move8_rows(1).checked().unwrap());
+    math.push(i);
+    b = next;
+    let (i, b) = b.movb2d(encode::Movb2D::ZERO.dst_row(8).checked().unwrap());
+    math.push(i);
+    let (i, _empty) = b.cleardvalid_both();
+    math.push(i);
+    math.push(backend::wait_for_matrix(Before::EVERYTHING));
+    harness::in_device(|dev| {
+        let out = harness::run(
+            dev,
+            &Run::roles(Roles {
+                unpack: &up,
+                math: &math,
+                pack: &[],
+            })
+            .stage(&[(input.into(), &staged)])
+            .dump_rows(9),
+        );
+        for row in [0, 8] {
+            for col in 0..16 {
+                assert_eq!(out.dst_at(row, col), ((col + 1) as f32).to_bits());
+            }
+        }
+    });
+}
+#[test]
+fn bisect_single_bank_regular_control() {
+    bisect_one_bank(Handover::Regular);
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn bisect_single_bank_waits_a_regular_publication() {
+    bisect_one_bank_with_waits(Handover::Regular, Some(Selection::A), None);
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn bisect_single_bank_waits_b_regular_publication() {
+    bisect_one_bank_with_waits(Handover::Regular, Some(Selection::B), None);
+}
+#[test]
+#[cfg(feature = "silicon")]
+#[ignore = "mode 2 is delay-only; matrix consumer timed out on card 0"]
+fn llk_single_bank_explicit_a() {
+    bisect_one_bank_with_waits(Handover::Explicit(Selection::A), None, Some(0x102));
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn recover_gate_with_existing_session_and_validate_matmul() {
+    tt_ttsim::fork_scope(|| {
+        let (x, y) = tt_tests::backend::GATE_TILE;
+        let mut session = tt_kernels::session::Session::open_card(
+            tt_tests::backend::device_index(),
+            tt_firmware_images::ROLES,
+            tt_kernels::session::TileChoice::Exactly(x, y),
+        )
+        .unwrap();
+        let values = vec![1.0; 32 * 32];
+        let out = session
+            .matmul(
+                &values,
+                &values,
+                [32, 32, 32],
+                tt_kernels::matmul::SrcRoute::Tf32FromFp32,
+                tt_kernels::matmul::Fidelity::HiFi4,
+                harness::BUDGET,
+            )
+            .unwrap();
+        assert!(out.iter().all(|v| v.to_bits() == 32.0f32.to_bits()));
+    })
+    .unwrap();
+}
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn simulator_refuses_llk_nop2_with_regular_control() {
+    bisect_one_bank(Handover::Regular);
+    assert!(std::panic::catch_unwind(|| {
+        // The helper's fork catches the simulator's process-wide _Exit. No
+        // Simulator or parent lock is held across that fork.
+        bisect_one_bank_with_waits(Handover::Explicit(Selection::A), None, Some(0x102));
+    })
+    .is_err());
+}
+#[cfg(feature = "silicon")]
+#[test]
+#[ignore = "mode 2 is delay-only; A matrix consumer timed out on card 0"]
+fn llk_single_bank_explicit_b() {
+    bisect_one_bank_with_waits(Handover::Explicit(Selection::B), None, Some(0x102));
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn bisect_single_bank_explicit_a() {
+    bisect_one_bank(Handover::Explicit(Selection::A));
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn bisect_single_bank_explicit_b() {
+    bisect_one_bank(Handover::Explicit(Selection::B));
+}
+
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn simulator_refuses_explicit_forms_with_surviving_regular_control() {
+    // Each probe has a fresh fork and simulator. Never continue inside a
+    // simulator process after a refusal.
+    bisect_one_bank(Handover::Regular);
+    for selected in [Selection::A, Selection::B] {
+        assert!(!harness::survives(|dev| {
+            run(dev, Handover::Explicit(selected), [4; 4], false, false);
+        }));
+    }
+}
+
+#[test]
+fn handover_release_feeds_matmul_pooling_and_changed_input_replay() {
+    use tt_isa::{
+        backend::{self, Before},
+        isa::Bits,
+        sync::{self, Unit},
+    };
+    use tt_kernels::{datapath as d, l1::Requirements, matmul};
+    harness::in_device(|dev| {
+        for (handover, value) in if cfg!(feature = "silicon") {
+            vec![
+                (Handover::Regular, 2.0078125),
+                (Handover::Explicit(Selection::Both), 2.0078125),
+                (Handover::Explicit(Selection::Both), 4.015625),
+            ]
+        } else {
+            vec![
+                (Handover::Regular, 2.0078125),
+                (Handover::Regular, 4.015625),
+            ]
+        } {
+            for pool in [false, true] {
+                let mut p = source_banks::handover_diagnostic(
+                    handover,
+                    if cfg!(feature = "silicon") {
+                        [4, 5, 4, 5]
+                    } else {
+                        [4; 4]
+                    },
+                    true,
+                    3,
+                    Selection::A,
+                    0,
+                );
+                if !cfg!(feature = "silicon") {
+                    p.unpack.retain(|i| {
+                        !(i.def().key() == "SETC16" && i.operand("CfgIndex") == Some(6))
+                    });
+                }
+                // Reuse a consumed semaphore only after the final release has
+                // retired. No reset or new bank-state assertion between chains.
+                let ready = p.init[0].0;
+                let mut req = Requirements::new(1);
+                let b = req.scratch("downstream Src inputs", 2 * 2048 + 32, 16, 0..1);
+                let plan = req
+                    .plan(tt_isa::l1::Region {
+                        name: "downstream source arena",
+                        base: p.input + 4096,
+                        end: p.input + 16384,
+                    })
+                    .unwrap();
+                let at = plan.addr(b);
+                let a_values = vec![[value; 16]; 16];
+                let b_values = vec![[1.0; 16]; if pool { 4 } else { 8 }];
+                let (a, na) = matmul::stage_operand(0, &a_values);
+                let (b, nb) = matmul::stage_operand(0, &b_values);
+                p.unpack.extend(matmul::unpack_prelude(matmul::Operands {
+                    a_addr: at,
+                    na,
+                    b_addr: at + 2048,
+                    nb,
+                    out: if pool { 5 } else { 4 },
+                }));
+                p.unpack.push(backend::wait_for_config(Before::EVERYTHING));
+                p.unpack.push(d::set_adc_x(d::Unpacker::SrcA, 0, na - 1));
+                p.unpack.push(d::set_adc_x(d::Unpacker::SrcB, 0, nb - 1));
+                let unpack = encode::UnpacrRegular::ZERO
+                    .multi_context_mode(1)
+                    .checked()
+                    .unwrap();
+                let mut banks = if matches!(handover, Handover::Explicit(_)) {
+                    let (i, banks) = p.banks.unpack_a_partial(unpack);
+                    p.unpack.push(i);
+                    let (i, banks) = banks.unpack_b_partial(unpack);
+                    p.unpack.push(i);
+                    let (seq, banks) = banks.handover_a();
+                    p.unpack.extend(seq);
+                    let (seq, banks) = banks.handover_b();
+                    p.unpack.extend(seq);
+                    banks
+                } else {
+                    let (i, banks) = p.banks.unpack_a(unpack);
+                    p.unpack.push(i);
+                    let (i, banks) = banks.unpack_b(unpack);
+                    p.unpack.push(i);
+                    banks
+                };
+                p.unpack
+                    .push(backend::wait_for_unpacker0(Before::EVERYTHING));
+                p.unpack.extend(sync::post_after(Unit::Unpacker1, ready));
+                p.math.extend(sync::take(ready, Before::EVERYTHING));
+                p.math.extend(matmul::math_prelude());
+                // The diagnostic ended Empty/Empty and both pointers at zero.
+                // Consume the measured explicit handover directly, with
+                // regular FlipSrc supplying the matching control.
+                for _ in 0..4 {
+                    let (i, next) = if pool {
+                        banks.gapool(matmul::MATH_AM_PHASE, Bits::ZERO)
+                    } else {
+                        banks.mvmul(
+                            encode::Mvmul::ZERO
+                                .addr_mod(matmul::MATH_AM_PHASE.get())
+                                .checked()
+                                .unwrap(),
+                        )
+                    };
+                    p.math.push(i);
+                    banks = next;
+                }
+                p.math.push(backend::wait_for_matrix(Before::EVERYTHING));
+                let (i, banks) = banks.release_a();
+                p.math.push(i);
+                let (i, _) = banks.release_b();
+                p.math.push(i);
+                p.math.push(backend::wait_for_matrix(Before::EVERYTHING));
+                let image = TileImage::new(d::flat_descriptor(512), L1Format::Fp32).unwrap();
+                let mut stage = vec![0; image.total_bytes()];
+                for (i, bits) in data().into_iter().enumerate() {
+                    let off = image.datum_bit_offset(i) / 8;
+                    stage[off..off + 4].copy_from_slice(&bits.to_le_bytes());
+                }
+                let out = harness::run(
+                    dev,
+                    &Run::roles(Roles {
+                        unpack: &p.unpack,
+                        math: &p.math,
+                        pack: &[],
+                    })
+                    .concurrent(&p.init)
+                    .stage(&[(p.input, &stage), (at.into(), &a), ((at + 2048).into(), &b)])
+                    .dump_rows(8),
+                );
+                for row in 0..if pool { 1 } else { 8 } {
+                    for col in 0..16 {
+                        // TF32 preserves this low mantissa bit; BF16 drops it.
+                        // Multiplication by one and sixteen identical terms
+                        // are exact binary operations for these bounded inputs.
+                        let converted = if pool {
+                            f32::from_bits(value.to_bits() & 0xffff0000)
+                        } else {
+                            value
+                        };
+                        assert_eq!(
+                            out.dst_at(row, col),
+                            (16.0f32 * converted).to_bits(),
+                            "{handover:?} value {value} pool {pool} row {row} col {col}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+// Official Blackhole assembly.yaml describes Clr_to1_fmt_Ctrl=3 as
+// DVALID-only with no other side effects in the clear-to-one format control.
+// Select clear-to-one (Src_ClrVal_Ctrl=2), its repurposed format selector 3,
+// UNP_CLR_SRC=1, Set_Dvalid=1 and WAIT_LIKE_UNPACR=1. Stream controls are zero.
+#[test]
+#[cfg(feature = "silicon")]
+fn llk_nonclearing_dvalid_a() {
+    bisect_one_bank_with_waits(Handover::Explicit(Selection::A), None, Some(0x1e9));
+}
+#[cfg(not(feature = "silicon"))]
+#[test]
+fn simulator_refuses_nonclearing_dvalid_with_regular_control() {
+    bisect_one_bank(Handover::Regular);
+    assert!(std::panic::catch_unwind(|| {
+        bisect_one_bank_with_waits(Handover::Explicit(Selection::A), None, Some(0x1e9));
+    })
+    .is_err());
+}
+#[cfg(feature = "silicon")]
+#[test]
+fn llk_nonclearing_dvalid_b() {
+    bisect_one_bank_with_waits(Handover::Explicit(Selection::B), None, Some(0x1e9));
+}
+
+#[cfg(feature = "silicon")]
+#[test]
+fn explicit_b_resets_source_row_to_nonzero_base() {
+    use tt_isa::{
+        backend::ConfigWords,
+        cfg::generated::{alu, thcon, thread},
+        sync::{self, Unit},
+    };
+    use tt_kernels::{datapath as d, l1::Requirements};
+    let mut req = Requirements::new(1);
+    let image = TileImage::new(d::flat_descriptor(512), L1Format::Fp32).unwrap();
+    let buf = req.scratch("row reset inputs", 2 * image.total_bytes() as u64, 16, 0..1);
+    let ready = req.semaphore("row reset loaded", 0, 0..1);
+    let released = req.semaphore("row reset released", 0, 0..1);
+    let plan = req.plan(tt_isa::l1::DATA).unwrap();
+    let input = plan.addr(buf);
+    let ready = plan.semaphore(ready);
+    let released = plan.semaphore(released);
+    let mut stage = vec![0; 2 * image.total_bytes()];
+    for n in 0..2 {
+        for col in 0..16 {
+            let value = (col + 1) as f32 * if n == 0 { 1.0 } else { -1.0 };
+            let off = n * image.total_bytes() + image.datum_bit_offset(col) / 8;
+            stage[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let mut up = d::src_thread_config();
+    up.push(d::thread_entry(thread::SRCB_SET_Base, 0));
+    let mut math = tt_kernels::matmul::math_prelude();
+    let mut banks = Banks::after_reset();
+    let unpack = encode::UnpacrRegular::ZERO
+        .multi_context_mode(1)
+        .checked()
+        .unwrap();
+    // Rounds 2 and 3 are the test. 4 and 5 put the base and the source row back to zero in both
+    // banks: the row outlives the program, and setting the base alone does not reload it.
+    for round in 0..6 {
+        let tested = matches!(round, 2 | 3);
+        if round != 0 {
+            up.extend(sync::take(released, Before::EVERYTHING));
+        }
+        if round == 2 {
+            up.push(d::thread_entry(thread::SRCB_SET_Base, 1));
+        }
+        if round == 4 {
+            up.push(d::thread_entry(thread::SRCB_SET_Base, 0));
+        }
+        let mut cfg = ConfigWords::new();
+        d::unpack_src_config(
+            &mut cfg,
+            d::Unpacker::SrcB,
+            d::flat_descriptor(512),
+            input
+                + if round == 3 {
+                    image.total_bytes() as u32
+                } else {
+                    0
+                },
+            if round == 3 { 5 } else { 4 },
+        );
+        cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+        cfg.set(
+            thcon::THCON_SEC1_REG2_Unpack_Src_Reg_Set_Upd,
+            u32::from(tested),
+        )
+        .unwrap();
+        up.extend(d::config_program(&cfg));
+        up.push(backend::wait_for_config(Before::EVERYTHING));
+        up.push(d::set_adc_x(d::Unpacker::SrcB, 0, 15));
+        let (i, b) = banks.unpacr_nop_zerosrc_b();
+        up.push(i);
+        let loaded = if !tested {
+            // Establish both banks and source-row zero with regular FlipSrc.
+            let (i, b) = b.unpack_b(unpack);
+            up.push(i);
+            b
+        } else {
+            // Round 2 advances SrcRow from 0 to 32. Handover must reset
+            // it to Base<<4 = 16 before round 3 writes the other bank.
+            let (i, b) = b.unpack_b_partial(unpack);
+            up.push(i);
+            let (seq, b) = b.handover_b();
+            up.extend(seq);
+            b
+        };
+        up.extend(sync::post_after(Unit::Unpacker1, ready));
+        math.extend(sync::take(ready, Before::EVERYTHING));
+        let mut loaded = loaded;
+        if tested {
+            let (i, b) = loaded.movb2d(
+                encode::Movb2D::ZERO
+                    .src_row(if round == 2 { 0 } else { 16 })
+                    .dst_row(round - 2)
+                    .checked()
+                    .unwrap(),
+            );
+            math.push(i);
+            loaded = b;
+        }
+        let (i, b) = loaded.release_b();
+        math.push(i);
+        banks = b;
+        math.extend(sync::post_after(Unit::Matrix, released));
+    }
+    up.extend(sync::take(released, Before::EVERYTHING));
+    harness::in_device(|dev| {
+        let out = harness::run(
+            dev,
+            &Run::roles(Roles {
+                unpack: &up,
+                math: &math,
+                pack: &[],
+            })
+            .concurrent(&plan.semaphore_init())
+            .stage(&[(input.into(), &stage)])
+            .dump_rows(2),
+        );
+        for row in 0..2 {
+            for col in 0..16 {
+                let value = (col + 1) as f32 * if row == 0 { 1.0 } else { -1.0 };
+                assert_eq!(out.dst_at(row, col), value.to_bits(), "row {row} col {col}");
+            }
+        }
+    });
+}
