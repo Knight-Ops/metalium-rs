@@ -1,8 +1,10 @@
 name: CI
 
+# A branch is checked through its pull request, as it merges: on a push to it too, every commit would run twice.
+# Without a pull request: `gh workflow run CI --ref <branch>`, which also runs the full simulator regression.
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -256,8 +258,8 @@ jobs:
 
   simulator-full:
     name: Full simulator regression
-    # Run on scheduled nightly, manual trigger, or push to main
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # On main, nightly and by hand
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
