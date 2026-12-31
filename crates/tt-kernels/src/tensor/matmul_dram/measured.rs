@@ -72,6 +72,34 @@ pub struct BlockChoice {
     pub reuse: Reuse,
 }
 
+/// What is known of a question's choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measured<C> {
+    /// Not measured yet.
+    NotYet,
+    /// Measured, and the product is best run without one: unblocked, or its reads unshared.
+    Without,
+    Choice(C),
+}
+
+impl<C> Measured<C> {
+    fn known(choice: Option<C>) -> Self {
+        choice.map_or(Measured::Without, Measured::Choice)
+    }
+
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Measured::NotYet)
+    }
+
+    /// The choice, if one is known.
+    pub fn choice(self) -> Option<C> {
+        match self {
+            Measured::Choice(c) => Some(c),
+            Measured::NotYet | Measured::Without => None,
+        }
+    }
+}
+
 /// A question's choice, and the times it was chosen by: `Auto`'s block (unpulled) and the
 /// choice's, us. No times where it was not timed (a measurement that failed keeps `Auto`'s).
 pub(in crate::tensor) type BlockAnswer = (Option<BlockChoice>, Option<[f64; 2]>);
@@ -108,25 +136,31 @@ pub(in crate::tensor) fn choices() -> MutexGuard<'static, BlockChoices> {
 impl BlockChoices {
     /// A choice that an earlier process measured ([`use_block_cache`]) is kept for this one. One that
     /// does not fit where it is asked runs `Auto`'s, as a measured one does ([`measured_fits`]).
-    fn block(&mut self, q: &BlockQuestion) -> Option<Option<BlockChoice>> {
+    fn block(&mut self, q: &BlockQuestion) -> Measured<BlockChoice> {
         if let Some((choice, _)) = self.blocks.get(q) {
-            return Some(*choice);
+            return Measured::known(*choice);
         }
-        let answer = *self.file.as_ref()?.blocks.get(&format!("{q:?}"))?;
+        let filed = (self.file.as_ref()).and_then(|f| f.blocks.get(&format!("{q:?}")));
+        let Some(&answer) = filed else {
+            return Measured::NotYet;
+        };
         self.from_file.insert(Question::Block(*q));
         self.blocks.insert(*q, answer);
-        Some(answer.0)
+        Measured::known(answer.0)
     }
 
     /// [`BlockChoices::block`], of a one-tile-row product. From the file, nothing timed.
-    fn thin(&mut self, q: &ThinQuestion) -> Option<Option<ThinChoice>> {
+    fn thin(&mut self, q: &ThinQuestion) -> Measured<ThinChoice> {
         if let Some((choice, _)) = self.thin.get(q) {
-            return Some(*choice);
+            return Measured::known(*choice);
         }
-        let choice = *self.file.as_ref()?.thin.get(&format!("{q:?}"))?;
+        let filed = (self.file.as_ref()).and_then(|f| f.thin.get(&format!("{q:?}")));
+        let Some(&choice) = filed else {
+            return Measured::NotYet;
+        };
         self.from_file.insert(Question::Thin(*q));
         self.thin.insert(*q, (choice, Vec::new()));
-        Some(choice)
+        Measured::known(choice)
     }
 
     /// Who chose the answer to `q`. One kept without times is the planner's: nothing was timed.
@@ -173,9 +207,9 @@ pub(super) fn thin_source(q: &ThinQuestion) -> BlockSource {
     choices().source(Question::Thin(*q))
 }
 
-/// What was measured for `q` in this process: `Some(None)` where nothing blocks it (the other
-/// paths run), `None` where it was not measured yet.
-pub fn measured_choice(q: &BlockQuestion) -> Option<Option<BlockChoice>> {
+/// What was measured for `q` in this process: [`Measured::Without`] where nothing blocks it (the other
+/// paths run).
+pub fn measured_choice(q: &BlockQuestion) -> Measured<BlockChoice> {
     choices().block(q)
 }
 
@@ -303,9 +337,8 @@ pub fn forget_measured() {
     crate::shortlist::forget();
 }
 
-/// What was measured for `q` in this process: `Some(choice)` (`None` inside: unshared), or
-/// `None` where it was not measured yet.
-pub fn thin_measured_choice(q: &ThinQuestion) -> Option<Option<ThinChoice>> {
+/// What was measured for `q` in this process: [`Measured::Without`] where its reads are unshared.
+pub fn thin_measured_choice(q: &ThinQuestion) -> Measured<ThinChoice> {
     choices().thin(q)
 }
 
@@ -343,7 +376,7 @@ pub(crate) fn shortlisted(
 ) -> Option<Vec<(BlockChoice, f64)>> {
     crate::shortlist::kept(&format!("B {q:?}"), among_blocks(candidates))?
         .iter()
-        .map(|(c, us)| Some((decode_choice(c)??, *us)))
+        .map(|(c, us)| Some((decode_choice(c).ok()??, *us)))
         .collect()
 }
 
@@ -374,7 +407,7 @@ pub(crate) fn thin_shortlisted(
 ) -> Option<ThinTrials> {
     crate::shortlist::kept(&format!("T {q:?}"), among_thin(candidates))?
         .iter()
-        .map(|(c, us)| Some((decode_thin(c)?, *us)))
+        .map(|(c, us)| Some((decode_thin(c).ok()?, *us)))
         .collect()
 }
 

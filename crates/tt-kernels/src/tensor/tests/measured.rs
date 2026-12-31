@@ -9,11 +9,11 @@ use crate::matmul::{Fidelity, SrcRoute};
 use crate::tensor::matmul_dram::block_stream::{block_stream_choice, product_question};
 use crate::tensor::matmul_dram::choices_file::{
     block_line, decode_choice, decode_reuse, decode_thin, decode_times, encode_choice,
-    encode_reuse, encode_thin, encode_times, thin_line, ChoicesFile,
+    encode_reuse, encode_thin, encode_times, thin_line, ChoicesFile, Damaged,
 };
 use crate::tensor::matmul_dram::measured::{
     ask, block_source, choices, measured_choice, note_measured, note_measurement, BlockChoice,
-    BlockSource, Question,
+    BlockSource, Measured, Question,
 };
 use crate::tensor::matmul_dram::reads::{BlockStream, Reuse};
 use crate::tensor::matmul_dram::thin::{ThinChoice, ThinQuestion};
@@ -43,7 +43,7 @@ fn a_choice_nothing_timed_is_the_planners() {
     let (untimed, timed, filed) = (question(1237), question(1239), question(1241));
     assert_eq!(block_source(&untimed), BlockSource::Unmeasured);
     note_measured(untimed, choice, None);
-    assert_eq!(measured_choice(&untimed), Some(choice));
+    assert_eq!(measured_choice(&untimed).choice(), choice);
     assert_eq!(block_source(&untimed), BlockSource::Unmeasured);
     note_measured(timed, choice, Some([2.0, 1.0]));
     assert_eq!(block_source(&timed), BlockSource::Measured);
@@ -74,10 +74,10 @@ fn a_failed_measurement_measured_nothing() {
     };
     let (failed, timed) = (question(1243), question(1245));
     note_measurement(failed, pick(4), Err("a tile was reset"));
-    assert_eq!(measured_choice(&failed), Some(Some(pick(4))));
+    assert_eq!(measured_choice(&failed), Measured::Choice(pick(4)));
     assert_eq!(block_source(&failed), BlockSource::Unmeasured);
     note_measurement::<String>(timed, pick(4), Ok((pick(8), [2.0, 1.0])));
-    assert_eq!(measured_choice(&timed), Some(Some(pick(8))));
+    assert_eq!(measured_choice(&timed), Measured::Choice(pick(8)));
     assert_eq!(block_source(&timed), BlockSource::Measured);
 }
 
@@ -135,9 +135,9 @@ fn every_choice_and_time_reads_back_as_written() {
             block: [2, 8, 4],
             reuse,
         });
-        assert_eq!(decode_choice(&encode_choice(c)), Some(c));
+        assert_eq!(decode_choice(&encode_choice(c)), Ok(c));
     }
-    assert_eq!(decode_choice(&encode_choice(None)), Some(None));
+    assert_eq!(decode_choice(&encode_choice(None)), Ok(None));
     for t in [None, Some([12.5, 9.75]), Some([f64::NAN, 1e-3])] {
         let back = decode_times(&encode_times(t)).unwrap();
         assert_eq!(
@@ -151,7 +151,7 @@ fn every_choice_and_time_reads_back_as_written() {
         Some(ThinChoice::Block([1, 4, 2])),
         Some(ThinChoice::PulledBlock([1, 52, 7], 16)),
     ] {
-        assert_eq!(decode_thin(&encode_thin(c)), Some(c));
+        assert_eq!(decode_thin(&encode_thin(c)), Ok(c));
     }
 }
 
@@ -215,13 +215,13 @@ fn a_damaged_entry_does_not_parse() {
         "1,2,3;mcast:c",
         "x,2,3;off",
     ] {
-        assert_eq!(decode_choice(bad), None, "{bad:?}");
+        assert_eq!(decode_choice(bad), Err(Damaged), "{bad:?}");
     }
     for bad in ["", "1", "a,b"] {
-        assert_eq!(decode_times(bad), None, "{bad:?}");
+        assert_eq!(decode_times(bad), Err(Damaged), "{bad:?}");
     }
     for bad in ["", "pull:", "block:1,2", "other"] {
-        assert_eq!(decode_thin(bad), None, "{bad:?}");
+        assert_eq!(decode_thin(bad), Err(Damaged), "{bad:?}");
     }
 }
 

@@ -114,12 +114,10 @@ impl<T: Transport> Session<T> {
             {
                 Some(b)
             }
-            (tensor::BlockStream::Measured, _) => {
-                match tensor::thin_measured_choice(&q).flatten() {
-                    Some(tensor::ThinChoice::Block(b)) => Some(b),
-                    _ => None,
-                }
-            }
+            (tensor::BlockStream::Measured, _) => match tensor::thin_measured_choice(&q).choice() {
+                Some(tensor::ThinChoice::Block(b)) => Some(b),
+                _ => None,
+            },
             _ => None,
         };
         !a_transposed

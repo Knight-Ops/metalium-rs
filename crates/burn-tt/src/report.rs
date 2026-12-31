@@ -305,22 +305,33 @@ fn is_readback(op: &str) -> bool {
 /// row of their own instead of the op's, so the parts sum to what the op alone
 /// counted. Calls and where the result was made stay the op's.
 pub(crate) fn part(name: &'static str) -> PartGuard {
-    let previous = STACK.with(|s| s.borrow_mut().last_mut().map(|f| f.part.replace(name)));
-    PartGuard { previous }
+    let enclosing = STACK.with(|s| match s.borrow_mut().last_mut() {
+        Some(op) => Enclosing::Op(op.part.replace(name)),
+        None => Enclosing::Nothing,
+    });
+    PartGuard { enclosing }
 }
 
 /// Restores the enclosing part ([`part`]) when dropped.
 #[must_use]
 pub(crate) struct PartGuard {
-    previous: Option<Option<&'static str>>,
+    enclosing: Enclosing,
+}
+
+/// Where a part began.
+enum Enclosing {
+    /// Outside every op: nothing is charged to it.
+    Nothing,
+    /// In an op, and in this part of it if in one.
+    Op(Option<&'static str>),
 }
 
 impl Drop for PartGuard {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous {
+        if let Enclosing::Op(part) = self.enclosing {
             STACK.with(|s| {
                 if let Some(f) = s.borrow_mut().last_mut() {
-                    f.part = previous;
+                    f.part = part;
                 }
             });
         }

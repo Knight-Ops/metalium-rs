@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::roles::{chunk_programs, ChunkCode, Sems};
+use super::roles::{chunk_programs, ChunkCode, Sems, Start};
 use super::{even, Feed, Probe, Shape, BUILT, HELD, MISROUTE, PARTS, PROBE, ROWS, WIDTH};
 use crate::between_units::{copy_to, multicast, At, CreditSlot, Rect};
 use crate::code::Programs;
@@ -578,7 +578,10 @@ impl Unit<'_> {
             laid: chunk.count,
             b_by_column: self.of.b_by_column,
             setup: chunk.q == 0 || !probe.no_setup,
-            first: (chunk.q == 0).then_some((self.p > 0).then_some(at.partial)),
+            first: (chunk.q == 0).then_some(match self.p {
+                0 => Start::Zero,
+                _ => Start::Partial(at.partial),
+            }),
             last: (chunk.q + 1 == cut.chunks).then_some((out, at.out)),
         }
     }

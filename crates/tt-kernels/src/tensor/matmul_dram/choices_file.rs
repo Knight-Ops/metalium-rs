@@ -39,11 +39,11 @@ impl ChoicesFile {
     fn take(&mut self, line: &str) -> Option<()> {
         match *line.split('\t').collect::<Vec<_>>() {
             ["B", q, choice, times] => {
-                let answer = (decode_choice(choice)?, decode_times(times)?);
+                let answer = (decode_choice(choice).ok()?, decode_times(times).ok()?);
                 self.blocks.insert(q.to_string(), answer);
             }
             ["T", q, choice] => {
-                self.thin.insert(q.to_string(), decode_thin(choice)?);
+                self.thin.insert(q.to_string(), decode_thin(choice).ok()?);
             }
             _ => return None,
         }
@@ -202,15 +202,24 @@ pub(in crate::tensor) fn encode_choice(c: Option<BlockChoice>) -> String {
     }
 }
 
-pub(in crate::tensor) fn decode_choice(s: &str) -> Option<Option<BlockChoice>> {
+/// A field of a line that does not parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tensor) struct Damaged;
+
+pub(in crate::tensor) fn decode_choice(
+    s: &str,
+) -> std::result::Result<Option<BlockChoice>, Damaged> {
     if s == "none" {
-        return Some(None);
+        return Ok(None);
     }
-    let (block, reuse) = s.split_once(';')?;
-    Some(Some(BlockChoice {
-        block: decode_triple(block)?,
-        reuse: decode_reuse(reuse)?,
-    }))
+    let choice = || {
+        let (block, reuse) = s.split_once(';')?;
+        Some(BlockChoice {
+            block: decode_triple(block)?,
+            reuse: decode_reuse(reuse)?,
+        })
+    };
+    choice().map(Some).ok_or(Damaged)
 }
 
 pub(in crate::tensor) fn encode_times(t: Option<[f64; 2]>) -> String {
@@ -220,12 +229,15 @@ pub(in crate::tensor) fn encode_times(t: Option<[f64; 2]>) -> String {
     }
 }
 
-pub(in crate::tensor) fn decode_times(s: &str) -> Option<Option<[f64; 2]>> {
+pub(in crate::tensor) fn decode_times(s: &str) -> std::result::Result<Option<[f64; 2]>, Damaged> {
     if s == "-" {
-        return Some(None);
+        return Ok(None);
     }
-    let (a, b) = s.split_once(',')?;
-    Some(Some([a.parse().ok()?, b.parse().ok()?]))
+    let times = || {
+        let (a, b) = s.split_once(',')?;
+        Some([a.parse().ok()?, b.parse().ok()?])
+    };
+    times().map(Some).ok_or(Damaged)
 }
 
 pub(in crate::tensor) fn encode_thin(c: Option<ThinChoice>) -> String {
@@ -237,19 +249,20 @@ pub(in crate::tensor) fn encode_thin(c: Option<ThinChoice>) -> String {
     }
 }
 
-pub(in crate::tensor) fn decode_thin(s: &str) -> Option<Option<ThinChoice>> {
+pub(in crate::tensor) fn decode_thin(s: &str) -> std::result::Result<Option<ThinChoice>, Damaged> {
     if s == "none" {
-        return Some(None);
+        return Ok(None);
     }
-    if let Some(h) = s.strip_prefix("pull:") {
-        return Some(Some(ThinChoice::Pull(h.parse().ok()?)));
-    }
-    if let Some(s) = s.strip_prefix("pulled-block:") {
-        let (h, block) = s.split_once(':')?;
-        let block = decode_triple(block)?;
-        return Some(Some(ThinChoice::PulledBlock(block, h.parse().ok()?)));
-    }
-    Some(Some(ThinChoice::Block(decode_triple(
-        s.strip_prefix("block:")?,
-    )?)))
+    let choice = || {
+        if let Some(h) = s.strip_prefix("pull:") {
+            return Some(ThinChoice::Pull(h.parse().ok()?));
+        }
+        if let Some(s) = s.strip_prefix("pulled-block:") {
+            let (h, block) = s.split_once(':')?;
+            let block = decode_triple(block)?;
+            return Some(ThinChoice::PulledBlock(block, h.parse().ok()?));
+        }
+        decode_triple(s.strip_prefix("block:")?).map(ThinChoice::Block)
+    };
+    choice().map(Some).ok_or(Damaged)
 }

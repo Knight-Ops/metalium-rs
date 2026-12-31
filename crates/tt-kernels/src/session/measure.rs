@@ -313,7 +313,7 @@ impl<T: Transport> Session<T> {
             return;
         };
         if self.settings.reuse != tensor::Reuse::Auto
-            || tensor::thin_measured_choice(&q).is_some()
+            || tensor::thin_measured_choice(&q).is_known()
             || !self.settings.batching
             || (self.settings.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
@@ -327,7 +327,7 @@ impl<T: Transport> Session<T> {
         }
         // Another card's thread may be timing the same product: its answer is this one's too.
         let _asking = tensor::ask(tensor::Question::Thin(q));
-        if tensor::thin_measured_choice(&q).is_some() {
+        if tensor::thin_measured_choice(&q).is_known() {
             return;
         }
         let _span = crate::startup::span(crate::startup::Stage::Measure);
@@ -515,7 +515,7 @@ impl<T: Transport> Session<T> {
         let Ok(Some(q)) = self.block_question(product, units) else {
             return;
         };
-        if tensor::measured_choice(&q).is_some()
+        if tensor::measured_choice(&q).is_known()
             || !self.settings.batching
             || (self.settings.block_scores.is_none() && self.is_simulated())
             || self.capture.as_ref().is_some_and(|c| c.planned)
@@ -524,7 +524,7 @@ impl<T: Transport> Session<T> {
         }
         // Another card's thread may be timing the same product: its answer is this one's too.
         let _asking = tensor::ask(tensor::Question::Block(q));
-        if tensor::measured_choice(&q).is_some() {
+        if tensor::measured_choice(&q).is_known() {
             return;
         }
         let _span = crate::startup::span(crate::startup::Stage::Measure);

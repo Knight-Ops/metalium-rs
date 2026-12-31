@@ -480,7 +480,7 @@ fn block_measured() {
                 s.release_trace(id).unwrap();
                 s.probe_block_scores(None);
                 let choice = tensor::measured_choice(&q)
-                    .flatten()
+                    .choice()
                     .expect("a measured choice");
                 check(
                     &mut s,

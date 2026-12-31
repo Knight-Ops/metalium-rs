@@ -112,7 +112,7 @@ pub(crate) fn thin_share(
     let q = q?;
     let holders = match reuse {
         Reuse::Pull { holders, .. } => holders,
-        Reuse::Auto => match thin_measured_choice(&q).flatten()? {
+        Reuse::Auto => match thin_measured_choice(&q).choice()? {
             ThinChoice::Pull(holders) => holders,
             ThinChoice::Block(_) | ThinChoice::PulledBlock(..) => return None,
         },

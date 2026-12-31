@@ -193,11 +193,7 @@ fn trace_shape(key: &str, trace: &burn_tt::TracedInference) {
         let r = by.entry(o.label).or_default();
         r.0 += 1;
         r.1 += ran(o);
-        r.2 += o
-            .entries
-            .iter()
-            .map(std::iter::ExactSizeIterator::len)
-            .sum::<usize>();
+        r.2 += o.entries.iter().map(ExactSizeIterator::len).sum::<usize>();
     }
     let mut rows: Vec<_> = by.into_iter().collect();
     rows.sort_by_key(|&(label, (n, _, _))| (std::cmp::Reverse(n), label));
@@ -1379,15 +1375,23 @@ fn decode_ms(g: &tt_models::generate::Generation) -> f64 {
 /// `step234`), `bfp8`, `bfp4`, `bfp2` (block floating point, which rounds the weights: the logits
 /// are those of the F32 model holding the rounded values, `step240`), or `f32` (kept F32). Unset:
 /// the contract decides ([`bench_contract`]).
-fn weight_storage_probe() -> Option<Option<tt_models::quant::Format>> {
+/// How [`weight_storage_probe`] has a model's weights lie.
+#[derive(Clone, Copy)]
+enum WeightStorage {
+    /// As they are made.
+    F32,
+    In(tt_models::quant::Format),
+}
+
+fn weight_storage_probe() -> Option<WeightStorage> {
     use tt_models::quant::Format;
     let v = std::env::var("TT_WEIGHT_STORAGE").ok()?;
     Some(match v.as_str() {
-        "bf16" => Some(Format::Bf16Stored),
-        "bfp8" => Some(Format::Bfp8),
-        "bfp4" => Some(Format::Bfp4),
-        "bfp2" => Some(Format::Bfp2),
-        "f32" => None,
+        "bf16" => WeightStorage::In(Format::Bf16Stored),
+        "bfp8" => WeightStorage::In(Format::Bfp8),
+        "bfp4" => WeightStorage::In(Format::Bfp4),
+        "bfp2" => WeightStorage::In(Format::Bfp2),
+        "f32" => WeightStorage::F32,
         other => panic!("TT_WEIGHT_STORAGE={other}: bf16, bfp8, bfp4, bfp2 or f32"),
     })
 }
@@ -1506,8 +1510,8 @@ fn bench_plan() -> tt_models::quant::Plan {
             });
     }
     match weight_storage_probe() {
-        Some(Some(format)) => Plan::stored_weights(format),
-        Some(None) => Plan::new(),
+        Some(WeightStorage::In(format)) => Plan::stored_weights(format),
+        Some(WeightStorage::F32) => Plan::new(),
         None => {
             let (numerics, options) = bench_contract();
             Plan::for_numerics(numerics, options)
@@ -1520,15 +1524,18 @@ fn bench_plan() -> tt_models::quant::Plan {
 /// for no contract. `for_inference` fuses, so an unfused model is a probe's.
 fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) -> Llama<B> {
     let probe = weight_storage_probe();
-    if let Some(format) = probe.or_else(|| (!fused).then(bench_plan_format)) {
+    if let Some(storage) = probe.or_else(|| (!fused).then(unfused_storage)) {
+        let name = match storage {
+            WeightStorage::F32 => "f32".into(),
+            WeightStorage::In(format) => format!("{format:?}"),
+        };
         println!(
-            "BENCH {{\"kind\":\"conditions\",\"numerics\":\"none\",\"weight_storage\":\"{}\"}}",
-            format.map_or("f32".into(), |f| format!("{f:?}"))
+            "BENCH {{\"kind\":\"conditions\",\"numerics\":\"none\",\"weight_storage\":\"{name}\"}}"
         );
         let m = if fused { m.fused() } else { m };
-        return match format {
-            Some(format) => m.with_stored_weights(format),
-            None => m,
+        return match storage {
+            WeightStorage::In(format) => m.with_stored_weights(format),
+            WeightStorage::F32 => m,
         };
     }
     let (numerics, options) = bench_contract();
@@ -1551,10 +1558,12 @@ fn bench_model<B: burn_tt::storage::StorageBackend>(m: Llama<B>, fused: bool) ->
     m.for_inference(numerics, options).unwrap()
 }
 
-/// The one format of an unfused bench under the contract: the reference's BF16, else a probe.
-fn bench_plan_format() -> Option<tt_models::quant::Format> {
+/// The weights' storage of an unfused bench under the contract: the reference's BF16, else a probe.
+fn unfused_storage() -> WeightStorage {
     match bench_contract() {
-        (burn_tt::Numerics::Reference, _) => Some(tt_models::quant::Format::Bf16Stored),
+        (burn_tt::Numerics::Reference, _) => {
+            WeightStorage::In(tt_models::quant::Format::Bf16Stored)
+        }
         _ => panic!("an unfused model (TT_GEN_FUSED=0) is a probe: set TT_WEIGHT_STORAGE"),
     }
 }
