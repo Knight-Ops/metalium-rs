@@ -466,7 +466,8 @@ impl SegmentedNemo {
                                 .embed
                                 .clone()
                                 .select(0, t.reshape([1]))
-                                .squeeze_dim::<1>(0);
+                                .squeeze_dim::<1>(0)
+                                .cast(burn::tensor::DType::F32);
                             st.wide.init_embedding(emb);
                         }
                         for i in first..=last {
@@ -491,7 +492,8 @@ impl SegmentedNemo {
                                 .embed
                                 .clone()
                                 .select(0, t.reshape([1]))
-                                .squeeze_dim::<1>(0);
+                                .squeeze_dim::<1>(0)
+                                .cast(burn::tensor::DType::F32);
                             st.wide.init_embedding(emb);
                         }
                         model.run_block_mixer(&mut st, block, pos, len);

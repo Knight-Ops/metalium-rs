@@ -385,7 +385,8 @@ impl<B: Backend> NemoModel<B> {
             .embed
             .clone()
             .slice([tok as usize..tok as usize + 1, 0..rt.dim])
-            .squeeze_dim::<1>(0);
+            .squeeze_dim::<1>(0)
+            .cast(burn::tensor::DType::F32);
         self.run_blocks(st, emb, pos, pos + 1)
     }
 
@@ -406,7 +407,8 @@ impl<B: Backend> NemoModel<B> {
             .embed
             .clone()
             .select(0, token.clone().reshape([1]))
-            .squeeze_dim::<1>(0); // [dim]
+            .squeeze_dim::<1>(0) // [dim]
+            .cast(burn::tensor::DType::F32);
         self.run_blocks(st, emb, position, len)
     }
 
@@ -425,7 +427,8 @@ impl<B: Backend> NemoModel<B> {
             .embed
             .clone()
             .select(0, token.clone().reshape([1]))
-            .squeeze_dim::<1>(0); // [dim]
+            .squeeze_dim::<1>(0) // [dim]
+            .cast(burn::tensor::DType::F32);
         st.wide.init_embedding(emb);
         for i in 0..self.blocks.len() {
             self.run_block_mixer_step(st, i, 0, step.capacity, Some(step));
@@ -709,7 +712,9 @@ impl<B: burn_tt::storage::StorageBackend> NemoModel<B> {
         let c2 = |t: &mut Tensor<B, 2>| *t = t.clone().with_storage(StorageFormat::Bf16);
         let c2f = |t: &mut Tensor<B, 2>| *t = t.clone().with_storage(StorageFormat::F32);
         let c1 = |t: &mut Tensor<B, 1>| *t = t.clone().with_storage(StorageFormat::F32);
-        c2(&mut self.embed);
+        // The embedding table is a BF16 tensor, so its lookup gathers one row where it
+        // lies instead of widening the whole table to F32.
+        self.embed = self.embed.clone().cast(burn::tensor::DType::BF16);
         c2(&mut self.head);
         c1(&mut self.norm);
         c1(&mut self.wide_readout);
