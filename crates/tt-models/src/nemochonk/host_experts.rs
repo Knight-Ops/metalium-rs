@@ -105,6 +105,22 @@ impl HostLayer {
         let mut down_bytes_all = vec![0u8; total];
         // Pack a batch of experts at a time: `misses_packed_bytes` parallelises
         // across them, and a batch's temporary buffers stay a few hundred MiB.
+        let slot = bfp4_slot_bytes();
+        let gate_rows = rt.expert_latent / 32;
+        let gate_cols = rt.expert_hidden / 32;
+        let down_rows = rt.expert_hidden / 32;
+        let down_cols = rt.expert_latent / 32;
+        let put_by_column = |dst: &mut [u8], at: usize, src: &[u8], rows: usize, cols: usize| {
+            // The packer writes tiles row-major; GATHER_HOST in the card's by-column
+            // L1 order reads them column-major, a column contiguous.
+            for r in 0..rows {
+                for c in 0..cols {
+                    let from = (r * cols + c) * slot;
+                    let to = at + (c * rows + r) * slot;
+                    dst[to..to + slot].copy_from_slice(&src[from..from + slot]);
+                }
+            }
+        };
         const BATCH: usize = 32;
         for first in (0..rt.n_experts).step_by(BATCH) {
             let last = (first + BATCH).min(rt.n_experts);
@@ -112,8 +128,8 @@ impl HostLayer {
             let packed = super::moe::misses_packed_bytes(rt, experts, ckpt, &picks)?;
             for (_, e, gate_bytes, down_bytes) in packed {
                 let at = e * stride;
-                gate_bytes_all[at..at + gate_bytes.len()].copy_from_slice(&gate_bytes);
-                down_bytes_all[at..at + down_bytes.len()].copy_from_slice(&down_bytes);
+                put_by_column(&mut gate_bytes_all, at, &gate_bytes, gate_rows, gate_cols);
+                put_by_column(&mut down_bytes_all, at, &down_bytes, down_rows, down_cols);
             }
         }
         let gate = pin(total, &mut |buf| {

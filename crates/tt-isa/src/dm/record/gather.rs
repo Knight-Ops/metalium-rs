@@ -546,15 +546,23 @@ pub const GATHER_HOST: u32 = 0x1C;
 
 /// A [`GATHER_HOST`] resolved by the index in L1: where the chosen expert's `B`
 /// block is in host memory, the flags the gather runs with (skipped blocks read
-/// nothing), and the tiles the block's K rows start at.
+/// nothing), and where the tiles this gather reads start.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct HostGather {
     /// Host address of the chosen expert's first tile.
     pub host: u64,
-    /// Tile number inside the expert's block of the first tile of K row 0.
+    /// Row-major host layout: tile number inside the block of the first tile of K row 0.
     pub first_tile: u32,
-    /// Tiles between consecutive K rows of the expert's block.
+    /// Row-major host layout: tiles between consecutive K rows.
     pub row_tiles: u32,
+    /// The plan takes `B` into L1 by column (`REF_L1_BY_COLUMN`): host storage is
+    /// column-major, `column * block_rows + row`, and each column is one contiguous run.
+    pub by_column: bool,
+    /// Column-major host layout: first K row and first `B` column of this gather.
+    pub first_row: u32,
+    pub first_col: u32,
+    /// Column-major host layout: tiles in one column of the expert's block.
+    pub block_rows: u32,
     /// The gather's word: the record's, or with A and B resident for a skipped block.
     pub flags: GatherWord,
 }
@@ -600,13 +608,12 @@ pub fn host_gather(
     if !slot_agrees(&a, a_slot) || !slot_agrees(&b, b_slot) {
         return Err(MoverError::RANGE);
     }
-    let b_slot = b_slot as u32;
-    // The host block is laid row-major by tile, as an interleaved gather reads it.
-    if a.col_tiles != 0 || b.col_tiles != 0 || l1_by_column(rec, 1) || l1_by_column(rec, 3) {
+    let by_column = l1_by_column(rec, 3);
+    if a.col_tiles != 0 || l1_by_column(rec, 1) || (by_column && b.col_tiles == 0) {
         return Err(MoverError::LAYOUT);
     }
     let stride = rec[6][2];
-    if stride == 0 || stride % b_slot != 0 {
+    if stride == 0 || u64::from(stride) % b_slot != 0 {
         return Err(MoverError::RANGE);
     }
     let base = (u64::from(rec[6][1]) << 32) | u64::from(rec[6][0]);
@@ -624,40 +631,59 @@ pub fn host_gather(
     let host = base + u64::from(v) * u64::from(stride);
     let kt = extent(word.kt())?;
     let cols = extent(rec[0][7])?;
-    let (first_tile, row_tiles) = if mode == GATHER_INDEXED_COLUMNS {
-        let j0 = rec[0][6];
-        if j0.checked_add(cols).is_none_or(|end| end > block) {
-            return Err(MoverError::RANGE);
-        }
-        (j0, block)
-    } else {
-        let (first, ct) = (rec[3][2], rec[3][3]);
-        if ct == 0 {
-            return Err(MoverError::RANGE);
-        }
-        let row0 = first / ct;
-        let col0 = first % ct;
-        if row0.checked_add(kt).is_none_or(|end| end > block)
-            || col0
-                .checked_add(rec[0][6])
-                .and_then(|x| x.checked_add(cols))
-                .is_none_or(|end| end > ct)
-        {
-            return Err(MoverError::RANGE);
-        }
-        (first.checked_add(rec[0][6]).ok_or(MoverError::RANGE)?, ct)
-    };
+    let b_slot_u32 = b_slot as u32;
+    let (first_tile, row_tiles, first_row, first_col, block_rows, block_cols) =
+        if mode == GATHER_INDEXED_COLUMNS {
+            let j0 = rec[0][6];
+            if j0.checked_add(cols).is_none_or(|end| end > block) {
+                return Err(MoverError::RANGE);
+            }
+            // Columns are tile columns of the expert block; the gather reads kt K rows.
+            (j0, block, 0, j0, kt, block)
+        } else {
+            let (first, ct) = (rec[3][2], rec[3][3]);
+            if ct == 0 {
+                return Err(MoverError::RANGE);
+            }
+            let row0 = first / ct;
+            let col0 = first % ct;
+            if row0.checked_add(kt).is_none_or(|end| end > block)
+                || col0
+                    .checked_add(rec[0][6])
+                    .and_then(|x| x.checked_add(cols))
+                    .is_none_or(|end| end > ct)
+            {
+                return Err(MoverError::RANGE);
+            }
+            let first_tile = first.checked_add(rec[0][6]).ok_or(MoverError::RANGE)?;
+            (first_tile, ct, row0, col0 + rec[0][6], block, ct)
+        };
     let last_tile = first_tile
         .checked_add((kt - 1).checked_mul(row_tiles).ok_or(MoverError::RANGE)?)
         .and_then(|x| x.checked_add(cols))
         .ok_or(MoverError::RANGE)?;
-    if last_tile > stride / b_slot {
+    if last_tile > stride / b_slot_u32 {
         return Err(MoverError::RANGE);
+    }
+    if by_column {
+        let tiles = u64::from(block_rows)
+            .checked_mul(u64::from(block_cols))
+            .ok_or(MoverError::RANGE)?;
+        if tiles
+            .checked_mul(u64::from(b_slot_u32))
+            .is_none_or(|bytes| bytes > u64::from(stride))
+        {
+            return Err(MoverError::RANGE);
+        }
     }
     Ok(HostGather {
         host,
         first_tile,
         row_tiles,
+        by_column,
+        first_row,
+        first_col,
+        block_rows,
         flags: if skipped {
             word.with(GatherFlags::A_RESIDENT)
                 .with(GatherFlags::B_RESIDENT)

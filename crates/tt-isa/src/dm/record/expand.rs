@@ -261,11 +261,13 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             // A `B` taken into L1 by column ([`BSpan`]) beside an interleaved (or resident) `A`
             // stays too: `A`'s tiles take the loop below ([`Sink::read`]), and `B`'s span, checked
             // before anything is read, is read out of line after them ([`gather_span_reads`]).
-            let b_span = !b_resident
+            let b_span = resolved.is_none()
+                && !b_resident
                 && l1_by_column(rec, 3)
                 && !l1_by_column(rec, 1)
                 && (resident || a.col_tiles == 0);
-            if !b_span
+            if resolved.is_none()
+                && !b_span
                 && (l1_by_column(rec, 1)
                     || (!resident && a.col_tiles != 0)
                     || (!b_resident && (b.col_tiles != 0 || l1_by_column(rec, 3))))
@@ -324,27 +326,53 @@ fn expand_for<const READS: bool, const WRITES: bool>(
             }
             if let Some(hg) = &resolved {
                 if !b_resident {
-                    let len = cols.checked_mul(b_slot as u32).ok_or(super::error::RANGE)?;
-                    if len == 0 {
-                        return Err(super::error::LENGTH);
-                    }
-                    for kk in 0..kt {
-                        let tile = hg
-                            .first_tile
-                            .checked_add(kk.checked_mul(hg.row_tiles).ok_or(super::error::RANGE)?)
-                            .ok_or(super::error::RANGE)?;
-                        let host = hg
-                            .host
-                            .checked_add(u64::from(tile) * b_slot)
-                            .ok_or(super::error::RANGE)?;
-                        let to = b_at
-                            .checked_add(
-                                kk.checked_mul(cols)
-                                    .and_then(|n| n.checked_mul(b_slot as u32))
-                                    .ok_or(super::error::RANGE)?,
-                            )
-                            .ok_or(super::error::RANGE)?;
-                        emit_host(host, to, len, sink)?;
+                    if hg.by_column {
+                        // Column-major host storage and L1 by column: column `j`'s `kt`
+                        // tiles (this gather's K range) are contiguous on both sides.
+                        let len = kt.checked_mul(b_slot as u32).ok_or(super::error::RANGE)?;
+                        if len == 0 {
+                            return Err(super::error::LENGTH);
+                        }
+                        for j in 0..cols {
+                            let col = hg.first_col.checked_add(j).ok_or(super::error::RANGE)?;
+                            let tile = u64::from(col)
+                                .checked_mul(u64::from(hg.block_rows))
+                                .and_then(|t| t.checked_add(u64::from(hg.first_row)))
+                                .ok_or(super::error::RANGE)?;
+                            let host = hg
+                                .host
+                                .checked_add(tile.checked_mul(b_slot).ok_or(super::error::RANGE)?)
+                                .ok_or(super::error::RANGE)?;
+                            let to = b_at
+                                .checked_add(j.checked_mul(len).ok_or(super::error::RANGE)?)
+                                .ok_or(super::error::RANGE)?;
+                            emit_host(host, to, len, sink)?;
+                        }
+                    } else {
+                        let len = cols.checked_mul(b_slot as u32).ok_or(super::error::RANGE)?;
+                        if len == 0 {
+                            return Err(super::error::LENGTH);
+                        }
+                        for kk in 0..kt {
+                            let tile = hg
+                                .first_tile
+                                .checked_add(
+                                    kk.checked_mul(hg.row_tiles).ok_or(super::error::RANGE)?,
+                                )
+                                .ok_or(super::error::RANGE)?;
+                            let host = hg
+                                .host
+                                .checked_add(u64::from(tile) * b_slot)
+                                .ok_or(super::error::RANGE)?;
+                            let to = b_at
+                                .checked_add(
+                                    kk.checked_mul(cols)
+                                        .and_then(|n| n.checked_mul(b_slot as u32))
+                                        .ok_or(super::error::RANGE)?,
+                                )
+                                .ok_or(super::error::RANGE)?;
+                            emit_host(host, to, len, sink)?;
+                        }
                     }
                 }
             } else {

@@ -281,14 +281,11 @@ impl RoutedProduct<'_> {
             elem: Elem::of_operand(packed),
             live_rows: false,
         };
-        // A host-resident B is laid row-major by tile (its GDDR tensor is geometry only), so
-        // the plan must read it interleaved into L1.
-        let mut b_at = b.tensor_ref();
-        if self.host.is_some() {
-            b_at.col_tiles = 0;
-        }
+        // A host-resident B keeps its geometry's layout: when it is laid by column the plan
+        // reads B into L1 by column, and host storage is column-major (the gather's host
+        // reads then coalesce a whole column run).
         let b_side = Side {
-            at: b_at,
+            at: b.tensor_ref(),
             transposed: false,
             elem: Elem::of_operand(route.packed_b()),
             live_rows: false,

@@ -41,6 +41,20 @@ fn host_memory(len: usize, fill: &mut dyn FnMut(&mut [u8])) -> Box<dyn tt_device
     Box::new(kmd.pin_host_read_only(len, fill).unwrap())
 }
 
+/// Reorder an expert block's row-major tiles into column-major tile order, the
+/// layout `GATHER_HOST` reads in the plan's by-column L1 order.
+fn column_major(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let mut out = vec![0u8; bytes.len()];
+    for r in 0..rows {
+        for c in 0..cols {
+            let from = (r * cols + c) * SLOT;
+            let to = (c * rows + r) * SLOT;
+            out[to..to + SLOT].copy_from_slice(&bytes[from..from + SLOT]);
+        }
+    }
+    out
+}
+
 fn to_tt(v: &[f32], rows: usize, cols: usize, d: &burn_tt::TtDevice) -> Tensor<TtBackend, 2> {
     Tensor::<TtBackend, 2>::from_data(TensorData::new(v.to_vec(), [rows, cols]), d)
 }
@@ -58,8 +72,8 @@ fn burn_routed_host_matches_gddr_routed() {
         let mut gate_bytes = vec![0u8; host_gate_len];
         let mut down_bytes = vec![0u8; host_gate_len];
         for e in 0..EXPERTS {
-            let g = pack_bfp4_slots(&gate[e], latent, ff);
-            let dn = pack_bfp4_slots(&down[e], ff, latent);
+            let g = column_major(&pack_bfp4_slots(&gate[e], latent, ff), latent / 32, ff / 32);
+            let dn = column_major(&pack_bfp4_slots(&down[e], ff, latent), ff / 32, latent / 32);
             gate_bytes[e * BLOCK_BYTES..][..g.len()].copy_from_slice(&g);
             down_bytes[e * BLOCK_BYTES..][..dn.len()].copy_from_slice(&dn);
         }
