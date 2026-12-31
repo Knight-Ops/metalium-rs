@@ -67,6 +67,9 @@ serde_json.workspace = true
 
 [dev-dependencies]
 burn-flex.workspace = true
+# Used only by the silicon test files (`tests/silicon_*.rs`).
+mflashkv = { workspace = true, features = ["uring"] }
+tt-nvme-kv.workspace = true
 image.workspace = true
 burn-tensor.workspace = true
 burn.workspace = true

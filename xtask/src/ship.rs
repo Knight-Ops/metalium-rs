@@ -44,6 +44,7 @@ const SHIPPABLE: &[&str] = &[
     "tt-firmware-images",
     "burn-tt",
     "tt-mnist",
+    "mflashkv",
 ];
 
 /// Crates that exist only for development, and so are exempt.
@@ -59,6 +60,7 @@ const DEV_ONLY: &[&str] = &[
     "tt-serve",
     "tt-dummy",
     "tt-quant",
+    "tt-nvme-kv",
     "xtask",
 ];
 
