@@ -128,22 +128,22 @@ fn checked_helpers_and_independent_async_alias_model() {
     assert_eq!(g[8], 1, "store source alias sees increment");
     complete_load(&mut g, &[9], 0, 8, 1);
     assert_eq!(g[8], 9, "asynchronous load can overwrite increment");
-    for (wait, cond, block) in [
+    for (wait, until, held) in [
         (
             backend::wait_for_scalar(Before::CONFIG),
-            backend::cond::SCALAR_OUTSTANDING,
-            backend::block::SCALAR,
+            backend::Until::SCALAR_OUTSTANDING,
+            backend::Before::SCALAR,
         ),
         (
             backend::wait_for_mover(Before::CONFIG),
-            backend::cond::MOVER_OUTSTANDING,
-            backend::block::MOVER,
+            backend::Until::MOVER_OUTSTANDING,
+            backend::Before::MOVER,
         ),
     ] {
-        assert_eq!(wait.operand("ConditionMask"), Some(cond));
+        assert_eq!(wait.operand("ConditionMask"), Some(until.bits()));
         assert_eq!(
             wait.operand("BlockMask"),
-            Some(block | Before::CONFIG.mask())
+            Some((held | Before::CONFIG).bits())
         );
     }
 }
@@ -257,7 +257,7 @@ fn mover_program(bytes: usize, zero: bool, id: u16, dependent: bool) -> Vec<Inst
     )
     .unwrap();
     p.extend(tt_kernels::datapath::config_program(&cfg));
-    p.push(backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap());
+    p.push(backend::wait_for_config(Before::EVERYTHING));
     p.push(encode::xmov().unwrap());
     p.push(backend::wait_for_mover(Before::EVERYTHING));
     if dependent {
@@ -451,9 +451,7 @@ fn negative_controls_wrong_offset_width_high_bits_and_source() {
         )
         .unwrap();
         let mut insert = tt_kernels::datapath::config_program(&cfg);
-        insert.push(
-            backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap(),
-        );
+        insert.push(backend::wait_for_config(Before::EVERYTHING));
         wrong.splice(at..at, insert);
         let got = run(dev, &wrong, 0, &source, &guard);
         assert_eq!(&got[32..48], &source[16..32]);
@@ -507,10 +505,7 @@ fn register_boundaries_and_dmanop_configuration_state() {
                     Gpr::R24,
                     backend::ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address).unwrap(),
                 ));
-                p.push(
-                    backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY)
-                        .unwrap(),
-                );
+                p.push(backend::wait_for_config(Before::EVERYTHING));
                 p.extend(std::iter::repeat_n(scalar::dma_nop(), 17));
                 p.extend(
                     backend::read_word(Gpr::R24, thcon::THCON_SEC0_REG3_Base_address.addr32())

@@ -100,11 +100,11 @@ fn checked_encodings_and_boundaries() {
             assert_eq!(read.operand("CfgIndex"), Some(a.into()));
             assert_eq!(
                 wait.operand("BlockMask"),
-                Some(backend::Before::EVERYTHING.mask())
+                Some(backend::Before::EVERYTHING.bits())
             );
             assert_eq!(
                 wait.operand("ConditionMask"),
-                Some(backend::cond::CONFIG_BUSY)
+                Some(backend::Until::CONFIG_BUSY.bits())
             );
         }
     }
@@ -130,7 +130,7 @@ fn checked_encodings_and_boundaries() {
                             assert_eq!(i.operand("MaskMode"), Some(mode as u32));
                             assert_eq!(
                                 w.operand("ConditionMask"),
-                                Some(backend::cond::CONFIG_BUSY)
+                                Some(backend::Until::CONFIG_BUSY.bits())
                             );
                         }
                     }
@@ -361,13 +361,7 @@ fn descriptor(index: u32, stride: u32) -> (Vec<Instruction>, Vec<Instruction>, u
     body.push(scalar::bitwise(28, 31, Operand::Register(30), Bitwise::Xor).unwrap());
     // Establish the scalar-to-configuration publication boundary under replay.
     // Without it, card-0 run 1791342637 published the preceding shift result.
-    body.push(
-        backend::stallwait(
-            backend::Before::EVERYTHING.mask(),
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    body.push(backend::wait_for_config(backend::Before::EVERYTHING));
     body.push(backend::write_word(
         Gpr::R28,
         ConfigWord::new(SLOTS[2]).unwrap(),

@@ -68,7 +68,7 @@
 //! expanded (`tt_kernels::loops::frontend_stream`) and any block repeats
 //! (`tt_kernels::code::Code::expand`) unrolled.
 
-use crate::backend::{block, cond};
+use crate::backend::{Before, Until};
 use crate::isa::generated::defs;
 use crate::isa::Instruction;
 
@@ -103,16 +103,16 @@ impl Unit {
     }
 
     /// The `STALLWAIT` condition bit that reports this unit busy.
-    pub const fn condition(self) -> u32 {
+    pub const fn condition(self) -> Until {
         match self {
-            Unit::Unpacker0 => cond::UNPACKER0_BUSY,
-            Unit::Unpacker1 => cond::UNPACKER1_BUSY,
-            Unit::Packer => cond::PACKER_BUSY,
-            Unit::Matrix => cond::MATRIX_BUSY,
-            Unit::Sfpu => cond::SFPU_BUSY,
-            Unit::Config => cond::CONFIG_BUSY,
-            Unit::Scalar => cond::SCALAR_OUTSTANDING,
-            Unit::Mover => cond::MOVER_OUTSTANDING,
+            Unit::Unpacker0 => Until::UNPACKER0_BUSY,
+            Unit::Unpacker1 => Until::UNPACKER1_BUSY,
+            Unit::Packer => Until::PACKER_BUSY,
+            Unit::Matrix => Until::MATRIX_BUSY,
+            Unit::Sfpu => Until::SFPU_BUSY,
+            Unit::Config => Until::CONFIG_BUSY,
+            Unit::Scalar => Until::SCALAR_OUTSTANDING,
+            Unit::Mover => Until::MOVER_OUTSTANDING,
         }
     }
 
@@ -181,22 +181,19 @@ pub fn class_of(i: Instruction) -> Class {
 /// The `STALLWAIT` block bits that hold `i` back: its row of the specification's
 /// block table (`STALLWAIT.md`, "The exact set of instructions blocked from
 /// starting by each bit").
-pub fn blocked_by(i: Instruction) -> u32 {
-    use block::*;
+pub fn blocked_by(i: Instruction) -> Before {
     match class_of(i) {
-        Class::Sfpu => SFPU,
-        Class::Unpack => ANY_DMA | UNPACKER,
-        Class::Pack => ANY_DMA | PACKER,
-        Class::Matrix => MATRIX,
-        Class::Config => CONFIG,
-        Class::Scalar => ANY_DMA | SCALAR,
-        Class::Mover => ANY_DMA | MOVER,
-        Class::Sync => SYNC,
-        Class::WaitGate => {
-            ANY_DMA | SYNC | PACKER | UNPACKER | MOVER | SCALAR | MATRIX | CONFIG | SFPU
-        }
-        Class::Misc => ANY_DMA,
-        Class::Free => 0,
+        Class::Sfpu => Before::SFPU,
+        Class::Unpack => Before::ANY_DMA | Before::UNPACKER,
+        Class::Pack => Before::ANY_DMA | Before::PACKER,
+        Class::Matrix => Before::MATRIX,
+        Class::Config => Before::CONFIG,
+        Class::Scalar => Before::ANY_DMA | Before::SCALAR,
+        Class::Mover => Before::ANY_DMA | Before::MOVER,
+        Class::Sync => Before::SYNC,
+        Class::WaitGate => Before::EVERYTHING,
+        Class::Misc => Before::ANY_DMA,
+        Class::Free => Before::empty(),
     }
 }
 
@@ -298,10 +295,8 @@ impl Settling {
         let (config, scalar) = (0xb0..=0xb1, [0x49, 0x68]);
         let op = i.def().opcode();
         if op == defs::STALLWAIT.opcode() {
-            let all = |v: Option<u32>, zero| v.filter(|&v| v != 0).unwrap_or(zero);
-            let holds = all(i.operand("BlockMask"), block::MATRIX);
-            let until = all(i.operand("ConditionMask"), 0x0f);
-            if holds & block::CONFIG != 0 && until & cond::SCALAR_OUTSTANDING != 0 {
+            let (holds, until) = in_force(masks(i));
+            if holds.contains(Before::CONFIG) && until.contains(Until::SCALAR_OUTSTANDING) {
                 self.0 = 0;
             }
         } else if config.contains(&op) {
@@ -355,12 +350,30 @@ pub struct Finding {
     pub consumer: &'static str,
 }
 
-/// `SEMWAIT`'s mask is its block mask only for the load-bearing bits.
-fn masks(i: Instruction) -> (u32, u32) {
+/// A wait's two masks as encoded. `SEMWAIT` has a condition mask of its own meaning: of it only the
+/// first is read.
+fn masks(i: Instruction) -> (Before, Until) {
+    let operand = |name| i.operand(name).unwrap_or(0);
     (
-        i.operand("BlockMask").unwrap_or(0),
-        i.operand("ConditionMask").unwrap_or(0),
+        Before::from_bits_retain(operand("BlockMask")),
+        Until::from_bits_retain(operand("ConditionMask")),
     )
+}
+
+/// What a `STALLWAIT` does with `masks`: an empty block mask holds the Matrix Unit, an empty condition
+/// mask waits for C0..C3 (`STALLWAIT.md`).
+fn in_force((holds, until): (Before, Until)) -> (Before, Until) {
+    let first_four = Until::SCALAR_OUTSTANDING
+        | Until::UNPACKER0_BUSY
+        | Until::UNPACKER1_BUSY
+        | Until::PACKER_BUSY;
+    let holds = if holds.is_empty() {
+        Before::MATRIX
+    } else {
+        holds
+    };
+    let until = if until.is_empty() { first_four } else { until };
+    (holds, until)
 }
 
 fn missed_by_stalling(mnemonic: &str) -> bool {
@@ -381,12 +394,12 @@ fn missed_by_stalling(mnemonic: &str) -> bool {
 /// until the first data consumer must hold it.
 enum SemHandoff {
     Idle,
-    Waited(u32),
-    Armed(u32),
+    Waited(Before),
+    Armed(Before),
 }
 
 impl SemHandoff {
-    fn wait(&mut self, mask: u32) {
+    fn wait(&mut self, mask: Before) {
         *self = Self::Waited(mask);
     }
 
@@ -397,7 +410,7 @@ impl SemHandoff {
         };
     }
 
-    fn consume(&mut self) -> Option<u32> {
+    fn consume(&mut self) -> Option<Before> {
         if let Self::Armed(mask) = *self {
             *self = Self::Idle;
             Some(mask)
@@ -416,7 +429,7 @@ pub fn check(
 ) {
     // Block bits of the waits since each unit last had work issued; everything
     // is protected at the start (a program begins with the unit quiet).
-    let mut protected = [!0u32; Unit::COUNT];
+    let mut protected = [Before::EVERYTHING; Unit::COUNT];
     // Instructions issued since each unit last had work issued.
     let mut gap = [u32::MAX; Unit::COUNT];
     let mut settling = Settling::default();
@@ -441,7 +454,8 @@ pub fn check(
         };
 
         // Rules whose consumer is this instruction.
-        let covered = |p: Unit, protected: &[u32; Unit::COUNT]| protected[p.index()] & held != 0;
+        let covered =
+            |p: Unit, protected: &[Before; Unit::COUNT]| protected[p.index()].intersects(held);
         match class {
             Class::Sync if name == "SEMPOST" => {
                 for p in [
@@ -499,7 +513,7 @@ pub fn check(
         ) && name != "SFPNOP"
         {
             if let Some(mask) = handoff.consume() {
-                if mask & held == 0 {
+                if !mask.intersects(held) {
                     flag(Kind::TakeNotHeld, None);
                 }
             }
@@ -529,14 +543,14 @@ pub fn check(
         let issued = issues_to(i, class);
         for u in Unit::ALL {
             if issued & (1 << u.index()) != 0 {
-                protected[u.index()] = 0;
+                protected[u.index()] = Before::empty();
                 gap[u.index()] = 0;
             }
         }
         match name {
             "STALLWAIT" => {
-                let (bm, cm) = masks(i);
-                if bm == 0 || cm == 0 {
+                let written = masks(i);
+                if written.0.is_empty() || written.1.is_empty() {
                     found(Finding {
                         index,
                         kind: Kind::EmptyMask,
@@ -544,22 +558,22 @@ pub fn check(
                         consumer: name,
                     });
                 }
-                let bm = if bm == 0 { block::MATRIX } else { bm };
-                let cm = if cm == 0 { 0x0f } else { cm };
+                let (holds, until) = in_force(written);
                 let mut redundant = true;
                 let mut any_unit = false;
                 for u in Unit::ALL {
-                    if cm & u.condition() != 0 {
+                    if until.contains(u.condition()) {
                         any_unit = true;
-                        if !u.thread_local() || protected[u.index()] & bm != bm {
+                        if !u.thread_local() || !protected[u.index()].contains(holds) {
                             redundant = false;
                         }
-                        protected[u.index()] |= bm;
+                        protected[u.index()] |= holds;
                     }
                 }
                 // A condition on a source bank or the RISC-V core is not one of
                 // this thread's units: not judged.
-                let units_only = cm & !(Unit::ALL.iter().fold(0, |a, u| a | u.condition())) == 0;
+                let units: Until = Unit::ALL.iter().map(|u| u.condition()).collect();
+                let units_only = units.contains(until);
                 if redundant && any_unit && units_only {
                     found(Finding {
                         index,
@@ -587,7 +601,7 @@ pub fn check(
             Unit::Scalar,
             Unit::Mover,
         ] {
-            if protected[p.index()] == 0 {
+            if protected[p.index()].is_empty() {
                 found(Finding {
                     index: n,
                     kind: Kind::EndsBusy,
@@ -649,7 +663,7 @@ mod tests {
         // Drained, but blocking only the unpackers: the post still races.
         let weak = std::vec![
             unpacr(),
-            backend::stallwait(block::UNPACKER, cond::UNPACKER0_BUSY).unwrap(),
+            backend::stallwait(Before::UNPACKER, Until::UNPACKER0_BUSY),
             sync::post(s),
         ];
         assert!(misses(&weak, false)
@@ -667,13 +681,13 @@ mod tests {
             let word = backend::ConfigWord::new(72).unwrap();
             backend::write_word(backend::Gpr::new(gpr).unwrap(), word)
         };
-        let settle = |holds| backend::stallwait(holds, cond::SCALAR_OUTSTANDING).unwrap();
+        let settle = |holds| backend::stallwait(holds, Until::SCALAR_OUTSTANDING);
         let flagged = |s: &[Instruction]| {
             misses(s, false)
                 .iter()
                 .any(|f| f.kind == Kind::GprNotSettled && f.consumer == "WRCFG")
         };
-        assert!(!flagged(&[step, settle(block::CONFIG), write(10)]));
+        assert!(!flagged(&[step, settle(Before::CONFIG), write(10)]));
         // Another register is not the one stepped.
         assert!(!flagged(&[step, write(12)]));
         for bad in [
@@ -684,9 +698,9 @@ mod tests {
                 encode::nop().unwrap(),
                 write(10)
             ],
-            std::vec![step, settle(block::UNPACKER), write(10)],
+            std::vec![step, settle(Before::UNPACKER), write(10)],
             // Settled once, then stepped again.
-            std::vec![step, settle(block::CONFIG), step, write(10)],
+            std::vec![step, settle(Before::CONFIG), step, write(10)],
         ] {
             assert!(flagged(&bad), "{bad:?}");
         }

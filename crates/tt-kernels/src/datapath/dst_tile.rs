@@ -4,7 +4,7 @@ use super::pack::{pack_config, pack_rows, PackStages};
 use super::unpack::{set_adc_x_unpack, tile_base_units, unpack_config, unpack_instruction};
 use super::{config_program, flat_descriptor, SCRATCH_GPR};
 use crate::emit;
-use tt_isa::backend::{block, cond, Before, ConfigWord, ConfigWords, Gpr};
+use tt_isa::backend::{self, Before, ConfigWord, ConfigWords, Gpr, Until};
 use tt_isa::cfg::generated::{global, thcon};
 use tt_isa::constant;
 use tt_isa::isa::generated::{encode, typed};
@@ -122,10 +122,7 @@ pub fn unpack_datums_to_dst_gpr(
 /// `1792793167`); tt-metal's Blackhole LLK puts the same wait between its GPR
 /// writes and the `WRCFG`s that read them (`STALLWAIT(STALL_CFG, THCON)`).
 pub fn gpr_settled() -> Instruction {
-    typed::stallwait(
-        Bits::of::<{ block::CONFIG }>(),
-        Bits::of::<{ cond::SCALAR_OUTSTANDING }>(),
-    )
+    backend::stallwait(Before::CONFIG, Until::SCALAR_OUTSTANDING)
 }
 
 /// What `l1_dest` is in `THCON_SEC0_REG1_L1_Dest_addr` ([`pack_config`]): for

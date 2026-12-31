@@ -139,7 +139,7 @@ pub enum Unit {
 /// posted, which the B1 block holds until the wait clears.
 pub const fn wait_nonzero(sem: Semaphore, before: Before) -> Instruction {
     typed::semwait(
-        before.and(Before::SYNC).operand(),
+        before.union(Before::SYNC).operand(),
         sem.selection(),
         COND_ZERO,
     )
@@ -148,7 +148,7 @@ pub const fn wait_nonzero(sem: Semaphore, before: Before) -> Instruction {
 /// Hold back `before` and B1 until `sem`'s `Value` is below its `Max` (C1).
 pub const fn wait_below_max(sem: Semaphore, before: Before) -> Instruction {
     typed::semwait(
-        before.and(Before::SYNC).operand(),
+        before.union(Before::SYNC).operand(),
         sem.selection(),
         COND_AT_MAX,
     )
@@ -197,7 +197,7 @@ mod tests {
         ] {
             assert_eq!(i.def().key(), "SEMWAIT");
             let block = i.operand("BlockMask").unwrap();
-            assert_ne!(block & backend::block::SYNC, 0, "B1 must be blocked");
+            assert_ne!(block & Before::SYNC.bits(), 0, "B1 must be blocked");
             assert_ne!(i.operand("ConditionMask").unwrap(), 0, "no condition is UB");
             assert_eq!(i.operand("SemaphoreMask"), Some(1 << 5));
         }
@@ -205,7 +205,7 @@ mod tests {
             wait_nonzero(s, Before::PACKER)
                 .operand("BlockMask")
                 .unwrap()
-                & backend::block::PACKER,
+                & Before::PACKER.bits(),
             0
         );
     }
@@ -215,7 +215,7 @@ mod tests {
         let s = Semaphore::new(0).unwrap();
         let [wait, post] = post_after(Unit::Matrix, s);
         assert_eq!(wait.def().mnemonic(), "STALLWAIT");
-        assert_ne!(wait.operand("BlockMask").unwrap() & backend::block::SYNC, 0);
+        assert_ne!(wait.operand("BlockMask").unwrap() & Before::SYNC.bits(), 0);
         assert_eq!(post.def().key(), "SEMPOST");
         assert_eq!(post.operand("SemaphoreMask"), Some(1));
     }

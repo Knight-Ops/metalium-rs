@@ -75,7 +75,7 @@ pub mod debug;
 
 use core::marker::PhantomData;
 
-use crate::backend::{cond, Before};
+use crate::backend::{stallwait, Before, Until};
 use crate::isa::generated::typed;
 use crate::isa::{Bits, Instruction};
 
@@ -150,11 +150,10 @@ const fn release(flip_a: bool, flip_b: bool) -> Instruction {
 }
 
 /// Drain the unpacker, wait until its current bank is its own, then hand it over.
-const fn handover_after(busy: Bits<13>, owner: Bits<13>, which: Bits<1>) -> [Instruction; 3] {
-    let every = Before::EVERYTHING.operand();
+const fn handover_after(busy: Until, owner: Until, which: Bits<1>) -> [Instruction; 3] {
     [
-        typed::stallwait(every, busy),
-        typed::stallwait(every, owner),
+        stallwait(Before::EVERYTHING, busy),
+        stallwait(Before::EVERYTHING, owner),
         typed::unpacr_nop_setdvalid(which),
     ]
 }
@@ -400,11 +399,7 @@ impl<B> Banks<Filling, B> {
     /// ```
     pub const fn handover_a(self) -> ([Instruction; 3], Banks<Loaded, B>) {
         (
-            handover_after(
-                Bits::of::<{ cond::UNPACKER0_BUSY }>(),
-                Bits::of::<{ cond::SRCA_NOT_UNPACKER }>(),
-                UNPACKER0,
-            ),
+            handover_after(Until::UNPACKER0_BUSY, Until::SRCA_NOT_UNPACKER, UNPACKER0),
             banks(),
         )
     }
@@ -463,11 +458,7 @@ impl<A> Banks<A, Filling> {
     /// ```
     pub const fn handover_b(self) -> ([Instruction; 3], Banks<A, Loaded>) {
         (
-            handover_after(
-                Bits::of::<{ cond::UNPACKER1_BUSY }>(),
-                Bits::of::<{ cond::SRCB_NOT_UNPACKER }>(),
-                UNPACKER1,
-            ),
+            handover_after(Until::UNPACKER1_BUSY, Until::SRCB_NOT_UNPACKER, UNPACKER1),
             banks(),
         )
     }

@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 
-use tt_isa::backend::{self, block, cond, Before};
+use tt_isa::backend::{self, Before, Until};
 use tt_isa::hazard::{self, Finding, Kind, Unit};
 use tt_isa::isa::generated::ALL;
 use tt_isa::isa::Instruction;
@@ -409,7 +409,7 @@ fn the_block_table_is_the_specification_s() {
         let Some((_, want)) = row else { continue };
         let i = Instruction::new(def.skeleton(), def);
         compared += 1;
-        let got = hazard::blocked_by(i);
+        let got = hazard::blocked_by(i).bits();
         // A wait and the gate itself are blocked by every bit.
         if got != want {
             mismatches.push(format!(
@@ -450,10 +450,10 @@ fn remove_first(
     v
 }
 
-fn is_wait(i: &Instruction, block_bits: u32, cond_bits: u32) -> bool {
+fn is_wait(i: &Instruction, before: Before, until: Until) -> bool {
     i.def().mnemonic() == "STALLWAIT"
-        && i.operand("BlockMask") == Some(block_bits)
-        && i.operand("ConditionMask") == Some(cond_bits)
+        && i.operand("BlockMask") == Some(before.bits())
+        && i.operand("ConditionMask") == Some(until.bits())
 }
 
 #[test]
@@ -464,10 +464,8 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     }
 
     // 1. The unpack role's announcement: drop the wait in front of the post.
-    let every = Before::EVERYTHING.mask();
-    let m = remove_first(&unpack, |i| {
-        is_wait(i, every | block::UNPACKER, cond::UNPACKER0_BUSY)
-    });
+    let every = Before::EVERYTHING;
+    let m = remove_first(&unpack, |i| is_wait(i, every, Until::UNPACKER0_BUSY));
     let f = misses(&m);
     assert!(
         f.iter()
@@ -484,7 +482,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
         .expect("the pack role takes `computed`");
     let words = m[at].word();
     let field = m[at].def().field("BlockMask").unwrap();
-    let cleared = (words & !field.place(0x1ff)) | field.place(block::SYNC);
+    let cleared = (words & !field.place(0x1ff)) | field.place(Before::SYNC.bits());
     m[at] = Instruction::new(cleared, m[at].def());
     let f = misses(&m);
     assert!(
@@ -496,7 +494,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     // `STALLWAIT(PACKER | CONFIG, CONFIG_BUSY)` of `pack_tile_from_dst_gpr` alone
     // leaves the separating `SFPNOP` (the documented separation, one instruction),
     // which suffices; dropping the wait and the `SFPNOP` both is the miss.
-    let wait = |i: &Instruction| is_wait(i, block::PACKER | block::CONFIG, cond::CONFIG_BUSY);
+    let wait = |i: &Instruction| is_wait(i, Before::PACKER | Before::CONFIG, Until::CONFIG_BUSY);
     let m = remove_first(&pack, wait);
     assert!(
         misses(&m).is_empty(),
@@ -529,7 +527,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     m.retain(|i| {
         at += 1;
         i.def().mnemonic() != "STALLWAIT"
-            || i.operand("ConditionMask") != Some(cond::PACKER_BUSY)
+            || i.operand("ConditionMask") != Some(Until::PACKER_BUSY.bits())
             || at - 1 == last
     });
     assert!(
@@ -543,7 +541,7 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     // closing drain leaves its `PACR`s in flight.
     let mut m = pack.clone();
     let last = m.pop().unwrap();
-    assert!(is_wait(&last, every | block::PACKER, cond::PACKER_BUSY));
+    assert!(is_wait(&last, every, Until::PACKER_BUSY));
     assert!(misses(&m).is_empty(), "closing drain is redundant here");
     m.truncate(m.len() - 2); // the last tile's `post_after`: wait, SEMPOST
     assert!(

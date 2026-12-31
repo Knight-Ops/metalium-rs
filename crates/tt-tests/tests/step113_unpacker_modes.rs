@@ -127,13 +127,10 @@ fn run_tileize(
         .unwrap();
     unpack.push(backend::wait_for_unpacker0(Before::CONFIG));
     unpack.extend(config_program(&again));
-    unpack.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    unpack.push(backend::stallwait(
+        backend::Before::UNPACKER | backend::Before::CONFIG,
+        backend::Until::CONFIG_BUSY,
+    ));
     unpack.push(set_adc_x_unpack(0, TILE_DATUMS - 1));
     unpack.push(unpack_instruction());
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));

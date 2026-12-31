@@ -32,6 +32,9 @@ use crate::isa::{self, Bits};
 
 pub use crate::isa::Instruction;
 
+mod wait;
+pub use wait::*;
+
 /// Tensix GPRs per thread (`ScalarUnit.md`: `uint32_t GPRs[3][64]`).
 pub const GPR_COUNT: u32 = 64;
 
@@ -608,193 +611,6 @@ impl ConfigWords {
     }
 }
 
-/// `STALLWAIT` block-mask bits B0..B8 (`STALLWAIT.md`, "Block mask").
-///
-/// Blackhole renumbers these relative to Wormhole, and the specification tells
-/// software to abstract the difference rather than hardcode it. This is that
-/// abstraction; it is the Blackhole numbering.
-pub mod block {
-    /// B0 — Miscellaneous Unit, Mover, Scalar Unit, Packer *and* Unpacker.
-    pub const ANY_DMA: u32 = 1 << 0;
-    /// B1 — Sync Unit.
-    pub const SYNC: u32 = 1 << 1;
-    /// B2 — Packer.
-    pub const PACKER: u32 = 1 << 2;
-    /// B3 — Unpackers.
-    pub const UNPACKER: u32 = 1 << 3;
-    /// B4 — Mover.
-    pub const MOVER: u32 = 1 << 4;
-    /// B5 — Scalar Unit (ThCon).
-    pub const SCALAR: u32 = 1 << 5;
-    /// B6 — Matrix Unit (FPU).
-    pub const MATRIX: u32 = 1 << 6;
-    /// B7 — Configuration Unit.
-    pub const CONFIG: u32 = 1 << 7;
-    /// B8 — Vector Unit (SFPU).
-    pub const SFPU: u32 = 1 << 8;
-}
-
-/// `STALLWAIT` condition-mask bits C0..C12 (`STALLWAIT.md`, "Condition mask").
-///
-/// Each reads "keep on waiting if…", so a set bit is a reason to stall.
-pub mod cond {
-    /// C0 — the Scalar Unit has memory requests outstanding for this thread.
-    pub const SCALAR_OUTSTANDING: u32 = 1 << 0;
-    /// C1 — this thread has an instruction anywhere in unpacker 0's pipeline.
-    pub const UNPACKER0_BUSY: u32 = 1 << 1;
-    /// C2 — this thread has an instruction anywhere in unpacker 1's pipeline.
-    pub const UNPACKER1_BUSY: u32 = 1 << 2;
-    /// C3 — this thread has an instruction anywhere in the packer pipeline.
-    pub const PACKER_BUSY: u32 = 1 << 3;
-    /// C4 — this thread has an instruction anywhere in the Matrix Unit pipeline.
-    pub const MATRIX_BUSY: u32 = 1 << 4;
-    /// C5 — `SrcA[Unpackers[0].SrcBank].AllowedClient != Unpackers`.
-    pub const SRCA_NOT_UNPACKER: u32 = 1 << 5;
-    /// C6 — `SrcB[Unpackers[1].SrcBank].AllowedClient != Unpackers`.
-    pub const SRCB_NOT_UNPACKER: u32 = 1 << 6;
-    /// C7 — `SrcA[MatrixUnit.SrcABank].AllowedClient != MatrixUnit`.
-    pub const SRCA_NOT_MATRIX: u32 = 1 << 7;
-    /// C8 — `SrcB[MatrixUnit.SrcBBank].AllowedClient != MatrixUnit`.
-    pub const SRCB_NOT_MATRIX: u32 = 1 << 8;
-    /// C9 — the Mover has memory requests outstanding, from any thread.
-    pub const MOVER_OUTSTANDING: u32 = 1 << 9;
-    /// C10 — this thread's RISC-V core has a request against GPRs, configuration
-    /// or TDMA-RISC that has been emitted but not processed.
-    pub const RISCV_REQUEST_PENDING: u32 = 1 << 10;
-    /// C11 — this thread has an instruction anywhere in the SFPU pipeline.
-    pub const SFPU_BUSY: u32 = 1 << 11;
-    /// C12 — *any* thread has an instruction in the Configuration Unit pipeline.
-    pub const CONFIG_BUSY: u32 = 1 << 12;
-}
-
-/// `STALLWAIT` with an arbitrary pair of masks.
-///
-/// Prefer the paired helpers below. The specification's own notes on the condition
-/// mask say which block bit each condition needs, and a condition set without its
-/// block bit waits without stopping anything from running past it — which looks
-/// like a race rather than a missing bit.
-pub const fn stallwait(block_mask: u32, condition_mask: u32) -> Result<Instruction, EncodeError> {
-    match encode::stallwait(block_mask, condition_mask) {
-        Ok(i) => Ok(i),
-        Err(e) => Err(EncodeError::Field(e)),
-    }
-}
-
-/// Which of this thread's *following* instructions a wait must hold back: the
-/// units that consume what the waited-on unit produces.
-///
-/// `STALLWAIT`'s block mask does not name what to wait *for* -- the condition mask
-/// does that -- it names which later instructions stall until the condition
-/// clears (`STALLWAIT.md`, "Block mask"). Everything else runs past it. So a wait
-/// for unpacker 0 that blocks only B3 (the unpackers) holds back the next
-/// `UNPACR` and lets the `SFPLOAD`s that read what it wrote go ahead. The first
-/// silicon run of the elementwise gate did exactly that and read `Dst` before the
-/// unpacker had written it; ttsim evaluates each unit synchronously and cannot
-/// show the race. Every wait helper therefore takes the consumer as an argument
-/// it cannot omit, and blocks the producer's own unit in addition.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct Before(Bits<9>);
-
-impl Before {
-    pub const UNPACKER: Before = Before(Bits::of::<{ block::UNPACKER }>());
-    pub const PACKER: Before = Before(Bits::of::<{ block::PACKER }>());
-    pub const MATRIX: Before = Before(Bits::of::<{ block::MATRIX }>());
-    pub const SFPU: Before = Before(Bits::of::<{ block::SFPU }>());
-    pub const CONFIG: Before = Before(Bits::of::<{ block::CONFIG }>());
-    pub const SCALAR: Before = Before(Bits::of::<{ block::SCALAR }>());
-    pub const SYNC: Before = Before(Bits::of::<{ block::SYNC }>());
-    pub const MOVER: Before = Before(Bits::of::<{ block::MOVER }>());
-    /// Every unit: a full barrier on this thread. What the end of a program, or
-    /// anything a RISC-V core or the host will read afterwards, wants.
-    pub const EVERYTHING: Before = Before(Bits::MAX);
-
-    /// Both sets of consumers.
-    pub const fn and(self, other: Before) -> Before {
-        Before(Bits::low(self.mask() | other.mask()))
-    }
-
-    pub const fn mask(self) -> u32 {
-        self.0.get()
-    }
-
-    /// The block-mask operand that names them.
-    pub(crate) const fn operand(self) -> Bits<9> {
-        self.0
-    }
-}
-
-/// `STALLWAIT` for the units a wait is for: `own`, whose work it waits on, and `before`.
-const fn stall(own: Before, before: Before, until: Bits<13>) -> Instruction {
-    typed::stallwait(own.and(before).operand(), until)
-}
-
-/// Hold back `before`, and the Configuration Unit (B7), until no thread has an instruction in the
-/// Configuration Unit's pipeline (C12): what this thread wrote to `Config` has landed.
-pub const fn wait_for_config(before: Before) -> Instruction {
-    stall(Before::CONFIG, before, Bits::of::<{ cond::CONFIG_BUSY }>())
-}
-
-/// Drain this thread's scalar memory requests (Blackhole C0), blocking scalar
-/// issue and the selected consumers. This does not drain another thread.
-pub const fn wait_for_scalar(before: Before) -> Instruction {
-    stall(
-        Before::SCALAR,
-        before,
-        Bits::of::<{ cond::SCALAR_OUTSTANDING }>(),
-    )
-}
-
-/// Drain the shared hardware mover (Blackhole C9), blocking mover issue and
-/// selected consumers. The caller must own mover configuration until completion.
-pub const fn wait_for_mover(before: Before) -> Instruction {
-    stall(
-        Before::MOVER,
-        before,
-        Bits::of::<{ cond::MOVER_OUTSTANDING }>(),
-    )
-}
-
-/// Wait until this thread has drained unpacker 0 (C1), holding back its own
-/// unit (B3) and `before`.
-pub const fn wait_for_unpacker0(before: Before) -> Instruction {
-    stall(
-        Before::UNPACKER,
-        before,
-        Bits::of::<{ cond::UNPACKER0_BUSY }>(),
-    )
-}
-
-/// Wait until this thread has drained unpacker 1 (C2), holding back B3 and
-/// `before`.
-pub const fn wait_for_unpacker1(before: Before) -> Instruction {
-    stall(
-        Before::UNPACKER,
-        before,
-        Bits::of::<{ cond::UNPACKER1_BUSY }>(),
-    )
-}
-
-/// Wait until this thread has drained the packer (C3), holding back B2 and
-/// `before`.
-pub const fn wait_for_packer(before: Before) -> Instruction {
-    stall(Before::PACKER, before, Bits::of::<{ cond::PACKER_BUSY }>())
-}
-
-/// Wait until this thread has drained the SFPU (C11), holding back B8 and
-/// `before`.
-pub const fn wait_for_sfpu(before: Before) -> Instruction {
-    stall(Before::SFPU, before, Bits::of::<{ cond::SFPU_BUSY }>())
-}
-
-/// Wait until this thread has drained the Matrix Unit (C4), holding back B6 and
-/// `before`.
-///
-/// `ZEROACC` runs on the Matrix Unit, not on the SFPU — easy to get wrong, since
-/// everything around it in a `Dst` scrub is SFPU work.
-pub const fn wait_for_matrix(before: Before) -> Instruction {
-    stall(Before::MATRIX, before, Bits::of::<{ cond::MATRIX_BUSY }>())
-}
-
 /// CFGSHIFTMASK ALU operations, in specification order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -890,7 +706,6 @@ pub fn modify_word(
 mod tests {
     use super::*;
     use crate::cfg::generated::{alu, thcon, thread};
-    use crate::isa::generated::defs;
 
     #[test]
     fn diagnostic_seed_sequence_checks_the_register_and_scheduling_bubble() {
@@ -1080,69 +895,5 @@ mod tests {
     fn a_field_from_another_entry_cannot_be_set_into_this_one() {
         let entry = ThreadConfigEntry::zeroed(thread::CLR_DVALID_SrcA_Disable.addr32());
         assert!(entry.set(thread::CFG_STATE_ID_StateID, 1).is_err());
-    }
-
-    /// Each helper waits on its own condition, always holds back its own unit --
-    /// a condition without its block bit waits without stopping anything -- and
-    /// also holds back the consumers it is given.
-    #[test]
-    fn the_stall_helpers_block_their_own_unit_and_the_named_consumers() {
-        for (insn, block, cond) in [
-            (
-                wait_for_unpacker0(Before::SFPU),
-                block::UNPACKER | block::SFPU,
-                cond::UNPACKER0_BUSY,
-            ),
-            (
-                wait_for_packer(Before::EVERYTHING),
-                Before::EVERYTHING.mask(),
-                cond::PACKER_BUSY,
-            ),
-            (
-                wait_for_sfpu(Before::PACKER),
-                block::SFPU | block::PACKER,
-                cond::SFPU_BUSY,
-            ),
-            (
-                wait_for_matrix(Before::MATRIX),
-                block::MATRIX,
-                cond::MATRIX_BUSY,
-            ),
-        ] {
-            assert_eq!(insn.def().key(), "STALLWAIT_BH");
-            assert_eq!(insn.operand("BlockMask"), Some(block));
-            assert_eq!(insn.operand("ConditionMask"), Some(cond));
-        }
-    }
-
-    /// The case that broke the elementwise gate on silicon: an unpack into `Dst`
-    /// followed by SFPU reads of it. The wait must hold the SFPU, not only the
-    /// unpackers.
-    #[test]
-    fn an_unpack_consumed_by_the_sfpu_holds_the_sfpu() {
-        let insn = wait_for_unpacker0(Before::SFPU);
-        let mask = insn.operand("BlockMask").unwrap();
-        assert_ne!(mask & block::SFPU, 0, "the SFPU would run past the wait");
-    }
-
-    /// Blackhole renumbers the condition mask relative to Wormhole, so these
-    /// constants are the Blackhole ones and must not be reused for the superseded
-    /// encoding.
-    #[test]
-    fn the_stall_masks_are_blackholes() {
-        assert_eq!(
-            defs::STALLWAIT.page(),
-            "TensixTile/TensixCoprocessor/STALLWAIT.md"
-        );
-        assert!(defs::STALLWAIT.provenance().is_documented_for_blackhole());
-        // Nine block bits and thirteen condition bits, per the page's own tables.
-        assert_eq!(defs::STALLWAIT.field("BlockMask").unwrap().width(), 9);
-        assert_eq!(defs::STALLWAIT.field("ConditionMask").unwrap().width(), 13);
-        assert_eq!(block::SFPU, 1 << 8, "B8 is the highest block bit");
-        assert_eq!(
-            cond::CONFIG_BUSY,
-            1 << 12,
-            "C12 is the highest condition bit"
-        );
     }
 }
