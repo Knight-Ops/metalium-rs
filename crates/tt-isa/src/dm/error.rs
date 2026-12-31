@@ -39,9 +39,9 @@ crate::codes::error_codes! {
     /// its table (an indexed copy's or a row lookup's).
     DOMAIN = 11;
     /// A tensor reference in a layout its record does not read: a weight laid by column
-    /// ([`REF_BY_COLUMN`](super::record::REF_BY_COLUMN)) anywhere but a
+    /// ([`RefMarks::BY_COLUMN`](super::record::RefMarks::BY_COLUMN)) anywhere but a
     /// [`GATHER`](super::record::GATHER), or a reader's L1 order by column
-    /// ([`REF_L1_BY_COLUMN`](super::record::REF_L1_BY_COLUMN)) on what cannot take it.
+    /// ([`RefMarks::L1_BY_COLUMN`](super::record::RefMarks::L1_BY_COLUMN)) on what cannot take it.
     LAYOUT = 13;
     /// A wait for the mover's own multicasts' write acknowledgements (NC's run of
     /// [`op::WRITE_L1_MCAST`](super::op::WRITE_L1_MCAST)s, B's last barrier release) cancelled

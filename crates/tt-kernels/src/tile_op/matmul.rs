@@ -263,7 +263,7 @@ struct Mma {
     packed: bool,
     /// A one-row product's or a grouped one's `B` laid by column (`tensor::Layout::ByColumn`),
     /// taken into L1 by column: tile `(kk, j)` at `b_at + (j * kt + kk) * slot`, each column one
-    /// run read in large pieces (`tt_isa::dm::record::REF_L1_BY_COLUMN`, which the gathers carry
+    /// run read in large pieces (`tt_isa::dm::record::RefMarks::L1_BY_COLUMN`, which the gathers carry
     /// where this does). The pairs name the same tiles in the same order, so the sum is the same.
     b_by_column: bool,
     /// A one-row product's transposed `B`, one tile row of a tensor interleaved over this many

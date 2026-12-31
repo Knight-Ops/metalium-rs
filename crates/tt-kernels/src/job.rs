@@ -298,7 +298,7 @@ pub(crate) fn gather_of_block(
     };
     let mut b = b.tensor_ref().encode();
     if block.b_by_column {
-        b[0][4] |= record::REF_L1_BY_COLUMN;
+        record::RefMarks::L1_BY_COLUMN.add_to(&mut b[0]);
     }
     gather.record_from(first, a, b)
 }

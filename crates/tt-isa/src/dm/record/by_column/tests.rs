@@ -5,7 +5,7 @@ use crate::dm::record::tests::*;
 extern crate std;
 use std::vec::Vec;
 
-/// The retired mark of the two-copy layout ([`REF_LAID_FOR_READER`]) costs the hot arm
+/// The retired mark of the two-copy layout ([`RefMarks::LAID_FOR_READER`]) costs the hot arm
 /// nothing and changes nothing: a one-channel `B` carrying it, interleaved, is read a tile at a
 /// time, exactly the bytes to exactly the slots the record defines (the oracle: tile
 /// `(kk, j0 + j)` of a tensor `ct` wide at `base + (first + kk * ct + j0 + j) * slot`, into
@@ -116,7 +116,7 @@ fn a_tensor_laid_by_column_puts_each_column_in_one_channel() {
     for (n, ct, col_tiles, first) in [(8u8, 20u32, 6u32, 0u32), (3, 7, 4, 9), (1, 3, 5, 0)] {
         let x = by_column(n, ct, col_tiles, first);
         let w = x.encode();
-        assert_eq!(w[0][4], REF_BY_COLUMN);
+        assert_eq!(RefMarks::of(&w[0]), RefMarks::BY_COLUMN);
         assert_eq!(w[0][5], col_tiles);
         assert_eq!(TensorRef::decode(w), Ok(x));
         let (r_first, c_first) = (first / ct, first % ct);
@@ -259,7 +259,7 @@ fn an_a_beside_a_b_laid_by_column_is_read_inline() {
     let run = |flags: GatherFlags, b: &TensorRef, mark: bool| {
         let (ar, mut br) = (a.encode(), b.encode());
         if mark {
-            br[0][4] |= REF_L1_BY_COLUMN;
+            RefMarks::L1_BY_COLUMN.add_to(&mut br[0]);
         }
         let h = [
             GATHER,
@@ -298,7 +298,7 @@ fn an_a_beside_a_b_laid_by_column_is_read_inline() {
             "read by column: every `A` read inline"
         );
         let (ar, mut br) = (a.encode(), b.encode());
-        br[0][4] |= REF_L1_BY_COLUMN;
+        RefMarks::L1_BY_COLUMN.add_to(&mut br[0]);
         let h = [
             GATHER,
             GatherWord::new(kt).bits(),
@@ -454,7 +454,7 @@ fn an_interleaved_operand_beside_one_laid_by_column_is_read_as_the_arm_reads_it(
 }
 
 /// Phase C1's decode read: a `B` laid by column, taken into L1 by column
-/// ([`REF_L1_BY_COLUMN`], tile `(kk, j)` at `b_at + (j * kt + kk) * slot`), is read a run a
+/// ([`RefMarks::L1_BY_COLUMN`], tile `(kk, j)` at `b_at + (j * kt + kk) * slot`), is read a run a
 /// column in pieces of at most one request, each run on its column's channel, and moves
 /// exactly the bytes, to exactly the slots, that a read a tile would (the oracle, from the
 /// layout's definition). A stream's chunk (`first` past row 0) and a view's columns (`j0`)
@@ -477,7 +477,7 @@ fn a_b_laid_by_column_read_by_column_comes_in_large_pieces() {
             );
             let b = by_column(n, ct, col_tiles, first);
             let mut rec = b_gather(word.with(GatherFlags::STREAM), kt, j0, cols, &b, false);
-            rec[3][4] |= REF_L1_BY_COLUMN;
+            RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
             let reads = expanded_reads(&rec).unwrap();
             let mut oracle = Vec::new();
             for kk in 0..kt {
@@ -556,7 +556,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
     let resident = flagged(GatherFlags::B_RESIDENT);
     // The order by column over an interleaved `B`.
     let mut rec = b_gather(stream, 4, 0, 2, &interleaved, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(LAYOUT));
     assert_eq!(
         PrefetchCursor::new(&read_ahead(&rec)),
@@ -565,13 +565,13 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
     // Transposed, on `A`, or marked laid for its reader too. Resident, the mark names the
     // order the slots hold: nothing is read.
     let mut rec = b_gather(transposed, 4, 0, 2, &by_col, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(LAYOUT));
     let mut rec = b_gather(resident, 4, 0, 2, &by_col, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Ok(()), "resident and marked: nothing read");
     let mut rec = b_gather(resident, 4, 0, 2, &interleaved, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     // A `B` the record does not read is not checked: no read can land where the mark says.
     assert_eq!(
         read(&rec),
@@ -579,17 +579,17 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
         "resident, marked over an interleaved `B`"
     );
     let mut rec = b_gather(PLAIN, 4, 0, 2, &by_col, false);
-    rec[1][4] |= REF_L1_BY_COLUMN;
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[1]);
     assert_eq!(read(&rec), Err(LAYOUT));
     let mut rec = b_gather(stream, 4, 0, 2, &by_col, false);
-    rec[3][4] |= REF_LAID_FOR_READER;
+    RefMarks::LAID_FOR_READER.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(LAYOUT));
     // Past the grid's columns, or the columns' length.
     let mut rec = b_gather(stream, 4, 15, 2, &by_col, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(RANGE));
     let mut rec = b_gather(stream, 9, 0, 2, &by_col, false);
-    rec[3][4] |= REF_L1_BY_COLUMN;
+    RefMarks::L1_BY_COLUMN.add_to(&mut rec[3]);
     assert_eq!(read(&rec), Err(RANGE));
     let mut rec = b_gather(PLAIN, 9, 0, 2, &by_col, false);
     assert_eq!(read(&rec), Err(RANGE), "a tile at a time, past the length");
@@ -624,7 +624,7 @@ fn what_a_layout_by_column_cannot_take_is_refused() {
             head[0]
         );
         let mut marked = rec_of(&interleaved);
-        marked[1][4] |= REF_L1_BY_COLUMN;
+        RefMarks::L1_BY_COLUMN.add_to(&mut marked[1]);
         assert_eq!(
             expand(&marked, |_| Ok(())),
             Err(LAYOUT),

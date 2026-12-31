@@ -451,7 +451,8 @@ mod tests {
                 }
                 Operand::B => {
                     // By column where its reference asks for that order in L1.
-                    let by_column = e[at + reference][4] & record::REF_L1_BY_COLUMN != 0;
+                    let marks = record::RefMarks::of(&e[at + reference]);
+                    let by_column = marks.contains(record::RefMarks::L1_BY_COLUMN);
                     for kk in 0..kt {
                         for j in 0..h[7] {
                             let mut v = name.clone();

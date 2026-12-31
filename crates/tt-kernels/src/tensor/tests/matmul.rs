@@ -338,7 +338,8 @@ fn a_packed_a_is_gathered_beside_channel_runs_in_every_format() {
                 continue;
             };
             for gather in crate::job::records(entries).filter(|r| r[0][0] == record::GATHER) {
-                runs += usize::from(gather[3][4] & record::REF_L1_BY_COLUMN != 0);
+                let marks = record::RefMarks::of(&gather[3]);
+                runs += usize::from(marks.contains(record::RefMarks::L1_BY_COLUMN));
                 let read = |e: [u32; 8]| {
                     bytes += u64::from(e[5]);
                     Ok(())

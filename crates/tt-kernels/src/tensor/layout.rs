@@ -15,7 +15,7 @@ pub enum Layout {
     #[default]
     Interleaved,
     /// A weight laid by column (`docs/guide/storage-formats.md`,
-    /// [`tt_isa::dm::record::REF_BY_COLUMN`]): column `c`'s tiles consecutive on channel `c % n`,
+    /// [`tt_isa::dm::record::RefMarks::BY_COLUMN`]): column `c`'s tiles consecutive on channel `c % n`,
     /// from slot `(c / n) * rows` there, `n` the placement's channels: the chip's, or for a
     /// weight of fewer columns than the chip has channels, one channel a column
     /// ([`DramAlloc::alloc_laid`]). A decode product reads each of its columns in large

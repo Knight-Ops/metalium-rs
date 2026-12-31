@@ -657,7 +657,7 @@ impl Unit<'_> {
         b.first += (chunk.k0 * self.of.cut.grid[2]) as u32;
         let (a, mut b) = (a.encode(), b.encode());
         if self.of.b_by_column {
-            b[0][4] |= record::REF_L1_BY_COLUMN;
+            record::RefMarks::L1_BY_COLUMN.add_to(&mut b[0]);
         }
         let head = [
             record::GATHER,

@@ -38,7 +38,7 @@ fn a_tensor_ref_names_its_slot_and_refuses_any_other() {
         assert_eq!(TensorRef::decode(w), Err(MoverError::RANGE), "slot {bad}");
     }
     let mut by_col = x.encode();
-    by_col[0][4] = REF_BY_COLUMN;
+    RefMarks::BY_COLUMN.add_to(&mut by_col[0]);
     by_col[0][5] = 2;
     assert_eq!(
         TensorRef::decode(by_col),

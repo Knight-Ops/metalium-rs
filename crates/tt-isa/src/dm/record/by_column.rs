@@ -6,7 +6,7 @@ use super::*;
 mod tests;
 
 /// A [`GATHER`]'s `B` laid by column ([`TensorRef::col_tiles`]) and taken into L1 by column
-/// ([`REF_L1_BY_COLUMN`]; `docs/guide/storage-formats.md`): run `r` is column
+/// ([`RefMarks::L1_BY_COLUMN`]; `docs/guide/storage-formats.md`): run `r` is column
 /// `ch + r` (`ch` the first column), on that column's channel of `B`'s reference, from its base
 /// there plus `(column / n) * stride` (`stride` a column's bytes) and `off` (the record's first
 /// row), into `l1 + r * bytes`. Each run is read in pieces of
@@ -38,7 +38,7 @@ impl BSpan {
     }
 
     /// The span of a `B` laid by column ([`TensorRef::col_tiles`]) that its reader takes into L1
-    /// by column ([`REF_L1_BY_COLUMN`]): column `j0 + j`'s rows `kt` long, one run each, at
+    /// by column ([`RefMarks::L1_BY_COLUMN`]): column `j0 + j`'s rows `kt` long, one run each, at
     /// `b_at + j * kt * slot`. Refuses a block that leaves its grid's row or its columns' length,
     /// or whose last byte on any channel is past what an offset names.
     #[cold]

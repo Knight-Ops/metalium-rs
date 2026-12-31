@@ -507,7 +507,7 @@ fn edge_formats(a: &Access, b: &Access) -> Result<GatherWord> {
 /// is, slot for slot, the same tensor laid by column over a grid `n` tiles wide (`TensorRef`:
 /// tile `t` on channel `t % n` at slot `t / n` either way, column `t % n` row `t / n`). With
 /// `first` on a channel boundary, the record reads that grid's `n` columns, `count / n` rows each
-/// from row `first / n`, by column into L1 (`record::REF_L1_BY_COLUMN`, `record::BSpan`): run
+/// from row `first / n`, by column into L1 (`record::RefMarks::L1_BY_COLUMN`, `record::BSpan`): run
 /// `c` is `K` tiles `c, c + n, ...`, which the body's pairs name there. The tiles land whole, as
 /// the unpacker transposes them (so the record names `B` untransposed); `A` is the packed row's,
 /// read before the gather, never by it.
@@ -544,7 +544,7 @@ fn channel_runs(
         ..br
     };
     let mut b = columns.encode();
-    b[0][4] |= record::REF_L1_BY_COLUMN;
+    record::RefMarks::L1_BY_COLUMN.add_to(&mut b[0]);
     crate::tensor::CHANNEL_RUN_GATHERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok((word.without(unpacked).with_kt(run as u32), b))
 }
@@ -735,7 +735,7 @@ fn block_jobs(op: &TileOp, deal: &Deal, units: usize, first: usize) -> Result<Ve
             // A body that takes a `B` laid by column into L1 by column (`Mma`'s one-row pairs,
             // its blocks) has its gathers read it so, a column a request (`record::BSpan`).
             if b_by_column {
-                bre[0][4] |= record::REF_L1_BY_COLUMN;
+                record::RefMarks::L1_BY_COLUMN.add_to(&mut bre[0]);
             }
             // A body that takes a transposed `B` a channel's run after another has its gather
             // read the same tiles as a `B` laid by column, a run a request (`channel_runs`).

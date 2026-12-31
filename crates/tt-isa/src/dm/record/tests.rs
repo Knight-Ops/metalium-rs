@@ -147,7 +147,7 @@ pub(super) fn read_ahead(rec: &[[u32; 8]]) -> Vec<[u32; 8]> {
 }
 
 /// A gather of `B` only (`A` resident) under `word`, `kt` terms of `cols` columns from `j0`, `B` in `b`,
-/// marked [`REF_LAID_FOR_READER`] where `laid`.
+/// marked [`RefMarks::LAID_FOR_READER`] where `laid`.
 pub(super) fn b_gather(
     word: GatherWord,
     kt: u32,
@@ -163,7 +163,7 @@ pub(super) fn b_gather(
     };
     let (a, mut b) = (a.encode(), b.encode());
     if laid {
-        b[0][4] = REF_LAID_FOR_READER;
+        RefMarks::LAID_FOR_READER.add_to(&mut b[0]);
     }
     let b_at = 0x2_0000;
     Vec::from([

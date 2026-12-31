@@ -339,7 +339,7 @@ pub trait Microkernel {
     }
     /// Whether the body takes operand `o`, laid by column in GDDR, into its slots by column (each
     /// column's `K` tiles consecutive), so that its gathers read it a column a request
-    /// (`record::REF_L1_BY_COLUMN`). The lowering marks the gathers where this says so, and only
+    /// (`record::RefMarks::L1_BY_COLUMN`). The lowering marks the gathers where this says so, and only
     /// there: the body's kernels and the mover must agree on the order.
     fn by_column(&self, o: usize) -> bool {
         let _ = o;

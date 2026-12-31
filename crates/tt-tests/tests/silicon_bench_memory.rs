@@ -467,7 +467,7 @@ fn mover_gather_rate() {
             // Roadmap W2, a by-column `B` (`tensor::Layout::ByColumn`, the weights' default): the
             // same strips with `B` laid by column, read a tile at a time (today's block products:
             // the record goes out of line, `walk_by_column`), read a column a request
-            // (`REF_L1_BY_COLUMN`, `BSpan`: the one-row products'), and resident (a multicast
+            // (`RefMarks::L1_BY_COLUMN`, `BSpan`: the one-row products'), and resident (a multicast
             // `A` sender: only `A` is read, yet the record goes out of line for `B`'s layout);
             // and the interleaved `A`-only strip for scale. Cycles a tile's worth of bytes.
             // A tensor laid by column names no slot of its own (`TensorRef::decode`): the
@@ -480,7 +480,7 @@ fn mover_gather_rate() {
             }
             .encode();
             let mut marked = by_column;
-            marked[0][4] |= record::REF_L1_BY_COLUMN;
+            record::RefMarks::L1_BY_COLUMN.add_to(&mut marked[0]);
             let b_resident = word.with(record::GatherFlags::B_RESIDENT);
             let cases = [
                 (

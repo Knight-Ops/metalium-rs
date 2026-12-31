@@ -48,7 +48,7 @@ pub(crate) struct BlockStreamLayout {
     pub init: Vec<crate::runtime::SemaphoreInit>,
     /// `B`'s order in its half: by column (tile `(kk, j)` of a chunk of `count` `K` tiles at slot
     /// `j count + kk`), as the gather takes a `B` laid by column a column a request
-    /// (`record::REF_L1_BY_COLUMN`, `record::BSpan`); else by row (`kk cols + j`, a tile a read).
+    /// (`record::RefMarks::L1_BY_COLUMN`, `record::BSpan`); else by row (`kk cols + j`, a tile a read).
     pub b_by_column: bool,
     /// `A`'s one tile row read from a stack of this many rows a tile (`tensor::stack_rows`), its
     /// tiles a [`tt_isa::dm::TILE_SLOT`] apart from the start of its half, and how many of `K` the

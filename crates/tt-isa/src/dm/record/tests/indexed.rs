@@ -33,7 +33,7 @@ fn an_indexed_gather_reads_the_chosen_block_s_columns() {
             let gather = b_gather(PLAIN, 2, j0, cols, &b, false);
             let mut gather_l1 = gather.clone();
             if b.col_tiles != 0 {
-                gather_l1[3][4] |= REF_L1_BY_COLUMN;
+                RefMarks::L1_BY_COLUMN.add_to(&mut gather_l1[3]);
             }
             for r in [0u32, 5, 17, 31] {
                 for v in 0..bound {
