@@ -17918,3 +17918,26 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
     final build: `probe_nemochonk_ops` 7/7 (`1798731321`), `step57_host_dma` 3/3
     (`1798731264`), `step481_host_gather` 2/2 (`1798731269`), `step482_host_routed_matmul`
     2/2 (`1798731275`), `step483_burn_host_matmul` 1/1 (`1798731278`).
+
+- **NemoChonk: BF16-dtype embedding table; final performance numbers** (2026-12-31, card 0,
+  real checkpoint, performance contract ADR 0008):
+  - **Change:** `pack_bf16` stores `embed` as a BF16 tensor (`DType::BF16`) instead of F32 in
+    BF16 storage; the token lookup gathers one row natively where it lies and casts that row
+    back to F32 for the wide residual. Previously every token widened the whole 1.6 GB table.
+  - **Whole-step traced host experts, `TT_TILES=all`, run `1798734744`:** staging 47.25 GiB
+    in 33.9 s; one capture for 37 positions in 23.0 s; prefill 4 tokens 0.69 s; 32 decode
+    tokens 5.49 s = **0.172 s/token (5.83 tok/s)**; greedy prefix
+    `[1594, 2296, 53648, ...]`, matching the fixed ring baseline. Compared with the prior
+    35.3 s capture and 6.12 s decode, this is 1.53x faster capture and 1.11x faster decode.
+  - **Final eager ring baseline, `TT_TILES=all`, run `1798735251`:** prefill 4 tokens 9.55 s;
+    decode 2 tokens 4.36 s = 2.18 s/token (0.459 tok/s), greedy `[1594, 2296]`.
+  - **Comparison:** rapidtt is 132-138 tok/s (7.2-7.6 ms/token; 147 published), so our best
+    traced decode is **~23-24x slower** and eager is ~290x slower. The all-miss host read
+    floor is 25.0 ms/token; the profile before the embedding change (run `1798730405`) shows
+    22.37 GB moved per replay, 43.7 ms at full GDDR speed, and 3,272 ops, with the two host
+    routed products (~1.08 ms gate, ~1.20 ms down per MoE layer) the largest remaining ops.
+    The down product uses 24 of 120 units (one job per output tile column).
+  - **Silicon gates on the final build:** `probe_nemochonk_ops` 7/7 (`1798735370`),
+    `step57_host_dma` 3/3 (`1798735372`), `step481_host_gather` 2/2 (`1798735375`),
+    `step482_host_routed_matmul` 2/2 (`1798735377`), `step483_burn_host_matmul` 1/1
+    (`1798735379`).

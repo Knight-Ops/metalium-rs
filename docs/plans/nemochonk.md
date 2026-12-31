@@ -72,11 +72,11 @@ per layer, so no ring size removes the misses: expert pages must either stream
 from host or sit packed on card. The host-gather path is wired into NemoChonk
 and produces the corrected greedy tokens `[1594, 2296]`, matching the fixed
 packed-ring baseline token for token. With host experts staged (47.25 GiB,
-33.9 s), eager decode on the whole card is 4.90 s/token (run `1798731130`),
-while the single-capture whole-step trace is **0.191 s/token (5.23 tok/s)** over
-32 decode tokens (run `1798730245`; one capture for 37 positions in 35.3 s,
-prefill 4 tokens 0.77 s). Rapidtt is 7.2-7.6 ms/token (132-138 tok/s), so the
-best traced result is still ~25-26x slower: the host read floor for 280 picks is
+33.9 s), eager decode on the whole card is 2.18 s/token (run `1798735251`),
+while the single-capture whole-step trace is **0.172 s/token (5.83 tok/s)** over
+32 decode tokens (run `1798734744`; one capture for 37 positions in 23.0 s,
+prefill 4 tokens 0.69 s). Rapidtt is 7.2-7.6 ms/token (132-138 tok/s), so the
+best traced result is still ~23-24x slower: the host read floor for 280 picks is
 only 25.0 ms; a profile of the trace shows 22.37 GB moved per replay (43.7 ms at
 full GDDR speed) and 3,272 ops, with the two host routed products still ~1.1-1.2
 ms each per MoE layer (the down product runs on 24 of 120 units).
@@ -87,7 +87,7 @@ ms each per MoE layer (the down product runs on 24 of 120 units).
    position-independent trace plumbing are in place
    ([ADR 0011](../adr/0011-expert-weights-are-gathered-from-host-memory-by-the-card.md),
    [traced-execution.md](../guide/traced-execution.md)). Still to do:
-   - reduce the ~0.191 s/token traced device time: the all-tile profile
+   - reduce the ~0.172 s/token traced device time: the all-tile profile
      (`1798730405`) moves 22.37 GB per replay (43.7 ms at full GDDR speed) in
      3,272 ops; the two host-routed products cost ~1.08 ms (gate) and ~1.20 ms
      (down) per MoE layer, and the down product runs on 24 of 120 units (one
@@ -95,8 +95,8 @@ ms each per MoE layer (the down product runs on 24 of 120 units).
      down product's unit use;
    - bucket trace capacities so attention cost does not follow the full state
      capacity for long contexts (the single-capacity `TracedNemo` is validated on
-     silicon: `probe_nemochonk_ops` 7/7 run `1798731321`, real model
-     `[1594, 2296]` run `1798730245`);
+     silicon: `probe_nemochonk_ops` 7/7 run `1798735370`, real model
+     `[1594, 2296]` run `1798734744`);
    - design the on-card expert table and slot cache: all 280 picks from host is
      945 MiB/token, 25.0 ms/token at the measured 39.6 GB/s (≤ ~40 tok/s), so
      parity at 132-138 tok/s needs most expert bytes resident in GDDR and only
