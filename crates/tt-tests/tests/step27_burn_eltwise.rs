@@ -159,10 +159,7 @@ fn every_overridden_element_wise_method_matches_flex_and_stays_resident() {
                 ),
                 (
                     "relu",
-                    Box::new({
-                        let a = a;
-                        move || activation::relu(a.clone())
-                    }),
+                    Box::new(move || activation::relu(a.clone())),
                     bits(activation::relu(fa)),
                 ),
             ];
@@ -243,14 +240,7 @@ fn division_through_burn_is_within_one_ulp_and_stays_resident() {
                 }),
                 bits(fa.clone() / 0.3),
             ),
-            (
-                "exp",
-                Box::new({
-                    let a = a;
-                    move || a.clone().exp()
-                }),
-                bits(fa.exp()),
-            ),
+            ("exp", Box::new(move || a.clone().exp()), bits(fa.exp())),
             (
                 "log",
                 Box::new({
