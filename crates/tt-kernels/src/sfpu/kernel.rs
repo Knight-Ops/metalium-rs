@@ -325,6 +325,7 @@ impl Layout {
 
 /// Most tiles a run may have: a slot per operand and one for the output, each,
 /// in the data arena.
+#[cfg(test)]
 pub fn max_tiles(operands: Operands) -> usize {
     max_tiles_in(operands, crate::l1::arena().len())
 }

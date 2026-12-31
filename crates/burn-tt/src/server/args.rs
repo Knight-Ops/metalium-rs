@@ -113,12 +113,6 @@ impl OutputPayload {
             OutputPayload::F32(_) => None,
         }
     }
-    pub fn into_f32(self) -> Option<Vec<f32>> {
-        match self {
-            OutputPayload::F32(v) => Some(v),
-            OutputPayload::Bits(_) => None,
-        }
-    }
 }
 
 /// Results and timings of a multi-tensor generic trace run.

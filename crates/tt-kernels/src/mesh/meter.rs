@@ -277,23 +277,8 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// What every E1 recorded since [`Mesh::set_e1_trace`]: `[l][0]` lane `l`'s
-    /// sending end, `[l][1]` its receiving end.
-    pub fn take_e1_traces(&mut self) -> Result<E1Rings> {
-        let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
-        for (s, lane) in self.lanes.iter_mut().enumerate() {
-            for card in lane.ends() {
-                let end = lane.end_on(card);
-                let c = &mut self.cards[card];
-                let t = lane.mover.take_trace(c.session.device(), &c.window, end)?;
-                out[s][usize::from(card != lane.from)] = t;
-            }
-        }
-        Ok(out)
-    }
-
-    /// [`Mesh::take_e1_traces`], a ring that filled returned as the prefix it holds, flagged
-    /// (`[l][0]` lane `l`'s sending end, `[l][1]` the receiving end).
+    /// What every E1 recorded since [`Mesh::set_e1_trace`], a ring that filled as the prefix it holds,
+    /// flagged: `[l][0]` lane `l`'s sending end, `[l][1]` its receiving end.
     pub fn take_e1_trace_prefixes(&mut self) -> Result<(E1Rings, Vec<[bool; 2]>)> {
         let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
         let mut filled = vec![[false; 2]; self.lanes.len()];

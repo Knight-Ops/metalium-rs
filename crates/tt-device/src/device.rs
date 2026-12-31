@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tt_isa::noc::{niu, ChipId, NocCoord, NocId, TileType};
+use tt_isa::noc::{ChipId, NocCoord, NocId};
 use tt_isa::tensix::{self, Core};
 
 use crate::tlb::{self, KERNEL_RESERVED_WINDOW, NUM_WINDOWS};
@@ -19,17 +19,6 @@ mod window;
 pub use fence::FencedWrite;
 use window::Pool;
 pub use window::{Window, USABLE_2MIB_WINDOWS};
-
-/// A tile found by [`Device::discover_tiles`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tile<N: NocId> {
-    pub coord: NocCoord<N>,
-    pub kind: TileType,
-    /// Index of this tile within its type.
-    pub index: u8,
-    /// True if the tile is fused off and must not be used.
-    pub harvested: bool,
-}
 
 /// What a [`Device`] has sent across its transport: PCIe on silicon.
 ///
@@ -444,53 +433,6 @@ impl<T: Transport> Device<T> {
         value: u32,
     ) -> Result<()> {
         self.write(window, coord, address, &value.to_le_bytes())
-    }
-
-    /// Identify the tile at `coord`, or `None` if nothing answers there.
-    ///
-    /// Reads `NOC_ENDPOINT_ID` and `NIU_CFG_0` through NoC #0's NIU, the same probe
-    /// `ethdump.c:462-474` uses to walk the grid.
-    pub fn probe_tile<N: NocId>(
-        &mut self,
-        window: &Window,
-        coord: NocCoord<N>,
-    ) -> Result<Option<Tile<N>>> {
-        let endpoint = self.read32(window, coord, niu::NOC0_BASE + niu::NOC_ENDPOINT_ID)?;
-        if endpoint == 0 || endpoint == u32::MAX {
-            return Ok(None);
-        }
-        let cfg = self.read32(window, coord, niu::NOC0_BASE + niu::NIU_CFG_0)?;
-        Ok(Some(Tile {
-            coord,
-            kind: TileType::from_endpoint_id(endpoint),
-            index: tt_isa::noc::endpoint_tile_index(endpoint),
-            harvested: cfg & niu::NIU_CFG_0_HARVESTED != 0,
-        }))
-    }
-
-    /// Walk a rectangle of the NoC grid, reporting every tile that answers.
-    ///
-    /// Discovery rather than hardcoding: which tiles are present depends on
-    /// harvesting, and whether coordinates are translated depends on `NIU_CFG_0`
-    /// bit 14. Probing survives both.
-    pub fn discover_tiles<N: NocId>(
-        &mut self,
-        window: &Window,
-        xs: Range<u8>,
-        ys: Range<u8>,
-    ) -> Result<Vec<Tile<N>>> {
-        let mut found = Vec::new();
-        for y in ys {
-            for x in xs.clone() {
-                let Some(coord) = NocCoord::<N>::new(x, y) else {
-                    continue;
-                };
-                if let Some(tile) = self.probe_tile(window, coord)? {
-                    found.push(tile);
-                }
-            }
-        }
-        Ok(found)
     }
 }
 

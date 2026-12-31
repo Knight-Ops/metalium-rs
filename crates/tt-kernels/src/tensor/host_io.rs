@@ -130,12 +130,6 @@ impl DramTensor {
         Ok(())
     }
 
-    /// Row-major values from tiles' datums packed in tile order, 4 KiB each
-    /// (what [`host_dma_jobs`]'s downloads leave in host memory).
-    pub fn from_packed(&self, packed: &[u8]) -> Vec<f32> {
-        matmul::detilize_packed(packed, self.rows, self.cols)
-    }
-
     /// Download to row-major values: one bulk read per channel, or, for a
     /// view or a small tensor, only what its data occupies.
     pub fn download<T: Transport>(&self, dev: &mut Device<T>, w: &Window) -> Result<Vec<f32>> {

@@ -28,6 +28,7 @@ pub struct Settled {
 
 impl Settled {
     /// The bytes it keeps on the host, about.
+    #[cfg(test)]
     pub fn host_bytes(&self) -> u64 {
         (self.uses.len() * 16 + (self.free.run_count() + self.fenced.len()) * 16) as u64
     }
@@ -163,6 +164,7 @@ impl ProgramCache {
     }
 
     /// Nothing is pinned or fenced: [`ProgramCache::unpin_all`] would change nothing.
+    #[cfg(test)]
     pub fn idle(&self) -> bool {
         self.idle
     }

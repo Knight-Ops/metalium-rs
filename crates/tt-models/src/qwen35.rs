@@ -152,11 +152,6 @@ impl<B: Backend> Qwen35<B> {
         &self.config
     }
 
-    /// The embedding table, `[vocab, hidden]` (also the output head when it is tied).
-    pub fn embed_table(&self) -> Tensor<B, 2> {
-        self.embed_tokens.weight.val()
-    }
-
     /// The device the parameters are on.
     pub fn device(&self) -> B::Device {
         self.embed_tokens.weight.val().device()

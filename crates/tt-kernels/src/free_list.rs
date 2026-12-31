@@ -31,6 +31,7 @@ impl IntervalFreeList {
         self.0.range(..end).map(|(&at, &len)| (at, len))
     }
 
+    #[cfg(test)]
     pub(crate) fn run_count(&self) -> usize {
         self.0.len()
     }

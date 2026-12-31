@@ -67,10 +67,6 @@ pub use scope::Scope;
 /// Depth of the per-lane flag stack (`SFPPUSHC.md`).
 pub const FLAG_STACK: u8 = 8;
 
-/// `Dst` row groups and column halves in one FP32 tile: sixty-four rows, four
-/// to a group, two halves each.
-pub const TILE_ITERATIONS: u32 = 32;
-
 /// The address modifier the row loop steps `Dst` by: entry 0 is kept at no
 /// increment for every other `SFPLOAD`/`SFPSTORE`, and this one adds two
 /// rows' worth of address -- the next column half, or after the odd half the

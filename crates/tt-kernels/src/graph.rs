@@ -641,10 +641,12 @@ pub struct Decisions {
 
 impl Decisions {
     /// Decide `d` for op `index`'s `k`-th tile op, whose layout hashed to `layout` in the plan pass.
+    #[cfg(test)]
     pub fn insert(&mut self, (index, k): (usize, usize), layout: u64, d: Decision) {
         self.by_tile.insert((index, k), (layout, d));
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.by_tile.is_empty()
     }

@@ -341,15 +341,6 @@ where
         let mut sessions: Vec<_> = sessions.collect();
         fan(&self.workers, &mut sessions, &f)
     }
-
-    /// [`Mesh::each_card`] on a pair: `[card 0's, card 1's]`.
-    pub fn both_cards<R: Send>(
-        &mut self,
-        f: impl Fn(usize, &mut Session<T>) -> R + Sync,
-    ) -> [R; 2] {
-        assert_eq!(self.len(), 2, "a pair's two cards");
-        pair(self.each_card(f))
-    }
 }
 
 impl<T: Transport> Mesh<T> {

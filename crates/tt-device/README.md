@@ -31,7 +31,7 @@ on the simulator.
 ## Rules
 
 - **Read the grid before touching a Tensix tile.** Nothing answers at a fused-off tile, so the NoC hangs, and the reset
-  that recovers it drops the PCIe link. `probe_tile` and `discover_tiles` are not safe on coordinates you are unsure of.
+  that recovers it drops the PCIe link.
 - **A plain write is posted.** It can still be in flight when `write` returns, and any agent other than the host may see
   the old bytes. Use a fenced write when a core or a link will read them next.
 - **One `Device` a chip.** The power state is chip-wide and not reference-counted.

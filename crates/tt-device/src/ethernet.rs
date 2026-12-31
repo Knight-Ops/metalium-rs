@@ -49,13 +49,7 @@ pub struct TtLinkSeq {
     pub dropped: u32,
 }
 
-impl TtLinkSeq {
-    /// Whether this end is as a reset leaves it: nothing expected, nothing
-    /// acknowledged, nothing dropped.
-    pub fn is_fresh(&self) -> bool {
-        *self == TtLinkSeq::default()
-    }
-}
+impl TtLinkSeq {}
 
 impl std::fmt::Display for TtLinkSeq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
