@@ -523,27 +523,7 @@ fn train_dp_traced_from(
         )
     };
     let sets: Vec<burn_tt::resident::ResidentSet> = match resident {
-        true => devices
-            .iter()
-            .map(|d| {
-                let labels: Vec<i32> = split.labels[..SAMPLES]
-                    .iter()
-                    .map(|&l| i32::from(l))
-                    .collect();
-                burn_tt::resident::ResidentSet::upload(
-                    d,
-                    vec![
-                        TensorData::new(
-                            split.images[..SAMPLES * PIXELS].to_vec(),
-                            [SAMPLES, PIXELS],
-                        ),
-                        TensorData::new(labels, [SAMPLES]),
-                    ],
-                    64 << 20,
-                )
-                .unwrap_or_else(|e| panic!("{e}"))
-            })
-            .collect(),
+        true => devices.iter().map(|d| resident_set(split, d)).collect(),
         false => Vec::new(),
     };
     let idx_rows = |from: usize, r: usize| -> Vec<u32> {
@@ -579,20 +559,7 @@ fn train_dp_traced_from(
                 .iter()
                 .position(|d| *d == idx.device())
                 .expect("a rank's device");
-            let mut cols = sets[r].batch(&idx).into_iter();
-            let x = cols
-                .next()
-                .and_then(burn_tt::resident::Column::float)
-                .unwrap();
-            let y = cols
-                .next()
-                .and_then(burn_tt::resident::Column::int)
-                .unwrap()
-                .reshape([SHARD]);
-            (
-                Tensor::<Ad, 2>::from_inner(x),
-                Tensor::<Ad, 1, Int>::from_inner(y),
-            )
+            selected(&sets[r], &idx)
         } else {
             (
                 Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(TensorPrimitive::Float(
@@ -658,6 +625,44 @@ fn train_dp_traced_from(
         }
     }
     (losses, weights_of())
+}
+
+/// The training set kept on card `d`: its images and its labels.
+fn resident_set(split: &Split, d: &TtDevice) -> burn_tt::resident::ResidentSet {
+    let labels: Vec<i32> = split.labels[..SAMPLES]
+        .iter()
+        .map(|&l| i32::from(l))
+        .collect();
+    burn_tt::resident::ResidentSet::upload(
+        d,
+        vec![
+            TensorData::new(split.images[..SAMPLES * PIXELS].to_vec(), [SAMPLES, PIXELS]),
+            TensorData::new(labels, [SAMPLES]),
+        ],
+        64 << 20,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The batch at the row indices `idx`, selected on the card from the set kept there.
+fn selected(
+    set: &burn_tt::resident::ResidentSet,
+    idx: &Tensor<TtBackend, 1, Int>,
+) -> (
+    Tensor<Autodiff<TtBackend>, 2>,
+    Tensor<Autodiff<TtBackend>, 1, Int>,
+) {
+    let mut cols = set.batch(idx).into_iter();
+    let x = cols
+        .next()
+        .and_then(burn_tt::resident::Column::float)
+        .unwrap();
+    let y = cols
+        .next()
+        .and_then(burn_tt::resident::Column::int)
+        .unwrap()
+        .reshape([SHARD]);
+    (Tensor::from_inner(x), Tensor::from_inner(y))
 }
 
 /// At model scale: the traced data-parallel run (two traces a card, the host-staged

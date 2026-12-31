@@ -427,36 +427,40 @@ fn the_movers_own_sums_fit_what_its_stamps_say() {
         assert!(hidden > 0, "no row ran under a barrier");
         assert!(rows.into_iter().all(|u| u.hidden <= u.busy));
 
-        // Ops that do the same split alike. Launching is the part that waits least; a lost stamp
-        // left open charges it with the rest of its op. Every op fetches a piece of the trace, so
-        // the fetch is taken out of its launching. Left out: the trace's ends.
-        for twin in 0..2 {
-            let launching: Vec<(usize, Vec<u64>)> = (2..ops - 2)
-                .filter(|k| k % 2 == twin)
-                .map(|k| (k, t.launching(k)))
-                .collect();
-            assert!(launching.len() >= 20, "{} ops alike", launching.len());
-            let twins = Twins::of(&launching).expect("replays to compare");
-            let [least, low, median, high, worst] = twins.at;
-            eprintln!(
-                "launching in {} ops alike: least {least} 10% {low} median {median} 90% {high} \
-                 worst {worst} cycles",
-                launching.len()
-            );
-            let unlike: Vec<_> = launching
-                .iter()
-                .filter(|(k, _)| twins.unlike.contains(k))
-                .collect();
-            assert!(
-                unlike.is_empty(),
-                "ops that launch unlike their twins in every replay: {unlike:?}"
-            );
-        }
+        twins_launch_alike(t, ops);
 
         // The negative control.
         let (_, p) = told(false);
         assert!(!p.device.has_waits(), "the sums are off");
     });
+}
+
+/// Ops that do the same split alike. Launching is the part that waits least; a lost stamp
+/// left open charges it with the rest of its op. Every op fetches a piece of the trace, so
+/// the fetch is taken out of its launching. Left out: the trace's ends.
+fn twins_launch_alike(t: &tt_kernels::profile_mode::TraceSamples, ops: usize) {
+    for twin in 0..2 {
+        let launching: Vec<(usize, Vec<u64>)> = (2..ops - 2)
+            .filter(|k| k % 2 == twin)
+            .map(|k| (k, t.launching(k)))
+            .collect();
+        assert!(launching.len() >= 20, "{} ops alike", launching.len());
+        let twins = Twins::of(&launching).expect("replays to compare");
+        let [least, low, median, high, worst] = twins.at;
+        eprintln!(
+            "launching in {} ops alike: least {least} 10% {low} median {median} 90% {high} \
+                 worst {worst} cycles",
+            launching.len()
+        );
+        let unlike: Vec<_> = launching
+            .iter()
+            .filter(|(k, _)| twins.unlike.contains(k))
+            .collect();
+        assert!(
+            unlike.is_empty(),
+            "ops that launch unlike their twins in every replay: {unlike:?}"
+        );
+    }
 }
 
 #[test]
