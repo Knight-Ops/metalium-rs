@@ -3,6 +3,7 @@
 //! semaphores serialize clear, handover, readback and explicit release.
 use crate::{
     datapath::{self, Unpacker},
+    emit,
     l1::Requirements,
     runtime::SemaphoreInit,
 };
@@ -144,7 +145,9 @@ fn diagnostic_impl(
     let cleared = req.semaphore("matrix clear retired", 0, 0..1);
     let loaded = req.semaphore("source handover retired", 0, 0..1);
     let released = req.semaphore("source release retired", 0, 0..1);
-    let plan = req.plan(crate::l1::arena()).unwrap();
+    let plan = req
+        .plan(crate::l1::arena())
+        .expect("one tile and four semaphores fit an empty arena");
     let (staged, cleared, loaded, released) = (
         plan.semaphore(staged),
         plan.semaphore(cleared),
@@ -199,10 +202,13 @@ fn diagnostic_impl(
         for u in [Unpacker::SrcA, Unpacker::SrcB] {
             datapath::unpack_src_config(&mut cfg, u, datapath::flat_descriptor(512), input, format);
         }
-        cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
+        emit::built(cfg.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
         up.extend(datapath::config_program(&cfg));
-        up.push(backend::stallwait(Before::EVERYTHING.mask(), backend::cond::CONFIG_BUSY).unwrap());
-        up.push(
+        up.push(emit::built(backend::stallwait(
+            Before::EVERYTHING.mask(),
+            backend::cond::CONFIG_BUSY,
+        )));
+        up.push(emit::built(
             encode::Setadcxy::ZERO
                 .u0(1)
                 .u1(1)
@@ -210,10 +216,9 @@ fn diagnostic_impl(
                 .y0(1)
                 .x1(1)
                 .y1(1)
-                .encode()
-                .unwrap(),
-        );
-        up.push(
+                .encode(),
+        ));
+        up.push(emit::built(
             encode::Setadczw::ZERO
                 .u0(1)
                 .u1(1)
@@ -221,23 +226,22 @@ fn diagnostic_impl(
                 .w0(1)
                 .z1(1)
                 .w1(1)
-                .encode()
-                .unwrap(),
-        );
+                .encode(),
+        ));
         if round < 2 {
             // Src contents survive programs. Establish every row of both
             // physical banks with current-bank NOP zeros before seeding.
-            let (i, next) = banks.unpacr_nop_zerosrc_a().unwrap();
+            let (i, next) = emit::built(banks.unpacr_nop_zerosrc_a());
             up.push(i);
-            let (i, next) = next.unpacr_nop_zerosrc_b().unwrap();
+            let (i, next) = emit::built(next.unpacr_nop_zerosrc_b());
             up.push(i);
             banks = next;
         }
         up.push(datapath::set_adc_x(Unpacker::SrcA, 0, staged_last));
         up.push(datapath::set_adc_x(Unpacker::SrcB, 0, staged_last));
-        let (i, b) = banks.unpack_a_partial(unpack).unwrap();
+        let (i, b) = emit::built(banks.unpack_a_partial(unpack));
         up.push(i);
-        let (i, mut b) = b.unpack_b_partial(unpack).unwrap();
+        let (i, mut b) = emit::built(b.unpack_b_partial(unpack));
         up.push(i);
         if multipart {
             // Each regular UNPACR restarts its output address on this path.
@@ -245,14 +249,14 @@ fn diagnostic_impl(
             // while retaining identical contents in the regular control.
             up.push(datapath::set_adc_x(Unpacker::SrcA, 0, staged_last));
             up.push(datapath::set_adc_x(Unpacker::SrcB, 0, staged_last));
-            let (i, next) = b.unpack_a_partial(unpack).unwrap();
+            let (i, next) = emit::built(b.unpack_a_partial(unpack));
             up.push(i);
-            let (i, next) = next.unpack_b_partial(unpack).unwrap();
+            let (i, next) = emit::built(next.unpack_b_partial(unpack));
             up.push(i);
             b = next;
         }
-        up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-        up.push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+        up.push(emit::wait_for_unpacker0(Before::EVERYTHING));
+        up.push(emit::wait_for_unpacker1(Before::EVERYTHING));
         up.push(sync::post(staged));
         math.extend(sync::take(staged, Before::EVERYTHING));
         // T1 may clear only after the staged-data publication. T0 waits for
@@ -263,9 +267,9 @@ fn diagnostic_impl(
         up.push(datapath::set_adc_x(Unpacker::SrcB, 0, 15));
         macro_rules! finish {
             ($b:expr) => {{
-                let (i, a) = $b.unpack_a(unpack).unwrap();
+                let (i, a) = emit::built($b.unpack_a(unpack));
                 up.push(i);
-                let (i, b) = a.unpack_b(unpack).unwrap();
+                let (i, b) = emit::built(a.unpack_b(unpack));
                 up.push(i);
                 b
             }};
@@ -273,59 +277,59 @@ fn diagnostic_impl(
         let mut loaded_banks = if let Handover::Explicit(selected) = handover {
             // Stage the same final row as the regular control, but retain the
             // current bank. The NOP must perform publication without a read.
-            let (i, b) = b.unpack_a_partial(unpack).unwrap();
+            let (i, b) = emit::built(b.unpack_a_partial(unpack));
             up.push(i);
-            let (i, b) = b.unpack_b_partial(unpack).unwrap();
+            let (i, b) = emit::built(b.unpack_b_partial(unpack));
             up.push(i);
             let a = if matches!(selected, Selection::A | Selection::Both) {
-                let (seq, a) = b.handover_a().unwrap();
+                let (seq, a) = emit::built(b.handover_a());
                 up.extend(seq);
                 a
             } else {
-                let (i, a) = b.unpack_a(unpack).unwrap();
+                let (i, a) = emit::built(b.unpack_a(unpack));
                 up.push(i);
                 a
             };
             if matches!(selected, Selection::B | Selection::Both) {
-                let (seq, b) = a.handover_b().unwrap();
+                let (seq, b) = emit::built(a.handover_b());
                 up.extend(seq);
                 b
             } else {
-                let (i, b) = a.unpack_b(unpack).unwrap();
+                let (i, b) = emit::built(a.unpack_b(unpack));
                 up.push(i);
                 b
             }
         } else {
             match (clear, selection) {
                 (Clear::UnpackerMatrix, Selection::A) => {
-                    let (i, b) = b.zerosrc_unpacker_a().unwrap();
+                    let (i, b) = emit::built(b.zerosrc_unpacker_a());
                     math.push(i);
                     finish!(b)
                 }
                 (Clear::UnpackerMatrix, Selection::B) => {
-                    let (i, b) = b.zerosrc_unpacker_b().unwrap();
+                    let (i, b) = emit::built(b.zerosrc_unpacker_b());
                     math.push(i);
                     finish!(b)
                 }
                 (Clear::UnpackerMatrix, Selection::Both) => {
-                    let (i, b) = b.zerosrc_unpacker_both().unwrap();
+                    let (i, b) = emit::built(b.zerosrc_unpacker_both());
                     math.push(i);
                     finish!(b)
                 }
                 (Clear::UnpackerNop, Selection::A) => {
-                    let (i, b) = b.unpacr_nop_zerosrc_a().unwrap();
+                    let (i, b) = emit::built(b.unpacr_nop_zerosrc_a());
                     up.push(i);
                     finish!(b)
                 }
                 (Clear::UnpackerNop, Selection::B) => {
-                    let (i, b) = b.unpacr_nop_zerosrc_b().unwrap();
+                    let (i, b) = emit::built(b.unpacr_nop_zerosrc_b());
                     up.push(i);
                     finish!(b)
                 }
                 (Clear::UnpackerNop, Selection::Both) => {
-                    let (i, b) = b.unpacr_nop_zerosrc_a().unwrap();
+                    let (i, b) = emit::built(b.unpacr_nop_zerosrc_a());
                     up.push(i);
-                    let (i, b) = b.unpacr_nop_zerosrc_b().unwrap();
+                    let (i, b) = emit::built(b.unpacr_nop_zerosrc_b());
                     up.push(i);
                     finish!(b)
                 }
@@ -333,64 +337,63 @@ fn diagnostic_impl(
             }
         };
         math.extend(sync::post_after(Unit::Matrix, cleared));
-        up.push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
+        up.push(emit::wait_for_unpacker0(Before::EVERYTHING));
         up.extend(sync::post_after(Unit::Unpacker1, loaded));
         math.extend(sync::take(loaded, Before::EVERYTHING));
         if clear == Clear::Matrix {
             let (i, next) = match selection {
-                Selection::A => loaded_banks.zerosrc_matrix_a().unwrap(),
-                Selection::B => loaded_banks.zerosrc_matrix_b().unwrap(),
-                Selection::Both => loaded_banks.zerosrc_matrix_both().unwrap(),
+                Selection::A => emit::built(loaded_banks.zerosrc_matrix_a()),
+                Selection::B => emit::built(loaded_banks.zerosrc_matrix_b()),
+                Selection::Both => emit::built(loaded_banks.zerosrc_matrix_both()),
             };
             math.push(i);
             loaded_banks = next;
         }
         if let Some((mode, modifier)) = shift.filter(|_| round >= 2) {
-            math.push(encode::Setrwc::ZERO.src_b(1).src_b_val(1).encode().unwrap());
+            math.push(emit::built(
+                encode::Setrwc::ZERO.src_b(1).src_b_val(1).encode(),
+            ));
             for _ in 0..2 {
-                let (i, next) = loaded_banks.shiftxb(63, modifier, mode).unwrap();
+                let (i, next) = emit::built(loaded_banks.shiftxb(63, modifier, mode));
                 math.push(i);
                 loaded_banks = next;
             }
-            math.push(encode::Setrwc::ZERO.src_b(1).src_b_val(0).encode().unwrap());
+            math.push(emit::built(
+                encode::Setrwc::ZERO.src_b(1).src_b_val(0).encode(),
+            ));
             for _ in 0..2 {
-                let (i, next) = loaded_banks.shiftxb(0, 0, mode).unwrap();
+                let (i, next) = emit::built(loaded_banks.shiftxb(0, 0, mode));
                 math.push(i);
                 loaded_banks = next;
             }
         }
-        math.push(
-            encode::Setrwc::ZERO
-                .src_a(1)
-                .src_b(1)
-                .dst(1)
-                .encode()
-                .unwrap(),
-        );
+        math.push(emit::built(
+            encode::Setrwc::ZERO.src_a(1).src_b(1).dst(1).encode(),
+        ));
         if round == capture_round + 2 {
             if capture_operand == Selection::A {
                 // ttsim accepts only eight-row MOVA2D.
                 for dst in [0, 8] {
-                    let (i, next) = loaded_banks
-                        .mova2d(
+                    let (i, next) = emit::built(
+                        loaded_banks.mova2d(
                             encode::Mova2D::ZERO
                                 .move8_rows(1)
                                 .src_row(capture_block * 16 + dst)
                                 .dst_row(dst),
-                        )
-                        .unwrap();
+                        ),
+                    );
                     math.push(i);
                     loaded_banks = next;
                 }
             } else {
                 for dst in 0..16 {
-                    let (i, next) = loaded_banks
-                        .movb2d(
+                    let (i, next) = emit::built(
+                        loaded_banks.movb2d(
                             encode::Movb2D::ZERO
                                 .src_row(capture_block * 16 + dst)
                                 .dst_row(dst),
-                        )
-                        .unwrap();
+                        ),
+                    );
                     math.push(i);
                     loaded_banks = next;
                 }
@@ -398,13 +401,13 @@ fn diagnostic_impl(
         }
         // Exercise separate A/B releases as well as the both-operands form.
         banks = if round % 2 == 0 {
-            let (i, next) = loaded_banks.cleardvalid_both().unwrap();
+            let (i, next) = emit::built(loaded_banks.cleardvalid_both());
             math.push(i);
             next
         } else {
-            let (i, next) = loaded_banks.cleardvalid_a().unwrap();
+            let (i, next) = emit::built(loaded_banks.cleardvalid_a());
             math.push(i);
-            let (i, next) = next.cleardvalid_b().unwrap();
+            let (i, next) = emit::built(next.cleardvalid_b());
             math.push(i);
             next
         };

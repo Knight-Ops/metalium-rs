@@ -1,23 +1,25 @@
 //! The three role programs of one chunk of a streamed product.
 
 use super::{ROWS, WIDTH};
-use crate::code::{Loop, Programs};
-use crate::datapath::{config_program, thread_entry};
+use crate::code::{Code, Loop, Programs};
+use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
+use crate::emit;
 use crate::loops::Item;
 use crate::matmul::items::{finish_output, out_format, out_tile};
-use crate::matmul::pair_order::pair_code;
-use crate::matmul::subblocked::{reload_switch, src_set_ovrd};
+use crate::matmul::pair_order::{pair_code, PairCode, TilesPair};
+use crate::matmul::subblocked::{math_offset, pack_row_word, PACK_ROW};
 use crate::matmul::{
-    math_prelude, Fidelity, LiveRows, MatmulSemaphores, Out, SrcRoute, TILE_DST_ROWS,
+    math_prelude, Fidelity, LiveRows, MatmulSemaphores, Out, PriorLoad, ReloadSemaphores, Slots,
+    SrcFormats, SrcRoute, TILE_DST_ROWS,
 };
 use crate::memo::KeptPrograms;
-use tt_isa::backend::{self, Before, ConfigWords};
-use tt_isa::cfg::generated::{alu, thcon, thread};
+use tt_isa::backend::{block, Before, ConfigWords};
+use tt_isa::cfg::generated::{alu, thcon};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::format::TileFormat;
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
-use tt_isa::sync::{self, Semaphore, Unit};
+use tt_isa::sync::{self, Unit};
 
 /// Unpack role: each strip row's `A` tile, each column's `B` tile (bases), and their `K` steps.
 const A_GPR: [u32; ROWS] = [28, 29];
@@ -55,8 +57,7 @@ pub(super) struct ChunkCode {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Sems {
     pub(super) pack: MatmulSemaphores,
-    pub(super) cleared: Semaphore,
-    pub(super) loaded: Semaphore,
+    pub(super) reload: ReloadSemaphores,
 }
 
 /// `Dst`'s first row of a subblock's tile `(r, t)`.
@@ -75,7 +76,7 @@ pub(super) fn columns(r: usize, cols: usize) -> Vec<usize> {
 
 /// `step` `times` over, its own loops lowered: a step written out first (which records what it
 /// replays) and the rest one loop of the runner's.
-fn repeated(code: &mut crate::code::Code, step: Vec<Item>, times: usize) {
+fn repeated(code: &mut Code, step: Vec<Item>, times: usize) {
     let words = |n: usize| {
         let items: Vec<Item> = (0..n).flat_map(|_| step.iter().cloned()).collect();
         crate::loops::lower_with(&items, false).words
@@ -99,263 +100,251 @@ fn repeated(code: &mut crate::code::Code, step: Vec<Item>, times: usize) {
     });
 }
 
+/// The three role programs of chunk `c`.
 pub(super) fn chunk_roles(
     c: &ChunkCode,
     sems: &Sems,
     route: SrcRoute,
     fidelity: Fidelity,
 ) -> crate::code::LoopedRoles {
-    use crate::datapath::{pack_dest_units, tile_base_units as units};
-    let slots = route.slots();
-    let live = LiveRows::All;
     let fmts = route.src_formats();
-    let pair = pair_code((c.a_at, c.b_at), fmts, fidelity, false, live);
-    let by = |u: u32| {
-        *pair
-            .ub
-            .iter()
-            .find(|i| i.operand("WhichUnpacker") == Some(u))
-            .expect("the tiles order's pair is its two unpacks")
+    let pair = pair_code((c.a_at, c.b_at), fmts, fidelity, false, LIVE);
+    let kernel = Chunk {
+        c,
+        sems,
+        slots: route.slots(),
+        fmts,
+        tiles: pair.tiles(),
+        pair,
     };
-    assert_eq!(
-        pair.ub.len(),
-        2,
-        "the tiles order's pair is its two unpacks"
-    );
-    let (unpack_a, unpack_b) = (by(1), by(0));
-    let set =
-        |p: &mut Vec<Instruction>, gpr: u32, v: u32| p.extend(backend::set_gpr(gpr, v).unwrap());
-    let (sec_a, sec_b) = (
-        thcon::THCON_SEC1_REG3_Base_address.addr32(),
-        thcon::THCON_SEC0_REG3_Base_address.addr32(),
-    );
-    let stall = || {
-        [
-            tt_isa::sfpu::nop(),
-            backend::stallwait(
-                backend::block::UNPACKER | backend::block::CONFIG,
-                backend::cond::CONFIG_BUSY,
-            )
-            .unwrap(),
-        ]
-    };
+    let (unpack, math) = (kernel.unpack(), kernel.math());
+    (
+        [unpack.ins, math.ins, kernel.pack()],
+        [unpack.loops, math.loops, Vec::new()],
+    )
+}
 
-    // Unpack.
-    let setup = |words: Vec<Instruction>| if c.setup { words } else { Vec::new() };
-    let mut unpack = crate::code::Code::plain(setup(pair.prelude));
-    let p = &mut unpack.ins;
-    for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-        set(p, gpr, fmts.a_base(c.a_at + (r * c.laid) as u64 * slots.a));
-    }
-    let (across, down) = if c.b_by_column {
-        (c.laid, 1)
-    } else {
-        (1, c.cols)
-    };
-    for (t, &gpr) in B_GPR[..c.cols].iter().enumerate() {
-        set(p, gpr, fmts.b_base(c.b_at + (t * across) as u64 * slots.b));
-    }
-    set(p, A_STEP, units(slots.a));
-    set(p, B_STEP, units(down as u64 * slots.b));
-    if let Some(Some(partial)) = c.first {
-        // As `block_stream_kernel_subblocked`'s reload, once a subblock.
-        let (to_dst, to_src) = reload_switch(&pair.words, partial);
-        set(p, SLOT, units(TILE_SLOT));
-        set(p, PARTIAL, units(partial) - units(TILE_SLOT));
-        p.extend(sync::take(sems.cleared, Before::UNPACKER));
-        p.push(src_set_ovrd(false));
-        p.extend(crate::datapath::clear_unpacker0_adcs());
-        p.extend(config_program(&to_dst));
-        for r in 0..c.rows {
-            for t in 0..c.cols {
-                p.extend(crate::datapath::unpack_datums_to_dst_gpr(
-                    PARTIAL,
-                    Some(SLOT),
-                    crate::datapath::TILE_DATUMS,
-                    row_of(r, t),
-                ));
-            }
-        }
-        p.extend(sync::post_after(Unit::Unpacker0, sems.loaded));
-        p.push(src_set_ovrd(true));
-        p.extend(crate::datapath::clear_unpacker0_adcs());
-        p.extend(config_program(&to_src));
-        p.extend(pair.adc.iter().copied());
-    }
-    let mut step = vec![
-        backend::wait_for_unpacker0(Before::CONFIG).unwrap(),
-        backend::wait_for_unpacker1(Before::CONFIG).unwrap(),
-        crate::datapath::gpr_settled(),
-        backend::write_word(A_GPR[0], sec_a).unwrap(),
-        backend::write_word(B_GPR[0], sec_b).unwrap(),
-    ];
-    step.extend(stall());
-    for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-        if r > 0 {
-            step.push(backend::wait_for_unpacker1(Before::CONFIG).unwrap());
-            step.push(backend::write_word(gpr, sec_a).unwrap());
-            step.extend(stall());
-        }
-        step.push(unpack_a);
-        for (n, t) in columns(r, c.cols).into_iter().enumerate() {
-            // The turn: the last row's last tile is still in `SrcA`.
-            if n == 0 && r > 0 {
-                continue;
-            }
-            if n > 0 {
-                step.push(backend::wait_for_unpacker0(Before::CONFIG).unwrap());
-                step.push(backend::write_word(B_GPR[t], sec_b).unwrap());
-                step.extend(stall());
-            }
-            step.push(unpack_b);
-        }
-    }
-    for t in (0..c.cols).rev() {
-        step.push(encode::adddmareg(B_GPR[t], B_STEP, B_GPR[t]).unwrap());
-    }
-    for &gpr in &A_GPR[..c.rows] {
-        step.push(encode::adddmareg(gpr, A_STEP, gpr).unwrap());
-    }
-    let start = unpack.ins.len() as u32;
-    unpack.loops.push(Loop {
-        start,
-        len: step.len() as u32,
-        count: c.count as u32,
-    });
-    unpack.ins.extend(step);
-    unpack
-        .ins
-        .push(backend::wait_for_unpacker0(Before::EVERYTHING).unwrap());
-    unpack
-        .ins
-        .push(backend::wait_for_unpacker1(Before::EVERYTHING).unwrap());
+/// Every row of a result is computed.
+const LIVE: LiveRows = LiveRows::All;
 
-    // Math.
-    let offset = |row: u32| thread_entry(thread::DEST_TARGET_REG_CFG_MATH_Offset, row as u16);
-    let [Item::I(reset), unit @ Item::Repeat { .. }, Item::I(release_both)] = &pair.pair_math[..]
-    else {
-        panic!("the tiles order's pair is a reset, its unit and a release")
-    };
-    let loaded = || {
-        let base = encode::UnpacrRegular::ZERO;
-        let (_, b) = tt_isa::matrix::Banks::after_reset().unpack_a(base).unwrap();
-        b.unpack_b(base).unwrap().1
-    };
-    let (release_a, _) = loaded().release_a().unwrap();
-    let (release_b, _) = loaded().release_b().unwrap();
-    let mut math = crate::code::Code::plain(math_prelude());
-    // The prelude's last word clears `Dst`, which here holds the subblock from its first chunk to
-    // its last.
-    let clear = math.ins.pop().expect("the clear");
-    assert_eq!(clear, encode::zeroacc(3, 0, 0, 0).unwrap());
-    math.ins.extend(pair.math_mods);
-    math.ins = setup(math.ins);
-    if let Some(partial) = c.first {
-        math.ins.extend(sync::take(sems.pack.free, Before::MATRIX));
-        math.ins.push(clear);
-        if partial.is_some() {
-            math.ins
-                .extend(sync::post_after(Unit::Matrix, sems.cleared));
-            math.ins.extend(sync::take(sems.loaded, Before::MATRIX));
+/// What the roles of a chunk are made of.
+struct Chunk<'a> {
+    c: &'a ChunkCode,
+    sems: &'a Sems,
+    slots: Slots,
+    fmts: SrcFormats,
+    pair: PairCode,
+    tiles: TilesPair,
+}
+
+fn set(p: &mut Vec<Instruction>, gpr: u32, value: u32) {
+    p.extend(emit::set_gpr(gpr, value));
+}
+
+/// Unpacks held until a base just written is in place.
+fn base_landed() -> [Instruction; 2] {
+    [tt_isa::sfpu::nop(), emit::config_landed(block::UNPACKER)]
+}
+
+impl Chunk<'_> {
+    /// A role's setup, where this chunk writes it.
+    fn setup(&self, words: Vec<Instruction>) -> Vec<Instruction> {
+        if self.c.setup {
+            words
+        } else {
+            Vec::new()
         }
-    }
-    let mut step = Vec::new();
-    for r in 0..c.rows {
-        for (n, t) in columns(r, c.cols).into_iter().enumerate() {
-            step.push(Item::I(offset(row_of(r, t))));
-            step.push(Item::I(*reset));
-            step.push(unit.clone());
-            step.push(Item::I(match (n + 1 == c.cols, r + 1 == c.rows) {
-                (false, _) => release_a,
-                (true, false) => release_b,
-                (true, true) => *release_both,
-            }));
-        }
-    }
-    repeated(&mut math, step, c.count);
-    math.ins
-        .push(backend::wait_for_matrix(Before::EVERYTHING).unwrap());
-    math.ins.push(offset(0));
-    if let Some((out, _)) = c.last {
-        let rows: Vec<u32> = (0..c.rows)
-            .flat_map(|r| (0..c.cols).map(move |t| row_of(r, t)))
-            .collect();
-        let end = finish_output(out, &rows, live, sems.pack.ready);
-        math = math.then(crate::code::Code::plain(
-            crate::loops::lower_with(&end, false).words,
-        ));
     }
 
-    // Pack.
-    let mut pack = Vec::new();
-    if let Some((out, at)) = c.last {
-        let out0 = at + out_tile(out).data_offset();
-        let mut pw = ConfigWords::new();
-        crate::datapath::pack_config(&mut pw, out0);
-        pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out))
-            .unwrap();
+    /// The `Dst` rows of the subblock's tiles, row-major.
+    fn dst_rows(&self) -> impl Iterator<Item = u32> + '_ {
+        let cols = self.c.cols;
+        (0..self.c.rows).flat_map(move |r| (0..cols).map(move |t| row_of(r, t)))
+    }
+
+    fn unpack(&self) -> Code {
+        let c = self.c;
+        let mut code = Code::plain(self.setup(self.pair.prelude.clone()));
+        let p = &mut code.ins;
+        for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
+            let row = c.a_at + (r * c.laid) as u64 * self.slots.a;
+            set(p, gpr, self.fmts.a_base(row));
+        }
+        let (across, down) = if c.b_by_column {
+            (c.laid, 1)
+        } else {
+            (1, c.cols)
+        };
+        for (t, &gpr) in B_GPR[..c.cols].iter().enumerate() {
+            let column = c.b_at + (t * across) as u64 * self.slots.b;
+            set(p, gpr, self.fmts.b_base(column));
+        }
+        set(p, A_STEP, units(self.slots.a));
+        set(p, B_STEP, units(down as u64 * self.slots.b));
+        if let Some(Some(partial)) = c.first {
+            set(p, SLOT, units(TILE_SLOT));
+            set(p, PARTIAL, units(partial) - units(TILE_SLOT));
+            let priors = PriorLoad::new(&self.pair.words, &self.pair.adc, partial);
+            p.extend(priors.tiles([PARTIAL, SLOT], self.dst_rows(), self.sems.reload));
+        }
+        let step = self.unpack_step();
+        code.loops.push(Loop {
+            start: p.len() as u32,
+            len: step.len() as u32,
+            count: c.count as u32,
+        });
+        p.extend(step);
+        p.push(emit::wait_for_unpacker0(Before::EVERYTHING));
+        p.push(emit::wait_for_unpacker1(Before::EVERYTHING));
+        code
+    }
+
+    /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back.
+    fn unpack_step(&self) -> Vec<Instruction> {
+        let c = self.c;
+        let sec_a = thcon::THCON_SEC1_REG3_Base_address;
+        let sec_b = thcon::THCON_SEC0_REG3_Base_address;
+        let mut step = vec![
+            emit::wait_for_unpacker0(Before::CONFIG),
+            emit::wait_for_unpacker1(Before::CONFIG),
+            crate::datapath::gpr_settled(),
+            emit::config_from_gpr(sec_a, A_GPR[0]),
+            emit::config_from_gpr(sec_b, B_GPR[0]),
+        ];
+        step.extend(base_landed());
+        for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
+            if r > 0 {
+                step.push(emit::wait_for_unpacker1(Before::CONFIG));
+                step.push(emit::config_from_gpr(sec_a, gpr));
+                step.extend(base_landed());
+            }
+            step.push(self.tiles.unpack_a);
+            for (n, t) in columns(r, c.cols).into_iter().enumerate() {
+                // The turn: the last row's last tile is still in `SrcA`.
+                if n == 0 && r > 0 {
+                    continue;
+                }
+                if n > 0 {
+                    step.push(emit::wait_for_unpacker0(Before::CONFIG));
+                    step.push(emit::config_from_gpr(sec_b, B_GPR[t]));
+                    step.extend(base_landed());
+                }
+                step.push(self.tiles.unpack_b);
+            }
+        }
+        for &gpr in B_GPR[..c.cols].iter().rev() {
+            step.push(emit::add_gprs(gpr, B_STEP, gpr));
+        }
+        for &gpr in &A_GPR[..c.rows] {
+            step.push(emit::add_gprs(gpr, A_STEP, gpr));
+        }
+        step
+    }
+
+    fn math(&self) -> Code {
+        let c = self.c;
+        let mut setup = math_prelude();
+        // The prelude's last word clears `Dst`, which here holds the subblock from its first chunk to
+        // its last.
+        let clear = setup.pop().expect("the clear");
+        assert_eq!(clear, emit::built(encode::zeroacc(3, 0, 0, 0)));
+        setup.extend(&self.pair.math_mods);
+        let mut code = Code::plain(self.setup(setup));
+        if let Some(partial) = c.first {
+            code.ins
+                .extend(sync::take(self.sems.pack.free, Before::MATRIX));
+            code.ins.push(clear);
+            if partial.is_some() {
+                let reload = self.sems.reload;
+                code.ins
+                    .extend(sync::post_after(Unit::Matrix, reload.cleared));
+                code.ins.extend(sync::take(reload.loaded, Before::MATRIX));
+            }
+        }
+        repeated(&mut code, self.math_step(), c.count);
+        code.ins.push(emit::wait_for_matrix(Before::EVERYTHING));
+        code.ins.push(math_offset(0));
+        let Some((out, _)) = c.last else {
+            return code;
+        };
+        let rows: Vec<u32> = self.dst_rows().collect();
+        let end = finish_output(out, &rows, LIVE, self.sems.pack.ready);
+        code.then(Code::plain(crate::loops::lower_with(&end, false).words))
+    }
+
+    /// One `K` step's pairs, each handing back the tile that the next does not take.
+    fn math_step(&self) -> Vec<Item> {
+        let (rows, cols) = (self.c.rows, self.c.cols);
+        let mut step = Vec::new();
+        for r in 0..rows {
+            for (n, t) in columns(r, cols).into_iter().enumerate() {
+                step.push(Item::I(math_offset(row_of(r, t))));
+                step.push(Item::I(self.tiles.reset));
+                step.push(self.tiles.unit.clone());
+                step.push(Item::I(match (n + 1 == cols, r + 1 == rows) {
+                    (false, _) => self.tiles.release_b,
+                    (true, false) => self.tiles.release_a,
+                    (true, true) => self.tiles.release_both,
+                }));
+            }
+        }
+        step
+    }
+
+    fn pack(&self) -> Vec<Instruction> {
+        let mut pack = match self.c.last {
+            Some((out, at)) => self.pack_tiles(out, at + out_tile(out).data_offset()),
+            None => Vec::new(),
+        };
+        pack.push(emit::wait_for_packer(Before::EVERYTHING));
+        pack
+    }
+
+    /// The subblock packed as `out`, its first tile's datums at `first`.
+    fn pack_tiles(&self, out: Out, first: u64) -> Vec<Instruction> {
+        let mut words = ConfigWords::new();
+        crate::datapath::pack_config(&mut words, first);
+        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
         if out == Out::Bfp8 {
             // As `bfp::compress` packs a tile.
             let exponents = TileFormat::BFP8.image().exponent_section_bytes();
-            pw.set(
-                thcon::THCON_SEC0_REG1_Exp_section_size,
-                exponents as u32 / 16,
-            )
-            .unwrap();
-            pw.set(alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0).unwrap();
+            emit::built(words.set_all(&[
+                (
+                    thcon::THCON_SEC0_REG1_Exp_section_size,
+                    exponents as u32 / 16,
+                ),
+                (alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0),
+            ]));
         }
-        pack.extend(config_program(&pw));
-        let offset_word = tt_isa::cfg::generated::global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset;
-        let row_word = |row: u32| {
-            let mut w = pw;
-            w.set(offset_word, row).unwrap();
-            w.words()
-                .iter()
-                .find(|&&(a, _)| a == offset_word.addr32())
-                .expect("pack_config writes the offset's word")
-                .1
-        };
-        set(
-            &mut pack,
-            OUT_STEP,
-            pack_dest_units(out0 + TILE_SLOT) - pack_dest_units(out0),
-        );
-        set(&mut pack, OUT, pack_dest_units(out0));
-        pack.extend(sync::take(sems.pack.ready, Before::PACKER));
+        let mut p = config_program(&words);
+        let tile = pack_dest_units(first + TILE_SLOT) - pack_dest_units(first);
+        set(&mut p, OUT_STEP, tile);
+        set(&mut p, OUT, pack_dest_units(first));
+        p.extend(sync::take(self.sems.pack.ready, Before::PACKER));
         let mut tiles = Vec::new();
-        for r in 0..c.rows {
-            for t in 0..c.cols {
-                let mut head = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
-                set(&mut head, DST, row_word(row_of(r, t)));
-                head.extend([
-                    crate::datapath::gpr_settled(),
-                    backend::write_word(OUT, thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32()).unwrap(),
-                    backend::write_word(DST, offset_word.addr32()).unwrap(),
-                    tt_isa::sfpu::nop(),
-                    backend::stallwait(
-                        backend::block::PACKER | backend::block::CONFIG,
-                        backend::cond::CONFIG_BUSY,
-                    )
-                    .unwrap(),
-                    encode::adddmareg(OUT, OUT_STEP, OUT).unwrap(),
-                ]);
-                tiles.extend(head.into_iter().map(Item::I));
-                tiles.extend(crate::datapath::pack_rows_items(TILE_DST_ROWS));
-            }
+        for row in self.dst_rows() {
+            let mut head = vec![emit::wait_for_packer(Before::CONFIG)];
+            set(&mut head, DST, pack_row_word(&words, row));
+            head.extend([
+                crate::datapath::gpr_settled(),
+                emit::config_from_gpr(thcon::THCON_SEC0_REG1_L1_Dest_addr, OUT),
+                emit::config_from_gpr(PACK_ROW, DST),
+                tt_isa::sfpu::nop(),
+                emit::config_landed(block::PACKER),
+                emit::add_gprs(OUT, OUT_STEP, OUT),
+            ]);
+            tiles.extend(head.into_iter().map(Item::I));
+            tiles.extend(crate::datapath::pack_rows_items(TILE_DST_ROWS));
         }
-        pack.extend(crate::loops::lower_with(&tiles, false).words);
-        pack.extend(sync::post_after(Unit::Packer, sems.pack.free));
+        p.extend(crate::loops::lower_with(&tiles, false).words);
+        p.extend(sync::post_after(Unit::Packer, self.sems.pack.free));
         // Later packs read `Dst` from row 0.
-        pack.push(backend::wait_for_packer(Before::CONFIG).unwrap());
-        set(&mut pack, DST, row_word(0));
-        pack.push(crate::datapath::gpr_settled());
-        pack.push(backend::write_word(DST, offset_word.addr32()).unwrap());
+        p.push(emit::wait_for_packer(Before::CONFIG));
+        set(&mut p, DST, pack_row_word(&words, 0));
+        p.push(crate::datapath::gpr_settled());
+        p.push(emit::config_from_gpr(PACK_ROW, DST));
+        p
     }
-    pack.push(backend::wait_for_packer(Before::EVERYTHING).unwrap());
-    (
-        [unpack.ins, math.ins, pack],
-        [unpack.loops, math.loops, Vec::new()],
-    )
 }
 
 /// [`chunk_roles`] as a kernel's programs, or, with no chunk, a kernel of none ([`Probe::empty`]).

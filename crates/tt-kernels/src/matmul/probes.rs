@@ -1,6 +1,7 @@
 //! Process-wide probes and negative controls of a product's programs, off by default. The key of every
 //! kept program holds them all ([`program_settings`]).
 
+use crate::emit;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::thcon;
 
@@ -54,8 +55,7 @@ pub fn probe_throttle_override(on: bool) {
 /// The packer's configuration `pw` with [`PROBE_THROTTLE_OVERRIDE`]'s bit when it is on.
 pub(super) fn with_throttle_override(pw: &mut ConfigWords) {
     if PROBE_THROTTLE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        pw.set(thcon::THCON_SEC0_REG1_ovrd_default_throttle_mode, 1)
-            .unwrap();
+        emit::built(pw.set(thcon::THCON_SEC0_REG1_ovrd_default_throttle_mode, 1));
     }
 }
 

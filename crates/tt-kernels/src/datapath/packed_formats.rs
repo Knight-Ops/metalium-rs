@@ -4,10 +4,10 @@ use super::dst_tile::{gpr_settled, TILE_DATUMS, TILE_DST_ROWS};
 use super::pack::{pack_config, pack_rows, DST_ROW_BYTES};
 use super::unpack::{set_adc_x, tile_base_units, unpack_config, unpack_src_config, Unpacker};
 use super::{config_program, flat_descriptor};
+use crate::emit;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::{alu, global, pack0, thcon};
 use tt_isa::format::TileFormat;
-use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
 use tt_isa::tile::{L1Format, TileDescriptor, TileImage};
 
@@ -27,10 +27,10 @@ pub fn bf16_chunk_config(words: &mut ConfigWords, l1: u64) {
         l1,
         bf16_code(),
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    words
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+        (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1),
+    ]));
 }
 
 /// [`bf16_chunk_config`] for whole BFP8 tiles, the first in the slot at `l1`: `SrcA` holds a tile's 64 rows, and
@@ -44,10 +44,10 @@ pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
         TileFormat::BFP8.image_at(l1),
         code,
     );
-    words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1).unwrap();
-    words
-        .set(alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
+        (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 1),
+    ]));
 }
 
 /// Unpack `datums` of a packed tile image at `l1`: a chunk of a BF16 one ([`bf16_chunk_config`]) or a
@@ -55,12 +55,10 @@ pub fn bfp8_tile_config(words: &mut ConfigWords, l1: u64) {
 /// plus 256 bytes a chunk, the header stepped over as for a whole tile) into `SrcA`, handing the
 /// bank to the Matrix Unit: `unpack` is the `UNPACR` [`tt_isa::matrix::Banks::unpack_a`] gave.
 pub fn unpack_src_chunk(l1: u64, datums: u32, unpack: Instruction) -> Vec<Instruction> {
-    use tt_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
+    use tt_isa::backend::Before;
+    let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
-    words
-        .set(thcon::THCON_SEC0_REG3_Base_address, tile_base_units(l1))
-        .unwrap();
+    emit::built(words.set(thcon::THCON_SEC0_REG3_Base_address, tile_base_units(l1)));
     p.extend(config_program(&words));
     p.extend(src_chunk_tail(datums, unpack));
     p
@@ -75,13 +73,16 @@ pub fn unpack_src_chunk_gpr(
     datums: u32,
     unpack: Instruction,
 ) -> Vec<Instruction> {
-    use tt_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
+    use tt_isa::backend::Before;
+    let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     for &(result, right, left) in adds {
-        p.push(encode::adddmareg(result, right, left).unwrap());
+        p.push(emit::add_gprs(result, right, left));
     }
     p.push(gpr_settled());
-    p.push(backend::write_word(cur_gpr, thcon::THCON_SEC0_REG3_Base_address.addr32()).unwrap());
+    p.push(emit::config_from_gpr(
+        thcon::THCON_SEC0_REG3_Base_address,
+        cur_gpr,
+    ));
     p.extend(src_chunk_tail(datums, unpack));
     p
 }
@@ -89,11 +90,7 @@ pub fn unpack_src_chunk_gpr(
 fn src_chunk_tail(datums: u32, unpack: Instruction) -> Vec<Instruction> {
     use tt_isa::backend;
     vec![
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
+        emit::config_landed(backend::block::UNPACKER),
         set_adc_x(Unpacker::SrcA, 0, datums - 1),
         unpack,
     ]
@@ -108,7 +105,7 @@ fn src_chunk_tail(datums: u32, unpack: Instruction) -> Vec<Instruction> {
 // `step114_bf16_unpack_to_dst` is the gate.
 
 /// The `THCON_SEC*_REG*_*_data_format` code of BF16 (`L1Format::Bf16.code()`).
-pub fn bf16_code() -> u32 {
+pub const fn bf16_code() -> u32 {
     L1Format::Bf16.code().expect("BF16's code is measured")
 }
 
@@ -120,7 +117,7 @@ pub fn bf16_flat_descriptor(datums: u32) -> TileDescriptor {
 /// A BF16 tile image of raw 16-bit patterns, header included, the way
 /// [`staged_image`] stages FP32.
 pub fn staged_bf16_image(descriptor: TileDescriptor, patterns: &[u16]) -> Vec<u8> {
-    let image = TileImage::new(descriptor, L1Format::Bf16).unwrap();
+    let image = emit::built(TileImage::new(descriptor, L1Format::Bf16));
     let mut staged = vec![0u8; image.total_bytes()];
     for (i, &p) in patterns.iter().enumerate() {
         let off = image.datum_bit_offset(i) / 8;
@@ -143,9 +140,7 @@ pub fn unpack_bf16_config(words: &mut ConfigWords, descriptor: TileDescriptor, l
         "a BF16 descriptor"
     );
     unpack_config(words, descriptor, l1_base);
-    words
-        .set(thcon::THCON_SEC0_REG2_Out_data_format, bf16_code())
-        .unwrap();
+    emit::built(words.set(thcon::THCON_SEC0_REG2_Out_data_format, bf16_code()));
 }
 
 /// The packer reading `Dst16b` (BF16) and writing BF16 to `l1_dest`: [`pack_config`]
@@ -154,37 +149,25 @@ pub fn unpack_bf16_config(words: &mut ConfigWords, descriptor: TileDescriptor, l
 /// (`Packers/InputAddressGenerator.md`; the gate is `step114_bf16_unpack_to_dst`).
 pub fn pack_bf16_dst16_config(words: &mut ConfigWords, l1_dest: u64) {
     pack_config(words, l1_dest);
-    words
-        .set(thcon::THCON_SEC0_REG1_In_data_format, bf16_code())
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG1_Out_data_format, bf16_code())
-        .unwrap()
-        .set(pack0::PCK_DEST_RD_CTRL_Read_32b_data, 0)
-        .unwrap()
-        .set(pack0::PCK0_ADDR_CTRL_XY_REG_0_Ystride, DST_ROW_BYTES / 2)
-        .unwrap()
-        .set(alu::ALU_ACC_CTRL_Fp32_enabled, 0)
-        .unwrap();
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC0_REG1_In_data_format, bf16_code()),
+        (thcon::THCON_SEC0_REG1_Out_data_format, bf16_code()),
+        (pack0::PCK_DEST_RD_CTRL_Read_32b_data, 0),
+        (pack0::PCK0_ADDR_CTRL_XY_REG_0_Ystride, DST_ROW_BYTES / 2),
+        (alu::ALU_ACC_CTRL_Fp32_enabled, 0),
+    ]));
 }
 
 /// [`pack_tile_from_dst`] for BF16 in `Dst16b`: `Dst` rows `row..row + 64` to
 /// `l1_dest` as 1024 BF16 datums, no header.
 pub fn pack_bf16_tile_from_dst16(l1_dest: u64, row: u32) -> Vec<Instruction> {
-    use tt_isa::backend::{self, Before};
-    let mut p = vec![backend::wait_for_packer(Before::CONFIG).unwrap()];
+    use tt_isa::backend::Before;
+    let mut p = vec![emit::wait_for_packer(Before::CONFIG)];
     let mut words = ConfigWords::new();
     pack_bf16_dst16_config(&mut words, l1_dest);
-    words
-        .set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row)
-        .unwrap();
+    emit::built(words.set(global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, row));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::PACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(tt_isa::backend::block::PACKER));
     p.extend(pack_rows(TILE_DST_ROWS));
     p
 }

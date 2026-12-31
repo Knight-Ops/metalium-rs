@@ -5,6 +5,7 @@ use super::unpack::{
     set_adc_x, tile_base_units, unpack_config, unpack_src_config, unpack_src_instruction, Unpacker,
 };
 use super::{config_program, flat_descriptor, DST_BASE};
+use crate::emit;
 use tt_isa::backend::ConfigWords;
 use tt_isa::cfg::generated::thcon;
 use tt_isa::isa::Instruction;
@@ -115,9 +116,7 @@ pub fn unpack_tileize_block_config(
     match into {
         TileizeInto::Dst => {
             unpack_config(words, descriptor, l1_base);
-            words
-                .set(thcon::THCON_SEC0_REG2_Out_data_format, code)
-                .unwrap();
+            emit::built(words.set(thcon::THCON_SEC0_REG2_Out_data_format, code));
         }
         TileizeInto::SrcA => {
             // FP32 into `Src` is `UndefinedBehavior`: TF32 is the 32-bit row's `Src` form.
@@ -150,24 +149,17 @@ pub fn unpack_tileize_block_to_srca(
 ) -> Result<Vec<Instruction>, TileizeError> {
     use tt_isa::backend::{self, Before};
     let l1_base = tileize_first(first)?;
-    let mut p = vec![backend::wait_for_unpacker0(Before::CONFIG).unwrap()];
+    let mut p = vec![emit::wait_for_unpacker0(Before::CONFIG)];
     let mut words = ConfigWords::new();
-    words
-        .set(
+    emit::built(words.set_all(&[
+        (
             thcon::THCON_SEC0_REG3_Base_address,
             tile_base_units(l1_base),
-        )
-        .unwrap()
-        .set(thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE)
-        .unwrap();
+        ),
+        (thcon::THCON_SEC0_REG5_Dest_cntx0_address, DST_BASE),
+    ]));
     p.extend(config_program(&words));
-    p.push(
-        backend::stallwait(
-            backend::block::UNPACKER | backend::block::CONFIG,
-            backend::cond::CONFIG_BUSY,
-        )
-        .unwrap(),
-    );
+    p.push(emit::config_landed(backend::block::UNPACKER));
     p.push(set_adc_x(Unpacker::SrcA, 0, TILEIZE_BLOCK_DATUMS - 1));
     p.push(unpack_src_instruction(Unpacker::SrcA, hand_over));
     Ok(p)

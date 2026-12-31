@@ -11,12 +11,14 @@ use super::matmul_kernel;
 use super::pair_order::{pair_code, PairCode};
 use super::prelude::math_prelude;
 use super::probes::{skip_reload, with_throttle_override};
+use super::reload::ReloadSemaphores;
 use super::retarget::{even_runs, even_strides, gpr_retarget, gpr_step, retarget, MIN_EVEN_RUN};
 use super::src_route::SrcFormats;
 use super::{Fidelity, MatmulSemaphores, Out, OutputTile, TILE_DST_ROWS};
 use crate::datapath::{config_program, src_thread_config};
+use crate::emit;
 use crate::loops::Item;
-use tt_isa::backend::{self, Before, ConfigWords};
+use tt_isa::backend::{Before, ConfigWords};
 use tt_isa::format::TileFormat;
 use tt_isa::isa::generated::encode;
 use tt_isa::isa::Instruction;
@@ -125,8 +127,7 @@ pub(crate) fn matmul_items_reloading(
         fidelity,
         reload.zip(priors.as_ref()).map(|(r, p)| Continuation {
             priors: p,
-            cleared: r.cleared,
-            loaded: r.loaded,
+            sems: r.reload,
         }),
         form,
     )
@@ -137,8 +138,7 @@ pub(crate) fn matmul_items_reloading(
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Continuation<'a> {
     pub priors: &'a [u64],
-    pub cleared: Semaphore,
-    pub loaded: Semaphore,
+    pub sems: ReloadSemaphores,
 }
 
 /// [`matmul_items_reloading`] for any number of outputs, each continuing from its own prior when
@@ -191,17 +191,15 @@ fn untilized_output(first: u64, o: usize, n: usize, out: Out) -> (ConfigWords, V
         crate::datapath::pack_rows_untilized_config(&mut pw, at, pitch, 0, 1)
             .expect("a row block the builder checked ([`untilized_fits`])");
         with_throttle_override(&mut pw);
-        pw.set(
+        emit::built(pw.set(
             tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
             out_format(out),
-        )
-        .unwrap();
+        ));
     } else {
-        pw.set(
+        emit::built(pw.set(
             tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
             crate::datapath::pack_dest_units(at),
-        )
-        .unwrap();
+        ));
     }
     let body = crate::datapath::pack_rows_untilized_body(1)
         .into_iter()
@@ -296,13 +294,13 @@ pub(crate) fn matmul_items_laid(
             // finish back at zero.
             let prior = reload.priors[o];
             if o > 0 {
-                math.push(Item::I(encode::zeroacc(3, 0, 0, 0).unwrap()));
+                math.push(Item::I(emit::built(encode::zeroacc(3, 0, 0, 0))));
             }
-            math.extend(i(sync::post_after(Unit::Matrix, reload.cleared)));
-            math.extend(i(sync::take(reload.loaded, Before::MATRIX)));
-            unpack.extend(i(sync::take(reload.cleared, Before::UNPACKER)));
+            math.extend(i(sync::post_after(Unit::Matrix, reload.sems.cleared)));
+            math.extend(i(sync::take(reload.sems.loaded, Before::MATRIX)));
+            unpack.extend(i(sync::take(reload.sems.cleared, Before::UNPACKER)));
             if skip_reload() {
-                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.loaded)));
+                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.sems.loaded)));
             } else {
                 unpack.extend(i(crate::datapath::thread_config()));
                 unpack.extend(i(crate::datapath::clear_unpacker0_adcs()));
@@ -310,7 +308,7 @@ pub(crate) fn matmul_items_laid(
                 crate::datapath::tile_unpack_config(&mut prior_words, prior);
                 unpack.extend(i(config_program(&prior_words)));
                 unpack.extend(i(crate::datapath::unpack_tile_to_dst(prior, 0)));
-                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.loaded)));
+                unpack.extend(i(sync::post_after(Unit::Unpacker0, reload.sems.loaded)));
                 // Restore the complete Src configuration, including descriptor
                 // words and ADCs; UnpackToDst leaves different state behind.
                 unpack.extend(i(src_thread_config()));
@@ -320,7 +318,7 @@ pub(crate) fn matmul_items_laid(
                 current = (u64::MAX, u64::MAX);
             }
         } else {
-            math.push(Item::I(encode::zeroacc(3, 0, 0, 0).unwrap()));
+            math.push(Item::I(emit::built(encode::zeroacc(3, 0, 0, 0))));
         }
         let runs = even_runs(&output.pairs);
         match even_strides(&output.pairs) {
@@ -373,9 +371,7 @@ pub(crate) fn matmul_items_laid(
             }
         }
         if out.quantized() {
-            math.push(Item::I(
-                backend::wait_for_matrix(Before::EVERYTHING).unwrap(),
-            ));
+            math.push(Item::I(emit::wait_for_matrix(Before::EVERYTHING)));
         }
         math.extend(finish_output(out, &[0], live, sems.ready));
 
@@ -389,17 +385,15 @@ pub(crate) fn matmul_items_laid(
                 if pack.is_empty() {
                     crate::datapath::pack_config(&mut pw, output.out);
                     with_throttle_override(&mut pw);
-                    pw.set(
+                    emit::built(pw.set(
                         tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
                         out_format(out),
-                    )
-                    .unwrap();
+                    ));
                 } else {
-                    pw.set(
+                    emit::built(pw.set(
                         tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,
                         crate::datapath::pack_dest_units(output.out),
-                    )
-                    .unwrap();
+                    ));
                 }
                 (pw, crate::datapath::pack_rows_items(TILE_DST_ROWS))
             }
@@ -412,15 +406,9 @@ pub(crate) fn matmul_items_laid(
         pack.extend(pacrs);
         pack.extend(i(sync::post_after(Unit::Packer, sems.free)));
     }
-    unpack.push(Item::I(
-        backend::wait_for_unpacker0(Before::EVERYTHING).unwrap(),
-    ));
-    unpack.push(Item::I(
-        backend::wait_for_unpacker1(Before::EVERYTHING).unwrap(),
-    ));
-    pack.push(Item::I(
-        backend::wait_for_packer(Before::EVERYTHING).unwrap(),
-    ));
+    unpack.push(Item::I(emit::wait_for_unpacker0(Before::EVERYTHING)));
+    unpack.push(Item::I(emit::wait_for_unpacker1(Before::EVERYTHING)));
+    pack.push(Item::I(emit::wait_for_packer(Before::EVERYTHING)));
     [unpack, math, pack]
 }
 
