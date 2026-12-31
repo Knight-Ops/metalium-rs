@@ -93,7 +93,7 @@ pub use ops::rope::{rope, rope_as, rope_count};
 pub use ops::rounded::{
     attention_wide, matmul_as, matmul_stored, matmul_wide, packs_bfp8, rms_norm_as, silu_mul_as,
 };
-pub use ops::sandwich::{sum_norm_add, sum_norm_add_on, NormScale};
+pub use ops::sandwich::{sum_norm_add, sum_norm_add_on, NormScale, StreamSum};
 pub use ops::short_conv::{causal_conv, conv_state_shift, window_rows, ConvEpilogue, WindowRows};
 #[doc(hidden)]
 pub use ops::short_conv::{causal_conv_on, conv_one_op, set_causal_conv, set_conv_one_op};

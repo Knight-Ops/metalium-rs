@@ -54,10 +54,11 @@ impl Token {
             Token::Result(i) => (3, i as u64),
             Token::Outside(id) => (4, id.number()),
         };
-        tag << Self::PLACE | n
+        BufferId::of_number(tag << Self::PLACE | n)
     }
 
-    fn unpacked(word: BufferId) -> Option<Self> {
+    fn unpacked(id: BufferId) -> Option<Self> {
+        let word = id.number();
         let n = word & ((1 << Self::PLACE) - 1);
         match word >> Self::PLACE {
             1 => Some(Token::Input(n as usize)),
@@ -89,7 +90,8 @@ fn spelled(text: &str) -> String {
             .find(|c: char| !c.is_ascii_digit())
             .map_or(rest.len(), |n| at + n);
         out.push_str(&rest[..at]);
-        match rest[at..end].parse().ok().and_then(Token::unpacked) {
+        let number = rest[at..end].parse().ok();
+        match number.map(BufferId::of_number).and_then(Token::unpacked) {
             Some(token) => {
                 let _ = write!(out, "{token}");
             }

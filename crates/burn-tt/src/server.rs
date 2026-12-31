@@ -55,9 +55,9 @@ pub(crate) use donation::{
     scatter_rows_into, undonate, write_blocks_into, write_generation, write_row_runs_into,
     write_state_rows, written_in_place,
 };
-pub use ids::BufferName;
 pub(crate) use ids::Ids;
 pub(crate) use ids::{name_buffer, resolved};
+pub use ids::{BufferId, BufferName, EngineTrace};
 pub(crate) use mesh::kmd_mesh_engine;
 pub(crate) use query::{
     attachable, cards, elementwise_mode, matmul_mode, numerics, on_a_mesh, supports_batched_layout,
@@ -66,28 +66,6 @@ pub(crate) use query::{
 pub(crate) use queue::{ask, keep_past_capture, run, run_if_attached, try_run, try_sync, Reply};
 
 use crate::error::TtError;
-
-/// A tensor kept on the device, by the numbering of the [`Engine`] that holds it. Its callers have
-/// a [`BufferName`], which `server::Ids` translates.
-pub type BufferId = u64;
-
-/// A trace an engine holds, by the engine's own numbering. Not the trace's number in its session,
-/// which names its records ([`ReplayOps::trace_record_id`](engine::ReplayOps::trace_record_id)).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EngineTrace(pub u64);
-
-impl EngineTrace {
-    /// The trace after this one.
-    pub(crate) fn next(self) -> Self {
-        Self(self.0 + 1)
-    }
-}
-
-impl std::fmt::Display for EngineTrace {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 fn no_traces() -> TtError {
     TtError::unsupported("this engine does not capture traces")

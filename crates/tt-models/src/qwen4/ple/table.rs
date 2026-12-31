@@ -49,20 +49,6 @@ pub enum TablePlacement {
     Auto,
 }
 
-impl TablePlacement {
-    /// The placement `TT_NGRAM_TABLE` names: `storage`, `ram`, or unset for [`Self::Auto`].
-    pub fn from_env() -> Result<Self, LoadError> {
-        match std::env::var("TT_NGRAM_TABLE").as_deref() {
-            Err(_) | Ok("") => Ok(Self::Auto),
-            Ok("storage") => Ok(Self::Storage),
-            Ok("ram") => Ok(Self::Ram),
-            Ok(other) => Err(LoadError::Store(format!(
-                "TT_NGRAM_TABLE={other}: expected `storage` or `ram` (or unset to choose by the disk)"
-            ))),
-        }
-    }
-}
-
 impl std::fmt::Debug for NgramTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NgramTable")
@@ -77,9 +63,9 @@ impl std::fmt::Debug for NgramTable {
 impl NgramTable {
     /// The table of PLE layer `cfg.ple_layer` in `files`, every part's shape checked against
     /// `hash` (`rows` and `dim = ple_dim / heads`).
-    /// Its rows are read from where `TT_NGRAM_TABLE` says ([`TablePlacement::from_env`]).
+    /// Its rows are read from where `TT_NGRAM_TABLE` says.
     pub fn open(files: &[PathBuf], cfg: &Qwen4Config, hash: &NgramHash) -> Result<Self, LoadError> {
-        Self::open_in(files, cfg, hash, TablePlacement::from_env()?)
+        Self::open_in(files, cfg, hash, crate::config::ngram_table()?)
     }
 
     /// [`Self::open`], its rows read from `placement`.

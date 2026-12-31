@@ -117,9 +117,7 @@ impl DramBuffers {
         cols: usize,
     ) -> Result<BufferId, TtError> {
         let t = s.upload(values, rows, cols).map_err(TtError::from)?;
-        self.next += 1;
-        self.live.insert(self.next, t);
-        Ok(self.next)
+        Ok(self.insert(t).0)
     }
 
     /// [`DramBuffers::upload_bfp`] of the `[rows, cols]` block at column `col0` of a wider
@@ -205,9 +203,7 @@ impl DramBuffers {
         let t = s
             .upload_bits(bits, rows, cols, elem)
             .map_err(TtError::from)?;
-        self.next += 1;
-        self.live.insert(self.next, t);
-        Ok(self.next)
+        Ok(self.insert(t).0)
     }
 
     pub fn download_bits<T: tt_device::Transport>(

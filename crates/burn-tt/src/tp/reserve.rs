@@ -1,6 +1,7 @@
 //! The gather reserve: destinations of exchanges, handed out by the cross-card rules (the module docs of
 //! [`super`]).
 
+use crate::server::EngineTrace;
 use tt_kernels::tensor::Elem;
 
 /// Who may take a free run of a reserve.
@@ -13,7 +14,7 @@ pub(super) enum Owner {
     /// reusing their slots as a temporary would overwrite them. So the reserve is the eager
     /// work's plus each kept trace's own, each bounded by its gathers in flight (a run is free
     /// again two exchanges on) and its outputs.
-    Trace(u64),
+    Trace(EngineTrace),
 }
 
 /// A free run of tiles of a reserve, `t0` counted over its chunks end to end.
@@ -73,7 +74,12 @@ impl Reserve {
     }
 
     /// A run of `n` tiles at exchange count `now`, for eager work or capture `capture`.
-    pub(super) fn take(&mut self, n: usize, now: u64, capture: Option<u64>) -> Option<usize> {
+    pub(super) fn take(
+        &mut self,
+        n: usize,
+        now: u64,
+        capture: Option<EngineTrace>,
+    ) -> Option<usize> {
         let i = self.free.iter().position(|r| {
             r.n >= n
                 && r.ready <= now
@@ -128,7 +134,7 @@ pub(super) struct Gather {
     pub(super) t0: usize,
     pub(super) n: usize,
     /// Made in capture `k`: trace `k`'s, which its replays write.
-    pub(super) trace: Option<u64>,
+    pub(super) trace: Option<EngineTrace>,
 }
 
 #[cfg(test)]
@@ -162,17 +168,18 @@ mod tests {
     #[test]
     fn a_traces_runs_are_its_own() {
         let mut r = reserve(4);
-        let t0 = r.take(2, 0, Some(1)).unwrap();
-        r.give(t0, 2, 0, Owner::Trace(1));
+        let [one, two] = [1, 2].map(EngineTrace::of_number);
+        let t0 = r.take(2, 0, Some(one)).unwrap();
+        r.give(t0, 2, 0, Owner::Trace(one));
         // Eager work takes the other two tiles, never the trace's; nor does another capture.
         assert!(
-            r.take(4, 9, Some(1)).is_none(),
+            r.take(4, 9, Some(one)).is_none(),
             "two runs of two owners stay two"
         );
         assert_eq!(r.take(2, 9, None), Some(2));
         assert!(r.take(2, 9, None).is_none());
-        assert!(r.take(2, 9, Some(2)).is_none(), "another trace's");
-        assert_eq!(r.take(2, 9, Some(1)), Some(0));
+        assert!(r.take(2, 9, Some(two)).is_none(), "another trace's");
+        assert_eq!(r.take(2, 9, Some(one)), Some(0));
     }
 
     #[test]

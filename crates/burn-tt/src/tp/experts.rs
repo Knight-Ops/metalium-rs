@@ -120,7 +120,7 @@ where
         let src = self.rep_ids_mapped(ids, "a routed product's ids")?;
         let int = |v: usize| f32::from_bits(v as i32 as u32);
         let off = usize::from(EXPERT_IDS_OFF.on());
-        let mut out = [BufferId::MAX; 2];
+        let mut out = [BufferId::NONE; 2];
         for c in 0..2 {
             let made = (|| -> Result<BufferId, TtError> {
                 let s = self.mesh.card(c);
@@ -182,7 +182,7 @@ where
             Some(Placed::Local(l)) => l.ids,
             _ => self.rep_ids_mapped(a, "a routed product's A")?,
         };
-        let mut r = [(BufferId::MAX, [0usize; 2]); 2];
+        let mut r = [(BufferId::NONE, [0usize; 2]); 2];
         for c in 0..2 {
             let s = self.mesh.card(c);
             match self.bufs[c].matmul_routed(s, a_ids[c], x.ids[c], local[c], of, fidelity) {

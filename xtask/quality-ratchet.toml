@@ -10,7 +10,7 @@
 # On a merge conflict keep either side, then run `--tighten` on the merged tree.
 
 [crates.burn-tt]
-clippy_allows = 3
+clippy_allows = 2
 env_reads = 0
 expects = 0
 many_arguments = 2
@@ -110,7 +110,7 @@ unwraps = 0
 
 [crates.tt-models]
 clippy_allows = 1
-env_reads = 2
+env_reads = 0
 expects = 3
 many_arguments = 0
 panics = 0
@@ -129,7 +129,7 @@ unwraps = 0
 [crates.tt-serve]
 clippy_allows = 0
 env_reads = 0
-expects = 6
+expects = 5
 many_arguments = 0
 panics = 0
 undocumented_unsafe = 0

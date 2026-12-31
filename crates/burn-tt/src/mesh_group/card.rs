@@ -425,7 +425,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         group.mesh.sync().map_err(mesh_err)?;
         let mut w = Writer::default();
         w.text(&group.mesh.joined());
-        w.u64(group.last.0);
+        group.last.write_to(&mut w);
         for &c in cards {
             let b = group.buffers.card(c)?;
             w.bytes(&b.snapshot_state(group.mesh.card(c))?);
@@ -454,7 +454,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut w = Writer::default();
         w.len(numbers.len());
         for n in &numbers {
-            w.u64(n.0);
+            n.write_to(&mut w);
             let written = group.mesh.write_trace(&group.traces[n], &mut w);
             written.map_err(mesh_err)?;
         }
@@ -500,7 +500,7 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
         let mut r = Reader(traces);
         let mut read = Vec::new();
         for _ in 0..r.size().ok_or_else(whole)? {
-            let n = EngineTrace(r.u64().ok_or_else(whole)?);
+            let n = EngineTrace::read_from(&mut r).ok_or_else(whole)?;
             let t = group.mesh.read_trace(&mut r).map_err(mesh_err)?;
             read.push((n, t.ok_or_else(whole)?));
         }
@@ -542,7 +542,7 @@ fn group_start<'a>(
             "a snapshot of cards joined by other links".into(),
         ));
     }
-    let last = r.u64().map(EngineTrace);
+    let last = EngineTrace::read_from(&mut r);
     let parts: Option<Vec<_>> = (0..cards).map(|_| r.bytes()).collect();
     let whole = last.zip(parts);
     whole.ok_or_else(|| TtError::Device("a group's start that is not whole".into()))

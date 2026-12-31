@@ -70,7 +70,7 @@ where
         let _span = crate::startup::span(crate::startup::Stage::Deal);
         let (by, extent) = expert_extent([rows, cols], dim, experts)?;
         let half = extent / 2;
-        let mut ids = [BufferId::MAX; 2];
+        let mut ids = [BufferId::NONE; 2];
         for c in 0..2 {
             // Card `c`'s half: rows `c half..` (dimension 0) or columns `c half..` of each row,
             // packed where it lies; only an F32 column half is copied out first.

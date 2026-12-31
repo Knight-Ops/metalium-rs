@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use burn::tensor::{Tensor, TensorData, TensorPrimitive};
 use burn_tt::{InputPayload, TtBackend, TtTensor};
 
-use super::config::config;
 use super::sampler::{choose_with, cut_offs, gumbel_values, Draws, Sampler, SamplerInputs};
 use super::trace_io::token;
 #[cfg(doc)]
 use super::traced::TracedGenerator;
 use super::GenerateError;
+use crate::config::ModelsConfig;
 
 /// What a captured choice is of.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,7 +105,7 @@ impl SampledChoices {
                     return token(out);
                 }
                 Err(e) => {
-                    if config().trace {
+                    if ModelsConfig::get().trace {
                         eprintln!("the sampled choice stays eager: its capture was refused: {e}");
                     }
                     self.traces.borrow_mut().insert(key, None);

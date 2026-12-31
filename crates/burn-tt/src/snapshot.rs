@@ -446,7 +446,7 @@ impl Point {
         for (c, card) in cards.iter().enumerate() {
             w.bytes(&card.state);
             w.all(&card.made, |w, (id, dims)| {
-                w.u64(*id);
+                id.write_to(w);
                 dims.iter().for_each(|&n| w.len(n));
                 w.len(
                     storage
@@ -463,7 +463,7 @@ impl Point {
         w.all(&kept, put);
         w.all(&of_traces, |w, (name, id, numerics, cards, parts)| {
             w.text(name);
-            w.u64(id.0);
+            id.write_to(w);
             w.flag(*numerics == Numerics::Performance);
             w.all(cards, |w, &c| w.len(c));
             w.all(parts, |w, (inputs, outputs)| {
@@ -506,7 +506,7 @@ impl CardPart {
     fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(CardPart {
             state: r.bytes()?.to_vec(),
-            made: r.all(|r| Some((r.u64()?, [r.size()?, r.size()?], r.size()?)))?,
+            made: r.all(|r| Some((BufferId::read_from(r)?, [r.size()?, r.size()?], r.size()?)))?,
             bytes: r.size()?,
         })
     }
@@ -568,7 +568,7 @@ impl Named {
             storage: storage.expect("every format is listed"),
             kept: Kept {
                 card,
-                engine: 0,
+                engine: BufferId::NONE,
                 transposed: d.transposed,
                 written: server::is_written_in_place(d.buffer.id),
                 dtype: t.dtype(),
@@ -581,7 +581,7 @@ impl Named {
 impl Kept {
     fn write(&self, engine: BufferId, w: &mut Writer) {
         w.len(self.card);
-        w.u64(engine);
+        engine.write_to(w);
         w.flag(self.transposed);
         w.flag(self.written);
         let dtype = DTYPES.iter().position(|&d| d == self.dtype);
@@ -592,7 +592,7 @@ impl Kept {
     fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(Kept {
             card: r.size()?,
-            engine: r.u64()?,
+            engine: BufferId::read_from(r)?,
             transposed: r.flag()?,
             written: r.flag()?,
             dtype: *DTYPES.get(r.size()?)?,
@@ -630,7 +630,7 @@ impl KeptTrace {
     fn read(r: &mut Reader<'_>) -> Option<Self> {
         Some(KeptTrace {
             name: r.text()?.into(),
-            id: EngineTrace(r.u64()?),
+            id: EngineTrace::read_from(r)?,
             numerics: match r.flag()? {
                 true => Numerics::Performance,
                 false => Numerics::Reference,

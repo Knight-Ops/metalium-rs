@@ -3,6 +3,7 @@
 use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor, TensorData};
 
+use super::layer::Stream;
 use super::product::cast;
 use crate::nn::rms;
 
@@ -52,20 +53,25 @@ impl<B: Backend> ScaledNorm<B> {
         })
     }
 
-    /// `x` and the norm of the sum of `parts`, and with `next` the norm of that, rounded once to its
-    /// dtype: the card's one op, which is not bit for bit the composition. `None` where it has none.
+    /// The stream `x` with the norm of the sum of `parts` added, and with `next` the norm of that,
+    /// rounded once to its dtype: the card's one op, which is not bit for bit the composition. `None`
+    /// where it has none.
     pub(super) fn settle(
         &self,
         parts: &[Tensor<B, 3>],
         x: &Tensor<B, 3>,
         next: Option<(&Self, DType)>,
-    ) -> Option<(Tensor<B, 3>, Option<Tensor<B, 3>>)> {
+    ) -> Option<Stream<B>> {
         let [a, b] = parts else { return None };
         let next = match next {
             Some((norm, dtype)) => Some((norm.as_rows()?, dtype)),
             None => None,
         };
-        burn_tt::sum_norm_add([a, b], self.as_rows()?, x, next)
+        let made = burn_tt::sum_norm_add([a, b], self.as_rows()?, x, next)?;
+        Some(Stream {
+            x: made.sum,
+            normed: made.normed,
+        })
     }
 
     /// The norm of F32 `x`, rounded once to `dtype`.

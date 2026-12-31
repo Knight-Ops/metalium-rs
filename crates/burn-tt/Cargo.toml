@@ -26,6 +26,7 @@ tt-kmd.workspace = true
 tt-firmware-images.workspace = true
 # `atexit`, for `TT_REPORT=1` (`report.rs`).
 libc.workspace = true
+thiserror.workspace = true
 
 [features]
 default = ["std", "fusion"]

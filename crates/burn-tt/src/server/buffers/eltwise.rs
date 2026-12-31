@@ -74,11 +74,7 @@ impl DramBuffers {
             (PowArg::Scalar(v), _) => PowExponent::Scalar(v),
             _ => unreachable!(),
         };
-        let c = s.pow(&tx, exp).map_err(TtError::from)?;
-        let dims = [c.rows, c.cols];
-        self.next += 1;
-        self.live.insert(self.next, c);
-        Ok((self.next, dims))
+        Ok(self.insert(s.pow(&tx, exp).map_err(TtError::from)?))
     }
 
     pub fn eltwise_spread<T: tt_device::Transport>(
@@ -224,9 +220,9 @@ impl DramBuffers {
         values: &[f32],
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let made = s.numbers(values).map_err(TtError::from)?;
-        self.next += 1;
-        self.numbers.insert(self.next, made);
-        Ok((self.next, Numbers::dims(values.len())))
+        self.newest = self.newest.next();
+        self.numbers.insert(self.newest, made);
+        Ok((self.newest, Numbers::dims(values.len())))
     }
 
     fn numbers_of(&self, id: BufferId) -> Result<&Numbers, TtError> {

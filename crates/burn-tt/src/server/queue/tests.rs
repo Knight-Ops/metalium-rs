@@ -61,7 +61,10 @@ fn cost_of(device: TtDevice, n: u32) -> (f64, f64) {
             device,
             [32, 32],
             move || format!("nothing {n}"),
-            move |_, ids| ids.healthy().map(|()| (u64::from(n), [32, 32])),
+            move |_, ids| {
+                ids.healthy()
+                    .map(|()| (BufferId::of_number(u64::from(n)), [32, 32]))
+            },
         );
         crate::server::ids::forget(id);
     }
