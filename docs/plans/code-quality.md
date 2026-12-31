@@ -148,7 +148,7 @@ once `tt-firmware` adopts `DmError`/`L1Addr`, update `xtask/quality-ratchet.toml
 ### `W2.D` — `matmul/` + `tile_op/` convergence + encoder hygiene
 - **Owned files:** `crates/tt-kernels/src/{matmul.rs,matmul_order.rs,matmul/**,tile_op/**,datapath.rs,datapath/**,fpu.rs,source_banks.rs}`.
 - **Scope:**
-  - `block_jobs` (`tile_op/lower.rs`, 354L), `diagnostic_impl` (`source_banks.rs`, 303L) and `eltwise_spread` (`tile_op/sfpu.rs`, 235L) are each still one function: cut them where a stage has a name.
+  - `diagnostic_impl` (`source_banks.rs`, 303L) is still one function: cut it where a stage has a name.
   - `matmul/host_tilize.rs` knows FP32's face order beside `tt-layout`, whose own path goes datum by datum: move the fast path (`tilize_serial`, `detilize_band`) there, and leave the threads here.
   - `tile_op::matmul()` (ten arguments, its callers in `tensor/`) and `matmul::matmul` (nine) still allow `too_many_arguments`.
   - Converge matmul entry onto `TileOp`/`Microkernel` (retiring `matmul_on`'s host-staged path per `roadmap.md`).
