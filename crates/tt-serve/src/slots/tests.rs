@@ -462,10 +462,10 @@ impl SlotDecoder for Script {
             for s in (0..n).filter(|&s| !live[s]) {
                 one[0][positions[s]] = tokens[s];
             }
-            let next = self.choose(&slots, positions, &mut picks)?;
+            let next = self.choose(&slots, positions, &mut picks);
             return Ok(next.into_iter().map(|t| vec![t]).collect());
         }
-        let first = self.choose(caches, positions, &mut picks)?;
+        let first = self.choose(caches, positions, &mut picks);
         let slots = first.into_iter().zip(&mut picks).enumerate();
         Ok(slots
             .map(|(s, (first, pick))| match ends[s] && (live[s] || !spares) {
@@ -505,7 +505,7 @@ impl Script {
         caches: &[Vec<i32>],
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
-    ) -> Result<Vec<i32>, GenerateError> {
+    ) -> Vec<i32> {
         let mut shared: Option<Draws> = None;
         let mut next = Vec::new();
         for (s, pick) in picks.iter_mut().enumerate() {
@@ -520,7 +520,7 @@ impl Script {
                 Some(p) => next_token(&caches[s][..=positions[s]], p),
             });
         }
-        Ok(next)
+        next
     }
 }
 

@@ -111,7 +111,11 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         };
         chosen.push(fed as u32);
         chosen.resize(t, 0);
-        let inputs = vec![Some(InputPayload::Bits(chosen)), one(start), one(last)];
+        let inputs = vec![
+            Some(InputPayload::Bits(chosen)),
+            Some(one(start)),
+            Some(one(last)),
+        ];
         let which: Vec<usize> = (0..t - 1).collect();
         let key = Key::Guess(self.shapes.step_len(position + t - 1));
         let mut passes = self.idle();
@@ -248,8 +252,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
             stage.lanes[lane].leave();
         }
         let ids = tokens.iter().map(|&x| x as u32).collect();
-        let mut first = vec![Some(InputPayload::Bits(ids)), one(position)];
-        first.extend(kept.map(one));
+        let mut first = vec![Some(InputPayload::Bits(ids)), Some(one(position))];
+        first.extend(kept.map(one).map(Some));
         let model = self.stages[0].model;
         if model.host_rows() > 0 {
             let before = sequence.history.before(position)?;
@@ -269,8 +273,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
 
     /// What stage `s`, not the first, runs of the pass that `entered`.
     pub(super) fn later(&self, entered: &Entered, s: usize) -> Pass {
-        let mut inputs = vec![None, one(entered.position)];
-        inputs.extend(entered.kept.map(one));
+        let mut inputs = vec![None, Some(one(entered.position))];
+        inputs.extend(entered.kept.map(one).map(Some));
         let last = s + 1 == self.stages.len();
         (entered.lane, self.key_of(entered), inputs, last)
     }

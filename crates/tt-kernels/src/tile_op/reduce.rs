@@ -140,7 +140,9 @@ impl Microkernel for Reduce {
     fn code(&self, at: &At<'_>, l1: &Placed) -> Result<RunCode> {
         match *at {
             At::Run { len, half, .. } => self.run(len, half, l1),
-            At::Item { prior, count, last } if self.chunked => self.chunk(prior, count, last, l1),
+            At::Item { prior, count, last } if self.chunked => {
+                Ok(self.chunk(prior, count, last, l1))
+            }
             _ => Err(at.refused()),
         }
     }
@@ -170,7 +172,7 @@ impl Reduce {
         })
     }
 
-    fn chunk(&self, prior: bool, count: usize, last: bool, l1: &Placed) -> Result<RunCode> {
+    fn chunk(&self, prior: bool, count: usize, last: bool, l1: &Placed) -> RunCode {
         let c = &ChunkLayout::placed(1, l1);
         let valid = if last { self.valid } else { 32 };
         let programs = tensor::chunk_programs(
@@ -184,7 +186,7 @@ impl Reduce {
                 last,
             },
         );
-        Ok(RunCode {
+        RunCode {
             operands: [Some(c.layout.in_at), None, None],
             prior: Some(c.prior_at),
             out: c.layout.out_at,
@@ -193,6 +195,6 @@ impl Reduce {
             mop: [None; 3],
             init: c.layout.init.clone(),
             programs,
-        })
+        }
     }
 }

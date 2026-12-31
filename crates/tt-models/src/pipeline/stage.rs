@@ -140,8 +140,8 @@ pub(super) fn each_stage<T: Send, E: Send>(
 }
 
 /// One index, as a trace's input.
-pub(super) fn one(x: usize) -> Option<InputPayload> {
-    Some(InputPayload::Bits(vec![x as u32]))
+pub(super) fn one(x: usize) -> InputPayload {
+    InputPayload::Bits(vec![x as u32])
 }
 
 /// The rows a pass of `key` enters a stage with, `None` for a step's one; a round's are `held`.

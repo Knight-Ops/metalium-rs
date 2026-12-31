@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use burn_tt::mesh_group::{self, GroupConfig};
-use burn_tt::{LayoutSpec, Numerics, TileChoice, Tt, TtDevice, Zeros};
+use burn_tt::{Numerics, TileChoice, Tt, TtDevice, Zeros};
 use tt_models::parallel::partition_layers;
 use tt_models::pipeline::{load_stages, TracedPipeline};
 use tt_models::qwen4::model::Qwen4;
@@ -26,7 +26,7 @@ pub(super) const SPEC: ModelSpec = ModelSpec {
     // The whole model's measured cache (docs/learnings/performance-scoreboard.md).
     default_max_len: 9216,
     trained_len: 1_048_576,
-    default_chunks,
+    default_chunks: |_, max_len| Some(chunks_beside(max_len)),
     blocks: &[GUESSES + 1],
     default_slots: 1,
     several_slots: true,
@@ -39,14 +39,15 @@ pub(super) const SPEC: ModelSpec = ModelSpec {
 /// (crates/tt-serve/README.md).
 const SMALL_CHUNKS_LEN: usize = 24_576;
 
-fn default_chunks(_: &LayoutSpec, max_len: usize) -> Option<Vec<usize>> {
-    Some(match max_len <= SMALL_CHUNKS_LEN {
+/// The prompt chunks that fit beside a cache of `max_len`.
+fn chunks_beside(max_len: usize) -> Vec<usize> {
+    match max_len <= SMALL_CHUNKS_LEN {
         // A chat's short prompt in a chunk near its size, a long one in the largest.
         true => vec![64, 256, 1024],
         // At 131,072 the traces of 1,024 fit alone, and beside those of 64 or 256 do not.
         // Between the two lengths nothing was measured, so what fits the longer is used.
         false => vec![1024],
-    })
+    }
 }
 
 /// As its bench loads it (`silicon_bench_models::qwen4_pipeline_generation_on_cards`) and traces it: every

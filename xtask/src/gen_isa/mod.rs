@@ -112,7 +112,7 @@ pub fn load() -> Result<Sources, String> {
         }
         let text =
             std::fs::read_to_string(root.join(&rel)).map_err(|e| format!("reading {rel}: {e}"))?;
-        pages.extend(syntax::parse_page(&rel, &text, describes(&root, &rel)?)?);
+        pages.extend(syntax::parse_page(&rel, &text, describes(&root, &rel))?);
     }
 
     let crossed = check::cross_check(&diagrams, &pages)?;
@@ -236,14 +236,14 @@ pub fn load() -> Result<Sources, String> {
 /// A page of the shared tree is about all three ([`syntax::CONVENTION`]). One of a chip's own
 /// tree is about that chip, and about the other if the page of the same name there says it is
 /// shared: `BlackholeA0/NoC/Atomics.md` is three lines that point at Wormhole's.
-fn describes(root: &std::path::Path, rel: &str) -> Result<syntax::Chips, String> {
+fn describes(root: &std::path::Path, rel: &str) -> syntax::Chips {
     use syntax::Chips;
     let (rest, own, other, other_tree) = if let Some(r) = rel.strip_prefix("WormholeB0/") {
         (r, Chips::WORMHOLE, Chips::BLACKHOLE, "BlackholeA0")
     } else if let Some(r) = rel.strip_prefix("BlackholeA0/") {
         (r, Chips::BLACKHOLE, Chips::WORMHOLE, "WormholeB0")
     } else {
-        return Ok(Chips::ALL);
+        return Chips::ALL;
     };
     let name = if own == Chips::WORMHOLE {
         "Wormhole"
@@ -253,7 +253,11 @@ fn describes(root: &std::path::Path, rel: &str) -> Result<syntax::Chips, String>
     let twin = root.join(other_tree).join(rest);
     let shared = std::fs::read_to_string(&twin)
         .is_ok_and(|t| t.contains(&format!("This document is shared with the {name} tree")));
-    Ok(if shared { own.with(other) } else { own })
+    if shared {
+        own.with(other)
+    } else {
+        own
+    }
 }
 
 /// Parse and cross-check the specification sources without generating anything.
