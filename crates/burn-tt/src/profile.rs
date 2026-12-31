@@ -392,26 +392,19 @@ pub fn profile_reports(device: TtDevice) -> Result<Vec<Profile>, TtError> {
 
 /// Whether [`section`] names anything: `TT_SECTIONS` set (and not `0`), read once.
 pub fn sections_on() -> bool {
-    match SECTIONS_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => crate::config::BurnTtConfig::get().sections,
-    }
+    let probe = SECTIONS_PROBE.get();
+    probe.unwrap_or_else(|| crate::config::BurnTtConfig::get().sections)
 }
 
-/// [`probe_sections`]'s override: 0 the environment's, 1 off, 2 on.
-static SECTIONS_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// [`probe_sections`]'s override of the environment's.
+static SECTIONS_PROBE: tt_kernels::probe::Probe<bool> = tt_kernels::probe::Probe::unset();
 
 /// Turn sections off or on whatever `TT_SECTIONS` says (`None`: the environment's again), for a
 /// gate's negative control. Change it only with no section open. Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_sections(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    SECTIONS_PROBE.store(v, std::sync::atomic::Ordering::Relaxed);
+    SECTIONS_PROBE.set(on);
 }
 
 /// The section the ops queued now belong to: set where their jobs are queued (the fusion stream's
@@ -437,21 +430,21 @@ pub(crate) fn current_section() -> &'static str {
 /// `Fusion<TtBackend>`, drain the device's fusion stream and set it on the stream's thread; on
 /// `TtBackend`, set it here; on any other backend, nothing (no burn-tt records to name).
 fn publish<B: burn_backend::Backend>(device: &B::Device, name: &'static str) {
-    use std::any::{Any, TypeId};
+    use crate::ops::card_op::{is, tt_device};
     let set = move || {
         *CURRENT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
     };
-    let Some(device) = (device as &dyn Any).downcast_ref::<TtDevice>() else {
+    let Some(device) = tt_device::<B>(device) else {
         return;
     };
     #[cfg(feature = "fusion")]
-    if TypeId::of::<B>() == TypeId::of::<burn_fusion::Fusion<crate::TtBackend>>() {
-        burn_fusion::get_client::<crate::TtBackend>(device).sync(set);
+    if is::<B, crate::Tt>() {
+        burn_fusion::get_client::<crate::TtBackend>(&device).sync(set);
         return;
     }
-    if TypeId::of::<B>() == TypeId::of::<crate::TtBackend>() {
+    if is::<B, crate::TtBackend>() {
         let _ = device;
         set();
     }

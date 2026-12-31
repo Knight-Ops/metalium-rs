@@ -219,7 +219,7 @@ fn a_batch_of_pages_is_one_wait_and_one_credit() {
         short.remove(second);
         assert!(matches!(
             r.check_send(&short),
-            Err(ChannelError::Unwritten { page: 1, .. })
+            Err(RingError::Unwritten { page: 1, .. })
         ));
         // A batch into slots not yet freed: its wait dropped.
         let mut eager = list.clone();
@@ -254,8 +254,8 @@ fn a_producer_that_breaks_the_protocol_is_refused() {
         assert!(
             matches!(
                 r.check_send(&late),
-                Err(ChannelError::Unwritten { page: 0, .. }
-                    | ChannelError::WriteAfterCredit { page: 0, .. })
+                Err(RingError::Unwritten { page: 0, .. }
+                    | RingError::WriteAfterCredit { page: 0, .. })
             ),
             "{:?}",
             r.check_send(&late)
@@ -265,7 +265,7 @@ fn a_producer_that_breaks_the_protocol_is_refused() {
         again.insert(at(op::CREDIT, r.consumers.len() - 1) + 1, good[0]);
         assert_eq!(
             r.check_send(&again),
-            Err(ChannelError::WriteAfterCredit {
+            Err(RingError::WriteAfterCredit {
                 page: 0,
                 entry: at(op::CREDIT, r.consumers.len() - 1) + 1
             })
@@ -275,21 +275,21 @@ fn a_producer_that_breaks_the_protocol_is_refused() {
         eager.remove(at(op::WAIT_CREDIT, 0));
         assert!(matches!(
             r.check_send(&eager),
-            Err(ChannelError::NotFreed { page: 2, .. })
+            Err(RingError::NotFreed { page: 2, .. })
         ));
         // A wait for one free too few.
         let mut short = good.clone();
         words::WaitCredit::edit(&mut short[at(op::WAIT_CREDIT, 0)], |w| w.target -= 1);
         assert!(matches!(
             r.check_send(&short),
-            Err(ChannelError::NotFreed { page: 2, .. })
+            Err(RingError::NotFreed { page: 2, .. })
         ));
         // A page credited with a request's bytes missing.
         let mut dropped = good.clone();
         dropped.remove(at(data, 1));
         assert!(matches!(
             r.check_send(&dropped),
-            Err(ChannelError::Unwritten { page: 0, .. })
+            Err(RingError::Unwritten { page: 0, .. })
         ));
         // A write into the wrong slot.
         let mut stray = good.clone();
@@ -303,7 +303,7 @@ fn a_ring_that_cannot_be_lowered_is_refused() {
     let base = tt_isa::l1::DATA.base as u32;
     let mut r = ring(vec![(3, 4), (5, 4)], Slots::L1 { base });
     assert!(
-        matches!(r.send(0, base), Err(ChannelError::Invalid(_))),
+        matches!(r.send(0, base), Err(RingError::Invalid(_))),
         "not a rectangle"
     );
     r.consumers = vec![(1, 2), (2, 2)];

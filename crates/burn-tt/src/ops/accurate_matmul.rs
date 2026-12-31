@@ -158,34 +158,28 @@ fn classes(t: TtTensor, axis: usize, bool_dtype: burn_backend::BoolDType) -> Cla
     }
 }
 
-/// The accurate product if the matmul is to run accurately, `None` if it is not.
-pub(crate) fn accurate_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor> {
-    let device = lhs.device;
-    if crate::matmul_mode::effective(device) != MatmulMode::Accurate {
-        return None;
-    }
-    let refuse = |why: &str| -> ! {
-        fail(
-            "float_matmul",
-            format_args!(
-                "accurate matmul: {why}: lhs=({}), rhs=({})",
-                context(lhs),
-                context(rhs)
-            ),
-        )
-    };
-    // The slicing composes element-wise ops and reductions, which a mesh runs on chip 0 only.
-    if !crate::server::supports_exact_matmul(device) {
-        refuse("this engine does not support the accurate mode");
-    }
+/// The refusal of a product that is to run accurately and cannot.
+fn refuse(lhs: &TtTensor, rhs: &TtTensor, why: &str) -> ! {
+    fail(
+        "float_matmul",
+        format_args!(
+            "accurate matmul: {why}: lhs=({}), rhs=({})",
+            context(lhs),
+            context(rhs)
+        ),
+    )
+}
+
+/// The two shapes with as many axes each, or `None` where the product has no elements or sums none.
+fn aligned(lhs: &TtTensor, rhs: &TtTensor) -> Option<[Vec<usize>; 2]> {
     let (l, r) = (lhs.shape().to_vec(), rhs.shape().to_vec());
     if l.len() < 2 || r.len() < 2 {
-        refuse("operands need rank >= 2");
+        refuse(lhs, rhs, "operands need rank >= 2");
     }
     let (m, k) = (l[l.len() - 2], l[l.len() - 1]);
     let (k2, n) = (r[r.len() - 2], r[r.len() - 1]);
     if k != k2 {
-        refuse("inner dimensions differ");
+        refuse(lhs, rhs, "inner dimensions differ");
     }
     let rank = l.len().max(r.len());
     let lead = |s: &[usize]| -> Vec<usize> {
@@ -199,29 +193,17 @@ pub(crate) fn accurate_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor
         match (ls[d], rs[d]) {
             (a, b) if a == b || b == 1 => batches *= a,
             (1, b) => batches *= b,
-            _ => refuse("batch axes do not broadcast"),
+            _ => refuse(lhs, rhs, "batch axes do not broadcast"),
         }
     }
-    // No elements, no arithmetic: the ordinary path answers with the right shape.
     if batches == 0 || m == 0 || n == 0 || k == 0 {
         return None;
     }
-    if !lhs.is_storable() || !rhs.is_storable() || !crate::server::supports_dram(device) {
-        refuse("operands must be resident-storable with GDDR");
-    }
-    let bool_dtype = burn_backend::get_device_settings::<TtBackend>(&device).bool_dtype;
+    Some([ls, rs])
+}
 
-    // Equal ranks, so the scales broadcast.
-    let a = float::float_reshape(lhs.clone(), ls.clone().into());
-    let b = float::float_reshape(rhs.clone(), rs.clone().into());
-    let (a_axis, b_axis) = (rank - 1, rank - 2);
-
-    let (ca, cb) = (
-        classes(a, a_axis, bool_dtype),
-        classes(b, b_axis, bool_dtype),
-    );
-    let (a, b) = (ca.finite.clone(), cb.finite.clone());
-
+/// The product of two finite operands, `a`'s rows along `a_axis` and `b`'s columns along `b_axis`.
+fn finite_product(a: TtTensor, b: TtTensor, a_axis: usize, b_axis: usize) -> TtTensor {
     // One power of two per row of `a` and column of `b`, from its largest magnitude.
     let largest = |t: &TtTensor, axis: usize| {
         float::float_clamp_min(
@@ -261,14 +243,22 @@ pub(crate) fn accurate_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor
     let sum = sum.expect("at least one slice pair");
 
     // Back by the two powers of two: `a = xa va / 2^6`, `b = yb vb / 2^4`.
-    let scaled = float::float_mul(
+    float::float_mul(
         float::float_mul(
             sum,
             float::float_mul_scalar(va, scalar(pow2(1 - LHS_BITS as i32 - shift))),
         ),
         float::float_mul_scalar(vb, scalar(pow2(1 - RHS_BITS as i32 - shift))),
-    );
+    )
+}
 
+/// `finite`, the product of the operands' finite values, with the NaNs and infinities that the others make.
+fn with_non_finite(
+    finite: TtTensor,
+    ca: Classes,
+    cb: Classes,
+    bool_dtype: burn_backend::BoolDType,
+) -> TtTensor {
     // What the NaNs and infinities do to the sum, by three matmuls of 0 and +-1.
     let mm = |x: &TtTensor, y: &TtTensor| lo_matmul(x.clone(), y.clone());
     let add = |x, y| float::float_add(x, y);
@@ -289,11 +279,43 @@ pub(crate) fn accurate_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor
     let infinity = float::float_mul_scalar(float::float_sign(signed), scalar(f32::INFINITY));
     let has_inf = float::float_greater_elem(infinite, scalar(0.0), bool_dtype);
     let is_nan = float::float_greater_elem(nan_total, scalar(0.0), bool_dtype);
-    let out = float::float_mask_fill(
-        float::float_mask_where(scaled, has_inf, infinity),
+    float::float_mask_fill(
+        float::float_mask_where(finite, has_inf, infinity),
         is_nan,
         scalar(f32::NAN),
+    )
+}
+
+/// The accurate product if the matmul is to run accurately, `None` if it is not.
+pub(crate) fn accurate_matmul(lhs: &TtTensor, rhs: &TtTensor) -> Option<TtTensor> {
+    let device = lhs.device;
+    if crate::matmul_mode::effective(device) != MatmulMode::Accurate {
+        return None;
+    }
+    // The slicing composes element-wise ops and reductions, which a mesh runs on chip 0 only.
+    if !crate::server::supports_exact_matmul(device) {
+        refuse(lhs, rhs, "this engine does not support the accurate mode");
+    }
+    // No elements, no arithmetic: the ordinary path answers with the right shape.
+    let [ls, rs] = aligned(lhs, rhs)?;
+    let rank = ls.len();
+    let [m, n] = [ls[rank - 2], rs[rank - 1]];
+    if !lhs.is_storable() || !rhs.is_storable() || !crate::server::supports_dram(device) {
+        refuse(lhs, rhs, "operands must be resident-storable with GDDR");
+    }
+    let bool_dtype = burn_backend::get_device_settings::<TtBackend>(&device).bool_dtype;
+
+    // Equal ranks, so the scales broadcast.
+    let a = float::float_reshape(lhs.clone(), ls.clone().into());
+    let b = float::float_reshape(rhs.clone(), rs.clone().into());
+    let (a_axis, b_axis) = (rank - 1, rank - 2);
+
+    let (ca, cb) = (
+        classes(a, a_axis, bool_dtype),
+        classes(b, b_axis, bool_dtype),
     );
+    let finite = finite_product(ca.finite.clone(), cb.finite.clone(), a_axis, b_axis);
+    let out = with_non_finite(finite, ca, cb, bool_dtype);
     let mut shape: Vec<usize> = ls[..rank - 2]
         .iter()
         .zip(&rs[..rank - 2])

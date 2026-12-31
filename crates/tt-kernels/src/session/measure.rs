@@ -131,6 +131,7 @@ impl<T: Transport> Session<T> {
     /// reuse and measured time to what is compared, least first. With `Some`, candidates are
     /// measured on ttsim too, whose times say nothing: there each of a candidate's traces is
     /// replayed once. `None`: the times.
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_block_scores(&mut self, scores: Option<BlockScores>) {
         self.settings.block_scores = scores;
     }

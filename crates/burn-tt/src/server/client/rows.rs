@@ -234,23 +234,6 @@ pub(crate) fn fold_row(
     )
 }
 
-/// `a` (`[rows, k]`, 32-bit) laid out as a column-block operand on the card
-/// (`Session::spread_cols`): a new buffer of `dims` (`[ceil(rows / 32) k 32, 32]`), named
-/// before the job runs.
-pub(crate) fn spread_cols(
-    device: TtDevice,
-    a: BufferName,
-    dims: [usize; 2],
-) -> (BufferName, [usize; 2]) {
-    submit(
-        "spread_cols",
-        device,
-        dims,
-        || "a column spread".into(),
-        move |engine, ids| engine.spread_cols(ids.get(a)?),
-    )
-}
-
 /// One row's runs of `a` as the rows of a new buffer on the card (`Session::split_row`), without
 /// waiting: a head split, spread over the source tiles.
 pub(crate) fn split_row(

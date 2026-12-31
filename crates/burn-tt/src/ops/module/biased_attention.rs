@@ -486,6 +486,74 @@ impl ChainCut {
     }
 }
 
+/// What the jobs of [`attention_partials_rows`] read: a key/value head's `groups` query heads of `t` rows each,
+/// by `nb` blocks of `lb` keys.
+struct PartialJobs {
+    groups: usize,
+    t: usize,
+    /// Rows a job: all of a key/value head's, one query head's `t`, or a tile row of them.
+    per_job: usize,
+    lb: usize,
+    nb: usize,
+    /// The card chooses the blocks.
+    chosen: bool,
+    mask_rows: usize,
+}
+
+impl PartialJobs {
+    /// A job of each block of each run of rows of each key/value head, whose keys and values begin at `keys`
+    /// and `values`.
+    fn items(
+        &self,
+        keys: &[crate::Block],
+        values: &[crate::Block],
+    ) -> Vec<tt_kernels::attention::BlockItem> {
+        let &Self {
+            groups,
+            t,
+            per_job,
+            lb,
+            nb,
+            chosen,
+            mask_rows,
+        } = self;
+        let m = groups * t;
+        // The first rows: row `r0` of head `g`.
+        let starts: Vec<(usize, usize)> = if per_job >= t {
+            (0..groups).step_by(per_job / t).map(|g| (g, 0)).collect()
+        } else {
+            (0..groups)
+                .flat_map(|g| (0..t).step_by(per_job).map(move |r0| (g, r0)))
+                .collect()
+        };
+        let mut items = Vec::with_capacity(keys.len() * nb * starts.len());
+        for (i, (bk, bv)) in keys.iter().zip(values).enumerate() {
+            for &(g, r0) in &starts {
+                for blk in 0..nb {
+                    // Chosen by the card, block `blk` is the index's register `blk`, read from the
+                    // head's block 0.
+                    let fixed = if chosen { 0 } else { blk * lb };
+                    items.push(tt_kernels::attention::BlockItem {
+                        q: [i * m + g * t + r0, 0],
+                        k: [bk.at[0] + fixed, bk.at[1]],
+                        v: [bv.at[0] + fixed, bv.at[1]],
+                        c0: blk * lb,
+                        o: ((i * groups + g) * nb + blk) * t + r0,
+                        // One mask row; a head's `t` (a chunk's causal rows); or every row's own.
+                        row: match mask_rows {
+                            1 => 0,
+                            x if x == m && m > t => g * t + r0,
+                            _ => r0,
+                        },
+                        block: chosen.then_some(blk as u32),
+                    });
+                }
+            }
+        }
+        items
+    }
+}
+
 /// A flash-style attention's block part as one op (`Session::attention_partials`,
 /// `tt_kernels::attention::Softmax::BiasPartials`): `query` `[b, kv, m, d]` (a key/value head's
 /// `m = groups t` query rows folded), `key`/`value` `[b, kv, l, d]`/`[b, kv, l, dv]`, `mask`
@@ -505,7 +573,7 @@ pub(crate) fn attention_partials_rows(
     lb: usize,
     t: usize,
 ) -> Option<[TtTensor; 3]> {
-    use tt_kernels::attention::{fits_with, BlockItem, Softmax, PARTIALS_EXTRA};
+    use tt_kernels::attention::{fits_with, Softmax, PARTIALS_EXTRA};
     let device = query.device;
     let elem = kv_elem(key, value)?;
     if !has_attention_kernels(device)
@@ -561,12 +629,10 @@ pub(crate) fn attention_partials_rows(
     let tiled = t % 32 == 0;
     let row_mask = tt_kernels::attention::partials_row_mask(ms[2], tiled);
     let softmax = Softmax::BiasPartials { row_mask, tiled };
-    let per_job = if tiled {
-        fits_with([32, d, lb, dv], 0, elem, softmax).then_some(32)
-    } else {
-        [m, t]
-            .into_iter()
-            .find(|&r| fits_with([r, d, lb, dv], 0, elem, softmax))
+    let fits = |r: usize| fits_with([r, d, lb, dv], 0, elem, softmax);
+    let per_job = match tiled {
+        true => fits(32).then_some(32),
+        false => [m, t].into_iter().find(|&r| fits(r)),
     };
     let Some(per_job) = per_job else {
         fallback_named(format!(
@@ -595,39 +661,16 @@ pub(crate) fn attention_partials_rows(
     if key_blocks.iter().chain(&value_blocks).any(|x| x.transposed) {
         return None;
     }
-    // A job's rows `per_job` from row `r0` of head `g` (all `m` of a key/value head: `g`, `r0`
-    // zero; one query head's `t`; or a tile row of them).
-    let starts: Vec<(usize, usize)> = if per_job >= t {
-        (0..groups).step_by(per_job / t).map(|g| (g, 0)).collect()
-    } else {
-        (0..groups)
-            .flat_map(|g| (0..t).step_by(per_job).map(move |r0| (g, r0)))
-            .collect()
+    let jobs = PartialJobs {
+        groups,
+        t,
+        per_job,
+        lb,
+        nb,
+        chosen: index.is_some(),
+        mask_rows: ms[2],
     };
-    let mut items = Vec::with_capacity(b * kv * nb * starts.len());
-    for (i, (bk, bv)) in key_blocks.iter().zip(&value_blocks).enumerate() {
-        for &(g, r0) in &starts {
-            for blk in 0..nb {
-                // Chosen by the card, block `blk` is the index's register `blk`, read from the
-                // head's block 0.
-                let fixed = if index.is_some() { 0 } else { blk * lb };
-                items.push(BlockItem {
-                    q: [i * m + g * t + r0, 0],
-                    k: [bk.at[0] + fixed, bk.at[1]],
-                    v: [bv.at[0] + fixed, bv.at[1]],
-                    c0: blk * lb,
-                    o: ((i * groups + g) * nb + blk) * t + r0,
-                    // One mask row; a head's `t` (a chunk's causal rows); or every row's own.
-                    row: match ms[2] {
-                        1 => 0,
-                        x if x == m && m > t => g * t + r0,
-                        _ => r0,
-                    },
-                    block: index.is_some().then_some(blk as u32),
-                });
-            }
-        }
-    }
+    let items = jobs.items(&key_blocks, &value_blocks);
     let out_rows = b * kv * groups * nb * t;
     let made = crate::server::attention_partials(
         device,

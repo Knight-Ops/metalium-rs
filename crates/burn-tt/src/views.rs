@@ -17,25 +17,6 @@
 use crate::tensor::{stored_dims, DramRef};
 use crate::{Block, BlockMove};
 
-/// [`split_row_on`], kept on (`set_split_row` turns it off for a gate's comparison).
-static SPLIT_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Whether a view is materialised as a spread row move or a read view where it is one
-/// ([`Strided::row_split`], [`Strided::row_prefix`]): on
-/// (`docs/learnings/performance-log.md`: Inkling 2 Mini -4.28% one card,
-/// -4.16% two). Off only through [`set_split_row`], for gates comparing against the per-element
-/// repack (and the whole-tile copy of a prefix). Bit for bit either way: a move is bytes.
-pub(crate) fn split_row_on() -> bool {
-    SPLIT_ROW.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Set [`split_row_on`] for this process: a gate's comparison with the per-element repack.
-/// Process-wide.
-#[doc(hidden)]
-pub fn set_split_row(on: bool) {
-    SPLIT_ROW.store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// A view of `src`'s buffer, which is never itself a transposed view (a
 /// transpose is in the strides).
 #[derive(Clone, Debug)]

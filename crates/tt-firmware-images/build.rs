@@ -60,16 +60,17 @@ fn main() {
             std::env::remove_var(of_nightly);
         }
     }
-    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let firmware_dir = manifest.parent().unwrap().join("tt-firmware");
+    let manifest = cargo_dir("CARGO_MANIFEST_DIR");
+    let crates = manifest.parent().expect("a crate lies in `crates/`");
+    let firmware_dir = crates.join("tt-firmware");
     println!("cargo:rerun-if-changed=build.rs");
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let out_dir = cargo_dir("OUT_DIR");
 
     // Track individual files rather than directories. A directory-level
     // `rerun-if-changed` does not reliably notice an edit to a file nested inside
     // it, which showed up here as firmware changes that never rebuilt.
     track_sources(&firmware_dir);
-    track_sources(&manifest.parent().unwrap().join("tt-isa"));
+    track_sources(&crates.join("tt-isa"));
 
     let target_dir = out_dir.join("firmware-target");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -200,7 +201,7 @@ fn tool(name: &str) -> PathBuf {
         .arg("sysroot")
         .output()
         .expect("could not ask rustc for its sysroot");
-    let sysroot = String::from_utf8(sysroot.stdout).unwrap();
+    let sysroot = String::from_utf8_lossy(&sysroot.stdout).into_owned();
     let host = std::env::var("HOST").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".into());
     let path = Path::new(sysroot.trim())
         .join("lib/rustlib")
@@ -400,7 +401,7 @@ fn check_ttinsn_blocks(objdump: &Path, elf: &Path, name: &str) -> Vec<(u64, u64)
         let (Some(addr), Some(_kind), Some(symbol)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
-        let at = u64::from_str_radix(addr, 16).expect("llvm-nm prints a hex address");
+        let at = hex(addr);
         if let Some(n) = symbol.strip_prefix("ttw_b") {
             begins.insert(n.to_string(), at);
         } else if let Some(n) = symbol.strip_prefix("ttw_e") {
@@ -423,12 +424,7 @@ fn check_ttinsn_blocks(objdump: &Path, elf: &Path, name: &str) -> Vec<(u64, u64)
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            (f.len() >= 4 && f[1] == ".ttinsn").then(|| {
-                (
-                    u64::from_str_radix(f[3], 16).unwrap(),
-                    u64::from_str_radix(f[2], 16).unwrap(),
-                )
-            })
+            (f.len() >= 4 && f[1] == ".ttinsn").then(|| (hex(f[3]), hex(f[2])))
         })
         .next()
         .unwrap_or_else(|| panic!("`{name}` has no `.ttinsn` section"));
@@ -455,8 +451,7 @@ fn check_ttinsn_blocks(objdump: &Path, elf: &Path, name: &str) -> Vec<(u64, u64)
              section ({base:#x}, {size:#x} bytes)"
         );
         for at in (lo..hi).step_by(4) {
-            let k = (at - base) as usize;
-            let w = u32::from_le_bytes(bytes[k..k + 4].try_into().unwrap());
+            let w = word_at(&bytes, (at - base) as usize);
             // `.ttinsn IMM32` is `IMM32` rotated left two bits, and is only valid
             // below `0xC000_0000`: after rotating back, the top two bits are the
             // word's low two, which must not both be set.
@@ -480,9 +475,25 @@ fn check_ttinsn_blocks(objdump: &Path, elf: &Path, name: &str) -> Vec<(u64, u64)
     blocks
 }
 
+/// A directory cargo names to a build script.
+fn cargo_dir(name: &str) -> PathBuf {
+    let dir = std::env::var_os(name).unwrap_or_else(|| panic!("cargo sets `{name}`"));
+    PathBuf::from(dir)
+}
+
 /// A file in this build script's `OUT_DIR`.
 fn out_dir_file(name: &str) -> PathBuf {
-    PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(name)
+    cargo_dir("OUT_DIR").join(name)
+}
+
+/// A number as `llvm-nm` and `llvm-objdump` print one.
+fn hex(digits: &str) -> u64 {
+    u64::from_str_radix(digits, 16).unwrap_or_else(|e| panic!("`{digits}` is not hex: {e}"))
+}
+
+/// The little-endian word at byte `at` of `bytes`.
+fn word_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 /// Why this `fence` must not appear, if it must not.
@@ -593,5 +604,5 @@ fn elf_entry(elf: &Path) -> u32 {
         "{} is not a 32-bit little-endian ELF",
         elf.display()
     );
-    u32::from_le_bytes(bytes[24..28].try_into().unwrap())
+    word_at(&bytes, 24)
 }

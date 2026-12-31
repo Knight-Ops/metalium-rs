@@ -33,7 +33,7 @@ pub fn attention_sinks<B: burn_backend::Backend>(
     sink: &Tensor<B, 4>,
     scale: f64,
 ) -> Option<Tensor<B, 4>> {
-    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::switches::attention_rows() {
         return None;
     }
     let ([b, h, m, _], [_, _, _, dv]) = (q.dims(), v.dims());
@@ -75,8 +75,7 @@ pub fn attention_sinks<B: burn_backend::Backend>(
 
 /// Whether attention as one op is on, and runs on `x`'s device.
 fn runs_on(x: &TtTensor) -> bool {
-    ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
-        && crate::server::supports_dram(x.device)
+    crate::switches::attention_rows() && crate::server::supports_dram(x.device)
 }
 
 /// [`attention_sinks`]' composition over its folded rows (`q` `[b, h, m, d]` against `k`/`v`
@@ -185,7 +184,7 @@ pub fn attention_partials<B: burn_backend::Backend>(
         ..
     } = x;
     let (scale, lb, t) = (x.scale, x.lb, x.t);
-    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::switches::attention_rows() {
         return None;
     }
     let [b, kv, m, _] = q.dims();
@@ -278,7 +277,7 @@ pub fn attention_online<B: burn_backend::Backend>(
     lb: usize,
     t: usize,
 ) -> Option<Tensor<B, 4>> {
-    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) {
+    if !crate::switches::attention_rows() {
         return None;
     }
     let [b, kv, m, _] = q.dims();

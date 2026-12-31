@@ -79,6 +79,7 @@ impl<T: Transport> Session<T> {
     /// `crate::residency::cap` laying the planned capture's ops out unlike its plan pass's. `None`
     /// restores the plan's own. Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_planned_region(&mut self, bytes: Option<u64>) {
         self.plans.probe_region = bytes;
         self.plans.settings_changed();
@@ -371,6 +372,7 @@ impl<T: Transport> Session<T> {
     /// negative control (a slot reused while what it held is still to be read). `false` without
     /// one. Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_mutate_plan(
         &mut self,
         f: impl FnOnce(&crate::residency::Graph, &mut crate::residency::Plan),
@@ -394,6 +396,7 @@ impl<T: Transport> Session<T> {
     /// The plan the next [`Session::begin_trace_planned`] applies, if any: its graph, its plan and
     /// where its region begins. Dev-facing.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_last_plan(&self) -> Option<Arc<Applied>> {
         self.plans.last.clone()
     }

@@ -13,10 +13,6 @@ use crate::profile_mode;
 use crate::tensor::{self, TensorError};
 use crate::trace::{self, TraceError, TraceId};
 
-/// A stored trace region as [`Session::probe_trace_regions`] reads it back: its channel, its
-/// offset and its bytes.
-pub type StoredRegion = (u32, u64, Vec<u8>);
-
 /// A capture's streams, for what their ops move through GDDR to be counted.
 struct Streams<'a> {
     units: &'a [trace::UnitCapture],

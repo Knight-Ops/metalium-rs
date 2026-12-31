@@ -292,7 +292,7 @@ pub(crate) fn analyse(
 ) -> Analysis {
     let n_units = coords.len().max(c.units.len());
     assert!(n_units <= 256, "at most 256 units are analysed");
-    let check_declared = !IGNORE_DECLARED.load(std::sync::atomic::Ordering::Relaxed);
+    let check_declared = !IGNORE_DECLARED.on();
     use crate::startup::{span, Stage};
     let stage = span(Stage::Footprints);
     // Each (op, unit)'s footprint: each op's read-only over the capture, so in parallel.

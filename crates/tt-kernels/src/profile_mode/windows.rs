@@ -5,6 +5,7 @@ use tt_isa::dm::op;
 
 use super::attribute::mover;
 use super::reads::PREFETCH_MARKS;
+use crate::probe::{Probe, Switch};
 use crate::profile::Event;
 
 /// Events a unit's stamp buffer holds (`tt_isa::mailbox::TRACE_BUFFER_BYTES`), less room for the
@@ -21,34 +22,34 @@ pub(crate) fn outruns_a_window(stamps: u32) -> bool {
     BARE_STAMPS + stamps > window_events()
 }
 
-/// A gate's window size, events, in place of the buffer's ([`probe_window_events`]); 0 for none.
-static PROBE_WINDOW_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A gate's window size, events, in place of the buffer's ([`probe_window_events`]).
+static PROBE_WINDOW_EVENTS: Probe<u32> = Probe::unset();
 
 /// A gate's: the replays send no window flags, as firmware that ignored them would stamp
 /// ([`probe_window_unflagged`]).
-pub(super) static PROBE_WINDOW_UNFLAGGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static PROBE_WINDOW_UNFLAGGED: Switch = Switch::off();
 
 /// Dev-facing: size windows for `events` stamps (at most the buffer's), 0 for the buffer's own, so
 /// that a short trace's ops are too big for one. Read when a trace is stored and at each replay.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_window_events(events: u32) {
-    PROBE_WINDOW_EVENTS.store(events, std::sync::atomic::Ordering::Relaxed);
+    PROBE_WINDOW_EVENTS.set((events != 0).then_some(events));
 }
 
 /// Dev-facing: send windows without their flags (`tt_isa::dm::TRACE_WINDOW_BARE`, `_LEAD_BARE`),
 /// planned as with them: the negative control of [`TraceSamples::bare_strays`].
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_window_unflagged(on: bool) {
-    PROBE_WINDOW_UNFLAGGED.store(on, std::sync::atomic::Ordering::Relaxed);
+    PROBE_WINDOW_UNFLAGGED.set(on);
 }
 
 /// The events a window holds.
 pub(super) fn window_events() -> u32 {
-    match PROBE_WINDOW_EVENTS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => WINDOW_EVENTS,
-        n => n.min(WINDOW_EVENTS),
-    }
+    PROBE_WINDOW_EVENTS
+        .get()
+        .map_or(WINDOW_EVENTS, |n| n.min(WINDOW_EVENTS))
 }
 
 /// Entries unit 0 stamped in one replay (its last outermost list) where its window's flags leave

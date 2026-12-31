@@ -269,7 +269,7 @@ fn src_words((a0, b0): (u32, u32), fmts: SrcFormats, b_transposed: bool) -> Conf
         (alu::ALU_ACC_CTRL_Fp32_enabled, 1),
         (alu::ALU_ACC_CTRL_Zero_Flag_disabled_src, 0),
     ]));
-    let throttle = PROBE_THROTTLE.load(std::sync::atomic::Ordering::Relaxed);
+    let throttle = PROBE_THROTTLE.get().unwrap_or(0);
     if throttle != 0 {
         emit::built(words.set_all(&[
             (thcon::THCON_SEC0_REG2_Throttle_mode, throttle & 0xff),

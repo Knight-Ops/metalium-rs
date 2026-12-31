@@ -12,8 +12,8 @@ use super::delta_rule::{
 };
 use super::layer::{Padding, Rows};
 use super::norm::GatedNorm;
-use super::projection::{concat, split_columns};
-use crate::nn::{linear, project};
+use super::projection::concat;
+use crate::nn::{linear, project, split_columns};
 use crate::short_conv::After;
 
 /// A Gated DeltaNet: linear attention with a recurrent state per value head.
@@ -136,7 +136,7 @@ impl<B: Backend> GatedDeltaNet<B> {
             Some(w) => {
                 let (c, v) = (cfg.conv_dim(), cfg.value_dim());
                 let vh = cfg.linear_v_heads;
-                split_columns(project(x, w), [0, c, c + v, c + v + vh])
+                split_columns(project(x, w), [c, v, vh, vh])
             }
             None => [
                 project(x.clone(), part(self.in_proj_qkv.as_ref())),
@@ -317,8 +317,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         let [n, t, _] = held.dims();
         let (c, kw, vw) = (cfg.conv_dim(), cfg.key_dim(), cfg.value_dim());
         let vh = cfg.linear_v_heads;
-        let at = [0, c, c + kw, c + kw + vw, c + kw + vw + vh];
-        let [x, k, v, g, beta] = split_columns(held, at);
+        let [x, k, v, g, beta] = split_columns(held, [c, kw, vw, vh, vh]);
         let inputs = x.cast(conv.dtype());
         After::Ending(refused.conv_rows.clone()).advance(conv, inputs);
         let g = g.mask_fill(refused.rows.clone(), 0.0);

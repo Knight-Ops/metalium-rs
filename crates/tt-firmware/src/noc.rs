@@ -3,7 +3,7 @@
 
 use crate::LocalCell;
 use core::ptr::{read_volatile, write_volatile};
-use tt_isa::noc::niu::{self, initiator, Command, InFlight, Niu, RequestError, TxnId};
+use tt_isa::noc::niu::{self, initiator, Command, DramRequest, InFlight, Niu, RequestError, TxnId};
 
 const _: () = assert!(niu::NOC1_BASE <= u32::MAX as u64 && niu::NOC0_BASE < niu::NOC1_BASE);
 
@@ -227,6 +227,8 @@ pub fn issue(niu: Niu, cmd: &Command, me: (u8, u8), txn: TxnId) -> Result<(), Re
 /// address-middle words and `AT_DATA` are written zero, as
 /// `Command::registers` lays them out.
 #[inline(never)]
+// The values are arguments so that a call leaves them in registers: a struct of them would be stored
+// and read back each request.
 #[allow(clippy::too_many_arguments)]
 pub fn issue_dram_on<const NOC1: bool>(
     targ: u32,
@@ -247,37 +249,35 @@ pub fn issue_dram_on<const NOC1: bool>(
     if in_flight(niu, txn).get().at_cap() {
         make_room(niu, txn);
     }
-    write_request(niu, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
+    let r = DramRequest {
+        targ,
+        targ_hi,
+        ret,
+        ret_hi,
+        tag,
+        ctrl,
+        len,
+    };
+    write_request(niu, r, txn);
 }
 
 /// One request's registers, its command and its count in flight: the one body of
 /// [`issue_dram_on`] and [`issue_dram_read`], so that the two cannot send different requests.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn write_request(
-    niu: Niu,
-    targ: u32,
-    targ_hi: u32,
-    ret: u32,
-    ret_hi: u32,
-    tag: u32,
-    ctrl: u32,
-    len: u32,
-    txn: TxnId,
-) {
+fn write_request(niu: Niu, r: DramRequest, txn: TxnId) {
     use initiator::*;
     // SAFETY: as `issue_on`.
     unsafe {
         until_free(reg(niu, CMD_CTRL), txn);
-        write_volatile(reg(niu, TARG_ADDR_LO), targ);
+        write_volatile(reg(niu, TARG_ADDR_LO), r.targ);
         write_volatile(reg(niu, TARG_ADDR_MID), 0);
-        write_volatile(reg(niu, TARG_ADDR_HI), targ_hi);
-        write_volatile(reg(niu, RET_ADDR_LO), ret);
+        write_volatile(reg(niu, TARG_ADDR_HI), r.targ_hi);
+        write_volatile(reg(niu, RET_ADDR_LO), r.ret);
         write_volatile(reg(niu, RET_ADDR_MID), 0);
-        write_volatile(reg(niu, RET_ADDR_HI), ret_hi);
-        write_volatile(reg(niu, PACKET_TAG), tag);
-        write_volatile(reg(niu, CTRL), ctrl);
-        write_volatile(reg(niu, AT_LEN_BE), len);
+        write_volatile(reg(niu, RET_ADDR_HI), r.ret_hi);
+        write_volatile(reg(niu, PACKET_TAG), r.tag);
+        write_volatile(reg(niu, CTRL), r.ctrl);
+        write_volatile(reg(niu, AT_LEN_BE), r.len);
         write_volatile(reg(niu, AT_DATA), 0);
         write_volatile(reg(niu, CMD_CTRL), 1);
         let _ = read_volatile(reg(niu, CMD_CTRL));
@@ -289,7 +289,7 @@ fn write_request(
 /// `txn`'s cap made here, in the caller, so that [`write_read`] calls nothing and saves no
 /// registers. NC and the probe images keep [`issue_dram_on`].
 #[inline(always)]
-pub fn issue_dram_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
+pub fn issue_dram_read(r: DramRequest, txn: TxnId) {
     room_for_read(txn);
     write_read(
         r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
@@ -300,7 +300,7 @@ pub fn issue_dram_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
 /// `READ_L1`), issued as [`issue_dram_read`] issues a GDDR read: room made under `txn`'s cap,
 /// then the initiator written from arguments, no register array. Not counted as GDDR bytes.
 #[inline(always)]
-pub fn issue_l1_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
+pub fn issue_l1_read(r: DramRequest, txn: TxnId) {
     room_for_read(txn);
     write_l1_read(
         r.targ, r.targ_hi, r.ret, r.ret_hi, r.tag, r.ctrl, r.len, txn,
@@ -308,6 +308,7 @@ pub fn issue_l1_read(r: tt_isa::noc::niu::DramRequest, txn: TxnId) {
 }
 
 #[inline(never)]
+// In registers, as `issue_dram_on`'s.
 #[allow(clippy::too_many_arguments)]
 fn write_l1_read(
     targ: u32,
@@ -319,10 +320,20 @@ fn write_l1_read(
     len: u32,
     txn: TxnId,
 ) {
-    write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
+    let r = DramRequest {
+        targ,
+        targ_hi,
+        ret,
+        ret_hi,
+        tag,
+        ctrl,
+        len,
+    };
+    write_request(Niu::Noc0, r, txn);
 }
 
 #[inline(never)]
+// In registers, as `issue_dram_on`'s.
 #[allow(clippy::too_many_arguments)]
 fn write_read(
     targ: u32,
@@ -335,7 +346,16 @@ fn write_read(
     txn: TxnId,
 ) {
     count_read(len);
-    write_request(Niu::Noc0, targ, targ_hi, ret, ret_hi, tag, ctrl, len, txn);
+    let r = DramRequest {
+        targ,
+        targ_hi,
+        ret,
+        ret_hi,
+        tag,
+        ctrl,
+        len,
+    };
+    write_request(Niu::Noc0, r, txn);
 }
 
 /// The two registers of request initiator 1 of NoC #0 that change from request to request but
@@ -390,6 +410,7 @@ const INITIATOR_1: u64 = initiator::STRIDE;
 /// so that this stays a leaf with no frame to save the request in: the
 /// issue is counted after, and `CMD_CTRL` read back.
 #[inline(never)]
+// In registers, as `issue_dram_on`'s.
 #[allow(clippy::too_many_arguments)]
 pub fn issue_read(
     targ: u32,
@@ -562,7 +583,7 @@ fn drain(niu: Niu, txn: TxnId) {
 }
 
 /// Wait for the initiator whose command register is `command` to be free for a read of `txn`'s.
-/// In a `profile` image a wait is clocked ([`register`]), but only where the first look finds the
+/// In a `profile` image a wait is clocked (`register`), but only where the first look finds the
 /// register busy: a free one costs what it does without.
 ///
 /// # Safety
@@ -637,7 +658,7 @@ pub fn register(txn: TxnId) -> u32 {
     REGISTER[txn.index()].get()
 }
 
-/// [`register`] counts `txn`'s waits from 0 again.
+/// `register` counts `txn`'s waits from 0 again.
 #[cfg(feature = "profile")]
 #[inline(always)]
 pub fn clear_register(txn: TxnId) {

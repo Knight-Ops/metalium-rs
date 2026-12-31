@@ -5,6 +5,8 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{DType, Tensor};
 use burn_tt::storage::BfpFormat;
 
+use crate::nn::split_columns;
+
 pub(super) fn cast<B: Backend, const D: usize>(x: Tensor<B, D>, dtype: DType) -> Tensor<B, D> {
     if x.dtype() == dtype {
         x
@@ -53,18 +55,6 @@ impl Part {
     }
 }
 
-/// `y`'s column blocks of `widths`, left to right.
-pub(super) fn split<B: Backend, const N: usize>(
-    y: Tensor<B, 3>,
-    widths: [usize; N],
-) -> [Tensor<B, 3>; N] {
-    let mut at = 0;
-    widths.map(|w| {
-        at += w;
-        y.clone().narrow(2, at - w, w)
-    })
-}
-
 /// `(silu(h gate) * h up) down`, the last product a shard's `part`.
 pub(super) fn swiglu<B: Backend>(
     h: Tensor<B, 3>,
@@ -75,7 +65,7 @@ pub(super) fn swiglu<B: Backend>(
     let operand = part.operand;
     let gate_up = product(h, gate_up);
     let ff = gate_up.dims()[2] / 2;
-    let [gate, up] = split(gate_up, [ff, ff]);
+    let [gate, up] = split_columns(gate_up, [ff, ff]);
     let hidden = (operand != DType::F32)
         .then(|| burn_tt::silu_mul_as(&gate, &up, operand))
         .flatten()

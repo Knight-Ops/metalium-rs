@@ -537,18 +537,22 @@ where
         self.session.set_residency(bytes);
         Ok(())
     }
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_captures(&mut self) -> Result<u64, TtError> {
         Ok(self.session.probe_captures())
     }
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_nc_waits(&mut self) -> Result<Vec<[u32; 8]>, TtError> {
         Ok(self.session.probe_nc_waits()?)
     }
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_restored_bytes(&mut self) -> Result<(u64, u64), TtError> {
         Ok((
             self.session.restored_bytes(),
             self.session.mover_restored_bytes(),
         ))
     }
+    #[cfg(any(test, feature = "test-probes"))]
     fn probe_program_log(
         &mut self,
         on: bool,

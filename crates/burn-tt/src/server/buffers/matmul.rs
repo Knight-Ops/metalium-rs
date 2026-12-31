@@ -63,9 +63,7 @@ impl DramBuffers {
             )
         };
         let c = match product(s, out) {
-            Err(tt_kernels::tensor::TensorError::Shape(e))
-                if out == Elem::BF16 && e.contains("K-blocked") =>
-            {
+            Err(tt_kernels::tensor::TensorError::NarrowKBlocks(_)) if out == Elem::BF16 => {
                 let wide = product(s, Elem::F32).map_err(TtError::from)?;
                 let narrowed = s.bf16_from_f32(&wide);
                 let _ = s.free(wide);

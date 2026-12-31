@@ -24,6 +24,9 @@ pub enum TensorError {
     NoTraceRoom(String),
     /// Shapes that do not compose, or an op this path does not support.
     Shape(String),
+    /// A product whose `K` must be cut in blocks, with a result that cannot hold the blocks' partials: only
+    /// an FP32 result can. The same product computes into FP32.
+    NarrowKBlocks(String),
     /// A trace refused (`crate::trace`).
     Trace(crate::trace::TraceError),
     /// An op given a tensor of an element type it does not compute on: a
@@ -73,7 +76,9 @@ impl std::fmt::Display for TensorError {
                 "no room in GDDR for {slots} tile slots per channel: the channel that refused \
                  them has {free} bytes free, the largest run {largest}"
             ),
-            TensorError::NoTraceRoom(s) | TensorError::Shape(s) => write!(f, "{s}"),
+            TensorError::NoTraceRoom(s) | TensorError::Shape(s) | TensorError::NarrowKBlocks(s) => {
+                write!(f, "{s}")
+            }
             TensorError::Trace(e) => write!(f, "{e}"),
             TensorError::Elem { op, got, wants } => write!(
                 f,

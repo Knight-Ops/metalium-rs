@@ -27,7 +27,9 @@ impl<T: Transport> Mesh<T> {
     /// `card` (`mover::queue::ANOMALY_PREV` / `ANOMALY_OLD`); empty otherwise.
     pub(super) fn anomaly_numbers(&mut self, l: usize, card: usize, code: u32) -> String {
         use tt_isa::eth::mover;
-        if code != mover::error::RECORD_SEQ && code != mover::error::ACK_SEQ {
+        if code != mover::EthMoverError::RECORD_SEQ.word()
+            && code != mover::EthMoverError::ACK_SEQ.word()
+        {
             return String::new();
         }
         let end = self.lanes[l].end_on(card);
@@ -64,7 +66,7 @@ impl<T: Transport> Mesh<T> {
 
     /// Every card's side of the exchanges, for a failure's report: read on the failure path only.
     /// For each card and neighbour, that unit's last list queued and finished
-    /// ([`Session::probe_unit_queue`]) and its [`BELL`] and [`ARRIVED`] words (the doorbell the
+    /// ([`Session::queue_ends`]) and its [`BELL`] and [`ARRIVED`] words (the doorbell the
     /// card's ops ring for its sender, and the credits the neighbour's sender has given it), the
     /// count its ops rang, and its sender's `ISSUED` and error words; and whether the last [`Mesh::on_every`] issued each card's half,
     /// and the host time from the first to the last. What tells a card that lags, a half never issued and a
@@ -97,7 +99,7 @@ impl<T: Transport> Mesh<T> {
         });
         for (s, c) in self.cards.iter().enumerate() {
             for (u, &peer) in c.peers.iter().enumerate() {
-                let queued = c.session.probe_queued(u);
+                let queued = c.session.queued_lists(u);
                 let names: Vec<String> = queued
                     .iter()
                     .take(20)
@@ -112,7 +114,7 @@ impl<T: Transport> Mesh<T> {
                     if queued.len() > 20 { " ..." } else { "" }
                 ));
             }
-            let units = c.session.probe_unfinished();
+            let units = c.session.unfinished_lists();
             say(format!(
                 "card {s} (host's record): {} units with lists not seen finished: {}",
                 units.len(),
@@ -140,7 +142,7 @@ impl<T: Transport> Mesh<T> {
             }
             for (u, words) in words.iter().enumerate() {
                 say(format!("reading card {s}'s unit {u} queue"));
-                let queue = session.probe_unit_queue(u);
+                let queue = session.queue_ends(u);
                 say(format!(
                     "card {s}'s unit {u} lists queued/finished {}",
                     queue.map_or_else(
@@ -230,7 +232,9 @@ impl<T: Transport> Mesh<T> {
                 let Ok(st) = Mover::state(k.session.device(), &k.window, end) else {
                     continue;
                 };
-                if st.error == mover::error::RECORD_SEQ || st.error == mover::error::ACK_SEQ {
+                if st.error == mover::EthMoverError::RECORD_SEQ.word()
+                    || st.error == mover::EthMoverError::ACK_SEQ.word()
+                {
                     stopped.push(format!(
                         "link {l}'s {} on card {card} stopped with code {} ({}), expected \
                          {:#x}, got {:#x}",

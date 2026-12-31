@@ -6,8 +6,9 @@
 //! can reach past the extent both targets agree on ([`tt_isa::dram::CHANNEL_BYTES`]).
 
 use tt_isa::arc;
-use tt_isa::dram::{Dram, DramError, DramRange};
+use tt_isa::dram::{Dram, DramChannel, DramError, DramRange};
 use tt_isa::noc::niu::Niu;
+use tt_isa::noc::{Noc0, NocCoord};
 
 use crate::device::Window;
 use crate::telemetry::TelemetryTable;
@@ -68,10 +69,7 @@ impl<T: Transport> Device<T> {
     /// MNIST's test batches read part stale images (divergence row T).
     pub fn dram_write(&mut self, window: &Window, range: DramRange, data: &[u8]) -> Result<()> {
         check_len(range, data.len())?;
-        let ch = range.channel();
-        let at = ch
-            .endpoint(Niu::Noc0, ch.cmfw_port())
-            .expect("CMFW's endpoint is NoC #0's");
+        let at = host_endpoint(range.channel());
         // GDDR is memory by construction: the bulk path.
         self.write_memory(window, at, range.offset(), data)?;
         if !data.is_empty() {
@@ -91,12 +89,17 @@ impl<T: Transport> Device<T> {
     /// always NoC #0's (`DramChannel::owns`).
     pub fn dram_read(&mut self, window: &Window, range: DramRange, out: &mut [u8]) -> Result<()> {
         check_len(range, out.len())?;
-        let ch = range.channel();
-        let at = ch
-            .endpoint(Niu::Noc0, ch.cmfw_port())
-            .expect("CMFW's endpoint is NoC #0's");
+        let at = host_endpoint(range.channel());
         self.read_memory(window, at, range.offset(), out)
     }
+}
+
+/// The endpoint the host reaches `channel` through: CMFW's, which NoC #0 owns on every channel
+/// ([`DramChannel::owns`]).
+fn host_endpoint(channel: DramChannel) -> NocCoord<Noc0> {
+    channel
+        .endpoint(Niu::Noc0, channel.cmfw_port())
+        .expect("CMFW's endpoint is NoC #0's")
 }
 
 fn check_len(range: DramRange, len: usize) -> Result<()> {

@@ -282,9 +282,9 @@ impl TtTensor {
             let owned = |(id, dims): (BufferName, [usize; 2])| {
                 DramRef::of(Buffer::owned(device, id, dims), false, 0)
             };
-            // (`views::split_row_on`) A moved row or a read view where the view is one.
+            // (`switches::split_row`) A moved row or a read view where the view is one.
             let moves_rows =
-                crate::views::split_row_on() && v.src.buffer.storage == StorageFormat::F32;
+                crate::switches::split_row() && v.src.buffer.storage == StorageFormat::F32;
             if let Some((first, r, c)) = v.row_prefix(&shape).filter(|_| moves_rows) {
                 // The same slots, nothing copied; the source kept alive by the view.
                 let (id, dims) = server::read_view(device, v.src.buffer.id, first, r, c);

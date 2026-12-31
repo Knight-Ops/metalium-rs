@@ -43,9 +43,9 @@ pub(crate) use block_stream::{
 };
 #[cfg(test)]
 pub(crate) use block_stream::{block_stream_kernel_looped, LOOPS_HERE};
-pub use chunk::{
-    chunk_fits, chunk_fits_in, matmul_chunked, plan, plan_floor, plan_in, probe_plan_at, ChunkShape,
-};
+#[cfg(any(test, feature = "test-probes"))]
+pub use chunk::probe_plan_at;
+pub use chunk::{chunk_fits, chunk_fits_in, matmul_chunked, plan, plan_floor, plan_in, ChunkShape};
 pub use form::{Arithmetic, KernelForm};
 pub use host_tilize::{
     detilize_from, detilize_packed, pack_bfp_into, pack_source_into, tilize_f32, tilize_f32_fp32,
@@ -71,12 +71,15 @@ pub(crate) use pair_order::{pair_code, PairCode};
 pub use pair_order::{
     pair_order, set_pair_order, PairOrder, MATH_AM_NEXT_HALF, MATH_AM_NEXT_PHASE,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use prelude::probe_late_math;
 pub(crate) use prelude::{conversion_math, late_math, LateMath};
 pub use prelude::{
-    math_prelude, probe_late_math, stage_operand, unpack_prelude, Operands, MATH_AM_FI,
-    MATH_AM_GROUP, MATH_AM_HALF, MATH_AM_PHASE, ROW, SRC_A_ROW, SRC_B_ROW, TF32_CODE,
+    math_prelude, stage_operand, unpack_prelude, Operands, MATH_AM_FI, MATH_AM_GROUP, MATH_AM_HALF,
+    MATH_AM_PHASE, ROW, SRC_A_ROW, SRC_B_ROW, TF32_CODE,
 };
 pub(crate) use probes::program_settings;
+#[cfg(any(test, feature = "test-probes"))]
 pub use probes::{
     probe_fp32_row_strides, probe_half_whole_srcb, probe_one_b_column, probe_skip_reload,
     probe_throttle, probe_throttle_override,
@@ -87,10 +90,10 @@ pub use src_route::{SrcFormats, SrcRoute};
 pub use staging::{
     matmul, matmul_with, stage_matmul, HostProduct, StagedMatmul, MATMUL_OUT, MATMUL_STAGE,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use subblocked::probe_dst_mutation;
 pub(crate) use subblocked::{dst_row_plan, dst_tile_blocks, subblock_init};
-pub use subblocked::{
-    dst_subblocks, probe_dst_mutation, set_dst_subblocks, subblocked_built, DstMutation,
-};
+pub use subblocked::{dst_subblocks, set_dst_subblocks, subblocked_built, DstMutation};
 
 /// The matmul's names for the two semaphores its math and pack roles hand
 /// `Dst` over with, as its plan assigned them. The semaphores themselves are

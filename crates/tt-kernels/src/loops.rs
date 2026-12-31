@@ -190,6 +190,7 @@ pub fn items_of(code: &crate::code::Code) -> Vec<Item> {
 }
 
 /// Lower `items`: see the module documentation.
+#[cfg(any(test, feature = "test-probes"))]
 pub fn lower(items: &[Item]) -> Lowered {
     lower_with(items, true)
 }

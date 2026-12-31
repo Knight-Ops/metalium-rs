@@ -401,14 +401,6 @@ fn round_trip_through_two_different_windows() {
     );
 }
 
-#[test]
-fn probe_reports_absent_tiles_as_none() {
-    let mut d = device();
-    let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-    // The fake serves zeroes, which stands in for "nothing there".
-    assert_eq!(d.probe_tile(&w, c(9, 9)).unwrap(), None);
-}
-
 // -- The local-data-RAM aperture ------------------------------------------
 
 fn gate_tile() -> NocCoord<Noc0> {

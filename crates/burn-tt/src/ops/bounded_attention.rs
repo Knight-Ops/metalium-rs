@@ -98,7 +98,7 @@ pub fn attention_bounded<B: burn_backend::Backend>(
     segments: &[BoundedKeys<B>],
     scale: f64,
 ) -> Option<Tensor<B, 4>> {
-    if !ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed) || segments.is_empty() {
+    if !crate::switches::attention_rows() || segments.is_empty() {
         return None;
     }
     let numerics = callers_numerics::<B>(&q.device());
@@ -157,7 +157,7 @@ fn keys<'a>(
 /// bias. `None` where it does not take them.
 fn bounded_native(x: &[TtTensor], kinds: &[Option<BiasKind>], scale: f64) -> Option<[TtTensor; 1]> {
     let (q, rest) = x.split_first()?;
-    let on = ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+    let on = crate::switches::attention_rows();
     if !on || !crate::server::supports_dram(q.device) {
         return None;
     }
@@ -172,7 +172,7 @@ fn bounded_native(x: &[TtTensor], kinds: &[Option<BiasKind>], scale: f64) -> Opt
 /// under the performance contract (a trace's capture included). What a caller asks before it makes
 /// the biases.
 pub fn attention_bounded_on<B: burn_backend::Backend>(device: &B::Device) -> bool {
-    ATTENTION_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+    crate::switches::attention_rows()
         && tt_device::<B>(device)
             .is_some_and(|d| crate::server::supports_dram(d) && crate::numerics::reorders(d))
 }

@@ -103,13 +103,13 @@ fn dense_rows_read_in_one_piece(half: u32) {
     let refused = |rec: &[[u32; 8]; 3]| expand_reads(rec, l1_of(&values), |_| panic!("a read"));
     for (j0, cols) in [(24, 16), (64, 1), (60, 8), (u32::MAX, 2)] {
         let r = refused(&rec(100, j0, cols));
-        assert_eq!(r, Err(crate::dm::error::RANGE), "{j0} + {cols}");
+        assert_eq!(r, Err(MoverError::RANGE), "{j0} + {cols}");
     }
-    assert_eq!(refused(&rec(99, 0, 16)), Err(crate::dm::error::DOMAIN));
+    assert_eq!(refused(&rec(99, 0, 16)), Err(MoverError::DOMAIN));
     // The flag and the table's slots agree.
     let mut other = rec(100, 0, 16);
     other[0][7] ^= SelectRowsFlags::BF16.bits();
-    assert_eq!(refused(&other), Err(crate::dm::error::RANGE));
+    assert_eq!(refused(&other), Err(MoverError::RANGE));
 }
 
 /// Rows laid dense, `2^k` a slot ([`ScatterRowsWord::dense`]): each index's row is one write a slot,
@@ -159,18 +159,20 @@ fn scatter_rows_writes_dense_rows_in_one_piece() {
         let mut split = writes(rec(100, word.with_range(0..3)), &values).unwrap();
         split.extend(writes(rec(100, word.with_range(3..6)), &values).unwrap());
         assert_eq!(split, want, "{half} {log}: two ranges");
-        use crate::dm::error::{DOMAIN, RANGE};
-        assert_eq!(writes(rec(99, word), &values), Err(DOMAIN));
+        assert_eq!(writes(rec(99, word), &values), Err(MoverError::DOMAIN));
         assert_eq!(
             writes(rec(100, raw(ScatterRowsFlags::BF16.bits())), &values),
-            Err(RANGE)
+            Err(MoverError::RANGE)
         );
-        assert_eq!(writes(rec(100, raw(1 << 3)), &values), Err(RANGE));
+        assert_eq!(
+            writes(rec(100, raw(1 << 3)), &values),
+            Err(MoverError::RANGE)
+        );
         let five = ScatterRowsWord::from_bits(half | ScatterRowsFlags::DENSE.bits() | 5 << 24);
-        assert_eq!(writes(rec(100, five), &values), Err(RANGE));
+        assert_eq!(writes(rec(100, five), &values), Err(MoverError::RANGE));
         assert_eq!(
             writes(scatter(x, 100, count, 3, 3, word), &values),
-            Err(RANGE)
+            Err(MoverError::RANGE)
         );
     }
 }
@@ -292,7 +294,7 @@ fn select_rows_moves_bf16_rows_whole_through_the_aside_region() {
         ];
         assert_eq!(
             expand_reads(&rec, l1_of(&[0]), |_| Ok(())),
-            Err(crate::dm::error::RANGE),
+            Err(MoverError::RANGE),
             "{word:?}"
         );
     }
@@ -360,17 +362,16 @@ fn select_rows_reads_a_block_of_rows_in_one_piece_a_face() {
         let refused = |rec: [[u32; 8]; 3]| {
             expand_reads(&rec, l1_of(&values), |_| panic!("a read")).unwrap_err()
         };
-        use crate::dm::error::{DOMAIN, LENGTH, RANGE};
-        assert_eq!(refused(rec(count + 1, bound, word)), LENGTH);
-        assert_eq!(refused(rec(0, bound, word)), LENGTH);
-        assert_eq!(refused(rec(count, u32::MAX, word)), LENGTH);
+        assert_eq!(refused(rec(count + 1, bound, word)), MoverError::LENGTH);
+        assert_eq!(refused(rec(0, bound, word)), MoverError::LENGTH);
+        assert_eq!(refused(rec(count, u32::MAX, word)), MoverError::LENGTH);
         assert_eq!(
             refused(rec(count, *values.iter().max().unwrap(), word)),
-            DOMAIN
+            MoverError::DOMAIN
         );
         let dense = SelectRowsFlags::DENSE.bits();
         for bad in [5 << 4, word | 1 << 8, word | dense, word ^ 1] {
-            assert_eq!(refused(rec(1, bound, bad)), RANGE, "{bad:#x}");
+            assert_eq!(refused(rec(1, bound, bad)), MoverError::RANGE, "{bad:#x}");
         }
     }
 }
@@ -398,11 +399,7 @@ fn select_rows_refuses_an_index_out_of_range_before_any_read() {
         if ok {
             assert_eq!((got, issued), (Ok(()), 3 * 3 * 2), "{values:?}");
         } else {
-            assert_eq!(
-                (got, issued),
-                (Err(crate::dm::error::DOMAIN), 0),
-                "{values:?}"
-            );
+            assert_eq!((got, issued), (Err(MoverError::DOMAIN), 0), "{values:?}");
         }
     }
     let rec = select(table, 100, 4, 0, 3);
@@ -417,25 +414,27 @@ fn select_rows_refuses_an_index_out_of_range_before_any_read() {
 
 #[test]
 fn select_rows_refuses_what_it_should() {
-    use crate::dm::error::{DIRECTION, LENGTH, RANGE};
     let table = t(3, 4);
     let ok = select(table, 64, 3, 1, 3);
     let run = |rec: &[[u32; 8]]| expand_reads(rec, |_| 0, |_| Ok(()));
     assert_eq!(run(&ok), Ok(()));
     // The writer's code does not hold it.
-    assert_eq!(expand_writes(&ok, |_| 0, |_| Ok(())), Err(DIRECTION));
+    assert_eq!(
+        expand_writes(&ok, |_| 0, |_| Ok(())),
+        Err(MoverError::DIRECTION)
+    );
     assert_eq!(direction(SELECT_ROWS), Some(Direction::Read));
     assert_eq!(len(SELECT_ROWS), 3);
     for (word, value, want) in [
-        (2, 0, LENGTH),       // no indices
-        (2, 33, LENGTH),      // more than a tile of them
-        (3, 0, LENGTH),       // no rows
-        (3, 1 << 31, LENGTH), // more than an I32 names
-        (5, 0, LENGTH),       // no tile columns
-        (4, 2, RANGE),        // columns 2..5 of 4
-        (5, 4, RANGE),        // columns 1..5 of 4
-        (7, 1, RANGE),        // packed BF16 is not implemented
-        (7, 8, RANGE),        // an unknown flag
+        (2, 0, MoverError::LENGTH),       // no indices
+        (2, 33, MoverError::LENGTH),      // more than a tile of them
+        (3, 0, MoverError::LENGTH),       // no rows
+        (3, 1 << 31, MoverError::LENGTH), // more than an I32 names
+        (5, 0, MoverError::LENGTH),       // no tile columns
+        (4, 2, MoverError::RANGE),        // columns 2..5 of 4
+        (5, 4, MoverError::RANGE),        // columns 1..5 of 4
+        (7, 1, MoverError::RANGE),        // packed BF16 is not implemented
+        (7, 8, MoverError::RANGE),        // an unknown flag
     ] {
         let mut bad = ok;
         bad[0][word] = value;
@@ -447,13 +446,13 @@ fn select_rows_refuses_what_it_should() {
         ..t(3, 1)
     };
     let mut huge = select(wide, i32::MAX as u32, 3, 0, 3);
-    assert_eq!(run(&huge), Err(RANGE));
+    assert_eq!(run(&huge), Err(MoverError::RANGE));
     huge[0][3] = 1 << 10; // 32 tile rows of 65,536 tiles do fit
     assert_eq!(run(&huge), Ok(()));
     // No table: its channel count is zero.
     let mut none = ok;
     none[1][0] = 0;
-    assert_eq!(run(&none), Err(RANGE));
+    assert_eq!(run(&none), Err(MoverError::RANGE));
 }
 
 /// The two words' bits, written out here: each flag and field has its own.

@@ -8,6 +8,7 @@ use super::plan::{gathers_of_a_block, kv_format, kv_route, plan_slots, Slots};
 use super::{shape_error, Operands, Softmax};
 use crate::job::{in_rounds, push_block, read_tiles, slot, write_tiles, Entry, ListNames};
 use crate::matmul::{Fidelity, SrcRoute};
+use crate::probe::{Probe, Switch};
 use crate::tensor::{
     block_ref, share_semaphore_init, DramAlloc, DramTensor, Elem, Job, Result, Step, Work,
 };
@@ -47,29 +48,26 @@ pub(super) struct OnlineTrim {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TrimFault {
     /// The `O` rescale, whose every column is read, computed in column 0 alone.
-    RescaleInOneColumn = 1,
+    RescaleInOneColumn,
     /// Every head's `O` rescaled by the first head's `c`.
-    FirstHeadsRescale = 2,
+    FirstHeadsRescale,
 }
 
-/// [`probe_attn_trim_wrong`]'s setting, 0 for none.
-static ATTN_TRIM_WRONG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// [`probe_attn_trim_wrong`]'s setting.
+static ATTN_TRIM_WRONG: Probe<TrimFault> = Probe::unset();
 
 /// The trim with `fault` in it, or as it is (`None`, the default): a gate's negative controls.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_attn_trim_wrong(fault: Option<TrimFault>) {
-    let fault = fault.map_or(0, |f| f as u8);
-    ATTN_TRIM_WRONG.store(fault, std::sync::atomic::Ordering::Relaxed);
+    ATTN_TRIM_WRONG.set(fault);
 }
 
 /// The trim the online steps take for `scale`: the fold only for a power of two.
 pub(super) fn online_trim(scale: f32) -> OnlineTrim {
-    let wrong = ATTN_TRIM_WRONG.load(std::sync::atomic::Ordering::Relaxed);
     OnlineTrim {
         fold_scale: scale.is_normal() && scale.to_bits() & 0x007f_ffff == 0,
-        wrong: [TrimFault::RescaleInOneColumn, TrimFault::FirstHeadsRescale]
-            .into_iter()
-            .find(|&f| f as u8 == wrong),
+        wrong: ATTN_TRIM_WRONG.get(),
     }
 }
 
@@ -118,15 +116,16 @@ pub fn online_partial_cols(dv: usize) -> usize {
 
 /// The negative control of the split's gate: each merge leaves its last piece out (**results
 /// wrong**).
-static MERGE_DROP_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MERGE_DROP_LAST: Switch = Switch::off();
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_online_merge_drop_last(on: bool) {
-    MERGE_DROP_LAST.store(on, std::sync::atomic::Ordering::Relaxed);
+    MERGE_DROP_LAST.set(on);
 }
 
 pub(crate) fn merge_drop_last() -> bool {
-    MERGE_DROP_LAST.load(std::sync::atomic::Ordering::Relaxed)
+    MERGE_DROP_LAST.on()
 }
 
 /// Merges [`attention_online_merge`] has built in this process: a gate's proof the split ran.

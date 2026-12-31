@@ -10,7 +10,7 @@
 //! atomic addition mid-run. Ethernet cores expose no `pc`
 //! (`EthernetTile/BabyRISCV/README.md`), so the image keeps a breadcrumb
 //! (`queue::PHASE`: the step its loop is in), bounds every NoC wait
-//! (`error::NOC`, with the count still outstanding), and checks each
+//! (`EthMoverError::NOC`, with the count still outstanding), and checks each
 //! signal's returned old value (`queue::ANOMALIES`); the host reads every
 //! end's NIU from outside (`Mover::niu`: per-ID outstanding counts, the
 //! completion counters, the initiators).

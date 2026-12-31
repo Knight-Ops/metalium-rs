@@ -57,30 +57,6 @@ pub(crate) fn eltwise_op_as(
     )
 }
 
-/// [`eltwise_op_as`] of an element-wise chain (`tt_kernels::sfpu::chain`), without waiting:
-/// the result is `dims`, `a`'s matrix or its one row where the chain sums rows
-/// (`Chain::reduces`).
-pub(crate) fn chain_op(
-    device: TtDevice,
-    op: tt_kernels::tensor::Eltwise,
-    a: BufferName,
-    b: Option<BufferName>,
-    c: Option<BufferName>,
-    dims: [usize; 2],
-) -> (BufferName, [usize; 2]) {
-    submit(
-        "eltwise",
-        device,
-        dims,
-        move || format!("element-wise chain {:#x}", op.kind),
-        move |engine, ids| {
-            let b = ids.optional(b)?;
-            let c = ids.optional(c)?;
-            engine.eltwise_op(op, ids.get(a)?, b, c)
-        },
-    )
-}
-
 /// [`eltwise_op`] over blocks of resident buffers, without waiting: the
 /// result is `a`'s block's dims, its F32 result rounded once to BF16 on the card as `round` says
 /// (`RoundedOps::eltwise_blocks_as`).
@@ -158,30 +134,6 @@ pub(crate) fn pow(
                 PowArg::Scalar(s) => PowArg::Scalar(s),
             };
             engine.pow(ids.get(x)?, y)
-        },
-    )
-}
-
-/// [`chain_op`] where `b` or `c` is a column-block operand of `spread`'s tiles a block
-/// (`Session::eltwise3_spread`), without waiting: the result is `dims`, `a`'s matrix.
-pub(crate) fn eltwise_spread(
-    device: TtDevice,
-    op: tt_kernels::tensor::Eltwise,
-    a: BufferName,
-    b: Option<BufferName>,
-    c: Option<BufferName>,
-    spread: [usize; 2],
-    dims: [usize; 2],
-) -> (BufferName, [usize; 2]) {
-    submit(
-        "eltwise",
-        device,
-        dims,
-        move || format!("element-wise {:#x} over column blocks", op.kind),
-        move |engine, ids| {
-            let b = ids.optional(b)?;
-            let c = ids.optional(c)?;
-            engine.eltwise_spread(op, ids.get(a)?, b, c, spread)
         },
     )
 }

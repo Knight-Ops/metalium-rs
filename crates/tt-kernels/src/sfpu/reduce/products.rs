@@ -14,7 +14,9 @@ use crate::runtime::SemaphoreInit;
 
 use super::super::kernel::{A_ROW, OUT_ROW};
 use super::super::{Format, LReg, Program};
-use super::math::{accumulate_products_counted, lane_counter_set, lane_counter_step};
+use super::math::{
+    accumulate_products_counted, lane_counter_set, lane_counter_step, ProductsFault,
+};
 use super::{declare_semaphores, ReduceSemaphores, OUT_GPR, PACK_SLOT_GPR, SLOT_GPR};
 
 /// A run of a job's columns of `x` one program takes ([`roles_products_lanes`]): `count`
@@ -76,6 +78,8 @@ pub struct LanesChunk<'a> {
     pub rt: usize,
     /// Rows of the matrix's last tile row.
     pub valid: u32,
+    /// A gate's fault in its programs, if any.
+    pub fault: Option<ProductsFault>,
 }
 
 /// [`roles_products`] for several columns of `x` in one kernel: each of `runs`' columns in turn
@@ -108,6 +112,7 @@ pub fn roles_products_lanes(
         rows,
         rt,
         valid,
+        fault,
     } = chunk;
     assert_eq!(tiles.len(), rows.len(), "a tile pair a row");
     assert!(!runs.is_empty() && runs.len() <= 2);
@@ -168,7 +173,7 @@ pub fn roles_products_lanes(
     for run in runs {
         let input = |r: usize| {
             let v = if r + 1 == rt { valid } else { 32 };
-            accumulate_products_counted(r == 0, r + 1 == rt, v, run.face, run.odd)
+            accumulate_products_counted(r == 0, r + 1 == rt, v, (run.face, run.odd), fault)
         };
         let mut inputs: Vec<Vec<Instruction>> = Vec::with_capacity(per);
         if prior {
@@ -202,7 +207,7 @@ pub fn roles_products_lanes(
         compute(&mut math, per - 1);
         math.extend_from_slice(finish);
         math.extend(sync::post_after(Unit::Sfpu, s.computed));
-        math.extend(lane_counter_step());
+        math.extend(lane_counter_step(fault));
         math_loops.push(Loop {
             start: column,
             len: math.len() as u32 - column,

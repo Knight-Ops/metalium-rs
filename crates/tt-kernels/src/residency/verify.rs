@@ -32,7 +32,7 @@ impl Applied {
     /// tiles, read or written alike, as [`Graph::from_capture`] attributes them. Checked before
     /// the op runs, so a capture of another graph is stopped before any of its ops reads what the
     /// plan put in L1 for this one (an op given other data can stop the queue: a division by
-    /// zero, `dm::error::DOMAIN`).
+    /// zero, `dm::MoverError::DOMAIN`).
     ///
     /// [`Graph::from_capture`]: super::Graph::from_capture
     pub(crate) fn check_op(

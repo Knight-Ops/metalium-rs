@@ -5,6 +5,7 @@ use tt_device::Transport;
 use super::error::{MeshError, Result};
 use super::Mesh;
 use crate::link::{Dest, LinkError, Mover, Source};
+use crate::probe::Probe;
 
 /// How long [`Mesh::new`] waits for every link's round trip on silicon: a
 /// healthy one takes microseconds; TT-link resends a lost packet after its
@@ -45,35 +46,17 @@ pub enum ProofFault {
     /// Before link `n`'s proof is posted, a whole record out of sequence
     /// (one number ahead of the next) TT-link-written from its sending tile
     /// into the receiver's inbox, as an earlier session's would land: the
-    /// receiving E1 stops (`mover::error::RECORD_SEQ`), and the proof names it.
+    /// receiving E1 stops (`mover::EthMoverError::RECORD_SEQ`), and the proof names it.
     Anomaly(usize),
 }
 
-static PROBE_PROOF_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PROBE_PROOF_FAULT: Probe<ProofFault> = Probe::unset();
 
 /// Forge `fault` in every later [`Mesh::new`] of this process (`None`: none).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_link_proof(fault: Option<ProofFault>) {
-    let v = match fault {
-        None => 0,
-        Some(ProofFault::LoseData(n)) => 0x100 | n as u32,
-        Some(ProofFault::LoseAck(n)) => 0x200 | n as u32,
-        Some(ProofFault::Stale(n)) => 0x300 | n as u32,
-        Some(ProofFault::Anomaly(n)) => 0x400 | n as u32,
-    };
-    PROBE_PROOF_FAULT.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn proof_fault() -> Option<ProofFault> {
-    let v = PROBE_PROOF_FAULT.load(std::sync::atomic::Ordering::Relaxed);
-    let n = (v & 0xFF) as usize;
-    match v >> 8 {
-        1 => Some(ProofFault::LoseData(n)),
-        2 => Some(ProofFault::LoseAck(n)),
-        3 => Some(ProofFault::Stale(n)),
-        4 => Some(ProofFault::Anomaly(n)),
-        _ => None,
-    }
+    PROBE_PROOF_FAULT.set(fault);
 }
 
 /// A payload no earlier proof carried, on any card, in any process: the
@@ -147,7 +130,7 @@ impl<T: Transport> Mesh<T> {
     /// one drops everything the other sends as a duplicate yet acknowledges
     /// it, so nothing is resent and the first exchange would wait forever.
     pub(super) fn prove_links(&mut self) -> Result<()> {
-        let fault = proof_fault();
+        let fault = PROBE_PROOF_FAULT.get();
         let begun = std::time::Instant::now();
         let n = self.lanes.len();
         let nonces: Vec<_> = (0..n).map(fresh_nonce).collect();

@@ -29,6 +29,7 @@ pub(super) struct Profiling {
     /// trace buffer unless moved.
     pub(super) buffer: (u64, u64),
     /// The last counter table generation a probe set ([`Session::probe_counter_words`]).
+    #[cfg(any(test, feature = "test-probes"))]
     pub(super) counter_generation: u32,
     /// The profile mode's: the programs the replay being queued put back.
     pub(super) reloads: Vec<crate::profile_mode::replays::Reload>,
@@ -48,6 +49,7 @@ impl Default for Profiling {
             drained: Vec::new(),
             drain_time: Default::default(),
             buffer: FIXED_BUFFER,
+            #[cfg(any(test, feature = "test-probes"))]
             counter_generation: 0,
             reloads: Vec::new(),
             unit_records: [0; 3],

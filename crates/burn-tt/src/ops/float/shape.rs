@@ -61,7 +61,7 @@ pub(in crate::ops) fn reshaped_strided(
     }
     let dims = crate::tensor::stored_dims(&to)?;
     let split = v.row_split(&from, &to).filter(|_| {
-        crate::views::split_row_on() && v.src.buffer.storage == crate::storage::StorageFormat::F32
+        crate::switches::split_row() && v.src.buffer.storage == crate::storage::StorageFormat::F32
     });
     let (id, dims) = if let Some(moves) = v.tile_moves(&from, &to) {
         crate::server::copy_blocks(tensor.device, v.src.buffer.id, moves, dims)

@@ -245,8 +245,6 @@ are scheduled in [code-quality.md](code-quality.md).
   the session.
 - [ ] `tt-mnist` ships and depends on burn-flex: decide whether it may.
 - [ ] Typed errors for the `unwrap`s under `crates/tt-kernels/src/session/`.
-- [ ] Doc comments attached to the wrong item in `inkling.rs`, `inkling/{moe,tests}.rs`, `moe.rs`,
-  `qwen35/norm.rs` and `qwen4/model/loader.rs`.
 
 ## Tooling and tests
 

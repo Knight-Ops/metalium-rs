@@ -110,7 +110,7 @@ impl ExpertBank {
                 if let Some(stem) = name.strip_suffix("_scale_inv") {
                     let v = t
                         .data()
-                        .chunks(4)
+                        .chunks_exact(4)
                         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                         .collect();
                     if t.dtype() == safetensors::Dtype::F32 {
@@ -261,6 +261,22 @@ mod tests {
             ExpertBank::open(std::slice::from_ref(&path), &cfg).unwrap(),
             path,
         )
+    }
+
+    /// Scales of another type, whose bytes are no whole number of F32s, are named as wrong.
+    #[test]
+    fn a_checkpoint_with_scales_of_another_type_is_refused() {
+        let name = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv";
+        let bytes = [1; 3];
+        let scales = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![3], &bytes);
+        let path = std::env::temp_dir().join(format!(
+            "qwen4-experts-test-{}-u8-scales.safetensors",
+            std::process::id()
+        ));
+        safetensors::serialize_to_file([(name, scales.unwrap())], None, &path).unwrap();
+        let opened = ExpertBank::open(std::slice::from_ref(&path), &super::super::QWEN4_TOY);
+        let _ = std::fs::remove_file(path);
+        assert!(matches!(opened.err(), Some(LoadError::Mismatch(_))));
     }
 
     /// A bank that rounds gives a layer's dense matrices of the experts it gives one at a time.

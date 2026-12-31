@@ -67,7 +67,7 @@ pub use fixed::UnmaskedPadding;
 pub use hybrid_cache::HybridCache;
 pub(crate) use hybrid_cache::Kept;
 pub(crate) use layer::FixedAt;
-pub use layer::{Layer, Mlp};
+pub use layer::Layer;
 pub use norm::GatedNorm;
 
 /// What one layer keeps between steps.
@@ -150,11 +150,6 @@ impl<B: Backend> Qwen35<B> {
 
     pub fn config(&self) -> &Qwen35Config {
         &self.config
-    }
-
-    /// The embedding table, `[vocab, hidden]` (also the output head when it is tied).
-    pub fn embed_table(&self) -> Tensor<B, 2> {
-        self.embed_tokens.weight.val()
     }
 
     /// The device the parameters are on.

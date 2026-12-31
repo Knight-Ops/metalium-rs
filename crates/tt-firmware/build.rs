@@ -16,8 +16,10 @@
 //! role slots is one constant, not five numbers to keep in step.
 
 fn main() {
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let out = std::env::var("OUT_DIR").unwrap();
+    let cargo_dir = |name| {
+        std::env::var(name).unwrap_or_else(|e| panic!("cargo names a directory in `{name}`: {e}"))
+    };
+    let (dir, out) = (cargo_dir("CARGO_MANIFEST_DIR"), cargo_dir("OUT_DIR"));
     write_slot_scripts(std::path::Path::new(&out));
     // The generated scripts first; they `INCLUDE sections.x` from the manifest dir.
     println!("cargo:rustc-link-arg-bins=-L{out}");

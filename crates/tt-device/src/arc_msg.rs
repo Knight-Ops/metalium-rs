@@ -61,6 +61,10 @@ impl<T: Transport> Device<T> {
     /// Send `code` with up to seven `args` to the ARC's application queue and
     /// wait for its answer. Returns the response's upper half-word (UMD's "exit
     /// code") and the seven return values.
+    ///
+    /// Any code, so that a gate can send one the firmware refuses. [`Device::set_busy`] is what a
+    /// program calls.
+    #[doc(hidden)]
     pub fn arc_message(
         &mut self,
         window: &Window,

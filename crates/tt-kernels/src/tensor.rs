@@ -74,25 +74,30 @@ pub use argmax::{
     argmax_tall, ARGMAX_FAN_IN, ARGMAX_RUN_MAX,
 };
 pub(crate) use combine_dense::combine_dense_jobs;
-pub use combine_dense::{probe_combine_dense, CombineProbe, COMBINE_PICKS_MAX};
+#[cfg(any(test, feature = "test-probes"))]
+pub use combine_dense::probe_combine_dense;
+pub use combine_dense::{CombineProbe, COMBINE_PICKS_MAX};
 pub(crate) use copy::copy_zeroes_padding;
 pub use copy::{copy, copy_all_into, copy_blocks, copy_blocks_with, copy_into, BlockMove};
 pub use dense_rows::{
-    dense_rows, dense_slots, probe_dense_first_row, probe_dense_misdeal, probe_dense_skew,
-    rows_from_dense_jobs, rows_to_dense_dealt_jobs, rows_to_dense_jobs, tile_writers,
-    DENSE_ROWS_MAX,
+    dense_rows, dense_slots, rows_from_dense_jobs, rows_to_dense_dealt_jobs, rows_to_dense_jobs,
+    tile_writers, DENSE_ROWS_MAX,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use dense_rows::{probe_dense_first_row, probe_dense_misdeal, probe_dense_skew};
 pub(crate) use eltwise::{
     bf16_result, eltwise_formats_as, output_elem, probing_tile_casts, result_elem,
 };
 pub use eltwise::{
-    block_repeats, broadcast_of, eltwise_rows, probe_bf16_result, probe_tile_casts, reduction_rows,
-    BlockOperand, Eltwise, SfpuEltwise,
+    block_repeats, broadcast_of, eltwise_rows, reduction_rows, BlockOperand, Eltwise, SfpuEltwise,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use eltwise::{probe_bf16_result, probe_tile_casts};
 pub use error::{Result, TensorError};
+#[cfg(any(test, feature = "test-probes"))]
+pub use gather::probe_gather_pad_skip;
 pub use gather::{
-    gather_pad_zero, gather_rows, probe_gather_pad_skip, set_gather_pad_zero, GATHER_DEAL_ROWS,
-    GATHER_HOLE,
+    gather_pad_zero, gather_rows, set_gather_pad_zero, GATHER_DEAL_ROWS, GATHER_HOLE,
 };
 pub use host_dma::{
     host_bytes_upload_jobs, host_dma_jobs, host_packed_upload_jobs, host_slot_jobs,
@@ -124,47 +129,52 @@ pub use matmul_dram::measured::{
     thin_measured_choice, thin_measured_trials, unanswered_questions, BlockChoice, BlockQuestion,
     BlockSource, Measured, Question, Trials,
 };
-pub use matmul_dram::probes::{
-    channel_run_gathers, channel_runs, probe_channel_runs_unpermuted, probe_column_shift,
-    probe_contiguous_b, probe_contiguous_b_bytes, probe_reverse_chunks, probe_skip_a_reads,
-    probe_skip_batched_a_reads, probe_skip_batched_a_rereads, probe_skip_batched_b_reads,
-    probe_skip_block_gathers, probe_skip_weight_reads, probe_unnamed_slot, set_channel_runs,
-};
+pub(crate) use matmul_dram::probes::probe_gather;
+pub use matmul_dram::probes::{channel_run_gathers, channel_runs, set_channel_runs};
 pub(crate) use matmul_dram::probes::{
-    contiguous_b_bytes, contiguous_b_reads, probe_gather, probing_channel_runs_unpermuted,
-    probing_contiguous_b, probing_reverse_chunks, probing_skip_a, probing_skip_a_rereads,
-    probing_skip_batched_b, probing_skip_block_gathers, probing_skip_weights, probing_unnamed_slot,
-    CHANNEL_RUN_GATHERS,
+    contiguous_b_bytes, contiguous_b_reads, probing_channel_runs_unpermuted, probing_contiguous_b,
+    probing_reverse_chunks, probing_skip_a, probing_skip_a_rereads, probing_skip_batched_b,
+    probing_skip_block_gathers, probing_skip_weights, probing_unnamed_slot, CHANNEL_RUN_GATHERS,
+};
+#[cfg(any(test, feature = "test-probes"))]
+pub use matmul_dram::probes::{
+    probe_channel_runs_unpermuted, probe_column_shift, probe_contiguous_b,
+    probe_contiguous_b_bytes, probe_reverse_chunks, probe_skip_a_reads, probe_skip_batched_a_reads,
+    probe_skip_batched_a_rereads, probe_skip_batched_b_reads, probe_skip_block_gathers,
+    probe_skip_weight_reads, probe_unnamed_slot,
 };
 pub(crate) use matmul_dram::reads::Reads;
 pub use matmul_dram::reads::{thin_rows, BlockStream, Reuse};
-pub use matmul_dram::routed::{
-    probe_joined_parts_aliased, probe_routed_rows_swapped, Routed, Routes, ROUTED_ROWS_MAX,
-};
+#[cfg(any(test, feature = "test-probes"))]
+pub use matmul_dram::routed::{probe_joined_parts_aliased, probe_routed_rows_swapped};
 pub(crate) use matmul_dram::routed::{IndexedJobs, JoinedWork, RoutedProduct};
+pub use matmul_dram::routed::{Routed, Routes, ROUTED_ROWS_MAX};
+#[cfg(any(test, feature = "test-probes"))]
+pub use matmul_dram::thin::probe_deal;
 pub(crate) use matmul_dram::thin::probing_deal;
 pub use matmul_dram::thin::{
-    dealt_runs, probe_deal, thin_blocks, thin_runs, weighted_counts, ThinChoice, ThinQuestion,
-    ThinTrials, THIN_BLOCKS, THIN_BLOCK_HOLDERS, THIN_PULL_HOLDERS,
+    dealt_runs, thin_blocks, thin_runs, weighted_counts, ThinChoice, ThinQuestion, ThinTrials,
+    THIN_BLOCKS, THIN_BLOCK_HOLDERS, THIN_PULL_HOLDERS,
 };
 pub(crate) use matmul_dram::{matmul_dram, ProductJobs};
 pub use matmul_dram::{BUSY_PREFETCH, PREFETCH};
 pub(crate) use metadata::metadata;
 pub use number::{Number, NumberPadding, Numbers};
 pub use packed_rows::{
-    pack_row, pack_rows, packed_row_bytes, probe_split_row, probe_stack_shift, split_row,
-    stack_rows, stacks_made, stacks_read, unpack_rows, RowSplit, SplitRowProbe,
+    pack_row, pack_rows, packed_row_bytes, split_row, stack_rows, stacks_made, stacks_read,
+    unpack_rows, RowSplit, SplitRowProbe,
 };
 pub(crate) use packed_rows::{
     pack_row_into, packed_row_tensor, stack_height, stack_tensor, stack_writes, stacks, twin_stacks,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use packed_rows::{probe_split_row, probe_stack_shift};
 pub use padding::{
     fill_pad, matmul_padding_off_k, MatmulPadding, OpPadding, Pad, PadNeed, SumRows,
 };
-pub use pick_normalize::{
-    pick_normalize_fits, pick_normalize_rows, probe_pick_normalize_scale_first,
-    PICK_NORMALIZE_TILES,
-};
+#[cfg(any(test, feature = "test-probes"))]
+pub use pick_normalize::probe_pick_normalize_scale_first;
+pub use pick_normalize::{pick_normalize_fits, pick_normalize_rows, PICK_NORMALIZE_TILES};
 pub(crate) use product::{dense_product_out, product_out};
 pub use product::{Operand, Product};
 pub(crate) use programs::{reduce_group, sfpu_group, ReduceRun, SfpuRun};
@@ -174,10 +184,12 @@ pub use reduce::{
     sum_rows, ReduceThen, SPLIT_ROWS,
 };
 pub use repack::{
-    column_blocks, fold_row, probe_spread_rotated, probe_twin_row_shift, repack, repack_many,
-    row_twins, set_column_blocks, set_row_twins, spread_cols,
+    column_blocks, fold_row, repack, repack_many, row_twins, set_column_blocks, set_row_twins,
+    spread_cols,
 };
 pub(crate) use repack::{fold_copies, whole_source_tile};
+#[cfg(any(test, feature = "test-probes"))]
+pub use repack::{probe_spread_rotated, probe_twin_row_shift};
 pub use rope::Rope;
 pub use row_normalize::{
     row_statistic_apply, row_statistic_apply_from, row_statistic_apply_grouped, RmsDivide,
@@ -191,9 +203,10 @@ pub use row_twins::packed_twin_writes;
 pub(crate) use row_twins::{scatter_one_row_into_runs, twin_one_row_scatters};
 pub use scan::sfpu_scan;
 pub(crate) use select_add::select_add_rows_jobs;
+#[cfg(any(test, feature = "test-probes"))]
+pub use softmax_short::{probe_softmax_short_rows_short, probe_softmax_short_unzeroed};
 pub use softmax_short::{
-    probe_softmax_short_rows_short, probe_softmax_short_unzeroed, softmax_short_fits,
-    softmax_short_mask_words, softmax_short_rows, SOFTMAX_SHORT_TILES,
+    softmax_short_fits, softmax_short_mask_words, softmax_short_rows, SOFTMAX_SHORT_TILES,
 };
 pub use sum_products::{
     products_chunks, sum_products_columns, sum_products_fits, sum_products_rows, PRODUCTS_CHUNK,
@@ -566,6 +579,7 @@ impl DramTensor {
 
     /// A gate's forged handle: this tensor's slots said to hold `rows` rows, which they may not.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
     pub fn probe_with_rows(&self, rows: usize) -> Self {
         let mut forged = self.clone();
         forged.tiled.rows = rows;

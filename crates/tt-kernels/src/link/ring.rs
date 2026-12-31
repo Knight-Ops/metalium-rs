@@ -83,11 +83,6 @@ pub struct RingState {
 }
 
 impl Mover {
-    /// The ring's geometry, if this mover runs one.
-    pub fn ring_geometry(&self) -> Option<RingGeometry> {
-        self.ring
-    }
-
     /// Load `pages` into `dir`'s ring: the sender's TX entries on chip `s`
     /// (`from`), the receiver's RX entries on the other (`to`). The ring's next
     /// page is the list's first, and page `k` after it is entry `k % len`,

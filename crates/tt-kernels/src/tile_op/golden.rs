@@ -463,10 +463,11 @@ fn eltwise_jobs_are_pinned() {
                     at,
                     dims,
                 };
-                let work = crate::tile_op::eltwise(
+                let work = crate::tile_op::eltwise_as(
                     ew(kind_sfpu::SILU_MUL, 0.0, 0.0),
                     block(&pa),
                     Some(block(&pb)),
+                    None,
                     None,
                     None,
                 )

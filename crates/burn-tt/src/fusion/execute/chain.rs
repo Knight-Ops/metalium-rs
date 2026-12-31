@@ -52,9 +52,9 @@ impl Run<'_> {
                 cap.to_bits() == fill.to_bits()
                     && crate::ops::float::l2_clip_applies(&x, cap as f32)
             }
-            ChainKind::Softmax => crate::ops::softmax_short(),
-            ChainKind::PickNormalize => crate::ops::pick_normalize(),
-            ChainKind::SumProducts => crate::ops::route_joined(),
+            ChainKind::Softmax => crate::switches::softmax_short(),
+            ChainKind::PickNormalize => crate::switches::pick_normalize(),
+            ChainKind::SumProducts => crate::switches::route_joined(),
             _ => true,
         }
     }

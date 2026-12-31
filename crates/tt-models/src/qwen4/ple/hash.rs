@@ -156,7 +156,7 @@ impl NgramHash {
                 out.extend(heads.map(|h| mixed % self.moduli[h] + self.offsets[h]));
             }
             context.previous.rotate_left(1);
-            *context.previous.last_mut().unwrap() = token;
+            context.previous[n - 2] = token;
         }
         out
     }

@@ -8,8 +8,8 @@ use super::stamps::{
 use super::totals::{totals_begin, totals_row, TOTALS_BUILT};
 use super::{wall_clock, IS_NC};
 use tt_firmware::LocalCell;
-use tt_isa::dm;
 use tt_isa::dm::trace_mode::TraceFlags;
+use tt_isa::dm::{self, MoverError};
 
 /// A `BARRIER` entry's `READ_BYTES` mark, at its arrival and at its release ([`read_mark`]),
 /// stamped when the barrier meets the window. Here rather than in the list loop, which every entry
@@ -93,7 +93,7 @@ impl Turn {
     }
 }
 
-/// Whether the wait [`settle`] makes for the pending barrier is stamped: as its barrier entry
+/// Whether the wait [`super::barrier::settle`] makes for the pending barrier is stamped: as its barrier entry
 /// was, in `OPS` mode inside the window. In local data RAM, set at each barrier.
 #[link_section = ".local"]
 static SPLIT_WAIT_STAMPED: LocalCell<bool> = LocalCell::new(false);
@@ -123,7 +123,7 @@ pub(super) fn barrier_done(head: &[u32; 8]) {
     }
 }
 
-/// [`settle`]'s wait begins (`begin`), or ended without a refusal or with one: its clock kept for the
+/// [`super::barrier::settle`]'s wait begins (`begin`), or ended without a refusal or with one: its clock kept for the
 /// row ([`dm::b_totals::WAITED`]) unless refused, and it stamped (`dm::SPLIT_WAIT`) if its barrier
 /// was. The clock is read before the stamp at both, so the host finds each from its stamp
 /// (`waits::Clocks`).
@@ -143,17 +143,17 @@ fn split_wait_mark(begin: bool, refused: bool) {
     }
 }
 
-/// [`settle`]'s wait done ([`split_wait_mark`]), its result passed on. The sums go on: what of the
+/// [`super::barrier::settle`]'s wait done ([`split_wait_mark`]), its result passed on. The sums go on: what of the
 /// next op B ran under the barrier stays in its row.
 #[inline(always)]
-pub(super) fn split_wait_end(result: Result<(), u32>) -> Result<(), u32> {
+pub(super) fn split_wait_end(result: Result<(), MoverError>) -> Result<(), MoverError> {
     if STAMPS && SPLIT_BUILT {
         split_wait_mark(false, result.is_err());
     }
     result
 }
 
-/// [`settle`]'s wait begins ([`split_wait_mark`]).
+/// [`super::barrier::settle`]'s wait begins ([`split_wait_mark`]).
 #[inline(always)]
 pub(super) fn split_wait_begin() {
     if STAMPS && SPLIT_BUILT {
@@ -167,14 +167,14 @@ pub(super) fn split_wait_begin() {
 pub(super) static SPLIT_CLOCKS: [LocalCell<u32>; 2] = [const { LocalCell::new(0) }; 2];
 
 /// Whether stamps now fall inside the window, bare or not: a `BARRIER` entry is stamped then, so
-/// an op whose entries are left out is still timed by its barriers ([`window_bare`]).
+/// an op whose entries are left out is still timed by its barriers (`stamps::window_bare`).
 #[inline(always)]
 fn barrier_window() -> bool {
     window_open(true)
 }
 
 /// Whether B's deferred wait for the barrier just arrived at is stamped: as the barrier's entry
-/// is, in `OPS` mode within the window, bare or not ([`wait_begin`] for the others).
+/// is, in `OPS` mode within the window, bare or not ([`super::stamps::wait_begin`] for the others).
 #[inline(always)]
 fn stamps_barriers() -> bool {
     !IS_NC && trace_mode() == dm::trace_mode::OPS && barrier_window()

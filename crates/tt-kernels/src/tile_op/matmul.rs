@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use super::{
     allocate, Access, At, Blocks, Chunk, Cols, Combine, Dim, Iter, Layout, Microkernel,
-    NumericContract, ReductionContract, RunCode, TileMap, TileOp,
+    ReductionContract, RunCode, TileMap, TileOp,
 };
 use crate::l1::{Placed, Requirements};
 use crate::matmul::{
@@ -111,7 +111,7 @@ impl TileProduct {
     }
 
     /// The product cut as `schedule` says. [`Schedule::KBlocks`], whose partials go through the result
-    /// in GDDR, is refused a result that is not FP32.
+    /// in GDDR, is refused a result that is not FP32 ([`TensorError::NarrowKBlocks`]).
     pub fn cut(self, schedule: Schedule) -> Result<TileOp> {
         let TileProduct {
             a,
@@ -124,7 +124,7 @@ impl TileProduct {
             pack,
         } = self;
         if out != matmul::Out::Fp32 && matches!(schedule, Schedule::KBlocks { .. }) {
-            return Err(TensorError::Shape(format!(
+            return Err(TensorError::NarrowKBlocks(format!(
                 "a product with a {out:?} result has no K-blocked schedule: its partials would \
                  pass through the result ([{m}, {k}] @ [{k}, {n}])"
             )));
@@ -235,7 +235,6 @@ impl TileProduct {
                 out,
                 pack,
             }),
-            contract: NumericContract::Program,
             out: ([m, n], out_elem),
             ahead: Vec::new(),
             share: None,

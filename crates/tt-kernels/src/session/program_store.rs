@@ -44,7 +44,7 @@ pub(super) struct Walk {
 /// Keep `t`, a replay's transition on a unit, unless one from the same cache is kept: the latest
 /// [`trace::TRANSITIONS`].
 pub(super) fn keep_transition(ut: &mut trace::UnitTrace, reads: Vec<[u32; 8]>, mut t: Transition) {
-    if PROBE_WRONG_RECORDS.load(std::sync::atomic::Ordering::Relaxed) {
+    if PROBE_WRONG_RECORDS.on() {
         t.probe_wrong();
     }
     if ut.transitions.iter().any(|k| k.record.from() == t.from()) {
@@ -171,7 +171,7 @@ impl<T: Transport> Session<T> {
             .collect();
         cuts.dedup();
         let pieces = self.place_pieces(u, end, &cuts)?;
-        let corrupt = PROBE_CORRUPT_STORE.load(std::sync::atomic::Ordering::Relaxed);
+        let corrupt = PROBE_CORRUPT_STORE.on();
         let mut reads = Vec::with_capacity(programs.len());
         let mut next = 0;
         for piece in &pieces {
@@ -308,7 +308,7 @@ impl<T: Transport> Session<T> {
         id: TraceId,
         records: &mut Records,
     ) -> Result<(), TensorError> {
-        let skip = PROBE_SKIP_RESTORE.load(std::sync::atomic::Ordering::Relaxed);
+        let skip = PROBE_SKIP_RESTORE.on();
         let Some(ut) = self.traces.unit(id, u) else {
             return Ok(());
         };

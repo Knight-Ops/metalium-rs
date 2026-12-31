@@ -3,8 +3,8 @@
 //! ([`ReduceThen`]).
 
 use super::{
-    allocate, Access, At, Combine, Dim, Iter, Layout, Microkernel, NumericContract,
-    ReductionContract, RunCode, TileMap, TileOp,
+    allocate, Access, At, Combine, Dim, Iter, Layout, Microkernel, ReductionContract, RunCode,
+    TileMap, TileOp,
 };
 use crate::l1::{Placed, Requirements};
 use crate::sfpu::reduce::{Axis, ChunkLayout, ReduceOp};
@@ -83,7 +83,6 @@ pub fn reduce(a: &DramTensor, op: ReduceOp, axis: Axis, then: ReduceThen) -> Res
             then,
             chunked: !fits,
         }),
-        contract: NumericContract::Program,
         ahead: Vec::new(),
         share: None,
         out: (dims, op.elem()),

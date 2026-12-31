@@ -17,7 +17,7 @@ use super::{rd, wr, IS_NC, TXN};
 use crate::M;
 use tt_firmware::{noc, LocalCell};
 use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
-use tt_isa::dm::{self, op, record};
+use tt_isa::dm::{self, op, record, MoverError};
 use tt_isa::mailbox::offset;
 
 /// Read list entry `i` of the ring.
@@ -37,14 +37,19 @@ pub(super) fn entry_at(at: u64) -> [u32; 8] {
 /// With `M.at(dm::TRACE)` set, the list, and each entry or record in it, is
 /// bracketed by timestamper events (`tt_isa::mailbox::trace`); a record's
 /// expanded moves are not, so the events per list stay bounded by its length.
-pub(super) fn run_list(me: (u8, u8), usable: u32, count: u32) -> Result<(), u32> {
+pub(super) fn run_list(me: (u8, u8), usable: u32, count: u32) -> Result<(), MoverError> {
     run_list_at(me, usable, 0, count)
 }
 
 /// [`run_list`] of the `count` entries from ring entry `first`.
-pub(super) fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> Result<(), u32> {
+pub(super) fn run_list_at(
+    me: (u8, u8),
+    usable: u32,
+    first: u32,
+    count: u32,
+) -> Result<(), MoverError> {
     if count > dm::LIST_MAX || first + count > dm::LIST_MAX {
-        return Err(dm::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     DEAD.set(false);
     let base = M.list + u64::from(first) * dm::ENTRY_BYTES;
@@ -56,13 +61,13 @@ pub(super) fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> 
     let head = entry_at(base);
     let result = if head[0] == op::PAIR {
         if M != dm::Mover::B || tt_isa::dataflow::packet_length(head)? != count as usize {
-            return Err(dm::error::LENGTH);
+            return Err(MoverError::LENGTH);
         }
         pair_shared(me, usable, base + dm::ENTRY_BYTES, head[1], head[2])?;
         if head[4] != 0 {
             let trailer = base + (1 + u64::from(head[1]) + u64::from(head[2])) * dm::ENTRY_BYTES;
             if rd(trailer) != op::BARRIER {
-                return Err(dm::error::OP);
+                return Err(MoverError::OP);
             }
             run_entries(me, usable, trailer, head[4])
         } else {
@@ -78,7 +83,7 @@ pub(super) fn run_list_at(me: (u8, u8), usable: u32, first: u32, count: u32) -> 
     };
     // One anywhere else.
     match result {
-        Err(IS_CALL) => Err(dm::error::OP),
+        Err(IS_CALL) => Err(MoverError::OP),
         r => r,
     }
 }
@@ -90,7 +95,12 @@ pub(super) static DEAD: LocalCell<bool> = LocalCell::new(false);
 /// The `count` entries at `base` in L1, in order: a list's, or a trace chunk's
 /// ([`call`]).
 #[inline(always)]
-pub(super) fn run_entries(me: (u8, u8), usable: u32, base: u64, count: u32) -> Result<(), u32> {
+pub(super) fn run_entries(
+    me: (u8, u8),
+    usable: u32,
+    base: u64,
+    count: u32,
+) -> Result<(), MoverError> {
     run_entries_based(me, usable, base, count, [0, 0])
 }
 
@@ -106,7 +116,7 @@ pub(super) fn run_entries_based(
     base: u64,
     count: u32,
     bases: [u32; 2],
-) -> Result<(), u32> {
+) -> Result<(), MoverError> {
     use tt_isa::mailbox::trace as ev;
     let word = trace_word();
     let mode = word.mode();
@@ -150,7 +160,7 @@ pub(super) fn run_entries_based(
             if head[0] == op::LOOP {
                 if IS_NC {
                     wr(M.mailbox + offset::RESULT, head[0]);
-                    return Err(dm::error::DIRECTION);
+                    return Err(MoverError::DIRECTION);
                 }
                 match run_loop(me, usable, base32, i, count, bases, word, metered, every) {
                     Ok(consumed) => {
@@ -201,7 +211,7 @@ pub(super) fn run_entries_based(
                 }
             } else {
                 if i + n > count {
-                    return Err(dm::error::LENGTH);
+                    return Err(MoverError::LENGTH);
                 }
                 if metered && !every {
                     begun = entry_begin();
@@ -246,17 +256,17 @@ pub(super) fn run_entries_based(
 /// loop: the hot path pays one load and a branch for it.
 #[cold]
 #[inline(never)]
-fn under_skip(op: u32, past_end: bool) -> Result<bool, u32> {
+fn under_skip(op: u32, past_end: bool) -> Result<bool, MoverError> {
     if op == op::CB {
         DEAD.set(false);
         return Ok(false);
     }
     if !skippable(op) {
         wr(M.mailbox + offset::RESULT, op);
-        return Err(dm::error::OP);
+        return Err(MoverError::OP);
     }
     if past_end {
-        return Err(dm::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     Ok(true)
 }
@@ -268,6 +278,8 @@ fn under_skip(op: u32, past_end: bool) -> Result<bool, u32> {
 /// call).
 #[cold]
 #[inline(never)]
+// Its caller's loop holds each of these in a register: grouped, they lay that loop, which is hot, out
+// anew.
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     me: (u8, u8),
@@ -279,26 +291,26 @@ fn run_loop(
     word: TraceWord,
     metered: bool,
     every: bool,
-) -> Result<u32, u32> {
+) -> Result<u32, MoverError> {
     use tt_isa::mailbox::trace as ev;
     const E: u32 = dm::ENTRY_BYTES as u32;
     let header = entry_at(u64::from(base + i * E));
     if header[5..].iter().any(|&v| v != 0) {
-        return Err(dm::error::OP);
+        return Err(MoverError::OP);
     }
     let reps = header[1];
     let body_len = header[2];
     let delta_entries = header[3];
     let gen_step = header[4];
     if !(2..=record::MAX_EXTENT).contains(&reps) {
-        return Err(dm::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     if delta_entries > dm::LOOP_DELTA_ENTRIES_MAX || body_len == 0 {
-        return Err(dm::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     let total = 1 + delta_entries + body_len;
     if total > dm::TRACE_CHUNK_ENTRIES || i + total > count {
-        return Err(dm::error::LENGTH);
+        return Err(MoverError::LENGTH);
     }
     let delta_base = base + (i + 1) * E;
     let body_base = delta_base + delta_entries * E;
@@ -316,7 +328,7 @@ fn run_loop(
             let (entry_idx, word_idx) = dm::loop_delta_unpack(pos);
             let (entry_idx, word_idx) = (entry_idx as u32, word_idx as u32);
             if word_idx == 0 || entry_idx >= body_len {
-                return Err(dm::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             if step != 0 {
                 active[n_active].write((body_base + entry_idx * E + word_idx * 4, step));
@@ -329,14 +341,14 @@ fn run_loop(
     while k < body_len {
         let op = rd(u64::from(body_base + k * E));
         if loop_forbidden_in_body(op) {
-            return Err(dm::error::OP);
+            return Err(MoverError::OP);
         }
         if !permits(op) {
-            return Err(dm::error::DIRECTION);
+            return Err(MoverError::DIRECTION);
         }
         let n = record_len(op).max(1);
         if k + n > body_len {
-            return Err(dm::error::LENGTH);
+            return Err(MoverError::LENGTH);
         }
         k += n;
     }
