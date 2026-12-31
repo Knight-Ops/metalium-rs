@@ -56,27 +56,12 @@ Never run silicon tests with plain `cargo test`. Details: [test tiers](docs/lear
 
 ## Layout
 
-| Crate | Ships | What it is |
-|---|---|---|
-| [`tt-isa`](crates/tt-isa/README.md) | yes | `no_std`, no dependency but `bitflags`: encodings, registers, coordinates, L1 map, mover protocol |
-| [`tt-device`](crates/tt-device/README.md) | yes | `Transport`, `Device`, TLB windows, ARC telemetry, GDDR, Ethernet tiles |
-| [`tt-kmd`](crates/tt-kmd/README.md) | yes | The silicon `Transport`: `/dev/tenstorrent/N` through the tt-kmd driver |
-| [`tt-layout`](crates/tt-layout/README.md) | yes | Host tilize, detilize and format conversion |
-| [`tt-kernels`](crates/tt-kernels/README.md) | yes | Tensix kernels, `Session`, GDDR tensors, L1 planning, traces, mesh |
-| [`tt-firmware`](crates/tt-firmware/README.md) | embedded | Bare-metal `riscv32im` firmware, a separate workspace |
-| [`tt-firmware-images`](crates/tt-firmware-images/README.md) | yes | Builds, checks and embeds the firmware |
-| [`burn-tt`](crates/burn-tt/README.md) | yes | The Burn backend |
-| [`tt-mnist`](crates/tt-mnist/README.md) | yes | Self-contained training binary |
-| [`tt-models`](crates/tt-models/README.md) | no | Pretrained models, one README each |
-| [`tt-serve`](crates/tt-serve/README.md) | no | HTTP server for the language models |
-| [`tt-dummy`](crates/tt-dummy/README.md) | no | Builds a model's traces without a card (`cargo xtask plan`) |
-| [`tt-quant`](crates/tt-quant/README.md) | no | Quantizes a model's weights to BFP8, BFP4 and BFP2 offline |
-| [`tt-tests`](crates/tt-tests/README.md) | no | Cross-crate gates and benchmarks |
-| [`burn-tt-conformance`](crates/burn-tt-conformance/README.md) | no | Burn's backend tests, with the expected failures |
-| [`tt-ttsim`](crates/tt-ttsim/README.md), [`tt-ttsim-sys`](crates/tt-ttsim-sys/README.md) | no | The simulator's `Transport` and binding |
-| [`xtask`](xtask/README.md) | no | Fetchers, generators, silicon and bench runners |
-
-`cargo xtask check-no-sim-in-ship` fails if a shipped crate depends on the simulator or, `tt-mnist` apart, on burn-flex.
+| Folder | What it holds |
+|---|---|
+| [`crates/`](crates/README.md) | The code. **Its README says which crate to open for what** |
+| [`xtask/`](xtask/README.md) | Fetchers, generators, checks, and the simulator, silicon and bench runners |
+| [`docs/`](docs/README.md) | Guides, measured facts, decisions and open plans |
+| `vendor/` | Pinned inputs that `cargo xtask fetch-*` puts there; not committed |
 
 ## Documentation
 

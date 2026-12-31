@@ -17555,3 +17555,7 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   the host): the MLP, 937 steps, five pairs, 1.19 (1.18-1.26) -> 0.89 ms a step after the capture (0.87-0.94); the transformer, 60 steps, four
   pairs, 3.46 -> 2.89 (2.88-2.91). The host now prepares a step while the card runs the one before. The losses are the
   same. Adam at a falling rate, 600 steps, one run each: 1.34 ms a step traced, 5.42 eager, with the same losses at every hundredth step.
+- **`tt-mnist` on a quiet host** (2026-12-31, card 0, `e0628a0c`, reference contract, `cargo xtask bench --filter bench_training`, three
+  runs of three each, `1798714659`, `1798714705`, `1798714740`; medians): 784-512-256-10 0.81, 0.80 and 0.80 ms a step, burn-flex 3.79, 3.77 and
+  3.83; 784-128-10 0.65, 0.64 and 0.63, burn-flex 0.49, 0.48 and 0.49; the transformer 2.86, 2.87 and 2.86, burn-flex 3.84, 3.85 and 3.84. The
+  rows this replaces had 1.14-1.15 and 3.75 on the card. burn-flex took 2.28-2.62 ms for the larger MLP on 2026-11-29; why it takes longer now was not looked into.

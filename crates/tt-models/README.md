@@ -36,6 +36,7 @@ one; copy its layout. A new measurement replaces the old one, whose history is i
 
 | Module | What |
 |---|---|
+| `config` | What the environment says to this crate |
 | `load` | Strict safetensors loading. `burn-store` alone keeps a random value for a missing tensor and skips a wrong shape; here every missing, misshapen or unused tensor is an error that names it, unless the caller lists it. The file's dtype is kept. `load_mapped_shards` takes files that also hold FP8 tensors |
 | `nn` | What the language models are built of alike: projections, RMS norms, a gated feed-forward, the eager key/value buffers, and the mappers that widen a checkpoint to F32 |
 | `expert_bank` | A checkpoint's experts, packed in the mapped file and dequantised when needed, whatever the file packs them as |
@@ -50,6 +51,8 @@ one; copy its layout. A new measurement replaces the old one, whose history is i
 | `speculative` | The rule every decoder of guessed tokens accepts by (`accept`), and greedy speculative decoding for any `Verifier` and `Drafter` |
 | `prefix_store`, `saved` | Earlier prompts kept on the card and in the host's memory |
 | `prompt_sets` | Prompts with the reference's continuations and top-5 logits, and `agreement` |
+| `acceptance` | How many guessed tokens a model accepts, measured (`glimmer-acceptance`) |
+| `delta_bound`, `image_input` | For the gates: a proven bound on the delta rule's error; the test photographs, decoded and normalised |
 
 **Traced generation.** A decoder whose passes have shapes that depend only on their token count implements
 `FixedShapeDecoder`: a chunk of `c` prompt tokens and a step of one, positions given as tensors, the cache's new state
