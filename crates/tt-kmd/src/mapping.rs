@@ -6,9 +6,14 @@
 
 use std::os::fd::BorrowedFd;
 
+/// What `mmap` hands out whole. A pointer to one has the alignment of every access below, and an offset into the
+/// mapping keeps its own.
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+
 /// A mapped BAR aperture, unmapped on drop.
 pub struct Mapping {
-    ptr: *mut u8,
+    base: *mut Page,
     len: usize,
 }
 
@@ -48,7 +53,7 @@ impl Mapping {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Mapping {
-            ptr: ptr.cast(),
+            base: ptr.cast(),
             len,
         })
     }
@@ -59,6 +64,10 @@ impl Mapping {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    fn bytes(&self) -> *mut u8 {
+        self.base.cast()
     }
 
     /// Panic unless `[offset, offset + len)` lies in the aperture: what every
@@ -88,13 +97,13 @@ impl Mapping {
             match dst[i..].first_chunk_mut::<4>() {
                 Some(word) if at % 4 == 0 => {
                     // SAFETY: bounds checked above; `at` is 4-aligned within the map.
-                    let v = unsafe { std::ptr::read_volatile(self.ptr.add(at).cast::<u32>()) };
+                    let v = unsafe { std::ptr::read_volatile(self.base.cast::<u32>().add(at / 4)) };
                     *word = v.to_le_bytes();
                     i += 4;
                 }
                 _ => {
                     // SAFETY: bounds checked above.
-                    dst[i] = unsafe { std::ptr::read_volatile(self.ptr.add(at)) };
+                    dst[i] = unsafe { std::ptr::read_volatile(self.bytes().add(at)) };
                     i += 1;
                 }
             }
@@ -112,12 +121,12 @@ impl Mapping {
                 Some(word) if at % 4 == 0 => {
                     let v = u32::from_le_bytes(*word);
                     // SAFETY: bounds checked above; `at` is 4-aligned within the map.
-                    unsafe { std::ptr::write_volatile(self.ptr.add(at).cast::<u32>(), v) };
+                    unsafe { std::ptr::write_volatile(self.base.cast::<u32>().add(at / 4), v) };
                     i += 4;
                 }
                 _ => {
                     // SAFETY: bounds checked above.
-                    unsafe { std::ptr::write_volatile(self.ptr.add(at), src[i]) };
+                    unsafe { std::ptr::write_volatile(self.bytes().add(at), src[i]) };
                     i += 1;
                 }
             }
@@ -147,7 +156,7 @@ impl Mapping {
             // `MEASURED` 152 against 76 MB/s -- since each store then costs one
             // bus transaction whatever its width.
             // SAFETY: as below; the feature was detected just above.
-            unsafe { stream_store_256(self.ptr.add(offset + head), &src[head..head + body]) };
+            unsafe { stream_store_256(self.bytes().add(offset + head), &src[head..head + body]) };
             self.write(offset + head + body, &src[head + body..]);
             return;
         }
@@ -157,10 +166,10 @@ impl Mapping {
         // on x86_64.
         unsafe {
             use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_sfence, _mm_stream_si128};
-            let dst = self.ptr.add(offset + head).cast::<__m128i>();
-            let from = src.as_ptr().add(head).cast::<__m128i>();
+            let dst = self.base.cast::<__m128i>().add((offset + head) / 16);
+            let from = src.as_ptr().add(head);
             for k in 0..body / 16 {
-                _mm_stream_si128(dst.add(k), _mm_loadu_si128(from.add(k)));
+                _mm_stream_si128(dst.add(k), _mm_loadu_si128(from.add(16 * k).cast()));
             }
             // Non-temporal stores are weakly ordered even against later UC
             // stores; nothing that follows (a core release, a mailbox word) may
@@ -185,11 +194,16 @@ impl Mapping {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: as in `write_bulk`; the feature was detected just above.
-            unsafe { stream_load_256(self.ptr.add(offset + head), &mut dst[head..head + body]) };
+            unsafe {
+                stream_load_256(self.bytes().add(offset + head), &mut dst[head..head + body]);
+            };
             done = true;
         } else if std::arch::is_x86_feature_detected!("sse4.1") {
             // SAFETY: as in `write_bulk`; the feature was detected just above.
-            unsafe { stream_load(self.ptr.add(offset + head), &mut dst[head..head + body]) };
+            unsafe {
+                let src = self.base.cast::<std::arch::x86_64::__m128i>();
+                stream_load(src.add((offset + head) / 16), &mut dst[head..head + body]);
+            }
             done = true;
         }
         if !done {
@@ -241,15 +255,14 @@ unsafe fn stream_store_256(dst: *mut u8, src: &[u8]) {
 /// of 16; the CPU has SSE4.1.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
-unsafe fn stream_load(src: *const u8, dst: &mut [u8]) {
-    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+unsafe fn stream_load(src: *const std::arch::x86_64::__m128i, dst: &mut [u8]) {
+    use std::arch::x86_64::{_mm_storeu_si128, _mm_stream_load_si128};
     // SAFETY: `k` counts whole 16-byte pieces of `dst`, inside both ranges; `src` is 16-aligned, and
     // the stores take any alignment.
     unsafe {
-        let src = src.cast::<__m128i>();
-        let out = dst.as_mut_ptr().cast::<__m128i>();
+        let out = dst.as_mut_ptr();
         for k in 0..dst.len() / 16 {
-            _mm_storeu_si128(out.add(k), _mm_stream_load_si128(src.add(k)));
+            _mm_storeu_si128(out.add(16 * k).cast(), _mm_stream_load_si128(src.add(k)));
         }
     }
 }
@@ -287,7 +300,7 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: this pointer and length came from a successful `mmap` above and
         // are unmapped exactly once.
-        unsafe { libc::munmap(self.ptr.cast(), self.len) };
+        unsafe { libc::munmap(self.base.cast(), self.len) };
     }
 }
 
