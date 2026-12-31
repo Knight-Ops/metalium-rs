@@ -282,10 +282,10 @@ impl From<SessionError> for TtError {
     }
 }
 
-/// A card's refusal inside a mesh, its text led by `at`: a refused capture stays typed, as
-/// `TracedInference` takes one refused for program room again on every card as it does on one, and a
+/// A card's refusal inside a mesh, its text led by `at`: a refused capture stays typed, as one refused
+/// for program room is taken again on every card as it is on one (`crate::trace::passes`), and a
 /// caller can say what would leave a trace room; anything else is the device's text.
-fn on_card(at: String, error: TensorError) -> TtError {
+pub(crate) fn on_card(at: String, error: TensorError) -> TtError {
     use tt_kernels::trace::TraceError;
     match error {
         TensorError::NoTraceRoom(detail) => TtError::NoTraceRoom {

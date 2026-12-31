@@ -7,7 +7,7 @@ use tt_kernels::session::{BatchedLayout, Session};
 use tt_kernels::tensor::{Block, BlockOperand, DramTensor, Elem};
 
 use super::layout::{covers, meet, merged, rebased};
-use super::{Part, Parts, Pending, Placed, Rows, TpEngine};
+use super::{both, Part, Parts, Pending, Placed, Rows, TpEngine};
 use crate::error::TtError;
 use crate::server::engine::BufferOps;
 use crate::server::{BlockArg, BufferId};
@@ -52,19 +52,14 @@ where
             Some(Placed::Rep(ids)) | Some(Placed::Pending(Pending { ids, .. })) => *ids,
             _ => self.rep_ids_mapped(values.id, "a write of a state placed by heads")?,
         };
-        let mut out = Vec::new();
-        for c in 0..2 {
-            let t = self.bufs[c].operand(ids[c])?;
-            out.push((
-                t,
-                BlockArg {
-                    id: ids[c],
-                    at: [values.at[0], values.at[1] + parts[c].col0],
-                    dims: [values.dims[0], parts[c].cols],
-                },
-            ));
-        }
-        Ok(out.try_into().map_err(|_| unreachable!()).unwrap())
+        both(|c| {
+            let block = BlockArg {
+                id: ids[c],
+                at: [values.at[0], values.at[1] + parts[c].col0],
+                dims: [values.dims[0], parts[c].cols],
+            };
+            self.bufs[c].operand(ids[c]).map(|t| (t, block))
+        })
     }
 
     /// A row write of a state placed by heads (a KV cache's), each card its part's columns of
@@ -244,15 +239,7 @@ where
                     )
                     .map_err(TtError::from)?;
             }
-            let ids = self.rep_ids(id)?;
-            self.placed.insert(
-                id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols: outs,
-                    made: "attention by head",
-                }),
-            );
+            self.hold_split(id, outs, "attention by head")?;
             Ok(())
         })();
         if let Err(e) = result {

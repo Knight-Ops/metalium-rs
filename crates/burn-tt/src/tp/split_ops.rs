@@ -9,8 +9,9 @@ use tt_kernels::tensor::{BlockMove, BlockOperand, DramTensor, Elem};
 
 use super::layout::{meet, merged};
 use super::probes::{FUSED_ADDS, PICK_LOCAL, SUM_ONE_BLOCK};
-use super::{intern, reduces, CardCols, Part, Pending, Placed, TpEngine, PICK};
+use super::{reduces, CardCols, Part, Pending, Placed, TpEngine, PICK};
 use crate::error::TtError;
+use crate::profile::intern;
 use crate::server::engine::BufferOps;
 use crate::server::{BlockArg, BufferId, DramBuffers};
 
@@ -124,15 +125,7 @@ where
                         .map_err(TtError::from)?;
                 }
             }
-            let ids = self.rep_ids(id)?;
-            self.placed.insert(
-                id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols,
-                    made: intern(format!("element-wise of {}", pa.made)),
-                }),
-            );
+            self.hold_split(id, cols, intern(format!("element-wise of {}", pa.made)))?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -271,15 +264,7 @@ where
                     f(self.mesh.card(c), &self.bufs[c], c, &tx, (o, w), &view)?;
                 }
             }
-            let ids = self.rep_ids(id)?;
-            self.placed.insert(
-                id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols,
-                    made: intern(format!("a block op of {}", px.made)),
-                }),
-            );
+            self.hold_split(id, cols, intern(format!("a block op of {}", px.made)))?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -433,15 +418,7 @@ where
                     .copy_blocks_partial(&t, &mine[c], dims, Some(&whole[c]))
                     .map_err(TtError::from)?;
             }
-            let ids = self.rep_ids(id)?;
-            self.placed.insert(
-                id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols,
-                    made: intern(format!("a block copy of {made}")),
-                }),
-            );
+            self.hold_split(id, cols, intern(format!("a block copy of {made}")))?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -489,12 +466,10 @@ where
                 self.mesh.card(c),
                 add,
                 block(h.at[0]),
-                Some(block(
-                    match SUM_ONE_BLOCK.load(std::sync::atomic::Ordering::Relaxed) {
-                        true => h.at[0],
-                        false => h.at[1],
-                    },
-                )),
+                Some(block(match SUM_ONE_BLOCK.on() {
+                    true => h.at[0],
+                    false => h.at[1],
+                })),
                 Some(BlockArg {
                     id: x[c],
                     at: [0, 0],
@@ -569,7 +544,7 @@ where
         // A tile a part: card 0's parts' partials first, then card 1's.
         let n = [p.cols[0].len(), p.cols[1].len()];
         let (id, into) = self.destination(rows, 32 * (n[0] + n[1]), Elem::F32)?;
-        let local = PICK_LOCAL.load(std::sync::atomic::Ordering::Relaxed);
+        let local = PICK_LOCAL.on();
         let result = (|| -> Result<(BufferId, [usize; 2]), TtError> {
             for c in 0..2 {
                 let at0 = if c == 0 { 0 } else { n[0] };
@@ -582,16 +557,8 @@ where
                         .map_err(TtError::from)?;
                 }
             }
-            let ids = self.rep_ids(id)?;
             let cols = [vec![(0, 32 * n[0])], vec![(32 * n[0], 32 * n[1])]];
-            self.placed.insert(
-                id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols,
-                    made: PICK,
-                }),
-            );
+            self.hold_split(id, cols, PICK)?;
             self.gather_for(id, "the pick's choice")?;
             let r = self.each("argmax", |bf, s, m| bf.argmax_of_partials(s, m.id(id)?))?;
             self.rep(r)

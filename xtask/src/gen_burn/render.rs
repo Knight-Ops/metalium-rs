@@ -67,7 +67,6 @@ const IMPORTS: &[(&str, &str)] = &[
         "QuantizationParametersPrimitive",
         "burn_backend::quantization::QuantizationParametersPrimitive",
     ),
-    ("IndexingUpdateOp", "burn_backend::tensor::IndexingUpdateOp"),
     ("Future", "core::future::Future"),
 ];
 
@@ -75,7 +74,7 @@ const IMPORTS: &[(&str, &str)] = &[
 /// primitive types, and paths.
 const BUILTIN: &[&str] = &[
     "B", "usize", "bool", "f64", "f32", "i64", "u64", "u32", "i32", "Output", "Send", "Result",
-    "static", "impl", "crate", "tensor", "mut",
+    "static", "impl", "crate", "mut",
 ];
 
 /// Whether a type names the backend, and so converts.
@@ -86,6 +85,13 @@ fn names_backend(ty: &str) -> bool {
 fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty() && !w.chars().next().unwrap().is_ascii_digit())
+}
+
+/// The names a type is written with that must be in scope: a path's segments after its first are not.
+fn named(ty: &str) -> impl Iterator<Item = &str> {
+    let path = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+    ty.split(move |c| !path(c))
+        .filter_map(|path| words(path).next())
 }
 
 /// `B` replaced by the backend, and `crate::` by `burn_backend::`.
@@ -451,7 +457,7 @@ pub fn render(
         impls.push_str(&format!("impl {tr}<TtBackend> for TtBackend {{\n"));
         for m in methods {
             let types = m.args.iter().map(|(_, ty)| ty).chain(&m.ret);
-            used.extend(types.flat_map(|ty| words(ty)).map(str::to_string));
+            used.extend(types.flat_map(|ty| named(ty)).map(str::to_string));
             impls.push_str(&Call::of(tr, m).render(hand.contains(&m.name.as_str())));
         }
         impls.push_str("}\n\n");
@@ -504,7 +510,7 @@ fn imports(used: &BTreeSet<String>) -> Result<String, String> {
         if path.starts_with("alloc_vec") || path.starts_with("core::option") {
             continue;
         }
-        imports.push_str(&format!("#[allow(unused_imports)]\nuse {path};\n"));
+        imports.push_str(&format!("use {path};\n"));
     }
     Ok(imports)
 }

@@ -175,9 +175,12 @@ pub fn send_into(sends: &[(&[TtTensor], &[TtTensor])]) -> Result<(), TtError> {
         for t in *into {
             server::written_in_place(t.to_dram().buffer.id);
         }
-        let sources = engine_ids(sent[0].device, sent)?;
-        let lands = engine_ids(into[0].device, into)?;
-        engine_sends.push((ends[0], ends[1], sources, lands));
+        engine_sends.push(EngineSend {
+            from: ends[0],
+            to: ends[1],
+            sent: engine_ids(sent[0].device, sent)?,
+            into: engine_ids(into[0].device, into)?,
+        });
     }
     server::try_run(mesh[0], move |e, _| {
         let group = e.mesh_group().ok_or_else(not_a_group)?;
@@ -207,8 +210,9 @@ pub fn run_slot<'a>(
         let Some(slot) = slot.take() else {
             return Ok(vec![None]);
         };
-        let (trace, inputs, outputs) = slot.trace.on(device, slot.inputs, slot.outputs)?;
-        return server::run_generic_trace(device, trace, inputs, outputs).map(|r| vec![Some(r)]);
+        let job = slot.trace.job(device, slot.inputs, slot.outputs)?;
+        let run = server::run_generic_trace(device, job.trace, job.inputs, job.outputs)?;
+        return Ok(vec![Some(run)]);
     }
     let (cards, mesh) = cards_of(devices, "a slot")?;
     let mut jobs: Vec<Option<SlotJob>> = Vec::new();
@@ -221,21 +225,12 @@ pub fn run_slot<'a>(
     }
     for ((slot, &device), &card) in slots.into_iter().zip(devices).zip(&cards) {
         let Some(slot) = slot else { continue };
-        let (trace, inputs, outputs) = slot.trace.on(device, slot.inputs, slot.outputs)?;
-        jobs[card] = server::try_run(device, move |_, ids| {
+        let job = slot.trace.job(device, slot.inputs, slot.outputs)?;
+        let job = server::try_run(device, move |_, ids| {
             ids.healthy()?;
-            Ok::<_, TtError>(Some(SlotJob {
-                trace,
-                inputs: inputs
-                    .into_iter()
-                    .map(|(b, p)| ids.get(b).map(|b| (b, p)))
-                    .collect::<Result<_, _>>()?,
-                outputs: outputs
-                    .into_iter()
-                    .map(|(b, k)| ids.get(b).map(|b| (b, k)))
-                    .collect::<Result<_, _>>()?,
-            }))
+            job.numbered(|id| ids.get(id))
         })??;
+        jobs[card] = Some(job);
     }
     let mut runs = server::try_run(mesh[0], move |e, _| {
         e.mesh_group().ok_or_else(not_a_group)?.run_slot(jobs)

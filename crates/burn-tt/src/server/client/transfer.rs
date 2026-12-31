@@ -332,10 +332,6 @@ pub(crate) fn upload_bits(
     .0
 }
 
-pub(crate) fn download_bf16(device: TtDevice, id: BufferId, rows: usize, cols: usize) -> Vec<u16> {
-    try_download_bf16(device, id, rows, cols).unwrap_or_else(|e| panic!("{e}"))
-}
-
 /// Download any buffer's datums as bits.
 pub(crate) fn try_download_bits(
     device: TtDevice,
@@ -360,11 +356,6 @@ pub(crate) fn try_download_bits(
     Ok(v)
 }
 
-/// [`try_download_bits`], panicking on a device error.
-pub(crate) fn download_bits(device: TtDevice, id: BufferId, rows: usize, cols: usize) -> Vec<u32> {
-    try_download_bits(device, id, rows, cols).unwrap_or_else(|e| panic!("{e}"))
-}
-
 /// Download. `rows` and `cols` are the buffer's, for the traffic count.
 pub(crate) fn try_download(
     device: TtDevice,
@@ -387,11 +378,6 @@ pub(crate) fn try_download(
     crate::traffic::downloaded(rows, cols);
     crate::report::downloaded(rows, cols);
     Ok(v)
-}
-
-/// [`try_download`], panicking on a device error.
-pub(crate) fn download(device: TtDevice, id: BufferId, rows: usize, cols: usize) -> Vec<f32> {
-    try_download(device, id, rows, cols).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Free, without waiting; nothing to do if the device has gone.

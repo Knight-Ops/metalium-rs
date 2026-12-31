@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use burn::tensor::DType;
-use burn_tt::{SharedStateTraces, TileRows, TtDevice, TtTensor};
+use burn_tt::{Copied, SharedStateTraces, TileRows, TtDevice, TtTensor};
 
 use crate::generate::{float_input, FixedShapeCache, GenerateError, Kept, Key, TracedBackend};
 use crate::prefix_store::{Found, PrefixStore, Save};
@@ -133,12 +133,12 @@ impl Pages {
         set: &SharedStateTraces<Key>,
         chunk: usize,
         page: usize,
-        out: bool,
+        copied: Copied,
     ) -> Result<(), GenerateError> {
         for (l, t) in self.lies.iter().zip(&self.pages[page]) {
             for h in 0..l.heads {
                 let at = h * l.rows + chunk * l.chunk;
-                set.copy_state_rows(l.i, at, t, h * l.chunk, l.chunk, out)?;
+                set.copy_state_rows(l.i, at, t, h * l.chunk, l.chunk, copied)?;
             }
         }
         Ok(())
@@ -479,7 +479,7 @@ impl Saved {
         };
         for (cache, (set, kept)) in caches.iter().zip(of) {
             for (chunk, &page) in pages.iter().enumerate().skip(live / store.chunk()) {
-                cache.copy(set, chunk, page, false)?;
+                cache.copy(set, chunk, page, Copied::IntoState)?;
             }
             if let Some(mark) = mark {
                 kept.take(at, &cache.marks[mark])?;
@@ -492,7 +492,7 @@ impl Saved {
 fn copy_out(caches: &[Pages], save: &Save, of: &mut [Of<'_>]) -> Result<(), GenerateError> {
     for (cache, (set, kept)) in caches.iter().zip(of) {
         for &(chunk, page) in &save.pages {
-            cache.copy(set, chunk, page, true)?;
+            cache.copy(set, chunk, page, Copied::OutOfState)?;
         }
         for &(position, mark) in &save.marks {
             kept.give(position, &cache.marks[mark])?;

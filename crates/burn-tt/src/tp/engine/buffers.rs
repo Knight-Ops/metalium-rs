@@ -120,7 +120,7 @@ where
                 }
                 _ => Owner::Eager,
             };
-            let ready = match REUSE_AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+            let ready = match REUSE_AT_ONCE.on() {
                 true => self.exchanges,
                 false => self.exchanges + 1,
             };

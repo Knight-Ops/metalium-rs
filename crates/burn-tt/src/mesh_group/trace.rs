@@ -7,6 +7,10 @@ use burn_backend::TensorMetadata;
 use super::{Begin, GroupJob, GroupRun, Members};
 use crate::error::TtError;
 use crate::server::{self, BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
+use crate::trace::capture::{
+    first_outputs, forgetting_failures, own_buffer, write_back, Step, Updates,
+};
+use crate::trace::{Capturing, Donation};
 use crate::{TtDevice, TtTensor};
 
 /// A trace of every card's work and the exchanges between them, replayed together: one trace a
@@ -22,6 +26,9 @@ pub struct GroupTrace {
     /// Of a trace put back from a snapshot: every buffer its build made (`crate::snapshot`).
     _made: Option<Made>,
 }
+
+/// A trace, and each card's outputs of its capture's run.
+pub(super) type Taken = (GroupTrace, Vec<Vec<OutputPayload>>);
 
 /// Every buffer a build made.
 pub(crate) type Made = Arc<Vec<Arc<crate::tensor::Buffer>>>;
@@ -68,42 +75,84 @@ impl Drop for OpenCapture<'_> {
     }
 }
 
+/// The buffers of the outputs `outs[c]` of each card `devices[c]`, and how each is read.
+fn outputs_of(
+    devices: &[TtDevice],
+    outs: &[Vec<TtTensor>],
+) -> Result<Vec<Vec<(BufferId, OutputKind)>>, TtError> {
+    if outs.len() != devices.len() {
+        return Err(TtError::Device(format!(
+            "outputs of {} cards from a trace of {}",
+            outs.len(),
+            devices.len()
+        )));
+    }
+    let of = |(&device, outs): (&TtDevice, &Vec<TtTensor>)| {
+        let each = outs.iter().map(|o| {
+            let d = o.dram().ok_or_else(|| {
+                TtError::Device("a trace output must be computed on the device".into())
+            })?;
+            if o.device != device || d.transposed {
+                return Err(TtError::Device(
+                    "a group's trace's outputs are plain tensors on their own card".into(),
+                ));
+            }
+            Ok((d.buffer.id, OutputKind::of(o)))
+        });
+        each.collect()
+    };
+    devices.iter().zip(outs).map(of).collect()
+}
+
 impl GroupTrace {
     /// Capture `f` on `devices`, cards of one mesh, all of them or some: `inputs[c]` are card `c`'s trace
     /// inputs (each owning its buffer: every replay writes it), and `f` returns each card's
     /// outputs and `(new, state)` pairs to write in place (a training step's parameters, any
     /// card's), as `crate::TracedInference::capture_training`. The capture runs `f` once: each
     /// card's outputs are returned, read back.
-    #[allow(clippy::type_complexity)]
     pub fn capture<I: AsRef<[TtTensor]>, O: Into<Vec<Vec<TtTensor>>>>(
         devices: impl AsRef<[TtDevice]>,
         inputs: impl IntoIterator<Item = I>,
-        f: impl FnOnce() -> (O, Vec<(TtTensor, TtTensor)>),
+        f: impl FnOnce() -> (O, Updates),
     ) -> Result<(Self, Vec<Vec<OutputPayload>>), TtError> {
-        let (devices, inputs) = (devices.as_ref(), inputs.into_iter().collect::<Vec<_>>());
+        let inputs: Vec<I> = inputs.into_iter().collect();
         let inputs: Vec<&[TtTensor]> = inputs.iter().map(I::as_ref).collect();
         let f = || {
             let (outs, updates) = f();
             (outs.into(), updates)
         };
-        let taken = Self::capture_as(devices, &inputs, &[], Begin::Plain, true, f)?;
+        let (devices, step) = (devices.as_ref(), Step::Training);
+        let taken = Self::capture_once(devices, &inputs, &[], Begin::Plain, step, f)?;
         Ok(taken.expect("a plain capture always opens"))
     }
 
-    /// One capture opened as `begin` says, of a `training` step or of an inference step that owns
-    /// `donated`, the state it writes in place while it runs ([`GroupStateTraces`]). `None` where
-    /// `begin` has no plan to apply.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn capture_as(
+    /// One capture opened as `begin` says, of a step that owns `donated`, the state it writes in
+    /// place while it runs ([`super::GroupStateTraces`]). `None` where `begin` has no plan to apply.
+    pub(super) fn capture_once(
         devices: &[TtDevice],
         inputs: &[&[TtTensor]],
         donated: &[TtTensor],
         begin: Begin,
-        training: bool,
-        f: impl FnOnce() -> (Vec<Vec<TtTensor>>, Vec<(TtTensor, TtTensor)>),
-    ) -> Result<Option<(Self, Vec<Vec<OutputPayload>>)>, TtError> {
+        step: Step,
+        f: impl FnOnce() -> (Vec<Vec<TtTensor>>, Updates),
+    ) -> Result<Option<Taken>, TtError> {
         crate::trace::may_build()?;
         let on = Members::of(devices, "a group's trace")?;
+        forgetting_failures(devices, || {
+            Self::capture_on(on, inputs, donated, begin, step, f)
+        })
+    }
+
+    fn capture_on(
+        on: Members,
+        inputs: &[&[TtTensor]],
+        donated: &[TtTensor],
+        begin: Begin,
+        step: Step,
+        f: impl FnOnce() -> (Vec<Vec<TtTensor>>, Updates),
+    ) -> Result<Option<Taken>, TtError> {
+        let _span = crate::startup::span(crate::startup::Stage::Capture);
+        let devices = &on.devices[..];
         if inputs.len() != devices.len() {
             return Err(TtError::Device(format!(
                 "inputs of {} cards for a trace of {}",
@@ -111,20 +160,14 @@ impl GroupTrace {
                 devices.len()
             )));
         }
-        for (c, ins) in inputs.iter().enumerate() {
-            for t in *ins {
-                if t.device != devices[c] || !t.is_storable() {
+        for (&device, inputs) in devices.iter().zip(inputs) {
+            for t in *inputs {
+                if t.device != device || !t.is_storable() {
                     return Err(TtError::Device(
                         "a group's trace's inputs are storable tensors on their own card".into(),
                     ));
                 }
-                let d = t.to_dram();
-                if d.transposed || d.buffer.parent.is_some() {
-                    return Err(TtError::Device(
-                        "a trace input must own its buffer: not a transposed or row view".into(),
-                    ));
-                }
-                server::written_in_place(d.buffer.id);
+                server::written_in_place(own_buffer(t, "a trace input")?);
             }
         }
         let in_ids = devices.iter().zip(inputs);
@@ -138,16 +181,15 @@ impl GroupTrace {
                 "a group's trace under one numeric contract, not {numerics:?}"
             )));
         }
-        let donation = crate::trace::Donation::of(donated);
+        let donation = Donation::of(donated);
         // The other cards' queues drained, then the capture opened on every card.
         let opened = on.run(move |g, cards| g.begin_trace(cards, begin))?;
         if !opened {
             return Ok(None);
         }
-        // A training step's capture (as `TracedTrainingStep`'s): nothing derived from a
-        // parameter is kept, since the replays write the parameters.
+        // The group's capture is one for all the cards, ended by `capture`: a card has none of its own.
         let guards = devices.iter().map(|&d| {
-            let mut guard = crate::trace::Capturing::new(d, training);
+            let mut guard = Capturing::new(d, step == Step::Training);
             guard.open = false;
             guard
         });
@@ -159,83 +201,27 @@ impl GroupTrace {
         // In the reverse order: each restores the thread's contract the one before it left.
         while contracts.pop().is_some() {}
         drop(donation);
-        let mut held = Vec::new();
-        for (new, state) in updates {
-            if new.device != state.device {
-                return Err(TtError::Device(
-                    "a state update must stay on its card".into(),
-                ));
-            }
-            let (n, s) = (new.to_dram(), state.to_dram());
-            if n.transposed || s.transposed || s.buffer.parent.is_some() {
-                return Err(TtError::Device(
-                    "state must own its buffer, and neither side be a transposed view".into(),
-                ));
-            }
-            if n.buffer.id == s.buffer.id {
-                server::written_in_place(s.buffer.id);
-            } else {
-                server::copy_into(state.device, n.buffer.id, s.buffer.id)?;
-            }
-            held.push(new);
-            held.push(state);
-        }
-        if outs.len() != devices.len() {
-            return Err(TtError::Device(format!(
-                "outputs of {} cards from a trace of {}",
-                outs.len(),
-                devices.len()
-            )));
-        }
-        for (c, os) in outs.iter().enumerate() {
-            for o in os {
-                let d = o.dram().ok_or_else(|| {
-                    TtError::Device("a trace output must be computed on the device".into())
-                })?;
-                if o.device != devices[c] || d.transposed {
-                    return Err(TtError::Device(
-                        "a group's trace's outputs are plain tensors on their own card".into(),
-                    ));
-                }
-            }
-        }
+        let held = write_back(updates, devices)?;
+        let out_info = outputs_of(devices, &outs)?;
         let id = capture.end()?;
         drop(guards);
         let (mut out_ids, mut first) = (Vec::new(), Vec::new());
-        for (&device, outs) in devices.iter().zip(&outs) {
-            let ids = engine_ids(device, outs)?;
-            let ids: Vec<(BufferId, OutputKind)> = ids
-                .into_iter()
-                .zip(outs)
-                .map(|(i, o)| (i, OutputKind::of(o)))
-                .collect();
-            let wanted = ids.clone();
-            out_ids.push(ids);
-            first.push(server::try_run(device, move |e, _| {
-                wanted
-                    .iter()
-                    .map(|&(b, kind)| match kind {
-                        OutputKind::F32 => e.download(b).map(OutputPayload::F32),
-                        OutputKind::Bits => e.download_bits(b).map(OutputPayload::Bits),
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })??);
+        for ((&device, outs), wanted) in devices.iter().zip(&outs).zip(out_info) {
+            let kinds = wanted.iter().map(|&(_, kind)| kind);
+            out_ids.push(engine_ids(device, outs)?.into_iter().zip(kinds).collect());
+            first.push(first_outputs(device, wanted)?);
         }
-        let out_tensors = outs.clone();
-        held.extend(outs.into_iter().flatten());
-        Ok(Some((
-            GroupTrace {
-                on,
-                id,
-                inputs: in_ids,
-                outputs: out_ids,
-                in_tensors: inputs.iter().map(|i| i.to_vec()).collect(),
-                out_tensors,
-                _held: held,
-                _made: None,
-            },
-            first,
-        )))
+        let trace = GroupTrace {
+            on,
+            id,
+            inputs: in_ids,
+            outputs: out_ids,
+            in_tensors: inputs.iter().map(|i| i.to_vec()).collect(),
+            out_tensors: outs,
+            _held: held,
+            _made: None,
+        };
+        Ok(Some((trace, first)))
     }
 
     pub(crate) fn id(&self) -> EngineTrace {

@@ -142,7 +142,7 @@ pub use trace::{
     set_l1_region, set_profile_buffer, set_residency, set_state_in_place,
 };
 pub use trace::{
-    may_build, overwrite, stop_builds, tensors_read_by, SetFootprint, SharedStateTraces,
+    may_build, overwrite, stop_builds, tensors_read_by, Copied, SetFootprint, SharedStateTraces,
     StartedStep, StepKind, StepState, StepTiming, Trace, TracedInference, TracedTrainingStep,
 };
 /// Where a model's startup goes, stage by stage: [`tt_kernels::startup`].

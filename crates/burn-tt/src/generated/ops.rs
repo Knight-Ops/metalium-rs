@@ -8,69 +8,38 @@
 // Signatures mirror Burn's traits, including explicit Future bounds.
 #![allow(clippy::too_many_arguments, clippy::manual_async_fn, unused_variables)]
 
-#[allow(unused_imports)]
 use burn_backend::ops::AttentionModuleOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::ConvOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::ConvTransposeOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::DeformConv2dBackward;
-#[allow(unused_imports)]
 use burn_backend::ops::DeformConvOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::GridSampleOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::InterpolateOptions;
-#[allow(unused_imports)]
 use burn_backend::ops::MaxPool2dBackward;
-#[allow(unused_imports)]
 use burn_backend::ops::MaxPool2dWithIndices;
-#[allow(unused_imports)]
 use burn_backend::ops::TransactionPrimitive;
-#[allow(unused_imports)]
 use burn_backend::ops::TransactionPrimitiveData;
-#[allow(unused_imports)]
 use burn_backend::ops::UnfoldOptions;
 use burn_backend::ops::{
     ActivationOps, BoolTensorOps, FloatTensorOps, IntTensorOps, ModuleOps, QTensorOps,
     TransactionOps,
 };
-#[allow(unused_imports)]
 use burn_backend::quantization::QuantScheme;
-#[allow(unused_imports)]
 use burn_backend::quantization::QuantizationParametersPrimitive;
-#[allow(unused_imports)]
 use burn_backend::tensor::BoolTensor;
-#[allow(unused_imports)]
 use burn_backend::tensor::Device;
-#[allow(unused_imports)]
 use burn_backend::tensor::FloatTensor;
-#[allow(unused_imports)]
-use burn_backend::tensor::IndexingUpdateOp;
-#[allow(unused_imports)]
 use burn_backend::tensor::IntTensor;
-#[allow(unused_imports)]
 use burn_backend::tensor::QuantizedTensor;
-#[allow(unused_imports)]
 use burn_backend::BoolDType;
-#[allow(unused_imports)]
 use burn_backend::Distribution;
-#[allow(unused_imports)]
 use burn_backend::ExecutionError;
-#[allow(unused_imports)]
 use burn_backend::FloatDType;
-#[allow(unused_imports)]
 use burn_backend::IntDType;
-#[allow(unused_imports)]
 use burn_backend::Scalar;
-#[allow(unused_imports)]
 use burn_backend::Shape;
-#[allow(unused_imports)]
 use burn_backend::Slice;
-#[allow(unused_imports)]
 use burn_backend::TensorData;
-#[allow(unused_imports)]
 use core::future::Future;
 
 use crate::TtBackend;

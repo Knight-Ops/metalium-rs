@@ -34,6 +34,15 @@ pub(crate) struct BurnTtConfig {
     /// `TT_SECTIONS`, set and not `0`: model code's sections name its ops
     /// ([`crate::profile::section`]).
     pub(crate) sections: bool,
+    /// `TT_SCRATCH_SHARING=0` clears it: a device's traces share their scratch where they reuse it
+    /// (`Session::set_scratch_sharing`).
+    pub(crate) scratch_sharing: bool,
+    /// `TT_TRACE_FALLBACK`, set: say where a tensor is downloaded for a host op.
+    pub(crate) trace_fallback: bool,
+    /// `TT_CHAIN_FUSION=0` clears it: element-wise graphs fuse (`crate::fusion::dag`).
+    pub(crate) chain_fusion: bool,
+    /// `TT_CHAIN_REACH=0` clears it: element-wise graphs reach past one shape.
+    pub(crate) chain_reach: bool,
 }
 
 impl BurnTtConfig {
@@ -45,10 +54,15 @@ impl BurnTtConfig {
 
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
         let one = |name| get(name).is_some_and(|v| v == "1");
+        let unless_zero = |name| get(name).is_none_or(|v| v != "0");
         Self {
             report: one("TT_REPORT"),
             strict: one("TT_STRICT"),
             sections: get("TT_SECTIONS").is_some_and(|v| v != "0"),
+            scratch_sharing: unless_zero("TT_SCRATCH_SHARING"),
+            trace_fallback: get("TT_TRACE_FALLBACK").is_some(),
+            chain_fusion: unless_zero("TT_CHAIN_FUSION"),
+            chain_reach: unless_zero("TT_CHAIN_REACH"),
         }
     }
 }
@@ -147,6 +161,74 @@ impl SessionConfig {
         if self.tilize == Tilize::Card {
             session.set_tilize(Tilize::Card);
         }
+    }
+}
+
+/// How the tensor-parallel engine runs ([`crate::tp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TpConfig {
+    /// `TT_TP_EXCHANGES`: `none`, a meter, leaves the exchanges out
+    /// ([`crate::tp::probe_no_exchanges`]); `all` runs them.
+    pub(crate) no_exchanges: Option<bool>,
+    /// `TT_TP_RESERVE_TILES`: tiles a card's gather reserve grows by at least.
+    pub(crate) reserve_tiles: usize,
+}
+
+impl TpConfig {
+    pub(crate) fn from_env() -> Result<Self, TtError> {
+        Self::read(env)
+    }
+
+    fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self, TtError> {
+        for retired in [
+            "TT_TP_LAYOUT",
+            "TT_TP_GATHER",
+            "TT_TP_PARTIALS",
+            "TT_TP_DENSE",
+            "TT_TP_SUM",
+        ] {
+            if let Some(v) = get(retired) {
+                return Err(TtError::Device(format!(
+                    "{retired}={v}: retired (the Megatron layout is tensor parallelism's only \
+                     layout, its partials dense up to 16 rows; \
+                     docs/learnings/failed-approaches.md)"
+                )));
+            }
+        }
+        Ok(Self {
+            no_exchanges: match get("TT_TP_EXCHANGES").as_deref() {
+                None => None,
+                Some("none") => Some(true),
+                Some("all") => Some(false),
+                Some(v) => {
+                    let expected = "`all` (the default) or `none` (a meter: every gather but the \
+                                    pick's the exchange op alone, results wrong)";
+                    return Err(invalid("TT_TP_EXCHANGES", v, expected));
+                }
+            },
+            reserve_tiles: match get("TT_TP_RESERVE_TILES") {
+                None => crate::tp::RESERVE_TILES,
+                Some(v) => {
+                    (v.parse()).map_err(|_| invalid("TT_TP_RESERVE_TILES", &v, "a tile count"))?
+                }
+            },
+        })
+    }
+}
+
+/// `TT_ROW_PARALLEL=halves` ([`crate::tp::set_row_parallel_halves`]): read each time a weight is placed.
+pub(crate) fn row_parallel_halves() -> Result<bool, TtError> {
+    halves(env("TT_ROW_PARALLEL").as_deref())
+}
+
+fn halves(value: Option<&str>) -> Result<bool, TtError> {
+    match value {
+        None | Some("chain") => Ok(false),
+        Some("halves") => Ok(true),
+        Some(other) => Err(TtError::unsupported(format!(
+            "TT_ROW_PARALLEL={other}: `chain` (the default: one `K` chain a product) or `halves` \
+             (the Megatron layout's two `K` halves, added in F32 and rounded once)"
+        ))),
     }
 }
 
@@ -265,7 +347,11 @@ mod tests {
             BurnTtConfig {
                 report: false,
                 strict: false,
-                sections: false
+                sections: false,
+                scratch_sharing: true,
+                trace_fallback: false,
+                chain_fusion: true,
+                chain_reach: true,
             }
         );
         assert_eq!(
@@ -294,6 +380,14 @@ mod tests {
         ]));
         assert!(all.report && all.strict && all.sections);
         assert!(!BurnTtConfig::read(only(&[("TT_SECTIONS", "0")])).sections);
+        let off = BurnTtConfig::read(only(&[
+            ("TT_SCRATCH_SHARING", "0"),
+            ("TT_CHAIN_FUSION", "0"),
+            ("TT_CHAIN_REACH", "0"),
+            ("TT_TRACE_FALLBACK", ""),
+        ]));
+        assert!(!off.scratch_sharing && !off.chain_fusion && !off.chain_reach);
+        assert!(off.trace_fallback);
 
         let session = SessionConfig::read(only(&[
             ("TT_PIPELINE", "0"),
@@ -325,6 +419,32 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn tensor_parallel_settings_take_their_values_and_refuse_others_by_name() {
+        let plain = TpConfig {
+            no_exchanges: None,
+            reserve_tiles: crate::tp::RESERVE_TILES,
+        };
+        assert_eq!(TpConfig::read(|_| None).unwrap(), plain);
+        let set = [("TT_TP_EXCHANGES", "none"), ("TT_TP_RESERVE_TILES", "64")];
+        let set = TpConfig::read(only(&set)).unwrap();
+        assert_eq!((set.no_exchanges, set.reserve_tiles), (Some(true), 64));
+        for (name, why) in [
+            ("TT_TP_EXCHANGES", "expected `all`"),
+            ("TT_TP_RESERVE_TILES", "expected a tile count"),
+            ("TT_TP_LAYOUT", "retired"),
+        ] {
+            let refused = TpConfig::read(only(&[(name, "x")]))
+                .unwrap_err()
+                .to_string();
+            assert!(refused.starts_with(&format!("{name}=x: ")), "{refused}");
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert!(!halves(None).unwrap() && !halves(Some("chain")).unwrap());
+        assert!(halves(Some("halves")).unwrap());
+        assert!(halves(Some("x")).is_err());
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! [`PlacementOps`] over the two cards.
 
 use crate::error::TtError;
+use crate::profile::intern;
 use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::BufferId;
 use crate::tp::layout::{check_units, deal_units};
 use crate::tp::place::expert_extent;
 use crate::tp::probes::PERTURB;
-use crate::tp::{intern, Experts, Pending, Placed, TpEngine};
+use crate::tp::{ExpertBlocks, Experts, Placed, TpEngine};
 use tt_device::Transport;
 use tt_kernels::session::Session;
 use tt_kernels::tensor::Elem;
@@ -21,7 +22,7 @@ where
         dim: usize,
         segments: &[(usize, usize)],
     ) -> Result<(), TtError> {
-        let perturb = PERTURB.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let perturb = PERTURB.take();
         match dim {
             // A row-parallel projection (`o`, `down`): dealt by its `K` rows (the Megatron
             // layout).
@@ -66,22 +67,24 @@ where
         format: Option<tt_kernels::bfp::BfpFormat>,
     ) -> Result<BufferId, TtError> {
         let _span = crate::startup::span(crate::startup::Stage::Deal);
-        let extent = expert_extent([rows, cols], dim, experts)?;
+        let (by, extent) = expert_extent([rows, cols], dim, experts)?;
         let half = extent / 2;
         let mut ids = [BufferId::MAX; 2];
         for c in 0..2 {
             // Card `c`'s half: rows `c half..` (dimension 0) or columns `c half..` of each row,
             // packed where it lies; only an F32 column half is copied out first.
             let s = self.mesh.card(c);
-            let made = match (dim, format) {
-                (0, Some(f)) => {
+            let made = match (by, format) {
+                (ExpertBlocks::Rows, Some(f)) => {
                     self.bufs[c].upload_bfp(s, &v[c * half * cols..][..half * cols], half, cols, f)
                 }
-                (0, None) => {
+                (ExpertBlocks::Rows, None) => {
                     self.bufs[c].upload(s, &v[c * half * cols..][..half * cols], half, cols)
                 }
-                (_, Some(f)) => self.bufs[c].upload_bfp_part(s, v, [cols, c * half], rows, half, f),
-                (_, None) => {
+                (ExpertBlocks::Columns, Some(f)) => {
+                    self.bufs[c].upload_bfp_part(s, v, [cols, c * half], rows, half, f)
+                }
+                (ExpertBlocks::Columns, None) => {
                     let part: Vec<f32> = {
                         let _copy = crate::startup::span(crate::startup::Stage::HostCopy);
                         (0..rows)
@@ -102,7 +105,7 @@ where
             }
         }
         Ok(self.name(Placed::Experts(Experts {
-            dim,
+            by,
             rows,
             cols,
             held: experts / 2,
@@ -158,15 +161,7 @@ where
                     .copy_into(&src, &into)
                     .map_err(TtError::from)?;
             }
-            let ids = self.rep_ids(id)?;
-            self.placed.insert(
-                id,
-                Placed::Pending(Pending {
-                    ids,
-                    cols: [vec![(0, w)], vec![(w, w)]],
-                    made,
-                }),
-            );
+            self.hold_split(id, [vec![(0, w)], vec![(w, w)]], made)?;
             self.gather_for(id, "the cards' sum")?;
             let sums = self.each("the cards' sum", |bf, s, mp| {
                 let t = bf.operand(mp.id(id)?)?;

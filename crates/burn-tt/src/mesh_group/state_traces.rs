@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use burn_backend::TensorMetadata;
-
 use super::trace::GroupTrace;
 use super::{Begin, Members};
 use crate::error::TtError;
-use crate::server::{self, OutputPayload};
+use crate::server::OutputPayload;
+use crate::trace::capture::{replacing, Step, Updates};
+use crate::trace::passes::{capture_planned, graph_key, kept_plan_name, Captures};
 use crate::{TtDevice, TtTensor};
 
 /// Traces over a group's cards that share one state on each, written back in place by every replay:
@@ -150,141 +150,103 @@ impl<K: Ord + Copy + std::fmt::Debug> GroupStateTraces<K> {
                 "a trace keyed {key:?} is already in the set"
             )));
         }
-        let plan = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            let numerics = crate::numerics(self.on.devices[0])?;
-            (format!("{key:?}"), numerics).hash(&mut h);
-            let state = self.state.iter().map(Vec::as_slice);
-            for t in inputs.iter().copied().chain(state) {
-                for t in t {
-                    (t.shape(), format!("{:?}", t.dtype())).hash(&mut h);
-                }
-            }
-            h.finish()
+        let devices = &self.on.devices[..];
+        let numerics = crate::numerics(devices[0])?;
+        let tensors = || {
+            let inputs = inputs.iter().copied().flatten();
+            inputs.chain(self.state.iter().flatten())
         };
+        let plan = graph_key("group", &key, numerics, tensors());
         if let Some(name) = &self.plan_name {
-            let tensors = inputs
-                .iter()
-                .copied()
-                .flatten()
-                .chain(self.state.iter().flatten());
-            let numerics = crate::numerics(self.on.devices[0])?;
-            let named = crate::trace::kept_plan_name(name, &key, numerics, tensors);
+            let named = kept_plan_name(name, &key, numerics, tensors());
             self.on.run(move |g, cards| {
                 g.keep_plan_as(cards, plan, &named);
                 Ok(())
             })?;
         }
-        self.on.run(|g, cards| {
-            g.set_scratch_sharing(cards, crate::trace::shares_scratch());
-            Ok(())
-        })?;
-        let taken = self.capture_passes(plan, inputs, &mut f);
-        let unspread = self.on.run(|g, cards| {
-            g.set_scratch_sharing(cards, false);
-            g.set_spread_capture(cards, false);
-            Ok(())
-        });
+        let donated: Vec<TtTensor> = self.state.iter().flatten().cloned().collect();
+        let mut mismatch = None;
+        let mut step = OnCards {
+            on: &self.on,
+            inputs,
+            state: &donated,
+            f: || {
+                let (outs, new) = f();
+                let updates = updates_of(new, &self.state).unwrap_or_else(|why| {
+                    // Nothing written back: the trace is dropped below.
+                    mismatch = Some(why);
+                    Vec::new()
+                });
+                (outs, updates)
+            },
+        };
+        let taken = capture_planned(&mut step, plan);
         let (trace, first) = taken.map_err(|cause| TtError::Op {
-            what: format!("the capture of {key:?} on {} cards", self.on.devices.len()),
-            device: self.on.devices[0],
+            what: format!("the capture of {key:?} on {} cards", devices.len()),
+            device: devices[0],
             cause: Arc::new(cause),
         })?;
-        unspread?;
+        if let Some(why) = mismatch {
+            return Err(TtError::Device(why));
+        }
         self.traces.insert(key, trace);
         Ok(first)
     }
+}
 
-    #[allow(clippy::type_complexity)]
-    fn capture_passes(
-        &self,
-        plan: u64,
-        inputs: &[&[TtTensor]],
-        f: &mut impl FnMut() -> GroupStep,
-    ) -> Result<(GroupTrace, Vec<Vec<OutputPayload>>), TtError> {
-        match self.capture_packed(inputs, Begin::Cached(plan), f) {
-            Ok(Some(taken)) => return Ok(taken),
-            Ok(None) => {}
-            Err(e) => eprintln!("burn-tt: the group's kept residency plan was refused: {e}"),
-        }
-        let planned = self.capture_packed(inputs, Begin::Planning, f)?;
-        let planned = planned.expect("a plan pass always opens");
-        if !self.on.run(|g, cards| Ok(g.has_pending_plan(cards)))? {
-            return Ok(planned);
-        }
-        // Released first: its programs and the planned capture's would both hold the cache.
-        drop(planned);
-        match self.capture_packed(inputs, Begin::Planned(plan), f) {
-            Ok(Some(taken)) => return Ok(taken),
-            Ok(None) => {}
-            Err(e) => eprintln!("burn-tt: the group's planned capture was refused: {e}"),
-        }
-        let plain = self.capture_packed(inputs, Begin::Plain, f)?;
-        Ok(plain.expect("a plain capture always opens"))
+/// Each card's `new` state as what replaces its `state`, or why it does not.
+fn updates_of(new: Vec<Vec<TtTensor>>, state: &[Vec<TtTensor>]) -> Result<Updates, String> {
+    if new.len() != state.len() {
+        return Err(format!(
+            "the step returned the state of {} cards for {}",
+            new.len(),
+            state.len()
+        ));
     }
+    let mut updates = Vec::new();
+    for (c, (new, state)) in new.into_iter().zip(state).enumerate() {
+        updates.extend(replacing(new, state).map_err(|why| format!("card {c}: {why}"))?);
+    }
+    Ok(updates)
+}
 
-    #[allow(clippy::type_complexity)]
-    fn capture_packed(
-        &self,
-        inputs: &[&[TtTensor]],
-        mut begin: Begin,
-        f: &mut impl FnMut() -> GroupStep,
-    ) -> Result<Option<(GroupTrace, Vec<Vec<OutputPayload>>)>, TtError> {
-        let donated: Vec<TtTensor> = self.state.iter().flatten().cloned().collect();
-        let (mut packed, mut spread, mut outlived) = (false, false, 0);
-        loop {
-            let before = self.on.devices.iter();
-            let before = before.map(|&d| server::try_run(d, |_, ids| ids.first_failure()));
-            let before = before.collect::<Result<Vec<_>, _>>()?;
-            let mut wrong = None;
-            let got =
-                GroupTrace::capture_as(&self.on.devices, inputs, &donated, begin, false, || {
-                    let (outs, new) = f();
-                    let mut updates = Vec::new();
-                    if new.len() != self.state.len() {
-                        wrong = Some("a step's new state is not of its cards");
-                    }
-                    for (new, state) in new.into_iter().zip(&self.state) {
-                        let same = new.len() == state.len()
-                            && new
-                                .iter()
-                                .zip(state)
-                                .all(|(n, s)| n.shape() == s.shape() && n.dtype() == s.dtype());
-                        if !same {
-                            wrong = Some("a step's new state is not of its state's shapes");
-                        }
-                        updates.extend(new.into_iter().zip(state.iter().cloned()));
-                    }
-                    if wrong.is_some() {
-                        updates.clear();
-                    }
-                    (outs, updates)
-                });
-            if let Some(why) = wrong {
-                return Err(TtError::Device(why.into()));
-            }
-            let Err(e) = got else { return got };
-            // A refused capture kept nothing: what failed in it is forgotten with it.
-            for (d, before) in self.on.devices.iter().zip(before) {
-                server::try_run(*d, move |_, ids| ids.forget_failures_since(before))?;
-            }
-            match e.root() {
-                TtError::Outlived { .. } if outlived < 4 => {
-                    outlived += 1;
-                    // Its plan held, and is kept under its key.
-                    if let Begin::Planned(key) = begin {
-                        begin = Begin::Cached(key);
-                    }
-                    continue;
-                }
-                TtError::ProgramsScattered { .. } if !packed => packed = true,
-                TtError::ProgramsCrowded { .. } if !spread => spread = true,
-                _ => return Err(e),
-            }
-            eprintln!("burn-tt: {e}; the group's program caches cleared, capturing again");
-            self.on
-                .run(move |g, cards| g.repack_programs(cards, spread))?;
-        }
+/// An inference step to capture on several cards of a mesh ([`GroupStateTraces::capture`]).
+struct OnCards<'a, F> {
+    on: &'a Members,
+    inputs: &'a [&'a [TtTensor]],
+    state: &'a [TtTensor],
+    f: F,
+}
+
+impl<F: FnMut() -> (Vec<Vec<TtTensor>>, Updates)> Captures for OnCards<'_, F> {
+    type Taken = super::trace::Taken;
+
+    fn device(&self) -> TtDevice {
+        self.on.devices[0]
+    }
+    fn take(&mut self, begin: Begin) -> Result<Option<Self::Taken>, TtError> {
+        let (devices, step) = (&self.on.devices[..], Step::Inference);
+        GroupTrace::capture_once(devices, self.inputs, self.state, begin, step, &mut self.f)
+    }
+    fn has_pending_plan(&self) -> Result<bool, TtError> {
+        self.on.run(|g, cards| Ok(g.has_pending_plan(cards)))
+    }
+    fn share_scratch(&self, on: bool) -> Result<(), TtError> {
+        self.on.run(move |g, cards| {
+            g.set_scratch_sharing(cards, on);
+            Ok(())
+        })
+    }
+    fn spread(&self, on: bool) -> Result<(), TtError> {
+        self.on.run(move |g, cards| {
+            g.set_spread_capture(cards, on);
+            Ok(())
+        })
+    }
+    fn clear_scattered_programs(&self) -> Result<bool, TtError> {
+        self.on.run(|g, cards| g.clear_scattered_programs(cards))
+    }
+    fn clear_programs(&self) -> Result<(), TtError> {
+        self.on.run(|g, cards| g.clear_programs(cards))
     }
 }

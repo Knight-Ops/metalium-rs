@@ -85,7 +85,7 @@ use burn_tt::engine::{
     AttentionOps, BufferOps, CaptureOps, EltwiseOps, MatmulOps, PlacementOps, ProbeOps, ReduceOps,
     ReplayOps, RoundedOps, RowOps, RowWriteOps, TopKOps,
 };
-use burn_tt::tp::TpEngine;
+use burn_tt::tp::{PartDims, TpEngine};
 use burn_tt::{BufferId, EngineTrace, InputPayload, OutputKind, OutputPayload};
 use tt_device::Device;
 use tt_isa::eth::Ethernet;
@@ -1163,12 +1163,20 @@ fn decode_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
         let first = a.kv.div_ceil(2) * a.hd;
         assert_eq!(
             parts[0],
-            [(0, first, [a.len, first])],
+            [PartDims {
+                col0: 0,
+                cols: first,
+                tensor: [a.len, first]
+            }],
             "{what}: card 0's heads"
         );
         assert_eq!(
             parts[1],
-            [(first, a.kvw() - first, [a.len, a.kvw() - first])],
+            [PartDims {
+                col0: first,
+                cols: a.kvw() - first,
+                tensor: [a.len, a.kvw() - first]
+            }],
             "{what}: card 1's heads"
         );
     }
@@ -1599,7 +1607,7 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
         };
         let mut sides = [caches(e, true), caches(e, false)];
         let parts = e.probe_parts(sides[0][0]).expect("placed by heads");
-        assert_eq!(parts[0][0].2, [a.len, kvw / 2], "card 0's half");
+        assert_eq!(parts[0][0].tensor, [a.len, kvw / 2], "card 0's half");
         let items: Vec<Item> = (0..a.kv)
             .map(|h| Item {
                 q: [0, h * g * hd],

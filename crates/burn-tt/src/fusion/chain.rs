@@ -12,21 +12,17 @@
 //! scalars), so a match records each with what it must be; [`ChainMatch::bind`] checks them.
 
 mod patterns;
+mod steps;
 
-use patterns::{Arg, Step};
+use patterns::Arg;
 pub use patterns::{ChainKind, Expect};
 pub(crate) use patterns::{
     Pattern, L2_CLIP, MUL_ADD, PICK_NORMALIZE, PICK_RENORMALIZE, RMS_NORM, SCALED_SOFTMAX,
     SILU_MUL, SOFTMAX, SUM_PRODUCTS,
 };
 
-use burn_backend::DType;
 use burn_fusion::{FuserProperties, FuserStatus, OperationFuser};
-use burn_ir::{
-    BaseOperationIr, BinaryOpIr, CastOpIr, FloatOperationIr, GatherOpIr, MaskFillOpIr,
-    NumericOperationIr, OperationIr, ReduceDimOpIr, ScalarIr, ScalarOpIr, TensorId, TensorIr,
-    TensorStatus, UnaryOpIr,
-};
+use burn_ir::{NumericOperationIr, OperationIr, ScalarIr, TensorId, TensorIr, TensorStatus};
 
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +99,7 @@ impl ChainMatch {
 }
 
 /// A scalar operand as the stream carries it: a relative id, or a literal.
-fn scalar_ref(scalar: &ScalarIr) -> Option<ScalarRef> {
+pub(super) fn scalar_ref(scalar: &ScalarIr) -> Option<ScalarRef> {
     match scalar {
         ScalarIr::UInt(id) => Some(ScalarRef::Id(*id)),
         ScalarIr::Float(v) => Some(ScalarRef::Value(*v)),
@@ -167,188 +163,25 @@ impl ChainFuser {
             p.ops += 1;
             return true;
         }
-        let Some(step) = self.pattern.steps.get(p.steps).copied() else {
+        let Some(step) = self.pattern.steps.get(p.steps) else {
             return false;
         };
-        let out = match (step, operation) {
-            (
-                Step::CastF32,
-                OperationIr::BaseFloat(BaseOperationIr::Cast(CastOpIr { input, out })),
-            ) if input.dtype.is_float() && out.dtype == DType::F32 => {
-                if !p.read(Arg::Chain, input) {
-                    return false;
-                }
-                out
-            }
-            (
-                Step::CastBack,
-                OperationIr::BaseFloat(BaseOperationIr::Cast(CastOpIr { input, out })),
-            ) if p.inputs.first().is_some_and(|x| x.dtype == out.dtype) => {
-                if !p.read(Arg::Chain, input) {
-                    return false;
-                }
-                out
-            }
-            (
-                Step::MulScalar(expect),
-                OperationIr::NumericFloat(
-                    _,
-                    NumericOperationIr::MulScalar(ScalarOpIr { lhs, rhs, out }),
-                ),
-            )
-            | (
-                Step::AddScalar(expect),
-                OperationIr::NumericFloat(
-                    _,
-                    NumericOperationIr::AddScalar(ScalarOpIr { lhs, rhs, out }),
-                ),
-            ) => {
-                let Some(scalar) = scalar_ref(rhs) else {
-                    return false;
-                };
-                if !p.read(Arg::Chain, lhs) {
-                    return false;
-                }
-                p.scalars.push((scalar, expect));
-                out
-            }
-            (
-                Step::SumLast,
-                OperationIr::NumericFloat(
-                    _,
-                    NumericOperationIr::SumDim(ReduceDimOpIr {
-                        input, out, axis, ..
-                    }),
-                ),
-            )
-            | (
-                Step::MaxLast,
-                OperationIr::NumericFloat(
-                    _,
-                    NumericOperationIr::MaxDim(ReduceDimOpIr {
-                        input, out, axis, ..
-                    }),
-                ),
-            ) if *axis + 1 == input.shape.rank() => {
-                if !p.read(Arg::Chain, input) {
-                    return false;
-                }
-                out
-            }
-            (
-                Step::SumRows,
-                OperationIr::NumericFloat(
-                    _,
-                    NumericOperationIr::SumDim(ReduceDimOpIr {
-                        input, out, axis, ..
-                    }),
-                ),
-            ) if input.shape.rank() == 2 && *axis == 0 => {
-                if !p.read(Arg::Chain, input) {
-                    return false;
-                }
-                out
-            }
-            (
-                Step::GreaterElem(expect),
-                OperationIr::NumericFloat(
-                    _,
-                    NumericOperationIr::GreaterElem(ScalarOpIr { lhs, rhs, out }),
-                ),
-            ) => {
-                let Some(scalar) = scalar_ref(rhs) else {
-                    return false;
-                };
-                if !p.read(Arg::Chain, lhs) {
-                    return false;
-                }
-                p.scalars.push((scalar, expect));
-                out
-            }
-            (
-                Step::MaskFill(tensor_arg, mask_arg, expect),
-                OperationIr::BaseFloat(BaseOperationIr::MaskFill(MaskFillOpIr {
-                    tensor,
-                    mask,
-                    value,
-                    out,
-                })),
-            ) => {
-                let Some(scalar) = scalar_ref(value) else {
-                    return false;
-                };
-                if !p.read(tensor_arg, tensor) || !p.read(mask_arg, mask) {
-                    return false;
-                }
-                p.scalars.push((scalar, expect));
-                out
-            }
-            (
-                Step::Gather(a, b),
-                OperationIr::BaseFloat(BaseOperationIr::Gather(GatherOpIr {
-                    tensor,
-                    dim,
-                    indices,
-                    out,
-                })),
-            ) if *dim + 1 == tensor.shape.rank() => {
-                if !p.read(a, tensor) || !p.read(b, indices) {
-                    return false;
-                }
-                out
-            }
-            (
-                Step::Recip,
-                OperationIr::Float(_, FloatOperationIr::Recip(UnaryOpIr { input, out })),
-            )
-            | (Step::Exp, OperationIr::Float(_, FloatOperationIr::Exp(UnaryOpIr { input, out })))
-            | (Step::Log, OperationIr::Float(_, FloatOperationIr::Log(UnaryOpIr { input, out })))
-            | (
-                Step::Sqrt,
-                OperationIr::Float(_, FloatOperationIr::Sqrt(UnaryOpIr { input, out })),
-            ) => {
-                if !p.read(Arg::Chain, input) {
-                    return false;
-                }
-                out
-            }
-            (
-                Step::MeanLast,
-                OperationIr::NumericFloat(
-                    _,
-                    NumericOperationIr::MeanDim(ReduceDimOpIr {
-                        input, out, axis, ..
-                    }),
-                ),
-            ) if *axis + 1 == input.shape.rank() => {
-                if !p.read(Arg::Chain, input) {
-                    return false;
-                }
-                out
-            }
-            (
-                Step::Mul(a, b),
-                OperationIr::NumericFloat(_, NumericOperationIr::Mul(BinaryOpIr { lhs, rhs, out })),
-            )
-            | (
-                Step::Add(a, b),
-                OperationIr::NumericFloat(_, NumericOperationIr::Add(BinaryOpIr { lhs, rhs, out })),
-            )
-            | (
-                Step::Sub(a, b),
-                OperationIr::NumericFloat(_, NumericOperationIr::Sub(BinaryOpIr { lhs, rhs, out })),
-            )
-            | (
-                Step::Div(a, b),
-                OperationIr::NumericFloat(_, NumericOperationIr::Div(BinaryOpIr { lhs, rhs, out })),
-            ) => {
-                if !p.read(a, lhs) || !p.read(b, rhs) {
-                    return false;
-                }
-                out
-            }
-            _ => return false,
+        let Some(taken) = step.takes(operation, p.inputs.first().map(|x| x.dtype)) else {
+            return false;
         };
+        let scalar = match taken.scalar {
+            None => None,
+            Some((scalar, expect)) => match scalar_ref(scalar) {
+                None => return false,
+                Some(scalar) => Some((scalar, expect)),
+            },
+        };
+        let mut reads = taken.reads.into_iter().flatten();
+        if !reads.all(|(arg, tensor)| p.read(arg, tensor)) {
+            return false;
+        }
+        p.scalars.extend(scalar);
+        let out = taken.out;
         p.made.push((out.id, false));
         p.outs.push(out.clone());
         p.chain = Some(out.clone());
@@ -470,11 +303,10 @@ impl OperationFuser<TtOptimization> for ChainFuser {
     }
 
     fn finish(&mut self) -> TtOptimization {
-        TtOptimization::Chain(
-            self.best
-                .take()
-                .expect("finish called on a fuser with no match"),
-        )
+        let best = self.best.take();
+        TtOptimization::Chain(Box::new(
+            best.expect("finish called on a fuser with no match"),
+        ))
     }
 
     fn reset(&mut self) {
