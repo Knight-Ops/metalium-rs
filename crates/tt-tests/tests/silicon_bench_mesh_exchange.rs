@@ -462,8 +462,8 @@ const E1_MHZ: f64 = 1350.0;
 /// exchange's pickup and the next's on each sender (the chain's critical path
 /// on the E1).
 fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]], cols: usize) {
-    use tt_isa::eth::mover::event as ev;
-    let at = |t: &[tt_kernels::link::EthEvent], e: u32, seq: u32| {
+    use tt_isa::eth::mover::Event;
+    let at = |t: &[tt_kernels::link::EthEvent], e: Event, seq: u32| {
         t.iter()
             .find(|x| x.event == e && x.seq == seq)
             .map(|x| x.cycles)
@@ -472,17 +472,17 @@ fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]], cols: usize) {
         let (tx, rx) = (&ends[0], &ends[1]);
         let seqs: Vec<u32> = tx
             .iter()
-            .filter(|e| e.event == ev::SEND_PICKUP)
+            .filter(|e| e.event == Event::SEND_PICKUP)
             .map(|e| e.seq)
             .collect();
-        let span = |t: &[tt_kernels::link::EthEvent], a: u32, b: u32| -> Vec<f64> {
+        let span = |t: &[tt_kernels::link::EthEvent], a: Event, b: Event| -> Vec<f64> {
             seqs.iter()
                 .filter_map(|&q| Some(f64::from(at(t, b, q)?.wrapping_sub(at(t, a, q)?)) / E1_MHZ))
                 .collect()
         };
         let picks: Vec<u32> = tx
             .iter()
-            .filter(|e| e.event == ev::SEND_PICKUP)
+            .filter(|e| e.event == Event::SEND_PICKUP)
             .map(|e| e.cycles)
             .collect();
         let period: Vec<f64> = picks
@@ -492,31 +492,31 @@ fn e1_stages(rings: &[[Vec<tt_kernels::link::EthEvent>; 2]], cols: usize) {
         for (what, st) in [
             (
                 "sender: pickup -> pieces read",
-                span(tx, ev::SEND_PICKUP, ev::NOC_IN_DONE),
+                span(tx, Event::SEND_PICKUP, Event::NOC_IN_DONE),
             ),
             (
                 "sender: pieces read -> data sent",
-                span(tx, ev::NOC_IN_DONE, ev::DATA_SENT),
+                span(tx, Event::NOC_IN_DONE, Event::DATA_SENT),
             ),
             (
                 "sender: data sent -> record sent",
-                span(tx, ev::DATA_SENT, ev::RECORD_SENT),
+                span(tx, Event::DATA_SENT, Event::RECORD_SENT),
             ),
             (
                 "sender: record sent -> ack seen",
-                span(tx, ev::RECORD_SENT, ev::ACK_SEEN),
+                span(tx, Event::RECORD_SENT, Event::ACK_SEEN),
             ),
             (
                 "receiver: record seen -> landed",
-                span(rx, ev::RECORD_SEEN, ev::LANDED),
+                span(rx, Event::RECORD_SEEN, Event::LANDED),
             ),
             (
                 "receiver: landed -> pieces written",
-                span(rx, ev::LANDED, ev::NOC_OUT_DONE),
+                span(rx, Event::LANDED, Event::NOC_OUT_DONE),
             ),
             (
                 "receiver: pieces written -> ack sent (signal)",
-                span(rx, ev::NOC_OUT_DONE, ev::ACK_SENT),
+                span(rx, Event::NOC_OUT_DONE, Event::ACK_SENT),
             ),
             (
                 "sender: pickup to the next pickup (the chain's period)",

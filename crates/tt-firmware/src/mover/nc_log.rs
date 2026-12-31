@@ -11,7 +11,7 @@ use super::{rd, wall_clock, wr, IS_NC, TXN};
 use crate::M;
 use tt_firmware::{noc, publish, LocalCell};
 use tt_isa::dm::trace_mode::{TraceFlags, TraceWord};
-use tt_isa::dm::{self, op};
+use tt_isa::dm::{self, op, MoverError};
 
 /// Whether RISCV NC logs the list it is about to run ([`dm::nc_log`]): B armed the log for the pair
 /// ([`arm_nc_log`]). Never on B, nor in an image that cannot stamp.
@@ -80,7 +80,7 @@ fn nc_log_clock(at: u32, tag: u32, now: u32) {
 }
 
 /// Before NC runs an entry (its words 0 to 3 and 6) of a list traced or logged (`word`,
-/// [`trace_word`]): its begin stamped, with [`entry_stamp`]'s answer returned, then, in the log, the
+/// [`trace_word`]): its begin stamped, with [`super::stamps::entry_stamp`]'s answer returned, then, in the log, the
 /// multicast run it ends ([`nc_log_settled`]) and the entry itself (`dm::nc_log::tag_for`). One
 /// call, so a list that is neither pays one test an entry.
 #[cold]
@@ -92,7 +92,7 @@ pub(super) fn nc_entry_noted(
     w2: u32,
     w3: u32,
     w6: u32,
-) -> Result<u32, u32> {
+) -> Result<u32, MoverError> {
     use dm::nc_log as l;
     let detail = entry_detail(op, w1, w2, w3);
     let mut stamped = UNSTAMPED;
@@ -116,7 +116,7 @@ pub(super) fn nc_entry_noted(
 
 /// [`settle_multicasts`], logged if NC has a run's acknowledgements to count.
 #[inline(never)]
-fn nc_log_settled() -> Result<(), u32> {
+fn nc_log_settled() -> Result<(), MoverError> {
     if MCAST_RUN.get().acks != 0 {
         nc_log(dm::nc_log::tag(dm::nc_log::SETTLE, 0));
     }
@@ -126,7 +126,7 @@ fn nc_log_settled() -> Result<(), u32> {
 /// End a logged list on NC: once its last multicast run is settled and its writes have landed.
 #[cold]
 #[inline(never)]
-pub(super) fn nc_log_end() -> Result<(), u32> {
+pub(super) fn nc_log_end() -> Result<(), MoverError> {
     nc_log_settled()?;
     noc::wait(TXN);
     nc_log(dm::nc_log::tag(dm::nc_log::END, 0));
@@ -173,7 +173,7 @@ pub(super) struct Counters {
     sampled: LocalCell<bool>,
 }
 
-/// In local data RAM, emptied before the first list ([`empty_pump`]).
+/// In local data RAM, emptied before the first list ([`super::prefetch::empty_pump`]).
 #[link_section = ".local"]
 pub(super) static COUNTERS: Counters = Counters {
     generation: LocalCell::new(0),

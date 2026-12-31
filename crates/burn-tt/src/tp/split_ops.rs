@@ -488,7 +488,7 @@ where
                 }
             }
         }
-        FUSED_ADDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        FUSED_ADDS.add(1);
         self.rep([out[0], out[1]]).map(Some)
     }
 

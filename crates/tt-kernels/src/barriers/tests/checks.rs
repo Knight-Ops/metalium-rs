@@ -4,7 +4,7 @@ use super::*;
 
 use std::collections::BTreeSet;
 
-use super::super::access::{credit_owner_at, signals_agent};
+use super::super::access::{credit_owner_at, signals_agent, CreditWord};
 use tt_isa::dm::{record, words};
 
 /// Only a read of what another unit writes is found: not a unit's own, not a neighbouring

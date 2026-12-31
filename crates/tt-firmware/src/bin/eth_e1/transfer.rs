@@ -5,7 +5,7 @@ use super::link::tt_link;
 use super::requests::{drain, endpoint, issue, noc_copy, noc_issue};
 use super::{fail, phase, rd, trace, wr, Nic};
 use tt_firmware::publish;
-use tt_isa::eth::mover::{event, queue};
+use tt_isa::eth::mover::{queue, EthMoverError, Event};
 use tt_isa::eth::{self, mover};
 use tt_isa::noc::niu::{Command, Endpoint};
 
@@ -79,17 +79,17 @@ pub(super) fn piece(at: u64) -> Piece {
 pub(super) fn check_piece(p: &Piece, room: u32) {
     let (off, len) = (p.off, p.len);
     if len == 0 || len % 16 != 0 || off % 16 != 0 || off.checked_add(len).is_none_or(|e| e > room) {
-        fail(mover::error::LENGTH);
+        fail(EthMoverError::LENGTH);
     }
     if p.src.addr % 16 != 0 || p.dst.addr % 16 != 0 {
-        fail(mover::error::ALIGNMENT);
+        fail(EthMoverError::ALIGNMENT);
     }
 }
 
 /// A vectored entry's send: every piece read into the stage at its offset,
 /// the pieces appended after `data` bytes, one TT-link transfer of it all.
 fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
-    trace(event::SEND_PICKUP, seq);
+    trace(Event::SEND_PICKUP, seq);
     let (first, n, data) = (t.src.2, t.dst.2, t.len);
     let table = u64::from(n) * queue::PIECE_BYTES;
     // The pieces lie after the list's entries ([`queue::PIECES_AT`], set by
@@ -103,7 +103,7 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
         || data % 16 != 0
         || u64::from(data) + table > u64::from(mover::MAX_LEN)
     {
-        fail(mover::error::LENGTH);
+        fail(EthMoverError::LENGTH);
     }
     let mut in_flight = 0;
     for i in 0..n {
@@ -124,10 +124,10 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
         }
     }
     drain(me);
-    trace(event::NOC_IN_DONE, seq);
+    trace(Event::NOC_IN_DONE, seq);
     let total = data + n * queue::PIECE_BYTES as u32;
     tt_link(mover::TX_STAGE, mover::RX_LAND, total);
-    trace(event::DATA_SENT, seq);
+    trace(Event::DATA_SENT, seq);
     let record = [
         seq,
         total,
@@ -146,7 +146,7 @@ fn send_vectored(me: Nic, seq: u32, t: &Transfer) {
 fn receive_vectored(me: Nic, seq: u32, total: u32) {
     let (n, data) = (rd(mover::INBOX + 12), rd(mover::INBOX + 16));
     if u64::from(data) + u64::from(n) * queue::PIECE_BYTES != u64::from(total) {
-        fail(mover::error::LENGTH);
+        fail(EthMoverError::LENGTH);
     }
     let mut in_flight = 0;
     for i in 0..n {
@@ -163,22 +163,22 @@ fn receive_vectored(me: Nic, seq: u32, total: u32) {
         );
     }
     drain(me);
-    trace(event::NOC_OUT_DONE, seq);
+    trace(Event::NOC_OUT_DONE, seq);
 }
 
 pub(super) fn send(me: Nic, seq: u32, t: &Transfer) {
     if t.src.0 == queue::VECTORED {
         return send_vectored(me, seq, t);
     }
-    trace(event::SEND_PICKUP, seq);
+    trace(Event::SEND_PICKUP, seq);
     let len = t.len;
     if len == 0 || len % 16 != 0 || len > mover::MAX_LEN {
-        fail(mover::error::LENGTH);
+        fail(EthMoverError::LENGTH);
     }
     let (sx, sy, sa) = t.src;
     if sx != mover::NO_TILE {
         if sa % 16 != 0 {
-            fail(mover::error::ALIGNMENT);
+            fail(EthMoverError::ALIGNMENT);
         }
         let from = Endpoint {
             x: sx as u8,
@@ -186,10 +186,10 @@ pub(super) fn send(me: Nic, seq: u32, t: &Transfer) {
             addr: sa,
         };
         noc_copy(me, from, mover::TX_STAGE, len, true);
-        trace(event::NOC_IN_DONE, seq);
+        trace(Event::NOC_IN_DONE, seq);
     }
     tt_link(mover::TX_STAGE, mover::RX_LAND, len);
-    trace(event::DATA_SENT, seq);
+    trace(Event::DATA_SENT, seq);
     let record = [
         seq, len, t.dst.0, t.dst.1, t.dst.2, t.signal.0, t.signal.1, seq,
     ];
@@ -207,7 +207,7 @@ fn finish_send(seq: u32, record: &[u32; 8]) {
         mover::INBOX,
         mover::RECORD_BYTES as u32,
     );
-    trace(event::RECORD_SENT, seq);
+    trace(Event::RECORD_SENT, seq);
     wr(mover::SENT, seq);
     publish();
 }
@@ -219,7 +219,7 @@ pub(super) fn doorbell(me: Nic) -> u32 {
     if x == mover::NO_TILE {
         return rd(queue::READY);
     }
-    phase(event::DOORBELL);
+    phase(Event::DOORBELL);
     let addr = rd(queue::DOORBELL_ADDR);
     let unit = addr & !15;
     let cmd = Command::Read {
@@ -231,7 +231,7 @@ pub(super) fn doorbell(me: Nic) -> u32 {
         to_local: queue::POLL as u32,
         len: 16,
     };
-    issue(me, &cmd, mover::error::ALIGNMENT);
+    issue(me, &cmd, EthMoverError::ALIGNMENT);
     drain(me);
     publish();
     rd(queue::POLL + u64::from(addr - unit))
@@ -244,7 +244,7 @@ pub(super) fn signal(me: Nic, word: u32, addr: u32) {
     }
     if word & mover::SIGNAL_SELF != 0 {
         if !queue::is_self_signal_word(u64::from(addr)) {
-            fail(mover::error::SIGNAL);
+            fail(EthMoverError::SIGNAL);
         }
         wr(u64::from(addr), rd(u64::from(addr)).wrapping_add(1));
         wr(queue::SIGNALLED, rd(queue::SIGNALLED).wrapping_add(1));
@@ -254,7 +254,7 @@ pub(super) fn signal(me: Nic, word: u32, addr: u32) {
             value: 1,
             ret_local: queue::ATOMIC_RETURN as u32,
         };
-        issue(me, &cmd, mover::error::SIGNAL);
+        issue(me, &cmd, EthMoverError::SIGNAL);
         drain(me);
         signalled(addr, 1);
     }
@@ -295,7 +295,7 @@ pub(super) fn legacy() -> bool {
 /// is forwarded or taken.
 #[cold]
 #[inline(never)]
-pub(super) fn anomaly(me: Nic, code: u32, expected: u32, got: u32) -> ! {
+pub(super) fn anomaly(me: Nic, code: EthMoverError, expected: u32, got: u32) -> ! {
     wr(queue::ANOMALY_PREV, expected);
     wr(queue::ANOMALY_OLD, got);
     wr(queue::ANOMALIES, rd(queue::ANOMALIES).wrapping_add(1));
@@ -317,10 +317,10 @@ pub(super) fn anomaly(me: Nic, code: u32, expected: u32, got: u32) -> ! {
 }
 
 pub(super) fn receive(me: Nic, seq: u32) {
-    trace(event::RECORD_SEEN, seq);
+    trace(Event::RECORD_SEEN, seq);
     let len = rd(mover::INBOX + 4);
     if len == 0 || len % 16 != 0 || len > mover::MAX_LEN {
-        fail(mover::error::LENGTH);
+        fail(EthMoverError::LENGTH);
     }
     // Every data packet was accepted before the record (TT-link is in order);
     // once none of the RX queue's writes are outstanding, all of them are in
@@ -331,11 +331,11 @@ pub(super) fn receive(me: Nic, seq: u32) {
         while rd(outstanding) != 0 {
             tries += 1;
             if tries > 10_000_000 {
-                fail(mover::error::LANDING);
+                fail(EthMoverError::LANDING);
             }
         }
     }
-    trace(event::LANDED, seq);
+    trace(Event::LANDED, seq);
     let (dx, dy, da) = (
         rd(mover::INBOX + 8),
         rd(mover::INBOX + 12),
@@ -345,7 +345,7 @@ pub(super) fn receive(me: Nic, seq: u32) {
         receive_vectored(me, seq, len);
     } else if dx != mover::NO_TILE {
         if da % 16 != 0 {
-            fail(mover::error::ALIGNMENT);
+            fail(EthMoverError::ALIGNMENT);
         }
         let to = Endpoint {
             x: dx as u8,
@@ -353,7 +353,7 @@ pub(super) fn receive(me: Nic, seq: u32) {
             addr: da,
         };
         noc_copy(me, to, mover::RX_LAND, len, false);
-        trace(event::NOC_OUT_DONE, seq);
+        trace(Event::NOC_OUT_DONE, seq);
     }
     // The data's writes have been acknowledged (`noc_copy` waits), so the
     // signal, a separate request, cannot overtake them.
@@ -364,5 +364,5 @@ pub(super) fn receive(me: Nic, seq: u32) {
     }
     publish();
     tt_link(mover::ACK_STAGE, mover::ACK, 16);
-    trace(event::ACK_SENT, seq);
+    trace(Event::ACK_SENT, seq);
 }

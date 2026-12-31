@@ -48,7 +48,6 @@
 //! Each unit leaves its words at zero, in its last list (`Rewrite::apply` of [`super::reuse`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tt_isa::dataflow::{Action, Stream};
 use tt_isa::dm::{record, words, MCAST_LEN_MAX};
@@ -58,14 +57,16 @@ use super::reuse::{ByOperand, Operand, Place, Rewrite, Seats, Shares, Words};
 use crate::between_units::multicast_in_run;
 use crate::channel::Channel;
 use crate::job::Entry;
+use crate::probe::{Meter, Switch};
 use crate::tensor::{Job, Result, Step, TensorError};
 
 /// Strips this process has multicast: what a gate reads to know an op shared.
-static STRIPS: AtomicU64 = AtomicU64::new(0);
+static STRIPS: Meter = Meter::zero();
 
 /// How many strips [`push`] has multicast in this process.
+#[cfg(any(test, feature = "test-probes"))]
 pub fn strips() -> u64 {
-    STRIPS.load(Ordering::Relaxed)
+    STRIPS.count()
 }
 
 /// A gate's negative control: each multicast of the operand writes 16 bytes past where its strip goes.
@@ -74,6 +75,7 @@ static MISROUTE: ByOperand = ByOperand::off();
 /// Whether [`push`]'s multicasts of `operand` land 16 bytes past their readers' slots (a gate's
 /// negative control: the product must then differ). Read as an op is built.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_misroute(operand: Operand, on: bool) {
     MISROUTE.set(operand, on);
 }
@@ -87,19 +89,21 @@ static SKIP_SENDER_READS: ByOperand = ByOperand::off();
 /// Whether [`push`]'s senders of `operand` skip their strips' GDDR reads, sending whatever their slots
 /// hold ([`SKIP_SENDER_READS`]). Read as an op is built. Dev-facing: a timing bound, never a result.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_skip_sender_reads(operand: Operand, on: bool) {
     SKIP_SENDER_READS.set(operand, on);
 }
 
 /// A gate's negative control: each reader's last wait asks for one credit more than its sender
 /// sends, so the op stalls until its deadline.
-static OVERWAIT: AtomicBool = AtomicBool::new(false);
+static OVERWAIT: Switch = Switch::off();
 
 /// Whether [`push`]'s readers wait, at their last strip, for a credit that never comes (a gate's
 /// negative control: the op must fail, and the session must recover). Read as an op is built.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_overwait(on: bool) {
-    OVERWAIT.store(on, Ordering::Relaxed);
+    OVERWAIT.set(on);
 }
 
 /// The transfer stream's credit `action`, two deep: a block-stream product's packet's capacity
@@ -147,7 +151,7 @@ pub fn writer_list(sections: Vec<Vec<Entry>>, wait: Entry, pop: Entry) -> Vec<En
 /// in a row, or a sender's chunk does not gather once.
 pub fn push(jobs: &mut [Job], seats: Seats<'_>, shared: &Shared) -> Result<()> {
     #[cfg(test)]
-    if tests::SKIP_PUSH.load(Ordering::Relaxed) {
+    if tests::SKIP_PUSH.on() {
         return Ok(());
     }
     let mut push = Push {
@@ -264,7 +268,7 @@ impl Push<'_> {
             if SKIP_SENDER_READS.of(operand) {
                 self.rewrite.edit(g.at).resident |= operand.resident();
             }
-            STRIPS.fetch_add(1, Ordering::Relaxed);
+            STRIPS.add(1);
         }
         if sends > 0 {
             self.rewrite.count(h, freed[0], granted[0]);
@@ -302,7 +306,7 @@ impl Push<'_> {
         }
         let mut last = 0;
         for (n, ((g, &i), &block)) in gathers.iter().zip(held).zip(&blocks).enumerate() {
-            let over = n + 1 == gathers.len() && OVERWAIT.load(Ordering::Relaxed);
+            let over = n + 1 == gathers.len() && OVERWAIT.on();
             last = sent.ranks[i];
             let edit = self.rewrite.edit(g.at);
             edit.before
@@ -421,8 +425,7 @@ mod tests {
 
     /// Set while a test builds a product's jobs as the deal lays them out, before [`super::push`]
     /// rewrites them: what each kernel must find in its slots.
-    pub(super) static SKIP_PUSH: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    pub(super) static SKIP_PUSH: crate::probe::Switch = crate::probe::Switch::off();
 
     /// The tiles the `GATHER` at `e[at..]` reads, as `(L1 address, what lands there)`: each
     /// operand's tile named by the operand, its tensor reference, and its row (`A`) or column
@@ -740,9 +743,9 @@ mod tests {
         block: [usize; 3],
         reuse: Reuse,
     ) -> (Vec<tensor::Job>, Vec<(u8, u8)>, Expected) {
-        SKIP_PUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        SKIP_PUSH.set(true);
         let (unpassed, _) = product(shape, units, width, block, reuse);
-        SKIP_PUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        SKIP_PUSH.set(false);
         let (jobs, tiles) = product(shape, units, width, block, reuse);
         let expect = expected(&unpassed, units);
         (jobs, tiles, expect)

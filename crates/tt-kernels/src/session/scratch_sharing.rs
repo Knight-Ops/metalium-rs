@@ -2,7 +2,6 @@
 //! others', and what is given back when.
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 
 use tt_device::Transport;
 
@@ -42,7 +41,7 @@ impl ScratchSharing {
         self.lend = None;
         if on && self.refusals < OUTLIVED_CAPTURES {
             let tensors = graph.tensors.iter().enumerate();
-            let told = PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) == 0;
+            let told = PROBE_SHARE_OUTPUTS.get().is_none();
             // What the other card reads or writes as well: it may still when the capture ends.
             let outlive = tensors.filter(|(_, t)| told && (!t.internal || t.agent));
             let outlive = outlive.map(|(i, _)| i);

@@ -491,20 +491,6 @@ impl DeviceProfile {
         s.push_str("]}");
         Ok(s)
     }
-
-    /// Total ticks spent in spans called `name` on `track`, over every unit.
-    pub fn ticks_in(&self, track: &str, name: &str) -> Result<u64, Unbalanced> {
-        let mut t = 0;
-        for u in &self.units {
-            t += u
-                .spans()?
-                .iter()
-                .filter(|s| s.track == track && s.name == name)
-                .map(|s| s.end - s.begin)
-                .sum::<u64>();
-        }
-        Ok(t)
-    }
 }
 
 #[cfg(test)]
@@ -644,6 +630,5 @@ mod tests {
         assert_eq!(json.matches("\"ph\":\"X\"").count(), spans);
         assert_eq!(json.matches('{').count(), json.matches('}').count());
         assert!(json.starts_with('{') && json.ends_with("]}"));
-        assert_eq!(p.ticks_in("mover", "kernel").unwrap(), 39);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use tt_isa::dm::{op, record, words};
+use tt_isa::dm::{op, record, words, MoverError};
 
 use super::attribute::TIMED;
 use super::{entries, mover, replays};
@@ -237,8 +237,8 @@ fn gddr(m: &words::Move) -> (u64, u64) {
 /// in one write: the same bytes).
 pub(crate) fn expand_every_row(
     rec: &[[u32; 8]],
-    emit: impl FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: impl FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     let Some(record::ScatterRows { bound, .. }) = record::ScatterRows::of(&rec[0]) else {
         return record::expand(rec, emit);
     };

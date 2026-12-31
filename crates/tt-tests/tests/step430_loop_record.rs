@@ -8,7 +8,7 @@
 //!   `reps` 0 / 1 / `MAX_EXTENT + 1`, chunk overflow / truncation, word-0 mutation,
 //!   `entry_idx >= body_len`, delta stepping an L1 address past `l1::LISTED` on `iter > 0`,
 //!   forbidden body ops (`BARRIER`, `CALL`, `LOOP`, `PAIR_CALL`, `SKIP_IF`), and `NC` refusal
-//!   (`error::DIRECTION`).
+//!   (`MoverError::DIRECTION`).
 
 use tt_device::tlb::WindowKind;
 use tt_device::Window;
@@ -192,25 +192,25 @@ fn the_tile_refuses_malformed_loops_by_itself() {
             (
                 "reps = 0",
                 vec![loop_header(0, 1, 0, 0), ok_body],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::B,
             ),
             (
                 "reps = 1",
                 vec![loop_header(1, 1, 0, 0), ok_body],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::B,
             ),
             (
                 "reps > MAX_EXTENT",
                 vec![loop_header(dm::record::MAX_EXTENT + 1, 1, 0, 0), ok_body],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::B,
             ),
             (
                 "truncated body",
                 vec![loop_header(2, 2, 0, 0), ok_body],
-                dm::error::LENGTH,
+                dm::MoverError::LENGTH.word(),
                 Mover::B,
             ),
             (
@@ -220,7 +220,7 @@ fn the_tile_refuses_malformed_loops_by_itself() {
                     [loop_delta_pos(0, 0), 1, 0, 0, 0, 0, 0, 0],
                     ok_body,
                 ],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::B,
             ),
             (
@@ -230,7 +230,7 @@ fn the_tile_refuses_malformed_loops_by_itself() {
                     [loop_delta_pos(1, 1), 4, 0, 0, 0, 0, 0, 0],
                     ok_body,
                 ],
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 Mover::B,
             ),
             (
@@ -240,13 +240,13 @@ fn the_tile_refuses_malformed_loops_by_itself() {
                     [loop_delta_pos(0, 2), 64, 0, 0, 0, 0, 0, 0],
                     [op::COPY_WORDS, SRC, end - 32, 4, 4, 4, 0, 0],
                 ],
-                dm::error::ALIGNMENT,
+                dm::MoverError::ALIGNMENT.word(),
                 Mover::B,
             ),
             (
                 "LOOP on NC",
                 vec![loop_header(2, 1, 0, 0), ok_body],
-                dm::error::DIRECTION,
+                dm::MoverError::DIRECTION.word(),
                 Mover::NC,
             ),
         ];
@@ -256,7 +256,7 @@ fn the_tile_refuses_malformed_loops_by_itself() {
         bad.push((
             "span > TRACE_CHUNK_ENTRIES",
             big,
-            dm::error::LENGTH,
+            dm::MoverError::LENGTH.word(),
             Mover::B,
         ));
 
@@ -271,7 +271,7 @@ fn the_tile_refuses_malformed_loops_by_itself() {
             bad.push((
                 name,
                 vec![loop_header(2, 1, 0, 0), [fop, 0, 0, 0, 0, 0, 0, 0]],
-                dm::error::OP,
+                dm::MoverError::OP.word(),
                 Mover::B,
             ));
         }

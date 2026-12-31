@@ -4,6 +4,7 @@
 use super::measured::thin_measured_choice;
 use super::reads::Reuse;
 use crate::matmul::{Fidelity, SrcRoute, Staging};
+use crate::probe::Probe;
 use crate::tensor::work::runs;
 use crate::tensor::{Arithmetic, Product};
 
@@ -167,21 +168,17 @@ pub fn thin_runs(
 /// (`Session::set_even_deal`, on by default); off (`None`), the session's choice stands. Bit for
 /// bit either way: only which unit holds a column moves. Dev-facing: position weights were bounded
 /// and killed (a unit's rate follows the load its deal gives it).
-static PROBE_DEAL: std::sync::Mutex<Option<Vec<u32>>> = std::sync::Mutex::new(None);
+static PROBE_DEAL: Probe<Vec<u32>> = Probe::unset();
 
 /// Turn [`PROBE_DEAL`] on with these per-unit weights (empty: even), or off, process-wide.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_deal(weights: Option<Vec<u32>>) {
-    *PROBE_DEAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = weights;
+    PROBE_DEAL.set(weights);
 }
 
 pub(crate) fn probing_deal() -> Option<Vec<u32>> {
-    PROBE_DEAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    PROBE_DEAL.get()
 }
 
 /// `total` cut in proportion to `weights` (all zero counts as all one), in whole parts summing

@@ -36,6 +36,8 @@ fusion = ["dep:burn-std", "dep:burn-ir", "dep:burn-fusion", "dep:serde"]
 # default: the stamping code is not in the images, so a run pays nothing for it, and `TT_PROFILE`
 # is refused by name.
 profile = ["tt-firmware-images/profile"]
+# The gates' probes, as `tt-kernels`'s feature of this name says. Only the test crates turn it on.
+test-probes = ["tt-kernels/test-probes"]
 # Burn's `DistributedBackend` (`burn_tt::distributed`): off by default. Burn's autodiff `distributed`
 # feature requires every autodiff backend in the build to implement it, which burn-flex does not.
 distributed = [
@@ -46,6 +48,10 @@ distributed = [
     "burn-tensor/distributed",
     "burn-fusion?/distributed",
 ]
+
+[dev-dependencies]
+# This crate's own tests set the kernels' probes.
+tt-kernels = { workspace = true, features = ["test-probes"] }
 
 [lints]
 workspace = true

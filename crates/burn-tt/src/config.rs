@@ -183,8 +183,8 @@ impl SessionConfig {
 /// How the tensor-parallel engine runs ([`crate::tp`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TpConfig {
-    /// `TT_TP_EXCHANGES`: `none`, a meter, leaves the exchanges out
-    /// ([`crate::tp::probe_no_exchanges`]); `all` runs them.
+    /// `TT_TP_EXCHANGES`: `none`, a meter, leaves the exchanges out;
+    /// `all` runs them.
     pub(crate) no_exchanges: Option<bool>,
     /// `TT_TP_RESERVE_TILES`: tiles a card's gather reserve grows by at least.
     pub(crate) reserve_tiles: usize,

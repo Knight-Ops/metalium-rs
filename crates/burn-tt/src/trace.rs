@@ -24,10 +24,11 @@ mod shared_state;
 mod training;
 
 pub use device::{
-    clear_unprotected_programs, gddr_free_bytes, host_stage_times, probe_captures, probe_nc_waits,
-    probe_program_log, probe_restored_bytes, set_capture_reuse, set_count_trace_bytes,
-    set_l1_region, set_profile_buffer, set_residency,
+    clear_unprotected_programs, gddr_free_bytes, host_stage_times, set_capture_reuse,
+    set_count_trace_bytes, set_l1_region, set_profile_buffer, set_residency,
 };
+#[cfg(any(test, feature = "test-probes"))]
+pub use device::{probe_captures, probe_nc_waits, probe_program_log, probe_restored_bytes};
 pub use inference::TracedInference;
 pub use shared_state::{Copied, SetFootprint, SharedStateTraces};
 pub(crate) use training::listed;

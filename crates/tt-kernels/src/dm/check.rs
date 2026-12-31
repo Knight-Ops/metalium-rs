@@ -98,8 +98,7 @@ fn expand_checked(
     rec: &[[u32; 8]],
     check: impl Fn([u32; 8]) -> std::result::Result<(), MoverError>,
 ) -> Result<()> {
-    record::expand(rec, |e| check(e).map_err(u32::from))
-        .map_err(|word| DmError::Invalid(MoverError::from_word(word)))
+    record::expand(rec, check).map_err(DmError::Invalid)
 }
 
 impl<N: NocId> DataMover<N> {
@@ -499,7 +498,7 @@ mod program_restore {
         for e in [read(DATA.base, 4096), read(PROGRAM_CACHE.base - 64, 128)] {
             assert_eq!(
                 code(check_program_restore(Mover::B, USABLE, &[e])),
-                dm::error::RANGE,
+                dm::MoverError::RANGE.word(),
                 "{e:x?}"
             );
         }
@@ -516,28 +515,28 @@ mod program_restore {
         w[0] = op::WRITE;
         assert_eq!(
             code(check_program_restore(Mover::B, USABLE, &[w])),
-            dm::error::OP
+            dm::MoverError::OP.word()
         );
         // On NC, which only writes.
         assert_eq!(
             code(check_program_restore(Mover::NC, USABLE, &[read(at, 64)])),
-            dm::error::DIRECTION
+            dm::MoverError::DIRECTION.word()
         );
         // A misaligned GDDR offset, an empty list and one too long.
         let mut m = read(at, 64);
         m[3] += 16;
         assert_eq!(
             code(check_program_restore(Mover::B, USABLE, &[m])),
-            dm::error::ALIGNMENT
+            dm::MoverError::ALIGNMENT.word()
         );
         assert_eq!(
             code(check_program_restore(Mover::B, USABLE, &[])),
-            dm::error::LENGTH
+            dm::MoverError::LENGTH.word()
         );
         let long = vec![read(at, 64); dm::LIST_MAX as usize + 1];
         assert_eq!(
             code(check_program_restore(Mover::B, USABLE, &long)),
-            dm::error::LENGTH
+            dm::MoverError::LENGTH.word()
         );
     }
 }

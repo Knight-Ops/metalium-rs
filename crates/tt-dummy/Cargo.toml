@@ -16,6 +16,7 @@ serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 
 [dev-dependencies]
+tt-kernels = { workspace = true, features = ["test-probes"] }
 burn-tensor.workspace = true
 
 [lints]

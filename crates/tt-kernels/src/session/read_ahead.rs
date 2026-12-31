@@ -2,7 +2,6 @@
 //! far.
 
 use std::ops::Range;
-use std::sync::atomic::Ordering;
 use tt_isa::dm::record::{Gather, GatherOp};
 use tt_isa::dm::words::Barrier;
 
@@ -126,7 +125,7 @@ fn busy_start(
     if own >= last {
         return last;
     }
-    if PROBE_BUSY_TOPS.load(Ordering::Relaxed) {
+    if PROBE_BUSY_TOPS.on() {
         return own;
     }
     // The ring's first slot, from the list's own `GATHER` records.

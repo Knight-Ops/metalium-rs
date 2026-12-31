@@ -273,7 +273,10 @@ fn beyond_the_fit(
                 let c = op_class(o["what"].str());
                 match model.classes.get(c) {
                     Some((x, _)) => rest -= predict(x, o),
-                    None => row[unseen.binary_search(&c).unwrap()] += 1.0,
+                    None => {
+                        let at = unseen.binary_search(&c);
+                        row[at.expect("a class of no fit is an unseen one")] += 1.0;
+                    }
                 }
             }
             beyond += &format!(

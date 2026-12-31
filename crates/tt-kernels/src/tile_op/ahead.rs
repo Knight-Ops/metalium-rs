@@ -17,26 +17,12 @@ pub(super) const GATHER_ENTRIES: usize = 5;
 /// Last in a list: its kernel waits for every read that went ahead of it.
 pub(super) const WAIT_FOR_READS_AHEAD: [u32; 8] = words::Wait::PREFETCH.encode();
 
-/// The first `n` gathers' contraction records split out of `job`'s lists, in order, each list
-/// keeping what came before its record (a packed operand's reads). With `prefetch`, each record
-/// reads ahead into its slots (`GatherFlags::PREFETCH` for `GatherFlags::STREAM`) for a later `WAIT_PREFETCH`.
-pub fn take_reads(job: &mut Job, n: usize, prefetch: bool) -> Vec<[u32; 8]> {
-    job.iter_mut()
-        .filter_map(|step| match step {
-            Step::List { entries, .. } => split(entries, prefetch),
-            _ => None,
-        })
-        .take(n)
-        .flatten()
-        .collect()
-}
-
-/// [`take_reads`] with `prefetch`, pumped: the first `n` gathers' contraction records split out of
-/// `job`'s lists as `GatherFlags::PREFETCH` reads, and the first list that gave one ending with the
-/// `WAIT` that drains them (`dm::WAIT_PREFETCH`) before its kernel, as a unit's first run reads
-/// ahead (`tile_op::lower`). The mover queues a prefetch and issues its reads in its wait loops, so
-/// a list of these may run before a barrier without holding it (F4a.2, the idle units' lists).
-/// Each read lands in the slots its gather named, so the job computes what it did, bit for bit.
+/// The first `n` gathers' contraction records split out of `job`'s lists as `GatherFlags::PREFETCH`
+/// reads, and the first list that gave one ending with the `WAIT` that drains them
+/// (`dm::WAIT_PREFETCH`) before its kernel, as a unit's first run reads ahead (`tile_op::lower`). The
+/// mover queues a prefetch and issues its reads in its wait loops, so a list of these may run before a
+/// barrier without holding it (F4a.2, the idle units' lists). Each read lands in the slots its gather
+/// named, so the job computes what it did, bit for bit.
 pub fn take_reads_pumped(job: &mut Job, n: usize) -> Vec<[u32; 8]> {
     let mut reads = Vec::new();
     let mut first = None;
@@ -46,7 +32,7 @@ pub fn take_reads_pumped(job: &mut Job, n: usize) -> Vec<[u32; 8]> {
             break;
         }
         if let Step::List { entries, .. } = step {
-            if let Some(r) = split(entries, true) {
+            if let Some(r) = split(entries) {
                 reads.extend(r);
                 taken += 1;
                 first.get_or_insert(i);
@@ -59,24 +45,23 @@ pub fn take_reads_pumped(job: &mut Job, n: usize) -> Vec<[u32; 8]> {
     reads
 }
 
-/// One gather list's contraction record and what follows it, split out of `entries`, which keeps
-/// what came before; `None` where it has none. With `prefetch`, the record reads ahead
-/// ([`take_reads`]), and `None` where it may not: a `B` laid by column but read a tile at a time
-/// (no `record::RefMarks::L1_BY_COLUMN`), which the mover reads ahead only by column, stays in place.
-pub fn split(entries: &mut Vec<[u32; 8]>, prefetch: bool) -> Option<Vec<[u32; 8]>> {
+/// One gather list's contraction record and what follows it, split out of `entries` to read ahead into
+/// its slots (`GatherFlags::PREFETCH` for `GatherFlags::STREAM`); `entries` keeps what came before (a
+/// packed operand's reads). `None` where it has none, or where the record may not read ahead: a `B`
+/// laid by column but read a tile at a time (no `record::RefMarks::L1_BY_COLUMN`), which the mover
+/// reads ahead only by column, stays in place.
+pub fn split(entries: &mut Vec<[u32; 8]>) -> Option<Vec<[u32; 8]>> {
     let at = entries.iter().position(|e| e[0] == record::GATHER)?;
     let b = entries.get(at + 3).map_or(RefMarks::empty(), RefMarks::of);
-    if prefetch && b.contains(RefMarks::BY_COLUMN) && !b.contains(RefMarks::L1_BY_COLUMN) {
+    if b.contains(RefMarks::BY_COLUMN) && !b.contains(RefMarks::L1_BY_COLUMN) {
         return None;
     }
     let mut reads = entries.split_off(at);
     debug_assert!(reads.len() >= GATHER_ENTRIES);
-    if prefetch {
-        record::Gather::edit(&mut reads[0], |g| {
-            let whole = g.word.without(GatherFlags::STREAM);
-            g.word = whole.with(GatherFlags::PREFETCH);
-        });
-    }
+    record::Gather::edit(&mut reads[0], |g| {
+        let whole = g.word.without(GatherFlags::STREAM);
+        g.word = whole.with(GatherFlags::PREFETCH);
+    });
     Some(reads)
 }
 
@@ -106,7 +91,7 @@ mod tests {
             (by_column, false),
         ] {
             let mut entries = list(marks);
-            let early = split(&mut entries, true);
+            let early = split(&mut entries);
             assert_eq!(early.is_some(), ahead, "{marks:?}");
             if let Some(early) = early {
                 assert_eq!(entries.len(), 1, "the operand's read stays");
@@ -114,8 +99,6 @@ mod tests {
             } else {
                 assert_eq!(entries, list(marks), "left as it was");
             }
-            // Split to run elsewhere in its turn (no read ahead), any layout moves.
-            assert!(split(&mut list(marks), false).is_some(), "{marks:?}");
         }
     }
 }

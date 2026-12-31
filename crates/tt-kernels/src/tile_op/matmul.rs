@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use super::{
     allocate, Access, At, Blocks, Chunk, Cols, Combine, Dim, Iter, Layout, Microkernel,
-    NumericContract, ReductionContract, RunCode, TileMap, TileOp,
+    ReductionContract, RunCode, TileMap, TileOp,
 };
 use crate::l1::{Placed, Requirements};
 use crate::matmul::{
@@ -235,7 +235,6 @@ impl TileProduct {
                 out,
                 pack,
             }),
-            contract: NumericContract::Program,
             out: ([m, n], out_elem),
             ahead: Vec::new(),
             share: None,

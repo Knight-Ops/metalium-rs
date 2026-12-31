@@ -1,4 +1,4 @@
-//! The part of TOML the ratchet reads: tables and `key = value` pairs, each with its line. Values stay text.
+//! The part of TOML that manifests and the quality ratchet need: tables and `key = value` pairs, each with its line. Values stay text.
 
 /// One `key = value`.
 #[derive(Clone, Debug, PartialEq, Eq)]

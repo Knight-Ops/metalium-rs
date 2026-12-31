@@ -215,7 +215,7 @@ impl Mover {
     ///
     /// RISCV B is the reader: it never writes GDDR -- [`op::WRITE`] and the
     /// writing records ([`record::Direction::Write`]) are its
-    /// [`error::DIRECTION`], as is [`op::WRITE_L1`] -- and it keeps everything else: the control
+    /// [`MoverError::DIRECTION`], as is [`op::WRITE_L1`] -- and it keeps everything else: the control
     /// entries, the roles' launches, barriers, PCIe moves ([`op::HOST_WRITE`]
     /// included), and the reading records. RISCV NC is the writer: only
     /// [`op::WRITE`], [`op::WRITE_L1`], the writing records, [`op::WAIT`] and the credits

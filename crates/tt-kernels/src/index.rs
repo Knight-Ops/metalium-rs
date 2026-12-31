@@ -12,9 +12,10 @@ mod select;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "test-probes"))]
+pub use dense::probe_dense_rows;
 pub use dense::{
-    dense_pays, dense_rows_l1, probe_dense_rows, DenseBuild, DenseRows, DenseRowsProbe,
-    DENSE_WIDTH_MAX,
+    dense_pays, dense_rows_l1, DenseBuild, DenseRows, DenseRowsProbe, DENSE_WIDTH_MAX,
 };
 pub(crate) use dense::{dense_rows_jobs, select_dense_jobs};
 pub(crate) use pick::pick_many_jobs;

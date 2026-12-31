@@ -332,17 +332,30 @@ impl Side {
     }
 }
 
+/// One op of two profiles, with its index in each.
+struct Pair<'a> {
+    a: (usize, &'a Op),
+    b: (usize, &'a Op),
+}
+
+impl Pair<'_> {
+    /// What `b` takes more than `a`.
+    fn more_us(&self) -> f64 {
+        self.b.1.span_us - self.a.1.span_us
+    }
+}
+
 /// What two profiles of one trace differ by.
-struct Difference {
+struct Difference<'a> {
     /// Ops of one side that stand for others, or none, of the other.
     replaced: Vec<(Side, Side)>,
-    /// Ops both sampled: index in each.
-    same: Vec<(usize, usize)>,
+    /// Ops both sampled.
+    same: Vec<Pair<'a>>,
     /// Ops only one of them sampled, where the other has one too: indices in `a`, and in `b`.
     alone: [Vec<usize>; 2],
 }
 
-fn difference(a: &Trace, b: &Trace) -> Difference {
+fn difference<'a>(a: &'a Trace, b: &'a Trace) -> Difference<'a> {
     let key = |t: &Trace| -> Vec<Option<(String, String)>> {
         t.ops
             .iter()
@@ -372,7 +385,10 @@ fn difference(a: &Trace, b: &Trace) -> Difference {
                 }
                 if let Some((Some(i), Some(j))) = pair {
                     match (&a.ops[i], &b.ops[j]) {
-                        (Some(_), Some(_)) => d.same.push((i, j)),
+                        (Some(x), Some(y)) => d.same.push(Pair {
+                            a: (i, x),
+                            b: (j, y),
+                        }),
                         (Some(_), None) => d.alone[0].push(i),
                         (None, Some(_)) => d.alone[1].push(j),
                         (None, None) => {}
@@ -436,7 +452,7 @@ fn report(name: &str, a: &Trace, b: &Trace) -> String {
     out += &where_it_sits(a, b, &d, &replay);
     out += &sampled_in_one(a, b, &d);
     out += &replaced(&d);
-    out += &most_changed(a, b, &d);
+    out += &most_changed(&d);
     out += &phases(a, b);
     out + "\n"
 }
@@ -495,7 +511,7 @@ impl Replays {
 }
 
 /// How much slower B is and why: each cause in us, the largest first, and what they leave unexplained.
-fn where_it_sits(a: &Trace, b: &Trace, d: &Difference, replay: &Replays) -> String {
+fn where_it_sits(a: &Trace, b: &Trace, d: &Difference<'_>, replay: &Replays) -> String {
     let Replays { wall, lead, back } = replay;
     let (dl, dw) = (lead.1 - lead.0, wall.1 - wall.0);
     let total = dl + dw;
@@ -537,11 +553,7 @@ fn where_it_sits(a: &Trace, b: &Trace, d: &Difference, replay: &Replays) -> Stri
             ),
         ));
     }
-    let same: f64 = d
-        .same
-        .iter()
-        .map(|&(i, j)| b.ops[j].as_ref().unwrap().span_us - a.ops[i].as_ref().unwrap().span_us)
-        .sum();
+    let same: f64 = d.same.iter().map(Pair::more_us).sum();
     causes.push((
         same,
         format!(
@@ -598,7 +610,7 @@ fn partly_sampled(partly: &[(&Side, &Side)]) -> String {
     out
 }
 
-fn sampled_in_one(a: &Trace, b: &Trace, d: &Difference) -> String {
+fn sampled_in_one(a: &Trace, b: &Trace, d: &Difference<'_>) -> String {
     let mut out = String::new();
     let mut alone: Vec<(&str, usize, &Op)> = [("A", a), ("B", b)]
         .into_iter()
@@ -625,7 +637,7 @@ fn sampled_in_one(a: &Trace, b: &Trace, d: &Difference) -> String {
     out
 }
 
-fn replaced(d: &Difference) -> String {
+fn replaced(d: &Difference<'_>) -> String {
     if d.replaced.is_empty() {
         return String::new();
     }
@@ -661,29 +673,26 @@ fn replaced(d: &Difference) -> String {
     out
 }
 
-fn most_changed(a: &Trace, b: &Trace, d: &Difference) -> String {
-    let mut moved: Vec<(&Op, &Op, usize, usize)> = d
-        .same
-        .iter()
-        .map(|&(i, j)| (a.ops[i].as_ref().unwrap(), b.ops[j].as_ref().unwrap(), i, j))
-        .collect();
-    moved.sort_by(|x, y| {
-        let of = |m: &(&Op, &Op, usize, usize)| (m.1.span_us - m.0.span_us).abs();
-        of(y).total_cmp(&of(x))
-    });
+fn most_changed(d: &Difference<'_>) -> String {
+    let mut moved: Vec<&Pair<'_>> = d.same.iter().collect();
+    moved.sort_by(|x, y| y.more_us().abs().total_cmp(&x.more_us().abs()));
     let mut out = String::from(
         "\n### Ops both have, the most changed\n\n\
             | A op | B op | label | kernels | A us | B us | B less A | A read MB | B read MB |\n\
             |--:|--:|---|---|--:|--:|--:|--:|--:|\n",
     );
-    for (x, y, i, j) in moved.iter().take(15) {
+    for pair in moved.iter().take(15) {
+        let Pair {
+            a: (i, x),
+            b: (j, y),
+        } = pair;
         out += &format!(
             "| {i} | {j} | {} | {} | {:.1} | {:.1} | {:+.1} | {:.1} | {:.1} |\n",
             x.label,
             x.what,
             x.span_us,
             y.span_us,
-            y.span_us - x.span_us,
+            pair.more_us(),
             mb(x.read),
             mb(y.read)
         );
@@ -716,11 +725,15 @@ pub fn run(args: &Args) -> Result<(), String> {
         chips(Path::new(&args.own[1]))?,
     );
     // One chip a side is compared whatever its directory is called.
-    let pairs: Vec<(&str, &PathBuf, &PathBuf)> = match (a.len(), b.len()) {
-        (1, 1) => vec![("", a.values().next().unwrap(), b.values().next().unwrap())],
+    let only = |chips: &BTreeMap<String, PathBuf>| match chips.len() {
+        1 => chips.values().next().cloned(),
+        _ => None,
+    };
+    let pairs: Vec<(&str, PathBuf, PathBuf)> = match (only(&a), only(&b)) {
+        (Some(a), Some(b)) => vec![("", a, b)],
         _ => a
             .iter()
-            .filter_map(|(n, p)| b.get(n).map(|q| (n.as_str(), p, q)))
+            .filter_map(|(n, p)| b.get(n).map(|q| (n.as_str(), p.clone(), q.clone())))
             .collect(),
     };
     if pairs.is_empty() {
@@ -731,7 +744,7 @@ pub fn run(args: &Args) -> Result<(), String> {
             println!("# {name}\n");
         }
         println!("A: {}\nB: {}\n", pa.display(), pb.display());
-        let (ta, tb) = (read(pa)?, read(pb)?);
+        let (ta, tb) = (read(&pa)?, read(&pb)?);
         for (trace, x) in &ta {
             match tb.get(trace) {
                 Some(y) => print!("{}", report(trace, x, y)),

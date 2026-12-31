@@ -22,6 +22,7 @@ impl Traces {
     }
 
     /// How many captures began.
+    #[cfg(any(test, feature = "test-probes"))]
     pub(super) fn begun(&self) -> u64 {
         self.begun
     }

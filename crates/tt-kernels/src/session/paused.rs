@@ -1,7 +1,6 @@
 //! Work in the middle of a capture that is no part of it: the capture is set aside and goes on after.
 
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::Ordering;
 
 use tt_device::Transport;
 
@@ -70,7 +69,7 @@ impl<T: Transport> Session<T> {
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, TensorError> {
         if (self.profiling.mode.is_none() && self.profiling.streams.is_none())
-            || PROBE_PROFILED_MEASUREMENT.load(std::sync::atomic::Ordering::SeqCst)
+            || PROBE_PROFILED_MEASUREMENT.on()
         {
             return Ok(f(self));
         }
@@ -176,7 +175,7 @@ impl<T: Transport> Session<T> {
         let out = f(self);
         self.paused.protected = frames;
         self.idle_to_evict()?;
-        let verify = cfg!(debug_assertions) || PROBE_VERIFY_ASIDE.load(Ordering::Relaxed);
+        let verify = cfg!(debug_assertions) || PROBE_VERIFY_ASIDE.on();
         for (u, (generation, programs)) in kept.iter().enumerate() {
             let Session { dev, units, .. } = self;
             let unit = &mut units[u];
@@ -214,7 +213,7 @@ impl<T: Transport> Session<T> {
                         wrong = Some("their words in L1");
                     }
                 }
-                PROGRAMS_VERIFIED.fetch_add(programs.len() as u64, Ordering::Relaxed);
+                PROGRAMS_VERIFIED.add(programs.len() as u64);
             }
             if let Some(what) = wrong {
                 return Err(TensorError::Shape(format!(
@@ -339,7 +338,7 @@ impl<T: Transport> Session<T> {
         }
         drop(context);
         let restored = self.set_mover_arena(mover_arena);
-        let rebase = !PROBE_PAUSE_UNREBASED.load(std::sync::atomic::Ordering::Relaxed);
+        let rebase = !PROBE_PAUSE_UNREBASED.on();
         if rebase {
             c.barriers_base = c
                 .barriers_base

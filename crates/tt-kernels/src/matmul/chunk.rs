@@ -126,6 +126,7 @@ pub fn plan_floor(
 /// [`plan_floor`] in an arena ending at `arena_end`: what a capture keeping a region down to there
 /// would plan. Dev-facing: a probe reporting the block width a region leaves a product.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_plan_at(
     arena_end: u64,
     mkn: [usize; 3],

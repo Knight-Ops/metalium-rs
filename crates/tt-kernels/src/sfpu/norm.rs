@@ -258,6 +258,7 @@ pub fn reference(x: &[f32], rows: usize, cols: usize, eps: f32) -> Vec<f32> {
 }
 
 /// [`reference`] of any [`Statistic`].
+#[cfg(test)]
 pub fn reference_of(x: &[f32], rows: usize, cols: usize, stat: Statistic) -> Vec<f32> {
     reference_with(x, rows, cols, stat, |r| r)
 }

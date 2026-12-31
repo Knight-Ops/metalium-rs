@@ -84,7 +84,7 @@ fn names_backend(ty: &str) -> bool {
 
 fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty() && !w.chars().next().unwrap().is_ascii_digit())
+        .filter(|w| !w.is_empty() && !w.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// The names a type is written with that must be in scope: a path's segments after its first are not.

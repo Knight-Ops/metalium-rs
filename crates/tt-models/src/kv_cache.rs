@@ -373,24 +373,14 @@ impl<B: Backend> FixedCache<B> {
         }
     }
 
-    /// The write of `c` tokens from `start` (`[1]`) on, attending to every position of the cache,
-    /// and each token's own position (`[c]`). Every row must be below `max_len`: a generation's
-    /// schedule keeps them there where `max_len` is a multiple of its largest chunk
-    /// (`generate::Shapes`). Written as a step's are, at the chunk's rows only.
-    pub fn chunk_write(
-        &self,
-        start: Tensor<B, 1, Int>,
-        c: usize,
-    ) -> (FixedWrite<B>, Tensor<B, 1, Int>) {
-        self.chunk_write_within(start, c, self.max_len)
-    }
-
-    /// [`Self::chunk_write`] attending only to the cache's first `len` positions (`c <= len`). A
-    /// batched cache writes `c` tokens of each sequence, every one from `start` (prompts of one
-    /// length, W3), each into its own block; the mask is every sequence's.
+    /// The write of `c` tokens from `start` (`[1]`) on, attending to the cache's first `len` positions
+    /// (`c <= len`), and each token's own position (`[c]`). Every row must be below `max_len`: a
+    /// generation's schedule keeps them there where `max_len` is a multiple of its largest chunk
+    /// (`generate::Shapes`). Written as a step's are, at the chunk's rows only. A batched cache writes
+    /// `c` tokens of each sequence, every one from `start` (prompts of one length, W3), each into its
+    /// own block; the mask is every sequence's.
     ///
-    /// Attending only to the first `len` positions:
-    /// what a chunk's attention costs then follows `len`, not [`Self::max_len`]. For a chunk whose
+    /// What a chunk's attention costs follows `len`, not [`Self::max_len`]. For a chunk whose
     /// rows are all below `len` the result is the whole cache's bit for bit, since every position
     /// at or past `len` is later than each of its tokens, and a masked position adds an exact zero
     /// (`docs/guide/attention.md`). A row at or past `len` does not see itself: wrong by

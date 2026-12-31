@@ -1,7 +1,6 @@
 //! Ending a capture: what it recorded held to its plan, pruned of the barriers its data does not need,
 //! and stored as a trace.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -63,7 +62,7 @@ impl<T: Transport> Session<T> {
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))
             .collect();
-        let outlives = !outlived.is_empty() && PROBE_SHARE_OUTPUTS.load(Ordering::Relaxed) != 2;
+        let outlives = !outlived.is_empty() && PROBE_SHARE_OUTPUTS.get() != Some(2);
         let reject = self
             .against_plan(&capture, &allocs)
             .map(TraceError::Planned)

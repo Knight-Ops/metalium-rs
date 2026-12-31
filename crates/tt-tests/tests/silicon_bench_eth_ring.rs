@@ -29,7 +29,7 @@
 use std::time::{Duration, Instant};
 
 use tt_device::tlb::WindowKind;
-use tt_isa::eth::mover::event as ev;
+use tt_isa::eth::mover::Event;
 use tt_kernels::link::{
     Dest, Dir, Doorbell, EthEvent, Fill, Mover, RingGeometry, RingPage, Signal, Source,
 };
@@ -62,10 +62,10 @@ fn pages_tensix(
 fn sender_span(t: &[EthEvent], first: u32, pages: u32) -> Option<f64> {
     let pick = t
         .iter()
-        .find(|e| e.event == ev::SEND_PICKUP && e.seq == first)?;
+        .find(|e| e.event == Event::SEND_PICKUP && e.seq == first)?;
     let ack = t
         .iter()
-        .find(|e| e.event == ev::ACK_SEEN && (e.seq.wrapping_sub(pages) as i32) >= 0)?;
+        .find(|e| e.event == Event::ACK_SEEN && (e.seq.wrapping_sub(pages) as i32) >= 0)?;
     Some(f64::from(ack.cycles.wrapping_sub(pick.cycles)) / E1_MHZ)
 }
 
@@ -352,7 +352,7 @@ fn ring_throughput() {
 
 /// The first event `e` at or past count `seq` (counts: records, landings,
 /// completions and acknowledgements are stamped with a running count).
-fn first_at(t: &[EthEvent], e: u32, seq: u32) -> Option<u32> {
+fn first_at(t: &[EthEvent], e: Event, seq: u32) -> Option<u32> {
     t.iter()
         .find(|x| x.event == e && (x.seq.wrapping_sub(seq) as i32) >= 0)
         .map(|x| x.cycles)
@@ -381,8 +381,8 @@ fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
         Mover::ring_state(s.b, &s.wb, l.b).unwrap(),
     );
     let us = |c: u32, base: u32| f64::from(c.wrapping_sub(base)) / E1_MHZ;
-    let t0 = first_at(&tx, ev::SEND_PICKUP, done + 1).unwrap();
-    let r0c = first_at(&rx, ev::RECORD_SEEN, done + 1).unwrap();
+    let t0 = first_at(&tx, Event::SEND_PICKUP, done + 1).unwrap();
+    let r0c = first_at(&rx, Event::RECORD_SEEN, done + 1).unwrap();
     println!(
         "MEASURE Z1 meter, {label}: page: sender pickup, reads done, data issued, record issued, ack seen | \
          receiver record seen, landed, written out, ack issued (us, each end's own counter)"
@@ -394,20 +394,20 @@ fn meter(s: &mut Setup<'_>, m: &Mover, done: u32, n: u32, label: &str) -> f64 {
         let q = done + k + 1;
         println!(
             "MEASURE   {k:3}: {} {} {} {} {} | {} {} {} {}",
-            f(first_at(&tx, ev::SEND_PICKUP, q), t0),
-            f(first_at(&tx, ev::NOC_IN_DONE, q), t0),
-            f(first_at(&tx, ev::DATA_SENT, q), t0),
-            f(first_at(&tx, ev::RECORD_SENT, q), t0),
-            f(first_at(&tx, ev::ACK_SEEN, q), t0),
-            f(first_at(&rx, ev::RECORD_SEEN, q), r0c),
-            f(first_at(&rx, ev::LANDED, q), r0c),
-            f(first_at(&rx, ev::NOC_OUT_DONE, q), r0c),
-            f(first_at(&rx, ev::ACK_SENT, q), r0c),
+            f(first_at(&tx, Event::SEND_PICKUP, q), t0),
+            f(first_at(&tx, Event::NOC_IN_DONE, q), t0),
+            f(first_at(&tx, Event::DATA_SENT, q), t0),
+            f(first_at(&tx, Event::RECORD_SENT, q), t0),
+            f(first_at(&tx, Event::ACK_SEEN, q), t0),
+            f(first_at(&rx, Event::RECORD_SEEN, q), r0c),
+            f(first_at(&rx, Event::LANDED, q), r0c),
+            f(first_at(&rx, Event::NOC_OUT_DONE, q), r0c),
+            f(first_at(&rx, Event::ACK_SENT, q), r0c),
         );
     }
     let last = done + n;
-    let landed_first = first_at(&rx, ev::LANDED, done + 1).map(|c| us(c, r0c));
-    let seen_last = first_at(&rx, ev::RECORD_SEEN, last).map(|c| us(c, r0c));
+    let landed_first = first_at(&rx, Event::LANDED, done + 1).map(|c| us(c, r0c));
+    let seen_last = first_at(&rx, Event::RECORD_SEEN, last).map(|c| us(c, r0c));
     println!(
         "MEASURE Z1 meter, {label}: receiver: landing stalls {} passes, first page landed at {landed_first:?} us, \
          last record seen at {seen_last:?} us (landed after the last record: no overlap of wire and write-out); \

@@ -4,7 +4,7 @@ use super::prefetch::{pump, PUMP_TURN};
 use super::stamps::{in_window, trace, trace_mode, STAMPS};
 use super::{rd, wr};
 use tt_firmware::{publish, LocalCell};
-use tt_isa::dm;
+use tt_isa::dm::{self, MoverError};
 use tt_isa::mailbox::role::Mailbox;
 use tt_isa::mailbox::status;
 
@@ -17,7 +17,7 @@ pub(super) static LAUNCHED: LocalCell<u32> = LocalCell::new(0);
 /// Post `generation` to the three resident roles and wait for each to
 /// acknowledge it (`dm::op::KERNEL`): [`launch`] then [`await_roles`].
 #[inline(never)]
-pub(super) fn kernel(generation: u32, programs: [(u32, u32); 3]) -> Result<(), u32> {
+pub(super) fn kernel(generation: u32, programs: [(u32, u32); 3]) -> Result<(), MoverError> {
     launch(generation, programs);
     await_roles(generation)
 }
@@ -56,9 +56,9 @@ pub(super) fn launch(generation: u32, programs: [(u32, u32); 3]) {
 /// invalidate this core's L0 data cache (`MemoryOrdering.md:59`): every poll
 /// goes through a fence.
 #[inline(never)]
-pub(super) fn await_roles(generation: u32) -> Result<(), u32> {
+pub(super) fn await_roles(generation: u32) -> Result<(), MoverError> {
     if generation != LAUNCHED.get() {
-        return Err(dm::error::GENERATION);
+        return Err(MoverError::GENERATION);
     }
     for t in 0..3 {
         let mb = Mailbox::of(t);
@@ -68,7 +68,7 @@ pub(super) fn await_roles(generation: u32) -> Result<(), u32> {
                 break;
             }
             if rd(mb.status()) == status::PANICKED {
-                return Err(dm::error::ROLE);
+                return Err(MoverError::ROLE);
             }
             pump(PUMP_TURN);
         }

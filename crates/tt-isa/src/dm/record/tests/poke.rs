@@ -1,7 +1,7 @@
 use super::*;
 
 /// The POKEs a record expands to, or the error.
-fn poked(rec: &[[u32; 8]; 2]) -> Result<Vec<(u32, u32)>, u32> {
+fn poked(rec: &[[u32; 8]; 2]) -> Result<Vec<(u32, u32)>, MoverError> {
     let mut got = Vec::new();
     expand(rec, |e| {
         assert_eq!(e[0], op::POKE);
@@ -42,24 +42,20 @@ fn a_poke_run_is_refused_for_a_count_or_a_stray_word_the_pokes_would_not_have() 
     // record is not one the host built.
     let mut stray = rec;
     stray[0][6] = 9;
-    assert_eq!(poked(&stray), Err(super::super::error::OP));
+    assert_eq!(poked(&stray), Err(MoverError::OP));
     let mut stray = rec;
     stray[1][7] = 9;
-    assert_eq!(poked(&stray), Err(super::super::error::OP));
+    assert_eq!(poked(&stray), Err(MoverError::OP));
     for count in [0, POKE_RUN_MAX as u32 + 1, u32::MAX] {
         rec[0][2] = count;
-        assert_eq!(
-            poked(&rec),
-            Err(super::super::error::RANGE),
-            "count {count}"
-        );
+        assert_eq!(poked(&rec), Err(MoverError::RANGE), "count {count}");
     }
 }
 
 #[test]
 fn a_poke_run_outside_a_role_mailbox_is_refused_word_by_word() {
     let usable = 0xFF;
-    let decode = |rec: &[[u32; 8]; 2]| -> Result<(), u32> {
+    let decode = |rec: &[[u32; 8]; 2]| -> Result<(), MoverError> {
         expand(rec, |e| {
             super::super::Entry::decode(usable, e)?;
             Ok(())
@@ -86,7 +82,7 @@ fn only_the_reader_runs_a_poke_run() {
     assert!(!super::super::Mover::NC.permits(POKE_RUN));
     assert_eq!(
         expand_writes(&rec, |_| 0, |_| Ok(())),
-        Err(super::super::error::DIRECTION)
+        Err(MoverError::DIRECTION)
     );
     assert!(expand_reads(&rec, &mut |_| 0, |_| Ok(())).is_ok());
 }

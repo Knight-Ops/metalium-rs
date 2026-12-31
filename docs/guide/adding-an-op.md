@@ -171,7 +171,9 @@ test asserts.
   and sliced views; the limit itself, and the next size refused *by the operation's name*.
 - **A negative control:** the same comparison against a wrong answer must fail (another axis, a reversed order, a
   swapped operand). Check that it *can* fail on your data: `min` does not depend on order, and one pixel looks the
-  same through every normalized filter.
+  same through every normalized filter. One the test cannot make from outside is a `probe_*` function: a static of
+  `tt_kernels::probe`, set only in a build with the feature `test-probes`, which `tt-tests` turns on and no shipped
+  crate does. A program built wrong on purpose holds the probe in the key it is kept under.
 - **Watch it fail.** Break the implementation, not only the input: a wrong constant, two operands swapped, a dropped
   wait. Confirm that the mutation is in the file you built, that the gate fails for the reason you expect, and restore
   it.

@@ -291,18 +291,16 @@ impl<T: Transport> Session<T> {
             && div.in_mode(self.settings.math).kind == div.kind;
         if !fused {
             // A decode step's heads: the statistic, the division and the scale as one op.
-            if !PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed)
-                && self.row_stat_apply_takes(a, gamma)
-            {
+            if !PROBE_NORM_TAIL.on() && self.row_stat_apply_takes(a, gamma) {
                 let stat = crate::sfpu::norm::Statistic::Rms { eps };
                 return self.row_stat_apply(a, stat, gamma, out);
             }
             let stat = self.rms(a, eps)?;
-            if a.rows > 1 && PROBE_NORM_TAIL.load(std::sync::atomic::Ordering::Relaxed) {
+            if a.rows > 1 && PROBE_NORM_TAIL.on() {
                 self.free(stat)?;
                 let left = self.empty(a.rows, a.cols, out)?;
                 left.set_pad(tensor::Pad::Undefined);
-                NORM_TAILS_FREED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                NORM_TAILS_FREED.add(1);
                 return Ok(left);
             }
             // The division is the last op without a scale: it then makes `out`.

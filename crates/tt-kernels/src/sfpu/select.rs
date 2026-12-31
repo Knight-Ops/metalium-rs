@@ -449,6 +449,7 @@ pub fn reference(row: &[f32], run: usize, fan_in: usize) -> usize {
 
 /// [`reference`] for `rows` of equal width at once, through the `*_rows` programs: each row's
 /// chosen index. The tiles' rows past `rows.len()` hold NaN, which a row's choice never sees.
+#[cfg(test)]
 pub fn reference_rows(rows: &[Vec<f32>], run: usize, fan_in: usize) -> Vec<usize> {
     use super::interp::Vector;
     use tt_isa::dm::face_index;

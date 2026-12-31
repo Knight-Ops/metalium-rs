@@ -58,12 +58,6 @@ use tt_isa::isa::{Bits, Instruction};
 use tt_isa::sfpu::{self as enc, mad_mod1, mod0_fmt, Destination};
 pub use tt_isa::sfpu::{ConfigLReg, LReg};
 
-/// Which probes of the shared SFPU programs are on, on this thread, as one number of 2 bits: the key of
-/// every kept program holds it (`memo::KeptPrograms`).
-pub(crate) fn program_probes() -> u32 {
-    reduce::probes()
-}
-
 use crate::datapath::{thread_entry, CLEAR_DST_RWC};
 use crate::emit;
 
@@ -72,10 +66,6 @@ pub use scope::Scope;
 
 /// Depth of the per-lane flag stack (`SFPPUSHC.md`).
 pub const FLAG_STACK: u8 = 8;
-
-/// `Dst` row groups and column halves in one FP32 tile: sixty-four rows, four
-/// to a group, two halves each.
-pub const TILE_ITERATIONS: u32 = 32;
 
 /// The address modifier the row loop steps `Dst` by: entry 0 is kept at no
 /// increment for every other `SFPLOAD`/`SFPSTORE`, and this one adds two

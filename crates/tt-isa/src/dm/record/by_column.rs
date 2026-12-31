@@ -122,6 +122,8 @@ impl BSpan {
 /// not describe, and a read ahead ([`GatherFlags::PREFETCH`]) of a `B` laid by column but read a tile
 /// at a time: [`PrefetchCursor`] walks only interleaved tiles, so that its per-read code is the
 /// interleaved code alone (the host reads such a record in place, `tile_op::ahead::split`).
+// All but the slot are words of `rec`, which its callers have read: read here again, they lay the
+// movers' expansion, which is hot, out anew.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn gather_span(
@@ -192,11 +194,11 @@ struct ColumnWalk {
 fn walk_by_column(
     x: &TensorRef,
     w: &ColumnWalk,
-    emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: &mut dyn FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     let (n, by_column) = (u32::from(x.n), x.col_tiles != 0);
     if n == 0 {
-        return Err(super::error::RANGE);
+        return Err(MoverError::RANGE);
     }
     let down = w.transposed.is_some();
     // An operand's own slot, read whole: down a column too, where only an FP32 one or a BF16 `B`
@@ -225,7 +227,7 @@ fn walk_by_column(
             let (rows, cols) = if down { (w.inner, 1) } else { (1, w.inner) };
             let past = |a: u32, k: u32, end: u32| a.checked_add(k).is_none_or(|e| e > end);
             if past(r, rows, x.col_tiles) || past(col, cols, x.ct) {
-                return Err(super::error::RANGE);
+                return Err(MoverError::RANGE);
             }
             (r, col % n, col / n)
         } else {
@@ -245,7 +247,7 @@ fn walk_by_column(
             let off = (g.checked_mul(per))
                 .and_then(|s| s.checked_add(r)?.checked_mul(slot))
                 .and_then(|o| o.checked_add(x.base[at]))
-                .ok_or(super::error::RANGE)?;
+                .ok_or(MoverError::RANGE)?;
             let port = (w.r0 + w.c0 + o + k) % PORTS;
             let to = w.at + (o * w.inner + k) * w.slot;
             emit([
@@ -279,8 +281,8 @@ pub(super) fn gather_by_column(
     a: &TensorRef,
     b: &TensorRef,
     [a_slot, b_slot]: [u32; 2],
-    emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: &mut dyn FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     // The header and the slots as its arm checked them.
     let h = &rec[0];
     let (word, a_at, b_at) = (Gather::word(h), Gather::a_at(h), Gather::b_at(h));
@@ -342,7 +344,7 @@ pub(super) fn gather_by_column(
 pub(super) fn gather_span_reads(
     span: &BSpan,
     b: &TensorRef,
-    emit: &mut dyn FnMut([u32; 8]) -> Result<(), u32>,
-) -> Result<(), u32> {
+    emit: &mut dyn FnMut([u32; 8]) -> Result<(), MoverError>,
+) -> Result<(), MoverError> {
     (0..span.count()).try_for_each(|n| emit(span.read_by_column(b, n)))
 }

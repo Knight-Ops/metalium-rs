@@ -40,8 +40,10 @@ pub mod reference;
 mod tests;
 
 use boundary::deal;
+pub use boundary::linked_ops;
+#[cfg(any(test, feature = "test-probes"))]
+pub use boundary::probe_misroute;
 pub(crate) use boundary::{linked, Linked, Stream};
-pub use boundary::{linked_ops, probe_misroute};
 use programs::{add_code, hold_code, scale_code, squares_code, sum_code};
 pub(crate) use programs::{inverse_code, inverse_code_halves, HALF_ROWS};
 

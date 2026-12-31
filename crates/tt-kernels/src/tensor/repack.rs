@@ -12,6 +12,7 @@ use super::row_twins::packed_twin_writes;
 use super::work::{scratch, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};
 use super::{DramTensor, Elem};
 use crate::job::{read_part, slot, write_run, Entry};
+use crate::probe::Switch;
 
 #[cfg(test)]
 mod tests;
@@ -77,23 +78,25 @@ pub fn set_row_twins(on: bool) {
 
 static ROW_TWINS: AtomicBool = AtomicBool::new(true);
 
-pub(super) static PROBE_TWIN_ROW_SHIFT: AtomicBool = AtomicBool::new(false);
+pub(super) static PROBE_TWIN_ROW_SHIFT: Switch = Switch::off();
 
 /// A negative control for gates: every [`packed_twin_writes`] takes its tile's data from the face
 /// row after the one that holds it (row 1, not row 0), so a twin's reader reads another row.
 /// **Results wrong.** Process-wide; never for real work.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_twin_row_shift(on: bool) {
-    PROBE_TWIN_ROW_SHIFT.store(on, Ordering::Relaxed);
+    PROBE_TWIN_ROW_SHIFT.set(on);
 }
 
-static PROBE_SPREAD_ROTATED: AtomicBool = AtomicBool::new(false);
+static PROBE_SPREAD_ROTATED: Switch = Switch::off();
 
 /// A negative control for gates: [`spread_cols`] gives block `j` the column of block
 /// `(j + 1) % k`. Dev-facing.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
 pub fn probe_spread_rotated(on: bool) {
-    PROBE_SPREAD_ROTATED.store(on, Ordering::Relaxed);
+    PROBE_SPREAD_ROTATED.set(on);
 }
 
 /// `t` (`[rows, k]`, 32-bit) laid out as a column-block operand (`tile_op::Dim::Blocks`,
@@ -117,7 +120,7 @@ pub fn spread_cols(alloc: &mut DramAlloc, t: &DramTensor) -> Result<Work> {
     let [input, output] = scratch(crate::l1::arena(), tiles)?;
     let (k, rt) = (t.cols, t.rows.div_ceil(32));
     let out = DramTensor::alloc_elem(alloc, rt * k * 32, 32, t.elem)?;
-    let rotated = PROBE_SPREAD_ROTATED.load(Ordering::Relaxed);
+    let rotated = PROBE_SPREAD_ROTATED.on();
     let mut jobs = Vec::new();
     for i in 0..rt {
         for j in 0..k {

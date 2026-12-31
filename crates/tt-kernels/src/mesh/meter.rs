@@ -22,7 +22,7 @@
 //! checked.
 
 use tt_device::Transport;
-use tt_isa::eth::mover::event as ev;
+use tt_isa::eth::mover::Event;
 
 use super::error::Result;
 use super::trace::MeshTrace;
@@ -147,7 +147,7 @@ impl MeteredReplay {
             return out;
         };
         for (s, ([tx, rx], &first_seq)) in rings.iter().zip(&self.first_seq).enumerate() {
-            let at = |t: &[EthEvent], e: u32, seq: u32| {
+            let at = |t: &[EthEvent], e: Event, seq: u32| {
                 t.iter()
                     .find(|x| x.event == e && x.seq == seq)
                     .map(|x| x.cycles)
@@ -167,14 +167,14 @@ impl MeteredReplay {
                 let mut first_pick = None;
                 for q in (0..n).map(|k| seq.wrapping_add(k)) {
                     let got = (|| {
-                        let pick = at(tx, ev::SEND_PICKUP, q)?;
-                        let read = at(tx, ev::NOC_IN_DONE, q)?;
-                        let sent = at(tx, ev::RECORD_SENT, q)?;
-                        let acked = at(tx, ev::ACK_SEEN, q)?;
-                        let seen = at(rx, ev::RECORD_SEEN, q)?;
-                        let landed = at(rx, ev::LANDED, q)?;
-                        let written = at(rx, ev::NOC_OUT_DONE, q)?;
-                        let ack_sent = at(rx, ev::ACK_SENT, q)?;
+                        let pick = at(tx, Event::SEND_PICKUP, q)?;
+                        let read = at(tx, Event::NOC_IN_DONE, q)?;
+                        let sent = at(tx, Event::RECORD_SENT, q)?;
+                        let acked = at(tx, Event::ACK_SEEN, q)?;
+                        let seen = at(rx, Event::RECORD_SEEN, q)?;
+                        let landed = at(rx, Event::LANDED, q)?;
+                        let written = at(rx, Event::NOC_OUT_DONE, q)?;
+                        let ack_sent = at(rx, Event::ACK_SENT, q)?;
                         Some([pick, read, sent, acked, seen, landed, written, ack_sent])
                     })();
                     let Some([pick, read, sent, acked, seen, landed, written, ack_sent]) = got
@@ -277,23 +277,8 @@ impl<T: Transport> Mesh<T> {
         Ok(())
     }
 
-    /// What every E1 recorded since [`Mesh::set_e1_trace`]: `[l][0]` lane `l`'s
-    /// sending end, `[l][1]` its receiving end.
-    pub fn take_e1_traces(&mut self) -> Result<E1Rings> {
-        let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
-        for (s, lane) in self.lanes.iter_mut().enumerate() {
-            for card in lane.ends() {
-                let end = lane.end_on(card);
-                let c = &mut self.cards[card];
-                let t = lane.mover.take_trace(c.session.device(), &c.window, end)?;
-                out[s][usize::from(card != lane.from)] = t;
-            }
-        }
-        Ok(out)
-    }
-
-    /// [`Mesh::take_e1_traces`], a ring that filled returned as the prefix it holds, flagged
-    /// (`[l][0]` lane `l`'s sending end, `[l][1]` the receiving end).
+    /// What every E1 recorded since [`Mesh::set_e1_trace`], a ring that filled as the prefix it holds,
+    /// flagged: `[l][0]` lane `l`'s sending end, `[l][1]` its receiving end.
     pub fn take_e1_trace_prefixes(&mut self) -> Result<(E1Rings, Vec<[bool; 2]>)> {
         let mut out: E1Rings = vec![Default::default(); self.lanes.len()];
         let mut filled = vec![[false; 2]; self.lanes.len()];
@@ -330,24 +315,24 @@ impl<T: Transport> Mesh<T> {
 mod tests {
     use super::*;
 
-    fn ev(event: u32, seq: u32, cycles: u32) -> EthEvent {
+    fn ev(event: Event, seq: u32, cycles: u32) -> EthEvent {
         EthEvent { event, seq, cycles }
     }
 
     /// One transfer `seq` picked up at `t`: each stage 10 cycles longer than the last.
     fn transfer(tx: &mut Vec<EthEvent>, rx: &mut Vec<EthEvent>, seq: u32, t: u32) -> u32 {
-        tx.push(ev(ev::SEND_PICKUP, seq, t));
-        tx.push(ev(ev::NOC_IN_DONE, seq, t + 10));
-        tx.push(ev(ev::DATA_SENT, seq, t + 20));
-        tx.push(ev(ev::RECORD_SENT, seq, t + 30));
+        tx.push(ev(Event::SEND_PICKUP, seq, t));
+        tx.push(ev(Event::NOC_IN_DONE, seq, t + 10));
+        tx.push(ev(Event::DATA_SENT, seq, t + 20));
+        tx.push(ev(Event::RECORD_SENT, seq, t + 30));
         // The receiver's counter is another E1's: unrelated to the sender's, and wrapping
         // between its record and its landing.
         let r = u32::MAX - 19;
-        rx.push(ev(ev::RECORD_SEEN, seq, r));
-        rx.push(ev(ev::LANDED, seq, r.wrapping_add(40)));
-        rx.push(ev(ev::NOC_OUT_DONE, seq, r.wrapping_add(90)));
-        rx.push(ev(ev::ACK_SENT, seq, r.wrapping_add(150)));
-        tx.push(ev(ev::ACK_SEEN, seq, t + 200));
+        rx.push(ev(Event::RECORD_SEEN, seq, r));
+        rx.push(ev(Event::LANDED, seq, r.wrapping_add(40)));
+        rx.push(ev(Event::NOC_OUT_DONE, seq, r.wrapping_add(90)));
+        rx.push(ev(Event::ACK_SENT, seq, r.wrapping_add(150)));
+        tx.push(ev(Event::ACK_SEEN, seq, t + 200));
         t + 200
     }
 

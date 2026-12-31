@@ -109,23 +109,27 @@ fn a_malformed_run_is_refused_by_the_host_and_by_the_tile() {
         let mut count_big = record::poke_run(at, &values);
         count_big[0][2] = record::POKE_RUN_MAX as u32 + 1;
         let bad: [(&str, [[u32; 8]; 2], u32); 6] = [
-            ("a value past the count", stray, dm::error::OP),
-            ("a count of none", count0, dm::error::RANGE),
-            ("a count past the record", count_big, dm::error::RANGE),
+            ("a value past the count", stray, dm::MoverError::OP.word()),
+            ("a count of none", count0, dm::MoverError::RANGE.word()),
+            (
+                "a count past the record",
+                count_big,
+                dm::MoverError::RANGE.word(),
+            ),
             (
                 "the mover's own L1",
                 record::poke_run(0x2_0000, &[1, 2]),
-                dm::error::OP,
+                dm::MoverError::OP.word(),
             ),
             (
                 "past the last mailbox word",
                 record::poke_run(last + 4, &[1, 2]),
-                dm::error::OP,
+                dm::MoverError::OP.word(),
             ),
             (
                 "a run that ends past its mailbox",
                 record::poke_run(last, &[1, 2]),
-                dm::error::OP,
+                dm::MoverError::OP.word(),
             ),
         ];
         for (what, rec, code) in bad {
@@ -180,7 +184,7 @@ fn the_writer_refuses_a_run() {
         let n = m.enqueue_raw(d, &w, &rec).unwrap();
         let got = m.wait_for(d, &w, n);
         assert!(
-            matches!(got, Err(DmError::Queued { code, .. }) if code == dm::error::DIRECTION),
+            matches!(got, Err(DmError::Queued { code, .. }) if code == dm::MoverError::DIRECTION.word()),
             "{got:?}"
         );
         m.stop(d, &w).unwrap();
