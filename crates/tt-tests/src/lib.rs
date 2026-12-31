@@ -30,6 +30,7 @@ pub mod reference_cache;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
 pub mod tp;
+pub mod two_chips;
 
 /// The kernels moved to `tt-kernels`, which ships; re-exported so the gates
 /// that established them still read `tt_tests::datapath`.

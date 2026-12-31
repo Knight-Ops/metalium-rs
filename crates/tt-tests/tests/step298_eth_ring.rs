@@ -22,61 +22,21 @@
 
 #![cfg(not(feature = "silicon"))]
 
-use tt_device::{tlb::WindowKind, Device, Window};
 use tt_isa::dm::Mover as DmMover;
-use tt_isa::eth::{mover, mover::ring, Ethernet};
+use tt_isa::eth::{mover, mover::ring};
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::channel::Ring;
 use tt_kernels::dm::{DataMover, EthWrites, WriteNoc};
 use tt_kernels::link::{
-    Dest, Dir, Doorbell, Fill, Link, LinkError, Mover, RingGeometry, RingPage, Signal, Source,
+    Dest, Dir, Doorbell, Fill, LinkError, Mover, RingGeometry, RingPage, Signal, Source,
 };
 use tt_tests::data::pattern;
-use tt_ttsim::{fork_scope, Simulator};
-
-type Dev<'a> = Device<tt_ttsim::LibTtsim<'a>>;
-
-/// `bh_x2`'s two links, `(chip 0 x, chip 1 x)`, as `step13_ethernet` measured them.
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-fn link(i: usize) -> Link {
-    let t = |x| Ethernet::FULL.tile(x).unwrap();
-    Link {
-        a: t(LINKS[i].0),
-        b: t(LINKS[i].1),
-    }
-}
-
-fn tensix(x: u8, y: u8) -> NocCoord<Noc0> {
-    assert!(tt_isa::noc::grid::is_tensix_geometry(x, y));
-    NocCoord::new(x, y).unwrap()
-}
+use tt_tests::two_chips::{in_two_chips, link, read, tensix};
 
 /// A credit word (`tt_isa::dm::credit_addr`).
 const SINK: u32 = tt_isa::dm::CREDITS as u32;
 const SRC: u32 = 0x4_0000;
 const DST: u32 = 0x4_0000;
-
-#[track_caller]
-fn in_two_chips(f: impl FnOnce(&mut Dev<'_>, &Window, &mut Dev<'_>, &Window)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let mut ts = sim.transports().into_iter();
-        let mut a = Device::open(ts.next().unwrap()).unwrap();
-        let mut b = Device::open(ts.next().unwrap()).unwrap();
-        let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
-        let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-        f(&mut a, &wa, &mut b, &wb);
-    }) {
-        panic!("{e}");
-    }
-}
-
-fn read(d: &mut Dev<'_>, w: &Window, c: NocCoord<Noc0>, addr: u64, len: usize) -> Vec<u8> {
-    let mut got = vec![0u8; len];
-    d.read(w, c, addr, &mut got).unwrap();
-    got
-}
 
 /// `n` pages of `len` bytes pulled from `src` (two pieces each) and written out
 /// to `dst` at the same offsets (two pieces, second half first); the last

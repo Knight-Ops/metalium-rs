@@ -754,7 +754,7 @@ fn the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bi
     let _ = std::fs::remove_file(&file);
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = tt_tests::two_chips::attach_tp(12);
         burn_tt::set_residency(d, tt_kernels::session::RESIDENCY_REGION).unwrap();
         let model = host.copied_to::<B>(&d).place_experts().expect("dealt");
         let mut at = 0;
@@ -777,52 +777,6 @@ fn the_models_moe_layer_with_gate_and_up_joined_is_the_unjoined_layer_bit_for_bi
 
 /// `bh_x2`'s two links, card 0 at `a` (`step291`).
 #[cfg(not(feature = "silicon"))]
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step302`'s).
-#[cfg(not(feature = "silicon"))]
-fn attach_tp() -> burn_tt::AttachGuard {
-    use tt_ttsim::{LibTtsim, Simulator};
-    burn_tt::attach(burn_tt::TtDevice::new(0), |serve| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
-            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let mut s = Session::open(
-                    tt_device::Device::open(t).unwrap(),
-                    tt_firmware_images::ROLES,
-                    tt_kernels::session::TileChoice::Count(12),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let t = |x| tt_isa::eth::Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| tt_kernels::link::Link { a: t(a), b: t(b) });
-        let mesh = tt_kernels::mesh::Mesh::new(
-            sessions.try_into().ok().unwrap(),
-            links,
-            tt_firmware_images::ETH_E1,
-        )
-        .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let mut engine = burn_tt::tp::TpEngine::new(
-            mesh,
-            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-            1024,
-        )?;
-        serve.serve(&mut engine);
-        Ok(())
-    })
-    .unwrap()
-}
-
 /// On `burn_tt::Tt` (burn-fusion over `TtBackend`, what the model's benches run) the joined pair is
 /// a custom op of two outputs in the fusion stream: the model's MoE layer with `gate` and `up`
 /// joined there is the unjoined layer on `Tt` and on `TtBackend` bit for bit, one token and five.

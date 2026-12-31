@@ -23,10 +23,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use tt_device::{Bar, ConfigOffset, Device, HostMemory, Transport, TransportError};
-use tt_isa::eth::Ethernet;
+use tt_device::{Bar, ConfigOffset, HostMemory, Transport, TransportError};
 use tt_isa::noc::ChipId;
-use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
 use tt_kernels::session::{Session, TileChoice};
@@ -34,51 +32,17 @@ use tt_kernels::tensor::DramTensor;
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+use tt_tests::two_chips;
+use tt_ttsim::{fork_scope, LibTtsim};
 
 const ROUTE: SrcRoute = SrcRoute::Tf32FromFp32;
-/// `bh_x2`'s two links (`step13_ethernet`), card 0 at `a`.
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
 /// Tiles a card's session computes on: enough for products to spread.
 const TILES: usize = 4;
 
 type S<'a> = Session<LibTtsim<'a>>;
 
 fn with_mesh(f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
-    with_mesh_on(TILES, f);
-}
-
-fn with_mesh_on(tiles: usize, f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        f(&mut open_mesh(sim.transports(), tiles));
-    }) {
-        panic!("{e}");
-    }
-}
-
-/// The pair's mesh over `transports`, card 0's first.
-fn open_mesh<T: Transport>(transports: impl IntoIterator<Item = T>, tiles: usize) -> Mesh<T> {
-    let sessions: Vec<Session<T>> = transports
-        .into_iter()
-        .map(|t| {
-            let dev = Device::open(t).unwrap();
-            let mut s = Session::open(
-                dev,
-                tt_firmware_images::ROLES,
-                TileChoice::Count(tiles),
-                |_, _| Ok(None),
-            )
-            .unwrap();
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
-            s
-        })
-        .collect();
-    let sessions: [Session<T>; 2] = sessions.try_into().ok().unwrap();
-    let t = |x| Ethernet::FULL.tile(x).unwrap();
-    let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
-    Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap()
+    two_chips::with_mesh(TileChoice::Count(TILES), f);
 }
 
 /// Integers in -2..=2: every product here (`K` <= 256), and a product of a
@@ -842,12 +806,12 @@ fn a_traced_chain_of_gathers_keeps_its_barriers_with_a_card_behind() {
         out: Elem::F32,
     };
     for lag in [None, Some(0), Some(1)] {
-        with_mesh_on(12, |mesh| {
+        two_chips::with_mesh(TileChoice::Count(12), |mesh| {
             a_traced_chain_of_gathers_replays_lagged(mesh, sp, lag);
         });
     }
     let unordered = std::panic::catch_unwind(|| {
-        with_mesh_on(12, |mesh| {
+        two_chips::with_mesh(TileChoice::Count(12), |mesh| {
             tt_kernels::barriers::probe_mesh_words_local(true);
             tt_kernels::barriers::probe_ignore_declared(true);
             a_traced_chain_of_gathers_replays_lagged(mesh, sp, None);
@@ -1022,13 +986,14 @@ impl Transport for Deafened<'_> {
 fn an_exchange_one_card_does_not_issue_releases_the_other() {
     use tt_kernels::mesh::MeshError;
     let ran = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
+        let mut sim = two_chips::pair();
         let stage = Arc::new(AtomicU8::new(HEARS));
         let cards = sim.transports().into_iter().map(|card| Deafened {
             card,
             stage: stage.clone(),
         });
-        let mut mesh = open_mesh(cards, TILES);
+        let sessions = two_chips::sessions(cards, TileChoice::Count(TILES));
+        let mut mesh = Mesh::new(sessions, two_chips::links(), tt_firmware_images::ETH_E1).unwrap();
         let x = [unit_floats(72, 512), unit_floats(73, 512)];
         let sent = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());
         let into = [0, 1].map(|c| mesh.card(c).upload(&x[c], 1, 512).unwrap());

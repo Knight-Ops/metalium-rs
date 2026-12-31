@@ -38,37 +38,20 @@
 
 use tt_device::{tlb::WindowKind, Device, Window};
 use tt_isa::eth::mover::{queue, ring};
-use tt_isa::eth::{mover, EthTile, Ethernet};
+use tt_isa::eth::{mover, EthTile};
 use tt_isa::noc::niu::Niu;
-use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{
-    probe_seq_start, Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece, Signal, Source,
-    Transfer,
+    probe_seq_start, Dest, Dir, Doorbell, Entry, LinkError, Mover, Piece, Signal, Source, Transfer,
 };
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::{probe_stream, Mesh, MeshError};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::DramTensor;
 use tt_tests::compare::bits;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+use tt_tests::two_chips::{link, links, pair, read, sessions, tensix};
+use tt_ttsim::{fork_scope, LibTtsim};
 
 type Dev<'a> = Device<LibTtsim<'a>>;
-
-/// `bh_x2`'s two links, `(chip 0 x, chip 1 x)` (`step13_ethernet`).
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-fn link(i: usize) -> Link {
-    let t = |x| Ethernet::FULL.tile(x).unwrap();
-    Link {
-        a: t(LINKS[i].0),
-        b: t(LINKS[i].1),
-    }
-}
-
-fn tensix(x: u8, y: u8) -> NocCoord<Noc0> {
-    assert!(tt_isa::noc::grid::is_tensix_geometry(x, y));
-    NocCoord::new(x, y).unwrap()
-}
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
@@ -83,18 +66,10 @@ fn in_two_chips(
     starts: Option<[u32; 2]>,
     f: impl FnOnce(&mut Dev<'_>, &Window, &mut Dev<'_>, &Window),
 ) {
-    if let Err(e) = fork_scope(|| {
+    tt_tests::two_chips::in_two_chips(|a, wa, b, wb| {
         probe_seq_start(starts);
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let mut ts = sim.transports().into_iter();
-        let mut a = Device::open(ts.next().unwrap()).unwrap();
-        let mut b = Device::open(ts.next().unwrap()).unwrap();
-        let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
-        let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-        f(&mut a, &wa, &mut b, &wb);
-    }) {
-        panic!("{e}");
-    }
+        f(a, wa, b, wb);
+    });
 }
 
 /// Where a forged packet is staged on the tile that sends it (its E1 idle).
@@ -127,12 +102,6 @@ fn ack(seq: u32) -> [u32; 4] {
 /// Where a forwarded record would write, and the tile whose abort word an anomaly writes.
 const DST: (u8, u8, u32) = (6, 7, 0x9_0000);
 const ABORT_AT: (u8, u8) = (2, 3);
-
-fn read(d: &mut Dev<'_>, w: &Window, c: NocCoord<Noc0>, addr: u64, len: usize) -> Vec<u8> {
-    let mut got = vec![0u8; len];
-    d.read(w, c, addr, &mut got).unwrap();
-    got
-}
 
 /// An earlier session's first record (number 1) reaching link 0's receiver, which this session
 /// started at 0x5EED_0001: stopped (`RECORD_SEQ`), counted with what it expected and what came,
@@ -457,34 +426,14 @@ fn numbers_cross_the_wrap_posted_and_queued() {
     });
 }
 
-type S<'a> = Session<LibTtsim<'a>>;
-
 /// `f` on a mesh of two sessions of two tiles each, every mover's directions starting at
 /// `starts` (random with `None`).
 fn with_mesh(starts: Option<[u32; 2]>, f: impl FnOnce(&mut Mesh<LibTtsim<'_>>)) {
     if let Err(e) = fork_scope(|| {
         probe_seq_start(starts);
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<S<'_>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let dev = Device::open(t).unwrap();
-                let mut s = Session::open(
-                    dev,
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(2),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions: [S<'_>; 2] = sessions.try_into().ok().unwrap();
-        let links = [link(0), link(1)];
-        let mut mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap();
+        let mut sim = pair();
+        let sessions = sessions(sim.transports(), TileChoice::Count(2));
+        let mut mesh = Mesh::new(sessions, links(), tt_firmware_images::ETH_E1).unwrap();
         f(&mut mesh);
     }) {
         panic!("{e}");

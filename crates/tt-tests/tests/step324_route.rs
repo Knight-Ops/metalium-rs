@@ -545,47 +545,8 @@ fn the_traced_router_is_joined_bit_for_bit() {
 #[test]
 fn two_cards_run_the_router_as_the_composition() {
     use burn_tt::engine::{BufferOps, EltwiseOps, ReduceOps, TopKOps};
-    use tt_kernels::matmul::{Fidelity, SrcRoute};
-    use tt_kernels::session::Session;
     use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
-    use tt_ttsim::{fork_scope, LibTtsim, Simulator};
-    /// `bh_x2`'s two links, card 0 at `a` (`step291`).
-    const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let dev = tt_device::Device::open(t).unwrap();
-                let mut s = Session::open(
-                    dev,
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(12),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions = sessions.try_into().ok().unwrap();
-        let tile = |x| tt_isa::eth::Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| tt_kernels::link::Link {
-            a: tile(a),
-            b: tile(b),
-        });
-        let mesh =
-            tt_kernels::mesh::Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap();
-        let mut e = burn_tt::tp::TpEngine::new(
-            mesh,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-            1024,
-        )
-        .unwrap();
+    tt_tests::two_chips::with_engine(12, 1024, |e| {
         let w = e
             .upload(&tt_tests::data::unit_floats(120, H * EXPERTS), H, EXPERTS)
             .unwrap();
@@ -630,9 +591,7 @@ fn two_cards_run_the_router_as_the_composition() {
             "two cards, the weights"
         );
         println!("MEASURE router tail: two cards: bit for bit the composition");
-    }) {
-        panic!("{e}");
-    }
+    });
 }
 
 mod tail {

@@ -37,9 +37,8 @@
 
 use burn::tensor::{Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
-use tt_device::Device;
 use tt_kernels::kind;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::sfpu::ops::{self, kind_sfpu, Broadcast};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Eltwise;
@@ -47,7 +46,7 @@ use tt_models::inkling::{moe_experts, Inkling, InklingConfig, Routing, TOY};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+use tt_ttsim::fork_scope;
 
 fn floats(seed: u64, n: usize) -> Vec<f32> {
     const SPECIAL: [f32; 9] = [
@@ -570,7 +569,7 @@ fn on_two_cards_the_moe_glue_is_one_op_bit_for_bit() {
     if let Err(e) = fork_scope(|| {
         tt_kernels::tensor::set_column_blocks(false);
         let d = burn_tt::TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = tt_tests::two_chips::attach_tp(12);
         let fused = host
             .copied_to::<burn_tt::Tt>(&d)
             .place_experts()
@@ -588,7 +587,7 @@ fn on_two_cards_the_moe_glue_is_one_op_bit_for_bit() {
     let old = load("two_cards_old");
     if let Err(e) = fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = tt_tests::two_chips::attach_tp(12);
         let fused = host
             .copied_to::<burn_tt::Tt>(&d)
             .place_experts()
@@ -618,44 +617,4 @@ fn on_two_cards_the_moe_glue_is_one_op_bit_for_bit() {
     }) {
         panic!("{e}");
     }
-}
-
-/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step302`'s).
-fn attach_tp() -> burn_tt::AttachGuard {
-    use burn_tt::tp::TpEngine;
-    use tt_isa::eth::Ethernet;
-    use tt_kernels::link::Link;
-    use tt_kernels::matmul::{Fidelity, SrcRoute};
-    use tt_kernels::mesh::Mesh;
-    const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-    burn_tt::attach(burn_tt::TtDevice::new(0), |serve| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
-            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let mut s = Session::open(
-                    Device::open(t).unwrap(),
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(12),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions = sessions.try_into().ok().unwrap();
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
-        let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1)
-            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let mut engine =
-            TpEngine::new(mesh, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 1 << 40, 1024)?;
-        serve.serve(&mut engine);
-        Ok(())
-    })
-    .unwrap()
 }

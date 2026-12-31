@@ -20,55 +20,13 @@
 #![cfg(not(feature = "silicon"))]
 
 use burn_tt::engine::{BufferOps, EltwiseOps, MatmulOps, MoeOps, PlacementOps};
-use burn_tt::tp::TpEngine;
 use burn_tt::{BufferId, RoutedProduct};
-use tt_device::Device;
-use tt_isa::eth::Ethernet;
-use tt_kernels::link::Link;
-use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::mesh::Mesh;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{Elem, Eltwise, Routed};
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
-
-/// `bh_x2`'s two links, card 0 at `a` (`step291`).
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-type E<'a> = TpEngine<LibTtsim<'a>>;
-
-fn with_engine(f: impl FnOnce(&mut E<'_>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let dev = Device::open(t).unwrap();
-                let mut s = Session::open(
-                    dev,
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(12),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions = sessions.try_into().ok().unwrap();
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
-        let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap();
-        let mut engine =
-            TpEngine::new(mesh, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 1 << 40, 1024).unwrap();
-        f(&mut engine);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::two_chips::{attach_tp, with_engine, Engine};
+use tt_ttsim::fork_scope;
 
 /// A small layer: `HIDDEN` wide, `EXPERTS` experts of `FF` columns (`FF / 32` tiles a block), `K`
 /// chosen a token.
@@ -121,18 +79,18 @@ struct Layer {
 /// The layer's weights twice: replicated (`[0]`, the oracle's) and dealt by expert (`[1]`), stored
 /// in `format` (`None` F32; a BFP format laid out for the products after each card's half is dealt,
 /// as a model's are).
-fn layer_in(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>) -> Layer {
+fn layer_in(e: &mut Engine<'_>, format: Option<tt_kernels::bfp::BfpFormat>) -> Layer {
     layer_made(e, format, false)
 }
 
 /// [`layer_in`], the dealt weights made as the host stores them (`host`): each card sent only its
 /// half, packed on the host where `format` is a block format (`PlacementOps::store_experts`),
 /// rather than the whole matrix uploaded to both, dealt and stored on the cards.
-fn layer_made(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>, host: bool) -> Layer {
+fn layer_made(e: &mut Engine<'_>, format: Option<tt_kernels::bfp::BfpFormat>, host: bool) -> Layer {
     let x = e.upload(&unit_floats(1, HIDDEN), 1, HIDDEN).unwrap();
     let mut two = |seed, rows, cols, dim| {
         let v = experts_matrix(seed, rows, cols, dim);
-        let stored = |e: &mut E<'_>, id: BufferId| match format {
+        let stored = |e: &mut Engine<'_>, id: BufferId| match format {
             None => id,
             Some(f) => {
                 let (s, _) = e.cast_bfp(id, Some(f)).unwrap();
@@ -160,11 +118,11 @@ fn layer_made(e: &mut E<'_>, format: Option<tt_kernels::bfp::BfpFormat>, host: b
     }
 }
 
-fn layer(e: &mut E<'_>) -> Layer {
+fn layer(e: &mut Engine<'_>) -> Layer {
     layer_in(e, None)
 }
 
-fn ids(e: &mut E<'_>, v: &[u32]) -> BufferId {
+fn ids(e: &mut Engine<'_>, v: &[u32]) -> BufferId {
     e.upload_bits(v, 1, v.len(), Elem::I32).unwrap()
 }
 
@@ -178,9 +136,9 @@ fn mul() -> Eltwise {
 
 /// One token's experts: `gate`, `up`, `gate * up`, `down`, on the weights `w` (0 replicated, 1
 /// dealt) with `ids`.
-fn experts(e: &mut E<'_>, l: &Layer, w: usize, ids: BufferId) -> BufferId {
+fn experts(e: &mut Engine<'_>, l: &Layer, w: usize, ids: BufferId) -> BufferId {
     let routed =
-        |e: &mut E<'_>, a, b, mode| e.matmul_routed(a, b, ids, picks(mode), None).unwrap().0;
+        |e: &mut Engine<'_>, a, b, mode| e.matmul_routed(a, b, ids, picks(mode), None).unwrap().0;
     let g = routed(e, l.x, l.gate[w], Routed::Columns);
     let u = routed(e, l.x, l.up[w], Routed::Columns);
     let a = e.eltwise_op(mul(), g, Some(u), None).unwrap().0;
@@ -194,7 +152,7 @@ fn experts(e: &mut E<'_>, l: &Layer, w: usize, ids: BufferId) -> BufferId {
 /// The one-card oracle on the replicated weights: each card's half in turn (its ids remapped on
 /// the host to its half of the layout, an id it does not hold to its zero block), then
 /// `y0 + y1`.
-fn oracle(e: &mut E<'_>, l: &Layer, chosen: &[usize]) -> Vec<f32> {
+fn oracle(e: &mut Engine<'_>, l: &Layer, chosen: &[usize]) -> Vec<f32> {
     let mut halves = Vec::new();
     for h in 0..2 {
         let local: Vec<u32> = chosen
@@ -225,7 +183,7 @@ fn oracle(e: &mut E<'_>, l: &Layer, chosen: &[usize]) -> Vec<f32> {
 }
 
 /// Two cards: the global ids, each card over its own experts.
-fn two_cards(e: &mut E<'_>, l: &Layer, chosen: &[usize]) -> (Vec<f32>, u64) {
+fn two_cards(e: &mut Engine<'_>, l: &Layer, chosen: &[usize]) -> (Vec<f32>, u64) {
     let global: Vec<u32> = chosen.iter().map(|&id| id as u32).collect();
     let i = ids(e, &global);
     let x0 = e.exchanges();
@@ -239,7 +197,7 @@ fn two_cards(e: &mut E<'_>, l: &Layer, chosen: &[usize]) -> (Vec<f32>, u64) {
 
 #[test]
 fn experts_dealt_by_expert_are_the_one_card_oracles_bit_for_bit() {
-    with_engine(|e| {
+    with_engine(12, 1024, |e| {
         let l = layer(e);
         for chosen in [[0, 1], [2, 3], [1, 2], [0, 3]] {
             let want = oracle(e, &l, &chosen);
@@ -270,9 +228,9 @@ fn experts_dealt_by_expert_are_the_one_card_oracles_bit_for_bit() {
 
 /// Each token's routed experts for `x` (`[t, HIDDEN]`) with the ids `ids` (`[t, K]`), the `t`
 /// tokens through each routed product at once: `gate`, `up`, `gate * up`, `down`.
-fn experts_rows(e: &mut E<'_>, l: &Layer, w: usize, x: BufferId, ids: BufferId) -> BufferId {
+fn experts_rows(e: &mut Engine<'_>, l: &Layer, w: usize, x: BufferId, ids: BufferId) -> BufferId {
     let routed =
-        |e: &mut E<'_>, a, b, mode| e.matmul_routed(a, b, ids, picks(mode), None).unwrap().0;
+        |e: &mut Engine<'_>, a, b, mode| e.matmul_routed(a, b, ids, picks(mode), None).unwrap().0;
     let g = routed(e, x, l.gate[w], Routed::Columns);
     let u = routed(e, x, l.up[w], Routed::Columns);
     let a = e.eltwise_op(mul(), g, Some(u), None).unwrap().0;
@@ -294,14 +252,14 @@ const TOKENS: [[usize; 2]; 5] = [[0, 1], [2, 3], [1, 2], [0, 3], [1, 2]];
 /// (`tensor::probe_routed_rows_swapped`) is caught.
 #[test]
 fn several_tokens_cross_in_one_exchange_bit_for_bit_each_alone() {
-    with_engine(|e| {
+    with_engine(12, 1024, |e| {
         let l = layer(e);
         let t = TOKENS.len();
         let xs = unit_floats(31, t * HIDDEN);
         let x = e.upload(&xs, t, HIDDEN).unwrap();
         let global: Vec<u32> = TOKENS.iter().flatten().map(|&id| id as u32).collect();
         let i = e.upload_bits(&global, t, K, Elem::I32).unwrap();
-        let together = |e: &mut E<'_>| -> (Vec<u32>, u64) {
+        let together = |e: &mut Engine<'_>| -> (Vec<u32>, u64) {
             let x0 = e.exchanges();
             let y = experts_rows(e, &l, 1, x, i);
             let v = bits(&e.download(y).unwrap());
@@ -360,7 +318,7 @@ fn several_tokens_cross_in_one_exchange_bit_for_bit_each_alone() {
 /// dealt by expert), against the oracle's weights cast whole.
 #[test]
 fn bfp8_experts_dealt_then_stored_are_the_one_card_oracles_bit_for_bit() {
-    with_engine(|e| {
+    with_engine(12, 1024, |e| {
         let l = layer_in(e, Some(tt_kernels::bfp::BfpFormat::Bfp8));
         for chosen in [[0, 1], [2, 3], [1, 2]] {
             let want = oracle(e, &l, &chosen);
@@ -376,7 +334,7 @@ fn bfp8_experts_dealt_then_stored_are_the_one_card_oracles_bit_for_bit() {
 /// against the oracle's weights stored whole on each card.
 #[test]
 fn experts_dealt_on_the_host_are_the_one_card_oracles_bit_for_bit() {
-    with_engine(|e| {
+    with_engine(12, 1024, |e| {
         for format in [None, Some(tt_kernels::bfp::BfpFormat::Bfp8)] {
             let l = layer_made(e, format, true);
             for chosen in [[0, 1], [2, 3], [1, 2]] {
@@ -399,7 +357,7 @@ fn experts_dealt_on_the_host_are_the_one_card_oracles_bit_for_bit() {
 
 #[test]
 fn each_cards_own_values_and_dealt_experts_are_refused_elsewhere_by_name() {
-    with_engine(|e| {
+    with_engine(12, 1024, |e| {
         let l = layer(e);
         let i = ids(e, &[0, 3]);
         let g = e
@@ -520,7 +478,7 @@ fn the_models_moe_layer_dealt_by_expert_is_the_one_card_oracles_bit_for_bit() {
     }
     if let Err(e) = fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = attach_tp(12);
         let model = host.copied_to::<B>(&d).place_experts().expect("dealt");
         for (i, &r) in ROUTINGS.iter().enumerate() {
             assert_eq!(
@@ -680,7 +638,7 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
     let _ = std::fs::remove_file(&file);
     if let Err(e) = fork_scope(|| {
         let d = burn_tt::TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = attach_tp(12);
         let model = host.copied_to::<B>(&d).place_experts().expect("dealt");
         let (at_once, products) = run(&d, &model, true);
         let (alone, products_alone) = run(&d, &model, false);
@@ -707,41 +665,4 @@ fn the_models_moe_layer_takes_several_tokens_at_once_bit_for_bit() {
     }) {
         panic!("{e}");
     }
-}
-
-/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step292`'s).
-fn attach_tp() -> burn_tt::AttachGuard {
-    burn_tt::attach(burn_tt::TtDevice::new(0), |serve| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
-            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let mut s = Session::open(
-                    Device::open(t).unwrap(),
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(12),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
-        let mesh = Mesh::new(
-            sessions.try_into().ok().unwrap(),
-            links,
-            tt_firmware_images::ETH_E1,
-        )
-        .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let mut engine =
-            TpEngine::new(mesh, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 1 << 40, 1024)?;
-        serve.serve(&mut engine);
-        Ok(())
-    })
-    .unwrap()
 }

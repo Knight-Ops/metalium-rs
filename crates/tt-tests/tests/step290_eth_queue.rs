@@ -29,28 +29,12 @@ use tt_isa::eth::{mover, Ethernet};
 use tt_isa::noc::niu::Niu;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::link::{
-    park_quiesced, vectored_bytes, Dest, Dir, Doorbell, Entry, Link, LinkError, Mover, Piece,
-    Signal, Source, Transfer,
+    park_quiesced, vectored_bytes, Dest, Dir, Doorbell, Entry, LinkError, Mover, Piece, Signal,
+    Source, Transfer,
 };
-use tt_ttsim::{fork_scope, Simulator};
+use tt_tests::two_chips::{in_two_chips, link, read, tensix};
 
 type Dev<'a> = Device<tt_ttsim::LibTtsim<'a>>;
-
-/// `bh_x2`'s two links, `(chip 0 x, chip 1 x)`, as `step13_ethernet` measured them.
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-fn link(i: usize) -> Link {
-    let t = |x| Ethernet::FULL.tile(x).unwrap();
-    Link {
-        a: t(LINKS[i].0),
-        b: t(LINKS[i].1),
-    }
-}
-
-fn tensix(x: u8, y: u8) -> NocCoord<Noc0> {
-    assert!(tt_isa::noc::grid::is_tensix_geometry(x, y));
-    NocCoord::new(x, y).unwrap()
-}
 
 /// A credit word (`tt_isa::dm::credit_addr`).
 const CREDIT: u32 = tt_isa::dm::CREDITS as u32;
@@ -59,27 +43,6 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed))
         .collect()
-}
-
-#[track_caller]
-fn in_two_chips(f: impl FnOnce(&mut Dev<'_>, &Window, &mut Dev<'_>, &Window)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let mut ts = sim.transports().into_iter();
-        let mut a = Device::open(ts.next().unwrap()).unwrap();
-        let mut b = Device::open(ts.next().unwrap()).unwrap();
-        let wa = a.alloc_window(WindowKind::TwoMib).unwrap();
-        let wb = b.alloc_window(WindowKind::TwoMib).unwrap();
-        f(&mut a, &wa, &mut b, &wb);
-    }) {
-        panic!("{e}");
-    }
-}
-
-fn read(d: &mut Dev<'_>, w: &Window, c: NocCoord<Noc0>, addr: u64, len: usize) -> Vec<u8> {
-    let mut got = vec![0u8; len];
-    d.read(w, c, addr, &mut got).unwrap();
-    got
 }
 
 #[test]

@@ -786,25 +786,9 @@ fn the_region_is_sized_by_its_plan_and_never_past_its_cap() {
 fn a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
         const N: usize = 1024;
-        let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<_> = sim
-            .transports()
-            .into_iter()
-            .take(2)
-            .map(|t| {
-                let mut s = Session::open(
-                    tt_device::Device::open(t).unwrap(),
-                    tt_firmware_images::ROLES,
-                    tt_kernels::session::TileChoice::Count(8),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let [mut s, mut other]: [_; 2] = sessions.try_into().ok().expect("two chips");
+        let mut sim = tt_tests::two_chips::pair();
+        let tiles = tt_kernels::session::TileChoice::Count(8);
+        let [mut s, mut other] = tt_tests::two_chips::sessions(sim.transports(), tiles);
         let seeds = [50u64, 51];
         s.claim_thread();
         let a = s.upload(&values(2, K), 1, K).unwrap();

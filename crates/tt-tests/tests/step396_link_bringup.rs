@@ -25,17 +25,12 @@
 #![cfg(not(feature = "silicon"))]
 
 use tt_device::tlb::WindowKind;
-use tt_device::Device;
-use tt_isa::eth::{mover, Ethernet};
-use tt_kernels::link::{Link, Mover};
+use tt_isa::eth::mover;
+use tt_kernels::link::Mover;
 use tt_kernels::mesh::{probe_link_proof, Mesh, MeshError, ProofFault, BELL, LINK_PROOF_BYTES};
-use tt_kernels::session::{Session, TileChoice};
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
-
-/// `bh_x2`'s two links (`step13_ethernet`), card 0 at `a`.
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-type S<'a> = Session<LibTtsim<'a>>;
+use tt_kernels::session::TileChoice;
+use tt_tests::two_chips::{links, pair, sessions};
+use tt_ttsim::{fork_scope, LibTtsim};
 
 type New<'a> = Result<Mesh<LibTtsim<'a>>, MeshError>;
 
@@ -54,29 +49,10 @@ fn with_new(fault: Option<ProofFault>, f: impl FnOnce(New<'_>, std::time::Durati
             // 0x100, link 1 card 1's (`b -> a`) from 0x200.
             tt_kernels::link::probe_seq_start(Some(STARTS));
         }
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<S<'_>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let dev = Device::open(t).unwrap();
-                let mut s = Session::open(
-                    dev,
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(2),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions: [S<'_>; 2] = sessions.try_into().ok().unwrap();
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
+        let mut sim = pair();
+        let sessions = sessions(sim.transports(), TileChoice::Count(2));
         let started = std::time::Instant::now();
-        let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1);
+        let mesh = Mesh::new(sessions, links(), tt_firmware_images::ETH_E1);
         f(mesh, started.elapsed());
     }) {
         panic!("{e}");
@@ -100,13 +76,12 @@ fn the_proof_runs_before_the_first_exchange() {
             "each link's payload is its own"
         );
         assert_ne!(proofs[0].nonce, [0; LINK_PROOF_BYTES]);
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
         let mut proof_seq = [0u32; 2];
-        for (s, &(xa, xb)) in LINKS.iter().enumerate() {
+        for (s, link) in links().into_iter().enumerate() {
             let (tx, rx) = if s == 0 {
-                (t(xa), t(xb))
+                (link.a, link.b)
             } else {
-                (t(xb), t(xa))
+                (link.b, link.a)
             };
             // Card `s` sent on link `s`: one transfer, acknowledged, before any exchange.
             let session = mesh.card(s);
@@ -156,11 +131,11 @@ fn the_proof_runs_before_the_first_exchange() {
         }
         let got = mesh.exchange([&own[0].1, &own[1].1]).unwrap();
         mesh.sync().unwrap();
-        for (s, &(xa, xb)) in LINKS.iter().enumerate() {
+        for (s, link) in links().into_iter().enumerate() {
             // The exchange's window numbered its transfers from the session's start, which the
             // proof's one send followed too, and counts what the partner took in words of its own
             // (`ring::TX_ACKED`): `ACKED` stays at the proof's send.
-            let tx = t(if s == 0 { xa } else { xb });
+            let tx = if s == 0 { link.a } else { link.b };
             let d = mesh.card(s).device();
             let w = d.alloc_window(WindowKind::TwoMib).unwrap();
             let st = Mover::state(d, &w, tx).unwrap();

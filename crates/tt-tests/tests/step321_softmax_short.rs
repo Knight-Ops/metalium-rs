@@ -51,7 +51,8 @@ use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{self, DramTensor, Eltwise, Pad};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::compare::bits;
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
+use tt_tests::two_chips::with_engine;
+use tt_ttsim::LibTtsim;
 
 const UNITS: usize = 8;
 
@@ -790,54 +791,10 @@ fn traced_softmaxes_fuse_bit_for_bit() {
 
 // On two cards: `TpEngine::softmax_short` (a row op; replicated here, as the mix's scores are).
 
-/// `bh_x2`'s two links, card 0 at `a` (`step291`).
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-type Tp<'a> = burn_tt::tp::TpEngine<LibTtsim<'a>>;
-
-fn with_engine(f: impl FnOnce(&mut Tp<'_>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let dev = tt_device::Device::open(t).unwrap();
-                let mut s = Session::open(
-                    dev,
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(12),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions = sessions.try_into().ok().unwrap();
-        let t = |x| tt_isa::eth::Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| tt_kernels::link::Link { a: t(a), b: t(b) });
-        let mesh =
-            tt_kernels::mesh::Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap();
-        let mut engine = burn_tt::tp::TpEngine::new(
-            mesh,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-            1024,
-        )
-        .unwrap();
-        f(&mut engine);
-    }) {
-        panic!("{e}");
-    }
-}
-
 #[test]
 fn two_cards_run_it_as_the_composition() {
     use burn_tt::engine::{BufferOps, EltwiseOps, ReduceOps};
-    with_engine(|e| {
+    with_engine(12, 1024, |e| {
         for (rows, cols, first) in [(1usize, 5usize, 0usize), (1, 17, 2), (3, 70, 5)] {
             let x = e
                 .upload(&matrix(rows, cols, first, 90), rows, cols)

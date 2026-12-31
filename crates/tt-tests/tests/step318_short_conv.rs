@@ -858,53 +858,6 @@ fn toy_blocks_take_fewer_runs_bit_for_bit() {
 
 /// `bh_x2`'s two links, card 0 at `a` (`step291`).
 #[cfg(not(feature = "silicon"))]
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0 (`step310`'s).
-#[cfg(not(feature = "silicon"))]
-fn attach_tp() -> burn_tt::AttachGuard {
-    use tt_kernels::session::Session;
-    use tt_ttsim::{LibTtsim, Simulator};
-    burn_tt::attach(TtDevice::new(0), |serve| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
-            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let mut s = Session::open(
-                    tt_device::Device::open(t).unwrap(),
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(8),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let t = |x| tt_isa::eth::Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| tt_kernels::link::Link { a: t(a), b: t(b) });
-        let mesh = tt_kernels::mesh::Mesh::new(
-            sessions.try_into().ok().unwrap(),
-            links,
-            tt_firmware_images::ETH_E1,
-        )
-        .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let mut engine = burn_tt::tp::TpEngine::new(
-            mesh,
-            tt_kernels::matmul::SrcRoute::Tf32FromFp32,
-            tt_kernels::matmul::Fidelity::HiFi4,
-            1 << 40,
-            1024,
-        )?;
-        serve.serve(&mut engine);
-        Ok(())
-    })
-    .unwrap()
-}
-
 /// On two cards (`burn_tt::tp::TpEngine`, Inkling's served configuration) a replicated state is
 /// shifted on each card in place: burn-flex's states and the composition's outputs and states bit
 /// for bit, and no write-back.
@@ -920,7 +873,7 @@ fn on_two_cards_each_card_shifts_its_copy_in_place() {
     let flex = tt_ttsim::outside_fork(|| eager::<Flex>(case, &FlexDevice, &taps, &zeros, &xs));
     if let Err(e) = tt_ttsim::fork_scope(|| {
         let d = TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = tt_tests::two_chips::attach_tp(8);
         burn_tt::set_residency(d, tt_kernels::session::RESIDENCY_REGION).unwrap();
         burn_tt::set_conv_one_op(true);
         let on = traced::<TtBackend>(

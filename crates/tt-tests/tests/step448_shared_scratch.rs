@@ -553,33 +553,11 @@ fn an_op_refused_over_shared_scratch_leaves_nothing_there() {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn what_a_last_exchange_sends_is_kept_out_of_shared_scratch() {
-    use tt_isa::eth::Ethernet;
     use tt_kernels::mesh::Begin;
-    use tt_kernels::{link::Link, mesh::Mesh};
+    use tt_kernels::mesh::Mesh;
     type M<'a> = Mesh<tt_ttsim::LibTtsim<'a>>;
     let open_two = |f: &mut dyn FnMut(&mut M<'_>)| {
-        let run = tt_ttsim::fork_scope(|| {
-            let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-            let sessions = sim.transports().into_iter().map(|t| {
-                let dev = tt_device::Device::open(t).unwrap();
-                let (roles, tiles) = (
-                    tt_firmware_images::ROLES,
-                    tt_kernels::session::TileChoice::Count(UNITS),
-                );
-                let mut s =
-                    tt_kernels::session::Session::open(dev, roles, tiles, |_, _| Ok(None)).unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            });
-            let sessions: Vec<_> = sessions.collect();
-            let t = |x| Ethernet::FULL.tile(x).unwrap();
-            // `bh_x2`'s two links.
-            let links = [(2, 12), (15, 5)].map(|(a, b)| Link { a: t(a), b: t(b) });
-            let sessions = sessions.try_into().ok().unwrap();
-            f(&mut Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap());
-        });
-        run.unwrap_or_else(|e| panic!("{e}"));
+        tt_tests::two_chips::with_mesh(tt_kernels::session::TileChoice::Count(UNITS), |m| f(m));
     };
     // Each card's chain, and the other's to the sum of both.
     fn ops(m: &mut M<'_>, x: &[DramTensor], w: &[DramTensor]) -> Vec<DramTensor> {

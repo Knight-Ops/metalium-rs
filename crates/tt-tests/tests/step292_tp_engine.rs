@@ -85,65 +85,19 @@ use burn_tt::engine::{
     AttentionOps, BufferOps, CaptureOps, EltwiseOps, MatmulOps, PlacementOps, ProbeOps, ReduceOps,
     ReplayOps, RoundedOps, RowOps, RowWriteOps, TopKOps,
 };
-use burn_tt::tp::{PartDims, TpEngine};
+use burn_tt::tp::PartDims;
 use burn_tt::{
     BufferId, EngineTrace, Float, IndexShape, InputPayload, MatmulArg, OutputKind, OutputPayload,
     Rounding,
 };
-use tt_device::Device;
-use tt_isa::eth::Ethernet;
 use tt_kernels::index::Repeats;
-use tt_kernels::link::Link;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::mesh::Mesh;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_tests::compare::bits;
 use tt_tests::data::unit_floats;
 use tt_tests::tp::{host_matmul, integers};
-use tt_ttsim::{fork_scope, LibTtsim, Simulator};
-
-/// `bh_x2`'s two links, card 0 at `a` (`step291`).
-const LINKS: [(u8, u8); 2] = [(2, 12), (15, 5)];
-
-type E<'a> = TpEngine<LibTtsim<'a>>;
-
-fn with_engine(tiles: usize, reserve: usize, f: impl FnOnce(&mut E<'_>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let dev = Device::open(t).unwrap();
-                let mut s = Session::open(
-                    dev,
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(tiles),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let sessions = sessions.try_into().ok().unwrap();
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
-        let mesh = Mesh::new(sessions, links, tt_firmware_images::ETH_E1).unwrap();
-        let mut engine = TpEngine::new(
-            mesh,
-            SrcRoute::Tf32FromFp32,
-            Fidelity::HiFi4,
-            1 << 40,
-            reserve,
-        )
-        .unwrap();
-        f(&mut engine);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::two_chips::{attach_tp, with_engine, Engine};
+use tt_ttsim::fork_scope;
 
 /// Segments dealt by tile columns.
 fn tiles(widths: &[usize]) -> Vec<(usize, usize)> {
@@ -151,7 +105,7 @@ fn tiles(widths: &[usize]) -> Vec<(usize, usize)> {
 }
 
 /// A weight uploaded twice: replicated (one card's product) and dealt over `segments`.
-fn weight(e: &mut E<'_>, w: &[f32], k: usize, segments: &[usize]) -> (BufferId, BufferId) {
+fn weight(e: &mut Engine<'_>, w: &[f32], k: usize, segments: &[usize]) -> (BufferId, BufferId) {
     let n: usize = segments.iter().sum();
     let rep = e.upload(w, k, n).unwrap();
     let split = e.upload(w, k, n).unwrap();
@@ -159,7 +113,7 @@ fn weight(e: &mut E<'_>, w: &[f32], k: usize, segments: &[usize]) -> (BufferId, 
     (rep, split)
 }
 
-fn product(e: &mut E<'_>, a: BufferId, b: BufferId) -> Vec<f32> {
+fn product(e: &mut Engine<'_>, a: BufferId, b: BufferId) -> Vec<f32> {
     let (c, _) = e.matmul_dram(a.into(), b.into()).unwrap();
     let v = e.download(c).unwrap();
     e.free(c);
@@ -291,7 +245,7 @@ fn silu_times_up_on_alike_splits_stays_split() {
             )
         };
         // One card's chain.
-        let one = |e: &mut E<'_>, gu: BufferId, down: BufferId| {
+        let one = |e: &mut Engine<'_>, gu: BufferId, down: BufferId| {
             let (y, _) = e.matmul_dram(x.into(), gu.into()).unwrap();
             let (g, u) = blocks(y, 0);
             let (h, _) = e
@@ -409,7 +363,7 @@ fn element_wise_chains_on_alike_splits_stay_split() {
         let xs: Vec<BufferId> = (0..3)
             .map(|s| e.upload(&unit_floats(10 + s, m * k), m, k).unwrap())
             .collect();
-        let products = |e: &mut E<'_>, w: BufferId| -> Vec<BufferId> {
+        let products = |e: &mut Engine<'_>, w: BufferId| -> Vec<BufferId> {
             xs.iter()
                 .map(|&x| e.matmul_dram(x.into(), w.into()).unwrap().0)
                 .collect()
@@ -418,7 +372,7 @@ fn element_wise_chains_on_alike_splits_stay_split() {
         let x0 = e.exchanges();
         let ys = products(e, split);
         assert_eq!(e.exchanges() - x0, 0, "the products held split");
-        let run = |e: &mut E<'_>, f, ys: &[BufferId], inputs: usize| {
+        let run = |e: &mut Engine<'_>, f, ys: &[BufferId], inputs: usize| {
             let (b, c) = ((inputs > 1).then(|| ys[1]), (inputs > 2).then(|| ys[2]));
             e.eltwise_op(f, ys[0], b, c).unwrap().0
         };
@@ -632,7 +586,7 @@ fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
         // Three times over, so the first passes' exchanged buffers are freed inside the capture (a
         // freed destination waits two exchanges, `a_freed_destination_waits_two_exchanges`), as a
         // model's are: the last pass's result is the output.
-        let graph = |e: &mut E<'_>| -> BufferId {
+        let graph = |e: &mut Engine<'_>| -> BufferId {
             let mut last: Option<BufferId> = None;
             for _ in 0..3 {
                 let (y, _) = e.matmul_dram(x.into(), c.into()).unwrap();
@@ -651,7 +605,7 @@ fn a_planned_mesh_capture_keeps_what_the_exchanges_move_in_gddr() {
             }
             last.expect("three passes")
         };
-        let check = |e: &mut E<'_>, trace: EngineTrace, o: BufferId, what: &str| {
+        let check = |e: &mut Engine<'_>, trace: EngineTrace, o: BufferId, what: &str| {
             for round in 0..3u64 {
                 let a = integers(80 + round, m * k0);
                 let run = e
@@ -820,7 +774,7 @@ fn a_capture_reading_another_traces_split_result_joins_it_at_each_replay() {
 
 /// Card 0 held back by a long product, card 1 runs on to the next gather. Returns whether the
 /// consumer of the first gather, issued on card 0 behind the long product, read it intact.
-fn consumer_reads_intact(e: &mut E<'_>) -> bool {
+fn consumer_reads_intact(e: &mut Engine<'_>) -> bool {
     let (k, n) = (1024, 512);
     let w = e.upload(&integers(50, k * n), k, n).unwrap();
     e.place_split(w, 1, &[(n, 32)]).unwrap();
@@ -928,7 +882,7 @@ struct Layer {
 /// The layer uploaded, replicated (`split` false: every op whole on both cards, one card's
 /// chain) or placed by heads: `qkv` by `(q, groups hd)`, `(k, hd)`, `(v, hd)`, `o` by tile
 /// columns, the cache by heads (`place_heads`).
-fn layer(e: &mut E<'_>, a: Attn, split: bool) -> Layer {
+fn layer(e: &mut Engine<'_>, a: Attn, split: bool) -> Layer {
     let wq = unit_floats(60, a.hidden * a.width());
     let wo = unit_floats(61, a.qw() * a.hidden);
     let qkv = e.upload(&wq, a.hidden, a.width()).unwrap();
@@ -999,7 +953,7 @@ fn inputs_data(a: Attn, t: usize, start: usize, seed: u64) -> Vec<(Vec<u32>, [us
     ]
 }
 
-fn upload_inputs(e: &mut E<'_>, a: Attn, t: usize, start: usize, seed: u64) -> Inputs {
+fn upload_inputs(e: &mut Engine<'_>, a: Attn, t: usize, start: usize, seed: u64) -> Inputs {
     let d = inputs_data(a, t, start, seed);
     let elems = [
         Elem::F32,
@@ -1023,7 +977,7 @@ fn upload_inputs(e: &mut E<'_>, a: Attn, t: usize, start: usize, seed: u64) -> I
     }
 }
 
-fn free_inputs(e: &mut E<'_>, i: &Inputs) {
+fn free_inputs(e: &mut Engine<'_>, i: &Inputs) {
     for b in [i.x, i.rows, i.mask].into_iter().chain(i.tables) {
         e.free(b);
     }
@@ -1035,7 +989,7 @@ fn free_inputs(e: &mut E<'_>, i: &Inputs) {
 /// caches (eager, `v` first copied out of the row as a view is); one-op attention
 /// (`attention_rows`, each key/value head's query rows folded, the context where the queries
 /// lay); `o`. Returns `o`'s result.
-fn decode(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> BufferId {
+fn decode(e: &mut Engine<'_>, a: Attn, l: &mut Layer, i: &Inputs, in_place: bool) -> BufferId {
     let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
     let (y, _) = e.matmul_dram(i.x.into(), l.qkv.into()).unwrap();
     let block = |at: usize, w: usize| BlockArg {
@@ -1166,7 +1120,7 @@ const SHAPES: [Attn; 3] = [
 /// inputs), each output bit for bit one card's (the same layer replicated: every op whole), with
 /// no gather of `qkv`: a step gathers once before `o`'s product (the context) and the cache holds
 /// half its columns a card. Returns whether every step matched (the mutation's control asks).
-fn decode_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
+fn decode_by_head_matches(e: &mut Engine<'_>, a: Attn) -> bool {
     let mut split = layer(e, a, true);
     let mut one = layer(e, a, false);
     let what = format!("{a:?}");
@@ -1194,7 +1148,7 @@ fn decode_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
         );
     }
     let mut same = true;
-    let check = |e: &mut E<'_>, got: BufferId, want: BufferId| {
+    let check = |e: &mut Engine<'_>, got: BufferId, want: BufferId| {
         let (g, w) = (e.download(got).unwrap(), e.download(want).unwrap());
         bits(&g) == bits(&w)
     };
@@ -1287,7 +1241,7 @@ fn decode_attention_by_head_is_one_cards_bit_for_bit() {
 /// head's query rows: `q`'s own columns for one query head a group, else `q` copied a head a
 /// block first); `softmax_rows` with the chunk's mask; `P V`; the context's copy back to a row a
 /// token (`copy_blocks`); `o`. Returns `o`'s result.
-fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferId {
+fn chunk(e: &mut Engine<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferId {
     let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
     let (y, _) = e.matmul_dram(i.x.into(), l.qkv.into()).unwrap();
     let block = |at: usize, w: usize| BlockArg {
@@ -1386,7 +1340,7 @@ fn chunk(e: &mut E<'_>, a: Attn, l: &mut Layer, i: &Inputs, t: usize) -> BufferI
 /// A prompt chunk's composed attention over a cache placed by heads, then decode steps over what
 /// it wrote: every output bit for bit one card's; the chunk gathers only its context (one query
 /// head a group) or its queries too (grouped: `q` copied a head a block, more than one tile row).
-fn chunk_by_head_matches(e: &mut E<'_>, a: Attn) -> bool {
+fn chunk_by_head_matches(e: &mut Engine<'_>, a: Attn) -> bool {
     let t = 32;
     let mut split = layer(e, a, true);
     let mut one = layer(e, a, false);
@@ -1556,7 +1510,7 @@ fn rope_by_heads_stays_split() {
                     let what = format!("{a:?}, {m} rows, columns {at}..{}", at + w);
                     let (cos, sin) = (integers(102, m * w), integers(103, m * w));
                     let (tc, ts) = (e.upload(&cos, m, w).unwrap(), e.upload(&sin, m, w).unwrap());
-                    let run = |e: &mut E<'_>, b: BufferId, head: usize| {
+                    let run = |e: &mut Engine<'_>, b: BufferId, head: usize| {
                         let (y, _) = e.matmul_dram(x.into(), b.into()).unwrap();
                         let x0 = e.exchanges();
                         let blk = BlockArg {
@@ -1617,7 +1571,7 @@ fn a_bf16_cache_by_heads_is_one_cards_bit_for_bit() {
         let (qw, kvw, hd, g) = (a.qw(), a.kvw(), a.hd, a.groups());
         let bf16 =
             |v: Vec<f32>| -> Vec<u16> { v.iter().map(|x| (x.to_bits() >> 16) as u16).collect() };
-        let caches = |e: &mut E<'_>, split: bool| -> [BufferId; 2] {
+        let caches = |e: &mut Engine<'_>, split: bool| -> [BufferId; 2] {
             [120u64, 121].map(|s| {
                 let c = e
                     .upload_bf16(&bf16(unit_floats(s, a.len * kvw)), a.len, kvw)
@@ -1785,7 +1739,7 @@ fn pick_rows(cols: usize, h: usize, seed: u64) -> Vec<(&'static str, Vec<f32>)> 
 }
 
 /// The id the single card's `argmax_row` chooses over `row` (replicated, whole on each card).
-fn one_cards_pick(e: &mut E<'_>, rows: &[f32], n: usize, cols: usize) -> Vec<u32> {
+fn one_cards_pick(e: &mut Engine<'_>, rows: &[f32], n: usize, cols: usize) -> Vec<u32> {
     let rep = e.upload(rows, n, cols).unwrap();
     let (id, _) = e.argmax_row(rep).unwrap();
     let got = e.download_bits(id).unwrap();
@@ -1796,7 +1750,7 @@ fn one_cards_pick(e: &mut E<'_>, rows: &[f32], n: usize, cols: usize) -> Vec<u32
 
 /// Every crafted row picked split ([`burn_tt::tp::TpEngine::probe_split_row`]: the other card's
 /// columns NaN), against the single card's argmax and the host's: the mismatches, named.
-fn split_pick_mismatches(e: &mut E<'_>, cols: usize, rows_at_once: usize) -> Vec<String> {
+fn split_pick_mismatches(e: &mut Engine<'_>, cols: usize, rows_at_once: usize) -> Vec<String> {
     let h = burn_tt::tp::deal(&[cols], 1)[0].0;
     let cases = pick_rows(cols, h, 70);
     let mut bad = Vec::new();
@@ -1891,7 +1845,7 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
         // A ragged vocabulary: card 1's last tile part filled.
         let (v, h) = (burn_tt::tp::TRANSPOSED_SPLIT_MIN + 96 + 17, 64);
         let table = e.upload(&unit_floats(80, v * h), v, h).unwrap();
-        let one_card = |e: &mut E<'_>, x| one_cards_head(e, x, table);
+        let one_card = |e: &mut Engine<'_>, x| one_cards_head(e, x, table);
         // Eager, the logits freed after the pick: one small exchange and no logits gather.
         let x = e.upload(&unit_floats(81, h), 1, h).unwrap();
         let before = e.exchanges();
@@ -1987,7 +1941,7 @@ fn the_greedy_pick_on_a_tied_heads_logits_is_one_cards_in_a_trace() {
 
 /// The single card's pick over a tied head's logits `x @ table^T` (the product whole on each
 /// card), and the logits.
-fn one_cards_head(e: &mut E<'_>, x: BufferId, table: BufferId) -> (u32, Vec<f32>) {
+fn one_cards_head(e: &mut Engine<'_>, x: BufferId, table: BufferId) -> (u32, Vec<f32>) {
     burn_tt::tp::probe_whole_products(true);
     let (w, _) = e
         .matmul_dram(x.into(), MatmulArg::transpose_of(table))
@@ -2032,43 +1986,6 @@ const TINY: LlamaConfig = LlamaConfig {
 const PROMPT: usize = 40;
 const STEPS: usize = 3;
 
-/// The tensor-parallel engine over ttsim's two chips, attached as Burn device 0.
-fn attach_tp() -> burn_tt::AttachGuard {
-    burn_tt::attach(TtDevice::new(0), |serve| {
-        let mut sim = Simulator::open_path(tt_ttsim::x2_lib_path())
-            .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let sessions: Vec<Session<LibTtsim<'_>>> = sim
-            .transports()
-            .into_iter()
-            .map(|t| {
-                let mut s = Session::open(
-                    Device::open(t).unwrap(),
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(12),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let t = |x| Ethernet::FULL.tile(x).unwrap();
-        let links = LINKS.map(|(a, b)| Link { a: t(a), b: t(b) });
-        let mesh = Mesh::new(
-            sessions.try_into().ok().unwrap(),
-            links,
-            tt_firmware_images::ETH_E1,
-        )
-        .map_err(|e| burn_tt::TtError::Device(e.to_string()))?;
-        let mut engine =
-            TpEngine::new(mesh, SrcRoute::Tf32FromFp32, Fidelity::HiFi4, 1 << 40, 1024)?;
-        serve.serve(&mut engine);
-        Ok(())
-    })
-    .unwrap()
-}
-
 /// The prompt's prefill and `STEPS` greedy steps of `model`, traced (`TracedGenerator`, as
 /// `silicon_tp_decode`): each prediction's logits, as bits.
 fn generate(model: &Llama<burn_tt::Tt>, d: &TtDevice) -> Result<Vec<Vec<u32>>, String> {
@@ -2097,7 +2014,7 @@ fn generate(model: &Llama<burn_tt::Tt>, d: &TtDevice) -> Result<Vec<Vec<u32>>, S
 fn the_models_route_by_head_controls_bite() {
     if let Err(e) = fork_scope(|| {
         let d = TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = attach_tp(12);
         // F32 throughout (ttsim packs no BF16): fused and dealt as `for_inference` deals them.
         let model = Llama::<burn_tt::Tt>::new(&TINY, &d)
             .fused()
@@ -2162,7 +2079,7 @@ fn metered_step(meters: &[burn_tt::tp::TraceMeter]) -> (u32, tt_kernels::mesh::M
 fn the_step_meter_records_each_exchange_by_what_made_it() {
     if let Err(e) = fork_scope(|| {
         let d = TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = attach_tp(12);
         let model = Llama::<burn_tt::Tt>::new(&TINY, &d)
             .fused()
             .place_split()
@@ -2206,7 +2123,7 @@ fn the_step_meter_records_each_exchange_by_what_made_it() {
 fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
     if let Err(e) = fork_scope(|| {
         let d = TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = attach_tp(12);
         let model = Llama::<burn_tt::Tt>::new(&TINY, &d)
             .fused()
             .place_split()
@@ -2243,7 +2160,7 @@ fn the_no_exchange_probe_replays_the_step_without_its_transfers() {
 }
 
 /// Card 0's ops in trace `t`: each op's first list's name and the units it ran on.
-fn card0_ops(e: &mut E<'_>, t: EngineTrace) -> Vec<(&'static str, usize)> {
+fn card0_ops(e: &mut Engine<'_>, t: EngineTrace) -> Vec<(&'static str, usize)> {
     e.trace_ops(t)
         .unwrap()
         .iter()
@@ -2402,7 +2319,7 @@ impl RowCase {
 
 /// The one-card oracle on card 0's session alone: `a` (`[m, k]`) times `w` (`[k, n]`) held as its
 /// rows `0..h` and `h..k`, each stored BFP8 if asked, as `TT_ROW_PARALLEL=halves` runs it.
-fn row_oracle(e: &mut E<'_>, rc: RowCase, a: &[f32], w: &[f32], bfp8: bool) -> Vec<u32> {
+fn row_oracle(e: &mut Engine<'_>, rc: RowCase, a: &[f32], w: &[f32], bfp8: bool) -> Vec<u32> {
     let RowCase { m, k, n, .. } = rc;
     let h = rc.h();
     let s = e.mesh().card(0);
@@ -2448,7 +2365,7 @@ fn skewed(seed: u64, m: usize, k: usize, h: usize) -> Vec<f32> {
 }
 
 /// One card's default product (one `K` chain) on card 0's session alone.
-fn one_chain(e: &mut E<'_>, a: &[f32], m: usize, k: usize, w: &[f32], n: usize) -> Vec<u32> {
+fn one_chain(e: &mut Engine<'_>, a: &[f32], m: usize, k: usize, w: &[f32], n: usize) -> Vec<u32> {
     let s = e.mesh().card(0);
     let (ta, tw) = (s.upload(a, m, k).unwrap(), s.upload(w, k, n).unwrap());
     let c = s
@@ -2462,7 +2379,7 @@ fn one_chain(e: &mut E<'_>, a: &[f32], m: usize, k: usize, w: &[f32], n: usize) 
 }
 
 /// `w` placed as a row-parallel weight (and stored BFP8 if asked): its id.
-fn row_weight(e: &mut E<'_>, rc: RowCase, w: &[f32], bfp8: bool) -> BufferId {
+fn row_weight(e: &mut Engine<'_>, rc: RowCase, w: &[f32], bfp8: bool) -> BufferId {
     let id = e.upload(w, rc.k, rc.n).unwrap();
     e.place_split(id, 0, &[(rc.k, rc.unit)]).unwrap();
     if !bfp8 {
@@ -2855,7 +2772,7 @@ fn the_models_megatron_route_is_the_one_card_oracles_bit_for_bit() {
     );
     if let Err(e) = fork_scope(|| {
         let d = TtDevice::new(0);
-        let _guard = attach_tp();
+        let _guard = attach_tp(12);
         let model = tiny(&d);
         let fused = burn_tt::tp::probe_fused_adds();
         let got = generate(&model, &d).expect("megatron");
@@ -2958,7 +2875,7 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
         e.download(p).unwrap();
         assert_eq!(e.download_bits(y).unwrap(), sum, "made for a product");
         // In a trace: one SFPU pass, the same bits every replay.
-        let ops_of = |e: &mut E<'_>| -> (usize, Vec<Vec<u32>>) {
+        let ops_of = |e: &mut Engine<'_>| -> (usize, Vec<Vec<u32>>) {
             e.begin_trace().unwrap();
             let (y, _) = e.matmul_dram(xa.into(), b.into()).unwrap();
             let (z, _) = e.eltwise_op(add, res, Some(y), None).unwrap();
@@ -3021,7 +2938,7 @@ fn a_held_sum_is_taken_by_the_residuals_add() {
 }
 
 /// Free bytes of each card, nothing queued.
-fn free_bytes(e: &mut E<'_>) -> [(u64, u64); 2] {
+fn free_bytes(e: &mut Engine<'_>) -> [(u64, u64); 2] {
     e.mesh().sync().unwrap();
     [0, 1].map(|c| e.mesh().card(c).dram_free_bytes_by_channel().unwrap())
 }
@@ -3029,10 +2946,10 @@ fn free_bytes(e: &mut E<'_>) -> [(u64, u64); 2] {
 /// `op` with card `full`'s GDDR filled but for `room` slots a channel, from none until it fits: each
 /// refusal leaves both cards' free bytes as they were. How many times it was refused.
 fn refused_on_one_card(
-    e: &mut E<'_>,
+    e: &mut Engine<'_>,
     full: usize,
     what: &str,
-    op: impl Fn(&mut E<'_>) -> Result<Vec<BufferId>, burn_tt::TtError>,
+    op: impl Fn(&mut Engine<'_>) -> Result<Vec<BufferId>, burn_tt::TtError>,
 ) -> u32 {
     use tt_isa::dm::TILE_SLOT;
     use tt_kernels::tensor::{Elem, TensorError};
@@ -3122,7 +3039,7 @@ fn an_op_one_card_refuses_keeps_nothing_on_either() {
 fn a_cast_one_card_refuses_keeps_nothing_on_either() {
     with_engine(12, 64, |e| {
         let (k, n) = (256usize, 1024usize);
-        let weight = |e: &mut E<'_>, seed| e.upload(&unit_floats(seed, k * n), k, n).unwrap();
+        let weight = |e: &mut Engine<'_>, seed| e.upload(&unit_floats(seed, k * n), k, n).unwrap();
         let columns = weight(e, 1);
         e.place_split(columns, 1, &[(n, 32)]).unwrap();
         let rows = weight(e, 2);

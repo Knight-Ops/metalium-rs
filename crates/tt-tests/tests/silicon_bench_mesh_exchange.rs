@@ -22,13 +22,11 @@
 
 use std::time::Instant;
 
-use tt_device::tlb::WindowKind;
-use tt_kernels::mesh::Mesh;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::bench::{report, Stats};
 use tt_tests::data::pattern;
-use tt_ttsim::fork_scope;
+use tt_tests::two_chips::with_mesh;
 
 /// Exchanges a trace holds: a 1.7B step's 96 gathers.
 const CHAIN: usize = 96;
@@ -36,34 +34,6 @@ const WARMUPS: usize = 3;
 const RUNS: usize = 9;
 const EAGER: usize = 20;
 const KILL_US: f64 = 15.0;
-
-fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sessions = Vec::new();
-        for card in [0u16, 1] {
-            let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-                .unwrap_or_else(|e| panic!("card {card}: {e}"));
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
-            sessions.push(s);
-        }
-        let links = {
-            let [a, b] = &mut sessions[..] else {
-                unreachable!()
-            };
-            let (da, db) = (a.device(), b.device());
-            let wa = da.alloc_window(WindowKind::TwoMib).unwrap();
-            let wb = db.alloc_window(WindowKind::TwoMib).unwrap();
-            tt_tests::bench::wait_for_links(da, &wa, db, &wb, 2, std::time::Duration::from_secs(10))
-        };
-        let sessions: [Session<tt_kmd::Kmd>; 2] = sessions.try_into().ok().unwrap();
-        let mut mesh =
-            Mesh::new(sessions, [links[0], links[1]], tt_firmware_images::ETH_E1).unwrap();
-        f(&mut mesh);
-    }) {
-        panic!("{e}");
-    }
-}
 
 fn row(cols: usize, seed: u32) -> Vec<f32> {
     pattern(cols * 4, seed)
@@ -75,7 +45,7 @@ fn row(cols: usize, seed: u32) -> Vec<f32> {
 #[test]
 #[ignore = "benchmark"]
 fn traced_exchange_chain() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         let mut verdict = Vec::new();
         for cols in [512usize, 2048] {
             let x: [Vec<f32>; 2] = [row(cols, 1), row(cols, 2)];
@@ -139,7 +109,7 @@ fn traced_exchange_chain() {
 #[test]
 #[ignore = "benchmark"]
 fn eager_exchange() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for cols in [512usize, 2048] {
             let x: [Vec<f32>; 2] = [row(cols, 3), row(cols, 4)];
             let t: Vec<DramTensor> = (0..2)
@@ -194,7 +164,7 @@ fn eager_exchange() {
 #[test]
 #[ignore = "benchmark"]
 fn traced_exchange_decomposed() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for cols in [32usize, 128, 256, 512, 1024, 2048] {
             // The exchange's op alone: its three entries met at once, no
             // transfer, no E1 (`Mesh::null_exchange`), a chain in a trace.
@@ -380,7 +350,7 @@ fn traced_exchange_decomposed() {
 #[test]
 #[ignore = "benchmark"]
 fn large_exchange() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         // F32 tiles of 4 KiB: 1.6, 6.4 and 12.8 MB (the bytes of BF16 `[960, 6656]`).
         for (rows, cols) in [(128usize, 3328usize), (480, 3328), (960, 3328)] {
             let bytes = rows * cols * 4;
