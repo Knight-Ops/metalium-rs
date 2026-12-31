@@ -26,6 +26,8 @@
 //! other chip.
 
 use super::MAILBOX_BASE as M;
+pub use error::EthMoverError;
+pub use event::Event;
 
 /// This tile's raw NoC #0 coordinate, written by the host before release:
 /// core identity is not discoverable at run time.
@@ -42,7 +44,7 @@ pub const TRACE: u64 = M + 0x1C;
 /// Events recorded so far. The host zeroes it to empty the ring; the
 /// mover stops recording when the ring is full rather than wrapping.
 pub const TRACE_COUNT: u64 = M + 0x20;
-/// Where an anomaly ([`error::RECORD_SEQ`], [`error::ACK_SEQ`]) cancels its
+/// Where an anomaly ([`EthMoverError::RECORD_SEQ`], [`EthMoverError::ACK_SEQ`]) cancels its
 /// card's waits: [`signal_word`] of a Tensix tile on this chip, whose
 /// `dataflow::ABORT` word E1 writes [`ANOMALY_ABORT`] into, once, before it
 /// stops; zero, none (the mailbox's state at start, so before the host
@@ -90,11 +92,11 @@ pub const RECEIVED: u64 = M + 0x8C;
 /// [`next_seq`]`(RECEIVED)` is forwarded. Anything else -- an earlier
 /// session's record (every session starts at a random number,
 /// `tt_kernels::link::Mover::start`), a duplicate of an older one, one
-/// that skips ahead -- is an anomaly ([`error::RECORD_SEQ`]).
+/// that skips ahead -- is an anomaly ([`EthMoverError::RECORD_SEQ`]).
 pub const INBOX: u64 = M + 0x100;
 /// Where the partner's acknowledgement lands: `seq` in word 0. `0` is
 /// empty, [`ACKED`] idle, and only [`SENT`] (the send outstanding) is
-/// taken; anything else is an anomaly ([`error::ACK_SEQ`]).
+/// taken; anything else is an anomaly ([`EthMoverError::ACK_SEQ`]).
 pub const ACK: u64 = M + 0x140;
 /// Local staging for the outgoing record and acknowledgement. The TX queue
 /// may re-read them for resends, so each is only rewritten after the next
@@ -170,35 +172,40 @@ pub const TRACE_RECORD_BYTES: u64 = 16;
 /// What the mover records ([`TRACE`]), in the order a send and its
 /// receive pass through them.
 pub mod event {
-    /// The sender saw a new send descriptor.
-    pub const SEND_PICKUP: u32 = 1;
-    /// The sender's NoC read of the Tensix source into `TX_STAGE` landed
-    /// (only for a Tensix source).
-    pub const NOC_IN_DONE: u32 = 2;
-    /// The data's TT-link commands have all been latched by the TX queue.
-    pub const DATA_SENT: u32 = 3;
-    /// The record's TT-link command has been latched; `SENT` follows.
-    pub const RECORD_SENT: u32 = 4;
-    /// The receiver saw a whole new record.
-    pub const RECORD_SEEN: u32 = 5;
-    /// The receiver's RX queue had no writes outstanding: the data is in
-    /// its L1.
-    pub const LANDED: u32 = 6;
-    /// The receiver's NoC write into the Tensix destination completed
-    /// (only for a Tensix destination).
-    pub const NOC_OUT_DONE: u32 = 7;
-    /// The receiver's acknowledgement has been latched by its TX queue.
-    pub const ACK_SENT: u32 = 8;
-    /// The sender saw the acknowledgement arrive.
-    pub const ACK_SEEN: u32 = 9;
-    /// Not traced, a [`super::queue::PHASE`] only: reading a remote
-    /// doorbell over the NoC.
-    pub const DOORBELL: u32 = 10;
+    crate::codes::word_codes! {
+        /// A step of a send or of a receive.
+        pub struct Event;
+
+        /// The sender saw a new send descriptor.
+        SEND_PICKUP = 1;
+        /// The sender's NoC read of the Tensix source into `TX_STAGE` landed
+        /// (only for a Tensix source).
+        NOC_IN_DONE = 2;
+        /// The data's TT-link commands have all been latched by the TX queue.
+        DATA_SENT = 3;
+        /// The record's TT-link command has been latched; `SENT` follows.
+        RECORD_SENT = 4;
+        /// The receiver saw a whole new record.
+        RECORD_SEEN = 5;
+        /// The receiver's RX queue had no writes outstanding: the data is in
+        /// its L1.
+        LANDED = 6;
+        /// The receiver's NoC write into the Tensix destination completed
+        /// (only for a Tensix destination).
+        NOC_OUT_DONE = 7;
+        /// The receiver's acknowledgement has been latched by its TX queue.
+        ACK_SENT = 8;
+        /// The sender saw the acknowledgement arrive.
+        ACK_SEEN = 9;
+        /// Not traced, a [`super::queue::PHASE`] only: reading a remote
+        /// doorbell over the NoC.
+        DOORBELL = 10;
+    }
 }
 
 /// `ERROR` codes.
 pub mod error {
-    crate::codes::error_codes! {
+    crate::codes::word_codes! {
         /// Why an E1 mover gave up.
         pub struct EthMoverError;
 
@@ -250,6 +257,8 @@ pub mod error {
         /// [`EthMoverError::RECORD_SEQ`].
         ACK_SEQ = 12;
     }
+
+    impl core::error::Error for EthMoverError {}
 
     /// An `ERROR` word's name, for reports ([`EthMoverError::name`]; `mover::event` codes share
     /// some numbers: this names `ERROR` words only).
@@ -327,7 +336,7 @@ pub mod queue {
     /// [`super::event`] code, 0 between steps.
     pub const PHASE: u64 = M + 0x250;
     /// Requests still outstanding when a NoC wait gave up
-    /// ([`super::error::NOC`]).
+    /// ([`super::EthMoverError::NOC`]).
     pub const NOC_STUCK: u64 = M + 0x254;
     /// The old value the last signal's atomic increment returned.
     pub const LAST_OLD: u64 = M + 0x258;
@@ -335,7 +344,7 @@ pub mod queue {
     /// one: where this E1 is a word's only incrementer, an increment lost
     /// (the old value repeats) or a write over the word by someone else.
     /// Also a record or acknowledgement out of sequence
-    /// ([`super::error::RECORD_SEQ`], [`super::error::ACK_SEQ`]), which
+    /// ([`super::EthMoverError::RECORD_SEQ`], [`super::EthMoverError::ACK_SEQ`]), which
     /// stops E1 as well (its `ERROR` says which). A mesh's exchange op
     /// takes its arrivals back off the word it is signalled on, so there a
     /// receiver's signal anomalies are routine: only `ERROR` tells a
@@ -530,7 +539,7 @@ pub mod queue {
 ///   receiver checks that the slot address and its own entry are the
 ///   ones it expects, and takes a whole record older than the one it
 ///   waits for as stale and a newer one as out of order
-///   ([`error::RING_ORDER`]).
+///   ([`EthMoverError::RING_ORDER`]).
 /// - **Acks** are one count, the pages the receiver has written out,
 ///   TT-link-written into the sender's [`ring::TX_ACKED`]: it frees TX
 ///   slot and RX slot `k % depth` together once it passes `k`. A count
