@@ -122,6 +122,8 @@ impl BSpan {
 /// not describe, and a read ahead ([`GatherFlags::PREFETCH`]) of a `B` laid by column but read a tile
 /// at a time: [`PrefetchCursor`] walks only interleaved tiles, so that its per-read code is the
 /// interleaved code alone (the host reads such a record in place, `tile_op::ahead::split`).
+// All but the slot are words of `rec`, which its callers have read: read here again, they lay the
+// movers' expansion, which is hot, out anew.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn gather_span(

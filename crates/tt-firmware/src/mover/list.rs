@@ -278,6 +278,8 @@ fn under_skip(op: u32, past_end: bool) -> Result<bool, MoverError> {
 /// call).
 #[cold]
 #[inline(never)]
+// Its caller's loop holds each of these in a register: grouped, they lay that loop, which is hot, out
+// anew.
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     me: (u8, u8),

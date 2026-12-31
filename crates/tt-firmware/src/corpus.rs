@@ -421,7 +421,6 @@ where
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn push_parsed<Riscv, Thread>(
     mb: Mailbox,
     program: u32,
