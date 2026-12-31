@@ -112,6 +112,17 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Its planned capture was refused once a run in 2026-11 ("transfer side grows past a batch's room"). Check whether
   it still is, and find the op.
 
+**NemoChonk (Mistral 5 Nano)** ([plan](nemochonk.md), [README](../../crates/tt-models/src/nemochonk/README.md)) — first user of the NVMe-backed KV staging ([tt-nvme-kv](../../crates/tt-nvme-kv/README.md), PR #67)
+
+- [x] L0 checkpoint gate: plan, pattern, DSA sharing, every index tensor consumed once (`nemochonk` module).
+- [x] L1 CPU forward and determinism gates (burn-vllm ledger's L1) — `nemochonk::model` on burn-flex.
+- [x] Sharded safetensors loader with FP8-block/MXFP4 dequant (`nemochonk::weights`).
+- [x] Device model: native DSA + indexer, GDP mixer, wide residual, latent MoE (on-card routing), MTP draft; tiny probes and real-checkpoint one-token gate.
+- [x] Expert pager + packed BFP4 ring (`pager`, `packed`); NVMe-paged KV history (`kv_page`).
+- [ ] Trace design that stages experts exactly (whole-step trace blocked; see plan).
+- [ ] Weight-page streaming: routing-driven prefetch on `ShardBackend` + `DmaSink`; dense weights still fill 32 GiB.
+- [ ] Serving + MTP path, long-context silicon check, vision tower/adapter.
+
 **Others** ([tt-models](../../crates/tt-models/README.md))
 
 - [ ] An 8B-class model on the ladder at batch 1 and 32: Qwen3.5-9B (ungated), or Llama-3.1-8B-Instruct (needs access).

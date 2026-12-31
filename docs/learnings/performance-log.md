@@ -17559,3 +17559,334 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   runs of three each, `1798714659`, `1798714705`, `1798714740`; medians): 784-512-256-10 0.81, 0.80 and 0.80 ms a step, burn-flex 3.79, 3.77 and
   3.83; 784-128-10 0.65, 0.64 and 0.63, burn-flex 0.49, 0.48 and 0.49; the transformer 2.86, 2.87 and 2.86, burn-flex 3.84, 3.85 and 3.84. The
   rows this replaces had 1.14-1.15 and 3.75 on the card. burn-flex took 2.28-2.62 ms for the larger MLP on 2026-11-29; why it takes longer now was not looked into.
+- **NVMe-KV staging, first silicon numbers** (2026-12-27, card 0, gate run `1798355132`, bench run `1798355253`,
+  host-timed medians of 9): NVMe 4 KiB batched reads (256 pages, io_uring + O_DIRECT, all misses) 1,565.9 us =
+  0.67 GB/s; one 4 KiB `dram_write` per page 16.4 us = 0.25 GB/s; one coalesced 64-page span 966.5 us = 0.27 GB/s;
+  stage of 64 pages end to end 1,064 us. The host->GDDR hop dominates on this VM (BAR stores uncached under
+  `iommu=pt`, no 1 GiB hugepages so `Kmd::pin_host` is refused; the gate stages via a plain buffer). Staged KV
+  pages verify bit-exact through `dram_read` (`silicon_nvme_kv::nvme_kv_pages_stage_bit_exact`, in `SMOKE`).
+- **NVMe-KV staging through the card's own DMA** (2026-12-27, card 0, gate run `1798385441`, bench run `1798385447`,
+  host-timed medians of 9): pinned 2 MiB hugepage (aarch64 reserves 2 MiB/512 MiB; no 1 GiB) -> B mover `HOST_READ`
+  into the L1 data arena -> NC mover `WRITE` on NoC #1 to the KV ring, 64 KiB hops. One 4 KiB page 6.9 us =
+  0.59 GB/s (BAR `dram_write` 16.4 us = 0.25 GB/s); one coalesced 64-page span 84.3 us = 3.11 GB/s (BAR
+  979.1 us = 0.27 GB/s); stage of 64 pages end to end 460.4 us vs 1,072.1 us through the BAR. The gate's DMA pass
+  (same bridge, `DmaSink`) verifies bit-exact both directions; a `WAIT` between a list's `READ` and its
+  `HOST_WRITE` is required -- list entries pipeline, so without it the host move ships the L1 contents from
+  before the read.
+- **NemoChonk-Nano 95B-A7B decode on card 0 through the expert pager** (2026-12-28, card 0 `0002:01:00.0`, real
+  checkpoint `/mnt/models-3/NemoChonk-Nano/NemoChonk-Nano-95B-A7B-Preview`, `pack_bf16` weights ~13 GB GDDR,
+  pager ring 16 slots/layer BF16-stored, performance contract ADR 0008): run `1798453262` (8 decode tokens in 831 s),
+  run `1798456655` (3 decode tokens in 264 s, ~88 s/token; per-step profile run `1798457346`: 10.7 s of device op time
+  over 3 steps, so ~97% of wall is host-side staging/syncs). Ring 40 OOMs (run `1798457995`: no room for 98304 tile
+  slots/channel) — the BF16 ring is GDDR-bound at ~16 slots/layer, so most of a token's 280 picks miss and stage from
+  the mmap'd shards per token. rapidtt's ~135 tok/s (run notes `rapidtt-nemochonk-p150-baseline.md`) implies
+  ~23 MB/token of streaming, i.e. its experts are mostly GDDR-resident packed and dequantized at dot. Parity path:
+  MXFP4-packed expert ring on card + on-card dequant at dot (burn-vllm finding #1 applied on metal), not a BF16 ring.
+  Correctness on the same runs: `silicon_probe_nemochonk_checkpoint` run `1798452151` PASS — token top1 1, logit PCC
+  0.999951, worst rel 7.3e-2 (performance contract); only the routing ids leave the device (28 `int_into_data` of
+  `[1, 10]` per token).
+- **NemoChonk pager hill-climb on card 0** (2026-12-28, same checkpoint/card, performance contract):
+  per-layer `dense` rebuild went 1.85 s -> 0.86 s (F32) -> 41 ms (dim-0 row-gather cat of the pick
+  slots, gate read as `gate_t.transpose()`; `matmul_routed*` now copy a transposed b plain instead of
+  refusing) — runs `1798460629`/`1798462617`. Decode 88 s -> 39 s/token (runs `1798456655` vs
+  `1798462617`); pager phases now ~130 ms/layer, so the remaining ~35 s/token is eager per-op dispatch
+  outside the MoE (13.5k ops/token) — tracing the step is the next lever after expert residency.
+- **NemoChonk pager profile follow-up** (2026-12-28, card 0, profile run `1798463783`, bench run
+  `1798464220`): in profile mode `matmul_routed` shows 83 ms/call, but that is the per-op sync
+  artifact (the plain_dram copy of the transposed gate was 126 MB F32); materializing the plain
+  gate once per dense build (`fe2b74b5`) did not change wall (39.9 s/token) because in eager
+  mode ops pipeline. Wall is dominated by eager dispatch of ~13.5k ops/token outside the MoE;
+  the pager phases sum to ~3.6 s/token. NemoModel's step mutates state via `Tensor::cat`/residual
+  writes, not in-place, so a traced decode step needs a `step_fixed`-style refactor first.
+- **NemoChonk decode step phase breakdown** (2026-12-28, card 0, bench run `1798465xxx` with
+  NEMOCHONK_BLOCK_TRACE=1, 39.5 s/token): per MoE layer ~routing 25 ms + paged 400 ms (of
+  which ids-readback sync + load 85 ms + fill 41 ms + routed 0.9 ms) + finish 151 ms; mixer
+  blocks 160-360 ms each. The per-layer routing-id readback drains the device queue, so wall
+  is dominated by sync serialization, not device work. A traced step removes the eager
+  dispatch but not the pager's per-layer host sync — parity needs the on-card selection
+  (routed products over packed resident blocks, ids never leaving the device).
+- **NemoChonk ring-16 locality check + eager-dispatch profile** (2026-12-28, card 0, real checkpoint,
+  performance contract): 8-token decode run `1798466638` (ring 16, ~40 s/token steady): pager misses stay
+  9-10 of k=10 per MoE layer at every token — per-token picks are nearly disjoint, so a per-layer ring of any
+  size still streams ~280 expert loads/token and packed residency or NVMe streaming is unavoidable. Profiled
+  2-token run `1798467194` (`--profile`): 40,567 eager ops over 3 steps, 31.6 s of 40.5 s step time, 84.9%
+  "unexplained" (host-side dispatch between/around ops); top labels `float_mul_scalar` 21.0 s/1,779 ops,
+  `float_mul` 2.5 s/7,820, `broadcast/expand` 2.4 s/2,040, `float_matmul` 1.7 s/3,396, `float_cat` 1.3 s/1,773 —
+  the wall is per-op eager dispatch (~0.8 ms/op avg), not device work (kernels 1.1%); pager phases sum to only
+  ~3.6 s/token (ids readback ~2.4 ms/layer, load ~70 ms, fill ~40 ms, routed matmul ~0.8 ms). Next lever: a traced
+  decode step (`FixedShapeDecoder`/`TracedGenerator`, needs an in-place fixed-shape state refactor of
+  `NemoModel::step`), then packed (BFP4-mappable MXFP4) resident expert slots.
+- **NemoChonk fixed-capacity KV refactor verified** (2026-12-28, card 0, real checkpoint):
+  `AttnState`/`IndexerState` now preallocate a capped `[capacity, ...]` buffer with an in-place
+  row write instead of a growing `cat` (step shapes constant per position — required for traced
+  steps). First attempt preallocated to `max_position_embeddings` (1M rows) and OOMed the card
+  (run `1798469282`); capacity is now explicit (`new_state_with`, default 4096, commit `10b176e3`).
+  ttsim `probe_nemochonk_ops` PASS; silicon SMOKE PASS (run `1798469266`); real-checkpoint agreement
+  probe PASS (run `1798470054`: top1 1, top5 1, PCC 0.999951, worst rel 7.3e-2, performance contract —
+  identical to pre-refactor).
+- **NemoChonk traced decode spike works** (2026-12-28): `nemochonk::traced::TracedNemo` captures
+  the step per length as a `SharedStateTraces` trace over the flattened decode state (wide
+  streams + per-block GDP/KV/indexer tensors), replayed per token with only the token id in and
+  logits out. Needed fixed-capacity KV (commit `76171579`) and a tensor-token step
+  (`fixed_step_within`). Gate `probe_nemochonk_ops::nemochonk_tiny_traced_step_matches_flex`
+  (tiny dense-experts model): ttsim PASS worst rel ~5-8e-3 vs flex (planned capture reorders
+  TF32 reductions; performance contract), silicon PASS run `1798470715`. Note: captures write the
+  shared state, so `reset()` re-zeroes it before the first replay. The real checkpoint's pager
+  readback (`TraceError::HostTransfer`) still blocks whole-step capture there — next: segment-wise
+  capture around each MoE layer's id readback.
+- **NemoChonk segmented traced capture GDDR scaling on the real card** (2026-12-28, card 0, real
+  checkpoint, `NEMOCHONK_TRACED=1`, packed BFP4 ring 10/16, runs `1798476068`, `1798476307`,
+  `1798476751`, `1798477416`, `1798478157`, `1798478481`): with the packed ring the capture gets
+  further than the F32 ring (seg 27 of 59 at len 1, vs seg 21), but each captured segment pins
+  ~50 MB (MoE route) to ~390 MB (MoE serve / 2-block run) of GDDR and the card's channels
+  fragment (fullest channel 2.8 GB free after load -> 27 MB at seg 27); `set_capture_reuse(true)`
+  changed nothing (captures are planned, but the pinned set is unchanged). 59 segments x ~0.5 GB
+  per length do not fit beside the ~9.5 GB base for even one length, let alone 36 lengths. The
+  segmented workaround for the MoE id read-back multiplies the trace count by ~59; the
+  whole-step trace (one trace per length, ~MBs of working memory each) fits easily but needs the
+  MoE serve inside the trace: on-card slot mapping (slot a pure function of expert id) plus
+  host prefetch of misses from the previous step's route outputs (MTP draft, todo 5).
+- **NemoChonk packed-ring gate product reworked to the routed columns shape** (2026-12-28, card 0,
+  real checkpoint, 1-2 decode tokens, eager pager): a plain matmul over the whole packed ring reads
+  at ~52 MB/s regardless of orientation — `gate_t [slots*ff, latent] @ xl^T` (`n=1`) and
+  `xl @ gate_t^T` (packed transposed `B`, also hangs a mover list on silicon) both took ~2.18 s
+  per MoE layer (runs `1798485015`, `1798485841`; 28 layers = ~61 s of a ~92 s token). The ring now
+  stores the gate as `gate [latent, slots*ff]` with per-slot COLUMN blocks, written in place as one
+  tile run per tile row (`burn_tt::tile_runs_from_host` + `BfpTensor::tiles_view`, new), and the gate
+  product is one `matmul_routed(..., Routed::Columns)` over the picks' blocks, reading only ~17 MB:
+  2180 ms -> 5.9 ms a layer. Decode through the expert pager 92 -> 32.75 s/token (2 tokens, run
+  `1798486968`, PASS; per layer: routing 21 ms, dequant ~70 ms, pack ~80 ms, write 33 ms, serve
+  31 ms, finish 74 ms). Profile `1798487311` (2 tokens): 77947 ops, 22.2 s of op spans — float_mul
+  320 us/op, broadcast/expand 1.18 ms/op, float_matmul 489 us/op; ~21 s/token of wall is host code
+  outside ops (miss dequant/pack dominates), so eager cannot reach the 12-17 ms/token parity band:
+  the whole-step trace (todo 5) remains the path. Host pack and transpose parallelized (rayon,
+  bit-exact vs the oracle unit test kept). ttsim `probe_nemochonk_ops` 5/5; silicon nemochonk gates
+  5/5 PASS (run `1798487884`).
+- **NemoChonk miss loading: direct MXFP4->BFP4 pack + one batched write per layer** (2026-12-28,
+  card 0, real checkpoint, 2 decode tokens, run `1798488468`, PASS): misses now pack straight from
+  the checkpoint's raw MXFP4 bytes (`Checkpoint::mxfp4_raw` + `packed::pack_mxfp4_tiles_t`, each
+  datum's F32 bits computed as the dequant's own `E2M1[code] * e8m0_to_f32(scale)` — unit test
+  byte-identical to dequant+transpose+pack, NaN/zero scales included), and all of a layer's slot
+  writes go in ONE `tile_runs_from_host` + ONE `rows_from_host` (`PackedRing::write_slots`).
+  load+pack 150 -> ~55 ms/layer, decode 32.75 -> 30.6 s/token. Fast-mode agreement probe: top1 0,
+  pcc 0.358, worst rel 8.3 (run `1798488816`) — the recorded fast baseline is pcc 0.345 (run
+  `1798448055`), so no regression; exact mode (`NEMOCHONK_EXACT=1`, run `1798488960`) fails the
+  reference contract by design on this path: BFP4 repack rounds ~1 ulp per expert datum, so the
+  packed ring is a performance-contract path only (tiny probes vs flex: worst rel ~7e-3, same as
+  the pre-rework packed run `1798476040`). ttsim 5/5, silicon nemochonk gates 5/5 (run `1798490746`).
+- **NemoChonk eager decode host-bound at ~30 s/token** (2026-12-28, card 0, real checkpoint, runs
+  `1798491444`/`1798492288`): per-block wall 360-600 ms x 44 blocks = ~25 s of a ~30 s step; op
+  spans only ~3.3 s/token (profile `1798491206`: 72157 ops for 6 tokens) but host CPU ~73-100 s
+  per token across threads (bench prints wall vs /proc CPU) — the wall is per-op host+server
+  cost (~13k ops/token at ~1 ms), not the device. Nemochonk's `rms_norm` now takes the native
+  one-op `burn_tt::rms_norm` on the card (same formula, division rounding; performance
+  contract), cutting ~970 ops/token (profile op count 77947 -> 72157 per 6 tokens); wall within
+  noise (30.6 -> 30.4 s/token, `1798492288`). Env-gated diagnostics kept: `NEMOCHONK_STEP_TRACE`
+  (per-block wall) in `model.rs`, wall-vs-host-CPU per decode step in the bench. ttsim 5/5,
+  silicon nemochonk gates 5/5 (latest run in target/silicon).
+- **NemoChonk decode wall isolated to per-op device latency; 1-D weights kept F32** (2026-12-28,
+  card 0, real checkpoint, taskset node 0, runs `1798495133`/`1798496031`/`1798496606`): wall
+  ~30 s/token with the server thread saturated (utime ~= wall, sys ~0 — it busy-polls the device
+  via mmap per op) and the main thread idle (0.85 s CPU/step) — the wall is ~13k eager ops/token
+  at ~2.3 ms device cost apiece (ttsim: 18 us/op for the same chain), not host code. Fusion
+  stream (`NEMOCHONK_FUSION=1`, run `1798496606`) does not reduce the op count (64444 vs 72157
+  ops/6 tokens) and is wall-neutral-to-worse (34.5 s/token) — ops fall back individually. 1-D
+  weights (norms/biases/conns, a few MB) now stay F32 on the card (`pack_bf16`), removing ~20k
+  BF16-dequant cast jobs per 6 tokens (wall-neutral here since the wall is per-op latency, but
+  it removes real device work). All runs now pinned to NUMA node 0 (CPUs 0-31) per the shared
+  host rule; peers notified via maki-peer broadcast. ttsim 5/5, silicon nemochonk gates 5/5.
+- **NemoChonk DSA attention fused over heads when `n_kv_heads == 1`** (the real model's
+  shape: 16 heads / 1 KV head): two products (`[nh,hd] @ [hd,count]` scores, `[nh,count]
+  @ [count,hd]` context) replace the per-head loop's ~7 ops x nh per block (~110 ops/block
+  at nh=16). New probe `nemochonk_tiny_forward_single_kv_head_matches_flex` covers the
+  fused path (tiny model otherwise has n_kv_heads=2, the loop). ttsim 6/6, silicon nemochonk
+  gates 6/6 (run `1798497367`). Decode wall unchanged (~29.4 s/token, run `1798497xxx` bench):
+  the wall is not op-count-bound — server-thread utime stays ~29 s/token regardless of the
+  op-count cuts (native rms_norm, fused attention), so it is per-sync/per-block device
+  round trips, not per-op. Greedy decode token 2 moved (5162 -> 47457) with the fused
+  reduction order — within the performance contract; fast-mode agreement baseline unchanged
+  in kind (pcc ~0.36 vs flex).
+- **NemoChonk KV paged to NVMe** (`nemochonk::kv_page`, the nvme-kv stack: mflashkv
+  `BlockCache` per attention slot over `attn-{i}.kv` / `idx-{i}.kv` files, 4 KiB blocks,
+  `.rows` sidecar for exact resume; appends are page RMW so speculative rewinds overwrite
+  bit for bit). Silicon, card 0, NUMA node 0, real checkpoint, bench run `1798500125`
+  (`NEMOCHONK_KV_NVME=/tmp/nemochonk-kv-silicon`, 2 decode tokens): PASS, greedy tokens
+  `[5162, 47457]` — identical to the unpaged eager run (`1798497679`: `[5162]`, and token 2
+  `47457` as after the fused attention), prefill 122.0 s vs 130.6 s unpaged, decode
+  29.68/29.88 s/token vs 32.44 s unpaged — paging overhead is below the noise at short
+  context (8 DSA slots; the 32 `M` layers are GDP recurrent with no per-position KV).
+  Context is now bounded by the disk (max_pos 1M), not the GDDR window (4096). Gates: 4
+  kv_page host tests, bit-exact paged-vs-fixed `AttnW` test on flex, ttsim 7/7, silicon
+  nemochonk gates 7/7 (run `1798500065`, incl. the on-card paged probe).
+- **GDP one-op fusion tried and reverted** (commit `81da5de9`, revert `dac8b379`): the
+  householder loop as `burn_tt::delta_rule` + convs as `burn_tt::causal_conv` was bit-exact on
+  the tiny probe (ttsim 8/8, silicon gates 8/8, run `1798501536`) but at the real GDP dims
+  (24 heads, qk 128, v 64, hh 3) the greedy tokens moved (`[2296, 1506]` vs `[5162, 47457]`)
+  and the wall was unchanged: 29.08/28.97 s/token, bench run `1798501571`, vs 29.68/29.88 s
+  before (run `1798500125`). The wall tracks the server thread's spin on device queue
+  credits (~28 s CPU/step), i.e. per-op device-side cost, not op count — killing ~25 small
+  ops per GDP block of ~900 is below the noise. Row added to `failed-approaches.md`.
+- **Decode wall decomposition, current tree** (bench run `1798502167`, profile mode,
+  1 decode token, card 0, NUMA node 0, real checkpoint): wall 31.66 s, greedy `[5162]`
+  (baseline intact after the GDP-fusion revert). Profile: 41238 op rows summing 16.07 s,
+  64% "unexplained" (device completion waits), top labels float_mul 4.10 s/11722 ops,
+  broadcast/expand 4.02 s/3400 ops, float_matmul 2.67 s/2028 ops. Per-thread CPU: burn-tt
+  server 31.1 s utime (spinning on device queue completion via mmap, sys ~0), main thread
+  10.8 s (the MoE host serve per layer: routing readback + MXFP4->BFP4 pack + slot writes,
+  ~0.3 s x 32 MoE layers per the `NEMOCHONK_BLOCK_TRACE` run `1798501003`). Parity
+  (12-17 ms/token) would need the whole step as one submission (trace); blocked on MoE
+  exactness — see `docs/plans/nemochonk.md` and `failed-approaches.md`.
+- **NemoChonk profile units and current-tree gates** (2026-12-29, card 0): in run `1798502167`
+  the eager-op table has 41,238 rows summing 16,068 ms on the card (389.6 us a row on average);
+  64% of that sum is the profiler's "unexplained" remainder, not a measured phase. The 31.1 s
+  server-thread utime is wall-side polling of device queue completion, so the ~30 s/token wall
+  is per-op submission/completion round trips, not 3.5 ms of measured kernel time per op. On the
+  current tree `probe_nemochonk_ops` passes 7/7 silicon gates (run `1798501937`) and the
+  packed-ring bench keeps the greedy baseline `[5162]` (run `1798502167`).
+- **RapidTT parity figures corrected** (2026-12-30): rapidtt's `mistral-5-nano` is this
+  same checkpoint (`NemoChonk-Nano-95B-A7B-Preview`) and measured 132.0 tok/s (512 tokens
+  in 3.9 s) and 137.8 tok/s (1024 tokens in 7.4 s) on card 0
+  (`rapidtt-nemochonk-p150-baseline.md`); its README publishes 147 tok/s one user on one
+  card. The earlier 58-82 tok/s figure came from 64-token `/v1/completions` requests
+  timed wall-clock (`nemochonk-compare/results/rapidtt.jsonl`: 0.78-1.10 s each):
+  per-request overhead dominates a 64-token generation, not steady decode. Commit
+  `48f5eef5`'s note that the ~135 tok/s figure was a different model is wrong; parity is
+  ~7.2-7.6 ms/token, not 12-17 ms/token.
+- **Card-initiated expert reads from read-only host memory (`GATHER_HOST`)** (2026-12-30, card 0
+  `0002:01:00.0` PCIe Gen5 x16, host Ampere Altra aarch64 with 64 KiB base pages, processes
+  pinned to NUMA node 0): added `Transport::host_memory_read_only` (`PIN_PAGES` with
+  `READ_ONLY` flag 8 through the host IOMMU, no reserved hugepage or outbound iATU),
+  `record::GATHER_HOST` (opcode `0x1C`, 7 entries: GDDR A and host B geometry as a `GATHER`,
+  the `GATHER_INDEXED` index row, and a host row `[base_lo, base_hi, stride, ...]`),
+  card-side `record::host_gather`, and `Session::matmul_routed_host`; the B mover's host-move
+  issuer now writes constant initiator words once per move. Final silicon gates: `step57_host_dma`
+  3/3 (run `1798671537`, including a card read above 4 GiB; first read-only read run
+  `1798667262`); `step481_host_gather` 2/2 (run `1798671544`: per-index bytes, and traced
+  replay re-selecting after the ids tensor is rewritten); `step482_host_routed_matmul` 2/2
+  (run `1798671548`: `Session::matmul_routed_host` bit-exact to `Session::matmul_routed` for
+  `Columns` and `Rows`, eager and traced replay with new ids); `step280_routed_matmul` 8/8
+  regression (run `1798671555`). Firmware `cargo xtask fw-size`: `dm_b` safe 49,112 / 58,368
+  bytes, profile 58,164 / 58,368; `dm_nc` safe 19,944 / 24,576, profile 24,440 / 24,576.
+  Bandwidth (B-mover `LOOP` of 32 16 KiB `HOST_READ`s, 32 MiB a run, medians of 9):
+  read-only host IOMMU vs 512 MiB reserved HugeTLB page (bench run `1798671576`): 1 tile
+  37.38 / 37.92 GB/s, 32 tiles 39.52 / 39.49 GB/s; `GATHER_HOST` bench run `1798671567`:
+  32 units 39.55 GB/s (`gate` Columns) and 39.49 GB/s (`down` Rows), one unit 31.87 /
+  31.43 GB/s, one single-gather list 411.8 / 414.2 µs wall including host submission;
+  `host_dma_bandwidth` run `1798671598` card writes to host 42.83 GB/s (1 tile) to 47.92 GB/s
+  (32 tiles). THP on this host has `hpage_pmd_size` 512 MiB and `MADV_COLLAPSE` returns
+  `ENOMEM` (0 `AnonHugePages`), yet ordinary 64 KiB pages reach the same ~39.5 GB/s as a
+  hugepage. NemoChonk implication: 280 picks × 3,750 KiB = 1,050 MiB/token, which at
+  39.6 GB/s is 27.8 ms/token (~36 tok/s at best if every pick misses); parity at 132–138 tok/s
+  needs most expert bytes resident in GDDR, with `GATHER_HOST` serving the misses.
+- **NemoChonk host-gathered experts wired end to end; pager stale-slot bug fixed** (2026-12-31,
+  card 0, host Ampere Altra aarch64, real checkpoint, performance contract ADR 0008). Correction
+  to the entry above: one expert's gate+down is 3.75 MiB (3,840 KiB), not 3,750 KiB; the
+  1,050 MiB/token product is unchanged. Firmware after reverting the host-issue batching:
+  `dm_b` safe 48,920 / 58,368 bytes, profile 57,972 / 58,368; `dm_nc` safe 19,944 / 24,576,
+  profile 24,440 / 24,576.
+  - **Code:** `burn_tt::matmul_routed_host` and `HostWeight` (`burn-tt` ops/server/CardEngine);
+    `NemoModel::stage_host_experts` packs all 512 experts of each MoE layer into two 960 MiB
+    read-only host segments (`HostLayer`: `gate`, `down`) — 28 MoE layers, 56 segments,
+    52.5 GiB; `packed::serve_packed_host` runs both routed products with the real routing ids
+    directly (`record::GATHER_HOST`), and `MoeW::forward_split`, `SegmentedNemo` and
+    `TracedNemo` use it. Staging takes 55.2-56.0 s (fill-before-pin; host writes happen
+    before `PIN_PAGES`, and no post-pin cache-clean is needed on this host).
+  - **Pager bug fixed:** `ExpertRing::assign` and `PackedRing::assign` checked every pick of a
+    token against the previous step's slot table. A miss that evicted expert X could make a
+    later pick of X look like a hit on the slot being overwritten by the miss. Both now update
+    the slot as it is claimed; regression tests added. The old greedy baseline
+    `[5162, 47457]` was produced under this bug.
+  - **Tile (3,4) unreliable:** `probe_nemochonk_ops::nemochonk_tiny_forward_paged_kv` failed
+    intermittently on the default `Exactly(3,4)` tile and on the untouched `1894f7ae` worktree,
+    while `TT_TILES=1` (tile `(1,2)`) and `TT_TILES=8` (row `y=2`) passed 15/15 each.
+    `Count(30)` and `all` include bad tiles and gave different greedy tokens. All model numbers
+    below use `TT_TILES=8` (8 tiles, excluding `(3,4)`).
+  - **Eager, 2 decode tokens:** ring baseline run `1798683607`: prefill 4 tokens 66.78 s,
+    decode 32.94 s = 16.47 s/token (0.061 tok/s), greedy `[1594, 2296]`. Host experts run
+    `1798683419`: staging 55.7 s, prefill 65.48 s, decode 32.44 s = 16.22 s/token
+    (0.062 tok/s), greedy `[1594, 2296]` — token-for-token identical.
+  - **Per-layer host vs ring serve on real activations:** all 28 MoE layers worst `0e0` for the
+    first token on good tiles.
+  - **Segmented traced (`NEMOCHONK_TRACED=1`), host experts:** run `1798683974`: capture
+    5 lengths 314.5 s (62.9 s/length), prefill 4 tokens 8.20 s, decode 1 token **2.05 s**
+    (0.49 tok/s), greedy `[1594]`. Per-segment replay (run `1798682598`, prompt [3]): 65
+    segments; `MoeServe`+finish ~15.3 ms, `MoeRoute`+mixer 15-30 ms, two-block `Blocks`
+    26.8 ms, `Head` 257 ms.
+  - **Whole-step traced (`NEMOCHONK_TRACED=1 NEMOCHONK_WHOLE_TRACE=1`), host experts:** run
+    `1798684392` (prompt [3], 2 lengths): capture 129.1 s, prefill 1 token 1.96 s, decode
+    1 token **1.96 s** (0.51 tok/s). A 5-length whole-step run OOMs at length 4 (run
+    `1798682218`: 0.74 GB free after 3 lengths; length 4 needed 98,304 slots / 3 GiB for a
+    BF16 storage store), as each captured length pins ~1 GiB of GDDR.
+  - **Comparison with rapidtt:** rapidtt steady decode is 132-138 tok/s (7.2-7.6 ms/token;
+    147 published); our best traced host decode is 2.05 s/token (0.49 tok/s), ~270x slower,
+    and eager is 16.2 s/token (~2,200x slower). The all-miss host read floor is 27.8 ms/token
+    (1,050 MiB at 39.6 GB/s), so most of the remaining ~2 s is device-side per-op/segment
+    latency and repeated small kernel launches, not host weight bandwidth. Per-length traces
+    (62.9-64.6 s capture, ~1 GiB GDDR each) do not scale to 512-1024-token generations.
+- **Position-independent whole-step trace and whole-card NemoChonk decode** (2026-12-31, card 0
+  after an ASIC reset, host Ampere Altra aarch64, real checkpoint, performance contract
+  ADR 0008). Corrections to the two entries above: one expert's gate+down is 3.75 MiB
+  (3,840 KiB), not 3,750 KiB (the 1,050 MiB/token product is unchanged); NemoChonk has
+  28 MoE layers (280 picks = 28 × 10), not 32; and the intermittent failures attributed to
+  tile (3,4) were stale card state after the card re-enumerated, not a bad tile.
+  - **Card reset:** the driver's ASIC reset (`/usr/src/tenstorrent-2.11.1-pre/tools/reset.c 0`,
+    the `RESET_DEVICE_ASIC_RESET` ioctl `tt-smi -r` uses; `tt-smi` is not installed here)
+    restored card 0: `step189_scatter_rows::a_trace_replays_a_row_scatter_at_the_indices_it_finds`
+    passed (run `1798702506`) and `probe_nemochonk_ops` passed 7/7 on the default tile (run
+    `1798702805`). Two concurrent silicon jobs on one card fail with `LENGTH`/`DOMAIN` even on
+    a healthy card (runs `1798702774`-`1798702780`).
+  - **Implementation:** `TracedNemo` captures one whole step at the state's fixed capacity.
+    Trace inputs are the token id, the position (`TraceStep.pos`) and the valid-prefix mask
+    (`0.0` for positions `0..len`, `-1e30` after). `AttnState::write_row_at` and
+    `IndexerState::write_and_rows_at` scatter the new KV/indexer rows at the runtime position
+    through `burn_tt::write_rows`; `AttnW::forward_at` and `IndexerW::select_at` read the fixed
+    `0..capacity` buffer and add the mask. Ttsim `probe_nemochonk_ops` passes 7/7.
+  - **Silicon, `TT_TILES=8`:** run `1798702562`: one capture for capacity 7 took 76.8 s,
+    prefill 4 tokens 7.93 s, decode 2 tokens 3.96 s = 1.98 s/token, greedy `[1594, 2296]`.
+  - **Silicon, `TT_TILES=all` (whole card):** run `1798703028`: staging 52.5 GiB in 55.8 s,
+    one capture for 37 positions in 88.8 s, prefill 4 tokens 1.58 s (2.5 tok/s), 32 decode
+    tokens 12.63 s = **0.395 s/token (2.53 tok/s)**; greedy prefix `[1594, 2296, 53648, 53648,
+    53648, 18049, 18049, 53648]`. The fixed eager ring baseline over the same prompt (run
+    `1798703386`) gave the same first 8 decode tokens: prefill 4 tokens 72.48 s, decode 8
+    tokens 143.03 s = 17.88 s/token. Eager whole-card run `1798703228`: prefill 73.55 s,
+    decode 2 tokens 35.89 s = 17.95 s/token.
+  - **Rapidtt comparison:** rapidtt's steady decode is 132-138 tok/s (7.2-7.6 ms/token; 147
+    published) and prefill ~5,770 tok/s. Our best whole-step traced decode is 2.53 tok/s
+    (0.395 s/token), ~54x slower; prefill is 2.5 tok/s, ~2,300x slower. The all-miss host-read
+    floor is 27.8 ms/token, so ~0.37 s/token remains device-side per-op/segment latency.
+- **Rebased onto `origin/main` (`0a4e65c9`) and measured with 576-byte BFP4 slots**
+  (2026-12-31, card 0 after ASIC reset, real checkpoint, performance contract ADR 0008):
+  - **Format correction:** upstream's block-float slot for BFP4 is 576 bytes with no header
+    (previously 640). An expert's gate+down is 3.375 MiB; one layer matrix's segment is
+    864 MiB (512 experts); all 28 MoE layers are 56 segments = **47.25 GiB**. The all-miss
+    read of 280 picks is 945 MiB/token, which at the measured 39.6 GB/s is **25.0 ms/token**
+    (~40 tok/s floor). The earlier 640-byte figures in the entries above stand as history.
+  - **Port:** `GATHER_HOST` now lives in upstream's modular `dm/record/gather.rs` and
+    `dm/record/expand.rs` (MoverError, `HostMemory::with_bytes(range, f)`), routed host support
+    in `tensor/matmul_dram/routed.rs` and `session/ops/routed.rs`, the burn-tt host op in
+    `ops/routed_matmul.rs` + `server/{args,buffers,client,engine}/moe.rs`, `Session`
+    staging clamped to the actual pinned hugepage size (`session/host_dma.rs`), and the
+    NemoChonk host-gather ADR renumbered to ADR 0011. Quality gate passes (`cargo xtask
+    check-quality`: 20 crates within ceilings).
+  - **Final firmware sizes:** `dm_b` safe 48,880 / 58,368 B, profile 54,224 / 58,368 B;
+    `dm_nc` safe 19,124 / 24,576 B, profile 22,576 / 24,576 B.
+  - **Silicon gates on the rebased build:** `probe_nemochonk_ops` 7/7 (run `1798712377`,
+    default tile), `step57_host_dma` 3/3 (`1798712390`), `step481_host_gather` 2/2
+    (`1798712395`), `step482_host_routed_matmul` 2/2 (`1798712401`), `step483_burn_host_matmul`
+    1/1 (`1798712403`), `step189_scatter_rows::a_trace_replays_a_row_scatter_at_the_indices_it_finds`
+    (`1798702506`).
+  - **Host-gather benches on the rebased build:** `silicon_bench_host_gather` (run
+    `1798713093`): 32 units 40.11 GB/s (`gate` Columns) and 39.99 GB/s (`down` Rows), one unit
+    31.55 / 30.83 GB/s, single gather 364.7 / 369.6 us; `read_only_host_dma_bandwidth` (run
+    `1798713112`): 32 tiles 39.65 GB/s read-only IOMMU / 39.79 GB/s hugepage, 1 tile 37.19 /
+    39.22 GB/s.
+  - **Real model, host experts:** staging 47.25 GiB in **32.7 s**; whole-step traced run
+    `1798712603`: one capture for 37 positions in **67.0 s**, prefill 4 tokens **1.46 s**,
+    32 decode tokens **11.70 s = 0.366 s/token (2.74 tok/s)**, greedy prefix identical to the
+    fixed ring baseline. Eager ring run `1798712965`: prefill 4 tokens 58.98 s, decode 2
+    tokens 28.93 s = **14.47 s/token**, greedy `[1594, 2296]`.
+  - **Rapidtt comparison:** rapidtt is 132-138 tok/s (7.2-7.6 ms/token; 147 published), so
+    our best traced host decode (2.74 tok/s) is **~48-50x slower** and eager is ~1,900x slower;
+    traced prefill (2.74 tok/s) is >2,000x slower than rapidtt's long-text prefill
+    (5,770-8,845 tok/s). The remaining gap is device-side per-op/segment latency, not the host
+    weight read.
