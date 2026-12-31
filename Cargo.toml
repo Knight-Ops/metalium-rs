@@ -118,6 +118,25 @@ large_enum_variant = "warn"
 todo = "warn"
 unimplemented = "warn"
 undocumented_unsafe_blocks = "deny"
+# Of Clippy's stricter ones, those whose findings are worth a change here; docs/plans/code-quality.md
+# ("Clippy's lints") says which were turned down and why.
+assigning_clones = "warn"
+cast_lossless = "warn"
+cast_ptr_alignment = "warn"
+explicit_iter_loop = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+match_wildcard_for_single_variants = "warn"
+option_option = "warn"
+or_fun_call = "warn"
+ptr_as_ptr = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+ref_option = "warn"
+semicolon_if_nothing_returned = "warn"
+uninlined_format_args = "warn"
+unnecessary_wraps = "warn"
+unnested_or_patterns = "warn"
 
 # Host dev builds keep file and line for backtraces, not full debug info: `cargo test --workspace --no-run`'s
 # target/debug was 107 GB with full debug info, 41 GB without (2026-12-18). The firmware workspace (crates/tt-firmware)

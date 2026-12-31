@@ -45,6 +45,23 @@ Baseline measured across **591,276 LOC** (18 workspace crates + excluded `tt-fir
 | **Panics, config & globals** | Outside tests, 572 `.unwrap()`s (319 in `tt-kernels`, 150 in `tt-tests`, 75 in `xtask`), 16 `.expect()`s and no `panic!()` where outside input is read, and 53 `env::var` reads outside `config.rs` (none in `burn-tt`, 3 in `tt-kernels`); ~240+ non-test statics/thread-locals across `tt-kernels` (~185) and `burn-tt` (~57+); 132 unconditional `pub fn probe_*` hooks in `tt-kernels`. |
 | **Tests & tooling drag** | `tt-tests` builds **459 standalone integration test binaries** (208k LOC; 41–107 GB `target/debug`, forcing CI to delete ~20 GB of runner SDKs) with **169 copy-pasted `with_session` helpers**; `xtask` (19.9k LOC) has 8 manual CLI parsers, 3 JSON parsers (one with a UTF-8 slice panic), 27 `Command::new` sites, and missing card lock in `conformance --silicon`. |
 
+## Clippy's lints
+
+`[workspace.lints.clippy]` in `Cargo.toml`, and its copy in `crates/tt-firmware/Cargo.toml`, name those on beside
+Clippy's defaults. Of the stricter ones these are off, because following them would make the code worse:
+
+| Lint | Why it is off |
+|---|---|
+| `needless_pass_by_value` | A tensor passed by value is given up, and its GDDR with it ([ADR 0010](../adr/0010-a-tensor-holds-its-gddr-until-its-last-handle-drops.md)); Burn's operations take theirs so. Most findings are such handles, or things a function ends. |
+| `needless_collect` | Most findings start every thread before the first is joined, or end a borrow: without the `collect` the threads would run one after another. |
+| `match_same_arms` | Tables with one arm a case (formats, padding, opcodes) read better whole, each arm with its reason. |
+| `unused_self` | A method that takes a token by value shows that its holder may do the thing. |
+| `wildcard_imports` | The modules one file is split into use `super::*`, and see its private items through it. |
+| `borrow_as_ptr` | It wants `&raw const` where `ptr::eq(i.def(), &defs::MOP)` compares two references, and says less. |
+| `manual_assert` | An `if` with a `panic!` is as clear as an `assert!`. |
+| `default_trait_access` | `Default::default()` in a field says enough. |
+| `needless_for_each` | `for_each` at the end of a chain is as clear as a loop. |
+
 ## Order of work
 
 **Two passes.** A workstream first **splits** its files, then **improves** them. No workstream waits for another's

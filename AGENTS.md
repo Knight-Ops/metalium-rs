@@ -72,7 +72,8 @@ missing ones with `cargo xtask fetch-ttsim`, `fetch-spec`, `fetch-mnist`, `fetch
 `fetch-kmd` ([xtask/README.md](xtask/README.md)). `PINS.toml` owns revisions and hashes; do not bypass digest checks.
 
 Choose checks for the changed layer; CI and `prek.toml` define the full set. Lints are `[workspace.lints]` in `Cargo.toml`
-(`crates/tt-firmware/Cargo.toml` keeps a copy: change both), their thresholds `clippy.toml`:
+(`crates/tt-firmware/Cargo.toml` keeps a copy: change both), their thresholds `clippy.toml`, and those turned down in
+[code-quality.md](docs/plans/code-quality.md#clippys-lints):
 
 ```bash
 cargo fmt --all --check
