@@ -218,6 +218,10 @@ struct Note {
     engine: NoteEngine,
     noted: Noted,
     /// Which numbers of [`Noted::fused`] are kept apart; those past its end are not.
+    #[cfg_attr(
+        not(feature = "fusion"),
+        expect(dead_code, reason = "only fused ops are offered")
+    )]
     apart: Arc<[bool]>,
     /// Why the step cannot be noted, its first reason.
     refused: Option<String>,
@@ -228,7 +232,15 @@ struct Follow {
     device: TtDevice,
     noted: Arc<Noted>,
     /// The note's own ([`Note::apart`]), and how many numbers fused ops were offered so far.
+    #[cfg_attr(
+        not(feature = "fusion"),
+        expect(dead_code, reason = "only fused ops are offered")
+    )]
     apart: Arc<[bool]>,
+    #[cfg_attr(
+        not(feature = "fusion"),
+        expect(dead_code, reason = "only fused ops are offered")
+    )]
     offered: usize,
     /// For each of the note's numbers, which of `numbers` the op reads; `None` has it built in.
     slots: Vec<Option<usize>>,

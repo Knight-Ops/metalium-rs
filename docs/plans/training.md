@@ -78,11 +78,6 @@ are updated and exchanged.
 
 ## Implementation steps
 
-### Phase 1: Burn fusion (`Autodiff<Tt>`) in traced training
-
-- [ ] **Fuse a layer's `relu` in training.** After an `add` whose sum the backward pass keeps, `relu` runs as two ops on
-  `Tt`, where `TtBackend` runs one. Measure what that costs before writing a fused form that keeps the sum.
-
 ### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
 - [ ] **Share `TracedInference`'s capture plumbing** in `crates/burn-tt/src/trace/passes.rs` (`Captures`,
