@@ -243,6 +243,7 @@ pub const SMOKE: &[&str] = &[
     "step487_traced_training::",
     // ... and on `Autodiff<Tt>`, whose ops are fused on another thread than the one that notes them.
     "step490_traced_fused_training::",
+    "step491_training_captures::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.

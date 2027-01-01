@@ -26,6 +26,7 @@
 //! capture names for itself, because the names in the state are other ones after every step.
 
 mod state;
+mod step_capture;
 
 pub(crate) use state::listed;
 pub use state::{tensors_read_by, StepState};
@@ -34,9 +35,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use burn_backend::TensorMetadata;
+use step_capture::{Before, StepCapture};
+
 use super::capture::own_buffer;
 use super::Capturing;
-use burn_backend::TensorMetadata;
 
 use crate::error::TtError;
 use crate::server::note::{self, Answers, Noted, Token};
@@ -592,31 +595,27 @@ where
         let held = held.map(|(i, b)| Ok((i, server::named_again(&b)?)));
         let changed = held.collect::<Result<Vec<(usize, Arc<Buffer>)>, TtError>>()?;
 
-        server::run(device, |e, _| e.begin_trace())?;
-        let mut guard = Capturing::new(device, true);
-        let numbers_id = numbers.as_ref().map(|n| n.id);
-        let apart = self.apart.clone();
-        let open = note::follow(
+        let mut step = StepCapture {
             device,
-            noted.noted.clone(),
-            apart.clone(),
-            slots.clone(),
-            numbers_id,
-        )?;
-        let mut state = self.state.clone();
-        let loss = (self.step)(&mut state, &self.inputs, self.taken);
-        let after = state.tensors();
-        left_by(&loss, &noted.before, &after);
-        open.followed()?;
-        let copies = changed
-            .iter()
-            .filter_map(|(i, held)| Some((buffer_of(&after[*i])?, held.id)));
-        server::copy_all_into(device, copies.collect())?;
-        // Inside the capture, as the rest of what it made: the trace has their GDDR, for its replays.
-        drop((state, after));
-        note::settle();
-        guard.open = false;
-        let ended = server::run(device, |e, _| e.end_trace());
+            noted: &noted.noted,
+            apart: &self.apart,
+            slots: &slots,
+            numbers: numbers.as_ref().map(|n| n.id),
+            changed: &changed,
+            before: Before::of(&noted.before, &changed)?,
+            written: false,
+            run: || {
+                let mut state = self.state.clone();
+                let loss = (self.step)(&mut state, &self.inputs, self.taken);
+                let after = state.tensors();
+                left_by(&loss, &noted.before, &after);
+                (loss, after)
+            },
+        };
+        let taken = step.captured(noted.noted.key());
+        if !step.ran() {
+            return Err(taken.map_or_else(|e| e, |_| unreachable!("a capture is a run")));
+        }
 
         // The capture's own run has written the state, whether there is a trace of it or not.
         let names = noted.names(&changed);
@@ -627,12 +626,13 @@ where
         server::run(device, move |_, ids| ids.renamed(&names, &old))?;
         self.state = noted.state;
         self.taken += 1;
+        let (trace, loss) = taken?;
         self.capture = Some(Captured {
             device,
-            trace: ended?,
+            trace,
             noted: noted.noted,
             loss: loss.clone(),
-            apart,
+            apart: self.apart.clone(),
             slots,
             numbers,
             changed,

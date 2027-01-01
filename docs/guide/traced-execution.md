@@ -101,6 +101,11 @@ step that is still the captured one.
   Every tensor of it that the step changes is written back at the end of the replay, all in one operation, and `state()`
   has the card's own buffers with what the optimizer counts on the host. A record of it is a checkpoint like an eager
   run's.
+- **A capture that is refused for room is taken again**, as an inference capture is ([what a capture
+  refuses](#what-a-capture-refuses)). Each capture runs the step, and the step must be taken once, so what it changes is
+  first copied on the card and put back before the next capture (`trace/training/step_capture.rs`). Refused for good, the
+  step has not run, and the state is as it was. The copies go once there is a trace. If they would take more than a
+  quarter of the free GDDR there are none, and the step is captured once.
 - **A step that a replay would get wrong is refused** before it runs (`TtError::StepChanged`), and the state stays as it
   was: another operation, shape or operand, another value of a number that is built in, a tensor made on the host with other
   values. `capture_again()` drops the capture, and the next step is captured anew, with the numbers that moved read from the
@@ -119,7 +124,8 @@ step that is still the captured one.
   ([adding an op](adding-an-op.md#padding-declared)).
 - A training capture keeps nothing derived from a parameter (a kept transpose, relaid convolution weights): a later
   replay writes the parameter and would read the copy stale. A data-parallel step split over several traces uses
-  `capture_training` for the same reason.
+  `capture_training` for the same reason. Its pairs are written back in one operation a card, as is the state
+  that an inference capture returns.
 - A data-parallel step over traces (`capture_training`, `GroupTrace`) notes nothing: a number that changes, or an
   optimizer's state that is not among the pairs it is given, stays what it was in the captured step, and nothing refuses
   it. SGD without momentum at one learning rate is right in it.
@@ -207,7 +213,8 @@ Both cost replay time, so a model whose traces fit runs faster. `footprint()` re
 By default a trace keeps every intermediate its capture allocated. With `burn_tt::set_capture_reuse(device, true)` (or
 `TT_CAPTURE_REUSE=1`) a tensor made and freed inside the capture gives its slots to later allocations of the same
 capture. It is safe because every op ends in a barrier that counts the earlier ones; on one unit it does nothing.
-`TracedGenerator` turns it on for prefill chunks (`TT_CHUNK_REUSE=0` off), and `tt-serve` for whole models.
+It holds for training captures too. `TracedGenerator` turns it on for prefill chunks (`TT_CHUNK_REUSE=0` off), and
+`tt-serve` for whole models.
 
 **A session's traces also share this memory with each other** (`Session::set_scratch_sharing`, on for `TracedInference`;
 `TT_SCRATCH_SHARING=0` off). Together they hold the union of what each needs, not the sum, which is what lets two Qwen4

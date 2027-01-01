@@ -75,6 +75,35 @@ pub fn probe_free_count() -> u64 {
     FREED.count() + tt_kernels::session::probe_norm_tail_count()
 }
 
+/// Captures of a training step still to be refused ([`probe_refuse_captures`]).
+#[cfg(any(test, feature = "test-probes"))]
+static REFUSE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Refuse the next `n` captures of a training step at their end, when their run has written the state, as if
+/// their programs lay scattered: what a gate has to see mended with the state stepped once.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub fn probe_refuse_captures(n: u32) {
+    REFUSE.store(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The refusal that [`probe_refuse_captures`] asked for, if the capture that ends here is to have one.
+pub(crate) fn refused_capture() -> Result<(), crate::TtError> {
+    #[cfg(any(test, feature = "test-probes"))]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        // A gate captures one step at a time.
+        let left = REFUSE.load(SeqCst);
+        if left > 0 {
+            REFUSE.store(left - 1, SeqCst);
+            return Err(crate::TtError::ProgramsScattered {
+                detail: "refused by a probe".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Whether `probe_free` names any op.
 pub(crate) fn any_free() -> bool {
     FREE.is_set()
