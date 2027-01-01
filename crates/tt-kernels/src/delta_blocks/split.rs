@@ -150,8 +150,8 @@ fn build_recurrence(keep: &Keep, tiles: [usize; 2], how: Arithmetic) -> Result<V
 /// Whether [`delta_blocks_split`] beats [`delta_blocks_raw`] for `nb` blocks of `vh` heads in
 /// `jobs` recurrence jobs on `units` units: from two blocks, where units would stand idle. At
 /// Qwen4's shape on card 0 (performance contract, `step428_delta_wy_raw::probe_delta_split_times`,
-/// 1798053482), one stage against two, us: one block 134.4 / 138.8, two 208.3 / 159.9, eight
-/// 699.9 / 434.5, 32 2,674.0 / 1,242.8, 64 5,291.0 / 2,375.8.
+/// 1798834452), one stage against two, us: one block 95.4 / 102.2, two 151.8 / 125.4, eight
+/// 502.9 / 350.5, 32 1,899.3 / 963.7, 64 3,767.1 / 1,840.7.
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
 pub(crate) fn split_pays(nb: usize, jobs: usize, units: usize) -> bool {
