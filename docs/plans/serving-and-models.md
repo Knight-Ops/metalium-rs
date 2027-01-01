@@ -1,7 +1,8 @@
 # Plan: `tt-serve` concurrency, active model polish, and hygiene
 
-**Goal.** Finish turning `tt-serve` into a production multi-user, multi-model local host across configurable card pools,
-and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps.
+**Goal.** Finish turning `tt-serve` into a production multi-user, multi-model local host, and close the remaining
+Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality gaps. Several models on a configurable pool of cards, and the API
+fields of Step 3, are done; several users in one shared cache are not.
 
 **Dependencies.** Builds on:
 - [multi-card.md](../guide/multi-card.md) (`LayoutSpec`, mesh groups, shards and stages),
@@ -15,6 +16,20 @@ and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality g
   (`TracedBatch` shares one position).
 - **Active model gaps.** Qwen4 8k prefill is under its 3,000 ms; what is left of it is in [prefill.md](prefill.md).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
+
+## Completed: Steps 2 and 3
+
+How they work is in [tt-serve](../../crates/tt-serve/README.md).
+
+- [x] **Step 2, a pool of cards for `tt-serve-switch`** (#402): `--cards`, as many models at a time as the cards hold,
+  only as few giving way as a request needs, a reset that waits until no model is on any card, `"cards"` in `GET /v1/models`.
+  Scripted servers on pools of one, two and four cards; real switches
+  [timed](../learnings/performance-log.md#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1).
+- [x] **Step 3, `presence_penalty` and `logprobs`** (#401, #416): with and without guessing, log probabilities in Chat
+  Completions and Completions only, both refused where a model's logits cannot be read. `silicon_serve` holds SmolLM2 and
+  Qwen3.5-4B to them on one card, Qwen4 and Muse Glimmer on two (`1798820397`, `1798820836`).
+- [x] **Step 3, a served gate of Qwen3.5-4B** (#401):
+  `silicon_serve::qwen3_5_4b_serves_its_own_greedy_reply_on_one_card`.
 
 ## Implementation steps
 
@@ -76,6 +91,9 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 
 ## Done when
 
+- [x] `tt-serve-switch` manages a configurable card pool, runs disjoint models concurrently, and passes scripted 2- and
+  4-card tests plus timed real switches.
+- [x] `presence_penalty` and `logprobs` work in `tt-serve`, and `silicon_serve` covers `qwen3.5-4b`.
 - [ ] Paged KV cache serves mixed-length dynamic batches across Qwen4 (and SmolLM2/Qwen3.5) with zero cross-sequence
   bleed under `tt-serve-soak`.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
