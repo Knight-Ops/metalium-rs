@@ -77,7 +77,7 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 | the two run eagerly, `TT_SPREAD=work:64:4` | 145.9 and 116.2 ms (`1793119700`) | as above | host submission |
 | MNIST training, 784-512-256-10, batch 64, traced (`tt-mnist`) | **0.76-0.78 ms** a step (card 0, `1798787837`, `1798787901`, 2027-01-01) | 3.83-3.85 ms | a replay's start |
 | Transformer training (`tt-mnist --model transformer`), traced | **2.64-2.65 ms** a step (the same runs and `1798789610`) | 4.11-4.12 ms | |
-| Data-parallel training over two cards' Ethernet, resident data | MNIST **1.62 ms** per 128 images (1.29x one card); transformer **4.25 ms** per 8 sequences (1.76x) (2026-11-29, [log](performance-log.md#data-parallel-training-over-the-cards-ethernet-2026-11-29-cards-0-and-1)) | | the replay start and the exchange |
+| Data-parallel training over two cards' Ethernet, resident data | MNIST **1.42-1.46 ms** per 128 images; transformer **3.82-3.89 ms** per 8 sequences (cards 0 and 1, `1798799529`, `1798799599`, `1798799670`, 2027-01-01) | 7.51-7.73 ms; 7.71-7.83 ms | the replay start and the exchange |
 
 ### Memory, NoC and Ethernet
 

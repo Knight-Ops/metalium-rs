@@ -52,8 +52,8 @@ Conditions: p150a, 120 Tensix tiles, 1350 MHz, reference contract ([performance-
 | MNIST MLP `--bf16` (B=64) | 5.33 ms | 75.6 ms | — | — | ~6.9x slower than current F32 (0.76-0.78 ms): per-op widening/narrowing casts |
 | MNIST CNN (938 params, B=64, F32) | 31.4 ms | 71.0 ms (154.1 ms 1-tile) | — | — | 32-position-chunked `conv2d` backward and element-wise `avg_pool2d` backward |
 | TinyTransformer (1L, d=64, B=4xS=32, F32) | 2.64-2.65 ms | 9.42 ms (8.52 ms 1-tile) | 4.11-4.12 ms | ~1.6x | ~16/120 tiles active, 128 serial `select_add_rows` iterations, unfused LayerNorm/attention |
-| 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.62 ms | 5.67 ms (host-staged) | — | 1.29x 1-card | Two-card issue (~244 us) and 2.14 MB gradient exchange |
-| 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 4.25 ms | — | 8.34 ms (host DP) | 1.76x 1-card | Small gradient payload (0.17 MB) amortizes the exchange well |
+| 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.42-1.46 ms | 5.67 ms (host-staged) | 7.51-7.73 ms (host DP) | ~5.2x | Two-card issue (~244 us) and 2.14 MB gradient exchange |
+| 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 3.82-3.89 ms | — | 7.71-7.83 ms (host DP) | ~2.0x | Small gradient payload (0.17 MB) amortizes the exchange well |
 
 On realistic GEMM shapes (`2048x8192x2048`, `2048x2048x16384`), this same kernel stack already sustains 49-56 TFLOPS
 (F32xBF16 HiFi4 / BF16 HiFi2) and 70-100 TFLOPS (BF16/BFP8 LoFi), 469-489 GB/s GDDR6 reads, 385-408 GB/s writes, and

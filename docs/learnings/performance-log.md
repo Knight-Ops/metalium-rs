@@ -17588,3 +17588,6 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   runs, `TT_RESIDENCY=0` against the default, turn about). 784-512-256-10: 0.83 and 0.83 ms a step without, 0.76 and 0.78 with (7%); under `--fusion` 0.87 and
   0.86 -> 0.85 and 0.86. The transformer: 2.87, 2.87 and 2.87 -> 2.65, 2.65 and 2.64 (8%); under `--fusion` 2.89 three times -> 2.65, 2.63 and 2.63. Without:
   `1798787770` (its first minute beside builds), `1798787955`, `1798789597`; with: `1798787837`, `1798787901`, `1798789610`. Predicted: 5-15% and 3-10%.
+- **Training on two cards, measured again** (2027-01-01, cards 0 and 1, reference contract, `cargo xtask bench --device all --filter bench_data_parallel`, medians of three runs,
+  `1798799529`, `1798799599`, `1798799670`): MNIST's 784-512-256-10 with its data on the cards 1.42-1.46 ms per 128 images, burn-flex 7.51-7.73; the transformer 3.82-3.89 ms per
+  8 sequences, burn-flex 7.71-7.83. The rows this replaces had 1.62 and 4.25 (2026-11-29). L1 planning is off for these traces.
