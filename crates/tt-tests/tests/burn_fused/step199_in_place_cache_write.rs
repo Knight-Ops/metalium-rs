@@ -395,10 +395,10 @@ fn a_decoder_s_steps_write_their_caches_in_place() {
             runs.push((copies, logits, generation.tokens));
         }
         let (copying, in_place) = (&runs[0], &runs[1]);
-        // Two caches a layer, each copied by its scatter and written back: four copies a layer.
+        // Two caches a layer, each copied by its scatter, and one op a step that writes them all back.
         assert_eq!(
             copying.0,
-            4 * config.layers * shapes.steps.len(),
+            (2 * config.layers + 1) * shapes.steps.len(),
             "the negative control"
         );
         assert_eq!(in_place.0, 0, "copies left in the decode steps");
