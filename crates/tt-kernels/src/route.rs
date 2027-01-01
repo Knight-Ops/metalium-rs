@@ -16,7 +16,7 @@
 //! page is always unused: the slot of a pick not on the card. Used pages come first, in ascending
 //! expert; every page past them names [`Unused`]'s block.
 
-mod jobs;
+pub(crate) mod jobs;
 
 use crate::index::Repeats;
 use crate::session::{Session, RESET_BUDGET};

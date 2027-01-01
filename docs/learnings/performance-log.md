@@ -17948,6 +17948,15 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Training with everything in** (2027-01-01, the same build, reference contract, medians of three runs): the CNN 16.5 ms a step, 784-512-256-10 0.77 (card 0, `1798820175`). On cards 0 and 1,
   `--filter bench_data_parallel`, two runs, a host build beside the end of each (`1798823679`, `1798823778`): MNIST 1.41-1.43 ms per 128 images, the transformer 2.97-2.99 ms per 8 sequences, 3.82-3.89
   before `select_add` took 32 rows a kernel.
+- **Qwen4-35B-A3B: an expert's weights read once for up to eight of its pages, kept** (2027-01-01, card 0, performance contract, four layers, `TT_BLOCK_CHOICES`
+  pinned, one binary with a switch that is not kept, old, new, new, old; medians of 7 prefills of 8,192 tokens, host clock). 1,024-row chunks, cache 9,216: 559.4 and
+  560.0 -> 550.1 and 548.6 ms (-1.8%; `1798835260`, `1798835385` and `1798835303`, `1798835346`). 2,048-row chunks, cache 10,240: 498.7 and 499.3 -> 491.1 and 491.3
+  (-1.6%; `1798835423`, `1798835575` and `1798835475`, `1798835530`). The same tokens in all eight. One profiled run each, 18 prefills, an op's mean of four layers with its table of who
+  copies (34-37 us): 4,419 us without, 4,339 in groups of two, 4,171 of four, 4,118 of eight (`1798833845`, `1798834120`, `1798833973`, `1798834247`). Of 512 pages a layer
+  uses 344-373 on real text, of 156-214 experts; groups of eight find 135-170 of the 156-192 repeats (`1798832553`). The op without copies reads 1,286-1,356 MB,
+  not the 1,848 a profile's `read_bytes` says, which counts unused pages. Predicted: 0-3%. The bytes fell by more than the time: a unit now waits for its neighbours (466 us an op,
+  mean) where it waited for room (855 -> 421).
+
 - **LoRA on SmolLM2-1.7B** (2027-01-01, card 0, `cargo xtask bench --release --filter silicon_bench_lora`, reference contract, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW,
   medians of nine replayed steps, one run an arm, builds of another session beside some; the step is the host's note and the replay). Two layers, each change on top of the last:
   Burn's compositions 3,586 ms = 3,498 + 87 (`1798825349`); the products' own gradients 3,486 = 3,404 + 82 (`1798825890`); RoPE's 2,312 = 2,231 + 81 (`1798826781`); attention's 813 =
