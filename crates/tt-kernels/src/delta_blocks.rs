@@ -51,12 +51,13 @@ use tt_isa::l1::SLOT_DATA;
 use tt_isa::tile::L1Format;
 
 use crate::job::{push_block, read_tiles, slot, write_tiles, Entry, ListNames};
-use crate::laid::{self, Elementwise, TakesB};
+use crate::laid;
 use crate::matmul::{self, Arithmetic, KernelForm, OutputTile, SrcRoute, Staging};
 use crate::memo::{Keep, KeptPrograms};
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
-use crate::sfpu::SfpuOp;
+use crate::sfpu::{solve, SfpuOp};
+use crate::sfpu_roles::SfpuRoles;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Result, Step, TensorError, Work};
 
 mod raw;
@@ -261,21 +262,39 @@ fn build_kernels(keep: &Keep, [kt, vt]: [usize; 2], how: Arithmetic) -> Result<V
         at.outer,
         at.s,
     )?;
-    // `(I + A) [W | U] = R`: each of the `kt + vt` right-hand side tiles solved against the one
-    // `A` tile, into `W`'s and `U`'s slots (one run).
-    let tiles = kt + vt;
-    let solve = Elementwise {
-        operands: sk::Operands::Binary,
-        code: crate::code::Code::plain(crate::sfpu::solve::program()),
-        tiles,
-        a: at.r,
-        b: Some(at.a),
-        c: None,
-        out: at.w,
-        takes_b: TakesB::One,
-    };
-    let solve = solve.step(keep, None).map_err(shape_error)?;
+    let solve = solve_step(keep, kt + vt, [at.r, at.a, at.w])?;
     Ok(vec![solve, ws, sub, o, decay, outer, add])
+}
+
+/// `(I + A) [W | U] = R`: each of the `tiles` right-hand side tiles from `r` solved against the one tile at `a`, whose
+/// entries `Dst` holds from the first on, into the slots from `out` (`W`'s and `U`'s, one run).
+fn solve_step(keep: &Keep, tiles: usize, [r, a, out]: [u32; 3]) -> Result<Step> {
+    use tt_isa::backend::Gpr;
+    const R_GPR: Gpr = Gpr::R32;
+    const A_GPR: Gpr = Gpr::R33;
+    const OUT_GPR: Gpr = Gpr::R34;
+    const STRIDE_GPR: Gpr = Gpr::R35;
+    let planned = sk::plan_layout(tiles, sk::Operands::Binary).map_err(shape_error)?;
+    let sems = planned.sems;
+    let stride = crate::datapath::tile_base_units(TILE_SLOT);
+    let mut roles = SfpuRoles::new(a, sems);
+    roles.unpacks(None, |unpack| unpack.unpack_tile(A_GPR, a, sk::B_ROW));
+    roles.unpack.set(STRIDE_GPR, stride);
+    roles.unpack.read_from(R_GPR, r, stride);
+    roles.unpacks(Some(tiles), |unpack| {
+        unpack.unpack(R_GPR, Some(STRIDE_GPR), sk::OUT_ROW);
+    });
+    roles.computes_between([sems.unpacked, sems.free], None, |math| {
+        math.extend(solve::hold());
+    });
+    roles.computes(Some(tiles), |math| math.extend(solve::tile()));
+    roles.pack.set(STRIDE_GPR, stride);
+    roles.pack.write_from(OUT_GPR, out, stride);
+    roles.packs(Some(tiles), |pack| {
+        pack.pack(OUT_GPR, Some(STRIDE_GPR), sk::OUT_ROW, L1Format::Fp32);
+    });
+    let roles = roles.finish("unit lower solve").map_err(shape_error)?;
+    Ok(Step::kernel(keep.programs(roles), planned.init, None))
 }
 
 /// How many jobs a head's value columns are split over: the most, a power of

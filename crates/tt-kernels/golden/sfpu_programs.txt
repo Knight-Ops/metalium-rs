@@ -345,6 +345,7 @@ choose 744df9dd54d1983b
 expand f9429357737bc4b0
 route 043d0bc98d383777
 candidates 83c2e8a0db9aa68d
-solve e9a529ee8119c9e6
+solve, held 983a415f75b6660f
+solve, a tile 565ec85a02a43711
 add by index 5211fdce392dab9d
 remainder's controls 6260f12ca6faad71
