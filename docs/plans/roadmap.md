@@ -126,7 +126,6 @@ reads, dense `A` multicast from spare units, and smaller items. Also open:
 
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
-- [ ] The presence penalty and log probabilities checked on two cards, with Qwen4's and Muse Glimmer's guesses.
 
 ## Startup and traces
 

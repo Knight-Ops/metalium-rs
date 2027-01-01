@@ -520,8 +520,8 @@ fn sampled_ids(g: &dyn TracedDecoder, cases: &[Case], sampler: Sampler) -> Vec<V
 /// A greedy reply of four times [`STEPS`] tokens to `prompt`, held to what is told of its logits. Without a
 /// penalty it is the reply of a request that asks nothing, each token the likeliest there was. With one, each
 /// token is the best of the 20 likeliest once the penalty is taken from those said before it, the guesses
-/// accepted in the same pass among them, and the reply first parts from the other where that repeats a token.
-/// A drawn reply under a penalty is the same twice.
+/// accepted in the same pass among them, and the reply first parts from the other where the other's own
+/// logits say it must. A drawn reply under a penalty is the same twice.
 fn penalised(label: &str, g: &dyn TracedDecoder, prompt: &[i32]) {
     let steps = 4 * STEPS;
     let of = |presence_penalty| OfLogits {
@@ -542,8 +542,19 @@ fn penalised(label: &str, g: &dyn TracedDecoder, prompt: &[i32]) {
         let all: f64 = l.top.iter().map(|t| f64::from(t.1).exp()).sum();
         assert!(l.top.len() == 20 && all <= 1.0 + 1e-6, "{label}: {all}");
     }
-    // Qwen4's card recommends 1.5 without thinking.
-    let penalty = 1.5;
+    // The penalty that makes a token said before give way to the likeliest not yet said.
+    let gives_way = |i: usize| {
+        let before = &plain[..i];
+        let new = told[i].top.iter().find(|(t, _)| !before.contains(t));
+        let new = new.filter(|_| before.contains(&plain[i]));
+        new.map_or(f32::INFINITY, |&(_, p)| told[i].token - p)
+    };
+    let gives_way: Vec<f32> = (0..steps).map(gives_way).collect();
+    let least = gives_way.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(least.is_finite(), "{label}: nothing said twice: {plain:?}");
+    // Qwen4's card recommends 1.5 without thinking; a reply too sure of itself for that gets one that must
+    // change it.
+    let penalty = (least + 0.5).max(1.5);
     let (ids, told, penalty_ms) = reply(of(penalty));
     for (i, (&t, l)) in ids.iter().zip(&told).enumerate() {
         let less = |t: u32, p: f32| match ids[..i].contains(&t) {
@@ -561,14 +572,14 @@ fn penalised(label: &str, g: &dyn TracedDecoder, prompt: &[i32]) {
         );
     }
     let different = |ids: &[u32]| ids.iter().collect::<std::collections::HashSet<_>>().len();
-    // Up to where the two part the logits are the same, and of two tokens said before both lose the penalty:
-    // the one left was said, the one taken was not. After it they are two texts, of which nothing is known.
+    // Up to where the two part the logits are the same, so the first token to give way is known, but for one
+    // that would be as good as its rival, within the rounding above.
     let parts = (0..steps).find(|&i| ids[i] != plain[i]);
-    let parts = parts.unwrap_or_else(|| panic!("{label}: the penalty changed nothing"));
-    let before = &ids[..parts];
+    let parts = parts.unwrap_or_else(|| panic!("{label}: {penalty} changed nothing, {least} must"));
     assert!(
-        before.contains(&plain[parts]) && !before.contains(&ids[parts]),
-        "{label}: parted at {parts}: {ids:?}, {plain:?}"
+        gives_way[parts] <= penalty + 1e-5
+            && gives_way[..parts].iter().all(|&p| p >= penalty - 1e-5),
+        "{label}: parted at {parts} by {penalty}: {gives_way:?}, {ids:?}, {plain:?}"
     );
     let drawn = || {
         let sampler = Sampler::Sample {
@@ -582,8 +593,8 @@ fn penalised(label: &str, g: &dyn TracedDecoder, prompt: &[i32]) {
     assert_eq!(drawn(), drawn(), "{label}: a seeded reply twice");
     println!(
         "MEASURE serve {label}: {steps} greedy tokens, {} different, and {} with a presence penalty of \
-         {penalty}, another reply from token {parts} on; the prompt in it, {ms:.1} ms a token, {told_ms:.1} told how likely, {penalty_ms:.1} \
-         with the penalty too",
+         {penalty} ({least} is the least that changes it), another reply from token {parts} on; the prompt in \
+         it, {ms:.1} ms a token, {told_ms:.1} told how likely, {penalty_ms:.1} with the penalty too",
         different(&plain),
         different(&ids)
     );
