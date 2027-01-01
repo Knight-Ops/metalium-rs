@@ -399,27 +399,6 @@ impl Strided {
         Some(blocks)
     }
 
-    /// The index of the element a layout of `strides` (a tensor of `shape`
-    /// filling a block from its origin one to one, [`Strided::covered`])
-    /// puts at `pos` of the block: along each axis, the dimensions laid
-    /// there, largest stride first.
-    fn index_at(strides: &[[usize; 2]], shape: &[usize], pos: [usize; 2]) -> Vec<usize> {
-        let mut idx = vec![0; shape.len()];
-        for (axis, &p) in pos.iter().enumerate() {
-            let mut along: Vec<(usize, usize)> = (0..shape.len())
-                .filter(|&k| shape[k] > 1 && strides[k][axis] > 0)
-                .map(|k| (strides[k][axis], k))
-                .collect();
-            along.sort_unstable_by(|a, b| b.cmp(a));
-            let mut p = p;
-            for (stride, k) in along {
-                idx[k] = p / stride;
-                p %= stride;
-            }
-        }
-        idx
-    }
-
     /// Whole-tile moves that lay a tensor of `out` out by `strides` -- the
     /// layout of a view, filling a new `[rows, cols]` buffer one to one
     /// (returned with the moves) -- from `pieces`, views of one buffer
@@ -456,17 +435,10 @@ impl Strided {
         let run = (0..out.len())
             .find(|&k| out[k] > 1 && strides[k] == [0, 1])
             .map_or(1, |k| out[k]);
-        // The piece holding `idx` and the element there, in its buffer.
-        let source = |mut idx: Vec<usize>| -> Option<(usize, [usize; 2])> {
-            for (p, (v, s)) in pieces.iter().enumerate() {
-                if idx[dim] < s[dim] {
-                    let flat = idx.iter().zip(*s).fold(0, |n, (&i, &d)| n * d + i);
-                    return Some((p, v.at(s, flat)));
-                }
-                idx[dim] -= s[dim];
-            }
-            None
-        };
+        // Each dimension lies along one axis, so an element's place in the source is the sum of its row's part and
+        // its column's: each part once a row and once a column, where a tensor has a million elements and more.
+        let along =
+            [0, 1].map(|axis| Along::of(pieces, dim, out, strides, axis, [rows, cols][axis]));
         let mut moves: Vec<BlockMove> = Vec::new();
         for ti in 0..rows.div_ceil(32) {
             let rr = (rows - ti * 32).min(32);
@@ -475,18 +447,25 @@ impl Strided {
                 if (tj * 32) % run + cc > run {
                     return None;
                 }
-                let at = |a: usize, c: usize| {
-                    source(Self::index_at(strides, out, [ti * 32 + a, tj * 32 + c]))
-                };
-                let (piece, s0) = at(0, 0)?;
-                for a in 0..rr {
-                    let want = [s0[0] + a, s0[1]];
-                    if at(a, 0)? != (piece, want)
-                        || at(a, cc - 1)? != (piece, [want[0], want[1] + cc - 1])
-                    {
-                        return None;
-                    }
+                let (r, c) = (ti * 32, tj * 32);
+                let piece = along[0]
+                    .piece(r)
+                    .or_else(|| along[1].piece(c))
+                    .or_else(|| {
+                        // The dimension is of one element: the first piece that has it.
+                        pieces.iter().position(|(_, s)| s[dim] > 0)
+                    })?;
+                if !along[0].is_run(piece, [r, rr], [1, 0])
+                    || !along[1].is_run(piece, [c, cc], [0, 1])
+                {
+                    return None;
                 }
+                let (base, a, b) = (
+                    pieces[piece].0.base,
+                    along[0].at(piece, r),
+                    along[1].at(piece, c),
+                );
+                let s0 = [base[0] + a[0] + b[0], base[1] + a[1] + b[1]];
                 if !first.block_fits(s0, [rr, cc]) {
                     return None;
                 }
@@ -589,6 +568,72 @@ impl Strided {
     }
 }
 
+/// What the rows (or the columns) of a layout give to their elements' places in the pieces it is laid from
+/// ([`Strided::layout_moves`]).
+struct Along {
+    /// The piece of each position, where the pieces are joined along a dimension of this axis.
+    piece: Option<Vec<usize>>,
+    /// For each piece, each position's part of the place in the buffer.
+    at: Vec<Vec<[usize; 2]>>,
+}
+
+impl Along {
+    fn of(
+        pieces: &[(&Strided, &[usize])],
+        dim: usize,
+        out: &[usize],
+        strides: &[[usize; 2]],
+        axis: usize,
+        len: usize,
+    ) -> Self {
+        let here: Vec<usize> = (0..out.len())
+            .filter(|&k| out[k] > 1 && strides[k][axis] > 0)
+            .collect();
+        let index = |p: usize, k: usize| p / strides[k][axis] % out[k];
+        // Where each piece starts along the dimension they are joined in.
+        let starts: Vec<usize> = pieces
+            .iter()
+            .scan(0, |end, (_, s)| Some(std::mem::replace(end, *end + s[dim])))
+            .collect();
+        let holder = |p: usize| {
+            let i = index(p, dim);
+            let holds = |&n: &usize| (starts[n]..starts[n] + pieces[n].1[dim]).contains(&i);
+            (0..pieces.len()).find(holds).unwrap_or(pieces.len())
+        };
+        let piece = here.contains(&dim).then(|| (0..len).map(holder).collect());
+        let part = |n: usize, p: usize| {
+            here.iter().fold([0, 0], |[r, c], &k| {
+                let first = if k == dim { starts[n] } else { 0 };
+                let i = index(p, k).saturating_sub(first);
+                let [sr, sc] = pieces[n].0.strides[k];
+                [r + i * sr, c + i * sc]
+            })
+        };
+        let at = (0..pieces.len())
+            .map(|n| (0..len).map(|p| part(n, p)).collect())
+            .collect();
+        Self { piece, at }
+    }
+
+    fn piece(&self, p: usize) -> Option<usize> {
+        self.piece.as_ref().map(|of| of[p])
+    }
+
+    fn at(&self, piece: usize, p: usize) -> [usize; 2] {
+        self.at[piece][p]
+    }
+
+    /// Whether the `n` positions from `first` are all of `piece`, each `step` past the one before.
+    fn is_run(&self, piece: usize, [first, n]: [usize; 2], step: [usize; 2]) -> bool {
+        let Some(at) = self.at.get(piece) else {
+            return false;
+        };
+        let held = |p: usize| self.piece(p).is_none_or(|of| of == piece);
+        let next = |p: usize| at[p] == [at[p - 1][0] + step[0], at[p - 1][1] + step[1]];
+        (first..first + n).all(|p| held(p) && (p == first || next(p)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,6 +690,127 @@ mod tests {
         (0..shape.iter().product())
             .map(|f| v.at(shape, f))
             .collect()
+    }
+
+    type Piece<'a> = (&'a Strided, &'a [usize]);
+
+    /// [`Strided::layout_moves`] by its definition, an element at a time: the whole tiles of `out`, each the source
+    /// tile its elements name, or `None`.
+    fn tiles_by_definition(
+        pieces: &[(&Strided, &[usize])],
+        dim: usize,
+        out: &[usize],
+        strides: &[[usize; 2]],
+    ) -> Option<Vec<([usize; 2], [usize; 2])>> {
+        let layout = Strided {
+            strides: strides.to_vec(),
+            ..view(1, 1, &[1])
+        };
+        let [rows, cols] = layout.covered(out)?;
+        let run = (0..out.len())
+            .find(|&k| out[k] > 1 && strides[k] == [0, 1])
+            .map_or(1, |k| out[k]);
+        let source = |pos: [usize; 2]| {
+            let mut idx: Vec<usize> = (0..out.len())
+                .map(|k| match strides[k] {
+                    _ if out[k] == 1 => 0,
+                    [s, 0] => pos[0] / s % out[k],
+                    [_, s] => pos[1] / s % out[k],
+                })
+                .collect();
+            for (n, (v, s)) in pieces.iter().enumerate() {
+                if idx[dim] < s[dim] {
+                    let flat = idx.iter().zip(*s).fold(0, |f, (&i, &d)| f * d + i);
+                    return (n, v.at(s, flat));
+                }
+                idx[dim] -= s[dim];
+            }
+            unreachable!("the pieces are as long as `out`")
+        };
+        let mut tiles = Vec::new();
+        for r in (0..rows).step_by(32) {
+            for c in (0..cols).step_by(32) {
+                let extent = [(rows - r).min(32), (cols - c).min(32)];
+                let (n, at) = source([r, c]);
+                let whole = (0..extent[0]).all(|a| {
+                    (0..extent[1]).all(|b| source([r + a, c + b]) == (n, [at[0] + a, at[1] + b]))
+                });
+                if c % run + extent[1] > run || !whole || !pieces[0].0.block_fits(at, extent) {
+                    return None;
+                }
+                tiles.push(([r, c], at));
+            }
+        }
+        Some(tiles)
+    }
+
+    #[test]
+    fn layout_moves_are_the_definitions_tiles() {
+        let (mut laid, mut refused) = (0, 0);
+        for (b, h, t, d) in [
+            (1, 2, 32, 64),
+            (2, 3, 64, 64),
+            (2, 2, 40, 64),
+            (1, 4, 1, 128),
+            (4, 2, 7, 32),
+            (3, 1, 96, 48),
+        ] {
+            let out = [b, h, t, d];
+            // The heads along a projection's columns, the heads stacked, and a layout that covers nothing.
+            let layouts = [
+                [[t, 0], [0, d], [1, 0], [0, 1]],
+                [[h * t, 0], [t, 0], [1, 0], [0, 1]],
+                [[1, 0], [0, d], [b, 0], [0, 1]],
+                [[t, 0], [0, 1], [1, 0], [0, h]],
+                [[2 * t, 0], [0, d], [1, 0], [0, 1]],
+            ];
+            let table = view(t, d, &[1, 1, t, d]);
+            let repeated = Strided {
+                strides: vec![[0, 0], [0, 0], [1, 0], [0, 1]],
+                ..table
+            };
+            let heads = view(b * t, h * d, &[b, t, h * d])
+                .reshaped(&[b, t, h * d], &[b, t, h, d])
+                .unwrap()
+                .swapped(1, 2);
+            let half = |first: usize| {
+                let mut v = heads.clone();
+                v.base[1] += first;
+                v
+            };
+            let (low, high) = (half(0), half(d / 2));
+            let halves = [b, h, t, d / 2];
+            let along_rows = [b, h, t, d];
+            for strides in &layouts {
+                let cases: [(&[Piece<'_>], usize); 3] = [
+                    (&[(&repeated, &along_rows)], 0),
+                    (&[(&heads, &along_rows)], 0),
+                    (&[(&high, &halves), (&low, &halves)], 3),
+                ];
+                for (pieces, dim) in cases {
+                    let want = tiles_by_definition(pieces, dim, &out, strides);
+                    let got =
+                        Strided::layout_moves(pieces, dim, &out, strides).map(|(_, moves)| {
+                            let mut tiles: Vec<_> = moves
+                                .iter()
+                                .flat_map(|m| {
+                                    (0..m.extent[1]).step_by(32).map(|c| {
+                                        ([m.to[0], m.to[1] + c], [m.from[0], m.from[1] + c])
+                                    })
+                                })
+                                .collect();
+                            tiles.sort_unstable();
+                            tiles
+                        });
+                    match want {
+                        Some(_) => laid += 1,
+                        None => refused += 1,
+                    }
+                    assert_eq!(got, want, "{out:?} by {strides:?}, {} pieces", pieces.len());
+                }
+            }
+        }
+        assert!(laid > 20 && refused > 20, "{laid} laid, {refused} refused");
     }
 
     #[test]

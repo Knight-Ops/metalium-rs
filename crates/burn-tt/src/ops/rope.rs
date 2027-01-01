@@ -8,7 +8,8 @@ use crate::server::Float;
 use burn_backend::DType;
 use burn_tensor::Tensor;
 
-use super::card_op::{card_op_always, float};
+use super::card_op::{card_op_always, float, on_card};
+use super::differentiated::{differentiated, primitive, tensor, Differentiated};
 use super::*;
 use crate::server::BlockArg;
 use crate::TtTensor;
@@ -171,8 +172,8 @@ pub(crate) fn rope_tt(x: TtTensor, cos: TtTensor, sin: TtTensor, out: DType) -> 
 
 /// `x cos + rotate_half(x) sin` (`x` `[n, heads, t, head]`, the tables `[1, 1, t, head]` with
 /// `sin`'s first half negated, the rotate-half layout) as one op on `TtBackend` and `Tt`, bit for
-/// bit `x * cos + cat(x2, x1) * sin` there. `None` on any other backend: the caller composes it.
-/// RoPE is the manual fusion of an op every rotary model runs, where burn-fusion's blocks keep a
+/// bit `x * cos + cat(x2, x1) * sin` there, and on `Autodiff` over either. `None` on any other
+/// backend, and where a table wants a gradient: the caller composes it. RoPE is the manual fusion of an op every rotary model runs, where burn-fusion's blocks keep a
 /// fuser from seeing it.
 pub fn rope<B: burn_backend::Backend>(
     x: &Tensor<B, 4>,
@@ -191,6 +192,14 @@ pub fn rope_as<B: burn_backend::Backend>(
     sin: &Tensor<B, 4>,
     dtype: DType,
 ) -> Option<Tensor<B, 4>> {
+    if !on_card::<B>() {
+        let inputs = [x, cos, sin].map(|t| primitive(t.clone()));
+        let op = Turned {
+            from: x.dtype(),
+            out: dtype,
+        };
+        return differentiated::<B, 3>(&op, inputs).map(tensor);
+    }
     let made = card_op_always(
         format_args!("tt_rope:{dtype:?}"),
         [float(x.clone())?, float(cos.clone())?, float(sin.clone())?],
@@ -198,4 +207,56 @@ pub fn rope_as<B: burn_backend::Backend>(
         move |[x, cos, sin]| [rope_tt(x, cos, sin, dtype)],
     );
     made.map(|[y]| y.float())
+}
+
+/// [`rope_as`] and its gradient, which is a turn back: of `x cos + swap(x) sin`, `swap` changing the places of a head's
+/// halves, it is `g cos + swap(g sin)`, and `swap(g sin)` is `swap(g) swap(sin)`. So it is the same op with the halves of
+/// `sin` changed over, bit for bit the composition's sum in the other order of its two terms.
+#[derive(Clone, Copy, Debug)]
+struct Turned {
+    from: DType,
+    out: DType,
+}
+
+impl Differentiated<3> for Turned {
+    fn forward<B: burn_backend::Backend>(
+        &self,
+        inputs: [FloatTensor<B>; 3],
+    ) -> Option<FloatTensor<B>> {
+        let [x, cos, sin] = inputs.map(tensor::<B, 4>);
+        rope_as(&x, &cos, &sin, self.out).map(primitive)
+    }
+
+    fn gives(&self, [_, cos, sin]: [bool; 3]) -> bool {
+        !cos && !sin
+    }
+
+    fn reads(&self, _wanted: [bool; 3]) -> [bool; 3] {
+        [false, true, true]
+    }
+
+    fn backward<B: burn_backend::Backend>(
+        &self,
+        inputs: [Option<FloatTensor<B>>; 3],
+        grad: FloatTensor<B>,
+        _wanted: [bool; 3],
+    ) -> [Option<FloatTensor<B>>; 3] {
+        let [_, Some(cos), Some(sin)] = inputs.map(|t| t.map(tensor::<B, 4>)) else {
+            unreachable!("both tables are kept");
+        };
+        let grad = tensor::<B, 4>(grad);
+        // The native op takes an F32 operand: a BF16 result's gradient is widened, as the cast's own is.
+        let grad = match grad.dtype() == self.from {
+            true => grad,
+            false => grad.cast(self.from),
+        };
+        let half = sin.dims()[3] / 2;
+        let sin = Tensor::cat(
+            vec![sin.clone().narrow(3, half, half), sin.narrow(3, 0, half)],
+            3,
+        );
+        let back = rope_as(&grad, &cos, &sin, self.from);
+        let back = back.expect("the backend that ran the forward op");
+        [Some(primitive(back)), None, None]
+    }
 }
