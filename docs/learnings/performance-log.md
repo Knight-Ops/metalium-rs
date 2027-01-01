@@ -17717,4 +17717,5 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   736 + 76 (`1798827206`); large zeros and ones repeated from one row by the card 243 = 165 + 78 (`1798828600`; predicted 250 + 79); `Strided::layout_moves` once a row and a column,
   and intermediates' GDDR reused, 99.5 = 22 + 78 (`1798830359`; predicted a note of 50). burn-flex 7,304-7,729 ms. 24 layers: 842 = 279 + 562 (`1798830396`); the norm's and the gated activation's
   own gradients 808 = 257 + 549 (`1798831090`; predicted 5% of the replay, got 2.3%). Without reuse 24 layers do not fit the card (`1798829677`). Performance contract 1,041 = 274 + 767
-  (`1798831261`): BFP8 weights are widened to be read transposed. First losses at two layers 31.896 against burn-flex's 31.924.
+  (`1798831261`): BFP8 weights are widened to be read transposed. In a loop, each step started while the card is at the one before (`TracedTrainingStep::start`), eight steps a run: two layers
+  79.5 (`1798835768`, alone 100.4), 24 layers 583 (`1798835951`, alone 817). That is the replay and an eighth of the note, since the first step's note overlaps with nothing; predicted 555. First losses at two layers 31.896 against burn-flex's 31.924.

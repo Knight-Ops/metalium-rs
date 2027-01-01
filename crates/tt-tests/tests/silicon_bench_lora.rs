@@ -2,8 +2,9 @@
 //! `tt_models::llama::LlamaLora` over SmolLM2-1.7B-Instruct's frozen weights, AdamW, beside the same step on burn-flex.
 //!
 //! Each step is the whole of it: the forward pass over `batch * seq` tokens, the loss at every position, the backward
-//! pass through every frozen weight, and the adapters' update. It is timed on the host from the step's inputs to its
-//! loss. The tokens are the prompt set's (`tt_models::prompt_sets::smollm2_1_7b`).
+//! pass through every frozen weight, and the adapters' update. It is timed on the host twice: alone, from the step's
+//! inputs to its loss (`step`), and as a training loop takes it, each step started while the card is at the one before
+//! (`step in a loop`). The tokens are the prompt set's (`tt_models::prompt_sets::smollm2_1_7b`).
 //!
 //! What is held, outside the timing: the loss falls. burn-flex's first losses from the same adapters are reported beside
 //! the card's; the gradients themselves are `step497_trained_ops`'s and `lora_host`'s.
@@ -42,6 +43,8 @@ const RATE: f64 = 1e-3;
 /// Batches taken in turn.
 const BATCHES: usize = 2;
 const SAMPLES: usize = 9;
+/// Steps of a run in which the host notes a step while the card takes the one before, and how many such runs.
+const AHEAD: [usize; 2] = [8, 3];
 
 fn var(name: &str, default: usize) -> usize {
     let set = std::env::var(name).ok();
@@ -220,6 +223,23 @@ fn on_the_card(
             cards.push(took - ran.note.as_secs_f64() * 1e3);
         }
     }
+    let in_a_loop = (0..AHEAD[1]).map(|_| {
+        // The clock starts at the first loss: no step was under way while that step was noted.
+        let (mut first, mut under_way) = (None, None);
+        for _ in 0..AHEAD[0] {
+            let i = losses.len() + usize::from(under_way.is_some());
+            let next = run.start(batch(i, [n, t]).map(bits).to_vec());
+            if let Some(before) = under_way.replace(next.unwrap()) {
+                losses.push(before.wait().unwrap().loss);
+                first.get_or_insert_with(Instant::now);
+            }
+        }
+        losses.push(under_way.take().expect("a step").wait().unwrap().loss);
+        let first = first.expect("several steps");
+        first.elapsed().as_secs_f64() * 1e3 / (AHEAD[0] - 1) as f64
+    });
+    let in_a_loop = Stats::of(in_a_loop.collect::<Vec<_>>());
+    report(&format!("{key} step in a loop"), "ms", "host", in_a_loop);
     report(&format!("{key} step"), "ms", "host", Stats::of(ms));
     report(&format!("{key} note"), "ms", "host", Stats::of(notes));
     report(&format!("{key} replay"), "ms", "host", Stats::of(cards));
