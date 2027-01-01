@@ -145,6 +145,7 @@ A few things that surprise:
 | `tensor.rs`, `tensor/`, `views.rs`, `storage.rs`, `traffic.rs` | tensors on the host and the card, strided views, physical formats, transfer accounting |
 | `matmul_mode.rs`, `numerics.rs`, `scope.rs` | the matmul modes, the numeric contracts, the scopes that choose them |
 | `trace.rs`, `trace/`, `resident.rs` | traces; a data set kept on the card |
+| `native.rs` | `NativeBackend`: `TtBackend` and `Tt` as what code that traces, or keeps tensors on the card, is generic over |
 | `tp.rs`, `tp/`, `mesh_group.rs`, `mesh_group/`, `mesh_pair.rs`, `distributed.rs` | tensor parallelism, joined devices, the same for two, the all-reduce |
 | `snapshot.rs`, `host_rows.rs` | a model's traces kept for the next process; rows of a tensor moved to host memory and back as they lie |
 | `random.rs` | the seeded random numbers of each device |

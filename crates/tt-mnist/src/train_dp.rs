@@ -112,7 +112,7 @@ fn train_dp_traced(
     let replicas = dp::replicate(Classifier::<Ad>::new(job.init, &devices[0]), devices);
     let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
     let per_step = devices.len() * BATCH;
-    let feeds: Vec<Feed> = devices
+    let feeds: Vec<Feed<Ad>> = devices
         .iter()
         .map(|d| Feed::new(batches, job.train, job.samples(per_step), d))
         .collect::<Result<_, _>>()?;
