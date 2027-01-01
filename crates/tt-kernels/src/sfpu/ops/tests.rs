@@ -16,6 +16,7 @@ mod intbool;
 mod number;
 mod row_limited_tests;
 mod s2;
+mod sigmoid;
 mod silu;
 mod sub_exp_tests;
 mod transcendental;

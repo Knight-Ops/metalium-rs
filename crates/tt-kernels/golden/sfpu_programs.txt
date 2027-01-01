@@ -101,7 +101,7 @@
 0x12a [F32]->F32 Approximate Some(Unary) limited 8
   whole a3147990e053a30f rows 2546ce39f62e1422 forced 4446bf40f481626e bf16 1afcb5bea82b9e9a col0 788c3bfff643e394 nonpositive 0d98f8a171441c20 in-place c7711968b780b1b1 roles 6c1c84f28220b9e7 results c2a05789e594709c
 0x12b [F32]->F32 Approximate Some(Unary) limited 31
-  whole f6d6f14ea5608a72 rows b5d8589674f2fadf forced 09268a6f29d8a650 bf16 5a7a4047d65e3de2 col0 efcc342878c08f32 nonpositive 54dd8c39f937107b in-place c7711968b780b1b1 roles ce6e153976f6e795 results 4a81561e2f5b52b3
+  whole a0fa030a7c370d7b rows ba5f7d6f3168f77a forced 894e3411995bdc16 bf16 14e11b4f8494377b col0 e27a5c95ed84d964 nonpositive ac60626148a5b2b8 in-place c7711968b780b1b1 roles b2d0fedd534b9868 results 4a81561e2f5b52b3
 0x12c [F32, F32]->F32 Exact Some(Binary) limited 0
   whole db67b46b5424724f rows 20d1427a86496f45 forced f440a197b291e15c bf16 f8c5b648b1698cf1 col0 a8e29e05bb1d4319 nonpositive d063c2e19e813225 in-place c7711968b780b1b1 roles 0a41df9cf268ec1a results 1c11d46651a71e69
 0x12d [F32]->F32 Approximate Some(Unary) limited 8
@@ -125,7 +125,7 @@
 0x136 [F32]->F32 Approximate Some(Unary) limited 0
   whole 3e4cb4b87cd1fdc8 rows c45ddd69830ba035 forced 382925e06f117e55 bf16 499b284f03332fa1 col0 f5a9a27288f12e15 nonpositive 86c1e25ec9fc88b5 in-place c7711968b780b1b1 roles 120f6331790b6054 results b21462774a91cce6
 0x137 [F32, F32]->F32 Approximate Some(Binary) limited 0
-  whole eae8eb0cc6fc7edc rows ef051d01f942113e forced 2bef9a02713b2f89 bf16 68d9e2c76171946d col0 44dcc80a2ec619fd nonpositive 98dc13f77a23b5e5 in-place c7711968b780b1b1 roles 67f2bebe51173e22 results 8c501e86469ea6f3
+  whole 9402a35e96168ac1 rows f691e5af4a4101b7 forced ce884f0953643d1b bf16 fa4cd3c8eb579605 col0 9276aa2c58429265 nonpositive b8012fcdc59a3519 in-place c7711968b780b1b1 roles db499300b76734a3 results 8c501e86469ea6f3
 0x138 [F32]->F32 Approximate Some(Unary) limited 8
   whole 38416db4a921f70a rows 1f3da27692a036de forced f21442ee7e3e1bad bf16 956b347e5323e0e8 col0 826102df52f1aaf1 nonpositive 9d6909737512f8ac in-place c7711968b780b1b1 roles 93bd9f9e59dc7f01 results a5e185b367e3be49
 0x139 [F32]->F32 Approximate Some(Unary) limited 8
@@ -269,9 +269,9 @@
 0x1f0 [F32, F32]->F32 Exact Some(Binary) broadcasts limited 0
   whole 7bc7410e3a7bb38c rows ac16882263336496 forced 068e5853a0a117d6 bf16 356829a95a9f9f71 col0 99cb20e1ef52ca61 nonpositive ba279090f9d06cc9 in-place c7711968b780b1b1 roles be393f1647ee7a96 results b24a6337b7912cf3
 0x1f1 [F32]->F32 Approximate Some(Unary) limited 31
-  whole cca4d39c42a39724 rows 559dd8f1e215a80e forced a514ec9a31922610 bf16 80dffa9d56cf5fea col0 5d8bc3392484fd7b nonpositive dbc06eb4316e5bf0 in-place c7711968b780b1b1 roles 4e03bee19acb9951 results 696fff74a0c7a425
+  whole 6070b3fb46c11228 rows 73e59320da6ddea5 forced c1a948647e55f426 bf16 4c1aea3b642adcbf col0 c3012f8598a22c79 nonpositive d95ce05fed5947f1 in-place c7711968b780b1b1 roles bbe9d810edcfa247 results 696fff74a0c7a425
 0x1f2 [F32, F32]->F32 Approximate Some(Binary) limited 31
-  whole 63cfecedd7a76f49 rows aaa6c9f38798c56f forced 217ca56fb8de9021 bf16 9071a9e1a1d6a150 col0 5429052ccb7577e0 nonpositive debeba2704290e64 in-place c7711968b780b1b1 roles f0c88f1b82d7b082 results aba138f1f324f16a
+  whole 8c7bacfa9e42388d rows 01b593d6128e8cd5 forced 500f1c48a5762ae3 bf16 94c15f9412de8cbf col0 713cc97f40c39718 nonpositive b7ce7b8b8f127627 in-place c7711968b780b1b1 roles 1fadc8bf464e2f60 results aba138f1f324f16a
 0x1f3 [F32, F32]->F32 Approximate Some(Binary) broadcasts staged limited 31
   whole d5729c8a444e3acb rows 764dceb4a273c8f2 forced bf3d6d217d96b7d2 bf16 4e132a2f3297ea06 col0 1ff14000e0c2f800 nonpositive 1b31841764df2f12 in-place c7711968b780b1b1 roles e640634cc989620e results 531d2e9593a750f0
 0x1f4 [F32, F32, F32]->F32 Exact Some(Ternary) limited 31

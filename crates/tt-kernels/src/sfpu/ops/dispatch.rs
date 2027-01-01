@@ -240,7 +240,7 @@ impl SfpuOp {
                 log1p_program(p, R::L0, R::L7, SPILL_ROW + o);
             }),
 
-            Op::Sigmoid => lanewise(scope, Fp32, |p, o| sigmoid_program(p, SPILL_ROW + o)),
+            Op::Sigmoid => lanewise(scope, Fp32, |p, _| sigmoid_program(p)),
             Op::LogSigmoid => lanewise(scope, Int32, |p, o| log_sigmoid_program(p, SPILL_ROW + o)),
             Op::Tanh => lanewise(scope, Int32, |p, o| tanh_program(p, SPILL_ROW + o)),
             Op::Erf => lanewise(scope, Int32, |p, o| erf_program(p, SPILL_ROW + o)),

@@ -29,7 +29,7 @@ use super::kernel::Operands;
 use super::op_kind::{BinaryOp, SfpuOp};
 use super::{interp, kernel};
 
-pub(crate) use binary::{binary_constants, chain_link, divide, scale_large_divisor, staged_at};
+pub(crate) use binary::{chain_link, divide, scale_large_divisor, staged_at};
 pub(crate) use dispatch::add_code_at;
 pub use dispatch::{
     code_for, code_for_rows, code_for_rows_as, code_over, program, program2, program_for,
@@ -46,6 +46,7 @@ pub use exp_log::{
     LOG_BOUND,
 };
 pub(crate) use facts::{Facts, RowLimit};
+pub(crate) use hyperbolic::logistic;
 pub use hyperbolic::{
     asinh_acosh_program, atanh_program, log_sigmoid_program, sigmoid_program, sinh_cosh_program,
     tanh_program, ACOSH_BOUND, ASINH_BOUND, ATANH_BOUND, COSH_BOUND, LOG_SIGMOID_BOUND,

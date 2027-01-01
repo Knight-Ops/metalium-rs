@@ -18,7 +18,7 @@ use crate::matmul::{
     Arithmetic, BlockKernel, MatmulSemaphores, PackLayout, ResidentBlock, SrcRoute,
 };
 use crate::memo::KeptPrograms;
-use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
+use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::sfpu_roles::SfpuRoles;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Layout, Result, Step, TensorError};
@@ -45,7 +45,7 @@ pub(crate) fn mix_accum_math(
                 p.load(LReg::L1, Format::Fp32, B_ROW + o);
                 p.mul(LReg::L0, LReg::L1, LReg::L2);
             } else {
-                sfpu::ops::sigmoid_program(p, SPILL_ROW + o);
+                sfpu::ops::sigmoid_program(p);
                 p.load(LReg::L1, Format::Fp32, B_ROW + o);
                 p.mul(LReg::L7, LReg::L1, LReg::L2);
             }
