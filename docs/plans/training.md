@@ -50,10 +50,10 @@ Conditions: p150a, 120 Tensix tiles, 1350 MHz, reference contract ([performance-
 |---|--:|--:|--:|--:|---|
 | MNIST MLP (784-512-256-10, 535k params, B=64, F32) | 0.76-0.78 ms | 1.55-1.81 ms | 3.83-3.85 ms | ~5.0x | On an earlier 1.14 ms F32 step: ~0.18 TFLOPS (0.11% of 165.9 TFLOPS HiFi4 peak), ~9 GB/s (1.7% of 512 GB/s GDDR6); replay issue (~100 us), sync (~122 us), batch PCIe write (~160 us non-resident), small-op barriers |
 | MNIST MLP `--bf16` (B=64) | 5.33 ms | 75.6 ms | — | — | ~6.9x slower than current F32 (0.76-0.78 ms): per-op widening/narrowing casts |
-| MNIST CNN (938 params, B=64, F32) | 16.4-16.6 ms (before L1 planning) | 71.0 ms (154.1 ms 1-tile) | 1.30-1.31 ms | 0.08x | Not profiled since pooling became selects and sums |
-| TinyTransformer (1L, d=64, B=4xS=32, F32) | 2.42-2.43 ms (before L1 planning) | 9.42 ms (8.52 ms 1-tile) | 3.84-3.85 ms | ~1.6x | ~16/120 tiles active, unfused LayerNorm/attention |
-| 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.42-1.46 ms | 5.67 ms (host-staged) | 7.51-7.73 ms (host DP) | ~5.2x | Two-card issue (~244 us) and 2.14 MB gradient exchange |
-| 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 3.82-3.89 ms | — | 7.71-7.83 ms (host DP) | ~2.0x | Small gradient payload (0.17 MB) amortizes the exchange well |
+| MNIST CNN (938 params, B=64, F32) | 16.5 ms | 71.0 ms (154.1 ms 1-tile) | 1.31 ms | 0.08x | Not profiled since pooling became selects and sums |
+| TinyTransformer (1L, d=64, B=4xS=32, F32) | 1.74-1.75 ms | 9.42 ms (8.52 ms 1-tile) | 3.83-3.87 ms | ~2.2x | ~16/120 tiles active, unfused LayerNorm/attention |
+| 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.41-1.43 ms | 5.67 ms (host-staged) | 7.71-7.88 ms (host DP) | ~5.5x | Two-card issue (~244 us) and 2.14 MB gradient exchange |
+| 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 2.97-2.99 ms | — | 7.71-7.75 ms (host DP) | ~2.6x | Small gradient payload (0.17 MB) amortizes the exchange well |
 
 On realistic GEMM shapes (`2048x8192x2048`, `2048x2048x16384`), this same kernel stack already sustains 49-56 TFLOPS
 (F32xBF16 HiFi4 / BF16 HiFi2) and 70-100 TFLOPS (BF16/BFP8 LoFi), 469-489 GB/s GDDR6 reads, 385-408 GB/s writes, and
@@ -68,7 +68,7 @@ are updated and exchanged.
 | L1 residency planning (+ on-disk `.plan` cache) | On by default | On for `TracedTrainingStep`, its plans kept in the process alone; off for `capture_training` and `GroupTrace` |
 | GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default; `set_capture_reuse` or `TT_CAPTURE_REUSE=1` turns it on |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
-| Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default |
+| Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default, and the transformer's step is the host's there: noting it takes 2.0-2.7 ms, where the replay takes 1.65 (0.8 and 1.69 without fusion) |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
 | Stateful optimizers, learning-rate schedules | N/A | On one card; data parallel (`GroupTrace`, `capture_training`) takes SGD without momentum at one learning rate only ([traced execution](../guide/traced-execution.md#training)) |
 
@@ -90,6 +90,10 @@ are updated and exchanged.
   does not change must cost no more than today. Only then route it, and only for numbers that change.
 - [ ] **Evaluate and fuse AdamW.** Profile Burn's composed AdamW under `Autodiff<Tt>` (`DagFuser`) first. If op count
   or GDDR traffic still binds, add a fused AdamW kernel with F32 master weights.
+
+- [ ] **Note a step faster under `--fusion`.** The host runs the closure for every step to get its numbers. On `Tt` that takes
+  2.0-2.7 ms for the transformer, longer than the replay, so the card waits for it. Find what the fusion stream does again for a
+  step it has seen.
 
 ### Phase 4: Autodiff for LLM primitives and LoRA fine-tuning
 
