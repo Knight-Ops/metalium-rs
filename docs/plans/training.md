@@ -38,8 +38,8 @@ Current numbers: [performance-scoreboard.md](../learnings/performance-scoreboard
   ([storage.rs](../../crates/burn-tt/src/storage.rs)) keeps F32 masters with straight-through gradients
   (`step96_mixed_bfp_mnist`). Lossless checkpoint resume is gated bit for bit in
   [step170_checkpoint_round_trip.rs](../../crates/tt-tests/tests/step170_checkpoint_round_trip.rs).
-- **Eager Burn fusion in training.** `ElementWiseFuser` supports `Autodiff<Tt>` eagerly (`tt-mnist --fusion`; gate
-  `step484_fusion_training`).
+- **Burn fusion in training.** The steps of `tt-mnist` run on `Autodiff<Tt>` op by op and traced (`--fusion`), with the bits
+  of a run without it. Gates: `step484_fusion_training`, `step490_traced_fused_training`.
 
 ### Measured hardware efficacy
 
@@ -72,22 +72,11 @@ are updated and exchanged.
 | State write-back | `SharedStateTraces` uses `server::copy_all_into` outside capture; `capture_with_state` calls `trace/capture.rs::write_back`, a loop of `server::copy_into` ops (skipped only when `Donation` aliases the buffer) | `TracedTrainingStep` already uses one batched `server::copy_all_into` op; `capture_training` and `GroupTrace` call the same `trace/capture.rs::write_back` loop |
 | Numerics freeze & build cancel | Freezes `Numerics` (`numerics::Capture`), checks `may_build()` | `TracedInference::capture_training` and `GroupTrace::capture` already have `may_build()`, `numerics::Capture`, and `forgetting_failures`; `TracedTrainingStep` lacks them |
 | Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Exposed on `TracedInference::capture_training`; missing on `TracedTrainingStep` and `GroupTrace` |
-| Burn fusion (`Tt`) | Default in `TracedGenerator` | Eager only (`tt-mnist --fusion`); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
+| Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
 | Stateful optimizers, learning-rate schedules | N/A | On one card; data parallel (`GroupTrace`, `capture_training`) takes SGD without momentum at one learning rate only ([traced execution](../guide/traced-execution.md#training)) |
 
 ## Implementation steps
-
-### Phase 1: Burn fusion (`Autodiff<Tt>`) in traced training
-
-- [ ] **Generalize trace helpers beyond `TtBackend`** in [trace.rs](../../crates/tt-mnist/src/trace.rs). Parameterize
-  `StepState for Trained`, `ParamCollector`, `collect_parameter_updates`, `ensure_resident`, and primitive extractors
-  over `Autodiff<Tt>` (also `crates/tt-mnist/src/train_traced.rs`, `crates/tt-mnist/src/dp.rs`,
-  `crates/tt-mnist/src/cli.rs`, and `Column` in `crates/burn-tt/src/resident.rs` if resident datasets are used) using
-  `burn_tt::resolve_float_tensor` (`pub`) and `burn_tt::resolve_int_tensor` (`#[doc(hidden)] pub`, both under
-  `burn-tt`'s `fusion` feature).
-- [ ] **Fuse a layer's `relu` in training.** After an `add` whose sum the backward pass keeps, `relu` runs as two ops on
-  `Tt`, where `TtBackend` runs one. Measure what that costs before writing a fused form that keeps the sum.
 
 ### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
@@ -166,8 +155,8 @@ are updated and exchanged.
   ```
 - Silicon training gates (card 0; `--device all` only for `step294`/`step295`/`step296`):
   `step12_mnist`, `step40_burn_trace`, `step59_burn_transformer`, `step89_mnist_cnn`, `step96_mixed_bfp_mnist`,
-  `step484_fusion_training`, `step487_traced_training`, `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet`, `step300_resident_batch`, plus the new
-  `Autodiff<Tt>`, stateful-optimizer, and LoRA gates.
+  `step484_fusion_training`, `step487_traced_training`, `step490_traced_fused_training`, `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet`, `step300_resident_batch`, plus the new
+  stateful-optimizer and LoRA gates.
 - Benchmarks: `cargo xtask bench --filter bench_training` (plus the new LoRA benchmark). Update
   [performance-scoreboard.md](../learnings/performance-scoreboard.md) and append conditions/run IDs to
   [performance-log.md](../learnings/performance-log.md) for every phase that moves a row.

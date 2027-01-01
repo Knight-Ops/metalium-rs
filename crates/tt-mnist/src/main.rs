@@ -197,7 +197,7 @@ fn train_on_card(a: &Args, job: &Job<'_>) -> Result<(), String> {
     let before = burn_tt::tensor_traffic();
     let report = |step: usize, loss: f32| println!("  step {step:>5}   loss {loss:.4}");
     let card = match (a.training, a.fusion) {
-        (Training::Traced(batches), _) => {
+        (Training::Traced(batches), fusion) => {
             println!(
                 "training with hardware trace (one of the first steps captured, the rest replayed){}:",
                 match batches {
@@ -206,7 +206,10 @@ fn train_on_card(a: &Args, job: &Job<'_>) -> Result<(), String> {
                     Batches::Written => "",
                 }
             );
-            train_traced(job, &device, batches, report)?
+            match fusion {
+                true => train_traced::<Autodiff<burn_tt::Tt>>(job, &device, batches, report)?,
+                false => train_traced::<Autodiff<TtBackend>>(job, &device, batches, report)?,
+            }
         }
         (Training::Eager, true) => train::<Autodiff<burn_tt::Tt>>(job, &device, report),
         (Training::Eager, false) => train::<Autodiff<TtBackend>>(job, &device, report),

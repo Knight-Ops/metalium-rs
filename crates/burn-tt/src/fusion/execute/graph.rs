@@ -8,11 +8,13 @@ use burn_backend::{DType, Shape, TensorMetadata};
 use burn_ir::TensorIr;
 use tt_kernels::kind;
 use tt_kernels::sfpu::chain::{self as sfpu_chain, Chain, Graph, Link, LinkOp, Segment, Src};
+use tt_kernels::sfpu::Scope;
 use tt_kernels::sfpu::SfpuOp;
 
 use super::Run;
 use crate::fusion::count;
 use crate::fusion::dag::{DagMatch, DagSrc};
+use crate::server::note;
 use crate::storage::StorageFormat;
 use crate::tensor::stored_dims;
 use crate::{ElementwiseMode, TtBackend, TtTensor};
@@ -138,7 +140,7 @@ impl Run<'_> {
         }
         drop(peeked);
         let rows = Rows::of(&shapes);
-        let segments = sfpu_chain::plan(&graph, |kind| rows.fit(kind));
+        let segments = planned(&graph, &rows);
         let inputs = m.inputs.iter().map(|t| self.float(t)).collect();
         count("tt_chain");
         let mut values = Values {
@@ -173,6 +175,46 @@ impl Run<'_> {
         let shapes = Shapes::of(self, m)?;
         let rows = |link: usize| shapes.rows_of(m.links[link].args[0]);
         Some((m.graph(|id| self.scalar(id), rows)?, shapes))
+    }
+}
+
+/// The ops `graph` runs as. In a training step that is traced, a link whose number moved from step to step is a
+/// run of its own, whose op can read the number ([`note::apart`]).
+fn planned(graph: &Graph, rows: &Rows) -> Vec<Segment> {
+    let numbers: Vec<(usize, u32)> = (graph.links.iter().enumerate())
+        .filter_map(|(k, l)| Some((k, number_of(l)?)))
+        .collect();
+    let bits: Vec<u32> = numbers.iter().map(|n| n.1).collect();
+    let apart = note::apart(&bits);
+    if !apart.contains(&true) {
+        return sfpu_chain::plan(graph, |kind| rows.fit(kind));
+    }
+    // The planner sees links, not where they are: those kept apart are marked by their unused second scalar.
+    const APART: f32 = f32::INFINITY;
+    let mut marked = graph.clone();
+    for ((k, _), _) in numbers.iter().zip(&apart).filter(|(_, &apart)| apart) {
+        if let LinkOp::Each(kind, [number, _]) = marked.links[*k].op {
+            marked.links[*k].op = LinkOp::Each(kind, [number, APART.into()]);
+        }
+    }
+    let is_apart = |l: &Link| matches!(l.op, LinkOp::Each(_, [_, mark]) if mark.get() == APART);
+    sfpu_chain::plan_with(&marked, |chain| {
+        if chain.links().iter().any(is_apart) {
+            return None;
+        }
+        chain.code(Scope::TILE)?;
+        let kind = sfpu_chain::intern(chain)?;
+        rows.fit(kind).then_some(kind)
+    })
+}
+
+/// The bits of `link`'s number, where the op it stands for could read it from GDDR.
+fn number_of(link: &Link) -> Option<u32> {
+    match link.op {
+        LinkOp::Each(kind, [number, second]) if second.get().to_bits() == 0 => {
+            kind.with_number_read().map(|_| number.get().to_bits())
+        }
+        _ => None,
     }
 }
 

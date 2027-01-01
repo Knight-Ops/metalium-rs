@@ -37,6 +37,17 @@
 //! - **A long prompt is never starved:** it lets others ahead for no more tokens in all than it had to
 //!   read itself when the first of them passed it.
 //!
+//! # A reply whose logits are asked for
+//!
+//! A presence penalty depends on what the reply says, which a decoder that guesses does not know before its
+//! pass has chosen. So the decoder chooses without it, by a copy of the request's draws, and the scheduler
+//! chooses each of those tokens again, in order, from the logits the pass left: less the penalty for what
+//! the reply holds by then, the guesses accepted before it included, and by the request's own draws, one a
+//! token ([`Request::vet`]). Where that is another token, what was guessed after it is dropped. So the
+//! reply is the one a step a token gives, to a seed too, and since the two choices share their draw, guesses
+//! are still accepted as often as the penalty leaves them right. Log probabilities are read off the same
+//! rows, before the penalty.
+//!
 //! # What a failed card call means
 //!
 //! - A failed **chunk** or **commit** concerns its own request, which fails. Its slot was not live,
@@ -83,6 +94,7 @@
 //! not always the same, so such a reply can differ in a late token from the one the whole prompt gives.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -240,6 +252,18 @@ pub trait SlotDecoder {
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
     ) -> Result<Vec<Vec<i32>>, GenerateError>;
+    /// The logits after the tokens `slot` was fed at `positions`, a row of the whole vocabulary each: of its
+    /// last step that gave tokens, or its prompt's last. The default refuses.
+    fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let _ = (slot, positions);
+        Err(GenerateError::Refused(
+            "this model's decoder gives no logits".into(),
+        ))
+    }
     /// Another token than the one chosen after the token `slot` was fed at `position`, by `pick` from
     /// those `allowed`: `position` is one of those of the slot's last step that gave tokens, or its
     /// prompt's last. What was chosen after it before is forgotten: the slot goes on with this one at

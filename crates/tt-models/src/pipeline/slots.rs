@@ -1,5 +1,6 @@
 //! Several sequences at once, a stage each, and one slot's passes run on every card.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use burn_tt::mesh_group::{run_groups, run_slot, send_into, GroupSlot, Slot};
@@ -9,8 +10,8 @@ use super::decoder::ShardedDecoder;
 use super::stage::Pass;
 use super::{Entered, SlotTime, TracedPipeline};
 use crate::generate::{
-    check_room, check_sampler, check_slot, choose_among, Draws, GenerateError, Key, Sampler,
-    TracedBackend,
+    check_room, check_sampler, check_slot, choose_allowed, rows_left, Draws, GenerateError, Key,
+    Sampler, TracedBackend,
 };
 use crate::parallel::StateTraces;
 
@@ -106,10 +107,32 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         self.choices.choose(left, sampler, draws)
     }
 
+    /// The logits after the tokens `slot` was fed at `positions`, all of its last pass, a row each. Between
+    /// two calls no other slot's pass has written over them, for each has traces of its own.
+    pub fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        check_slot(slot, self.slots())?;
+        let sequence = &self.sequences[slot];
+        let of = sequence.seen.get().zip(sequence.chose.get());
+        let of = of.and_then(|((first, rows), key)| {
+            let wanted = positions.start.checked_sub(first)?..positions.end.checked_sub(first)?;
+            let (_, logits) = self.last().lanes[slot].set.left(key, 0).ok()?;
+            (wanted.end <= rows).then_some((logits, wanted, rows))
+        });
+        let (logits, wanted, rows) = of.ok_or_else(|| {
+            GenerateError::Refused(format!(
+                "the logits after positions {positions:?} of slot {slot}"
+            ))
+        })?;
+        rows_left(logits, wanted, rows)
+    }
+
     /// Choose again after the token `slot` was fed at `position`, one of its last pass's, only from those
-    /// `allowed` ([`choose_among`]). What was chosen after it before is the caller's to drop: the next
-    /// pass is given this token at `position + 1`. Between two calls no other slot's pass has written over
-    /// the logits, for each has traces of its own.
+    /// `allowed` ([`choose_allowed`]). What was chosen after it before is the caller's to drop: the next
+    /// pass is given this token at `position + 1`.
     pub fn choose_again(
         &self,
         slot: usize,
@@ -119,20 +142,8 @@ impl<'m, B: TracedBackend, M: ShardedDecoder<B>> TracedPipeline<'m, M, B> {
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
-        check_slot(slot, self.slots())?;
-        let sequence = &self.sequences[slot];
-        let of = sequence.seen.get().zip(sequence.chose.get());
-        let of = of.and_then(|((first, rows), key)| {
-            let row = position.checked_sub(first).filter(|&r| r < rows)?;
-            let (_, logits) = self.last().lanes[slot].set.left(key, 0).ok()?;
-            Some((logits, [row, rows]))
-        });
-        let (logits, row) = of.ok_or_else(|| {
-            GenerateError::Refused(format!(
-                "another choice after position {position} of slot {slot}"
-            ))
-        })?;
-        choose_among(logits, row, allowed, sampler, draws)
+        let mut row = self.logits_after(slot, position..position + 1)?.remove(0);
+        choose_allowed(&mut row, allowed, sampler, draws)
     }
 
     /// One token through the stages in turn: outputs `which` of the last.

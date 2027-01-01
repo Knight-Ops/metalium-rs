@@ -17642,3 +17642,11 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   2.82e-3 (`T`), 3.14e-3 and 4.17e-3 (`A`). `T` matters to the state, and more the more alike the keys: 5.49e-3 to 3.66e-3 with keys alike
   0.95, where merging it from leaves of 8 costs 6.21e-2. The fused op, which solves in F32, gives 2.38e-3 and 2.11e-3, and 1.29e-3 and
   7.63e-4 with the in-order part exact. A refinement step on `T` or blocks of 16 change little.
+- **A traced training step on `Autodiff<Tt>`** (2026-12-31, card 0, `9c3c51a1`, reference contract, one profiled run of `tt-mnist`,
+  784-512-256-10 at a batch of 64, `1798779480`): the replay takes the card 0.58 ms, and 0.59 on `TtBackend`. The fused optimizer saves
+  31 us (74.2 -> 43.1). A layer's `relu`, one op with its sum on `TtBackend` and two here because the backward pass reads the
+  sum, costs 27.6 us more: 10.8 and 6.3 forward, 5.3 and 5.2 backward. Losses and parameters are equal bit for bit.
+- **A layer's `relu` fused in training on `Autodiff<Tt>`, dropped** (2027-01-01, card 0, reference contract, `tt-mnist --fusion`, 784-512-256-10, medians of
+  three runs each, turn about on a quiet host): six runs an arm 0.845 -> 0.838 ms a step (`1798788081`-`1798788306`), four an arm,
+  from times not rounded to 0.01 ms, 0.843 -> 0.835 (`1798788775`-`1798788918`). The card's replay, profiled: 0.59 -> 0.56 ms (`1798788372`, `1798788571`). The
+  transformer 2.91 -> 2.89, two runs an arm beside other builds (`1798787451`-`1798787555`).

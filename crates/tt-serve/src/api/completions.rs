@@ -12,7 +12,7 @@ use super::reply::{answer, End, Telling, Used};
 use super::request::{json_format, normalized, parse, tool_choice, Body, Common, Settings};
 use super::{response_id, unix_now, ApiError, AppState};
 use crate::stuck::circle;
-use crate::text::Delta;
+use crate::text::{Delta, Said, Spelled};
 use crate::tools::ToolCall;
 use crate::watch::FinishReason;
 
@@ -73,6 +73,8 @@ struct Completion {
     id: String,
     created: u64,
     model: String,
+    /// How likely each token was is told.
+    logprobs: bool,
     /// A stream ends with the tokens counted.
     include_usage: bool,
     /// The whole reply, where it is not streamed.
@@ -89,6 +91,7 @@ impl Completion {
             }),
             created: unix_now(),
             model: state.model.clone(),
+            logprobs: settings.of_logits.logprobs.is_some(),
             include_usage: settings.include_usage,
             all: Delta::default(),
         }
@@ -140,11 +143,45 @@ impl Completion {
                     };
                     delta.insert("tool_calls".into(), d.calls.iter().map(indexed).collect());
                 }
-                json!({"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish})
+                let logprobs = self.likely(d, false);
+                json!({"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish})
             }
-            Shape::Text => text_choice(d, finish),
+            Shape::Text => self.text_choice(d, finish, false),
         };
         self.chunk(json!([choice]), None)
+    }
+
+    fn text_choice(&self, d: &Delta, finish: Option<&str>, whole: bool) -> Value {
+        let logprobs = self.likely(d, whole);
+        json!({"index": 0, "text": d.content, "logprobs": logprobs, "finish_reason": finish})
+    }
+
+    /// `d`'s `logprobs` as the endpoint has them: of a chunk without a token of the content, nothing.
+    fn likely(&self, d: &Delta, whole: bool) -> Value {
+        if !self.logprobs || (d.tokens.is_empty() && !whole) {
+            return Value::Null;
+        }
+        if self.shape == Shape::Chat {
+            let all = d.tokens.iter().map(|t| {
+                let mut v = spelled(&t.token);
+                v["top_logprobs"] = t.top.iter().map(spelled).collect();
+                v
+            });
+            return json!({"content": all.collect::<Vec<_>>(), "refusal": null});
+        }
+        // Of two tokens that read the same the likelier is told, and the one chosen always is.
+        let top = |t: &Said| -> Value {
+            let all = t.top.iter().rev().chain([&t.token]);
+            let all = all.map(|s| (s.text.clone(), json!(s.logprob)));
+            all.collect::<Map<_, _>>().into()
+        };
+        let of = |f: &dyn Fn(&Said) -> Value| d.tokens.iter().map(f).collect::<Value>();
+        json!({
+            "tokens": of(&|t| json!(t.token.text)),
+            "token_logprobs": of(&|t| json!(t.token.logprob)),
+            "top_logprobs": of(&top),
+            "text_offset": of(&|t| json!(t.offset)),
+        })
     }
 
     /// The events after the last piece.
@@ -158,8 +195,9 @@ impl Completion {
     }
 }
 
-fn text_choice(d: &Delta, finish: Option<&str>) -> Value {
-    json!({"index": 0, "text": d.content, "logprobs": null, "finish_reason": finish})
+/// A token of a chat's `logprobs`.
+fn spelled(s: &Spelled) -> Value {
+    json!({"token": s.text, "logprob": s.logprob, "bytes": s.bytes})
 }
 
 impl Telling for Completion {
@@ -199,6 +237,7 @@ impl Telling for Completion {
         self.all.content.push_str(&d.content);
         self.all.reasoning.push_str(&d.reasoning);
         self.all.calls.extend(d.calls);
+        self.all.tokens.extend(d.tokens);
     }
 
     fn whole(&mut self, end: End) -> Value {
@@ -217,10 +256,11 @@ impl Telling for Completion {
                 if !d.reasoning.is_empty() {
                     message.insert("reasoning_content".into(), d.reasoning.clone().into());
                 }
-                let choice = json!({"index": 0, "message": message, "logprobs": null, "finish_reason": finish});
+                let logprobs = self.likely(d, true);
+                let choice = json!({"index": 0, "message": message, "logprobs": logprobs, "finish_reason": finish});
                 ("chat.completion", choice)
             }
-            Shape::Text => ("text_completion", text_choice(d, Some(finish))),
+            Shape::Text => ("text_completion", self.text_choice(d, Some(finish), true)),
         };
         let mut v = self.object(kind, json!([choice]));
         v["usage"] = usage(end.used);
@@ -232,6 +272,7 @@ pub(super) async fn chat_completions(State(state): State<Arc<AppState>>, body: B
     async {
         let r: ChatRequest = parse(body)?;
         let mut settings = r.common.settings(&state, state.watch.limits().reply)?;
+        settings.of_logits.logprobs = r.common.chat_logprobs(&state)?;
         if r.messages.is_empty() {
             return Err(ApiError::invalid("messages is empty"));
         }
@@ -276,6 +317,7 @@ pub(super) async fn completions(State(state): State<Arc<AppState>>, body: Body) 
         // OpenAI's default for this endpoint.
         let mut settings = r.common.settings(&state, 16)?;
         settings.raw = true;
+        settings.of_logits.logprobs = r.common.text_logprobs(&state)?;
         if r.echo == Some(true) {
             return Err(ApiError::unsupported("echo", "echo is not served"));
         }

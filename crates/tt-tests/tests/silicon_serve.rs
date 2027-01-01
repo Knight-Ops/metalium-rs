@@ -19,6 +19,8 @@
 //!   seeded sampled reply is the same twice and another seed's is not;
 //! * a token chosen again after any fed token, from the logits its pass left on the card, is the one chosen
 //!   there first, and with that one refused is another; so Qwen4 makes the calls it is asked for;
+//! * told how likely its tokens were a reply is the same, and under a presence penalty each token is the best
+//!   of the likeliest once the penalty is taken from those said before it;
 //! * Qwen4's one most likely token, sampled (`top_k` 1), is its greedy one, and other noise gives other
 //!   tokens.
 //!
@@ -35,11 +37,11 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
-use tt_models::generate::{Draws, Pick, Prompted, Sampler, TracedDecoder};
+use tt_models::generate::{Draws, Likely, Pick, Prompted, Sampler, TracedDecoder};
 use tt_models::prompt_sets::{inkling_2_mini, muse_glimmer_1_5, qwen4_35b_a3b, smollm2_1_7b, Case};
 use tt_models::quant::Format;
 use tt_serve::api::{router, AppState};
-use tt_serve::engine::{self, Event, Job, Served};
+use tt_serve::engine::{self, Event, Job, OfLogits, Served};
 use tt_serve::models::{with_decoder, EngineConfig, Model};
 use tt_serve::slots::{Policy, SlotDecoder};
 use tt_serve::stop::{Phase, Stop};
@@ -474,36 +476,117 @@ fn second_turn(g: &dyn TracedDecoder, guesses: bool, label: &str, prompt: &[i32]
     );
 }
 
-/// `steps` tokens of each case chosen by `sampler` through the engine on `g`, as ids.
+/// `steps` tokens after `prompt` through the engine on `g`, and how likely each was where that is asked for.
+fn served(
+    g: &dyn TracedDecoder,
+    prompt: &[i32],
+    steps: usize,
+    sampler: Sampler,
+    of_logits: OfLogits,
+) -> (Vec<u32>, Vec<Likely>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (jobs, queue) = mpsc::channel();
+    let job = Job {
+        prompt: prompt.iter().map(|&t| t as u32).collect(),
+        max_tokens: steps,
+        sampler,
+        of_logits,
+        stops: Vec::new(),
+        rules: None,
+        cached: Default::default(),
+        events: tx,
+    };
+    jobs.send(job).unwrap();
+    drop(jobs);
+    engine::run(g, queue, Policy::default(), &|_| None).unwrap();
+    let (mut ids, mut all) = (Vec::new(), Vec::new());
+    while let Ok(e) = rx.try_recv() {
+        match e {
+            Event::Token(t) => ids.push(t),
+            Event::Likely(l) => all.push(l),
+            Event::End(_) => {}
+            Event::Failed(e) => panic!("{e}"),
+        }
+    }
+    (ids, all)
+}
+
+/// [`STEPS`] tokens of each case chosen by `sampler` through the engine on `g`, as ids.
 fn sampled_ids(g: &dyn TracedDecoder, cases: &[Case], sampler: Sampler) -> Vec<Vec<u32>> {
-    cases
-        .iter()
-        .map(|c| {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let (jobs, queue) = mpsc::channel();
-            let job = Job {
-                prompt: c.prompt.iter().map(|&t| t as u32).collect(),
-                max_tokens: STEPS,
-                sampler,
-                stops: Vec::new(),
-                rules: None,
-                cached: Default::default(),
-                events: tx,
-            };
-            jobs.send(job).unwrap();
-            drop(jobs);
-            engine::run(g, queue, Policy::default(), &|_| None).unwrap();
-            let mut ids = Vec::new();
-            while let Ok(e) = rx.try_recv() {
-                match e {
-                    Event::Token(t) => ids.push(t),
-                    Event::End(_) => {}
-                    Event::Failed(e) => panic!("{e}"),
-                }
-            }
-            ids
-        })
-        .collect()
+    let of = |c: &Case| served(g, c.prompt, STEPS, sampler, OfLogits::default()).0;
+    cases.iter().map(of).collect()
+}
+
+/// A greedy reply of four times [`STEPS`] tokens to `prompt`, held to what is told of its logits. Without a
+/// penalty it is the reply of a request that asks nothing, each token the likeliest there was. With one, each
+/// token is the best of the 20 likeliest once the penalty is taken from those said before it, the guesses
+/// accepted in the same pass among them, and the reply first parts from the other where that repeats a token.
+/// A drawn reply under a penalty is the same twice.
+fn penalised(label: &str, g: &dyn TracedDecoder, prompt: &[i32]) {
+    let steps = 4 * STEPS;
+    let of = |presence_penalty| OfLogits {
+        presence_penalty,
+        logprobs: Some(20),
+    };
+    let reply = |of| {
+        let t0 = std::time::Instant::now();
+        let (ids, all) = served(g, prompt, steps, Sampler::Greedy, of);
+        (ids, all, 1e3 * t0.elapsed().as_secs_f64() / steps as f64)
+    };
+    let (silent, _, ms) = reply(OfLogits::default());
+    let (plain, told, told_ms) = reply(of(0.0));
+    assert_eq!(plain, silent, "{label}: a reply changed by being told of");
+    assert_eq!(told.len(), steps, "{label}");
+    for (&t, l) in plain.iter().zip(&told) {
+        assert_eq!(Some(&(t, l.token)), l.top.first(), "{label}");
+        let all: f64 = l.top.iter().map(|t| f64::from(t.1).exp()).sum();
+        assert!(l.top.len() == 20 && all <= 1.0 + 1e-6, "{label}: {all}");
+    }
+    // Qwen4's card recommends 1.5 without thinking.
+    let penalty = 1.5;
+    let (ids, told, penalty_ms) = reply(of(penalty));
+    for (i, (&t, l)) in ids.iter().zip(&told).enumerate() {
+        let less = |t: u32, p: f32| match ids[..i].contains(&t) {
+            true => p - penalty,
+            false => p,
+        };
+        let best = l.top.iter().map(|&(t, p)| less(t, p));
+        let best = best.fold(f32::NEG_INFINITY, f32::max);
+        // Two values between -64 and 0, each rounded once to F32 (half an ulp of 3.8e-6) when told and once
+        // less the penalty: 7.6e-6 apart at most where they were equal.
+        assert!(
+            (less(t, l.token) - best).abs() <= 1e-5,
+            "{label}: token {i}, {t}, of {l:?}, after {:?}",
+            &ids[..i]
+        );
+    }
+    let different = |ids: &[u32]| ids.iter().collect::<std::collections::HashSet<_>>().len();
+    // Up to where the two part the logits are the same, and of two tokens said before both lose the penalty:
+    // the one left was said, the one taken was not. After it they are two texts, of which nothing is known.
+    let parts = (0..steps).find(|&i| ids[i] != plain[i]);
+    let parts = parts.unwrap_or_else(|| panic!("{label}: the penalty changed nothing"));
+    let before = &ids[..parts];
+    assert!(
+        before.contains(&plain[parts]) && !before.contains(&ids[parts]),
+        "{label}: parted at {parts}: {ids:?}, {plain:?}"
+    );
+    let drawn = || {
+        let sampler = Sampler::Sample {
+            temperature: 0.7,
+            top_k: Some(20),
+            top_p: Some(0.8),
+            seed: 11,
+        };
+        served(g, prompt, steps, sampler, of(penalty)).0
+    };
+    assert_eq!(drawn(), drawn(), "{label}: a seeded reply twice");
+    println!(
+        "MEASURE serve {label}: {steps} greedy tokens, {} different, and {} with a presence penalty of \
+         {penalty}, another reply from token {parts} on; the prompt in it, {ms:.1} ms a token, {told_ms:.1} told how likely, {penalty_ms:.1} \
+         with the penalty too",
+        different(&plain),
+        different(&ids)
+    );
 }
 
 /// [`sampled_ids`] with the choices captured after each trace, and again run eagerly on the same
@@ -558,8 +641,45 @@ fn smollm2_serves_its_own_greedy_reply_on_one_card() {
                 &prompt.collect::<Vec<_>>(),
                 cases[1].prompt,
             );
-            let prompt = cases[0].prompt;
-            chosen_again("smollm2 one card", g, &[prompt]);
+            chosen_again("smollm2 one card", g, &[cases[0].prompt]);
+            penalised("smollm2 one card", g, cases[1].prompt);
+        })
+        .unwrap();
+    }) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "silicon"),
+    ignore = "model workload, silicon tier (one card): cargo xtask fetch-weights --model qwen3.5-4b, \
+              then cargo xtask silicon --release --device 0 --filter \
+              silicon_serve::qwen3_5_4b_serves_its_own_greedy_reply_on_one_card"
+)]
+fn qwen3_5_4b_serves_its_own_greedy_reply_on_one_card() {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
+        let m = Model::Qwen3_5_4b;
+        let label = "qwen3.5-4b one card";
+        with_decoder(&config(m, one_card(), 512, &[64]), |g, ready| {
+            println!(
+                "MEASURE serve {label}: loaded in {:.1} s, traces built in {:.1} s",
+                ready.load_secs, ready.build_secs
+            );
+            // The messages of Qwen4's set, which has no reference for this model: its reply is held to its
+            // generator's, which `step263_qwen35_traced` holds to the host's.
+            let cases = qwen4_35b_a3b::CASES.map(|c| Case {
+                continuation: &[],
+                ..c
+            });
+            let vars = Map::new();
+            serve_cases(m, label, g, ready.max_len, &cases[..4], &vars);
+            let text = text(m);
+            let ids = cases.map(|c| prompt_ids(&text, &c, &vars));
+            // Of a recurrent model as of any: read on from a chunk's end, from what was kept of it.
+            second_turn(g, !m.blocks().is_empty(), label, &ids.concat(), &ids[1]);
+            chosen_again(label, g, &[&ids[0]]);
+            penalised(label, g, &ids[1]);
         })
         .unwrap();
     }) {
@@ -714,6 +834,7 @@ fn qwen4_serves_on_two_cards() {
                 &prompt_ids(&text, &long, &vars),
                 &message,
             );
+            penalised("qwen4 pipeline", g, &message);
             // Against HuggingFace's continuation, over the prompt set's own ids.
             let (mut same, mut of) = (0, 0);
             for c in &qwen4_35b_a3b::CASES {
@@ -733,7 +854,8 @@ fn qwen4_serves_on_two_cards() {
                 top_p,
                 seed,
             };
-            // What the checkpoint recommends for a reply without thinking, but its presence penalty.
+            // What the checkpoint recommends for a reply without thinking, but its presence penalty
+            // ([`penalised`]).
             let label = "qwen4 pipeline";
             captured_as_eager(g, cases, sampler(0.7, Some(20), Some(0.8), 5), label);
             let hot = |seed| sampled_ids(g, cases, sampler(1.5, Some(100), None, seed));
@@ -850,6 +972,7 @@ fn makes_calls(label: &'static str, config: EngineConfig, chats: &[&str]) {
             let prompts: Vec<_> = chats.iter().map(of).collect();
             let prompts: Vec<_> = prompts.iter().map(|p| &p[..]).collect();
             chosen_again(label, g, &prompts);
+            penalised(label, g, prompts[1]);
             let (jobs, rx) = mpsc::channel();
             let app = router(Arc::new(AppState {
                 model: m.name().into(),

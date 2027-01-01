@@ -77,15 +77,21 @@ impl<D: SlotDecoder + ?Sized> Scheduler<'_, D> {
             let e = GenerateError::Refused("a prompt's last chunk chose no token".into());
             return p.request.fail("prefilling the prompt", &e);
         };
-        let token = match p.request.vet(self.decoder, p.slot, n - 1, token) {
-            Ok((token, _)) => token,
+        let rows = p.request.logits_after(self.decoder, p.slot, n - 1..n);
+        let vetted = rows.and_then(|rows| {
+            let row = rows.first().map(Vec::as_slice);
+            p.request.vet(self.decoder, p.slot, n - 1, token, row)
+        });
+        let vetted = match vetted {
+            Ok(vetted) => vetted,
             Err(e) => {
                 p.request.fail("choosing the reply's first token", &e);
                 return self.failed(&e);
             }
         };
         // The first token goes out before the commit, which a reply of one token does not need.
-        if !p.request.take(token) || p.request.gone() {
+        let token = vetted.token;
+        if !p.request.take(vetted) || p.request.gone() {
             return;
         }
         // Its prompt is the last read of those the slots hold.
@@ -108,8 +114,18 @@ impl<D: SlotDecoder + ?Sized> Scheduler<'_, D> {
     /// The reply of `l`, in `slot`, gone on with by the tokens `next` that a step chose. One that ends
     /// here leaves its slot, and what was chosen after its end.
     fn went(&mut self, slot: usize, mut l: Live, next: &[i32]) -> Option<Live> {
-        for &token in next {
-            let (token, another) = match l.request.vet(self.decoder, slot, l.position, token) {
+        let asked = l.position..l.position + next.len();
+        let rows = match l.request.logits_after(self.decoder, slot, asked) {
+            Ok(rows) => rows,
+            Err(e) => {
+                l.request.fail("reading the logits of a reply's tokens", &e);
+                self.failed(&e);
+                return None;
+            }
+        };
+        for (i, &token) in next.iter().enumerate() {
+            let row = rows.get(i).map(Vec::as_slice);
+            let vetted = match l.request.vet(self.decoder, slot, l.position, token, row) {
                 Ok(t) => t,
                 Err(e) => {
                     l.request
@@ -118,9 +134,10 @@ impl<D: SlotDecoder + ?Sized> Scheduler<'_, D> {
                     return None;
                 }
             };
-            l.token = token;
+            let another = vetted.another;
+            l.token = vetted.token;
             l.position += 1;
-            if !l.request.take(token) {
+            if !l.request.take(vetted) {
                 return None;
             }
             if another {

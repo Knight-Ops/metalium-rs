@@ -32,7 +32,7 @@ In execution order:
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
    reads under the work before them, bounded before anything is built.
-5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
+5. [training.md](training.md) — `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
    harness, and (if gated by profiles) verified single-dispatch megakernels.
@@ -126,8 +126,8 @@ reads, dense `A` multicast from spare units, and smaller items. Also open:
 
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
-- [ ] `presence_penalty` for Qwen4 (its model card recommends 1.5 without thinking), and log probabilities.
-- [ ] A silicon gate for Qwen3.5-4B served; `tt-serve-switch` timed with real models.
+- [ ] The presence penalty and log probabilities checked on two cards, with Qwen4's and Muse Glimmer's guesses.
+- [ ] `tt-serve-switch` timed with real models.
 
 ## Startup and traces
 
