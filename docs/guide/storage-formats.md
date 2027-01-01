@@ -63,10 +63,11 @@ whole matrix.
 - **Everywhere else, widened first.** An op that is not a product reads a packed tensor through a widened copy. The
   exceptions are `sum_norm_add` and `grouped_filter`, which read two BFP8 parts where they lie.
 
-A packed weight is read in place only where it is a plain matrix: not a transposed view, not a slice, no batch
-dimension. Otherwise it is widened at every call, which is slow and says nothing. So store the transpose
-(`with_storage` makes a transposed view plain first), and keep a stored weight out of views. The exception is a BF16
-**dtype** table, which `matmul_wide` reads transposed: a tied output head reads the table its lookup reads.
+A packed weight is read in place where it is a whole matrix or its transpose, with or without leading ones: a backward
+pass reads a frozen weight so, through Burn's linear layer too. A slice, or a weight with a batch dimension, is widened
+at every call, which is slow and says nothing: keep a stored weight out of such views. `with_storage` makes a transposed
+view plain before it packs it. A BF16 **dtype** table is read transposed by `matmul_wide`: a tied output head reads the
+table its lookup reads.
 
 What storage a result has:
 

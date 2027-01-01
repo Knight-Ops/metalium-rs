@@ -17970,3 +17970,9 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   own gradients 808 = 257 + 549 (`1798831090`; predicted 5% of the replay, got 2.3%). Without reuse 24 layers do not fit the card (`1798829677`). Performance contract 1,041 = 274 + 767
   (`1798831261`): BFP8 weights are widened to be read transposed. In a loop, each step started while the card is at the one before (`TracedTrainingStep::start`), eight steps a run: two layers
   79.5 (`1798835768`, alone 100.4), 24 layers 583 (`1798835951`, alone 817). That is the replay and an eighth of the note, since the first step's note overlaps with nothing; predicted 555. First losses at two layers 31.896 against burn-flex's 31.924.
+- **Frozen weights read transposed where they lie, in Burn's linear layer and in every packed format** (2027-01-01, card 0, the LoRA step of the entry above, `cargo xtask bench --release --filter silicon_bench_lora`, one run an
+  arm, medians of steps in a loop). 24 layers: reference 549.9 -> 477.4 ms (13%), performance 765.7 -> 443.5 (42%), `1798839155` -> `1798840606`. Two layers: reference 76.5 -> 72.1 (`1798840039` -> `1798840419`), performance
+  92.8 -> 68.5. Ops a step at 24 layers 2,253 -> 2,048 and 2,185 -> 2,007. Predicted for the reference contract: 505. Two changes, neither of use to the performance contract alone: the unpacker transposes a BFP8, BFP4 or BFP2 `B`
+  as it does a BF16 one (by itself 765.5, no gain), and a transposed packed weight keeps its slots when it is given leading ones. Burn's linear layer does that in its backward pass, and the backend
+  widened the whole weight for it, each step.
+- **Corrects the entry above:** it lays the performance contract's 767 ms to BFP8 weights being widened "to be read transposed", as if BF16 ones were not. Both contracts widened every projection's weight in the backward pass.

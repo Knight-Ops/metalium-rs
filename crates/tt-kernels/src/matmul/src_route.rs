@@ -143,10 +143,10 @@ impl SrcRoute {
 
     /// Whether the kernel's unpacker can transpose this route's `B` as it unpacks it
     /// (`record::GatherFlags::B_UNPACK_TRANSPOSE`, [`tt_isa::unpacker::stage_transpose`]): an FP32 `B` on
-    /// the TF32 route, and a BF16 `B` moved to `SrcA` as is, whose faces `Haloize_mode` transposes
-    /// as it does an FP32 one's (roadmap W1; gate `step272_transposed_bf16_b`). A BFP `B` is not.
+    /// the TF32 route, and a packed `B` moved to `SrcA` in its own format, whose decoded faces `Haloize_mode`
+    /// transposes as it does an FP32 one's (gates `step272_transposed_bf16_b`, `step498_transposed_bfp_b`).
     pub fn unpacks_transposed_b(self) -> bool {
-        self == SrcRoute::Tf32FromFp32 || self.packed_b() == Some(TileFormat::BF16)
+        self == SrcRoute::Tf32FromFp32 || self.packed_b().is_some()
     }
 
     /// `A`'s format where it is packed ([`SrcRoute::Edges`]).
