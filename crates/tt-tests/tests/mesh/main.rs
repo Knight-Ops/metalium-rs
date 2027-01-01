@@ -14,4 +14,5 @@ mod step308_moe_glue_chain;
 mod step318_short_conv;
 mod step477_ring_mesh;
 mod step478_mesh_group;
+mod step493_group_trace_inspection;
 mod step88_mesh_module_reference;

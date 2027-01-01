@@ -20,6 +20,7 @@ use crate::{TtDevice, TtTensor};
 pub struct GroupTrace {
     pub(super) on: Members,
     id: EngineTrace,
+    numerics: crate::Numerics,
     /// By card, as its engine numbers them.
     inputs: Vec<Vec<BufferId>>,
     outputs: Vec<Vec<(BufferId, OutputKind)>>,
@@ -212,6 +213,7 @@ impl GroupTrace {
         let trace = GroupTrace {
             on,
             id,
+            numerics: numerics[0],
             inputs: in_ids,
             outputs: out_ids,
             in_tensors: inputs.iter().map(|i| i.to_vec()).collect(),
@@ -224,6 +226,52 @@ impl GroupTrace {
 
     pub(crate) fn id(&self) -> EngineTrace {
         self.id
+    }
+
+    /// The numeric contract every card's part was captured under ([`crate::TracedInference::numerics`]).
+    pub fn numerics(&self) -> crate::Numerics {
+        self.numerics
+    }
+
+    /// Name the trace in the profile of every one of its cards ([`crate::TracedInference::set_name`]).
+    pub fn set_name(&self, name: impl Into<String>) {
+        let (id, name) = (self.id, name.into());
+        let _ = self.on.run(move |g, _| g.set_trace_name(id, &name));
+    }
+
+    /// Each card's ops, in order ([`crate::TracedInference::ops`]); an exchange is one on each of its cards.
+    pub fn ops(&self) -> Result<Vec<Vec<tt_kernels::trace::OpRecord>>, TtError> {
+        Ok(self.parts_recorded()?.into_iter().map(|p| p.ops).collect())
+    }
+
+    /// What the trace costs each unit of each card ([`crate::TracedInference::footprint`]).
+    pub fn footprint(&self) -> Result<Vec<Vec<Option<tt_kernels::trace::UnitFootprint>>>, TtError> {
+        let parts = self.parts_recorded()?.into_iter();
+        Ok(parts.map(|p| p.footprint).collect())
+    }
+
+    fn parts_recorded(&self) -> Result<Vec<super::PartRecord>, TtError> {
+        let id = self.id;
+        self.on.run(move |g, _| g.trace_parts(id))
+    }
+
+    /// [`Self::run`] with every card's data movers stamping the replay's entries
+    /// ([`crate::TracedInference::run_profiled`], whose limits it has): a profile a card. Silicon only; dev-facing.
+    #[doc(hidden)]
+    pub fn run_profiled(
+        &self,
+        inputs: impl IntoIterator<Item = Vec<InputPayload>>,
+    ) -> Result<(GroupRun, Vec<tt_kernels::profile::DeviceProfile>), TtError> {
+        let inputs = inputs.into_iter();
+        let inputs = inputs.map(|of| of.into_iter().map(Some).collect());
+        let all: Vec<Vec<usize>> = self
+            .outputs
+            .iter()
+            .map(|o| (0..o.len()).collect())
+            .collect();
+        let all: Vec<&[usize]> = all.iter().map(Vec::as_slice).collect();
+        let job = self.job(inputs.collect(), &all)?;
+        self.on.run(move |g, _| g.replay_profiled(&job))
     }
 
     /// The cards it is of, in the order its capture named them.
@@ -245,12 +293,14 @@ impl GroupTrace {
     pub(crate) fn from_parts(
         devices: Vec<TtDevice>,
         id: EngineTrace,
+        numerics: crate::Numerics,
         parts: Vec<GroupPart<TtTensor>>,
         made: Made,
     ) -> Result<Self, TtError> {
         let mut trace = GroupTrace {
             on: Members::of(&devices, "a group's trace put back")?,
             id,
+            numerics,
             inputs: Vec::new(),
             outputs: Vec::new(),
             in_tensors: Vec::new(),

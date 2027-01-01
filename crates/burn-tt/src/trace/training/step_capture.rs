@@ -84,6 +84,8 @@ impl Before {
 /// A training step to capture, held to its note in each capture.
 pub(super) struct StepCapture<'a, F> {
     pub(super) device: TtDevice,
+    /// A step is captured under one contract (ADR 0006): it may not switch to another.
+    pub(super) numerics: crate::Numerics,
     pub(super) noted: &'a Arc<Noted>,
     /// The note's ([`note::note`]).
     pub(super) apart: &'a Arc<[bool]>,
@@ -143,7 +145,6 @@ impl<F: FnMut() -> (TtTensor, Vec<TtTensor>)> StepCapture<'_, F> {
     fn capture(&mut self, begin: Begin) -> Result<Option<Taken>, TtError> {
         let device = self.device;
         let _span = crate::startup::span(crate::startup::Stage::Capture);
-        let numerics = crate::numerics(device)?;
         let opened = server::run(device, move |e, _| match begin {
             Begin::Plain => e.begin_trace().map(|()| true),
             Begin::Planning => e.begin_trace_planning().map(|()| true),
@@ -154,8 +155,7 @@ impl<F: FnMut() -> (TtTensor, Vec<TtTensor>)> StepCapture<'_, F> {
             return Ok(None);
         }
         let mut guard = Capturing::new(device, true);
-        // A step is captured under one contract (ADR 0006): it may not switch to another.
-        let contract = crate::numerics::Capture::open(device, numerics);
+        let contract = crate::numerics::Capture::open(device, self.numerics);
         let (noted, apart) = (self.noted.clone(), self.apart.clone());
         let open = note::follow(device, noted, apart, self.slots.to_vec(), self.numbers)?;
         let (loss, after) = (self.run)();

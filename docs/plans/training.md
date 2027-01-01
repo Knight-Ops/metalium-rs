@@ -68,7 +68,6 @@ are updated and exchanged.
 | L1 residency planning (+ on-disk `.plan` cache) | On by default | Off — every activation and gradient round-trips through GDDR |
 | GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default; `set_capture_reuse` or `TT_CAPTURE_REUSE=1` turns it on |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
-| Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Exposed on `TracedInference::capture_training`; missing on `TracedTrainingStep` and `GroupTrace` |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
 | Stateful optimizers, learning-rate schedules | N/A | On one card; data parallel (`GroupTrace`, `capture_training`) takes SGD without momentum at one learning rate only ([traced execution](../guide/traced-execution.md#training)) |
@@ -77,8 +76,6 @@ are updated and exchanged.
 
 ### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
-- [ ] **Expose trace inspection APIs** on `TracedTrainingStep` (and `GroupTrace`): `ops()`, `footprint()`,
-  `set_name()`, `run_profiled()`, and `numerics()`.
 - [ ] **Safe L1 residency planning for training.** Add multi-pass planning for `TracedTrainingStep` without
   double-mutating parameter buffers during the plan pass (for example, skipping write-backs or saving/restoring during
   planning before executing the planned capture).
