@@ -87,21 +87,18 @@ pub fn probe_refuse_captures(n: u32) {
     REFUSE.store(n, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// The refusal that `probe_refuse_captures` asked for, if the capture that ends here is to have one.
-pub(crate) fn refused_capture() -> Result<(), crate::TtError> {
+/// Whether the capture that ends here is one that `probe_refuse_captures` asked to have refused.
+pub(crate) fn refuses_this_capture() -> bool {
     #[cfg(any(test, feature = "test-probes"))]
     {
         use std::sync::atomic::Ordering::SeqCst;
         // A gate captures one step at a time.
         let left = REFUSE.load(SeqCst);
-        if left > 0 {
-            REFUSE.store(left - 1, SeqCst);
-            return Err(crate::TtError::ProgramsScattered {
-                detail: "refused by a probe".into(),
-            });
-        }
+        REFUSE.store(left.saturating_sub(1), SeqCst);
+        left > 0
     }
-    Ok(())
+    #[cfg(not(any(test, feature = "test-probes")))]
+    false
 }
 
 /// Whether `probe_free` names any op.

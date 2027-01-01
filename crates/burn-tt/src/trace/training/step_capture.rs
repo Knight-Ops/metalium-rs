@@ -170,7 +170,11 @@ impl<F: FnMut() -> (TtTensor, Vec<TtTensor>)> StepCapture<'_, F> {
         drop(after);
         note::settle();
         drop(contract);
-        crate::probe::refused_capture()?;
+        if crate::probe::refuses_this_capture() {
+            return Err(TtError::ProgramsScattered {
+                detail: "refused by a probe".into(),
+            });
+        }
         guard.open = false;
         let trace = server::run(device, |e, _| e.end_trace())?;
         Ok(Some((trace, loss)))
