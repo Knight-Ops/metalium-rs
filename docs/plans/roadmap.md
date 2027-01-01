@@ -26,7 +26,7 @@ In execution order:
 
 1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
    ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4 is next.
-2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, and Qwen4/Glimmer polish
+2. [serving-and-models.md](serving-and-models.md) — paged KV cache and Qwen4/Glimmer polish
    (Inkling 2 Mini stays on hold).
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
@@ -126,7 +126,6 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
 - [ ] The presence penalty and log probabilities checked on two cards, with Qwen4's and Muse Glimmer's guesses.
-- [ ] `tt-serve-switch` timed with real models.
 
 ## Startup and traces
 

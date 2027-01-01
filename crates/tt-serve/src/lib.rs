@@ -16,7 +16,7 @@
 //! - [`scripted`]: written replies in place of a model, with no card;
 //! - [`service`]: its options from a file, a key its clients give, and what it lacks to start;
 //! - [`stuck`]: an agent that makes the same calls again and again;
-//! - [`switch`]: several models behind one address, one of them on the cards at a time;
+//! - [`switch`]: several models behind one address, as many at a time as there are cards for;
 //! - [`watch`]: a log line and counts of each request, and the limits it is held to;
 //! - [`stop`]: how the server ends, by its process's signals.
 

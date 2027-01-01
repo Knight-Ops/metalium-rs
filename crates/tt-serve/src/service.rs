@@ -104,6 +104,19 @@ fn refused(given: bool) -> Response {
     Why(why.into()).of((StatusCode::UNAUTHORIZED, Json(body)).into_response())
 }
 
+/// Every card the driver has, by number.
+pub fn cards() -> Result<Vec<u16>, String> {
+    let dir = tt_kmd::DEV_DIR;
+    let nodes = std::fs::read_dir(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let number = |node: std::fs::DirEntry| node.file_name().to_str()?.parse().ok();
+    let mut cards: Vec<u16> = nodes.flatten().filter_map(number).collect();
+    cards.sort_unstable();
+    match cards.is_empty() {
+        true => Err(format!("{dir}: no cards in it")),
+        false => Ok(cards),
+    }
+}
+
 /// What a server on `cards` with the checkpoint in `weights` lacks to start at `bind`, as far as it can be
 /// seen without touching a card.
 pub fn missing(weights: &Path, cards: &[u16], bind: SocketAddr) -> Vec<String> {
