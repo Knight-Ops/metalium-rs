@@ -614,7 +614,10 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
 
     line("solve".into(), plain_words(&solve::program()));
 
-    line("add by index".into(), plain_words(&add_by_index::program()));
+    line(
+        "add by index".into(),
+        plain_words(&add_by_index::program(super::add_by_index::N)),
+    );
 
     let mut words = Vec::new();
     for divisor in [ops::rem::Divisor::Tile, ops::rem::Divisor::Scalar(-1.5)] {
