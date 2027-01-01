@@ -13,8 +13,6 @@ and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality g
   support dynamic join/leave mid-batch, but reserve full static caches + trace sets even for short prompts
   ([tt-serve](../../crates/tt-serve/README.md#slots-conversations-and-limits)); SmolLM2 and Qwen3.5 serve 1 slot only
   (`TracedBatch` shares one position).
-- **Single-model `tt-serve-switch`.** [switch.rs](../../crates/tt-serve/src/switch.rs) assumes one loaded model owns
-  all cards, so two 1-card models cannot share a 2-card machine (nor two 2-card models share a 4-card machine).
 - **Serving gaps.** The presence penalty and log probabilities are not yet checked on two cards with guessing.
 - **Active model gaps.** Qwen4 8k prefill is under its 3,000 ms; what is left of it is in [prefill.md](prefill.md).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
@@ -48,28 +46,6 @@ Files: [kv_cache.rs](../../crates/tt-models/src/kv_cache.rs), `crates/tt-kernels
    - Silicon gate with mixed-length prompts (e.g., 128, 1,024, and 8,192 tokens sharing one batch) checking zero
      cross-sequence bleed and matching standalone greedy outputs.
    - `tt-serve-soak` confirming flat memory under continuous churn and client disconnects.
-
-### Step 2: Card-pool-aware `tt-serve-switch`
-
-Files: [switch.rs](../../crates/tt-serve/src/switch.rs), [service.rs](../../crates/tt-serve/src/service.rs),
-[tt-serve/README.md](../../crates/tt-serve/README.md).
-
-1. **Track a card pool instead of a single `Option<Running>`.**
-   - Add `--cards 0,1` (default: all discovered cards) and read each model's `LayoutSpec` from its `*.toml` file
-     (`cards_needed = tp * pp * replicas`).
-   - Maintain `Vec<Running>` with each process's assigned card IDs and dedicated loopback `--inner` port.
-2. **Concurrent placement and selective eviction.**
-   - If a request arrives for an unloaded model whose `cards_needed` fits in free cards, spawn it immediately **without**
-     stopping existing models (e.g., two 1-card PTQ models on a 2-card host, or Qwen4 `[0,1]` + Glimmer `[2,3]` on a
-     4-card host).
-   - If no disjoint subset is free, evict only the minimal idle/overdue overlapping subset (preserving `--hold`,
-     graceful `SIGTERM` draining, and `KillMode=control-group` — never `kill -9`).
-3. **Observability and timing.**
-   - `GET /v1/models` already reports `"loaded": true|false`; extend it to also report `"cards": [...]` per model.
-   - Time real model switches (Qwen4 <-> Glimmer) from saved trace snapshots (`TT_TRACE_SNAPSHOTS=1`) and record them
-     in [performance-log.md](../learnings/performance-log.md).
-4. **Gates:** Extend `crates/tt-serve/tests/switch.rs` with scripted 2-card and 4-card pools verifying concurrent
-   disjoint models, selective eviction, and safe shutdown on `SIGTERM`.
 
 ### Step 3: The presence penalty and log probabilities of the two-card models
 
@@ -109,8 +85,6 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 
 - [ ] Paged KV cache serves mixed-length dynamic batches across Qwen4 (and SmolLM2/Qwen3.5) with zero cross-sequence
   bleed under `tt-serve-soak`.
-- [ ] `tt-serve-switch` manages a configurable card pool, runs disjoint models concurrently, and passes scripted 2- and
-  4-card tests plus timed real switches.
 - [ ] `presence_penalty` and `logprobs` pass `silicon_serve`'s gates of Qwen4 and Muse Glimmer.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use burn_tt::LayoutSpec;
 use tt_serve::api::{router, serve, AppState};
 use tt_serve::engine;
 use tt_serve::log;
@@ -34,6 +35,7 @@ OPTIONS:
                       \"calls\": [{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}]}]
   --context <n>     the context in tokens (default 131072)
   --config <file>   as tt-serve's
+  --layout <cards>  as tt-serve's, whose cards it does without
   --load <s>        seconds before it listens, as a model that loads (default none)
   --read <n>        prompt tokens read a second (default 100000)
   --write <n>       reply tokens written a second (default 1000)
@@ -73,6 +75,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--same-calls" => limits.same_calls = Some(v.parse().map_err(|_| bad())?),
             "--record" => record = Some(PathBuf::from(v)),
             "--context" => max_len = v.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?,
+            "--layout" => drop(LayoutSpec::parse(&v)?),
             "--load" => {
                 load = v
                     .parse()

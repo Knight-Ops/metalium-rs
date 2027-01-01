@@ -277,11 +277,22 @@ fn main() {
         Ok(None) => return,
         Ok(Some((text, open, stop))) => match serve(args, engine, text, open, stop) {
             Err(why) => (why, 1),
-            Ok(()) => return,
+            Ok(()) => return written(),
         },
     };
     error!("{why}");
     std::process::exit(status);
+}
+
+/// The cards are closed, but the traces a first start keeps, up to 30 GB, may still be on their way to the disk:
+/// a server that is soon stopped again, as by a switch between two models, would build them at every start.
+fn written() {
+    let began = std::time::Instant::now();
+    burn_tt::snapshot::wait();
+    let took = began.elapsed().as_secs_f64();
+    if took > 1.0 {
+        info!("the traces are written for the next start, {took:.0} s after the cards were closed");
+    }
 }
 
 type Error = Box<dyn std::error::Error>;

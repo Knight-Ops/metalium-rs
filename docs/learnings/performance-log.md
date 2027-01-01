@@ -18,6 +18,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
 | [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
+| [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
 | [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
 | [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
 | [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
@@ -454,6 +455,30 @@ take 550.6 ms (1,024 rows, `1798780225`) and 495.0 (2,048, `1798780114`), 32 ms 
 
 **Agreement** with the route table and the mask of the next change, forty layers: top-1 94.53%, top-5 100%, PCC 0.99062
 (`1798789689`). A decode step stays at 50.3-50.6 ms.
+
+## Switches between models that share the cards (2027-01-01, cards 0 and 1)
+
+`tt-serve-switch` over real servers, performance contract, release (`step488_model_switch`). Qwen4-35B-A3B at 131,072 positions (one
+slot, a layer pipeline) and Muse Glimmer 1.5 at 263,040 (four slots, tensor parallel, its drafter) each need both cards and give
+way at once (`--hold 0`). Seconds from a request for the model that is not there to its whole reply of 32 tokens, the stop of the
+other one in it; block choices measured by earlier starts; one run each, builds of other sessions held during the later switches:
+
+| To | First, traces built | Later ones, `1798792755` | Later ones, `1798796182` |
+|---|--:|--:|--:|
+| Qwen4 | 174-175 | 71, 80, 72 | 71, 53, 54 |
+| Muse Glimmer | 457 | 456, 454, 456 | **46, 40, 40** |
+
+- **A server that was stopped soon after its first start lost its traces.** They are written in the background, and Muse Glimmer's (29 GB,
+  most of it zeros) were not on the disk when its process ended, so every start built them again (`1798792755`). `tt-serve` now
+  finishes writing before it exits: 7 s after the cards were closed, once (`1798796182`).
+- **Where a later switch goes:** Qwen4 stops in 3 s and Muse Glimmer in 9, 20 the first time. Qwen4 is there 40-48 s after its start,
+  23-30 of them its weights, and Muse Glimmer after 36-42. Then the first token: of Qwen4's 53-71 s, 9 to 20 were the other's stop.
+- **From nothing,** block choices too, Qwen4 was there after 849 s (`1798786453`, which ended there: the test had not linked the
+  drafter), and Muse Glimmer after 1,046 (the first start of `1798792755`; 457 above is `1798796182`'s).
+- Every reply was the model's first one again, and no file of saved traces was written twice.
+- **Two models of one card at once** (`1798778106`, `--hold 3600`), SmolLM2-1.7B and Qwen3.5-4B, both with `layout = "0"`, on cards 0 and 1:
+  256 greedy tokens in 2.03, 1.93 and 1.91 s beside the other and 2.02 alone, and in 6.85, 6.78 and 6.77 s and 6.86 alone; the same text.
+  Both there from nothing after 1,288 s, built at once.
 
 ## The host lays out tiles a face row at a time (2026-12-30, card 0)
 

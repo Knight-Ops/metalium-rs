@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use tt_serve::switch::{switch, Config};
+use tt_serve::switch::{switch, Config, Served};
 
 use super::*;
 
@@ -276,8 +276,13 @@ fn refused(path: &str) -> Vec<Value> {
 /// What is answered around the routes: by the switch over a server that does not start, and to a client
 /// without the key.
 async fn around(out: &mut String) {
+    let a_model = Served {
+        file: "a-model.toml".into(),
+        layout: burn_tt::LayoutSpec::single(0),
+    };
     let config = Config {
-        models: [("a-model".to_owned(), "a-model.toml".into())].into(),
+        models: [("a-model".to_owned(), a_model)].into(),
+        cards: vec![0],
         server: "/no/such/server".into(),
         inner: ([127, 0, 0, 1], 0).into(),
         hold: Duration::ZERO,

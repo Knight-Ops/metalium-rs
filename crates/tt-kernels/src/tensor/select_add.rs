@@ -69,10 +69,10 @@ pub(crate) fn select_add_rows_jobs(
     for g in 0..ct.div_ceil(width) {
         let (j0, j1) = (g * width, ((g + 1) * width).min(ct));
         let cols = j1 - j0;
-        let sum = additions(cols, [a_at, idx_at, c_at, o_at])?;
         let mut job = Vec::new();
         for t in 0..n.div_ceil(N) {
             let count = (n - t * N).min(N);
+            let sum = additions(cols, count, [a_at, idx_at, c_at, o_at])?;
             let tile =
                 |x: &DramTensor, j, at, port| read_part(x.tile(t, j), 0..SLOT_BYTES, port, at);
             let mut gather = vec![tile(indices, 0, idx_at, 0)];
@@ -108,7 +108,7 @@ pub(crate) fn select_add_rows_jobs(
             scatter.extend(out_ref);
             job.extend([
                 Step::list("select-add gather", gather),
-                sum.clone(),
+                sum,
                 Step::list("select-add scatter", scatter),
             ]);
         }
@@ -117,14 +117,16 @@ pub(crate) fn select_add_rows_jobs(
     Ok(jobs)
 }
 
-/// The kernel of a block over `tiles` tile columns: the rows at `a`, the indices' one tile at `index`, the rows to add
-/// at `c`, the sums to `out`.
-fn additions(tiles: usize, at: [u32; 4]) -> Result<Step> {
-    static KEPT: KeptPrograms<(usize, [u32; 4]), Step> = KeptPrograms::new("rows added by index");
-    KEPT.get_or_try_build((tiles, at), (), |keep, &(tiles, [a, index, c, out]), ()| {
+/// The kernel of a block of `count` rows over `tiles` tile columns: the rows at `a`, the indices' one tile at `index`,
+/// the rows to add at `c`, the sums to `out`.
+fn additions(tiles: usize, count: usize, at: [u32; 4]) -> Result<Step> {
+    type Key = (usize, usize, [u32; 4]);
+    static KEPT: KeptPrograms<Key, Step> = KeptPrograms::new("rows added by index");
+    let key = (tiles, count, at);
+    KEPT.get_or_try_build(key, (), |keep, &(tiles, count, [a, index, c, out]), ()| {
         let sums = Elementwise {
             operands: Operands::Ternary,
-            code: crate::code::Code::plain(add_by_index::program()),
+            code: crate::code::Code::plain(add_by_index::program(count)),
             tiles,
             a,
             b: Some(index),
