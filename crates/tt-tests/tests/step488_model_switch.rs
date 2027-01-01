@@ -48,11 +48,15 @@ impl Switch {
         let weights = dir.join("weights");
         std::fs::create_dir_all(&weights).unwrap();
         for (model, options) in models {
-            let link = weights.join(model.name());
-            if !link.exists() {
-                std::os::unix::fs::symlink(model.dir().canonicalize().unwrap(), link).unwrap();
-            }
             let name = model.name();
+            // What belongs to it is beside it under its name: Muse Glimmer's `-assistant`, which guesses.
+            for its in std::fs::read_dir(model.dir().parent().unwrap()).unwrap() {
+                let its = its.unwrap();
+                let link = weights.join(its.file_name());
+                if its.file_name().to_str().unwrap().starts_with(name) && !link.exists() {
+                    std::os::unix::fs::symlink(its.path().canonicalize().unwrap(), link).unwrap();
+                }
+            }
             let text = format!("model = {name:?}\nweights = {weights:?}\n{options}\n");
             std::fs::write(dir.join(format!("{name}.toml")), text).unwrap();
         }
