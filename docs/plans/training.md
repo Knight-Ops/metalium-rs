@@ -66,11 +66,8 @@ are updated and exchanged.
 | Capability | Inference (`SharedStateTraces` / `TracedInference`) | Training (`TracedTrainingStep` / `capture_training`) |
 |---|---|---|
 | L1 residency planning (+ on-disk `.plan` cache) | On by default | Off — every activation and gradient round-trips through GDDR |
-| GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default — intermediates stay allocated unless `TT_CAPTURE_REUSE=1` |
+| GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default; `set_capture_reuse` or `TT_CAPTURE_REUSE=1` turns it on |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
-| Program-cache recovery (`ProgramsScattered` / `ProgramsCrowded`) | Clears refusing unit / retries with `set_spread_capture(true)` | None — fails immediately on fragmentation or crowding |
-| State write-back | `SharedStateTraces` uses `server::copy_all_into` outside capture; `capture_with_state` calls `trace/capture.rs::write_back`, a loop of `server::copy_into` ops (skipped only when `Donation` aliases the buffer) | `TracedTrainingStep` already uses one batched `server::copy_all_into` op; `capture_training` and `GroupTrace` call the same `trace/capture.rs::write_back` loop |
-| Numerics freeze & build cancel | Freezes `Numerics` (`numerics::Capture`), checks `may_build()` | `TracedInference::capture_training` and `GroupTrace::capture` already have `may_build()`, `numerics::Capture`, and `forgetting_failures`; `TracedTrainingStep` lacks them |
 | Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Exposed on `TracedInference::capture_training`; missing on `TracedTrainingStep` and `GroupTrace` |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
@@ -80,14 +77,6 @@ are updated and exchanged.
 
 ### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
 
-- [ ] **Share `TracedInference`'s capture plumbing** in `crates/burn-tt/src/trace/passes.rs` (`Captures`,
-  `capture_planned`, and the `take` retry loop for `ProgramsScattered` / `ProgramsCrowded` / `Outlived`).
-  `trace/training.rs` already shares `trace/capture.rs::own_buffer`; route `TracedTrainingStep`'s capture through
-  `may_build()`, `numerics::Capture`, `forgetting_failures`, and that retry loop. Support `set_capture_reuse` for
-  training captures so freed forward/backward intermediates do not stay pinned for the trace's lifetime.
-- [ ] **Batch state write-backs.** Change `write_back` in `crates/burn-tt/src/trace/capture.rs` (shared by both
-  `GroupTrace` and `TracedInference`) to group pairs by device and call `server::copy_all_into` (measure the copy cost
-  before considering in-place parameter updates; drop in-place updates if under 3%).
 - [ ] **Expose trace inspection APIs** on `TracedTrainingStep` (and `GroupTrace`): `ops()`, `footprint()`,
   `set_name()`, `run_profiled()`, and `numerics()`.
 - [ ] **Safe L1 residency planning for training.** Add multi-pass planning for `TracedTrainingStep` without

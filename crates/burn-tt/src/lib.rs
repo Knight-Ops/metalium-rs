@@ -111,7 +111,7 @@ pub use ops::{
 };
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
-pub use probe::{probe_free, probe_free_count};
+pub use probe::{probe_free, probe_free_count, probe_refuse_captures};
 pub use random::Draw;
 pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,

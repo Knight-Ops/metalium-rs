@@ -1,6 +1,7 @@
 //! The captures a step's trace takes: planned for L1 residency, and taken again where one is refused for a
-//! reason that a second capture can mend. One card's step ([`super::TracedInference`]) and a group's
-//! ([`crate::mesh_group::GroupStateTraces`]) take the same ones.
+//! reason that a second capture can mend. One card's step ([`super::TracedInference`]), a training step
+//! ([`super::TracedTrainingStep`]) and a group's step ([`crate::mesh_group::GroupStateTraces`]) take the same
+//! ones.
 
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -12,6 +13,7 @@ use burn_backend::TensorMetadata;
 use tt_kernels::mesh::Begin;
 
 use crate::error::TtError;
+use crate::server;
 use crate::startup;
 use crate::tensor::TtTensor;
 use crate::TtDevice;
@@ -24,7 +26,7 @@ const SCATTERED_ALONE: u32 = 3;
 const OUTLIVED: u32 = 4;
 
 /// A step to capture, on one card or on several: one capture of it, and what the captures after a refused one
-/// need of its cards.
+/// need of its cards, as [`Captures::device`] alone gives it where nothing else is said.
 pub(crate) trait Captures {
     /// The trace, with what its capture's run left.
     type Taken;
@@ -34,18 +36,28 @@ pub(crate) trait Captures {
     /// nothing, the failures it recorded included.
     fn take(&mut self, begin: Begin) -> Result<Option<Self::Taken>, TtError>;
     /// Whether the last capture made a plan ([`Begin::Planning`]).
-    fn has_pending_plan(&self) -> Result<bool, TtError>;
+    fn has_pending_plan(&self) -> Result<bool, TtError> {
+        server::try_run(self.device(), |e, _| e.has_pending_plan())?
+    }
     /// Let captures from here on lie in the scratch of the cards' other traces, or not
     /// (`Session::set_scratch_sharing`).
-    fn share_scratch(&self, on: bool) -> Result<(), TtError>;
+    fn share_scratch(&self, on: bool) -> Result<(), TtError> {
+        server::try_run(self.device(), move |e, _| e.set_scratch_sharing(on))
+    }
     /// Deal the ops between products of captures from here on over all the units, or not
     /// (`Session::set_spread_capture`). [`TtError::Unsupported`] on an engine without program caches.
-    fn spread(&self, on: bool) -> Result<(), TtError>;
+    fn spread(&self, on: bool) -> Result<(), TtError> {
+        server::try_run(self.device(), move |e, _| e.set_spread_capture(on))?
+    }
     /// Clear the program caches of the units that refused the last capture as scattered, and of no other.
     /// `false` where that cannot be told: nothing was cleared.
-    fn clear_scattered_programs(&self) -> Result<bool, TtError>;
+    fn clear_scattered_programs(&self) -> Result<bool, TtError> {
+        server::try_run(self.device(), |e, _| e.clear_scattered_programs())?
+    }
     /// Clear every unit's program cache. The traces kept put theirs back when they are replayed.
-    fn clear_programs(&self) -> Result<(), TtError>;
+    fn clear_programs(&self) -> Result<(), TtError> {
+        server::try_run(self.device(), |e, _| e.clear_unprotected_programs())?
+    }
 }
 
 /// The keys of graphs whose capture was refused with [`TtError::ProgramsCrowded`]: captured spread since, from
@@ -107,6 +119,28 @@ fn refused(what: &'static str, why: &TtError) {
 /// pass; if the session refuses it (the graph is not the plan's), it is forgotten and the step captured twice as
 /// without one.
 pub(crate) fn capture_planned<C: Captures>(step: &mut C, key: u64) -> Result<C::Taken, TtError> {
+    spread_if_crowded(step, key, |step| {
+        let shares = crate::config::BurnTtConfig::get().scratch_sharing;
+        let taken = step.share_scratch(shares).and_then(|()| passes(step, key));
+        let unshared = step.share_scratch(false);
+        let taken = taken?;
+        unshared.and(Ok(taken))
+    })
+}
+
+/// `step` captured with no plan, and taken again as [`take`] does where it is refused for room.
+pub(crate) fn capture_plain<C: Captures>(step: &mut C, key: u64) -> Result<C::Taken, TtError> {
+    spread_if_crowded(step, key, |step| {
+        Ok(take(step, Begin::Plain, key)?.expect("a plain capture always begins"))
+    })
+}
+
+/// `captures` of the graph `key`, spread from the first if that is known to need it.
+fn spread_if_crowded<C: Captures>(
+    step: &mut C,
+    key: u64,
+    captures: impl FnOnce(&mut C) -> Result<C::Taken, TtError>,
+) -> Result<C::Taken, TtError> {
     // A graph once refused for crowded programs is captured spread from its first pass (its cached plan was
     // made so); the session is left unspread for whatever is captured next.
     if crowded_graphs().contains(&key) {
@@ -117,16 +151,13 @@ pub(crate) fn capture_planned<C: Captures>(step: &mut C, key: u64) -> Result<C::
             "a graph once refused as crowded, captured spread from its first pass",
         );
     }
-    let shares = crate::config::BurnTtConfig::get().scratch_sharing;
-    let taken = step.share_scratch(shares).and_then(|()| passes(step, key));
-    let unshared = step.share_scratch(false);
+    let taken = captures(step);
     let unspread = match step.spread(false) {
         Err(TtError::Unsupported { .. }) => Ok(()),
         other => other,
     };
     let taken = taken?;
-    unshared.and(unspread)?;
-    Ok(taken)
+    unspread.and(Ok(taken))
 }
 
 fn passes<C: Captures>(step: &mut C, key: u64) -> Result<C::Taken, TtError> {
@@ -323,6 +354,27 @@ mod tests {
         assert_eq!(capture_planned(&mut planned, 3).unwrap(), 4);
         let asked = ["Cached(3)", "Planning", "Planned(3)", "spread false"];
         assert_eq!(planned.asked(), asked);
+    }
+
+    #[test]
+    fn a_plain_capture_has_one_pass_and_the_same_retries() {
+        let key = 0xc0de_0002;
+        let mut step = Told::ends([scattered(), crowded(), Ok(Some(1))]);
+        assert_eq!(capture_plain(&mut step, key).unwrap(), 1);
+        let asked = [
+            "Plain",
+            "clear one",
+            "Plain",
+            "spread true",
+            "clear all",
+            "Plain",
+            "spread false",
+        ];
+        assert_eq!(step.asked(), asked);
+
+        let mut later = Told::ends([Ok(Some(2))]);
+        assert_eq!(capture_plain(&mut later, key).unwrap(), 2);
+        assert_eq!(later.asked(), ["spread true", "Plain", "spread false"]);
     }
 
     #[test]

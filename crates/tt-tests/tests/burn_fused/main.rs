@@ -65,4 +65,5 @@ mod step483_grouped_filter;
 mod step484_fusion_training;
 mod step487_traced_training;
 mod step490_traced_fused_training;
+mod step491_training_captures;
 mod step89_mnist_cnn;
