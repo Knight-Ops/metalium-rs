@@ -19,6 +19,7 @@ pub mod inkling_dspark;
 pub mod kv_cache;
 pub mod llama;
 pub mod load;
+pub mod lora;
 pub mod moe;
 pub mod moss_image;
 pub mod nn;

@@ -97,18 +97,20 @@ are updated and exchanged.
 
 ### Phase 4: Autodiff for LLM primitives and LoRA fine-tuning
 
-- [ ] **Add `Autodiff` backward wrappers for core LLM ops.** Following `StorageBackend` for `Autodiff<B, C>` in
-  [storage.rs](../../crates/burn-tt/src/storage.rs), add `burn_autodiff::ops::Backward` implementations for:
-  - `matmul_as` (required for LoRA/QLoRA over frozen BFP8/BF16 base weights),
-  - `rms_norm` / `rms_norm_as`,
-  - `rope` / `rope_as`,
-  - `silu_mul` / `silu_mul_as`,
-  - `attention` (`attention_backward` using FlashAttention-style recomputation to avoid `O(S^2)` score materialization).
-- [ ] **Add generic LoRA adapters to [llama.rs](../../crates/tt-models/src/llama.rs).** Keep base weights frozen in
-  BFP8/BF16 `ByColumn` storage; train and checkpoint only low-rank adapters (`A`, `B`).
-- [ ] **Benchmark realistic-scale fine-tuning.** Add a silicon benchmark on `SmolLM2-1.7B` (and later an 8B-class model)
-  with `batch * seq >= 1,024` so all 120 tiles are saturated; time single-card LoRA against `burn-flex` (and `tt-train`
-  where available), then extend to adapter-only two-card Ethernet data parallel via `TracedDpMesh`.
+LoRA on SmolLM2-1.7B trains on one card ([how](../../crates/tt-models/src/llama/README.md#fine-tuning)), timed by
+`silicon_bench_lora`. Attention, RoPE, the norm, the gated activation and products over stored weights have gradients
+of their own (`burn-tt`, `ops/differentiated.rs`). Open, in the order of what they cost a step of 24 layers and 1,024
+tokens (0.81 s):
+
+- [ ] **The host's note of each step** (0.26 s). It runs the model's whole closure again to find the numbers that changed.
+- [ ] **A transposed BFP8 weight read where it lies.** The backward pass reads every frozen weight transposed, which the
+  card's unpacker does for BF16 alone (`SrcRoute::unpacks_transposed_b`, `GatherWord::b_transpose_refused`): BFP8 is widened
+  first, so the performance contract trains slower than the reference one (1.04 s against 0.81). A firmware change.
+- [ ] **The loss over a vocabulary** (about 50 ms, whatever the layers). Ten passes over `[1024, 49152]`, of which the
+  pick of each row's target and its scatter back are 5 ms each. One op, or the head and the loss by chunks of rows,
+  which would hold no logits either.
+- [ ] **Time it against `tt-train`** where available, and on an 8B-class model.
+- [ ] **Adapter-only data parallel** over two cards' Ethernet, via `TracedDpMesh`.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
 

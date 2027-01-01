@@ -30,6 +30,10 @@ use super::*;
 use crate::storage::{BfpFormat, StorageFormat};
 use crate::TtTensor;
 
+mod gradients;
+
+pub(crate) use gradients::{to, tracked_norm};
+
 /// [`silu_mul_as`] on `TtBackend`: one SFPU pass (`SILU_MUL`) whose F32 result is rounded once to
 /// `out` before its pack, where the F32 op runs as one SFPU pass on plain F32 operands of one
 /// shape; else the F32 op (or its composition) then `cast_native`. Under the performance contract a
@@ -172,8 +176,8 @@ fn run(kind: Kind, a: TtTensor, b: TtTensor, out: DType) -> TtTensor {
     }
 }
 
-/// `kind` on `a` and `b` as one op on `TtBackend` or `Tt`, its result of `dims` and `out`; `None`
-/// on any other backend.
+/// `kind` on `a` and `b` as one op on `TtBackend` or `Tt`, its result of `dims` and `out`, and on
+/// `Autodiff` over either that op with its gradients ([`gradients`]); `None` on any other backend.
 fn rounded<B: burn_backend::Backend, const D: usize, const E: usize>(
     kind: Kind,
     a: &Tensor<B, D>,
@@ -181,6 +185,9 @@ fn rounded<B: burn_backend::Backend, const D: usize, const E: usize>(
     dims: [usize; D],
     out: DType,
 ) -> Option<Tensor<B, D>> {
+    if !on_card::<B>() {
+        return gradients::tracked(kind, a, b, dims, out);
+    }
     let eps = match kind {
         Kind::Norm(eps) => eps.to_bits(),
         _ => 0,
