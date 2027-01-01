@@ -265,6 +265,7 @@ impl<B: Backend> Llama<B> {
             write: Write::Fixed { write, mask },
             act: None,
             operand: self.operand,
+            adapters: None,
         };
         let mut state = Vec::with_capacity(2 * self.layers.len());
         for (index, layer) in self.layers.iter().enumerate() {

@@ -37,11 +37,13 @@ mod eager;
 mod fixed;
 mod layer;
 mod load;
+mod train;
 
 pub use cache::{KvCache, LlamaCache};
 pub use config::{LlamaConfig, Precision, SMOLLM2_135M, SMOLLM2_1_7B_INSTRUCT};
 use layer::{normed, part, rms_norm};
 pub use layer::{ActFn, Layer, SelfAttn};
+pub use train::{LayerLora, LlamaLora, Target};
 
 #[derive(Module, Debug)]
 pub struct Llama<B: Backend> {

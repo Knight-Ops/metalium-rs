@@ -66,6 +66,47 @@ pub(crate) use shape::{float_gather_bits, row_view, swapped_strided};
 pub(super) use reduce::check_reduce_dim;
 pub(super) use shape::reshaped_strided;
 
+/// Zeros, as [`repeated`] makes them.
+pub fn float_zeros(
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: burn_backend::FloatDType,
+) -> TtTensor {
+    repeated(0.0, shape, device, dtype)
+}
+
+/// Ones, as [`repeated`] makes them.
+pub fn float_ones(
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: burn_backend::FloatDType,
+) -> TtTensor {
+    repeated(1.0, shape, device, dtype)
+}
+
+/// `value` in every element. Past a million elements the host gives one row, which the card repeats: the host
+/// neither writes nor sends the rest, and a trace keeps the row alone. The gradient of a loss over a vocabulary
+/// starts from two such tensors. A smaller one is the host's, which a trace sends once and never computes.
+fn repeated(
+    value: f64,
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: burn_backend::FloatDType,
+) -> TtTensor {
+    const LARGE: usize = 1 << 20;
+    let mut given = shape.clone();
+    if shape.num_elements() > LARGE && crate::server::supports_dram(*device) {
+        let cols = shape[shape.num_dims() - 1];
+        given = vec![1; shape.num_dims() - 1]
+            .into_iter()
+            .chain([cols])
+            .collect::<Vec<_>>()
+            .into();
+    }
+    let given = float_from_data(TensorData::full_dtype(given, value, dtype.into()), device);
+    expanded(&given, shape, "a repeated row")
+}
+
 pub fn float_from_data(data: TensorData, device: &TtDevice) -> TtTensor {
     if !matches!(data.dtype, DType::F32 | DType::BF16 | DType::F16) {
         fail("float_from_data", context(&data));

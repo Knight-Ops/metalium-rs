@@ -23,6 +23,7 @@ for 8,192 positions.
 | [`layer.rs`](layer.rs) | One layer: attention and the MLP |
 | [`cache.rs`](cache.rs) | The growing cache (`KvCache`) and the fixed-shape one (`LlamaCache`) |
 | [`eager.rs`](eager.rs), [`fixed.rs`](fixed.rs) | The passes over each: the reference, and what a trace captures |
+| [`train.rs`](train.rs), [`../lora.rs`](../lora.rs) | Logits of whole sequences, and the adapters that are trained |
 | [`../generate.rs`](../generate.rs) | Traced generation of any decoder: chunks, steps, samplers ([overview](../../README.md)) |
 | [`../batched.rs`](../batched.rs) | `TracedBatch`: up to 32 sequences a step |
 | [`../quant.rs`](../quant.rs) | Weight formats by name (`Plan`), native and emulated |
@@ -39,6 +40,28 @@ let tokens = generator.generate_tokens(&prompt, 64)?;
 
 Or served: `cargo run -p tt-serve --release -- --model smollm2-1.7b-instruct`
 ([tt-serve](../../../tt-serve/README.md)).
+
+## Fine-tuning
+
+Low-rank adapters (LoRA) over frozen weights: a projection `x @ W` becomes `x @ W + (x @ A) @ B * alpha / rank`, and only
+`A` and `B` are trained and saved. `B` starts at zero, so a new adapter changes nothing.
+
+```rust
+type Ad = Autodiff<Tt>;
+let model = Llama::<Ad>::from_inner(model.for_training(Numerics::Reference)).no_grad();
+let lora = LoraConfig { rank: 16, alpha: 32.0 };
+let adapters = LlamaLora::<Ad>::new(&config, lora, &[Target::Q, Target::V], &device);
+let logits = model.logits(tokens, Some(&adapters));     // [n, t, vocab], every position at once, no cache
+```
+
+- **The step** is `TracedTrainingStep` over the adapters and their optimizer's state
+  ([traced execution](../../../../docs/guide/traced-execution.md#training)). Call `burn_tt::set_capture_reuse(device, true)`
+  first: without it a capture keeps every intermediate of the step, and 24 layers do not fit.
+- **Weights** are stored as the contract says, unfused. The backward pass reads each one transposed: BF16 where it lies,
+  BFP8 widened first. So train under the reference contract, which is the faster one here.
+- **A record** holds the adapters alone. `merged` gives the model with them added to its weights, for inference.
+
+The whole step is in `crates/tt-tests/tests/silicon_bench_lora.rs`.
 
 ## Settings
 
@@ -101,6 +124,8 @@ rounding.
 | Fused projections, stored weights | `step191_fused_projections`, `step240_bfp_weight_storage` |
 | Six formats in one model | `step168_smollm2_mixed_precision` |
 | A batch is its sequences alone | `step277_batched_decode` |
+| An adapter's gradient follows from the merged weight's; training moves the adapters alone | `tests/lora_host.rs` |
+| The gradients of the card's own ops | `step497_trained_ops` |
 | Sampling is burn-flex's | `step212_device_sampling` |
 
 `step269`'s floors come from the reference contract's own agreement in the same run: top-1 and top-5 at most 2 points
