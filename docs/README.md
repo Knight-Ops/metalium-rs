@@ -69,7 +69,7 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 
 - [roadmap.md](plans/roadmap.md): all open work, by area.
 - [blackhole-native-ptq.md](plans/blackhole-native-ptq.md): BFP4 and BFP2 weights by offline quantization (`tt-quant`): what is left, and ideas not scheduled (a low-rank correction beside BFP2).
-- [serving-and-models.md](plans/serving-and-models.md): paged KV cache, serving API parity, and active model polish.
+- [serving-and-models.md](plans/serving-and-models.md): paged KV cache and active model polish.
 - [prefill.md](plans/prefill.md): the active prefill target, an 8,192-token prompt in 3 s.
 - [glimmer-read-overlap.md](plans/glimmer-read-overlap.md): Muse Glimmer's weight reads under its other work, and how near its round is to the memory floor.
 - [training.md](plans/training.md): training parity with traced/fused inference, stateful optimizers, LLM `Autodiff` ops, and LoRA fine-tuning.

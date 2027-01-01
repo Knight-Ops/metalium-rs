@@ -7,7 +7,7 @@ use super::block_stream::{
 };
 use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, out_format};
-use super::pair_order::{pair_code, pair_order, PairCode, PairOrder, TilesPair};
+use super::pair_order::{pair_code, pair_order, PairCode, PairEnd, PairOrder, TilesPair};
 use super::prelude::math_prelude;
 use super::probes::{accumulated_half, skip_reload, with_throttle_override};
 use super::reload::{no_tiles, PriorLoad};
@@ -391,6 +391,7 @@ impl Subblocked<'_> {
     fn math(&self) -> Code {
         let mut code = Code::plain(math_prelude());
         code.ins.extend(&self.pair.math_mods);
+        code.ins.extend(&self.tiles.end_mods);
         // A period's subblocks lowered together: the tiles order's unit is recorded once a period and
         // replayed for every pair after.
         block_rows(&mut code, self.rows, self.plan.rows_a_period(), |rows| {
@@ -429,21 +430,19 @@ impl Subblocked<'_> {
             head.extend(sync::take(self.layout.reload.loaded, Before::MATRIX));
         }
         let mut p: Vec<Item> = head.into_iter().map(Item::I).collect();
-        let mut step = Vec::new();
-        for (t, row) in self.rows_of(section, w).enumerate() {
-            step.push(Item::I(math_offset(row)));
-            step.push(Item::I(self.tiles.reset));
-            step.push(self.tiles.unit.clone());
-            // `A`'s tile stays for the subblock's next.
-            step.push(Item::I(if t + 1 < w {
-                self.tiles.release_b
-            } else {
-                self.tiles.release_both
-            }));
+        // The subblock's tiles are one after another from the section's first, and `A`'s stays for all.
+        let first = self
+            .rows_of(section, w)
+            .next()
+            .expect("a subblock has a tile");
+        p.extend([math_offset(first), self.tiles.reset].map(Item::I));
+        if self.form.out.quantized() {
+            p.push(Item::I(self.tiles.after_sfpu));
         }
+        let ends = (1..=w).map(|t| if t < w { PairEnd::KeepA } else { PairEnd::Step });
         p.push(Item::Repeat {
             times: self.count as u32,
-            body: step,
+            body: self.tiles.pairs(ends),
         });
         let out = self.form.out;
         if out.quantized() {

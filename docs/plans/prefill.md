@@ -33,11 +33,22 @@ With the guessing layer of multi-token prediction a prefill takes about 1% longe
 - Look for a structure that removes traffic or waiting. Several of the items below are worth about 1% each.
 - Report ms, GB moved, idle units and the distance to 3 s.
 
-## Qwen4: open items
+## Qwen4: completed
 
-Times are from a 1,024-row chunk of four layers (68.98 ms, 257 ops), card clock, performance contract, card 1 (`1798786296`; it
-timed 221 ops, 59.24 ms of it). One layer in four is an attention layer. "Floor" is the least time the op's bytes and reads allow. The
-time above it bounds the gain; it is not a forecast.
+The 3 s goal is met within the agreement floors: 2,738.8 ms, top-1 94.53%, top-5 100%, PCC 0.99062
+([log](../learnings/performance-log.md#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1)).
+
+- [x] **The route table over more units, in fewer ops** (`crates/tt-kernels/src/route.rs`): 2,999.5 -> 2,917.3 ms.
+- [x] **The attention's mask in one op** (`crates/tt-kernels/src/choice_mask.rs`): 2,917.3 -> 2,738.8 ms.
+- [x] **The fused experts' wait for room in L1**: two blocks held at a time gain nothing, dropped
+  ([failed-approaches](../learnings/failed-approaches.md)).
+- [x] **The ops measured again** with both changes in: the table below.
+
+## Qwen4: what could make it faster still
+
+None of this is needed for the goal. Times are from a 1,024-row chunk of four layers (68.98 ms, 257 ops), card clock,
+performance contract, card 1 (`1798786296`; it timed 221 ops, 59.24 ms of it). One layer in four is an attention layer.
+"Floor" is the least time the op's bytes and reads allow. The time above it bounds the gain; it is not a forecast.
 
 | Op | Time | Floor | What stands out |
 |---|--:|--:|---|
@@ -142,8 +153,9 @@ default of its own.
 
 ## Done when
 
-- [x] Qwen4 prefills 8,192 tokens in 3,000 ms or less, whole model, two cards, medians of a release run.
+- [x] Qwen4 prefills 8,192 tokens in 3,000 ms or less, whole model, two cards, medians of a release run: 2,738.8 ms.
 - [ ] Inkling does too, once its hold is lifted.
-- [ ] The scoreboard has both rows, and what was tried and lost has its rows in failed-approaches.
+- [x] The scoreboard has Qwen4's row, and what was tried and lost on it has its rows in failed-approaches.
+- [ ] The same for Inkling.
 
 Then this file goes, and what it taught moves to the guides.
