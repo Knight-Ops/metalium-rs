@@ -81,8 +81,8 @@ pub use prelude::{
 pub(crate) use probes::program_settings;
 #[cfg(any(test, feature = "test-probes"))]
 pub use probes::{
-    probe_accumulate, probe_fp32_row_strides, probe_half_whole_srcb, probe_one_b_column,
-    probe_skip_reload, probe_throttle, probe_throttle_override,
+    probe_accumulate, probe_fp32_row_strides, probe_half_whole_srcb, probe_skip_reload,
+    probe_throttle, probe_throttle_override,
 };
 pub(crate) use reload::{PriorLoad, ReloadSemaphores};
 pub(crate) use resident_block::{BlockKernel, ResidentBlock};

@@ -425,7 +425,9 @@ impl ProfileReport {
              runner's ~3.3 cycles a word is bound by the pushing (at most {PUSH_BOUND_CYCLES_A_WORD} \
              counts here: {:.1} us of it, {:.1}% of the work, and a fused push would save ~{:.1} us). A \
              push waits until the coprocessor takes the word, so time spent pushing is not proof that \
-             it was computing.\n\n\
+             it was computing. **This is the math role alone.** One that waits for a slow unpack or pack \
+             role shows here as a long push: `TT_PROFILE_DETAIL=pipeline` has the rate of all three, and \
+             `TT_PROFILE_COUNTERS=compute` says whether the math had operands.\n\n\
              | label | ops | slowest's work us | push us | words | cycles a word | push-bound us | \
              fused saves ~us | drain us |\n\
              |---|--:|--:|--:|--:|--:|--:|--:|--:|",

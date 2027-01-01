@@ -17,7 +17,7 @@
 use tt_isa::dm::{credit_word, CREDIT_WORDS};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
-use tt_kernels::matmul::weight_stream::{self, Feed, Shape, StepForm, Streamed};
+use tt_kernels::matmul::weight_stream::{self, Feed, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
@@ -617,17 +617,12 @@ fn a_stream_with_work_left_out_still_ends() {
         one_tile: true,
         ..none
     };
-    let no_rewrite = Probe {
-        no_rewrite: true,
-        ..none
-    };
     let kernel = Probe {
         no_strip: true,
         ..read
     };
     let wrong = [
         (Feed::Stream, no_strip),
-        (Feed::Stream, no_rewrite),
         (Feed::Own, kernel),
         (Feed::Stream, one_tile),
         (Feed::Stream, read),
@@ -636,9 +631,7 @@ fn a_stream_with_work_left_out_still_ends() {
         (Feed::Stream, free),
         (Feed::Own, read),
     ];
-    let [pushed, replayed] =
-        [StepForm::Pushed, StepForm::Replayed].map(|step| Probe { step, ..none });
-    let right = [empty, cut, no_setup, all, pushed, replayed, none];
+    let right = [empty, cut, no_setup, all, none];
     let arms = wrong.map(|(f, p)| (f, p, false));
     let arms = arms
         .into_iter()

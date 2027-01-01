@@ -1,12 +1,12 @@
 //! The three role programs of one chunk of a streamed product.
 
-use super::{StepForm, ROWS, WIDTH};
+use super::{ROWS, WIDTH};
 use crate::code::{Code, Loop, Programs};
 use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
 use crate::emit;
 use crate::loops::Item;
 use crate::matmul::items::{finish_output, out_format, out_tile};
-use crate::matmul::pair_order::{pair_code, PairCode, TilesPair};
+use crate::matmul::pair_order::{pair_code, PairCode, PairEnd, TilesPair};
 use crate::matmul::subblocked::{math_offset, pack_row_word, PACK_ROW};
 use crate::matmul::{
     math_prelude, Fidelity, LiveRows, MatmulSemaphores, Out, PriorLoad, ReloadSemaphores, Slots,
@@ -57,9 +57,6 @@ pub(super) struct ChunkCode {
     pub(super) b_by_column: bool,
     /// The roles' setup written: not where [`Probe::no_setup`](super::Probe::no_setup) leaves the last kernel's.
     pub(super) setup: bool,
-    /// Each `B` tile unpacked from its own base: not under [`Probe::no_rewrite`](super::Probe::no_rewrite).
-    pub(super) rewrites: bool,
-    pub(super) step: super::StepForm,
     /// The subblock's first chunk: what `Dst` starts from.
     pub(super) first: Option<Start>,
     /// Its last: packed as this at this address.
@@ -72,9 +69,11 @@ pub(super) struct Sems {
     pub(super) reload: ReloadSemaphores,
 }
 
-/// `Dst`'s first row of a subblock's tile `(r, t)`.
-fn row_of(r: usize, t: usize) -> u32 {
-    ((r * WIDTH + t) as u32) * TILE_DST_ROWS
+/// `Dst`'s first row of a subblock's tile `(r, t)`: its tiles lie in the order a `K` step takes them
+/// ([`columns`]), so that each pair ends a tile further on.
+fn row_of(r: usize, t: usize, cols: usize) -> u32 {
+    let turn = if r % 2 == 0 { t } else { cols - 1 - t };
+    ((r * cols + turn) as u32) * TILE_DST_ROWS
 }
 
 /// The columns of a strip row in the order a `K` step takes them: there, then back.
@@ -153,11 +152,6 @@ fn set(p: &mut Vec<Instruction>, gpr: Gpr, value: u32) {
     p.extend(emit::set_gpr(gpr, value));
 }
 
-/// Unpacks held until a base just written is in place.
-fn base_landed() -> [Instruction; 2] {
-    [tt_isa::sfpu::nop(), emit::wait_for_config(Before::UNPACKER)]
-}
-
 impl Chunk<'_> {
     /// A role's setup, where this chunk writes it.
     fn setup(&self, words: Vec<Instruction>) -> Vec<Instruction> {
@@ -171,7 +165,7 @@ impl Chunk<'_> {
     /// The `Dst` rows of the subblock's tiles, row-major.
     fn dst_rows(&self) -> impl Iterator<Item = u32> + '_ {
         let cols = self.c.cols;
-        (0..self.c.rows).flat_map(move |r| (0..cols).map(move |t| row_of(r, t)))
+        (0..self.c.rows).flat_map(move |r| (0..cols).map(move |t| row_of(r, t, cols)))
     }
 
     fn unpack(&self) -> Code {
@@ -199,72 +193,19 @@ impl Chunk<'_> {
             let priors = PriorLoad::new(&self.pair.words, &self.pair.adc, partial);
             p.extend(priors.tiles([PARTIAL, SLOT], self.dst_rows(), self.sems.reload));
         }
-        let step = match c.step {
-            StepForm::Drained => self.unpack_step(),
-            StepForm::Pushed | StepForm::Replayed => self.short_step(),
-        };
-        if c.step == StepForm::Replayed {
-            let body = step.into_iter().map(Item::I).collect();
-            let times = c.count as u32;
-            p.extend(crate::loops::lower_with(&[Item::Repeat { times, body }], false).words);
-        } else {
-            code.loops.push(Loop {
-                start: p.len() as u32,
-                len: step.len() as u32,
-                count: c.count as u32,
-            });
-            p.extend(step);
-        }
+        let body = self.unpack_step().into_iter().map(Item::I).collect();
+        let times = c.count as u32;
+        p.extend(crate::loops::lower_with(&[Item::Repeat { times, body }], false).words);
         p.push(emit::wait_for_unpacker0(Before::EVERYTHING));
         p.push(emit::wait_for_unpacker1(Before::EVERYTHING));
         code
     }
 
-    /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back.
+    /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back. The
+    /// replay buffer holds its words, so that T0 pushes one a step: pushed word by word they take longer
+    /// than the step's arithmetic at LoFi. A base is written while the unpack before it runs
+    /// ([`moved_bases`](crate::matmul::retarget::moved_bases)).
     fn unpack_step(&self) -> Vec<Instruction> {
-        let c = self.c;
-        const SEC_A: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address));
-        const SEC_B: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address));
-        let mut step = vec![
-            emit::wait_for_unpacker0(Before::CONFIG),
-            emit::wait_for_unpacker1(Before::CONFIG),
-            crate::datapath::gpr_settled(),
-            emit::write_word(A_GPR[0], SEC_A),
-            emit::write_word(B_GPR[0], SEC_B),
-        ];
-        step.extend(base_landed());
-        for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-            if r > 0 {
-                step.push(emit::wait_for_unpacker1(Before::CONFIG));
-                step.push(emit::write_word(gpr, SEC_A));
-                step.extend(base_landed());
-            }
-            step.push(self.tiles.unpack_a);
-            for (n, t) in columns(r, c.cols).into_iter().enumerate() {
-                // The turn: the last row's last tile is still in `SrcA`.
-                if n == 0 && r > 0 {
-                    continue;
-                }
-                if n > 0 && c.rewrites {
-                    step.push(emit::wait_for_unpacker0(Before::CONFIG));
-                    step.push(emit::write_word(B_GPR[t], SEC_B));
-                    step.extend(base_landed());
-                }
-                step.push(self.tiles.unpack_b);
-            }
-        }
-        for &gpr in B_GPR[..c.cols].iter().rev() {
-            step.push(emit::add_gprs(gpr, B_STEP, gpr));
-        }
-        for &gpr in &A_GPR[..c.rows] {
-            step.push(emit::add_gprs(gpr, A_STEP, gpr));
-        }
-        step
-    }
-
-    /// [`Chunk::unpack_step`] in words the replay buffer holds: a base is written while the unpack
-    /// before it runs, which took its own as it issued, and a `NOP` lets it land (`WRCFG.md`).
-    fn short_step(&self) -> Vec<Instruction> {
         let c = self.c;
         const SEC_A: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address));
         const SEC_B: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address));
@@ -303,6 +244,7 @@ impl Chunk<'_> {
         let clear = setup.pop().expect("the clear");
         assert_eq!(clear, crate::datapath::CLEAR_DST);
         setup.extend(&self.pair.math_mods);
+        setup.extend(&self.tiles.end_mods);
         let mut code = Code::plain(self.setup(setup));
         if let Some(start) = c.first {
             code.ins
@@ -315,6 +257,7 @@ impl Chunk<'_> {
                 code.ins.extend(sync::take(reload.loaded, Before::MATRIX));
             }
         }
+        code.ins.push(self.tiles.reset);
         repeated(&mut code, self.math_step(), c.count);
         code.ins.push(emit::wait_for_matrix(Before::EVERYTHING));
         code.ins.push(math_offset(0));
@@ -329,20 +272,12 @@ impl Chunk<'_> {
     /// One `K` step's pairs, each handing back the tile that the next does not take.
     fn math_step(&self) -> Vec<Item> {
         let (rows, cols) = (self.c.rows, self.c.cols);
-        let mut step = Vec::new();
-        for r in 0..rows {
-            for (n, t) in columns(r, cols).into_iter().enumerate() {
-                step.push(Item::I(math_offset(row_of(r, t))));
-                step.push(Item::I(self.tiles.reset));
-                step.push(self.tiles.unit.clone());
-                step.push(Item::I(match (n + 1 == cols, r + 1 == rows) {
-                    (false, _) => self.tiles.release_b,
-                    (true, false) => self.tiles.release_a,
-                    (true, true) => self.tiles.release_both,
-                }));
-            }
-        }
-        step
+        let pairs = (0..rows).flat_map(|r| (0..cols).map(move |n| (n + 1 == cols, r + 1 == rows)));
+        self.tiles.pairs(pairs.map(|end| match end {
+            (false, _) => PairEnd::KeepA,
+            (true, false) => PairEnd::KeepB,
+            (true, true) => PairEnd::Step,
+        }))
     }
 
     fn pack(&self) -> Vec<Instruction> {

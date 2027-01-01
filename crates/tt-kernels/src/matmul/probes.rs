@@ -14,7 +14,6 @@ pub(crate) fn program_settings() -> u32 {
     let flags = [
         PROBE_THROTTLE_OVERRIDE.on(),
         skip_reload(),
-        one_b_column(),
         half_whole_srcb(),
         PROBE_FP32_ROW_STRIDES.on(),
         accumulated_half().is_some(),
@@ -90,24 +89,6 @@ pub fn probe_accumulate(half: Option<u32>) {
 
 pub(super) fn accumulated_half() -> Option<usize> {
     PROBE_ACCUMULATE.get().map(|half| half as usize % 2)
-}
-
-/// A probe only (`docs/guide/matmul.md`): in the subblocked block kernel
-/// every `B` tile of a subblock's `K` step unpacks the subblock's first column, with no base
-/// rewrite between them (the wait for the unpacker, the add, the settle, the `WRCFG`, the `NOP`
-/// and the stall each further tile takes today). The products are **wrong**; every read stays in
-/// the block's own `B` half. Only the time means anything: the most an address counter stepping
-/// `B`'s tiles could save. Process-wide.
-static PROBE_ONE_B_COLUMN: Switch = Switch::off();
-
-#[doc(hidden)]
-#[cfg(any(test, feature = "test-probes"))]
-pub fn probe_one_b_column(on: bool) {
-    PROBE_ONE_B_COLUMN.set(on);
-}
-
-pub(super) fn one_b_column() -> bool {
-    PROBE_ONE_B_COLUMN.on()
 }
 
 /// A negative control only (`step241::a_half_whole_srcb_unpack_is_another_product`, roadmap W1):

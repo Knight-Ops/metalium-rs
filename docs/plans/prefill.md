@@ -104,8 +104,8 @@ Do not use the cards for these until the hold is lifted.
 
 - [ ] **Dense `A` multicast from spare units.** Below. Its bound is cleared; not built.
 - [ ] **The weight stream for dense products of 2,048 rows** at LoFi with a BFP8 `B` and at HiFi2 with a BF16 one:
-  149 and 105 TFLOPS on `[2048,8192] @ [8192,2048]` as it is, against 68 and 56. `weight_stream::choose` takes neither. With
-  its `K` step replayed (`StepForm::Replayed`) LoFi gives 156-167.
+  156-167 and 106 TFLOPS on `[2048,8192] @ [8192,2048]`, against 68 and 56 for the other schedules. `weight_stream::choose`
+  takes neither.
   Also let the measured choice time it at those formats.
 - [ ] **Products of short chunks.** At 128-256 rows a layer's products use 32-74 of 120 units and read `A` again 23-59
   times. Spreading them over the grid lost. Skipping the repeated reads bounds the gain at 5.8-6.0 ms a chunk on
