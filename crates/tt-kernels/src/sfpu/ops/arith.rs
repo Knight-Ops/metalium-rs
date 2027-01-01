@@ -2,10 +2,10 @@
 
 use crate::code::Code;
 
-use super::super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
+use super::super::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use super::super::{Cond, Format, LReg, Program, Scope};
 use super::binary::divide;
-use super::hyperbolic::sigmoid_program;
+use super::hyperbolic::{logistic, sigmoid_program};
 use super::FIRST_NAN;
 
 /// `op` from `L0`, a datum, and `L3`, the scalar, to `L2`.
@@ -106,7 +106,8 @@ pub(super) fn relu(g_row: Option<u32>, scope: Scope) -> Code {
 }
 
 /// `SIGMOID`'s program, then `MUL`'s `x * s` (`SFPMAD(x, s, -0)`, the
-/// operands in `MUL`'s order), and for `SILU_MUL` `MUL`'s `t * y`, `y` at `y_row`. The
+/// operands in `MUL`'s order), and for `SILU_MUL` `MUL`'s `t * y`, `y` at `y_row`. The first product makes
+/// a NaN of a NaN `x` whatever the sigmoid, which leaves its own out (`logistic`). The
 /// sigmoid and the product stay in registers where the separate ops
 /// store and reload them as FP32: neither is ever a denormal (every
 /// `SFPMAD` result is flushed, and sigmoid's other results are 0.5 or a
@@ -115,8 +116,7 @@ pub(super) fn silu(y_row: Option<u32>, scope: Scope) -> Code {
     let mut p = Program::over(scope);
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Fp32, A_ROW + o);
-        sigmoid_program(p, SPILL_ROW + o);
-        p.load(LReg::L0, Format::Fp32, A_ROW + o);
+        logistic(p, LReg::L1);
         p.mul(LReg::L0, LReg::L7, LReg::L2);
         if let Some(y) = y_row {
             p.load(LReg::L1, Format::Fp32, y + o);
@@ -148,7 +148,7 @@ pub(super) fn log_sigmoid_backward(scope: Scope) -> Code {
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L1, Format::Fp32, A_ROW + o);
         p.neg(LReg::L1, LReg::L0);
-        sigmoid_program(p, SPILL_ROW + o);
+        sigmoid_program(p);
         p.load(LReg::L1, Format::Fp32, B_ROW + o);
         p.mul(LReg::L1, LReg::L7, LReg::L2);
         p.store(LReg::L2, Format::Fp32, OUT_ROW + o);

@@ -46,6 +46,7 @@ pub use exp_log::{
     LOG_BOUND,
 };
 pub(crate) use facts::{Facts, RowLimit};
+pub(crate) use hyperbolic::logistic;
 pub use hyperbolic::{
     asinh_acosh_program, atanh_program, log_sigmoid_program, sigmoid_program, sinh_cosh_program,
     tanh_program, ACOSH_BOUND, ASINH_BOUND, ATANH_BOUND, COSH_BOUND, LOG_SIGMOID_BOUND,

@@ -833,6 +833,12 @@ impl Program {
         self.recip_specials(x, d, t0, t1, max);
     }
 
+    /// A Newton step of `y` towards `1/x`: `y += y (1 - x y)`; `t` scratch.
+    pub(crate) fn recip_step(&mut self, x: LReg, y: LReg, t: LReg) {
+        self.nmad(x, y, LReg::ONE, t);
+        self.mad(t, y, y, y);
+    }
+
     /// [`Program::recip`]'s first stage: the seed and its two steps, scaled where `|x| > 2^100`.
     pub(crate) fn recip_steps(&mut self, x: LReg, d: LReg, t0: LReg, t1: LReg, max: LReg) {
         assert!(d != x && t0 != x && t1 != x && d != t0 && d != t1 && t0 != t1);
@@ -845,19 +851,15 @@ impl Program {
                 p.loadi_bits(max, 0x1f80_0000); // 2^-64
                 p.mul(x, max, t1);
                 p.approx_recip(t1, d);
-                for _ in 0..2 {
-                    p.nmad(t1, d, LReg::ONE, t0);
-                    p.mad(t0, d, d, d);
-                }
+                p.recip_step(t1, d, t0);
+                p.recip_step(t1, d, t0);
                 p.mul(d, max, d);
                 p.loadi_bits(max, f32::MAX.to_bits());
             },
             |p| {
                 p.approx_recip(x, d);
-                for _ in 0..2 {
-                    p.nmad(x, d, LReg::ONE, t0);
-                    p.mad(t0, d, d, d);
-                }
+                p.recip_step(x, d, t0);
+                p.recip_step(x, d, t0);
             },
         );
     }

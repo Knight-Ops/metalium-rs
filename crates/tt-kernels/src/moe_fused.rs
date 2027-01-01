@@ -35,7 +35,7 @@ use crate::matmul::{
 };
 use crate::memo::KeptPrograms;
 use crate::probe::Probe;
-use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
+use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::sfpu_roles::{Role, SfpuRoles};
 use crate::tensor::{
@@ -80,7 +80,7 @@ fn fault() -> Option<MoeFault> {
 
 /// The math SFPU program for `out = (silu(a) * b) * c`, where `c` has already been
 /// column-broadcast into `C_ROW`. Matches `SILU_MUL` followed by `MUL` bit for bit:
-/// - `SILU_MUL`: `sigmoid(a)` -> `L7`, `t = a * L7`, `m = t * b`, stored in `OUT_ROW`
+/// - `SILU_MUL`: `logistic(a)` -> `L7`, `t = a * L7`, `m = t * b`, stored in `OUT_ROW`
 /// - `MUL`: `m * c`, stored in `OUT_ROW`.
 ///
 /// Leaves `C_ROW` untouched.
@@ -88,8 +88,7 @@ fn swiglu_mul_col_math(out: Out, fault: Option<MoeFault>) -> crate::code::Code {
     let mut p = Program::new();
     p.for_each_row_group(64, |p, o| {
         p.load(LReg::L0, Format::Fp32, A_ROW + o);
-        sfpu::ops::sigmoid_program(p, SPILL_ROW + o);
-        p.load(LReg::L0, Format::Fp32, A_ROW + o);
+        sfpu::ops::logistic(p, LReg::L1);
         p.mul(LReg::L0, LReg::L7, LReg::L2);
         if fault != Some(MoeFault::DropUp) {
             p.load(LReg::L1, Format::Fp32, B_ROW + o);
