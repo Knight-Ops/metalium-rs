@@ -17569,3 +17569,6 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **`conv2d`'s gradients as one select and one product each** (2027-01-01, card 0, `25d9cc6c` against main `f87f5ed4`, reference contract, `cargo xtask bench --filter
   bench_training::mnist_cnn`, medians of three runs, turn about on a quiet host): the CNN's step 27.97 and 27.98 ms -> 24.53 and 24.51 (12%; `1798788938`, `1798789468` and
   `1798789043`, `1798789268`), burn-flex 1.18-1.34. No gain was predicted beforehand. The row this replaces had 31.4 ms, of an older build.
+- **Pooling by a select a tap** (2027-01-01, card 0, `32487346` against `25d9cc6c`, reference contract, `cargo xtask bench --filter bench_training::mnist_cnn`, medians of
+  three runs, turn about on a quiet host): the CNN's step 24.53 and 24.51 ms -> 16.63 and 16.37 (33%; `1798789043`, `1798789268` and `1798789138`, `1798789203`), burn-flex
+  1.27-1.34. No gain was predicted beforehand.
