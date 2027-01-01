@@ -120,6 +120,12 @@ fn mnist_default() {
 
 #[test]
 #[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
+fn mnist_cnn() {
+    mnist("MNIST CNN", &["--model", "cnn"]);
+}
+
+#[test]
+#[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
 fn transformer() {
     let (mut card, mut host) = (Vec::new(), Vec::new());
     for _ in 0..RUNS {
