@@ -185,8 +185,10 @@ impl<T: Transport> Session<T> {
                 && [g.rows, g.cols] == [1, a.cols]
                 && crate::hyper_fused::grouped_norm_takes(tpg)
             {
+                let packed = self.kept_packed_row(g)?;
+                let scale = crate::hyper_fused::ScaleRow::new(g, packed.as_ref());
                 let work = self.dram_state().and_then(|d| {
-                    crate::hyper_fused::grouped_norm(&mut d.alloc, a, g, groups, eps, units)
+                    crate::hyper_fused::grouped_norm(&mut d.alloc, a, scale, groups, eps, units)
                 })?;
                 let (_, xn) = self.submit_norm(work)?;
                 return Ok(xn);

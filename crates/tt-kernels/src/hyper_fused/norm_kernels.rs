@@ -5,7 +5,8 @@ use tt_isa::l1::SLOT_DATA;
 use tt_isa::tile::L1Format;
 
 use super::{
-    ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR, UNPACK_STRIDE_GPR,
+    ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR, SCALE_STRIDE_GPR,
+    UNPACK_STRIDE_GPR,
 };
 use crate::code::{LoopedRoles, Programs};
 use crate::datapath::{pack_dest_units, tile_base_units, unpack_datums_to_dst_gpr};
@@ -217,8 +218,11 @@ impl Phase0 {
 /// `(x / broadcast_col0(stat)) * row_broadcast(scale)` into `out`.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Phase1 {
-    /// Where the strip, the scale, the statistic and the result lie.
+    /// Where the strip, the first tile's row of the scale, the statistic and the result lie.
     pub(super) at: [u32; 4],
+    /// Bytes from a tile's row of the scale to the next one's: a slot, or a face row where they lie packed in one
+    /// tile. Its second half is a face on in both.
+    pub(super) scale_step: u64,
     pub(super) cols: usize,
     pub(super) sems: SfpuSemaphores,
     pub(super) skip_scale: bool,
@@ -240,17 +244,18 @@ impl Phase1 {
 
         roles.unpack.set(UNPACK_STRIDE_GPR, stride);
         roles.unpack.read_from(A_GPR, x_at, stride);
-        roles.unpack.read_from(B_GPR, scale_at, stride);
-        roles
-            .unpack
-            .read_from(B_FACE1_GPR, scale_at + 4 * 256, stride);
+        let scale_step = tile_base_units(self.scale_step);
+        roles.unpack.set(SCALE_STRIDE_GPR, scale_step);
+        for (gpr, face) in [(B_GPR, 0), (B_FACE1_GPR, 4 * 256)] {
+            roles.unpack.read_from(gpr, scale_at + face, scale_step);
+        }
         roles.unpack.read_at(C_GPR, stat_at);
         let next = |unpack: &mut Role| {
             unpack.unpack(A_GPR, Some(UNPACK_STRIDE_GPR), A_ROW);
             // The scale's one row, of each upper face, four times over.
             for (face, gpr) in [(0, B_GPR), (1, B_FACE1_GPR)] {
                 for r in 0..4 {
-                    let step = (r == 0).then_some(UNPACK_STRIDE_GPR);
+                    let step = (r == 0).then_some(SCALE_STRIDE_GPR);
                     let row = B_ROW + 4 * face + r;
                     unpack.extend(unpack_datums_to_dst_gpr(gpr, step, 16, row));
                 }
