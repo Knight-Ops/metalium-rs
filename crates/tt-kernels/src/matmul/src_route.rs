@@ -158,7 +158,7 @@ impl SrcRoute {
     }
 
     /// Bytes of a face row of a one-row `A` packed `[K / 32, 32]` in `A`'s format
-    /// ([`crate::tensor::pack_row`], [`packed_a_pairs`]): 64 for FP32, 32 for BF16.
+    /// ([`crate::tensor::pack_row`], [`packed_a_pairs`](super::packed_a_pairs)): 64 for FP32, 32 for BF16.
     pub const fn packed_row_bytes(self) -> u32 {
         match self.packed_a() {
             Some(format) => crate::tensor::packed_row_bytes(format),

@@ -10,47 +10,17 @@
 
 #![cfg(feature = "silicon")]
 
-use tt_device::tlb::WindowKind;
-use tt_kernels::mesh::Mesh;
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::TileChoice;
 use tt_kernels::tensor::Elem;
 use tt_tests::tp::{
     self, a_traced_chain_of_gathers_replays, a_traced_chain_of_gathers_replays_lagged,
     split_gathered_is_the_whole_product, Split,
 };
-use tt_ttsim::fork_scope;
-
-fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sessions = Vec::new();
-        for card in [0u16, 1] {
-            let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-                .unwrap_or_else(|e| panic!("card {card}: {e}"));
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
-            sessions.push(s);
-        }
-        let links = {
-            let [a, b] = &mut sessions[..] else {
-                unreachable!()
-            };
-            let (da, db) = (a.device(), b.device());
-            let wa = da.alloc_window(WindowKind::TwoMib).unwrap();
-            let wb = db.alloc_window(WindowKind::TwoMib).unwrap();
-            tt_tests::bench::wait_for_links(da, &wa, db, &wb, 2, std::time::Duration::from_secs(10))
-        };
-        let sessions: [Session<tt_kmd::Kmd>; 2] = sessions.try_into().ok().unwrap();
-        let mut mesh =
-            Mesh::new(sessions, [links[0], links[1]], tt_firmware_images::ETH_E1).unwrap();
-        f(&mut mesh);
-    }) {
-        panic!("{e}");
-    }
-}
+use tt_tests::two_chips::with_mesh;
 
 #[test]
 fn split_products_gathered_into_views_are_the_whole_product() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for (m, k, n) in [(1, 2048, 2048), (1, 2048, 8192), (32, 512, 320)] {
             for (packed, out) in [(false, Elem::F32), (true, Elem::F32), (true, Elem::BF16)] {
                 split_gathered_is_the_whole_product(
@@ -70,7 +40,7 @@ fn split_products_gathered_into_views_are_the_whole_product() {
 
 #[test]
 fn a_traced_chain_of_gathers_into_views_replays() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for (packed, out) in [(false, Elem::F32), (true, Elem::BF16)] {
             a_traced_chain_of_gathers_replays(
                 mesh,
@@ -90,7 +60,7 @@ fn a_traced_chain_of_gathers_into_views_replays() {
 /// exchange's barriers kept (`tt_kernels::barriers`; run `1795981347` failed without them).
 #[test]
 fn a_traced_chain_with_a_card_behind_replays() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for lag in [0usize, 1] {
             for (packed, out) in [(false, Elem::F32), (true, Elem::BF16)] {
                 a_traced_chain_of_gathers_replays_lagged(
@@ -113,7 +83,7 @@ fn a_traced_chain_with_a_card_behind_replays() {
 /// that signals before its writes are acknowledged was not caught: they arrive before the reader.)
 #[test]
 fn exchanges_are_read_as_they_land() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         let shapes = [(1, 32), (1, 512), (32, 480), (160, 1024)];
         tp::exchanges_are_read_as_they_land(mesh, &shapes, 20);
     });

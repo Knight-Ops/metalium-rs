@@ -9,12 +9,12 @@ use super::config::GateActivation;
 use crate::nn::rms;
 
 /// The DeltaNet's output norm: `rms(x) weight act(z)`, the RMS in F32, the scale in `x`'s dtype;
-/// `act` is [`Qwen35Config::output_gate`].
+/// `act` is [`Qwen35Config::output_gate`](super::Qwen35Config::output_gate).
 #[derive(Module, Debug)]
 pub struct GatedNorm<B: Backend> {
     pub(super) weight: Param<Tensor<B, 1>>,
-    /// `weight` over every head's columns, `[heads width]` ([`Qwen35::prepared`]): the norm as one
-    /// grouped norm over token-major rows ([`Self::forward_grouped`]).
+    /// `weight` over every head's columns, `[heads width]` ([`Qwen35::prepared`](super::Qwen35::prepared)): the norm as
+    /// one grouped norm over token-major rows ([`Self::forward_grouped`]).
     pub(super) weight_heads: Option<Param<Tensor<B, 1>>>,
     eps: f64,
     /// The gate is `sigmoid(z)` ([`GateActivation::Sigmoid`]) rather than `silu(z)`.

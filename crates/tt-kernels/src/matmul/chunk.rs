@@ -15,7 +15,7 @@ pub struct ChunkShape {
     pub tiles: [usize; 3],
 }
 
-/// Whether a `[mc, kc, nc]`-tile run fits: its L1 layout ([`plan_layout`]) and
+/// Whether a `[mc, kc, nc]`-tile run fits: its L1 layout ([`plan_layout`](super::layout::plan_layout)) and
 /// every role program in its slot, measured by building the programs rather than
 /// by a formula that could drift from them.
 pub fn chunk_fits(tiles: [usize; 3], route: SrcRoute, fidelity: Fidelity) -> bool {
@@ -85,8 +85,8 @@ pub fn plan_in(
 /// answer is the same: the chunk it chose is the widest that fits, so it stands while that chunk's
 /// own probe layout fits (`A` unpacked, as [`chunk_fits_in`] lays it out), and a smaller arena
 /// narrows it (`docs/guide/l1-residency.md`: at `K` = 2048, `DATA.end` less 110,464
-/// bytes). [`Staging::SlotsHalf`] holds it in [`half`] the arena, which keeps it while the arena
-/// is twice the probe on [`half`]'s 4096-byte boundary. 0 for [`Staging::Host`], whose layout is
+/// bytes). [`Staging::SlotsHalf`] holds it in [`half`](crate::l1::half) the arena, which keeps it while the arena
+/// is twice the probe on [`half`](crate::l1::half)'s 4096-byte boundary. 0 for [`Staging::Host`], whose layout is
 /// not planned in the arena.
 pub fn plan_floor(
     mkn: [usize; 3],

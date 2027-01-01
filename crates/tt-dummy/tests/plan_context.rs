@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Once;
 
 use tt_device::{Bar, ConfigOffset, Device, HostMemory, Transport};
 use tt_dummy::transport::DummyTransport;
@@ -61,6 +62,10 @@ type Card = Session<Faulty>;
 const REGION: u64 = 64 << 10;
 
 fn session() -> Card {
+    // A dummy's times are no card's: with the caches on, the blocks a test here measures would be kept where a card
+    // looks for its own, and the next run would find them there and measure nothing.
+    static NO_CACHES: Once = Once::new();
+    NO_CACHES.call_once(|| std::env::set_var("TT_CACHE", "0"));
     let f = Fixture::parse(tt_dummy::fixture::DEV_FIXTURE, None).unwrap();
     let dev = Device::open(Faulty(tt_dummy::transport(&f, 0).unwrap())).unwrap();
     let count = TileChoice::Count(4);

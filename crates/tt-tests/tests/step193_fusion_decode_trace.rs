@@ -33,10 +33,11 @@ use burn::record::{BinBytesRecorder, FullPrecisionSettings, Recorder};
 use burn::tensor::backend::Backend;
 use burn::tensor::Tensor;
 use burn_tt::{Tt, TtBackend, TtDevice};
-use ladder_support::{assert_same, bits, prompt};
+use ladder_support::{assert_same, prompt};
 use tt_models::generate::{generate_fixed, Generation, Shapes, TracedBackend, TracedGenerator};
 use tt_models::llama::{Llama, LlamaConfig};
 use tt_tests::burn_device::{assert_native_model, with_device, with_device_uncached, Config};
+use tt_tests::compare::bits;
 
 const MAX_LEN: usize = 16;
 const BUCKETS: [usize; 2] = [4, 8];

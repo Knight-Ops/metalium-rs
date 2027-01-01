@@ -9,7 +9,7 @@
 //! Every result read after the block (not read for the last time inside it, nor dropped) is an
 //! output.
 //!
-//! At execution ([`execute`]) the graph is cut into runs ([`tt_kernels::sfpu::chain::plan`]:
+//! At execution ([`execute`](super::execute)) the graph is cut into runs ([`tt_kernels::sfpu::chain::plan`]:
 //! at most three operands, a result read outside ends a run, a run's program fits its slot at the
 //! rows it runs), each run one op: its link's own kind for a run of one, a chain kind for more.
 //! Only on plain F32 storage in `ElementwiseMode::Sfpu`, where the separate ops are SFPU ops on
@@ -33,7 +33,7 @@
 //!   of such a split tensor may then read `s.reshape([.., k, 1])`, `s` an operand `[.., k]` from
 //!   outside, as a column-block operand: at execution `s` is spread
 //!   ([`tt_kernels::tensor::spread_cols`]) and read beside each of `w`'s blocks of tiles
-//!   ([`tt_kernels::tile_op::eltwise_spread`]), the same op over `s` broadcast. A mixture of
+//!   (`tt_kernels::tile_op::eltwise_spread`), the same op over `s` broadcast. A mixture of
 //!   experts' `act(g, u).reshape([t, k, ff]) * w.reshape([t, k, 1])` and the reshape back are then
 //!   one op with the activation, which writes what the `down` product reads. A split is taken only
 //!   after a graph that already pays and only where column blocks read it next; otherwise the

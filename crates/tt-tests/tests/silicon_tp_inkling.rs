@@ -401,85 +401,98 @@ fn probe_context_capacity_on_two_cards() {
                 gib(trace_gddr),
                 gib(free)
             );
-            // The decode step, after a short prompt.
             let short = prompt(32);
-            match g.generate_tokens(&short, 33) {
-                Ok(t) => {
-                    let ms: Vec<f64> = t.times[1..].iter().map(|t| t.as_secs_f64() * 1e3).collect();
-                    println!(
-                        "MEASURE inkling context: max_len {max_len}: decode step after 32 \
-                         tokens, median {:.2} ms over {} steps",
-                        median(&ms),
-                        ms.len()
-                    );
-                }
-                Err(e) => println!("MEASURE inkling context: max_len {max_len}: decode: {e}"),
-            }
-            // A sampled step (`temperature` 1, `top_p` 0.95): `choose` runs eagerly over the logits
-            // the trace left (the nucleus' cut-off by halving, then Gumbel-max).
-            let sampler = tt_models::generate::Sampler::Sample {
-                temperature: 1.0,
-                top_k: None,
-                top_p: Some(0.95),
-                seed: 7,
-            };
-            let mut draws = tt_models::generate::Draws::new(7);
-            let sampled =
-                g.prefill_token_with(&short, &sampler, &mut draws)
-                    .and_then(|mut next| {
-                        let mut ms = Vec::new();
-                        for i in 0..4 {
-                            let t0 = std::time::Instant::now();
-                            next =
-                                g.decode_token_with(next, short.len() + i, &sampler, &mut draws)?;
-                            ms.push(t0.elapsed().as_secs_f64() * 1e3);
-                        }
-                        Ok(ms)
-                    });
-            match sampled {
-                Ok(ms) => println!(
-                    "MEASURE inkling context: max_len {max_len}: a sampled decode step (temperature \
-                     1, top_p 0.95), median {:.1} ms over {} steps: {ms:.1?}",
-                    median(&ms),
-                    ms.len()
-                ),
-                Err(e) => println!("MEASURE inkling context: max_len {max_len}: sampled: {e}"),
-            }
+            time_a_step(&g, &short, max_len);
+            time_a_sampled_step(&g, &short, max_len);
             for n in list("TT_INKLING_PROMPTS", "256,1024,2048") {
                 if n + 8 > max_len {
                     continue;
                 }
-                let p = prompt(n);
-                let t0 = std::time::Instant::now();
-                let first = g.prefill_token(&p, &mut tt_models::generate::Draws::new(0));
-                let ttft = t0.elapsed().as_secs_f64() * 1e3;
-                let step = first.and_then(|tok| {
-                    let mut ms = Vec::new();
-                    let mut next = tok;
-                    for i in 0..8 {
-                        let t0 = std::time::Instant::now();
-                        next =
-                            g.decode_token(next, n + i, &mut tt_models::generate::Draws::new(0))?;
-                        ms.push(t0.elapsed().as_secs_f64() * 1e3);
-                    }
-                    Ok(median(&ms))
-                });
-                match step {
-                    Ok(s) => println!(
-                        "MEASURE inkling context: max_len {max_len}: {n}-token prompt, first \
-                         token {ttft:.1} ms ({:.0} tokens/s), then a step {s:.2} ms",
-                        n as f64 / ttft * 1e3
-                    ),
-                    Err(e) => {
-                        println!(
-                            "MEASURE inkling context: max_len {max_len}: {n}-token prompt: {e}"
-                        );
-                    }
-                }
+                time_a_prompt(&g, &prompt(n), max_len);
             }
             drop(g);
         }
     }) {
         panic!("{e}");
+    }
+}
+
+/// The decode step, after a short prompt.
+fn time_a_step(g: &TracedGenerator<'_, Inkling<burn_tt::Tt>>, short: &[i32], max_len: usize) {
+    match g.generate_tokens(short, 33) {
+        Ok(t) => {
+            let ms: Vec<f64> = t.times[1..].iter().map(|t| t.as_secs_f64() * 1e3).collect();
+            println!(
+                "MEASURE inkling context: max_len {max_len}: decode step after 32 \
+                         tokens, median {:.2} ms over {} steps",
+                median(&ms),
+                ms.len()
+            );
+        }
+        Err(e) => println!("MEASURE inkling context: max_len {max_len}: decode: {e}"),
+    }
+}
+
+/// A sampled step (`temperature` 1, `top_p` 0.95): `choose` runs eagerly over the logits
+/// the trace left (the nucleus' cut-off by halving, then Gumbel-max).
+fn time_a_sampled_step(
+    g: &TracedGenerator<'_, Inkling<burn_tt::Tt>>,
+    short: &[i32],
+    max_len: usize,
+) {
+    let sampler = tt_models::generate::Sampler::Sample {
+        temperature: 1.0,
+        top_k: None,
+        top_p: Some(0.95),
+        seed: 7,
+    };
+    let mut draws = tt_models::generate::Draws::new(7);
+    let sampled = g
+        .prefill_token_with(short, &sampler, &mut draws)
+        .and_then(|mut next| {
+            let mut ms = Vec::new();
+            for i in 0..4 {
+                let t0 = std::time::Instant::now();
+                next = g.decode_token_with(next, short.len() + i, &sampler, &mut draws)?;
+                ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok(ms)
+        });
+    match sampled {
+        Ok(ms) => println!(
+            "MEASURE inkling context: max_len {max_len}: a sampled decode step (temperature \
+                     1, top_p 0.95), median {:.1} ms over {} steps: {ms:.1?}",
+            median(&ms),
+            ms.len()
+        ),
+        Err(e) => println!("MEASURE inkling context: max_len {max_len}: sampled: {e}"),
+    }
+}
+
+/// A prompt to its first token, then eight steps.
+fn time_a_prompt(g: &TracedGenerator<'_, Inkling<burn_tt::Tt>>, p: &[i32], max_len: usize) {
+    let n = p.len();
+    let t0 = std::time::Instant::now();
+    let first = g.prefill_token(p, &mut tt_models::generate::Draws::new(0));
+    let ttft = t0.elapsed().as_secs_f64() * 1e3;
+    let step = first.and_then(|tok| {
+        let mut ms = Vec::new();
+        let mut next = tok;
+        for i in 0..8 {
+            let t0 = std::time::Instant::now();
+            next = g.decode_token(next, n + i, &mut tt_models::generate::Draws::new(0))?;
+            ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(median(&ms))
+    });
+    match step {
+        Ok(s) => println!(
+            "MEASURE inkling context: max_len {max_len}: {n}-token prompt, first \
+                         token {ttft:.1} ms ({:.0} tokens/s), then a step {s:.2} ms",
+            n as f64 / ttft * 1e3
+        ),
+        Err(e) => {
+            println!("MEASURE inkling context: max_len {max_len}: {n}-token prompt: {e}");
+        }
     }
 }

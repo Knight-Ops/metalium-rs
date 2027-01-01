@@ -42,7 +42,7 @@ two crates share are in `[workspace.dependencies]`.
 | Hardware access, any low-level change | [silicon operating notes](docs/learnings/silicon-operating-notes.md), [isa-coverage.md](docs/learnings/isa-coverage.md) |
 | A simulator refusal or mismatch | [ttsim-divergence.md](docs/learnings/ttsim-divergence.md) |
 | Performance work | The `optimization` skill, then [failed-approaches.md](docs/learnings/failed-approaches.md) and [dataflow-compiler.md](docs/learnings/dataflow-compiler.md) (design reference below Burn) |
-| Writing, refactoring, or reviewing Rust | The `rust-code-quality` skill; the open cleanup in [code-quality.md](docs/plans/code-quality.md) |
+| Writing, refactoring, or reviewing Rust | The `rust-code-quality` skill; what is checked and what is meant as it is: [code-quality.md](docs/guide/code-quality.md) |
 | Where the time goes | [profiling.md](docs/learnings/profiling.md), `cargo xtask profile` |
 | Current numbers, history | [performance-scoreboard.md](docs/learnings/performance-scoreboard.md), [performance-log.md](docs/learnings/performance-log.md) |
 | A model | `crates/tt-models/src/<model>/README.md`; serving: [crates/tt-serve](crates/tt-serve/README.md) |
@@ -75,13 +75,14 @@ missing ones with `cargo xtask fetch-ttsim`, `fetch-spec`, `fetch-mnist`, `fetch
 
 Choose checks for the changed layer; CI and `prek.toml` define the full set. Lints are `[workspace.lints]` in `Cargo.toml`
 (`crates/tt-firmware/Cargo.toml` keeps a copy: change both), their thresholds `clippy.toml`, and those turned down in
-[code-quality.md](docs/plans/code-quality.md#clippys-lints):
+[code-quality.md](docs/guide/code-quality.md#clippys-lints):
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask sim                       # every test, on the simulator; --filter for part of them
 cargo test --doc --workspace
+RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --document-private-items   # links in doc comments
 cargo test --workspace --features tt-tests/silicon --no-run
 cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings
 cargo xtask check-features            # clippy on the builds --workspace does not make; a new feature gets a line

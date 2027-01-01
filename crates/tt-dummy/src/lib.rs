@@ -36,7 +36,7 @@ pub fn transport(fixture: &Fixture, card: u16) -> Result<DummyTransport, String>
     wired(fixture, card, Wires::default())
 }
 
-/// [`transport`], cabled to the cards opened with the same `wires`.
+/// [`transport()`], cabled to the cards opened with the same `wires`.
 fn wired(fixture: &Fixture, card: u16, wires: Wires) -> Result<DummyTransport, String> {
     let c = fixture
         .card(card)

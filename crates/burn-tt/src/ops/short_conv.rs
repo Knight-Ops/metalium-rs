@@ -121,8 +121,8 @@ pub fn conv_state_shift<B: burn_backend::Backend>(
 
 pub use tt_kernels::causal_conv::Epilogue as ConvEpilogue;
 
-/// `epilogue` of the causal depthwise convolution of `x` (`[1, t, c]`) after the `past = (k -
-/// 1) dilation` rows of `state` (`[1, past, c]`), with `taps` (`[1, k, c]`, row `j` the window's
+/// `epilogue` of the causal depthwise convolution of `x` (`[1, t, c]`) after the
+/// `past = (k - 1) dilation` rows of `state` (`[1, past, c]`), with `taps` (`[1, k, c]`, row `j` the window's
 /// `j`th input, the oldest first) at `dilation`: `y[i] = sum_j taps[j] [state, x][i + j
 /// dilation]`, summed in tap order, as one op on the card (`Session::causal_conv`), bit for bit
 /// the composition `cat`, slices, `x * tap` and `acc + product` a tap, then the epilogue's ops

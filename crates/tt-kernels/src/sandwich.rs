@@ -22,7 +22,7 @@
 //! **Contract.** The performance contract (ADR 0008): deterministic, and not bit for bit the ops
 //! composed. The norm multiplies by the statistic's reciprocal where the composition divides by it,
 //! the parts of a row are this module's ([`part_tiles`], a function of the shape alone), and a BF16
-//! result is rounded to nearest with ties away from zero. [`reference`] predicts every bit.
+//! result is rounded to nearest with ties away from zero. [`reference`](mod@reference) predicts every bit.
 
 use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 

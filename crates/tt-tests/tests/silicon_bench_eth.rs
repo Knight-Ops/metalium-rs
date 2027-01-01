@@ -22,7 +22,8 @@ use tt_device::tlb::WindowKind;
 use tt_device::Window;
 use tt_isa::eth::mover::{Event, MAX_LEN};
 use tt_kernels::link::{discover, Dest, Dir, EthEvent, Link, Mover, Source};
-use tt_tests::bench::{pattern, report, report_rate, with_cards, Conditions, Peak, Stats, REPS};
+use tt_tests::bench::{report, report_rate, with_cards, Conditions, Peak, Stats, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 
 const SIZES: [u32; 6] = [16, 4 << 10, 16 << 10, 32 << 10, 64 << 10, 128 << 10];
@@ -376,6 +377,36 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
             host.push(wall);
         }
     }
+    report_streams(p, plan, label, &per_stream, host);
+    // The bytes arrived, on every receiving end.
+    for &(li, dir) in plan {
+        let m = &movers[mi(li)];
+        let mut back = vec![0u8; len as usize];
+        match dir {
+            Dir::AToB => m.landed(p.b, &p.wb, dir, &mut back).unwrap(),
+            Dir::BToA => m.landed(p.a, &p.wa, dir, &mut back).unwrap(),
+        }
+        assert!(
+            back == data,
+            "{label}: link {li} {dir:?} did not arrive intact"
+        );
+    }
+    for &li in &used {
+        park(p, p.links[li]);
+    }
+}
+
+/// Each stream's rate, and all of them together against the lanes they use.
+fn report_streams(
+    p: &Pair<'_>,
+    plan: &[(usize, Dir)],
+    label: &str,
+    per_stream: &[Vec<f64>],
+    host: Vec<Duration>,
+) {
+    let len = MAX_LEN;
+    let mut used: Vec<usize> = plan.iter().map(|s| s.0).collect();
+    used.dedup();
     let bytes = (len as usize * STREAM) as f64;
     let link = Conditions::eth_link();
     let port = Conditions::eth_port();
@@ -431,22 +462,6 @@ fn streams(p: &mut Pair<'_>, plan: &[(usize, Dir)], label: &str) {
         peak.name,
         peak.bytes_per_sec / 1e9
     );
-    // The bytes arrived, on every receiving end.
-    for &(li, dir) in plan {
-        let m = &movers[mi(li)];
-        let mut back = vec![0u8; len as usize];
-        match dir {
-            Dir::AToB => m.landed(p.b, &p.wb, dir, &mut back).unwrap(),
-            Dir::BToA => m.landed(p.a, &p.wa, dir, &mut back).unwrap(),
-        }
-        assert!(
-            back == data,
-            "{label}: link {li} {dir:?} did not arrive intact"
-        );
-    }
-    for &li in &used {
-        park(p, p.links[li]);
-    }
 }
 
 /// One link, one direction, back to back: today's protocol's steady state.

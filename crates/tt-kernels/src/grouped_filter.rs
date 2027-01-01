@@ -18,7 +18,7 @@
 //!    must start where a face's do ([`takes`]), and its first row's are put to zero.
 //!
 //! **Contract.** The performance contract (ADR 0008): deterministic, and not bit for bit the ops
-//! composed, which add the stream last. [`reference`] predicts every bit. A BF16 result is rounded to
+//! composed, which add the stream last. [`reference`](mod@reference) predicts every bit. A BF16 result is rounded to
 //! nearest with ties away from zero.
 
 use std::collections::BTreeMap;

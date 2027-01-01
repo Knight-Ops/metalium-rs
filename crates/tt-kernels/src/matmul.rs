@@ -2,7 +2,7 @@
 //! unpack role's configuration, and the math role's RWC and address-modifier
 //! setup.
 //!
-//! Established one block at a time by `tests/step9_matmul.rs`; it lives here so
+//! Established one block at a time by `crates/tt-tests/tests/matmul/step9_matmul.rs`; it lives here so
 //! the tile and multi-tile gates build on the same configuration rather than on
 //! a copy of it.
 

@@ -1,12 +1,12 @@
 //! Grid distribution (X3): an op's output items dealt over units in contiguous runs.
 //!
 //! Items are the parallel iterators' tiles, row-major; each folds [`TileOp::weight`] tiles of
-//! input. A run holds at most the body's group ([`Microkernel::group`]). Where the op is long
-//! enough on every unit, runs are pipelined: staged in alternating halves of the arena, so a
+//! input. A run holds at most the body's group ([`Microkernel::group`](super::Microkernel::group)). Where the op is
+//! long enough on every unit, runs are pipelined: staged in alternating halves of the arena, so a
 //! unit's mover moves one run while its roles compute another (`tensor::pipelined_runs`).
 //!
-//! A body that computes blocks ([`Microkernel::block`]) is dealt blocks instead: the two parallel
-//! iterators' tiles cut into `[rows, cols]` blocks, rows outer, a block a run.
+//! A body that computes blocks ([`Microkernel::block`](super::Microkernel::block)) is dealt blocks instead: the two
+//! parallel iterators' tiles cut into `[rows, cols]` blocks, rows outer, a block a run.
 //!
 //! An operand whose map does not use the innermost parallel iterator reads one tile for a whole
 //! row of items. Where runs that keep inside one such row are cheaper in transfers than the

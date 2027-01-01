@@ -34,6 +34,7 @@ use burn_tt::distributed::ReduceOp;
 use burn_tt::{TtBackend, TtDevice};
 use tt_mnist::dp::{self, Fold, Reducer, TtReducer};
 use tt_tests::burn_device::{with_devices, Config};
+use tt_tests::compare::{bits, values_of};
 use tt_tests::mnist::{self, Split, PIXELS};
 use tt_ttsim::outside_fork;
 
@@ -129,14 +130,6 @@ fn labels<B: Backend>(
     Tensor::from_data(TensorData::new(y, [n]), device)
 }
 
-fn values<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
-    t.into_data().to_vec::<f32>().unwrap()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 /// Every parameter's gradient in `grads`, in `model`'s order (l1.weight, l1.bias, l2.weight,
 /// l2.bias), read back.
 fn grad_values<B: AutodiffBackend>(model: &Mlp<B>, grads: &GradientsParams) -> Vec<Vec<f32>> {
@@ -147,7 +140,7 @@ fn grad_values<B: AutodiffBackend>(model: &Mlp<B>, grads: &GradientsParams) -> V
         let bg = grads
             .get::<B::InnerBackend, 1>(l.bias.as_ref().unwrap().id)
             .expect("bias gradient");
-        [values(wg), values(bg)]
+        [values_of(wg), values_of(bg)]
     };
     let [a, b] = w(&model.l1);
     let [c, d] = w(&model.l2);
@@ -157,8 +150,8 @@ fn grad_values<B: AutodiffBackend>(model: &Mlp<B>, grads: &GradientsParams) -> V
 fn weights<B: Backend>(model: &Mlp<B>) -> Vec<u32> {
     let mut v = Vec::new();
     for l in [&model.l1, &model.l2] {
-        v.extend(bits(&values(l.weight.val())));
-        v.extend(bits(&values(l.bias.as_ref().unwrap().val())));
+        v.extend(bits(&values_of(l.weight.val())));
+        v.extend(bits(&values_of(l.bias.as_ref().unwrap().val())));
     }
     v
 }
@@ -239,12 +232,12 @@ fn one_card_step0<B: AutodiffBackend>(
     let n = RANKS * SHARD;
     let x = images::<B>(split, 0, n, device).to_device(device);
     let logits = model.forward(x.clone());
-    let hidden = values(model.hidden(x));
+    let hidden = values_of(model.hidden(x));
     let loss = CrossEntropyLossConfig::new()
         .init(device)
         .forward(logits.clone(), labels::<B>(split, 0, n, device));
     let grads = GradientsParams::from_grads(loss.backward(), &model);
-    (grad_values(&model, &grads), values(logits), hidden)
+    (grad_values(&model, &grads), values_of(logits), hidden)
 }
 
 /// Each rank's step-0 logits (its own rows), read back.
@@ -252,7 +245,7 @@ fn dp_logits0<B: Backend>(split: &Split, init: &Init, devices: &[B::Device]) -> 
     let mut out = Vec::new();
     for (r, d) in devices.iter().enumerate() {
         let model = Mlp::<B>::new(init, d);
-        out.extend(values(
+        out.extend(values_of(
             model.forward(images::<B>(split, r * SHARD, SHARD, d).to_device(d)),
         ));
     }
@@ -530,27 +523,7 @@ fn train_dp_traced_from(
         )
     };
     let sets: Vec<burn_tt::resident::ResidentSet> = match resident {
-        true => devices
-            .iter()
-            .map(|d| {
-                let labels: Vec<i32> = split.labels[..SAMPLES]
-                    .iter()
-                    .map(|&l| i32::from(l))
-                    .collect();
-                burn_tt::resident::ResidentSet::upload(
-                    d,
-                    vec![
-                        TensorData::new(
-                            split.images[..SAMPLES * PIXELS].to_vec(),
-                            [SAMPLES, PIXELS],
-                        ),
-                        TensorData::new(labels, [SAMPLES]),
-                    ],
-                    64 << 20,
-                )
-                .unwrap_or_else(|e| panic!("{e}"))
-            })
-            .collect(),
+        true => devices.iter().map(|d| resident_set(split, d)).collect(),
         false => Vec::new(),
     };
     let idx_rows = |from: usize, r: usize| -> Vec<u32> {
@@ -586,20 +559,7 @@ fn train_dp_traced_from(
                 .iter()
                 .position(|d| *d == idx.device())
                 .expect("a rank's device");
-            let mut cols = sets[r].batch(&idx).into_iter();
-            let x = cols
-                .next()
-                .and_then(burn_tt::resident::Column::float)
-                .unwrap();
-            let y = cols
-                .next()
-                .and_then(burn_tt::resident::Column::int)
-                .unwrap()
-                .reshape([SHARD]);
-            (
-                Tensor::<Ad, 2>::from_inner(x),
-                Tensor::<Ad, 1, Int>::from_inner(y),
-            )
+            selected(&sets[r], &idx)
         } else {
             (
                 Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(TensorPrimitive::Float(
@@ -665,6 +625,44 @@ fn train_dp_traced_from(
         }
     }
     (losses, weights_of())
+}
+
+/// The training set kept on card `d`: its images and its labels.
+fn resident_set(split: &Split, d: &TtDevice) -> burn_tt::resident::ResidentSet {
+    let labels: Vec<i32> = split.labels[..SAMPLES]
+        .iter()
+        .map(|&l| i32::from(l))
+        .collect();
+    burn_tt::resident::ResidentSet::upload(
+        d,
+        vec![
+            TensorData::new(split.images[..SAMPLES * PIXELS].to_vec(), [SAMPLES, PIXELS]),
+            TensorData::new(labels, [SAMPLES]),
+        ],
+        64 << 20,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The batch at the row indices `idx`, selected on the card from the set kept there.
+fn selected(
+    set: &burn_tt::resident::ResidentSet,
+    idx: &Tensor<TtBackend, 1, Int>,
+) -> (
+    Tensor<Autodiff<TtBackend>, 2>,
+    Tensor<Autodiff<TtBackend>, 1, Int>,
+) {
+    let mut cols = set.batch(idx).into_iter();
+    let x = cols
+        .next()
+        .and_then(burn_tt::resident::Column::float)
+        .unwrap();
+    let y = cols
+        .next()
+        .and_then(burn_tt::resident::Column::int)
+        .unwrap()
+        .reshape([SHARD]);
+    (Tensor::from_inner(x), Tensor::from_inner(y))
 }
 
 /// At model scale: the traced data-parallel run (two traces a card, the host-staged

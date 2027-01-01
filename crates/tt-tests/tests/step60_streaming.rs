@@ -5,61 +5,25 @@
 //! model (`sfpu::ops::reference_op`), which the per-kind gates hold to burn-flex.
 //! Serialized against overlapped execution is an extra check, not the oracle.
 
-use burn::tensor::{Tensor, TensorData};
-use burn_flex::{Flex, FlexDevice};
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, TileChoice};
+use tt_kernels::session::Session;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Eltwise};
+use tt_tests::backend::Sess;
+use tt_tests::compare::{bits, flex, values_of};
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
-#[cfg(not(feature = "silicon"))]
-fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    fork_scope(|| {
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        let mut session = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
+    tt_tests::backend::with_tiles(count, |session| {
         // The other paths' gate: products of several tile rows would otherwise run blocked
         // (`docs/guide/matmul.md`; `step229` gates those).
         session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
         session.set_pipeline(true);
-        test(&mut session);
-    })
-    .unwrap();
-}
-
-#[cfg(feature = "silicon")]
-fn with_tiles(count: usize, test: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    fork_scope(|| {
-        let mut session = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        // The other paths' gate: products of several tile rows would otherwise run blocked
-        // (`docs/guide/matmul.md`; `step229` gates those).
-        session.set_block_stream(tt_kernels::tensor::BlockStream::Off);
-        session.set_pipeline(true);
-        test(&mut session);
-    })
-    .unwrap();
+        test(session);
+    });
 }
 
 fn values(count: usize, seed: usize) -> Vec<f32> {
@@ -76,22 +40,11 @@ fn ints(count: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
-fn flex(values: &[f32], rows: usize, cols: usize) -> Tensor<Flex, 2> {
-    Tensor::from_data(TensorData::new(values.to_vec(), [rows, cols]), &FlexDevice)
-}
-
-fn flex_values(tensor: Tensor<Flex, 2>) -> Vec<f32> {
-    tensor.into_data().to_vec::<f32>().unwrap()
-}
-
 /// burn-flex's `input^T @ input`, then its column sums (`Axis::Rows`).
 fn flex_product_and_sum(input: &[f32], width: usize) -> [Vec<f32>; 2] {
     let a = flex(input, width, width);
     let product = a.clone().transpose().matmul(a);
-    [
-        flex_values(product.clone()),
-        flex_values(product.sum_dim(0)),
-    ]
+    [values_of(product.clone()), values_of(product.sum_dim(0))]
 }
 
 fn add<T: tt_device::Transport>(session: &mut Session<T>, input: &DramTensor) -> DramTensor {
@@ -106,10 +59,6 @@ fn add<T: tt_device::Transport>(session: &mut Session<T>, input: &DramTensor) ->
             Some(input),
         )
         .unwrap()
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|value| value.to_bits()).collect()
 }
 
 /// Every SFPU kind, serialized, then captured and replayed, bit for bit to the
@@ -244,7 +193,7 @@ fn default_ownership_matches_flex_with_and_without_overlap() {
             // reused.
             let data = values(512 * 512, 3);
             let input = session.upload(&data, 512, 512).unwrap();
-            let expected = flex_values(flex(&data, 512, 512) * 2.0);
+            let expected = values_of(flex(&data, 512, 512) * 2.0);
             for overlap in [false, true] {
                 session.set_pipeline(overlap);
                 let output = add(session, &input);
@@ -350,7 +299,7 @@ fn streaming_matmul_matches_flex_at_every_fidelity_and_source_format() {
         let data = ints(128 * 128, 47);
         let input = session.upload(&data, 128, 128).unwrap();
         let a = flex(&data, 128, 128);
-        let expected = bits(&flex_values(a.clone().matmul(a.transpose())));
+        let expected = bits(&values_of(a.clone().matmul(a.transpose())));
         for route in [SrcRoute::Tf32FromFp32, SrcRoute::Bf16FromFp32] {
             for fidelity in [
                 Fidelity::Lo,
@@ -488,7 +437,7 @@ fn streaming_ragged_broadcast_and_nonbatched_execution() {
         let (data, row) = (values(65 * 97, 19), values(97, 29));
         let input = session.upload(&data, 65, 97).unwrap();
         let bias = session.upload(&row, 1, 97).unwrap();
-        let expected = flex_values(flex(&data, 65, 97) + flex(&row, 1, 97));
+        let expected = values_of(flex(&data, 65, 97) + flex(&row, 1, 97));
         let run = |session: &mut Session<_>| {
             session
                 .eltwise(
@@ -1156,7 +1105,7 @@ fn streaming_performance_sweep() {
                 let input = session.upload(&data, width, width).unwrap();
                 let expected = {
                     let a = flex(&data, width, width);
-                    bits(&flex_values(match operation {
+                    bits(&values_of(match operation {
                         "add" => a * 2.0,
                         "sum" => a.sum_dim(0),
                         _ => a.clone().matmul(a),
@@ -1264,7 +1213,7 @@ fn streaming_stress() {
                 let product = a.clone().transpose().matmul(a);
                 let doubled = product.clone() * 2.0;
                 [product, doubled.clone(), doubled.sum_dim(0)]
-                    .map(|tensor| bits(&flex_values(tensor)))
+                    .map(|tensor| bits(&values_of(tensor)))
                     .into()
             };
             session.begin_trace().unwrap();

@@ -193,7 +193,7 @@ pub fn reference(op: ScanOp, input: &[f32], rows: usize, cols: usize) -> Vec<f32
         .collect()
 }
 
-/// [`reference`] on raw words: FP32 bit patterns for the FP32 operations
+/// [`reference()`] on raw words: FP32 bit patterns for the FP32 operations
 /// (NaN payloads and signs are kept as words), two's-complement words for the
 /// integer ones.
 pub fn reference_bits(op: ScanOp, input: &[u32], rows: usize, cols: usize) -> Vec<u32> {

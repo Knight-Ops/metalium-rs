@@ -38,7 +38,7 @@ pub(super) fn write_barrier_words<T: Transport>(
 /// The rectangles a barrier release reaches (`dm::BARRIER_RECTS`): every tile of `tiles` but the
 /// first (the leader's), each once, and no other tile -- a row's contiguous runs, merged down
 /// rows where they match -- as `(NOC_RET_ADDR_HI on NoC #0, tile count)`, each checked against
-/// the grid ([`multicast::Rect::new`]). `None` past `dm::BARRIER_RECTS_MAX`.
+/// the grid ([`multicast::Rect::new`](tt_isa::noc::multicast::Rect::new)). `None` past `dm::BARRIER_RECTS_MAX`.
 pub(super) fn release_rects(grid: &Tensix, tiles: &[(u8, u8)]) -> Option<Vec<(u32, u32)>> {
     use tt_isa::noc::multicast::Rect;
     let mut rest: Vec<(u8, u8)> = tiles.iter().skip(1).copied().collect();

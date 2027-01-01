@@ -27,8 +27,9 @@ use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::dm::{DataMover, WriteNoc};
 use tt_tests::backend::{device_index, tensix_grid};
 use tt_tests::bench::{
-    on_card, pattern, report, report_rate, Conditions, Peak, Stats, StreamRegion, UnitStream, REPS,
+    on_card, report, report_rate, Conditions, Peak, Stats, StreamRegion, UnitStream, REPS,
 };
+use tt_tests::data::pattern;
 use tt_tests::harness::{tensix_tile, tile, Dev};
 
 /// L1 the moves land in (or leave from): 256 KiB, clear of the mover's list,
@@ -340,10 +341,6 @@ fn mover_gather_rate() {
         println!("MEASURE skipping mover_gather_rate: only B reads GDDR");
         return;
     }
-    const RECORDS: u32 = 4;
-    const ROWS: u32 = 7;
-    const KT: u32 = 4;
-    const COLS: u32 = 8;
     let slot = dm::BF16_TILE_SLOT as u32;
     on_card(|d| {
         // B's mover with the gather probe (`dm::PROBE_GATHER`), which a `profile` build carries in
@@ -381,26 +378,7 @@ fn mover_gather_rate() {
                 .unwrap();
             let (a_at, b_at) = (L1, L1 + 0x1_0000);
             assert!(b_at + KT * COLS * slot <= L1 + L1_SPAN);
-            let records: Vec<Entry> = (0..RECORDS)
-                .flat_map(|r| {
-                    [
-                        [
-                            record::GATHER,
-                            word.bits(),
-                            a_at,
-                            b_at,
-                            r * ROWS,
-                            ROWS,
-                            r * COLS,
-                            COLS,
-                        ],
-                        a[0],
-                        a[1],
-                        b[0],
-                        b[1],
-                    ]
-                })
-                .collect();
+            let records = gathers(word, (a_at, b_at), &a, &b);
             let mut plain = Vec::new();
             for rec in records.chunks(record::len(record::GATHER)) {
                 record::expand_reads(
@@ -445,104 +423,8 @@ fn mover_gather_rate() {
                     None,
                 );
             }
-            // What a gather's tile read is made of (a `profile` image's probe, `dm::PROBE_GATHER`):
-            // the records again with each tile's checks skipped, its issue skipped (nothing read),
-            // and both; the plain READs beside them for the entry path's cost. At cap 8.
-            one.m.set_in_flight_cap(one.d, &one.w, 8).unwrap();
-            let probe = one.m.mover().at(dm::PROBE_GATHER);
-            use tt_isa::dm::probe_gather::Skip;
-            for (what, skip) in [
-                ("as built", Skip::empty()),
-                ("without its checks", Skip::CHECKS),
-                ("without its issue", Skip::ISSUE),
-                ("without its checks or issue", Skip::CHECKS | Skip::ISSUE),
-                ("without any request (the expansion alone)", Skip::REQUEST),
-            ] {
-                one.d.write32(&one.w, t, probe, skip.word()).unwrap();
-                let cycles = list_cycles(one.d, &one.w, &mut one.m, &records);
-                report(
-                    &format!("gather rate: a tile read {what}, cycles a {slot}-byte tile"),
-                    "cycles",
-                    "device",
-                    cycles.map(|c| c / reads),
-                );
-            }
-            one.d.write32(&one.w, t, probe, 0).unwrap();
-            one.m
-                .set_in_flight_cap(one.d, &one.w, dm::TILE_IN_FLIGHT_CAP)
-                .unwrap();
-            // Roadmap W2, a by-column `B` (`tensor::Layout::ByColumn`, the weights' default): the
-            // same strips with `B` laid by column, read a tile at a time (today's block products:
-            // the record goes out of line, `walk_by_column`), read a column a request
-            // (`RefMarks::L1_BY_COLUMN`, `BSpan`: the one-row products'), and resident (a multicast
-            // `A` sender: only `A` is read, yet the record goes out of line for `B`'s layout);
-            // and the interleaved `A`-only strip for scale. Cycles a tile's worth of bytes.
-            // A tensor laid by column names no slot of its own (`TensorRef::decode`): the
-            // gather's slot steps it.
-            let by_column = TensorRef {
-                ct: COLS * RECORDS,
-                col_tiles: KT,
-                slot: 0,
-                ..tensor
-            }
-            .encode();
-            let mut marked = by_column;
-            record::RefMarks::L1_BY_COLUMN.add_to(&mut marked[0]);
-            let b_resident = word.with(record::GatherFlags::B_RESIDENT);
-            let cases = [
-                (
-                    "B by column, a tile a read",
-                    word,
-                    by_column,
-                    ROWS * KT + KT * COLS,
-                ),
-                (
-                    "B by column, a column a read",
-                    word,
-                    marked,
-                    ROWS * KT + KT * COLS,
-                ),
-                (
-                    "B by column, resident (A only)",
-                    b_resident,
-                    by_column,
-                    ROWS * KT,
-                ),
-                ("B interleaved, resident (A only)", b_resident, b, ROWS * KT),
-            ];
-            for (what, word, b, tiles) in cases {
-                let list: Vec<Entry> = (0..RECORDS)
-                    .flat_map(|r| {
-                        [
-                            [
-                                record::GATHER,
-                                word.bits(),
-                                a_at,
-                                b_at,
-                                r * ROWS,
-                                ROWS,
-                                r * COLS,
-                                COLS,
-                            ],
-                            a[0],
-                            a[1],
-                            b[0],
-                            b[1],
-                        ]
-                    })
-                    .collect();
-                for rec in list.chunks(record::len(record::GATHER)) {
-                    record::expand_reads(rec, |_| 0, |_| Ok(())).unwrap();
-                }
-                let tiles = f64::from(RECORDS * tiles);
-                let cycles = list_cycles(one.d, &one.w, &mut one.m, &list);
-                report(
-                    &format!("gather rate: {what}, cycles a {slot}-byte tile's bytes"),
-                    "cycles",
-                    "device",
-                    cycles.map(|c| c / tiles),
-                );
-            }
+            gather_parts(one, &records, reads, slot);
+            gather_by_column(one, word, &tensor, (a_at, b_at), (&a, &b));
             one.d
                 .write32(&one.w, t, trace, dm::trace_mode::FULL)
                 .unwrap();
@@ -550,6 +432,140 @@ fn mover_gather_rate() {
     });
 }
 
+/// A by-column `B` (`tensor::Layout::ByColumn`, the weights' default): the
+/// same strips with `B` laid by column, read a tile at a time (today's block products:
+/// the record goes out of line, `walk_by_column`), read a column a request
+/// (`RefMarks::L1_BY_COLUMN`, `BSpan`: the one-row products'), and resident (a multicast
+/// `A` sender: only `A` is read, yet the record goes out of line for `B`'s layout);
+/// and the interleaved `A`-only strip for scale. Cycles a tile's worth of bytes.
+fn gather_by_column(
+    one: &mut One<'_>,
+    word: tt_isa::dm::record::GatherWord,
+    tensor: &tt_isa::dm::record::TensorRef,
+    at: (u32, u32),
+    (a, b): (&[Entry; 2], &[Entry; 2]),
+) {
+    use tt_isa::dm::record::{self, TensorRef};
+    let slot = tensor.slot;
+    // A tensor laid by column names no slot of its own (`TensorRef::decode`): the
+    // gather's slot steps it.
+    let by_column = TensorRef {
+        ct: COLS * RECORDS,
+        col_tiles: KT,
+        slot: 0,
+        ..*tensor
+    }
+    .encode();
+    let mut marked = by_column;
+    record::RefMarks::L1_BY_COLUMN.add_to(&mut marked[0]);
+    let b_resident = word.with(record::GatherFlags::B_RESIDENT);
+    let cases = [
+        (
+            "B by column, a tile a read",
+            word,
+            by_column,
+            ROWS * KT + KT * COLS,
+        ),
+        (
+            "B by column, a column a read",
+            word,
+            marked,
+            ROWS * KT + KT * COLS,
+        ),
+        (
+            "B by column, resident (A only)",
+            b_resident,
+            by_column,
+            ROWS * KT,
+        ),
+        (
+            "B interleaved, resident (A only)",
+            b_resident,
+            *b,
+            ROWS * KT,
+        ),
+    ];
+    for (what, word, b, tiles) in cases {
+        let list = gathers(word, at, a, &b);
+        for rec in list.chunks(record::len(record::GATHER)) {
+            record::expand_reads(rec, |_| 0, |_| Ok(())).unwrap();
+        }
+        let tiles = f64::from(RECORDS * tiles);
+        let cycles = list_cycles(one.d, &one.w, &mut one.m, &list);
+        report(
+            &format!("gather rate: {what}, cycles a {slot}-byte tile's bytes"),
+            "cycles",
+            "device",
+            cycles.map(|c| c / tiles),
+        );
+    }
+}
+
+/// The gather probe's records, and each one's rows and columns of a product of [`KT`] inner tiles.
+const RECORDS: u32 = 4;
+const ROWS: u32 = 7;
+const KT: u32 = 4;
+const COLS: u32 = 8;
+
+/// [`RECORDS`] `GATHER`s, each of the next strip of `a` and of `b`.
+fn gathers(
+    word: tt_isa::dm::record::GatherWord,
+    (a_at, b_at): (u32, u32),
+    a: &[Entry; 2],
+    b: &[Entry; 2],
+) -> Vec<Entry> {
+    use tt_isa::dm::record;
+    (0..RECORDS)
+        .flat_map(|r| {
+            [
+                [
+                    record::GATHER,
+                    word.bits(),
+                    a_at,
+                    b_at,
+                    r * ROWS,
+                    ROWS,
+                    r * COLS,
+                    COLS,
+                ],
+                a[0],
+                a[1],
+                b[0],
+                b[1],
+            ]
+        })
+        .collect()
+}
+
+/// What a gather's tile read is made of (a `profile` image's probe, `dm::PROBE_GATHER`): the records again with each
+/// tile's checks skipped, its issue skipped (nothing read), and both; the plain READs beside them for the entry path's
+/// cost. At cap 8.
+fn gather_parts(one: &mut One<'_>, records: &[Entry], reads: f64, slot: u32) {
+    use tt_isa::dm::probe_gather::Skip;
+    let t = one.m.tile();
+    one.m.set_in_flight_cap(one.d, &one.w, 8).unwrap();
+    let probe = one.m.mover().at(dm::PROBE_GATHER);
+    for (what, skip) in [
+        ("as built", Skip::empty()),
+        ("without its checks", Skip::CHECKS),
+        ("without its issue", Skip::ISSUE),
+        ("without its checks or issue", Skip::CHECKS | Skip::ISSUE),
+        ("without any request (the expansion alone)", Skip::REQUEST),
+    ] {
+        one.d.write32(&one.w, t, probe, skip.word()).unwrap();
+        let cycles = list_cycles(one.d, &one.w, &mut one.m, records);
+        report(
+            &format!("gather rate: a tile read {what}, cycles a {slot}-byte tile"),
+            "cycles",
+            "device",
+            cycles.map(|c| c / reads),
+        );
+    }
+    one.d.write32(&one.w, t, probe, 0).unwrap();
+    one.m
+        .set_in_flight_cap(one.d, &one.w, dm::TILE_IN_FLIGHT_CAP)
+        .unwrap();
+}
 /// One tile's mover writing its L1 to GDDR6. A write's list ends when every
 /// write is acknowledged by the DRAM tile.
 #[test]
@@ -1412,27 +1428,7 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
         // The barrier is the list's first entry. Its end is this tile's arrival (split barriers,
         // `dm::SPLIT_BARRIERS`: the wait is made before the first read) or its release: either
         // way no tile reads before the last of them.
-        let released = trace
-            .iter()
-            .find(|e| ev::split(e.token) == (ev::MOVER, ev::ENTRY_END))
-            .unwrap_or_else(|| {
-                panic!(
-                    "no barrier end: tile {i} ({:?}) traced {} events: {:?}",
-                    m.tile(),
-                    trace.len(),
-                    trace
-                        .iter()
-                        .take(6)
-                        .map(|e| ev::split(e.token))
-                        .collect::<Vec<_>>()
-                )
-            })
-            .cycles;
-        let end = trace
-            .iter()
-            .rfind(|e| ev::split(e.token) == (ev::MOVER, ev::LIST_END))
-            .expect("no list end")
-            .cycles;
+        let (released, end) = barrier_and_end(&trace, i, m.tile());
         ends.push(end as i64 - f.offset[i]);
         first = first.min(released as i64 - f.offset[i]);
         last = last.max(end as i64 - f.offset[i]);
@@ -1477,6 +1473,31 @@ fn agg_run(d: &mut Dev<'_>, f: &mut Fleet, n: usize, mix: Mix, shape: Shape) -> 
         all_running,
         tenths,
     }
+}
+
+/// The clocks of a trace's first entry's end, the list's barrier, and of its list's end.
+fn barrier_and_end(trace: &[TraceEvent], tile: usize, at: NocCoord<Noc0>) -> (u64, u64) {
+    let released = trace
+        .iter()
+        .find(|e| ev::split(e.token) == (ev::MOVER, ev::ENTRY_END))
+        .unwrap_or_else(|| {
+            panic!(
+                "no barrier end: tile {tile} ({at:?}) traced {} events: {:?}",
+                trace.len(),
+                trace
+                    .iter()
+                    .take(6)
+                    .map(|e| ev::split(e.token))
+                    .collect::<Vec<_>>()
+            )
+        })
+        .cycles;
+    let end = trace
+        .iter()
+        .rfind(|e| ev::split(e.token) == (ev::MOVER, ev::LIST_END))
+        .expect("no list end")
+        .cycles;
+    (released, end)
 }
 
 struct AggRun {
@@ -2429,46 +2450,57 @@ fn decode_unit_read_rate() {
                     f64::from(in_flight) / (u.median * 1e3)
                 );
                 if n > 1 {
-                    let by: Vec<String> = (0..8)
-                        .map(|c| {
-                            let of: Vec<f64> = (0..n)
-                                .filter(|&t| s.channel(t) == c)
-                                .map(|t| unit[t])
-                                .collect();
-                            if of.is_empty() {
-                                "-".into()
-                            } else {
-                                format!("{:.2}", Stats::of(of).median)
-                            }
-                        })
-                        .collect();
-                    println!(
-                        "MEASURE {label}: a unit by channel 0-7 (median GB/s) {}",
-                        by.join(" ")
-                    );
+                    print_by_channel(&label, &s, &unit);
                 }
             }
-            // The bytes landed: the first and last unit's rings hold their shares' last lap.
-            for t in [0, n - 1] {
-                let at_tile = f.movers[t].tile();
-                let mut ring = vec![0u8; L1_SPAN as usize];
-                d.l1_read(&f.w, at_tile, u64::from(L1), &mut ring).unwrap();
-                let c = s.channel(t);
-                for i in s.last() {
-                    let at = (s.slot(i) - L1) as usize;
-                    let from = (s.offset(t, i) - BASE) as usize;
-                    assert!(
-                        ring[at..at + s.len as usize] == data[c][from..from + s.len as usize],
-                        "{what}: unit {t}'s entry {i} did not land"
-                    );
-                }
-            }
+            last_laps_landed(d, &f, &s, &data, &what);
         }
         for m in &f.movers {
             m.set_in_flight_cap(d, &f.w, dm::TILE_IN_FLIGHT_CAP)
                 .unwrap();
         }
     });
+}
+
+/// The median unit of each channel.
+fn print_by_channel(label: &str, s: &UnitStream, unit: &[f64]) {
+    let n = unit.len();
+    let by: Vec<String> = (0..8)
+        .map(|c| {
+            let of: Vec<f64> = (0..n)
+                .filter(|&t| s.channel(t) == c)
+                .map(|t| unit[t])
+                .collect();
+            if of.is_empty() {
+                "-".into()
+            } else {
+                format!("{:.2}", Stats::of(of).median)
+            }
+        })
+        .collect();
+    println!(
+        "MEASURE {label}: a unit by channel 0-7 (median GB/s) {}",
+        by.join(" ")
+    );
+}
+
+/// The bytes landed: the first and last unit's rings hold their shares' last lap.
+fn last_laps_landed(d: &mut Dev<'_>, f: &Fleet, s: &UnitStream, data: &[Vec<u8>], what: &str) {
+    let n = s.units;
+    for t in [0, n - 1] {
+        let at_tile = f.movers[t].tile();
+        let mut ring = vec![0u8; L1_SPAN as usize];
+        d.l1_read(&f.w, at_tile, u64::from(L1), &mut ring).unwrap();
+        let c = s.channel(t);
+        for i in s.last() {
+            let at = (s.slot(i) - L1) as usize;
+            let from = (s.offset(t, i) - BASE) as usize;
+            assert!(
+                ring[at..at + s.len as usize] == data[c][from..from + s.len as usize],
+                "{what}: unit {t}'s entry {i} did not land"
+            );
+        }
+    }
 }
 
 /// [`gddr_aggregate`]'s writes, and its reads and writes mixed, with the

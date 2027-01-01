@@ -22,8 +22,8 @@ pub fn probe_skip_a_reads(on: bool) {
 /// A development probe (`docs/guide/matmul.md`, `silicon_probe_pair_cost`): a
 /// blocked product's chunks gather nothing (a `WAIT` stands in), so its kernels compute on whatever
 /// the slots hold. What is left is the kernels and their handshakes. A routed or grouped product's
-/// gathers go too, their index's read with them ([`ChosenBlocks::route`], `step382`). **The products are
-/// wrong**; only their time means anything.
+/// gathers go too, their index's read with them ([`ChosenBlocks::route`](super::routed::ChosenBlocks::route),
+/// `step382`). **The products are wrong**; only their time means anything.
 static PROBE_SKIP_BLOCK_GATHERS: Switch = Switch::off();
 
 /// Turn [`PROBE_SKIP_BLOCK_GATHERS`] on or off, process-wide. Dev-facing: a timing bound, never a
@@ -38,8 +38,8 @@ pub(crate) fn probing_skip_block_gathers() -> bool {
     PROBE_SKIP_BLOCK_GATHERS.on()
 }
 
-/// [`PROBE_SKIP_A`] for the products of a [`BatchedProduct`] alone (attention's `Q K^T` and
-/// `P V`): the bound on sharing a batched product's `A` reads (`roadmap.md`, "F4b's leftovers").
+/// [`PROBE_SKIP_A`] for the products of a [`BatchedProduct`](super::batched::BatchedProduct) alone (attention's `Q K^T`
+/// and `P V`): the bound on sharing a batched product's `A` reads (`roadmap.md`, "F4b's leftovers").
 /// **The products are wrong**; only their time means anything.
 static PROBE_SKIP_BATCHED_A: Switch = Switch::off();
 
@@ -255,7 +255,7 @@ pub(crate) fn contiguous_b_reads(
 
 /// Phase C1's negative control (`step268_column_weights`): a weight laid by column named with its
 /// channels rotated by one, so each column is read from the next column's channel. Host paths
-/// (writes, downloads) still address it by [`Placement::slot`].
+/// (writes, downloads) still address it by [`Slots::slot`](crate::tensor::Slots::slot).
 pub(in crate::tensor) static PROBE_COLUMN_SHIFT: Switch = Switch::off();
 
 /// Turn [`PROBE_COLUMN_SHIFT`] on or off (a gate's control, never a result).
@@ -268,7 +268,7 @@ pub fn probe_column_shift(on: bool) {
 /// Native BF16's negative control (`step270_native_bf16`): one tensor of BF16 slots (its
 /// allocation's serial) named with no slot, as every reference was before
 /// slots were named, so a run steps it at FP32 slots and reads other tiles' bytes. Host paths
-/// (writes, downloads) still address it by [`Placement::slot`].
+/// (writes, downloads) still address it by [`Slots::slot`](crate::tensor::Slots::slot).
 pub(in crate::tensor) static PROBE_UNNAMED_SLOT: Probe<u64> = Probe::unset();
 
 /// Name `t`'s BF16 slots as none ([`PROBE_UNNAMED_SLOT`]), or stop (`None`): a gate's control,
@@ -279,7 +279,7 @@ pub fn probe_unnamed_slot(t: Option<&crate::tensor::DramTensor>) {
     PROBE_UNNAMED_SLOT.set(t.map(|t| t.placement.serial));
 }
 
-/// Whether [`probe_unnamed_slot`] is on: ops then read outside the tensors they declare.
+/// Whether `probe_unnamed_slot` is on: ops then read outside the tensors they declare.
 pub(crate) fn probing_unnamed_slot() -> bool {
     PROBE_UNNAMED_SLOT.get().is_some()
 }
@@ -344,7 +344,7 @@ pub fn probe_channel_runs_unpermuted(on: bool) {
     PROBE_CHANNEL_RUNS_UNPERMUTED.set(on);
 }
 
-/// Whether [`probe_channel_runs_unpermuted`] is on.
+/// Whether `probe_channel_runs_unpermuted` is on.
 pub(crate) fn probing_channel_runs_unpermuted() -> bool {
     PROBE_CHANNEL_RUNS_UNPERMUTED.on()
 }

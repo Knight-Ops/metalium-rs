@@ -23,63 +23,24 @@ use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::kind;
 use tt_kernels::lease::Restored;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
-use tt_kernels::session::{Session, Snapshot, TileChoice};
+use tt_kernels::session::Snapshot;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise, Placement};
 use tt_kernels::trace::TraceId;
+use tt_tests::backend::Sess;
+use tt_tests::data::floats_in;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
-#[cfg(not(feature = "silicon"))]
-type Transport<'a> = tt_ttsim::LibTtsim<'a>;
-#[cfg(feature = "silicon")]
-type Transport<'a> = tt_kmd::Kmd;
-
-fn with_tiles(count: usize, test: impl FnOnce(&mut Session<Transport<'_>>)) {
-    fork_scope(|| {
-        #[cfg(not(feature = "silicon"))]
-        let mut simulator = tt_ttsim::Simulator::open().unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let device = tt_device::Device::open(simulator.transport()).unwrap();
-        #[cfg(not(feature = "silicon"))]
-        let mut session = Session::open(
-            device,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        #[cfg(feature = "silicon")]
-        let mut session = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(count),
-        )
-        .unwrap();
-        session
-            .enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+fn with_tiles(count: usize, test: impl FnOnce(&mut Sess<'_>)) {
+    tt_tests::backend::with_tiles(count, |session| {
         // The simulator's blocks on the card too: what a card measures as fastest makes lists too short
         // to be shared.
         session.set_block_stream(tt_kernels::tensor::BlockStream::Auto);
-        test(&mut session);
-    })
-    .unwrap();
+        test(session);
+    });
 }
 
-type S<'a> = Session<Transport<'a>>;
-
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect()
-}
+type S<'a> = Sess<'a>;
 
 /// The constant's one value: its bytes are found in a snapshot by it.
 const CONSTANT: f32 = 0.372_914;
@@ -90,7 +51,10 @@ fn weights(s: &mut S<'_>, order: [usize; 3]) -> [DramTensor; 3] {
     let mut out = [None, None, None];
     for i in order {
         let [r, c] = shapes[i];
-        out[i] = Some(s.upload(&values(11 + i as u64, r * c), r, c).unwrap());
+        out[i] = Some(
+            s.upload(&floats_in(11 + i as u64, r * c, -0.5..0.5), r, c)
+                .unwrap(),
+        );
     }
     out.map(Option::unwrap)
 }
@@ -157,7 +121,7 @@ fn bits(s: &mut S<'_>, t: &DramTensor) -> Vec<u32> {
 fn replayed(s: &mut S<'_>, x: &DramTensor, traces: &[(TraceId, DramTensor); 2]) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     for seed in [31, 32] {
-        s.write(x, &values(seed, 64 * 1024)).unwrap();
+        s.write(x, &floats_in(seed, 64 * 1024, -0.5..0.5)).unwrap();
         for (id, y) in traces {
             s.replay(*id).unwrap();
             out.push(bits(s, y));
@@ -305,7 +269,8 @@ fn a_snapshot_is_refused_where_the_card_is_not_as_it_was() {
     // Other values in a weight, every tensor at its place.
     with_tiles(4, |s| {
         let w = weights(s, [0, 1, 2]);
-        s.write(&w[1], &values(99, 1024 * 512)).unwrap();
+        s.write(&w[1], &floats_in(99, 1024 * 512, -0.5..0.5))
+            .unwrap();
         let refused = s.put_snapshot(&left.start, &places(&w), state, contents);
         let why = refused.unwrap_err().to_string();
         assert!(why.contains("not what was there"), "{why}");

@@ -215,24 +215,7 @@ fn glimmer_drafts_its_transcripts() {
         std::env::var(key).map_or(default, |v| v.parse::<usize>().expect("a number"))
     };
     let path = std::env::var("TT_TRANSCRIPTS").expect("TT_TRANSCRIPTS=<file>");
-    let all: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let ids = |t: &Value, key: &str| -> Vec<i32> {
-        let ids = t[key].as_array().unwrap().iter();
-        ids.map(|i| i.as_i64().unwrap() as i32).collect()
-    };
-    let seconds: Vec<Value> = all
-        .iter()
-        .filter(|t| t["sampled"] == false)
-        .map(|t| t["seconds"].clone())
-        .collect();
-    let all: Vec<(String, Vec<i32>, Vec<i32>)> = all
-        .iter()
-        .filter(|t| t["sampled"] == false)
-        .map(|t| {
-            let name = t["name"].as_str().unwrap().to_string();
-            (name, ids(t, "prompt"), ids(t, "continuation"))
-        })
-        .collect();
+    let (all, seconds) = greedy_transcripts(&path);
     let (rows, slots) = (env("TT_GEN_ROUNDS", 8), env("TT_GEN_SLOTS", 4));
     let sampler = match env("TT_GEN_SAMPLED", 0) {
         0 => Sampler::Greedy,
@@ -271,12 +254,7 @@ fn glimmer_drafts_its_transcripts() {
         let t = Instant::now();
         let g = Traced::new(&model, &plan).unwrap_or_else(|e| panic!("{e}"));
         println!("BUILT in {:.1} s", t.elapsed().as_secs_f64());
-        println!("FALLBACKS {:?}", burn_tt::attention_fallbacks_named());
-        for &d in g.devices() {
-            let (fullest, all) = burn_tt::gddr_free_bytes(d).unwrap();
-            let [all, fullest] = [all, fullest].map(|b| b as f64 / 1e9);
-            println!("FIT {d}: GDDR free {all:.3} GB, {fullest:.3} GB on the fullest channel");
-        }
+        print_fit(&g);
         let (mut times, mut written, mut passes) = (Vec::new(), 0, 0);
         let mut fresh = Vec::new();
         for (group, seconds) in all.chunks(slots).zip(seconds.chunks(slots)) {
@@ -284,14 +262,12 @@ fn glimmer_drafts_its_transcripts() {
             let mut each: Vec<Draws> = (0..slots).map(|s| Draws::new(s as u64)).collect();
             let mut out: Vec<Vec<i32>> = Vec::new();
             for (slot, (_, prompt, _)) in group.iter().enumerate() {
-                let mut first = None;
-                for (i, part) in prompt.chunks(960).enumerate() {
-                    let last = (i * 960 + part.len() == prompt.len())
-                        .then_some((&sampler, &mut each[slot]));
-                    first = g.chunk(part, i * 960, last).unwrap();
-                }
-                g.commit(slot, prompt.len()).unwrap();
-                out.push(vec![first.unwrap()]);
+                out.push(vec![read_a_prompt(
+                    &g,
+                    slot,
+                    prompt,
+                    (&sampler, &mut each[slot]),
+                )]);
             }
             let mut rounds = vec![0; group.len()];
             loop {
@@ -367,4 +343,56 @@ fn glimmer_drafts_its_transcripts() {
         let key = format!("glimmer on two cards, {slots} slots, round of {rows} tokens a slot");
         report(&key, "ms", "host", Stats::of(times));
     });
+}
+
+/// A reply's name, its prompt and its tokens.
+type Reply = (String, Vec<i32>, Vec<i32>);
+
+/// A transcript file's greedy replies, and each one's runners-up as the file has them.
+fn greedy_transcripts(path: &str) -> (Vec<Reply>, Vec<Value>) {
+    let all: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let ids = |t: &Value, key: &str| -> Vec<i32> {
+        let ids = t[key].as_array().unwrap().iter();
+        ids.map(|i| i.as_i64().unwrap() as i32).collect()
+    };
+    let seconds: Vec<Value> = all
+        .iter()
+        .filter(|t| t["sampled"] == false)
+        .map(|t| t["seconds"].clone())
+        .collect();
+    let all: Vec<(String, Vec<i32>, Vec<i32>)> = all
+        .iter()
+        .filter(|t| t["sampled"] == false)
+        .map(|t| {
+            let name = t["name"].as_str().unwrap().to_string();
+            (name, ids(t, "prompt"), ids(t, "continuation"))
+        })
+        .collect();
+    (all, seconds)
+}
+
+/// A prompt into `slot` by chunks: the reply's first token.
+fn read_a_prompt(
+    g: &Traced<'_, burn_tt::Tt>,
+    slot: usize,
+    prompt: &[i32],
+    (sampler, draws): (&Sampler, &mut Draws),
+) -> i32 {
+    let mut first = None;
+    for (i, part) in prompt.chunks(960).enumerate() {
+        let last = (i * 960 + part.len() == prompt.len()).then_some((sampler, &mut *draws));
+        first = g.chunk(part, i * 960, last).unwrap();
+    }
+    g.commit(slot, prompt.len()).unwrap();
+    first.unwrap()
+}
+
+/// What the traces left free on each card, and the attention that does not run as one op.
+fn print_fit(g: &Traced<'_, burn_tt::Tt>) {
+    println!("FALLBACKS {:?}", burn_tt::attention_fallbacks_named());
+    for &d in g.devices() {
+        let (fullest, all) = burn_tt::gddr_free_bytes(d).unwrap();
+        let [all, fullest] = [all, fullest].map(|b| b as f64 / 1e9);
+        println!("FIT {d}: GDDR free {all:.3} GB, {fullest:.3} GB on the fullest channel");
+    }
 }

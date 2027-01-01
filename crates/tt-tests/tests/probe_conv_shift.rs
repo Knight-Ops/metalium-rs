@@ -33,6 +33,7 @@ use tt_kernels::datapath::{
     state_id, thread_config, tile_unpack_config, unpack_config, unpack_datums_to_dst,
     unpack_instruction, DST_BASE, OUT, TILE_DATUMS,
 };
+use tt_tests::data::words;
 use tt_tests::harness::{self, Roles, Run};
 
 /// Where the window's tiles are staged: one 16-byte header, then tile 0 (the previous tile row),
@@ -268,13 +269,6 @@ fn pack_program(n: u32) -> Vec<Instruction> {
     }
     p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
-}
-
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 /// Run `path`'s unpacks for each `(shift, source)` into its own slot, pack them, return the

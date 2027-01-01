@@ -265,8 +265,8 @@ pub fn delta_rule_chunkwise_with<B: Backend>(
 pub const DELTA_BLOCK_ROWS: usize = 32;
 
 /// The fewest tokens whose DeltaNet output is normed token-major, as one grouped norm over
-/// `[n, t, value_dim]` ([`GatedNorm::forward_grouped`]): a tile row of them. Fewer (a decode step)
-/// norm the heads as rows, which fill a tile row where one token's row fills 1/32 of each tile.
+/// `[n, t, value_dim]` ([`GatedNorm::forward_grouped`](super::GatedNorm::forward_grouped)): a tile row of them. Fewer
+/// (a decode step) norm the heads as rows, which fill a tile row where one token's row fills 1/32 of each tile.
 pub const GROUPED_NORM_ROWS: usize = 32;
 
 /// The chunkwise delta rule's wide part ([`delta_blocks_wide`]): what its in-order part reads for

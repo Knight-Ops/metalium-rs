@@ -41,7 +41,7 @@ TT_BLESS=1 cargo xtask silicon --release --device 0 \
 | Where | What |
 |---|---|
 | `prek` on commit | By the files changed: formatting, clippy (workspace, silicon feature, firmware in both builds, conformance suite), firmware image sizes, generators' `--check`, the ship and no-Flex checks |
-| `prek` on push | `cargo xtask check-features`, the builds that `--workspace` does not make; `cargo xtask miri`, if a crate it proves something of changed and its toolchain, or any nightly with Miri, is installed |
+| `prek` on push | `cargo xtask check-features`, the builds that `--workspace` does not make; `cargo doc`, for links that lead nowhere; `cargo xtask miri`, if a crate it proves something of changed and its toolchain, or any nightly with Miri, is installed |
 | CI, every pull request | All of that whatever changed, the firmware's instruction gate, unit and doc tests without `tt-tests`, Miri, and five simulator binaries: `step1_harness`, `step4_tensix`, `step8_eltwise`, `step172_encoded_reads`, `step173_mover_differential` |
 | CI on `main`, nightly and on request | Also a build of the silicon-only suite, all of `cargo xtask sim --package tt-tests`, and the conformance suite |
 
@@ -71,8 +71,8 @@ together.
 `cargo xtask silicon` runs one test a process, one at a time a card, and needs the card's lock
 ([handling runs](silicon-operating-notes.md#handling-the-cards-and-runs)).
 
-- It builds only the binaries a filter can select from: the part of `--filter` before `::` must be in a binary's name.
-  If it is in none, everything is built.
+- It builds only the binaries a filter can select from: the part of `--filter` before `::` must be in the name of a
+  gate, which is a file of `tests/` or of a folder of gates there. If it is in none, everything is built.
 - **`--split` runs a selection over both cards at once,** which the smoke set's length asks for. A test of one card runs on
   whichever is free, so it must open the card it is told (`TT_SILICON_DEVICE`) and pass on either. Its process holds that
   card's lock alone, so the driver's binding refuses it the other. Tests that open both cards are known by name (`TWO_CARD_BINARIES`

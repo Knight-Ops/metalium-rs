@@ -188,7 +188,7 @@ fn rounds_choose_as_when_given(
         let given = |p: &[i32], got: &[i32], rounds: &[(usize, usize)], sampler: &Sampler| {
             let mut draws = Draws::new(11);
             let mut choose = |logits: &[f32]| match sampler {
-                Sampler::Greedy => ladder_support::argmax(logits) as i32,
+                Sampler::Greedy => tt_tests::data::argmax(logits) as i32,
                 Sampler::Sample { .. } => {
                     choose_on_host(&[logits], sampler, draws.uniform()) as i32
                 }
@@ -220,7 +220,7 @@ fn rounds_choose_as_when_given(
                 steps.push(g.decode(token, p.len() + i).unwrap());
             }
             for (i, (logits, &token)) in steps.iter().zip(&got).enumerate() {
-                let top = ladder_support::argmax(logits);
+                let top = tt_tests::data::argmax(logits);
                 all += 1;
                 same += usize::from(top == token as usize);
                 if top != token as usize {
@@ -522,7 +522,7 @@ fn scores(
         assert!(top.is_finite(), "position {at}'s logits");
         let sum: f64 = logits.iter().map(|&v| (f64::from(v) - top).exp()).sum();
         let nll = sum.ln() + top - f64::from(logits[next]);
-        out.push((nll, ladder_support::argmax(&logits) == next));
+        out.push((nll, tt_tests::data::argmax(&logits) == next));
         logits = decode(fed, at);
     }
     out

@@ -12,6 +12,7 @@
 // `c` names a card: it indexes the mesh and each card's tensors alike.
 #![allow(clippy::needless_range_loop)]
 
+use crate::data::{cols, host_matmul, integers, unit_floats};
 use tt_device::Transport;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::mesh::Mesh;
@@ -51,65 +52,22 @@ impl Split {
     }
 }
 
-pub fn fractions(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-/// Integers in -2..=2: every product here (`K` <= 2,048, sums under 2^13) is exact in FP32,
-/// and BF16 and BFP8 keep them.
-pub fn integers(seed: u64, n: usize) -> Vec<f32> {
-    fractions(seed, n)
-        .into_iter()
-        .map(|v| (v * 2.0).round())
-        .collect()
-}
-
 /// BF16 of `v`, ties-even, widened back.
 pub fn bf16_rounded(v: f32) -> f32 {
     let b = v.to_bits();
     f32::from_bits(((b + 0x7fff + ((b >> 16) & 1)) >> 16) << 16)
 }
 
-/// Columns `c0..c0 + w` of a row-major `[rows, cols]` matrix.
-pub fn cols(v: &[f32], cols: usize, c0: usize, w: usize) -> Vec<f32> {
-    v.chunks(cols)
-        .flat_map(|r| r[c0..c0 + w].iter().copied())
-        .collect()
-}
-
-pub fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut s = 0.0f64;
-            for kk in 0..k {
-                s += f64::from(a[i * k + kk]) * f64::from(b[kk * n + j]);
-            }
-            c[i * n + j] = s as f32;
-        }
-    }
-    c
-}
-
-pub fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 /// `A` as the split stores it: F32, or BF16 (`a` must then be BF16 values).
 fn operand_a<T: Transport>(s: &mut Session<T>, sp: Split, a: &[f32]) -> DramTensor {
     if sp.packed {
         let h: Vec<u16> = a.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-        DramTensor::from_bf16(s.upload_bf16(&h, sp.m, sp.k).unwrap(), Pad::Zero)
+        DramTensor::from_bf16(
+            s.upload_bf16(&h, sp.m, sp.k).expect("GDDR for an upload"),
+            Pad::Zero,
+        )
     } else {
-        s.upload(a, sp.m, sp.k).unwrap()
+        s.upload(a, sp.m, sp.k).expect("GDDR for an upload")
     }
 }
 
@@ -121,10 +79,14 @@ fn operand_b<T: Transport>(
     c0: usize,
     w: usize,
 ) -> DramTensor {
-    let t = s.upload(&cols(b, sp.n, c0, w), sp.k, w).unwrap();
+    let t = s
+        .upload(&cols(b, sp.n, c0, w), sp.k, w)
+        .expect("GDDR for an upload");
     if sp.packed {
-        let stored = s.store_bfp(&t, tt_kernels::bfp::BfpFormat::Bfp8).unwrap();
-        s.free(t).unwrap();
+        let stored = s
+            .store_bfp(&t, tt_kernels::bfp::BfpFormat::Bfp8)
+            .expect("a weight stored in the format");
+        s.free(t).expect("the tensor is alive");
         stored
     } else {
         t
@@ -136,11 +98,11 @@ pub fn read<T: Transport>(s: &mut Session<T>, t: &DramTensor) -> Vec<u32> {
     match t.as_bf16() {
         Some(b) => s
             .download_bf16(&b)
-            .unwrap()
+            .expect("a BF16 download")
             .into_iter()
             .map(|h| u32::from(h) << 16)
             .collect(),
-        None => s.download_bits(t).unwrap(),
+        None => s.download_bits(t).expect("a download"),
     }
 }
 
@@ -150,10 +112,10 @@ fn one_card<T: Transport>(s: &mut Session<T>, sp: Split, a: &[f32], b: &[f32]) -
     let tb = operand_b(s, sp, b, 0, sp.n);
     let c = s
         .matmul_dram_as(&ta, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, sp.out)
-        .unwrap();
+        .expect("a matmul");
     let got = read(s, &c);
     for t in [c, ta, tb] {
-        s.free(t).unwrap();
+        s.free(t).expect("the tensor is alive");
     }
     got
 }
@@ -169,18 +131,24 @@ pub struct Gathered {
 impl Gathered {
     pub fn new<T: Transport>(mesh: &mut Mesh<T>, sp: Split) -> Gathered {
         let whole: Vec<DramTensor> = (0..2)
-            .map(|c| mesh.card(c).empty(sp.m, sp.n, sp.out).unwrap())
+            .map(|c| {
+                mesh.card(c)
+                    .empty(sp.m, sp.n, sp.out)
+                    .expect("GDDR for a result")
+            })
             .collect();
         let view = |t: &DramTensor, j: usize| {
             let (c0, w) = sp.columns(j);
-            t.cols_view(c0, w).unwrap()
+            t.cols_view(c0, w).expect("columns on tile boundaries")
         };
         let views = [
             [view(&whole[0], 0), view(&whole[0], 1)],
             [view(&whole[1], 0), view(&whole[1], 1)],
         ];
         Gathered {
-            whole: whole.try_into().ok().unwrap(),
+            whole: whole
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("one part a card")),
             views,
         }
     }
@@ -189,7 +157,7 @@ impl Gathered {
     pub fn exchange<T: Transport>(&self, mesh: &mut Mesh<T>) {
         let v = &self.views;
         mesh.exchange_into([&v[0][0], &v[1][1]], [&v[0][1], &v[1][0]])
-            .unwrap();
+            .expect("the cards exchange");
     }
 }
 
@@ -209,7 +177,7 @@ fn split_products<T: Transport>(
                 BUDGET,
                 &g.views[c][c],
             )
-            .unwrap();
+            .expect("a matmul");
     }
 }
 
@@ -220,7 +188,8 @@ fn halves_of<T: Transport>(mesh: &mut Mesh<T>, sp: Split, b: &[f32]) -> [DramTen
             operand_b(mesh.card(c), sp, b, c0, w)
         })
         .collect();
-    v.try_into().ok().unwrap()
+    v.try_into()
+        .unwrap_or_else(|_| unreachable!("one part a card"))
 }
 
 /// The claim, eager: each card's half into its view, one exchange of the views, and both
@@ -232,7 +201,7 @@ pub fn split_gathered_is_the_whole_product<T: Transport>(mesh: &mut Mesh<T>, sp:
     let what = format!("{sp:?}");
     for (seed, exact) in [(1u64, false), (2, true)] {
         let (a, b) = match exact {
-            false => (fractions(seed, m * k), fractions(seed + 100, k * n)),
+            false => (unit_floats(seed, m * k), unit_floats(seed + 100, k * n)),
             true => (integers(seed, m * k), integers(seed + 100, k * n)),
         };
         let a: Vec<f32> = match sp.packed {
@@ -251,7 +220,9 @@ pub fn split_gathered_is_the_whole_product<T: Transport>(mesh: &mut Mesh<T>, sp:
                 .collect(),
         };
         let ta: Vec<DramTensor> = (0..2).map(|c| operand_a(mesh.card(c), sp, &a)).collect();
-        let ta: [DramTensor; 2] = ta.try_into().ok().unwrap();
+        let ta: [DramTensor; 2] = ta
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one part a card"));
         let halves = halves_of(mesh, sp, &b);
         let g = Gathered::new(mesh, sp);
         split_products(mesh, &ta, &halves, &g);
@@ -264,7 +235,9 @@ pub fn split_gathered_is_the_whole_product<T: Transport>(mesh: &mut Mesh<T>, sp:
         let twice: Vec<DramTensor> = (0..2)
             .map(|c| {
                 let w = &g.whole[c];
-                mesh.card(c).eltwise(add, w, Some(w)).unwrap()
+                mesh.card(c)
+                    .eltwise(add, w, Some(w))
+                    .expect("an element-wise op")
             })
             .collect();
         for c in 0..2 {
@@ -283,7 +256,7 @@ pub fn split_gathered_is_the_whole_product<T: Transport>(mesh: &mut Mesh<T>, sp:
                 assert_eq!(t, doubled, "{what}, exact {exact}, card {c}: its consumer");
             }
         }
-        mesh.sync().unwrap();
+        mesh.sync().expect("the card finishes its queue");
     }
 }
 
@@ -312,7 +285,7 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
     let Split { m, k, n, .. } = sp;
     let what = format!("{sp:?}");
     let weights: Vec<Vec<f32>> = (0..LAYERS)
-        .map(|l| fractions(300 + l as u64, k * n))
+        .map(|l| unit_floats(300 + l as u64, k * n))
         .collect();
     let narrow = sp.packed && cfg!(feature = "silicon");
     // Card 0 alone, the whole chain: the single card's step.
@@ -320,23 +293,24 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
         let s = mesh.card(0);
         let mut cur = match narrow {
             true => operand_a(s, sp, x),
-            false => s.upload(x, m, k).unwrap(),
+            false => s.upload(x, m, k).expect("GDDR for an upload"),
         };
         let mut rows = Vec::new();
         for w in &weights {
             let tb = operand_b(s, sp, w, 0, n);
             let next = s
                 .matmul_dram_as(&cur, &tb, (ROUTE, Fidelity::HiFi4), BUDGET, sp.out)
-                .unwrap();
+                .expect("a matmul");
             rows.push(read(s, &next));
-            s.free(tb).unwrap();
-            s.free(std::mem::replace(&mut cur, next)).unwrap();
+            s.free(tb).expect("the tensor is alive");
+            s.free(std::mem::replace(&mut cur, next))
+                .expect("the tensor is alive");
         }
-        s.free(cur).unwrap();
+        s.free(cur).expect("the tensor is alive");
         rows
     };
     let input = |round: u64| -> Vec<f32> {
-        let a = fractions(400 + round, m * k);
+        let a = unit_floats(400 + round, m * k);
         match sp.packed {
             true => a.into_iter().map(bf16_rounded).collect(),
             false => a,
@@ -347,16 +321,19 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
     // cannot pack BF16 (`tensix_pacr`'s format conversion; `step270`).
     let x0 = input(0);
     let xf: Vec<DramTensor> = (0..2)
-        .map(|c| mesh.card(c).upload(&x0, m, k).unwrap())
+        .map(|c| mesh.card(c).upload(&x0, m, k).expect("GDDR for an upload"))
         .collect();
     let halves: Vec<[DramTensor; 2]> = weights.iter().map(|w| halves_of(mesh, sp, w)).collect();
     let gathers: Vec<Gathered> = (0..LAYERS).map(|_| Gathered::new(mesh, sp)).collect();
-    mesh.sync().unwrap();
-    mesh.begin_trace().unwrap();
+    mesh.sync().expect("the card finishes its queue");
+    mesh.begin_trace().expect("a capture starts");
     let ta: Vec<DramTensor> = (0..2)
         .map(|c| match narrow {
             true => {
-                let b = mesh.card(c).bf16_from_f32(&xf[c]).unwrap();
+                let b = mesh
+                    .card(c)
+                    .bf16_from_f32(&xf[c])
+                    .expect("the values in BF16");
                 DramTensor::from_bf16(b, Pad::Undefined)
             }
             false => xf[c].clone(),
@@ -373,28 +350,32 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
         split_products(mesh, &a, &halves[l], &gathers[l]);
         gathers[l].exchange(mesh);
     }
-    let trace = mesh.end_trace().unwrap();
-    mesh.sync().unwrap();
+    let trace = mesh.end_trace().expect("the capture is a trace");
+    mesh.sync().expect("the card finishes its queue");
     for round in 0..3u64 {
         let x = input(round + 1);
         let want = single(mesh, &x);
         for c in 0..2 {
-            mesh.card(c).write(&xf[c], &x).unwrap();
+            mesh.card(c).write(&xf[c], &x).expect("a write to the card");
         }
         let delay = lag.map(|c| {
             let s = mesh.card(c);
-            let a = s.upload(&fractions(7, 64 * 1024), 64, 1024).unwrap();
-            let b = s.upload(&fractions(8, 1024 * 256), 1024, 256).unwrap();
+            let a = s
+                .upload(&unit_floats(7, 64 * 1024), 64, 1024)
+                .expect("GDDR for an upload");
+            let b = s
+                .upload(&unit_floats(8, 1024 * 256), 1024, 256)
+                .expect("GDDR for an upload");
             let p = s
                 .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
-                .unwrap();
+                .expect("a matmul");
             (c, [a, b, p])
         });
-        mesh.replay(&trace).unwrap();
-        mesh.sync().unwrap();
+        mesh.replay(&trace).expect("the trace replays");
+        mesh.sync().expect("the card finishes its queue");
         if let Some((c, ts)) = delay {
             for t in ts {
-                mesh.card(c).free(t).unwrap();
+                mesh.card(c).free(t).expect("the tensor is alive");
             }
         }
         let mut failures = Vec::new();
@@ -420,7 +401,7 @@ pub fn a_traced_chain_of_gathers_replays_lagged<T: Transport>(
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
-    mesh.release(trace).unwrap();
+    mesh.release(trace).expect("the trace is alive");
 }
 
 /// Exchanges whose results are read the moment they are signalled, each a tensor of its own values,
@@ -438,47 +419,55 @@ pub fn exchanges_are_read_as_they_land<T: Transport>(
 {
     const TENSORS: usize = 7;
     for &(rows, cols) in shapes {
-        let of = |c: usize, i: usize| fractions((500 + 20 * c + i) as u64, rows * cols);
+        let of = |c: usize, i: usize| unit_floats((500 + 20 * c + i) as u64, rows * cols);
         let fill: Vec<f32> = vec![-7.0; rows * cols];
         // A card's fill, then its tensors: sent, received, and read from those received.
         let mut held: Vec<(DramTensor, [Vec<DramTensor>; 3])> = Vec::new();
         for c in 0..2 {
             let s = mesh.card(c);
-            let sent = (0..TENSORS).map(|i| s.upload(&of(c, i), rows, cols).unwrap());
+            let sent =
+                (0..TENSORS).map(|i| s.upload(&of(c, i), rows, cols).expect("GDDR for an upload"));
             let sent = sent.collect();
             let mut empty = || {
-                let new = |_| s.empty(rows, cols, Elem::F32).unwrap();
+                let new = |_| s.empty(rows, cols, Elem::F32).expect("GDDR for a result");
                 (0..TENSORS).map(new).collect::<Vec<_>>()
             };
             let (into, read) = (empty(), empty());
-            held.push((s.upload(&fill, rows, cols).unwrap(), [sent, into, read]));
+            held.push((
+                s.upload(&fill, rows, cols).expect("GDDR for an upload"),
+                [sent, into, read],
+            ));
         }
-        mesh.sync().unwrap();
-        mesh.begin_trace().unwrap();
+        mesh.sync().expect("the card finishes its queue");
+        mesh.begin_trace().expect("a capture starts");
         for i in 0..TENSORS {
             let [a, b] = [0, 1].map(|c| &held[c].1);
             mesh.exchange_into([&a[0][i], &b[0][i]], [&a[1][i], &b[1][i]])
-                .unwrap();
+                .expect("the cards exchange");
             for c in 0..2 {
                 let [_, into, read] = &held[c].1;
-                mesh.card(c).copy_into(&into[i], &read[i]).unwrap();
+                mesh.card(c)
+                    .copy_into(&into[i], &read[i])
+                    .expect("a copy on the card");
             }
         }
-        let trace = mesh.end_trace().unwrap();
+        let trace = mesh.end_trace().expect("the capture is a trace");
         for replay in 0..replays {
             // Before the replay on both cards, not in the trace: a card's own barriers do not order
             // its fill with what the other card, ahead of it, has already sent.
             for c in 0..2 {
                 let (fill, [_, into, read]) = &held[c];
                 let pairs: Vec<_> = into.iter().chain(read).map(|t| (fill, t)).collect();
-                mesh.card(c).copy_all_into(&pairs).unwrap();
+                mesh.card(c)
+                    .copy_all_into(&pairs)
+                    .expect("copies on the card");
             }
-            mesh.sync().unwrap();
-            mesh.replay(&trace).unwrap();
-            mesh.sync().unwrap();
+            mesh.sync().expect("the card finishes its queue");
+            mesh.replay(&trace).expect("the trace replays");
+            mesh.sync().expect("the card finishes its queue");
             for c in 0..2 {
                 for (i, t) in held[c].1[2].iter().enumerate() {
-                    let got = mesh.card(c).download(t).unwrap();
+                    let got = mesh.card(c).download(t).expect("a download");
                     let want = of(1 - c, i);
                     let wrong = got.iter().zip(&want).filter(|(g, w)| g != w).count();
                     let filled = got.iter().filter(|&&g| g == -7.0).count();
@@ -489,10 +478,10 @@ pub fn exchanges_are_read_as_they_land<T: Transport>(
                 }
             }
         }
-        mesh.release(trace).unwrap();
+        mesh.release(trace).expect("the trace is alive");
         for (c, (fill, tensors)) in held.into_iter().enumerate() {
             for t in tensors.into_iter().flatten().chain([fill]) {
-                mesh.card(c).free(t).unwrap();
+                mesh.card(c).free(t).expect("the tensor is alive");
             }
         }
     }

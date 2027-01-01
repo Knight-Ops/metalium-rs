@@ -42,73 +42,22 @@
 //! the native RoPE, attention as one op, a packed `A`), attention's operands are resident -- RoPE's
 //! query, attention's context twin, the step's mask, RoPE's tables -- and its unread rows dropped.
 
-use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise};
-use tt_ttsim::fork_scope;
+use tt_kernels::session::Session;
+use tt_kernels::tensor::DramTensor;
+use tt_tests::backend::{with_tiles, Sess};
+use tt_tests::compare::bits;
+use tt_tests::data::floats_in;
+use tt_tests::ops::op;
+
+fn values(seed: u64, n: usize) -> Vec<f32> {
+    floats_in(seed, n, -2.0..2.0)
+}
 
 const K: usize = 2048;
 const EPS: f32 = 1e-5;
 
-fn values(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
-        })
-        .collect()
-}
-
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
-#[cfg(not(feature = "silicon"))]
-fn with_session(f: impl FnOnce(&mut Session<tt_ttsim::LibTtsim<'_>>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sim = tt_ttsim::Simulator::open().unwrap();
-        let dev = tt_device::Device::open(sim.transport()).unwrap();
-        let mut s = Session::open(
-            dev,
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-            |_, _| Ok(None),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-#[cfg(feature = "silicon")]
-fn with_session(f: impl FnOnce(&mut Session<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::Count(8),
-        )
-        .unwrap();
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
-        f(&mut s);
-    }) {
-        panic!("{e}");
-    }
-}
-
-fn op(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
+fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
+    with_tiles(8, f);
 }
 
 /// `x + a`, its norm times `gamma`, plus `x + a` again: what a layer's residual stream does
@@ -827,27 +776,11 @@ fn the_region_is_sized_by_its_plan_and_never_past_its_cap() {
 #[cfg(not(feature = "silicon"))]
 #[test]
 fn a_capture_on_another_card_of_the_thread_leaves_a_planned_one_as_it_was() {
-    if let Err(e) = fork_scope(|| {
+    if let Err(e) = tt_ttsim::fork_scope(|| {
         const N: usize = 1024;
-        let mut sim = tt_ttsim::Simulator::open_path(tt_ttsim::x2_lib_path()).unwrap();
-        let sessions: Vec<_> = sim
-            .transports()
-            .into_iter()
-            .take(2)
-            .map(|t| {
-                let mut s = Session::open(
-                    tt_device::Device::open(t).unwrap(),
-                    tt_firmware_images::ROLES,
-                    TileChoice::Count(8),
-                    |_, _| Ok(None),
-                )
-                .unwrap();
-                s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                    .unwrap();
-                s
-            })
-            .collect();
-        let [mut s, mut other]: [_; 2] = sessions.try_into().ok().expect("two chips");
+        let mut sim = tt_tests::two_chips::pair();
+        let tiles = tt_kernels::session::TileChoice::Count(8);
+        let [mut s, mut other] = tt_tests::two_chips::sessions(sim.transports(), tiles);
         let seeds = [50u64, 51];
         s.claim_thread();
         let a = s.upload(&values(2, K), 1, K).unwrap();

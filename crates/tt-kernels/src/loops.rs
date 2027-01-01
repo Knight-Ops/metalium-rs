@@ -10,7 +10,7 @@
 //! thread's `MopCfg` -- which may themselves be `REPLAY`s, so one `MOP`
 //! repeats an arbitrary recorded body.
 //!
-//! A program states its loops as [`Item::Repeat`]; [`lower`] picks each one's
+//! A program states its loops as [`Item::Repeat`]; `lower` picks each one's
 //! form and says which it picked and why ([`Lowered::loops`]):
 //!
 //! * a body of at most [`tt_isa::frontend::REPLAY_BUFFER`] instructions, none
@@ -195,7 +195,7 @@ pub fn lower(items: &[Item]) -> Lowered {
     lower_with(items, true)
 }
 
-/// [`lower`], with or without the MOP: a caller that cannot carry a MOP
+/// `lower`, with or without the MOP: a caller that cannot carry a MOP
 /// configuration to the role's mailbox lowers with `REPLAY` alone.
 pub fn lower_with(items: &[Item], allow_mop: bool) -> Lowered {
     let mut notes = Vec::new();

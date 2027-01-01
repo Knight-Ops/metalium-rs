@@ -19,56 +19,13 @@ use burn::tensor::{Int, Tensor};
 use burn_tt::{TtBackend, TtDevice};
 use ladder_support::{assert_same, prompt, traced_equals_eager};
 use tt_models::generate::Shapes;
-use tt_models::llama::{Llama, LlamaConfig, Precision};
+use tt_models::llama::{Llama, Precision};
 use tt_tests::burn_device::{with_device, Config};
 
 const MAX_LEN: usize = 16;
 const BUCKETS: [usize; 2] = [4, 8];
 const LENGTHS: [usize; 4] = [1, 3, 5, 9];
 const STEPS: usize = 3;
-
-fn configs() -> Vec<(&'static str, LlamaConfig)> {
-    let base = LlamaConfig {
-        hidden: 64,
-        heads: 2,
-        kv_heads: 2,
-        head_dim: 32,
-        ff: 96,
-        vocab: 100,
-        layers: 2,
-        rope_theta: 10_000.0,
-        eps: 1e-5,
-        tied_head: true,
-    };
-    vec![
-        ("multi-head, tied, ragged vocabulary", base),
-        (
-            "grouped-query 4:1, untied",
-            LlamaConfig {
-                hidden: 128,
-                heads: 4,
-                kv_heads: 1,
-                ff: 160,
-                vocab: 64,
-                tied_head: false,
-                ..base
-            },
-        ),
-        (
-            "head width 128, ragged width, untied",
-            LlamaConfig {
-                hidden: 96,
-                heads: 2,
-                kv_heads: 1,
-                head_dim: 128,
-                ff: 200,
-                vocab: 77,
-                tied_head: false,
-                ..base
-            },
-        ),
-    ]
-}
 
 /// Scales every matrix whose path names `which` by `factor`.
 struct Scale {
@@ -160,7 +117,7 @@ fn check(unfused: &Llama<TtBackend>, what: &str, lengths: &[usize], d: &TtDevice
 )]
 fn fused_llamas_equal_unfused_ones_bit_for_bit() {
     with_device(Config::default(), |d| {
-        for (what, config) in configs() {
+        for (what, config) in ladder_support::synthetic_configs([10_000.0; 3]) {
             let model = Llama::<TtBackend>::new(&config, &d);
             check(&model, what, &LENGTHS, &d);
         }
@@ -175,7 +132,7 @@ fn fused_llamas_equal_unfused_ones_bit_for_bit() {
 )]
 fn a_fused_model_computes_with_the_fused_matrix() {
     with_device(Config::default(), |d| {
-        let (_, config) = configs().swap_remove(1);
+        let (_, config) = ladder_support::synthetic_configs([10_000.0; 3]).swap_remove(1);
         let model = Llama::<TtBackend>::new(&config, &d);
         let p = prompt(5, config.vocab);
         // Before the clone, which would otherwise initialize its own parameters.
@@ -188,8 +145,8 @@ fn a_fused_model_computes_with_the_fused_matrix() {
         );
         let unfused_scaled = scaled(model, "v_proj").generate(&p, STEPS, Precision::F32, &d);
         assert_ne!(
-            ladder_support::bits(&unfused_scaled.logits[0]),
-            ladder_support::bits(&want.logits[0]),
+            tt_tests::compare::bits(&unfused_scaled.logits[0]),
+            tt_tests::compare::bits(&want.logits[0]),
             "control: scaling v_proj changes the unfused model"
         );
         assert_same(

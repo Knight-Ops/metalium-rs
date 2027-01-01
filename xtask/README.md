@@ -44,7 +44,7 @@ slowest tests and the counts, and fails if a test did.
 
 | Option | Meaning |
 |---|---|
-| `--filter S` | Tests whose `binary::test` name contains `S`; repeatable. Only the binaries it can select from are built. A filter that matches nothing fails the run. |
+| `--filter S` | Tests whose `gate::test` name contains `S`; repeatable. Only the binaries it can select from are built. A filter that matches nothing fails the run. A gate is a file of a crate's `tests/`, or of a folder there with a `main.rs`: one binary of many gates, whose tests keep the names they would have in binaries of their own. |
 | `--package P` | Only this package; repeatable. |
 | `--jobs N` | Tests at a time (the processors' number). |
 | `--timeout-secs N` | The limit of a test (1,800 s). |
@@ -73,7 +73,7 @@ cargo xtask silicon --smoke --release --split        # the same over both cards,
 | Option of `silicon` | Meaning |
 |---|---|
 | `--device N\|all` | The card (default 0). `all` runs the selection on each card in turn, which only multi-card work needs. |
-| `--filter S` | Tests whose `binary::test` name contains `S`; repeatable, run in that order. A filter that matches nothing fails the run. |
+| `--filter S` | Tests whose `gate::test` name contains `S`; repeatable, run in that order. A filter that matches nothing fails the run. |
 | `--smoke` | Adds the `SMOKE` filters of `src/silicon/smoke.rs`: the everyday check of burn-tt against burn-flex, and the only routine run of the model workloads. |
 | `--split` | Uses cards 0 and 1 at once: each takes the next test of one card when it is free, the longest first (Burn's own stay on card 0), and the tests that open both run last, alone. Needs the lock `all`; `--device`, `--profile` and `TT_TOPOLOGY` do not go with it. |
 | `--include-ignored` | Also runs `#[ignore]` probes. |

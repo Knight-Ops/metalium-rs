@@ -25,6 +25,7 @@ use burn_tt::TtBackend;
 use tt_models::image_input::{load_chw, IMAGENET_MEAN, IMAGENET_STD};
 use tt_models::resnet::ResNet18;
 use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::data::argmax;
 
 /// Spatial size of the simulator lane. Silicon runs the training resolution.
 const SMALL: u32 = 64;
@@ -46,10 +47,6 @@ fn flex_logits(image: &str) -> Vec<f32> {
     let (model, _) = ResNet18::<Flex>::pretrained(&FlexDevice).unwrap();
     let x = Tensor::<Flex, 4>::from_data(TensorData::new(chw(image), [1, 3, s, s]), &FlexDevice);
     model.forward(x).into_data().to_vec::<f32>().unwrap()
-}
-
-fn argmax(v: &[f32]) -> usize {
-    (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap()
 }
 
 fn top(v: &[f32], k: usize) -> Vec<usize> {

@@ -176,7 +176,7 @@ impl Keep {
 /// two things. `derived` is what the caller has worked out from the key already (a layout, say) and
 /// need not be worked out again; nothing else goes there. And a `static` the builder reads, which the
 /// key has to hold: a build with debug assertions builds again on a hit where a gate asks for it
-/// ([`probe_check_kept`]) and refuses programs that are not the ones kept.
+/// (`probe_check_kept`) and refuses programs that are not the ones kept.
 ///
 /// The arena's end ([`l1::arena`]) and the settings and probes any builder may meet ([`settings`])
 /// are a part of every key, and what a build's plans noted ([`l1::note_planned`]) is noted again on

@@ -15,9 +15,8 @@ use tt_kernels::kind;
 use tt_kernels::session::{Session, Spread, TileChoice};
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{DramTensor, Eltwise};
-use tt_tests::backend::device_index;
+use tt_tests::backend::with_session;
 use tt_tests::bench::{report, Stats};
-use tt_ttsim::fork_scope;
 
 const REPS: usize = 7;
 const CHAIN: usize = 64;
@@ -48,12 +47,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 #[test]
 #[ignore = "benchmark"]
 fn small_and_large_ops_by_spread() {
-    let card = device_index();
-    fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         let tiles = s.lists_per_tile().len();
         let small_in: Vec<f32> = (0..64 * 64).map(|i| (i % 13) as f32 - 6.0).collect();
         let big_in: Vec<f32> = (0..2048 * 2048).map(|i| (i % 7) as f32 - 3.0).collect();
@@ -73,9 +67,9 @@ fn small_and_large_ops_by_spread() {
             for rep in 0..REPS + 1 {
                 // Small ops: CHAIN relus queued, then synced; per op.
                 let t = Instant::now();
-                let mut cur = ew(&mut s, kind::RELU, &small, None);
+                let mut cur = ew(s, kind::RELU, &small, None);
                 for _ in 1..CHAIN {
-                    let next = ew(&mut s, kind::RELU, &cur, None);
+                    let next = ew(s, kind::RELU, &cur, None);
                     s.free(cur).unwrap();
                     cur = next;
                 }
@@ -86,7 +80,7 @@ fn small_and_large_ops_by_spread() {
                 s.free(cur).unwrap();
                 // One large op, to its end.
                 let t = Instant::now();
-                let sum = ew(&mut s, kind::ADD, &big, Some(&big));
+                let sum = ew(s, kind::ADD, &big, Some(&big));
                 s.sync().unwrap();
                 let large = t.elapsed().as_secs_f64() * 1e6;
                 if rep == 0 {
@@ -117,6 +111,5 @@ fn small_and_large_ops_by_spread() {
                 Stats::of(big_us),
             );
         }
-    })
-    .unwrap_or_else(|e| panic!("{e}"));
+    });
 }

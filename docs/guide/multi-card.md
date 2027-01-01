@@ -388,7 +388,7 @@ those `TT_SILICON_CARDS` names (`2,3`), whatever `--device` says; a test of one 
 **Cards.** Take both cards' lock; under one card's lock the runner refuses a test that opens two.
 
 ```bash
-cargo test -p tt-tests --test step291_mesh_gather --test step292_tp_engine
+cargo xtask sim --package tt-tests --filter step291_ --filter step292_
 /mnt/nvme/tt-lock.sh all cargo xtask silicon --release --device 0 --filter silicon_tp_decode
 ```
 

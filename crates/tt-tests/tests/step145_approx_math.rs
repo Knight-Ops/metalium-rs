@@ -25,8 +25,11 @@ use tt_kernels::sfpu::approx::{
 };
 use tt_kernels::sfpu::ops::{kind_sfpu, reference};
 use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{DramTensor, Eltwise, Pad};
+use tt_kernels::tensor::Pad;
 use tt_tests::backend::GATE_TILE;
+use tt_tests::compare::bits;
+use tt_tests::ops;
+use tt_tests::padding::is_honest;
 use tt_ttsim::fork_scope;
 
 #[cfg(not(feature = "silicon"))]
@@ -257,18 +260,6 @@ fn holds(want: &Expect, got: f32) -> Result<(), String> {
     }
 }
 
-fn eltwise(kind: SfpuOp) -> Eltwise {
-    Eltwise {
-        kind,
-        scalar: 0.0,
-        scalar2: 0.0,
-    }
-}
-
-fn bits_of(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
-
 /// The device in `mode` is the interpreter's program for the kind that mode
 /// runs, bit for bit, and (Approx) the program is within its derived bound of
 /// the f64 oracle, specials included.
@@ -281,7 +272,7 @@ fn hold_mode<T: tt_device::Transport>(s: &mut Session<T>, mode: MathMode, shapes
             let a = s.upload(&av, r, c).unwrap();
             // The op is named by its Precise kind; the session's mode picks.
             let out = s
-                .eltwise(eltwise(op.precise), &a, None)
+                .eltwise(ops::op(op.precise), &a, None)
                 .unwrap_or_else(|e| panic!("{} {mode:?}: {e}", op.name));
             let got = s.download(&out).unwrap();
             let run_kind = if mode == MathMode::Approx {
@@ -352,15 +343,15 @@ fn alternating_modes_give_different_bits() {
                 MathMode::Approx,
             ] {
                 s.set_math_mode(mode);
-                let out = s.eltwise(eltwise(op.precise), &a, None).unwrap();
-                let got = bits_of(&s.download(&out).unwrap());
+                let out = s.eltwise(ops::op(op.precise), &a, None).unwrap();
+                let got = bits(&s.download(&out).unwrap());
                 s.free(out).unwrap();
                 let run_kind = if mode == MathMode::Approx {
                     op.approx
                 } else {
                     op.precise
                 };
-                let want = bits_of(&reference(run_kind, 0.0, &av, None, r, c));
+                let want = bits(&reference(run_kind, 0.0, &av, None, r, c));
                 assert_eq!(got, want, "{} {mode:?}", op.name);
                 if let Some((_, earlier)) = seen.iter().find(|(m, _)| *m == mode) {
                     assert_eq!(&got, earlier, "{} {mode:?}: not repeatable", op.name);
@@ -417,7 +408,7 @@ fn approx_breaks_the_precise_bound_where_precise_holds_it() {
                 .enumerate()
             {
                 s.set_math_mode(mode);
-                let out = s.eltwise(eltwise(op.precise), &a, None).unwrap();
+                let out = s.eltwise(ops::op(op.precise), &a, None).unwrap();
                 let got = s.download(&out).unwrap();
                 s.free(out).unwrap();
                 for (x, g) in av.iter().zip(&got) {
@@ -453,11 +444,11 @@ fn tt_math_selects_the_mode_at_open() {
             let av = vec![0.5f32; 64];
             let a = s.upload(&av, 2, 32).unwrap();
             // No `set_math_mode`: the environment alone ran the Approx program.
-            let out = s.eltwise(eltwise(kind_sfpu::EXP), &a, None).unwrap();
-            let got = bits_of(&s.download(&out).unwrap());
+            let out = s.eltwise(ops::op(kind_sfpu::EXP), &a, None).unwrap();
+            let got = bits(&s.download(&out).unwrap());
             assert_eq!(
                 got,
-                bits_of(&reference(kind::EXP, 0.0, &av, None, 2, 32)),
+                bits(&reference(kind::EXP, 0.0, &av, None, 2, 32)),
                 "TT_MATH=approx ran the Precise program"
             );
             s.set_math_mode(MathMode::Precise);
@@ -481,37 +472,6 @@ fn tt_math_selects_the_mode_at_open() {
         assert!(e.contains("TT_MATH=fast"), "{e}");
     }) {
         panic!("{e}");
-    }
-}
-
-/// The padding datums `t` holds, `(row, col, value)`.
-fn padding<T: tt_device::Transport>(
-    s: &mut Session<T>,
-    t: &DramTensor,
-) -> Vec<(usize, usize, f32)> {
-    let raw = s.download_padded(t).unwrap();
-    let [rt, ct] = t.grid();
-    let mut out = Vec::new();
-    for r in 0..32 * rt {
-        for c in 0..32 * ct {
-            if r >= t.rows || c >= t.cols {
-                out.push((r, c, raw[r * 32 * ct + c]));
-            }
-        }
-    }
-    out
-}
-
-/// `t`'s `pad()` is what its tiles hold: a claim of zero is checked datum by
-/// datum (either sign).
-fn pad_is_honest<T: tt_device::Transport>(s: &mut Session<T>, t: &DramTensor, what: &str) {
-    if t.pad() == Pad::Zero {
-        for (r, c, v) in padding(s, t) {
-            assert!(
-                v == 0.0,
-                "{what}: claims zero padding, holds {v} at ({r}, {c})"
-            );
-        }
     }
 }
 
@@ -548,8 +508,8 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
                 })
                 .collect();
             let a = s.upload(&av, r, c).unwrap();
-            let y = s.eltwise(eltwise(op.precise), &a, None).unwrap();
-            pad_is_honest(s, &y, op.name);
+            let y = s.eltwise(ops::op(op.precise), &a, None).unwrap();
+            is_honest(s, &y, op.name);
             let host = s.download(&y).unwrap();
             // The column sums, per row: the reduction masks the padding.
             let sums = s.reduce(&y, ReduceOp::Sum, Axis::Cols).unwrap();
@@ -592,8 +552,8 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
                 )
                 .unwrap();
             assert_eq!(
-                bits_of(&prod),
-                bits_of(&s.download(&m2).unwrap()),
+                bits(&prod),
+                bits(&s.download(&m2).unwrap()),
                 "{}: the ragged producer's padding reached the product",
                 op.name
             );
@@ -623,11 +583,11 @@ fn ragged_approx_outputs_into_reduction_and_matmul() {
         // Negative control: a false zero claim is caught. `exp(0)` is 1, so
         // the padding of an Approx `exp` is not zero.
         let a = s.upload(&vec![0.25f32; r * c], r, c).unwrap();
-        let y = s.eltwise(eltwise(kind_sfpu::EXP), &a, None).unwrap();
+        let y = s.eltwise(ops::op(kind_sfpu::EXP), &a, None).unwrap();
         assert_eq!(y.pad(), Pad::Undefined, "exp(0) != 0");
         y.set_pad(Pad::Zero);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pad_is_honest(s, &y, "forged exp");
+            is_honest(s, &y, "forged exp");
         }));
         assert!(caught.is_err(), "a false zero-padding claim went unnoticed");
         y.set_pad(Pad::Undefined);

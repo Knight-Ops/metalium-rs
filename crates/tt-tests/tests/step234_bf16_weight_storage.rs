@@ -21,7 +21,7 @@ use burn_tt::storage::{StorageFormat, TensorStorageExt};
 use burn_tt::{TtBackend, TtDevice};
 use ladder_support::{assert_same, generate, prompt, traced};
 use tt_models::generate::{generate_fixed, Shapes};
-use tt_models::llama::{Llama, LlamaConfig, Precision, SMOLLM2_135M};
+use tt_models::llama::{Llama, Precision, SMOLLM2_135M};
 use tt_models::quant::{apply, Emulated, Format, Plan};
 use tt_tests::burn_device::{with_device, Config};
 
@@ -32,49 +32,6 @@ const STEPS: usize = 3;
 
 fn shapes() -> Shapes {
     Shapes::new(MAX_LEN, &BUCKETS)
-}
-
-fn synthetic_configs() -> Vec<(&'static str, LlamaConfig)> {
-    let base = LlamaConfig {
-        hidden: 64,
-        heads: 2,
-        kv_heads: 2,
-        head_dim: 32,
-        ff: 96,
-        vocab: 100,
-        layers: 2,
-        rope_theta: 10_000.0,
-        eps: 1e-5,
-        tied_head: true,
-    };
-    vec![
-        ("multi-head, tied, ragged vocabulary", base),
-        (
-            "grouped-query 4:1, untied",
-            LlamaConfig {
-                hidden: 128,
-                heads: 4,
-                kv_heads: 1,
-                ff: 160,
-                vocab: 64,
-                tied_head: false,
-                ..base
-            },
-        ),
-        (
-            "head width 128, ragged width, untied",
-            LlamaConfig {
-                hidden: 96,
-                heads: 2,
-                kv_heads: 1,
-                head_dim: 128,
-                ff: 200,
-                vocab: 77,
-                tied_head: false,
-                ..base
-            },
-        ),
-    ]
 }
 
 /// `model` with every matrix's values rounded to BF16, held in F32.
@@ -142,7 +99,7 @@ fn assert_stored(model: &Llama<TtBackend>) {
 )]
 fn synthetic_llamas_with_bf16_weights_generate_bit_for_bit() {
     with_device(Config::default(), |d| {
-        for (what, config) in synthetic_configs() {
+        for (what, config) in ladder_support::synthetic_configs([10_000.0; 3]) {
             let model = rounded(Llama::<TtBackend>::new(&config, &d)).fused();
             let stored = model.clone().with_bf16_weights();
             assert_stored(&stored);
@@ -158,7 +115,7 @@ fn synthetic_llamas_with_bf16_weights_generate_bit_for_bit() {
 )]
 fn weights_that_are_not_bf16_values_do_not_agree() {
     with_device(Config::default(), |d| {
-        let (_, config) = synthetic_configs()[1];
+        let (_, config) = ladder_support::synthetic_configs([10_000.0; 3])[1];
         let model = Llama::<TtBackend>::new(&config, &d).fused();
         let stored = model.clone().with_bf16_weights();
         let p = prompt(5, config.vocab);

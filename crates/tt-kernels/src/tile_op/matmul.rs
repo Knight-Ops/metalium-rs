@@ -689,7 +689,7 @@ impl Microkernel for Mma {
     }
 }
 
-/// How one `[m, k, n]` product is cut into jobs: what [`matmul_dram`] and
+/// How one `[m, k, n]` product is cut into jobs: what [`matmul_dram`](fn@crate::tensor::matmul_dram) and
 /// [`tensor::BatchedProduct`] share.
 #[derive(Clone)]
 pub(crate) struct Plan {
@@ -704,10 +704,10 @@ pub(crate) struct Plan {
     pub(crate) route: SrcRoute,
     pub(crate) fidelity: Fidelity,
     pub(crate) allow_mop: bool,
-    /// [`thin_rows`] of `op(A)`, set on the gathers of its last tile row.
+    /// [`thin_rows`](crate::tensor::thin_rows) of `op(A)`, set on the gathers of its last tile row.
     pub(crate) thin: u32,
-    /// Mark a block [`record::GatherFlags::A_RESIDENT`] when its unit's previous block of the same
-    /// `push_jobs` read the same `A` rows to the same slots. Only under [`Staging::Slots`]:
+    /// Mark a block [`record::GatherFlags::A_RESIDENT`](tt_isa::dm::record::GatherFlags::A_RESIDENT) when its unit's
+    /// previous block of the same `push_jobs` read the same `A` rows to the same slots. Only under [`Staging::Slots`]:
     /// [`Staging::SlotsHalf`] moves `A` between halves.
     pub(crate) resident_a: bool,
     /// [`Schedule::Blocks`]'s: a `B` laid by column read by column though `A` is not packed.
@@ -716,14 +716,14 @@ pub(crate) struct Plan {
     /// deals them (instead of `block`'s width).
     pub(crate) col_runs: Option<Vec<std::ops::Range<usize>>>,
     /// A transposed `B`'s tiles are read as they lie and transposed by the kernel's unpacker
-    /// ([`record::GatherFlags::B_UNPACK_TRANSPOSE`]), not one datum at a time by the mover
-    /// (`READ_TRANSPOSED`, ~10 us a tile). Only on the TF32 route, where `B`'s unpack to `SrcA`
-    /// converts it anyway.
+    /// ([`record::GatherFlags::B_UNPACK_TRANSPOSE`](tt_isa::dm::record::GatherFlags::B_UNPACK_TRANSPOSE)), not one
+    /// datum at a time by the mover (`READ_TRANSPOSED`, ~10 us a tile). Only on the TF32 route, where `B`'s unpack to
+    /// `SrcA` converts it anyway.
     pub(crate) unpack_b: bool,
-    /// A one-row `A` packed `[K / 32, 32]` ([`pack_row`]): a block reads the packed tiles
-    /// holding its `K` range ([`record::READ_RUN`]) and its gather reads only `B`
-    /// ([`record::GatherFlags::A_RESIDENT`]). The kernel unpacks `K` tile `kk`'s faces `(0, k)` from
-    /// row `kk % 16` of the packed faces `((kk % 32) / 16, k)` ([`matmul::packed_a_pairs`]):
+    /// A one-row `A` packed `[K / 32, 32]` ([`pack_row`](crate::tensor::pack_row)): a block reads the packed tiles
+    /// holding its `K` range ([`record::READ_RUN`](tt_isa::dm::record::READ_RUN)) and its gather reads only `B`
+    /// ([`record::GatherFlags::A_RESIDENT`](tt_isa::dm::record::GatherFlags::A_RESIDENT)). The kernel unpacks `K` tile
+    /// `kk`'s faces `(0, k)` from row `kk % 16` of the packed faces `((kk % 32) / 16, k)` ([`matmul::packed_a_pairs`]):
     /// row 0 of `SrcB` holds the same values, and the other rows only reach output rows past
     /// the product's one.
     pub(crate) packed_a: Option<TensorRef>,
@@ -733,7 +733,7 @@ pub(crate) struct Plan {
     pub(crate) stream_k: bool,
     /// Per unit of a capture, the highest `DATA` address the ops it ran since the last
     /// weight-streaming product planned, where all are known: the unit's first job reads its `B`
-    /// ahead ([`BUSY_PREFETCH`]) if `B`'s ring lies above it. Empty: none does.
+    /// ahead ([`BUSY_PREFETCH`](crate::tensor::BUSY_PREFETCH)) if `B`'s ring lies above it. Empty: none does.
     pub(crate) busy: Vec<Option<u64>>,
     /// With prefetching units and `K` whole, the in-span columns dealt over the own units and the
     /// prefetching ones alike, each unit's share by its weight (indexed by unit; empty: even)
@@ -745,9 +745,9 @@ pub(crate) struct Plan {
     /// rewrites the scatters to write them (`tensor::GroupedProduct`'s dense rows).
     pub(crate) pack: matmul::PackLayout,
     /// How its units share their reads of `A` (`tile_op::reuse`): a one-tile-row product of
-    /// several rows, its blocks or `K` chunks dealt as unshared ([`crate::tensor::thin_share`]).
-    /// Only where its jobs are the first pushed (`push_jobs` onto an empty list): a shared deal
-    /// names units by job position.
+    /// several rows, its blocks or `K` chunks dealt as unshared
+    /// (`tensor::matmul_dram::thin::thin_share`). Only where its jobs are the first pushed
+    /// (`push_jobs` onto an empty list): a shared deal names units by job position.
     pub(crate) share: Option<crate::tile_op::Share>,
 }
 

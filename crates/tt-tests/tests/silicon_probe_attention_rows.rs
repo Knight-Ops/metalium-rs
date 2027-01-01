@@ -21,9 +21,9 @@ use tt_kernels::profile_mode::OpBytes;
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_kernels::trace::TraceId;
-use tt_tests::backend::device_index;
+use tt_tests::backend::with_session;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
-use tt_ttsim::fork_scope;
 
 type Card = Session<tt_kmd::Kmd>;
 
@@ -31,18 +31,6 @@ const WARMUPS: usize = 2;
 const SAMPLES: usize = 9;
 const REPS: usize = 8;
 const KERNELS: [&str; 7] = ["qk", "scale+mask", "max", "sub_exp", "sum", "div", "pv"];
-
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
 
 fn replay_us(s: &mut Card, trace: TraceId) -> f64 {
     let mut v: Vec<f64> = (0..WARMUPS + SAMPLES)
@@ -97,17 +85,16 @@ fn op_us(s: &mut Card, mut op: impl FnMut(&mut Card) -> DramTensor) -> (f64, Dra
 #[test]
 #[ignore = "benchmark"]
 fn attention_rows_kernel_by_kernel() {
-    let card = device_index();
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         let (heads, d) = (32usize, 64usize);
         for l in [64usize, 512] {
-            let q = s.upload(&floats(1, heads * d), heads, d).unwrap();
-            let k = s.upload(&floats(2, l * heads * d), l, heads * d).unwrap();
-            let v = s.upload(&floats(3, l * heads * d), l, heads * d).unwrap();
+            let q = s.upload(&unit_floats(1, heads * d), heads, d).unwrap();
+            let k = s
+                .upload(&unit_floats(2, l * heads * d), l, heads * d)
+                .unwrap();
+            let v = s
+                .upload(&unit_floats(3, l * heads * d), l, heads * d)
+                .unwrap();
             let later: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
             let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
             let items: Vec<Item> = (0..heads)
@@ -133,10 +120,10 @@ fn attention_rows_kernel_by_kernel() {
                 )
                 .unwrap()
             };
-            let eager = op(&mut s);
+            let eager = op(s);
             let want = s.download(&eager).unwrap();
             s.free(eager).unwrap();
-            let (whole, out) = op_us(&mut s, &mut op);
+            let (whole, out) = op_us(s, &mut op);
             let got = s.download(&out).unwrap();
             s.free(out).unwrap();
             assert_eq!(
@@ -147,7 +134,7 @@ fn attention_rows_kernel_by_kernel() {
             println!("MEASURE attention-rows l {l}: whole op {whole:.1} us");
             for (stage, name) in Stage::ALL.into_iter().zip(KERNELS).skip(1) {
                 probe_stages(Stages::Without(stage));
-                let (us, out) = op_us(&mut s, &mut op);
+                let (us, out) = op_us(s, &mut op);
                 s.free(out).unwrap();
                 println!(
                     "MEASURE attention-rows l {l}: without {name} {us:.1} us ({:.1} us its own)",
@@ -155,7 +142,7 @@ fn attention_rows_kernel_by_kernel() {
                 );
             }
             probe_stages(Stages::Only(&[Stage::Scores]));
-            let (us, out) = op_us(&mut s, &mut op);
+            let (us, out) = op_us(s, &mut op);
             s.free(out).unwrap();
             println!("MEASURE attention-rows l {l}: reads, qk and writes only {us:.1} us");
             // Which kernel before `SUB_EXP` or `DIV` makes it slow, if any.
@@ -169,7 +156,7 @@ fn attention_rows_kernel_by_kernel() {
                 &[Stage::SubExp, Stage::Div],
             ] {
                 probe_stages(Stages::Only(set));
-                let (with, out) = op_us(&mut s, &mut op);
+                let (with, out) = op_us(s, &mut op);
                 s.free(out).unwrap();
                 let names: Vec<_> = set.iter().map(|&s| KERNELS[s as usize]).collect();
                 println!(
@@ -181,7 +168,7 @@ fn attention_rows_kernel_by_kernel() {
             // The same kinds as ordinary element-wise ops on one unit: `[1, l]` by a `[1, 1]`
             // column, row-limited, as RMSNorm's `DIV` runs.
             s.set_spread(tt_kernels::session::Spread::Fixed(1));
-            let row = s.upload(&floats(4, l), 1, l).unwrap();
+            let row = s.upload(&unit_floats(4, l), 1, l).unwrap();
             let col = s.upload(&[3.0], 1, 1).unwrap();
             for (name, kind) in [
                 ("mul", tt_kernels::kind::MUL),
@@ -193,7 +180,7 @@ fn attention_rows_kernel_by_kernel() {
                     scalar: 0.0,
                     scalar2: 0.0,
                 };
-                let (us, out) = op_us(&mut s, |s| s.eltwise(e, &row, Some(&col)).unwrap());
+                let (us, out) = op_us(s, |s| s.eltwise(e, &row, Some(&col)).unwrap());
                 s.free(out).unwrap();
                 println!(
                     "MEASURE attention-rows l {l}: element-wise {name} [1, {l}] by [1, 1] on one unit {us:.1} us"
@@ -213,7 +200,7 @@ fn attention_rows_kernel_by_kernel() {
                     scalar: 0.0,
                     scalar2: 0.0,
                 };
-                let (us, out) = op_us(&mut s, |s| s.eltwise(e, &row, Some(&dcol)).unwrap());
+                let (us, out) = op_us(s, |s| s.eltwise(e, &row, Some(&dcol)).unwrap());
                 s.free(out).unwrap();
                 s.free(dcol).unwrap();
                 println!(
@@ -227,9 +214,7 @@ fn attention_rows_kernel_by_kernel() {
                 s.free(t).unwrap();
             }
         }
-    }) {
-        panic!("{e}");
-    }
+    });
 }
 
 /// The 1.7B's batch-32 decode attention operands (`attention_rows_batched`): 32 sequences of 32
@@ -250,11 +235,13 @@ impl Batch32 {
         use tt_kernels::tensor::Pad;
         let (batch, heads, d, max_len) = (32usize, 32usize, 64usize, 512usize);
         let width = heads * d;
-        let q = s.upload(&floats(1, batch * width), batch, width).unwrap();
+        let q = s
+            .upload(&unit_floats(1, batch * width), batch, width)
+            .unwrap();
         let bf16 = |s: &mut Card, seed: u64| {
             let wide = s
                 .upload(
-                    &floats(seed, batch * max_len * width),
+                    &unit_floats(seed, batch * max_len * width),
                     batch * max_len,
                     width,
                 )
@@ -302,12 +289,7 @@ impl Batch32 {
 #[test]
 #[ignore = "benchmark"]
 fn attention_rows_batched() {
-    let card = device_index();
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         let Batch32 {
             d,
             q,
@@ -315,7 +297,7 @@ fn attention_rows_batched() {
             v,
             place,
             all,
-        } = Batch32::upload(&mut s);
+        } = Batch32::upload(s);
         for l in [64usize, 128, 256, 512] {
             let later: Vec<u32> = (0..l).map(|p| u32::from(p + 1 == l)).collect();
             let mask = s.upload_bits(&later, 1, l, Elem::Bool).unwrap();
@@ -340,10 +322,10 @@ fn attention_rows_batched() {
                 )
                 .unwrap()
             };
-            let eager = op(&mut s, &all);
+            let eager = op(s, &all);
             let want = s.download(&eager).unwrap();
             s.free(eager).unwrap();
-            let (whole, out) = op_us(&mut s, |s| op(s, &all));
+            let (whole, out) = op_us(s, |s| op(s, &all));
             let got = s.download(&out).unwrap();
             s.free(out).unwrap();
             assert_eq!(
@@ -358,7 +340,7 @@ fn attention_rows_batched() {
             );
             for (stage, name) in Stage::ALL.into_iter().zip(KERNELS).skip(1) {
                 probe_stages(Stages::Without(stage));
-                let (us, out) = op_us(&mut s, |s| op(s, &all));
+                let (us, out) = op_us(s, |s| op(s, &all));
                 s.free(out).unwrap();
                 println!(
                     "MEASURE attention-batched l {l}: without {name} {us:.1} us ({:.1} us its own)",
@@ -366,7 +348,7 @@ fn attention_rows_batched() {
                 );
             }
             probe_stages(Stages::Only(&[Stage::Scores]));
-            let (us, out) = op_us(&mut s, |s| op(s, &all));
+            let (us, out) = op_us(s, |s| op(s, &all));
             s.free(out).unwrap();
             println!("MEASURE attention-batched l {l}: reads, qk and writes only {us:.1} us");
             probe_stages(Stages::All);
@@ -375,7 +357,7 @@ fn attention_rows_batched() {
             for n in [32usize, 120, 256, 480, 1024] {
                 for cap in [0usize, 1] {
                     tt_kernels::attention::probe_heads_a_job(cap);
-                    let (us, out) = op_us(&mut s, |s| op(s, &all[..n]));
+                    let (us, out) = op_us(s, |s| op(s, &all[..n]));
                     s.free(out).unwrap();
                     let per = if cap == 1 {
                         "one head a job"
@@ -395,9 +377,7 @@ fn attention_rows_batched() {
         for t in [q, k, v] {
             s.free(t).unwrap();
         }
-    }) {
-        panic!("{e}");
-    }
+    });
 }
 
 /// The bound of reading ahead (`docs/guide/attention.md`): how much of the batched op a unit could save by
@@ -425,7 +405,6 @@ fn attention_rows_batched() {
 #[ignore = "benchmark"]
 fn attention_rows_read_ahead_bound() {
     use tt_kernels::attention::{probe_skip_gathers, probe_skip_mask};
-    let card = device_index();
     let counts: Vec<usize> = std::env::var("TT_ATTENTION_ITEMS").map_or_else(
         |_| vec![1024, 256],
         |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect(),
@@ -439,11 +418,7 @@ fn attention_rows_read_ahead_bound() {
     );
     let capture_arena = std::env::var("TT_ATTENTION_ARENA").is_ok_and(|v| v == "capture");
     let metered = std::env::var("TT_ATTENTION_PIPELINE").is_ok_and(|v| v == "1");
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         let Batch32 {
             d,
             q,
@@ -451,7 +426,7 @@ fn attention_rows_read_ahead_bound() {
             v,
             place,
             all,
-        } = Batch32::upload(&mut s);
+        } = Batch32::upload(s);
         if capture_arena {
             s.set_l1_region(96 * 1024);
         }
@@ -486,10 +461,10 @@ fn attention_rows_read_ahead_bound() {
             for &n in &counts {
                 let items = &all[..n];
                 // The replay keeps the eager op's bits (the variants below do not: timing only).
-                let eager = op(&mut s, items);
+                let eager = op(s, items);
                 let want = s.download(&eager).unwrap();
                 s.free(eager).unwrap();
-                let (whole, out) = op_us(&mut s, |s| op(s, items));
+                let (whole, out) = op_us(s, |s| op(s, items));
                 let got = s.download(&out).unwrap();
                 s.free(out).unwrap();
                 // Only the items' sequences' rows are written (32 heads a sequence); the rest of
@@ -526,11 +501,11 @@ fn attention_rows_read_ahead_bound() {
                     probe_skip_gathers(skip);
                     probe_skip_mask(no_mask);
                     let before = s.dataflow_stats().clone();
-                    let out = op(&mut s, items);
+                    let out = op(s, items);
                     s.free(out).unwrap();
                     let after = s.dataflow_stats().clone();
-                    let bytes = op_bytes(&mut s, |s| op(s, items));
-                    let (us, out) = op_us(&mut s, |s| op(s, items));
+                    let bytes = op_bytes(s, |s| op(s, items));
+                    let (us, out) = op_us(s, |s| op(s, items));
                     s.free(out).unwrap();
                     *t = us;
                     // `b`: the gathers' `B`, the keys and values in their slots; the rest of the
@@ -553,7 +528,7 @@ fn attention_rows_read_ahead_bound() {
                     );
                     if metered {
                         tt_tests::pipeline_meter::pipeline(
-                            &mut s,
+                            s,
                             &format!("attention l {l} {n} items {arena} cap {cap} {name}"),
                             &[],
                             8,
@@ -583,9 +558,7 @@ fn attention_rows_read_ahead_bound() {
         for t in [q, k, v] {
             s.free(t).unwrap();
         }
-    }) {
-        panic!("{e}");
-    }
+    });
 }
 
 /// A decode row's RMSNorm as one op (`Session::rms_norm`) against the statistic op and its `DIV`,
@@ -593,15 +566,10 @@ fn attention_rows_read_ahead_bound() {
 #[test]
 #[ignore = "benchmark"]
 fn rms_norm_one_op_against_two() {
-    let card = device_index();
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_spread(tt_kernels::session::Spread::Fixed(64));
         let k = 2048;
-        let raw = s.upload(&floats(5, k), 1, k).unwrap();
+        let raw = s.upload(&unit_floats(5, k), 1, k).unwrap();
         let one = tt_kernels::tensor::Eltwise {
             kind: tt_kernels::kind::MUL_SCALAR,
             scalar: 1.0,
@@ -612,22 +580,20 @@ fn rms_norm_one_op_against_two() {
             s.set_rms_divide(fused);
             for units in [8usize, 16, 32, 64] {
                 s.set_spread(tt_kernels::session::Spread::Fixed(units));
-                let (us, out) = op_us(&mut s, |s| s.rms_norm(&x, None, 1e-5).unwrap());
+                let (us, out) = op_us(s, |s| s.rms_norm(&x, None, 1e-5).unwrap());
                 s.free(out).unwrap();
                 println!("MEASURE rms-norm K {k} on {units} units, one op {fused}: {us:.1} us");
             }
         }
         s.set_rms_divide(true);
         s.set_spread(tt_kernels::session::Spread::Fixed(64));
-        let (us, out) = op_us(&mut s, |s| s.rms(&x, 1e-5).unwrap());
+        let (us, out) = op_us(s, |s| s.rms(&x, 1e-5).unwrap());
         s.free(out).unwrap();
         println!("MEASURE rms-norm K {k}: the statistic op alone {us:.1} us");
-        let (us, out) = op_us(&mut s, |s| s.eltwise(one, &x, None).unwrap());
+        let (us, out) = op_us(s, |s| s.eltwise(one, &x, None).unwrap());
         s.free(out).unwrap();
         println!("MEASURE rms-norm K {k}: an element-wise op on 64 units {us:.1} us");
-    }) {
-        panic!("{e}");
-    }
+    });
 }
 
 /// Flash-decode's probe (P0, no order change): the reads and kernels of a head's positions split
@@ -638,17 +604,16 @@ fn rms_norm_one_op_against_two() {
 #[test]
 #[ignore = "benchmark"]
 fn attention_rows_split_in_half() {
-    let card = device_index();
-    if let Err(e) = fork_scope(|| {
-        let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-            .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         let (heads, d) = (32usize, 64usize);
         for l in [128usize, 256, 512, 1024, 2048] {
-            let q = s.upload(&floats(1, heads * d), heads, d).unwrap();
-            let k = s.upload(&floats(2, l * heads * d), l, heads * d).unwrap();
-            let v = s.upload(&floats(3, l * heads * d), l, heads * d).unwrap();
+            let q = s.upload(&unit_floats(1, heads * d), heads, d).unwrap();
+            let k = s
+                .upload(&unit_floats(2, l * heads * d), l, heads * d)
+                .unwrap();
+            let v = s
+                .upload(&unit_floats(3, l * heads * d), l, heads * d)
+                .unwrap();
             let time = |s: &mut Card, items: &[Item], len: usize, units: usize| {
                 let later: Vec<u32> = (0..len).map(|p| u32::from(p + 1 == len)).collect();
                 let mask = s.upload_bits(&later, 1, len, Elem::Bool).unwrap();
@@ -691,9 +656,9 @@ fn attention_rows_split_in_half() {
                     Item::stacked(j, 1, d, [h, 0], [r, h * d], [r, h * d])
                 })
                 .collect();
-            let today = time(&mut s, &whole, l, heads);
-            let split = time(&mut s, &halves, l / 2, 2 * heads);
-            let one_rate = time(&mut s, &halves[..heads], l / 2, heads);
+            let today = time(s, &whole, l, heads);
+            let split = time(s, &halves, l / 2, 2 * heads);
+            let one_rate = time(s, &halves[..heads], l / 2, heads);
             let mb = (2 * l * heads * d * 4) as f64 / 1e6;
             let show =
                 |t: Option<f64>| t.map_or_else(|| "does not fit".into(), |t| format!("{t:.1} us"));
@@ -709,7 +674,5 @@ fn attention_rows_split_in_half() {
                 s.free(t).unwrap();
             }
         }
-    }) {
-        panic!("{e}");
-    }
+    });
 }

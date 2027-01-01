@@ -147,11 +147,12 @@ usage: cargo xtask silicon [options]
 
   --device N|all        which /dev/tenstorrent/N to run against (default 0);
                         `all` runs the whole selection on each card in turn
-  --filter S            run only tests whose `binary::test` name contains S;
+  --filter S            run only tests whose `gate::test` name contains S;
                         repeatable, and the selection runs in filter order. S
-                        selects from the binaries whose name contains its part
-                        before `::` (only those are built); S whose part names
-                        no binary selects from all of them
+                        selects from the gates (files of tests/, or of a folder
+                        of gates there) whose name contains its part before
+                        `::`, and only their binaries are built; S whose part
+                        names no gate selects from all of them
   --smoke               the everyday smoke test: burn-tt against burn-flex,
                         from single ops up to the reduced training runs
                         (adds the filters in `SMOKE`, after any given)

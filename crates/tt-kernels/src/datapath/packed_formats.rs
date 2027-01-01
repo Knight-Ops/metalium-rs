@@ -18,7 +18,7 @@ pub const BF16_CHUNK_DATUMS: u32 = 128;
 /// Unpacker 0's configuration for the chunks of BF16 tiles into `SrcA` ([`unpack_src_chunk`]):
 /// `bf16::expand`'s, the first chunk at `l1`, with the Matrix Unit's `Dst` FP32 and its zero
 /// flags off (`MOVA2D` then writes every BF16 pattern widened, as the expand does). The thread
-/// takes [`src_thread_config`].
+/// takes [`src_thread_config`](super::src_thread_config).
 pub fn bf16_chunk_config(words: &mut ConfigWords, l1: impl Into<u64>) {
     unpack_src_config(
         words,
@@ -65,7 +65,8 @@ pub fn unpack_src_chunk(l1: impl Into<u64>, datums: u32, unpack: Instruction) ->
 
 /// [`unpack_src_chunk`] with the base from `cur_gpr` (in [`tile_base_units`]), after `adds` --
 /// each `(result, right, left)`, `result = left + right` over GPRs, in order -- have set it: the
-/// same words for every chunk and tile, as [`unpack_datums_to_dst_gpr`] steps a tile's base.
+/// same words for every chunk and tile, as [`unpack_datums_to_dst_gpr`](super::unpack_datums_to_dst_gpr) steps a tile's
+/// base.
 pub fn unpack_src_chunk_gpr(
     adds: &[(Gpr, Gpr, Gpr)],
     cur_gpr: Gpr,

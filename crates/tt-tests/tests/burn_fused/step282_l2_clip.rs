@@ -1,0 +1,159 @@
+//! An L2 clip as one op on `Tt` (`docs/guide/kernel-fusion.md`): burn-fusion's chain
+//! fuser recognises `x * min(t / (|x| + eps), 1)`, `|x|` the L2 norm over the last dimension
+//! (Inkling's `Inkling2LoopL2Clip`, a QK-clip) as Burn composes it -- `x * x`, the sum, `sqrt`,
+//! `+ eps`, `recip`, `* t`, and `clamp_max(1)`, which reaches burn-fusion as Burn's default
+//! composition, `greater_elem` and `mask_fill` -- and runs the factor as one kernel (`tt_kernels::sfpu::norm::Statistic::L2Clip`),
+//! then the product: two ops where there were nine.
+//!
+//! The claims:
+//! - **Bit for bit `TtBackend`'s ops** for the lowered composition: a decode step's query and key
+//!   heads (`[1, 1, 16, 64]`, `[1, 1, 4, 128]`), several positions, a ragged width, several tile
+//!   rows; Inkling's thresholds (`22.63`, `8`, `4`, `2`) and others, factors clamped and not; over
+//!   signed zeros, subnormals, and a NaN or an infinity in one element of a row (its factor a NaN
+//!   or zero). The kernel's unit gate (`sfpu::norm`) holds its programs to the composed ops'
+//!   programs on the specification's model, with negative controls.
+//! - **One op:** the factor runs as `tt_l2_clip`, with no `float_sum_dim`, `float_sqrt`,
+//!   `float_recip`, `float_greater_elem` or `float_mask_fill`.
+//! - **Negative controls**, each correct and not fused: a sum over another dimension, and a clip
+//!   whose factor is read again afterwards. And `TtBackend`'s own `clamp_max` (`CLAMP_MAX`, a NaN
+//!   clamped to the bound) gives other bits on the rows with a NaN: the gate tells the two
+//!   clamps apart.
+
+use burn::tensor::backend::Backend;
+use burn::tensor::{Tensor, TensorData};
+use burn_tt::{Tt, TtBackend, TtDevice};
+use tt_tests::burn_device::{reported, with_device, Config};
+use tt_tests::compare::{assert_same_words, bits_of};
+use tt_tests::data::floats_of_three_scales;
+
+fn tensor<B: Backend<Device = TtDevice>>(
+    v: &[f32],
+    shape: [usize; 4],
+    d: &TtDevice,
+) -> Tensor<B, 4> {
+    Tensor::from_data(TensorData::new(v.to_vec(), shape), d)
+}
+
+/// The factor up to its clamp, as Inkling writes it.
+fn unclamped<B: Backend, const D: usize>(x: Tensor<B, D>, t: f64) -> Tensor<B, D> {
+    let norm = (x.clone() * x).sum_dim(D - 1).sqrt();
+    norm.add_scalar(1e-6).recip().mul_scalar(t)
+}
+
+/// Inkling's `l2_clip`, as written there.
+fn l2_clip<B: Backend, const D: usize>(x: Tensor<B, D>, t: f64) -> Tensor<B, D> {
+    x.clone() * unclamped(x, t).clamp_max(1.0)
+}
+
+/// [`l2_clip`] with its `clamp_max` as Burn's default composes it (burn-fusion has no `clamp_max`).
+fn lowered<B: Backend, const D: usize>(x: Tensor<B, D>, t: f64) -> Tensor<B, D> {
+    let factor = unclamped(x.clone(), t);
+    let over = factor.clone().greater_elem(1.0);
+    x * factor.mask_fill(over, 1.0)
+}
+
+const SHAPES: [([usize; 4], bool); 6] = [
+    ([1, 1, 16, 64], false),
+    ([1, 1, 16, 64], true),
+    ([1, 1, 4, 128], true),
+    ([1, 3, 8, 64], true),
+    ([1, 1, 5, 37], true),
+    ([1, 2, 33, 96], true),
+];
+
+#[test]
+fn an_l2_clip_is_tt_backends_ops_bit_for_bit() {
+    with_device(Config::default(), |d| {
+        for (shape, specials) in SHAPES {
+            let n: usize = shape.iter().product();
+            let v = floats_of_three_scales(n, n as u32 + u32::from(specials), specials);
+            for t in [22.627416997969522, 8.0, 4.0, 2.0, 0.03, 150.0] {
+                let what = format!("{shape:?}, t {t}, specials {specials}");
+                let want = bits_of(lowered(tensor::<TtBackend>(&v, shape, &d), t));
+                burn_tt::reset_fusion_counters();
+                let (got, ops) = reported(|| bits_of(l2_clip(tensor::<Tt>(&v, shape, &d), t)));
+                assert_same_words(&got, &want, &what);
+                assert_eq!(burn_tt::fused_count("tt_l2_clip"), 1, "{what}: fused");
+                let calls = |op: &str| ops.get(op).map_or(0, |s| s.0);
+                assert_eq!(calls("tt_l2_clip"), 1, "{what}: one op");
+                for op in [
+                    "float_sum_dim",
+                    "float_sqrt",
+                    "float_recip",
+                    "float_greater_elem",
+                    "float_mask_fill",
+                ] {
+                    assert_eq!(calls(op), 0, "{what}: ran {op}");
+                }
+            }
+        }
+    });
+}
+
+/// Not an L2 clip, and correct: a sum over another dimension, and a factor read again after the
+/// product (it has no handle outside the fused op). And the clamp told apart: `TtBackend`'s
+/// `clamp_max` gives the bound where the factor is a NaN, the lowered one keeps the NaN.
+#[test]
+fn near_misses_run_as_their_ops_and_the_clamps_differ() {
+    with_device(Config::default(), |d| {
+        let shape = [1, 2, 33, 96];
+        let v = floats_of_three_scales(shape.iter().product(), 5, true);
+        let t = 8.0;
+
+        let across = |x: Tensor<Tt, 4>| {
+            let factor = (x.clone() * x.clone())
+                .sum_dim(2)
+                .sqrt()
+                .add_scalar(1e-6)
+                .recip()
+                .mul_scalar(t)
+                .clamp_max(1.0);
+            x * factor
+        };
+        let want = {
+            let x = tensor::<TtBackend>(&v, shape, &d);
+            let factor = (x.clone() * x.clone())
+                .sum_dim(2)
+                .sqrt()
+                .add_scalar(1e-6)
+                .recip()
+                .mul_scalar(t);
+            let over = factor.clone().greater_elem(1.0);
+            bits_of(x * factor.mask_fill(over, 1.0))
+        };
+        burn_tt::reset_fusion_counters();
+        assert_same_words(
+            &bits_of(across(tensor::<Tt>(&v, shape, &d))),
+            &want,
+            "across",
+        );
+        assert_eq!(
+            burn_tt::fused_count("tt_l2_clip"),
+            0,
+            "a sum over rows fused"
+        );
+
+        burn_tt::reset_fusion_counters();
+        let x = tensor::<Tt>(&v, shape, &d);
+        let factor = unclamped(x.clone(), t).clamp_max(1.0);
+        let clipped = x * factor.clone();
+        let (got, kept) = (bits_of(clipped), bits_of(factor));
+        assert_eq!(burn_tt::fused_count("tt_l2_clip"), 0, "a kept factor fused");
+        let want = bits_of(lowered(tensor::<TtBackend>(&v, shape, &d), t));
+        assert_same_words(&got, &want, "kept factor");
+        assert_eq!(kept.len(), shape[..3].iter().product::<usize>());
+
+        let fused = bits_of(l2_clip(tensor::<Tt>(&v, shape, &d), t));
+        let clamped = bits_of(l2_clip(tensor::<TtBackend>(&v, shape, &d), t));
+        let differ = fused.iter().zip(&clamped).filter(|(a, b)| a != b).count();
+        assert!(
+            differ > 0,
+            "`CLAMP_MAX` and the lowered clamp agree on every row with a NaN"
+        );
+        assert!(fused
+            .iter()
+            .zip(&clamped)
+            .filter(|(a, b)| a != b)
+            .all(|(a, _)| f32::from_bits(*a).is_nan()));
+    });
+}

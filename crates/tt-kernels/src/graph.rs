@@ -432,7 +432,7 @@ pub fn probe_parts_undeclared(on: bool) {
 }
 
 /// Why `desc`'s parts cannot be submitted as one op ([`OpDesc::part_conflict`]), unless the probe
-/// [`probe_parts_undeclared`] is on.
+/// `probe_parts_undeclared` is on.
 pub(crate) fn submitted_conflict(desc: &OpDesc) -> Option<PartConflict> {
     match PARTS_UNDECLARED.on() {
         true => None,

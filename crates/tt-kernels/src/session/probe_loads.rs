@@ -1,4 +1,4 @@
-//! Measured loads on the NoC and GDDR (streams, gathers, row delivery, multicasts), run as lists of their own.
+//! Measured loads on the NoC and GDDR (streams, gathers, row delivery), run as lists of their own.
 
 use tt_device::Transport;
 use tt_isa::dm::words;
@@ -7,7 +7,7 @@ use super::probes::PROBE_ROW_MISROUTE;
 use super::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, Step, TensorError};
 
-/// Where [`Session::probe_row_delivery`] keeps its row on each unit (byte addresses in `DATA`).
+/// Where `Session::probe_row_delivery` keeps its row on each unit (byte addresses in `DATA`).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowLayout {
@@ -21,7 +21,7 @@ pub struct RowLayout {
     pub bytes: u64,
 }
 
-/// How [`Session::probe_stream`] deals a tensor's tiles over its units.
+/// How `Session::probe_stream` deals a tensor's tiles over its units.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamOrder {
@@ -33,76 +33,7 @@ pub enum StreamOrder {
     Rows,
 }
 
-/// What a [`Session::probe_multicast`] sends: multicasts to the receivers' rectangles, their
-/// acknowledgements settled once a strip (`run`, as a product's sender does) or after each request;
-/// or a unicast write to each receiver.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProbeWrites {
-    Multicast { run: bool },
-    Unicast,
-}
-
 impl<T: Transport> Session<T> {
-    /// A development probe (`docs/guide/matmul.md`, the cross-op weight
-    /// prefetch): read `t`'s tiles into L1 on `units`, `per_unit` consecutive tiles a unit (one
-    /// `READ_RUN` each, unit `units.start + k` reading tiles `k * per_unit..`) into slots from
-    /// `at`, queued without a barrier, so ops queued after it on other units do not wait for it;
-    /// [`Session::sync`] does. What a prefetch on units an op leaves idle would issue. Nothing
-    /// reads the slots, and an op on those units plans over them.
-    #[doc(hidden)]
-    pub fn probe_prefetch(
-        &mut self,
-        t: &DramTensor,
-        units: std::ops::Range<usize>,
-        at: u64,
-        per_unit: usize,
-    ) -> Result<(), TensorError> {
-        use tt_isa::dm::{record, TILE_SLOT};
-        let refuse = |why: String| Err(TensorError::Shape(format!("probe_prefetch: {why}")));
-        let [rt, ct] = t.grid();
-        let data = tt_isa::l1::DATA;
-        if self.capture.is_some() {
-            return refuse("not in a capture".into());
-        }
-        if units.is_empty() || units.end > self.units.len() || per_unit == 0 {
-            return refuse(format!("units {units:?} of {}", self.units.len()));
-        }
-        if units.len() * per_unit > rt * ct {
-            return refuse(format!("{} tiles of {}", units.len() * per_unit, rt * ct));
-        }
-        if at % 64 != 0 || at < data.base || at + per_unit as u64 * TILE_SLOT > data.end {
-            return refuse(format!("{per_unit} slots at {at:#x}"));
-        }
-        let x = t.tensor_ref();
-        let jobs = (0..units.end)
-            .map(|u| match u.checked_sub(units.start) {
-                None => Vec::new(),
-                Some(k) => {
-                    let mut entries = vec![record::ReadRun {
-                        first: (k * per_unit) as u32,
-                        count: per_unit as u32,
-                        at: at as u32,
-                        flags: record::ReadRunFlags::empty(),
-                        ct: ct as u32,
-                        rt: 0,
-                    }
-                    .encode()];
-                    entries.extend(x.encode());
-                    vec![Step::List {
-                        what: "probe prefetch",
-                        entries,
-                    }]
-                }
-            })
-            .collect();
-        self.next_op.unbarriered = true;
-        let desc = crate::graph::OpDesc::new("probe prefetch", [t], []);
-        let r = self.submit_jobs_on(jobs, desc, units.end, RESET_BUDGET);
-        self.next_op.unbarriered = false;
-        r
-    }
-
     /// A development probe of `record::GATHER_INDEXED` alone (`docs/guide/mixture-of-experts.md`),
     /// the mover's part of a routed product without its kernel: one unit reads `ids`' tile into a
     /// slot at the top of `DATA`, then one `GATHER_INDEXED` reads `b`'s first tile of block
@@ -550,157 +481,5 @@ impl<T: Transport> Session<T> {
             dst,
             bytes,
         })
-    }
-
-    /// The rate RISCV NC moves L1 to other units' L1 (`docs/guide/matmul.md`):
-    /// unit `sender`'s NC writes `bytes` from the top of its `DATA` to the same place on every unit
-    /// of `receivers`, `repeats` times over, in requests of `piece` bytes, as [`ProbeWrites`] says;
-    /// then every receiver's copy is checked against the sender's pattern. The host's time from
-    /// queueing to the sync, which the caller differences between two `repeats` to drop the host's
-    /// share. Nothing else may run on these units' `DATA` top meanwhile. Dev-facing.
-    #[doc(hidden)]
-    pub fn probe_multicast(
-        &mut self,
-        sender: usize,
-        receivers: &[usize],
-        bytes: u32,
-        piece: u32,
-        repeats: u32,
-        writes: ProbeWrites,
-    ) -> Result<std::time::Duration, TensorError> {
-        use crate::residency::rectangles;
-        use tt_isa::dm::MCAST_RUN_ACKS;
-        let refuse = |why: String| Err(TensorError::Shape(format!("probe_multicast: {why}")));
-        let n = self.units.len();
-        if sender >= n || receivers.is_empty() || receivers.iter().any(|&r| r >= n || r == sender) {
-            return refuse(format!(
-                "sender {sender}, receivers {receivers:?} of {n} units"
-            ));
-        }
-        let max = match writes {
-            ProbeWrites::Unicast => tt_isa::noc::niu::MAX_REQUEST_BYTES,
-            ProbeWrites::Multicast { .. } => tt_isa::dm::MCAST_LEN_MAX,
-        };
-        if piece == 0 || piece > max || piece % 64 != 0 || bytes == 0 || bytes % piece != 0 {
-            return refuse(format!(
-                "{bytes} bytes in pieces of {piece} (64-byte multiples to {max})"
-            ));
-        }
-        if self.l1_region_base().is_some() {
-            return refuse(
-                "its window takes the top of `DATA`, which this session keeps as a region".into(),
-            );
-        }
-        let data = tt_isa::l1::DATA;
-        let region = (data.end - u64::from(bytes)) & !63;
-        if region < data.base {
-            return refuse(format!("{bytes} bytes past `DATA`"));
-        }
-        let at = |u: usize| {
-            let t = self.units[u].tile;
-            (t.x(), t.y())
-        };
-        let all: Vec<(u8, u8)> = (0..n).map(at).collect();
-        self.set_l1_writes(crate::dm::L1Writes {
-            tiles: all.clone(),
-            window: region..data.end,
-            reads: self.bounds.writes.reads.clone(),
-        })?;
-        // The sender's pattern, and the receivers' copies cleared.
-        let pattern: Vec<u8> = (0..bytes)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-            .collect();
-        self.sync()?;
-        for (u, fill) in std::iter::once((sender, &pattern[..]))
-            .chain(receivers.iter().map(|&r| (r, &[0u8][..])))
-            .collect::<Vec<_>>()
-        {
-            let unit = &self.units[u];
-            let w = unit
-                .resident
-                .as_ref()
-                .ok_or_else(|| TensorError::Shape("probe_multicast: a unit not started".into()))?;
-            let buf = if fill.len() == bytes as usize {
-                fill.to_vec()
-            } else {
-                vec![0; bytes as usize]
-            };
-            self.dev.write(w.window(), unit.tile, region, &buf)?;
-        }
-        let to: Vec<(u8, u8)> = receivers.iter().map(|&r| all[r]).collect();
-        let rects = rectangles(&to);
-        let a = region as u32;
-        let mut list = Vec::new();
-        for _ in 0..repeats {
-            let pieces = bytes / piece;
-            for k in 0..pieces {
-                let (at, last) = (a + k * piece, k + 1 == pieces);
-                match writes {
-                    ProbeWrites::Unicast => list.extend(to.iter().map(|&(x, y)| {
-                        words::L1Write {
-                            x: u32::from(x),
-                            y: u32::from(y),
-                            to: at,
-                            from: at,
-                            len: piece,
-                        }
-                        .encode()
-                    })),
-                    ProbeWrites::Multicast { run } => {
-                        for (i, &(s, e)) in rects.iter().enumerate() {
-                            // A run's acknowledgements settled at the strip's last request, as a
-                            // product's sender settles a strip's (`tile_op::multicast`).
-                            let in_run = run && !(last && i + 1 == rects.len());
-                            // Every rectangle a multicast, one tile too, as a product's sender
-                            // sends (`tile_op::multicast`).
-                            list.push(
-                                words::L1Multicast {
-                                    corners: words::Corners { start: s, end: e },
-                                    to: at,
-                                    from: at,
-                                    len: piece,
-                                    run: if in_run { MCAST_RUN_ACKS } else { 0 },
-                                }
-                                .encode(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let job = vec![Step::Transfer {
-            what: "probe multicast",
-            depth: 1,
-            batches: list
-                .chunks(tensor::TRANSFER_SIDE_MAX)
-                .map(|w| tensor::TransferBatch {
-                    read: Vec::new(),
-                    write: w.to_vec(),
-                })
-                .collect(),
-        }];
-        let jobs = (0..=sender)
-            .map(|u| if u == sender { job.clone() } else { Vec::new() })
-            .collect();
-        let t0 = std::time::Instant::now();
-        // L1 to L1 only: no GDDR tensor.
-        let desc = crate::graph::OpDesc::new("probe multicast", [], []);
-        self.submit_dma(jobs, desc, sender + 1)?;
-        let took = t0.elapsed();
-        for &r in receivers {
-            let unit = &self.units[r];
-            let w = unit.resident.as_ref().expect("checked above");
-            let mut got = vec![0u8; bytes as usize];
-            self.dev.read(w.window(), unit.tile, region, &mut got)?;
-            if got != pattern {
-                let first = got
-                    .iter()
-                    .zip(&pattern)
-                    .position(|(g, p)| g != p)
-                    .unwrap_or(0);
-                return refuse(format!("receiver {r} differs from byte {first}"));
-            }
-        }
-        Ok(took)
     }
 }

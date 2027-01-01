@@ -72,5 +72,8 @@ hooks = [
     # The builds that `--workspace` does not make: about two minutes after a change below `burn-tt`, so on a push too.
     { id = "cargo-xtask-check-features", name = "cargo clippy (feature sets)", entry = "cargo xtask check-features", language = "system", files = "(^crates/.*\\.rs|(^|/)Cargo\\.(toml|lock)|^xtask/src/(features|ship)\\.rs)$", pass_filenames = false, stages = ["pre-push"] },
 
+    # A link in a doc comment that leads nowhere: half a minute when all crates changed.
+    { id = "cargo-doc", name = "documentation links", entry = "env RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --document-private-items", language = "system", types = ["rust"], pass_filenames = false, stages = ["pre-push"] },
+
     { id = "cargo-xtask-gen-isa", name = "generated instruction table is current", entry = "cargo xtask gen-isa --check", language = "system", files = "^(crates/tt-isa/src/isa/|crates/tt-tests/tests/|xtask/src/|PINS\\.toml)", pass_filenames = false },
 ]

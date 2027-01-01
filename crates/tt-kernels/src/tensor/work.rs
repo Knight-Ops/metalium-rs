@@ -16,7 +16,7 @@ pub enum Step {
     /// length: the session splits it into lists the mover takes, never inside
     /// a record.
     List {
-        /// What it is, for [`stats`].
+        /// What it is, for [`stats`](super::stats).
         what: &'static str,
         entries: Vec<[u32; 8]>,
     },
@@ -43,7 +43,7 @@ pub enum Step {
     /// packet (`dm::op::PAIR`) with no kernel in it, so B only reads and NC
     /// only writes GDDR.
     Transfer {
-        /// What it is, for [`stats`].
+        /// What it is, for [`stats`](super::stats).
         what: &'static str,
         /// Batches in flight: 1, the next batch reads only after this one's
         /// writes are acknowledged, or 2, alternating halves of a staging

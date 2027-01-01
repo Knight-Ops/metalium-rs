@@ -151,8 +151,8 @@ fn busy_start(
 }
 
 /// Where unit `u`'s list read ahead, `list` (its entries), bound for `to` in its stream, goes under
-/// [`Session::set_read_ahead_early`]: to just before the unit's arrival at the barrier of the op
-/// that ends at `to`, if that is the entry before `to` and no other unit of that op touches the L1
+/// [`Session::set_read_ahead_early`](super::Session::set_read_ahead_early): to just before the unit's arrival at the
+/// barrier of the op that ends at `to`, if that is the entry before `to` and no other unit of that op touches the L1
 /// the list's reads land in (`barriers::landing`, `barriers::others_touch_l1`); otherwise `to`.
 fn early_start(
     capture: &trace::Capture,

@@ -118,9 +118,10 @@ fn pairs<B: Backend>(x: &Tensor<B, 2>, of_pairs: bool) -> Option<Tensor<B, 2>> {
 
 /// Each row of `x` (`[rows, cols]`, F32) as short lists that mostly hold its largest elements and tell
 /// when they do: `[rows, n]` F32, `n` by `cols` alone. For a sampler on the host, which reads them back
-/// instead of a vocabulary's logits: [`largest_of_candidates`] gives a row's top-k from them, or says
-/// that it needs the row, and [`first_of_candidates`] its argmax. Each tile of `x` is read once, by one
-/// op (`Session::top_k_candidates`). `None` on another backend, for no rows or columns, or not F32.
+/// instead of a vocabulary's logits: [`largest_of_candidates`](crate::largest_of_candidates) gives a row's top-k from
+/// them, or says that it needs the row, and [`first_of_candidates`](crate::first_of_candidates) its argmax. Each tile
+/// of `x` is read once, by one op (`Session::top_k_candidates`). `None` on another backend, for no rows or columns, or
+/// not F32.
 pub fn top_k_candidates<B: Backend>(x: &Tensor<B, 2>) -> Option<Tensor<B, 2>> {
     use tt_kernels::{sfpu::candidates, tensor::TOP_K_RUN_MAX};
     let [rows, cols] = x.dims();

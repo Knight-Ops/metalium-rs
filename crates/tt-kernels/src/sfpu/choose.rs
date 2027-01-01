@@ -17,7 +17,7 @@
 //!
 //! **Contract:** every complete column's score is at least 0 or a NaN; `-0.0` ties `+0.0`. A NaN
 //! counts among the `k` largest but is never chosen itself, as a descending sort's threshold and an
-//! IEEE comparison have it ([`reference`]).
+//! IEEE comparison have it ([`reference()`]).
 
 use tt_isa::backend::{self, Before};
 use tt_isa::dm::TILE_SLOT;

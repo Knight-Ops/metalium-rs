@@ -16,7 +16,7 @@ where
 {
     /// `id`'s columns dealt over the cards by `segments` (`(width, unit)`, checked), each card's
     /// parts copied side by side into one tensor out of its replicated buffer, which is freed.
-    /// `perturb`: [`probe_perturb_next_split`]'s control.
+    /// `perturb`: `probes::probe_perturb_next_split`'s control.
     pub(super) fn place_parts(
         &mut self,
         id: BufferId,
@@ -111,7 +111,7 @@ where
     /// `id`'s rows dealt over the cards (the Megatron layout): card 0 its rows
     /// `0..h`, card 1 `h..K` ([`row_split`] of `segments`), each a tensor of its own copied out of
     /// its replicated buffer, which is freed. A weight one card would hold all of stays
-    /// replicated. `perturb`: [`probe_perturb_next_split`]'s control (card 1's rows doubled).
+    /// replicated. `perturb`: `probes::probe_perturb_next_split`'s control (card 1's rows doubled).
     pub(super) fn place_rows(
         &mut self,
         id: BufferId,
@@ -193,7 +193,7 @@ where
 /// `dim` 0 names a **row-parallel** projection (`o`, `down`), `segments` its `K` in
 /// one segment, split where its `A`'s producer deals its columns: two cards deal its rows (the
 /// Megatron layout), and one card holds it whole, or as two `K` halves under
-/// `TT_ROW_PARALLEL=halves` ([`set_row_parallel_halves`], the two cards' oracle).
+/// `TT_ROW_PARALLEL=halves` ([`set_row_parallel_halves`](super::set_row_parallel_halves), the two cards' oracle).
 pub fn place_split<B: burn_backend::Backend>(
     weight: &burn_tensor::Tensor<B, 2>,
     dim: usize,

@@ -7,9 +7,9 @@ use super::{math_programs, Axis, ReduceOp};
 /// What the device computes for a reduction over the columns of `a` (`[rows, cols]`) split in
 /// chunks (`tensor::reduce_split_partials`): each [`ROW_CHUNK`] tiles of a tile row accumulated
 /// on their own and left unfolded, then those accumulators reduced as a row of tiles. The bits of
-/// [`reference`] for an op of [`ReduceOp::any_order`]. A sum's are another order's: each term
+/// [`reference()`] for an op of [`ReduceOp::any_order`]. A sum's are another order's: each term
 /// passes through at most `ROW_CHUNK - 1` additions in its chunk, one less than the chunks after
-/// it and 9 in the fold ([`split_depth`]), where [`reference`]'s pass through one less than the
+/// it and 9 in the fold ([`split_depth`]), where [`reference()`]'s pass through one less than the
 /// row's tiles and 9.
 pub fn reference_split(op: ReduceOp, a: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     use super::interp::Vector;

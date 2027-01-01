@@ -256,7 +256,7 @@ pub mod error {
 
     impl core::error::Error for EthMoverError {}
 
-    /// An `ERROR` word's name, for reports ([`EthMoverError::name`]; [`Event`]s share
+    /// An `ERROR` word's name, for reports ([`EthMoverError::name`]; [`Event`](super::Event)s share
     /// some numbers: this names `ERROR` words only).
     pub const fn name(word: u32) -> &'static str {
         EthMoverError::from_word(word).name()

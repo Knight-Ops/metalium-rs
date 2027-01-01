@@ -21,7 +21,7 @@ use super::binary::divide;
 /// (about two ulps where the result's mantissa is near 2, one near 1).
 /// Outside `[-87.34, 88.72]` the result is `+0`
 /// (it would be denormal, which flushes) or `+inf`; a NaN stays one. In a program of nonpositive exponents
-/// ([`super::Scope::nonpositive_exponents`]) only the lower end is checked.
+/// ([`Scope::nonpositive_exponents`](crate::sfpu::Scope::nonpositive_exponents)) only the lower end is checked.
 pub fn exp_program(p: &mut Program, x: LReg, d: LReg) {
     let [k, magic, t, nf, r, c] = exp_registers(x, d);
     exp_reduce(p, x, [k, magic, t, nf, r]);

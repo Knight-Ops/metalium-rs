@@ -3,17 +3,16 @@
 //! numeric contract, so that distribution, blocking, allocation, channels, the role split and
 //! lowering are written once for every op (its H6).
 //!
-//! - [`TileOp`] is the description. Its constructors ([`eltwise_as`], [`reduce`], [`matmul::TileProduct`]) check what a client accepts
-//!   and build it; nothing past them names a client.
+//! - [`TileOp`] is the description. Its constructors ([`eltwise_as`], [`reduce()`], [`matmul::TileProduct`]) check what
+//!   a client accepts and build it; nothing past them names a client.
 //! - [`Microkernel`] is the only op-specific code a pass calls: how many items a run of the body
 //!   holds, what L1 a run needs, and its role programs over the L1 it was given.
 //! - [`distribute`] deals the domain's items over units in runs; [`channels`] checks a unit's
 //!   channels as a dataflow graph; [`allocate`] places each run's L1; [`lower`] turns each run
 //!   into a job, reading every operand's tiles as its map says ([`TileMap`]).
 //!
-//! The first commit of the stage pins every job the hand-written builders it replaces emit
-//! ([`golden`]): each client is ported word for word against those jobs, then its builder is
-//! deleted.
+//! `tile_op::golden` pins every job of every client, word for word: a port of another builder is checked against the
+//! jobs that builder made.
 
 use std::sync::Arc;
 

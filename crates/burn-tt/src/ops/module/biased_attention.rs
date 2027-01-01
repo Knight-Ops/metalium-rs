@@ -8,9 +8,9 @@ use crate::server::{
 };
 use tt_kernels::attention_bounded::{Bias, Block, Chain};
 
-/// [`attention_rows`] with an additive bias and sink logits (`attention::Softmax::BiasSink`):
-/// `query` `[b, h, m, d]` (a key/value head's query rows folded into `m`), `key`/`value`
-/// `[b, h, l, d]`/`[b, h, l, dv]`, `mask` one `[l]` row for every query row, `bias`
+/// `dot_product_attention::attention_rows` with an additive bias and sink logits
+/// (`attention::Softmax::BiasSink`): `query` `[b, h, m, d]` (a key/value head's query rows folded into `m`),
+/// `key`/`value` `[b, h, l, d]`/`[b, h, l, dv]`, `mask` one `[l]` row for every query row, `bias`
 /// `[b, h, m, l]` and `sink` `[b, h, m, 1]` row for row with the queries. `None` where it does
 /// not apply.
 pub(crate) fn attention_sinks_rows(

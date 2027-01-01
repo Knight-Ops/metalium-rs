@@ -46,6 +46,9 @@ explicit_outlives_requirements = "warn"
 unused_extern_crates = "warn"
 elided_lifetimes_in_paths = "warn"
 
+[lints.rustdoc]
+private_intra_doc_links = "allow"
+
 [lints.clippy]
 mut_from_ref = "deny"
 dbg_macro = "deny"
@@ -53,7 +56,7 @@ large_enum_variant = "warn"
 todo = "warn"
 unimplemented = "warn"
 undocumented_unsafe_blocks = "deny"
-# Of Clippy's stricter ones, those whose findings are worth a change here; docs/plans/code-quality.md
+# Of Clippy's stricter ones, those whose findings are worth a change here; docs/guide/code-quality.md
 # ("Clippy's lints") says which were turned down and why.
 assigning_clones = "warn"
 cast_lossless = "warn"

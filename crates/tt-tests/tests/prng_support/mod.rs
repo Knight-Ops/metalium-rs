@@ -215,10 +215,6 @@ pub fn expected(
         .collect()
 }
 
-pub fn units_of(bits: &[u32]) -> Vec<f32> {
-    bits.iter().map(|&b| f32::from_bits(b)).collect()
-}
-
 /// `|device - reference|` allowed for `mean + std z`, derived term by term from
 /// the programs' own bounds. With `x = 1 - u1` exact, `l = ln x` within
 /// `LOG_BOUND` (relative), `r = sqrt(-2 l)` within one ulp (`2^-23` relative;

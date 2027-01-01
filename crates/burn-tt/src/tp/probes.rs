@@ -72,7 +72,7 @@ pub fn probe_park_receiver_at(n: u64) {
 pub(super) static PARKED: std::sync::Mutex<Option<std::time::Instant>> =
     std::sync::Mutex::new(None);
 
-/// When [`probe_park_receiver_at`]'s receiver was parked, if it has been: how long the withheld
+/// When `probe_park_receiver_at`'s receiver was parked, if it has been: how long the withheld
 /// gather took to be reported is measured from here, not from the model's load.
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
@@ -180,7 +180,7 @@ pub fn probe_halves_card1_first(on: bool) {
     HALVES_SWAPPED.set(on);
 }
 
-/// One trace's replays under the exchange meter ([`probe_exchange_meter`]).
+/// One trace's replays under the exchange meter (`probe_exchange_meter`).
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 #[derive(Clone, Debug)]

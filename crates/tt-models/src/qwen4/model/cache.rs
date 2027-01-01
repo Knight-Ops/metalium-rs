@@ -26,8 +26,8 @@ impl<B: Backend> Passed<B> {
     }
 }
 
-/// Qwen4's state for fixed-shape steps ([`FixedShapeDecoder`]): Qwen3.5's [`HybridCache`] of its
-/// mixers (the attention layers' keys and values, each DeltaNet's convolution inputs and
+/// Qwen4's state for fixed-shape steps ([`FixedShapeDecoder`](crate::generate::FixedShapeDecoder)): Qwen3.5's
+/// [`HybridCache`] of its mixers (the attention layers' keys and values, each DeltaNet's convolution inputs and
 /// recurrent state, the rotary table), and the n-gram layer's dilated convolution inputs,
 /// `[1, 1, past, streams * hidden]` in F32. As a DeltaNet's, they cannot be overwritten later:
 /// a padded chunk carries the ones that end at its prompt's last token, and a chunk from
@@ -35,15 +35,15 @@ impl<B: Backend> Passed<B> {
 #[derive(Clone, Debug)]
 pub struct Qwen4Cache<B: Backend> {
     pub(super) hybrid: HybridCache<B>,
-    /// The attention layers' indexer keys, for a cache longer than [`Qwen4Config::dense_limit`]:
-    /// a [`FixedCache`] of `[1, 1, max_len, indexer_dim]` F32 layers whose keys and values are
-    /// two attention layers' (attention layer `a`'s is state `a`), so a pass writes and attends to
-    /// them as to the keys.
+    /// The attention layers' indexer keys, for a cache longer than
+    /// [`Qwen4Config::dense_limit`](crate::qwen4::Qwen4Config::dense_limit): a [`FixedCache`] of
+    /// `[1, 1, max_len, indexer_dim]` F32 layers whose keys and values are two attention layers'
+    /// (attention layer `a`'s is state `a`), so a pass writes and attends to them as to the keys.
     pub(super) index_keys: Option<FixedCache<B>>,
     /// How many of `index_keys`' tensors are attention layers' (an odd count leaves one spare).
     pub(super) index_layers: usize,
     /// Each attention layer's indexer group keys, with `index_keys`: `[1, 1, max_len / compress,
-    /// indexer_dim]` F32, group `g`'s at row `g` ([`QsaIndexer::pool`]'s,
+    /// indexer_dim]` F32, group `g`'s at row `g` ([`QsaIndexer::pool`](crate::qwen4::qsa::QsaIndexer::pool)'s,
     /// `docs/guide/attention.md`). The pass that writes a group's last row writes the group
     /// whole; until then it holds a partial or stale key no query reads.
     pub(super) pooled: Vec<Tensor<B, 4>>,

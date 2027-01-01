@@ -731,7 +731,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/GATESRCRST.md",
     );
 
-    /// `MOVD2A_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVD2A.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
+    /// `MOVD2A_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVD2A.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
     pub static MOVD2A: InstructionDef = InstructionDef::new(
         "MOVD2A_BH",
         "MOVD2A",
@@ -749,7 +749,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/MOVD2A.md",
     );
 
-    /// `MOVD2B_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVD2B.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
+    /// `MOVD2B_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVD2B.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
     pub static MOVD2B: InstructionDef = InstructionDef::new(
         "MOVD2B_BH",
         "MOVD2B",
@@ -767,7 +767,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/MOVD2B.md",
     );
 
-    /// `MOVB2A_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVB2A.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
+    /// `MOVB2A_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVB2A.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::mov_to_src_addr_mod_sits_one_bit_lower_on_blackhole`.
     pub static MOVB2A: InstructionDef = InstructionDef::new(
         "MOVB2A_BH",
         "MOVB2A",
@@ -784,7 +784,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/MOVB2A.md",
     );
 
-    /// `MOVDBGA2D_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVDBGA2D.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`.
+    /// `MOVDBGA2D_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MOVDBGA2D.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`.
     pub static MOVDBGA2D: InstructionDef = InstructionDef::new(
         "MOVDBGA2D_BH",
         "MOVDBGA2D",
@@ -858,7 +858,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/MOVB2D.md",
     );
 
-    /// `ELWMUL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWMUL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
+    /// `ELWMUL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWMUL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/matmul/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/matmul/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
     pub static ELWMUL: InstructionDef = InstructionDef::new(
         "ELWMUL_BH",
         "ELWMUL",
@@ -877,7 +877,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/ELWMUL.md",
     );
 
-    /// `ELWADD_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWADD.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
+    /// `ELWADD_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWADD.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/matmul/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/matmul/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
     pub static ELWADD: InstructionDef = InstructionDef::new(
         "ELWADD_BH",
         "ELWADD",
@@ -897,7 +897,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/ELWADD.md",
     );
 
-    /// `ELWSUB_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWSUB.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
+    /// `ELWSUB_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ELWSUB.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole, crates/tt-tests/tests/matmul/step9_matmul.rs::elw_broadcast_assignment_and_destination_fields, crates/tt-tests/tests/matmul/step90_matrix_eltwise.rs::resident_matrix_arithmetic_and_rhs_broadcasts`.
     pub static ELWSUB: InstructionDef = InstructionDef::new(
         "ELWSUB_BH",
         "ELWSUB",
@@ -917,7 +917,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/ELWSUB.md",
     );
 
-    /// `GMPOOL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/GMPOOL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`.
+    /// `GMPOOL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/GMPOOL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/tensor_ops/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`.
     pub static GMPOOL: InstructionDef = InstructionDef::new(
         "GMPOOL_BH",
         "GMPOOL",
@@ -935,7 +935,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/GMPOOL.md",
     );
 
-    /// `ZEROACC_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ZEROACC.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::zeroacc_addr_mod_and_use_dst32b_on_blackhole`. The encoder does not offer `Revert`: it marks rows as defined in one mode, which nothing here uses, and every other use is `NonContractualBehavior`.
+    /// `ZEROACC_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/ZEROACC.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::zeroacc_addr_mod_and_use_dst32b_on_blackhole`. The encoder does not offer `Revert`: it marks rows as defined in one mode, which nothing here uses, and every other use is `NonContractualBehavior`.
     pub static ZEROACC: InstructionDef = InstructionDef::new(
         "ZEROACC_BH",
         "ZEROACC",
@@ -977,7 +977,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/SHIFTXA.md",
     );
 
-    /// `SHIFTXB_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SHIFTXB.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::shiftxb_addr_mod_sits_one_bit_lower_on_blackhole`.
+    /// `SHIFTXB_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/SHIFTXB.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::shiftxb_addr_mod_sits_one_bit_lower_on_blackhole`.
     pub static SHIFTXB: InstructionDef = InstructionDef::new(
         "SHIFTXB_BH",
         "SHIFTXB",
@@ -1005,7 +1005,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/CLREXPHIST.md",
     );
 
-    /// `MVMUL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MVMUL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::mvmul_addr_mod_sits_one_bit_lower_on_blackhole`.
+    /// `MVMUL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/MVMUL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::mvmul_addr_mod_sits_one_bit_lower_on_blackhole`.
     pub static MVMUL: InstructionDef = InstructionDef::new(
         "MVMUL_BH",
         "MVMUL",
@@ -1023,7 +1023,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/MVMUL.md",
     );
 
-    /// `DOTPV_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/DOTPV.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`.
+    /// `DOTPV_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/DOTPV.md`. Measured the same on Blackhole by `crates/tt-tests/tests/matmul/step9_matmul.rs::matrix_unit_addr_mod_sits_one_bit_lower_on_blackhole`.
     pub static DOTPV: InstructionDef = InstructionDef::new(
         "DOTPV_BH",
         "DOTPV",
@@ -1040,7 +1040,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/DOTPV.md",
     );
 
-    /// `GAPOOL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/GAPOOL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`.
+    /// `GAPOOL_BH`. Documented for Blackhole in `TensixTile/TensixCoprocessor/GAPOOL.md`. Measured the same on Blackhole by `crates/tt-tests/tests/tensor_ops/step75_fpu_pooling.rs::matrix_pooling_uses_explicit_weights_and_releases_banks`.
     pub static GAPOOL: InstructionDef = InstructionDef::new(
         "GAPOOL_BH",
         "GAPOOL",
@@ -1250,7 +1250,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/DMANOP.md",
     );
 
-    /// `ADDDMAREG`. `TensixTile/TensixCoprocessor/ADDDMAREG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step38_gpr_add.rs::adddmareg_adds_two_registers`.
+    /// `ADDDMAREG`. `TensixTile/TensixCoprocessor/ADDDMAREG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/isa/step38_gpr_add.rs::adddmareg_adds_two_registers`.
     pub static ADDDMAREG: InstructionDef = InstructionDef::new(
         "ADDDMAREG",
         "ADDDMAREG",
@@ -1314,7 +1314,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/SUBDMAREG.md",
     );
 
-    /// `MULDMAREG`. `TensixTile/TensixCoprocessor/MULDMAREG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step100_scalar_config.rs::scalar_register_and_immediate_semantics`.
+    /// `MULDMAREG`. `TensixTile/TensixCoprocessor/MULDMAREG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/isa/step100_scalar_config.rs::scalar_register_and_immediate_semantics`.
     pub static MULDMAREG: InstructionDef = InstructionDef::new(
         "MULDMAREG",
         "MULDMAREG",
@@ -1561,7 +1561,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/SFPSTORE.md",
     );
 
-    /// `MOP`. `TensixTile/TensixCoprocessor/MOP.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it`.
+    /// `MOP`. `TensixTile/TensixCoprocessor/MOP.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/isa/step36_mop.rs::a_mop_expands_as_the_page_models_it`.
     pub static MOP: InstructionDef = InstructionDef::new(
         "MOP",
         "MOP",
@@ -1577,7 +1577,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/MOP.md",
     );
 
-    /// `MOP_CFG`. `TensixTile/TensixCoprocessor/MOP_CFG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/step36_mop.rs::a_mop_expands_as_the_page_models_it`.
+    /// `MOP_CFG`. `TensixTile/TensixCoprocessor/MOP_CFG.md`, documented for Wormhole and Blackhole alike. Measured the same on Blackhole by `crates/tt-tests/tests/isa/step36_mop.rs::a_mop_expands_as_the_page_models_it`.
     pub static MOP_CFG: InstructionDef = InstructionDef::new(
         "MOP_CFG",
         "MOP_CFG",
@@ -2321,7 +2321,7 @@ pub mod defs {
         "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
-    /// `UNPACR_NOP_SETDVALID_BH`. **`MEASURED`** on Blackhole silicon by `crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_a, crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_b`. Replaces Wormhole fixed mode 7 with the bounded non-clearing publication profile 0x1e9; only WhichUnpacker varies. C1/C2 retirement and C5/C6 ownership waits remain required. ttsim refuses this format-selector flavor. `TensixTile/TensixCoprocessor/UNPACR_NOP.md` describes it as measured (no datum written, the bank given to the Matrix Unit) and calls it `UnsupportedFunctionality`.
+    /// `UNPACR_NOP_SETDVALID_BH`. **`MEASURED`** on Blackhole silicon by `crates/tt-tests/tests/isa/step104_unpacker_handover.rs::llk_nonclearing_dvalid_a, crates/tt-tests/tests/isa/step104_unpacker_handover.rs::llk_nonclearing_dvalid_b`. Replaces Wormhole fixed mode 7 with the bounded non-clearing publication profile 0x1e9; only WhichUnpacker varies. C1/C2 retirement and C5/C6 ownership waits remain required. ttsim refuses this format-selector flavor. `TensixTile/TensixCoprocessor/UNPACR_NOP.md` describes it as measured (no datum written, the bank given to the Matrix Unit) and calls it `UnsupportedFunctionality`.
     pub static UNPACR_NOP_SETDVALID: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_SETDVALID_BH",
         "UNPACR_NOP",
@@ -2329,11 +2329,11 @@ pub mod defs {
         &[Field::new("WhichUnpacker", 23, 1, false, None)],
         &[(Field::new("", 0, 9, false, None), 489)],
         0x007ffe00,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_a, crates/tt-tests/tests/step104_unpacker_handover.rs::llk_nonclearing_dvalid_b", moved: &[], dropped: &[], widened: &[] },
+        Provenance::Measured { evidence: "crates/tt-tests/tests/isa/step104_unpacker_handover.rs::llk_nonclearing_dvalid_a, crates/tt-tests/tests/isa/step104_unpacker_handover.rs::llk_nonclearing_dvalid_b", moved: &[], dropped: &[], widened: &[] },
         "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 
-    /// `UNPACR_NOP_ZEROSRC_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_blackhole_bank_and_clear_value_fields, crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held`: the only diagram is Wormhole's (`TensixTile/TensixCoprocessor/UNPACR_NOP.md`), and on Blackhole `BothBanks`, `WaitLikeUnpacr` sit elsewhere. `NegativeInfSrcA` has a different width on Blackhole. The page gives Blackhole's layout in words, and they agree.
+    /// `UNPACR_NOP_ZEROSRC_BH`. **`MEASURED`** on ttsim or silicon by `crates/tt-tests/tests/isa/step103_source_banks.rs::unpacr_zero_blackhole_bank_and_clear_value_fields, crates/tt-tests/tests/isa/step103_source_banks.rs::unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held`: the only diagram is Wormhole's (`TensixTile/TensixCoprocessor/UNPACR_NOP.md`), and on Blackhole `BothBanks`, `WaitLikeUnpacr` sit elsewhere. `NegativeInfSrcA` has a different width on Blackhole. The page gives Blackhole's layout in words, and they agree.
     pub static UNPACR_NOP_ZEROSRC: InstructionDef = InstructionDef::new(
         "UNPACR_NOP_ZEROSRC_BH",
         "UNPACR_NOP",
@@ -2341,7 +2341,7 @@ pub mod defs {
         &[Field::new("WhichUnpacker", 23, 1, false, None), Field::new("WaitLikeUnpacr", 5, 1, false, None), Field::new("BothBanks", 4, 1, false, None), Field::new("NegativeInfSrcA", 2, 2, false, None)],
         &[(Field::new("", 0, 2, false, None), 1), (Field::new("", 6, 1, false, None), 0)],
         0x007fff80,
-        Provenance::Measured { evidence: "crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_blackhole_bank_and_clear_value_fields, crates/tt-tests/tests/step103_source_banks.rs::unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held", moved: &["BothBanks", "WaitLikeUnpacr"], dropped: &[], widened: &["NegativeInfSrcA"] },
+        Provenance::Measured { evidence: "crates/tt-tests/tests/isa/step103_source_banks.rs::unpacr_zero_blackhole_bank_and_clear_value_fields, crates/tt-tests/tests/isa/step103_source_banks.rs::unpacr_zero_waits_on_current_unpacker_bank_with_matrix_bank_held", moved: &["BothBanks", "WaitLikeUnpacr"], dropped: &[], widened: &["NegativeInfSrcA"] },
         "TensixTile/TensixCoprocessor/UNPACR_NOP.md",
     );
 

@@ -63,7 +63,7 @@ pub(super) fn out_format(out: Out) -> u32 {
 /// spaced.
 const UNPACK_FACES: u32 = 1;
 
-/// The three role programs of [`matmul_roles`] as loop items, before
+/// The three role programs of [`matmul_roles`](super::matmul_roles) as loop items, before
 /// lowering: each tile pair's face block -- the same words for every pair --
 /// a shared block on the unpack and the math role, between the pairs' own
 /// retargeting (`crate::loops`).

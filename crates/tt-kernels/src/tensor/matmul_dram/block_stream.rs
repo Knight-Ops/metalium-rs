@@ -55,7 +55,7 @@ pub(super) fn measured_fits(q: &BlockQuestion, block: [usize; 3]) -> bool {
         })
 }
 
-/// The question [`matmul_dram`] asks of `op(A) @ op(B)`, `[m, k, n]`, `transposed`
+/// The question [`matmul_dram`](super::matmul_dram) asks of `op(A) @ op(B)`, `[m, k, n]`, `transposed`
 /// saying which operands are, on `units` units, where it may run as 2-D blocks: `None` for one
 /// tile row or one `K` tile.
 pub fn product_question(
@@ -278,7 +278,7 @@ fn even_chunks(kt: usize, limit: usize) -> Option<usize> {
 
 /// Whether a block's first and continuing chunks' programs, as they run
 /// ([`matmul::block_stream_programs`]), fit a role's program slot and half the program cache, as
-/// [`k_block_size`] asks of a K block's.
+/// [`k_block_size`](super::k_blocks::k_block_size) asks of a K block's.
 fn block_stream_programs_fit(
     layout: &matmul::BlockStreamLayout,
     route: SrcRoute,

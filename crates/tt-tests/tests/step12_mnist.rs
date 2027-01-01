@@ -709,6 +709,61 @@ fn the_first_forward_pass_with_fusion_and_trace_is_within_the_derived_bound() {
     });
 }
 
+/// What an execution mode did over its measured batches.
+struct Mode {
+    /// The last batch's.
+    logits: Vec<f32>,
+    wall: std::time::Duration,
+    /// The card's part of `wall`, in a traced mode.
+    replay: std::time::Duration,
+    traffic: burn_tt::TensorTraffic,
+}
+
+/// Batches `1..batches` of `n` images through `model`, batch 0 its warmup.
+fn eager<B: Backend>(
+    model: &Mlp<B>,
+    split: &Split,
+    n: usize,
+    batches: usize,
+    d: &B::Device,
+) -> Mode {
+    let (warmup, _) = batch::<B>(split, 0, n, d);
+    let _ = model.forward(warmup).into_data();
+    let t0 = std::time::Instant::now();
+    let traffic0 = burn_tt::tensor_traffic();
+    let mut logits = Vec::new();
+    for b in 1..batches {
+        let (x, _) = batch::<B>(split, b * n, n, d);
+        logits = model.forward(x).into_data().to_vec::<f32>().unwrap();
+    }
+    Mode {
+        logits,
+        wall: t0.elapsed(),
+        replay: std::time::Duration::ZERO,
+        traffic: burn_tt::tensor_traffic() - traffic0,
+    }
+}
+
+/// [`eager`]'s batches through a captured model.
+fn replayed(trace: &burn_tt::Trace, split: &Split, n: usize, batches: usize) -> Mode {
+    let images = |b: usize| split.images[b * n * PIXELS..(b + 1) * n * PIXELS].to_vec();
+    let _ = trace.run(images(0)).unwrap();
+    let t0 = std::time::Instant::now();
+    let traffic0 = burn_tt::tensor_traffic();
+    let (mut replay, mut logits) = (std::time::Duration::ZERO, Vec::new());
+    for b in 1..batches {
+        let run = trace.run_timed(images(b)).unwrap();
+        replay += run.replay;
+        logits = run.output;
+    }
+    Mode {
+        logits,
+        wall: t0.elapsed(),
+        replay,
+        traffic: burn_tt::tensor_traffic() - traffic0,
+    }
+}
+
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -735,38 +790,12 @@ fn compare_all_four_execution_modes_latency_and_traffic() {
 
         // 1. Unfused Eager
         let model_unfused = Mlp::<TtBackend>::new(&init, &d);
-        let (x_warmup, _) = batch::<TtBackend>(&split, 0, n, &d);
-        let _ = model_unfused.forward(x_warmup).into_data();
-
-        let t0_unfused = std::time::Instant::now();
-        let traffic0_unfused = burn_tt::tensor_traffic();
-        let mut last_logits_unfused = Vec::new();
-        for b in 1..batches {
-            let (xt, _) = batch::<TtBackend>(&split, b * n, n, &d);
-            last_logits_unfused = model_unfused
-                .forward(xt)
-                .into_data()
-                .to_vec::<f32>()
-                .unwrap();
-        }
-        let dur_unfused = t0_unfused.elapsed();
-        let traffic_unfused = burn_tt::tensor_traffic() - traffic0_unfused;
+        let unfused = eager(&model_unfused, &split, n, batches, &d);
 
         // 2. Fused Eager
         burn_tt::reset_fusion_counters();
         let model_fused = Mlp::<burn_tt::Tt>::new(&init, &d);
-        let (x_warmup_f, _) = batch::<burn_tt::Tt>(&split, 0, n, &d);
-        let _ = model_fused.forward(x_warmup_f).into_data();
-
-        let t0_fused = std::time::Instant::now();
-        let traffic0_fused = burn_tt::tensor_traffic();
-        let mut last_logits_fused = Vec::new();
-        for b in 1..batches {
-            let (xt, _) = batch::<burn_tt::Tt>(&split, b * n, n, &d);
-            last_logits_fused = model_fused.forward(xt).into_data().to_vec::<f32>().unwrap();
-        }
-        let dur_fused = t0_fused.elapsed();
-        let traffic_fused = burn_tt::tensor_traffic() - traffic0_fused;
+        let fused = eager(&model_fused, &split, n, batches, &d);
         let fused_add_relu = burn_tt::fused_add_relu_count();
         assert!(
             fused_add_relu >= batches,
@@ -782,19 +811,7 @@ fn compare_all_four_execution_modes_latency_and_traffic() {
         })
         .unwrap();
 
-        let x_warmup_bytes = split.images[..n * PIXELS].to_vec();
-        let _ = trace_unfused.run(x_warmup_bytes).unwrap();
-
-        let t0_trace_unfused = std::time::Instant::now();
-        let mut replay_trace_unfused = std::time::Duration::ZERO;
-        let mut last_logits_trace_unfused = Vec::new();
-        for b in 1..batches {
-            let input = split.images[b * n * PIXELS..(b + 1) * n * PIXELS].to_vec();
-            let run = trace_unfused.run_timed(input).unwrap();
-            replay_trace_unfused += run.replay;
-            last_logits_trace_unfused = run.output;
-        }
-        let dur_trace_unfused = t0_trace_unfused.elapsed();
+        let unfused_traced = replayed(&trace_unfused, &split, n, batches);
 
         // 4. Fused Traced
         let (xt_trace_fused_base, _) = batch::<burn_tt::Tt>(&split, 0, n, &d);
@@ -811,70 +828,55 @@ fn compare_all_four_execution_modes_latency_and_traffic() {
             "trace must capture fused add_relu"
         );
 
-        let _ = trace_fused
-            .run(split.images[..n * PIXELS].to_vec())
-            .unwrap();
-
-        let t0_trace_fused = std::time::Instant::now();
-        let mut replay_trace_fused = std::time::Duration::ZERO;
-        let mut last_logits_trace_fused = Vec::new();
-        for b in 1..batches {
-            let input = split.images[b * n * PIXELS..(b + 1) * n * PIXELS].to_vec();
-            let run = trace_fused.run_timed(input).unwrap();
-            replay_trace_fused += run.replay;
-            last_logits_trace_fused = run.output;
-        }
-        let dur_trace_fused = t0_trace_fused.elapsed();
+        let fused_traced = replayed(&trace_fused, &split, n, batches);
 
         let measured_batches = batches - 1;
-        assert_eq!(last_logits_unfused.len(), n * CLASSES);
-        assert_eq!(last_logits_fused.len(), n * CLASSES);
-        assert_eq!(last_logits_trace_unfused.len(), n * CLASSES);
-        assert_eq!(last_logits_trace_fused.len(), n * CLASSES);
-
-        for i in 0..n * CLASSES {
-            let diff_eager = (last_logits_fused[i] - last_logits_unfused[i]).abs();
-            let diff_trace_unfused = (last_logits_trace_unfused[i] - last_logits_unfused[i]).abs();
-            let diff_trace_fused = (last_logits_trace_fused[i] - last_logits_unfused[i]).abs();
-            assert!(
-                diff_eager < 1e-4,
-                "fused eager differs from unfused eager at {i}: {diff_eager}"
-            );
-            assert!(
-                diff_trace_unfused < 1e-4,
-                "unfused trace differs from unfused eager at {i}: {diff_trace_unfused}"
-            );
-            assert!(
-                diff_trace_fused < 1e-4,
-                "fused trace differs from unfused eager at {i}: {diff_trace_fused}"
-            );
+        for (mode, what) in [
+            (&fused, "fused eager"),
+            (&unfused_traced, "unfused trace"),
+            (&fused_traced, "fused trace"),
+        ] {
+            assert_eq!(mode.logits.len(), n * CLASSES);
+            assert_eq!(unfused.logits.len(), n * CLASSES);
+            for (i, (got, want)) in mode.logits.iter().zip(&unfused.logits).enumerate() {
+                let diff = (got - want).abs();
+                assert!(
+                    diff < 1e-4,
+                    "{what} differs from unfused eager at {i}: {diff}"
+                );
+            }
         }
 
         eprintln!(
             "\n=== MNIST Execution Modes Performance & Traffic Comparison ({measured_batches} batches of {n}) ==="
         );
+        let each = |t: std::time::Duration| t.as_secs_f64() * 1e3 / measured_batches as f64;
         eprintln!(
-            "1. Unfused Eager : wall={dur_unfused:.2?} ({:.2} ms/batch), uploads={}, downloads={}",
-            dur_unfused.as_secs_f64() * 1e3 / measured_batches as f64,
-            traffic_unfused.uploads,
-            traffic_unfused.downloads,
+            "1. Unfused Eager : wall={:.2?} ({:.2} ms/batch), uploads={}, downloads={}",
+            unfused.wall,
+            each(unfused.wall),
+            unfused.traffic.uploads,
+            unfused.traffic.downloads,
         );
         eprintln!(
-            "2. Fused Eager   : wall={dur_fused:.2?} ({:.2} ms/batch), uploads={}, downloads={}, fused_ops={fused_add_relu}",
-            dur_fused.as_secs_f64() * 1e3 / measured_batches as f64,
-            traffic_fused.uploads,
-            traffic_fused.downloads,
+            "2. Fused Eager   : wall={:.2?} ({:.2} ms/batch), uploads={}, downloads={}, fused_ops={fused_add_relu}",
+            fused.wall,
+            each(fused.wall),
+            fused.traffic.uploads,
+            fused.traffic.downloads,
         );
-        eprintln!(
-            "3. Unfused Traced: wall={dur_trace_unfused:.2?} ({:.2} ms/batch), card replay={replay_trace_unfused:.2?} ({:.2} ms/batch)",
-            dur_trace_unfused.as_secs_f64() * 1e3 / measured_batches as f64,
-            replay_trace_unfused.as_secs_f64() * 1e3 / measured_batches as f64,
-        );
-        eprintln!(
-            "4. Fused Traced  : wall={dur_trace_fused:.2?} ({:.2} ms/batch), card replay={replay_trace_fused:.2?} ({:.2} ms/batch)",
-            dur_trace_fused.as_secs_f64() * 1e3 / measured_batches as f64,
-            replay_trace_fused.as_secs_f64() * 1e3 / measured_batches as f64,
-        );
+        for (name, mode) in [
+            ("3. Unfused Traced:", &unfused_traced),
+            ("4. Fused Traced  :", &fused_traced),
+        ] {
+            eprintln!(
+                "{name} wall={:.2?} ({:.2} ms/batch), card replay={:.2?} ({:.2} ms/batch)",
+                mode.wall,
+                each(mode.wall),
+                mode.replay,
+                each(mode.replay),
+            );
+        }
     });
 }
 

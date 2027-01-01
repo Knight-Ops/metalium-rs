@@ -17,7 +17,6 @@ and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality g
 - **Serving gaps.** `presence_penalty` (Qwen4 recommends 1.5 without thinking) and `logprobs` return 400; Muse
   Glimmer weight loading finishes reading all shards even after `SIGTERM`.
 - **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md)).
-- **Code hygiene.** Superseded by [code-quality.md](code-quality.md) (parallel workspace-wide remediation plan).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
 
 ## Implementation steps
@@ -110,11 +109,6 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 - Phase 4: paged KV + DSpark verified on the card + raising `tt-serve` defaults above 2,048 / 8-row
   chunks.
 
-### Step 5: Code hygiene (superseded)
-
-Superseded by [code-quality.md](code-quality.md): `Session`'s decomposition is Wave `W2.A`, and the misattached doc
-comments (9 total across `tt-models` and `tt-mnist`) are fixed in Waves 4–5.
-
 ## Done when
 
 - [ ] Paged KV cache serves mixed-length dynamic batches across Qwen4 (and SmolLM2/Qwen3.5) with zero cross-sequence
@@ -124,4 +118,3 @@ comments (9 total across `tt-models` and `tt-mnist`) are fixed in Waves 4–5.
 - [ ] `presence_penalty` and `logprobs` work in `tt-serve`; Glimmer stops cleanly midway through weight loading.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).
-- (Code hygiene tracked in [code-quality.md](code-quality.md).)

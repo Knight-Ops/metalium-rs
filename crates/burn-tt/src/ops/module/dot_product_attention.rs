@@ -247,18 +247,6 @@ fn causal_blocks(
     )
 }
 
-/// Attention whose scores never leave the products' own tile rows: `Q K^T`
-/// leaves each head's `[m, sk]` block from a tile row of its own (a plain
-/// `[heads mt 32, sk]` tensor, the rows past `m` in each block those of `Q`'s
-/// zero padding), the scale, causal mask and softmax run on that tensor
-/// row by row, and `P V` reads it in place and stacks the heads' rows once
-/// (`Session::matmul_dram_batched_with`). Each row's arithmetic is the
-/// composition's, in its order, so the result is the same bits; what is
-/// saved is the gather that stacks the scores and the one that pads them
-/// again for `P V`. `None` (the composition) for a mesh, a matmul mode
-/// other than `Fast`, a mask or bias (the caller's), a causal mask past a
-/// million elements, or where padding would grow the scores by more than a
-/// quarter (one query a head: 32 rows for 1).
 /// Attention for a few query rows a key/value head under one mask row -- a decode step's --
 /// as one op (`Session::attention_rows`): bit for bit the composition below, a head's
 /// scores, softmax and `P V` on one unit with nothing in GDDR between them. `None` where
@@ -499,6 +487,18 @@ fn softmax_rows(scores: &TtTensor, mask: &TtTensor, scale: f64) -> Option<TtTens
     ))
 }
 
+/// Attention whose scores never leave the products' own tile rows: `Q K^T`
+/// leaves each head's `[m, sk]` block from a tile row of its own (a plain
+/// `[heads mt 32, sk]` tensor, the rows past `m` in each block those of `Q`'s
+/// zero padding), the scale, causal mask and softmax run on that tensor
+/// row by row, and `P V` reads it in place and stacks the heads' rows once
+/// (`Session::matmul_dram_batched_with`). Each row's arithmetic is the
+/// composition's, in its order, so the result is the same bits; what is
+/// saved is the gather that stacks the scores and the one that pads them
+/// again for `P V`. `None` (the composition) for a mesh, a matmul mode
+/// other than `Fast`, a mask or bias (the caller's), a causal mask past a
+/// million elements, or where padding would grow the scores by more than a
+/// quarter (one query a head: 32 rows for 1).
 fn padded_attention(
     query: &TtTensor,
     key: &TtTensor,

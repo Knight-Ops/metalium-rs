@@ -24,7 +24,8 @@ pub struct GatedAttention<B: Backend> {
     q_proj: Option<Linear<B>>,
     k_proj: Option<Linear<B>>,
     v_proj: Option<Linear<B>>,
-    /// `q|k|v` as one `[hidden, 2 q + 2 kv]` matrix, the three then `None` ([`Qwen35::prepared`]).
+    /// `q|k|v` as one `[hidden, 2 q + 2 kv]` matrix, the three then `None`
+    /// ([`Qwen35::prepared`](super::Qwen35::prepared)).
     pub(super) qkv: Option<Linear<B>>,
     o_proj: Linear<B>,
     q_norm: CenteredNorm<B>,
@@ -63,7 +64,8 @@ impl<B: Backend> GatedAttention<B> {
         }
     }
 
-    /// The q/k norms' `1 + weight` made once, and `q|k|v` as one product ([`Qwen35::prepared`]).
+    /// The q/k norms' `1 + weight` made once, and `q|k|v` as one product
+    /// ([`Qwen35::prepared`](super::Qwen35::prepared)).
     pub(crate) fn prepare(&mut self) {
         self.q_norm.shift();
         self.k_norm.shift();
@@ -192,8 +194,8 @@ impl<B: Backend> GatedAttention<B> {
         self.written(cfg, [k, v], cached, at)
     }
 
-    /// [`Self::forward`] over a [`FixedCache`] layer (`cached`, its keys and values as it stores
-    /// them): the new ones written where `at` says, each query attending to the positions
+    /// [`Self::forward`] over a [`FixedCache`](crate::kv_cache::FixedCache) layer (`cached`, its keys and values as it
+    /// stores them): the new ones written where `at` says, each query attending to the positions
     /// `reads` says, with each group of query heads folded into the rows, as
     /// `crate::llama::Layer::forward` does. The output and the layer's new keys and values.
     pub(crate) fn forward_fixed(

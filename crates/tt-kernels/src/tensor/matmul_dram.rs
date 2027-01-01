@@ -41,8 +41,8 @@ pub const PREFETCH: &str = "weight prefetch";
 
 /// What a list that reads a product's `B` ahead on a unit that runs the ops before the product
 /// is called (`docs/guide/matmul.md`): its `GATHER` carries
-/// [`record::GatherFlags::PREFETCH`], so the ops' own drains leave its reads in flight, and the job's
-/// gather list ends with the `WAIT` that drains them. The capture moves it back in the unit's
+/// [`record::GatherFlags::PREFETCH`](tt_isa::dm::record::GatherFlags::PREFETCH), so the ops' own drains leave its reads
+/// in flight, and the job's gather list ends with the `WAIT` that drains them. The capture moves it back in the unit's
 /// stream to just after the last weight-streaming product, or towards the last one the unit took
 /// part in (`Session::set_prefetch_anchor`); the capture's own run, and any run that is not
 /// captured, read it where the job is.

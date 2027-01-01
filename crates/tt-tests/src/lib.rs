@@ -11,15 +11,21 @@ pub mod backend;
 pub mod bench;
 pub mod bfp8;
 pub mod burn_device;
+pub mod compare;
 pub mod data;
 pub mod flash_oracle;
 pub mod fma_edges;
 pub mod grouped;
+pub mod handover;
 pub mod harness;
 pub mod kept;
 pub mod layer_screen;
 pub mod matrix_unit;
 pub mod mnist;
+pub mod mover;
+pub mod nd_index;
+pub mod ops;
+pub mod padding;
 #[cfg(feature = "silicon")]
 pub mod pipeline_meter;
 pub mod plan;
@@ -27,9 +33,11 @@ pub mod read_cost;
 pub mod read_loop;
 pub mod reference_cache;
 pub mod reset_product;
+pub mod source_banks;
 #[cfg(not(feature = "silicon"))]
 pub mod topology;
 pub mod tp;
+pub mod two_chips;
 
 /// The kernels moved to `tt-kernels`, which ships; re-exported so the gates
 /// that established them still read `tt_tests::datapath`.

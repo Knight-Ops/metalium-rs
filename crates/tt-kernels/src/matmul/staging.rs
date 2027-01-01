@@ -10,7 +10,7 @@ use tt_isa::tile::L1Format;
 /// Where [`stage_matmul`] puts things in L1 on the host-staged path: `A`'s
 /// tiles from here, then `B`'s, then the packed output tiles from
 /// [`MATMUL_OUT`]. The start of the data arena (`tt_isa::l1::DATA`); the
-/// GDDR path's layout is planned there instead ([`plan_layout_in`] with
+/// GDDR path's layout is planned there instead ([`plan_layout_in`](super::plan_layout_in) with
 /// [`Staging::Slots`], through `crate::l1`).
 pub const MATMUL_STAGE: u64 = tt_isa::l1::DATA.base;
 /// Where the packed output tiles go on the host-staged path.
@@ -115,7 +115,7 @@ pub struct HostProduct<'a> {
 /// `tt_layout`, multiplied, accumulated in FP32 `Dst`, packed as FP32 and de-tiled.
 ///
 /// A shape too large for one run is refused ([`RunError::DoesNotFit`],
-/// [`RunError::ProgramTooLong`]); [`plan`] and [`matmul_chunked`] split one.
+/// [`RunError::ProgramTooLong`]); [`plan`](super::plan) and [`matmul_chunked`](super::matmul_chunked) split one.
 ///
 /// [`RunError::DoesNotFit`]: crate::runtime::RunError::DoesNotFit
 /// [`RunError::ProgramTooLong`]: crate::runtime::RunError::ProgramTooLong

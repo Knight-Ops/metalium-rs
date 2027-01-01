@@ -182,7 +182,7 @@ pub fn rope<B: burn_backend::Backend>(
     rope_as(x, cos, sin, x.dtype())
 }
 
-/// [`rope`] with its result in `dtype`: for an F32 `x`, BF16 rounds the result once where it is
+/// [`rope()`] with its result in `dtype`: for an F32 `x`, BF16 rounds the result once where it is
 /// made, bit for bit `rope(x, cos, sin).cast(BF16)` (a BF16 KV cache's keys: no cast op after).
 /// `None` on any other backend.
 pub fn rope_as<B: burn_backend::Backend>(

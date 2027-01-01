@@ -11,7 +11,7 @@ use crate::trace::op_name;
 /// A development probe (`docs/guide/l1-residency.md`): `TT_PROBE_RESIDENCY_GRAPHS=<dir>` writes
 /// every graph [`Plan::make_rows`] plans, with its budget and row delivery, to `<dir>` as it starts
 /// ([`Graph::write_text`]), and prints how long the plan took; a host-only bench replays them
-/// ([`Graph::read_text`]).
+/// (`Graph::read_text`).
 ///
 /// [`Plan::make_rows`]: super::Plan::make_rows
 pub(super) fn graphs_dir() -> Option<&'static std::path::PathBuf> {
@@ -37,7 +37,7 @@ fn rows_parse(s: &str) -> Option<Rows> {
 
 impl Graph {
     /// `self`, and what it is planned with (`budget`, `rows`), as text: a line a op, a tensor and a
-    /// use, tab-separated. [`Graph::read_text`] reads it back. Development only.
+    /// use, tab-separated. `Graph::read_text` reads it back. Development only.
     #[doc(hidden)]
     pub fn write_text(
         &self,

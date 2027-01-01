@@ -19,6 +19,8 @@ use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::tensor::{pipelining_pays, Eltwise};
+use tt_tests::compare::assert_same_bits;
+use tt_tests::data::unit_floats;
 use tt_tests::harness::BUDGET;
 use tt_ttsim::fork_scope;
 
@@ -40,25 +42,6 @@ fn secs() -> Duration {
     )
 }
 
-fn floats(seed: u64, n: usize) -> Vec<f32> {
-    let mut s = seed | 1;
-    (0..n)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn same_bits(got: &[f32], want: &[f32], what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert_eq!(g.to_bits(), w.to_bits(), "{what}: element {i}: {g} vs {w}");
-    }
-}
-
 fn soak<T: tt_device::Transport>(s: &mut Session<T>, tiles: usize) {
     let add = Eltwise {
         kind: kind::ADD,
@@ -70,9 +53,15 @@ fn soak<T: tt_device::Transport>(s: &mut Session<T>, tiles: usize) {
     let mut cases = Vec::new();
     s.set_pipeline(false);
     for (k, &[m, kk, n]) in SHAPES.iter().enumerate() {
-        let a = s.upload(&floats(k as u64 * 3 + 1, m * kk), m, kk).unwrap();
-        let b = s.upload(&floats(k as u64 * 3 + 2, kk * n), kk, n).unwrap();
-        let bias = s.upload(&floats(k as u64 * 3 + 3, m * n), m, n).unwrap();
+        let a = s
+            .upload(&unit_floats(k as u64 * 3 + 1, m * kk), m, kk)
+            .unwrap();
+        let b = s
+            .upload(&unit_floats(k as u64 * 3 + 2, kk * n), kk, n)
+            .unwrap();
+        let bias = s
+            .upload(&unit_floats(k as u64 * 3 + 3, m * n), m, n)
+            .unwrap();
         let c = s
             .matmul_dram(&a, &b, (ROUTE, Fidelity::HiFi4), BUDGET)
             .unwrap();
@@ -120,9 +109,9 @@ fn soak<T: tt_device::Transport>(s: &mut Session<T>, tiles: usize) {
         for (i, c, d, e) in outs {
             let (shape, _, _, _, cv, (dv, ev)) = &cases[i];
             let what = format!("{tiles} tiles, round {round}, {shape:?}");
-            same_bits(&s.download(&c).unwrap(), cv, &format!("{what}, product"));
-            same_bits(&s.download(&d).unwrap(), dv, &format!("{what}, sum"));
-            same_bits(&s.download(&e).unwrap(), ev, &format!("{what}, max"));
+            assert_same_bits(&s.download(&c).unwrap(), cv, &format!("{what}, product"));
+            assert_same_bits(&s.download(&d).unwrap(), dv, &format!("{what}, sum"));
+            assert_same_bits(&s.download(&e).unwrap(), ev, &format!("{what}, max"));
             s.free(e).unwrap();
             s.free(c).unwrap();
             s.free(d).unwrap();

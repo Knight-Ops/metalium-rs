@@ -120,7 +120,7 @@ pub const PARTIALS_MAX_ROUNDS: usize = 8;
 
 /// [`attention_partials`]' rounds a job for `items` over `units`: as many as leave each unit at
 /// least four jobs (the deal's balance), at most [`PARTIALS_MAX_ROUNDS`], at least one; or the
-/// gate's override ([`probe_partials_rounds`]).
+/// gate's override (`probe_partials_rounds`).
 fn partials_rounds(items: usize, units: usize) -> usize {
     let most = (items / (4 * units.max(1))).clamp(1, PARTIALS_MAX_ROUNDS);
     PARTIALS_ROUNDS.get().unwrap_or(most)
@@ -156,7 +156,7 @@ pub fn probe_partials_last() -> (usize, usize) {
     ((x >> 32) as usize, (x & 0xffff_ffff) as usize)
 }
 
-/// [`probe_partials_rounds`]' override.
+/// `probe_partials_rounds`' override.
 static PARTIALS_ROUNDS: Probe<usize> = Probe::unset();
 
 /// Fix [`attention_partials`]' rounds a job (`None`: its own rule again), for a gate that compares

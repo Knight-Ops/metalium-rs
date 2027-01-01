@@ -94,8 +94,8 @@ pub fn top_k_pick_normalize<B: burn_backend::Backend>(
 
 /// `x.gather(last, ids)` normalised as a router does, as one op (`Session::pick_normalize`):
 /// `p / (sum_last(p) + eps) * scale`, `eps` and `scale` each applied only if given, bit for bit
-/// the pick ([`pick_columns_native`]), the reduction, `ADD_SCALAR`, `DIV` by the column and
-/// `MUL_SCALAR` as the separate ops run them. `None` where those would not run so: not plain F32
+/// the pick (`gather_scatter::pick_columns_native`), the reduction, `ADD_SCALAR`, `DIV`
+/// by the column and `MUL_SCALAR` as the separate ops run them. `None` where those would not run so: not plain F32
 /// rows and I32 indices on a device that keeps tensors in GDDR, the element-wise ops in the
 /// matrix mode, or a shape `tt_kernels::tensor::pick_normalize_fits` or the pick refuses. The
 /// knob is not read here.

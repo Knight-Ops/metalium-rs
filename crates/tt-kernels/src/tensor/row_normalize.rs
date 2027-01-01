@@ -23,6 +23,9 @@ use crate::sfpu::ops::{kind_sfpu, Broadcast};
 use crate::sfpu::reduce;
 use crate::sfpu::SfpuOp;
 
+#[cfg(doc)]
+use super::sfpu_row_statistic;
+
 /// The element-wise kernels after a statistic's: a run of a row's tiles by the statistic, then the
 /// products by a scale if there is one.
 struct Applied {

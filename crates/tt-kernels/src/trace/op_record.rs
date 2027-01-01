@@ -48,7 +48,7 @@ pub struct OpRecord {
     /// indexed by the detail. Set when the trace is stored.
     pub stamps: [u32; crate::profile_mode::DETAILS],
     /// The units whose own stamps for it would outrun a window by themselves, by detail as
-    /// [`TraceOp::stamps`]: where a profiled replay times it whole, by its barriers.
+    /// [`OpRecord::stamps`]: where a profiled replay times it whole, by its barriers.
     pub stamps_over: [u32; crate::profile_mode::DETAILS],
     /// What it moves through GDDR on all its units. Counted when the trace is stored, in the
     /// profile mode only; zero otherwise.

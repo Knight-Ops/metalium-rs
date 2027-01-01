@@ -40,7 +40,7 @@ pub fn rectangles(tiles: &[(u8, u8)]) -> Vec<((u8, u8), (u8, u8))> {
 
 /// How a row that many units read whole reaches them (`docs/guide/l1-residency.md`):
 /// a product's packed `A`, RMSNorm's twin. Its producers each hold a few of its face rows; every
-/// reader needs all of them. [`crate::session::Session::probe_row_delivery`] measures each.
+/// reader needs all of them. `crate::session::Session::probe_row_delivery` measures each.
 #[cfg(any(test, feature = "test-probes"))]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +89,7 @@ pub(super) fn held_rows(g: &Graph, place: &[Place], h: usize) -> BTreeMap<usize,
 }
 
 /// The holders of a row read whole by `readers` (ascending unit indices) when `h` of them hold it
-/// ([`RowScheme::Held`]): the readers split into `h` contiguous runs ([`crate::tensor::runs`]),
+/// (`RowScheme::Held`): the readers split into `h` contiguous runs ([`crate::tensor::runs`]),
 /// each held by its middle reader. Returns the holders, ascending, and each reader's holder. Pure
 /// in `readers`, so every repeat of a layer, whose readers are the same units, picks the same.
 pub fn holders(readers: &[usize], h: usize) -> (Vec<usize>, BTreeMap<usize, usize>) {

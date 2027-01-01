@@ -27,16 +27,13 @@ In execution order:
 1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
    ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4 is next.
 2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
-   and `session.rs` cleanup (Inkling 2 Mini stays on hold).
+   (Inkling 2 Mini stays on hold).
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
    reads under the work before them, bounded before anything is built.
 5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
-6. [code-quality.md](code-quality.md) — P0 soundness fixes, workspace lints and quality ratchets, parallel
-   decomposition of god files (`tensor.rs`, `server.rs`, `ops.rs`, `mover.rs`, models), trait
-   consolidation, typed configuration, and `tt-tests` binary consolidation.
-7. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
+6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
    harness, and (if gated by profiles) verified single-dispatch megakernels.
 
 ## Prefill
@@ -237,15 +234,10 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 
 ## Code
 
-All items below — plus P0 soundness fixes, lint/CI ratchets, trait consolidation, and `tt-tests` binary consolidation —
-are scheduled in [code-quality.md](code-quality.md).
+How the code is kept in shape, and what looks like a finding but is meant: [code-quality.md](../guide/code-quality.md).
 
-- [ ] `Session`'s fields (over 100, `session.rs`) grouped as its modules under `session/` use them.
-- [ ] One matmul entry through `TileOp`. Port `rms_norm`, `rope`, `argmax` and `gather_rows` as they are touched.
-- [ ] One typed configuration for every crate, as `tt_kernels::config` is for its own; its process-wide switches moved into
-  the session.
+- [ ] Port `rms_norm`, `rope`, `argmax` and `gather_rows` to `TileOp` as they are touched.
 - [ ] `tt-mnist` ships and depends on burn-flex: decide whether it may.
-- [ ] Typed errors for the `unwrap`s under `crates/tt-kernels/src/session/`.
 
 ## Tooling and tests
 

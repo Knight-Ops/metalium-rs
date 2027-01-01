@@ -6,7 +6,7 @@ use super::Session;
 use crate::tensor::TensorError;
 use crate::trace::{self, TraceId};
 
-/// A stored trace region as [`Session::probe_trace_regions`] reads it back: its channel, its
+/// A stored trace region as `Session::probe_trace_regions` reads it back: its channel, its
 /// offset and its bytes.
 #[cfg(any(test, feature = "test-probes"))]
 pub type StoredRegion = (u32, u64, Vec<u8>);

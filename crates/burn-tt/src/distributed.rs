@@ -1,7 +1,7 @@
 //! Data-parallel collectives across cards: an all-reduce in a fixed order.
 //!
 //! **The contract** (`docs/guide/multi-card.md`). [`all_reduce`] takes one tensor a
-//! rank, each on its own card (ranks are distinct [`TtDevice`]s, in the order given), and leaves
+//! rank, each on its own card (ranks are distinct [`TtDevice`](crate::TtDevice)s, in the order given), and leaves
 //! every card holding the same result:
 //!
 //! * [`ReduceOp::Sum`]: `((p0 + p1) + p2) + ... + p(n-1)`, left to right in rank order, each `+`

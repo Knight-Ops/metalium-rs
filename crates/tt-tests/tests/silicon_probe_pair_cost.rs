@@ -24,6 +24,7 @@ use std::time::Instant;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::DramTensor;
+use tt_tests::backend::with_session;
 
 fn shapes() -> Vec<[usize; 3]> {
     std::env::var("TT_PAIR_SHAPES").map_or_else(
@@ -94,15 +95,7 @@ fn run_orders(throttle: [u32; 2], orders: &[Option<tt_kernels::matmul::PairOrder
     let skip = *SKIP.lock().unwrap();
     tt_kernels::tensor::probe_skip_a_reads(skip == Skip::A);
     tt_kernels::tensor::probe_skip_block_gathers(skip == Skip::All);
-    tt_ttsim::fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         for [m, k, n] in shapes() {
             let (av, bv) = (values(m * k, 1), values(k * n, 3));
@@ -127,68 +120,75 @@ fn run_orders(throttle: [u32; 2], orders: &[Option<tt_kernels::matmul::PairOrder
             .collect();
             let flops = 2.0 * (m * k * n) as f64;
             for &order in orders {
-            if let Some(order) = order {
-                tt_kernels::matmul::set_pair_order(order);
-            }
-            let variant = format!(
-                "throttle {}/{}{}{}",
-                throttle[0],
-                throttle[1],
-                order.map_or(String::new(), |o| format!(", {o:?}")),
-                match skip {
-                    Skip::Nothing => "",
-                    Skip::A => ", no A gathers",
-                    Skip::All => ", no gathers",
+                if let Some(order) = order {
+                    tt_kernels::matmul::set_pair_order(order);
                 }
-            );
-            // `TT_PAIR_FIDELITIES` (`lo,hifi2,hifi3,hifi4`; default LoFi and HiFi4).
-            let fidelities: Vec<(&str, Fidelity)> = std::env::var("TT_PAIR_FIDELITIES")
-                .map_or_else(|_| vec![("HiFi4", Fidelity::HiFi4), ("LoFi", Fidelity::Lo)], |v| {
-                    v.split(',')
-                        .map(|f| match f.trim() {
-                            "lo" => ("LoFi", Fidelity::Lo),
-                            "hifi2" => ("HiFi2", Fidelity::HiFi2),
-                            "hifi3" => ("HiFi3", Fidelity::HiFi3),
-                            "hifi4" => ("HiFi4", Fidelity::HiFi4),
-                            other => panic!("TT_PAIR_FIDELITIES: {other}"),
-                        })
-                        .collect()
-                });
-            let mut weights: Vec<(&str, &DramTensor, &[f32])> = vec![("FP32", &b, &bv), ("BF16", &bb, &bv)];
-            weights.extend(packed.iter().map(|(name, t, v)| (*name, t, v.as_slice())));
-            let cases: Vec<(String, &DramTensor, &[f32], Fidelity)> = weights
-                .into_iter()
-                .flat_map(|(format, b, bv)| {
-                    fidelities
-                        .iter()
-                        .map(move |&(name, f)| (format!("{name}, B {format}"), b, bv, f))
-                })
-                .collect();
-            for (what, b, bv, fidelity) in cases {
-                let (us, out) = replay_us(&mut s, &a, b, fidelity);
-                let tflops = flops / us / 1e6;
-                if skip == Skip::Nothing {
-                    for i in (0..m).step_by(97).chain([m - 1]) {
-                        for j in (0..n).step_by(101).chain([n - 1]) {
-                            let exact: f32 = (0..k).map(|q| av[i * k + q] * bv[q * n + j]).sum();
-                            assert_eq!(out[i * n + j], exact, "{what}, {variant}: ({i}, {j})");
+                let variant = format!(
+                    "throttle {}/{}{}{}",
+                    throttle[0],
+                    throttle[1],
+                    order.map_or(String::new(), |o| format!(", {o:?}")),
+                    match skip {
+                        Skip::Nothing => "",
+                        Skip::A => ", no A gathers",
+                        Skip::All => ", no gathers",
+                    }
+                );
+                // `TT_PAIR_FIDELITIES` (`lo,hifi2,hifi3,hifi4`; default LoFi and HiFi4).
+                let fidelities: Vec<(&str, Fidelity)> = std::env::var("TT_PAIR_FIDELITIES")
+                    .map_or_else(
+                        |_| vec![("HiFi4", Fidelity::HiFi4), ("LoFi", Fidelity::Lo)],
+                        |v| {
+                            v.split(',')
+                                .map(|f| match f.trim() {
+                                    "lo" => ("LoFi", Fidelity::Lo),
+                                    "hifi2" => ("HiFi2", Fidelity::HiFi2),
+                                    "hifi3" => ("HiFi3", Fidelity::HiFi3),
+                                    "hifi4" => ("HiFi4", Fidelity::HiFi4),
+                                    other => panic!("TT_PAIR_FIDELITIES: {other}"),
+                                })
+                                .collect()
+                        },
+                    );
+                let mut weights: Vec<(&str, &DramTensor, &[f32])> =
+                    vec![("FP32", &b, &bv), ("BF16", &bb, &bv)];
+                weights.extend(packed.iter().map(|(name, t, v)| (*name, t, v.as_slice())));
+                let cases: Vec<(String, &DramTensor, &[f32], Fidelity)> = weights
+                    .into_iter()
+                    .flat_map(|(format, b, bv)| {
+                        fidelities
+                            .iter()
+                            .map(move |&(name, f)| (format!("{name}, B {format}"), b, bv, f))
+                    })
+                    .collect();
+                for (what, b, bv, fidelity) in cases {
+                    let (us, out) = replay_us(s, &a, b, fidelity);
+                    let tflops = flops / us / 1e6;
+                    if skip == Skip::Nothing {
+                        for i in (0..m).step_by(97).chain([m - 1]) {
+                            for j in (0..n).step_by(101).chain([n - 1]) {
+                                let exact: f32 =
+                                    (0..k).map(|q| av[i * k + q] * bv[q * n + j]).sum();
+                                assert_eq!(out[i * n + j], exact, "{what}, {variant}: ({i}, {j})");
+                            }
                         }
                     }
-                }
-                println!(
+                    println!(
                     "MEASURE pair cost [{m},{k}]@[{k},{n}] {what}, {variant}: {us:.1} us, {tflops:.2} TFLOPS"
                 );
-                println!(
+                    println!(
                     "BENCH {{\"kind\":\"result\",\"key\":\"pair cost [{m},{k}]@[{k},{n}] {what}, {variant}\",\"unit\":\"TFLOPS\",\"timed\":\"host\",\"median\":{tflops},\"p10\":{tflops},\"p90\":{tflops},\"n\":7}}"
                 );
+                }
             }
-            }
-            for t in [a, b, bb].into_iter().chain(packed.into_iter().map(|(_, t, _)| t)) {
+            for t in [a, b, bb]
+                .into_iter()
+                .chain(packed.into_iter().map(|(_, t, _)| t))
+            {
                 s.free(t).unwrap();
             }
         }
-    })
-    .unwrap();
+    });
 }
 
 #[test]

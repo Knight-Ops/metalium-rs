@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 use tt_device::tlb::WindowKind;
 use tt_isa::dm::{self, op};
 use tt_kernels::dm::DataMover;
-use tt_tests::bench::{median, on_card, pattern, report, Stats, REPS};
+use tt_tests::bench::{median, on_card, report, Stats, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::Dev;
 
 const L1: u32 = 0x2_0000;

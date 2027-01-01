@@ -99,7 +99,7 @@ pub enum DenseBuild {
     Packer,
 }
 
-/// A [`dense_rows_jobs`] control ([`probe_dense_rows`]): a negative control for its gates.
+/// A [`dense_rows_jobs`] control (`probe_dense_rows`): a negative control for its gates.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseRowsProbe {
@@ -484,7 +484,8 @@ pub(super) fn dense_rows_jobs_shifted(
 /// [`select_rows_jobs`] from `table`'s dense copy ([`dense_rows_jobs`]), bit for bit the same
 /// output: each batch reads a tile of 32 indices and, for up to [`DENSE_TILES`] tile columns, each
 /// pick's datums in one read ([`record::SelectRowsWord::dense`]) into a row-major block, which B lays
-/// out as tiles ([`op::TILIZE`]) and NC writes. `rows` the table's, which an index may not reach.
+/// out as tiles ([`op::TILIZE`](tt_isa::dm::op::TILIZE)) and NC writes. `rows` the table's, which an index may not
+/// reach.
 ///
 /// [`select_rows_jobs`]: super::select_rows_jobs
 pub(crate) fn select_dense_jobs(

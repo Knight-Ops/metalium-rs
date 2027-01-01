@@ -4,10 +4,10 @@
 //! A token is embedded, and the embedding is tiled into [`Qwen4Config::hc_count`] streams. Each
 //! layer then does three things:
 //! - **The n-gram layer** ([`Qwen4Config::ple_layer`] only): its addition to the streams
-//!   ([`PleLayer`]), from the rows the host looks up ([`NgramTable`]).
+//!   ([`PleLayer`]), from the rows the host looks up ([`NgramTable`](super::ple::NgramTable)).
 //! - **The token mixer:** it reads its input from the streams ([`HyperConnection::read`]), runs
-//!   (a DeltaNet, or the gated attention every [`Qwen35Config::full_every`]th layer), and writes
-//!   back ([`write`]).
+//!   (a DeltaNet, or the gated attention every [`Qwen35Config::full_every`](crate::qwen35::Qwen35Config::full_every)th
+//!   layer), and writes back ([`write`](super::hyper::write)).
 //! - **The MoE:** the same read and write, around the routed experts (softmax, the top 8
 //!   renormalised, from the [`ExpertBank`]) plus the shared expert gated by
 //!   `sigmoid(shared_expert_gate(x))`.
@@ -115,7 +115,7 @@ pub struct Qwen4<B: Backend> {
     /// The tokens a pass of guesses takes ([`Qwen4::set_held_rows`]); 0: the caches hold none.
     #[module(skip)]
     held_rows: usize,
-    /// What guesses the tokens after one, beside the last layers: an [`Mtp`] of this backend
+    /// What guesses the tokens after one, beside the last layers: an [`Mtp`](super::mtp::Mtp) of this backend
     /// ([`Qwen4::set_guesser`]), its type erased because the derive skips no field that names `B`.
     #[module(skip)]
     guesser: Option<Arc<dyn std::any::Any + Send + Sync>>,

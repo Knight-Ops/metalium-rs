@@ -12,7 +12,8 @@ use tt_kernels::tensor::Operand;
 
 use tt_device::tlb::WindowKind;
 use tt_tests::backend::{open_card, scrub};
-use tt_tests::bench::{mbps, median, on_card, pattern, REPS};
+use tt_tests::bench::{mbps, median, on_card, REPS};
+use tt_tests::data::pattern;
 use tt_tests::harness::{tile, Dev};
 use tt_ttsim::fork_scope;
 

@@ -10,7 +10,7 @@
 //! **The order** is argmax's and [`super::topk`]'s: any NaN above every number, `-0` equal to `+0`,
 //! of equals the earliest. It is total, a segment's survivors stay in the order they lay, and a place
 //! among the `k` best of the row is among the `k` best of its segment; so the tree chooses exactly
-//! what one sort of the row would ([`reference`]).
+//! what one sort of the row would ([`reference()`]).
 //!
 //! **One job** ([`math`]) is [`super::choose`]'s steps for scores of either sign:
 //! 1. **Keys** (the first level's only): a score's bits, every NaN one key above infinity and `-0`

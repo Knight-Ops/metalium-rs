@@ -9,7 +9,8 @@ description: >-
 # Rust Code Quality & Review Standard (`metalium-rs`)
 
 Enforceable rules for authoring and reviewing Rust across host crates, `burn-tt`, `tt-models`, `tt-serve`, `xtask`,
-tests, and `no_std` RISC-V firmware. Every rule aligns with the accepted ADRs (`docs/adr/`) and `AGENTS.md`.
+tests, and `no_std` RISC-V firmware. Every rule aligns with the accepted ADRs (`docs/adr/`) and `AGENTS.md`. What tools
+check, why a stricter lint is off, and what is meant as it is: `docs/guide/code-quality.md`.
 
 ## 1. Structural Guidance
 
@@ -26,7 +27,7 @@ once, makes the code worse. `cargo xtask check-quality` holds what is mechanical
 
 ## 2. Type-Driven Design & Idiomatic APIs
 
-- **Wrap primitives where types prevent mix-ups.** Replace interchangeable IDs, coordinates, 2-valued `usize` axes, and sentinel values (`u8::MAX`, `u64::MAX`, `usize::MAX`) with `#[repr(u8/u32)]` enums or transparent newtypes (`BufferId(u64)`, `NocCoord`) when they share a signature or cross a module/hardware boundary. Don't wrap local arithmetic or raw wire words where a wrapper adds `.0` noise or perturbs firmware codegen without preventing bugs.
+- **Wrap primitives where types prevent mix-ups.** Replace interchangeable IDs, coordinates, 2-valued `usize` axes, and sentinel values (`u8::MAX`, `u64::MAX`, `usize::MAX`) with `#[repr(u8/u32)]` enums or transparent newtypes (`BufferId(u64)`, `NocCoord`) when they share a signature or cross a module/hardware boundary. Don't wrap local arithmetic or raw wire words where a wrapper adds `.0` noise or perturbs firmware codegen without preventing bugs. L1 addresses and movers' entries stay raw words: `docs/guide/code-quality.md` ("Meant as it is").
 - **Typed bitflags.** Use `bitflags!`, in `tt-isa` too, for a word whose bits are flags. A word that packs flags beside other fields is a `#[repr(transparent)]` type that gives the flags as theirs and is packed and unpacked in one place. A raw word appears only where an entry is encoded or decoded: `from_bits` where an unknown bit is refused, `from_bits_retain` where it is kept, never `from_bits_truncate` on a word from outside. Never pair raw integer bitmask constants with parallel `NAMES` arrays.
 - **No boolean parameter soup.** Replace multi-`bool` signatures (`a_transposed`, `b_transposed`, `bf16`, `inverse`, `store`, `mean`) with 2-variant enums or typed option structs.
 - **Typestate / variant-carrying enums over `Option` bags.** Encode mutually exclusive lifecycle, stage, and mode invariants directly (`enum UnitState { Idle, Active(DramRuntime) }`) instead of flat `Option<T>` fields guarded by `.unwrap()`/`.expect()`, except where external serialization or checkpoint tensor paths dictate the field layout.
@@ -58,7 +59,7 @@ once, makes the code worse. `cargo xtask check-quality` holds what is mechanical
 - **Direct indexing over scans.** Index fixed tables by enum discriminant instead of `.iter().position(...)` or `HashMap<String, _>`.
 - **Bare-metal / `no_std` (`tt-isa`, `tt-firmware`):**
   - No external dependency but `bitflags` in `tt-isa` (ADR 0011); zero `core::fmt` or panic formatting strings.
-  - Avoid RV32 `u64` register-pair tax: keep L1 addresses/offsets `u32` on the card and widen to `u64` only at the host boundary.
+  - Avoid RV32 `u64` register-pair tax: keep L1 addresses/offsets `u32` on the card and widen to `u64` only at the host boundary, where `tt_kernels::l1::address` cuts one back with a check.
   - Outline cold/profile paths (`#[inline(never)]`) and avoid speculative `#[inline(always)]`, vtable dispatch, and monomorphization bloat in L1-constrained images.
   - Check `cargo xtask fw-size` (default and `--features profile`) on every firmware change.
 

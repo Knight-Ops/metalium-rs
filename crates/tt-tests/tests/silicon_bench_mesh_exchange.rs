@@ -22,12 +22,13 @@
 
 use std::time::Instant;
 
-use tt_device::tlb::WindowKind;
-use tt_kernels::mesh::Mesh;
+use tt_device::Transport;
+use tt_kernels::mesh::{Mesh, MeshTrace};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem};
-use tt_tests::bench::{pattern, report, Stats};
-use tt_ttsim::fork_scope;
+use tt_tests::bench::{report, Stats};
+use tt_tests::data::pattern;
+use tt_tests::two_chips::with_mesh;
 
 /// Exchanges a trace holds: a 1.7B step's 96 gathers.
 const CHAIN: usize = 96;
@@ -35,34 +36,6 @@ const WARMUPS: usize = 3;
 const RUNS: usize = 9;
 const EAGER: usize = 20;
 const KILL_US: f64 = 15.0;
-
-fn with_mesh(f: impl FnOnce(&mut Mesh<tt_kmd::Kmd>)) {
-    if let Err(e) = fork_scope(|| {
-        let mut sessions = Vec::new();
-        for card in [0u16, 1] {
-            let mut s = Session::open_card(card, tt_firmware_images::ROLES, TileChoice::All)
-                .unwrap_or_else(|e| panic!("card {card}: {e}"));
-            s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-                .unwrap();
-            sessions.push(s);
-        }
-        let links = {
-            let [a, b] = &mut sessions[..] else {
-                unreachable!()
-            };
-            let (da, db) = (a.device(), b.device());
-            let wa = da.alloc_window(WindowKind::TwoMib).unwrap();
-            let wb = db.alloc_window(WindowKind::TwoMib).unwrap();
-            tt_tests::bench::wait_for_links(da, &wa, db, &wb, 2, std::time::Duration::from_secs(10))
-        };
-        let sessions: [Session<tt_kmd::Kmd>; 2] = sessions.try_into().ok().unwrap();
-        let mut mesh =
-            Mesh::new(sessions, [links[0], links[1]], tt_firmware_images::ETH_E1).unwrap();
-        f(&mut mesh);
-    }) {
-        panic!("{e}");
-    }
-}
 
 fn row(cols: usize, seed: u32) -> Vec<f32> {
     pattern(cols * 4, seed)
@@ -74,7 +47,7 @@ fn row(cols: usize, seed: u32) -> Vec<f32> {
 #[test]
 #[ignore = "benchmark"]
 fn traced_exchange_chain() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         let mut verdict = Vec::new();
         for cols in [512usize, 2048] {
             let x: [Vec<f32>; 2] = [row(cols, 1), row(cols, 2)];
@@ -138,7 +111,7 @@ fn traced_exchange_chain() {
 #[test]
 #[ignore = "benchmark"]
 fn eager_exchange() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for cols in [512usize, 2048] {
             let x: [Vec<f32>; 2] = [row(cols, 3), row(cols, 4)];
             let t: Vec<DramTensor> = (0..2)
@@ -193,7 +166,7 @@ fn eager_exchange() {
 #[test]
 #[ignore = "benchmark"]
 fn traced_exchange_decomposed() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         for cols in [32usize, 128, 256, 512, 1024, 2048] {
             // The exchange's op alone: its three entries met at once, no
             // transfer, no E1 (`Mesh::null_exchange`), a chain in a trace.
@@ -204,17 +177,7 @@ fn traced_exchange_decomposed() {
             }
             let ops = mesh.end_trace().unwrap();
             mesh.sync().unwrap();
-            for _ in 0..WARMUPS {
-                mesh.replay(&ops).unwrap();
-                mesh.sync().unwrap();
-            }
-            let mut us = Vec::new();
-            for _ in 0..RUNS {
-                let t0 = Instant::now();
-                mesh.replay(&ops).unwrap();
-                mesh.sync().unwrap();
-                us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
-            }
+            let us = replays_us(mesh, &ops);
             report(
                 "F2 mesh decomposed: the exchange op alone (no transfer), traced, both cards",
                 "us",
@@ -233,14 +196,7 @@ fn traced_exchange_decomposed() {
             }
             mesh.sync().unwrap();
             mesh.begin_trace().unwrap();
-            for i in 0..CHAIN {
-                let (from, to) = (i % 2, 1 - i % 2);
-                mesh.exchange_into(
-                    [&bufs[0][from], &bufs[1][from]],
-                    [&bufs[0][to], &bufs[1][to]],
-                )
-                .unwrap();
-            }
+            swap_chain(mesh, &bufs);
             let trace = mesh.end_trace().unwrap();
             mesh.sync().unwrap();
             let profiling = std::env::var_os("TT_PROFILE");
@@ -290,29 +246,9 @@ fn traced_exchange_decomposed() {
             mesh.set_e1_trace(false).unwrap();
             e1_stages(&rings, cols);
             if let Some(dir) = &profiling {
-                for c in 0..2 {
-                    let report = mesh.card(c).profile_mode(None).unwrap().unwrap();
-                    let name = |id: u64| format!("exchange chain, trace {id}");
-                    let base = std::path::Path::new(dir).join(format!("mesh-card{c}-cols{cols}"));
-                    std::fs::create_dir_all(dir).unwrap();
-                    std::fs::write(base.with_extension("summary.txt"), report.summary(&name))
-                        .unwrap();
-                    std::fs::write(base.with_extension("ops.tsv"), report.tsv(&name)).unwrap();
-                    println!(
-                        "MEASURE profile card {c}, [1, {cols}]:\n{}",
-                        report.summary(&name)
-                    );
-                }
+                write_profiles(mesh, dir, cols);
             }
-            for c in 0..2 {
-                let got = mesh.card(c).download(&bufs[c][0]).unwrap();
-                assert!(
-                    got.iter()
-                        .zip(&x[c])
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "card {c}: {CHAIN} swaps into preallocated buffers did not return its own row"
-                );
-            }
+            kept_their_rows(mesh, &bufs, &x, "swaps into preallocated buffers");
             report(
                 &format!(
                     "F2 mesh decomposed: an exchange into preallocated tensors, traced, F32 [1, {cols}] ({} KiB of tiles)",
@@ -328,37 +264,12 @@ fn traced_exchange_decomposed() {
             mesh.sync().unwrap();
             mesh.begin_trace().unwrap();
             mesh.fold_begin().unwrap();
-            for i in 0..CHAIN {
-                let (from, to) = (i % 2, 1 - i % 2);
-                mesh.exchange_into(
-                    [&bufs[0][from], &bufs[1][from]],
-                    [&bufs[0][to], &bufs[1][to]],
-                )
-                .unwrap();
-            }
+            swap_chain(mesh, &bufs);
             mesh.fold_end().unwrap();
             let folded = mesh.end_trace().unwrap();
             mesh.sync().unwrap();
-            for _ in 0..WARMUPS {
-                mesh.replay(&folded).unwrap();
-                mesh.sync().unwrap();
-            }
-            let mut us = Vec::new();
-            for _ in 0..RUNS {
-                let t0 = Instant::now();
-                mesh.replay(&folded).unwrap();
-                mesh.sync().unwrap();
-                us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
-            }
-            for c in 0..2 {
-                let got = mesh.card(c).download(&bufs[c][0]).unwrap();
-                assert!(
-                    got.iter()
-                        .zip(&x[c])
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "card {c}: the folded chain did not return its own row"
-                );
-            }
+            let us = replays_us(mesh, &folded);
+            kept_their_rows(mesh, &bufs, &x, "folded swaps");
             report(
                 &format!(
                     "F2 mesh decomposed: an exchange folded into one op a card (Z0 b), traced, F32 [1, {cols}] ({} KiB of tiles)",
@@ -373,13 +284,78 @@ fn traced_exchange_decomposed() {
     });
 }
 
+/// [`RUNS`] replays of a chain after [`WARMUPS`]: us an exchange.
+fn replays_us<T: Transport>(mesh: &mut Mesh<T>, trace: &MeshTrace) -> Vec<f64>
+where
+    Session<T>: Send,
+{
+    for _ in 0..WARMUPS {
+        mesh.replay(trace).unwrap();
+        mesh.sync().unwrap();
+    }
+    let mut us = Vec::new();
+    for _ in 0..RUNS {
+        let t0 = Instant::now();
+        mesh.replay(trace).unwrap();
+        mesh.sync().unwrap();
+        us.push(t0.elapsed().as_secs_f64() * 1e6 / CHAIN as f64);
+    }
+    us
+}
+
+/// [`CHAIN`] exchanges between each card's two buffers, there and back.
+fn swap_chain<T: Transport>(mesh: &mut Mesh<T>, bufs: &[[DramTensor; 2]]) {
+    for i in 0..CHAIN {
+        let (from, to) = (i % 2, 1 - i % 2);
+        mesh.exchange_into(
+            [&bufs[0][from], &bufs[1][from]],
+            [&bufs[0][to], &bufs[1][to]],
+        )
+        .unwrap();
+    }
+}
+
+/// After an even chain each card's first buffer holds its own row again.
+fn kept_their_rows<T: Transport>(
+    mesh: &mut Mesh<T>,
+    bufs: &[[DramTensor; 2]],
+    x: &[Vec<f32>; 2],
+    what: &str,
+) {
+    for c in 0..2 {
+        let got = mesh.card(c).download(&bufs[c][0]).unwrap();
+        assert!(
+            got.iter()
+                .zip(&x[c])
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "card {c}: {CHAIN} {what} did not return its own row"
+        );
+    }
+}
+
+/// Each card's profile of a chain at `cols`, to `dir` and to the output.
+fn write_profiles<T: Transport>(mesh: &mut Mesh<T>, dir: &std::ffi::OsStr, cols: usize) {
+    for c in 0..2 {
+        let report = mesh.card(c).profile_mode(None).unwrap().unwrap();
+        let name = |id: u64| format!("exchange chain, trace {id}");
+        let base = std::path::Path::new(dir).join(format!("mesh-card{c}-cols{cols}"));
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(base.with_extension("summary.txt"), report.summary(&name)).unwrap();
+        std::fs::write(base.with_extension("ops.tsv"), report.tsv(&name)).unwrap();
+        println!(
+            "MEASURE profile card {c}, [1, {cols}]:\n{}",
+            report.summary(&name)
+        );
+    }
+}
+
 /// A prompt chunk's exchange: whole tensors, not one row. Each size's host time an exchange, its
 /// rate each way, and the stages of every transfer on the E1s' own counters (the first ones,
 /// as many as the trace ring holds). Both cards send at once, as a model's do.
 #[test]
 #[ignore = "benchmark"]
 fn large_exchange() {
-    with_mesh(|mesh| {
+    with_mesh(TileChoice::All, |mesh| {
         // F32 tiles of 4 KiB: 1.6, 6.4 and 12.8 MB (the bytes of BF16 `[960, 6656]`).
         for (rows, cols) in [(128usize, 3328usize), (480, 3328), (960, 3328)] {
             let bytes = rows * cols * 4;

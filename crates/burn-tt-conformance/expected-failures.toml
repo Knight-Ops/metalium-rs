@@ -74,14 +74,11 @@ tests = [
 
 [[group]]
 category = "timeout"
-reason = "The simulator does not finish these in the limit (120 s in the canonical run; the CTC losses over 400 to 500 steps, the 300 x 300 determinants, and `[408, 261120] @ [261120, 408]`, each thousands of small device launches), but each passes on silicon, card 0: the CTC losses in 4 to 8 s (run 1791725576), the 300 x 300 determinants within the 900 s limit (run 1791725618), and the transaction matmul in 13 s (run 1791725132). Not a defect: ttsim speed."
+reason = "The simulator does not finish these in the limit (120 s in the canonical run; the 300 x 300 determinants take 355 to 358 s and `[408, 261120] @ [261120, 408]` 359, run 1798763891, each thousands of small device launches), but each passes on silicon, card 0: the determinants within the 900 s limit (run 1791725618), and the transaction matmul in 13 s (run 1791725132). Not a defect: ttsim speed."
 tests = [
-    "autodiff::base::ctc::test_ctc_loss_scaled_swap_dims_then_narrow_autodiff",
-    "autodiff_checkpointing::base::ctc::test_ctc_loss_scaled_swap_dims_then_narrow_autodiff",
     "tensor::tensor::float::linalg::det::test_det_300x300_all_ones",
     "tensor::tensor::float::linalg::det::test_det_300x300_all_zeros",
     "tensor::tensor::float::linalg::det::test_det_300x300_identity_matrix",
-    "tensor::tensor::float::module::ctc::test_ctc_loss_long_mixed_input_lengths",
     "tensor::tensor::float::ops::transaction::should_support_transaction",
 ]
 
@@ -96,9 +93,8 @@ tests = [
 
 [[group]]
 category = "timeout"
-reason = "F16 (`tensor_f16`, `autodiff_f16`): the simulator does not finish these in the limit (120 s in the canonical run), as their F32 counterparts above, but each passes on silicon, card 0 (run 1791811392, 900 s limit): the 300 x 300 determinants in 37 to 38 s, the LU block dispatches in 9 to 355 s (they pass in F16, where the F32 ones miss the tolerance), the long CTC losses in 22 to 34 s, the transaction matmul in 18 s and the scaled swap-dims CTC gradient in 49 s. Not a defect: ttsim speed."
+reason = "F16 (`tensor_f16`, `autodiff_f16`): the simulator does not finish these in the limit (120 s in the canonical run), as their F32 counterparts above, but each passes on silicon, card 0 (run 1791811392, 900 s limit): the 300 x 300 determinants in 37 to 38 s, the LU ones in 9 to 355 s (they pass in F16, where the F32 ones miss the tolerance) and the transaction matmul in 18 s. Not a defect: ttsim speed."
 tests = [
-    "autodiff_f16::base::ctc::test_ctc_loss_scaled_swap_dims_then_narrow_autodiff",
     "tensor_f16::f16::linalg::det::test_det_300x300_all_ones",
     "tensor_f16::f16::linalg::det::test_det_300x300_all_zeros",
     "tensor_f16::f16::linalg::det::test_det_300x300_identity_matrix",
@@ -109,8 +105,6 @@ tests = [
     "tensor_f16::f16::linalg::lu::test_lu_500x500_block_dispatch",
     "tensor_f16::f16::linalg::lu::test_lu_5x300x300_block_dispatch",
     "tensor_f16::f16::linalg::lu::test_lu_medium_tall",
-    "tensor_f16::f16::linalg::lu::test_lu_medium_wide",
-    "tensor_f16::f16::module::ctc::test_ctc_loss_long_mixed_input_lengths",
     "tensor_f16::f16::ops::transaction::should_support_transaction",
 ]
 
@@ -121,4 +115,17 @@ timeout_secs = 600
 tests = [
     "tensor::tensor::float::module::ctc::test_ctc_loss_long_sequence",
     "tensor_f16::f16::module::ctc::test_ctc_loss_long_sequence",
+]
+
+[[group]]
+category = "slow"
+reason = "Pass on the simulator a little past the 120 s limit: at four jobs (run 1798763891) the two CTC losses of mixed lengths in 121 and 122 s, the scaled swap-dims CTC gradients in 165 to 172 s and the medium wide LU in 178 s. As `timeout` entries they failed the run wherever the host was faster: the F16 loss passed within the limit in CI on main, 2027-01-01. Thousands of small device launches; not a defect: ttsim speed."
+timeout_secs = 600
+tests = [
+    "autodiff::base::ctc::test_ctc_loss_scaled_swap_dims_then_narrow_autodiff",
+    "autodiff_checkpointing::base::ctc::test_ctc_loss_scaled_swap_dims_then_narrow_autodiff",
+    "autodiff_f16::base::ctc::test_ctc_loss_scaled_swap_dims_then_narrow_autodiff",
+    "tensor::tensor::float::module::ctc::test_ctc_loss_long_mixed_input_lengths",
+    "tensor_f16::f16::linalg::lu::test_lu_medium_wide",
+    "tensor_f16::f16::module::ctc::test_ctc_loss_long_mixed_input_lengths",
 ]

@@ -12,7 +12,7 @@ use tt_isa::noc::read_loop as rl;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_isa::tile::L1Format;
 
-use crate::bench::pattern;
+use crate::data::pattern;
 use crate::harness::Dev;
 use crate::read_loop::{poisoned, request};
 
@@ -41,14 +41,18 @@ pub struct Placed {
 
 impl Placed {
     pub fn write(d: &mut Dev<'_>) -> Placed {
-        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
-        let w4 = d.alloc_window(WindowKind::FourGib).unwrap();
-        let dram = d.dram_grid(&w).unwrap();
+        let w = d.alloc_window(WindowKind::TwoMib).expect("a free window");
+        let w4 = d.alloc_window(WindowKind::FourGib).expect("a free window");
+        let dram = d.dram_grid(&w).expect("the chip's GDDR channels");
         let (mut data, mut channels) = (Vec::new(), Vec::new());
         for ch in dram.channels() {
             let bytes = pattern(SPAN, 7 + 2 * u32::from(ch.index()));
-            d.dram_write(&w4, ch.range(BASE, SPAN as u64).unwrap(), &bytes)
-                .unwrap();
+            d.dram_write(
+                &w4,
+                ch.range(BASE, SPAN as u64).expect("a range of the channel"),
+                &bytes,
+            )
+            .expect("a write to GDDR");
             data.push(bytes);
             channels.push(ch.index());
         }
@@ -81,7 +85,7 @@ impl Placed {
     }
 }
 
-/// A step of a fixed sequence (`tt_tests::bench::pattern`'s), for addresses.
+/// A step of a fixed sequence (`tt_tests::data::pattern`'s), for addresses.
 fn next(s: &mut u32) -> u32 {
     *s ^= *s << 13;
     *s ^= *s >> 17;
@@ -194,7 +198,8 @@ pub fn indexed(card: &Placed, unit: usize) -> Work {
 /// Whether the tile `at` holds what its last record read.
 pub fn holds(d: &mut Dev<'_>, card: &Placed, at: NocCoord<Noc0>, work: &Work) -> bool {
     let mut l1 = vec![0u8; (IDX - L1) as usize];
-    d.l1_read(&card.w, at, u64::from(L1), &mut l1).unwrap();
+    d.l1_read(&card.w, at, u64::from(L1), &mut l1)
+        .expect("a read of the tile's L1");
     work.landed.iter().all(|(to, bytes)| {
         let at = (to - L1) as usize;
         l1[at..at + bytes.len()] == bytes[..]
@@ -288,12 +293,15 @@ pub fn scattered(card: &Placed, tile: NocCoord<Noc0>, unit: usize, len: u32, cou
 pub fn as_a_select(card: &Placed, tile: NocCoord<Noc0>, unit: usize) -> Table {
     let work = select(card, unit);
     let mut reads = Vec::new();
-    let index = |at: u32| work.index.iter().find(|w| w.0 == at).unwrap().1;
+    let index = |at: u32| {
+        let word = work.index.iter().find(|w| w.0 == at);
+        word.expect("the record reads its own index").1
+    };
     record::expand_reads(&work.list[..3], index, |e| {
         reads.push(e);
         Ok(())
     })
-    .unwrap();
+    .expect("a record the mover accepts");
     reads.truncate(rl::TABLE_MAX as usize);
     let mut window = poisoned((COLS * SLOT) as usize);
     let requests = reads
@@ -304,7 +312,7 @@ pub fn as_a_select(card: &Placed, tile: NocCoord<Noc0>, unit: usize) -> Table {
                 .channels
                 .iter()
                 .position(|&x| u32::from(x) == ch)
-                .unwrap();
+                .expect("a channel of the card");
             let from = (u64::from(off) - BASE) as usize;
             let at = (to - L1) as usize;
             window[at..at + len as usize].copy_from_slice(card.bytes(c, from, len));

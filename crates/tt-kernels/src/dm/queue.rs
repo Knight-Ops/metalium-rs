@@ -166,8 +166,8 @@ impl<N: NocId> DataMover<N> {
     /// Queue `reads`, each a program's words that the B mover copies from GDDR into this unit's
     /// program cache (`Session::restore_programs`, `docs/plans/roadmap.md` item 1a). The one list
     /// that may write the program cache: every other list's moves stay in the arena
-    /// ([`contained`]), and lists never name the cache (`tt_isa::l1::LISTED`). Each entry must be
-    /// a plain `READ` on B whose whole L1 range lies in `tt_isa::l1::PROGRAM_CACHE`; which ranges,
+    /// (`check::contained`), and lists never name the cache (`tt_isa::l1::LISTED`). Each entry must
+    /// be a plain `READ` on B whose whole L1 range lies in `tt_isa::l1::PROGRAM_CACHE`; which ranges,
     /// and that the words are a program the session placed there, is the caller's bookkeeping
     /// (`ProgramCache::restore` returned `Upload` for exactly that range). A kernel after them
     /// waits for them to land (the mover's `KERNEL` and `LAUNCH` wait for B's reads).

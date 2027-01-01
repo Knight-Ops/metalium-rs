@@ -225,7 +225,7 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// [`probe_space_report`]'s lines for `c`, as it ends: per op kind (its label and first
+    /// `probe_space_report`'s lines for `c`, as it ends: per op kind (its label and first
     /// list's name), how many ops, the highest `DATA` address their plans reached
     /// ([`trace::OpRecord::l1_top`]) and the lowest arena end they need
     /// ([`trace::OpRecord::l1_need`]) ("unplanned" counts ops whose layout was not planned while
@@ -234,7 +234,7 @@ impl<T: Transport> Session<T> {
     /// it first); then how many ops are alike, by kind and entries a unit, which bounds what one
     /// repeated sub-trace (a layer) could share.
     ///
-    /// [`probe_space_report`]: super::probe_space_report
+    /// `probe_space_report`: super::probe_space_report
     pub(super) fn space_report(&self, c: &trace::Capture) {
         use std::collections::{BTreeMap, BTreeSet};
         #[derive(Default)]
@@ -313,14 +313,14 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// [`probe_space_report`]'s comparison of repeated layers: the period `p` at which the ops'
+    /// `probe_space_report`'s comparison of repeated layers: the period `p` at which the ops'
     /// signatures repeat most, then, for every op whose signature equals the one `p` later, its
     /// stream and sections word by word against that one's, the differing words counted by what
     /// holds them (an entry whose first word is an op is counted by that op and word; the rest,
     /// the tensor references a record carries, as "ref"). What differs is what a sub-trace called
     /// once a layer would take as its arguments.
     ///
-    /// [`probe_space_report`]: super::probe_space_report
+    /// `probe_space_report`: super::probe_space_report
     fn space_report_layers(c: &trace::Capture, signatures: &[String]) {
         use std::collections::BTreeMap;
         let n = signatures.len();

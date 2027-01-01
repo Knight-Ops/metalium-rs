@@ -30,11 +30,11 @@ impl OpPadding for TopKIds {
 }
 
 /// Most tiles of a row one job of [`top_k_ids`] or [`top_k_partials`] reads: all of them sit in its
-/// L1 at once, and its unpacker's program is a tile's each (as [`ARGMAX_RUN_MAX`]).
+/// L1 at once, and its unpacker's program is a tile's each (as [`ARGMAX_RUN_MAX`](super::ARGMAX_RUN_MAX)).
 pub const TOP_K_RUN_MAX: usize = 32;
 
 /// Most partials one job of [`top_k_fold`] or [`top_k_choose`] reads, all in its L1 at once (as
-/// [`ARGMAX_FAN_IN`]): a row of up to `32 TOP_K_RUN_MAX TOP_K_FAN_IN` columns' partials are one
+/// [`ARGMAX_FAN_IN`](super::ARGMAX_FAN_IN)): a row of up to `32 TOP_K_RUN_MAX TOP_K_FAN_IN` columns' partials are one
 /// choice; a wider one's fold in levels first.
 pub const TOP_K_FAN_IN: usize = 64;
 
@@ -225,7 +225,7 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
 }
 
 /// The columns each row leaves out when it keeps its `k` best ([`crate::sfpu::choose`]): `dense` is
-/// [`pack_rows`]' result for rows of `cols` whole-tile F32 scores, `limits` an I32 `[rows, 1]`, row
+/// [`pack_rows`](super::pack_rows)' result for rows of `cols` whole-tile F32 scores, `limits` an I32 `[rows, 1]`, row
 /// `r`'s complete columns its first `limits[r]`. The result is a Bool in `dense`'s form, 1 where a
 /// complete column is left out, its padding undefined. One job a row.
 pub fn leave_out_rows(
@@ -318,8 +318,8 @@ pub fn top_k_pick_normalize_fits(rows: usize, cols: usize, k: usize) -> bool {
 
 /// A router's choice and its weights as one op on one unit, `(ids, weights)`: the indices of each
 /// row's `k` largest elements of `select` ([`top_k_ids`]), then `source`'s elements at them
-/// normalised ([`pick_normalize_rows`]: `p / (sum p + eps) * scale`) -- bit for bit those two
-/// ops, the pick reading the top-k's indices from the tile its packer wrote and `source`'s tiles
+/// normalised ([`pick_normalize_rows`](super::pick_normalize_rows): `p / (sum p + eps) * scale`) -- bit for bit those
+/// two ops, the pick reading the top-k's indices from the tile its packer wrote and `source`'s tiles
 /// from the slots its gather filled, where the two ops round-trip both through GDDR
 /// (`docs/guide/mixture-of-experts.md`). `select` is `source` (one read) for
 /// a softmax router (`tt_models::moe::softmax_routing`), `source` plus the selection bias for a

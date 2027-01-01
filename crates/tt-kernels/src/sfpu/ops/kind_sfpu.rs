@@ -224,7 +224,7 @@ pub const SUB_EXP: SfpuOp = SfpuOp::Binary(BinaryOp::SubExp);
 pub const MUL_ADD: SfpuOp = SfpuOp::MulAdd;
 /// `mask ? fill : a * scale`, the scalars `[scale, fill]`: `MUL_SCALAR` then `MASK_FILL`, in one
 /// pass -- bit for bit the two ops (the product is stored as `MUL_SCALAR` stores it, and the
-/// fill as an FP32 store keeps it: a zero, a normal number or an infinity; [`code_for`]
+/// fill as an FP32 store keeps it: a zero, a normal number or an infinity; [`code_for`](super::code_for)
 /// refuses any other). An attention's scaled, masked scores, `mask` (as `MASK_FILL`'s) a row.
 pub const SCALE_MASK_FILL: SfpuOp = SfpuOp::Binary(BinaryOp::ScaleMaskFill);
 /// `c + (a + b)`: `ADD` then `ADD(c, sum)`, in one pass, two roundings -- bit for bit the two

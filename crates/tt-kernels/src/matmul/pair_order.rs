@@ -22,13 +22,13 @@ use tt_isa::tile::L1Format;
 /// What every tile pair of a product shares, built once: the unpack role's prelude and the `Src`
 /// configuration it writes (`words`, which a reload writes again after unpacking a prior to
 /// `Dst`), the pair's face block on the unpack role (`ub`, 24 words: the replay buffer holds it with
-/// [`gpr_step`]), and the pair on the math role.
+/// [`gpr_step`](super::retarget::gpr_step)), and the pair on the math role.
 pub(crate) struct PairCode {
     pub(crate) prelude: Vec<Instruction>,
     pub(crate) words: ConfigWords,
     pub(crate) ub: Vec<Instruction>,
     pub(crate) pair_math: Vec<Item>,
-    /// The math role's address modifiers the order needs beyond [`math_prelude`]'s, written
+    /// The math role's address modifiers the order needs beyond [`math_prelude`](super::math_prelude)'s, written
     /// after it.
     pub(crate) math_mods: Vec<Instruction>,
     /// The unpackers' `X` ranges (and `Z` where an operand is unpacked whole), in the prelude
@@ -79,8 +79,8 @@ impl PairCode {
 
 /// The order a K-tile pair's `MVMUL`s take (`docs/guide/matmul.md`). Every
 /// order gives each `Dst` 8x16 block the same terms in the same order -- `k'`, then the phases
-/// -- so every order's products are the same bits ([`order`]'s checker holds each to
-/// [`order::canonical`]); they differ in how close together the `MVMUL`s on one block come
+/// -- so every order's products are the same bits (`matmul::order`'s checker holds each to
+/// `order::canonical`); they differ in how close together the `MVMUL`s on one block come
 /// (`Dst.md`: a block written is not read again for four cycles) and in the unpacks.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PairOrder {
@@ -191,7 +191,7 @@ pub fn set_pair_order(order: PairOrder) {
     PAIR_ORDER.set(order);
 }
 
-/// Address modifiers of [`PairOrder::PhasesOuter`], beside [`math_prelude`]'s: the next `SrcB`
+/// Address modifiers of [`PairOrder::PhasesOuter`], beside [`math_prelude`](super::math_prelude)'s: the next `SrcB`
 /// half at the same phase, and back to the first half at the next phase.
 pub const MATH_AM_NEXT_HALF: Bits<3> = Bits::of::<5>();
 pub const MATH_AM_NEXT_PHASE: Bits<3> = Bits::of::<6>();
@@ -559,10 +559,8 @@ impl AddrMod {
 /// The orders that hold an operand's tile whole in its `Src` ([`PairOrder::whole`]: `B` in `SrcA`,
 /// `A` in `SrcB`), its rows reached through the RWCs: one unpack of the whole tile, and each `MVMUL`'s
 /// `Src` rows stepped by the address modifiers. Every block takes `k'`, then the phases, as
-/// [`order::canonical`] says; the phases are outer to the blocks. `B`'s face `(k, fj)` sits at `SrcA`
+/// `matmul::order::canonical` says; the phases are outer to the blocks. `B`'s face `(k, fj)` sits at `SrcA`
 /// row 16 z, z its slot's face, and `A`'s `(fi, k)` at `SrcB` row 16 (2 fi + k).
-///
-/// [`order::canonical`]: super::order::canonical
 impl Pair {
     fn halves_turn(&self) -> Turns {
         Turns {

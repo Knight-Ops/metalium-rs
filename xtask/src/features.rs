@@ -23,6 +23,10 @@ const BUILDS: &[&str] = &[
     "--package burn-tt --all-targets --no-default-features --features fusion",
     "--package burn-tt --all-targets --no-default-features --features std,distributed",
     "--package burn-tt --all-targets --features distributed,profile",
+    // The gates for the cards with the profile's in them (`cargo xtask silicon --profile`).
+    "--package tt-tests --all-targets --features silicon,profile",
+    // The gate that writes the push experiment's programs, with the experiment's firmware.
+    "--package tt-tests --test probe_ttinsn_push --features silicon,ttinsn-experiment",
 ];
 
 /// The shipped crates as a user builds them: no gate beside them, and no feature that only a gate turns on.
@@ -31,7 +35,7 @@ fn shipped() -> String {
     crates.join(" ")
 }
 
-/// Lint each build. All of them are tried, so one run names every one that fails.
+/// Lint each build, and document the shipped crates. All of them are tried, so one run names every one that fails.
 pub fn check() -> Result<(), String> {
     let mut failed = Vec::new();
     for args in std::iter::once(shipped().as_str()).chain(BUILDS.iter().copied()) {
@@ -47,6 +51,17 @@ pub fn check() -> Result<(), String> {
             Ok(()) => println!("  ok in {:.0} s", started.elapsed().as_secs_f64()),
             Err(_) => failed.push(args.to_string()),
         }
+    }
+    // Their documentation too: a link to an item that only a gate's feature builds leads nowhere in it.
+    println!("cargo doc {}", shipped());
+    let mut doc = cmd::cargo();
+    doc.arg("doc")
+        .args(shipped().split_whitespace())
+        .args(["--quiet", "--no-deps", "--document-private-items"])
+        .env("RUSTDOCFLAGS", "-Dwarnings")
+        .current_dir(workspace_root());
+    if cmd::run(&mut doc).is_err() {
+        failed.push(format!("(cargo doc) {}", shipped()));
     }
     if failed.is_empty() {
         return Ok(());

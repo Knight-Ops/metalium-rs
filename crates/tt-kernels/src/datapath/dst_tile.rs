@@ -35,7 +35,7 @@ pub const CLEAR_DST_RWC: Instruction = constant!(encode::Setrwc::ZERO.dst(1).enc
 
 /// The `REG5_Dest_cntx0_address` that lands an unpack's first datum in `Dst`
 /// row `row`: `Dst` row is `OutAddr / 16 - 4` (`UNPACR_Regular.md`),
-/// so [`DST_BASE`] is row 0.
+/// so [`DST_BASE`](super::DST_BASE) is row 0.
 pub const fn dst_address(row: u32) -> u32 {
     (row + 4) * 16
 }

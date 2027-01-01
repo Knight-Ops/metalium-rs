@@ -170,8 +170,8 @@ pub(super) static KEPT_DERIVED: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 /// What this process has made and kept beside its sources so far: `(transposes, derived)`, a
 /// weight's plain transpose for a product ([`DramRef::plain_for_matmul`]) and a tensor made from
-/// another and kept ([`TtTensor::derived`]). A trace build's warm-ups exist to make these before
-/// its captures (`tt_models::generate`); a capture that makes one read what a warm-up missed.
+/// another and kept ([`TtTensor::derived`](super::TtTensor::derived)). A trace build's warm-ups exist to make these
+/// before its captures (`tt_models::generate`); a capture that makes one read what a warm-up missed.
 pub fn kept_made() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (KEPT_TRANSPOSES.load(Relaxed), KEPT_DERIVED.load(Relaxed))

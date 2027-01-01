@@ -10,7 +10,10 @@ use super::reads::Reuse;
 use super::thin::{ThinChoice, ThinQuestion, ThinTrials};
 use crate::matmul::{Fidelity, SrcRoute};
 
-/// Who chose a product's block ([`ProductPlan`]).
+#[cfg(doc)]
+use super::{choices_file::use_block_cache, measured_fits, BlockStream};
+
+/// Who chose a product's block ([`ProductPlan`](super::block_model::ProductPlan)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BlockSource {
     /// The planner's model, as the mode asks ([`BlockStream::Auto`]).
@@ -39,8 +42,8 @@ impl std::fmt::Display for BlockSource {
     }
 }
 
-/// What a blocked product's block depends on ([`block_stream_plan`]): its tiles, which operands
-/// are read transposed, units, route (its operands' formats) and fidelity, and the other paths'
+/// What a blocked product's block depends on ([`block_stream_plan`](super::block_stream_plan)): its tiles, which
+/// operands are read transposed, units, route (its operands' formats) and fidelity, and the other paths'
 /// modelled time.
 /// [`BlockStream::Measured`] times each question once a process. Not the arena: a residency
 /// plan pass plans in the whole arena and its planned capture below its region, which is placed
@@ -58,7 +61,7 @@ pub struct BlockQuestion {
 }
 
 impl BlockQuestion {
-    /// The other paths' modelled time, us ([`blocked_paths_model`]).
+    /// The other paths' modelled time, us ([`blocked_paths_model`](super::blocked_paths_model)).
     pub fn other_us(&self) -> f64 {
         f64::from_bits(self.other_bits)
     }

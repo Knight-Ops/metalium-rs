@@ -33,7 +33,7 @@ use tt_isa::sync::{self, Unit};
 /// `docs/guide/matmul.md`): a job's `mb x nb` output tiles, its `K` in chunks of at
 /// most `kq` tiles. Chunk `c` gathers `A`'s `mb x kq` tiles and `B`'s `kq x nb` into input half
 /// `c % 2`, reloads each output's partial from output set `1 - c % 2` (none for the first chunk)
-/// and packs it into set `c % 2`: [`StreamLayout`]'s halves, for a block. The sets alternate as
+/// and packs it into set `c % 2`: [`StreamLayout`](super::StreamLayout)'s halves, for a block. The sets alternate as
 /// the inputs do because a unit's chunks are double-buffered and a chunk's gather is only ordered
 /// after the scatter two chunks back, so a partial packed in place could land on slots the last
 /// job's final scatter still reads.
@@ -43,7 +43,7 @@ pub(crate) struct BlockStreamLayout {
     pub tiles: [usize; 3],
     pub a_at: [u32; 2],
     pub b_at: [u32; 2],
-    /// `A`'s and `B`'s tiles apart ([`SrcRoute::slots`]).
+    /// `A`'s and `B`'s tiles apart ([`SrcRoute::slots`](super::SrcRoute::slots)).
     pub slots: Slots,
     /// Each set's first output slot (its first byte: the packer writes past the header).
     pub out: [u32; 2],
@@ -133,7 +133,7 @@ impl BlockStreamLayout {
 }
 
 /// [`BlockStreamLayout`] for `[mb, kq, nb]` and each operand's tiles its slot apart
-/// ([`SrcRoute::slots`]), planned in the current arena (`crate::l1::arena`).
+/// ([`SrcRoute::slots`](super::SrcRoute::slots)), planned in the current arena (`crate::l1::arena`).
 pub(crate) fn block_stream_layout(
     tiles: [usize; 3],
     slots: Slots,
@@ -483,7 +483,8 @@ thread_local! {
 }
 
 /// A blocked product's chunk's programs, and the `Dst` plan they were built with
-/// where they hold subblocks (a run of them starts `free` at its sections: [`subblock_init`]).
+/// where they hold subblocks (a run of them starts `free` at its sections:
+/// [`subblock_init`](super::subblocked::subblock_init)).
 pub(crate) type BlockPrograms = (Programs, Option<crate::tile_op::dst::DstPlan>);
 
 /// A blocked product's chunk's programs and their loops: [`block_stream_kernel_subblocked`]'s for

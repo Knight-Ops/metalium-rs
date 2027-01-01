@@ -22,11 +22,11 @@ pub(crate) fn outruns_a_window(stamps: u32) -> bool {
     BARE_STAMPS + stamps > window_events()
 }
 
-/// A gate's window size, events, in place of the buffer's ([`probe_window_events`]).
+/// A gate's window size, events, in place of the buffer's (`probe_window_events`).
 static PROBE_WINDOW_EVENTS: Probe<u32> = Probe::unset();
 
 /// A gate's: the replays send no window flags, as firmware that ignored them would stamp
-/// ([`probe_window_unflagged`]).
+/// (`probe_window_unflagged`).
 pub(super) static PROBE_WINDOW_UNFLAGGED: Switch = Switch::off();
 
 /// Dev-facing: size windows for `events` stamps (at most the buffer's), 0 for the buffer's own, so

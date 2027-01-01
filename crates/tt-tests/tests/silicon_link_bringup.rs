@@ -44,6 +44,7 @@ use tt_device::{Device, PowerPolicy};
 use tt_kernels::link::Link;
 use tt_kernels::mesh::{Mesh, MeshError};
 use tt_kernels::session::{Session, TileChoice};
+use tt_tests::data::hashed_floats;
 use tt_ttsim::fork_scope;
 
 type Dev = Device<tt_kmd::Kmd>;
@@ -121,12 +122,6 @@ fn mesh_new(f: impl FnOnce(Result<Mesh<tt_kmd::Kmd>, MeshError>, Duration, [Link
     }
 }
 
-fn values(seed: u32, n: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| ((i as u32).wrapping_mul(2654435761) ^ seed) as f32 / 4096.0)
-        .collect()
-}
-
 #[test]
 fn mesh_new_proves_the_links_or_refuses_them_by_name() {
     let mode = std::env::var("TT_LINK_BRINGUP").unwrap_or_else(|_| "fresh".into());
@@ -141,7 +136,7 @@ fn mesh_new_proves_the_links_or_refuses_them_by_name() {
             for round in 0..4u32 {
                 let mut own = Vec::new();
                 for c in 0..2 {
-                    let v = values(round * 2 + c as u32 + 1, m * n);
+                    let v = hashed_floats(round * 2 + c as u32 + 1, m * n);
                     let t = mesh.card(c).upload(&v, m, n).unwrap();
                     own.push((v, t));
                 }

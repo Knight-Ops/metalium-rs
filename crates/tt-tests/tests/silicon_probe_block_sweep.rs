@@ -28,6 +28,7 @@ use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::Product;
 use tt_kernels::tensor::{self, BlockStream, DramTensor, Reuse};
 use tt_kernels::tile_op::reuse::AUTO_HOLDERS;
+use tt_tests::backend::with_session;
 use tt_tests::harness::BUDGET;
 
 fn shapes() -> Vec<[usize; 3]> {
@@ -134,15 +135,7 @@ fn check(
 #[test]
 #[ignore = "a probe: cargo xtask bench --device 1 --filter silicon_probe_block_sweep"]
 fn block_sweep() {
-    tt_ttsim::fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         let pull = Reuse::Pull {
             holders: AUTO_HOLDERS,
@@ -175,7 +168,8 @@ fn block_sweep() {
             }
             let flops = 2.0 * (m * k * n) as f64;
             let shape = format!("[{m},{k}]@[{k},{n}]");
-            let mut cases: Vec<(&str, &DramTensor, &[f32])> = vec![("FP32", &b, &bv), ("BF16", &bb, &bv)];
+            let mut cases: Vec<(&str, &DramTensor, &[f32])> =
+                vec![("FP32", &b, &bv), ("BF16", &bb, &bv)];
             cases.extend(weights.iter().map(|(name, t, v)| (*name, t, v.as_slice())));
             let wanted = formats();
             for (format, bt, bvals) in cases {
@@ -221,8 +215,20 @@ fn block_sweep() {
                 for &block in &grid {
                     for reuse in [Reuse::Off, pull] {
                         let us = s
-                            .time_product(Product::new(&a, bt, (SrcRoute::edges(a.format(), bt.format()).unwrap(), fidelity)), BUDGET * 400, BlockStream::Fixed(block), reuse, 1)
-                            .unwrap_or_else(|e| panic!("{shape} {format} {block:?} {reuse:?}: {e}"));
+                            .time_product(
+                                Product::new(
+                                    &a,
+                                    bt,
+                                    (SrcRoute::edges(a.format(), bt.format()).unwrap(), fidelity),
+                                ),
+                                BUDGET * 400,
+                                BlockStream::Fixed(block),
+                                reuse,
+                                1,
+                            )
+                            .unwrap_or_else(|e| {
+                                panic!("{shape} {format} {block:?} {reuse:?}: {e}")
+                            });
                         let tflops = flops / us / 1e6;
                         let tag = match reuse {
                             Reuse::Off => "off",
@@ -240,7 +246,7 @@ fn block_sweep() {
                 let (best_us, block, reuse) = best.expect("a block");
                 let auto_us = auto_us.expect("Auto's block timed");
                 check(
-                    &mut s,
+                    s,
                     (&a, &av),
                     (bt, bvals),
                     [m, k, n],
@@ -250,7 +256,7 @@ fn block_sweep() {
                     &format!("{shape} B {format} best {block:?} {reuse:?}"),
                 );
                 check(
-                    &mut s,
+                    s,
                     (&a, &av),
                     (bt, bvals),
                     [m, k, n],
@@ -272,12 +278,14 @@ fn block_sweep() {
                     flops / auto_us / 1e6
                 );
             }
-            for t in [a, b, bb].into_iter().chain(weights.into_iter().map(|(_, t, _)| t)) {
+            for t in [a, b, bb]
+                .into_iter()
+                .chain(weights.into_iter().map(|(_, t, _)| t))
+            {
                 s.free(t).unwrap();
             }
         }
-    })
-    .unwrap();
+    });
 }
 
 /// `TT_SWEEP_BLOCKS` (`mb,kq,nb,pull|off;...`): the blocks [`block_confirm`] times again.
@@ -303,15 +311,7 @@ fn listed() -> Vec<([usize; 3], bool)> {
 fn block_confirm() {
     let rounds: usize = std::env::var("TT_SWEEP_ROUNDS").map_or(5, |v| v.parse().unwrap());
     let blocks = listed();
-    tt_ttsim::fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         let pull = Reuse::Pull {
             holders: AUTO_HOLDERS,
@@ -362,7 +362,7 @@ fn block_confirm() {
             }
             for &(block, reuse) in &runs {
                 check(
-                    &mut s,
+                    s,
                     (&a, &av),
                     (&bt, &bvals),
                     [m, k, n],
@@ -376,7 +376,13 @@ fn block_confirm() {
             for _ in 0..rounds {
                 for (i, &(block, reuse)) in runs.iter().enumerate() {
                     let us = s
-                        .time_product(Product::new(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)), BUDGET * 400, BlockStream::Fixed(block), reuse, 1)
+                        .time_product(
+                            Product::new(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+                            BUDGET * 400,
+                            BlockStream::Fixed(block),
+                            reuse,
+                            1,
+                        )
                         .unwrap_or_else(|e| panic!("{shape} {format} {block:?}: {e}"));
                     times[i].push(flops / us / 1e6);
                 }
@@ -403,8 +409,7 @@ fn block_confirm() {
         }
         s.free(a).unwrap();
         s.free(b).unwrap();
-    })
-    .unwrap();
+    });
 }
 
 /// The measured choice as a session makes it for a trace (`BlockStream::Measured`, `Reuse::Auto`,
@@ -418,15 +423,7 @@ fn block_confirm() {
 #[ignore = "a probe: cargo xtask bench --device 1 --filter silicon_probe_block_sweep::block_measured"]
 fn block_measured() {
     let rounds: usize = std::env::var("TT_SWEEP_ROUNDS").map_or(5, |v| v.parse().unwrap());
-    tt_ttsim::fork_scope(|| {
-        let mut s = Session::open_card(
-            tt_tests::backend::device_index(),
-            tt_firmware_images::ROLES,
-            TileChoice::All,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        s.enable_dram(tt_firmware_images::DM_B.1, tt_firmware_images::DM_NC.1)
-            .unwrap();
+    with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         for [m, k, n] in shapes() {
             let (av, bv) = (values(m * k, 1), values(k * n, 3));
@@ -456,13 +453,16 @@ fn block_measured() {
                     .block_question_of(&a, &bt, Fidelity::HiFi4)
                     .unwrap()
                     .expect("a blocked product");
-                let Some(auto) = tensor::block_stream_candidates(&q, None).first().map(|c| c.block)
+                let Some(auto) = tensor::block_stream_candidates(&q, None)
+                    .first()
+                    .map(|c| c.block)
                 else {
                     println!("MEASURED {shape} B {format}: Auto does not block it");
                     continue;
                 };
                 tensor::forget_measured();
-                static TIMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                static TIMED: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
                 TIMED.store(0, std::sync::atomic::Ordering::SeqCst);
                 fn count(_: [usize; 3], _: Reuse, us: f64) -> f64 {
                     TIMED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -475,7 +475,12 @@ fn block_measured() {
                 let start = std::time::Instant::now();
                 s.begin_trace().unwrap();
                 let c = s
-                    .matmul_dram(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4), BUDGET * 400)
+                    .matmul_dram(
+                        &a,
+                        &bt,
+                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi4),
+                        BUDGET * 400,
+                    )
                     .unwrap();
                 let id = s.end_trace().unwrap();
                 s.sync().unwrap();
@@ -487,7 +492,7 @@ fn block_measured() {
                     .choice()
                     .expect("a measured choice");
                 check(
-                    &mut s,
+                    s,
                     (&a, &av),
                     (&bt, &bvals),
                     [m, k, n],
@@ -501,7 +506,13 @@ fn block_measured() {
                 for _ in 0..rounds {
                     for (i, &(block, reuse)) in runs.iter().enumerate() {
                         let us = s
-                            .time_product(Product::new(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)), BUDGET * 400, BlockStream::Fixed(block), reuse, 1)
+                            .time_product(
+                                Product::new(&a, &bt, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4)),
+                                BUDGET * 400,
+                                BlockStream::Fixed(block),
+                                reuse,
+                                1,
+                            )
                             .unwrap();
                         times[i].push(flops / us / 1e6);
                     }
@@ -533,6 +544,5 @@ fn block_measured() {
             s.free(a).unwrap();
             s.free(b).unwrap();
         }
-    })
-    .unwrap();
+    });
 }
