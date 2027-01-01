@@ -373,6 +373,7 @@ noted!(RowOps {
     gather_indexed(input: BufferId, indices: BufferId) -> Made;
     select_rows(table: BufferId, indices: BufferId, block: usize) -> Made;
     select_taps(table: BufferId, indices: BufferId, zero_row: bool) -> Made;
+    select_tile_rows(table: BufferId, indices: BufferId) -> Made;
     repack_many(
         inputs: &[BufferId], sources: &[(usize, [usize; 2])], dims: [usize; 2],
     ) -> Made;

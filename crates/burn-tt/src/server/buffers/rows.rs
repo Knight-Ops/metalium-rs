@@ -221,6 +221,22 @@ impl DramBuffers {
         Ok(self.insert_any(out))
     }
 
+    /// Rows of `table`'s tiles seen as one column of them (`DramTensor::tile_column`), chosen by the resident `[1, n]`
+    /// `indices`: `[n, 32]`. A 32-bit table alone.
+    pub fn select_tile_rows<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        table: BufferId,
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (table, indices) = (self.get(table)?.clone(), self.get(indices)?.clone());
+        let tiles = table.tile_column().map_err(TtError::from)?;
+        let out = s
+            .select_face_rows(&tiles, &indices)
+            .map_err(TtError::from)?;
+        Ok(self.insert(out))
+    }
+
     /// `table`'s rows for each tap of the resident `[taps, n]` index tensor
     /// ([`Session::select_taps`]): a 32-bit table only, a packed one refused.
     pub fn select_taps<T: tt_device::Transport>(

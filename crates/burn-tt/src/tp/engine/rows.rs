@@ -71,6 +71,15 @@ where
             bf.select_rows(s, m.id(table)?, m.id(indices)?, block)
         })
     }
+    fn select_tile_rows(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        self.rep_op("select", |bf, s, m| {
+            bf.select_tile_rows(s, m.id(table)?, m.id(indices)?)
+        })
+    }
     fn select_taps(
         &mut self,
         table: BufferId,
