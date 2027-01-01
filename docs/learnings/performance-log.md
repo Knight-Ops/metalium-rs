@@ -17574,3 +17574,20 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   three runs each, turn about on a quiet host): six runs an arm 0.845 -> 0.838 ms a step (`1798788081`-`1798788306`), four an arm,
   from times not rounded to 0.01 ms, 0.843 -> 0.835 (`1798788775`-`1798788918`). The card's replay, profiled: 0.59 -> 0.56 ms (`1798788372`, `1798788571`). The
   transformer 2.91 -> 2.89, two runs an arm beside other builds (`1798787451`-`1798787555`).
+- **Inference through the shared capture code and the state's one write-back** (2027-01-01, card 0, reference contract, `cargo xtask bench
+  --filter smollm2_decode_traced --filter vit_tiny_forward_traced`, before, after, after, before on a quiet host, `1798788008`-`1798788057`, `ce751074` against `7e4c3d86`): SmolLM2-135M's
+  traced decode step 7.93 and 7.88 ms before, 7.79 and 7.75 after, its replay 7.34 and 7.34 -> 7.19 and 7.19; 392 ops in each. ViT-tiny's forward pass 6.09
+  and 6.04 -> 5.91 and 5.87.
+- **A trace's state written back in one op** (2027-01-01, reference contract, `cargo xtask bench`, one binary with a switch that is not kept, turn about, medians
+  of three runs in training and nine replays in inference). Against an op a tensor: SmolLM2-135M's traced decode step 7.95, 7.94 and 7.90 -> 7.76, 7.79 and 7.78 ms, its replay 7.35,
+  7.35 and 7.34 -> 7.19, 7.19 and 7.20 (card 0, `1798798338`-`1798798398`); ViT-tiny, which has no state, 5.88-6.05 and 6.02-6.06, so that the entry
+  before this one's 2-3% for it was not the change's. The transformer on two cards 3.85-3.88 -> 3.96-3.98 ms, slower (`1798798046`-`1798798116`), and MNIST on
+  two cards 1.44-1.45 and 1.43-1.45 (`1798797543`-`1798797769`, two builds). One card's training step, which had the one op before: no difference (`1798798479`-`1798798620`).
+  So one card's inference writes its state back in one op, and a training trace of parameters by an op a tensor.
+- **L1 residency planning in traced training** (2027-01-01, card 0, `821478e0`, reference contract, `cargo xtask bench --filter bench_training`, medians of three
+  runs, `TT_RESIDENCY=0` against the default, turn about). 784-512-256-10: 0.83 and 0.83 ms a step without, 0.76 and 0.78 with (7%); under `--fusion` 0.87 and
+  0.86 -> 0.85 and 0.86. The transformer: 2.87, 2.87 and 2.87 -> 2.65, 2.65 and 2.64 (8%); under `--fusion` 2.89 three times -> 2.65, 2.63 and 2.63. Without:
+  `1798787770` (its first minute beside builds), `1798787955`, `1798789597`; with: `1798787837`, `1798787901`, `1798789610`. Predicted: 5-15% and 3-10%.
+- **Training on two cards, measured again** (2027-01-01, cards 0 and 1, reference contract, `cargo xtask bench --device all --filter bench_data_parallel`, medians of three runs,
+  `1798799529`, `1798799599`, `1798799670`): MNIST's 784-512-256-10 with its data on the cards 1.42-1.46 ms per 128 images, burn-flex 7.51-7.73; the transformer 3.82-3.89 ms per
+  8 sequences, burn-flex 7.71-7.83. The rows this replaces had 1.62 and 4.25 (2026-11-29). L1 planning is off for these traces.

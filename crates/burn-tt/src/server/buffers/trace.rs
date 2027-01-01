@@ -265,9 +265,14 @@ impl DramBuffers {
 
     /// Name trace `trace` for the profile mode's report.
     pub fn set_trace_name(&mut self, trace: EngineTrace, name: String) {
-        if let Some(id) = self.traces.get(&trace) {
-            self.trace_names.insert(id.raw(), name);
+        if let Some(&id) = self.traces.get(&trace) {
+            self.name_trace(id, name);
         }
+    }
+
+    /// [`Self::set_trace_name`] of a trace of several cards, by this one's session trace.
+    pub fn name_trace(&mut self, id: tt_kernels::trace::TraceId, name: String) {
+        self.trace_names.insert(id.raw(), name);
     }
 
     /// Turn the profile mode on or off (`Session::profile_mode`), keeping each replay's timing
