@@ -54,6 +54,7 @@ use crate::job::{push_block, read_tiles, slot, write_tiles, Entry, ListNames};
 use crate::laid;
 use crate::matmul::{self, Arithmetic, KernelForm, OutputTile, SrcRoute, Staging};
 use crate::memo::{Keep, KeptPrograms};
+use crate::pack_run::PackRun;
 use crate::sfpu::kernel as sk;
 use crate::sfpu::ops::Broadcast;
 use crate::sfpu::{solve, SfpuOp};
@@ -272,7 +273,6 @@ fn solve_step(keep: &Keep, tiles: usize, [r, a, out]: [u32; 3]) -> Result<Step> 
     use tt_isa::backend::Gpr;
     const R_GPR: Gpr = Gpr::R32;
     const A_GPR: Gpr = Gpr::R33;
-    const OUT_GPR: Gpr = Gpr::R34;
     const STRIDE_GPR: Gpr = Gpr::R35;
     let planned = sk::plan_layout(tiles, sk::Operands::Binary).map_err(shape_error)?;
     let sems = planned.sems;
@@ -288,11 +288,7 @@ fn solve_step(keep: &Keep, tiles: usize, [r, a, out]: [u32; 3]) -> Result<Step> 
         math.extend(solve::hold());
     });
     roles.computes(Some(tiles), |math| math.extend(solve::tile()));
-    roles.pack.set(STRIDE_GPR, stride);
-    roles.pack.write_from(OUT_GPR, out, stride);
-    roles.packs(Some(tiles), |pack| {
-        pack.pack(OUT_GPR, Some(STRIDE_GPR), sk::OUT_ROW, L1Format::Fp32);
-    });
+    roles.packs_run(PackRun::slots(out, tiles, sk::OUT_ROW));
     let roles = roles.finish("unit lower solve").map_err(shape_error)?;
     Ok(Step::kernel(keep.programs(roles), planned.init, None))
 }

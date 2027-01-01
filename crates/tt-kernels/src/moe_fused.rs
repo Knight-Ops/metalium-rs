@@ -34,6 +34,7 @@ use crate::matmul::{
     self, Arithmetic, BlockKernel, MatmulSemaphores, Out, PackLayout, ResidentBlock,
 };
 use crate::memo::KeptPrograms;
+use crate::pack_run::PackRun;
 use crate::probe::Probe;
 use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
@@ -51,8 +52,6 @@ const A_GPR: Gpr = Gpr::R32;
 const B_GPR: Gpr = Gpr::R33;
 const C_GPR: Gpr = Gpr::R34;
 const UNPACK_STRIDE_GPR: Gpr = Gpr::R35;
-const OUT_GPR: Gpr = Gpr::R36;
-const PACK_STRIDE_GPR: Gpr = Gpr::R37;
 
 /// What a gate leaves out of Phase 3, which must show in its **results** (`probe_moe_fused`).
 #[doc(hidden)]
@@ -126,7 +125,7 @@ struct SwigluMulCol {
 impl SwigluMulCol {
     /// The three roles, wholly in L1.
     fn roles(&self) -> Result<crate::code::LoopedRoles> {
-        let (f32_stride, h_stride) = (tile_base_units(TILE_SLOT), tile_base_units(self.h_slot));
+        let f32_stride = tile_base_units(TILE_SLOT);
         // The tiles after the first, which brings `wp`'s with it.
         let rest = Some(self.ft - 1);
         let mut roles = SfpuRoles::new(self.g, self.sems);
@@ -159,10 +158,10 @@ impl SwigluMulCol {
             Out::Bfp8 => tt_isa::tile::L1Format::Bfp8,
             Out::Fp32 | Out::Bf16AsFp32 => tt_isa::tile::L1Format::Fp32,
         };
-        roles.pack.set(PACK_STRIDE_GPR, h_stride);
-        roles.pack.write_from(OUT_GPR, self.h, h_stride);
-        roles.packs(Some(self.ft), |pack| {
-            pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, format);
+        roles.packs_run(PackRun {
+            stride: self.h_slot,
+            format,
+            ..PackRun::slots(self.h, self.ft, OUT_ROW)
         });
         roles
             .finish("moe_fused swiglu*wp")

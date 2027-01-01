@@ -242,7 +242,7 @@ fn prep_g_beta_step(keep: &Keep, at: &RawSlots, col: u32, skip_decay: bool) -> R
         unpack.unpack_tile(RAW_B_GPR, at.beta_tile, sk::B_ROW);
     });
     roles.computes(None, |math| math.code(&prep_g_beta_code(col, skip_decay)));
-    roles.packs(None, |pack| {
+    roles.packs(|pack| {
         for (to, row) in [
             (at.beta_col, sk::B_ROW),
             (at.g_scan, G_SCAN_ROW),
@@ -265,7 +265,7 @@ fn decay_masks_step(keep: &Keep, at: &RawSlots, skip_decay: bool) -> Result<Step
         unpack.unpack_tile(RAW_A_GPR, at.g_scan, sk::A_ROW);
     });
     roles.computes(None, |math| math.code(&decay_masks_code(skip_decay)));
-    roles.packs(None, |pack| {
+    roles.packs(|pack| {
         pack.pack_tile(RAW_OUT_GPR, at.strict, sk::OUT_ROW);
         pack.pack_tile(RAW_OUT_GPR, at.lower, sk::C_ROW);
     });

@@ -55,8 +55,6 @@ const B_GPR: Gpr = Gpr::R33;
 const B_FACE1_GPR: Gpr = Gpr::R34;
 const C_GPR: Gpr = Gpr::R35;
 const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
-const OUT_GPR: Gpr = Gpr::R37;
-const PACK_STRIDE_GPR: Gpr = Gpr::R38;
 const SCALE_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// What a gate leaves out of [`hyper_write_norm`], which must show in its **results**

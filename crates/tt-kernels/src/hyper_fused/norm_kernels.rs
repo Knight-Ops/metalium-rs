@@ -1,16 +1,12 @@
 //! The kernels of the grouped norm: the sum of squares, then the scale.
 
 use tt_isa::dm::TILE_SLOT;
-use tt_isa::l1::SLOT_DATA;
-use tt_isa::tile::L1Format;
 
-use super::{
-    ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR, SCALE_STRIDE_GPR,
-    UNPACK_STRIDE_GPR,
-};
+use super::{ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, SCALE_STRIDE_GPR, UNPACK_STRIDE_GPR};
 use crate::code::{LoopedRoles, Programs};
-use crate::datapath::{pack_dest_units, tile_base_units, unpack_datums_to_dst_gpr};
+use crate::datapath::{tile_base_units, unpack_datums_to_dst_gpr};
 use crate::memo::{KeptPrograms, Scalar};
+use crate::pack_run::PackRun;
 use crate::sfpu::kernel::{bias_row, SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
 use crate::sfpu::reduce::{self, Axis, ReduceOp};
@@ -186,19 +182,10 @@ impl Phase0 {
         }
 
         if self.inject.is_some() {
-            roles.pack.set(PACK_STRIDE_GPR, stride);
-            roles.pack.write_from(OUT_GPR, self.x_at, stride);
-            roles.packs(Some(self.cols), |pack| {
-                pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
-            });
+            roles.packs_run(PackRun::slots(self.x_at, self.cols, OUT_ROW));
         }
         if self.finalize.is_some() {
-            roles
-                .pack
-                .set(OUT_GPR, pack_dest_units(self.stat_at + SLOT_DATA));
-            roles.packs(None, |pack| {
-                pack.pack(OUT_GPR, None, OUT_ROW, L1Format::Fp32);
-            });
+            roles.packs_run(PackRun::slots(self.stat_at, 1, OUT_ROW));
         }
         roles
             .finish("hyper_write_norm p0")
@@ -274,11 +261,7 @@ impl Phase1 {
         });
         roles.computes(rest, |math| math.code(&body));
 
-        roles.pack.set(PACK_STRIDE_GPR, stride);
-        roles.pack.write_from(OUT_GPR, out_at, stride);
-        roles.packs(Some(self.cols), |pack| {
-            pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
-        });
+        roles.packs_run(PackRun::slots(out_at, self.cols, OUT_ROW));
         roles
             .finish("hyper_write_norm p1")
             .map_err(TensorError::Shape)

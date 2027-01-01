@@ -393,8 +393,8 @@ fn span(ins: &[Instruction], ls: &[Loop], lo: u32, hi: u32, out: &mut Vec<Instru
 
 /// What a role's stream does to the unpackers and packer, run on the host: the
 /// `Config` words every `UNPACR` and `PACR` reads, and the stream with the
-/// address plumbing (`SETDMAREG`, `ADDDMAREG`, `WRCFG`, `NOP`) left out. The
-/// oracle of a looped role against its unrolled form.
+/// address plumbing (`SETDMAREG`, `ADDDMAREG`, `WRCFG`, `NOP`, and the
+/// [`PackWalk`]'s) left out. The oracle of a looped role against its unrolled form.
 #[cfg(test)]
 pub(crate) fn transfers(
     stream: &[Instruction],
@@ -402,7 +402,10 @@ pub(crate) fn transfers(
     let mut gpr = [0u32; 64];
     let mut config = std::collections::BTreeMap::new();
     let (mut seen, mut rest) = (Vec::new(), Vec::new());
-    for &i in stream {
+    let mut walk = PackWalk::default();
+    let stream =
+        crate::loops::frontend_stream(stream, None).expect("recorded before it is replayed");
+    for i in stream {
         let op = |name: &str| i.operand(name).expect(name);
         match i.def().key() {
             "SETDMAREG_Immediate" => {
@@ -420,8 +423,15 @@ pub(crate) fn transfers(
             }
             "NOP" | "SFPNOP" => {}
             _ if i == crate::datapath::gpr_settled() => {}
+            _ if walk.sets(i) => {}
+            "PACR_BH" => {
+                let mut config = config.clone();
+                walk.pack(i, &mut config);
+                seen.push(config);
+                rest.push(i.word() & !(0b11 << 15)); // Its `AddrMod` is the walk's.
+            }
             _ => {
-                if matches!(i.def().mnemonic(), "UNPACR" | "PACR") {
+                if i.def().mnemonic() == "UNPACR" {
                     seen.push(config.clone());
                 }
                 rest.push(i.word());
@@ -429,6 +439,81 @@ pub(crate) fn transfers(
         }
     }
     (seen, rest)
+}
+
+/// Where the packer's address counters are (`Packers/InputAddressGenerator.md`,
+/// `OutputAddressGenerator.md`): the `Dst` row and the output step that the next `PACR` adds to its
+/// configuration, and the address modifiers that move them.
+#[cfg(test)]
+#[derive(Default)]
+struct PackWalk {
+    row: u32,
+    output: u32,
+    mods: [u16; 2],
+}
+
+#[cfg(test)]
+impl PackWalk {
+    /// Where [`Self::pack`] puts the row of a tile, which no `Config` word has.
+    const ROW: u32 = u32::MAX;
+
+    /// Takes `i` if all it does is place the packer, or wait for its configuration.
+    fn sets(&mut self, i: Instruction) -> bool {
+        use tt_isa::backend::{wait_for_config, wait_for_packer, Before};
+        use tt_isa::cfg::generated::thread;
+        let op = |name: &str| i.operand(name).expect(name);
+        match i.def().key() {
+            "SETC16" => {
+                let first = u32::from(thread::ADDR_MOD_PACK_SEC0_YsrcIncr.addr32());
+                let entry = op("CfgIndex").checked_sub(first).filter(|&e| e < 2);
+                if let Some(entry) = entry {
+                    self.mods[entry as usize] = op("NewValue") as u16;
+                }
+                entry.is_some() || i == crate::datapath::state_id()
+            }
+            "SETADCXX" | "SETADCZW" => op("PK") == 1,
+            "SETADCXY" if op("PK") == 1 => {
+                assert_eq!([op("Y0Val"), op("Y1Val")], [0, 0], "{i:?}");
+                if op("Y0") == 1 {
+                    self.row = 0;
+                }
+                if op("Y1") == 1 {
+                    self.output = 0;
+                }
+                true
+            }
+            _ => i == wait_for_packer(Before::CONFIG) || i == wait_for_config(Before::PACKER),
+        }
+    }
+
+    /// Folds the counters into the words `config` of the `PACR` `i`, and moves them on.
+    fn pack(&mut self, i: Instruction, config: &mut std::collections::BTreeMap<u32, u32>) {
+        use tt_isa::cfg::generated::{global, pack0, thcon, thread};
+        let stride = pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride;
+        let bytes = config.get_mut(&stride.addr32().into()).map_or(0, |word| {
+            let bytes = stride.extract(*word);
+            *word = stride.insert(*word, 0);
+            bytes
+        });
+        // Whole tiles of `Dst` are the offset's, as a pack configured for each tile has them.
+        let (tile, row) = (self.row & !63, self.row & 63);
+        for (word, by) in [
+            (
+                thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32().into(),
+                self.output * bytes / 16,
+            ),
+            (
+                global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset.addr32().into(),
+                tile,
+            ),
+            (Self::ROW, row),
+        ] {
+            *config.entry(word).or_default() += by;
+        }
+        let moved = self.mods[i.operand("AddrMod").expect("AddrMod") as usize];
+        self.row += u32::from(thread::ADDR_MOD_PACK_SEC0_YsrcIncr.extract(moved));
+        self.output += u32::from(thread::ADDR_MOD_PACK_SEC0_YdstIncr.extract(moved));
+    }
 }
 
 #[cfg(test)]
