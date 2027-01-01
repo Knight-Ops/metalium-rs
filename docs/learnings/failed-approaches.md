@@ -318,7 +318,7 @@ Tensor parallelism on the 1.7B unless named; what is built: [multi-card guide](.
 
 | Approach | Result | Why dropped | Retry only if | Evidence |
 |---|---|---|---|---|
-| Parameters updated in place, not by a copy each | The copies are 1.7% of MNIST's 1.36 ms step, 0.5-1.6% of the transformer's | Under the 3% line | Parameters are a large share of a step's bytes (fine-tuning an LLM), or a profile shows the copies over 3% | 2026-11-29 |
+| Parameters updated in place, not by a copy each | The copies, one op a step, take 12.8 us of the card's 0.60 ms replay for MNIST's MLP (2.1%, 1.6% of its 0.80 ms step) and 5.9 us for the transformer (0.2%). Before the one op: 1.7% of MNIST's 1.36 ms step, 0.5-1.6% of the transformer's | Under the 3% line, twice | Parameters are a large share of a step's bytes (fine-tuning an LLM), or a profile shows the copies over 3% | 2026-11-29; 2026-12-31, card 0, profiles `1798779480`, `1798779814` |
 
 ## Model-scale ideas rejected on arithmetic
 
