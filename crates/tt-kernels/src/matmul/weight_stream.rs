@@ -75,6 +75,11 @@ pub struct Probe {
     pub cut: bool,
     /// The unpack and math roles' setup only at a subblock's first kernel.
     pub no_setup: bool,
+    /// `A`'s strips not read from GDDR: with [`Feed::Own`] and `no_read`, the kernels alone.
+    pub no_strip: bool,
+    /// Each chunk's kernel takes its first `K` tile alone: the movers, credits and handoffs, with
+    /// next to no arithmetic. A kernel that did nothing would let NC clear the credits B still waits on.
+    pub one_tile: bool,
 }
 
 impl Probe {

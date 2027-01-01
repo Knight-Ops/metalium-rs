@@ -10,7 +10,7 @@ use super::norm_kernels::{Inject, Phase0, Phase1};
 use super::{pick_pow2_bw, read_run, write_norm_fault, write_tiles, WriteNormFault};
 use crate::code::Programs;
 use crate::graph::OpDesc;
-use crate::job::{push_block, slot, ListNames};
+use crate::job::{push_block, slot, Entry, ListNames};
 use crate::l1::{Placed, Requirements};
 use crate::probe::{Probe, Switch};
 use crate::sfpu::kernel::SfpuSemaphores;
@@ -150,13 +150,60 @@ pub(crate) struct Residual<'a> {
     pub(crate) w: &'a DramTensor,
 }
 
+/// A norm's scale, `[1, cols]`.
+#[derive(Clone, Copy)]
+pub(crate) struct ScaleRow<'a> {
+    whole: &'a DramTensor,
+    /// The same row packed 32 tiles' to a tile ([`tensor::pack_row`]), if the session keeps it so.
+    ///
+    /// [`tensor::pack_row`]: crate::tensor::pack_row
+    packed: Option<&'a DramTensor>,
+}
+
+/// Where a kernel finds the row of the scale of each tile of a strip ([`Phase1::scale_step`]).
+#[derive(Clone, Copy)]
+struct ScaleAt {
+    first: u32,
+    step: u64,
+}
+
+impl<'a> ScaleRow<'a> {
+    pub(crate) fn new(whole: &'a DramTensor, packed: Option<&'a DramTensor>) -> Self {
+        ScaleRow { whole, packed }
+    }
+
+    /// The record that brings tiles `first..first + cols` of the scale to the slots from `to`: one tile of its packed
+    /// row, where that has their rows one after another (16 to a face), else the tiles whole.
+    fn read(&self, first: usize, cols: usize, to: u32) -> (Vec<Entry>, ScaleAt) {
+        const FACE_ROW: u32 = 16 * 4;
+        let row = (first % 32) as u32;
+        match self.packed.filter(|_| first % 16 + cols <= 16) {
+            Some(packed) => {
+                let face = 2 * (row / 16);
+                let at = ScaleAt {
+                    first: to + face * 16 * FACE_ROW + row % 16 * FACE_ROW,
+                    step: u64::from(FACE_ROW),
+                };
+                (read_run(packed, first / 32, 1, to), at)
+            }
+            None => {
+                let at = ScaleAt {
+                    first: to,
+                    step: TILE_SLOT,
+                };
+                (read_run(self.whole, first, cols, to), at)
+            }
+        }
+    }
+}
+
 /// Fused L1-resident `x_next = x + w_s * y`, `xn = norm(x_next) * scale` across all tile rows
 /// and streams ([`stream_norm`]).
 pub(crate) fn hyper_write_norm(
     alloc: &mut DramAlloc,
     x: &DramTensor,
     write: Residual<'_>,
-    scale: &DramTensor,
+    scale: ScaleRow<'_>,
     streams: usize,
     eps: f32,
     units: usize,
@@ -165,7 +212,7 @@ pub(crate) fn hyper_write_norm(
     x.expect("hyper_write_norm x", Elem::F32)?;
     y.expect("hyper_write_norm y", Elem::F32)?;
     w.expect("hyper_write_norm w", Elem::F32)?;
-    scale.expect("hyper_write_norm scale", Elem::F32)?;
+    scale.whole.expect("hyper_write_norm scale", Elem::F32)?;
 
     let (t_rows, width) = (x.rows, x.cols);
     if streams == 0
@@ -177,12 +224,11 @@ pub(crate) fn hyper_write_norm(
         || y.cols != width / streams
         || w.rows != t_rows
         || w.cols != streams
-        || scale.rows != 1
-        || scale.cols != width
+        || [scale.whole.rows, scale.whole.cols] != [1, width]
     {
         return Err(TensorError::Shape(format!(
             "hyper_write_norm shape mismatch: x=[{t_rows},{width}] y=[{},{}] w=[{},{}] scale=[{},{}] S={streams}",
-            y.rows, y.cols, w.rows, w.cols, scale.rows, scale.cols
+            y.rows, y.cols, w.rows, w.cols, scale.whole.rows, scale.whole.cols
         )));
     }
     let norm = Norm {
@@ -203,23 +249,22 @@ pub(crate) fn hyper_write_norm(
 pub(crate) fn grouped_norm(
     alloc: &mut DramAlloc,
     x: &DramTensor,
-    scale: &DramTensor,
+    scale: ScaleRow<'_>,
     groups: usize,
     eps: f32,
     units: usize,
 ) -> Result<NormWork> {
     x.expect("a grouped norm's rows", Elem::F32)?;
-    scale.expect("a grouped norm's scale", Elem::F32)?;
+    scale.whole.expect("a grouped norm's scale", Elem::F32)?;
     if groups == 0
         || x.cols % groups != 0
         || (x.cols / groups) % 32 != 0
         || x.cols == 0
-        || scale.rows != 1
-        || scale.cols != x.cols
+        || [scale.whole.rows, scale.whole.cols] != [1, x.cols]
     {
         return Err(TensorError::Shape(format!(
             "a streamed grouped norm of [{}, {}] in {groups} groups, scale [{}, {}]",
-            x.rows, x.cols, scale.rows, scale.cols
+            x.rows, x.cols, scale.whole.rows, scale.whole.cols
         )));
     }
     let norm = Norm {
@@ -238,7 +283,7 @@ pub(crate) fn grouped_norm(
 struct Norm<'a> {
     x: &'a DramTensor,
     write: Option<Residual<'a>>,
-    scale: &'a DramTensor,
+    scale: ScaleRow<'a>,
     groups: usize,
     eps: f32,
 }
@@ -273,7 +318,7 @@ fn stream_norm(alloc: &mut DramAlloc, of: Norm<'_>, units: usize) -> Result<Norm
         0 => None,
         _ => Some(make(32 * mt, 32 * of.groups)?),
     };
-    debug_assert!(of.scale.grid()[1] >= of.groups * ht);
+    debug_assert!(of.scale.whole.grid()[1] >= of.groups * ht);
 
     let mut strips = Strips {
         of,
@@ -301,13 +346,20 @@ fn stream_norm(alloc: &mut DramAlloc, of: Norm<'_>, units: usize) -> Result<Norm
         [of.x]
             .into_iter()
             .chain(of.write.into_iter().flat_map(|r| [r.y, r.w]))
-            .chain([of.scale]),
+            .chain([of.scale.whole])
+            .chain(of.scale.packed),
         x_next.iter().chain([&xn]).chain(&stats),
     );
     let z = x_next.as_ref().unwrap_or(of.x);
     let tail = stats.map(|stats| NormTail {
         jobs: tail,
-        desc: OpDesc::new("norm_tail", [z, &stats, of.scale], [&xn]),
+        desc: OpDesc::new(
+            "norm_tail",
+            [z, &stats, of.scale.whole]
+                .into_iter()
+                .chain(of.scale.packed),
+            [&xn],
+        ),
         stats,
         planned: crate::l1::planned(),
     });
@@ -541,16 +593,15 @@ impl Strips<'_> {
         let (j0, cols) = self.tiles(n);
         let batch = job.len() / 3;
         let at = &self.at;
-        let scale_at = at.turn(at.y, batch);
-        let slots = [slot(at.x, j0), scale_at, at.stat, at.turn(at.out, batch)];
         let first = group * self.ht + j0;
+        let (reads, scale) = self.of.scale.read(first, cols, at.turn(at.y, batch));
+        let slots = [slot(at.x, j0), scale.first, at.stat, at.turn(at.out, batch)];
         let names = ListNames {
             reads: "hc_wn p1 read scale",
             writes: "hc_wn p1 write xn",
         };
-        let reads = read_run(self.of.scale, first, cols, scale_at);
         let writes = write_tiles(self.xn, row, first, cols, slots[3]);
-        let programs = self.scale_programs(slots, cols)?;
+        let programs = self.scale_programs(slots, scale.step, cols)?;
         let kernel = self.at.kernel(programs, batch);
         push_block(job, names, reads, [kernel].into_iter(), writes);
         Ok(())
@@ -567,9 +618,10 @@ impl Strips<'_> {
         })
     }
 
-    fn scale_programs(&mut self, at: [u32; 4], cols: usize) -> Result<Programs> {
+    fn scale_programs(&mut self, at: [u32; 4], scale_step: u64, cols: usize) -> Result<Programs> {
         let phase = Phase1 {
             at,
+            scale_step,
             cols,
             sems: self.at.sems,
             skip_scale: self.fault == Some(WriteNormFault::SkipScale),
@@ -596,24 +648,25 @@ impl Strips<'_> {
                 0 => at.stat,
                 _ => at.w,
             };
-            let slots @ [x_at, scale_at, _, out_at] = [
+            let (row, first, cols) = (piece.row, piece.group * self.ht + piece.first, piece.tiles);
+            let (scale_reads, scale) = self.of.scale.read(first, cols, at.turn(at.y, batch));
+            let slots @ [x_at, _, _, out_at] = [
                 at.turn(at.x, batch),
-                at.turn(at.y, batch),
+                scale.first,
                 stat_at,
                 at.turn(at.out, batch),
             ];
-            let (row, first, cols) = (piece.row, piece.group * self.ht + piece.first, piece.tiles);
             let of = statistic_of(left, n);
             let mut reads = read_run(z, row * z.grid()[1] + first, cols, x_at);
             let stat = of.row * stats.grid()[1] + of.group;
             reads.extend(read_run(stats, stat, 1, stat_at));
-            reads.extend(read_run(self.of.scale, first, cols, scale_at));
+            reads.extend(scale_reads);
             let writes = write_tiles(self.xn, row, first, cols, out_at);
             let names = ListNames {
                 reads: "hc_wn tail read",
                 writes: "hc_wn tail write xn",
             };
-            let programs = self.scale_programs(slots, cols)?;
+            let programs = self.scale_programs(slots, scale.step, cols)?;
             let kernel = self.at.kernel(programs, batch);
             push_block(job, names, reads, [kernel].into_iter(), writes);
         }

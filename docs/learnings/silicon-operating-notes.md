@@ -583,6 +583,11 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   previous address. Put `datapath::gpr_settled` between them, between two tiles too: without it one output tile in a
   run was occasionally wrong (`step246_dst_subblocks`, row 104). `ScalarUnit.md` asks for that wait
   on C0 and says that `NOP`s do not replace it. `tt_isa::hazard` refuses a program without it (`GprNotSettled`).
+- **An unpacker's base address may be written while it runs.** An `UNPACR` takes its configuration as it leaves the Wait
+  Gate, even one still queued behind others (`UNPACR_Regular.md`, instruction scheduling). So a `WRCFG` of `REG3_Base_address` needs no
+  drain before it, one instruction after it (the `WRCFG` page), and `gpr_settled` if its GPR was just stepped
+  (`matmul::retarget::moved_bases`). `tt_isa::hazard` allows that one word; a format, a descriptor or a switch between `SrcA` and
+  `Dst` still needs the unpacker drained. A drain between tiles also keeps the next one out of the free `Src` bank.
 - **`SETDMAREG` then `WRCFG` has no wait in our programs.** The page asks for the same one there. None has gone wrong on
   silicon: a measurement, not a guarantee. `SETDMAREG` takes one cycle, `ADDDMAREG` three or four.
 - `REPLAY` can record a body without running it, SFPU instructions and `PACR`s in one body, on the pack role
@@ -745,6 +750,9 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
   (`pack_face_order_from_row_major`), and row-major rows at a pitch from a face-order tile at 1.18x
   (`pack_rows_untilized`). The second is silicon-only (rows 111, 112). In a kernel with no math role T0 sets the `Dst`
   format itself: an op before it may have left `Dst` 16-bit, and T0 runs ahead of T2.
+- **A run of tiles packs from one replayed body** (`pack_tiles_config`, `pack_tile_body`): configured once, the output
+  stepped by a tile at each tile's last `PACR`, a tile costs 33 cycles against 187 for a plain pack, which writes its
+  configuration and drains each time (`step369`'s rate arms, card 1, runs `1798825755`, `1798825756`).
 - A `PACR` mask is relative to `StartRow`, not to its group of four as the page says (row 114). `DstAccessMode` with
   the swizzle and remap bits moves even mode 0's addressing; do not use it (row 113).
 - ReLU (all seven modes) and edge masking, partial columns and -inf fill included, match raw-bit models

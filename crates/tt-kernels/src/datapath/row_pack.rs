@@ -167,6 +167,78 @@ fn pack_adcs_from_zero() -> [Instruction; 3] {
     ]
 }
 
+/// The packer configured once for a run of [`pack_tile_body`]s: FP32 tiles from `Dst` row `dst_row` on,
+/// the first to `l1_dest`, each next one `tile_stride_bytes` on, written as `out` ([`pack_out_code`]).
+pub fn pack_tiles_config(
+    words: &mut ConfigWords,
+    l1_dest: u64,
+    dst_row: u32,
+    tiles: u32,
+    tile_stride_bytes: u32,
+    out: L1Format,
+) -> Result<(), PackRowsError> {
+    pack_out_stride(tile_stride_bytes)?;
+    let bytes = match out {
+        L1Format::Bf16 => TILE_BYTES / 2,
+        _ => TILE_BYTES,
+    };
+    if tile_stride_bytes < bytes {
+        return Err(PackRowsError::Overlap {
+            stride: tile_stride_bytes,
+            needs: bytes,
+        });
+    }
+    let before = u64::from(tiles.max(1) - 1) * u64::from(tile_stride_bytes);
+    pack_out_span(l1_dest, before + u64::from(bytes))?;
+    pack_config(words, l1_dest);
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
+        (global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset, dst_row),
+        (pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, tile_stride_bytes),
+    ]));
+    Ok(())
+}
+
+/// The pack thread's own state for [`pack_tile_body`], once a kernel, after [`pack_tiles_config`].
+pub fn pack_tiles_setup() -> Vec<Instruction> {
+    let group = PackAddrMod {
+        ysrc_incr: 4,
+        ..Default::default()
+    };
+    let next_tile = PackAddrMod {
+        ydst_incr: 1,
+        ..group
+    };
+    let mut p = vec![
+        state_id(),
+        pack_addr_mod(0, group),
+        pack_addr_mod(1, next_tile),
+    ];
+    p.extend(pack_adcs_from_zero());
+    p
+}
+
+/// One tile's sixteen `PACR`s, the same words every tile: the counters go on to the next 64 `Dst` rows and
+/// the next tile of L1. So a run of tiles is one replayed body, and nothing is configured or drained
+/// between two: a `PACR` samples its addresses as it starts (`PACR.md`, Blackhole).
+pub fn pack_tile_body() -> Vec<Instruction> {
+    let mut p = vec![pacr(Bits::MAX, Bits::ZERO, false); 15];
+    p.push(pacr(Bits::MAX, Bits::ONE, true));
+    p
+}
+
+/// `Dst` rows counted from the configured first one again, the output's counter left where it is: before
+/// the next run of [`pack_tile_body`]s from the same rows.
+pub fn pack_tiles_from_first_row() -> Instruction {
+    adc::zero(
+        Targets::PACKERS,
+        Coordinates {
+            y0: true,
+            ..Coordinates::NONE
+        },
+    )
+}
+
 /// A packer program around `body`: the previous pack drained, `words` written, the write
 /// landed before `body`'s first `PACR` ([`pack_tile_from_dst`](super::pack_tile_from_dst)'s shape).
 pub fn pack_with_config(words: &ConfigWords, body: &[Instruction]) -> Vec<Instruction> {

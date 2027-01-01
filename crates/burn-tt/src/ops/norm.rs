@@ -229,6 +229,9 @@ pub fn rms_norm<B: burn_backend::Backend, const D: usize>(
         return None;
     }
     let eps = eps as f32;
+    if !on_card::<B>() {
+        return super::rounded::tracked_norm(x, gamma, eps);
+    }
     let made = card_op_always(
         format_args!("tt_rms_norm_scaled:{:08x}", eps.to_bits()),
         [operand(x.clone())?, operand(gamma.clone())?],

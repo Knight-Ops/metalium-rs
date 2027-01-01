@@ -42,6 +42,8 @@ The 3 s goal is met within the agreement floors: 2,738.8 ms, top-1 94.53%, top-5
 - [x] **The attention's mask in one op** (`crates/tt-kernels/src/choice_mask.rs`): 2,917.3 -> 2,738.8 ms.
 - [x] **The fused experts' wait for room in L1**: two blocks held at a time gain nothing, dropped
   ([failed-approaches](../learnings/failed-approaches.md)).
+- [x] **An expert's weights read once for up to eight of its pages** (`crates/tt-kernels/src/moe_fused/share.rs`): four layers
+  559.7 -> 549.4 ms.
 - [x] **The ops measured again** with both changes in: the table below.
 
 ## Qwen4: what could make it faster still
@@ -53,7 +55,7 @@ performance contract, card 1 (`1798786296`; it timed 221 ops, 59.24 ms of it). O
 | Op | Time | Floor | What stands out |
 |---|--:|--:|---|
 | Online attention, its attention layer | 10.03 ms | 5.58 | 2.83 GB read, of 75 MB |
-| Fused experts (`moe_grouped_fused`), a layer | 4.49 ms | 3.87 | 1.85 GB read; an expert's weights once for each of its pages |
+| Fused experts (`moe_grouped_fused`), a layer, before pages shared weights | 4.49 ms | 2.8 | 1.27-1.36 GB read: the profile's 1.85 counts unused pages, which read nothing |
 | Hyper-connection read and the inject product, each | 0.77 ms | 0.28 | units 0-31 run a job of both ops |
 | DeltaNet's gate and its output product, a layer | 0.81 ms | 0.55 | 18% of unit time idle |
 | DeltaNet's convolution and gate inputs, a layer | 0.52 ms | 0.15 | 11 kernels in a row, through GDDR |
@@ -64,9 +66,13 @@ performance contract, card 1 (`1798786296`; it timed 221 ops, 59.24 ms of it). O
 - [ ] **The inject product inside the hyper-connection read** (`crates/tt-kernels/src/hyper_fused/read_mix.rs`). `xn @ W_inj` runs on units
   0-31 beside the read, which gives every unit as much: those units take 805 us, the middle one 573. The read's jobs hold `xn`
   already. Two reads a layer.
-- [ ] **An expert's weights read once for two of its pages** (`crates/tt-kernels/src/moe_fused.rs`). With the weights of every second page
-  left out, four layers prefill 8,192 tokens 32-33 ms sooner, of 583 and 530 (`1798780114`, `1798780225`): that is the bound. Two pages'
-  `A` are 532 KB of a unit's 896.
+- [ ] **The fused experts' blocks held two at a time, tried again** (`crates/tt-kernels/src/moe_fused.rs`). It gained nothing while the op's
+  bytes bound it. Pages of one expert now share its weights, and a unit still waits 0.42 ms an op for room in L1, 0.47 on its
+  neighbours and 0.22 for reads to land, of 4.08 (means, `1798834247`).
+- [ ] **Online attention's keys and values read in large requests** (`crates/tt-kernels/src/attention/online.rs`). Its 2.83 GB for 75 MB
+  cost the mover ~1.9 ms, at ~150 ns of its own work a tile, not GDDR's. Copies between units save little: ~0.5 ms, by
+  arithmetic. A cache laid by column takes ~32 requests a block, not 128 (~1 ms, by arithmetic), but its rows would have
+  to be written so.
 - [ ] **DeltaNet's gate inputs as one op** (`softplus(a + bias) * -exp(A_log)` and `sigmoid(b)`), or inside the delta
   rule's first stage (`crates/tt-kernels/src/delta_blocks.rs`). The convolution already ends in its `silu`.
 - [ ] **`combine_dense`'s deal** (`crates/tt-kernels/src/tensor/combine_dense.rs`). The slowest unit takes 485 us, the
@@ -102,7 +108,11 @@ Do not use the cards for these until the hold is lifted.
 
 ## Any model
 
-- [ ] **Dense `A` multicast from spare units.** Below.
+- [ ] **Dense `A` multicast from spare units.** Below. Its bound is cleared; not built.
+- [ ] **The weight stream for dense products of 2,048 rows** at LoFi with a BFP8 `B` and at HiFi2 with a BF16 one:
+  156-167 and 106 TFLOPS on `[2048,8192] @ [8192,2048]`, against 68 and 56 for the other schedules. `weight_stream::choose`
+  takes neither.
+  Also let the measured choice time it at those formats.
 - [ ] **Products of short chunks.** At 128-256 rows a layer's products use 32-74 of 120 units and read `A` again 23-59
   times. Spreading them over the grid lost. Skipping the repeated reads bounds the gain at 5.8-6.0 ms a chunk on
   SmolLM2-1.7B.
@@ -119,8 +129,8 @@ Do not use the cards for these until the hold is lifted.
 ### Dense `A` multicast from spare units
 
 [compiled-programs.md](compiled-programs.md) (Phase 1.3, Practical Test A) targets `[2048,8192] @ [8192,2048]` and
-`[2048,2048] @ [2048,16384]` using the same dedicated reader/multicast hubs outside compute rectangles via
-`CompiledProgram`. Coordinate with that test so the multicast design and bound are not duplicated.
+`[2048,2048] @ [2048,16384]` with the same senders. It is not built. With its `K` step replayed the kernel clears
+that test's lines, so the feed binds at 2,048 rows as well, and the two share this design.
 
 **The problem.** A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks.
 Every unit of a row reads the same strip of `A` from GDDR.
@@ -140,8 +150,10 @@ At one tile row (a decoding step) this was built and lost: a free hand-out of `A
 ([failed-approaches.md](../learnings/failed-approaches.md), "A one-row product's `A` read once by idle units"). A chunk
 of 128-256 rows has not been tried.
 
-**Bound first,** with a probe on DeltaNet's input projection at 256 rows: receivers with `A` already in L1, and
-senders alone. Continue only if the product would get at least 25% faster. Then a ttsim gate against the unshared
+**The bound is cleared.** With `A` handed out free, `[m, 2048] @ [2048, 12352]` with a BFP8 `B` at HiFi4 is 1.47x faster at 128 rows
+and 1.30x at 256 with a BF16 `A`, 2.0x and 1.9x with an FP32 one; the line was 25%. The senders' own cost is derived, not measured: one is
+enough at 128 rows, two at 256 ([log](../learnings/performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1)).
+Next, a ttsim gate against the unshared
 product, with one strip swapped as the negative control; then silicon; then a candidate in the measured choice, not a
 default of its own.
 

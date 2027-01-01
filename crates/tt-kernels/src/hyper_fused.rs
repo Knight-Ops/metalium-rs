@@ -37,7 +37,9 @@ mod tests;
 pub(crate) use read_mix::hyper_read_mix;
 use read_mix::{mix_bytes, mix_widest};
 use stream_norm::strip_width;
-pub(crate) use stream_norm::{grouped_norm, grouped_norm_takes, hyper_write_norm, Residual};
+pub(crate) use stream_norm::{
+    grouped_norm, grouped_norm_takes, hyper_write_norm, Residual, ScaleRow,
+};
 pub use stream_norm::{norm_tails, NormTail, NormWork};
 #[cfg(any(test, feature = "test-probes"))]
 pub use stream_norm::{probe_grouped_streamed, probe_norm_tail, probe_norm_tail_wrong_statistic};
@@ -53,8 +55,7 @@ const B_GPR: Gpr = Gpr::R33;
 const B_FACE1_GPR: Gpr = Gpr::R34;
 const C_GPR: Gpr = Gpr::R35;
 const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
-const OUT_GPR: Gpr = Gpr::R37;
-const PACK_STRIDE_GPR: Gpr = Gpr::R38;
+const SCALE_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// What a gate leaves out of [`hyper_write_norm`], which must show in its **results**
 /// (`probe_hyper_write_norm`).

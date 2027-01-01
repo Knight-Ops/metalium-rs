@@ -58,6 +58,22 @@ impl FloatTensorOps<TtBackend> for TtBackend {
         let _op = crate::report::enter("float_random", true);
         crate::ops::float::float_random(shape, distribution, device, dtype)
     }
+    fn float_zeros(
+        shape: Shape,
+        device: &Device<TtBackend>,
+        dtype: FloatDType,
+    ) -> FloatTensor<TtBackend> {
+        let _op = crate::report::enter("float_zeros", true);
+        crate::ops::float::float_zeros(shape, device, dtype)
+    }
+    fn float_ones(
+        shape: Shape,
+        device: &Device<TtBackend>,
+        dtype: FloatDType,
+    ) -> FloatTensor<TtBackend> {
+        let _op = crate::report::enter("float_ones", true);
+        crate::ops::float::float_ones(shape, device, dtype)
+    }
     fn float_into_data(
         tensor: FloatTensor<TtBackend>,
     ) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {

@@ -50,8 +50,9 @@ pub use reset::{empty_flag_stack, vector_unit_registers};
 pub use reset::{release_semaphores, src_feeder, thread_state_reset, vector_unit_reset};
 pub use row_pack::{
     pack_face_order_body, pack_face_order_config, pack_face_order_config_as,
-    pack_rows_untilized_body, pack_rows_untilized_config, pack_with_config,
-    MAX_PACK_OUT_STRIDE_BYTES, TILE_BYTES, TILE_ROW_BYTES,
+    pack_rows_untilized_body, pack_rows_untilized_config, pack_tile_body, pack_tiles_config,
+    pack_tiles_from_first_row, pack_tiles_setup, pack_with_config, MAX_PACK_OUT_STRIDE_BYTES,
+    TILE_BYTES, TILE_ROW_BYTES,
 };
 #[cfg(any(test, feature = "test-probes"))]
 pub use row_pack::{

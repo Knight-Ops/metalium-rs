@@ -109,6 +109,10 @@ The parts of an op add up to its span on unit 0. `ops.tsv` has them as `part_<na
 - **Pushing is not computing.** The math role pushes instructions into a queue, and a full queue counts as pushing.
   Near 3.3 cycles a word it ran as fast as the runner can push; far above, the queue was full. Fused code is timed but
   its words are not counted, so it has no rate.
+- **The default profile times the math role alone.** When the unpack or pack role is the slow one, the math role only waits, and
+  that shows as a long push. `TT_PROFILE_DETAIL=pipeline` has all three roles, a `*` by each that its own pushing binds.
+  `TT_PROFILE_COUNTERS=compute` says how long the Matrix Unit was busy and how long it had operands: a low share of both with reads
+  done means the unpack role is late. `unpack` says how long that role was held back by a wait.
 - **Best possible time** is the largest of the times an op's bytes, reads or products need alone. `best_limit` names
   it, and `lost_us` is the rest. A rate marked `(seen)` is the highest observed so far, not a proven ceiling.
 

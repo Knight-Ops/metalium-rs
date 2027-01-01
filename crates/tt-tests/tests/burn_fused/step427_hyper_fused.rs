@@ -9,6 +9,7 @@
 //!   BFP8 `ByColumn`, BFP8 `Interleaved`, and F32 `Interleaved` weights on both shapes.
 //! - `HyperConnection::write_and_read` on `Tt` (Fusion) eager and traced replay with two distinct
 //!   inputs matches unfused `write` + `read` bit for bit.
+//! - A captured norm reads its scale's packed twin, bit for bit the whole tiles', and follows the scale's writes.
 //! - Negative controls: each `WriteNormFault` (`probe_hyper_write_norm`), each `ReadMixFault`
 //!   (`probe_hyper_read_mix`), and L1-overflow refusal.
 //! - Silicon Qwen4 shape (`T=1024, S=4, H=2048, R=256`, BFP8 `ByColumn`, 120 units).
@@ -760,5 +761,65 @@ fn a_norm_with_a_tail_is_captured_below_a_region() {
         for t in [x, y, w, scale, a, b, c, d] {
             s.free(t).unwrap();
         }
+    });
+}
+
+/// In a capture a streamed norm takes its scale from the scale's packed twin, a tile for the rows of 32: the replay
+/// gives the eager bits (the scale's tiles whole), fused with its write and alone, with a tail, and for groups of 20
+/// tiles, some of whose strips cross from one packed tile to the next. Once the host has written other scales, the
+/// next replay's are theirs.
+#[test]
+fn a_captured_norm_reads_its_scale_packed() {
+    const ROWS: usize = 64;
+    const GROUP: usize = 640;
+    const COLS: usize = 3 * GROUP;
+    fn norms(s: &mut Sess<'_>, of: [&DramTensor; 6]) -> [DramTensor; 3] {
+        let [x, y, w, scale, z, gamma] = of;
+        let (a, b) = s.hyper_write_norm(x, y, w, scale, 4, 1e-6).unwrap();
+        let c = s.rms_norm_grouped_as(z, Some(gamma), GROUP, 1e-6, Elem::F32);
+        [a, b, c.unwrap()]
+    }
+    fn read(s: &mut Sess<'_>, made: &[DramTensor; 3]) -> [Vec<u32>; 3] {
+        s.sync().unwrap();
+        made.each_ref().map(|t| bits(&s.download(t).unwrap()))
+    }
+    with_session(7, |s| {
+        probe_grouped_streamed(Some(true));
+        probe_norm_tail(Some(3));
+        let [x, y, w, scale] = write_norm_operands(s, ROWS, 4, 256, 907);
+        let z = s.upload(&values(911, ROWS * COLS), ROWS, COLS).unwrap();
+        let gamma = s.upload(&values(912, COLS), 1, COLS).unwrap();
+        let others = [values(913, 1024), values(914, COLS)];
+        let other_scale = s.upload(&others[0], 1, 1024).unwrap();
+        let other_gamma = s.upload(&others[1], 1, COLS).unwrap();
+
+        let mut want = Vec::new();
+        for [scale, gamma] in [[&scale, &gamma], [&other_scale, &other_gamma]] {
+            let made = norms(s, [&x, &y, &w, scale, &z, gamma]);
+            want.push(read(s, &made));
+            for t in [scale, gamma] {
+                assert!(s.packed_twin(t).is_none(), "run fresh, whole tiles");
+            }
+        }
+        assert!(want[0][1] != want[1][1] && want[0][2] != want[1][2]);
+
+        s.begin_trace().unwrap();
+        let made = norms(s, [&x, &y, &w, &scale, &z, &gamma]);
+        let id = s.end_trace().unwrap();
+        for t in [&scale, &gamma] {
+            assert!(s.packed_twin(t).is_some(), "captured, a packed row");
+        }
+        s.replay(id).unwrap();
+        assert!(read(s, &made) == want[0], "the replay");
+        s.write(&scale, &others[0]).unwrap();
+        s.write(&gamma, &others[1]).unwrap();
+        s.replay(id).unwrap();
+        assert!(
+            read(s, &made) == want[1],
+            "the replay after other scales were written"
+        );
+        s.release_trace(id).unwrap();
+        probe_grouped_streamed(None);
+        probe_norm_tail(None);
     });
 }

@@ -125,7 +125,10 @@ there.
 **On one card without `Halves`** the grouped form has faster paths with the same picks in the same order:
 
 - `burn_tt::moe_grouped_fused`, for `routed_experts_swiglu` only, runs a page from its gather to `down` without leaving
-  L1. A shape that does not fit in L1 takes the separate products instead.
+  L1. A shape that does not fit in L1 takes the separate products instead. An expert's pages lie on neighbouring units:
+  of each eight pages, one whose expert is the page's before it copies the weights from that unit and reads none
+  from GDDR (`crates/tt-kernels/src/moe_fused/share.rs`). The card decides which, so a trace serves any routing. It
+  needs units in whole groups of eight.
 - `burn_tt::combine_dense` adds the picks in one op, from a `down` written as dense rows (`matmul_grouped_dense`).
 
 **Numerics.** The routed form adds a token's experts in one chain inside `down`. The grouped form rounds each expert's

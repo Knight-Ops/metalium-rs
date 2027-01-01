@@ -2,13 +2,16 @@
 
 use super::super::{Cond, Format, LReg, Program};
 use super::binary::divide;
-use super::exp_log::{exp_program, expm1_program, log1p_program, EXP_BOUND, LOG1P_BOUND};
+use super::exp_log::{
+    exp_floor, exp_poly, exp_program, exp_reduce, expm1_program, log1p_program, EXP_BOUND,
+    LOG1P_BOUND,
+};
 use super::power::{sqrt_program, Root};
 
 /// [`sigmoid_program`]'s derived bound, relative.
 pub const SIGMOID_BOUND: f64 = EXP_BOUND + 4.0 / 16_777_216.0;
 
-/// The sigmoid of `x` (in `L0`, spilled at `spill`) into `L7`, as Flex has it:
+/// The sigmoid of `x` (in `L0`, which it keeps) into `L7`, every other register scratch, as Flex has it:
 /// `1/(1 + e)` for `x >= 0` and `e/(1 + e)` below, `e = e^-|x|` -- one
 /// exponential, never of a positive argument.
 ///
@@ -17,24 +20,37 @@ pub const SIGMOID_BOUND: f64 = EXP_BOUND + 4.0 / 16_777_216.0;
 /// reciprocal is within an ulp (`2u`), the product rounds once: under
 /// [`SIGMOID_BOUND`] `= EXP_BOUND + 4u`. `±inf` give `1` and `0`; a NaN stays
 /// one; below `-87.3`, where the value would be denormal, `0`.
-pub fn sigmoid_program(p: &mut Program, spill: u32) {
+pub fn sigmoid_program(p: &mut Program) {
     use LReg as R;
-    p.store(R::L0, Format::Int32, spill);
-    p.abs(R::L0, R::L1);
-    p.neg(R::L1, R::L1);
-    exp_program(p, R::L1, R::L2);
-    // `e` in `L2`; `den = 1 + e`; `y = 1/den`.
-    p.add(R::L2, R::ONE, R::L3);
-    p.loadi_bits(R::L6, f32::MAX.to_bits());
-    p.recip(R::L3, R::L7, R::L4, R::L5, R::L6);
-    p.load(R::L0, Format::Int32, spill);
-    p.if_(Cond::Lt0(R::L0), |p| p.mul(R::L2, R::L7, R::L7));
-    // `-0` is `>= 0`: `1/2`, which the `x >= 0` branch gave.
-    p.if_(Cond::Lt0(R::L0), |p| {
-        p.loadi_bits(R::L5, 0x7fff_ffff);
-        p.and(R::L0, R::L5, R::L4);
-        p.if_(Cond::Eq0(R::L4), |p| p.loadi(R::L7, 0.5));
+    let (negated, inf) = (R::L1, R::L3);
+    logistic(p, negated);
+    // Only a NaN's magnitude is past infinity's.
+    p.loadi_bits(inf, 0xff80_0000);
+    p.if_(Cond::Less(negated, inf), |p| {
+        p.loadi_bits(R::L7, 0x7fc0_0000);
     });
+}
+
+/// [`sigmoid_program`] of an `x` that is not a NaN, `-|x|` left in `negated`. A NaN gives a number: for a caller
+/// that multiplies the result by `x`, which makes it a NaN again.
+///
+/// `1 + e` lies in `[1, 2]`, so its reciprocal is [`Program::recip`]'s seed and two steps with neither its scaling
+/// nor its special cases, and `e^-|x|` needs only the lower end of `exp`'s range
+/// (`tests::sigmoid::the_sigmoid_is_the_general_parts_bit_for_bit`).
+pub(crate) fn logistic(p: &mut Program, negated: LReg) {
+    use LReg as R;
+    let (x, e, y) = (R::L0, R::L2, R::L7);
+    let [k, magic, t, nf] = [R::L3, R::L4, R::L5, R::L6];
+    p.set_sign(x, true, negated);
+    exp_reduce(p, negated, [k, magic, t, nf, y]);
+    exp_poly(p, e, [magic, t, y, nf]);
+    exp_floor(p, negated, e, k);
+    let den = k;
+    p.add(e, R::ONE, den);
+    p.approx_recip(den, y);
+    p.recip_step(den, y, t);
+    p.recip_step(den, y, t);
+    p.if_(Cond::Lt0(x), |p| p.mul(e, y, y));
 }
 
 /// [`tanh_program`]'s derived bound, relative.

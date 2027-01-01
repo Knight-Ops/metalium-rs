@@ -27,6 +27,8 @@ pub fn assert_native_model(report: &burn_tt::Report) {
                 || matches!(
                     op.op,
                     "float_from_data"
+                        | "float_zeros"
+                        | "float_ones"
                         | "float_random"
                         | "int_from_data"
                         | "int_random"
