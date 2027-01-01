@@ -229,6 +229,16 @@ pub fn copy_into(device: TtDevice, src: BufferName, dst: BufferName) -> Result<(
     })
 }
 
+/// Have later writes in place keep the padding of each of `buffers` zero, where it is zero now
+/// ([`StateOps::keep_zero_padding`]).
+pub(crate) fn keep_zero_padding(device: TtDevice, buffers: Vec<BufferName>) -> Result<(), TtError> {
+    run(device, move |engine, ids| {
+        ids.healthy()?;
+        let mut ids = buffers.into_iter().map(|b| ids.get(b));
+        ids.try_for_each(|id| engine.keep_zero_padding(id?))
+    })
+}
+
 /// [`copy_into`] of each `(source, destination)` in one op ([`StateOps::copy_all_into`]).
 pub(crate) fn copy_all_into(
     device: TtDevice,

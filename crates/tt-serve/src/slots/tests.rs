@@ -7,12 +7,13 @@ use std::sync::mpsc;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-use tt_models::generate::{Draws, Sampler};
+use tt_models::generate::{choose_allowed, choose_on_host, Draws, Sampler};
 
 use super::*;
 use crate::engine::Finish;
 
 mod endings;
+mod of_logits;
 mod replies;
 mod resuming;
 mod rules;
@@ -30,23 +31,32 @@ const STOP: u32 = 7;
 /// What a cache row holds before anything is written to it.
 const UNWRITTEN: i32 = -1;
 
+/// The logits after the sequence in `rows`.
+fn logits(rows: &[i32]) -> Vec<f32> {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |x: u64| {
+        h = (h ^ x).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
+        h
+    };
+    for &t in rows {
+        mix(u64::from(t as u32));
+    }
+    let all = (0..VOCAB).map(|t| ((mix(t) >> 17) % 1024) as f32 / 128.0);
+    all.collect()
+}
+
 /// The token after the sequence in `rows`, and the draw it takes where it is sampled.
 fn next_token(rows: &[i32], (sampler, draws): &mut Pick<'_>) -> i32 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |x: u64| h = (h ^ x).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
-    rows.iter().for_each(|&t| mix(u64::from(t as u32)));
-    if let Sampler::Sample { temperature, .. } = sampler {
-        mix(u64::from(temperature.to_bits()));
-        mix(u64::from(draws.draw().to_bits()));
-    }
-    ((h >> 17) % VOCAB) as i32
+    let u = match sampler {
+        Sampler::Greedy => 0.0,
+        Sampler::Sample { .. } => draws.uniform(),
+    };
+    choose_on_host(&[&logits(rows)], sampler, u) as i32
 }
 
 /// The token after the sequence in `rows` among those `allowed`.
-fn among(rows: &[i32], allowed: &dyn Fn(usize) -> bool, pick: &mut Pick<'_>) -> i32 {
-    let from = next_token(rows, pick) as usize;
-    let mut near = (0..VOCAB as usize).map(|i| (from + i) % VOCAB as usize);
-    near.find(|&t| allowed(t)).unwrap() as i32
+fn among(rows: &[i32], allowed: &dyn Fn(usize) -> bool, (sampler, draws): &mut Pick<'_>) -> i32 {
+    choose_allowed(&mut logits(rows), allowed, sampler, draws).unwrap()
 }
 
 /// A bug put into the decoder, as if the scheduler had it: the tests must see each.
@@ -137,6 +147,8 @@ struct Script {
     entered: Cell<usize>,
     /// The choices made again.
     again: Cell<usize>,
+    /// The rows of logits read back.
+    read_back: Cell<usize>,
 }
 
 impl Script {
@@ -162,6 +174,7 @@ impl Script {
             whole: false,
             entered: Cell::new(0),
             again: Cell::new(0),
+            read_back: Cell::new(0),
         }
     }
 
@@ -365,6 +378,16 @@ impl SlotDecoder for Script {
         Ok(())
     }
 
+    fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        self.read_back.set(self.read_back.get() + positions.len());
+        let after = |p| self.fed(slot, |rows| logits(&rows[..=p]));
+        Ok(positions.map(after).collect())
+    }
+
     fn choose_again(
         &self,
         slot: usize,
@@ -373,19 +396,7 @@ impl SlotDecoder for Script {
         mut pick: Pick<'_>,
     ) -> Result<i32, GenerateError> {
         self.again.set(self.again.get() + 1);
-        let slots = self.slots.borrow();
-        let staging = self.staging.borrow();
-        // A prompt's end is in the cache it was read into, until it is moved.
-        let prompt = match self.calls.borrow().last() {
-            Some(Call::Chunk { staging, .. }) => Some(*staging),
-            _ => None,
-        };
-        let rows = match (prompt, self.in_place) {
-            (Some(s), false) => &staging[s],
-            _ if self.one_cache => &staging[0],
-            _ => &slots[slot],
-        };
-        Ok(among(&rows[..=position], allowed, &mut pick))
+        Ok(self.fed(slot, |rows| among(&rows[..=position], allowed, &mut pick)))
     }
 
     fn step(
@@ -477,6 +488,22 @@ impl SlotDecoder for Script {
 }
 
 impl Script {
+    /// `f` of the cache that holds what `slot` was fed last.
+    fn fed<R>(&self, slot: usize, f: impl FnOnce(&[i32]) -> R) -> R {
+        let slots = self.slots.borrow();
+        let staging = self.staging.borrow();
+        // A prompt's end is in the cache it was read into, until it is moved.
+        let prompt = match self.calls.borrow().last() {
+            Some(Call::Chunk { staging, .. }) => Some(*staging),
+            _ => None,
+        };
+        f(match (prompt, self.in_place) {
+            (Some(s), false) => &staging[s],
+            _ if self.one_cache => &staging[0],
+            _ => &slots[slot],
+        })
+    }
+
     /// What a slot whose token at `at` is followed by `first` goes on with: as many of the drafts as
     /// are right, each written after it, and the token after them. A wrong draft and the rows after it
     /// stay in the cache.
@@ -559,6 +586,7 @@ impl Ask {
             max_tokens: self.max_tokens,
             sampler: self.sampler,
             stops: vec![STOP],
+            of_logits: Default::default(),
             rules: None,
             cached: Default::default(),
             events,

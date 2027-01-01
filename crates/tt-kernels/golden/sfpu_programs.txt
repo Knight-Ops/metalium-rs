@@ -290,7 +290,7 @@ kernel Unary 1bf52faff2419801
 kernel Binary 8e1a8d73872cf3e3
 kernel RowBroadcast 648710c0d1e30777
 kernel ColBroadcast 8e1a8d73872cf3e3
-kernel Ternary f0a425eeb7b4c064
+kernel Ternary 9cb6284fb01e873d
 reduce Sum Rows 864e5ecb154e8e29
 reduce Sum Cols 03b2f0c41a3936fd
 reduce Sum rows ee428e826fb3aefb
@@ -341,7 +341,10 @@ sort F32 descending false indices false 02455370e8d8912c
 sort F32 descending true indices true 13ac22928c5196e2
 sort I32 descending false indices true 647e456be4a83d39
 sort I32 descending true indices false 514ef5fd1157e54b
-choose 7b1f9bee5f307caa
+choose 744df9dd54d1983b
+expand f9429357737bc4b0
+route 043d0bc98d383777
 candidates 83c2e8a0db9aa68d
 solve e9a529ee8119c9e6
+add by index 5211fdce392dab9d
 remainder's controls 6260f12ca6faad71

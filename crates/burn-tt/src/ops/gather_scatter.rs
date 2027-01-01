@@ -473,8 +473,8 @@ pub(super) fn scatter_add_native(
 }
 
 /// `tensor` with `value`'s rows added to the rows `indices` name, in order, the indices resident
-/// (`Session::select_add_rows`: three ops an index, where the mask loop of
-/// [`scatter_add_native`] takes about twenty): an embedding's gradient. `None` for what it does
+/// (`Session::select_add_rows`: a block of 32 indices a gather, a kernel and a scatter, where the mask loop of
+/// [`scatter_add_native`] takes about twenty ops an index): an embedding's gradient. `None` for what it does
 /// not take (the caller runs the loop): other than a rank-2 F32 table along dim 0 with 1-D I32
 /// indices, packed storage, the matrix element-wise mode.
 fn select_add_rows_native(

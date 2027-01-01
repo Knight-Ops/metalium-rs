@@ -518,6 +518,9 @@ pub fn conv2d_weight_backward(
     output_grad: TtTensor,
     options: ConvOptions<2>,
 ) -> TtTensor {
+    if let Some(dw) = super::nhwc::conv2d_weight_backward(&x, &weight, &output_grad, &options) {
+        return dw;
+    }
     conv_weight_backward(x, weight, output_grad, options)
 }
 
@@ -527,6 +530,9 @@ pub fn conv2d_x_backward(
     output_grad: TtTensor,
     options: ConvOptions<2>,
 ) -> TtTensor {
+    if let Some(dx) = super::nhwc::conv2d_x_backward(&x, &weight, &output_grad, &options) {
+        return dx;
+    }
     conv_x_backward(x, weight, output_grad, options)
 }
 

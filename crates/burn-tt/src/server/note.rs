@@ -15,13 +15,25 @@
 //!
 //! The other half is the capture itself, which runs on the device and is held to the note taken just
 //! before it ([`follow`]): op for op the same, each op whose number changes reading it.
+//!
+//! **A watch is the stream's, not the thread's.** `Fusion<TtBackend>` ([`crate::Tt`]) queues the ops a
+//! thread calls and runs them on the device's fusion thread, under the caller's [`StreamId`]. So a note or a
+//! followed capture is found by stream, from both threads, and what is queued is run where one opens and where
+//! it closes ([`settle`]): nothing of the step is left out, and nothing from before it gets in.
+//!
+//! **A fused op has its numbers built in.** A number of one that moved from step to step is kept apart
+//! ([`apart`]): its op runs by itself, where it can read the number, and the rest stay fused.
 
 mod engine;
 
-use std::cell::RefCell;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt::Write;
-use std::rc::Rc;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
+use burn_backend::StreamId;
 use tt_kernels::tensor::Eltwise;
 
 use crate::error::TtError;
@@ -129,6 +141,9 @@ pub(crate) struct Noted {
     text: String,
     ops: Vec<Span>,
     pub(crate) numbers: Vec<NotedNumber>,
+    /// The bits of every number that a fused op was offered, in order, whether it is built in or kept
+    /// apart ([`apart`]). Those built in are in the text too.
+    pub(crate) fused: Vec<u32>,
     /// What the step puts on the card from the host, in order: a replay has the capture's.
     host: Vec<u8>,
     /// Where each tensor the step left comes from, as its caller listed them ([`Open::left`]).
@@ -136,6 +151,13 @@ pub(crate) struct Noted {
 }
 
 impl Noted {
+    /// The name of the step's graph, for what is kept of its captures: its ops, whatever its numbers.
+    pub(crate) fn key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        ("training step", &self.text).hash(&mut h);
+        h.finish()
+    }
+
     fn op(&self, i: usize) -> Option<&str> {
         self.ops.get(i).map(|s| &self.text[s.start..s.end])
     }
@@ -203,6 +225,12 @@ struct Note {
     ids: Ids,
     engine: NoteEngine,
     noted: Noted,
+    /// Which numbers of [`Noted::fused`] are kept apart; those past its end are not.
+    #[cfg_attr(
+        not(feature = "fusion"),
+        expect(dead_code, reason = "only fused ops are offered")
+    )]
+    apart: Arc<[bool]>,
     /// Why the step cannot be noted, its first reason.
     refused: Option<String>,
 }
@@ -210,7 +238,18 @@ struct Note {
 /// A capture held to its note.
 struct Follow {
     device: TtDevice,
-    noted: Rc<Noted>,
+    noted: Arc<Noted>,
+    /// The note's own ([`Note::apart`]), and how many numbers fused ops were offered so far.
+    #[cfg_attr(
+        not(feature = "fusion"),
+        expect(dead_code, reason = "only fused ops are offered")
+    )]
+    apart: Arc<[bool]>,
+    #[cfg_attr(
+        not(feature = "fusion"),
+        expect(dead_code, reason = "only fused ops are offered")
+    )]
+    offered: usize,
     /// For each of the note's numbers, which of `numbers` the op reads; `None` has it built in.
     slots: Vec<Option<usize>>,
     /// The buffer of the numbers the ops read (`Engine::numbers`).
@@ -228,33 +267,84 @@ enum Watch {
     Follow(Box<Follow>),
 }
 
+/// The watches open, by the stream whose ops they watch.
+static WATCHES: LazyLock<Mutex<HashMap<StreamId, Arc<Mutex<Watch>>>>> =
+    LazyLock::new(Mutex::default);
+/// How many [`WATCHES`] holds: an op looks no further where none is open.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
-    static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    /// Whether this thread's jobs pass its stream's watch by: it is writing in it, or was told to ([`aside`]).
+    static ASIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether this thread is noting a step.
+fn watches() -> MutexGuard<'static, HashMap<StreamId, Arc<Mutex<Watch>>>> {
+    WATCHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `f` on the watch of the stream this thread runs, its own or the one a fusion thread is at; `None` where
+/// none is open.
+fn with_watch<R>(f: impl FnOnce(&mut Watch) -> R) -> Option<R> {
+    if OPEN.load(Ordering::Acquire) == 0 || ASIDE.get() {
+        return None;
+    }
+    let watch = watches().get(&StreamId::current()).cloned()?;
+    let mut watch = watch.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(f(&mut watch))
+}
+
+/// Whether the step this thread runs is being noted.
 pub(crate) fn noting() -> bool {
-    WATCH.with_borrow(|w| matches!(w, Some(Watch::Note(_))))
+    with_watch(|w| matches!(w, Watch::Note(_))).unwrap_or(false)
 }
 
-/// Run `f` with the note open on this thread, if one is, set aside: its jobs go to the device. For what a step
-/// makes on the device once and for all, of a tensor from outside it.
+/// Run `f` with the watch on this stream, if one is open, set aside on this thread: its jobs go to the device. For
+/// what a step makes on the device once and for all, of a tensor from outside it.
 pub(crate) fn aside<R>(f: impl FnOnce() -> R) -> R {
-    struct Back(Option<Watch>);
+    struct Back(bool);
     impl Drop for Back {
         fn drop(&mut self) {
-            WATCH.set(self.0.take());
+            ASIDE.set(self.0);
         }
     }
-    let _back = Back(WATCH.take());
+    let _back = Back(ASIDE.replace(true));
     f()
+}
+
+/// Run what this thread has queued on a fusion stream, so that it falls on this side of what comes next.
+pub(crate) fn settle() {
+    #[cfg(feature = "fusion")]
+    crate::scope::stream::settle();
+}
+
+/// The numbers a fused op would have built in, offered by the op before it runs: which of them are to be kept
+/// apart, in ops that can read them. Empty where all may be built in.
+#[cfg(feature = "fusion")]
+pub(crate) fn apart(numbers: &[u32]) -> Vec<bool> {
+    let of = |apart: &[bool], from: usize| -> Vec<bool> {
+        let of = |i| apart.get(from + i).copied().unwrap_or(false);
+        (0..numbers.len()).map(of).collect()
+    };
+    let apart = with_watch(|w| match w {
+        Watch::Note(n) => {
+            let from = n.noted.fused.len();
+            n.noted.fused.extend_from_slice(numbers);
+            of(&n.apart, from)
+        }
+        Watch::Follow(f) => {
+            let from = f.offered;
+            f.offered += numbers.len();
+            of(&f.apart, from)
+        }
+    });
+    apart.unwrap_or_default()
 }
 
 /// Refuse the step being noted, `why` in its words. The step goes on, on results that are names alone, and is
 /// refused where its note ends.
 fn refuse(why: String) {
-    WATCH.with_borrow_mut(|w| {
-        if let Some(Watch::Note(n)) = w {
+    with_watch(|w| {
+        if let Watch::Note(n) = w {
             n.refused.get_or_insert(why);
         }
     });
@@ -273,12 +363,12 @@ pub(super) fn read_on_host<T: Default + Clone>(rows: usize, cols: usize) -> Opti
 /// The step puts `bytes` on `device` from the host: they are noted, or in a capture held to the note. Whether nothing
 /// is moved, in a note.
 pub(super) fn from_host(device: TtDevice, bytes: &[u8]) -> bool {
-    WATCH.with_borrow_mut(|w| match w {
-        Some(Watch::Note(n)) => {
+    let noted = with_watch(|w| match w {
+        Watch::Note(n) => {
             n.noted.host.extend_from_slice(bytes);
             true
         }
-        Some(Watch::Follow(f)) if f.device == device => {
+        Watch::Follow(f) if f.device == device => {
             let end = f.host + bytes.len();
             if f.noted.host.get(f.host..end) != Some(bytes) {
                 f.differs
@@ -287,8 +377,9 @@ pub(super) fn from_host(device: TtDevice, bytes: &[u8]) -> bool {
             f.host = end;
             false
         }
-        _ => false,
-    })
+        Watch::Follow(_) => false,
+    });
+    noted.unwrap_or(false)
 }
 
 /// The name in a note of a buffer that the step did not make and was not given.
@@ -302,55 +393,67 @@ fn reads_number(op: &Eltwise) -> bool {
 }
 
 /// The step being taken with a watch on it: a note or a followed capture. Closed when dropped.
-pub(crate) struct Open(());
+pub(crate) struct Open {
+    stream: StreamId,
+    watch: Arc<Mutex<Watch>>,
+}
 
 impl Open {
     fn new(watch: Watch) -> Result<Self, TtError> {
-        WATCH.with_borrow_mut(|w| match w {
-            Some(_) => Err(TtError::Device(
+        settle();
+        let stream = StreamId::current();
+        let mut watches = watches();
+        if watches.contains_key(&stream) {
+            return Err(TtError::Device(
                 "a training step inside another's note or capture".into(),
-            )),
-            None => {
-                *w = Some(watch);
-                Ok(Open(()))
-            }
-        })
+            ));
+        }
+        let watch = Arc::new(Mutex::new(watch));
+        watches.insert(stream, watch.clone());
+        OPEN.store(watches.len(), Ordering::Release);
+        Ok(Open { stream, watch })
+    }
+
+    fn watch(&self) -> MutexGuard<'_, Watch> {
+        self.watch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Where the device tensors `ids` come from, kept as what the step leaves ([`Noted::left`]).
     pub(crate) fn left(&self, ids: impl IntoIterator<Item = BufferName>) {
-        WATCH.with_borrow_mut(|w| {
-            if let Some(Watch::Note(n)) = w {
-                let of = |id| n.ids.get(id).ok().and_then(Token::unpacked);
-                let ids = ids.into_iter();
-                n.noted
-                    .left
-                    .extend(ids.map(|id| of(id).unwrap_or(Token::Outside(id))));
-            }
-        });
+        if let Watch::Note(n) = &mut *self.watch() {
+            let of = |id| n.ids.get(id).ok().and_then(Token::unpacked);
+            let ids = ids.into_iter();
+            n.noted
+                .left
+                .extend(ids.map(|id| of(id).unwrap_or(Token::Outside(id))));
+        }
     }
 
     /// End the note: what the step did, or why it cannot be noted.
     pub(crate) fn noted(self) -> Result<Noted, TtError> {
-        let Some(Watch::Note(n)) = WATCH.take() else {
+        settle();
+        let mut watch = self.watch();
+        let Watch::Note(n) = &mut *watch else {
             unreachable!("only `note` opens one, and only this ends it");
         };
-        match n.refused {
+        match n.refused.take() {
             Some(why) => Err(TtError::Device(format!(
                 "a training step that cannot be traced: {why}"
             ))),
-            None => Ok(n.noted),
+            None => Ok(std::mem::take(&mut n.noted)),
         }
     }
 
     /// End the followed capture: an error if it was another step than its note.
     pub(crate) fn followed(self) -> Result<(), TtError> {
-        let Some(Watch::Follow(f)) = WATCH.take() else {
+        settle();
+        let mut watch = self.watch();
+        let Watch::Follow(f) = &mut *watch else {
             unreachable!("only `follow` opens one, and only this ends it");
         };
         let short = (f.ops != f.noted.len())
             .then(|| format!("{} ops of the {} noted", f.ops, f.noted.len()));
-        match f.differs.or(short) {
+        match f.differs.take().or(short) {
             Some(how) => Err(TtError::Device(format!(
                 "a training step's capture did not do what the step was just noted to: {how}"
             ))),
@@ -361,16 +464,23 @@ impl Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        WATCH.set(None);
+        // What a step that failed has queued still belongs to it: run on the device, it would ask for buffers
+        // that are names alone. It cannot fail again here.
+        let _ = std::panic::catch_unwind(settle);
+        let mut watches = watches();
+        watches.remove(&self.stream);
+        OPEN.store(watches.len(), Ordering::Release);
     }
 }
 
 /// Note what this thread asks of `device` from here to [`Open::noted`]: nothing is computed. `known` are the
-/// buffers of the step's inputs and state, `answers` the device's to what the step asks about it.
+/// buffers of the step's inputs and state, `answers` the device's to what the step asks about it, and `apart` the
+/// numbers that fused ops are not to build in ([`apart`]).
 pub(crate) fn note(
     device: TtDevice,
     known: impl IntoIterator<Item = (BufferName, Token)>,
     answers: Answers,
+    apart: Arc<[bool]>,
 ) -> Result<Open, TtError> {
     let mut ids = Ids::noting();
     for (id, token) in known {
@@ -381,21 +491,25 @@ pub(crate) fn note(
         ids,
         engine: NoteEngine::new(answers),
         noted: Noted::default(),
+        apart,
         refused: None,
     })))
 }
 
 /// Hold what this thread sends `device` from here to [`Open::followed`] to `noted`, and have each op whose number
-/// has a slot read it from `numbers`.
+/// has a slot read it from `numbers`. `apart` is the note's.
 pub(crate) fn follow(
     device: TtDevice,
-    noted: Rc<Noted>,
+    noted: Arc<Noted>,
+    apart: Arc<[bool]>,
     slots: Vec<Option<usize>>,
     numbers: Option<BufferName>,
 ) -> Result<Open, TtError> {
     Open::new(Watch::Follow(Box::new(Follow {
         device,
         noted,
+        apart,
+        offered: 0,
         slots,
         reads: numbers.is_some(),
         numbers,
@@ -409,8 +523,8 @@ pub(crate) fn follow(
 /// The slot that the op about to be sent reads its number from, if it does: `(numbers, index)`. `alone` if `op` has
 /// one operand.
 pub(super) fn slot(op: &Eltwise, alone: bool) -> Option<(BufferName, usize)> {
-    WATCH.with_borrow_mut(|w| {
-        let Some(Watch::Follow(f)) = w else {
+    let slot = with_watch(|w| {
+        let Watch::Follow(f) = w else {
             return None;
         };
         if !(alone && f.reads && reads_number(op)) {
@@ -429,13 +543,14 @@ pub(super) fn slot(op: &Eltwise, alone: bool) -> Option<(BufferName, usize)> {
             return None;
         }
         Some((f.numbers?, f.slots[i]?))
-    })
+    });
+    slot.flatten()
 }
 
 /// A followed capture's next op: `kind` making buffers of `dims`.
 pub(super) fn sent(device: TtDevice, kind: &str, dims: &[[usize; 2]]) {
-    WATCH.with_borrow_mut(|w| {
-        let Some(Watch::Follow(f)) = w else { return };
+    with_watch(|w| {
+        let Watch::Follow(f) = w else { return };
         if f.device != device {
             return;
         }
@@ -448,16 +563,15 @@ pub(super) fn sent(device: TtDevice, kind: &str, dims: &[[usize; 2]]) {
     });
 }
 
-/// Run `job` on the note open on this thread: with its engine, and with its buffers named by [`Token`].
+/// Run `job` on the note open on this stream: with its engine, and with its buffers named by [`Token`].
 ///
-/// The note is out of its cell meanwhile, so what `job` drops finds none.
+/// The note is set aside meanwhile, so what `job` drops finds none.
 fn with_note<R>(job: impl FnOnce(&mut Note) -> R) -> R {
-    let Some(Watch::Note(mut n)) = WATCH.take() else {
-        unreachable!("callers ask `noting` first");
-    };
-    let r = job(&mut n);
-    WATCH.set(Some(Watch::Note(n)));
-    r
+    let done = with_watch(|w| match w {
+        Watch::Note(n) => aside(|| job(n)),
+        Watch::Follow(_) => unreachable!("callers ask `noting` first"),
+    });
+    done.expect("callers ask `noting` first")
 }
 
 /// Any other job of a noted step, on the note's engine: what the backend asks a device about itself. An op without
@@ -510,13 +624,14 @@ pub(super) fn submitted(
 
 /// Whether the buffer `id`, freed by this thread, is one that its open note made: nothing of the device's.
 pub(super) fn made_here(id: BufferName) -> bool {
-    WATCH.with_borrow_mut(|w| {
-        let Some(Watch::Note(n)) = w else {
+    let made = with_watch(|w| {
+        let Watch::Note(n) = w else {
             return false;
         };
         let token = n.ids.get(id).ok().and_then(Token::unpacked);
         matches!(token, Some(Token::Result(_)))
-    })
+    });
+    made.unwrap_or(false)
 }
 
 #[cfg(test)]

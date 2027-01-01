@@ -162,7 +162,7 @@ pub(crate) use metadata::metadata;
 pub use number::{Number, NumberPadding, Numbers};
 pub use packed_rows::{
     pack_row, pack_rows, packed_row_bytes, split_row, stack_rows, stacks_made, stacks_read,
-    unpack_rows, RowSplit, SplitRowProbe,
+    RowSplit, SplitRowProbe,
 };
 pub(crate) use packed_rows::{
     pack_row_into, packed_row_tensor, stack_height, stack_tensor, stack_writes, stacks, twin_stacks,
@@ -213,8 +213,8 @@ pub use sum_products::{
     PRODUCTS_LANES,
 };
 pub use top_k::{
-    leave_out_rows, top_k_candidates, top_k_choose, top_k_fold, top_k_ids, top_k_partials,
-    top_k_pick_normalize, top_k_pick_normalize_fits, TopKIds, TOP_K_FAN_IN, TOP_K_RUN_MAX,
+    top_k_candidates, top_k_choose, top_k_fold, top_k_ids, top_k_partials, top_k_pick_normalize,
+    top_k_pick_normalize_fits, TopKIds, TOP_K_FAN_IN, TOP_K_RUN_MAX,
 };
 pub(crate) use work::share_semaphore_init;
 pub use work::{blocks, pipelining_pays, runs, Job, Step, TransferBatch, Work, TRANSFER_SIDE_MAX};

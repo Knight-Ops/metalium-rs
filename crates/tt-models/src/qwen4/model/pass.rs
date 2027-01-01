@@ -485,13 +485,9 @@ impl<B: Backend> Pass<'_, B> {
         Some(match &queries.chosen {
             Some(chosen) => Reads::Chosen(chosen, chosen.choose(indexer.scores(q, grouped))),
             None => {
-                let skip = indexer.unselected(cfg, q, grouped, len, queries.visible.clone());
-                Reads::Prefix(
-                    self.at
-                        .write()
-                        .later()
-                        .bool_or(skip.reshape([1, 1, t, len])),
-                )
+                let visible = queries.visible.clone();
+                let mask = indexer.unselected(cfg, q, grouped, len, visible);
+                Reads::Prefix(mask.reshape([1, 1, t, len]))
             }
         })
     }

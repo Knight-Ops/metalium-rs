@@ -52,7 +52,7 @@ tt-mnist --data-parallel 0,1 --ethernet --resident-data
 | `--eager` | train op by op instead of from a hardware trace |
 | `--train-trace` | ask for the trace where it is not the default |
 | `--bf16` | parameters, data and activations in BF16; the loss stays F32. MNIST models on one card |
-| `--fusion` | Burn kernel fusion; trains op by op, with the bits of `--eager`. Gate: `step484_fusion_training`, a smaller network |
+| `--fusion` | Burn kernel fusion (`burn_tt::Tt`), traced or not, with the bits of a run without it. Gates: `step484_fusion_training` and `step490_traced_fused_training`, smaller networks |
 | `--adam` | Adam, its learning rate falling linearly from 0.001 to 0 over the run, instead of SGD at 0.1; not with `--data-parallel` |
 | `--resident-data` | keep the training set on the card and write only row indices each step |
 | `--data-parallel 0,1` | a replica on each card ([below](#two-cards)) |
@@ -64,8 +64,8 @@ tt-mnist --data-parallel 0,1 --ethernet --resident-data
 The binary ignores `TT_TILES` and `TT_TOPOLOGY`; use the flags. It prints the loss every 100 steps, then the time a step,
 where the host's time went, test accuracy, and the tensor data that crossed PCIe.
 
-**Traced training** (`burn_tt::TracedTrainingStep`) is the default on one card without `--fusion`: the first two steps run op by
-op, the third is captured, and the later ones replay it with new inputs. The first steps are slow because they build the
+**Traced training** (`burn_tt::TracedTrainingStep`) is the default on one card: the first steps run op by op (two, or
+more with `--fusion`), the next is captured, and the later ones replay it with new inputs. The first steps are slow because they build the
 programs and time each product's block choice on the card. With `--adam` the learning rate and Adam's bias corrections are
 others in every step, and each replay is given its own ([traced execution](../../docs/guide/traced-execution.md#training)).
 
@@ -93,7 +93,8 @@ trains op by op, and `--tiles` and `--bf16` are refused.
 ## What to expect
 
 - Current times against burn-flex, on one card and two: [performance scoreboard](../../docs/learnings/performance-scoreboard.md).
-  Reproduce the one-card rows with `cargo xtask bench --filter bench_training`, which also checks at least 90% test accuracy
+  Reproduce the two-card rows with `cargo xtask bench --device all --filter bench_data_parallel`, and
+  the one-card rows with `cargo xtask bench --filter bench_training`, which also checks at least 90% test accuracy
   for the MLP after an epoch.
 - Loss curves follow the CPU's closely but not bit for bit: products take TF32 operands and accumulate in F32. The
   bit-exact reference is the golden curve of `step12_mnist`.
@@ -109,7 +110,7 @@ The gates in `tt-tests` share these modules:
 |---|---|
 | `cnn`, `transformer` | the two models, their fixed initial weights and training loops |
 | `dp` | data-parallel training: `replicate`, `all_reduce_grads`, `step`, and the traced steps `TracedDp` (host) and `TracedDpMesh` (Ethernet), `TracedReplicas` being either |
-| `trace` | `Trained`, a model and its optimizer as the state of a traced step; a module's parameters and their updates, for the data-parallel ones |
+| `trace` | `Trained`, a model and its optimizer as the state of a traced step; a module's parameters and their updates, for the data-parallel ones. These and `dp` train on `Autodiff` over `TtBackend` or `Tt` (`burn_tt::NativeBackend`); the binary's `--data-parallel` uses the first |
 | `precision` | an MLP whose weights and activations take a storage format by name (`burn_tt::storage::NativeStoragePolicy`); see the module's example and [storage formats](../../docs/guide/storage-formats.md) |
 
 The binary's own are `cli` (the flags), `train`, `train_traced` and `train_dp` (one card, one card from a trace, several),

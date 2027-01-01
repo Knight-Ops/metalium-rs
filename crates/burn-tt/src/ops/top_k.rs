@@ -41,49 +41,54 @@ pub fn top_k_ids<B: burn_backend::Backend>(
     made.map(|[ids]| ids.int())
 }
 
-/// The columns each row of `scores` (`[rows, cols]`, F32, each at least 0) leaves out when it keeps
-/// its `k` best among its first `limits[r]` (`[rows, 1]`), of equals the earliest: `true` where a
-/// column before the limit is left out (`Session::leave_out`, `tt_kernels::sfpu::choose`). Qwen4's
-/// key groups (`tt_models::qwen4::qsa`), bit for bit the choice by a sort's `k`-th value, its
-/// comparisons and a running count. `None` on another backend, for rows that are not whole tiles or
-/// are wider than the op takes, or for `k` past 2,047: the caller composes it.
-pub fn leave_out<B: burn_backend::Backend>(
+/// The mask `[rows, cols block]` of an attention whose row `r` keeps the `k` best-scored of its blocks of `block`
+/// positions, `scores` (`[rows, cols]`, F32, each at least 0) a score a block: `true` at a block whole in the row's
+/// first `visible[r]` positions (`[rows, 1]`) that is not among the `k`, of equals the earliest kept, and at every
+/// position from `visible[r]` on (`Session::unselected_positions`). Bit for bit the choice by a sort's `k`-th value,
+/// its comparisons and a running count, each flag repeated `block` times, or the causal mask. `None` on another
+/// backend or for a shape the op does not take (`tt_kernels::choice_mask::Choice::takes`): the caller composes it.
+pub fn unselected_positions<B: burn_backend::Backend>(
     scores: &burn_tensor::Tensor<B, 2>,
-    limits: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
+    visible: &burn_tensor::Tensor<B, 2, burn_tensor::Int>,
     k: usize,
+    block: usize,
 ) -> Option<burn_tensor::Tensor<B, 2, burn_tensor::Bool>> {
     let [rows, cols] = scores.dims();
-    let fits = cols % 32 == 0
-        && cols > 0
-        && tt_kernels::sfpu::choose::tiles(cols) <= tt_kernels::sfpu::choose::MAX_TILES
-        && (1..2048).contains(&k)
-        && limits.dims() == [rows, 1]
+    let choice = tt_kernels::choice_mask::Choice { k, block };
+    let fits = choice.takes(cols)
+        && visible.dims() == [rows, 1]
         && scores.dtype() == DType::F32
-        && limits.dtype() == DType::I32;
+        && visible.dtype() == DType::I32;
     if !fits {
         return None;
     }
-    let dtype = DType::Bool(burn_backend::BoolStore::Native);
+    let (dtype, masked) = (DType::Bool(burn_backend::BoolStore::Native), cols * block);
     let made = card_op(
-        "burn-tt:leave_out",
-        [float(scores.clone())?, int(limits.clone())],
-        [(&[rows, cols], dtype)],
-        move |[x, l]| {
+        "burn-tt:unselected_positions",
+        [float(scores.clone())?, int(visible.clone())],
+        [(&[rows, masked], dtype)],
+        move |[x, seen]| {
             let device = x.device;
-            if !x.is_stored_f32() || device != l.device || !crate::server::supports_dram(device) {
+            let held = x.is_stored_f32() && device == seen.device;
+            if !held || !crate::server::supports_dram(device) {
                 return None;
             }
-            let _op = crate::report::enter("leave_out", true);
-            let (dx, dl) = (plain_dram(x), plain_dram(l));
-            let (id, dims) =
-                crate::server::leave_out(device, dx.buffer.id, dl.buffer.id, [rows, cols], k);
-            drop((dx, dl));
+            let _op = crate::report::enter("unselected_positions", true);
+            let (scores, seen) = (plain_dram(x), plain_dram(seen));
+            let (id, dims) = crate::server::unselected_positions(
+                device,
+                scores.buffer.id,
+                seen.buffer.id,
+                [rows, cols],
+                choice,
+            );
+            drop((scores, seen));
             crate::report::made(true);
-            let shape = burn_backend::Shape::new([rows, cols]);
+            let shape = burn_backend::Shape::new([rows, masked]);
             Some([device_result_shaped(device, id, dims, shape, dtype)])
         },
     );
-    made.map(|[out]| out.boolean())
+    made.map(|[mask]| mask.boolean())
 }
 
 /// `x` (`[1, n]`, F32) laid out `[ceil(n / cols), cols]` row-major (`cols` a multiple of 32), the

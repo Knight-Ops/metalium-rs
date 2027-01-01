@@ -426,7 +426,9 @@ noted!(TopKOps {
     top_k_ids(a: BufferId, k: usize) -> Made;
     top_k_pairs(a: BufferId, of_pairs: bool) -> Made;
     top_k_candidates(a: BufferId) -> Made;
-    leave_out(a: BufferId, limits: BufferId, k: usize) -> Made;
+    unselected_positions(
+        scores: BufferId, visible: BufferId, choice: tt_kernels::choice_mask::Choice,
+    ) -> Made;
     wide_top_k_ids(a: BufferId, limits: BufferId, k: usize) -> Made;
     sort_planes(a: BufferId, spec: tt_kernels::sfpu::sort::Spec) -> SortedBuffers;
 });

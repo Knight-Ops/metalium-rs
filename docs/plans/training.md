@@ -38,8 +38,8 @@ Current numbers: [performance-scoreboard.md](../learnings/performance-scoreboard
   ([storage.rs](../../crates/burn-tt/src/storage.rs)) keeps F32 masters with straight-through gradients
   (`step96_mixed_bfp_mnist`). Lossless checkpoint resume is gated bit for bit in
   [step170_checkpoint_round_trip.rs](../../crates/tt-tests/tests/step170_checkpoint_round_trip.rs).
-- **Eager Burn fusion in training.** `ElementWiseFuser` supports `Autodiff<Tt>` eagerly (`tt-mnist --fusion`; gate
-  `step484_fusion_training`).
+- **Burn fusion in training.** The steps of `tt-mnist` run on `Autodiff<Tt>` op by op and traced (`--fusion`), with the bits
+  of a run without it. Gates: `step484_fusion_training`, `step490_traced_fused_training`.
 
 ### Measured hardware efficacy
 
@@ -48,12 +48,12 @@ Conditions: p150a, 120 Tensix tiles, 1350 MHz, reference contract ([performance-
 
 | Workload | Card (traced) | Card (eager) | `burn-flex` (CPU) | vs CPU | What binds it |
 |---|--:|--:|--:|--:|---|
-| MNIST MLP (784-512-256-10, 535k params, B=64, F32) | 0.80-0.81 ms | 1.55-1.81 ms | 3.77-3.83 ms | ~4.7x | On an earlier 1.14 ms F32 step: ~0.18 TFLOPS (0.11% of 165.9 TFLOPS HiFi4 peak), ~9 GB/s (1.7% of 512 GB/s GDDR6); replay issue (~100 us), sync (~122 us), batch PCIe write (~160 us non-resident), small-op barriers |
-| MNIST MLP `--bf16` (B=64) | 5.33 ms | 75.6 ms | — | — | ~6.6x slower than current F32 (0.80-0.81 ms): per-op widening/narrowing casts |
-| MNIST CNN (938 params, B=64, F32) | 31.4 ms | 71.0 ms (154.1 ms 1-tile) | — | — | 32-position-chunked `conv2d` backward and element-wise `avg_pool2d` backward |
-| TinyTransformer (1L, d=64, B=4xS=32, F32) | 2.86-2.87 ms | 9.42 ms (8.52 ms 1-tile) | 3.84-3.85 ms | ~1.3x | ~16/120 tiles active, 128 serial `select_add_rows` iterations, unfused LayerNorm/attention |
-| 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.62 ms | 5.67 ms (host-staged) | — | 1.29x 1-card | Two-card issue (~244 us) and 2.14 MB gradient exchange |
-| 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 4.25 ms | — | 8.34 ms (host DP) | 1.76x 1-card | Small gradient payload (0.17 MB) amortizes the exchange well |
+| MNIST MLP (784-512-256-10, 535k params, B=64, F32) | 0.76-0.78 ms | 1.55-1.81 ms | 3.83-3.85 ms | ~5.0x | On an earlier 1.14 ms F32 step: ~0.18 TFLOPS (0.11% of 165.9 TFLOPS HiFi4 peak), ~9 GB/s (1.7% of 512 GB/s GDDR6); replay issue (~100 us), sync (~122 us), batch PCIe write (~160 us non-resident), small-op barriers |
+| MNIST MLP `--bf16` (B=64) | 5.33 ms | 75.6 ms | — | — | ~6.9x slower than current F32 (0.76-0.78 ms): per-op widening/narrowing casts |
+| MNIST CNN (938 params, B=64, F32) | 16.4-16.6 ms (before L1 planning) | 71.0 ms (154.1 ms 1-tile) | 1.30-1.31 ms | 0.08x | Not profiled since pooling became selects and sums |
+| TinyTransformer (1L, d=64, B=4xS=32, F32) | 2.42-2.43 ms (before L1 planning) | 9.42 ms (8.52 ms 1-tile) | 3.84-3.85 ms | ~1.6x | ~16/120 tiles active, unfused LayerNorm/attention |
+| 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.42-1.46 ms | 5.67 ms (host-staged) | 7.51-7.73 ms (host DP) | ~5.2x | Two-card issue (~244 us) and 2.14 MB gradient exchange |
+| 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 3.82-3.89 ms | — | 7.71-7.83 ms (host DP) | ~2.0x | Small gradient payload (0.17 MB) amortizes the exchange well |
 
 On realistic GEMM shapes (`2048x8192x2048`, `2048x2048x16384`), this same kernel stack already sustains 49-56 TFLOPS
 (F32xBF16 HiFi4 / BF16 HiFi2) and 70-100 TFLOPS (BF16/BFP8 LoFi), 469-489 GB/s GDDR6 reads, 385-408 GB/s writes, and
@@ -65,45 +65,14 @@ are updated and exchanged.
 
 | Capability | Inference (`SharedStateTraces` / `TracedInference`) | Training (`TracedTrainingStep` / `capture_training`) |
 |---|---|---|
-| L1 residency planning (+ on-disk `.plan` cache) | On by default | Off — every activation and gradient round-trips through GDDR |
-| GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default — intermediates stay allocated unless `TT_CAPTURE_REUSE=1` |
+| L1 residency planning (+ on-disk `.plan` cache) | On by default | On for `TracedTrainingStep`, its plans kept in the process alone; off for `capture_training` and `GroupTrace` |
+| GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default; `set_capture_reuse` or `TT_CAPTURE_REUSE=1` turns it on |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
-| Program-cache recovery (`ProgramsScattered` / `ProgramsCrowded`) | Clears refusing unit / retries with `set_spread_capture(true)` | None — fails immediately on fragmentation or crowding |
-| State write-back | `SharedStateTraces` uses `server::copy_all_into` outside capture; `capture_with_state` calls `trace/capture.rs::write_back`, a loop of `server::copy_into` ops (skipped only when `Donation` aliases the buffer) | `TracedTrainingStep` already uses one batched `server::copy_all_into` op; `capture_training` and `GroupTrace` call the same `trace/capture.rs::write_back` loop |
-| Numerics freeze & build cancel | Freezes `Numerics` (`numerics::Capture`), checks `may_build()` | `TracedInference::capture_training` and `GroupTrace::capture` already have `may_build()`, `numerics::Capture`, and `forgetting_failures`; `TracedTrainingStep` lacks them |
-| Introspection / profiling | `ops()`, `footprint()`, `set_name()`, `run_profiled()`, `numerics()` | Exposed on `TracedInference::capture_training`; missing on `TracedTrainingStep` and `GroupTrace` |
-| Burn fusion (`Tt`) | Default in `TracedGenerator` | Eager only (`tt-mnist --fusion`); `tt-mnist/src/trace.rs` hardcodes `InnerBackend = TtBackend` |
+| Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default |
 | Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
 | Stateful optimizers, learning-rate schedules | N/A | On one card; data parallel (`GroupTrace`, `capture_training`) takes SGD without momentum at one learning rate only ([traced execution](../guide/traced-execution.md#training)) |
 
 ## Implementation steps
-
-### Phase 1: Burn fusion (`Autodiff<Tt>`) in traced training
-
-- [ ] **Generalize trace helpers beyond `TtBackend`** in [trace.rs](../../crates/tt-mnist/src/trace.rs). Parameterize
-  `StepState for Trained`, `ParamCollector`, `collect_parameter_updates`, `ensure_resident`, and primitive extractors
-  over `Autodiff<Tt>` (also `crates/tt-mnist/src/train_traced.rs`, `crates/tt-mnist/src/dp.rs`,
-  `crates/tt-mnist/src/cli.rs`, and `Column` in `crates/burn-tt/src/resident.rs` if resident datasets are used) using
-  `burn_tt::resolve_float_tensor` (`pub`) and `burn_tt::resolve_int_tensor` (`#[doc(hidden)] pub`, both under
-  `burn-tt`'s `fusion` feature).
-- [ ] **Fuse a layer's `relu` in training.** After an `add` whose sum the backward pass keeps, `relu` runs as two ops on
-  `Tt`, where `TtBackend` runs one. Measure what that costs before writing a fused form that keeps the sum.
-
-### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
-
-- [ ] **Share `TracedInference`'s capture plumbing** in `crates/burn-tt/src/trace/passes.rs` (`Captures`,
-  `capture_planned`, and the `take` retry loop for `ProgramsScattered` / `ProgramsCrowded` / `Outlived`).
-  `trace/training.rs` already shares `trace/capture.rs::own_buffer`; route `TracedTrainingStep`'s capture through
-  `may_build()`, `numerics::Capture`, `forgetting_failures`, and that retry loop. Support `set_capture_reuse` for
-  training captures so freed forward/backward intermediates do not stay pinned for the trace's lifetime.
-- [ ] **Batch state write-backs.** Change `write_back` in `crates/burn-tt/src/trace/capture.rs` (shared by both
-  `GroupTrace` and `TracedInference`) to group pairs by device and call `server::copy_all_into` (measure the copy cost
-  before considering in-place parameter updates; drop in-place updates if under 3%).
-- [ ] **Expose trace inspection APIs** on `TracedTrainingStep` (and `GroupTrace`): `ops()`, `footprint()`,
-  `set_name()`, `run_profiled()`, and `numerics()`.
-- [ ] **Safe L1 residency planning for training.** Add multi-pass planning for `TracedTrainingStep` without
-  double-mutating parameter buffers during the plan pass (for example, skipping write-backs or saving/restoring during
-  planning before executing the planned capture).
 
 ### Phase 3: Stateful optimizers and fused AdamW
 
@@ -139,15 +108,11 @@ are updated and exchanged.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
 
-- [ ] **Replace serial per-index `select_add_rows_jobs`** in [select_add.rs](../../crates/tt-kernels/src/tensor/select_add.rs). Today
-  it emits three serial steps (gather, ADD kernel, scatter) per token index `j in 0..n` to preserve exact index-order
-  accumulation; replace with a grouped/sorted or segmented row accumulation that scales to `batch * seq >= 2,048-8,192`.
-- [ ] **Port `conv2d` backward off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs) onto
-  chunkless NHWC, and streamline `avg_pool2d` / `max_pool2d_with_indices` backward
-  ([pool.rs](../../crates/burn-tt/src/ops/pool.rs)), grouped and 3-D convolutions, and pooling where `C % 32 != 0`.
+- [ ] **Port grouped and 3-D convolutions off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs),
+  forward and backward.
 - [ ] **Define and gate a BF16 mixed-precision training contract.** Keep F32 master weights, run activations and
   gradients in BF16 with a derived loss-curve bound against F32 (addressing the current ~6.6x slowdown of
-  `tt-mnist --bf16` against 0.80-0.81 ms F32), and support BF16 gradient reduction in [distributed.rs](../../crates/burn-tt/src/distributed.rs).
+  `tt-mnist --bf16` against 0.76-0.78 ms F32), and support BF16 gradient reduction in [distributed.rs](../../crates/burn-tt/src/distributed.rs).
 
 ## Verification and acceptance
 
@@ -166,8 +131,8 @@ are updated and exchanged.
   ```
 - Silicon training gates (card 0; `--device all` only for `step294`/`step295`/`step296`):
   `step12_mnist`, `step40_burn_trace`, `step59_burn_transformer`, `step89_mnist_cnn`, `step96_mixed_bfp_mnist`,
-  `step484_fusion_training`, `step487_traced_training`, `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet`, `step300_resident_batch`, plus the new
-  `Autodiff<Tt>`, stateful-optimizer, and LoRA gates.
+  `step484_fusion_training`, `step487_traced_training`, `step490_traced_fused_training`, `step294_dp_mnist`, `step295_dp_traced`, `step296_dp_ethernet`, `step300_resident_batch`, plus the new
+  stateful-optimizer and LoRA gates.
 - Benchmarks: `cargo xtask bench --filter bench_training` (plus the new LoRA benchmark). Update
   [performance-scoreboard.md](../learnings/performance-scoreboard.md) and append conditions/run IDs to
   [performance-log.md](../learnings/performance-log.md) for every phase that moves a row.

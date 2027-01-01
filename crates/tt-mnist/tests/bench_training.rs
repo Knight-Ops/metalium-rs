@@ -10,72 +10,9 @@
 //! curve agreeing with burn-flex's (the binary checks ten checkpoints), the transformer's final
 //! loss on the card within 0.01 of burn-flex's.
 
-use std::process::Command;
+mod bench_support;
 
-/// The card `cargo xtask silicon` names (`TT_SILICON_DEVICE`), else 0.
-fn card() -> String {
-    std::env::var("TT_SILICON_DEVICE").unwrap_or_else(|_| "0".into())
-}
-
-fn tt_mnist(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_tt-mnist"))
-        .args(["--card", &card()])
-        .args(args)
-        .output()
-        .expect("running tt-mnist");
-    let text =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "tt-mnist {args:?} failed:\n{text}");
-    text
-}
-
-/// `(median, p10, p90)`.
-fn stats(mut v: Vec<f64>) -> (f64, f64, f64) {
-    v.sort_by(|a, b| a.partial_cmp(b).expect("a sample is NaN"));
-    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-    (at(0.5), at(0.1), at(0.9))
-}
-
-/// A `MEASURE` line and its `BENCH` record, in `tt_tests::bench`'s format.
-fn report(key: &str, samples: Vec<f64>) {
-    let n = samples.len();
-    let (median, p10, p90) = stats(samples);
-    println!("MEASURE [host] {key:<44} {median:>10.3} ms (p10 {p10:.3}, p90 {p90:.3}, n {n})");
-    println!(
-        "BENCH {{\"kind\":\"result\",\"key\":\"{key}\",\"unit\":\"ms\",\"timed\":\"host\",\
-         \"median\":{median},\"p10\":{p10},\"p90\":{p90},\"n\":{n}}}"
-    );
-}
-
-/// Milliseconds a step from a `937 training steps   1.31s  (1.4 ms/step; first 41ms, then
-/// 1.36 ms/step)` line: the steps after the first, as the transformer's row is (the first builds
-/// programs and, traced, captures and measures its products' blocks). Without a `then`, the total
-/// over the steps, which keeps the digits the binary's rounding drops.
-fn ms_per_step(line: &str) -> f64 {
-    if let Some(then) = line.split("then ").nth(1) {
-        return then
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.parse().ok())
-            .expect("milliseconds a step after the first");
-    }
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let steps: f64 = words[0].parse().expect("a step count");
-    let total = words[3];
-    let ms = if let Some(ms) = total.strip_suffix("ms") {
-        ms.parse::<f64>().expect("milliseconds")
-    } else {
-        total
-            .strip_suffix('s')
-            .expect("seconds")
-            .parse::<f64>()
-            .expect("seconds")
-            * 1e3
-    };
-    ms / steps
-}
-
-const RUNS: usize = 3;
+use bench_support::{ms_per_step, report, tt_mnist, RUNS};
 
 fn mnist(key: &str, extra: &[&str]) {
     let (mut card, mut host) = (Vec::new(), Vec::new());
@@ -96,7 +33,9 @@ fn mnist(key: &str, extra: &[&str]) {
             .and_then(|l| l.split_whitespace().last())
             .and_then(|a| a.trim_end_matches('%').parse().ok())
             .expect("the card's test accuracy");
-        assert!(accuracy >= 90.0, "{key}: test accuracy {accuracy}%\n{out}");
+        // One epoch takes the CNN to 78.7% on burn-flex, and the MLPs past 90%.
+        let floor = if extra.contains(&"cnn") { 75.0 } else { 90.0 };
+        assert!(accuracy >= floor, "{key}: test accuracy {accuracy}%\n{out}");
         assert!(
             out.contains("loss curves agree"),
             "{key}: the loss curves disagree\n{out}"
@@ -120,10 +59,34 @@ fn mnist_default() {
 
 #[test]
 #[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
+fn mnist_cnn() {
+    mnist("MNIST CNN", &["--model", "cnn"]);
+}
+
+#[test]
+#[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
+fn mnist_default_fused() {
+    mnist("MNIST 784-512-256-10 fused", &["--fusion", "--train-trace"]);
+}
+
+#[test]
+#[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
 fn transformer() {
+    transformer_with("transformer", &[]);
+}
+
+#[test]
+#[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
+fn transformer_fused() {
+    transformer_with("transformer fused", &["--fusion", "--train-trace"]);
+}
+
+fn transformer_with(key: &str, extra: &[&str]) {
     let (mut card, mut host) = (Vec::new(), Vec::new());
     for _ in 0..RUNS {
-        let out = tt_mnist(&["--model", "transformer"]);
+        let mut args = vec!["--model", "transformer"];
+        args.extend_from_slice(extra);
+        let out = tt_mnist(&args);
         let ms = |who: &str| -> f64 {
             out.lines()
                 .find(|l| l.contains(who) && l.contains("ms/step"))
@@ -151,6 +114,6 @@ fn transformer() {
             finals[1]
         );
     }
-    report("tt-mnist transformer training, card", card);
-    report("tt-mnist transformer training, burn-flex", host);
+    report(&format!("tt-mnist {key} training, card"), card);
+    report(&format!("tt-mnist {key} training, burn-flex"), host);
 }

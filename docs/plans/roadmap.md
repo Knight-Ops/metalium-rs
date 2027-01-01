@@ -25,13 +25,14 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 In execution order:
 
 1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
-   ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4 is next.
-2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, and Qwen4/Glimmer polish
+   ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4's
+   experts wait for the owner's decision.
+2. [serving-and-models.md](serving-and-models.md) — paged KV cache and Qwen4/Glimmer polish
    (Inkling 2 Mini stays on hold).
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
    reads under the work before them, bounded before anything is built.
-5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
+5. [training.md](training.md) — `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
    harness, and (if gated by profiles) verified single-dispatch megakernels. Its GEMM test's bound clears
@@ -39,8 +40,8 @@ In execution order:
 
 ## Prefill
 
-The plan, with its own list, is [prefill.md](prefill.md): Qwen4's route table, its hyper-connection reads and the experts'
-wait for room, dense `A` multicast from spare units (bound cleared, not built), and smaller items. Also open:
+The plan, with its own list, is [prefill.md](prefill.md): Qwen4's hyper-connection reads and its experts' repeated weight
+reads, dense `A` multicast from spare units (bound cleared, not built), and smaller items. Also open:
 
 - [ ] A limit an op, not one for the whole trace, for tensors kept in L1 that one unit writes and reads
   ([l1-residency.md](../guide/l1-residency.md)). Needs a gate that no peer's write can land there after a pruned
@@ -126,8 +127,7 @@ wait for room, dense `A` multicast from spare units (bound cleared, not built), 
 
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
-- [ ] `presence_penalty` for Qwen4 (its model card recommends 1.5 without thinking), and log probabilities.
-- [ ] A silicon gate for Qwen3.5-4B served; `tt-serve-switch` timed with real models.
+- [ ] The presence penalty and log probabilities checked on two cards, with Qwen4's and Muse Glimmer's guesses.
 
 ## Startup and traces
 
@@ -179,10 +179,8 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
   weights.
 - [ ] LoRA on the generic Llama loader, timed beside tt-train; then data parallel over the adapters only.
 - [ ] Fused forward and backward kernels: LayerNorm, cross-entropy, attention, SwiGLU.
-- [ ] Paths that still run in small pieces: convolution's backward, `max_pool2d_with_indices`, average pooling,
-  grouped and 3-D convolutions, pooling where `C % 32 != 0`.
+- [ ] Paths that still run in small pieces: grouped and 3-D convolutions, pooling in BF16 and F16.
 - [ ] A BF16 training contract with a loss-curve bound against F32; BF16 gradients in data-parallel training.
-- [ ] Parameters updated in place in a traced step (estimated 2-5%; measure the copies first, drop it under 3%).
 - [ ] The tiny transformer's eager step is ~10% slower on every tile than on one.
 
 ## Burn backend and conformance

@@ -51,9 +51,9 @@ pub(crate) use attachments::{
 pub(crate) use card::card_engine_with_elementwise;
 pub(crate) use client::*;
 pub(crate) use donation::{
-    copy_all_into, donate, donated_since, is_written_in_place, scatter_row_segments_into,
-    scatter_rows_into, undonate, write_blocks_into, write_generation, write_row_runs_into,
-    write_state_rows, written_in_place,
+    copy_all_into, donate, donated_since, is_written_in_place, keep_zero_padding,
+    scatter_row_segments_into, scatter_rows_into, undonate, write_blocks_into, write_generation,
+    write_row_runs_into, write_state_rows, written_in_place,
 };
 pub(crate) use ids::Ids;
 pub(crate) use ids::{name_buffer, resolved};

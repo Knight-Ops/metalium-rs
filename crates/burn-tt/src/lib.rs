@@ -43,6 +43,7 @@ mod host_rows;
 mod matmul_mode;
 pub mod mesh_group;
 pub mod mesh_pair;
+mod native;
 mod numerics;
 pub mod opener;
 mod ops;
@@ -68,6 +69,7 @@ mod views;
 pub use error::TtError;
 pub use host_rows::{rows_from_host, rows_to_host, TileRows};
 pub use matmul_mode::MatmulMode;
+pub use native::NativeBackend;
 pub use numerics::{numerics, Numerics};
 #[doc(hidden)]
 pub use ops::attention_fallbacks_named;
@@ -100,16 +102,16 @@ pub use ops::sigmoid::sigmoid;
 pub use ops::{
     attention_bounded, attention_bounded_folded, attention_bounded_on, attention_online,
     attention_online_folded, attention_partials, attention_partials_folded, attention_sinks,
-    attention_sinks_folded, combine_dense, fold_row, hyper_read_mix, hyper_write_norm, leave_out,
+    attention_sinks_folded, combine_dense, fold_row, hyper_read_mix, hyper_write_norm,
     matmul_grouped, matmul_grouped_dense, matmul_routed, matmul_routed_pair, moe_grouped_fused,
     route_pages, routed_rows_max, row_products, select_dense, set_accurate_matmul_slicing,
-    set_exact_matmul_chunk_products, sum_cards, top_k_ids, top_k_pick_normalize, BoundedBias,
-    BoundedKeys, DenseRows, Pages, PartialAttention, ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
-    BOUNDED_MASKED,
+    set_exact_matmul_chunk_products, sum_cards, top_k_ids, top_k_pick_normalize,
+    unselected_positions, BoundedBias, BoundedKeys, DenseRows, Pages, PartialAttention,
+    ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
 };
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
-pub use probe::{probe_free, probe_free_count};
+pub use probe::{probe_free, probe_free_count, probe_refuse_captures};
 pub use random::Draw;
 pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,

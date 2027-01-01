@@ -120,6 +120,8 @@ pub const SMOKE: &[&str] = &[
     // one product a convolution and one fold a pool, on NHWC views.
     "step178_select_taps::",
     "step179_nhwc_conv_pool::",
+    "step494_conv_backward::",
+    "step495_pool_tables::",
     // A native `cat` and `repeat_dim`: one row gather or one element repack, not a zero-fill
     // and a `slice_assign` a piece.
     "step180_native_cat::",
@@ -143,15 +145,14 @@ pub const SMOKE: &[&str] = &[
     // fixed cache's write of one row a head, not the whole cache (roadmap Track 2 item 6, step 6).
     "step189_scatter_rows::",
     "step387_unordered_row_scatter::",
-    // A row's k best without a sort, as Qwen4's QSA indexer chooses key groups.
-    "step391_leave_out::each_row",
+    // The mask of each row's k best blocks of positions, as Qwen4's QSA indexer chooses key groups.
+    "step391_unselected_positions::each_row",
+    "step391_unselected_positions::burn_s_op",
     "step470_host_slots",
     // Many tensors copied into others in one op: how a sequence's running state is kept.
     "step471_copies_in_one_op",
     // What a session leaves in the Vector Unit, which no reset bit may clear on Blackhole.
     "step472_vector_unit_reset::",
-    "step391_leave_out::the_mask_s_rows",
-    "step391_leave_out::burn_s_op",
     // The ids of a row's k best at any length, as a tree of short choices, and the rows they name
     // gathered from a cache a block a read: a sparse attention's step (ADR 0009).
     "step434_wide_top_k::one_level",
@@ -241,6 +242,11 @@ pub const SMOKE: &[&str] = &[
     "step486_numbers_read::",
     // A replayed training step with its optimizer's moments and changing numbers, bit for bit the eager one.
     "step487_traced_training::",
+    // ... and on `Autodiff<Tt>`, whose ops are fused on another thread than the one that notes them.
+    "step490_traced_fused_training::",
+    "step491_training_captures::",
+    "step492_training_inspection::",
+    "step496_training_residency::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.
@@ -345,9 +351,10 @@ pub const SMOKE: &[&str] = &[
     // The performance contract's model gate (ADR 0006) on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-    // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
+    // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B and Qwen3.5-4B, one card, each streamed
     // greedy reply the traced generator's own.
     "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+    "silicon_serve::qwen3_5_4b_serves_its_own_greedy_reply_on_one_card",
     // A server stopped while its traces are built closes the card, which computes after.
     "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
     // Tensor parallelism (`docs/guide/multi-card.md`): the 1.7B's decode over cards 0
@@ -379,6 +386,7 @@ pub const SMOKE: &[&str] = &[
     "step293_dp_all_reduce::",
     "step294_dp_mnist::",
     "step295_dp_traced::",
+    "step493_group_trace_inspection::",
     // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
     "step296_dp_ethernet::",
     // A layer pipeline's hop between the cards, and its stages overlapped (`burn_tt::mesh_pair`).
@@ -407,6 +415,9 @@ pub const SMOKE: &[&str] = &[
     // interleaved weight's bits, and the exact product.
     "step383_grouped_by_column::",
     "step384_grouped_experts_reuse::",
+    // The route table of a chunk's picks: every one on one expert or off the card, and a captured table over other ids.
+    "step351_route_pages::degenerate_routings",
+    "step351_route_pages::a_captured_table",
     // ... and on one card with no zero block: unused pages name a block past the weight's and are
     // skipped, the last page too (`route::Unused::Skipped`).
     "step410_one_card_skipped_pages::",

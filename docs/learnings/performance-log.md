@@ -18,6 +18,9 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
 | [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
+| [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
+| [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
+| [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
 | [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
 | [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
 | [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
@@ -507,6 +510,104 @@ gives 157 (`1798781371`), against a line of 150.
 - `[4,16,4]` and `[8,8,4]` leave 23 units free for senders.
 - The weight stream at 256 rows: 210-220 as built, 162-166 without its strips' reads, 99 in L1, 208 with the movers alone. Its `B` binds.
 - Left out of the table: the 256-row arm "without any gathers" of `1798777257`, 233 TFLOPS at HiFi4, above what 112 units can compute.
+
+## Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops (2027-01-01, cards 0 and 1)
+
+Performance contract. An attention layer's chunk masks, for each query, every position outside the blocks its indexer chose. The choice came out
+as a flag a block, which seven more ops repeated over the block's positions, turned over and joined with the causal mask, each through
+GDDR as wide as the cache. Now the choice is written as a bit a block, and one op writes the finished mask from the bits and each
+query's count of visible positions (`crates/tt-kernels/src/choice_mask.rs`). The same mask bit for bit.
+
+| | Before | After |
+|---|--:|--:|
+| Four layers, one card, a chunk of 1,024 rows, card clock, the route table as now (`1798780704`, `1798786296`) | 71.95 ms, 264 ops | 68.98 ms, 257 ops |
+| Four layers, 8,192 tokens in 1,024-row chunks (`1798785658`, `1798785813`, then `1798785607`, `1798785764`) | 586.3, 593.8 | 562.8, 560.3 |
+| **Forty layers, two cards, 2,048-row chunks** (`1798791964`, `1798792185`) | 2,917.3 | **2,738.8** |
+| the same from the final code, the old arm and its knobs removed (`1798791169`) | | 2,745.1 |
+| Forty layers, 1,024-row chunks, with the route table's change too (`1798792391`, `1798791379`) | 2,989.7 | 2,775.3 |
+| the same as served, with the guessing layer (`1798784558`, `1798791534`) | 3,030.1 | 2,810.3 |
+
+The op alone for 2,304 blocks of four on 120 units: 349 us for 1,024 rows, 57 for 32, 48 for one.
+
+Three more runs with the new mask on four layers were disturbed (651.2 ms in 1,024-row chunks; 571.9 and 593.8 in 2,048, against 525.3 and 527.6
+with the old one): their first chunk waited 36 to 58 ms for its n-gram rows from the host, against 7 to 19, while others built on it. The
+same waits are in runs from before the mask (`1798781593`, `1798782059`, `1798782134`). The pair on forty layers ran on a quiet host.
+
+Forty layers gain 6.1%, more than the 4.1% of the card clock on four; why was not looked into. A decode step takes 50.57 ms against 50.33, and 50.41 from
+the final code; a greedy round of two guesses 91.76 against 92.68.
+
+**Agreement**, forty layers, the final code: top-1 94.53%, top-5 100%, PCC 0.99062 over 128 positions (`1798789689`). 2,048 positions of a text after a prompt read
+under the mask: 2.23975 nats, against 2.23312 when read by chosen blocks, -0.0066 with a standard error of 0.0036 (`1798790444`).
+
+## Qwen4-35B-A3B: a prefill under 3 s (2027-01-01, cards 0 and 1)
+
+Performance contract, 8,192 tokens, cache 10,240 in 2,048-row chunks and 9,216 in 1,024-row ones, blocks pinned, host clock, medians.
+Main had become faster since the last whole-model run (3,170.7 ms, 2026-12-23); by which change was not looked into. Before this work
+it took 2,999.5 to 3,003.1 ms (`1798783882`, `1798784378`, `1798791738`).
+
+**The route table in fewer ops over more units.** A pick's slot had come from a table of tokens by experts, 16 timed groups of small ops a
+layer, the longest on 9 and 32 units. Now each tile row of tokens counts its picks of each expert in one job, two sums give each
+expert its first slot, and each tile row deals its own picks their slots in another (`crates/tt-kernels/src/sfpu/route.rs`). Whole
+numbers, the same table bit for bit.
+
+| | Before | After |
+|---|--:|--:|
+| The table, a layer of a 1,024-row chunk, card clock (`1798780317`, `1798786296`) | 0.83 ms | 0.29 ms |
+| Four layers, one card, a chunk of 1,024 rows, card clock (`1798780317`, `1798780704`) | 74.18 ms | 71.95 ms |
+| the same, of 2,048 rows (`1798780430`, `1798780557`) | 130.71 | 127.20 |
+| Four layers, 8,192 tokens in 1,024-row chunks, A B B A (`1798779948`-`1798780075`) | 598.8, 597.8 | 582.9, 582.5 |
+| the same in 2,048-row chunks (`1798779741`-`1798779901`) | 540.7, 542.3 | 532.7, 527.5 |
+| **Forty layers, two cards, 2,048-row chunks** (`1798791738`, `1798791964`) | 2,999.5 | **2,917.3** |
+
+**A BF16 operand for the dense products, dropped.** The DeltaNet's, the attention's and the hyper-connections' products read a BF16
+`A`, rounded once where it is made. The agreement holds: top-1 94.53%, top-5 100%, PCC 0.98997 over 128 positions (`1798782455`;
+floors: top-1 94.09%, top-5 98%, PCC 0.98734). It is not faster: forty layers 3,011.6 ms (`1798784157`) against the two runs above, a
+decode step 51.70 ms against 50.52 and 50.62. On four layers no part of it gained by itself (`1798777575`-`1798777846`).
+
+**Every expert in BFP4, for its speed alone.** Packer's rounding, agreement not measured. Forty layers as served, 1,024-row chunks
+with the guessing layer, one build, both with the route table as it was:
+
+| | BFP8 (`1798784558`) | BFP4 (`1798785078`) | |
+|---|--:|--:|--:|
+| Prefill | 3,030.1 ms | 2,775.8 ms | -8.4% |
+| Greedy round of two guesses | 92.68 | 90.30 | -2.6% |
+| Sampled round | 95.26 | 92.43 | -3.0% |
+| Decode step | 50.15 | 49.60 | -1.1% |
+
+Four layers: 599.3 -> 553.4 ms in 1,024-row chunks, 535.9 -> 510.7 in 2,048 (`1798779487`-`1798779628`).
+
+**The fused experts' blocks held two at a time, dropped.** In 2,048-row chunks 529.9 and 530.5 ms with one, 535.6 and 530.2 with two
+(`1798781684`-`1798781902`). In 1,024-row chunks other work on the host disturbed the runs.
+
+**What an expert's weights read once for two pages could give.** With the weights of every second page not read at all, four layers
+take 550.6 ms (1,024 rows, `1798780225`) and 495.0 (2,048, `1798780114`), 32 ms less either way; with no weights read, 532.4 and 478.7.
+
+**Agreement** with the route table and the mask of the next change, forty layers: top-1 94.53%, top-5 100%, PCC 0.99062
+(`1798789689`). A decode step stays at 50.3-50.6 ms.
+
+## Switches between models that share the cards (2027-01-01, cards 0 and 1)
+
+`tt-serve-switch` over real servers, performance contract, release (`step488_model_switch`). Qwen4-35B-A3B at 131,072 positions (one
+slot, a layer pipeline) and Muse Glimmer 1.5 at 263,040 (four slots, tensor parallel, its drafter) each need both cards and give
+way at once (`--hold 0`). Seconds from a request for the model that is not there to its whole reply of 32 tokens, the stop of the
+other one in it; block choices measured by earlier starts; one run each, builds of other sessions held during the later switches:
+
+| To | First, traces built | Later ones, `1798792755` | Later ones, `1798796182` |
+|---|--:|--:|--:|
+| Qwen4 | 174-175 | 71, 80, 72 | 71, 53, 54 |
+| Muse Glimmer | 457 | 456, 454, 456 | **46, 40, 40** |
+
+- **A server that was stopped soon after its first start lost its traces.** They are written in the background, and Muse Glimmer's (29 GB,
+  most of it zeros) were not on the disk when its process ended, so every start built them again (`1798792755`). `tt-serve` now
+  finishes writing before it exits: 7 s after the cards were closed, once (`1798796182`).
+- **Where a later switch goes:** Qwen4 stops in 3 s and Muse Glimmer in 9, 20 the first time. Qwen4 is there 40-48 s after its start,
+  23-30 of them its weights, and Muse Glimmer after 36-42. Then the first token: of Qwen4's 53-71 s, 9 to 20 were the other's stop.
+- **From nothing,** block choices too, Qwen4 was there after 849 s (`1798786453`, which ended there: the test had not linked the
+  drafter), and Muse Glimmer after 1,046 (the first start of `1798792755`; 457 above is `1798796182`'s).
+- Every reply was the model's first one again, and no file of saved traces was written twice.
+- **Two models of one card at once** (`1798778106`, `--hold 3600`), SmolLM2-1.7B and Qwen3.5-4B, both with `layout = "0"`, on cards 0 and 1:
+  256 greedy tokens in 2.03, 1.93 and 1.91 s beside the other and 2.02 alone, and in 6.85, 6.78 and 6.77 s and 6.86 alone; the same text.
+  Both there from nothing after 1,288 s, built at once.
 
 ## The host lays out tiles a face row at a time (2026-12-30, card 0)
 
@@ -17695,3 +17796,39 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   2.82e-3 (`T`), 3.14e-3 and 4.17e-3 (`A`). `T` matters to the state, and more the more alike the keys: 5.49e-3 to 3.66e-3 with keys alike
   0.95, where merging it from leaves of 8 costs 6.21e-2. The fused op, which solves in F32, gives 2.38e-3 and 2.11e-3, and 1.29e-3 and
   7.63e-4 with the in-order part exact. A refinement step on `T` or blocks of 16 change little.
+- **A traced training step on `Autodiff<Tt>`** (2026-12-31, card 0, `9c3c51a1`, reference contract, one profiled run of `tt-mnist`,
+  784-512-256-10 at a batch of 64, `1798779480`): the replay takes the card 0.58 ms, and 0.59 on `TtBackend`. The fused optimizer saves
+  31 us (74.2 -> 43.1). A layer's `relu`, one op with its sum on `TtBackend` and two here because the backward pass reads the
+  sum, costs 27.6 us more: 10.8 and 6.3 forward, 5.3 and 5.2 backward. Losses and parameters are equal bit for bit.
+- **A layer's `relu` fused in training on `Autodiff<Tt>`, dropped** (2027-01-01, card 0, reference contract, `tt-mnist --fusion`, 784-512-256-10, medians of
+  three runs each, turn about on a quiet host): six runs an arm 0.845 -> 0.838 ms a step (`1798788081`-`1798788306`), four an arm,
+  from times not rounded to 0.01 ms, 0.843 -> 0.835 (`1798788775`-`1798788918`). The card's replay, profiled: 0.59 -> 0.56 ms (`1798788372`, `1798788571`). The
+  transformer 2.91 -> 2.89, two runs an arm beside other builds (`1798787451`-`1798787555`).
+- **Inference through the shared capture code and the state's one write-back** (2027-01-01, card 0, reference contract, `cargo xtask bench
+  --filter smollm2_decode_traced --filter vit_tiny_forward_traced`, before, after, after, before on a quiet host, `1798788008`-`1798788057`, `ce751074` against `7e4c3d86`): SmolLM2-135M's
+  traced decode step 7.93 and 7.88 ms before, 7.79 and 7.75 after, its replay 7.34 and 7.34 -> 7.19 and 7.19; 392 ops in each. ViT-tiny's forward pass 6.09
+  and 6.04 -> 5.91 and 5.87.
+- **A trace's state written back in one op** (2027-01-01, reference contract, `cargo xtask bench`, one binary with a switch that is not kept, turn about, medians
+  of three runs in training and nine replays in inference). Against an op a tensor: SmolLM2-135M's traced decode step 7.95, 7.94 and 7.90 -> 7.76, 7.79 and 7.78 ms, its replay 7.35,
+  7.35 and 7.34 -> 7.19, 7.19 and 7.20 (card 0, `1798798338`-`1798798398`); ViT-tiny, which has no state, 5.88-6.05 and 6.02-6.06, so that the entry
+  before this one's 2-3% for it was not the change's. The transformer on two cards 3.85-3.88 -> 3.96-3.98 ms, slower (`1798798046`-`1798798116`), and MNIST on
+  two cards 1.44-1.45 and 1.43-1.45 (`1798797543`-`1798797769`, two builds). One card's training step, which had the one op before: no difference (`1798798479`-`1798798620`).
+  So one card's inference writes its state back in one op, and a training trace of parameters by an op a tensor.
+- **L1 residency planning in traced training** (2027-01-01, card 0, `821478e0`, reference contract, `cargo xtask bench --filter bench_training`, medians of three
+  runs, `TT_RESIDENCY=0` against the default, turn about). 784-512-256-10: 0.83 and 0.83 ms a step without, 0.76 and 0.78 with (7%); under `--fusion` 0.87 and
+  0.86 -> 0.85 and 0.86. The transformer: 2.87, 2.87 and 2.87 -> 2.65, 2.65 and 2.64 (8%); under `--fusion` 2.89 three times -> 2.65, 2.63 and 2.63. Without:
+  `1798787770` (its first minute beside builds), `1798787955`, `1798789597`; with: `1798787837`, `1798787901`, `1798789610`. Predicted: 5-15% and 3-10%.
+- **Training on two cards, measured again** (2027-01-01, cards 0 and 1, reference contract, `cargo xtask bench --device all --filter bench_data_parallel`, medians of three runs,
+  `1798799529`, `1798799599`, `1798799670`): MNIST's 784-512-256-10 with its data on the cards 1.42-1.46 ms per 128 images, burn-flex 7.51-7.73; the transformer 3.82-3.89 ms per
+  8 sequences, burn-flex 7.71-7.83. The rows this replaces had 1.62 and 4.25 (2026-11-29). L1 planning is off for these traces.
+- **`select_add` along rows, 32 additions a tile** (2027-01-01, card 0, `be8dc466` against main `f87f5ed4`, reference contract, `cargo xtask bench`, before, after,
+  after, before). The transformer's training step: 2.86 and 2.86 ms -> 2.42 and 2.43 (15%; `1798789572`-`1798789591`, a quiet host). Predicted: 25-35%, from a
+  profile in which `select_add` was 1,167 us of 3.05 ms (`1798779814`). `select_add_by_length`, rows added to a `[4096, 256]` table: 128 rows 3,729 -> 2,819 us, 2,048
+  rows 53.43 -> 38.80 ms, 8,192 rows 212.5 -> 154.0 (`1798787402`-`1798787439`, beside builds of another session; the two runs of each arm agree within 0.1%). What is left is mostly
+  the mover's: a select record a row.
+- **`conv2d`'s gradients as one select and one product each** (2027-01-01, card 0, `25d9cc6c` against main `f87f5ed4`, reference contract, `cargo xtask bench --filter
+  bench_training::mnist_cnn`, medians of three runs, turn about on a quiet host): the CNN's step 27.97 and 27.98 ms -> 24.53 and 24.51 (12%; `1798788938`, `1798789468` and
+  `1798789043`, `1798789268`), burn-flex 1.18-1.34. No gain was predicted beforehand. The row this replaces had 31.4 ms, of an older build.
+- **Pooling by a select a tap** (2027-01-01, card 0, `32487346` against `25d9cc6c`, reference contract, `cargo xtask bench --filter bench_training::mnist_cnn`, medians of
+  three runs, turn about on a quiet host): the CNN's step 24.53 and 24.51 ms -> 16.63 and 16.37 (33%; `1798789043`, `1798789268` and `1798789138`, `1798789203`), burn-flex
+  1.27-1.34. No gain was predicted beforehand.

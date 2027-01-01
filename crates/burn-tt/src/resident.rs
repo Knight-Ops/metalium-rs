@@ -15,23 +15,25 @@
 //! tell, before uploading anything: a dataset never grows GDDR unless its caller asked and it
 //! fits.
 //!
+//! **Backend.** A set is `TtBackend`'s, or `Tt`'s where the step that reads it is fused.
+//!
 //! **Contract.** A select copies rows: the batch is the host-written batch bit for bit.
 
 use burn_tensor::{DType, Int, Tensor, TensorData};
 
 use crate::error::TtError;
-use crate::{TtBackend, TtDevice};
+use crate::{NativeBackend, TtBackend, TtDevice};
 
 /// One column of a [`ResidentSet`], `[N, w]` on its device.
 #[derive(Clone, Debug)]
-pub enum Column {
-    Float(Tensor<TtBackend, 2>),
-    Int(Tensor<TtBackend, 2, Int>),
+pub enum Column<B: NativeBackend = TtBackend> {
+    Float(Tensor<B, 2>),
+    Int(Tensor<B, 2, Int>),
 }
 
-impl Column {
+impl<B: NativeBackend> Column<B> {
     /// The float column, or `None`.
-    pub fn float(self) -> Option<Tensor<TtBackend, 2>> {
+    pub fn float(self) -> Option<Tensor<B, 2>> {
         match self {
             Column::Float(t) => Some(t),
             Column::Int(_) => None,
@@ -39,7 +41,7 @@ impl Column {
     }
 
     /// The int column, or `None`.
-    pub fn int(self) -> Option<Tensor<TtBackend, 2, Int>> {
+    pub fn int(self) -> Option<Tensor<B, 2, Int>> {
         match self {
             Column::Int(t) => Some(t),
             Column::Float(_) => None,
@@ -49,10 +51,10 @@ impl Column {
 
 /// A dataset's columns resident on one device ([module](self)).
 #[derive(Clone, Debug)]
-pub struct ResidentSet {
+pub struct ResidentSet<B: NativeBackend = TtBackend> {
     device: TtDevice,
     rows: usize,
-    columns: Vec<Column>,
+    columns: Vec<Column<B>>,
     bytes: u64,
 }
 
@@ -73,7 +75,7 @@ fn within_half(bytes: u64, free: u64) -> Result<(), TtError> {
     Ok(())
 }
 
-impl ResidentSet {
+impl<B: NativeBackend> ResidentSet<B> {
     /// Upload `columns` (each with the same leading dimension `N`; F32 or I32) to `device`,
     /// refused before anything moves if they would take more than `max_bytes` as stored, or
     /// more than half the device's free GDDR.
@@ -127,13 +129,13 @@ impl ResidentSet {
                 c.shape = vec![rows, width].into();
                 match c.dtype {
                     DType::F32 => {
-                        let t = Tensor::<TtBackend, 2>::from_data(c, device);
-                        t.clone().into_primitive().tensor().ensure_resident();
+                        let t = Tensor::<B, 2>::from_data(c, device);
+                        B::float_native(t.clone().into_primitive().tensor()).ensure_resident();
                         Column::Float(t)
                     }
                     _ => {
-                        let t = Tensor::<TtBackend, 2, Int>::from_data(c, device);
-                        t.clone().into_primitive().ensure_resident();
+                        let t = Tensor::<B, 2, Int>::from_data(c, device);
+                        B::int_native(t.clone().into_primitive()).ensure_resident();
                         Column::Int(t)
                     }
                 }
@@ -175,18 +177,17 @@ impl ResidentSet {
 
     /// An index tensor of `rows` on the set's device, checked: a batch's selection, and a traced
     /// step's input (each replay writes its rows as `u32`s).
-    pub fn indices(&self, rows: &[u32]) -> Result<Tensor<TtBackend, 1, Int>, TtError> {
+    pub fn indices(&self, rows: &[u32]) -> Result<Tensor<B, 1, Int>, TtError> {
         self.check(rows)?;
         let v: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
-        let t =
-            Tensor::<TtBackend, 1, Int>::from_data(TensorData::new(v, [rows.len()]), &self.device);
-        t.clone().into_primitive().ensure_resident();
+        let t = Tensor::<B, 1, Int>::from_data(TensorData::new(v, [rows.len()]), &self.device);
+        B::int_native(t.clone().into_primitive()).ensure_resident();
         Ok(t)
     }
 
     /// Each column's rows `indices` (1-D I32, on the set's device), selected on the card:
     /// `[indices.len(), w]` a column.
-    pub fn batch(&self, indices: &Tensor<TtBackend, 1, Int>) -> Vec<Column> {
+    pub fn batch(&self, indices: &Tensor<B, 1, Int>) -> Vec<Column<B>> {
         self.columns
             .iter()
             .map(|c| match c {

@@ -117,6 +117,16 @@ pub trait GroupOps {
     /// Write each card's inputs, replay `jobs`' traces at once with their exchanges, wait for
     /// them all, read each card's outputs back. No two traces are of the same card.
     fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError>;
+    /// [`GroupOps::replay`] of one trace, each card's data movers stamping its entries
+    /// ([`crate::TracedInference::run_profiled`]): by card, in the order of the trace's.
+    fn replay_profiled(
+        &mut self,
+        job: &GroupJob,
+    ) -> Result<(GroupRun, Vec<tt_kernels::profile::DeviceProfile>), TtError>;
+    /// What each card's part of a trace records and costs, in the order of its cards.
+    fn trace_parts(&mut self, trace: EngineTrace) -> Result<Vec<PartRecord>, TtError>;
+    /// Name a trace in every one of its cards' profiles.
+    fn set_trace_name(&mut self, trace: EngineTrace, name: &str) -> Result<(), TtError>;
     /// Release a trace.
     fn release(&mut self, trace: EngineTrace);
     /// [`crate::server::engine::StateOps::snapshot_state`] of each of `cards`, how the mesh is
@@ -145,6 +155,15 @@ pub struct GroupJob {
     pub trace: EngineTrace,
     pub inputs: Vec<Vec<(BufferId, InputPayload)>>,
     pub outputs: Vec<Vec<(BufferId, OutputKind)>>,
+}
+
+/// One card's part of a trace of several ([`GroupOps::trace_parts`]).
+#[derive(Clone, Debug)]
+pub struct PartRecord {
+    /// As [`crate::TracedInference::ops`].
+    pub ops: Vec<tt_kernels::trace::OpRecord>,
+    /// As [`crate::TracedInference::footprint`].
+    pub footprint: Vec<Option<tt_kernels::trace::UnitFootprint>>,
 }
 
 /// What a build added to a group ([`GroupOps::take_snapshot`]).

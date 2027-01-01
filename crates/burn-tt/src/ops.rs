@@ -87,7 +87,7 @@ pub use sink_attention::{
     attention_partials_folded, attention_sinks, attention_sinks_folded, PartialAttention,
     ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
 };
-pub use top_k::{fold_row, leave_out, top_k_ids};
+pub use top_k::{fold_row, top_k_ids, unselected_positions};
 
 pub(crate) use bounded_attention::BiasKind;
 pub(crate) use eltwise::device_op_as;
@@ -184,7 +184,11 @@ pub(crate) fn stand_in(
     native_zeros(shape, device, dtype)
 }
 
-fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> Option<TtTensor> {
+pub(crate) fn native_zeros(
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: DType,
+) -> Option<TtTensor> {
     if !crate::server::attachable(*device) || !crate::server::supports_dram(*device) {
         return None;
     }
@@ -252,9 +256,10 @@ fn to_device_resident(tensor: TtTensor, device: &TtDevice) -> TtTensor {
 /// for the panic at the failing call.
 fn read_back(tensor: TtTensor) -> impl Future<Output = Result<TensorData, ExecutionError>> + Send {
     let strict = crate::report::strict_here();
-    let listed = crate::trace::listed(&tensor);
     async move {
-        if let Some(none) = listed {
+        // Asked where the data is waited for: on `Tt` this function runs on the fusion thread, and the list is
+        // its reader's.
+        if let Some(none) = crate::trace::listed(&tensor) {
             return Ok(none);
         }
         match tensor.try_into_host() {

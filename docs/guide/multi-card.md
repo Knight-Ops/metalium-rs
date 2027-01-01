@@ -120,7 +120,9 @@ their own card as on a card alone. In addition:
 - `send_into`: from cards to their neighbours, one way, into existing F32 buffers, finished when it returns. Sends
   between different pairs of cards are one exchange;
 - `GroupTrace`: the work of all the mesh's cards or of some, with their exchanges, one trace a card, replayed together;
-  `GroupStateTraces` keeps several over one state (KV caches). While one is captured, only its own cards may exchange;
+  `GroupStateTraces` keeps several over one state (KV caches). While one is captured, only its own cards may exchange.
+  `ops()` and `footprint()` answer a card at a time, `set_name` names the trace in each card's profile, and
+  `run_profiled` returns a profile a card;
 - `run_slot`: a trace of each card alone, or of some of the cards, replayed at the same time;
 - `run_groups`: several `GroupTrace`s replayed at the same time, each of cards of its own: stages of several shards;
 - `Ethernet`: the transport for `burn_tt::distributed`, over any such group.
@@ -399,7 +401,7 @@ Use `--device 0`: `--device all` runs the same two-card test once a card.
 | E1 queue, ring, pushes from a Tensix | `step290_eth_queue`, `step298_eth_ring`, `step297_eth_push`; `silicon_probe_eth_hang` (stress) |
 | Bring-up proof | `step396_link_bringup`, `silicon_link_bringup` |
 | Exchanges, traces, streamed lists | `step291_mesh_gather`, `silicon_tp_gather`, `silicon_mesh_stream` |
-| A ring of four | `step477_ring_mesh`, `step478_mesh_group` (simulator); `tt-dummy`'s `group` (a thread a card) |
+| A ring of four, and a group's traces | `step477_ring_mesh`, `step478_mesh_group` (simulator), `step493_group_trace_inspection`; `tt-dummy`'s `group` (a thread a card) |
 | Tensor-parallel engine | `step292_tp_engine`, `step299_column_views`, `silicon_tp_decode` |
 | Dealt experts | `step302_tp_experts`, `silicon_tp_inkling`, `silicon_tp_qwen4` |
 | Pipeline | `step388_layer_pipeline`, `step479_many_stages` (four chips, simulator), `silicon_pipeline_qwen4` |
