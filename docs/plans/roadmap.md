@@ -26,7 +26,7 @@ In execution order:
 
 1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
    ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4 is next.
-2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, Qwen4/Glimmer polish,
+2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, and Qwen4/Glimmer polish
    (Inkling 2 Mini stays on hold).
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
@@ -123,7 +123,6 @@ wait for room, dense `A` multicast from spare units, and smaller items. Also ope
 
 [tt-serve](../../crates/tt-serve/README.md)
 
-- [ ] Muse Glimmer's weights cannot be stopped midway while they load.
 - [ ] Kept conversations on two cards that compute as one; the pipeline's two copies made at the same time.
 - [ ] Slots for the other models (needs positions a sequence, above).
 - [ ] `presence_penalty` for Qwen4 (its model card recommends 1.5 without thinking), and log probabilities.
@@ -242,8 +241,8 @@ How the code is kept in shape, and what looks like a finding but is meant: [code
 ## Tooling and tests
 
 - [ ] `cargo xtask parity`: both stacks on one card, one table.
-- [ ] The profile mode: refused on a mesh; prefill chunks replay too few times to be covered whole; a profile does not
-  say which commit, card and settings it was run with.
+- [ ] The profile mode: refused on `MeshEngine` (works on `CardEngine`, `TpEngine` and `mesh_group`); prefill chunks
+  replay too few times to be covered whole; a profile does not say which commit, card and settings it was run with.
 - [ ] Plans that predict time better: matrix products beyond `Session::matmul_dram`, and the changes in `plan-misses.tsv`.
 - [ ] The profile mode's three stamps in a row checked for the timestamper's repeats and drops.
 - [ ] BAR4 mapped lazily (`Kmd::open`): about 0.6 s of every process that opens a card.

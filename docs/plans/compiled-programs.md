@@ -70,16 +70,27 @@ artifacts directly into `Session` beats the generic path while preserving 100% o
 
 ### 1.1 Direct L2/L3 submission API
 
+**Visibility and quality constraints.** In `crates/tt-kernels/src/lib.rs`, `barriers`, `channel`, `code`, `datapath`,
+`graph`, `l1`, `loops`, `residency`, `shortlist`, and `tile_op` are crate-private in shipped builds (exposed only under
+`#[cfg(any(test, feature = "test-probes"))]`), `code::Programs::new` is `pub(crate)`, and `Numerics` lives in `burn-tt`
+(`crates/burn-tt/src/numerics.rs`), not `tt-kernels`. `CompiledProgram` must expose a minimal, checked public façade
+or builder in `tt_kernels::compiled` (or deliberately promote only the minimal checked descriptor types) while keeping
+`burn_tt::Numerics` at the `burn-tt` / `CompiledCatalog` boundary. Follow `xtask/quality-ratchet.toml` (`unwraps = 0`,
+`panics = 0`, `expects = 0`, `undocumented_unsafe = 0`, and all `TT_*` env reads in `config.rs`), narrow addresses and
+lengths via `l1::address` / `DramRange::len32`, and propagate typed `tt_isa::dm::MoverError` from `dm::check_pair`.
+
 - Add NEW `crates/tt-kernels/src/compiled.rs` defining `CompiledProgram`:
-  - Declared tensor inputs/outputs (`graph::Declared`) and padding contract (`OpPadding`).
+  - Declared tensor inputs/outputs (`graph::Declared`) and padding contract (`tensor::OpPadding` in
+    `crates/tt-kernels/src/tensor/padding.rs`).
   - Per-unit `l1::Requirements` plans (never raw unchecked addresses).
   - Explicit `channel::Graph` describing local streams, cross-unit credit rings, and multicast rectangles.
-  - Per-unit mover lists (`dm_b` / `dm_nc` records), `code::Programs`, semaphore initializers, and `Numerics` contract.
+  - Per-unit mover lists (`dm_b` / `dm_nc` records), `code::Programs`, semaphore initializers, and contract tag
+    (`burn_tt::Numerics` mapped at the `burn-tt` layer).
 - Add `Session::submit_compiled` in NEW `crates/tt-kernels/src/session/compiled.rs` (wired through
   `crates/tt-kernels/src/session/submit.rs`) that unconditionally enforces before touching any tile:
-  - `l1::Plan::check` and `l1::LISTED` / `TRACE_ARENA` bounds on every unit;
+  - `l1::check` (`crates/tt-kernels/src/l1.rs`) and `tt_isa::l1::{LISTED, TRACE_ARENA}` bounds on every unit;
   - `channel::Graph::check` (rate balance and deadlock freedom);
-  - `dm::check_pair` on every mover list and `tt_isa::ttinsn::validate` + `execute` on any fused T1 code;
+  - `dm::check_pair` (returning `Result<(), tt_isa::dm::MoverError>`) on every mover list and `tt_isa::ttinsn::validate` + `execute` on any fused T1 code;
   - live ARC grid legality for every unit coordinate and multicast rectangle (zero harvested-tile accesses; no
     overlapping multicast trees on one NoC);
   - full integration with trace capture (`crates/tt-kernels/src/session/capture.rs`), `OpDesc` recording
@@ -122,8 +133,9 @@ Every compiled-program candidate runs through one standard 4-stage loop:
     attention and norms with explicit L1 residency and zero intermediate GDDR round-trips; coordinates with
     [glimmer-read-overlap.md](glimmer-read-overlap.md)).
   - Optional 1-card warm-up: **SmolLM2-1.7B's non-matmul glue + barrier chain**.
-- **Wiring:** Integrate through `burn-tt`'s `ops::card_op_or` so non-matching shapes or contracts fall back cleanly to
-  the generic Burn composition, and the generic path acts as the live oracle.
+- **Wiring:** Integrate through `burn-tt`'s `ops::card_op::card_op_or` (`crates/burn-tt/src/ops/card_op.rs`) so
+  non-matching shapes or contracts fall back cleanly to the generic Burn composition, and the generic path acts as the
+  live oracle.
 - **Success / kill line:** **>= 15% speedup** on the targeted 4-layer benchmark and **>= 5% end-to-end** on the whole
   model, preserving recorded teacher-forced top-1/top-5/PCC and greedy/sampled tokens-per-round (Glimmer: 3.78 greedy /
   3.36 sampled).
@@ -140,8 +152,10 @@ scales to future, more intelligent coding models without violating ADR 0001 or A
 - Author NEW `docs/adr/0012-verified-compiled-programs-as-fast-paths.md` codifying the two-tier model:
   - `tt-kernels` and `burn-tt` stay 100% generic (no model names or shapes in core passes, honoring ADR 0001/0003).
   - Model- or shape-specialized micro-compilers live in isolated modules (inside `tt-models` or an opt-in NEW
-    `crates/tt-compiled/Cargo.toml` crate classified in `xtask/src/ship.rs`) and register builders in a generic
-    `CompiledCatalog` keyed by subgraph signature, tensor shapes, edge formats, grid geometry, and `Numerics` contract.
+    `crates/tt-compiled/Cargo.toml` crate classified in `xtask/src/ship.rs`, with `[lints] workspace = true`, ceilings
+    in `xtask/quality-ratchet.toml`, and — if feature-gated — a line in `xtask/src/features.rs`) and register builders
+    in a generic `CompiledCatalog` keyed by subgraph signature, tensor shapes, edge formats, grid geometry, and
+    `burn_tt::Numerics` contract.
   - **Mandatory oracle rule:** Every registered compiled fast path must have an automated equivalence test against the
     generic Burn / `TileOp` implementation; no compiled path may exist without a live generic fallback and oracle.
 
@@ -151,7 +165,8 @@ scales to future, more intelligent coding models without violating ADR 0001 or A
   trace capture (`crates/tt-kernels/src/session/plan.rs`):
   - Match canonical subgraphs (dense prefill GEMM, MoE route + experts + combine, full decoder block, attention +
     head-prep) against `CompiledCatalog`.
-  - Verify tensor declarations (`Declared`) and residency compatibility.
+  - Verify tensor declarations (`Declared`), live GDDR extents (`LiveExtents` in
+    `crates/tt-kernels/src/residency/verify.rs`), and residency compatibility.
   - Splice the single `CompiledProgram` node into the capture so `barriers` and `residency` stay globally sound.
 
 ### 2.3 Automated agent synthesis and verification workflow (`cargo xtask synth`)
@@ -192,8 +207,10 @@ dynamic MoE expert routing/skipping or on-chip speculative draft/verify).
 
 ### 3.1 Remove the T0/T2 push ceiling
 
-- Extend `crates/tt-isa/src/ttinsn.rs` and `crates/tt-firmware/src/fused.rs` (`role_t0` and `role_t2`) so validated
-  `.ttinsn` code runs on all three Tensix roles (not T1 only).
+- Extend `crates/tt-isa/src/ttinsn.rs`, `crates/tt-firmware/src/corpus.rs` (where `Thread::INDEX != 1` is enforced;
+  `crates/tt-firmware/src/fused.rs` is already thread-agnostic), and the host-side checks in
+  `crates/tt-kernels/src/code.rs` and `crates/tt-kernels/src/session/programs.rs` so validated `.ttinsn` code runs on
+  all three Tensix roles (not T1 only).
 - Preserve `validate` + `execute` round-trip verification, mutation tests, and per-run instruction-cache invalidation.
 - Update `AGENTS.md` and `docs/guide/kernel-fusion.md` only once gated on both `ttsim` and silicon.
 
@@ -245,7 +262,7 @@ Remove the flat-list ceiling on B and NC without permitting unchecked arbitrary 
 
 | Phase | Required checks |
 |---|---|
-| Every phase | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo xtask sim`; `cargo xtask check-no-sim-in-ship`; `cargo xtask check-no-flex-in-backend`; `cargo xtask check-quality` |
+| Every phase | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings`; `cargo xtask sim`; `cargo test --doc --workspace`; `cargo xtask check-features`; `cargo xtask check-no-sim-in-ship`; `cargo xtask check-no-flex-in-backend`; `cargo xtask check-quality` |
 | Phase 1 | `cargo xtask silicon --release --device 0 --filter step_compiled_gemm`; `cargo xtask bench --release --profile` (A/B/B/A against baseline); Glimmer 4-layer + whole-model transcript/agreement gate |
 | Phase 2 | `cargo xtask conformance --release` (if `burn-tt` routing touched); `cargo xtask silicon --release --device 0 --filter step12_mnist`; `cargo xtask synth` end-to-end dry run + multi-thousand-replay soak |
 | Phase 3 | Firmware clippy (`--target riscv32im-unknown-none-elf --bins --lib -- -D warnings`, with and without `--features profile`); `cargo xtask fw-size`; `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential`; `ttinsn` / `megakernel` mutation tests; silicon isolated gates before whole-model runs |

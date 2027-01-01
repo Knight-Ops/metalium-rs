@@ -44,7 +44,7 @@ of 256 rows. SmolLM2 and Glimmer read a BF16 `A` under the performance contract,
 - [ ] Port commit `f5035222` (branch `perf/qwen4-bf16-operand`, on the development host only: not pushed). It rounds `A` once where it is
   made, for the DeltaNet's projections, the gated attention's and the hyper-connection's, and leaves the experts alone. It
   is older than the pipeline and rounds, and conflicts with main in `qwen35/{attention,delta_net,layer}.rs`,
-  `qwen4/hyper.rs`, `qwen4/model.rs` and `qwen4/model/{loader,eager,fixed}.rs`:
+  `qwen4/hyper.rs`, `qwen4/model.rs` and `qwen4/model/{loader,eager,fixed,pass}.rs`:
   write it again from the diff rather than merge it.
 - [ ] Screen it with `qwen4_traced_generation` and `TT_QWEN4_LAYERS=4` on one card, then the whole model's agreement
   (`silicon_tp_qwen4::the_whole_model_as_two_stages_agrees_with_transformers`) and speed (`qwen4_pipeline_generation_on_cards`), both
@@ -53,7 +53,8 @@ of 256 rows. SmolLM2 and Glimmer read a BF16 `A` under the performance contract,
 ### 2. Qwen4: its matrices in fewer bits
 
 About 37 GB in BFP8 over two cards, most of it experts: 40 layers of 256, eight read a token. The checkpoint is FP8, which
-`qwen4/experts.rs` makes F32 exactly.
+`qwen4/experts.rs` (now backed by `expert_bank::ExpertBank`) makes F32 exactly; `tt-quant` already uses
+`tt_models::load::MappedFile` to read checkpoints.
 
 **What the cards allow today.** The experts of a layer are one matrix a projection (`DenseExperts`: `gate`, `up`, `down`), and a
 matrix has one format. So a mix can choose by layer and projection with no kernel work; formats that differ between the experts
@@ -68,8 +69,9 @@ of a layer need several banks a layer and a routed product over them. Start with
   each have their own sites.
 - [ ] **A second moment an expert**, from the tokens routed to it. Eight of 256 experts take a token, so the 98k tokens of the other
   sets give an expert about 3,000 on average, for matrices of 2,048 inputs, and the rare ones far fewer. Plan on 500k tokens or
-  more, and under some count of tokens round to the nearest value (`Values` from `grid`) instead of by GPTQ.
-  `calibration_set.py` draws the text.
+  more, and under some count of tokens round to the nearest value (`grid::nearest` / `grid::nearest_matrix` in
+  `crates/tt-quant/src/grid.rs`) instead of by GPTQ.
+  `crates/tt-quant/reference/calibration_set.py` draws the text.
 - [ ] **Leave alone what chooses:** the router, the shared expert's gate and the attention's indexer stay as `storage_plan` has them. A
   rounding there changes which experts or keys are read.
 - [ ] **The disk.** BFP4 and BFP2 banks as BF16 are about 70 GB a format. Keep BFP4 alone at first, or write packed tiles (about
@@ -99,9 +101,11 @@ Nothing here blocks the rest.
 1,088 / 576 / 320 B a tile for BFP8 / BFP4 / BFP2) would start a server sooner than the BF16 checkpoint, and be worth putting on
 Hugging Face.
 
-- [ ] Measure first. A start from saved traces already takes 43 to 45 s with weights packed by the strip
-  ([log](../learnings/performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1)): find how
-  much of that is reading and packing weights, which is all that packed tiles could save.
+- [ ] Confirm whether saving packing time justifies maintaining a packed-tile format. A start from saved traces already
+  takes 43 to 45 s with weights packed by the strip
+  ([log](../learnings/performance-log.md#two-servers-starts-from-saved-traces-weights-packed-by-the-strip-2026-12-26-cards-0-and-1));
+  the [scoreboard](../learnings/performance-scoreboard.md) splits that load as Qwen4 30 s (15 s packing and 5 s sending
+  a card; traces restored in 5.8 s) and Glimmer ~28 s packing, so packed tiles can save at most that packing time.
 - [ ] Before any mix is published: its agreement, its answers (`tt-serve-answers`), and the base model's licence.
 
 ### 5. BFP8 key/value cache
@@ -110,18 +114,19 @@ Hugging Face.
   unpack path ([failed-approaches.md](../learnings/failed-approaches.md)): measure attention first, and keep it only if
   accuracy and either speed or capacity win.
 
-## What is kept, and what it costs to make again
+## What artifacts cost to make again
 
-None of it is in the repository. On the development host it is under `target/quant/` of the worktree `metalium-rs-ptq`, 134 GB:
+None of these artifacts are in the repository (and the old `metalium-rs-ptq` worktree that held them is gone). If
+regenerated locally under `target/quant/`:
 
-| What | Size | To make it again |
+| What | Approx. size | To make it again |
 |---|--:|---|
 | Glimmer's bank, BFP4 and BFP2 (`muse-glimmer-1.5/bank`), with the scores of every mix measured | 96 GB | its moments (52 layers, 80 s each on one card), then `quantize`, about 3 minutes a layer on the host |
 | Its 18.0 GB mix (`gm-mix-0.99`) | 38 GB | `export --min-pcc 0.99` from the bank, minutes |
-| Calibration and held-out texts (`*/calibration.jsonl`, `*/held-out.jsonl`) | 2 MB | `calibration_set.py` |
+| Calibration and held-out texts (`*/calibration.jsonl`, `*/held-out.jsonl`) | 2 MB | `crates/tt-quant/reference/calibration_set.py` |
 | Tasks (`tasks/raw`) and both servers' answers (`answers-*.jsonl`) | 5 MB | [tt-serve's README](../../crates/tt-serve/README.md#whether-its-answers-are-right) says where the tasks come from |
 
-SmolLM2's bank and mixes and Glimmer's moments are deleted. The bank can go once no other mix of Glimmer's is wanted.
+SmolLM2's bank and mixes and Glimmer's moments are not kept.
 
 ## What to know before starting
 
