@@ -33,8 +33,13 @@ tokens takes 69.3 (`1798473536`). The measurements: [tiles without padding](../l
   larger ring. An upper bound first, from the L1 that attention and the ops around it leave free. Go on only if it could gain at least 3 ms of the round; otherwise record the bound in `failed-approaches.md`.
 - [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they
   land in L1, and what proves that nothing in use is overwritten.
-- [ ] **Build it in `tt-kernels`** (`Session`'s `busy_start` and `early_start`, `PrefetchAnchor`), with a simulator gate
+- [ ] **Build it in `tt-kernels`** (`busy_start` and `early_start` in `crates/tt-kernels/src/session/read_ahead.rs`,
+  `PrefetchAnchor` in `crates/tt-kernels/src/session/tuning.rs`), with a simulator gate
   whose control overwrites a live buffer. Screen on four layers, then the whole model, then a Qwen4 step.
+
+[compiled-programs.md](compiled-programs.md) (Phase 1.4, Practical Test B) targets the same Muse Glimmer 1.5
+single-layer weight-stream overlap via a compiled fast path; share the initial L1-room upper bound before committing
+to either implementation.
 
 ## How to measure
 
@@ -47,8 +52,9 @@ tokens takes 69.3 (`1798473536`). The measurements: [tiles without padding](../l
 - Pin the products' blocks with `TT_BLOCK_CHOICES`, and search each run's output for `no such blocked`: a block that
   does not fit runs another path, up to three times slower, and the run is not the arm it is named for.
 - Reads free: `tt_kernels::tensor::probe_skip_block_gathers`. `probe_skip_weight_reads` does not reach a round's blocked
-  products; it only turns their read-ahead off. The tokens are then garbage and the cards draft apart, so the check in
-  `glimmer::traced` must let them.
+  products; it only turns their read-ahead off. Both probes are gated behind `#[cfg(any(test, feature = "test-probes"))]`
+  (enabled by `tt-tests`; external callers need `--features tt-kernels/test-probes`). The tokens are then garbage and the
+  cards draft apart, so the check in `glimmer::traced` must let them.
 - A product's reads alone: `BLOCKS=90:7:32:208 cargo xtask bench --feature profile --release --device 0 --filter
   silicon_bench_memory::gddr_block_reads`.
 - Name the test file in a filter (`silicon_bench_glimmer::...`). A test's name alone builds every test program while the
@@ -76,4 +82,4 @@ Each is measured or bounded as stated, and none is started. Times are of a round
   does (`generate::Choices`).
 - **Not measured:** agreement with the base model past 8,192 positions, and hours of serving. The long run waits for the
   owner's word.
-- The rest is in the [roadmap](roadmap.md#prefill), under Muse Glimmer 1.5.
+- The rest is in the [roadmap](roadmap.md#models), under Muse Glimmer 1.5.

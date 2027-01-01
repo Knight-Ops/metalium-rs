@@ -188,5 +188,4 @@ is read in 132 s, and a round there takes 98.7 ms (`1798403523`). Two cards, per
   PCC 0.9997, no worse than after the text's last 1,920 tokens alone (`silicon_glimmer_agreement`, `1798154124`, before
   the drafter and the later speed work), and to 7,776 tokens as the model now runs: 99.0%, 100%, 0.9995 (`1798374110`).
   Past the window, four layers are held to burn-flex; at 262,028 tokens only recalled facts are checked. The reference is the F32 model on the host, some 5 hours for those tokens.
-- The weights are read to their end even when the server is stopped while loading them.
 - Open work: [roadmap](../../../../docs/plans/roadmap.md), and [its round against the memory floor](../../../../docs/plans/glimmer-read-overlap.md).

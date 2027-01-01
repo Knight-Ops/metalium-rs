@@ -48,21 +48,24 @@ is not a forecast.
 | `combine_dense` and two products, each | 0.48 ms | 0.32 | 47% of unit time idle |
 | The opening `float_select`, once a chunk | 0.53 ms | 0.19 | 131,072 reads of 64 bytes, each row read 11 times |
 
-- [ ] **The route table over more units, in fewer ops.** Each layer runs 16 timed groups of small ops. The two longest
-  take 208 us on 9 units and 142 us on 32.
-- [ ] **The hyper-connection read and its gate** (`hyper_read_mix`, product, `div`, `sigmoid`, `mul`). Spread the bytes
-  over the channels, then fold the element-wise tail into the op.
-- [ ] **The fused experts' wait for room in L1.** On the slowest unit the mover waits 1.72 of 4.69 ms for a free slot.
-  Find out first whether reading further ahead, or freeing slots earlier between `gate`, `up` and `down`, would shorten
-  the op: its bytes alone take 4.07 ms.
+- [ ] **The route table over more units, in fewer ops** (`crates/tt-kernels/src/route.rs`). Each layer runs 16 timed
+  groups of small ops. The two longest take 208 us on 9 units and 142 us on 32.
+- [ ] **The hyper-connection read and its gate** (`crates/tt-kernels/src/hyper_fused/read_mix.rs`, product, `div`,
+  `sigmoid`, `mul`). Spread the bytes over the channels, then fold the element-wise tail into the op.
+- [ ] **The fused experts' wait for room in L1** (`crates/tt-kernels/src/moe_fused.rs`). On the slowest unit the mover
+  waits 1.72 of 4.69 ms for a free slot. Find out first whether reading further ahead, or freeing slots earlier between
+  `gate`, `up` and `down`, would shorten the op: its bytes alone take 4.07 ms.
 - [ ] **DeltaNet's gate inputs as one op** (`softplus(a + bias) * -exp(A_log)` and `sigmoid(b)`), or inside the delta
-  rule's first stage (`delta_blocks`). The convolution already ends in its `silu`.
-- [ ] **`combine_dense`'s deal.** The slowest unit takes 485 us, the median 192.
-- [ ] **The dispatch without its select** of `x` by expert: the fused experts would gather rows by index and tilize
-  them on the unit. The select is 3.81 ms of a 144.6 ms four-layer chunk.
+  rule's first stage (`crates/tt-kernels/src/delta_blocks.rs`). The convolution already ends in its `silu`.
+- [ ] **`combine_dense`'s deal** (`crates/tt-kernels/src/tensor/combine_dense.rs`). The slowest unit takes 485 us, the
+  median 192.
+- [ ] **The dispatch without its select** of `x` by expert (`crates/tt-models/src/qwen4/experts.rs`): the fused experts
+  would gather rows by index and tilize them on the unit. The select is 3.81 ms of a 144.6 ms four-layer chunk.
 - [ ] **Unused expert pages skipped earlier.** They read no weights, but still cost entries and launches. Probes bound
   the gain at 1.2-2.6%. `SKIP_IF` cannot do it as it is: it refuses a list with `PAIR_CALL`, and a `TILIZE` cannot be
-  skipped.
+  skipped. If that bound does not justify extending flat-list `SKIP_IF`,
+  [compiled-programs.md](compiled-programs.md) covers conditional skipping across `PAIR_CALL` and `TILIZE` inside a
+  verified control-flow target.
 - [ ] **The wait before a chunk's replay.** A trace of several program segments that follows itself waits for the host
   to queue its first segment again: 6.8 ms (median) in profile mode. Not measured without the profiler, or on two cards.
   Measure that first.
@@ -103,6 +106,10 @@ Do not use the cards for these until the hold is lifted.
 
 ### Dense `A` multicast from spare units
 
+[compiled-programs.md](compiled-programs.md) (Phase 1.3, Practical Test A) targets `[2048,8192] @ [8192,2048]` and
+`[2048,2048] @ [2048,16384]` using the same dedicated reader/multicast hubs outside compute rectangles via
+`CompiledProgram`. Coordinate with that test so the multicast design and bound are not duplicated.
+
 **The problem.** A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks.
 Every unit of a row reads the same strip of `A` from GDDR.
 
@@ -113,8 +120,8 @@ are the critical path. A sender here does nothing else.
 - The number of senders is the rate the product consumes `A` at, over what one unit can read and send (take 6.5 GB/s
   until measured), rounded up.
 - Receivers are a full rectangle, as `op::WRITE_L1_MCAST` needs. A sender lies outside it.
-- Credits go both ways, and all linked programs are placed before any list is queued (`Session::place_linked`), as for
-  pull.
+- Credits go both ways, and all linked programs are placed before any list is queued (`Session::place_linked` in
+  `crates/tt-kernels/src/session/unit_queue.rs`), as for pull.
 - Bits do not change.
 
 At one tile row (a decoding step) this was built and lost: a free hand-out of `A` is worth 3% there

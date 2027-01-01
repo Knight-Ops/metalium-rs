@@ -48,11 +48,6 @@ Which instructions are supported, through which helper and gate, and which are l
 | `dataflow` | The credits and streamed programs that overlap reader, roles and writer |
 | `compact` | Sliding a row's chosen datums together in L1 |
 
-## Features
-
-`profile` is passed on by the image crates' own `profile`. No code here depends on it: the L1 layout is the same in every
-build.
-
 ## Test
 
 ```bash
