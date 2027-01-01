@@ -24,6 +24,10 @@
 //!   `SETADCZW` after the previous tile drains), not a base change.
 //!   `datapath::pack_rows_untilized`: a two-tile chunk into a `[32, 64]` block at 256 B, and
 //!   one tile from `Dst` row 64 at 8,192 B (the model's hidden row).
+//! * **D, a run of tiles as one replayed body** (ttsim and silicon). The packer is configured once;
+//!   a tile is then the same sixteen `PACR`s (`datapath::pack_tile_body`), the last of which steps the
+//!   output by a tile, so a tile is one pushed `REPLAY` with no configuration write and no drain.
+//!   Eight tiles twice, a `TILE_SLOT` apart, the 16 bytes between two left alone.
 //! * **C, `DstAccessMode`.** `PACR.md`: with it set the enabled interfaces read rows 16 apart,
 //!   its interaction with `ReadIntfSel` undocumented. ttsim refuses the mode unless
 //!   `DEST_ACCESS_CFG_swizzle_32b` and `remap_addrs` are both set; with both,
@@ -46,7 +50,8 @@
 //! (`pack_tile_from_dst`) are row-major -- equal to the block model, unequal to face order.
 //! B: the same program with `PCK0_ADDR_CTRL_XY_REG_1_Ystride` 0 gives every row of a tile the
 //! same address, so the rows overwrite one another: only tile row 31 survives, at row 0's
-//! place (tile `k` at `128 k`), and every other byte keeps the sentinel. C: mode 0 at the same
+//! place (tile `k` at `128 k`), and every other byte keeps the sentinel. D: the same field at 0
+//! leaves only the last tile, at the first one's place. C: mode 0 at the same
 //! `StartRow`s reads `r`, `r + 1`. The builders refuse a zero, misaligned, oversized or
 //! overlapping stride, misaligned output, `Dst` rows that are not group-aligned or overrun
 //! `Dst32b`, and output past L1 -- before any configuration word.
@@ -95,8 +100,9 @@ use tt_isa::isa::Instruction;
 use tt_isa::tile::L1Format;
 use tt_kernels::datapath::{
     config_program, pack_face_order_config, pack_face_order_from_row_major, pack_rows_untilized,
-    pack_rows_untilized_body, pack_rows_untilized_config, pack_tile_from_dst, pack_with_config,
-    state_id, thread_config, tile_unpack_config, unpack_tile_to_dst, unpack_tileize_block_config,
+    pack_rows_untilized_body, pack_rows_untilized_config, pack_tile_body, pack_tile_from_dst,
+    pack_tiles_config, pack_tiles_from_first_row, pack_tiles_setup, pack_with_config, state_id,
+    thread_config, tile_unpack_config, unpack_tile_to_dst, unpack_tileize_block_config,
     unpack_tileize_block_to_dst, PackRowsError, TileizeInto, MAX_PACK_OUT_STRIDE_BYTES,
     PACK_CHUNK_MAX_TILES, TILEIZE_BLOCK_DATUMS, TILE_BYTES, TILE_ROW_BYTES,
 };
@@ -832,6 +838,78 @@ fn untilize_with_ystride_zero_collapses_the_rows() {
     });
 }
 
+// ---- D: a run of tiles as one replayed body --------------------------------------
+
+/// `chunks` runs of the `Dst`'s eight FP32 tiles to `at`, each tile `stride` bytes after the last and one
+/// `REPLAY`. `ystride` overrides the output's stride after the builder's checks: the negative control.
+fn replayed_pack(at: u64, chunks: u32, stride: u32, ystride: Option<u32>) -> Vec<Instruction> {
+    use tt_kernels::loops::{lower_with, Item};
+    let mut words = ConfigWords::new();
+    let tiles = chunks * PACK_CHUNK_MAX_TILES;
+    pack_tiles_config(&mut words, at, 0, tiles, stride, L1Format::Fp32).unwrap();
+    if let Some(s) = ystride {
+        words
+            .set(pack0::PCK0_ADDR_CTRL_XY_REG_1_Ystride, s)
+            .unwrap();
+    }
+    let run = || {
+        [
+            Item::I(pack_tiles_from_first_row()),
+            Item::Repeat {
+                times: PACK_CHUNK_MAX_TILES,
+                body: pack_tile_body().into_iter().map(Item::I).collect(),
+            },
+        ]
+    };
+    let body: Vec<Item> = (0..chunks).flat_map(|_| run()).collect();
+    let mut p = pack_with_config(&words, &pack_tiles_setup());
+    p.extend(lower_with(&body, false).words);
+    p.push(backend::wait_for_packer(Before::EVERYTHING));
+    p
+}
+
+/// Eight tiles of specials and distinct datums packed twice by [`replayed_pack`], bit for bit, the
+/// bytes between two tiles untouched; and with the output's stride zeroed, the last tile alone.
+#[test]
+fn a_run_of_tiles_packs_from_one_replayed_body() {
+    const CHUNKS: usize = 2;
+    let (tiles, slot) = (
+        PACK_CHUNK_MAX_TILES as usize,
+        tt_isa::dm::TILE_SLOT as usize,
+    );
+    let cols = 32 * tiles;
+    let m = rows_f32(32, cols);
+    let unpack = tiles_unpack(tiles, 0);
+    let images = tile_images(&m, cols, tiles);
+    let at = |ystride| replayed_pack(ROWS_OUT, CHUNKS as u32, slot as u32, ystride);
+    let bytes = TILE_BYTES as usize;
+    let tile = |t: usize| &images[t * slot + 16..][..bytes];
+    let place = |tiles: &[(usize, usize)]| {
+        let mut out = vec![SENTINEL; CHUNKS * tiles_bytes(slot)];
+        for &(to, from) in tiles {
+            out[to * slot..][..bytes].copy_from_slice(tile(from));
+        }
+        out
+    };
+    let every: Vec<(usize, usize)> = (0..CHUNKS * tiles).map(|k| (k, k % tiles)).collect();
+    for (what, ystride, want) in [
+        ("sixteen tiles", None, place(&every)),
+        ("output stride 0", Some(0), place(&[(0, tiles - 1)])),
+    ] {
+        let pack = at(ystride);
+        harness::in_device(|dev| {
+            let got = run_pack(dev, &unpack, &pack, &images, ROWS_OUT, want.len());
+            let wrong = got.iter().zip(&want).position(|(g, w)| g != w);
+            assert_eq!(wrong, None, "{what}: first wrong byte");
+        });
+    }
+}
+
+/// Bytes of a `Dst` of FP32 tiles at `slot` apart.
+fn tiles_bytes(slot: usize) -> usize {
+    PACK_CHUNK_MAX_TILES as usize * slot
+}
+
 // ---- ttsim's refusals ------------------------------------------------------------
 
 /// ttsim runs `ReadIntfSel` `0b0001`, `0b0011`, `0b0101`, `0b0111`, `0b1010` and `0b1111`
@@ -1088,6 +1166,8 @@ enum RatePath {
     /// B: chunks of eight from `Dst` row 0 into one row-major `[32, 32 n]` matrix at
     /// [`RATE_PITCH`].
     Untilize,
+    /// D: every tile one `REPLAY`, configured once, 4,096 B apart.
+    Replayed,
 }
 
 /// The pack role the rate arm times: `n` tiles by `path`, then a packer drain.
@@ -1128,6 +1208,7 @@ fn rate_program(path: RatePath, n: u32) -> Vec<Instruction> {
                 );
             }
         }
+        RatePath::Replayed => p.extend(replayed_pack(RATE_OUT, n / RATE_CHUNK, TILE_BYTES, None)),
     }
     p.push(backend::wait_for_packer(Before::EVERYTHING));
     p
@@ -1137,7 +1218,12 @@ fn rate_program(path: RatePath, n: u32) -> Vec<Instruction> {
 /// the silicon arm cannot fail on size.
 #[test]
 fn rate_programs_fit_the_program_slot() {
-    for path in [RatePath::Plain, RatePath::FaceOrder, RatePath::Untilize] {
+    for path in [
+        RatePath::Plain,
+        RatePath::FaceOrder,
+        RatePath::Untilize,
+        RatePath::Replayed,
+    ] {
         for n in RATE_NS {
             let len = rate_program(path, n).len();
             println!("{path:?} {n} tiles: {len} instructions");
@@ -1167,6 +1253,7 @@ fn silicon_measure_pack_rate() {
             ("plain", RatePath::Plain),
             ("face-order", RatePath::FaceOrder),
             ("untilize", RatePath::Untilize),
+            ("replayed", RatePath::Replayed),
         ] {
             let mut at = [0u64; 2];
             for (j, n) in RATE_NS.into_iter().enumerate() {

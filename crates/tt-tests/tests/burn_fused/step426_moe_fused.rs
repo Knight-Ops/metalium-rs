@@ -24,7 +24,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
-use tt_kernels::moe_fused::{probe_moe_fused, Experts, MoeFault};
+use tt_kernels::moe_fused::{probe_moe_fused, probe_page_copies, CopyFault, Experts, MoeFault};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Grouped, Layout, Routed, TensorError};
@@ -496,6 +496,39 @@ fn fused_moe_negative_controls_and_overflow() {
             let _ = s.free(t);
         }
     });
+}
+
+/// Pages of one expert on neighbouring units: each but a group's first copies its weights from the unit before.
+/// Nineteen pages of three experts on eight units: experts that end inside a group, three rounds, a last group of
+/// three pages, one of them unused.
+#[test]
+fn fused_moe_pages_of_one_expert_share_its_weights() {
+    let c = Case {
+        tokens: 250,
+        k: 2,
+        experts: 3,
+        h: 256,
+        ff: 128,
+        fmt_gu: TileFormat::BFP8,
+        fmt_down: TileFormat::BFP8,
+        gate_layout: Layout::ByColumn,
+        up_layout: Layout::ByColumn,
+        down_layout: Layout::ByColumn,
+        seed: 606,
+        h_elem: Elem::F32,
+        units: 8,
+    };
+    let faults = [
+        (None, true),
+        (Some(CopyFault::Late), true),
+        (Some(CopyFault::WrongUnit), false),
+        (Some(CopyFault::BeforeReady), false),
+    ];
+    for (fault, same) in faults {
+        probe_page_copies(fault);
+        check_session_case(&c, None, false, same, &format!("copies with {fault:?}"));
+        probe_page_copies(None);
+    }
 }
 
 #[test]

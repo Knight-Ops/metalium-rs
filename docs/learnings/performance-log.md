@@ -17,6 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
+| [Less SFPU work a tile, and runs of tiles packed from one replayed body](#less-sfpu-work-a-tile-and-runs-of-tiles-packed-from-one-replayed-body-2027-01-01-card-0) | 2027-01-01 | the same bits: four Qwen4 layers read 8,192 tokens in 562.2 -> **517.7 ms**; grouped norms 22-29% faster, the delta rule 16-23%; an element-wise op alone on 120 units gains nothing from the pack |
 | [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
 | [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
 | [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
@@ -404,6 +405,68 @@ after: `1798825990`, `1798825992`. No numeric contract applies: the words pushed
 
 - Each role image grows by 64 bytes.
 - A model's gain was not measured.
+
+## Less SFPU work a tile, and runs of tiles packed from one replayed body (2027-01-01, card 0)
+
+Performance contract. Five changes that leave every bit as it was: the sigmoid's program without the cases its operands never reach; a
+norm's reciprocals worked out once a run of tiles; a captured streamed norm's scale read as its packed row; a delta block's solve that
+spreads its matrix once, with one decay exponential a row; and a run of tiles packed by a replayed body, 5 words a tile after the first
+in place of 70. One build of `8487ce11` with the old forms behind a switch that is not kept, host clock, medians. Other sessions shared
+the host.
+
+**Four Qwen4 layers, one card**, 8,192 tokens in 1,024-row chunks, cache 9,216, blocks pinned, old, new, new, old (`1798834985`,
+`1798835028`, `1798835069`, `1798835106`), all five together. The tokens are the same. Forty layers were not run.
+
+| | Old | New |
+|---|--:|--:|
+| Prefill, seven samples a run | 560.5, 563.9 ms | 518.0, 517.5 (-7.9%) |
+| Decode step, 93 samples a run | 7.61, 7.58 | 7.47, 7.45 (-1.8%) |
+
+**Ops alone**, 120 units, traced, eight copies a replay, 33 replays, F32, us an op, old, new, new, old (`1798832614`, `1798832636`,
+`1798832647`, `1798832659`). The outputs' hashes are equal in every run.
+
+| Op | Old | New |
+|---|--:|--:|
+| `sigmoid`, 1,024 x 4,096 | 160.0, 154.0 | 124.9, 124.8 |
+| `silu_mul`, 1,024 x 4,096 | 202.3, 162.9 | 151.1, 150.5 |
+| `hyper_read_mix`, 4 x 2,048 | 489.9, 484.5 | 356.5, 356.5 |
+| `hyper_write_norm`, 4 x 2,048 | 528.1, 525.0 | 400.1, 399.6 |
+| `rms_norm_grouped`, 1,024 x 8,192 by 2,048 | 340.3, 334.8 | 238.7, 238.6 |
+| the same by 128 | 375.5, 373.6 | 290.4, 292.5 |
+| `rms_norm`, 1,024 x 8,192 | 583.7, 584.2 | 575.7, 576.7 |
+
+Of the norms' gain, with only the scale's reads old (`1798832686`) `hyper_write_norm` takes 464.5 and the norm by 2,048 285.6; with the
+reciprocals old too (`1798832677`) 519.6 and 333.9. By 128 the scale's reads change nothing (292.1) and the reciprocals give it all (365.3).
+
+**The delta rule** at Qwen4's shape, one stage / two, us (`step428_delta_wy_raw::probe_delta_split_times`; old `1798834420`, `1798834470`;
+new `1798834436`, `1798834452`; only the solve and the decays old `1798834486`):
+
+| Rows | Old | Only the solve old | New |
+|---|--:|--:|--:|
+| 32 | 111.2 / 123.5, 113.4 / 129.1 | 118.2 / 124.5 | 93.9 / 101.2, 95.4 / 102.2 |
+| 1,024 | 2,461.6 / 1,153.8, 2,459.6 / 1,152.3 | 2,347.6 / 1,122.9 | 1,899.2 / 962.0, 1,899.3 / 963.7 |
+| 2,048 | 4,883.4 / 2,221.9, 4,891.8 / 2,223.1 | 4,657.7 / 2,162.4 | 3,779.6 / 1,842.0, 3,767.1 / 1,840.7 |
+
+**The replayed pack alone**, everything else new, old, new, new, old: on 120 units (`1798834371`, `1798834376`, `1798834380`, `1798834385`)
+and on 8 (`1798834389`, `1798834397`, `1798834404`, `1798834412`), where GDDR holds the ops back less.
+
+| Op | 120 units: whole packs | replayed | 8 units: whole packs | replayed |
+|---|--:|--:|--:|--:|
+| `add`, 1,024 x 4,096 | 133.9, 134.3 | 133.5, 133.3 | 228.2, 228.2 | 218.8, 218.8 |
+| `div` | 148.3, 148.5 | 149.7, 149.0 | 1,157.4, 1,157.4 | 1,114.4, 1,114.4 |
+| `sigmoid` | 119.9, 120.4 | 126.2, 123.0 | 905.3, 905.4 | 862.8, 862.7 |
+| `silu_mul` | 149.8, 151.2 | 153.4, 150.3 | 933.4, 933.3 | 890.7, 890.6 |
+| sum of two tiles, 64 x 32,768 | 49.3, 49.6 | 48.9, 48.4 | 116.3, 116.3 | 109.4, 109.5 |
+| `softmax_rows`, 1,024 x 4,096 | 677.5, 677.1 | 661.3, 661.8 | 2,526.5, 2,526.5 | 2,454.8, 2,454.8 |
+| `rms_norm`, 1,024 x 8,192 | 583.9, 584.2 | 576.4, 576.3 | 3,484.5, 3,484.7 | 3,328.1, 3,328.3 |
+| `rms_norm_grouped`, by 2,048 | 238.0, 237.9 | 238.8, 238.2 | 1,401.4, 1,401.6 | 1,316.2, 1,316.1 |
+| the same by 128 | 299.2, 299.8 | 292.5, 293.3 | 3,168.1, 3,168.0 | 2,996.8, 2,996.7 |
+| `hyper_write_norm` | 407.6, 406.8 | 400.1, 400.3 | 1,758.8, 1,759.0 | 1,615.9, 1,615.8 |
+| `hyper_read_mix` | 363.1, 363.2 | 356.6, 356.5 | 4,197.5, 4,197.5 | 4,110.6, 4,110.5 |
+
+On 8 units every op gains, 2-8%. On 120 the softmax, the norms and the mix gain about 1-2.5%, and the element-wise ops and the norm by
+2,048 nothing. `sigmoid` alone is slower there by about 4%, in an earlier pair of arms too (117.2 against 124.8, `1798832669`,
+`1798832647`); its quartiles are 4-7 us apart, and why was not looked into.
 
 ## Large products: T0's drain gone by default, and a pair in two words of T1's (2027-01-01, card 1)
 
@@ -17905,6 +17968,15 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Training with everything in** (2027-01-01, the same build, reference contract, medians of three runs): the CNN 16.5 ms a step, 784-512-256-10 0.77 (card 0, `1798820175`). On cards 0 and 1,
   `--filter bench_data_parallel`, two runs, a host build beside the end of each (`1798823679`, `1798823778`): MNIST 1.41-1.43 ms per 128 images, the transformer 2.97-2.99 ms per 8 sequences, 3.82-3.89
   before `select_add` took 32 rows a kernel.
+- **Qwen4-35B-A3B: an expert's weights read once for up to eight of its pages, kept** (2027-01-01, card 0, performance contract, four layers, `TT_BLOCK_CHOICES`
+  pinned, one binary with a switch that is not kept, old, new, new, old; medians of 7 prefills of 8,192 tokens, host clock). 1,024-row chunks, cache 9,216: 559.4 and
+  560.0 -> 550.1 and 548.6 ms (-1.8%; `1798835260`, `1798835385` and `1798835303`, `1798835346`). 2,048-row chunks, cache 10,240: 498.7 and 499.3 -> 491.1 and 491.3
+  (-1.6%; `1798835423`, `1798835575` and `1798835475`, `1798835530`). The same tokens in all eight. One profiled run each, 18 prefills, an op's mean of four layers with its table of who
+  copies (34-37 us): 4,419 us without, 4,339 in groups of two, 4,171 of four, 4,118 of eight (`1798833845`, `1798834120`, `1798833973`, `1798834247`). Of 512 pages a layer
+  uses 344-373 on real text, of 156-214 experts; groups of eight find 135-170 of the 156-192 repeats (`1798832553`). The op without copies reads 1,286-1,356 MB,
+  not the 1,848 a profile's `read_bytes` says, which counts unused pages. Predicted: 0-3%. The bytes fell by more than the time: a unit now waits for its neighbours (466 us an op,
+  mean) where it waited for room (855 -> 421).
+
 - **LoRA on SmolLM2-1.7B** (2027-01-01, card 0, `cargo xtask bench --release --filter silicon_bench_lora`, reference contract, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW,
   medians of nine replayed steps, one run an arm, builds of another session beside some; the step is the host's note and the replay). Two layers, each change on top of the last:
   Burn's compositions 3,586 ms = 3,498 + 87 (`1798825349`); the products' own gradients 3,486 = 3,404 + 82 (`1798825890`); RoPE's 2,312 = 2,231 + 81 (`1798826781`); attention's 813 =
