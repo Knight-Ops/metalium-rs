@@ -17703,3 +17703,11 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Pooling by a select a tap** (2027-01-01, card 0, `32487346` against `25d9cc6c`, reference contract, `cargo xtask bench --filter bench_training::mnist_cnn`, medians of
   three runs, turn about on a quiet host): the CNN's step 24.53 and 24.51 ms -> 16.63 and 16.37 (33%; `1798789043`, `1798789268` and `1798789138`, `1798789203`), burn-flex
   1.27-1.34. No gain was predicted beforehand.
+- **`select_add` along rows, a select record a block** (2027-01-01, card 0, `e1be5496` against `aa33a21a`, reference contract, `cargo xtask bench`, before, after, after, before on a
+  quiet host; `1798820108`, `1798820158` and `1798820126`, `1798820143`). The transformer's training step: 2.27 (one run of its three 2.71) and 2.20 ms -> 1.75 and 1.74 (21% from 2.20).
+  Predicted: 20-25%. `select_add_by_length`, rows added to a `[4096, 256]` table: 128 rows 2,819 -> 1,334 us, 2,048 rows 38.80 -> 15.03 ms, 8,192 rows 154.0 -> 58.9.
+  Under `--fusion` the step is the host's: 2.27-2.70 ms, by either build. Of it the replay takes 1.65 ms and the host's note of the next step 2.0-2.7; without fusion 1.69 and
+  0.8 (`1798821829`, `1798821842`, a build that printed them, beside other builds).
+- **Training with everything in** (2027-01-01, the same build, reference contract, medians of three runs): the CNN 16.5 ms a step, 784-512-256-10 0.77 (card 0, `1798820175`). On cards 0 and 1,
+  `--filter bench_data_parallel`, two runs, a host build beside the end of each (`1798823679`, `1798823778`): MNIST 1.41-1.43 ms per 128 images, the transformer 2.97-2.99 ms per 8 sequences, 3.82-3.89
+  before `select_add` took 32 rows a kernel.

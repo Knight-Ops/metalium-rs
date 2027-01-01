@@ -42,7 +42,7 @@ fn an_op_asked_for_again_names_the_same_programs() {
     let [table, rows] = [[64, 192], [5, 192]].map(&mut tensor);
     let [wide, column, sums] = [[96, 1024], [96, 1], [3, 64]].map(&mut tensor);
     let ids = of([3, 6], Elem::I32);
-    let [picked, positions] = std::array::from_fn(|_| of([5, 1], Elem::I32));
+    let picked = of([1, 5], Elem::I32);
     let rms = Statistic::Rms { eps: 1e-5 };
     let clip = Statistic::L2Clip {
         eps: 1e-6,
@@ -122,7 +122,7 @@ fn an_op_asked_for_again_names_the_same_programs() {
         ),
         (
             "select-add",
-            Box::new(|_| select_add_rows_jobs(&table, &picked, &positions, &rows, 4)),
+            Box::new(|_| select_add_rows_jobs(&table, &picked, &rows, 4)),
         ),
         (
             "argmax of a run",
