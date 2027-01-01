@@ -62,7 +62,8 @@ blocks, offers each op to every fuser, and runs the ready match with the highest
 - **Every intermediate must die inside the match** (last read, or dropped). Only the result is registered, so an
   intermediate read later would have no handle. A result that must survive goes in `Pattern::keep`. Autodiff keeps
   the inputs of many ops for the backward pass: `relu(x @ w + b)` fuses in inference, and in training runs as its
-  `add`, `lower_equal_elem` and `mask_fill`.
+  `add`, `lower_equal_elem` and `mask_fill`: fusing them gains under 1% of a step
+  ([failed approaches](../learnings/failed-approaches.md#training)).
 - **Scalars are unknown while matching.** They arrive as ids and are bound at execution, because a plan is cached and
   reused with other values. A match records what each must be (`Expect::Exact`) or that it reads it (`Expect::Bind`),
   and checks before running.
