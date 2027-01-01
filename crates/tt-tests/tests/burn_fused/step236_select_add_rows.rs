@@ -26,7 +26,7 @@
 //! - **In a trace,** captured and replayed over other indices, it is the op run fresh.
 
 use tt_kernels::session::Session;
-use tt_kernels::tensor::{DramTensor, Elem};
+use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 
 fn with_session(f: impl FnOnce(&mut Sess<'_>)) {
     with_tiles(4, f);
@@ -189,6 +189,39 @@ fn every_index_naming_one_row_is_the_host_s_sequential_sum() {
             &sequential(&t, &v, &idx, cols),
             "row 5, 100 times",
         );
+    });
+}
+
+/// The rows past the last index add nothing, whatever they hold: every count of a last block's last group of four,
+/// its indices naming row 0 (what an index's padding may read as), and the values' padding rows not zero.
+#[test]
+fn rows_past_the_last_index_add_nothing() {
+    with_session(|s| {
+        let (vocab, cols) = (6usize, 40usize);
+        let three = Eltwise {
+            kind: tt_kernels::kind::ADD_SCALAR,
+            scalar: 3.0,
+            scalar2: 0.0,
+        };
+        for n in [1usize, 2, 3, 5, 30, 31, 33, 34, 35] {
+            let (t, idx) = (values(n as u64, vocab * cols), vec![0usize; n]);
+            let low = s.upload(&values(7, n * cols), n, cols).unwrap();
+            // The sum computes the padding too: it holds 3.0.
+            let dv = s.eltwise(three, &low, None).unwrap();
+            assert_ne!(
+                dv.pad(),
+                Pad::Zero,
+                "the control: padding that could be added"
+            );
+            let v = s.download(&dv).unwrap();
+            let (dt, di) = (s.upload(&t, vocab, cols).unwrap(), index_row(s, &idx));
+            let got = s.select_add_rows(&dt, &di, &dv).unwrap();
+            assert_same_bits(
+                &s.download(&got).unwrap(),
+                &sequential(&t, &v, &idx, cols),
+                &format!("{n} rows, all into row 0"),
+            );
+        }
     });
 }
 
