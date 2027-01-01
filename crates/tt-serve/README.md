@@ -1,8 +1,9 @@
 # tt-serve
 
 An HTTP server for the language models `tt-models` runs on Blackhole cards. It speaks OpenAI's Chat Completions,
-Completions and Responses APIs and Anthropic's Messages API. One process serves one model. Development-only
-(`DEV_ONLY` in `xtask/src/ship.rs`: it depends on `tt-models`).
+Completions and Responses APIs and Anthropic's Messages API. One process serves one model;
+[`tt-serve-switch`](#several-models-behind-one-address) puts several behind one address. Development-only (`DEV_ONLY` in
+`xtask/src/ship.rs`: it depends on `tt-models`).
 
 ```bash
 cargo xtask fetch-weights --model smollm2-1.7b-instruct                     # weights, tokenizer, chat template
@@ -184,16 +185,28 @@ ls ~/.config/tt-serve/models          # inkling-2-mini.toml  muse-glimmer-1.5.to
 tt-serve-switch --models ~/.config/tt-serve/models
 ```
 
-- One model is on the cards at a time. A request for another waits while the first is stopped and the other loaded,
-  which takes minutes. `GET /v1/models` lists all, the one that is there with `"loaded": true`. A client that streams
-  gets an event every 15 s while it waits.
-- Each file has the options of that model's `tt-serve`. The address and the key are the switch's own: `--bind`,
-  `--api-key-file`, `--log`, `--grace`, `--inner` (where the model's server listens, `127.0.0.1:8010`), `--server` (the
-  program), `--config`, `--reset` (the command that resets the cards after a model's server that failed:
-  `--reset "tt-smi -r"`).
-- A model gives way once it has been idle for `--hold` seconds (300), or once another has waited that long; never
-  within a reply. Agents on two models at once therefore take turns, each losing a load's time at every change: give
-  agents that work together one model.
+- **As many models are there at a time as there are cards for.** A request for one that is not there loads it, which takes
+  minutes: on cards that are free, beside the others, or else on those of models that give way. A client that streams
+  gets an event every 15 s while it waits. `GET /v1/models` lists all, each with `"loaded"` and the `"cards"` it has;
+  `/metrics` has every server's, by `model`.
+- **The cards** are all of the machine, or those of `--cards 0,1`, in the order they are neighbours. A model goes to the
+  cards its file's `layout` names if they can be had, for its saved traces are of them, or else to as many others side
+  by side: two models of `layout = "0"` are on cards 0 and 1. One that needs more cards than there are is refused at the
+  start.
+- **A model gives way** once it has been idle for `--hold` seconds (300), or once another has waited that long; never
+  within a reply. Only as few go as the other needs. Where the cards do not hold both, agents on two models at once take
+  turns, each losing a load's time at every change: give agents that work together one model.
+- **Requests have their turns in the order they came.** A later one may take a free card before an earlier one that needs
+  more than are free, but sends away no model the earlier one waits for.
+- **After a model's server that failed** its cards are not used until they are reset, by the command of
+  `--reset "tt-smi -r"`. That has to name every card in one call
+  ([why](../../docs/learnings/silicon-operating-notes.md#reset-both-cards-in-one-call)), so it is run once no model is on
+  any: those on other cards go on, take requests, and give way as they would to a request for their own cards. Until
+  somebody asks for a model that needs the failed cards, or the switch is stopped, nothing else happens. Without
+  `--reset` the cards are used again as they are, with a warning.
+- Each file has the options of that model's `tt-serve`, but not where it listens or on which cards. The address and the
+  key are the switch's own: `--bind`, `--api-key-file`, `--log`, `--grace`, `--inner` (where the server on the first card
+  listens, `127.0.0.1:8010`, and that on each further card at the next port), `--server` (the program), `--config`.
 - As a service: the unit above with `tt-serve-switch --config <file>` in `ExecStart`, no `ExecStartPre`, and
   `KillMode=control-group`, so that if the switch itself dies the model's server is asked to stop, and not killed with
   its cards open.
@@ -346,7 +359,7 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
 | `log` | What is said on standard error; the outermost layer, which numbers each request and says why one was refused |
 | `watch`, `stuck` | A reply's own log line, the counts, the queue's limit, a reply that repeats itself; an agent in a circle |
 | `record`, `score` | Requests and replies as files; how good a reply is (`tt-serve-replay`, `tt-serve-answers`) |
-| `service`, `stop`, `switch` | Options from a file, the key, what is missing to start; signals; several models behind one address |
+| `service`, `stop`, `switch` | Options from a file, the key, what is missing to start; signals; several models behind one address (`switch::pool`: which cards, and who gives way; `switch::keeper`: the servers' processes) |
 | `scripted` | Written replies in place of a model, in its own markup |
 
 A handler holds a sender of the engine's queue. The engine's thread, and with it the cards, ends when the last one is
@@ -369,8 +382,9 @@ and give it a gate in `silicon_serve`.
 | `tests/http_api/`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
 | `tests/http_api/wire.rs` | Every byte of each API's answers, whole, streamed and refused, against `wire.txt` (`--features weights`; `TT_BLESS=1` writes it anew, for a change that is meant) |
 | `tests/text_against_huggingface.rs`, `tests/grammar.rs` | Prompts to the reference's ids, replies routed; whatever a grammar allows is read as a call (`--features weights`) |
-| `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers; signals |
+| `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers, on pools of one, two and four cards; signals |
 | `tests/clients.rs` | The Codex, Claude Code and opencode installed here, each reading a file through a tool call (`-- --ignored --nocapture`) |
+| `step488_model_switch` in `tt-tests` | The switch over real servers: two models that take turns on two cards, timed, and two of one card at once |
 | `silicon_serve` in `tt-tests` | Each model but Qwen3.5 loaded, traced and asked over the engine, with sampled choices checked against the same choices run eagerly |
 
 ```bash

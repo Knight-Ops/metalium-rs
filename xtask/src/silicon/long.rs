@@ -96,6 +96,10 @@ pub(super) const LONG: &[(&str, u64)] = &[
     ("silicon_serve::qwen4_serves_two_users_on_two_cards", 7200),
     ("silicon_serve::qwen4_makes_the_calls_it_is_asked_for_on_two_cards", 3600),
     ("silicon_serve::glimmer_makes_the_calls_it_is_asked_for_on_two_cards", 7200),
+    // The switch over real servers, in processes that outlive a test that is cut off: two models traced from
+    // nothing and then six switches; two models of one card traced at once.
+    ("step488_model_switch::qwen4_and_glimmer_take_turns_on_two_cards", 7200),
+    ("step488_model_switch::two_models_of_one_card_answer_at_once_on_two_cards", 7200),
     // Inkling 2 Mini's decode bench (crates/tt-models/src/inkling/README.md): on two cards under `--profile`,
     // a plan pass and a planned capture a trace, 1,007 s (`1796757350`); a run killed at its limit
     // mid-capture wedges both cards' uploads until a reset.

@@ -1,20 +1,22 @@
-//! Several models behind one address, one of them on the cards at a time: a server (`tt-serve`) in a
-//! process of its own for each, started when a request names its model and stopped, its cards closed,
-//! before the next is started.
+//! Several models behind one address, each with a server (`tt-serve`) in a process of its own on cards of its
+//! own: started when a request names its model, and stopped, its cards closed, when another's needs them.
 //!
-//! A load takes minutes, so a model is not taken off at the first request for another ([`due`]): it
-//! stays while it answers, and until it has been idle for the `hold` or another has waited that long.
-//! From then on its own new requests wait too, behind the other's.
+//! A load takes minutes, so a model is not taken off at the first request for another (`pool`): it stays
+//! while it answers, and until it has been idle for the `hold` or another has waited that long. From then
+//! on its own new requests wait too, behind the other's. Models there are cards for do not disturb each
+//! other.
 //!
 //! A server is only ever asked to stop and then waited for, however long: killed, it can leave its cards
-//! in need of a reset. After one that failed, the cards are reset before the next is started, where the
-//! switch was told how ([`Config::reset`]).
+//! in need of a reset (`keeper`). Cards whose server failed are reset before they are used again, where the
+//! switch was told how ([`Config::reset`]). A reset is of every card at once, for cards reset apart lose
+//! their links (docs/learnings/silicon-operating-notes.md, "Reset both cards in one call"), and it takes
+//! the cards from whoever has them. So it waits until no model is on any: those on other cards go on, and
+//! give way as they would to a request for their own cards.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -28,38 +30,58 @@ use axum::http::{request, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use burn_tt::LayoutSpec;
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout, Instant};
 use tokio_stream::StreamExt;
-use tracing::{info, warn, Instrument, Span};
+use tracing::{warn, Instrument, Span};
 
 use crate::api::{anthropic_body, either_body, Kind};
 use crate::log::Why;
-use crate::service::NOT_STARTED;
+use crate::models::Model;
+use crate::service;
 use crate::stop::{Phase, Stop};
+
+mod keeper;
+mod pool;
+
+pub use keeper::KeeperError;
+use keeper::{Ask, Keeper, Lease, Placed};
+
+/// A model that is served.
+#[derive(Clone, Debug)]
+pub struct Served {
+    /// What its server takes with `--config`.
+    pub file: PathBuf,
+    /// The layout in the file, or the model's default: it is started in the same on other cards too.
+    pub layout: LayoutSpec,
+}
 
 /// What is served, and how.
 pub struct Config {
-    /// Each model's name, and the file its server takes with `--config`.
-    pub models: BTreeMap<String, PathBuf>,
+    /// By name.
+    pub models: BTreeMap<String, Served>,
+    /// The cards there are for them, in the order they are neighbours.
+    pub cards: Vec<u16>,
     /// The server's program.
     pub server: PathBuf,
-    /// Where the server of the moment listens.
+    /// Where the server listens whose first card is the first of `cards`. That of each further card is at
+    /// the next port.
     pub inner: SocketAddr,
     pub hold: Duration,
     /// How long a client that streams waits in silence for its model before it is told that it waits.
     pub silence: Duration,
-    /// The shell's command that resets the cards, after a server that ended with them open.
+    /// The shell's command that resets the cards, all of them in one call, after a server that ended with
+    /// its own open.
     pub reset: Option<String>,
 }
 
 impl Config {
     /// The models of the `*.toml` files in `dir`, each its server's options.
-    pub fn models(dir: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
+    pub fn models(dir: &Path) -> Result<BTreeMap<String, Served>, String> {
         let files = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let mut out = BTreeMap::new();
         for file in files.flatten().map(|f| f.path()) {
@@ -68,11 +90,24 @@ impl Config {
             }
             let at = |e: String| format!("{}: {e}", file.display());
             let read = std::fs::read_to_string(&file).map_err(|e| at(e.to_string()))?;
-            let table: toml::Table = read.parse().map_err(|e| at(format!("{e}")))?;
-            let name = table.get("model").and_then(|m| m.as_str());
-            let name = name.ok_or_else(|| at("no `model` in it".into()))?;
-            if let Some(other) = out.insert(name.to_owned(), file.clone()) {
-                return Err(at(format!("{name} is in {} too", other.display())));
+            let options = service::arguments(&read).map_err(at)?;
+            // The last one counts, as it does for the server.
+            let given = |names: &[&str]| {
+                let mut given = options.chunks_exact(2).rev();
+                let found = given.find(|option| names.contains(&&*option[0]));
+                found.map(|option| option[1].as_str())
+            };
+            let name = given(&["--model"]).ok_or_else(|| at("no `model` in it".into()))?;
+            let model = Model::from_name(name);
+            let model = model.ok_or_else(|| at(format!("no model is called {name}")))?;
+            let layout = match given(&["--layout", "--topology"]) {
+                Some(l) => LayoutSpec::parse(l).map_err(|e| at(e.to_string()))?,
+                None => model.default_layout(),
+            };
+            let served = Served { file, layout };
+            if let Some(other) = out.insert(name.to_owned(), served) {
+                let other = other.file.display();
+                return Err(format!("{name} is in two files, {other} one of them"));
             }
         }
         match out.is_empty() {
@@ -80,275 +115,31 @@ impl Config {
             false => Ok(out),
         }
     }
-}
 
-/// Why the switch did not start, or its servers' keeper ended.
-#[derive(Debug, thiserror::Error)]
-pub enum KeeperError {
-    #[error("starting the servers' keeper: {0}")]
-    Start(#[from] std::io::Error),
-    #[error("waiting for {model} to stop: {why}")]
-    Stop { model: String, why: std::io::Error },
-}
-
-/// Leave to ask the server of the moment, which stays until this is dropped.
-struct Lease {
-    _held: mpsc::UnboundedSender<()>,
-}
-
-struct Ask {
-    model: String,
-    leave: oneshot::Sender<Result<Lease, String>>,
-    at: Instant,
-}
-
-/// Whether a model that has answered everything makes room for another: it has been idle since `idle` for
-/// the `hold`, or has been there since `ready` with the other waiting since `asked` for as long.
-fn due(now: Instant, idle: Instant, ready: Instant, asked: Instant, hold: Duration) -> bool {
-    now >= idle + hold || overdue(now, ready, asked, hold)
-}
-
-fn overdue(now: Instant, ready: Instant, asked: Instant, hold: Duration) -> bool {
-    now >= ready.max(asked) + hold
-}
-
-struct Running {
-    model: String,
-    child: Child,
-    ready: Instant,
-    idle: Instant,
-    /// Closed on the receiver's side when every lease is dropped.
-    leases: Option<(mpsc::UnboundedSender<()>, mpsc::UnboundedReceiver<()>)>,
-}
-
-impl Running {
-    fn lease(&mut self) -> Lease {
-        let (tx, _) = self.leases.get_or_insert_with(mpsc::unbounded_channel);
-        Lease { _held: tx.clone() }
+    /// The port of the server whose first card is the `i`-th of the cards.
+    fn port(&self, i: usize) -> Option<u16> {
+        self.inner.port().checked_add(u16::try_from(i).ok()?)
     }
 
-    /// Whether it answers nobody; notes since when.
-    fn free(&mut self) -> bool {
-        // Its own sender is the one that is always there.
-        let busy = self
-            .leases
-            .as_ref()
-            .is_some_and(|(tx, _)| tx.strong_count() > 1);
-        if !busy && self.leases.take().is_some() {
-            self.idle = Instant::now();
+    /// Refuse what could not work: cards named twice, and a model that needs more than there are.
+    fn check(&self) -> Result<(), String> {
+        let cards = &self.cards;
+        if let Some(twice) = (1..cards.len()).find(|&i| cards[..i].contains(&cards[i])) {
+            return Err(format!("card {} is named twice", cards[twice]));
         }
-        !busy
-    }
-}
-
-/// The one that starts and stops the servers.
-struct Keeper {
-    config: Arc<Config>,
-    stop: Stop,
-    asks: mpsc::UnboundedReceiver<Ask>,
-    waiting: VecDeque<Ask>,
-    now: watch::Sender<Option<String>>,
-}
-
-/// How often what has changed is looked at.
-const LOOK: Duration = Duration::from_millis(100);
-
-/// How long the reset of the cards may take.
-const RESET: Duration = Duration::from_secs(300);
-
-impl Keeper {
-    async fn run(mut self) -> Result<(), KeeperError> {
-        let mut running: Option<Running> = None;
-        while self.stop.phase() < Phase::Stopping {
-            self.take();
-            if let Some(mut r) = running.take() {
-                if let Ok(Some(status)) = r.child.try_wait() {
-                    warn!("{} ended by itself: {status}", r.model);
-                    self.now.send_replace(None);
-                    self.reset_after(status).await;
-                    continue;
-                }
-                let (free, now, hold) = (r.free(), Instant::now(), self.config.hold);
-                let other = self
-                    .waiting
-                    .iter()
-                    .find(|a| a.model != r.model)
-                    .map(|a| a.at);
-                // The model's own are let in, but for those behind another that has waited its time.
-                let shut = other.is_some_and(|at| overdue(now, r.ready, at, hold));
-                if !shut {
-                    for a in std::mem::take(&mut self.waiting) {
-                        match a.model == r.model {
-                            true => drop(a.leave.send(Ok(r.lease()))),
-                            false => self.waiting.push_back(a),
-                        }
-                    }
-                }
-                let leaves = other.is_some_and(|at| due(now, r.idle, r.ready, at, hold));
-                if free && leaves && r.free() {
-                    self.now.send_replace(None);
-                    let status = end(r.child, &r.model).await?;
-                    self.reset_after(status).await;
-                    continue;
-                }
-                running = Some(r);
-            } else if let Some(first) = self.next() {
-                running = self.start(&first).await?;
-                continue;
-            }
-            tokio::select! {
-                () = sleep(LOOK) => {}
-                () = self.stop.reached(Phase::Stopping) => {}
-            }
+        if self.port(cards.len()).is_none() {
+            return Err(format!("{}: no ports after it for {cards:?}", self.inner));
         }
-        self.waiting.clear();
-        self.asks.close();
-        if let Some(mut r) = running {
-            // Its clients have the time this server was given; it is told once they are answered.
-            while !r.free() && self.stop.phase() < Phase::Cut {
-                sleep(LOOK).await;
+        for (name, served) in &self.models {
+            let needs = served.layout.cards.len();
+            if needs > cards.len() {
+                return Err(format!(
+                    "{name} in the layout {} needs {needs} cards, and there are {cards:?}",
+                    served.layout
+                ));
             }
-            let status = end(r.child, &r.model).await?;
-            self.reset_after(status).await;
         }
         Ok(())
-    }
-
-    fn take(&mut self) {
-        while let Ok(a) = self.asks.try_recv() {
-            self.waiting.push_back(a);
-        }
-        // Those whose clients have left.
-        self.waiting.retain(|a| !a.leave.is_closed());
-    }
-
-    /// The model to start: whose request has waited longest.
-    fn next(&self) -> Option<String> {
-        self.waiting.front().map(|a| a.model.clone())
-    }
-
-    /// `model`'s server, once it answers. `None` where it did not come to that; those who waited for it
-    /// are told, and a stop is not waited out.
-    async fn start(&mut self, model: &str) -> Result<Option<Running>, KeeperError> {
-        let begun = Instant::now();
-        info!("starting {model}");
-        let mut child = match self.spawn(model) {
-            Ok(c) => c,
-            Err(e) => {
-                self.refuse(model, &e);
-                return Ok(None);
-            }
-        };
-        loop {
-            tokio::select! {
-                () = sleep(LOOK) => {}
-                () = self.stop.reached(Phase::Stopping) => {
-                    let status = end(child, model).await?;
-                    self.reset_after(status).await;
-                    return Ok(None);
-                }
-            }
-            self.take();
-            if let Ok(Some(status)) = child.try_wait() {
-                self.refuse(
-                    model,
-                    &format!("{model} did not start ({status}): see the server's log"),
-                );
-                self.reset_after(status).await;
-                return Ok(None);
-            }
-            if healthy(self.config.inner).await {
-                break;
-            }
-        }
-        let ready = Instant::now();
-        let took = (ready - begun).as_secs_f64();
-        info!("{model} is there after {took:.0} s");
-        self.now.send_replace(Some(model.to_owned()));
-        Ok(Some(Running {
-            model: model.to_owned(),
-            child,
-            ready,
-            idle: ready,
-            leases: None,
-        }))
-    }
-
-    fn spawn(&self, model: &str) -> Result<Child, String> {
-        let c = &self.config;
-        // An address in use is told here by name, not by a server that ends at once.
-        std::net::TcpListener::bind(c.inner).map_err(|e| format!("{}: {e}", c.inner))?;
-        let file = c.models.get(model).ok_or("no such model")?;
-        Command::new(&c.server)
-            .arg("--config")
-            .arg(file)
-            .args(["--bind", &c.inner.to_string()])
-            // A Ctrl-C is this process's, which stops it in its turn.
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("{}: {e}", c.server.display()))
-    }
-
-    /// Reset the cards after a server that ended with `status`, unless it closed them or never had them.
-    async fn reset_after(&self, status: ExitStatus) {
-        if status.success() || status.code() == Some(NOT_STARTED) {
-            return;
-        }
-        let Some(command) = &self.config.reset else {
-            warn!("the cards may need a reset, and there is no --reset");
-            return;
-        };
-        info!("resetting the cards: {command}");
-        let mut shell = Command::new("sh");
-        let shell = shell.args(["-c", command]).kill_on_drop(true).status();
-        match timeout(RESET, shell).await {
-            Ok(Ok(s)) if s.success() => {}
-            Ok(Ok(s)) => warn!("the reset ended with {s}"),
-            Ok(Err(e)) => warn!("the reset: {e}"),
-            Err(_) => warn!("the reset took over {} s", RESET.as_secs()),
-        }
-    }
-
-    fn refuse(&mut self, model: &str, why: &str) {
-        warn!("{why}");
-        for a in std::mem::take(&mut self.waiting) {
-            match a.model == model {
-                true => drop(a.leave.send(Err(why.to_owned()))),
-                false => self.waiting.push_back(a),
-            }
-        }
-    }
-}
-
-/// Ask `child` to stop, and wait until it has: its cards are then closed.
-async fn end(mut child: Child, model: &str) -> Result<ExitStatus, KeeperError> {
-    let begun = Instant::now();
-    info!("stopping {model}");
-    // It is not waited for yet, so its number is still its own.
-    if let Some(pid) = child.id() {
-        let told = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-        if !told.await.is_ok_and(|s| s.success()) {
-            warn!("{model} (process {pid}) could not be told to stop");
-        }
-    }
-    loop {
-        match timeout(Duration::from_secs(60), child.wait()).await {
-            Ok(r) => {
-                let status = r.map_err(|why| KeeperError::Stop {
-                    model: model.to_owned(),
-                    why,
-                })?;
-                let took = begun.elapsed().as_secs_f64();
-                info!("{model} stopped after {took:.0} s ({status})");
-                return Ok(status);
-            }
-            Err(_) => info!(
-                "still waiting for {model} to stop, after {} s",
-                begun.elapsed().as_secs()
-            ),
-        }
     }
 }
 
@@ -359,45 +150,40 @@ fn asking(path: &'static str) -> Request {
     r
 }
 
-/// Ask the server at `inner`.
-async fn send(inner: SocketAddr, mut r: Request) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let host = HeaderValue::try_from(inner.to_string())?;
+/// Ask the server at `at`.
+async fn send(at: SocketAddr, mut r: Request) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let host = HeaderValue::try_from(at.to_string())?;
     r.headers_mut().insert(HOST, host);
-    let s = TcpStream::connect(inner).await?;
+    let s = TcpStream::connect(at).await?;
     let shaken = hyper::client::conn::http1::handshake(TokioIo::new(s)).await;
     let (mut sender, connection) = shaken?;
     tokio::spawn(connection);
     Ok(sender.send_request(r).await?.map(Body::new))
 }
 
-async fn healthy(inner: SocketAddr) -> bool {
-    let r = send(inner, asking("/health"));
+async fn healthy(at: SocketAddr) -> bool {
+    let r = send(at, asking("/health"));
     matches!(timeout(Duration::from_secs(5), r).await, Ok(Ok(r)) if r.status() == 200)
 }
 
 struct Front {
     config: Arc<Config>,
     asks: mpsc::UnboundedSender<Ask>,
-    now: watch::Receiver<Option<String>>,
+    now: watch::Receiver<Vec<Placed>>,
     stop: Stop,
 }
 
-/// The routes, and the thread that keeps the servers: it ends once `stop` has come and the server of the
-/// moment is gone.
+/// The routes, and the thread that keeps the servers: it ends once `stop` has come and every server is
+/// gone.
 pub fn switch(
     config: Config,
     stop: Stop,
 ) -> Result<(Router, JoinHandle<Result<(), KeeperError>>), KeeperError> {
+    config.check().map_err(KeeperError::Config)?;
     let config = Arc::new(config);
     let (tx, asks) = mpsc::unbounded_channel();
-    let (now_tx, now) = watch::channel(None);
-    let keeper = Keeper {
-        config: config.clone(),
-        stop: stop.clone(),
-        asks,
-        waiting: VecDeque::new(),
-        now: now_tx,
-    };
+    let (now_tx, now) = watch::channel(Vec::new());
+    let keeper = Keeper::new(config.clone(), stop.clone(), asks, now_tx);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -429,21 +215,88 @@ pub fn switch(
 async fn models(State(f): State<Arc<Front>>) -> Json<Value> {
     let now = f.now.borrow().clone();
     let one = |id: &String| {
+        let placed = now.iter().find(|p| p.model == *id);
         json!({"id": id, "object": "model", "created": 0, "owned_by": "tt-serve",
-               "loaded": now.as_ref() == Some(id)})
+               "loaded": placed.is_some_and(|p| p.loaded),
+               "cards": placed.map_or(&[][..], |p| &p.cards)})
     };
     let data: Vec<Value> = f.config.models.keys().map(one).collect();
     Json(json!({"object": "list", "data": data}))
 }
 
-/// The server's of the moment; none is started for it.
+/// Those of every server that is there, each with its model as a label; none is started for it.
 async fn metrics(State(f): State<Arc<Front>>) -> Response {
-    if f.now.borrow().is_none() {
-        return "".into_response();
+    let mut now = f.now.borrow().clone();
+    now.retain(|p| p.loaded);
+    now.sort_by(|a, b| a.model.cmp(&b.model));
+    let mut all = Metrics::default();
+    for Placed { model, at, .. } in &now {
+        let asked = async {
+            let r = send(*at, asking("/metrics")).await?;
+            let text = to_bytes(r.into_body(), 1 << 20).await?;
+            Ok::<_, Box<dyn Error + Send + Sync>>(text)
+        };
+        match timeout(METRICS, asked).await {
+            Ok(Ok(text)) => all.add(model, &String::from_utf8_lossy(&text)),
+            // Stopped since, or about to: the others are told all the same.
+            Ok(Err(e)) => warn!("the metrics of {model}: {e}"),
+            Err(_) => warn!("the metrics of {model}: none in {} s", METRICS.as_secs()),
+        }
     }
-    match send(f.config.inner, asking("/metrics")).await {
-        Ok(r) => r,
-        Err(e) => fault(StatusCode::BAD_GATEWAY, Kind::Server, &e.to_string()),
+    ([(CONTENT_TYPE, "text/plain; version=0.0.4")], all.text()).into_response()
+}
+
+/// How long a server may take to tell its metrics.
+const METRICS: Duration = Duration::from_secs(5);
+
+/// Several servers' metrics as one text in Prometheus' format, which has each name's lines together.
+#[derive(Default)]
+struct Metrics(Vec<Metric>);
+
+#[derive(Default)]
+struct Metric {
+    name: String,
+    /// What is said of it, which is the same in every server.
+    about: String,
+    values: String,
+}
+
+impl Metrics {
+    fn add(&mut self, model: &str, text: &str) {
+        let mut at = None;
+        for line in text.lines() {
+            if let Some(about) = line.strip_prefix("# ") {
+                let Some(name) = about.split(' ').nth(1) else {
+                    continue;
+                };
+                let known = self.0.iter().position(|m| m.name == name);
+                let i = known.unwrap_or(self.0.len());
+                if known.is_none() {
+                    self.0.push(Metric {
+                        name: name.to_owned(),
+                        ..Metric::default()
+                    });
+                }
+                at = Some(i);
+                let m = &mut self.0[i];
+                if !m.about.lines().any(|l| l == line) {
+                    m.about += &format!("{line}\n");
+                }
+            } else if let Some((name, value)) = line.rsplit_once(' ') {
+                let label = match name.split_once('{') {
+                    Some((name, labels)) => format!("{name}{{model=\"{model}\",{labels}"),
+                    None => format!("{name}{{model=\"{model}\"}}"),
+                };
+                if let Some(m) = at.and_then(|i| self.0.get_mut(i)) {
+                    m.values += &format!("{label} {value}\n");
+                }
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        let all = self.0.iter().flat_map(|m| [&*m.about, &*m.values]);
+        all.collect()
     }
 }
 
@@ -480,7 +333,7 @@ async fn pass(State(f): State<Arc<Front>>, r: Request) -> Response {
         return fault(StatusCode::SERVICE_UNAVAILABLE, Kind::Server, STOPPING);
     }
     let path = head.uri.path().to_owned();
-    let mut reply = Box::pin(answered(f.config.inner, head, body, answer));
+    let mut reply = Box::pin(answered(head, body, answer));
     if asked["stream"] != true {
         return reply.await;
     }
@@ -535,7 +388,6 @@ const STOPPING: &str = "the server is stopping";
 
 /// The reply of the model's server to a request, once there is leave to ask it.
 async fn answered(
-    inner: SocketAddr,
     mut head: request::Parts,
     body: Bytes,
     leave: oneshot::Receiver<Result<Lease, String>>,
@@ -550,7 +402,7 @@ async fn answered(
     for h in [CONTENT_LENGTH, TRANSFER_ENCODING, CONNECTION, EXPECT] {
         head.headers.remove(h);
     }
-    match send(inner, Request::from_parts(head, Body::from(body))).await {
+    match send(lease.at, Request::from_parts(head, Body::from(body))).await {
         Ok(r) => {
             let (mut head, body) = r.into_parts();
             head.headers.remove(TRANSFER_ENCODING);
@@ -601,22 +453,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_model_makes_room_when_idle_or_when_another_has_waited() {
-        let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
-        let hold = Duration::from_secs(300);
-        // Idle since 100, there since 0; the other asked at 390.
-        assert!(!due(at(399), at(100), at(0), at(390), hold));
-        assert!(due(at(400), at(100), at(0), at(390), hold));
-        // Idle for a moment only, but the other has waited since 90.
-        assert!(!due(at(389), at(380), at(0), at(90), hold));
-        assert!(due(at(390), at(380), at(0), at(90), hold));
-        // The time the other waited while this one was loaded does not count.
-        assert!(!due(at(700), at(699), at(600), at(90), hold));
-        assert!(due(at(900), at(899), at(600), at(90), hold));
-    }
-
-    #[test]
     fn a_directory_s_files_are_its_models() {
         let dir = std::env::temp_dir().join(format!("tt-serve-switch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -626,10 +462,91 @@ mod tests {
         put("notes.txt", "nothing");
         let all = Config::models(&dir).unwrap();
         assert_eq!(all.keys().collect::<Vec<_>>(), ["qwen4-35b-a3b"]);
-        put("r.toml", "model = \"qwen4-35b-a3b\"\n");
-        assert!(Config::models(&dir).unwrap_err().contains("too"));
-        put("r.toml", "context = 5\n");
-        assert!(Config::models(&dir).unwrap_err().contains("model"));
+        for (file, said) in [
+            ("model = \"qwen4-35b-a3b\"", "is in two files"),
+            ("context = 5", "no `model`"),
+            ("model = \"gpt-5\"", "no model is called gpt-5"),
+            (
+                "model = \"qwen3.5-4b\"\nlayout = \"0,1\"",
+                "as shards (\"tp:0,1\")",
+            ),
+        ] {
+            put("r.toml", file);
+            let e = Config::models(&dir).unwrap_err();
+            assert!(e.contains(said), "{file}: {e}");
+        }
+        // The cards of its layout, however the option is written, or else of the model's own.
+        for (options, cards) in [
+            ("layout = 1", vec![1]),
+            ("topology = \"tp:2,3\"", vec![2, 3]),
+            ("", vec![0]),
+        ] {
+            put("r.toml", &format!("model = \"qwen3.5-4b\"\n{options}\n"));
+            let all = Config::models(&dir).unwrap();
+            assert_eq!(all["qwen3.5-4b"].layout.cards, cards, "{options}");
+            assert_eq!(all["qwen4-35b-a3b"].layout.cards, [0, 1]);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cards_that_cannot_do_are_refused_at_the_start() {
+        let config = |cards: &[u16], inner: &str| Config {
+            models: [("q", "0"), ("two", "tp:0,1")]
+                .map(|(name, layout)| {
+                    let layout = LayoutSpec::parse(layout).unwrap();
+                    let file = PathBuf::new();
+                    (name.to_owned(), Served { file, layout })
+                })
+                .into(),
+            cards: cards.to_vec(),
+            server: PathBuf::new(),
+            inner: inner.parse().unwrap(),
+            hold: Duration::ZERO,
+            silence: Duration::ZERO,
+            reset: None,
+        };
+        let inner = "127.0.0.1:8010";
+        assert_eq!(config(&[2, 3], inner).check(), Ok(()));
+        for (cards, inner, said) in [
+            (&[0][..], inner, "two in the layout tp:0,1 needs 2 cards"),
+            (&[], inner, "needs 1 cards, and there are []"),
+            (&[0, 1, 0], inner, "card 0 is named twice"),
+            (&[0, 1], "127.0.0.1:65534", "no ports after it"),
+        ] {
+            let e = config(cards, inner).check().unwrap_err();
+            assert!(e.contains(said), "{cards:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn metrics_of_several_servers_are_one_text() {
+        let one = |n: u32| {
+            format!(
+                "# HELP a Of a.\n# TYPE a counter\na{{end=\"left\"}} {n}\na{{end=\"stop\"}} 0\n\
+                 # HELP b Of b.\n# TYPE b gauge\nb {n}.5\n"
+            )
+        };
+        let mut all = Metrics::default();
+        assert_eq!(all.text(), "");
+        all.add("x", &one(1));
+        all.add("y", &one(2));
+        all.add("z", "# HELP c Of c.\n# TYPE c gauge\nc 3\n");
+        let want = "\
+# HELP a Of a.
+# TYPE a counter
+a{model=\"x\",end=\"left\"} 1
+a{model=\"x\",end=\"stop\"} 0
+a{model=\"y\",end=\"left\"} 2
+a{model=\"y\",end=\"stop\"} 0
+# HELP b Of b.
+# TYPE b gauge
+b{model=\"x\"} 1.5
+b{model=\"y\"} 2.5
+# HELP c Of c.
+# TYPE c gauge
+c{model=\"z\"} 3
+";
+        assert_eq!(all.text(), want);
     }
 }
