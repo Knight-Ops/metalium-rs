@@ -1,6 +1,6 @@
 //! The three role programs of one chunk of a streamed product.
 
-use super::{StepForm, ROWS, WIDTH};
+use super::{ROWS, WIDTH};
 use crate::code::{Code, Loop, Programs};
 use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
 use crate::emit;
@@ -57,9 +57,6 @@ pub(super) struct ChunkCode {
     pub(super) b_by_column: bool,
     /// The roles' setup written: not where [`Probe::no_setup`](super::Probe::no_setup) leaves the last kernel's.
     pub(super) setup: bool,
-    /// Each `B` tile unpacked from its own base: not under [`Probe::no_rewrite`](super::Probe::no_rewrite).
-    pub(super) rewrites: bool,
-    pub(super) step: super::StepForm,
     /// The subblock's first chunk: what `Dst` starts from.
     pub(super) first: Option<Start>,
     /// Its last: packed as this at this address.
@@ -153,11 +150,6 @@ fn set(p: &mut Vec<Instruction>, gpr: Gpr, value: u32) {
     p.extend(emit::set_gpr(gpr, value));
 }
 
-/// Unpacks held until a base just written is in place.
-fn base_landed() -> [Instruction; 2] {
-    [tt_isa::sfpu::nop(), emit::wait_for_config(Before::UNPACKER)]
-}
-
 impl Chunk<'_> {
     /// A role's setup, where this chunk writes it.
     fn setup(&self, words: Vec<Instruction>) -> Vec<Instruction> {
@@ -199,72 +191,19 @@ impl Chunk<'_> {
             let priors = PriorLoad::new(&self.pair.words, &self.pair.adc, partial);
             p.extend(priors.tiles([PARTIAL, SLOT], self.dst_rows(), self.sems.reload));
         }
-        let step = match c.step {
-            StepForm::Drained => self.unpack_step(),
-            StepForm::Pushed | StepForm::Replayed => self.short_step(),
-        };
-        if c.step == StepForm::Replayed {
-            let body = step.into_iter().map(Item::I).collect();
-            let times = c.count as u32;
-            p.extend(crate::loops::lower_with(&[Item::Repeat { times, body }], false).words);
-        } else {
-            code.loops.push(Loop {
-                start: p.len() as u32,
-                len: step.len() as u32,
-                count: c.count as u32,
-            });
-            p.extend(step);
-        }
+        let body = self.unpack_step().into_iter().map(Item::I).collect();
+        let times = c.count as u32;
+        p.extend(crate::loops::lower_with(&[Item::Repeat { times, body }], false).words);
         p.push(emit::wait_for_unpacker0(Before::EVERYTHING));
         p.push(emit::wait_for_unpacker1(Before::EVERYTHING));
         code
     }
 
-    /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back.
+    /// One `K` step: each row's `A` tile, held while the columns' `B` tiles pass, there and back. The
+    /// replay buffer holds its words, so that T0 pushes one a step: pushed word by word they take longer
+    /// than the step's arithmetic at LoFi. A base is written while the unpack before it runs
+    /// ([`moved_bases`](crate::matmul::retarget::moved_bases)).
     fn unpack_step(&self) -> Vec<Instruction> {
-        let c = self.c;
-        const SEC_A: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address));
-        const SEC_B: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address));
-        let mut step = vec![
-            emit::wait_for_unpacker0(Before::CONFIG),
-            emit::wait_for_unpacker1(Before::CONFIG),
-            crate::datapath::gpr_settled(),
-            emit::write_word(A_GPR[0], SEC_A),
-            emit::write_word(B_GPR[0], SEC_B),
-        ];
-        step.extend(base_landed());
-        for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
-            if r > 0 {
-                step.push(emit::wait_for_unpacker1(Before::CONFIG));
-                step.push(emit::write_word(gpr, SEC_A));
-                step.extend(base_landed());
-            }
-            step.push(self.tiles.unpack_a);
-            for (n, t) in columns(r, c.cols).into_iter().enumerate() {
-                // The turn: the last row's last tile is still in `SrcA`.
-                if n == 0 && r > 0 {
-                    continue;
-                }
-                if n > 0 && c.rewrites {
-                    step.push(emit::wait_for_unpacker0(Before::CONFIG));
-                    step.push(emit::write_word(B_GPR[t], SEC_B));
-                    step.extend(base_landed());
-                }
-                step.push(self.tiles.unpack_b);
-            }
-        }
-        for &gpr in B_GPR[..c.cols].iter().rev() {
-            step.push(emit::add_gprs(gpr, B_STEP, gpr));
-        }
-        for &gpr in &A_GPR[..c.rows] {
-            step.push(emit::add_gprs(gpr, A_STEP, gpr));
-        }
-        step
-    }
-
-    /// [`Chunk::unpack_step`] in words the replay buffer holds: a base is written while the unpack
-    /// before it runs, which took its own as it issued, and a `NOP` lets it land (`WRCFG.md`).
-    fn short_step(&self) -> Vec<Instruction> {
         let c = self.c;
         const SEC_A: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address));
         const SEC_B: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address));

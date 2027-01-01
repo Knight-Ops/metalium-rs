@@ -1,58 +1,58 @@
 case [64, 784] @ [784, 128] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [87360, 87360, 87360, 87360, 87360, 87360, 87360, 87360]] jobs 1
-  jobs 0b0fa3da
+  jobs e90755c2
   dealt None
 case [64, 784] @ [784, 128] [Fp32, Fp32] units 1 spread 1 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [87360, 87360, 87360, 87360, 87360, 87360, 87360, 87360]] jobs 1
-  jobs 0b0fa3da
+  jobs e90755c2
   dealt None
 case [64, 784] @ [784, 128] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [87360, 87360, 87360, 87360, 87360, 87360, 87360, 87360]] jobs 8
-  jobs ba9b7e5a 03ba03a9 41965dc7 af4c77b1 8b8655cb 884ec097 2c303818 0514dd0c
+  jobs ebb95ba0 438c9bff 0c9d0a11 75cd9a94 725519ab 86fdd7d5 e19c2bf2 a40f74ea
   dealt None
 case [64, 784] @ [784, 128] [Fp32, Fp32] units 8 spread 8 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [87360, 87360, 87360, 87360, 87360, 87360, 87360, 87360]] jobs 8
-  jobs ba9b7e5a 03ba03a9 41965dc7 af4c77b1 8b8655cb 884ec097 2c303818 0514dd0c
+  jobs ebb95ba0 438c9bff 0c9d0a11 75cd9a94 725519ab 86fdd7d5 e19c2bf2 a40f74ea
   dealt None
 case [64, 784] @ [784, 128] [Fp32, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [87360, 87360, 87360, 87360, 87360, 87360, 87360, 87360]] jobs 8
-  jobs ba9b7e5a 03ba03a9 41965dc7 af4c77b1 8b8655cb 884ec097 2c303818 0514dd0c
+  jobs ebb95ba0 438c9bff 0c9d0a11 75cd9a94 725519ab 86fdd7d5 e19c2bf2 a40f74ea
   dealt None
 case [64, 784] @ [784, 128] [Fp32, Fp32] units 120 spread 120 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [87360, 87360, 87360, 87360, 87360, 87360, 87360, 87360]] jobs 8
-  jobs ba9b7e5a 03ba03a9 41965dc7 af4c77b1 8b8655cb 884ec097 2c303818 0514dd0c
+  jobs ebb95ba0 438c9bff 0c9d0a11 75cd9a94 725519ab 86fdd7d5 e19c2bf2 a40f74ea
   dealt None
 case [64, 784] @ [784, 128] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 0 resident 0 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [87360, 87360, 87360, 87360, 87360, 87360, 87360, 87360]] jobs 8
-  jobs ba9b7e5a 03ba03a9 41965dc7 af4c77b1 8b8655cb 884ec097 2c303818 0514dd0c
+  jobs ebb95ba0 438c9bff 0c9d0a11 75cd9a94 725519ab 86fdd7d5 e19c2bf2 a40f74ea
   dealt None
 case [64, 128] @ [128, 10] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 1
-  jobs c3137127
+  jobs 67a6d340
   dealt None
 case [64, 128] @ [128, 10] [Fp32, Fp32] units 1 spread 1 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 1
-  jobs c3137127
+  jobs 67a6d340
   dealt None
 case [64, 128] @ [128, 10] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 2
-  jobs 490150a3 2170705a
+  jobs fcff1de6 8c01aaf1
   dealt None
 case [64, 128] @ [128, 10] [Fp32, Fp32] units 8 spread 8 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 2
-  jobs 490150a3 2170705a
+  jobs fcff1de6 8c01aaf1
   dealt None
 case [64, 128] @ [128, 10] [Fp32, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 2
-  jobs 490150a3 2170705a
+  jobs fcff1de6 8c01aaf1
   dealt None
 case [64, 128] @ [128, 10] [Fp32, Fp32] units 120 spread 120 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 2
-  jobs 490150a3 2170705a
+  jobs fcff1de6 8c01aaf1
   dealt None
 case [64, 128] @ [128, 10] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 0 resident 0 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 2
-  jobs 490150a3 2170705a
+  jobs fcff1de6 8c01aaf1
   dealt None
 case [64, 10] @ [128, 10]^T [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 1
@@ -88,11 +88,11 @@ case [64, 10] @ [128, 10]^T [Fp32, Fp32] units 8 spread 8 pipeline true k None p
   dealt None
 case [64, 128]^T @ [64, 10] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 128x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 1
-  jobs ff264485
+  jobs 09bc202e
   dealt None
 case [64, 128]^T @ [64, 10] [Fp32, Fp32] units 1 spread 1 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 128x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 1
-  jobs ff264485
+  jobs 09bc202e
   dealt None
 case [64, 128]^T @ [64, 10] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 128x10 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 4
@@ -116,11 +116,11 @@ case [64, 128]^T @ [64, 10] [Fp32, Fp32] units 8 spread 8 pipeline true k None p
   dealt None
 case [37, 45]^T @ [37, 70] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 45x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 1
-  jobs 0c69d537
+  jobs 18a7c978
   dealt None
 case [37, 45]^T @ [37, 70] [Fp32, Fp32] units 1 spread 1 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 45x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 1
-  jobs 0c69d537
+  jobs 18a7c978
   dealt None
 case [37, 45]^T @ [37, 70] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 45x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 6
@@ -144,49 +144,49 @@ case [37, 45]^T @ [37, 70] [Fp32, Fp32] units 8 spread 8 pipeline true k None pa
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 1
-  jobs 97685396
+  jobs 63839524
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 1 spread 1 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 1
-  jobs 97685396
+  jobs 63839524
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 5
-  jobs 0dc595f8 295f084e a8dcadd1 4de81820 242892b0
+  jobs 4f1b6213 87dea0b8 a84f94f6 fb40909b d1d2de0b
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 8 spread 8 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 5
-  jobs 0dc595f8 295f084e a8dcadd1 4de81820 242892b0
+  jobs 4f1b6213 87dea0b8 a84f94f6 fb40909b d1d2de0b
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 27
-  jobs 94e0f07c 659e6211 52ceee87 51af93ac fb93b287 095e005b 4d2bffdc c3001208 fe5c6a36 12da85fa 0fbf464f 624632b0 bf118f7c 73b44856 0684fde3 cf4d2307
-  jobs c9eb3d30 6fb68aa0 65459a50 bc79640f 7fab1736 d4e0b11d de5e6648 276974a8 92870922 572d75d8 3d029e60
+  jobs 27802c79 74663534 69bcfba7 3c5b6fb8 34b6d16b 62f20237 027fb8ee b98022d3 feaed8aa 141ac0ab c06bb891 ec0f5539 cb096c7e 802fb1e0 9e92c295 33caf118
+  jobs 8ffddef9 6154a1c8 486ff231 3fab75b0 e158e475 a6eab93b 386926d3 302d58c4 7ab4cde3 41a6fcfb 55c7168f
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 120 spread 120 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 27
-  jobs 94e0f07c 659e6211 52ceee87 51af93ac fb93b287 095e005b 4d2bffdc c3001208 fe5c6a36 12da85fa 0fbf464f 624632b0 bf118f7c 73b44856 0684fde3 cf4d2307
-  jobs c9eb3d30 6fb68aa0 65459a50 bc79640f 7fab1736 d4e0b11d de5e6648 276974a8 92870922 572d75d8 3d029e60
+  jobs 27802c79 74663534 69bcfba7 3c5b6fb8 34b6d16b 62f20237 027fb8ee b98022d3 feaed8aa 141ac0ab c06bb891 ec0f5539 cb096c7e 802fb1e0 9e92c295 33caf118
+  jobs 8ffddef9 6154a1c8 486ff231 3fab75b0 e158e475 a6eab93b 386926d3 302d58c4 7ab4cde3 41a6fcfb 55c7168f
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 0 resident 0 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 5
-  jobs 0dc595f8 295f084e a8dcadd1 4de81820 242892b0
+  jobs 4f1b6213 87dea0b8 a84f94f6 fb40909b d1d2de0b
   dealt None
 case [256, 256] @ [256, 256] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 256x256 F32 at [[8, 1985229328, 0, 8, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 2
-  jobs 2eb797b5 e9f25e7a
+  jobs d5e134f6 331bab27
   dealt None
 case [256, 256] @ [256, 256] [Fp32, Fp32] units 1 spread 1 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 256x256 F32 at [[8, 1985229328, 0, 8, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 2
-  jobs 2eb797b5 e9f25e7a
+  jobs d5e134f6 331bab27
   dealt None
 case [256, 256] @ [256, 256] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 256x256 F32 at [[8, 1985229328, 0, 8, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 8
-  jobs 5f04c8a2 2aad81b1 41b73284 477ba282 4c3b6b6f 72e26ab1 712e7b7d 0a60d340
+  jobs da69789d d36b634d f47fc1e4 95dd719b f45b6a72 b2cdd3dc 45baac70 85ccf0f4
   dealt None
 case [256, 256] @ [256, 256] [Fp32, Fp32] units 8 spread 8 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 256x256 F32 at [[8, 1985229328, 0, 8, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 8
-  jobs 5f04c8a2 2aad81b1 41b73284 477ba282 4c3b6b6f 72e26ab1 712e7b7d 0a60d340
+  jobs da69789d d36b634d f47fc1e4 95dd719b f45b6a72 b2cdd3dc 45baac70 85ccf0f4
   dealt None
 case [256, 256] @ [256, 256] [Fp32, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 256x256 F32 at [[8, 1985229328, 0, 8, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 64
@@ -204,39 +204,39 @@ case [256, 256] @ [256, 256] [Fp32, Fp32] units 120 spread 120 pipeline false k 
   dealt None
 case [256, 256] @ [256, 256] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 0 resident 0 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 256x256 F32 at [[8, 1985229328, 0, 8, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 8
-  jobs 5f04c8a2 2aad81b1 41b73284 477ba282 4c3b6b6f 72e26ab1 712e7b7d 0a60d340
+  jobs da69789d d36b634d f47fc1e4 95dd719b f45b6a72 b2cdd3dc 45baac70 85ccf0f4
   dealt None
 case [512, 1024] @ [1024, 512] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [536640, 536640, 536640, 536640, 536640, 536640, 536640, 536640]] jobs 8
-  jobs 13f9c7d6 20462859 ed83519b 108b8e4b ee4c750e 999c2f73 fab904ef 211e7cca
+  jobs c1fb26f1 c6e80763 312a0c4e eaed2ad1 ad171292 0af9b791 92a24a9c 528f8f89
   dealt None
 case [512, 1024] @ [1024, 512] [Fp32, Fp32] units 1 spread 1 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [536640, 536640, 536640, 536640, 536640, 536640, 536640, 536640]] jobs 8
-  jobs 13f9c7d6 20462859 ed83519b 108b8e4b ee4c750e 999c2f73 fab904ef 211e7cca
+  jobs c1fb26f1 c6e80763 312a0c4e eaed2ad1 ad171292 0af9b791 92a24a9c 528f8f89
   dealt None
 case [512, 1024] @ [1024, 512] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [536640, 536640, 536640, 536640, 536640, 536640, 536640, 536640]] jobs 8
-  jobs 13f9c7d6 20462859 ed83519b 108b8e4b ee4c750e 999c2f73 fab904ef 211e7cca
+  jobs c1fb26f1 c6e80763 312a0c4e eaed2ad1 ad171292 0af9b791 92a24a9c 528f8f89
   dealt None
 case [512, 1024] @ [1024, 512] [Fp32, Fp32] units 8 spread 8 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [536640, 536640, 536640, 536640, 536640, 536640, 536640, 536640]] jobs 8
-  jobs 13f9c7d6 20462859 ed83519b 108b8e4b ee4c750e 999c2f73 fab904ef 211e7cca
+  jobs c1fb26f1 c6e80763 312a0c4e eaed2ad1 ad171292 0af9b791 92a24a9c 528f8f89
   dealt None
 case [512, 1024] @ [1024, 512] [Fp32, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [536640, 536640, 536640, 536640, 536640, 536640, 536640, 536640]] jobs 48
-  jobs ae44a85e dd425186 2d1f121a cf1243e6 5830c465 86be69e7 af7e5126 22aff9f1 0d15d5eb e73519ed 21d7ad08 f53be383 09ff918d 130e33ac 6f43be11 d81b1f96
-  jobs a05d56b2 bc4bd59b 526cfab0 152d65ce c06c5b51 b867546a d41b1429 cb9950e9 02119128 1451182d 3e09bf02 6b88adb6 e6daef79 13671282 8b598a98 28cd8469
-  jobs 7f40b5de f6c65797 90abaa5a 6c9863fc 3e7ae966 7eeb1e65 036554d6 ae44b4e4 b213e129 afe84989 000f612b 0f71821e 8064e8f6 9dcb4e4c 63f1966b 5c810b76
+  jobs 1e51a529 c3641cde ee9b7cb7 dd30e695 4b2be93b d6cf0800 75d6f250 3aaf34e0 5053a30a ab3b5706 95fc0823 ae99c92e 031380eb 6c447bdf c87167a7 c8bc5a89
+  jobs 04473b90 49996e3c faf752cf 919e6445 dd73c5fb 7e1aa126 261ca093 d01f3a8d b09e3887 ba12dd15 71e26d27 ecd8ef0d 395678a7 0ba4d034 0acb691d 36ddbeee
+  jobs 082ec74f af343bb8 7b6274aa 392ecc54 cdfb94ef 80033241 14916cc6 87069e33 2ee31511 809a236c 5828d70b b74bd756 ee46eb4b 97de561e 297bbcdd 1589f43f
   dealt None
 case [512, 1024] @ [1024, 512] [Fp32, Fp32] units 120 spread 120 pipeline false k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [536640, 536640, 536640, 536640, 536640, 536640, 536640, 536640]] jobs 48
-  jobs ae44a85e dd425186 2d1f121a cf1243e6 5830c465 86be69e7 af7e5126 22aff9f1 0d15d5eb e73519ed 21d7ad08 f53be383 09ff918d 130e33ac 6f43be11 d81b1f96
-  jobs a05d56b2 bc4bd59b 526cfab0 152d65ce c06c5b51 b867546a d41b1429 cb9950e9 02119128 1451182d 3e09bf02 6b88adb6 e6daef79 13671282 8b598a98 28cd8469
-  jobs 7f40b5de f6c65797 90abaa5a 6c9863fc 3e7ae966 7eeb1e65 036554d6 ae44b4e4 b213e129 afe84989 000f612b 0f71821e 8064e8f6 9dcb4e4c 63f1966b 5c810b76
+  jobs 1e51a529 c3641cde ee9b7cb7 dd30e695 4b2be93b d6cf0800 75d6f250 3aaf34e0 5053a30a ab3b5706 95fc0823 ae99c92e 031380eb 6c447bdf c87167a7 c8bc5a89
+  jobs 04473b90 49996e3c faf752cf 919e6445 dd73c5fb 7e1aa126 261ca093 d01f3a8d b09e3887 ba12dd15 71e26d27 ecd8ef0d 395678a7 0ba4d034 0acb691d 36ddbeee
+  jobs 082ec74f af343bb8 7b6274aa 392ecc54 cdfb94ef 80033241 14916cc6 87069e33 2ee31511 809a236c 5828d70b b74bd756 ee46eb4b 97de561e 297bbcdd 1589f43f
   dealt None
 case [512, 1024] @ [1024, 512] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 0 resident 0 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [536640, 536640, 536640, 536640, 536640, 536640, 536640, 536640]] jobs 8
-  jobs 13f9c7d6 20462859 ed83519b 108b8e4b ee4c750e 999c2f73 fab904ef 211e7cca
+  jobs c1fb26f1 c6e80763 312a0c4e eaed2ad1 ad171292 0af9b791 92a24a9c 528f8f89
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Faces
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 3
@@ -248,7 +248,7 @@ case [96, 320] @ [320, 288] [Fp32, Fp32] units 3 spread 3 pipeline true k None p
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 3
-  jobs 4610f5ad 0dc10b4f bee448bf
+  jobs ee1cac06 12c0af74 79c8b3a8
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" SrcAWhole
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 3
@@ -260,35 +260,35 @@ case [96, 320] @ [320, 288] [Fp32, Fp32] units 3 spread 3 pipeline true k None p
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Tiles
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [70720, 70720, 70720, 70720, 70720, 70720, 70720, 70720]] jobs 3
-  jobs 4610f5ad 0dc10b4f bee448bf
+  jobs ee1cac06 12c0af74 79c8b3a8
   dealt None
 case [1024, 2048] @ [2048, 2048] [Fp32, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [3199040, 3199040, 3199040, 3199040, 3199040, 3199040, 3199040, 3199040]] jobs 66
-  jobs 6e4cc714 5b60c636 e286c7d4 91ef50e1 74373df6 96b41757 a48a64bb b1f44261 2f8a0f64 4369fc79 3b90962e 891d3d89 0fcc5e32 cc827ce8 cee2f132 7a38b505
-  jobs e58fa0e6 bc492458 a3e7b0a3 48da8abf 12a303f3 9ebde2ca 055e97cd be82931c 0e7a95e1 e5b6d028 49187bbe d18a168c 9c9af361 d0a5e7d3 8af5dae9 9650beb2
-  jobs 898e3fc7 d347095c a12044aa cb3edab6 480efae5 4563ad8f 0ee06df9 3b9a5cbf e61b0b77 5ede8a86 47103521 02e2c01f 7a2ddd18 e18ee7aa 5be0374c 8f6b97dd
-  jobs a2440465 f5152127 df5c77f4 ad27451e 85cace59 2b7dd444 7b03ba9f 78361da3 43b21cdb e7e0562a e507e9ef 89343726 81f24a2c 7ee364b4 364b744a 413e59a5
-  jobs b89d8876 97cac48e
+  jobs d88a1c72 d724ffac 0d7d59b7 a0f7ca8f f09b4ab8 d2c04ac1 b8223c23 d1cfde2e 5b4c0235 a7d634e1 ea7bf1a7 d94ceeb6 c0343d66 5fb58a5f 3e875aef 53b63490
+  jobs a08110b2 09b8dc5c 37c3ad33 e045b714 b5ff909f 12f24f9e f239d28b 3c7933e6 bd8534ab 68456f09 606f8990 59708650 28318a1e e56f3d47 5f7438d4 2faf57e8
+  jobs 372f7b9d 47b5d69e 1ead9269 e55b79e4 8f9b2a8b 0147bd32 45db5b35 9c9d5e9b f32ad39e 252a6d0b 969b4ec1 94d41c1e 8ce15ffd 2d87459f 023a4d78 78807744
+  jobs 01c29bb9 0a9e789f 4b75f730 0c7cbe57 ef8a2aa8 42654787 de36d005 f488da7f b5575a9d fbcd8cec e27a8962 e50ccfde 354e0d69 1b7a97b0 4e396ca4 a32ecb8d
+  jobs 467c4cac 062c7155
   dealt None
 case [2048, 2048] @ [2048, 1024] [Fp32, Fp32] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 2048x1024 F32 at [[8, 1985229328, 0, 32, 0, 0, 0, 0], [3199040, 3199040, 3199040, 3199040, 3199040, 3199040, 3199040, 3199040]] jobs 64
-  jobs e84e4e0c 0987e3cb ad4887de 78f7b9e4 c304b8c7 ad8debb9 56fed509 215d3034 9f568dfa 4d00480b 892c7755 3d149fd8 c4120d30 b0da1240 32842d70 e7ec34fc
-  jobs 38dad74a 771808df 87e1925c 7dab83d1 884b0e02 123c69d3 aae5b2bc a390876d 6e5da153 6889265f acdb8f63 11965f4d 142609ca 0a09fd03 2ddd4876 7b7ad923
-  jobs d9a5e09d 6b423bbd b0b96251 92d9a9be ed3b7aaf 8d8af4f9 522f5c3b e9599890 97d219d8 127001b5 40c770dd 292c87fa e12d9b30 44333cff 7d023157 9ea42744
-  jobs d9cefe94 8ad787c1 774007c6 580a335d 02f1475f bd373373 362d21ae 001a2728 e0517212 e8d95feb c5df4897 077e3a4f 9c8c9bcb 33de7f83 2870c185 189e227c
+  jobs 9b63c41f 38befd1c bf4b2da0 7cf8d78d 2b8ffa08 e40e37f1 8a55c7d3 6f4b4623 0f59aa3b 6d94b4bd 85b9531b 7f0283e7 a7742b34 718c6fc7 46bdd277 0b6fdbee
+  jobs 2eb48b54 1124d672 0d370c35 f061c9e5 87f91f48 6357c5ed 72804dbb ab19f525 cce99e2e a237b7ca 81cfd4c9 8c87f111 2acb8adb d9594cf2 895cc267 9c0b2d82
+  jobs 08e5dbd4 3736eb88 e9a583d3 ea69fcdd 8b111758 bca338a5 a7cb0ff5 e89ecc62 da7b4527 cec5e891 99167721 81c31fb9 f0c399ae aa5774ce 19c4c2b6 2abb3399
+  jobs 9e489ed0 40786725 31b0ef21 d99eb4ba 85560e30 00a4f8be 059ed18f f1761816 1734f524 0aa8b808 156099f7 ce9cda7a e0d3c32c 840e76b4 cc92107f 6ce21405
   dealt None
 case [512, 1024] @ [1024, 416] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 512x416 F32 at [[8, 1985229328, 0, 13, 0, 0, 0, 0], [486720, 486720, 486720, 486720, 486720, 486720, 486720, 486720]] jobs 8
-  jobs 77dbb0f5 6b214c19 35c1e6b9 f4deddea fe1b36c9 2d311483 d8e69d7b 9cc1f63a
+  jobs c2f566c7 f50cbaad ab099c18 6960199c b36779f0 2ecd0004 27c47470 1f057e27
   dealt None
 case [256, 512] @ [512, 416] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Fixed([3, 4, 5])" Auto
   out 256x416 F32 at [[8, 1985229328, 0, 13, 0, 0, 0, 0], [178880, 178880, 178880, 178880, 178880, 178880, 178880, 178880]] jobs 9
-  jobs 1e168764 82b2e77f f1327ca5 7fbb2873 6a61ebad be022a08 a779178f 78d32dcf ef0453aa
+  jobs 5303f1df b082a855 d5cec743 36cbaf47 ff0ae2b4 4dae14bb 7e1b63e6 572c275e d58dda1c
   dealt None
 case [256, 512] @ [512, 416] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Fixed([2, 2, 2])" Auto
   out 256x416 F32 at [[8, 1985229328, 0, 13, 0, 0, 0, 0], [178880, 178880, 178880, 178880, 178880, 178880, 178880, 178880]] jobs 28
-  jobs 8805b6cc 5a4f5144 35af8b9a f4644420 fbae13b5 35cb5820 cfa8f95a fc2747ae ab63f33c 5885e49d f442917d 6507e2ad 088e2f42 f20190aa 3aa4460b 1236923a
-  jobs 63163b02 f568a374 6b2df0ab 3ed761a4 1db9d28f 984a1b74 d55c3351 d0cbc62d 10b2eed3 291b24cb 88414865 da6974f9
+  jobs 51bc4cbb 53139138 acf1b2be 02fbc5ab 5bff4318 0594a6f3 73a5a1f0 7de1cc3e 228cb060 c0662d74 8b86a9df 44339372 ab8071ce 8dcd75b6 90c97612 6e92b58a
+  jobs f772b431 a5b14dbe d6c2b16f 9f4902f0 116f5d3f 1bc1fb10 ff1b2dbf bb0fa919 c017f4b1 33118158 7051b6bd ae5f0c9c
   dealt None
 case [256, 512] @ [512, 416] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Fixed([8, 8, 4])" Auto
   out 256x416 F32 at [[8, 1985229328, 0, 13, 0, 0, 0, 0], [178880, 178880, 178880, 178880, 178880, 178880, 178880, 178880]] jobs 15
@@ -363,7 +363,7 @@ case [1024, 2048] @ [2048, 2048] [Fp32, Fp32] units 120 spread 120 pipeline true
   dealt None
 case [256, 512] @ [512, 416] [Fp32, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Fixed([3, 4, 5])" Auto
   out 256x416 F32 at [[8, 1985229328, 0, 13, 0, 0, 0, 0], [178880, 178880, 178880, 178880, 178880, 178880, 178880, 178880]] jobs 9
-  jobs 1e168764 82b2e77f f1327ca5 7fbb2873 6a61ebad be022a08 a779178f 78d32dcf ef0453aa
+  jobs 5303f1df b082a855 d5cec743 36cbaf47 ff0ae2b4 4dae14bb 7e1b63e6 572c275e d58dda1c
   dealt None
 case [64, 8192] @ [8192, 512] [Fp32, Fp32] units 1 spread 1 pipeline true k Some(64) packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [2400320, 2400320, 2400320, 2400320, 2400320, 2400320, 2400320, 2400320]] jobs 32
@@ -377,11 +377,11 @@ case [64, 8192] @ [8192, 512] [Fp32, Fp32] units 8 spread 8 pipeline true k Some
   dealt None
 case [64, 8192] @ [8192, 512] [Fp32, Fp32] units 1 spread 1 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [2400320, 2400320, 2400320, 2400320, 2400320, 2400320, 2400320, 2400320]] jobs 1
-  jobs b1f36e8e
+  jobs fe6fc395
   dealt None
 case [64, 8192] @ [8192, 512] [Fp32, Fp32] units 8 spread 8 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 64x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [2400320, 2400320, 2400320, 2400320, 2400320, 2400320, 2400320, 2400320]] jobs 8
-  jobs 93b0813f e1f4ee00 447308d9 3a4bd616 73ba2a4f 36195181 95dd0169 9729e5c4
+  jobs cb3a4ecd 458722f8 01f5cdb4 bf24e613 47e23d7b 0870e1af a08f09d2 7484ee1e
   dealt None
 case [37, 2048] @ [2048, 300] [Fp32, Fp32] units 1 spread 1 pipeline true k Some(16) packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 37x300 F32 at [[8, 1985229328, 0, 10, 0, 0, 0, 0], [403520, 403520, 403520, 403520, 403520, 403520, 403520, 403520]] jobs 20
@@ -750,14 +750,14 @@ case [1, 2048] @ [2048, 2048] [Fp32, Bf16] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Bf16] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [46144, 46144, 46144, 46144, 46144, 46144, 46144, 46144]] jobs 3
-  jobs cbd5adff 045f5e15 27d1f5ff
+  jobs 62a5e7bf 93549ec8 3f4e0ef1
   dealt None
 case [1024, 2048] @ [2048, 2048] [Fp32, Bf16] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2150464, 2150464, 2150464, 2150464, 2150464, 2150464, 2150464, 2150464]] jobs 56
-  jobs 77a8ee7e 4466ede5 bc792d15 20ea7e6e 26e9d70d e816d165 32ad7069 b5b04590 6bdf2b11 4e6c26b9 214af0e2 dd88b086 b2901816 fd9fec3b 906c363b a75f1e81
-  jobs 6aab2aa8 63cd2e28 fed9c50d bcdac24a c2bd52ca 319ac99b f8788fb7 d7d5f609 17ebf5c2 14882ef7 1062fc14 13fb1f89 c1df8859 c9339f91 5d7690ab 7a2cd1fa
-  jobs a7414501 bef94003 6f8d1add 7b435831 84b8593b 1e702a11 83ea6771 05a92aa3 e3b8b309 50264859 bc24e115 294ec354 6a8256f7 bfb0c47f 29d088a4 b20e3c95
-  jobs a08ae8ed a4b69622 a396d9a6 4cff5fd2 58baaa69 977c18d4 26da10ae 1a387ab0
+  jobs a269cbbc 94c1ef9e ee143ff2 6978869a 2fdac5ef d362ed6f c7167800 83d741dc d07294bf cde232fd aa8cc713 87ce7f4a 95308ead 1481a439 a8d1c609 ca3be08f
+  jobs 0caf4dd3 c92a6f21 d4503586 1e8fb168 fb845630 54524a96 52cba209 37ffd383 ff6e9424 aae2fe8c 51cdaf6f 0313740d 8624c42f 23ca1d99 3713b1bf a4a0d6da
+  jobs 6fd4370c 40fb1024 b3079b98 3b1000a3 abd1f30b 29efaca9 639226d1 f3194486 ff91705c 274959fb 214c591b 6065fba8 caa59d9e b311e26a 47e4f037 30143979
+  jobs 15d8c1b0 ad758661 70b0d612 017294b3 ad009c36 9b95021d ce4133a9 f8cf8758
   dealt None
 case [1, 2048] @ [2048, 6144] [Fp32, Bf16] units 64 spread 120 pipeline true k None packed_a true prefetch true busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x6144 F32 at [[8, 1985229328, 0, 192, 0, 0, 0, 0], [3281472, 3281472, 3281472, 3281472, 3281472, 3281472, 3281472, 3281472]] jobs 120
@@ -779,14 +779,14 @@ case [1, 2048] @ [2048, 2048] [Fp32, Bfp8] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Bfp8] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [33856, 33856, 33856, 33856, 33856, 33856, 33856, 33856]] jobs 3
-  jobs 1b881a67 a69ec619 5fce82bd
+  jobs 7e724dfe 7df5ddc4 ee6ad922
   dealt None
 case [1024, 2048] @ [2048, 2048] [Fp32, Bfp8] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1626176, 1626176, 1626176, 1626176, 1626176, 1626176, 1626176, 1626176]] jobs 56
-  jobs 441ab93a 73a6bcf9 96ef88db a21f118d d19c4add 1e299a65 2e66165e 609a8871 603678b9 343376d0 2b72e75b 57a7dc59 a9819ca1 f763024f 20c34741 c055dd5b
-  jobs afa8fabb e61506e3 f9abf5d4 8ded88e5 fa9a2bc1 9c9cb72a 83f62035 4c38e85f 41f1dc41 e86c5507 452c2d2e fda3f268 fb11953c 6a9c3014 db06b676 8f0d54ce
-  jobs ddfe2e1b 30fbf435 d2009ff1 6fe844ca 8f6e6739 b26045e0 5463064e 721a8054 f4919425 a2ca691f e552c063 a7e5ac25 03d58376 e2855361 7834e91d 97cc0bbc
-  jobs 257a3f1d 4e0eae46 c4271202 28938c9d 9360fa5f 9b1875a9 bfb345e3 119f1d22
+  jobs b311bb66 1824b0c2 0c33a330 d450e4a4 78d7d5e9 eb7febd0 e78eef08 32b67fa9 c347b60a f145a542 2c380969 f683740a b9097016 83f4eb92 224701e7 9aa94969
+  jobs b1b72074 32e55e77 6140eba7 795d3988 88f005cc fa218157 81f2db15 e9685f6d 42652c47 2b109442 441884eb 56c675c5 3455a823 94c199d4 80091df0 33186fc7
+  jobs 7e5fd515 143efcb6 ca2b3e07 6b510bb7 2c59d489 d6f1388d 096f7104 d4521e53 55eb5d93 f4606431 dfcd22bf 0b127eb0 e4f8eb3d 2fdb0d70 a3d15d9e 4b89056e
+  jobs a3c84e83 e0b9ff07 1dba6e8e 2a78a39d 1be248b3 b92b0a7d 885d1aa4 4c2ae48e
   dealt None
 case [1, 2048] @ [2048, 6144] [Fp32, Bfp8] units 64 spread 120 pipeline true k None packed_a true prefetch true busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x6144 F32 at [[8, 1985229328, 0, 192, 0, 0, 0, 0], [1708608, 1708608, 1708608, 1708608, 1708608, 1708608, 1708608, 1708608]] jobs 120
@@ -808,14 +808,14 @@ case [1, 2048] @ [2048, 2048] [Fp32, Bfp4] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Bfp4] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [27712, 27712, 27712, 27712, 27712, 27712, 27712, 27712]] jobs 3
-  jobs 424266e0 5c61ac82 d67c4965
+  jobs fa005e2c c4a03310 c7d1d3df
   dealt None
 case [1024, 2048] @ [2048, 2048] [Fp32, Bfp4] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1364032, 1364032, 1364032, 1364032, 1364032, 1364032, 1364032, 1364032]] jobs 52
-  jobs c569ac80 ab68597d 1af0ba18 04f91011 5423791a 07264544 1f5ded03 ea6587f7 e43f672b c3488ecb c4ed429b 2db90d22 4b99e7ef 3f16c27b af87667a 43c7740d
-  jobs 82c9fe3e 7d8e94bc 9e223a81 7363c93b 06a93b5a 3ce88baa c3399d86 f314817a fe426c63 a15aeeab 558e52f0 2186326c ac506221 7ba1209e 4c6d2a76 638a6b2e
-  jobs 6e43c16c 827285bc 6f7ffb8c 452a8cde f8e7d298 534bbd8e 5514812e 781823d0 0007b51b 75283db8 a29cd3cb 4cd638ba 73e4b9a1 9e41e33f 77f97e08 a8c801a8
-  jobs 84460181 b50ea652 2b02c1ae ddb34d35
+  jobs b32b9321 b936d118 ed5f53f6 9a4c7fb1 2a1f9dd2 0c1f47ff 6737cd13 0b2105dc f5d8563d b5cf8d17 03811328 680ea844 503a3b4d 0247e203 8746ba08 1c7cbe9a
+  jobs 6d9db288 c26abb50 55653f26 0d05dbfd 4577e220 0c465de6 4f14bf48 6f5bc822 5341fe84 c6f0cec4 fb2382f7 f27083c3 a8287a2f a7a88513 f4edd793 9d4dd036
+  jobs 72b2ec9b 1ccfcaee 1be402cf 0b42daba e504243d f75a3944 1f67b933 f5646952 cb927493 ba62d6a2 771a4360 5676e1d7 f3b257b5 71b2928d fca95f76 126b4b41
+  jobs f661d0e1 f90bf89b 2fa07a02 d81ba15c
   dealt None
 case [1, 2048] @ [2048, 6144] [Fp32, Bfp4] units 64 spread 120 pipeline true k None packed_a true prefetch true busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x6144 F32 at [[8, 1985229328, 0, 192, 0, 0, 0, 0], [922176, 922176, 922176, 922176, 922176, 922176, 922176, 922176]] jobs 120
@@ -837,14 +837,14 @@ case [1, 2048] @ [2048, 2048] [Fp32, Bfp2] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Fp32, Bfp2] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [24640, 24640, 24640, 24640, 24640, 24640, 24640, 24640]] jobs 3
-  jobs 7da95b88 46e31303 2aa308a4
+  jobs c812d676 251350a3 ae691470
   dealt None
 case [1024, 2048] @ [2048, 2048] [Fp32, Bfp2] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1232960, 1232960, 1232960, 1232960, 1232960, 1232960, 1232960, 1232960]] jobs 52
-  jobs 1b866e7b 871cea6a 69cb3818 5fa04583 8ed16e52 84902ac3 3f201cc1 a70ffd79 b853dee5 4659fff4 e83bf187 40cbad8a 84c8f15e b7f34865 2bebb8a8 09cf0467
-  jobs 7b8122c9 df976d10 3ac1f9f9 3ecc39a7 9679f514 fc392899 3e984039 e772cf0b 56d7c39b 4b2bcace 7485716b 5bbbae30 44960b90 8880f1b4 909e5990 469585e3
-  jobs 581d8d5c 178694ef 5112b7d4 d39dcde3 1d8d19ec 285e42c5 d5ccd1f7 6407effc 5598a078 385e901f 8a624cb0 43d329b1 0a780ffe 5e8bd9b5 25eb374e e5d79248
-  jobs d886a1a1 8a9f6efe 6184e659 59e5b1c5
+  jobs 6d291dbd f32bf13c 35620243 a61a1085 87dfa13c 619af329 a4f9d660 d814b4e3 2e0bd045 b1ab6f35 c79924dc d474a2bc f246f1d9 23eca8f0 68d52679 55313a05
+  jobs 574d69e7 e9489dcc c716d925 31d7f894 be31f9df 05330aac c77c5b3c c1f2a791 7698ff2a a358563b 13f06b55 ad38b97b b32b886c 532d23f2 fba15094 014f7522
+  jobs db1f3d0e cdbf6540 54e8de02 90f1bcd0 66b56058 d14cf768 1dfd07b8 1079bb54 2c7cd607 4191dc9b c159d225 477af1b8 2eed5e1b c7324707 888c12f8 a243c224
+  jobs 50aaf793 2b5e372d 5210c4e4 2bfbb976
   dealt None
 case [1, 2048] @ [2048, 6144] [Fp32, Bfp2] units 64 spread 120 pipeline true k None packed_a true prefetch true busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x6144 F32 at [[8, 1985229328, 0, 192, 0, 0, 0, 0], [528960, 528960, 528960, 528960, 528960, 528960, 528960, 528960]] jobs 120
@@ -866,14 +866,14 @@ case [1, 2048] @ [2048, 2048] [Bf16, Fp32] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bf16, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [62528, 62528, 62528, 62528, 62528, 62528, 62528, 62528]] jobs 3
-  jobs 3ebd8b3a d5efb505 fa306d88
+  jobs 7bb79983 d1e85c6c cddd3345
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bf16, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2674752, 2674752, 2674752, 2674752, 2674752, 2674752, 2674752, 2674752]] jobs 52
-  jobs ecac58e3 b644f316 2027d02a 5d51de95 7b723b41 0272cdd5 9916a660 e02a1f41 d6770f13 858d0bf1 83d42127 100387d9 8a6d3dbf e286d13d 41926a28 01db05cf
-  jobs 2b9df93a d0516a04 d8cd247b e67f8d3c 5f6f1577 cf6befe6 84ee7dcc 3880d36b 9761fec9 fce34d00 a1590c32 efbce15e f1836b71 3265481c 66a3cf71 293bdfdb
-  jobs 047aa15e 22774b16 0e1fa343 06c2e629 bd4a9161 b1784679 2bcdac2c d4966934 6215681a a915ff88 e1178f8c 5c81cd89 c8556e8a 8c7861ac 3e4cd3ec f50816c6
-  jobs 2e5516ed dfc95e6b d2ecdaa4 1aada864
+  jobs d5235f73 d585d17e 0c5199e1 5b445a41 e5919c0a d9f1335e e65b643b 62cff883 2cd78bae 93833e83 e0740879 ee0aa1d4 c51d8cb2 475f44f5 cd1a9768 243ddbe3
+  jobs bbcd7d26 67bcad0a 693db618 d7c86784 e72928e1 3eb37975 364f1d58 1f5e1446 062832da 844be20e 61fd29f0 e976c7c0 371eee7d 9ef425c7 fdd2d7be df8d8f16
+  jobs 45f58896 d3f595df 6209da7d b0b61fd9 35c28639 aa75f971 48475e74 cb80296b 058567f5 0919d100 948510ad 9ef7bfa0 d8b685d0 4533b62a 720311ce 28397b72
+  jobs ef14de9d 87e408b6 ae6b3d91 3bdbc739
   dealt None
 case [1, 2048] @ [2048, 2048] [Bf16, Bf16] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1102400, 1102400, 1102400, 1102400, 1102400, 1102400, 1102400, 1102400]] jobs 64
@@ -884,14 +884,14 @@ case [1, 2048] @ [2048, 2048] [Bf16, Bf16] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bf16, Bf16] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [37952, 37952, 37952, 37952, 37952, 37952, 37952, 37952]] jobs 3
-  jobs 35169caa aff62c47 48362a73
+  jobs 72ab81c6 64cc5897 1d8928d7
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bf16, Bf16] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1626176, 1626176, 1626176, 1626176, 1626176, 1626176, 1626176, 1626176]] jobs 52
-  jobs f32f11ca 5ef40071 432160f7 28cd0454 f918e5b4 333c00e1 990b263f f99f77dd b2334160 bfdfbe6f ff7d7005 9e309df0 42644111 71372b62 81d31df1 9aeff9f5
-  jobs 356b43ca ffde6e15 029d727a d7ccc4d4 fa89b392 7ad9ab9c a1ceafa8 31618fb1 2651de66 86885713 e10da3ab fbbb2336 2386e4a0 053f70b6 efa475ec 8e2c7a8d
-  jobs 0bd65d57 35f5a76b 1824a67d bd95bb69 d6cb9939 56b12a82 5a8d30ef db28b5e8 fa314f1b 7f8f4144 52407527 6160fccf 75cf402a ea184f29 2c6357ae 9b31e7e2
-  jobs b1fd9b99 971b6c4f 74979a30 a1705abc
+  jobs b1d73646 186475b2 4cfd32bd 21423cc0 0c5265af 1c0610b6 ec1ee595 71379525 ca24fd71 5af7ec7c bec8c250 ea3eb788 73e13165 99ea5796 71795dc8 ce2b8182
+  jobs 75e68dd0 1b66ffa6 67dff429 aaae2b0d a6395585 3a8092df c161ca8a b310b5b7 e9deb9b4 f85990e8 d0b60425 dde3e6f0 135103f4 fcb9b3ad 73e54e82 782726cf
+  jobs 248f6de4 1bbed0c9 50ffed48 9e46b455 43b644ef 264391fe d070e385 36f94e75 f2942201 76b6eb61 bd141c0d a45222df df0a51e2 3b3fd1fe 747e1dcc afddee06
+  jobs 3e0d8c11 e91ec201 0f5a9c36 adcf4b0b
   dealt None
 case [1, 2048] @ [2048, 2048] [Bf16, Bfp8] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [578112, 578112, 578112, 578112, 578112, 578112, 578112, 578112]] jobs 64
@@ -902,14 +902,14 @@ case [1, 2048] @ [2048, 2048] [Bf16, Bfp8] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bf16, Bfp8] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [25664, 25664, 25664, 25664, 25664, 25664, 25664, 25664]] jobs 3
-  jobs a317eca6 dd038338 aacf001f
+  jobs c8ff3ce4 69bff187 6c1c616c
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bf16, Bfp8] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1101888, 1101888, 1101888, 1101888, 1101888, 1101888, 1101888, 1101888]] jobs 52
-  jobs eac4477a af878570 7167678f 8aa80ac1 6d1062a9 6a55f9c0 cc9a7c6e aee89d1d 9fbd52fe 67cc03cf 7fada77c 01092bfc e9d2d228 b3667a5e 51024a78 d52c0938
-  jobs 7c6bd2c1 3367d189 94fb8f6c e45bb8a5 77bfa837 62f83e49 4ada666a adf939ff a6d5ac65 f49dde31 30691480 be974a94 8e98668e 0505378e 66d6338a b14b0adf
-  jobs 36a4a796 4f7b15d1 414a176b e345d7f1 bcc88590 85514fcd 4f26f622 3f5e3d43 d2b13c44 c5a4b858 83d76c2d 96ace5e7 59008331 7a876ecd d7b5d964 f654973d
-  jobs 492339ce ae2d9087 68425814 5d7672af
+  jobs a8332079 92b611ac 7887d06b abb637b0 4019abe5 9c2504b4 8fc416f0 e2376067 60652336 ba5eb7e3 f5f2819f cbf27b1b 1dade7d6 976d7f21 4c87ff3f 7a06afc6
+  jobs 5358e7b5 dbcc21e7 1d0401ee bd77801b ea8206b7 5e010454 2d20286e ab87f9f0 fe1f3c24 5f08b5e6 de16cd09 009407bb 3b4ed345 9a8df770 c3941f50 e3086aa6
+  jobs dedd9bc9 08abf655 75aa5d8e 95fedab1 0fd5c240 b9d3b91a 74e5811f d21f83dc c0c339f0 48c67a2b 446aed2a 7eba158b 4ee4dc64 18d4e757 716a2994 125a4c3f
+  jobs 80d34119 f63b371f 8e03f5fb 29aa2e1b
   dealt None
 case [1, 2048] @ [2048, 2048] [Bf16, Bfp4] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [315968, 315968, 315968, 315968, 315968, 315968, 315968, 315968]] jobs 64
@@ -920,14 +920,14 @@ case [1, 2048] @ [2048, 2048] [Bf16, Bfp4] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bf16, Bfp4] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [19520, 19520, 19520, 19520, 19520, 19520, 19520, 19520]] jobs 3
-  jobs 63aaa934 7b34b26a 7a139687
+  jobs 1a30cfe3 9db30e2a 184e3ae5
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bf16, Bfp4] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [839744, 839744, 839744, 839744, 839744, 839744, 839744, 839744]] jobs 52
-  jobs 7c6e7b78 e76457a3 7c4fad7e fe9bf6b9 2554fe18 6d6e0e3b f8d75cbc a6e181db e07c7adb acccaf3e e3b82bc1 221880b5 69343292 423c9db1 fca7d9b6 2feb1afa
-  jobs 3e2e2bd3 9af47e92 37454ab4 7caafc3a 392183a4 fdf4c3f1 ef780b4f a47c53b9 76cf6689 163b6d90 fc448250 b12bfc84 c82e023b f6e9ca47 d594dbda b7eff1ae
-  jobs bf1f4923 514e49fb 4ba894f8 9719e142 1a833c16 37f6ea04 bb1c7b66 291a265b 5238bb61 40fb632c 93c8834a f7fc82bb 83697d85 184785b8 b9e9f841 62824154
-  jobs 8cd8d3eb 46b1940f fad7e734 12bd9f1a
+  jobs f60d7767 7beb7a6f c7a27ddf a1715453 a6d441d6 9d7b1ee4 9dc9ffd2 d279c27a 4603bd6f 241d5002 bceaad19 55dc5906 bb19b764 07797b05 8c8a06c4 63367437
+  jobs cb4c44db 50496297 62578d17 61549465 a5a9288f d5ba4ac6 967cfda7 39758687 f6aa754b 5c63ca49 fba4701c 4a41a325 5d99fe06 b424c5d4 f6be1f61 6bd05378
+  jobs e3fa5f00 6463383c 24eff33e 7be0368e a73cafc9 863a1c73 17ae0803 ad0040dc 980c6931 d4aa4ee8 3eadc5d1 86050afd d7001526 6caf5487 14f18397 911c593b
+  jobs a5bda81b 8dabe253 7a5250a8 0d8cb16e
   dealt None
 case [1, 2048] @ [2048, 2048] [Bf16, Bfp2] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [184896, 184896, 184896, 184896, 184896, 184896, 184896, 184896]] jobs 64
@@ -938,14 +938,14 @@ case [1, 2048] @ [2048, 2048] [Bf16, Bfp2] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bf16, Bfp2] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [16448, 16448, 16448, 16448, 16448, 16448, 16448, 16448]] jobs 3
-  jobs 0e570aa2 9fe661f5 0ac091a3
+  jobs 18ecda95 551a6748 38985be5
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bf16, Bfp2] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [708672, 708672, 708672, 708672, 708672, 708672, 708672, 708672]] jobs 52
-  jobs 8dd45ec2 51dbe31c 0142002c e57bf962 af693b74 2bfc76aa 4338d6a1 b4a20abd 6c3a599f 330a8efb 242f16df 2a325a89 3f279031 c767488c d71efcec de482960
-  jobs 44c16acf 78fb29e9 8fb033b7 6cdce279 a34cc6c1 96ccf9dd b7879544 5f32f1a4 410f1fc7 f7ebe4e0 3eeb1897 edfab00d f7f13cda 30592b3a 1f089c65 15e607d8
-  jobs d237b740 a96417c2 b0b78474 311105ec dc1b15ef adb4b7b5 8642dff7 e48ef205 47781d01 e4dc1322 12b669a6 0995adeb e567446d 92c65218 7d91cb5c 22820438
-  jobs dff29284 2d0fbb7a 73a5b414 33959089
+  jobs fa671424 1162e9b5 82df6db0 99b9b20d 7ce64a5b 0822083a be843740 5041985e ea62bd57 d9b9c404 91c47fd5 f0b1f3e7 8d6178d3 03d21b42 34b1398c ccfdfd80
+  jobs 2a5d8e8b 24e27c06 d0b2c06b fe07e51e 9c5fec3c d3c5b0e7 fcc3b942 4f8a8833 f25789d7 3b16cc10 dd360123 658f84c0 d95bfdfb 3dc490af bc57c311 98b91688
+  jobs ddcb7348 fe9b54f8 7b2662b3 39cf1743 e248837a 521f5773 64b7f750 767980e9 2e5f5aa6 02019e3e 451ddd41 2e7321a2 3f730222 f3ca5c4b 4c306a81 b656f109
+  jobs 3498c1ed 9d0fd7b0 f5ea0657 0ca0ae49
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp8, Fp32] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2142784, 2142784, 2142784, 2142784, 2142784, 2142784, 2142784, 2142784]] jobs 64
@@ -956,14 +956,14 @@ case [1, 2048] @ [2048, 2048] [Bfp8, Fp32] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp8, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [58432, 58432, 58432, 58432, 58432, 58432, 58432, 58432]] jobs 3
-  jobs a86897de ea610ca7 d4158f95
+  jobs d34aa36f fba31200 8af2bdb7
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp8, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2412608, 2412608, 2412608, 2412608, 2412608, 2412608, 2412608, 2412608]] jobs 52
-  jobs 8b1ac16b 75974b51 5fd387ac bc6223ce 6e83c4e8 301d0610 15756ff6 4bac2fdd 70d8fa53 ec039f1a 871474f4 01e5a8aa 3c371558 79e4a444 b81ba865 0d7f777d
-  jobs a7a0f5f9 c0874fa7 7fd4ffb3 064dd42f 09361e30 7d2dc149 18df06e4 8b2b69dc 08056dfa 0e87cdc2 854ac290 4ed0ae46 f64048d1 60042406 cb8c3742 1ca5a122
-  jobs ee384ce4 78781f98 060b2f70 7c7952c3 90f3a7c5 818bc353 88fddea5 df58d6e0 9378eb02 c8b67e3e 18bc5f4f 600ae609 b82e6dfd 2252ac40 38261833 b8b0948d
-  jobs 78ad831f ce5b90ab c629f21a b722e1dd
+  jobs e5d06295 9785a27e cf34d727 14e780ad b213f4cc 8e45cd94 36ff1c3f 3b203c6d c79d164e 5b0c1176 7fa11a17 d95a33b6 9ff4819f 4f34c40f 02d67772 0648a01b
+  jobs 615811fc 250e7526 604998f6 6faa032d 2bc8aec4 8dbb7000 9295a156 ff7341be 5e472877 813eae78 7af39f6c 0389650d 2014a6a3 55e74948 9f4c3122 4e52f2d1
+  jobs c412e63c d40eda44 867126de 2bcb7daa f63b28d0 1db59121 4d77f087 430e15d6 2e1358e7 793f66f9 b3df62aa 9511fe24 5ef452ed cadbe488 ca1ad803 3992dfa8
+  jobs 50e6faac 4ebfbdba b4a3e475 42503b16
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp8, Bf16] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1094208, 1094208, 1094208, 1094208, 1094208, 1094208, 1094208, 1094208]] jobs 64
@@ -974,14 +974,14 @@ case [1, 2048] @ [2048, 2048] [Bfp8, Bf16] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp8, Bf16] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [33856, 33856, 33856, 33856, 33856, 33856, 33856, 33856]] jobs 3
-  jobs 16f539f0 90431234 dbe0b40e
+  jobs d75c1535 bec659a5 3d9357ab
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp8, Bf16] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1364032, 1364032, 1364032, 1364032, 1364032, 1364032, 1364032, 1364032]] jobs 52
-  jobs 1b6c9771 3a4a505a faefa49a dcca6740 7f4341d3 024777ff 975bf7ba eb1e99b6 9b2c779c 89fe6852 5ea9267b 1b913cbc 4b3ef729 d3408f26 f72c278d ef3573f8
-  jobs fafa6b21 d02c3bb6 9848098b 93a19f73 e6ec803f 12704421 b87e43ce ed3bc1b5 ed1dad01 a2354bbb 1c5d9338 dd77b5e2 558988a7 4a3a2524 fe8a1311 217b21a2
-  jobs e1da9c17 1fd1d8d5 0d76adff 9d2e18d6 a0c7c805 b74d4105 1bb512d8 0ea2fe4c 4b38273a b8f5c9b9 95e0fd4a 95d85170 45ed8b1d 0191a2ec 787dae24 b32f8262
-  jobs 39d542ee 8ec3af84 ffaaf1b3 a7132b00
+  jobs 0ecac80a 41a57fed 04a0b862 c6c73d3c 502c1d69 e76d589b a49613cc 2740c2f1 e1b1e1f8 ae748afa 8d02b345 f1125bfb 752f2e25 10dd586f de00ffd9 ad24dc55
+  jobs 8c9d8ba2 250ade92 d4e40d01 a87a82dd 11755bae 5e2e7549 dd2076a5 2a0e1633 f883d50f 0004fc7a 9adead11 e1e79c53 9732b778 3e63a6e5 d3033727 f715d044
+  jobs 7d943fdb 9fd74580 7f68ae94 bb37c9fe e5db4781 18cd740f 444430e3 e86b3d8d 617b7363 a1227599 10d207b2 b89c42cc c603b349 2a706dcb 5e7d10a8 f46960b5
+  jobs 0f2e874f 8fb25159 0118021c 691a46e2
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp8, Bfp8] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [569920, 569920, 569920, 569920, 569920, 569920, 569920, 569920]] jobs 64
@@ -992,14 +992,14 @@ case [1, 2048] @ [2048, 2048] [Bfp8, Bfp8] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp8, Bfp8] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [21568, 21568, 21568, 21568, 21568, 21568, 21568, 21568]] jobs 3
-  jobs 3b73893a fff17fee b60a55e6
+  jobs 02419e0d 23ebf043 8e8a88e1
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp8, Bfp8] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [839744, 839744, 839744, 839744, 839744, 839744, 839744, 839744]] jobs 52
-  jobs 1a4b33ac ef2c66d6 cc57b11c 4237c4bc b3543d95 22e64e1d ff19aed4 78ea9f9d 5a0cc74f 125cf5cd a917d929 552ac03c db3d351c 42ab68d5 8c1b4127 2f432fef
-  jobs 88df403c 0362aea8 a79762d5 fcc7a51e a963e926 5414e8e0 4bdae5a6 75126719 b8ab9c61 ae92f840 0d5943f8 dc2a07c0 5bbeaccb d3bce303 2560aa4e 6ba57bfb
-  jobs c8bd2bf2 d7e8649d 89a58b3c afe74b75 f9136d30 7c9173ea 2a0e56d3 bc9562fd f4fc7e28 6e94c6e2 b0532eb9 3c56ae19 0c34f50e 619d8950 630b7946 18f3b7c4
-  jobs becdd9c5 52991589 a2e57b54 904e6615
+  jobs 32dd04ef ae030158 b0507071 c53e701e 3869dfe5 09aeee56 b2e3d1a5 1688b931 3bd0ba8f 8558a2e7 a8c80fa6 be32962a 5434d856 24a93899 4b3b0708 314b1120
+  jobs d7881222 c69fb543 0e1a26de 3ce72c12 76979143 93add873 f319a886 1deb2a38 f1aec729 6ac0c42e 2b8f6f61 f2b2ed76 31b55cf6 abc15a7d a4f5d346 76d69283
+  jobs 518b791a db457f6d 11a1385b 7a80738d 63187d87 34f0c640 13c9a1f9 e4340eaa c35bfe9f a48d68f8 7596bd7c 2a8e2dfb fb3e98c6 e30782cc 6a2a4fd1 d5964095
+  jobs 0ee8768c c47004eb 66b119d8 0eff7d46
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp8, Bfp4] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [307776, 307776, 307776, 307776, 307776, 307776, 307776, 307776]] jobs 64
@@ -1010,14 +1010,14 @@ case [1, 2048] @ [2048, 2048] [Bfp8, Bfp4] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp8, Bfp4] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [15424, 15424, 15424, 15424, 15424, 15424, 15424, 15424]] jobs 3
-  jobs 2194c849 c986214d 7ca1fee5
+  jobs 461e54e7 6652e8c6 1b028759
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp8, Bfp4] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [577600, 577600, 577600, 577600, 577600, 577600, 577600, 577600]] jobs 52
-  jobs 053ac483 b29856e0 ba3b4854 ab878b76 a8e7e467 17f2f57a b4982d91 28ff12d0 a94dacd8 ae08db03 3b381885 d85fca90 fde18b0a 4a8997b7 ad22cb29 92f2628d
-  jobs 3d3b12a2 351f4942 6e73065d 8a9e3ada 832ec63a 5e8688b7 05b420fc b895508e 9ccac162 1ac95992 5349d7ab bcfbc653 79a8e7d3 7753c557 de4d63ef 99ae3fce
-  jobs 26a75e07 01eb1f1f 6bb68c3c 3d02aabe 720f5ff6 2524da98 d4e951d7 4af345a5 85c9570f dde40604 bb8ded71 b2a8b287 62e9f28a 453a5e85 02f7ca27 c1f3cefd
-  jobs bceae9bc 8eae26fa 6a5575e1 eddf2ee0
+  jobs 808d9343 29c6fa02 f121ec40 085f219c d0eb639e acc12fee c265d954 85d4c0ab 852a3da9 acaaf8b8 507ae11a 7ebabe3f 6ec22bd3 a2cabadf 5c5b496e c0aaaaef
+  jobs 650cd56b bffe2409 a95a4fea 20e2dfa6 60c5ebb5 0371a32a 8e55f7b5 2afe7f12 5174cc96 d4dabf71 7f17d53a 854b5815 c92a8843 6c60ecea 40e94d06 7b9e7a68
+  jobs 0c65a1c7 8cd74345 ed0a3fa0 e8fb006c af663f58 6eb3ddb1 d5b2b784 a205efbc d9fa780d dac4cd87 c7aff4af 4c2fe587 7c21ad31 71d9b239 5c672a81 a3b3da3d
+  jobs d0924f2f 4e09ea84 5b72bbcd 2b1b9c8d
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp8, Bfp2] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [176704, 176704, 176704, 176704, 176704, 176704, 176704, 176704]] jobs 64
@@ -1028,14 +1028,14 @@ case [1, 2048] @ [2048, 2048] [Bfp8, Bfp2] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp8, Bfp2] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [12352, 12352, 12352, 12352, 12352, 12352, 12352, 12352]] jobs 3
-  jobs 7ded65a9 9be60c41 c59a49ad
+  jobs e07be019 25862c83 7c797f53
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp8, Bfp2] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [446528, 446528, 446528, 446528, 446528, 446528, 446528, 446528]] jobs 52
-  jobs 8b37b658 3d80376a 91b783d5 37527198 b1e1ebe9 aee083fc ef2d2df1 563ff1aa 7d8f03f3 389ff02b cd203e5c e0d7bee3 4994a836 626722e9 0b7954db 9025fc9d
-  jobs c07b7ec0 ea8b3c35 9b3e07fc 42b1e91e f1527497 637cf68b a5978185 d14d527f caab710d e2aee3b6 ae5ed1fb aca08430 7890ea73 40443879 b08f935d 68dc0255
-  jobs 10e96f6c 29fef70c 9e706926 cf31ee62 640ce166 933fcb64 95dcef57 61fe766f e1fa4eb3 407061fd f5567554 1f327435 986a0461 42cc6356 127d7076 14a76ccf
-  jobs f840ab87 daad0e78 7b943395 23ba7aad
+  jobs a2db20a9 d0f23482 963e77e0 3a083e87 6b579695 8598701f a8570d98 6ed1a469 d8da127d c2b3f7ef 03e37a90 7bc93343 d768fa8e da8ce1b5 ff02051f 5ccfc2a4
+  jobs 7fc0c517 e14ea35f bab4b87d 07cf736e 31fc4a96 6692da11 f75375c3 e0ceea37 4a32a8d2 0c94a5e1 653bbc7f 032036e5 6b6a4945 41ab9c27 617a50a8 4cf4f2d3
+  jobs ce4d1d64 4ba1eefc af1b25ad 3da2bb2f 68f695bf 17a3881d c1dcd5cc 3ee57c88 f7b3ec82 b03bff04 fee776b4 66dc07ba b5322ea6 221c6f1c c9a8bdcf 832b7876
+  jobs 5ce3b88c af033c96 73b64865 4dce22fe
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp4, Fp32] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2138688, 2138688, 2138688, 2138688, 2138688, 2138688, 2138688, 2138688]] jobs 64
@@ -1046,14 +1046,14 @@ case [1, 2048] @ [2048, 2048] [Bfp4, Fp32] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp4, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [56384, 56384, 56384, 56384, 56384, 56384, 56384, 56384]] jobs 3
-  jobs 6fd139fd 38884b6b 2d0cdd22
+  jobs fac8f2f4 a8b619bd 0cbbe57d
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp4, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2281536, 2281536, 2281536, 2281536, 2281536, 2281536, 2281536, 2281536]] jobs 52
-  jobs 135b6e4d 15d02e6c a1547c78 22252116 875b8489 faf21f6f 66efa853 2536a687 fd155089 450a1288 c79c6c61 93d32868 50610f9a 088eeb4c a5366b5d f3671968
-  jobs b827e4d6 b2b6fce0 6ba09f3d 547487e2 0de421b6 7b905f62 733ae6d5 ed94aec6 9d9d267e a1f42212 f4733e8f 56771b5e b537cdc4 9fd58802 bc31fbae af71c33a
-  jobs 39cdb04f 01ff17dc b448faf6 bacbba29 aca3c1b6 81bc31f2 054f84ed f74e16b0 f8108646 5ef13cc5 01fb5bf8 fe90c9df 085468c6 fbb002f9 96e54400 2cff92d9
-  jobs a27410d9 dec5e754 e19e431e deaee82c
+  jobs 1145be33 cd272657 2c6f5020 1beebcae 9a88a707 d6b5fdf1 3fc404a1 eb07ca5c d8383ab8 d7229e31 ad8354f9 c414d13a 687dc15b 2b26f333 5b7ff1f6 292bc5e3
+  jobs cc0cf388 ffd0bd3e 5be4ee6c 9ff59631 610a701a a577168a 61d547e6 f05ae3d4 da5ebdbe 0f9190ce 87882d2a b7bd54c2 3c615234 935b9587 d7868d44 618af369
+  jobs 9fef73ae 6969a6f7 4c397b03 7a673df2 e61089e1 93a82b1c a34744bf 57fbd935 7c5afcd2 017850c4 e77407e6 06b4e8cf b888e471 3e9ae581 4ea4ff04 9b7ed54b
+  jobs a19463d5 30a794b3 20c47447 db88ccd0
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp4, Bf16] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1090112, 1090112, 1090112, 1090112, 1090112, 1090112, 1090112, 1090112]] jobs 64
@@ -1064,14 +1064,14 @@ case [1, 2048] @ [2048, 2048] [Bfp4, Bf16] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp4, Bf16] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [31808, 31808, 31808, 31808, 31808, 31808, 31808, 31808]] jobs 3
-  jobs 25740258 a97c7a2c cdfe18f8
+  jobs 55882687 b558baae 3af0a717
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp4, Bf16] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1232960, 1232960, 1232960, 1232960, 1232960, 1232960, 1232960, 1232960]] jobs 52
-  jobs 686511f5 fc8b0f32 fd8b7afc 62e228dc e0f1a7b2 658d585b e6bd4491 3d6ba93d 8da2f7b7 38b1f652 b1936b8d 644a147a 60ef60e7 4eeae8cc 27ae88bd 1cc95878
-  jobs e0587d5e 2bb9fe18 fc45b6e6 7ae1989e 93a19f70 65f71193 7c9d7a2e 9e94e123 021e55a1 c5f19d3d 49c2e99f aa1d43c1 d3814127 c340652e d5d0c65f 775b8dc1
-  jobs b7f49fe1 687ca8cd b45f99f4 6dd616f3 16b55389 03858780 113fa9ca 46146de1 6bd0f1e5 1961a6d9 d6b9c287 cc6c881f 8c41b012 fa636ced 45ae5890 fcb314b2
-  jobs 19e23b28 bdb5f905 e7ae6883 5072d20f
+  jobs f3cf471e 32ba32cb 2d387e35 d699edbb e20d4385 f7d5579d 791f1c17 313bd9e0 65837661 3c614047 bf08e86b 90cab5fd f5675bbd 3e346329 72b58dfa 6927b5fe
+  jobs 8d4ab814 426fe9ec 88ebf49e 29fbf463 af53f200 b3dece3a 3bd682b5 e1f66049 e98621a4 41685e81 769d7ddc f08bbc4f bd4033ca aed5af78 2ac63eda 3f27112e
+  jobs 3fd151fb 4caad897 6080913c 9b29d041 2dad5bc3 5d6106fb bd711643 5453e3b2 5498763c 09026d09 abb9e8a2 f3433c48 befcbf1a 7eb08775 317b7faa a4d7927b
+  jobs 2d7e66fa 1084c607 a3b0090c 4801032f
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp4, Bfp8] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [565824, 565824, 565824, 565824, 565824, 565824, 565824, 565824]] jobs 64
@@ -1082,14 +1082,14 @@ case [1, 2048] @ [2048, 2048] [Bfp4, Bfp8] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp4, Bfp8] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [19520, 19520, 19520, 19520, 19520, 19520, 19520, 19520]] jobs 3
-  jobs 8e29008a 9fbdaebf ee2014a6
+  jobs fb50bc6a 96a52a7a e17403e6
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp4, Bfp8] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [708672, 708672, 708672, 708672, 708672, 708672, 708672, 708672]] jobs 52
-  jobs bd1ba47f 0476f42c a43a8f18 a0666516 3415f2f0 f135bcc0 d7c26eca bf327fd1 798507c2 c60b8989 808b257a a7cf8854 dfd1166c a806a6ba ab6e10dd 328b98e0
-  jobs 56d93b05 78f63dc0 7f318208 6b5b35e5 bacdcf0e d2a14399 d1b8be6d 8ed66370 e113fd2d 5652afec 9241791b 57a0dd05 f6ad9b47 052f5972 536ac43e d8179150
-  jobs 3fcff350 2082917b a459008a 9c90ceb9 ea724d70 653a6607 4745808a 7c80aa2c 55bfa324 bb9f3f02 dca2dfc4 9846b637 bc81c5e2 d62c84b2 a3e50266 1733d58a
-  jobs 7cf2b565 01146cbd 3581dbf3 96b629a5
+  jobs 674b022d 0c86ea1b 6e13857b 9dcf0d91 04ae29ee e892414d 691bf011 1492be06 0f6be357 160fa447 85d04360 2b1be297 4cc17fac 0e8412bf 9727561e beeab1f7
+  jobs 05df91d5 078be60b 878c6c92 3aef9f12 46c55e68 d57f5901 823758d1 6f2dc6c7 6ed0b46c d2c6b408 22180033 4cc054d6 3d058e2c 911943cf 5f2d319c acd6b51c
+  jobs 811c354d ef9ebf8e 25f7d7b5 bb930854 d275d9d6 e28d2e4c f085346a 7c1e64d2 39da99ba 9d87e5eb 0751199d 434fd26a 8bafccae 8e378968 a0362643 850d62b9
+  jobs 1d8ab5f4 9718fa43 dc48f090 bd5695f2
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp4, Bfp4] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [303680, 303680, 303680, 303680, 303680, 303680, 303680, 303680]] jobs 64
@@ -1100,14 +1100,14 @@ case [1, 2048] @ [2048, 2048] [Bfp4, Bfp4] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp4, Bfp4] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [13376, 13376, 13376, 13376, 13376, 13376, 13376, 13376]] jobs 3
-  jobs b8821985 218295eb 9d28e043
+  jobs 96780ba5 43debd8e d89329b3
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp4, Bfp4] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [446528, 446528, 446528, 446528, 446528, 446528, 446528, 446528]] jobs 52
-  jobs 0d249226 460d6d9f 571a3d42 3d7437fc 0d797506 8ffcfa9e fa946666 8ac64524 942e95ee 105b3b4e 3c897a6d 8892181b 89bc09fa 6c617d7d 3cbf925e e63200e4
-  jobs 910d592f f0b238fb 805a6498 15f8178a fbeaa6d6 9578fa0b d666ffda eb2c92e8 95a131b8 b4dafc71 eba42de2 30fc0e0f 5562bd88 643c8d7f 28bad58e bebb5f1d
-  jobs 5ca7190f 94a181d1 07147eba 597189be eee60d0d 4b2b8b71 f9f24724 021f7552 2298ae72 89bbdb8d c9f45058 76675953 47c8a47b 8c1a82ca 88b48c7d 8fbb1f4f
-  jobs e7e0f2bb 99009b88 f676f339 0fa6d593
+  jobs 11ba6aff 2948b7e7 aed4e890 fb12e8db 33c4fcb6 5a531f3b fabb4ca1 2f430313 c9573a40 274f053a 8ccc7f0c fb6eb5e2 0d9f1d48 4cd16e21 b1a08aab 6ab7030d
+  jobs 38d89cfa d9244b1f 61de75a3 49e88844 afba3728 40ce50be 576f8356 f88c59cc fa5a8f2d 63a47f69 e2bf6f64 5039505d 1c145793 d4689952 e99cadde 4da42ed0
+  jobs 405b1c57 3dcb4dee 5f55ac43 3cbb470f 49d5f350 dbaa7baf cf8e2c7b 68404d32 a51ffb45 7cdc7eac bf4dca8c ed6d43c1 6fe9a443 09ffe3fd a2c3ca69 3ed7338d
+  jobs 0f884c2d c4255d5f 699cead5 d019cfb0
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp4, Bfp2] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [172608, 172608, 172608, 172608, 172608, 172608, 172608, 172608]] jobs 64
@@ -1118,14 +1118,14 @@ case [1, 2048] @ [2048, 2048] [Bfp4, Bfp2] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp4, Bfp2] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [10304, 10304, 10304, 10304, 10304, 10304, 10304, 10304]] jobs 3
-  jobs 0530acf8 937e6366 3281bec0
+  jobs 92562a9b 485a1545 7d633ba2
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp4, Bfp2] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [315456, 315456, 315456, 315456, 315456, 315456, 315456, 315456]] jobs 52
-  jobs 02ec7258 d2c98c4b afec12bd 6bce462d 89ae7113 a7924a13 c6791e97 3627719e 7b3bf239 57d16dda a020faec baae78de 4bfc50e8 488f2d4e 342eeae1 d0501bf8
-  jobs 19b6703d 7704de97 59edd694 f0b4a28a 0ef63483 1b6411fa bfc28fc4 a3e83bbf 81a4be36 840c3aec 32e0d601 fbe12e8b 3928061e 85d220a9 7d16dffa 9a3902a1
-  jobs dc76dcbd c53b2d46 67514cc6 8672d971 0897117a 0b79a8b7 1c1637e0 6dc6645d 66275cde 010850db f6c3619a 816d4160 a76858d7 939e6a88 ccd7ebc9 705de065
-  jobs 6dff07d6 37a0a97e 29c1e651 0f9834ac
+  jobs 65e2ca20 e7158b91 483b0288 72eace36 d24291c9 3da4f9bb ea1081e7 d8f87d16 2abfc2b8 0a0b6cb2 90b7d732 3504ba1a e5dd4fc7 14bb028c e4afa597 916a3973
+  jobs 61cb5be9 6a1d4ec8 96b4806d 8ee47800 75362278 5dc426b7 572f5295 bfc1f8b1 baf50bd3 fb9dd2db f4d8b896 306db785 e4fc8e1e 29842b67 7c364494 b53f0727
+  jobs d4b390bf eed71360 1b7fdb4f 397d7092 8ed4a608 00e2127d 786b878f 4562428e 2ecd0b11 e49aec6d 45c25201 680b495c 5b271253 fdb30fe3 b7b28560 e083f653
+  jobs 9bb8835c 88fd321f 20d86ab3 2fdc9b9f
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp2, Fp32] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2136640, 2136640, 2136640, 2136640, 2136640, 2136640, 2136640, 2136640]] jobs 64
@@ -1136,14 +1136,14 @@ case [1, 2048] @ [2048, 2048] [Bfp2, Fp32] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp2, Fp32] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [55360, 55360, 55360, 55360, 55360, 55360, 55360, 55360]] jobs 3
-  jobs c261fe1b 770a5ccb 704773ab
+  jobs bc21d05e 40a149cb 21e2d0de
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp2, Fp32] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [2216000, 2216000, 2216000, 2216000, 2216000, 2216000, 2216000, 2216000]] jobs 52
-  jobs 36a9801f aada7953 7ef99eac 417c86bf 140aa02a ee37b8bb 9f2bea1c f8b5a9ab 88bf170e 5a819135 e61e7f1a 6083a695 fd61f49a 77da8118 1f1b344e 14ca00a5
-  jobs b128b51b 9985fb37 b012262a 1850ddbb a00a11c7 3b99381f bb1548c6 02e24469 9d6c5904 2d6cc8ba 928fefa6 4739dd6c 50529a8f c7bed769 d5aa9c0e 201e98d0
-  jobs 399d9763 899f4783 f77fd381 46431eb8 5a8f9b29 24bc1d77 4e3bfd11 57152039 471d8f1e d3185fc2 534ffba9 68e120ff 60595bbf 22206037 09aac564 0d5a0ba2
-  jobs cf6d1934 6276f689 f809ad21 ca430ae0
+  jobs d951fdaa 50be9b55 110f14bf 19259d28 243478d4 2b3da9eb 5fa2af96 afd38c13 545e731a afde97f3 372750a4 37552f6e 9ed50e9c a31b89d5 dc9071fb c63a3614
+  jobs 85f031ab 1456b73e 82f854ac 50a984f2 14b5151b 47cfd04c 4373b99b 43419e56 a996eaab 8186e537 9d0c9909 84c26998 d8d652c4 15b5e84e 0e535b3d beaebac1
+  jobs b86f836b 6a64e171 cb899112 6ffa106b 87a99050 3c3c9dba 011f6d41 5ef9fe62 e8eff4b7 9c7d8643 c6e98344 d350b887 2894f9ea edb98f98 b2174696 c32b5481
+  jobs 2753a873 49c03968 ab073774 6f6b519a
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp2, Bf16] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1088064, 1088064, 1088064, 1088064, 1088064, 1088064, 1088064, 1088064]] jobs 64
@@ -1154,14 +1154,14 @@ case [1, 2048] @ [2048, 2048] [Bfp2, Bf16] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp2, Bf16] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [30784, 30784, 30784, 30784, 30784, 30784, 30784, 30784]] jobs 3
-  jobs a85c3856 0959fc5a 09bd3e8c
+  jobs dbb6ba7c 4508ca72 b406a5f5
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp2, Bf16] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1167424, 1167424, 1167424, 1167424, 1167424, 1167424, 1167424, 1167424]] jobs 52
-  jobs 1ba686e9 6f87d407 d84aaab7 89f07f4c 5b2c9a55 f46d32bb 245f60fe 5c0c4d5b a3f407b2 09aa3560 87f16ddc 8291ee89 78f54ae4 361cb2c4 d1e77e7a 79472939
-  jobs 0d645c4b d8b8cd26 c4ad5304 c4229d1a 9acef971 fbe20f83 ec91d766 0e79f73b 822d646a 21298b46 ea3c87aa 3666d6cb 0d50511d 25577730 dc7bdec1 3e025fde
-  jobs 3996703b b460b21e 9a0f7fac 0f98b58b 52242115 06dd6c31 467988df 2d7a60f1 98a4c7eb 08407efe 8ffd3a47 bc89e174 939f258e 41906112 2d3bf7f0 f854a1d9
-  jobs 7d5d48b6 14af503b 076314ff c6715d2a
+  jobs 646536f4 b243dfe9 c16344f2 e612a8c8 d5ccd087 86c7e72c 78c6328f 07d02299 52f098e1 88aef8d9 ffc54010 dd977c64 f195c382 7f97fcde bfa35f78 9ae99aa2
+  jobs 75fabd08 d6885ef7 100054c9 70fa76cc 14e9313b 80e35ba8 db0f8331 ab8a52cf 4e37bf23 5f905bd8 f49c0bab f9140723 a3012303 2c3aba65 96a1a58f be162879
+  jobs 1682c07d efd97272 5edc3693 78a29f48 495d2730 1a2ee76d dcbba6bb dcdb7f3a da7bfb42 244cf67c 6ff0a82b bb3b87a7 e8d75eb8 4fa4d178 942f616d d6edd07a
+  jobs 474efc71 3c08b276 9e2ee4de 5edf7a77
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp2, Bfp8] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [563776, 563776, 563776, 563776, 563776, 563776, 563776, 563776]] jobs 64
@@ -1172,14 +1172,14 @@ case [1, 2048] @ [2048, 2048] [Bfp2, Bfp8] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp2, Bfp8] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [18496, 18496, 18496, 18496, 18496, 18496, 18496, 18496]] jobs 3
-  jobs f252e940 db717521 554dc5af
+  jobs 077a7912 81d405fa 24545e4b
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp2, Bfp8] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [643136, 643136, 643136, 643136, 643136, 643136, 643136, 643136]] jobs 52
-  jobs ab1f627a 0b17085d bc674631 87e254fd faf39f2a 0b33e077 20a26405 9c3001c3 01e6663e bf59136d 2c9907a8 2425c724 9da56247 bce2c466 091f95a4 45af4a2a
-  jobs 37388197 63c8dc72 87229674 7a8928ff 4c908526 9ff0fad3 6531c54a 15a4a205 e2d66667 89a7ee8c e21f5628 5f217006 fe258bb4 c4db0440 d750837f 3d941079
-  jobs 1c9be05d 755200c4 27690ede 2066e5c9 a803ecfe 9482e7d1 2ac7d7c8 b191ba52 ae8717dc a895f35f bb0b90d4 13c59186 775233d5 fd5dd028 3b23b01c d3234c1d
-  jobs 28160a06 50949e56 a5d0c6fb 9eec546a
+  jobs 383d9086 1dabb1cf f57dc7ca 548a4a32 2769e800 128f8c1f 31955a15 6d752d62 1ad0afe2 604e19a1 261f118b 98b9e854 cf211eb5 eed308ce 2f6d2b51 6eee9d11
+  jobs 6cc57398 d5eeee23 6897ea51 81b6b9bc c2dd03b4 cf255444 c9ca8946 ab8686a3 dd31458d 852f90eb 5bb24706 1923220e c915d494 be44ce3f cb8edb54 2e5e8edb
+  jobs 9c0cb979 5363587d dae8f370 1783183a 6b8cac7d 67c6cbf8 0e0a29f9 84cbe5e8 3f5df051 92c8ef21 e5546f9a d06b8d2a e3de34ee 1e62af41 a9df5ea6 b720e585
+  jobs 696fd9a5 8dc148bc 81bbebb2 5d7accd3
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp2, Bfp4] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [301632, 301632, 301632, 301632, 301632, 301632, 301632, 301632]] jobs 64
@@ -1190,14 +1190,14 @@ case [1, 2048] @ [2048, 2048] [Bfp2, Bfp4] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp2, Bfp4] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [12352, 12352, 12352, 12352, 12352, 12352, 12352, 12352]] jobs 3
-  jobs 9b16e72f 2fe1c841 abc5b5ae
+  jobs 25220ed1 defd77b3 bf63b3d0
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp2, Bfp4] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [380992, 380992, 380992, 380992, 380992, 380992, 380992, 380992]] jobs 52
-  jobs 5f6dd5c6 56ac7ab6 fdeb53a5 d33d7daf df5d44ad 9affde26 607dc0ae f54163a1 54cb821b 386ec93d cee51543 826482c2 239cd931 9f032af3 c2fd04e9 dcc14cef
-  jobs 14e81428 6ce006ff ea86acf1 141a1c7d f8f2afe8 a1351511 d8a3017c 161ebed6 571f6e07 922b9943 49640b15 aed41fe4 37300151 ecd079ad 7cc78776 eac58f14
-  jobs a284342c 1f9e21e7 b50b4849 fe54cb3e aee7cd4b ce3ee699 599a625d fe2f0e42 a4eea2b0 a2bd0904 a4619e3a 7fbed9a2 ff4d4673 7771ef57 2c7e8de3 9430fb76
-  jobs 1f3e46e2 81ea73ee 5ab40f9c 06a32306
+  jobs 2d792e3f 4cb62d44 9aa1626b e6b377b1 28a6bb21 a489dced d666c97b 70e9b19c cc068c23 64c176e2 220e3cd4 32bdef22 2977d3ee d0aebf20 8aafc16a 48d52b8c
+  jobs bd2a1cfa 4b1d5bcf 9a936175 1523782c e2b21d24 64a4de4c a1f34432 5699fdd8 63617c2d 0dbad6a9 73daa0de e96050c5 366317cb 2a43b7c3 37882010 9f9d5595
+  jobs ae953ced d41e2bf7 afd67703 5b905d25 c81c404a 69c98ee4 2ab1e849 a0eb084d 68a408f2 e6f169f0 c6a6d5f5 2e2f373e 3b7e928a 244a6c1f d8685daf f6c937a9
+  jobs 64999572 d17a0b5b 319acbcd 2db85265
   dealt None
 case [1, 2048] @ [2048, 2048] [Bfp2, Bfp2] units 64 spread 64 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [170560, 170560, 170560, 170560, 170560, 170560, 170560, 170560]] jobs 64
@@ -1208,14 +1208,14 @@ case [1, 2048] @ [2048, 2048] [Bfp2, Bfp2] units 64 spread 64 pipeline true k No
   dealt None
 case [96, 320] @ [320, 288] [Bfp2, Bfp2] units 3 spread 3 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [9280, 9280, 9280, 9280, 9280, 9280, 9280, 9280]] jobs 3
-  jobs a768b6bb 10b4f970 f9bb65bc
+  jobs e9d3282c a449b75b 3bcf637a
   dealt None
 case [1024, 2048] @ [2048, 2048] [Bfp2, Bfp2] units 120 spread 120 pipeline true k None packed_a false prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 1 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1024x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [249920, 249920, 249920, 249920, 249920, 249920, 249920, 249920]] jobs 52
-  jobs dc63bc89 5a3ab470 3b43512d 340e8739 3d3eaf7a d0f64bf8 d8d934ab f0526cd8 63270218 42d0aae9 2b242409 161a23dd c1568a09 e20844ef 28f5b58a 51980613
-  jobs 49d45a91 fe0a96c5 c3b5370d dfd823e2 f5773036 047fd027 21510038 47d657d3 868bc6c1 bcc211fc 1205f38f 0155210b 1bfa4805 5009e810 978e6c9f a6854f96
-  jobs e9d93134 306e9aa2 bd6df74f 47dc81ef 6b7405a9 aba61e74 26153a30 b369538d e10de630 bb22bbbf dbc63911 6aeb7f36 facc489b c704d87d 91c57569 36574ee9
-  jobs 3465d7e8 5e4e8bb8 7f5c2cff 2878e4de
+  jobs 19b22ac8 6496f5f0 026855d4 edfcd40c 0de8e834 eb3750ea f259fa4d 7d7d2f6e 9c775ee0 78a5e014 92af0627 fd86d4a0 765ed22a 56c4caa9 d86317c5 ea870df2
+  jobs 600db0d1 61bf5407 dc827b79 6f18a466 c2b594d9 cf03fdd0 c3f8627e 58402906 5e2835c6 27e940d4 4e4bb29d 31c15291 e6250cd0 6f08790c 0b0ffc0c a7b6c6b3
+  jobs 9d2b3fbb 0204e659 af8b3bcb 2680c355 6b476c80 59a321e8 d9512eff 580fb727 429f9e1c b227037d 979be16f 1bb64d39 9f0e3d30 745501d9 88e8b09a db2134f8
+  jobs bbecbd4b f706d466 f642ec13 708885a1
   dealt None
 case [1, 2048] @ [2048, 2048] [Bf16, Bf16] units 64 spread 64 pipeline true k None packed_a true prefetch false busy false "thin 1 resident 1 unpack_b 1 stream_k 0 stream_prefetch 1 prefetch_units [40, 40] block Auto" Auto
   out 1x2048 F32 at [[8, 1985229328, 0, 64, 0, 0, 0, 0], [1102400, 1102400, 1102400, 1102400, 1102400, 1102400, 1102400, 1102400]] jobs 64

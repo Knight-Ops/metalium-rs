@@ -14,7 +14,7 @@
 
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
-use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, StepForm, Streamed};
+use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
@@ -254,9 +254,6 @@ fn arm(name: &str) -> (Feed, Probe) {
             "nosetup" => p.no_setup = true,
             "nostrip" => p.no_strip = true,
             "onetile" => p.one_tile = true,
-            "norewrite" => p.no_rewrite = true,
-            "pushed" => p.step = StepForm::Pushed,
-            "replayed" => p.step = StepForm::Replayed,
             // The kernels alone: both operands in L1, unread.
             "l1" => (feed, p.no_read, p.no_strip) = (Feed::Own, true, true),
             other => panic!("an arm: {other}"),
@@ -395,11 +392,7 @@ fn what_bounds_a_stream() {
                     }
                     continue;
                 }
-                let right = !(probe.no_read
-                    || probe.no_data
-                    || probe.no_strip
-                    || probe.one_tile
-                    || probe.no_rewrite);
+                let right = !(probe.no_read || probe.no_data || probe.no_strip || probe.one_tile);
                 // A strip not read may still lie in L1 from the arm before, and the product be right.
                 let may = right || probe.no_strip;
                 assert!(

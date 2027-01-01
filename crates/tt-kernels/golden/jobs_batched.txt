@@ -1,27 +1,27 @@
 case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T [0, 192]/[0, 192]^T] units 1 pipeline true k None padded [false, false] unpack_b true block Auto
   out 512x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 4
-  jobs 0595bc72 f8d6b744 630aebf9 5a239aa3
+  jobs 696e9e6a 430b735c cf27235f fc4ffa96
 case [512, 128] [128, 256] [128, 128, 64] items [[0, 0]/[0, 0] [128, 0]/[0, 64] [256, 0]/[0, 128] [384, 0]/[0, 192]] units 1 pipeline true k None padded [true, false] unpack_b true block Auto
   out 512x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [49920, 49920, 49920, 49920, 49920, 49920, 49920, 49920]] jobs 4
-  jobs 463b83c3 512679cf 1ad0325a fa939c5e
+  jobs fb86f22b 908042b5 03405615 ed289558
 case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T [0, 192]/[0, 192]^T] units 1 pipeline false k None padded [false, false] unpack_b true block Auto
   out 512x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 4
-  jobs 0595bc72 f8d6b744 630aebf9 5a239aa3
+  jobs 696e9e6a 430b735c cf27235f fc4ffa96
 case [512, 128] [128, 256] [128, 128, 64] items [[0, 0]/[0, 0] [128, 0]/[0, 64] [256, 0]/[0, 128] [384, 0]/[0, 192]] units 1 pipeline false k None padded [true, false] unpack_b true block Auto
   out 512x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [49920, 49920, 49920, 49920, 49920, 49920, 49920, 49920]] jobs 4
-  jobs 463b83c3 512679cf 1ad0325a fa939c5e
+  jobs fb86f22b 908042b5 03405615 ed289558
 case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T [0, 192]/[0, 192]^T] units 8 pipeline true k None padded [false, false] unpack_b true block Auto
   out 512x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 8
-  jobs 69a77a67 db4e6bc5 245d8429 e9f36cce ca41f0c5 43351ab9 c3e59d19 fffca9ec
+  jobs 554f7fca 9acd9dde bd3f2aee dd45d818 d240ed87 6ad41590 58671db7 ad38f257
 case [512, 128] [128, 256] [128, 128, 64] items [[0, 0]/[0, 0] [128, 0]/[0, 64] [256, 0]/[0, 128] [384, 0]/[0, 192]] units 8 pipeline true k None padded [true, false] unpack_b true block Auto
   out 512x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [49920, 49920, 49920, 49920, 49920, 49920, 49920, 49920]] jobs 8
-  jobs 8c29fbc5 b462fc4c bb649499 9317276f 7bf70c7f 687a2e0d 7dcb9ea0 f90a9205
+  jobs c6747b93 545f7123 3768c5db 16f22033 95eefc4c 604ac63d d933aae8 40f39db8
 case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T [0, 192]/[0, 192]^T] units 8 pipeline false k None padded [false, false] unpack_b true block Auto
   out 512x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 8
-  jobs 69a77a67 db4e6bc5 245d8429 e9f36cce ca41f0c5 43351ab9 c3e59d19 fffca9ec
+  jobs 554f7fca 9acd9dde bd3f2aee dd45d818 d240ed87 6ad41590 58671db7 ad38f257
 case [512, 128] [128, 256] [128, 128, 64] items [[0, 0]/[0, 0] [128, 0]/[0, 64] [256, 0]/[0, 128] [384, 0]/[0, 192]] units 8 pipeline false k None padded [true, false] unpack_b true block Auto
   out 512x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [49920, 49920, 49920, 49920, 49920, 49920, 49920, 49920]] jobs 8
-  jobs 8c29fbc5 b462fc4c bb649499 9317276f 7bf70c7f 687a2e0d 7dcb9ea0 f90a9205
+  jobs c6747b93 545f7123 3768c5db 16f22033 95eefc4c 604ac63d d933aae8 40f39db8
 case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T [0, 192]/[0, 192]^T] units 120 pipeline true k None padded [false, false] unpack_b true block Auto
   out 512x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 64
   jobs 0a800f14 8f28b540 3ab281db b4eaf264 48c899c9 52d116aa 21c13375 1c363a8f 2b21bfe5 be1a0a23 9d4c6a39 6a352319 1076823b e1b600ce 4835a03d e944e8ec
@@ -30,8 +30,8 @@ case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]
   jobs ec2576d9 c36ecda3 d7fad800 46f6c342 75f28ba9 0ac55aff 254fdd72 b0587573 d8b99c09 90168541 f84ab4c5 178d698c e9761429 9a4d96f7 69ef6db0 1455746a
 case [512, 128] [128, 256] [128, 128, 64] items [[0, 0]/[0, 0] [128, 0]/[0, 64] [256, 0]/[0, 128] [384, 0]/[0, 192]] units 120 pipeline true k None padded [true, false] unpack_b true block Auto
   out 512x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [49920, 49920, 49920, 49920, 49920, 49920, 49920, 49920]] jobs 32
-  jobs 775f19c9 fa0a7f84 c7da525c e72178b4 b7ce85b6 fcf9a378 8a7d9e47 e8f32a00 9f43f7e9 bb7d5bd6 0e7b43a6 c9f43eb0 4e1902a8 a2b3ae79 e8b4c968 fe22183b
-  jobs 545ddd95 9c2c9c99 849366f7 716ef208 d631cb67 2c815d55 74adc3b6 113d59e3 d72bed18 16a6bd55 1194772a ac1e244e b2e0b74e c1451ba1 a3eef7e0 9afa01b3
+  jobs 8c31228d 2e1743c6 f6d4ba4b d0bf2369 3bcbf045 7f7aea87 fa6a46fc ce26848d 550703a5 6fae3b8f f5b4b1da cc1cefd6 6c1e6245 77d52c4b 198b97e8 bf3efb98
+  jobs 1d430d1c e7f02693 69dbbf35 c87b9bb1 e3dc16ad d6344a54 e9dfbfdd f9149701 26a0f8b6 3bdfdca6 6ea07031 065a3eea 474f118c 82806d7b 13e0c543 361ae815
 case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T [0, 192]/[0, 192]^T] units 120 pipeline false k None padded [false, false] unpack_b true block Auto
   out 512x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 64
   jobs 0a800f14 8f28b540 3ab281db b4eaf264 48c899c9 52d116aa 21c13375 1c363a8f 2b21bfe5 be1a0a23 9d4c6a39 6a352319 1076823b e1b600ce 4835a03d e944e8ec
@@ -40,23 +40,23 @@ case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]
   jobs ec2576d9 c36ecda3 d7fad800 46f6c342 75f28ba9 0ac55aff 254fdd72 b0587573 d8b99c09 90168541 f84ab4c5 178d698c e9761429 9a4d96f7 69ef6db0 1455746a
 case [512, 128] [128, 256] [128, 128, 64] items [[0, 0]/[0, 0] [128, 0]/[0, 64] [256, 0]/[0, 128] [384, 0]/[0, 192]] units 120 pipeline false k None padded [true, false] unpack_b true block Auto
   out 512x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [49920, 49920, 49920, 49920, 49920, 49920, 49920, 49920]] jobs 32
-  jobs 775f19c9 fa0a7f84 c7da525c e72178b4 b7ce85b6 fcf9a378 8a7d9e47 e8f32a00 9f43f7e9 bb7d5bd6 0e7b43a6 c9f43eb0 4e1902a8 a2b3ae79 e8b4c968 fe22183b
-  jobs 545ddd95 9c2c9c99 849366f7 716ef208 d631cb67 2c815d55 74adc3b6 113d59e3 d72bed18 16a6bd55 1194772a ac1e244e b2e0b74e c1451ba1 a3eef7e0 9afa01b3
+  jobs 8c31228d 2e1743c6 f6d4ba4b d0bf2369 3bcbf045 7f7aea87 fa6a46fc ce26848d 550703a5 6fae3b8f f5b4b1da cc1cefd6 6c1e6245 77d52c4b 198b97e8 bf3efb98
+  jobs 1d430d1c e7f02693 69dbbf35 c87b9bb1 e3dc16ad d6344a54 e9dfbfdd f9149701 26a0f8b6 3bdfdca6 6ea07031 065a3eea 474f118c 82806d7b 13e0c543 361ae815
 case [128, 256] [128, 256] [128, 64, 128] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T [0, 192]/[0, 192]^T] units 8 pipeline true k None padded [false, false] unpack_b false block Auto
   out 512x128 F32 at [[8, 1985229328, 0, 4, 0, 0, 0, 0], [33280, 33280, 33280, 33280, 33280, 33280, 33280, 33280]] jobs 8
-  jobs cee144a9 4cd24f6d c06e46e7 28830c9d a4464d39 b4ea40da 293f758e 9e72b690
+  jobs 544e4056 d6fd62e6 c09367c4 4cb8c606 b27dbc6c 0a8512cf e5f0d944 6d1498a8
 case [35, 96] [35, 96] [35, 32, 35] items [[0, 0]/[0, 0]^T [0, 32]/[0, 32]^T [0, 64]/[0, 64]^T] units 1 pipeline true k None padded [false, false] unpack_b true block Auto
   out 192x35 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
   jobs e2d4af0f 387eee63 faf86753
 case [192, 35] [35, 96] [35, 35, 32] items [[0, 0]/[0, 0] [64, 0]/[0, 32] [128, 0]/[0, 64]] units 1 pipeline true k None padded [true, false] unpack_b true block Auto
   out 192x32 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 3
-  jobs da0d03ec 283fd16c e2104eae
+  jobs 053eed6e 88e59939 faaf9e67
 case [35, 96] [35, 96] [35, 32, 35] items [[0, 0]/[0, 0]^T [0, 32]/[0, 32]^T [0, 64]/[0, 64]^T] units 1 pipeline false k None padded [false, false] unpack_b true block Auto
   out 192x35 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 3
   jobs e2d4af0f 387eee63 faf86753
 case [192, 35] [35, 96] [35, 35, 32] items [[0, 0]/[0, 0] [64, 0]/[0, 32] [128, 0]/[0, 64]] units 1 pipeline false k None padded [true, false] unpack_b true block Auto
   out 192x32 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 3
-  jobs da0d03ec 283fd16c e2104eae
+  jobs 053eed6e 88e59939 faaf9e67
 case [35, 96] [35, 96] [35, 32, 35] items [[0, 0]/[0, 0]^T [0, 32]/[0, 32]^T [0, 64]/[0, 64]^T] units 8 pipeline true k None padded [false, false] unpack_b true block Auto
   out 192x35 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [8320, 8320, 8320, 8320, 8320, 8320, 8320, 8320]] jobs 12
   jobs 13ed59ed dd92532a a7fa1f2d 8e5514e2 f169f3ff 5e59103c 0e46ed31 d9661710 78e939a9 4748403c 74fd1a1d f10acf88
@@ -86,43 +86,43 @@ case [35, 96] [35, 96] [35, 32, 35] items [[0, 0]/[0, 0]^T [0, 32]/[0, 32]^T [0,
   jobs 0430e469 1963682d 9b6a0f56 4a5f1623 f1e59def 8bc5c823 9845a098 10604cfa b64e2b84 32ac0906 22f0941e 1cca96b9
 case [64, 192] [64, 192] [64, 96, 64] items [[0, 0]/[0, 0]^T [0, 96]/[0, 96]^T] units 1 pipeline true k None padded [false, false] unpack_b true block Auto
   out 128x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [16640, 16640, 16640, 16640, 16640, 16640, 16640, 16640]] jobs 2
-  jobs 4aab99fd 8f60c2ee
+  jobs 8cdb2135 8803f9e1
 case [128, 64] [64, 192] [64, 64, 96] items [[0, 0]/[0, 0] [64, 0]/[0, 96]] units 1 pipeline true k None padded [true, false] unpack_b true block Auto
   out 128x96 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 2
-  jobs d3cf1805 81d8be64
+  jobs b4ea3bd9 fa7e5522
 case [64, 192] [64, 192] [64, 96, 64] items [[0, 0]/[0, 0]^T [0, 96]/[0, 96]^T] units 1 pipeline false k None padded [false, false] unpack_b true block Auto
   out 128x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [16640, 16640, 16640, 16640, 16640, 16640, 16640, 16640]] jobs 2
-  jobs 4aab99fd 8f60c2ee
+  jobs 8cdb2135 8803f9e1
 case [128, 64] [64, 192] [64, 64, 96] items [[0, 0]/[0, 0] [64, 0]/[0, 96]] units 1 pipeline false k None padded [true, false] unpack_b true block Auto
   out 128x96 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 2
-  jobs d3cf1805 81d8be64
+  jobs b4ea3bd9 fa7e5522
 case [64, 192] [64, 192] [64, 96, 64] items [[0, 0]/[0, 0]^T [0, 96]/[0, 96]^T] units 8 pipeline true k None padded [false, false] unpack_b true block Auto
   out 128x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [16640, 16640, 16640, 16640, 16640, 16640, 16640, 16640]] jobs 8
-  jobs f6fffae1 3b20e81b 7ec51ad4 7a83c44f 902a99d5 13df83ce b5cc12af 6b91d975
+  jobs d4b18b59 9ecae56d 4223ea33 9027e859 445bf2f0 298bd616 2194a58d 748a9a5d
 case [128, 64] [64, 192] [64, 64, 96] items [[0, 0]/[0, 0] [64, 0]/[0, 96]] units 8 pipeline true k None padded [true, false] unpack_b true block Auto
   out 128x96 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 6
-  jobs 80d93629 a6b02814 2424ae34 07191942 cd229746 ab7aa86a
+  jobs 7caa4891 f28e59a8 3061f3f2 1b8839fa 24483854 1da6a28d
 case [64, 192] [64, 192] [64, 96, 64] items [[0, 0]/[0, 0]^T [0, 96]/[0, 96]^T] units 8 pipeline false k None padded [false, false] unpack_b true block Auto
   out 128x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [16640, 16640, 16640, 16640, 16640, 16640, 16640, 16640]] jobs 8
-  jobs f6fffae1 3b20e81b 7ec51ad4 7a83c44f 902a99d5 13df83ce b5cc12af 6b91d975
+  jobs d4b18b59 9ecae56d 4223ea33 9027e859 445bf2f0 298bd616 2194a58d 748a9a5d
 case [128, 64] [64, 192] [64, 64, 96] items [[0, 0]/[0, 0] [64, 0]/[0, 96]] units 8 pipeline false k None padded [true, false] unpack_b true block Auto
   out 128x96 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 6
-  jobs 80d93629 a6b02814 2424ae34 07191942 cd229746 ab7aa86a
+  jobs 7caa4891 f28e59a8 3061f3f2 1b8839fa 24483854 1da6a28d
 case [64, 192] [64, 192] [64, 96, 64] items [[0, 0]/[0, 0]^T [0, 96]/[0, 96]^T] units 120 pipeline true k None padded [false, false] unpack_b true block Auto
   out 128x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [16640, 16640, 16640, 16640, 16640, 16640, 16640, 16640]] jobs 8
-  jobs f6fffae1 3b20e81b 7ec51ad4 7a83c44f 902a99d5 13df83ce b5cc12af 6b91d975
+  jobs d4b18b59 9ecae56d 4223ea33 9027e859 445bf2f0 298bd616 2194a58d 748a9a5d
 case [128, 64] [64, 192] [64, 64, 96] items [[0, 0]/[0, 0] [64, 0]/[0, 96]] units 120 pipeline true k None padded [true, false] unpack_b true block Auto
   out 128x96 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 12
   jobs 2fde1d2a aac92a68 4900d938 7529ae02 2bb2f69f fd8cf65d 2867c346 ffc4faa5 8b9fcd78 bad415a2 2aabbae9 76a7d208
 case [64, 192] [64, 192] [64, 96, 64] items [[0, 0]/[0, 0]^T [0, 96]/[0, 96]^T] units 120 pipeline false k None padded [false, false] unpack_b true block Auto
   out 128x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [16640, 16640, 16640, 16640, 16640, 16640, 16640, 16640]] jobs 8
-  jobs f6fffae1 3b20e81b 7ec51ad4 7a83c44f 902a99d5 13df83ce b5cc12af 6b91d975
+  jobs d4b18b59 9ecae56d 4223ea33 9027e859 445bf2f0 298bd616 2194a58d 748a9a5d
 case [128, 64] [64, 192] [64, 64, 96] items [[0, 0]/[0, 0] [64, 0]/[0, 96]] units 120 pipeline false k None padded [true, false] unpack_b true block Auto
   out 128x96 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 12
   jobs 2fde1d2a aac92a68 4900d938 7529ae02 2bb2f69f fd8cf65d 2867c346 ffc4faa5 8b9fcd78 bad415a2 2aabbae9 76a7d208
 case [64, 192] [64, 192] [64, 96, 64] items [[0, 0]/[0, 0]^T [0, 96]/[0, 96]^T] units 8 pipeline true k None padded [false, false] unpack_b false block Auto
   out 128x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [16640, 16640, 16640, 16640, 16640, 16640, 16640, 16640]] jobs 8
-  jobs 10e0c7d2 a8406097 58d347b2 9eaff7cb 39dee486 df5d99f6 693fc837 8394b34c
+  jobs 2fca5146 0297479f 8908ff70 bf69c1c5 b2db2cc0 586ce343 196afd2b 832260b0
 case [1, 192] [64, 192] [1, 64, 64] items [[0, 0]/[0, 0]^T [0, 64]/[0, 64]^T [0, 128]/[0, 128]^T] units 8 pipeline true k None padded [false, false] unpack_b true block Auto
   out 96x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [12480, 12480, 12480, 12480, 12480, 12480, 12480, 12480]] jobs 6
   jobs fb441cd9 88fb372c 5d086bfb dd143b11 fba607a6 58f65c8c
@@ -150,19 +150,19 @@ case [96, 300] [300, 192] [1, 300, 64] items [[0, 0]/[0, 0] [32, 0]/[0, 64] [64,
   jobs 6591b409 1848ba22 487946de 391b085a 85aa7aee 709083c2
 case [1024, 2048] [2048, 128] [512, 2048, 64] items [[0, 0]/[0, 0] [512, 0]/[0, 64]] units 8 pipeline true k None padded [false, false] unpack_b true block Auto
   out 1024x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080]] jobs 8
-  jobs 440dba48 60410898 1f1cf680 65815941 3e838130 ed213832 1af1b275 4f089a90
+  jobs fbfccc0e 1f84b52f b25b67c2 0c702adc 6dd50587 a0b62c01 402af5b1 05e94348
 case [1024, 2048] [2048, 128] [512, 2048, 64] items [[0, 0]/[0, 0] [512, 0]/[0, 64]] units 120 pipeline true k None padded [false, false] unpack_b true block Auto
   out 1024x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080]] jobs 64
-  jobs 1f762c2a 9a1f83ac 60fb74f8 cc4bd76b fe48916d c72434db c07c71cb fed8b120 fde8fd7e ca49f5cf 9781e403 e5a62513 9501a3e4 56200e0e 7da7310c adf8c148
-  jobs ad1a2497 21bd343d 13d1a41b 7bb68dc7 67e14daf 64ce0ab3 78989b9d c6cd744a 93a0515c ef43551c 2e21f68a 52c62690 5a41aa9c 8b8073fd 9e4226cf e4c2189e
-  jobs 3e1e0427 ef44498e 6e7b07bd 7fe6f136 c5f1624b a7f4a368 3e21c676 cbcb46a9 6c15f5de b4125571 006c39ef 8d97e85f f09cb6ec 94405b7a df6e0bfb eb081cbc
-  jobs 98e0c42b 6251fac6 1f437ce6 7423c200 f4dec0e6 5ff5241e 54cf133b 112af179 18ae03e1 4671adeb 7d1de611 d7187207 c7050f5b 3a7a0c00 7f2273ea cfcbcbbc
+  jobs 866fddee 580db6af 03e73fe8 41d1a075 99792656 238cd628 8bcf4558 ab95a42b c22640cf a63f6db1 83b499e8 1a74739b a2b8a03b 47c3c17d a231cb3e 0df749e6
+  jobs b1425c98 33eca00f 2560898a 632273b3 50248384 621e9e2a 6ecf3981 37cbf6c0 a3c2b4e8 2a864d50 6996076e 853605b8 55974ee5 879d4b0b 41bc1223 558ea35f
+  jobs e1483948 8483b84c f8803359 7ac2b936 077bec1d 718b5bd4 eb0bed84 dee556ed 85ec5775 a3d4bb1c 84929c4c 7683dee0 2f2fa3c1 54c12574 77ab7f9c 0b4a05eb
+  jobs ce7ab57c 39b38686 7d449967 ce6c75e5 0ab76e8d 89d9f6bf 5029b658 e4917218 987fce64 9fe70834 32033aee 6579c7be ec471f0a 3c2ef0c8 9580e867 fed7e2bb
 case [1024, 2048] [2048, 128] [512, 2048, 64] items [[0, 0]/[0, 0] [512, 0]/[0, 64]] units 8 pipeline true k None padded [false, false] unpack_b true block Fixed([4, 8, 2])
   out 1024x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080]] jobs 8
-  jobs 6300f026 a15c40e6 547248a4 af51b4f4 4db1086a 296d273c 6c3fb307 cb3da6f3
+  jobs c9a79ae4 956e2576 4782e061 19d9c788 33238401 a5fa4796 1eae7e9c 5c254216
 case [1024, 2048] [2048, 128] [512, 2048, 64] items [[0, 0]/[0, 0] [512, 0]/[0, 64]] units 120 pipeline true k None padded [false, false] unpack_b true block Fixed([4, 8, 2])
   out 1024x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080]] jobs 8
-  jobs 6300f026 a15c40e6 547248a4 af51b4f4 4db1086a 296d273c 6c3fb307 cb3da6f3
+  jobs c9a79ae4 956e2576 4782e061 19d9c788 33238401 a5fa4796 1eae7e9c 5c254216
 case [1024, 2048] [2048, 128] [512, 2048, 64] items [[0, 0]/[0, 0] [512, 0]/[0, 64]] units 8 pipeline true k None padded [false, false] unpack_b true block Off
   out 1024x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080, 1198080]] jobs 32
   jobs a22c0ed9 a09d980b 286c4bbe 51bb15d5 98a00993 f294378e 385f4e1b 42a4baca c1f73fd4 a9cf48c5 4df738a6 2bbd3ef7 a6185078 6ace397e f21857aa 820805a9
@@ -187,7 +187,7 @@ case [1024, 2048] [2048, 128] [512, 2048, 64] items [[0, 0]/[0, 0] [512, 0]/[0, 
   jobs 8365a105 fe55593d 4e3967c4 5964430e 904646f6 bfe2910c 98f6aeb1 5dd23f27 19a0b23f 1bec4158 ddb0e812 ddf477fe 34fc79cc e208586a 84e9dba8 85f0f757
 case [96, 320] [320, 288] [96, 320, 288] items [[0, 0]/[0, 0]] units 8 pipeline true k None padded [false, false] unpack_b true block Auto
   out 96x288 F32 at [[8, 1985229328, 0, 9, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 5
-  jobs a428c42c 6a36ccf6 b0a4922c 288ab957 78746aed
+  jobs ec5b4b1c cfac599e 7b4ce896 6d08c3e7 8e3d1003
 case [64, 64] [64, 64] [64, 64, 64] items [[0, 32]/[0, 0]] units 8 pipeline true k None padded [false, false] unpack_b true block Auto
   refused: a batched matmul's left operand: a [64, 64] block at [0, 32] of a [64, 64] tensor is not whole tiles inside it
 case [64, 64] [64, 64] [64, 64, 64] items [] units 8 pipeline true k None padded [false, false] unpack_b true block Auto

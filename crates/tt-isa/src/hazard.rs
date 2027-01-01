@@ -43,7 +43,9 @@
 //!   matmul roles the former).
 //! * [`Kind::ConfigWhileBusy`] -- a `Config` write while an unpacker or the packer
 //!   still has an instruction in flight would change what it reads: drain first
-//!   with B7 (`Before::CONFIG`).
+//!   with B7 (`Before::CONFIG`). An unpacker's base address is the exception: an
+//!   `UNPACR` takes it in its first cycles, for which its thread starts nothing
+//!   else (`UNPACR_Regular.md`, performance), so a later write cannot reach it.
 //! * [`Kind::GprNotSettled`] -- a `WRCFG` (or a `RDCFG` into the same register) after GPR
 //!   arithmetic or a load (`ADDDMAREG` and the like, 3 cycles or more) reads the register's
 //!   *old* value unless a wait for C0 that blocks the Configuration Unit is between them; `NOP`s
@@ -376,6 +378,21 @@ fn in_force((holds, until): (Before, Until)) -> (Before, Until) {
     (holds, until)
 }
 
+/// Whether `i` writes an unpacker's base address and nothing else, which no unpack already issued on
+/// its thread reads again.
+fn moves_a_base(i: Instruction) -> bool {
+    use crate::cfg::generated::thcon;
+    let bases = [
+        thcon::THCON_SEC0_REG3_Base_address,
+        thcon::THCON_SEC1_REG3_Base_address,
+    ];
+    i.def().mnemonic() == "WRCFG"
+        && i.operand("Is128Bit") == Some(0)
+        && bases
+            .iter()
+            .any(|b| i.operand("CfgIndex") == Some(u32::from(b.addr32())))
+}
+
 fn missed_by_stalling(mnemonic: &str) -> bool {
     matches!(
         mnemonic,
@@ -490,7 +507,7 @@ pub fn check(
                     flag(Kind::DstMatrixToSfpu, Some(Unit::Matrix));
                 }
             }
-            Class::Config if name != "RDCFG" => {
+            Class::Config if name != "RDCFG" && !moves_a_base(i) => {
                 for p in [Unit::Unpacker0, Unit::Unpacker1, Unit::Packer] {
                     if !covered(p, &protected) {
                         flag(Kind::ConfigWhileBusy, Some(p));
@@ -669,6 +686,34 @@ mod tests {
         assert!(misses(&weak, false)
             .iter()
             .any(|f| f.kind == Kind::PublishBeforeDrain));
+    }
+
+    /// An unpacker's base alone may be written while it runs: an `UNPACR` has taken its configuration by then
+    /// (`UNPACR_Regular.md`, instruction scheduling).
+    #[test]
+    fn only_an_unpackers_base_is_written_while_it_runs() {
+        use crate::backend::{write_span, write_word, ConfigWord, Gpr};
+        use crate::cfg::generated::thcon;
+        let nop = crate::sfpu::nop();
+        let word = |field| write_word(Gpr::R30, ConfigWord::of(field).unwrap());
+        let kinds = |write| {
+            let f = misses(&[unpacr(), write, nop, unpacr()], false);
+            f.into_iter().map(|f| f.kind).collect::<Vec<_>>()
+        };
+        for base in [
+            thcon::THCON_SEC0_REG3_Base_address,
+            thcon::THCON_SEC1_REG3_Base_address,
+        ] {
+            assert!(kinds(word(base)).is_empty());
+            // Every other rule still holds: an unpack right behind the write is too early.
+            let f = misses(&[word(base), unpacr()], false);
+            assert!(f.iter().any(|f| f.kind == Kind::ConfigNotLanded));
+        }
+        let format = word(thcon::THCON_SEC0_REG2_Out_data_format);
+        assert!(kinds(format).contains(&Kind::ConfigWhileBusy));
+        // Four words at once are more than a base.
+        let span = write_span(Gpr::R4, thcon::THCON_SEC0_REG0_TileDescriptor).unwrap();
+        assert!(kinds(span).contains(&Kind::ConfigWhileBusy));
     }
 
     /// A stepped GPR reaches `WRCFG` only past a C0 wait that holds the Configuration Unit:

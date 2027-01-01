@@ -9,9 +9,9 @@ use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, out_format};
 use super::pair_order::{pair_code, pair_order, PairCode, PairOrder, TilesPair};
 use super::prelude::math_prelude;
-use super::probes::{accumulated_half, one_b_column, skip_reload, with_throttle_override};
+use super::probes::{accumulated_half, skip_reload, with_throttle_override};
 use super::reload::{no_tiles, PriorLoad};
-use super::retarget::{write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
+use super::retarget::{moved_bases, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
 use super::src_route::SrcFormats;
 use super::{MatmulSemaphores, TILE_DST_ROWS};
 use crate::choice::Choice;
@@ -335,29 +335,25 @@ impl Subblocked<'_> {
     }
 
     /// A subblock's `K` steps, each `A`'s tile, then `B`'s `w`, `B`'s base a slot on between them;
-    /// then both bases on to the next step, `B`'s by `kstep`.
+    /// then both bases on to the next step, `B`'s by `kstep`. Nothing waits for an unpacker here: that would
+    /// keep the next tile out of the `Src` bank the last one leaves free ([`moved_bases`]). A reload behind
+    /// the last step is held by [`PriorLoad::tiles`]' handshake instead.
     fn k_steps(&self, w: usize, kstep: Gpr) -> Vec<Item> {
         let mut tiles = vec![self.tiles.unpack_b];
         for _ in 1..w {
-            if !one_b_column() {
-                tiles.extend([
-                    emit::wait_for_unpacker0(Before::CONFIG),
-                    emit::add_gprs(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR),
-                    // The `WRCFG` reads the sum, not the GPR's old value (card 0,
-                    // `step246`, 1793338787: the next tile unpacked from this one's base).
-                    crate::datapath::gpr_settled(),
-                    emit::write_word(
-                        B_BASE_GPR,
-                        constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
-                    ),
-                    tt_isa::sfpu::nop(),
-                    emit::wait_for_config(Before::UNPACKER),
-                ]);
-            }
-            tiles.push(self.tiles.unpack_b);
+            tiles.extend([
+                emit::add_gprs(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR),
+                // The `WRCFG` reads the sum, not the GPR's old value (card 0,
+                // `step246`, 1793338787: the next tile unpacked from this one's base).
+                crate::datapath::gpr_settled(),
+                emit::write_word(
+                    B_BASE_GPR,
+                    constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+                ),
+                tt_isa::sfpu::nop(),
+                self.tiles.unpack_b,
+            ]);
         }
-        tiles.push(emit::wait_for_unpacker0(Before::CONFIG));
-        tiles.push(emit::wait_for_unpacker1(Before::CONFIG));
         let mut on = if self.layout.b_by_column {
             // Both read the `K` row's first column: neither waits on the other's sum.
             vec![
@@ -368,7 +364,7 @@ impl Subblocked<'_> {
             vec![emit::add_gprs(B_BASE_GPR, kstep, B_BASE_GPR)]
         };
         on.push(crate::datapath::gpr_settled());
-        on.extend(write_bases());
+        on.extend(moved_bases());
         let unpack_a = Item::I(self.tiles.unpack_a);
         let a_on = |q: usize| Item::I(emit::add_gprs(A_BASE_GPR, self.a_step(q), A_BASE_GPR));
         if self.layout.a_stacked.is_some() {
