@@ -51,7 +51,8 @@ fn a_refused_capture_is_taken_again_and_the_step_once() {
         // Alone on the card a second refusal is one for good: `a_step_whose_capture_fails_has_not_run`.
         for refusals in [0, 1] {
             let (losses, state, captures) = with_refusals(&d, refusals);
-            assert_eq!(captures, u64::from(refusals) + 1);
+            // A plan pass and the planned capture; then, with the plan kept, one refused and one under it.
+            assert_eq!(captures, 2, "{refusals} refused");
             assert_eq!(losses, want.0, "{refusals} refused");
             assert!(state == want.1, "{refusals} refused: the state");
         }

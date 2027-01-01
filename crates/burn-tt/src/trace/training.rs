@@ -380,7 +380,7 @@ where
     /// given data for; each step writes its data over them.
     ///
     /// `step` depends on nothing but its arguments and what the caller sets between steps (a rate that follows
-    /// the last loss). It runs once for a replayed step and up to three times for another, so what it counts
+    /// the last loss). It runs once for a replayed step and several times for one that is captured, so what it counts
     /// itself belongs in the state. What it makes on the host is the same in every step (a mask), it reads nothing back
     /// there, and it draws no random numbers.
     pub fn new(inputs: &[&TtTensor], state: S, step: F) -> Result<Self, TtError> {

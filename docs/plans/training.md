@@ -65,7 +65,7 @@ are updated and exchanged.
 
 | Capability | Inference (`SharedStateTraces` / `TracedInference`) | Training (`TracedTrainingStep` / `capture_training`) |
 |---|---|---|
-| L1 residency planning (+ on-disk `.plan` cache) | On by default | Off — every activation and gradient round-trips through GDDR |
+| L1 residency planning (+ on-disk `.plan` cache) | On by default | On for `TracedTrainingStep`, its plans kept in the process alone; off for `capture_training` and `GroupTrace` |
 | GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default; `set_capture_reuse` or `TT_CAPTURE_REUSE=1` turns it on |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default |
@@ -78,12 +78,6 @@ are updated and exchanged.
 
 - [ ] **Fuse a layer's `relu` in training.** After an `add` whose sum the backward pass keeps, `relu` runs as two ops on
   `Tt`, where `TtBackend` runs one. Measure what that costs before writing a fused form that keeps the sum.
-
-### Phase 2: Modernize `TracedTrainingStep` and `GroupTrace` to `TracedInference` parity
-
-- [ ] **Safe L1 residency planning for training.** Add multi-pass planning for `TracedTrainingStep` without
-  double-mutating parameter buffers during the plan pass (for example, skipping write-backs or saving/restoring during
-  planning before executing the planned capture).
 
 ### Phase 3: Stateful optimizers and fused AdamW
 
