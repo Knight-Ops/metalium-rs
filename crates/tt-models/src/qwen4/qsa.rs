@@ -140,12 +140,12 @@ impl<B: Backend> QsaIndexer<B> {
             .div_scalar((d as f64).sqrt())
     }
 
-    /// The keys each query leaves out, `[t, len]` (`true`: skipped): `q` (`[1, heads, t, dim]`,
+    /// The keys each query does not attend to, `[t, len]` (`true`: masked): `q` (`[1, heads, t, dim]`,
     /// [`Self::project`]'s) against the keys of the first `len` positions' complete groups
     /// (`grouped`, `[1, 1, len / compress, dim]`, [`Self::pool`]'s), each query seeing its first
     /// `visible[i]` positions (`[t]`). Only a query's complete groups are read: a group no query
-    /// has completed may hold anything finite. Keys a query does not see are also marked
-    /// selected; the attention's causal mask leaves them out.
+    /// has completed may hold anything finite. The keys a query does not see are masked too, so this is
+    /// the attention's whole mask.
     pub(crate) fn unselected(
         &self,
         cfg: &Qwen4Config,
@@ -162,21 +162,28 @@ impl<B: Backend> QsaIndexer<B> {
         assert!(groups > budget, "{len} positions: every group is selected");
         let scores = self.scores(q, grouped);
         assert_eq!(scores.dims(), [t, groups], "a key a complete group");
-
-        // A query's complete groups: `g < visible / compress`.
-        let limits = visible.div_scalar(c as i64).reshape([t, 1]);
-        // Left out: the complete groups it does not choose. Every group it has not completed (its
-        // tail, or keys it does not see) is kept. One op on the card where it takes the rows.
-        let skip = burn_tt::leave_out(&scores, &limits, budget).unwrap_or_else(|| {
-            let complete = Tensor::<B, 1, Int>::arange(0..groups as i64, &device)
-                .reshape([1, groups])
-                .expand([t, groups])
-                .lower(limits.expand([t, groups]));
-            chosen(scores, complete.clone(), budget)
-                .bool_not()
-                .bool_and(complete)
-        });
-        expand_groups(skip, c, len)
+        let visible = visible.reshape([t, 1]);
+        // On the card, where it takes the rows, one op.
+        if len % c == 0 {
+            if let Some(mask) = burn_tt::unselected_positions(&scores, &visible, budget, c) {
+                return mask;
+            }
+        }
+        // A query's complete groups: `g < visible / compress`. Left out: those it does not choose. Every
+        // other group (its tail, or keys it does not see) is kept here.
+        let limits = visible.clone().div_scalar(c as i64);
+        let complete = Tensor::<B, 1, Int>::arange(0..groups as i64, &device)
+            .reshape([1, groups])
+            .expand([t, groups])
+            .lower(limits.expand([t, groups]));
+        let skip = chosen(scores, complete.clone(), budget)
+            .bool_not()
+            .bool_and(complete);
+        let later = Tensor::<B, 1, Int>::arange(0..len as i64, &device)
+            .reshape([1, len])
+            .expand([t, len])
+            .greater_equal(visible.expand([t, len]));
+        expand_groups(skip, c, len).bool_or(later)
     }
 }
 

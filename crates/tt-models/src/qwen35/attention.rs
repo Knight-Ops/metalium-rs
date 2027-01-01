@@ -93,9 +93,9 @@ impl<B: Backend> GatedAttention<B> {
     }
 
     /// The mixer's output `[1, t, hidden]` for the normed `x`, the step's keys and values written
-    /// into `cache` at `start..start + t`. With `unselected` (`[t, start + t]`, a sparse attention's
-    /// keys a query leaves out, Qwen4's QSA), each query also skips those, its other keys summed
-    /// in position order as the dense attention sums them.
+    /// into `cache` at `start..start + t`. With `unselected` (`[t, start + t]`, every key a query of
+    /// a sparse attention does not attend to, those after it too: Qwen4's QSA), the rest are summed in
+    /// position order as the dense attention sums them.
     pub(crate) fn forward(
         &self,
         cfg: &Qwen35Config,
@@ -126,21 +126,9 @@ impl<B: Backend> GatedAttention<B> {
         let keys = repeat_kv(read_to(&cache.k, total), groups);
         let values = repeat_kv(read_to(&cache.v, total), groups);
         // A prompt attends causally to itself; one new token attends to everything cached.
-        let device = q.device();
         let (mask, is_causal) = match unselected {
             None => (None, t > 1),
-            Some(skip) => {
-                // Query `i` (position `start + i`) skips every later key, and those it leaves out.
-                let later = Tensor::<B, 1, Int>::arange(0..total as i64, &device)
-                    .reshape([1, total])
-                    .expand([t, total])
-                    .greater(
-                        Tensor::<B, 1, Int>::arange(start as i64..total as i64, &device)
-                            .reshape([t, 1])
-                            .expand([t, total]),
-                    );
-                (Some(later.bool_or(skip).reshape([1, 1, t, total])), false)
-            }
+            Some(mask) => (Some(mask.reshape([1, 1, t, total])), false),
         };
         let out = attention(
             q,

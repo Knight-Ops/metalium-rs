@@ -473,8 +473,15 @@ impl TopKOps for Recorder {
         Ok(self.make("top_k_candidates", a, [rows, 64 * runs]))
     }
 
-    fn leave_out(&mut self, a: BufferId, limits: BufferId, k: usize) -> Made {
-        Ok(self.make("leave_out", (a, limits, k), self.dims[&a]))
+    fn unselected_positions(
+        &mut self,
+        scores: BufferId,
+        visible: BufferId,
+        choice: tt_kernels::choice_mask::Choice,
+    ) -> Made {
+        let [rows, cols] = self.dims[&scores];
+        let dims = [rows, cols * choice.block];
+        Ok(self.make("unselected_positions", (scores, visible, choice), dims))
     }
 
     fn wide_top_k_ids(&mut self, a: BufferId, limits: BufferId, k: usize) -> Made {
@@ -1097,9 +1104,9 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
         ("top_k_ids", |d| {
             kept(burn_tt::top_k_ids(&real::<B, 2>(1.0, [2, 64], F, d), 5))
         }),
-        ("leave_out", |d| {
+        ("unselected_positions", |d| {
             let x = real::<B, 2>(1.0, [2, 64], F, d);
-            kept(burn_tt::leave_out(&x, &whole([2, 1], d), 5))
+            kept(burn_tt::unselected_positions(&x, &whole([2, 1], d), 5, 4))
         }),
         ("fold_row", |d| {
             kept(burn_tt::fold_row(

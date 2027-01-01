@@ -23,7 +23,7 @@
 //! held: the attention op reads each row's blocks as it needs them. That wants a chosen block to be
 //! one read, so the cache is laid by block ([`CacheLayout::Blocks`]), and a contract that lets a sum
 //! be taken in runs. Where either is missing (`burn_tt::attention_chosen_runs`) a chunk masks the
-//! whole cache ([`chosen`], or `burn_tt::leave_out`), which gives the same attention and costs the
+//! whole cache ([`chosen`], or `burn_tt::unselected_positions`), which gives the same attention and costs the
 //! cache's length.
 
 use burn::tensor::backend::Backend;

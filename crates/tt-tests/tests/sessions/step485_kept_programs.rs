@@ -19,6 +19,7 @@
 //! grouped filter (483).
 
 use tt_kernels::bfp::BfpFormat;
+use tt_kernels::choice_mask::Choice;
 use tt_kernels::fpu::PoolOp;
 use tt_kernels::kind;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
@@ -206,7 +207,7 @@ fn choices(x: &Of) -> Vec<Op<'_>> {
         "a top-k's pairs": |s| s.top_k_pairs(&x.rows, false)?,
         "a top-k's candidates": |s| s.top_k_candidates(&x.rows)?,
         "a wide top-k": |s| s.wide_top_k_ids(&x.rows, &x.limits, 32, 9)?,
-        "all but the best": |s| s.leave_out(&x.rows, &x.limits, 32)?,
+        "all but the best blocks": |s| s.unselected_positions(&x.rows, &x.limits, Choice { k: 32, block: 4 })?,
         "a sort": |s| s.sort_planes(&x.rows, spec)?.keys,
         "picks normalised": |s| s.pick_normalize(&x.square[0], &x.picks, Some(1e-6), Some(2.0))?,
         "rows picked and added": |s| s.select_add_rows(&x.ragged, &x.ids, &x.three)?,

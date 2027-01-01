@@ -150,21 +150,21 @@ pub(crate) fn top_k_candidates(
     )
 }
 
-/// The columns each row of `a` (`[rows, cols]`) leaves out on the device, without waiting
-/// (`TopKOps::leave_out`).
-pub(crate) fn leave_out(
+/// The mask of each of `rows` rows' best blocks of positions on the device, without waiting
+/// (`TopKOps::unselected_positions`).
+pub(crate) fn unselected_positions(
     device: TtDevice,
-    a: BufferName,
-    limits: BufferName,
+    scores: BufferName,
+    visible: BufferName,
     [rows, cols]: [usize; 2],
-    k: usize,
+    choice: tt_kernels::choice_mask::Choice,
 ) -> (BufferName, [usize; 2]) {
     submit(
-        "leave_out",
+        "unselected_positions",
         device,
-        [rows, cols],
-        move || format!("what {rows} rows of {cols} leave out keeping {k}"),
-        move |engine, ids| engine.leave_out(ids.get(a)?, ids.get(limits)?, k),
+        [rows, cols * choice.block],
+        move || format!("what {rows} rows of {cols} scores leave out: {choice:?}"),
+        move |engine, ids| engine.unselected_positions(ids.get(scores)?, ids.get(visible)?, choice),
     )
 }
 

@@ -87,7 +87,7 @@ pub use sink_attention::{
     attention_partials_folded, attention_sinks, attention_sinks_folded, PartialAttention,
     ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS,
 };
-pub use top_k::{fold_row, leave_out, top_k_ids};
+pub use top_k::{fold_row, top_k_ids, unselected_positions};
 
 pub(crate) use bounded_attention::BiasKind;
 pub(crate) use eltwise::device_op_as;

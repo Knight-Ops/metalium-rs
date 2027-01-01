@@ -56,14 +56,14 @@ where
     fn top_k_candidates(&mut self, a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("top_k", |bf, s, m| bf.top_k_candidates(s, m.id(a)?))
     }
-    fn leave_out(
+    fn unselected_positions(
         &mut self,
-        a: BufferId,
-        limits: BufferId,
-        k: usize,
+        scores: BufferId,
+        visible: BufferId,
+        choice: tt_kernels::choice_mask::Choice,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        self.rep_op("leave_out", |bf, s, m| {
-            bf.leave_out(s, m.id(a)?, m.id(limits)?, k)
+        self.rep_op("unselected_positions", |bf, s, m| {
+            bf.unselected_positions(s, m.id(scores)?, m.id(visible)?, choice)
         })
     }
     fn wide_top_k_ids(

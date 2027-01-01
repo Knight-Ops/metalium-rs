@@ -29,7 +29,7 @@ use tt_isa::isa::Instruction;
 use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 
-use super::choose::{self, At, Order, CUT_ROUNDS, LAST, NONE};
+use super::choose::{self, At, Lay, Order, CUT_ROUNDS, LAST, NONE};
 use super::{Cond, Format, LReg, LoopPolicy, Program};
 use crate::code::Code;
 use crate::datapath::{
@@ -102,6 +102,7 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     if node.scores {
         out = out.then(choose::keys(
             places,
+            Lay::Faces,
             |p| {
                 p.load(LReg::L5, Format::Int32, at.limit);
                 p.loadi_bits(LReg::L4, 0x7f80_0000);
@@ -123,6 +124,7 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     let counted = places.next_multiple_of(128);
     let order = choose::keys(
         places,
+        Lay::Faces,
         |p| {
             // All but `k` are left out.
             p.loadi_bits(LReg::L0, (counted as i32 - k as i32) as u32);
@@ -159,10 +161,15 @@ fn math(node: Node, hand: Vec<Instruction>, take: Vec<Instruction>) -> Code {
     });
     // The keys are the packer's from here to the end of the rounds, which only read them.
     out.then(Code::plain(hand))
-        .then(choose::rounds(places, 32, Order::Ranks))
+        .then(choose::rounds(places, Lay::Faces, 32, Order::Ranks))
         .then(Code::plain(take))
         .then(order)
-        .then(choose::rounds(places, CUT_ROUNDS, Order::Magnitudes))
+        .then(choose::rounds(
+            places,
+            Lay::Faces,
+            CUT_ROUNDS,
+            Order::Magnitudes,
+        ))
         .then(flags.finish_code())
 }
 

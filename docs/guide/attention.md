@@ -185,7 +185,9 @@ A few rows at once (a pass of guessed tokens) go one at a time as steps do.
 
 - **Ask `attention_chosen_runs` first.** Off the card, under the reference contract, and for a shape that does not fit
   a unit, the op composes a gather of every row's keys: `t` times a step's memory. There, mask the cache instead
-  (`burn_tt::leave_out`, `Reads::Prefix`), as `Qwen4::fixed` does.
+  (`burn_tt::unselected_positions`, `Reads::Prefix`), as `Qwen4::fixed` does. That op makes the whole mask from the
+  scores and each query's count of visible positions, the causal part too: a block's flag is a bit until the mask is
+  written, so nothing between the scores and the mask is as wide as the cache.
 - **Short caches keep the mask.** Reading each row's own keys costs about the same at any context, which is more than
   one dense pass over a short cache. Qwen4 lays a cache by block from 16,384 positions (`qwen4::model::BLOCKS_FROM`).
   Another model has its own crossing: measure it. Below about `k x block` positions every block is chosen: attend

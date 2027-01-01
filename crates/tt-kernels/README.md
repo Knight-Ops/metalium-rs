@@ -55,7 +55,7 @@ op](../../docs/guide/adding-an-op.md).
 | `job`, `laid` | what the builders of ops with several kernels a job share: lists, moves of tiles and rows, jobs in rounds; kernels over tiles a job lays in L1 itself |
 | `matmul`, `matmul_order`, `datapath` | the Matrix Unit: `Fidelity`, `SrcRoute`, `Src` staging; accumulation order read off the instruction stream; unpacker and packer setup |
 | `sfpu`, `sfpu_roles` | SFPU programs and their host interpreter (`interp`): element-wise, reductions, scans, rounding, sort, top-k, chains; the three roles of a kernel that holds tiles in `Dst` |
-| `attention`, `attention_bounded`, `chosen_attention`, `softmax` | attention as one op, for steps, chunks and chosen keys; long softmax rows |
+| `attention`, `attention_bounded`, `chosen_attention`, `choice_mask`, `softmax` | attention as one op, for steps, chunks and chosen keys; the mask of each query's best blocks; long softmax rows |
 | `delta_rule`, `delta_blocks`, `causal_conv`, `grouped_filter` | Gated DeltaNet's recurrence and convolution; a two-tap filter with coefficients a group of columns |
 | `moe_fused`, `hyper_fused`, `sandwich`, `wide_top_k` | fused stages of mixture-of-experts and residual blocks; wide top-k |
 | `fpu`, `matrix_eltwise`, `prng` | opt-in reduced-precision pooling and element-wise ops; seeded random numbers |
