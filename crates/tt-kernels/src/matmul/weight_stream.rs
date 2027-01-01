@@ -75,6 +75,29 @@ pub struct Probe {
     pub cut: bool,
     /// The unpack and math roles' setup only at a subblock's first kernel.
     pub no_setup: bool,
+    /// `A`'s strips not read from GDDR: with [`Feed::Own`] and `no_read`, the kernels alone.
+    pub no_strip: bool,
+    /// Each chunk's kernel takes its first `K` tile alone: the movers, credits and handoffs, with
+    /// next to no arithmetic. A kernel that did nothing would let NC clear the credits B still waits on.
+    pub one_tile: bool,
+    /// How the unpack role's `K` step is issued. Each form keeps the product's bits.
+    pub step: StepForm,
+    /// A `K` step's `B` tiles all unpacked from its first column's, without a base rewrite each.
+    pub no_rewrite: bool,
+}
+
+/// How T0 issues a `K` step ([`Probe::step`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StepForm {
+    /// Every word pushed by T0, the unpacker drained before each base.
+    #[default]
+    Drained,
+    /// At most [`REPLAY_BUFFER`](tt_isa::frontend::REPLAY_BUFFER) words, no drain: an `UNPACR` has
+    /// taken its base when it issues. Every word still pushed by T0.
+    Pushed,
+    /// The words of [`StepForm::Pushed`], recorded once a chunk and replayed: a word pushed a step.
+    Replayed,
 }
 
 impl Probe {

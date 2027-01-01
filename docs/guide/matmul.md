@@ -183,7 +183,8 @@ All `TT_*` settings of products and of reading ahead, with their defaults, are l
    change. If it is far above, something waits.
 3. **Reads or compute?** `TT_PROFILE_DETAIL=pipeline`, then `cargo xtask pipeline-report <dir>`, shows how much of
    each unit's work is reads, credits and math. Three probes bound a fix without building it, and give wrong results
-   on purpose: `tensor::probe_skip_a_reads`, `tensor::probe_skip_block_gathers` and `matmul::probe_skip_reload`.
+   on purpose: `tensor::probe_skip_a_reads`, `tensor::probe_skip_block_gathers` and `matmul::probe_skip_reload`. `matmul::probe_accumulate` puts the packer's
+   accumulation in the reload's place, and the product stays right.
 4. **Is another block better?** `silicon_probe_block_sweep` sweeps blocks for a shape (`TT_PAIR_SHAPES`,
    `TT_SWEEP_FORMATS`, `TT_SWEEP_CONTRACT=performance`). `silicon_probe_performance_contract` has a language model's
    products at one row, a batch and a chunk (`decode_products`, `prefill_products`, `prefill_map`).
