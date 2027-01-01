@@ -185,10 +185,11 @@ ls ~/.config/tt-serve/models          # inkling-2-mini.toml  muse-glimmer-1.5.to
 tt-serve-switch --models ~/.config/tt-serve/models
 ```
 
-- **As many models are there at a time as there are cards for.** A request for one that is not there loads it, which takes
-  minutes: on cards that are free, beside the others, or else on those of models that give way. A client that streams
-  gets an event every 15 s while it waits. `GET /v1/models` lists all, each with `"loaded"` and the `"cards"` it has;
-  `/metrics` has every server's, by `model`.
+- **As many models are there at a time as there are cards for.** A request for one that is not there loads it, on
+  cards that are free, beside the others, or else on those of models that give way. That takes many minutes the first
+  time and about one from then on ([measured](../../docs/learnings/performance-log.md#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1)).
+  A client that streams gets an event every 15 s while it waits. `GET /v1/models` lists all, each with `"loaded"` and
+  the `"cards"` it has; `/metrics` has every server's, by `model`.
 - **The cards** are all of the machine, or those of `--cards 0,1`, in the order they are neighbours. A model goes to the
   cards its file's `layout` names if they can be had, for its saved traces are of them, or else to as many others side
   by side: two models of `layout = "0"` are on cards 0 and 1. One that needs more cards than there are is refused at the

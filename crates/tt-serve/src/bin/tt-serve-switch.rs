@@ -18,9 +18,9 @@ tt-serve-switch: several models behind one address, as many of them at a time as
 USAGE:
   tt-serve-switch --models <dir> [options]
 
-A request's `model` says which it is for. If that one is not there it is loaded, which takes minutes, on
-cards that are free, or else on those of models that have been idle long enough to be stopped for it; the
-request waits.
+A request's `model` says which it is for. If that one is not there it is loaded, which takes many
+minutes the first time and about one from then on, on cards that are free, or else on those of models that
+have been idle long enough to be stopped for it; the request waits.
 
 OPTIONS:
   --models <dir>       a file for each model, *.toml, as tt-serve takes with --config

@@ -47,12 +47,6 @@ Files: [kv_cache.rs](../../crates/tt-models/src/kv_cache.rs), `crates/tt-kernels
      cross-sequence bleed and matching standalone greedy outputs.
    - `tt-serve-soak` confirming flat memory under continuous churn and client disconnects.
 
-### Step 2: Time real model switches
-
-`tt-serve-switch` runs as many models as its cards hold ([tt-serve](../../crates/tt-serve/README.md#several-models-behind-one-address)).
-Time Qwen4 <-> Muse Glimmer from saved traces, and two models of one card side by side, with
-`step488_model_switch` (cards 0 and 1), and record them in [performance-log.md](../learnings/performance-log.md).
-
 ### Step 3: Serving API parity and Qwen3.5-4B gate
 
 Files: `crates/tt-serve/src/{api/request.rs, api/completions.rs, api/responses.rs, api/messages.rs, engine.rs,
@@ -98,7 +92,6 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 
 - [ ] Paged KV cache serves mixed-length dynamic batches across Qwen4 (and SmolLM2/Qwen3.5) with zero cross-sequence
   bleed under `tt-serve-soak`.
-- [ ] Real switches of `tt-serve-switch` are timed.
 - [ ] `presence_penalty` and `logprobs` work in `tt-serve`, and `silicon_serve` covers `qwen3.5-4b`.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).
