@@ -9,6 +9,8 @@
 //! | A step gives a slot | A token | A token, or none yet, or a round's | A token, or a round's |
 //! | Earlier prompts are kept | On the card, on the host | On the cards, on the host | On the host |
 
+use std::ops::Range;
+
 use super::sampler::{Draws, Sampler};
 #[cfg(doc)]
 use super::traced::TracedGenerator;
@@ -119,6 +121,20 @@ pub trait TracedDecoder {
         positions: &[usize],
         picks: &mut [Option<Pick<'_>>],
     ) -> Result<Vec<Vec<i32>>, GenerateError>;
+
+    /// The logits after the tokens `slot` was fed at `positions`, a row of the whole vocabulary each, in one
+    /// read: positions of the slot's last step that gave tokens, or its prompt's last. They are the model's
+    /// own, whatever that step chose from: a short list of candidates is never what comes back.
+    fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let _ = (slot, positions);
+        Err(GenerateError::Refused(
+            "this model's decoder gives no logits".into(),
+        ))
+    }
 
     /// Another token than the one chosen after the token `slot` was fed at `position`, by `pick` from
     /// those `allowed`: a position of the slot's last step that gave tokens, or its prompt's last. The

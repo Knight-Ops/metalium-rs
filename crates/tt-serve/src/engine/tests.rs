@@ -112,6 +112,7 @@ fn job(prompt: &[i32], max_tokens: usize) -> (Job, UnboundedReceiver<Event>) {
         max_tokens,
         sampler: Sampler::Greedy,
         stops: vec![STOP as u32],
+        of_logits: Default::default(),
         rules: None,
         cached: Default::default(),
         events,
@@ -138,6 +139,7 @@ fn ask(d: &Recurrent, prompts: &[Vec<i32>], max_tokens: usize) -> Vec<(Vec<i32>,
                 Event::Token(t) => tokens.push(t as i32),
                 Event::End(finish) => return (tokens, finish),
                 Event::Failed(e) => panic!("{e}"),
+                Event::Likely(l) => panic!("{l:?}, and nobody asked"),
             }
         }
     };

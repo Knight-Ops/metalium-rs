@@ -36,7 +36,7 @@ fn noted_by(
 ) -> Result<Noted, TtError> {
     let (input, state) = (name(DIMS), name(DIMS));
     let known = [(input, Token::Input(0)), (state, Token::State(0))];
-    let open = note(DEVICE, known, answers)?;
+    let open = note(DEVICE, known, answers, [].into())?;
     let left = step(input, state);
     open.left([left]);
     open.noted()
@@ -152,8 +152,8 @@ fn what_a_replay_cannot_do_is_refused_by_name() {
 
 #[test]
 fn one_step_is_watched_at_a_time() {
-    let open = note(DEVICE, [], ANSWERS).unwrap();
-    assert!(note(DEVICE, [], ANSWERS).is_err());
+    let open = note(DEVICE, [], ANSWERS, [].into()).unwrap();
+    assert!(note(DEVICE, [], ANSWERS, [].into()).is_err());
     assert!(noting());
     aside(|| assert!(!noting()));
     assert!(noting());
@@ -169,12 +169,19 @@ type Slots = Vec<Option<(BufferName, usize)>>;
 /// The capture of a step of two numbers and a tensor from the host, held to `noted`: the slots its ops were given,
 /// and what the capture was found to be.
 fn followed(
-    noted: &Rc<Noted>,
+    noted: &Arc<Noted>,
     numbers: [f32; 2],
     dims: [usize; 2],
     host: &[f32],
 ) -> (Slots, Result<(), TtError>) {
-    let open = follow(DEVICE, noted.clone(), vec![None, Some(0)], Some(NUMBERS)).unwrap();
+    let open = follow(
+        DEVICE,
+        noted.clone(),
+        [].into(),
+        vec![None, Some(0)],
+        Some(NUMBERS),
+    )
+    .unwrap();
     from_host(DEVICE, bytemuck::cast_slice(host));
     sent(DEVICE, "upload", &[[1, host.len()]]);
     let slots = numbers.map(|number| {
@@ -193,7 +200,7 @@ fn a_capture_is_held_to_its_note() {
         from_values(&[1.0, 2.0]);
         times(times(x, 3.0), 4.0)
     });
-    let step = Rc::new(step);
+    let step = Arc::new(step);
     let (slots, same) = followed(&step, [3.0, 4.0], DIMS, &[1.0, 2.0]);
     same.unwrap();
     assert_eq!(slots, [None, Some((NUMBERS, 0))]);
@@ -218,7 +225,7 @@ fn a_capture_is_held_to_its_note() {
         followed(&step, [3.0, 4.0], DIMS, &[1.0, 2.5]),
         "other values",
     );
-    let open = follow(DEVICE, step, vec![None, Some(0)], Some(NUMBERS)).unwrap();
+    let open = follow(DEVICE, step, [].into(), vec![None, Some(0)], Some(NUMBERS)).unwrap();
     differs((Vec::new(), open.followed()), "0 ops of the 3 noted");
 }
 

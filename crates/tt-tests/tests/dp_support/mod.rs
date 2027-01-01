@@ -11,6 +11,7 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 use burn_tt::distributed::ReduceOp;
 use burn_tt::{TtBackend, TtDevice};
+use tt_mnist::trace::{primitive_float, TrainingBackend};
 
 /// The parts summed in rank order, as every card must hold them.
 pub fn host_fold(parts: &[Vec<f32>], op: ReduceOp) -> Vec<f32> {
@@ -48,7 +49,7 @@ pub fn unit(s: &mut u64) -> f32 {
 }
 
 /// The same weights at every call.
-pub fn model(device: &TtDevice) -> Lin<Ad> {
+pub fn model<B: TrainingBackend>(device: &TtDevice) -> Lin<B> {
     let mut s = 0x5eed;
     let w: Vec<f32> = (0..D_IN * D_OUT).map(|_| unit(&mut s) * 0.125).collect();
     let b: Vec<f32> = (0..D_OUT).map(|_| unit(&mut s) * 0.125).collect();
@@ -76,14 +77,22 @@ pub fn batch(step: usize, r: usize) -> (Vec<f32>, Vec<i32>) {
     (x, y)
 }
 
-pub fn loss_of(m: &Lin<Ad>, x: Tensor<Ad, 2>, y: Tensor<Ad, 1, Int>) -> Tensor<Ad, 1> {
+pub fn loss_of<B: TrainingBackend>(
+    m: &Lin<B>,
+    x: Tensor<B, 2>,
+    y: Tensor<B, 1, Int>,
+) -> Tensor<B, 1> {
     CrossEntropyLossConfig::new()
         .init(&x.device())
         .forward(m.l.forward(x), y)
 }
 
 /// [`batch`] on `device`.
-pub fn tensors(step: usize, r: usize, device: &TtDevice) -> (Tensor<Ad, 2>, Tensor<Ad, 1, Int>) {
+pub fn tensors<B: TrainingBackend>(
+    step: usize,
+    r: usize,
+    device: &TtDevice,
+) -> (Tensor<B, 2>, Tensor<B, 1, Int>) {
     let (x, y) = batch(step, r);
     (
         Tensor::from_data(TensorData::new(x, [ROWS, D_IN]), device),
@@ -92,9 +101,9 @@ pub fn tensors(step: usize, r: usize, device: &TtDevice) -> (Tensor<Ad, 2>, Tens
 }
 
 /// The weight's and the bias's bits.
-pub fn weights(m: &Lin<Ad>) -> Vec<u32> {
+pub fn weights<B: TrainingBackend>(m: &Lin<B>) -> Vec<u32> {
     // From the card: a parameter the traces update in place keeps its stale initial host copy.
-    let read = |t: Tensor<Ad, 1>| t.inner().into_primitive().tensor().download_device();
+    let read = |t: Tensor<B, 1>| primitive_float(t).download_device();
     let mut v: Vec<u32> = Vec::new();
     for t in [
         read(m.l.weight.val().flatten(0, 1)),

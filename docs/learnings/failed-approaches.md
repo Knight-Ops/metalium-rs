@@ -321,6 +321,7 @@ Tensor parallelism on the 1.7B unless named; what is built: [multi-card guide](.
 | Approach | Result | Why dropped | Retry only if | Evidence |
 |---|---|---|---|---|
 | Parameters updated in place, not by a copy each | The copies are 1.7% of MNIST's 1.36 ms step, 0.5-1.6% of the transformer's | Under the 3% line | Parameters are a large share of a step's bytes (fine-tuning an LLM), or a profile shows the copies over 3% | 2026-11-29 |
+| A layer's `relu` fused in training on `Autodiff<Tt>`: an `add` and `relu` in one op that keeps the sum, and a fused `relu` backward with a new exact SFPU kind (built and gated, deleted) | The card's replay of MNIST's 784-512-256-10 is 0.59 -> 0.56 ms, but the step 0.845 -> 0.838 ms in six pairs and 0.843 -> 0.835 in four more (0.8% and 0.9%); the transformer about 0.5% | Under the 1% line end to end; 2-3.4% was predicted from the card's 27.6 us. It also needed an SFPU kind of its own, since `relu_backward` is not bit-equal to Burn's two ops (it flushes subnormal gradients) | `tt-mnist --fusion` becomes the default and its step waits for the card's replay alone, or a model with many more `relu` layers | 2027-01-01, card 0, `1798788081`-`1798788306`, `1798788775`-`1798788918`; profiles `1798788372`, `1798788571`; `1798787451`-`1798787555` |
 
 ## Model-scale ideas rejected on arithmetic
 

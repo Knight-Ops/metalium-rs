@@ -157,5 +157,4 @@ round's time goes, by part of the model and by op, and the profile itself.
 - `TracedBatch` refuses it: a batch's traces do not upload n-gram rows.
 - Agreement with the base model is measured on short prompts; at long context only that a masked and a chosen read
   predict a text alike (`silicon_pipeline_qwen4::a_prompt_read_by_chosen_blocks_predicts_a_text_as_one_read_under_a_mask_does`).
-- Its model card's `presence_penalty` is not served.
 - Open work: [roadmap](../../../../docs/plans/roadmap.md).

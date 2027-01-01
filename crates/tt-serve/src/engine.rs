@@ -1,11 +1,12 @@
 //! What the server's engine is given and answers with ([`Job`], [`Event`]), and a model's traced decoder as
 //! the scheduler of [`crate::slots`] drives it ([`Served`]).
 
+use std::ops::Range;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Arc};
 
 use tokio::sync::mpsc::UnboundedSender;
-use tt_models::generate::{GenerateError, Prompted, Sampler, Staging, TracedDecoder};
+use tt_models::generate::{GenerateError, Likely, Prompted, Sampler, Staging, TracedDecoder};
 
 use crate::grammar::Rules;
 use crate::slots::{self, CardsLost, IsLost, Pick, Policy, SlotDecoder};
@@ -117,6 +118,14 @@ impl SlotDecoder for Served<'_> {
         self.0.step(tokens, positions, picks)
     }
 
+    fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        self.0.logits_after(slot, positions)
+    }
+
     fn choose_again(
         &self,
         slot: usize,
@@ -148,8 +157,11 @@ pub enum Finish {
 }
 
 /// What the engine sends about a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// How likely the next token was, which comes right after; of a request that
+    /// [asks for it](OfLogits::logprobs).
+    Likely(Likely),
     /// The next token of the reply (an end id is not sent).
     Token(u32),
     /// The reply's end.
@@ -158,12 +170,24 @@ pub enum Event {
     Failed(String),
 }
 
+/// What a request asks of the logits its tokens are chosen from. For either they are read back from the card,
+/// every one of the vocabulary, so it is asked only of a decoder that
+/// [gives them](SlotDecoder::logits_after).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OfLogits {
+    /// Taken from the logit of each token the reply holds already: OpenAI's `presence_penalty`. 0 is none.
+    pub presence_penalty: f32,
+    /// Tell how likely each token was, and as many of the likeliest in its place.
+    pub logprobs: Option<usize>,
+}
+
 /// One request.
 pub struct Job {
     pub prompt: Vec<u32>,
     /// The most tokens the reply takes; fewer where the cache ends first.
     pub max_tokens: usize,
     pub sampler: Sampler,
+    pub of_logits: OfLogits,
     /// Ids that end the reply.
     pub stops: Vec<u32>,
     /// What the reply is held to, where it has tools; of a decoder that can

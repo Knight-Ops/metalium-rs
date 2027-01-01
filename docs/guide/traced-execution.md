@@ -93,6 +93,10 @@ step that is still the captured one.
   the optimizer computes them. A number that was the same in every step noted is built into the capture. Each of the others
   is written to the card before the replay, all in one transfer, and the operations read it there (`Session::numbers`).
   Only a sum, a product and a quotient with a number can read one. Any other parameter is part of the step.
+- **On `Autodiff<Tt>` the captured operations are fused.** A fused operation has its numbers built in. One that is found to
+  have moved is run by an operation of its own from the next note on, which can read it; the rest of the chain stays fused.
+  This can make the first steps op by op one more. Operations run on the fusion thread under the caller's stream, so the
+  note follows the stream (`crates/burn-tt/src/server/note.rs`), and what the caller had queued runs before the step is noted.
 - **The state is whatever the step carries on** (`StepState`): the parameters, the optimizer's moments, running statistics.
   Every tensor of it that the step changes is written back at the end of the replay, all in one operation, and `state()`
   has the card's own buffers with what the optimizer counts on the host. A record of it is a checkpoint like an eager
@@ -368,6 +372,7 @@ All variables: [configuration](configuration.md). For traces:
 | Gate (`crates/tt-tests/tests/`) | Covers |
 |---|---|
 | `step39_traces`, `step40_burn_trace` | session and Burn traces, training step, refusals, staleness |
+| `step487_traced_training`, `step490_traced_fused_training` | a traced step is the eager one bit for bit, on `TtBackend` and `Tt`: optimizers, moving numbers, refusals, checkpoints |
 | `step187_traced_generation`, `step193_fusion_decode_trace` | generation equals the eager schedule, on `TtBackend` and `Tt` |
 | `step174_trace_footprint`, `step197_trace_bytes` | sizes, bytes moved |
 | `step222_programs_for_traces`, `step226_paged_programs`, `step354_program_segments` | arena, programs put back, segments |

@@ -722,8 +722,9 @@ fn the_transformer_trains_data_parallel_traced_as_eager() {
     );
     with_devices(Config::default(), RANKS, |devices: &[TtDevice]| {
         let eager = tf::train_dp::<Autodiff<TtBackend>, _>(&weights, STEPS, devices, &TtReducer);
-        let traced = tf::train_dp_traced(&weights, STEPS, devices, dp::Link::Host)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let traced =
+            tf::train_dp_traced::<Autodiff<TtBackend>>(&weights, STEPS, devices, dp::Link::Host)
+                .unwrap_or_else(|e| panic!("{e}"));
         for (i, ((e, t), h)) in eager
             .losses
             .iter()
@@ -790,7 +791,7 @@ fn training_over_ethernet_is_the_host_staged_run() {
         const STEPS: usize = 12;
         let w = tf::init(59);
         let staged = tf::train_dp::<Autodiff<TtBackend>, _>(&w, STEPS, &d, &TtReducer);
-        let eth = tf::train_dp_traced(&w, STEPS, &d, dp::Link::Ethernet)
+        let eth = tf::train_dp_traced::<Autodiff<TtBackend>>(&w, STEPS, &d, dp::Link::Ethernet)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(
             bits(&eth.losses),

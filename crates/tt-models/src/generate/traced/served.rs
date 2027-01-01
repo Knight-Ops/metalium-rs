@@ -1,5 +1,7 @@
 //! A [`TracedGenerator`] as a [`TracedDecoder`] of one slot, whose cache prompts are read into.
 
+use std::ops::Range;
+
 use super::super::decoder::FixedShapeDecoder;
 use super::super::shapes::check_slot;
 use super::super::trace_io::TracedBackend;
@@ -69,6 +71,16 @@ impl<B: TracedBackend, M: FixedShapeDecoder<B>> TracedDecoder for TracedGenerato
         let (token, position, (sampler, draws)) = only_slot(tokens, positions, picks)?;
         let next = self.decode_token_with(token, position, sampler, draws)?;
         Ok(vec![vec![next]])
+    }
+
+    fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        check_slot(slot, 1)?;
+        let rows = positions.map(|p| self.logits_after(p));
+        rows.collect()
     }
 
     fn choose_again(
