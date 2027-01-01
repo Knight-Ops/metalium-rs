@@ -112,6 +112,7 @@ pub(super) struct Place {
     cleared: Sem,
     loaded: Sem,
     pack: (Sem, Sem),
+    done: Sem,
 }
 
 impl Place {
@@ -126,6 +127,7 @@ impl Place {
                 cleared: of(self.cleared),
                 loaded: of(self.loaded),
             },
+            done: of(self.done),
         }
     }
 }
@@ -151,6 +153,7 @@ pub(super) fn place(s: Shape, k_part: usize, slots: Slots) -> tensor::Result<Pla
     let pack = MatmulSemaphores::declare(&mut req, 0..1);
     let cleared = req.semaphore("weight-stream cleared", 0, 0..1);
     let loaded = req.semaphore("weight-stream loaded", 0, 0..1);
+    let done = req.semaphore("weight-stream done", 0, 0..1);
     let plan = req
         .plan(crate::l1::arena())
         .or_else(|e| refused(format!("{s:?} over {k_part} K tiles: {e}")))?;
@@ -163,6 +166,7 @@ pub(super) fn place(s: Shape, k_part: usize, slots: Slots) -> tensor::Result<Pla
         cleared,
         loaded,
         pack,
+        done,
     })
 }
 

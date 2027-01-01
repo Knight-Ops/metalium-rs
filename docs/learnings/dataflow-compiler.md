@@ -485,8 +485,9 @@ hypothesis states its contract, its predicted gain on a named model and its kill
   ([log](performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1)); it changes the rounding.
 - **H20 T0's and T2's instruction feed.** **Killed:** the words were the reload's and the packs'. Cutting T2's by 38%
   moved nothing.
-- **H21 Retire a job, not a batch.** *The roles' lockstep costs a measurable share.* **At its line, not built:** 2-4%
-  of a batch in the spin, about 1% in drains.
+- **H21 Retire a job, not a batch.** *The roles' lockstep costs a measurable share.* 2-4%
+  of a batch in the spin, about 1% in drains. **Built for the weight stream's chunks**, which overlap: 5-6% of a product in L1, 1% of Muse Glimmer's
+  ([log](performance-log.md#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1)). Other kernels still meet.
 - **H22 The reload's switch by configuration bank.** *Removes most of the reload's instruction words under either
   contract.* **Never bounded or built.** Like H19, it would pay in a model only with cheaper reads.
 - **H23 T0 rewrites its base address for each `B` tile.** **The rewrite stays, its drain and its pushing go; open:** the

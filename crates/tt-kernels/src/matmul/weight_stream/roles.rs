@@ -67,6 +67,8 @@ pub(super) struct ChunkCode {
 pub(super) struct Sems {
     pub(super) pack: MatmulSemaphores,
     pub(super) reload: ReloadSemaphores,
+    /// Posted by the unpack role's thread when it has read a chunk ([`tt_isa::dataflow::overlap`]).
+    pub(super) done: sync::Semaphore,
 }
 
 /// `Dst`'s first row of a subblock's tile `(r, t)`.
@@ -295,20 +297,7 @@ impl Chunk<'_> {
 
     /// The subblock packed as `out`, its first tile's datums at `first`.
     fn pack_tiles(&self, out: Out, first: u32) -> Vec<Instruction> {
-        let mut words = ConfigWords::new();
-        crate::datapath::pack_config(&mut words, first);
-        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
-        if out == Out::Bfp8 {
-            // As `bfp::compress` packs a tile.
-            let exponents = TileFormat::BFP8.image().exponent_section_bytes();
-            emit::built(words.set_all(&[
-                (
-                    thcon::THCON_SEC0_REG1_Exp_section_size,
-                    exponents as u32 / 16,
-                ),
-                (alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0),
-            ]));
-        }
+        let words = pack_words(out, first);
         let mut p = config_program(&words);
         let tile = pack_dest_units(first + SLOT_BYTES) - pack_dest_units(first);
         set(&mut p, OUT_STEP, tile);
@@ -343,6 +332,36 @@ impl Chunk<'_> {
     }
 }
 
+/// What sets the configuration words a chunk's unpack and pack roles share with the Matrix Unit: the
+/// operands' formats, and nothing of the chunk or its result
+/// (`what_the_roles_write_of_shared_words_agrees`).
+fn family(fmts: SrcFormats) -> u16 {
+    let code = |format: tt_isa::tile::L1Format| {
+        let code = format.code();
+        code.expect("the format of an operand that is unpacked") as u16
+    };
+    code(fmts.a) | (fmts.a_out as u16) << 4 | code(fmts.b) << 8 | (fmts.b_out as u16) << 12
+}
+
+/// The pack role's configuration for a subblock packed as `out`, its first tile's datums at `first`.
+fn pack_words(out: Out, first: u32) -> ConfigWords {
+    let mut words = ConfigWords::new();
+    crate::datapath::pack_config(&mut words, first);
+    emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
+    if out == Out::Bfp8 {
+        // As `bfp::compress` packs a tile.
+        let exponents = TileFormat::BFP8.image().exponent_section_bytes();
+        emit::built(words.set_all(&[
+            (
+                thcon::THCON_SEC0_REG1_Exp_section_size,
+                exponents as u32 / 16,
+            ),
+            (alu::ALU_ROUNDING_MODE_Packer_srnd_en, 0),
+        ]));
+    }
+    words
+}
+
 /// [`chunk_roles`] as a kernel's programs, or, with no chunk, a kernel of none ([`Probe::empty`]).
 ///
 /// [`Probe::empty`]: super::Probe::empty
@@ -356,9 +375,48 @@ pub(super) fn chunk_programs(
     static KEPT: KeptPrograms<Key, Programs> = KeptPrograms::new("weight-stream programs");
     KEPT.get_or_build((chunk, sems, route, fidelity), (), |keep, key, ()| {
         let (chunk, sems, route, fidelity) = key;
-        keep.programs(match chunk {
-            Some(code) => chunk_roles(code, sems, *route, *fidelity),
-            None => Default::default(),
-        })
+        match chunk {
+            Some(code) => {
+                let programs = keep.programs(chunk_roles(code, sems, *route, *fidelity));
+                programs.overlapped(keep, sems.done, family(route.src_formats()))
+            }
+            None => keep.programs(Default::default()),
+        }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk may start while the one before still runs, so while the Matrix Unit works and the packer
+    /// packs, the unpack role writes its configuration again and the pack role its own: a word that both
+    /// write has to be the same from either.
+    #[test]
+    fn what_the_roles_write_of_shared_words_agrees() {
+        let formats = [TileFormat::FP32, TileFormat::BF16, TileFormat::BFP8];
+        let mut families = std::collections::HashSet::new();
+        let mut shared = 0;
+        for (a, b) in formats
+            .iter()
+            .flat_map(|a| formats.iter().map(move |b| (*a, *b)))
+        {
+            let Some(route) = SrcRoute::edges(a, b) else {
+                continue;
+            };
+            let fmts = route.src_formats();
+            assert!(families.insert(family(fmts)), "{a:?} {b:?}");
+            let pair = pair_code((0x10_0000, 0x12_0000), fmts, Fidelity::HiFi2, false, LIVE);
+            for out in [Out::Fp32, Out::Bf16, Out::Bfp8] {
+                for &(at, value) in pack_words(out, 0x14_0010).words() {
+                    let other = pair.words.words().iter().find(|w| w.0 == at);
+                    if let Some(&(_, unpack)) = other {
+                        assert_eq!(unpack, value, "word {at} for {a:?} by {b:?} as {out:?}");
+                        shared += 1;
+                    }
+                }
+            }
+        }
+        assert!(shared > 0, "the roles share no word: nothing was compared");
+    }
 }

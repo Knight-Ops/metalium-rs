@@ -265,7 +265,8 @@ pub(super) fn place_programs<T: Transport>(
             placed.push(p);
         }
         if !full && seg.streaming {
-            match placer.place_scripts(&placed, seg.entries[0][3])? {
+            let overlaps = seg.programs.iter().map(Programs::overlap);
+            match placer.place_scripts(&placed, overlaps, seg.entries[0][3])? {
                 Some(scripts) => return Ok(vec![scripts]),
                 None => full = true,
             }
@@ -338,6 +339,7 @@ impl<T: Transport> Placer<'_, T> {
     fn place_scripts(
         &mut self,
         placed: &[[(u32, u32); 3]],
+        overlaps: impl Iterator<Item = u32> + Clone,
         capacity: u32,
     ) -> Result<Option<[(u32, u32); 3]>, PlaceError> {
         let mut scripts = [(0u32, 0u32); 3];
@@ -348,8 +350,8 @@ impl<T: Transport> Placer<'_, T> {
                 capacity,
                 role as u32,
             ];
-            for programs in placed {
-                words.extend([programs[role].0, programs[role].1, 0, 0]);
+            for (programs, overlap) in placed.iter().zip(overlaps.clone()) {
+                words.extend([programs[role].0, programs[role].1, 0, overlap]);
             }
             let length = words.len() as u32 | tt_isa::dataflow::STREAMED;
             let words: Arc<[u32]> = words.into();

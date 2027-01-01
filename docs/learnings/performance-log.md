@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A stream's chunk starts while the one before still runs](#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1) | 2027-01-01 | no drain and no meeting of the roles between chunks: the weight stream's kernel in L1 5-6% faster at LoFi, 4% at HiFi2; Muse Glimmer's `gate\|up` 1,172 -> **1,161 us** |
 | [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
 | [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
 | [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
@@ -383,6 +384,30 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A stream's chunk starts while the one before still runs (2027-01-01, card 1)
+
+Between two chunks of a weight stream all three roles drained the coprocessor and met, so that the pipeline emptied: 1.09 us a chunk. Now T0 starts a
+chunk for all three, T0's and T1's cores do not drain, and T0's thread says by a semaphore when its unpackers have read a slot (`dataflow::overlap`). A change of the role
+firmware and of the stream's kernels; the same bits.
+
+**Conditions.** Release, performance contract, BF16 `A`, BFP8 `B`, slopes of traced copies, A B B A, other sessions not asked to hold their builds. A: `ad3c0379`
+(`1798832311`-`1798832321`, `1798832359`-`1798832369`). B: `1798832330`-`1798832355`.
+
+| us | drained and met | overlapped |
+|---|--:|--:|
+| `[2048,8192] @ [8192,2048]` in L1, LoFi | 231-235 | **216-221** |
+| the same, HiFi2 | 377-380 | **358-367** |
+| `[2048,2048] @ [2048,16384]` in L1, LoFi | 379-390 | **375-382** |
+| the same, HiFi2 | 643-646 | **618-619** |
+| Muse Glimmer's `gate\|up`, real reads | 1,171-1,174 | **1,158-1,165** |
+| the same, without the moves between units | 1,058-1,065 | **1,020-1,025** |
+| Muse Glimmer's `down`, real reads | 672-679 | 666-675 |
+| the same, without them | 592-599 | **570-576** |
+
+- It saves 0.3 us of a boundary's 1.09 us. T2 still drains at each chunk, and each chunk still sets its roles up.
+- **Cancelled at any moment** (`1798832290`): a product cancelled 1 us later each round, 205 of 210 rounds before it was done. No role stayed in a kernel, and the product
+  after each round had the right bits.
 
 ## Large products: T0's loop starves the Matrix Unit, not the hardware (2027-01-01, card 1)
 

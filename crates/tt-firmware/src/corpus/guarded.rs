@@ -2,6 +2,7 @@
 //! (`tt_isa::mailbox::guard`), and the release of what a failed kernel left blocked.
 
 use super::fail_in;
+use crate::tensix::semaphore_load;
 use crate::tensix::wait_for_coprocessor;
 use crate::{l1_read32, l1_write32, publish};
 use tt_isa::mailbox::guard::{self, Guard};
@@ -58,18 +59,6 @@ pub(super) fn crumb(g: Guard, stage: u32) {
     // SAFETY: a fixed aligned word of this role's guard block.
     unsafe { l1_write32(g.stage(), stage) };
     publish();
-}
-
-/// One load of Tensix semaphore `i`, its result consumed (`andi`) before the
-/// function returns, so no later load starts while this one is outstanding
-/// (`ManualTTSync.md`: loads in `PC_BUF_BASE..+0xFFFF` must not overlap).
-fn semaphore_load(i: u64) -> u32 {
-    // SAFETY: the documented semaphore window of this core; a load reads the
-    // value and has no side effect.
-    let mut v = unsafe { l1_read32(tt_isa::tensix::SEMAPHORE_ACCESS + 4 * i) };
-    // SAFETY: an ALU instruction on a register.
-    unsafe { core::arch::asm!("andi {v}, {v}, 15", v = inout(reg) v, options(nomem, nostack)) };
-    v
 }
 
 /// All eight semaphores as one packed word, one nibble each. `raw` loads them

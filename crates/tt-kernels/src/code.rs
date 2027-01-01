@@ -69,6 +69,9 @@ struct Numbered {
     made_for: [u64; 3],
     roles: [Vec<Instruction>; 3],
     loops: [Vec<Loop>; 3],
+    /// Whether it may start while the kernel before it still runs
+    /// ([`tt_isa::dataflow::overlap`]'s word), or 0.
+    overlap: u32,
 }
 
 impl Programs {
@@ -90,7 +93,20 @@ impl Programs {
             made_for: [id; 3],
             roles,
             loops,
+            overlap: 0,
         }))
+    }
+
+    /// These, which may start while another of the same `done` and `family` still runs:
+    /// [`tt_isa::dataflow::overlap`] says what such a kernel must be.
+    pub(crate) fn overlapped(self, _: &Keep, done: tt_isa::sync::Semaphore, family: u16) -> Self {
+        let mut made = Arc::into_inner(self.0).expect("made just now, and not shared");
+        made.overlap = tt_isa::dataflow::overlap(done, family);
+        Programs(Arc::new(made))
+    }
+
+    pub(crate) fn overlap(&self) -> u32 {
+        self.0.overlap
     }
 
     /// These with another math role: the unpack and pack roles stay the ones they are.
@@ -104,6 +120,7 @@ impl Programs {
         let [unpack, _, pack] = self.0.made_for;
         let mut made = Arc::into_inner(made.0).expect("made here");
         made.made_for = [unpack, made.id, pack];
+        made.overlap = self.0.overlap;
         Programs(Arc::new(made))
     }
 
@@ -145,6 +162,7 @@ impl Programs {
             role.iter().for_each(|i| i.word().hash(&mut h));
         }
         self.loops().hash(&mut h);
+        self.overlap().hash(&mut h);
         h.finish()
     }
 }

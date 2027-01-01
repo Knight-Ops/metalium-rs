@@ -320,6 +320,109 @@ fn a_misrouted_chunk_changes_the_product() {
     });
 }
 
+/// A product cancelled at any moment leaves no role inside a kernel, where nothing would free it: a chunk
+/// that starts while the one before runs ([`tt_isa::dataflow::overlap`]) is started by T0 for all three
+/// roles or by none. Each round cancels a little later, until the product is done first; what follows
+/// a round has the product's bits.
+#[test]
+fn a_product_cancelled_at_any_moment_leaves_no_role_in_a_kernel() {
+    use tt_isa::dm::MoverError;
+    use tt_isa::mailbox::{role::Mailbox, status};
+    const POLLS: u32 = 200_000;
+    // A chunk's kernel takes a few hundred.
+    const CYCLES: u32 = 64;
+    const STEP: std::time::Duration = std::time::Duration::from_micros(1);
+    with_session(TileChoice::Count(1), |s| {
+        // On silicon the product also has to outlast the host's way to its first cancel.
+        let simulated = s.is_simulated();
+        let [m, k, n] = [2, if simulated { 12 } else { 72 }, 8];
+        let a = s.upload(&values(m * k * 1024, 3, false), m * 32, k * 32);
+        let b = s.upload(&values(k * n * 1024, 5, false), k * 32, n * 32);
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let product = Streamed {
+            a: &a,
+            b: &b,
+            shape: Shape {
+                rows: 2,
+                kq: 3,
+                parts: 1,
+                groups: 1,
+                ring: 2,
+            },
+            feed: Feed::Own,
+            fidelity: Fidelity::HiFi2,
+            out: Elem::F32,
+        };
+        let want = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
+        let want = s.download(&want).unwrap();
+        let (mut cancelled, mut polls) = (0, 0);
+        loop {
+            s.begin_trace().unwrap();
+            let c = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
+            let trace = s.end_trace().unwrap();
+            let tile = s.tile();
+            let w = (s.device())
+                .alloc_window(tt_device::tlb::WindowKind::TwoMib)
+                .unwrap();
+            s.replay(trace).unwrap();
+            let started = std::time::Instant::now();
+            let d = s.device();
+            for _ in 0..polls {
+                d.tick(CYCLES);
+            }
+            // Silicon's clock runs by itself.
+            while !simulated && started.elapsed() < STEP * polls {
+                std::hint::spin_loop();
+            }
+            d.write32(&w, tile, tt_isa::dataflow::ABORT, MoverError::OP.word())
+                .unwrap();
+            let out = (0..POLLS).any(|_| {
+                d.tick(CYCLES);
+                (0..3).all(|role| {
+                    let of = Mailbox::of(role);
+                    let [at, ack, generation] = [of.status(), of.ack(), of.generation()]
+                        .map(|at| d.read32(&w, tile, at).unwrap());
+                    at == status::PANICKED || ack == generation
+                })
+            });
+            d.free_window(w);
+            assert!(
+                out,
+                "a role is still in a kernel, cancelled after {polls} polls"
+            );
+            let done = s.sync().is_ok();
+            if done {
+                let got = s.download(&c).unwrap();
+                assert!(got
+                    .iter()
+                    .zip(&want)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
+            s.release_trace(trace).unwrap();
+            s.free(c).unwrap();
+            let again = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
+            let got = s.download(&again).unwrap();
+            s.free(again).unwrap();
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "the product after a round of {polls} polls"
+            );
+            // Before its region begins a cancel is forgotten, and after its end it comes too late.
+            if done && cancelled > 0 {
+                break;
+            }
+            assert!(polls < 1_000, "no round was cancelled");
+            cancelled += u32::from(!done);
+            polls += 1;
+        }
+        // Some while its chunks ran: a product has eight or more.
+        println!("{cancelled} of {polls} rounds were cancelled");
+        assert!(cancelled >= 8, "{cancelled} rounds were cancelled");
+    });
+}
+
 /// In a trace the session streams a product of a chunk's shape by itself, into BF16 and F32, eager
 /// bits kept over replays; the same product with the choice off is the reference.
 #[cfg(feature = "silicon")]

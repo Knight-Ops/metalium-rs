@@ -3,6 +3,7 @@ use tt_isa::dataflow::{self, Action, Channel, Endpoint, Release, Stream};
 use tt_isa::{
     dm::{self, MoverError},
     mailbox,
+    sync::Semaphore,
 };
 
 fn read(address: u64) -> u32 {
@@ -235,6 +236,9 @@ pub struct Turns {
     own: u16,
     /// The other side's, as last read.
     peer: u16,
+    /// What the input's consumed count and the output's received one were as the run began. A batch
+    /// takes and fills one slot each, so they say where any batch stands.
+    began: [u16; 2],
 }
 
 impl Turns {
@@ -274,9 +278,13 @@ impl Turns {
             capacity,
             own: 0,
             peer: 0,
+            began: [0; 2],
         };
+        publish();
+        if role == 0 {
+            turns.began = [dataflow::INPUT + 4, dataflow::OUTPUT].map(|at| read(at) as u16);
+        }
         if let Some((own, peer)) = turns.counters() {
-            publish();
             (turns.own, turns.peer) = (read(own) as u16, read(peer) as u16);
         }
         turns
@@ -309,6 +317,89 @@ impl Turns {
         }
         write(self.reason(), 0);
         Ok(())
+    }
+
+    /// T0's start of `batch` in a run of overlapped ones ([`dataflow::overlap`]), for all three roles, once its
+    /// operand is there and the output has room. T1 and T2 wait for it ([`Turns::committed`]), so either all
+    /// run its kernel or none does, though the one before may still run.
+    #[inline(always)]
+    pub fn commit(&mut self, batch: u32, done: Semaphore) -> Result<(), MoverError> {
+        let [taken, packed] = self.began.map(|at| at.wrapping_add(batch as u16));
+        let mut poll = Poll::new();
+        let started = loop {
+            self.hand_on(done);
+            let received = read(dataflow::INPUT) as u16;
+            let written = read(dataflow::OUTPUT + 4) as u16;
+            // The abort word last, and whether or not the slots are there: what follows is a kernel.
+            if dataflow::ready(received, taken, 1)
+                && dataflow::room(packed, written, self.capacity, 1)
+                && read(dataflow::ABORT) == 0
+            {
+                break Ok(());
+            }
+            if let Err(error) = poll.tick() {
+                break Err(error);
+            }
+        };
+        let word = if started.is_ok() {
+            batch + 1
+        } else {
+            dataflow::REFUSED
+        };
+        write(dataflow::COMMITTED, word);
+        publish();
+        started
+    }
+
+    /// T1's and T2's start of `batch`, once T0 has. T0 alone says whether it runs: a role that read the abort
+    /// word itself could leave as T0, which had read it just before, starts a kernel that then waits for it
+    /// for ever.
+    #[inline(always)]
+    pub fn committed(&mut self, batch: u32) -> Result<(), MoverError> {
+        let mut until_check = CHECK_EVERY;
+        loop {
+            publish();
+            let started = read(dataflow::COMMITTED);
+            if started == dataflow::REFUSED {
+                return Err(MoverError::from_word(read(dataflow::ABORT)));
+            }
+            if started > batch {
+                write(self.reason(), 0);
+                return Ok(());
+            }
+            if until_check == CHECK_EVERY {
+                write(self.reason(), dataflow::COMMIT_WAIT);
+            }
+            until_check -= 1;
+            if until_check == 0 {
+                until_check = CHECK_EVERY;
+                if read(mailbox::role::Mailbox::of(0).status()) == mailbox::status::PANICKED {
+                    abort_with(MoverError::ROLE);
+                    return Err(MoverError::ROLE);
+                }
+            }
+        }
+    }
+
+    /// T0's, once its thread has drained behind `batch`, the last of its run of overlapped ones: every credit
+    /// of the input not handed on yet.
+    #[inline(always)]
+    pub fn settle(&mut self, batch: u32, done: Semaphore) {
+        while crate::tensix::semaphore(done) != 0 {
+            crate::tensix::get_semaphore(done);
+        }
+        self.own = self.began[0].wrapping_add(batch as u16);
+        self.end();
+    }
+
+    /// T0's: a credit of the input for each `done` its thread has posted.
+    #[inline(always)]
+    fn hand_on(&mut self, done: Semaphore) {
+        while crate::tensix::semaphore(done) != 0 {
+            crate::tensix::get_semaphore(done);
+            self.end();
+        }
+        publish();
     }
 
     /// Hand the batch's slot on. The coprocessor has drained; the fence keeps this store after it.
