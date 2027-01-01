@@ -36,7 +36,7 @@ const IN: usize = 10;
 const HIDDEN: usize = 40;
 
 #[derive(Module, Debug)]
-struct Net<B: burn::tensor::backend::Backend> {
+pub(crate) struct Net<B: burn::tensor::backend::Backend> {
     a: Linear<B>,
     bend: PRelu<B>,
     b: Linear<B>,
@@ -44,7 +44,7 @@ struct Net<B: burn::tensor::backend::Backend> {
     norm: Option<BatchNorm<B>>,
 }
 
-fn values(seed: u64, n: usize) -> Vec<f32> {
+pub(crate) fn values(seed: u64, n: usize) -> Vec<f32> {
     let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut next = || {
         s = s
@@ -65,7 +65,7 @@ fn param<B: TrainingBackend, const D: usize>(
 }
 
 /// The same weights each time, under the same ids.
-fn net<B: TrainingBackend>(d: &TtDevice) -> Net<B> {
+pub(crate) fn net<B: TrainingBackend>(d: &TtDevice) -> Net<B> {
     let mut a = LinearConfig::new(IN, HIDDEN).init(d);
     (a.weight, a.bias) = (param(1, [IN, HIDDEN], d), Some(param(2, [HIDDEN], d)));
     let mut b = LinearConfig::new(HIDDEN, 1).init(d);
@@ -83,11 +83,11 @@ fn batch(step: usize) -> [Vec<f32>; 2] {
     [x, y]
 }
 
-fn payloads(step: usize) -> Vec<InputPayload> {
+pub(crate) fn payloads(step: usize) -> Vec<InputPayload> {
     batch(step).map(InputPayload::F32).to_vec()
 }
 
-fn inputs(step: usize, d: &TtDevice) -> [TtTensor; 2] {
+pub(crate) fn inputs(step: usize, d: &TtDevice) -> [TtTensor; 2] {
     let [x, y] = batch(step);
     let t = |v, dims: [usize; 2]| {
         let t = Tensor::<TtBackend, 2>::from_data(TensorData::new(v, dims), d);
@@ -98,18 +98,18 @@ fn inputs(step: usize, d: &TtDevice) -> [TtTensor; 2] {
 
 /// What a step computes with that is not in its tensors.
 #[derive(Clone, Copy)]
-struct Schedule {
+pub(crate) struct Schedule {
     rate: fn(usize) -> f64,
     scale: fn(usize) -> f32,
 }
 
 /// A rate that decays and a loss scale that moves, both every step.
-const MOVING: Schedule = Schedule {
+pub(crate) const MOVING: Schedule = Schedule {
     rate: |step| 0.02 * 0.8f64.powi(step as i32),
     scale: |step| [1.0, 4.0, 2.0][step % 3],
 };
 
-fn learn<B: TrainingBackend, O: Optimizer<Net<B>, B>>(
+pub(crate) fn learn<B: TrainingBackend, O: Optimizer<Net<B>, B>>(
     s: &mut Trained<B, Net<B>, O>,
     inputs: &[TtTensor],
     (rate, scale): (f64, f32),
@@ -131,13 +131,13 @@ fn learn<B: TrainingBackend, O: Optimizer<Net<B>, B>>(
     primitive_float(loss)
 }
 
-fn bits(t: &TtTensor) -> Vec<u32> {
+pub(crate) fn bits(t: &TtTensor) -> Vec<u32> {
     let v = t.download_device().to_vec::<f32>().unwrap();
     v.into_iter().map(f32::to_bits).collect()
 }
 
 /// A checkpoint: the model's record and the optimizer's for each parameter, as they are written to a file.
-type Checkpoint = (Vec<u8>, BTreeMap<ParamId, Vec<u8>>);
+pub(crate) type Checkpoint = (Vec<u8>, BTreeMap<ParamId, Vec<u8>>);
 
 fn written<B: TrainingBackend>(record: impl Record<B>) -> Vec<u8> {
     BinBytesRecorder::<FullPrecisionSettings>::default()
@@ -151,7 +151,7 @@ fn read<B: TrainingBackend, R: Record<B>>(bytes: &[u8], d: &TtDevice) -> R {
         .unwrap()
 }
 
-fn checkpoint<B, O, R>(s: &Trained<B, Net<B>, O>) -> Checkpoint
+pub(crate) fn checkpoint<B, O, R>(s: &Trained<B, Net<B>, O>) -> Checkpoint
 where
     B: TrainingBackend,
     O: Optimizer<Net<B>, B>,
@@ -163,14 +163,14 @@ where
     (written(s.model.clone().into_record()), kept)
 }
 
-const STEPS: usize = 10;
+pub(crate) const STEPS: usize = 10;
 
-fn at(schedule: Schedule, step: usize) -> (f64, f32) {
+pub(crate) fn at(schedule: Schedule, step: usize) -> (f64, f32) {
     ((schedule.rate)(step), (schedule.scale)(step))
 }
 
 /// Steps `steps` taken op by op: each one's loss.
-fn eagerly<B: TrainingBackend, O: Optimizer<Net<B>, B>>(
+pub(crate) fn eagerly<B: TrainingBackend, O: Optimizer<Net<B>, B>>(
     s: &mut Trained<B, Net<B>, O>,
     steps: std::ops::Range<usize>,
     schedule: Schedule,
@@ -182,16 +182,20 @@ fn eagerly<B: TrainingBackend, O: Optimizer<Net<B>, B>>(
 }
 
 /// A step's closure, as [`TracedTrainingStep`] takes it.
-trait Step<S>: FnMut(&mut S, &[TtTensor], usize) -> TtTensor {}
+pub(crate) trait Step<S>: FnMut(&mut S, &[TtTensor], usize) -> TtTensor {}
 impl<S, F: FnMut(&mut S, &[TtTensor], usize) -> TtTensor> Step<S> for F {}
 
-fn traced<S: StepState, F: Step<S>>(d: &TtDevice, state: S, step: F) -> TracedTrainingStep<S, F> {
+pub(crate) fn traced<S: StepState, F: Step<S>>(
+    d: &TtDevice,
+    state: S,
+    step: F,
+) -> TracedTrainingStep<S, F> {
     let [x, y] = inputs(0, d);
     TracedTrainingStep::new(&[&x, &y], state, step).unwrap()
 }
 
 /// Steps `steps` of a traced run: each one's loss, and how many were replayed.
-fn replayed<S: StepState>(
+pub(crate) fn replayed<S: StepState>(
     run: &mut TracedTrainingStep<S, impl Step<S>>,
     steps: std::ops::Range<usize>,
 ) -> (Vec<u32>, usize) {

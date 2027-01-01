@@ -11,10 +11,15 @@
 //! element-wise ops run on in place (`ops::view_op`). A padding tap reads the
 //! select's zero row.
 //!
+//! Its two gradients are a select and a product as well: the patches' transpose times the output gradient's table, and
+//! the output gradient's rows selected for each input cell, times the weights.
+//!
 //! Max pooling selects the same way, a padding tap reading its window's first
 //! valid datum (the same bits, so neither the maximum nor which one is first
 //! changes), and folds the taps' column blocks in window order with exact
 //! compares and selects: the first NaN, else the first maximum, bit for bit.
+pub(super) mod pool;
+
 use super::conv::Geometry;
 use super::*;
 use burn_backend::ops::ConvOptions;
@@ -102,7 +107,7 @@ fn geometry(
     )
 }
 
-/// The tensor of `shape` (stored `dims`, of `dtype`: I32 or Bool) that `values`
+/// The tensor of `shape` (stored `dims`, of `dtype`: I32, Bool or F32) that `values`
 /// makes, which depends on the shapes in `key` alone: made once on the card
 /// (descriptor immediates, `server::metadata`, which a trace replays without
 /// an upload) and kept for the device's attachment -- a convolution's tap
@@ -138,10 +143,10 @@ pub(crate) fn cached_metadata(
     }
     // Outside the lock: a dropped buffer is freed through the server.
     drop(stale);
-    let elem = if matches!(dtype, DType::Bool(_)) {
-        Elem::Bool
-    } else {
-        Elem::I32
+    let elem = match dtype {
+        DType::Bool(_) => Elem::Bool,
+        DType::F32 => Elem::F32,
+        _ => Elem::I32,
     };
     let id = crate::server::metadata(device, values(), dims, elem);
     let t = device_result_shaped(device, id, dims, shape, dtype);
@@ -187,109 +192,254 @@ fn select_taps(table: &TtTensor, indices: &TtTensor, zero_row: bool) -> TtTensor
     )
 }
 
+/// Whether a `conv2d` of these `tensors`, or its backward pass, runs without chunks: ungrouped, float tensors of one
+/// device that keeps them, and [`MatmulMode::Fast`](crate::MatmulMode) (another mode's products are refused past a size
+/// that the chunks stay under).
+fn is_chunkless(tensors: &[&TtTensor], options: &ConvOptions<2>) -> bool {
+    let device = tensors[0].device;
+    let float = |t: &&TtTensor| {
+        matches!(t.dtype(), DType::F32 | DType::BF16 | DType::F16)
+            && t.is_storable()
+            && t.device == device
+    };
+    options.groups == 1
+        && tensors.iter().all(float)
+        && crate::server::supports_dram(device)
+        && crate::matmul_mode::effective(device) == crate::MatmulMode::Fast
+}
+
+/// A chunkless convolution's sizes.
+struct Conv {
+    /// `[n, c, h, w]`.
+    x: [usize; 4],
+    /// `[n, o, oh, ow]`.
+    y: [usize; 4],
+    kernel: [usize; 2],
+    options: ConvOptions<2>,
+}
+
+impl Conv {
+    /// `None` for a table too long for I32 indices.
+    fn new(x: &TtTensor, weight: &TtTensor, options: &ConvOptions<2>) -> Option<Self> {
+        let g = Geometry::<2>::new(x, weight, options.clone());
+        let conv = Self {
+            x: shape4(x)?,
+            y: g.y.try_into().ok()?,
+            kernel: [g.w[2], g.w[3]],
+            options: options.clone(),
+        };
+        let short = |rows: usize| rows < i32::MAX as usize;
+        (short(conv.cells()) && short(conv.positions())).then_some(conv)
+    }
+
+    /// The input's rows as an NHWC table.
+    fn cells(&self) -> usize {
+        self.x[0] * self.x[2] * self.x[3]
+    }
+
+    /// The output's.
+    fn positions(&self) -> usize {
+        self.y[0] * self.y[2] * self.y[3]
+    }
+
+    fn taps(&self) -> usize {
+        self.kernel[0] * self.kernel[1]
+    }
+
+    fn key(&self) -> Vec<usize> {
+        let ([n, _, h, w], [kh, kw]) = (self.x, self.kernel);
+        let o = &self.options;
+        let steps = [o.stride, o.padding, o.dilation].concat();
+        [&[n, h, w, kh, kw][..], &steps].concat()
+    }
+
+    /// The patches `[positions, taps x c]` of `x`: each tap's row of its table, a padding tap's zeros.
+    fn patches(&self, x: &TtTensor) -> TtTensor {
+        let ([_, _, h, w], [_, _, oh, ow], [_, kw]) = (self.x, self.y, self.kernel);
+        let (taps, positions, rows) = (self.taps(), self.positions(), self.cells());
+        let [s, p, d] = [
+            self.options.stride,
+            self.options.padding,
+            self.options.dilation,
+        ];
+        let indices = geometry(
+            x.device,
+            "conv2d taps",
+            self.key(),
+            [taps, positions],
+            || {
+                let mut v = Vec::with_capacity(taps * positions);
+                for t in 0..taps {
+                    let (ky, kx) = (t / kw, t % kw);
+                    for q in 0..positions {
+                        let (b, y, xo) = (q / (oh * ow), q / ow % oh, q % ow);
+                        let at = tap_at(y, ky, s[0], d[0], p[0], h)
+                            .zip(tap_at(xo, kx, s[1], d[1], p[1], w))
+                            .map_or(rows, |(iy, ix)| (b * h + iy) * w + ix);
+                        v.push(at as u32);
+                    }
+                }
+                v
+            },
+        );
+        select_taps(&table(x, self.x), &indices, p.iter().any(|&p| p > 0))
+    }
+
+    /// The gradients `[cells, taps x o]` that reach each input cell: each tap's row of `grad`'s table, of the one
+    /// output position whose tap the cell is, zeros where there is none.
+    fn gradients(&self, grad: &TtTensor) -> TtTensor {
+        let ([_, _, h, w], [_, _, oh, ow], [_, kw]) = (self.x, self.y, self.kernel);
+        let (taps, positions, cells) = (self.taps(), self.positions(), self.cells());
+        let [s, p, d] = [
+            self.options.stride,
+            self.options.padding,
+            self.options.dilation,
+        ];
+        let indices = geometry(
+            grad.device,
+            "conv2d cells",
+            self.key(),
+            [taps, cells],
+            || {
+                let mut v = Vec::with_capacity(taps * cells);
+                for t in 0..taps {
+                    let (ky, kx) = (t / kw, t % kw);
+                    for cell in 0..cells {
+                        let (b, iy, ix) = (cell / (h * w), cell / w % h, cell % w);
+                        let at = position_of(iy, ky, s[0], d[0], p[0], oh)
+                            .zip(position_of(ix, kx, s[1], d[1], p[1], ow))
+                            .map_or(positions, |(y, xo)| (b * oh + y) * ow + xo);
+                        v.push(at as u32);
+                    }
+                }
+                v
+            },
+        );
+        let every_tap_is_read = taps == 1 && s == [1, 1] && p == [0, 0];
+        select_taps(&table(grad, self.y), &indices, !every_tap_is_read)
+    }
+}
+
+/// The output place whose tap `tap` reads input place `at` along an axis: [`tap_at`]'s inverse.
+fn position_of(
+    at: usize,
+    tap: usize,
+    stride: usize,
+    dilation: usize,
+    padding: usize,
+    len: usize,
+) -> Option<usize> {
+    let from = (at + padding).checked_sub(tap * dilation)?;
+    Some(from / stride).filter(|&y| from % stride == 0 && y < len)
+}
+
+/// A weight `[o, c, taps]` as the `[taps x width, other]` operand of a product with selected rows: row `t width' + i`
+/// (`width'` whole tiles) is channel `i` of tap `t`, `at(t, i, j)` its datum in column `j`, and zero in the columns that
+/// a tap's channels do not fill.
+fn tapped_weight(
+    weight: &TtTensor,
+    [taps, width, other]: [usize; 3],
+    at: impl Fn(usize, usize, usize) -> usize,
+) -> TtTensor {
+    let rows = tt_kernels::index::select_taps_cols(width, taps);
+    let stride = width.div_ceil(32) * 32;
+    let weight = float_compute_input(weight.clone());
+    let zero = super::conv::zero(weight.device);
+    let sources = (0..rows * other)
+        .map(|k| {
+            let (r, j) = (k / other, k % other);
+            let (t, i) = (r / stride, r % stride);
+            if i < width {
+                (0, at(t, i, j))
+            } else {
+                (1, 0)
+            }
+        })
+        .collect();
+    mapped_native(&[&weight, &zero], sources, vec![rows, other])
+}
+
 /// `conv2d` as one product over the NHWC table, its output an NCHW view of
 /// the `[P, O]` result. BF16 and F16 operands are widened, as the chunked path
 /// widens them, and the result rounded once (then no longer a view), so every
 /// dtype sums in the same order. `None` where it does not apply, for the
-/// chunked path: grouped, not on a device that keeps tensors, a matmul mode
-/// other than [`MatmulMode::Fast`](crate::MatmulMode) (whose products are
-/// refused past a size the chunks stay under), or a table too long for I32
-/// indices.
+/// chunked path ([`is_chunkless`]).
 pub(super) fn conv2d(
     x: &TtTensor,
     weight: &TtTensor,
     bias: Option<&TtTensor>,
     options: &ConvOptions<2>,
 ) -> Option<TtTensor> {
-    let device = x.device;
-    let float = |t: &TtTensor| {
-        matches!(t.dtype(), DType::F32 | DType::BF16 | DType::F16)
-            && t.is_storable()
-            && t.device == device
-    };
-    if options.groups != 1
-        || !float(x)
-        || !float(weight)
-        || bias.is_some_and(|b| !float(b))
-        || !crate::server::supports_dram(device)
-        || crate::matmul_mode::effective(device) != crate::MatmulMode::Fast
-    {
+    let tensors: Vec<&TtTensor> = [x, weight].into_iter().chain(bias).collect();
+    if !is_chunkless(&tensors, options) {
         return None;
     }
+    let conv = Conv::new(x, weight, options)?;
     let dtype = float_compute_dtype(&[x, weight]);
-    let y = conv2d_f32(x, weight, bias, options)?;
-    Some(cast_native(y, dtype))
-}
-
-fn conv2d_f32(
-    x: &TtTensor,
-    weight: &TtTensor,
-    bias: Option<&TtTensor>,
-    options: &ConvOptions<2>,
-) -> Option<TtTensor> {
-    let device = x.device;
-    let [n, c, h, w] = shape4(x)?;
-    let g = Geometry::<2>::new(x, weight, options.clone());
-    let (o, [kh, kw], [oh, ow]) = (g.w[0], [g.w[2], g.w[3]], [g.y[2], g.y[3]]);
-    let (taps, positions, rows) = (kh * kw, n * oh * ow, n * h * w);
-    if rows >= i32::MAX as usize {
-        return None;
-    }
-    let ConvOptions {
-        stride: s,
-        padding: p,
-        dilation: d,
-        ..
-    } = options.clone();
-    let indices = geometry(
-        device,
-        "conv2d taps",
-        vec![n, h, w, kh, kw, s[0], s[1], p[0], p[1], d[0], d[1]],
-        [taps, positions],
-        || {
-            let mut v = Vec::with_capacity(taps * positions);
-            for t in 0..taps {
-                let (ky, kx) = (t / kw, t % kw);
-                for q in 0..positions {
-                    let (b, y, xo) = (q / (oh * ow), q / ow % oh, q % ow);
-                    let at = tap_at(y, ky, s[0], d[0], p[0], h)
-                        .zip(tap_at(xo, kx, s[1], d[1], p[1], w))
-                        .map_or(rows, |(iy, ix)| (b * h + iy) * w + ix);
-                    v.push(at as u32);
-                }
-            }
-            v
-        },
-    );
-    let zero_row = p.iter().any(|&p| p > 0);
-    let x = float_compute_input(x.clone());
-    let patches = select_taps(&table(&x, [n, c, h, w]), &indices, zero_row);
-    // `[taps x C, O]` in the patches' order: row `t ct32 + k` is channel `k` of
-    // tap `t`, zero in the columns a tap's channels do not fill.
+    let ([_, c, ..], o, taps) = (conv.x, conv.y[1], conv.taps());
+    let patches = conv.patches(&float_compute_input(x.clone()));
     let k = tt_kernels::index::select_taps_cols(c, taps);
-    let stride = c.div_ceil(32) * 32;
     let weights = weight.derived(crate::tensor::DerivedKey::NhwcWeights([k, o]), |weight| {
-        let weight = float_compute_input(weight.clone());
-        let zero = super::conv::zero(device);
-        let sources = (0..k * o)
-            .map(|i| {
-                let (r, oc) = (i / o, i % o);
-                let (t, ch) = (r / stride, r % stride);
-                if ch < c {
-                    (0, (oc * c + ch) * taps + t)
-                } else {
-                    (1, 0)
-                }
-            })
-            .collect();
-        mapped_native(&[&weight, &zero], sources, vec![k, o])
+        tapped_weight(weight, [taps, c, o], |t, ch, oc| (oc * c + ch) * taps + t)
     });
     let mut out = float::float_matmul(patches, weights);
     if let Some(bias) = bias {
         let bias = float_compute_input(bias.clone());
         out = float::float_add(out, reshaped(bias, [1, o].into()));
     }
-    Some(nhwc_view(&out, [n, o, oh, ow]))
+    Some(cast_native(nhwc_view(&out, conv.y), dtype))
+}
+
+/// `conv2d`'s weight gradient as one product: the forward pass's patches, transposed, times the output gradient's table.
+/// Each datum is summed over the output positions in order. `None` as [`conv2d`]'s.
+pub(super) fn conv2d_weight_backward(
+    x: &TtTensor,
+    weight: &TtTensor,
+    grad: &TtTensor,
+    options: &ConvOptions<2>,
+) -> Option<TtTensor> {
+    if !is_chunkless(&[x, weight, grad], options) {
+        return None;
+    }
+    let conv = Conv::new(x, weight, options)?;
+    assert_eq!(grad.shape().to_vec(), conv.y);
+    let dtype = float_compute_dtype(&[x, weight, grad]);
+    let patches = conv.patches(&float_compute_input(x.clone()));
+    let grads = table(&float_compute_input(grad.clone()), conv.y);
+    let product = float::float_matmul(float::float_transpose(patches), grads);
+    let ([_, c, ..], o, taps) = (conv.x, conv.y[1], conv.taps());
+    let stride = c.div_ceil(32) * 32;
+    let sources = (0..o * c * taps)
+        .map(|i| {
+            let (oc, ch, t) = (i / (c * taps), i / taps % c, i % taps);
+            (0, (t * stride + ch) * o + oc)
+        })
+        .collect();
+    let dw = mapped_native(&[&product], sources, weight.shape().to_vec());
+    Some(cast_native(dw, dtype))
+}
+
+/// `conv2d`'s input gradient as one product: for each input cell the output gradients of the positions that read it, a
+/// tap each ([`Conv::gradients`]), times the weights, an NCHW view of the result. Each datum is summed over the taps in
+/// order. A cell that a tap of no position reads gets a zero times that tap's weights: a NaN where one of them is
+/// infinite or a NaN. `None` as [`conv2d`]'s.
+pub(super) fn conv2d_x_backward(
+    x: &TtTensor,
+    weight: &TtTensor,
+    grad: &TtTensor,
+    options: &ConvOptions<2>,
+) -> Option<TtTensor> {
+    if !is_chunkless(&[x, weight, grad], options) {
+        return None;
+    }
+    let conv = Conv::new(x, weight, options)?;
+    assert_eq!(grad.shape().to_vec(), conv.y);
+    let dtype = float_compute_dtype(&[x, weight, grad]);
+    let ([_, c, ..], o, taps) = (conv.x, conv.y[1], conv.taps());
+    let grads = conv.gradients(&float_compute_input(grad.clone()));
+    let weights = tapped_weight(weight, [taps, o, c], |t, oc, ch| (oc * c + ch) * taps + t);
+    let dx = float::float_matmul(grads, weights);
+    Some(cast_native(nhwc_view(&dx, conv.x), dtype))
 }
 
 /// `max_pool2d` as one select and a fold over the taps, its output an NCHW
@@ -388,19 +538,7 @@ pub(super) fn max_pool2d(
     let mut best = block(0);
     let mut nan = float::float_is_nan(best.clone(), bools);
     for t in 1..taps {
-        let b = block(t);
-        let b_nan = float::float_is_nan(b.clone(), bools);
-        // The first NaN, else the first maximum: `b` replaces the best so far
-        // only if that is not a NaN and `b` is one or is greater.
-        let take = super::bool::bool_and(
-            super::bool::bool_not(nan.clone()),
-            super::bool::bool_or(
-                float::float_greater(b.clone(), best.clone(), bools),
-                b_nan.clone(),
-            ),
-        );
-        best = float::float_mask_where(best, take, b);
-        nan = super::bool::bool_or(nan, b_nan);
+        (best, nan, _) = pool::first_greatest(best, nan, block(t));
     }
     Some(nhwc_view(&best, [n, c, oh, ow]))
 }

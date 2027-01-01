@@ -1266,3 +1266,54 @@ fn furthest(a: &[f32], b: &[f32]) -> f32 {
         .map(|(a, b)| (a - b).abs())
         .fold(0f32, f32::max)
 }
+
+/// `select_add/[rows,width] by n`: an embedding's gradient, `n` rows added to those of a table that `n` random
+/// indices name, in index order, replayed. Every replay is held to the host's sums in that order, bit for bit. A
+/// training batch has `batch * seq` of them: 128 in `tt-mnist`'s transformer, 2,048 to 8,192 in a real one.
+#[test]
+#[ignore = "benchmark"]
+fn select_add_by_length() {
+    use burn::tensor::{IndexingUpdateOp, Int};
+    use burn_tt::{InputPayload, TracedInference};
+    const ROWS: usize = 4096;
+    const WIDTH: usize = 256;
+    with_device(Config::default(), |d| {
+        for n in [128, 2048, 8192] {
+            let index: Vec<i32> = (uniform(n, 3).iter())
+                .map(|u| ((u + 0.5) * ROWS as f32) as i32 % ROWS as i32)
+                .collect();
+            let rows = uniform(n * WIDTH, 5);
+            let mut want = vec![0.0f32; ROWS * WIDTH];
+            for (row, &at) in rows.chunks(WIDTH).zip(&index) {
+                let to = &mut want[at as usize * WIDTH..][..WIDTH];
+                to.iter_mut().zip(row).for_each(|(to, x)| *to += x);
+            }
+            let index = Tensor::<TtBackend, 1, Int>::from_data(TensorData::new(index, [n]), &d);
+            let values =
+                Tensor::<TtBackend, 2>::from_data(TensorData::new(rows.clone(), [n, WIDTH]), &d);
+            let input = values.clone().into_primitive().tensor();
+            input.ensure_resident();
+            let step = || {
+                let zeros = Tensor::<TtBackend, 2>::zeros([ROWS, WIDTH], &d);
+                let sum =
+                    zeros.select_assign(0, index.clone(), values.clone(), IndexingUpdateOp::Add);
+                vec![sum.into_primitive().tensor()]
+            };
+            let (trace, _) = TracedInference::capture(&[&input], step).unwrap();
+            let mut replays = Vec::new();
+            for repetition in 0..12 {
+                let run = trace
+                    .run_timed(vec![InputPayload::F32(rows.clone())])
+                    .unwrap();
+                let got = run.outputs[0].as_f32().unwrap();
+                assert!(bits(got) == bits(&want), "{n} rows, replay {repetition}");
+                if repetition >= 2 {
+                    replays.push(run.replay.as_secs_f64() * 1e6);
+                }
+            }
+            let key = format!("select_add/[{ROWS},{WIDTH}] by {n}");
+            report(&key, "us", "host", Stats::of(replays));
+            eprintln!("MEASURE {key}: {} ops", trace.ops().unwrap().len());
+        }
+    });
+}

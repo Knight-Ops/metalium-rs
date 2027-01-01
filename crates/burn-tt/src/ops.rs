@@ -184,7 +184,11 @@ pub(crate) fn stand_in(
     native_zeros(shape, device, dtype)
 }
 
-fn native_zeros(shape: burn_backend::Shape, device: &TtDevice, dtype: DType) -> Option<TtTensor> {
+pub(crate) fn native_zeros(
+    shape: burn_backend::Shape,
+    device: &TtDevice,
+    dtype: DType,
+) -> Option<TtTensor> {
     if !crate::server::attachable(*device) || !crate::server::supports_dram(*device) {
         return None;
     }

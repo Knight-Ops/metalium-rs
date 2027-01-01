@@ -29,6 +29,7 @@ mod engine;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -150,6 +151,13 @@ pub(crate) struct Noted {
 }
 
 impl Noted {
+    /// The name of the step's graph, for what is kept of its captures: its ops, whatever its numbers.
+    pub(crate) fn key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        ("training step", &self.text).hash(&mut h);
+        h.finish()
+    }
+
     fn op(&self, i: usize) -> Option<&str> {
         self.ops.get(i).map(|s| &self.text[s.start..s.end])
     }

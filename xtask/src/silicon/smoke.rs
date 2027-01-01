@@ -120,6 +120,8 @@ pub const SMOKE: &[&str] = &[
     // one product a convolution and one fold a pool, on NHWC views.
     "step178_select_taps::",
     "step179_nhwc_conv_pool::",
+    "step494_conv_backward::",
+    "step495_pool_tables::",
     // A native `cat` and `repeat_dim`: one row gather or one element repack, not a zero-fill
     // and a `slice_assign` a piece.
     "step180_native_cat::",
@@ -243,6 +245,9 @@ pub const SMOKE: &[&str] = &[
     "step487_traced_training::",
     // ... and on `Autodiff<Tt>`, whose ops are fused on another thread than the one that notes them.
     "step490_traced_fused_training::",
+    "step491_training_captures::",
+    "step492_training_inspection::",
+    "step496_training_residency::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.
@@ -382,6 +387,7 @@ pub const SMOKE: &[&str] = &[
     "step293_dp_all_reduce::",
     "step294_dp_mnist::",
     "step295_dp_traced::",
+    "step493_group_trace_inspection::",
     // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
     "step296_dp_ethernet::",
     // A layer pipeline's hop between the cards, and its stages overlapped (`burn_tt::mesh_pair`).

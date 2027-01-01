@@ -14,7 +14,9 @@ use super::op_kind::SfpuOp;
 use super::ops::{self, kind_sfpu, Broadcast};
 use super::reduce::{self, Axis, ReduceOp};
 use super::Scope;
-use super::{chain, choose, choose_ids, norm, route, scan, select, softmax, solve, sort, topk};
+use super::{
+    add_by_index, chain, choose, choose_ids, norm, route, scan, select, softmax, solve, sort, topk,
+};
 use crate::code::{Code, Loop, LoopedRoles};
 use crate::kind;
 use crate::tensor::Elem;
@@ -619,6 +621,8 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
     line("candidates".into(), words);
 
     line("solve".into(), plain_words(&solve::program()));
+
+    line("add by index".into(), plain_words(&add_by_index::program()));
 
     let mut words = Vec::new();
     for divisor in [ops::rem::Divisor::Tile, ops::rem::Divisor::Scalar(-1.5)] {

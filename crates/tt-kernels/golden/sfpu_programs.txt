@@ -290,7 +290,7 @@ kernel Unary 1bf52faff2419801
 kernel Binary 8e1a8d73872cf3e3
 kernel RowBroadcast 648710c0d1e30777
 kernel ColBroadcast 8e1a8d73872cf3e3
-kernel Ternary f0a425eeb7b4c064
+kernel Ternary 9cb6284fb01e873d
 reduce Sum Rows 864e5ecb154e8e29
 reduce Sum Cols 03b2f0c41a3936fd
 reduce Sum rows ee428e826fb3aefb
@@ -345,4 +345,5 @@ choose 7b1f9bee5f307caa
 route 043d0bc98d383777
 candidates 83c2e8a0db9aa68d
 solve e9a529ee8119c9e6
+add by index 5211fdce392dab9d
 remainder's controls 6260f12ca6faad71
