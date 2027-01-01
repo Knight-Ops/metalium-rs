@@ -7,7 +7,9 @@
 
 use tt_device::Transport;
 use tt_isa::noc::{Noc0, NocCoord};
-use tt_kernels::profile_mode::{Detail, NcStats, PipeStats, ProfileOptions, TraceSamples};
+use tt_kernels::profile_mode::{
+    CounterSet, CounterTable, Detail, NcStats, PipeStats, ProfileOptions, TraceSamples,
+};
 use tt_kernels::session::Session;
 use tt_kernels::tensor::DramTensor;
 
@@ -22,9 +24,23 @@ pub fn pipeline<T: Transport>(
     ranked: usize,
     op: impl Fn(&mut Session<T>) -> DramTensor,
 ) {
+    pipeline_counted(s, what, None, picked, ranked, op);
+}
+
+/// [`pipeline`], with the shares of `counters` too: one set of hardware counters a run.
+pub fn pipeline_counted<T: Transport>(
+    s: &mut Session<T>,
+    what: &str,
+    counters: Option<CounterSet>,
+    picked: &[usize],
+    ranked: usize,
+    op: impl Fn(&mut Session<T>) -> DramTensor,
+) {
+    let counters = counters.map(CounterTable::of_set);
     let tiles = s.tiles();
     let options = ProfileOptions {
         detail: Detail::Pipeline,
+        counters,
         ..ProfileOptions::default()
     };
     s.profile_mode(Some(options))
@@ -56,6 +72,20 @@ pub fn pipeline<T: Transport>(
             print_stats(what, name, p, n, &us);
         };
         for streams in t.by_op.iter().map(|op| &op.streams) {
+            if let Some(table) = counters.filter(|_| streams.counts.cycles > 0) {
+                let c = &streams.counts;
+                let shares = table.names().iter().zip(&c.deltas).skip(1);
+                let shares: Vec<String> = shares
+                    .map(|(n, &d)| format!("{n} {:.1}%", 100.0 * d as f64 / c.cycles as f64))
+                    .collect();
+                println!(
+                    "MEASURE pipeline {what} counters: {} ({} pairs, {} misses, {:.0} us a pair)",
+                    shares.join(", "),
+                    c.pairs,
+                    c.misses,
+                    us(c.cycles) / c.pairs.max(1) as f64
+                );
+            }
             let Some(sample) = streams.samples.first() else {
                 continue;
             };

@@ -52,6 +52,8 @@ pub const OVERRIDDEN: &[(&str, &[&str])] = &[
         "FloatTensorOps",
         &[
             "float_from_data",
+            "float_zeros",
+            "float_ones",
             "float_empty",
             "float_random",
             "float_expand",

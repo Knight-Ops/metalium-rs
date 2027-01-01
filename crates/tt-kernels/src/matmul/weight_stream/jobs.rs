@@ -573,7 +573,7 @@ impl Unit<'_> {
         ChunkCode {
             rows: self.rows.len(),
             cols: chunk.cols,
-            count: chunk.count,
+            count: if probe.one_tile { 1 } else { chunk.count },
             a_at: self.strip_at(chunk),
             b_at: self.of.ring_slot(chunk.c),
             laid: chunk.count,
@@ -616,7 +616,7 @@ impl Unit<'_> {
         let (product, probe) = (&self.of.product, self.of.probe);
         let mut moves = Moves::default();
         let a_at = self.strip_at(chunk);
-        if chunk.n == 0 {
+        if chunk.n == 0 && !probe.no_strip {
             let strip = self.gather(GatherFlags::B_RESIDENT, chunk, a_at);
             moves.read.extend(strip);
         }

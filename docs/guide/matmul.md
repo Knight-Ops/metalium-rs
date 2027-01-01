@@ -49,6 +49,12 @@ can leave units without work.
 - **Pair order** (`matmul::PairOrder`) is how T1 visits the faces of a pair. `Tiles` holds both whole tiles in the
   source banks and is the fastest. `Auto` uses it where both formats can be unpacked a whole tile at a time
   (`TileFormat::whole_tile_unpack`), else `Faces`. Every order gives the same bits.
+- **A pair is two words of T1's** in the `Tiles` order: its `MVMUL`s but the last from the replay buffer, then the last, which
+  hands back the source banks and steps `Dst` by address modifiers 6 and 7. A word between two pairs is a cycle without an
+  `MVMUL`, and at LoFi a pair is 16 cycles. The SFPU's row loops use modifier 7 too, so a subblock after a rounded
+  output writes it again.
+- **T0 never drains its unpackers between tiles of `B`.** An `UNPACR` takes its base address as it is issued, so the next
+  tile's can be written behind it.
 - **Live rows:** where the last tile row is mostly padding, its pairs compute 8 or 16 rows, and only used rows of `A`
   are read.
 - No product runs under the `MOP` expander. It is no faster on silicon, and it overflows ttsim's instruction FIFO
@@ -183,7 +189,8 @@ All `TT_*` settings of products and of reading ahead, with their defaults, are l
    change. If it is far above, something waits.
 3. **Reads or compute?** `TT_PROFILE_DETAIL=pipeline`, then `cargo xtask pipeline-report <dir>`, shows how much of
    each unit's work is reads, credits and math. Three probes bound a fix without building it, and give wrong results
-   on purpose: `tensor::probe_skip_a_reads`, `tensor::probe_skip_block_gathers` and `matmul::probe_skip_reload`.
+   on purpose: `tensor::probe_skip_a_reads`, `tensor::probe_skip_block_gathers` and `matmul::probe_skip_reload`. `matmul::probe_accumulate` puts the packer's
+   accumulation in the reload's place, and the product stays right.
 4. **Is another block better?** `silicon_probe_block_sweep` sweeps blocks for a shape (`TT_PAIR_SHAPES`,
    `TT_SWEEP_FORMATS`, `TT_SWEEP_CONTRACT=performance`). `silicon_probe_performance_contract` has a language model's
    products at one row, a batch and a chunk (`decode_products`, `prefill_products`, `prefill_map`).

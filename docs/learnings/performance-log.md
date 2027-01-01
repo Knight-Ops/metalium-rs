@@ -17,6 +17,9 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
+| [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
+| [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
+| [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
 | [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
 | [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
 | [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
@@ -401,6 +404,177 @@ after: `1798825990`, `1798825992`. No numeric contract applies: the words pushed
 
 - Each role image grows by 64 bytes.
 - A model's gain was not measured.
+
+## Large products: T0's drain gone by default, and a pair in two words of T1's (2027-01-01, card 1)
+
+Two changes to both matmul kernels (the weight stream's and the blocked one), bit for bit what was there:
+
+1. **T0** rewrites `B`'s base address without draining its unpackers, and issues a `K` step from the replay buffer (the arm "replayed" of the section below, now the code).
+2. **T1** pushes two words a pair: all of a pair's `MVMUL`s but the last from one recorded body, then the last, which also hands back the source banks and
+   moves `Dst` on through address modifiers 6 and 7. Before, each pair set `Dst`'s offset, reset the counters and
+   handed the banks back in three words of its own, each a cycle the Matrix Unit waits.
+
+**Conditions.** Release, performance contract, BF16 `A`, slopes of traced copies, a quiet host. "Before" is main with the drain.
+
+| Everything in L1, TFLOPS | before | 1 | 1 and 2 |
+|---|--:|--:|--:|
+| `[2048,8192] @ [8192,2048]`, BFP8 LoFi | 176-178 | 293-297 | **328-337** |
+| the same, BFP8 HiFi2 | not run | 182-183 | **195-198** |
+| the same, BF16 HiFi2, 16 `K` tiles a chunk | not run | 170-173 | **182-183** |
+| `[2048,2048] @ [2048,16384]`, BFP8 LoFi | 205-207 | 349-352 | **372-383** |
+| the same, BFP8 HiFi2 | 202 | 213-214 | **229-231** |
+
+1 against 1 and 2: A B B A, `1798831209`-`1798831275`. "Before": the sections below.
+
+**The blocked kernel**, blocks `[4,16,4]`, `[2048,2048] @ [2048,16384]` without any gather, A B B A (`1798830607`, `1798830649`, `1798830681`, `1798830709`): LoFi 321-324 ->
+**343-346** TFLOPS, HiFi2 216-217 -> **230-231**; without its reload as well 363-364 -> 390-393 and 235 -> 252-253. From before to 1 (two A B B A pairs): LoFi 190 -> 321, BFP8
+HiFi2 190 -> 217, BF16 167 -> 217. With real reads it stays at 35: reads bind.
+
+**Muse Glimmer 1.5's chunk products with real reads**, us:
+
+| | before | 1 | 1 and 2 |
+|---|--:|--:|--:|
+| `gate\|up`, `[960,6656] @ [6656,19968]` | 1,211-1,215 | 1,168-1,178 | **1,137-1,150** |
+| the same, without the moves between units | 1,116 | 1,058-1,063 | **990-993** |
+| `down`, `[960,9984] @ [9984,6656]` | 685-689 | 673-677 | **668-671** |
+| the same, without them | not run | 595-603 | **558-560** |
+
+The moves now cost 150 us of `gate|up`'s 1,144, where they cost 97 before: the kernel no longer hides them.
+
+**A model gains nothing from 1.** Qwen4's prefill (2,738.5 ms before) and decode, and Muse Glimmer's round, are within their noise (`1798823850`-`1798823973`, `1798824352`-`1798824391`);
+their products are bound by reads, or HiFi2 and short. 2 has not been run in a model.
+
+**A rounded output takes the address modifier back.** The `SFPU`'s row loop uses modifier 7 for itself, so a subblock whose BF16 tiles are rounded before the pack left the next one's
+pairs at the wrong rows of `Dst`. Two silicon gates caught it (`1798829039`); the host's interpreter of the roles now runs a rounded output too, and fails without the
+word that writes the modifier again. Gates after it: `1798830381`, 22 of 22. With main merged in, those and MNIST's golden run, 24 of 24
+(`1798832753`). Qwen4's forty layers over two cards agree with the base model as before to every digit printed: PCC 0.990623, top-1 94.53%, top-5 100% (`1798832837`).
+
+## Large products: T0's loop starves the Matrix Unit, not the hardware (2027-01-01, card 1)
+
+This corrects the verdict of [the section below](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1):
+176-185 TFLOPS was the limit of our loop. tt-metal's own report (`tech_reports/GEMM_FLOPS`) has 554 TFLOPS at BFP8 LoFi and 282 at BF16 HiFi2 on 130 Blackhole
+cores with every operand in GDDR, on larger products.
+
+**Conditions.** Card 1, release, branch `feat/compiled-programs`, performance contract, BF16 `A`, slopes of traced copies. Arms there and back, within
+2% where everything is in L1. `silicon_probe_weight_stream::what_bounds_a_stream`, 96 units.
+
+**The budget.** A `K` step of a 2x4 subblock is 8 tile pairs: 128 `MVMUL`s at LoFi, one a cycle. T0 issued it as 50 words, each pushed by
+its RISC-V core; the runner's best is 2.8 cycles a word, so 140 cycles before any wait. Three forms of the step (`weight_stream::StepForm`):
+
+| Everything in L1, TFLOPS | `[2048,8192] @ [8192,2048]` LoFi | `[2048,2048] @ [2048,16384]` LoFi | the same, HiFi2 | `[2048,8192]` BF16 HiFi2 | Cycles a `K` step, LoFi |
+|---|--:|--:|--:|--:|--:|
+| 50 words pushed, the unpacker drained before each base (as built) | 176-178 | 205-207 | 202 | 161 | 288 |
+| 32 words pushed, no drain | 224-228 | 265 | 202 | 163 | 210 |
+| the same 32 words from the replay buffer, one pushed a step | **293-298** | **353-354** | 213-214 | 175-177 | **145** |
+
+Runs `1798819536`, `1798819544`, `1798819548`. The cycles are derived from chunks of 32 and 16 `K` tiles at 1.35 GHz, the pack included. A chunk boundary costs
+1.09 us (~1,470 cycles) under the replayed step.
+
+**The hardware counters** (`TT_PROFILE_COUNTERS`, `TT_WS_METER=1`, `[2048,2048] @ [2048,1536]` LoFi, shares of NC's window; `1798819994`-`1798820002`):
+
+| | FPU busy | FPU had operands | Unpacker A busy | T0 held back | us |
+|---|--:|--:|--:|--:|--:|
+| as built | 36.6% | 36.6% | 49.0% | 40.6% | 66 |
+| 32 words pushed | 46.4% | 46.4% | 60.9% | 0.1% | 52 |
+| replayed | 62.5% | 62.5% | 74.4% | 4.4% | 39 |
+
+The FPU's busy cycles are the product's `MVMUL`s (24.3 us). It works whenever it has operands, so what it lacks is T0. With no drain nothing holds T0
+back and it is still late: that part is the push loop.
+
+**With real reads and multicasts** (`1798819819`, `1798819829`) the replayed product is the session's own bit for bit, at both shapes and fidelities. At
+`[2048,8192] @ [8192,2048]` LoFi 149 -> 156-167 TFLOPS as built, 224 with the sender free, 245-249 with each unit its own unread `B`. BF16 HiFi2 stays at 105-106 as
+built: the feed binds there. `[2048,2048] @ [2048,16384]` as built varied by 30% between its two runs and is not used.
+
+**The blocked kernel has the drain too** (every gather left out, LoFi, both runs of an A B C C B A order, runs `1798820106`-`1798820213`; the temporary arms are not in the tree):
+
+| T0's `K` step | words a pair pushed | `[4,16,4]`, `[2048,2048] @ [2048,16384]` | `[6,12,7]` accumulated, `[2048,8192] @ [8192,2048]` |
+|---|--:|--:|--:|
+| as built: 33 words, over the replay buffer's 32 | 8.77 | 205-207 | 185 |
+| no drain between `B`'s tiles, padded to 33 words | 8.77 | 249 | 222-224 |
+| no drain, 30 words, replayed | 1.24 | 251-254 | 222-223 |
+
+- Here **the drain costs 20-22% and the words nothing**: something else binds at 42 cycles a pair, not identified.
+- An earlier test of the drain found under 1% in two models at HiFi2 and HiFi4, where reads or the Matrix Unit bind. This is a gain at LoFi.
+
+**What is left.** Of the 2x4 step's 145 cycles 128 are arithmetic. Then the chunk boundary: each role drains the coprocessor (`corpus::push_body`) and meets the other
+two (`dataflow::Turns::meet`), so the pipeline empties once a chunk, about a quarter of the replayed product at 32 `K` tiles a chunk. Then the feed.
+
+**An address counter cannot step a BFP `B`** (H23's plan): the unpacker finds a datum's exponent at `base + datum / 16`, so a counter a tile on reads the wrong exponents
+(`UNPACR_Regular.md`). The base must be rewritten; tt-metal does it from its replay buffer, without a drain.
+
+## Large products: the kernel binds below the LoFi line, whatever feeds it (2027-01-01, card 1)
+
+**Its verdict is corrected [above](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1):** the numbers stand, but they are the limit of our T0 loop, and the line is within reach.
+
+The bound that [compiled-programs.md](../plans/compiled-programs.md) 1.3 (Practical Test A) and
+[prefill.md](../plans/prefill.md)'s dense `A` multicast ask for before a generator is built: receivers with their
+operands in L1, and senders alone.
+
+**Conditions.** Card 1, release, main `f87f5ed4` with the probes named below, the performance contract, a BF16 `A`. Each time is
+the slope of traced copies. The stream's arms ran there and back, within 2% except at 256 rows. Other lanes built on the host. Lines: 150 TFLOPS at BF16 HiFi2 (458 us) and 220 at BF16 x BFP8 LoFi (312 us), both on
+`[2048,8192] @ [8192,2048]`.
+
+**The weight-stream kernel** (`silicon_probe_weight_stream::what_bounds_a_stream`; TFLOPS; runs `1798777109`, `1798777120`,
+`1798777225`-`1798777240`, and `1798779434` for the cut in 7 parts). "Right" says whether the arm computes the product.
+
+| `[2048,8192] @ [8192,2048]`, 32 strips, `K` in 3 parts, 96 units | Right | BF16 HiFi2 | BF16 x BFP8 LoFi |
+|---|---|--:|--:|
+| as built | yes | 105 | 149 |
+| senders' reads left out | no | 139 | 157 |
+| every unit its own `B`, unread; `A`'s strip read | no | 152 | 162 |
+| everything in L1: the kernels alone | no | **160** | **176** |
+| the same without a base rewrite a `B` tile | no | 162 | 200 |
+| movers alone (one `K` tile a chunk) | no | 106 | 160 |
+
+- It beats the blocked product's 56 and 68 TFLOPS by 1.9x and 2.2x as it stands. `weight_stream::choose` takes
+  only HiFi2 with a packed `B`, so it does not offer it here.
+- `K` in 7 parts on 112 units (`[1024,8192] @ [8192,4096]`, as many pairs a unit as 16 strips of four rows would have here): 102 as built at LoFi, 156 in L1,
+  170 without rewrites. Handing a partial on costs ~1.0 us a subblock.
+- **Cost model**, from `[2048,2048] @ [2048,16384]` at chunks of 32, 22, 16 and 11 `K` tiles (within 1%): LoFi 0.213 us a `K` tile of a 2x4 subblock and
+  0.92 us a chunk; HiFi2 0.223 and 0.87. With the hand-on it gives the cut in 3 parts within 2%. Over every cut that fits L1
+  (either operand kept, strips of two to eight rows, any parts and groups), LoFi reaches 190 TFLOPS with a feed that costs nothing, on 120 units,
+  and 200 if the parts also took the subblocks in turn; 176 and 185 with the 28 us that a strip's load was measured to take.
+
+**The blocked kernel on a grid** (`silicon_probe_performance_contract::prefill_products`, every gather left out, LoFi). A
+multicast needs rectangles, so 12 x 10 units at best: blocks of at least 6 x 7 output tiles, `[6,12,7]` on 110 units.
+
+| | us | TFLOPS | Runs |
+|---|--:|--:|---|
+| partials reloaded, as today | 412-424 | 162-167 | `1798781430`, `1798785296`, `1798785304` |
+| partials accumulated by the packer (`matmul::probe_accumulate`) | 371-383 | 179-185 | `1798781329`, `1798785288`, `1798785313` |
+| no reload and nothing in its place (wrong) | 372-373 | 184 | `1798781430`, `1798785296`, `1798785304` |
+| accumulated, no base rewrites (wrong) | 299-316, median 313 | 219 | `1798781383`, `1798782357`, `1798782385` |
+| the same, one half of `K` on half the grid (`[6,4,13]`, `[11,4,7]`), before the halves are summed | 303-320 | 215-227 | `1798782283`, `1798782291` |
+
+`[7,12,6]` and, for shapes no 12 x 10 grid holds, `[5,14,8]` and `[4,14,10]`: `1798777408`-`1798777449`. At HiFi2 `[6,8,7]` accumulated
+gives 157 (`1798781371`), against a line of 150.
+
+- **Verdict: the LoFi line is out of reach of these kernels, so no generator was built.** With every move free, kernels that
+  compute the product stop at 176-185 TFLOPS. Taking the base rewrites out as well, which nothing here can do yet, only reaches
+  the line, with nothing left for a feed. The cheapest feed measured at LoFi, each unit reading its own strip once, costs 8%.
+- **What binds** is T0: unpacking a `K` step's `B` tiles and moving their base address. HiFi2 and LoFi differ by little, so the Matrix Unit does not bind.
+- **The hardware is not the limit.** tt-metal runs this shape in these formats at 270 TFLOPS on 11 x 10 units.
+- **Packer L1 accumulation works and is nearly free here.** It gives the exact product on ttsim and the card
+  (`step241::chunks_accumulated_by_the_packer_give_the_product`, `1798782280`; at `[2048,8192] @ [8192,2048]`, `1798785288`) and costs 0-3%
+  over leaving the reload out. As built, with its gathers, the product gains 1.5%: 1,195-1,202 us against 1,216-1,221 (A B B A, `1798785288`-`1798785313`). H19 took an accumulating pack
+  over 1.35x a plain one to lose; that holds where the packs bind, not here. It rounds each chunk's sum on its own, so it is for the performance contract only.
+  `step241` and `step445` pass on card 1 (16 of 16, `1798785321`). The gate's first run on the card (`1798781323`) failed in its control alone: it read a right product that an earlier case had left in L1.
+
+**`A` handed out free to products of 128 and 256 rows** (`[m,2048] @ [2048,12352]`, BFP8 `B`, HiFi4, the performance contract; us; runs
+`1798777257` for the measured choice, `1798781455`-`1798781564` for fixed blocks, `1798777252` and `1798781586` for the stream):
+
+| Rows, `A` | Measured choice today | Best without `A`'s gathers | |
+|---|--:|--:|--:|
+| 128, BF16 | 140 | 95 (`[4,16,4]`, 97 units) | 1.47x |
+| 256, BF16 | 217 | 167 (the same block) | 1.30x |
+| 128, FP32 | 179 | 88 (`[4,16,4]`) | 2.0x |
+| 256, FP32 | 318 | 165 (`[8,8,4]`, 97 units) | 1.9x |
+
+- All four clear the 25% that the plan asks for, before the senders' own cost. At 128 rows one strip of 270 KB (BF16) goes to every unit: 15-33 us at the
+  8-18 GB/s that a stream's sender was seen to deliver, derived, beside the product's 95. At 256 rows 1.1 MB takes one sender 60-135 us, so it wants two.
+- `[4,16,4]` and `[8,8,4]` leave 23 units free for senders.
+- The weight stream at 256 rows: 210-220 as built, 162-166 without its strips' reads, 99 in L1, 208 with the movers alone. Its `B` binds.
+- Left out of the table: the 256-row arm "without any gathers" of `1798777257`, 233 TFLOPS at HiFi4, above what 112 units can compute.
 
 ## Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops (2027-01-01, cards 0 and 1)
 
@@ -17723,3 +17897,19 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Pooling by a select a tap** (2027-01-01, card 0, `32487346` against `25d9cc6c`, reference contract, `cargo xtask bench --filter bench_training::mnist_cnn`, medians of
   three runs, turn about on a quiet host): the CNN's step 24.53 and 24.51 ms -> 16.63 and 16.37 (33%; `1798789043`, `1798789268` and `1798789138`, `1798789203`), burn-flex
   1.27-1.34. No gain was predicted beforehand.
+- **`select_add` along rows, a select record a block** (2027-01-01, card 0, `e1be5496` against `aa33a21a`, reference contract, `cargo xtask bench`, before, after, after, before on a
+  quiet host; `1798820108`, `1798820158` and `1798820126`, `1798820143`). The transformer's training step: 2.27 (one run of its three 2.71) and 2.20 ms -> 1.75 and 1.74 (21% from 2.20).
+  Predicted: 20-25%. `select_add_by_length`, rows added to a `[4096, 256]` table: 128 rows 2,819 -> 1,334 us, 2,048 rows 38.80 -> 15.03 ms, 8,192 rows 154.0 -> 58.9.
+  Under `--fusion` the step is the host's: 2.27-2.70 ms, by either build. Of it the replay takes 1.65 ms and the host's note of the next step 2.0-2.7; without fusion 1.69 and
+  0.8 (`1798821829`, `1798821842`, a build that printed them, beside other builds).
+- **Training with everything in** (2027-01-01, the same build, reference contract, medians of three runs): the CNN 16.5 ms a step, 784-512-256-10 0.77 (card 0, `1798820175`). On cards 0 and 1,
+  `--filter bench_data_parallel`, two runs, a host build beside the end of each (`1798823679`, `1798823778`): MNIST 1.41-1.43 ms per 128 images, the transformer 2.97-2.99 ms per 8 sequences, 3.82-3.89
+  before `select_add` took 32 rows a kernel.
+- **LoRA on SmolLM2-1.7B** (2027-01-01, card 0, `cargo xtask bench --release --filter silicon_bench_lora`, reference contract, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW,
+  medians of nine replayed steps, one run an arm, builds of another session beside some; the step is the host's note and the replay). Two layers, each change on top of the last:
+  Burn's compositions 3,586 ms = 3,498 + 87 (`1798825349`); the products' own gradients 3,486 = 3,404 + 82 (`1798825890`); RoPE's 2,312 = 2,231 + 81 (`1798826781`); attention's 813 =
+  736 + 76 (`1798827206`); large zeros and ones repeated from one row by the card 243 = 165 + 78 (`1798828600`; predicted 250 + 79); `Strided::layout_moves` once a row and a column,
+  and intermediates' GDDR reused, 99.5 = 22 + 78 (`1798830359`; predicted a note of 50). burn-flex 7,304-7,729 ms. 24 layers: 842 = 279 + 562 (`1798830396`); the norm's and the gated activation's
+  own gradients 808 = 257 + 549 (`1798831090`; predicted 5% of the replay, got 2.3%). Without reuse 24 layers do not fit the card (`1798829677`). Performance contract 1,041 = 274 + 767
+  (`1798831261`): BFP8 weights are widened to be read transposed. In a loop, each step started while the card is at the one before (`TracedTrainingStep::start`), eight steps a run: two layers
+  79.5 (`1798835768`, alone 100.4), 24 layers 583 (`1798835951`, alone 817). That is the replay and an eighth of the note, since the first step's note overlaps with nothing; predicted 555. First losses at two layers 31.896 against burn-flex's 31.924.

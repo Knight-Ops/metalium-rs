@@ -205,10 +205,15 @@ fn check<T: tt_device::Transport>(
     zeroed(s);
 }
 
-/// The formats a model holds a streamed weight in.
-const STORED: [TileFormat; 3] = [TileFormat::BFP8, TileFormat::BFP4, TileFormat::BFP2];
+/// The formats a model holds a streamed weight in, and the fidelities each is streamed at.
+const STORED: [(TileFormat, &[Fidelity]); 4] = [
+    (TileFormat::BF16, &[Fidelity::HiFi2]),
+    (TileFormat::BFP8, &[Fidelity::HiFi2, Fidelity::Lo]),
+    (TileFormat::BFP4, &[Fidelity::HiFi2]),
+    (TileFormat::BFP2, &[Fidelity::HiFi2]),
+];
 
-/// A BF16 `A` and a `B` stored as `format`, of `[m, k, n]` tiles.
+/// A BF16 `A` and a `B` stored as `format` (BF16 or a block-float one), of `[m, k, n]` tiles.
 fn operands<T: tt_device::Transport>(
     s: &mut Session<T>,
     [m, k, n]: [usize; 3],
@@ -221,12 +226,17 @@ fn operands<T: tt_device::Transport>(
     let a = s.upload_bf16(&a, m * 32, k * 32).unwrap();
     let a = DramTensor::from_bf16(a, tt_kernels::tensor::Pad::Zero);
     let b = values(k * n * 1024, 5, false);
-    let format = BfpFormat::of(format).unwrap();
-    let b = s.upload_bfp(&b, k * 32, n * 32, format).unwrap();
+    let b = match BfpFormat::of(format) {
+        Some(format) => s.upload_bfp(&b, k * 32, n * 32, format).unwrap(),
+        None => {
+            let bits: Vec<u16> = b.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+            s.upload_bf16_weight(&bits, k * 32, n * 32).unwrap()
+        }
+    };
     (a, b)
 }
 
-/// `case` over a BF16 `A` and a stored block-float `B`, as a model holds them.
+/// `case` over a BF16 `A` and a stored `B`, as a model holds them.
 #[test]
 fn packed_operands_give_the_blocked_products_bits() {
     with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
@@ -234,13 +244,15 @@ fn packed_operands_give_the_blocked_products_bits() {
         for case @ ([m, k, n], ..) in CASES {
             // ttsim refuses a BFP2 operand (`docs/learnings/ttsim-divergence.md`, row 121).
             let on_card = cfg!(feature = "silicon");
-            for format in STORED
+            for (format, fidelities) in STORED
                 .into_iter()
-                .filter(|&f| on_card || f != TileFormat::BFP2)
+                .filter(|&(f, _)| on_card || f != TileFormat::BFP2)
             {
                 let (a, b) = operands(s, [m, k, n], format);
                 let what = format!("BF16 x {format:?}");
-                check(s, &a, &b, case, Fidelity::HiFi2, Elem::F32, &what);
+                for &fidelity in fidelities {
+                    check(s, &a, &b, case, fidelity, Elem::F32, &what);
+                }
                 s.free(a).unwrap();
                 s.free(b).unwrap();
             }
@@ -597,7 +609,22 @@ fn a_stream_with_work_left_out_still_ends() {
         no_setup: true,
         ..cut
     };
+    let no_strip = Probe {
+        no_strip: true,
+        ..none
+    };
+    let one_tile = Probe {
+        one_tile: true,
+        ..none
+    };
+    let kernel = Probe {
+        no_strip: true,
+        ..read
+    };
     let wrong = [
+        (Feed::Stream, no_strip),
+        (Feed::Own, kernel),
+        (Feed::Stream, one_tile),
         (Feed::Stream, read),
         (Feed::Stream, data),
         (Feed::Stream, half),
@@ -634,6 +661,8 @@ fn a_stream_with_work_left_out_still_ends() {
             };
             let want = run(Feed::Stream, none);
             for &(feed, p, same) in &arms {
+                // A chunk of one tile has no other to leave out.
+                let same = same || (p.one_tile && shape.kq == 1);
                 let got = run(feed, p) == want;
                 assert_eq!(got, same, "{tiles:?} {shape:?} {feed:?} {p:?}");
             }

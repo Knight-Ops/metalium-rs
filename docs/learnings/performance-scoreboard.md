@@ -76,9 +76,10 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 | ViT-Tiny forward, 224x224, batch 1, *R*, traced | **7.89 ms** (the same run) | 106-107 ms | |
 | the two run eagerly, `TT_SPREAD=work:64:4` | 145.9 and 116.2 ms (`1793119700`) | as above | host submission |
 | MNIST training, 784-512-256-10, batch 64, traced (`tt-mnist`) | **0.76-0.78 ms** a step (card 0, `1798787837`, `1798787901`, 2027-01-01) | 3.83-3.85 ms | a replay's start |
-| MNIST CNN training (`tt-mnist --model cnn`), batch 64, traced | **16.4-16.6 ms** a step (card 0, `1798789138`, `1798789203`, 2027-01-01; before L1 planning) | 1.30-1.31 ms | |
-| Transformer training (`tt-mnist --model transformer`), traced | **2.42-2.43 ms** a step (card 0, `1798789579`, `1798789585`, 2027-01-01; before L1 planning) | 3.84-3.85 ms | |
-| Data-parallel training over two cards' Ethernet, resident data | MNIST **1.42-1.46 ms** per 128 images; transformer **3.82-3.89 ms** per 8 sequences (cards 0 and 1, `1798799529`, `1798799599`, `1798799670`, 2027-01-01) | 7.51-7.73 ms; 7.71-7.83 ms | the replay start and the exchange |
+| MNIST CNN training (`tt-mnist --model cnn`), batch 64, traced | **16.5 ms** a step (card 0, `1798820175`, 2027-01-01) | 1.31 ms | |
+| Transformer training (`tt-mnist --model transformer`), traced | **1.74-1.75 ms** a step (card 0, `1798820126`, `1798820143`, 2027-01-01) | 3.83-3.87 ms | |
+| LoRA on SmolLM2-1.7B, 24 layers, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW, traced, *R* (`silicon_bench_lora`) | **583 ms** a step in a loop, 1,760 tokens/s; 817 alone (card 0, `1798835951`, 2027-01-01) | 7,300-7,730 ms for two layers, where the card takes 79 | the products' reads |
+| Data-parallel training over two cards' Ethernet, resident data | MNIST **1.41-1.43 ms** per 128 images; transformer **2.97-2.99 ms** per 8 sequences (cards 0 and 1, `1798823679`, `1798823778`, 2027-01-01) | 7.71-7.88 ms; 7.71-7.75 ms | the replay start and the exchange |
 
 ### Memory, NoC and Ethernet
 
@@ -127,6 +128,7 @@ Slope-timed on the card's session unless named; 120 tiles, card 0. TFLOPS:
 | `[2048,2048] @ [2048,16384]`, BF16 x BF16 HiFi2 | **70.5** (`1795725862`, 2026-11-26); 2-D multicast `[7,8,7]`, opt-in, 82.7 (`1795726139`) |
 | the same, BF16 x BFP8 LoFi | **100.0** (`1795725862`); 2-D multicast 89.4, or 96.2 at `[8,4,9]` (`1794757949`) |
 | `[2048,8192] @ [8192,2048]`, F32 x BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 49.3 / 56.0 / 68.0 (`1794330574`, 2026-11-10) |
+| the same, in the weight-stream kernel, which the chooser does not offer here: BF16 HiFi2 / BF16 x BFP8 LoFi | 105 / 149 (`1798777109`, `1798777120`, card 1, 2027-01-01) |
 | Through Burn with an F32 `B`, *R* (`matmul_throughput`): the two shapes above | 30.4 / 14.5 (`1793388902`, 2026-10-30) |
 
 ## Parity with tt-metal, same card
@@ -141,8 +143,8 @@ differ, tt-metal's published numbers and how to run the comparison again:
 | SmolLM2-1.7B decode, batch 1 | **7.54-7.58 ms** *P*, 9.90 *R* | 10.55 ms performance (BFP4/BFP8), 11.3 all BF16, 12.24 accuracy (~128-token prompts) | 0.72x its time |
 | decode, batch 32 | **17.2-17.4 ms**, 1,842-1,861 tokens/s | 24.82 ms, 1,289 tokens/s | 1.43x ahead after 32 tokens; 0.87x after 256, measured before streamed blocks |
 | prefill, ~128 tokens | 4,832 tokens/s | ~6,600 tokens/s (first token after 18.3 ms) | 1.4x behind |
-| GEMM `2048x8192x2048`, BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 55.9 / 56.0 / 68.0 TFLOPS | 117 / 204 / 315 (BFP8 LoFi) | 2.1-4.6x behind |
-| GEMM `2048x2048x16384`, BF16 HiFi2 / BF16 x BFP8 LoFi | 70.5 / 100.0 TFLOPS | 122 / 192 (BFP8 LoFi) | 1.7-1.9x behind |
+| GEMM `2048x8192x2048`, BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 55.9 / 56.0 / 68.0 TFLOPS | 117 / 204 / 270 (315 with a BFP8 `A`) | 2.1-4.0x behind |
+| GEMM `2048x2048x16384`, BF16 HiFi2 / BF16 x BFP8 LoFi | 70.5 / 100.0 TFLOPS | 122 / 183 (192 with a BFP8 `A`) | 1.7-1.8x behind |
 | Decode products, 24 layers and head, 32 rows, derived sums | 10.67 ms BF16 x BFP8 HiFi2, 10.68 LoFi (`1794332034`, before streamed blocks) | 6.41 BFP8 HiFi2, 4.22 BFP8 LoFi | 1.7-2.5x behind |
 | Decode products, one row | 6.99 ms BF16 x BFP8 HiFi2 (`1794348097`) | not measured | |
 | Qwen3.5-4B decode, batch 1 | **26.61 ms**, host | 38.0 ms on the card, 44-46 host | 0.70x its card time |

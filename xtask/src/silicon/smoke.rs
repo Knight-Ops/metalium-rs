@@ -122,6 +122,7 @@ pub const SMOKE: &[&str] = &[
     "step179_nhwc_conv_pool::",
     "step494_conv_backward::",
     "step495_pool_tables::",
+    "step497_trained_ops::",
     // A native `cat` and `repeat_dim`: one row gather or one element repack, not a zero-fill
     // and a `slice_assign` a piece.
     "step180_native_cat::",

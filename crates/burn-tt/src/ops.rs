@@ -33,6 +33,7 @@ mod cross;
 mod ctc;
 mod deform_conv;
 pub(crate) mod delta_rule;
+pub(crate) mod differentiated;
 mod eltwise;
 mod exact_matmul;
 mod expert_combine;
@@ -65,6 +66,7 @@ mod sink_attention;
 mod sort;
 mod storage_cast;
 mod top_k;
+pub(crate) mod trained_attention;
 pub mod transaction;
 mod views;
 

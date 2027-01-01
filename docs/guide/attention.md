@@ -222,6 +222,7 @@ same result there, which is how burn-flex checks it.
 | One op for a step | `step209_attention_rows`, `step273_bf16_kv_cache`, `step281_attention_sinks` |
 | Composition, long softmax | `step83_attention`, `step183_attention_jobs`, `step230_softmax_rows` |
 | Blocks of keys | `step332_attention_flash`, `step366_attention_online`, `step385_flash_any_length`, `step397_attention_bounded` |
+| Gradients (`burn_tt::attention` on `Autodiff`) | `step497_trained_ops` |
 | Named refusals | `step380_attention_fallback_named` |
 | Cache | `step185_fixed_decode`, `step199_in_place_cache_write`, `step437_block_cache`, `step438_burn_block_cache` |
 | Chosen keys | `step434_wide_top_k`, `step435_select_blocks`, `step436_chosen_attention`, and `chosen_keys`' own tests |
