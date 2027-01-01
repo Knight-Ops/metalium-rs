@@ -9,7 +9,8 @@
 //! **Numbers.** An optimizer's formulas hold numbers that change from step to step: the learning rate, Adam's
 //! bias corrections, a loss scale. Numbers that were the same in every step noted so far are built into the
 //! capture. Each of the others is a slot in one small tensor that the ops read; numbers that changed alike share
-//! one.
+//! one. On `Tt` a fused op has its numbers built in; one of those that moved is taken out of the fused op, in the
+//! notes after it ([`note::apart`]), so it has a slot as the rest do.
 //!
 //! **State.** A replay leaves the new state in the buffers of the old one. The state that the noted step made is
 //! then given these buffers, so [`TracedTrainingStep::state`] is the real state: its tensors are the card's, and
@@ -30,7 +31,6 @@ pub(crate) use state::listed;
 pub use state::{tensors_read_by, StepState};
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -117,9 +117,13 @@ pub struct TracedTrainingStep<S, F> {
     eager: usize,
     answers: Answers,
     /// The step last noted.
-    last: Option<Rc<Noted>>,
+    last: Option<Arc<Noted>>,
     /// The numbers of the noted steps that were `last` but for them, each with the count of steps before it.
     seen: Vec<(usize, Vec<u32>)>,
+    /// Which of these numbers moved before the first of `seen`.
+    moved: Vec<bool>,
+    /// Which of the numbers offered to fused ops ([`Noted::fused`]) have moved from one step to another.
+    apart: Arc<[bool]>,
     capture: Option<Captured>,
 }
 
@@ -127,8 +131,10 @@ pub struct TracedTrainingStep<S, F> {
 struct Captured {
     device: TtDevice,
     trace: EngineTrace,
-    noted: Rc<Noted>,
+    noted: Arc<Noted>,
     loss: TtTensor,
+    /// Which of the numbers offered to fused ops are not built in ([`TracedTrainingStep::apart`], as it was).
+    apart: Arc<[bool]>,
     /// The slot of each of the step's numbers; `None` for one that is built in.
     slots: Vec<Option<usize>>,
     /// The tensor that holds the slots, if there are any.
@@ -165,6 +171,21 @@ impl Captured {
         let bits = values.into_iter().map(Option::unwrap_or_default);
         Ok(bits.map(f32::from_bits).collect())
     }
+
+    /// Why `now` is not the captured step, if it is for a number that a fused op has built in.
+    fn moved_in_a_fused_op(&self, now: &Noted) -> Option<String> {
+        let (then, now) = (&self.noted.fused, &now.fused);
+        if then.len() != now.len() {
+            return None;
+        }
+        let built_in = |i: &usize| !self.apart.get(*i).copied().unwrap_or(false);
+        let i = (0..then.len()).find(|i| built_in(i) && then[*i] != now[*i])?;
+        Some(format!(
+            "number {i} of the step's fused ops is built into the capture, {:?}, and it computes with {:?}",
+            f32::from_bits(then[i]),
+            f32::from_bits(now[i])
+        ))
+    }
 }
 
 impl Drop for Captured {
@@ -175,16 +196,16 @@ impl Drop for Captured {
     }
 }
 
-/// For every number of a step, its slot: numbers that were the same in all of `seen` have none, and those that
-/// changed alike share one.
-fn slots_of(seen: &[(usize, Vec<u32>)]) -> Vec<Option<usize>> {
+/// For every number of a step, its slot: numbers that were the same in all of `seen`, and have not `moved` before,
+/// have none, and those that changed alike share one.
+fn slots_of(seen: &[(usize, Vec<u32>)], moved: &[bool]) -> Vec<Option<usize>> {
     let Some((_, last)) = seen.last() else {
         return Vec::new();
     };
     let mut slots: HashMap<Vec<u32>, usize> = HashMap::new();
     let slot = |i: usize| {
         let values: Vec<u32> = seen.iter().map(|(_, step)| step[i]).collect();
-        let changed = values.iter().any(|v| *v != values[0]);
+        let changed = moved[i] || values.iter().any(|v| *v != values[0]);
         changed.then(|| {
             let next = slots.len();
             *slots.entry(values).or_insert(next)
@@ -193,9 +214,14 @@ fn slots_of(seen: &[(usize, Vec<u32>)]) -> Vec<Option<usize>> {
     (0..last.len()).map(slot).collect()
 }
 
+/// A number's bits without its sign: an op may run as another of the negated number.
+fn magnitude(bits: u32) -> u32 {
+    bits & 0x7fff_ffff
+}
+
 /// A step noted: what it did, and the state it leaves, whose changed tensors have no buffer yet.
 struct NotedStep<S> {
-    noted: Rc<Noted>,
+    noted: Arc<Noted>,
     state: S,
     before: Vec<TtTensor>,
     after: Vec<TtTensor>,
@@ -328,8 +354,8 @@ where
     /// given data for; each step writes its data over them.
     ///
     /// `step` depends on nothing but its arguments and what the caller sets between steps (a rate that follows
-    /// the last loss). It runs once for a replayed step and up to twice for another, so what it counts itself
-    /// belongs in the state. What it makes on the host is the same in every step (a mask), it reads nothing back
+    /// the last loss). It runs once for a replayed step and up to three times for another, so what it counts
+    /// itself belongs in the state. What it makes on the host is the same in every step (a mask), it reads nothing back
     /// there, and it draws no random numbers.
     pub fn new(inputs: &[&TtTensor], state: S, step: F) -> Result<Self, TtError> {
         let Some(first) = inputs.first() else {
@@ -354,6 +380,8 @@ where
             answers: server::run(device, |e, _| Answers::of(e)),
             last: None,
             seen: Vec::new(),
+            moved: Vec::new(),
+            apart: [].into(),
             capture: None,
         })
     }
@@ -412,7 +440,8 @@ where
                     .enumerate()
                     .filter_map(|(i, t)| Some((buffer_of(t)?, Token::Input(i)))),
             );
-        let open = note::note(self.device, known, self.answers)?;
+        let apart = self.capture.as_ref().map_or(&self.apart, |c| &c.apart);
+        let open = note::note(self.device, known, self.answers, apart.clone())?;
         let _training = Capturing::noting(self.device);
         let mut state = self.state.clone();
         let loss = (self.step)(&mut state, &self.inputs, self.taken);
@@ -427,26 +456,53 @@ where
             ));
         }
         Ok(NotedStep {
-            noted: Rc::new(noted),
+            noted: Arc::new(noted),
             state,
             before,
             after,
         })
     }
 
-    /// Keep what `now` computes with. The same step noted twice counts once.
-    fn saw(&mut self, now: &Rc<Noted>) {
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|last| last.differs(now).is_some())
-        {
+    /// Keep what `now` computes with. The same step noted twice counts once. Whether a number of a fused op was
+    /// found to have moved that was not known to: the next note is another.
+    fn saw(&mut self, now: &Arc<Noted>) -> bool {
+        let last = self.last.replace(now.clone());
+        let last = last.as_deref();
+        if last.is_none_or(|last| last.differs(now).is_some()) {
+            // This step, noted with other numbers kept apart, is other ops with the same numbers.
+            let again = self
+                .seen
+                .last()
+                .is_some_and(|(step, _)| *step == self.taken);
+            let moved = last.filter(|_| again);
+            let moved = moved.map_or_else(Vec::new, |last| self.moved_numbers(last));
+            let has_moved = |bits| moved.contains(&magnitude(bits));
+            self.moved = now.numbers.iter().map(|n| has_moved(n.bits)).collect();
             self.seen.clear();
         }
         self.seen.retain(|(step, _)| *step != self.taken);
         let bits = now.numbers.iter().map(|n| n.bits).collect();
         self.seen.push((self.taken, bits));
-        self.last = Some(now.clone());
+        let Some(last) = last.filter(|last| last.fused.len() == now.fused.len()) else {
+            return false;
+        };
+        let known = |i| self.apart.get(i).copied().unwrap_or(false);
+        let moved = last.fused.iter().zip(&now.fused).enumerate();
+        let moved: Arc<[bool]> = moved.map(|(i, (a, b))| known(i) || a != b).collect();
+        let more = (0..moved.len()).any(|i| moved[i] && !known(i));
+        self.apart = moved;
+        more
+    }
+
+    /// The magnitudes, in the step `last` noted, of its numbers that have moved: those of ops of their own, and
+    /// those that fused ops were offered.
+    fn moved_numbers(&self, last: &Noted) -> Vec<u32> {
+        let own = slots_of(&self.seen, &self.moved);
+        let own = own.iter().zip(&last.numbers);
+        let own = own.filter_map(|(slot, n)| slot.map(|_| n.bits));
+        let fused = self.apart.iter().zip(&last.fused);
+        let fused = fused.filter_map(|(&apart, &bits)| apart.then_some(bits));
+        own.chain(fused).map(magnitude).collect()
     }
 
     /// A step without a capture to replay: op by op, or as the capture once two steps were the same but for their
@@ -460,14 +516,22 @@ where
         // onto the card what the step keeps there.
         let noted = match self.taken {
             0 => None,
-            _ => Some(self.note()?),
+            _ => {
+                let mut now = self.note()?;
+                let mut other = self.last.as_ref().and_then(|last| last.differs(&now.noted));
+                // Noted as the steps after it will be, for the next to be compared with.
+                if self.saw(&now.noted) {
+                    now = self.note()?;
+                    other = self.last.as_ref().and_then(|last| last.differs(&now.noted));
+                    self.saw(&now.noted);
+                }
+                Some((now, other))
+            }
         };
         let note = t0.elapsed();
         let mut unsettled = "it was never noted".to_string();
         let mut ready = None;
-        if let Some(now) = noted {
-            let other = self.last.as_ref().and_then(|last| last.differs(&now.noted));
-            self.saw(&now.noted);
+        if let Some((now, other)) = noted {
             match (other, now.changed()) {
                 (Some(how), _) | (None, Err(how)) => unsettled = how,
                 (None, Ok(changed)) if self.seen.len() > 1 => ready = Some((now, changed)),
@@ -515,7 +579,7 @@ where
     /// loss.
     fn captured(&mut self, noted: NotedStep<S>, changed: Vec<usize>) -> Result<TtTensor, TtError> {
         let device = self.device;
-        let slots = slots_of(&self.seen);
+        let slots = slots_of(&self.seen, &self.moved);
         let mut values = vec![0.0; slots.iter().flatten().max().map_or(0, |m| m + 1)];
         for (slot, n) in slots.iter().zip(&noted.noted.numbers) {
             if let Some(s) = slot {
@@ -531,7 +595,14 @@ where
         server::run(device, |e, _| e.begin_trace())?;
         let mut guard = Capturing::new(device, true);
         let numbers_id = numbers.as_ref().map(|n| n.id);
-        let open = note::follow(device, noted.noted.clone(), slots.clone(), numbers_id)?;
+        let apart = self.apart.clone();
+        let open = note::follow(
+            device,
+            noted.noted.clone(),
+            apart.clone(),
+            slots.clone(),
+            numbers_id,
+        )?;
         let mut state = self.state.clone();
         let loss = (self.step)(&mut state, &self.inputs, self.taken);
         let after = state.tensors();
@@ -543,6 +614,7 @@ where
         server::copy_all_into(device, copies.collect())?;
         // Inside the capture, as the rest of what it made: the trace has their GDDR, for its replays.
         drop((state, after));
+        note::settle();
         guard.open = false;
         let ended = server::run(device, |e, _| e.end_trace());
 
@@ -560,6 +632,7 @@ where
             trace: ended?,
             noted: noted.noted,
             loss: loss.clone(),
+            apart,
             slots,
             numbers,
             changed,
@@ -575,7 +648,8 @@ where
             unreachable!("`start` replays only with a capture");
         };
         let changed = capture.changed.iter().map(|(i, _)| *i);
-        let values = match capture.noted.differs(&now.noted) {
+        let moved = capture.moved_in_a_fused_op(&now.noted);
+        let values = match moved.or_else(|| capture.noted.differs(&now.noted)) {
             Some(how) => Err(how),
             None => changed
                 .clone()

@@ -241,6 +241,8 @@ pub const SMOKE: &[&str] = &[
     "step486_numbers_read::",
     // A replayed training step with its optimizer's moments and changing numbers, bit for bit the eager one.
     "step487_traced_training::",
+    // ... and on `Autodiff<Tt>`, whose ops are fused on another thread than the one that notes them.
+    "step490_traced_fused_training::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.

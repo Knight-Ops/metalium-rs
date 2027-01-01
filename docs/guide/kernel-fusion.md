@@ -162,7 +162,7 @@ itself. It is never in a shippable build; its gate is `probe_ttinsn_push`. The m
 | `step285_element_wise_chains`, `step308_moe_glue_chain` | graphs of element-wise ops |
 | `step193_fusion_decode_trace` | a traced decode step on `Tt` equals `TtBackend`'s |
 | `step12_mnist` | `add` then `relu` in the forward pass |
-| `step161_fusion_scalar_guard`, `step484_fusion_training` | a `relu` whose scalars are not zero; a `relu` whose input or mask is read again, and training steps on `Autodiff<Tt>` |
+| `step161_fusion_scalar_guard`, `step484_fusion_training`, `step490_traced_fused_training` | a `relu` whose scalars are not zero; a `relu` whose input or mask is read again, and training steps on `Autodiff<Tt>`; the same from a trace |
 | `step231_ttinsn_push` | fused against pushed bits, a mutated control, a reused address |
 
 Unit tests beside the code cover near misses, `emit` / `validate` / `execute`, and the rows links may touch.

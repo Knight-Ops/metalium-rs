@@ -43,6 +43,7 @@ mod host_rows;
 mod matmul_mode;
 pub mod mesh_group;
 pub mod mesh_pair;
+mod native;
 mod numerics;
 pub mod opener;
 mod ops;
@@ -68,6 +69,7 @@ mod views;
 pub use error::TtError;
 pub use host_rows::{rows_from_host, rows_to_host, TileRows};
 pub use matmul_mode::MatmulMode;
+pub use native::NativeBackend;
 pub use numerics::{numerics, Numerics};
 #[doc(hidden)]
 pub use ops::attention_fallbacks_named;

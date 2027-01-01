@@ -16,7 +16,9 @@ use burn::optim::{GradientsParams, Optimizer};
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::{Tensor, TensorPrimitive};
 use burn_tt::distributed::ReduceOp;
-use burn_tt::TtBackend;
+use burn_tt::{NativeBackend, TtBackend};
+
+use crate::trace::TrainingBackend;
 
 /// How a step's gradients are combined across replicas.
 pub trait Reducer<B: Backend> {
@@ -32,20 +34,20 @@ pub trait Reducer<B: Backend> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TtReducer;
 
-impl Reducer<TtBackend> for TtReducer {
+impl<B: NativeBackend> Reducer<B> for TtReducer {
     fn all_reduce<const D: usize>(
         &self,
-        parts: Vec<Tensor<TtBackend, D>>,
+        parts: Vec<Tensor<B, D>>,
         op: ReduceOp,
-    ) -> Vec<Tensor<TtBackend, D>> {
+    ) -> Vec<Tensor<B, D>> {
         let prims = parts
             .into_iter()
-            .map(|t| t.into_primitive().tensor())
+            .map(|t| B::float_native(t.into_primitive().tensor()))
             .collect();
         burn_tt::distributed::all_reduce(prims, op)
             .unwrap_or_else(|e| panic!("all-reduce of the gradients: {e}"))
             .into_iter()
-            .map(|t| Tensor::from_primitive(TensorPrimitive::Float(t)))
+            .map(|t| Tensor::from_primitive(TensorPrimitive::Float(B::float_from_native(t))))
             .collect()
     }
 }
@@ -204,18 +206,19 @@ where
 
 /// Every float parameter's gradient in `grads`, in `model`'s visiting order, as the card's
 /// tensors. A parameter with no gradient panics: a data-parallel step reduces them all.
-fn grads_in_order<B: AutodiffBackend<InnerBackend = TtBackend>, M: AutodiffModule<B>>(
+fn grads_in_order<B: TrainingBackend, M: AutodiffModule<B>>(
     model: &M,
     mut grads: GradientsParams,
 ) -> Vec<burn_tt::TtTensor> {
     struct Take<'a>(&'a mut GradientsParams, Vec<burn_tt::TtTensor>);
-    impl<B: AutodiffBackend<InnerBackend = TtBackend>> ModuleVisitor<B> for Take<'_> {
+    impl<B: TrainingBackend> ModuleVisitor<B> for Take<'_> {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
             let g = self
                 .0
-                .remove::<TtBackend, D>(param.id)
+                .remove::<B::InnerBackend, D>(param.id)
                 .unwrap_or_else(|| panic!("no gradient for parameter {}", param.id));
-            self.1.push(g.into_primitive().tensor());
+            self.1
+                .push(B::InnerBackend::float_native(g.into_primitive().tensor()));
         }
     }
     let mut take = Take(&mut grads, Vec::new());
@@ -224,20 +227,17 @@ fn grads_in_order<B: AutodiffBackend<InnerBackend = TtBackend>, M: AutodiffModul
 }
 
 /// `grads` (one a parameter, in `model`'s visiting order) as a `GradientsParams`.
-fn grads_from_order<B: AutodiffBackend<InnerBackend = TtBackend>, M: AutodiffModule<B>>(
+fn grads_from_order<B: TrainingBackend, M: AutodiffModule<B>>(
     model: &M,
     grads: Vec<burn_tt::TtTensor>,
 ) -> GradientsParams {
     struct Give<I>(I, GradientsParams);
-    impl<B: AutodiffBackend<InnerBackend = TtBackend>, I: Iterator<Item = burn_tt::TtTensor>>
-        ModuleVisitor<B> for Give<I>
-    {
+    impl<B: TrainingBackend, I: Iterator<Item = burn_tt::TtTensor>> ModuleVisitor<B> for Give<I> {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
             let g = self.0.next().expect("a gradient a parameter");
-            self.1.register::<TtBackend, D>(
-                param.id,
-                Tensor::from_primitive(TensorPrimitive::Float(g)),
-            );
+            let g = B::InnerBackend::float_from_native(g);
+            let g = Tensor::from_primitive(TensorPrimitive::Float(g));
+            self.1.register::<B::InnerBackend, D>(param.id, g);
         }
     }
     let mut give = Give(grads.into_iter(), GradientsParams::new());
@@ -297,19 +297,22 @@ pub struct TracedDp<M> {
     pub replicas: Vec<M>,
 }
 
-type Ad = burn::backend::Autodiff<TtBackend>;
-
-impl<M: AutodiffModule<Ad>> TracedDp<M> {
+impl<M> TracedDp<M> {
     /// Capture both traces on every rank, which runs step 0. `inputs[r]` are rank `r`'s batch
     /// tensors on its card (each owning its buffer: every later step writes it), and
     /// `loss(model, inputs)` builds that rank's loss from them. Returns step 0's loss a rank.
-    pub fn capture<O: Optimizer<M, Ad>>(
+    pub fn capture<B, O>(
         replicas: Vec<M>,
         optims: &mut [O],
         lr: f64,
         inputs: &[Vec<burn_tt::TtTensor>],
-        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
-    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<B, 1>,
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError>
+    where
+        B: TrainingBackend,
+        M: AutodiffModule<B>,
+        O: Optimizer<M, B>,
+    {
         use burn::tensor::ops::FloatTensorOps;
         use burn::tensor::TensorData;
         use burn_tt::distributed::fold;
@@ -612,20 +615,20 @@ impl core::fmt::Display for DpBreakdown {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EthReducer;
 
-impl Reducer<TtBackend> for EthReducer {
+impl<B: NativeBackend> Reducer<B> for EthReducer {
     fn all_reduce<const D: usize>(
         &self,
-        parts: Vec<Tensor<TtBackend, D>>,
+        parts: Vec<Tensor<B, D>>,
         op: ReduceOp,
-    ) -> Vec<Tensor<TtBackend, D>> {
+    ) -> Vec<Tensor<B, D>> {
         let prims = parts
             .into_iter()
-            .map(|t| t.into_primitive().tensor())
+            .map(|t| B::float_native(t.into_primitive().tensor()))
             .collect();
         burn_tt::distributed::all_reduce_with(&burn_tt::mesh_pair::Ethernet, prims, op)
             .unwrap_or_else(|e| panic!("all-reduce of the gradients over Ethernet: {e}"))
             .into_iter()
-            .map(|t| Tensor::from_primitive(TensorPrimitive::Float(t)))
+            .map(|t| Tensor::from_primitive(TensorPrimitive::Float(B::float_from_native(t))))
             .collect()
     }
 }
@@ -659,17 +662,22 @@ pub enum TracedReplicas<M> {
     Ethernet(TracedDpMesh<M>),
 }
 
-impl<M: AutodiffModule<Ad>> TracedReplicas<M> {
+impl<M> TracedReplicas<M> {
     /// [`TracedDp::capture`] or [`TracedDpMesh::capture`], a replica on each of `devices`.
-    pub fn capture<O: Optimizer<M, Ad>>(
+    pub fn capture<B, O>(
         link: Link,
         devices: &[burn_tt::TtDevice],
         replicas: Vec<M>,
         optims: &mut [O],
         lr: f64,
         inputs: &[Vec<burn_tt::TtTensor>],
-        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
-    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<B, 1>,
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError>
+    where
+        B: TrainingBackend,
+        M: AutodiffModule<B>,
+        O: Optimizer<M, B>,
+    {
         match link {
             Link::Host => TracedDp::capture(replicas, optims, lr, inputs, loss)
                 .map(|(t, losses)| (Self::Host(t), losses)),
@@ -712,18 +720,23 @@ pub enum Exchange {
     Bucketed,
 }
 
-impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
+impl<M> TracedDpMesh<M> {
     /// Capture on the pair `devices` (card 0's, card 1's), which runs step 0: as
     /// [`TracedDp::capture`], the gradients bucketed ([`Exchange::Bucketed`]). Returns step 0's
     /// loss a card.
-    pub fn capture<O: Optimizer<M, Ad>>(
+    pub fn capture<B, O>(
         devices: [burn_tt::TtDevice; 2],
         replicas: Vec<M>,
         optims: &mut [O],
         lr: f64,
         inputs: &[Vec<burn_tt::TtTensor>],
-        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
-    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<B, 1>,
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError>
+    where
+        B: TrainingBackend,
+        M: AutodiffModule<B>,
+        O: Optimizer<M, B>,
+    {
         Self::capture_with(
             devices,
             replicas,
@@ -736,15 +749,20 @@ impl<M: AutodiffModule<Ad>> TracedDpMesh<M> {
     }
 
     /// [`TracedDpMesh::capture`], the gradients exchanged as `exchange` says.
-    pub fn capture_with<O: Optimizer<M, Ad>>(
+    pub fn capture_with<B, O>(
         devices: [burn_tt::TtDevice; 2],
         replicas: Vec<M>,
         optims: &mut [O],
         lr: f64,
         inputs: &[Vec<burn_tt::TtTensor>],
-        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<Ad, 1>,
+        loss: impl Fn(&M, &[burn_tt::TtTensor]) -> Tensor<B, 1>,
         exchange: Exchange,
-    ) -> Result<(Self, Vec<f32>), burn_tt::TtError> {
+    ) -> Result<(Self, Vec<f32>), burn_tt::TtError>
+    where
+        B: TrainingBackend,
+        M: AutodiffModule<B>,
+        O: Optimizer<M, B>,
+    {
         use burn_tt::distributed::{fold, Transport};
         use burn_tt::mesh_pair::{Ethernet, PairTrace};
         use burn_tt::{OutputPayload, TtError};

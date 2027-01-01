@@ -120,10 +120,28 @@ fn mnist_default() {
 
 #[test]
 #[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
+fn mnist_default_fused() {
+    mnist("MNIST 784-512-256-10 fused", &["--fusion", "--train-trace"]);
+}
+
+#[test]
+#[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
 fn transformer() {
+    transformer_with("transformer", &[]);
+}
+
+#[test]
+#[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
+fn transformer_fused() {
+    transformer_with("transformer fused", &["--fusion", "--train-trace"]);
+}
+
+fn transformer_with(key: &str, extra: &[&str]) {
     let (mut card, mut host) = (Vec::new(), Vec::new());
     for _ in 0..RUNS {
-        let out = tt_mnist(&["--model", "transformer"]);
+        let mut args = vec!["--model", "transformer"];
+        args.extend_from_slice(extra);
+        let out = tt_mnist(&args);
         let ms = |who: &str| -> f64 {
             out.lines()
                 .find(|l| l.contains(who) && l.contains("ms/step"))
@@ -151,6 +169,6 @@ fn transformer() {
             finals[1]
         );
     }
-    report("tt-mnist transformer training, card", card);
-    report("tt-mnist transformer training, burn-flex", host);
+    report(&format!("tt-mnist {key} training, card"), card);
+    report(&format!("tt-mnist {key} training, burn-flex"), host);
 }
