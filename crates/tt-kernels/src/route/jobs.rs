@@ -89,7 +89,7 @@ impl Kernel {
                 }
             });
             roles.computes(None, |math| math.code(&code));
-            roles.packs(None, |pack| {
+            roles.packs(|pack| {
                 for (&slot, &row) in made_at.iter().zip(makes) {
                     pack.pack_tile(AT_GPR, slot, row);
                 }

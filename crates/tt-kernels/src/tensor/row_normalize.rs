@@ -9,7 +9,7 @@ use super::alloc::DramAlloc;
 use super::eltwise::{eltwise_rows, f32_result_formats, result_elem};
 use super::error::{Result, TensorError};
 use super::matmul_dram::batched::block_ref;
-use super::programs::{placed_run, RowsOp, RunSlots};
+use super::programs::{placed_rms_division, placed_run, RowsOp, RunSlots};
 use super::row_statistic::{packed_statistic_programs, row_programs};
 use super::row_twins::packed_twin_writes;
 use super::work::{last_tile, runs, scratch, Chain, Job, Step, Work};
@@ -78,7 +78,13 @@ impl Applied {
     /// The kernels over `tiles` tiles.
     fn kernels(&self, tiles: usize, at: &AppliedAt) -> Result<(Step, Option<Step>)> {
         let slots = RunSlots::unary(tiles, at.a, at.applied).by_column(at.statistic);
-        let applied = placed_run(self.by_statistic, slots, self.formats())?;
+        // A row is divided by nothing but its root mean square; its clip multiplies it.
+        let applied = match self.by_statistic.kind {
+            kind_sfpu::DIV => {
+                placed_rms_division(self.by_statistic.rows, slots, self.formats().out)?
+            }
+            _ => placed_run(self.by_statistic, slots, self.formats())?,
+        };
         let scaled = match (self.by_scale, at.scale) {
             (Some(op), Some([scale, products])) => {
                 let slots = RunSlots::unary(tiles, at.applied, products).by(scale);

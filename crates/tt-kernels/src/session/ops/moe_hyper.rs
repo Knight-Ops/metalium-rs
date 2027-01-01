@@ -109,6 +109,8 @@ impl<T: Transport> Session<T> {
         eps: f32,
     ) -> Result<(DramTensor, DramTensor), TensorError> {
         let units = self.units.len().max(1);
+        let packed = self.kept_packed_row(scale)?;
+        let scale = crate::hyper_fused::ScaleRow::new(scale, packed.as_ref());
         let work = self.dram_state().and_then(|d| {
             let write = crate::hyper_fused::Residual { y, w };
             crate::hyper_fused::hyper_write_norm(&mut d.alloc, x, write, scale, streams, eps, units)

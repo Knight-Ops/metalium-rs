@@ -117,6 +117,76 @@ fn prep_g_beta_and_decay_masks_match_host_formula() {
     }
 }
 
+/// The exponentials a row or a tile shares are worked out once and stored across: each tile [`prep_g_beta_code`] and
+/// [`decay_masks_code`] leave is the element-wise `EXP` of the whole tile of its arguments, every bit, for running
+/// sums of any size, zero, infinite and NaN.
+#[test]
+fn shared_exponentials_are_the_element_wise_op_s_bit_for_bit() {
+    use crate::sfpu::ops::{code_for, kind_sfpu};
+    // `kind` of whole tiles.
+    let whole = |kind, a: &[u32], b: &[u32]| {
+        let (_, code) = code_for(kind, [0.0; 2], Broadcast::None).unwrap();
+        let mut v = Vector::new();
+        v.put_tile(sk::A_ROW as usize, a);
+        v.put_tile(sk::B_ROW as usize, b);
+        v.run(&code.expand()).unwrap();
+        v.tile(sk::OUT_ROW as usize).to_vec()
+    };
+    let none = [0u32; 1024];
+    let exp = |a: &[u32]| whole(kind_sfpu::EXP, a, &none);
+    let less = |a: &[u32], b: &[u32]| whole(crate::kind::SUB, a, b);
+    const INF: f32 = f32::INFINITY;
+    const NAN: f32 = f32::from_bits(0xffc0_1234);
+    // Steps of the sum: the rows' gates.
+    let gates: [fn(usize) -> f32; 5] = [
+        |r| -0.02 * r as f32,
+        |r| if r % 2 == 0 { 30.0 } else { -33.0 },
+        |r| [-0.0, 0.0, 1e-39, -1e-39][r % 4],
+        |r| if r == 20 { -INF } else { -1.5 },
+        |r| if r == 9 { NAN } else { 0.25 },
+    ];
+    for (n, gate) in gates.iter().enumerate() {
+        let g = to_tile(&std::array::from_fn(|i| match i % 32 {
+            5 => gate(i / 32),
+            c => [INF, NAN, 7.0][c % 3],
+        }));
+        let mut m = Vector::new();
+        m.put_tile(sk::A_ROW as usize, &g);
+        m.put_tile(sk::B_ROW as usize, &g);
+        m.run(&prep_g_beta_code(5, false).expand()).unwrap();
+        let scan = m.tile(G_SCAN_ROW as usize).to_vec();
+        let last = [scan[3 * 256 - 16]; 1024];
+        let made = |row: u32| m.tile(row as usize).to_vec();
+        assert_eq!(made(sk::OUT_ROW), exp(&scan), "grow, sums {n}");
+        assert_eq!(made(sk::C_ROW), exp(&last), "gamma, sums {n}");
+        assert_eq!(
+            made(sk::SPILL_ROW),
+            exp(&less(&last, &scan)),
+            "tail, sums {n}"
+        );
+
+        let of = |r: usize, c: usize| 256 * (2 * (r / 16) + c / 16) + 16 * (r % 16) + c % 16;
+        let mut columns = vec![0u32; 1024];
+        for (r, c) in (0..1024).map(|i| (i / 32, i % 32)) {
+            columns[of(r, c)] = scan[of(c, 0)];
+        }
+        let decay = exp(&less(&scan, &columns));
+        let mut masks = Vector::new();
+        masks.put_tile(sk::A_ROW as usize, &scan);
+        masks.run(&decay_masks_code(false).expand()).unwrap();
+        for (r, c) in (0..1024).map(|i| (i / 32, i % 32)) {
+            let at = of(r, c);
+            let want = |kept: bool| if kept { decay[at] } else { 0 };
+            let [strict, lower] = [sk::OUT_ROW, sk::C_ROW].map(|t| masks.tile(t as usize)[at]);
+            assert_eq!(
+                [strict, lower],
+                [want(r > c), want(r >= c)],
+                "sums {n}, ({r}, {c})"
+            );
+        }
+    }
+}
+
 #[test]
 fn raw_kernel_roles_fit_program_cache() {
     let steps = raw_kernels([4, 2], 7, (SrcRoute::Tf32FromFp32, Fidelity::HiFi4).into())

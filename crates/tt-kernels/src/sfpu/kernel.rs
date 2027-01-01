@@ -36,6 +36,7 @@ use crate::datapath::{
 use crate::emit;
 use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
+use crate::pack_run::PackRun;
 use crate::runtime::SemaphoreInit;
 
 /// Where an op's operands are in `Dst`, and its result.
@@ -726,15 +727,24 @@ fn math_tiles(
 /// [`roles_looped`]'s pack role.
 fn looped_pack(layout: &Layout, checked: bool, formats: Formats) -> Code {
     use crate::datapath::{pack_dest_units, pack_tile_from_dst_gpr, pack_tile_from_dst_gpr_as};
+    if !checked {
+        let run = PackRun {
+            format: formats.pack(),
+            ..PackRun::slots(layout.out_at, layout.tiles, OUT_ROW)
+        };
+        let mut pack = Code::plain(vec![state_id()]);
+        pack.append(&run.handed_over(layout.sems.computed, layout.sems.free));
+        pack.ins.push(backend::wait_for_packer(Before::EVERYTHING));
+        return pack;
+    }
+    // A tile's status follows it: two places in `Dst`, two in L1.
     let step = Some(PACK_STRIDE_GPR);
     let to = |at: u32| a_slot_before(pack_dest_units(at + SLOT_DATA));
     let mut pack = vec![state_id()];
     pack.extend(backend::set_gpr(PACK_STRIDE_GPR, SLOT_STEP));
     pack.extend(backend::set_gpr(OUT_GPR, to(layout.out_at)));
-    if checked {
-        let status = layout.c_at.expect("domain status slots");
-        pack.extend(backend::set_gpr(STATUS_GPR, to(status)));
-    }
+    let status = layout.c_at.expect("domain status slots");
+    pack.extend(backend::set_gpr(STATUS_GPR, to(status)));
     let block = pack.len();
     pack.extend(sync::take(layout.sems.computed, Before::PACKER));
     pack.extend(pack_tile_from_dst_gpr_as(
@@ -743,9 +753,7 @@ fn looped_pack(layout: &Layout, checked: bool, formats: Formats) -> Code {
         OUT_ROW,
         formats.pack(),
     ));
-    if checked {
-        pack.extend(pack_tile_from_dst_gpr(STATUS_GPR, step, C_ROW));
-    }
+    pack.extend(pack_tile_from_dst_gpr(STATUS_GPR, step, C_ROW));
     pack.extend(sync::post_after(Unit::Packer, layout.sems.free));
     let loops = vec![Loop::since(block, &pack, layout.tiles)];
     pack.push(backend::wait_for_packer(Before::EVERYTHING));

@@ -1,6 +1,6 @@
 //! The fused chunkwise delta rule's solve on the device (`docs/learnings/prefill-prior-art.md` section 1):
-//! `tt_kernels::sfpu::solve`, `Y = (I + A)^-1 X` by forward substitution in F32 on the SFPU, one
-//! tile pair unpacked to `Dst` rows 0 and 64, run, and packed from row 128 (as `step26_sfpu_isa`).
+//! `tt_kernels::sfpu::solve`, `Y = (I + A)^-1 X` by forward substitution in F32 on the SFPU, `A`
+//! unpacked to `Dst` row 64 and `X` to row 128, run, and packed from row 128 (as `step26_sfpu_isa`).
 //!
 //! The claims:
 //! - **Bit for bit the interpreter's tile**, which is `solve::model`'s (its unit tests): signed
@@ -21,7 +21,7 @@ use tt_kernels::datapath::{
     unpack_tile_to_dst, OUT, STAGE,
 };
 use tt_kernels::sfpu::interp::Vector;
-use tt_kernels::sfpu::kernel::{A_ROW, B_ROW, OUT_ROW};
+use tt_kernels::sfpu::kernel::{B_ROW, OUT_ROW};
 use tt_kernels::sfpu::solve;
 use tt_models::delta_bound::{unit_lower_solve, wy_operands, Bounded, WyUnits};
 use tt_tests::harness::{self, fp32_image, Roles, Run};
@@ -53,13 +53,13 @@ fn rows(t: &[u32]) -> Vec<f64> {
         .collect()
 }
 
-/// `math` between unpacking `x` and `a` to `Dst` rows 0 and 64 and packing rows 128..192.
+/// `math` between unpacking `x` to `Dst` row 128 and `a` to row 64 and packing rows 128..192.
 fn on_device(dev: &mut harness::Dev<'_>, math: &[Instruction], x: &[u32], a: &[u32]) -> Vec<u32> {
     let mut unpack = thread_config();
     let mut words = ConfigWords::new();
     tile_unpack_config(&mut words, STAGE);
     unpack.extend(config_program(&words));
-    unpack.extend(unpack_tile_to_dst(STAGE, A_ROW as _));
+    unpack.extend(unpack_tile_to_dst(STAGE, OUT_ROW as _));
     unpack.extend(unpack_tile_to_dst(STAGE_B, B_ROW as _));
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     let mut m = vec![state_id()];
@@ -89,7 +89,7 @@ fn on_device(dev: &mut harness::Dev<'_>, math: &[Instruction], x: &[u32], a: &[u
 
 fn interpreted(prog: &[Instruction], x: &[u32], a: &[u32]) -> Vec<u32> {
     let mut v = Vector::new();
-    v.put_tile(A_ROW as usize, x);
+    v.put_tile(OUT_ROW as usize, x);
     v.put_tile(B_ROW as usize, a);
     v.run(prog).unwrap();
     v.tile(OUT_ROW as usize).to_vec()
@@ -198,8 +198,8 @@ fn operands(c: &Case, seed: u64) -> (Bounded, Bounded) {
 #[test]
 fn the_solve_is_the_interpreter_s_and_within_its_bound() {
     harness::in_device(|dev| {
-        let prog = solve::program();
-        let wrong = solve::wrong_lane_program();
+        let prog = [solve::hold(), solve::tile()].concat();
+        let wrong = [solve::wrong_lane_hold(), solve::tile()].concat();
         for (n, c) in CASES.iter().enumerate() {
             let (a, x) = operands(c, 400 + 10 * n as u64);
             let (ta, tx) = (tile(&a.v), tile(&x.v));
@@ -282,7 +282,7 @@ fn special_values_are_the_interpreter_s_bit_for_bit() {
         0x4b00_0001,
     ];
     harness::in_device(|dev| {
-        let prog = solve::program();
+        let prog = [solve::hold(), solve::tile()].concat();
         for (n, &s) in SPECIAL.iter().enumerate() {
             let (a, x) = operands(&CASES[0], 700 + 10 * n as u64);
             let (mut ta, mut tx) = (tile(&a.v), tile(&x.v));

@@ -9,10 +9,10 @@ use tt_isa::backend::{self, set_gpr, Before, Gpr};
 use tt_isa::isa::Instruction;
 use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
-use tt_isa::tile::L1Format;
 
 use crate::code::{Code, Loop, LoopedRoles};
 use crate::datapath::{self, pack_dest_units, state_id, tile_base_units, TILE_DATUMS};
+use crate::pack_run::PackRun;
 use crate::sfpu::kernel::SfpuSemaphores;
 
 /// One role's words so far, and the loops among them.
@@ -42,11 +42,6 @@ impl Role {
         self.set(gpr, before(tile_base_units(at), stride));
     }
 
-    /// `gpr` a step of `stride` before the slot at `at`: a pack steps before it writes.
-    pub(crate) fn write_from(&mut self, gpr: Gpr, at: u32, stride: u32) {
-        self.set(gpr, before(pack_dest_units(at + SLOT_DATA), stride));
-    }
-
     /// The F32 tile at `gpr`, stepped first by the GPR `step`, into `Dst` from `row`.
     pub(crate) fn unpack(&mut self, gpr: Gpr, step: Option<Gpr>, row: u32) {
         self.extend(datapath::unpack_datums_to_dst_gpr(
@@ -63,15 +58,10 @@ impl Role {
         self.unpack(gpr, None, row);
     }
 
-    /// `Dst`'s tile at `row` to `gpr`, stepped first by the GPR `step`.
-    pub(crate) fn pack(&mut self, gpr: Gpr, step: Option<Gpr>, row: u32, format: L1Format) {
-        self.extend(datapath::pack_tile_from_dst_gpr_as(gpr, step, row, format));
-    }
-
     /// `Dst`'s tile at `row` to the slot at `at`, by way of `gpr`, in F32.
     pub(crate) fn pack_tile(&mut self, gpr: Gpr, at: u32, row: u32) {
         self.set(gpr, pack_dest_units(at + SLOT_DATA));
-        self.pack(gpr, None, row, L1Format::Fp32);
+        self.extend(datapath::pack_tile_from_dst_gpr(gpr, None, row));
     }
 
     /// `body` between taking `after` and posting `done`, `times` over as a loop of the role runner
@@ -150,11 +140,16 @@ impl SfpuRoles {
         (self.math).handover(times, (after, Before::SFPU), (Unit::Sfpu, done), body);
     }
 
-    /// Packs what was computed and frees `Dst`, `times` over.
-    pub(crate) fn packs(&mut self, times: Option<usize>, body: impl FnOnce(&mut Role)) {
+    /// Packs what was computed and frees `Dst`.
+    pub(crate) fn packs(&mut self, body: impl FnOnce(&mut Role)) {
         let (computed, free) = (self.sems.computed, self.sems.free);
         let after = (computed, Before::PACKER);
-        (self.pack).handover(times, after, (Unit::Packer, free), body);
+        (self.pack).handover(None, after, (Unit::Packer, free), body);
+    }
+
+    /// Packs the tiles of `run` from the one place in `Dst`, each once it is computed, and frees `Dst`.
+    pub(crate) fn packs_run(&mut self, run: PackRun) {
+        (self.pack).code(&run.handed_over(self.sems.computed, self.sems.free));
     }
 
     /// The three roles, their unpacker and packer run dry at the end; an error names the kernel `what`.

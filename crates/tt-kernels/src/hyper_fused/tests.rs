@@ -4,7 +4,7 @@ use crate::sfpu::interp::Vector;
 use crate::sfpu::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
 use crate::sfpu::ops::{kind_sfpu, Broadcast};
-use crate::sfpu::{self, LoopPolicy, Program};
+use crate::sfpu::{self, row_division, LoopPolicy, Program, Scope};
 
 fn to_tile(vals: &[f32; 1024]) -> Vec<u32> {
     let mut t = vec![0u32; 1024];
@@ -106,9 +106,8 @@ fn write_sum_sq_and_norm_scale_match_unfused_bits() {
         vp.dst[(B_ROW + r) as usize] = std::array::from_fn(|c| scale_row[c]);
         vp.dst[(B_ROW + 4 + r) as usize] = std::array::from_fn(|c| scale_row[256 + c]);
     }
-    let mut bp0 = Program::with_policy(LoopPolicy::Unrolled);
-    bp0.broadcast_col0(C_ROW);
-    vp.run(&bp0.finish()).unwrap();
+    vp.run(&row_division::hold(C_ROW, Scope::TILE).expand())
+        .unwrap();
     vp.run(&norm_scale_math(false).expand()).unwrap();
     let f_out = vp.tile(OUT_ROW as usize);
 

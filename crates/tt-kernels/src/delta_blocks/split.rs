@@ -11,7 +11,6 @@ use std::sync::Arc;
 use tt_isa::backend::Gpr;
 
 use tt_isa::dm::TILE_SLOT;
-use tt_isa::tile::L1Format;
 
 use super::raw::{fits_raw, plan_raw_slots, RawRule};
 use super::raw_kernels::{raw_kernels, RAW_A_GPR, RAW_B_GPR, RAW_OUT_GPR};
@@ -19,6 +18,7 @@ use super::{fits, kernels, plan_slots, shape_error, slices, Slots, BLOCK};
 use crate::job::{push_block, read_tiles, write_tiles, Entry, ListNames};
 use crate::matmul::Arithmetic;
 use crate::memo::{Keep, KeptPrograms};
+use crate::pack_run::PackRun;
 use crate::probe::Probe;
 use crate::sfpu::kernel as sk;
 use crate::sfpu_roles::SfpuRoles;
@@ -89,7 +89,6 @@ fn decay_add_math() -> crate::code::Code {
 /// `S = S gamma + D` over `tiles` tiles, `D` the outer product's.
 fn decay_add_step(keep: &Keep, at: &Slots, tiles: usize) -> Result<Step> {
     const STRIDE_GPR: Gpr = Gpr::R36;
-    const PACK_STRIDE_GPR: Gpr = Gpr::R38;
     let planned = sk::plan_layout(1, sk::Operands::Binary).map_err(shape_error)?;
     let stride = crate::datapath::tile_base_units(TILE_SLOT);
     let mut roles = SfpuRoles::new(at.s, planned.sems);
@@ -116,12 +115,7 @@ fn decay_add_step(keep: &Keep, at: &Slots, tiles: usize) -> Result<Step> {
     });
     roles.computes(times, |math| math.code(&decay_add_math()));
 
-    roles.pack.set(PACK_STRIDE_GPR, stride);
-    roles.pack.write_from(RAW_OUT_GPR, at.s, stride);
-    roles.packs(times, |pack| {
-        let format = L1Format::Fp32;
-        pack.pack(RAW_OUT_GPR, Some(PACK_STRIDE_GPR), sk::OUT_ROW, format);
-    });
+    roles.packs_run(PackRun::slots(at.s, tiles, sk::OUT_ROW));
     let roles = roles.finish("decay_add").map_err(shape_error)?;
     Ok(Step::kernel(keep.programs(roles), planned.init, None))
 }
@@ -156,8 +150,8 @@ fn build_recurrence(keep: &Keep, tiles: [usize; 2], how: Arithmetic) -> Result<V
 /// Whether [`delta_blocks_split`] beats [`delta_blocks_raw`] for `nb` blocks of `vh` heads in
 /// `jobs` recurrence jobs on `units` units: from two blocks, where units would stand idle. At
 /// Qwen4's shape on card 0 (performance contract, `step428_delta_wy_raw::probe_delta_split_times`,
-/// 1798053482), one stage against two, us: one block 134.4 / 138.8, two 208.3 / 159.9, eight
-/// 699.9 / 434.5, 32 2,674.0 / 1,242.8, 64 5,291.0 / 2,375.8.
+/// 1798834452), one stage against two, us: one block 95.4 / 102.2, two 151.8 / 125.4, eight
+/// 502.9 / 350.5, 32 1,899.3 / 963.7, 64 3,767.1 / 1,840.7.
 ///
 /// [`delta_blocks_raw`]: super::delta_blocks_raw
 pub(crate) fn split_pays(nb: usize, jobs: usize, units: usize) -> bool {

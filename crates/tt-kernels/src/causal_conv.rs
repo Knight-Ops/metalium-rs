@@ -38,13 +38,13 @@ use crate::job::{read_tile, slot, transfer_scratch, write_part};
 use crate::{
     code::{Code, Loop, Programs},
     datapath::{
-        clear_unpacker0_adcs, config_program, flat_descriptor, gpr_settled, pack_dest_units,
-        pack_tile_from_dst_gpr, set_adc_x_unpack, state_id, thread_config, tile_base_units,
-        unpack_config, unpack_instruction, DST_BASE,
+        clear_unpacker0_adcs, config_program, flat_descriptor, gpr_settled, set_adc_x_unpack,
+        state_id, thread_config, tile_base_units, unpack_config, unpack_instruction, DST_BASE,
     },
     emit,
     l1::Requirements,
     memo::{KeptPrograms, Scalar},
+    pack_run::PackRun,
     sfpu::{
         kernel::{SfpuSemaphores, A_ROW, OUT_ROW, SPILL_ROW},
         ops::{code_for, kind_sfpu, Broadcast},
@@ -75,8 +75,6 @@ pub const MAX_RUN: usize = 128;
 /// `sfpu::kernel`'s looped roles number them).
 const BASE_GPR: Gpr = Gpr::R32;
 const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
-const OUT_GPR: Gpr = Gpr::R37;
-const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// What follows the sum, each the composition's own op on it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -501,24 +499,10 @@ pub fn roles(
     (math.loops).insert(0, Loop::since(block, &math.ins, tiles));
 
     // T2: each tile's result to the next output slot.
-    let mut pack = vec![state_id()];
-    set(&mut pack, PACK_STRIDE_GPR, stride);
-    set(
-        &mut pack,
-        OUT_GPR,
-        pack_dest_units(layout.out_at + SLOT_DATA) - stride,
-    );
-    let block = pack.len();
-    pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr(
-        OUT_GPR,
-        Some(PACK_STRIDE_GPR),
-        OUT_ROW,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, s.free));
-    let loops = vec![Loop::since(block, &pack, tiles)];
-    pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    let pack = Code { ins: pack, loops };
+    let run = PackRun::slots(layout.out_at, tiles, OUT_ROW);
+    let mut pack = Code::plain(vec![state_id()]);
+    pack.append(&run.handed_over(s.computed, s.free));
+    pack.ins.push(backend::wait_for_packer(Before::EVERYTHING));
 
     crate::code::looped([unpack, math, pack]).expect("a causal convolution's loops fit")
 }
