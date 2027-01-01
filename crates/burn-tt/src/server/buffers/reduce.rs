@@ -275,16 +275,18 @@ impl DramBuffers {
         Ok(self.insert(c))
     }
 
-    pub fn leave_out<T: tt_device::Transport>(
+    pub fn unselected_positions<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
-        a: BufferId,
-        limits: BufferId,
-        k: usize,
+        scores: BufferId,
+        visible: BufferId,
+        choice: tt_kernels::choice_mask::Choice,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        let (ta, tl) = (self.get(a)?.clone(), self.get(limits)?.clone());
-        let c = s.leave_out(&ta, &tl, k).map_err(TtError::from)?;
-        Ok(self.insert(c))
+        let (scores, visible) = (self.get(scores)?.clone(), self.get(visible)?.clone());
+        let mask = s
+            .unselected_positions(&scores, &visible, choice)
+            .map_err(TtError::from)?;
+        Ok(self.insert(mask))
     }
 
     pub fn wide_top_k_ids<T: tt_device::Transport>(

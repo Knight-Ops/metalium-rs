@@ -13,7 +13,9 @@ What was tried and lost: [failed-approaches.md](../learnings/failed-approaches.m
 
 | Model | 8,192 tokens | Conditions |
 |---|--:|---|
-| Qwen4-35B-A3B | 2,917.3 ms (`1798791964`) | 40 layers, `LayerPipeline`, `Tt`, 2,048-row chunks, without the guessing layer |
+| Qwen4-35B-A3B | 2,738.8 ms (`1798792185`) | 40 layers, `LayerPipeline`, `Tt`, 2,048-row chunks, without the guessing layer |
+| the same | 2,775.3 ms (`1798791379`) | 1,024-row chunks |
+| the same, as served | 2,810.3 ms (`1798791534`) | 1,024-row chunks, with the guessing layer |
 | Inkling 2 Mini | 42.34 s | tensor parallel, 128-row chunks; **its card work is on hold** |
 
 Qwen4 is under its 3 s. Two cards take turns, so `n` equal chunks cost `n + 1` slots of a card's 20 layers: **a ms a layer
@@ -33,7 +35,7 @@ With the guessing layer of multi-token prediction a prefill takes about 1% longe
 
 ## Qwen4: open items
 
-Times are from a 1,024-row chunk of four layers (68.98 ms, 257 ops) whose attention mask is one op, card clock, performance contract, card 1 (`1798786296`; it
+Times are from a 1,024-row chunk of four layers (68.98 ms, 257 ops), card clock, performance contract, card 1 (`1798786296`; it
 timed 221 ops, 59.24 ms of it). One layer in four is an attention layer. "Floor" is the least time the op's bytes and reads allow. The
 time above it bounds the gain; it is not a forecast.
 

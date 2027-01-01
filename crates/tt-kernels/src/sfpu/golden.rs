@@ -15,7 +15,8 @@ use super::ops::{self, kind_sfpu, Broadcast};
 use super::reduce::{self, Axis, ReduceOp};
 use super::Scope;
 use super::{
-    add_by_index, chain, choose, choose_ids, norm, route, scan, select, softmax, solve, sort, topk,
+    add_by_index, chain, choose, choose_ids, expand, norm, route, scan, select, softmax, solve,
+    sort, topk,
 };
 use crate::code::{Code, Loop, LoopedRoles};
 use crate::kind;
@@ -589,9 +590,9 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
 
     let mut words = Vec::new();
     for (cols, k) in [(32, 1), (1000, 17), (6 * 1024, 2047)] {
-        words.extend(code_words(&choose::math(cols, k)));
+        words.extend(code_words(&choose::math(cols, k, 2)));
         let layout = choose::plan_layout_in(choose::tiles(cols), crate::l1::arena()).unwrap();
-        words.extend(roles_words(choose::roles(&layout, cols, k)));
+        words.extend(roles_words(choose::roles(&layout, cols, k, 2)));
         for (scores, last) in [(true, false), (true, true), (false, false), (false, true)] {
             let node = choose_ids::Node {
                 places: cols.next_multiple_of(512),
@@ -604,6 +605,15 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
         }
     }
     line("choose".into(), words);
+
+    let mut words = Vec::new();
+    for block in expand::BLOCKS {
+        words.extend(code_words(&expand::counts(block)));
+        for (col, n) in [(0, 0), (17, 1), (31, 3)] {
+            words.extend(code_words(&expand::word(block, col, n)));
+        }
+    }
+    line("expand".into(), words);
 
     let mut words = Vec::new();
     for (k, experts) in [(1, 1), (8, 128), (8, 256)] {

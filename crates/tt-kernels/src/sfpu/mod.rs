@@ -34,6 +34,7 @@ pub mod candidates;
 pub mod chain;
 pub mod choose;
 pub mod choose_ids;
+pub(crate) mod expand;
 #[cfg(test)]
 mod golden;
 pub mod integer;

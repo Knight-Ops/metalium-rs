@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
 | [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
 | [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
 | [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
@@ -380,6 +381,34 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops (2027-01-01, cards 0 and 1)
+
+Performance contract. An attention layer's chunk masks, for each query, every position outside the blocks its indexer chose. The choice came out
+as a flag a block, which seven more ops repeated over the block's positions, turned over and joined with the causal mask, each through
+GDDR as wide as the cache. Now the choice is written as a bit a block, and one op writes the finished mask from the bits and each
+query's count of visible positions (`crates/tt-kernels/src/choice_mask.rs`). The same mask bit for bit.
+
+| | Before | After |
+|---|--:|--:|
+| Four layers, one card, a chunk of 1,024 rows, card clock, the route table as now (`1798780704`, `1798786296`) | 71.95 ms, 264 ops | 68.98 ms, 257 ops |
+| Four layers, 8,192 tokens in 1,024-row chunks (`1798785658`, `1798785813`, then `1798785607`, `1798785764`) | 586.3, 593.8 | 562.8, 560.3 |
+| **Forty layers, two cards, 2,048-row chunks** (`1798791964`, `1798792185`) | 2,917.3 | **2,738.8** |
+| the same from the final code, the old arm and its knobs removed (`1798791169`) | | 2,745.1 |
+| Forty layers, 1,024-row chunks, with the route table's change too (`1798792391`, `1798791379`) | 2,989.7 | 2,775.3 |
+| the same as served, with the guessing layer (`1798784558`, `1798791534`) | 3,030.1 | 2,810.3 |
+
+The op alone for 2,304 blocks of four on 120 units: 349 us for 1,024 rows, 57 for 32, 48 for one.
+
+Three more runs with the new mask on four layers were disturbed (651.2 ms in 1,024-row chunks; 571.9 and 593.8 in 2,048, against 525.3 and 527.6
+with the old one): their first chunk waited 36 to 58 ms for its n-gram rows from the host, against 7 to 19, while others built on it. The
+same waits are in runs from before the mask (`1798781593`, `1798782059`, `1798782134`). The pair on forty layers ran on a quiet host.
+
+Forty layers gain 6.1%, more than the 4.1% of the card clock on four; why was not looked into. A decode step takes 50.57 ms against 50.33, and 50.41 from
+the final code; a greedy round of two guesses 91.76 against 92.68.
+
+**Agreement**, forty layers, the final code: top-1 94.53%, top-5 100%, PCC 0.99062 over 128 positions (`1798789689`). 2,048 positions of a text after a prompt read
+under the mask: 2.23975 nats, against 2.23312 when read by chosen blocks, -0.0066 with a standard error of 0.0036 (`1798790444`).
 
 ## Qwen4-35B-A3B: a prefill under 3 s (2027-01-01, cards 0 and 1)
 
