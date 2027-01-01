@@ -16,7 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
-| [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-180 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
+| [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
 | [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
 | [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
 | [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
@@ -416,9 +416,9 @@ multicast needs rectangles, so 12 x 10 units at best: blocks of at least 6 x 7 o
 
 | | us | TFLOPS | Runs |
 |---|--:|--:|---|
-| partials reloaded, as today | 412 | 167 | `1798781430` |
-| partials accumulated by the packer (`matmul::probe_accumulate`) | 382-383 | 180 | `1798781329` |
-| no reload and nothing in its place (wrong) | 373 | 184 | `1798781430` |
+| partials reloaded, as today | 412-424 | 162-167 | `1798781430`, `1798785296`, `1798785304` |
+| partials accumulated by the packer (`matmul::probe_accumulate`) | 371-383 | 179-185 | `1798781329`, `1798785288`, `1798785313` |
+| no reload and nothing in its place (wrong) | 372-373 | 184 | `1798781430`, `1798785296`, `1798785304` |
 | accumulated, no base rewrites (wrong) | 299-316, median 313 | 219 | `1798781383`, `1798782357`, `1798782385` |
 | the same, one half of `K` on half the grid (`[6,4,13]`, `[11,4,7]`), before the halves are summed | 303-320 | 215-227 | `1798782283`, `1798782291` |
 
@@ -426,14 +426,15 @@ multicast needs rectangles, so 12 x 10 units at best: blocks of at least 6 x 7 o
 gives 157 (`1798781371`), against a line of 150.
 
 - **Verdict: the LoFi line is out of reach of these kernels, so no generator was built.** With every move free, kernels that
-  compute the product stop at 176-180 TFLOPS. Taking the base rewrites out as well, which nothing here can do yet, only reaches
+  compute the product stop at 176-185 TFLOPS. Taking the base rewrites out as well, which nothing here can do yet, only reaches
   the line, with nothing left for a feed. The cheapest feed measured at LoFi, each unit reading its own strip once, costs 8%.
 - **What binds** is T0: unpacking a `K` step's `B` tiles and moving their base address. HiFi2 and LoFi differ by little, so the Matrix Unit does not bind.
 - **The hardware is not the limit.** tt-metal runs this shape in these formats at 270 TFLOPS on 11 x 10 units.
 - **Packer L1 accumulation works and is nearly free here.** It gives the exact product on ttsim and the card
-  (`step241::chunks_accumulated_by_the_packer_give_the_product`, `1798782280`) and costs about 2% over leaving the reload out. H19 took an accumulating pack
+  (`step241::chunks_accumulated_by_the_packer_give_the_product`, `1798782280`; at `[2048,8192] @ [8192,2048]`, `1798785288`) and costs 0-3%
+  over leaving the reload out. As built, with its gathers, the product gains 1.5%: 1,195-1,202 us against 1,216-1,221 (A B B A, `1798785288`-`1798785313`). H19 took an accumulating pack
   over 1.35x a plain one to lose; that holds where the packs bind, not here. It rounds each chunk's sum on its own, so it is for the performance contract only.
-  The gate's first run on the card (`1798781323`) failed in its control alone: it read a right product that an earlier case had left in L1.
+  `step241` and `step445` pass on card 1 (16 of 16, `1798785321`). The gate's first run on the card (`1798781323`) failed in its control alone: it read a right product that an earlier case had left in L1.
 
 **`A` handed out free to products of 128 and 256 rows** (`[m,2048] @ [2048,12352]`, BFP8 `B`, HiFi4, the performance contract; us; runs
 `1798777257` for the measured choice, `1798781455`-`1798781564` for fixed blocks, `1798777252` and `1798781586` for the stream):

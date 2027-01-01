@@ -115,7 +115,7 @@ Every compiled-program candidate runs through one standard 4-stage loop:
 ### 1.3 Practical Test A — Specialized prefill GEMM micro-compiler
 
 **Bounded, and not built: the kernel cannot reach the LoFi line, whatever feeds it.** With every operand already in L1,
-kernels that compute the product reach 176-180 TFLOPS in BF16 × BFP8 LoFi, against a line of 220, and 160 in BF16 HiFi2, against
+kernels that compute the product reach 176-185 TFLOPS in BF16 × BFP8 LoFi, against a line of 220, and 160 in BF16 HiFi2, against
 150. Leaving out the base rewrites of `B`'s tiles as well gives 219, with nothing left for a feed
 ([log](../learnings/performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1),
 [failed-approaches.md](../learnings/failed-approaches.md)). A multicast generator is worth building for this shape only
