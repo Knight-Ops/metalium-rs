@@ -668,10 +668,6 @@ fn prefill(skip_reload: bool) {
         // The operands are whole numbers, so the product is checked exactly as the reload's is.
         let accumulate = std::env::var("TT_PROBE_ACCUMULATE");
         tt_kernels::matmul::probe_accumulate(accumulate.ok().map(|v| v.parse().unwrap()));
-        // `TT_PROBE_ONE_B_COLUMN=1`: H23's bound, no base rewrite between a subblock's `B` tiles.
-        tt_kernels::matmul::probe_one_b_column(
-            std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1"),
-        );
         let mut s = open();
         conditions(
             if skip_reload {
@@ -731,9 +727,7 @@ fn prefill(skip_reload: bool) {
                     let (units, [read, read_a, read_b]) =
                         traced_reads(&mut s, |s| product_as(s, &a, &b, fidelity, out));
                     Skip::None.set();
-                    let wrong_by_design =
-                        skip_reload || std::env::var("TT_PROBE_ONE_B_COLUMN").as_deref() == Ok("1");
-                    if skip == Skip::None && !wrong_by_design && out == Elem::F32 {
+                    if skip == Skip::None && !skip_reload && out == Elem::F32 {
                         let got = s.download(outs.last().unwrap()).unwrap();
                         check_exact(&what, &got, &a_dec, &b_dec, [m, k, n]);
                     }

@@ -4,7 +4,7 @@ use super::live_rows::LiveRows;
 use super::prelude::{MATH_AM_FI, MATH_AM_GROUP, MATH_AM_HALF, MATH_AM_PHASE};
 use super::probes::{half_whole_srcb, PROBE_THROTTLE};
 use super::src_route::SrcFormats;
-use super::{tile_descriptor, Fidelity, FACE_DATUMS};
+use super::{tile_descriptor, Fidelity, FACE_DATUMS, TILE_DST_ROWS};
 use crate::choice::Choice;
 use crate::datapath::{config_program, src_thread_config, unpack_src_config, Unpacker, UNPACK};
 use crate::emit;
@@ -31,24 +31,70 @@ pub(crate) struct PairCode {
     /// The math role's address modifiers the order needs beyond [`math_prelude`](super::math_prelude)'s, written
     /// after it.
     pub(crate) math_mods: Vec<Instruction>,
+    /// The last `MVMUL` of the unit of [`PairOrder::Tiles`], for [`tiles`](Self::tiles) to end otherwise.
+    last: Option<Mvmul>,
     /// The unpackers' `X` ranges (and `Z` where an operand is unpacked whole), in the prelude
     /// and again after a reload's `UnpackToDst`.
     pub(crate) adc: Vec<Instruction>,
 }
 
 /// The pair of [`PairOrder::Tiles`] in its parts, for a kernel that holds one operand's tile while
-/// several of the other's pass.
+/// several of the other's pass, its outputs' tiles one after another in `Dst`.
 pub(super) struct TilesPair {
     /// `A`'s tile into `SrcB`, and `B`'s into `SrcA`.
     pub(super) unpack_a: Instruction,
     pub(super) unpack_b: Instruction,
-    /// The math role's counters to zero, and the pair's `MVMUL`s.
+    /// The address modifiers of [`PairEnd`], written once before the pairs.
+    pub(super) end_mods: Vec<Instruction>,
+    /// The one of them that an SFPU row loop takes for its own step
+    /// ([`ROW_LOOP_ADDR_MOD`](crate::sfpu::ROW_LOOP_ADDR_MOD)), to be written again after one.
+    pub(super) after_sfpu: Instruction,
+    /// The math role's counters to zero, once before a subblock's pairs: each pair's end leaves them
+    /// as the next needs them.
     pub(super) reset: Instruction,
-    pub(super) unit: Item,
-    /// Then what is given back: `B`'s tile, `A`'s kept for the next; `A`'s alone; or both.
-    pub(super) release_b: Instruction,
-    pub(super) release_a: Instruction,
-    pub(super) release_both: Instruction,
+    /// The `MVMUL`s of one `k'`, two of which are a pair.
+    unit: Vec<Instruction>,
+    /// A pair's last `MVMUL`, by its [`PairEnd`].
+    ends: [Instruction; 3],
+}
+
+/// What a pair's last `MVMUL` does besides: which tiles it hands back, and where it leaves `Dst`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairEnd {
+    /// `B`'s tile back, `A`'s held; on to the next tile of `Dst`.
+    KeepA,
+    /// `A`'s tile back, `B`'s held; on to the next tile of `Dst`.
+    KeepB,
+    /// Both back, and `Dst` to the first tile: the end of a `K` step.
+    Step,
+}
+
+/// Key of the shared block ([`Item::Shared`]) of the `MVMUL`s that every pair has alike.
+const PAIR_MVMULS: u32 = 2;
+
+impl TilesPair {
+    /// The pairs of `ends`, in order. Each is recorded words and its last `MVMUL`: a word between two
+    /// pairs takes a cycle from the Matrix Unit, and at LoFi a pair is only sixteen.
+    pub(super) fn pairs(&self, ends: impl IntoIterator<Item = PairEnd>) -> Vec<Item> {
+        let (&next_k, alike) = self.unit.split_last().expect("a unit has an `MVMUL`");
+        let shared = |body: Vec<Instruction>| Item::Shared {
+            key: PAIR_MVMULS,
+            body,
+        };
+        let whole = [&self.unit[..], alike].concat();
+        // Half the replay buffer at most, where it can be: what ends a subblock has loops of its own.
+        let one_run = whole.len() < tt_isa::frontend::REPLAY_BUFFER as usize / 2;
+        let pair = |end: PairEnd| {
+            let last = Item::I(self.ends[end as usize]);
+            if one_run {
+                vec![shared(whole.clone()), last]
+            } else {
+                let run = || shared(alike.to_vec());
+                vec![run(), Item::I(next_k), run(), last]
+            }
+        };
+        ends.into_iter().flat_map(pair).collect()
+    }
 }
 
 impl PairCode {
@@ -56,8 +102,9 @@ impl PairCode {
     pub(super) fn tiles(&self) -> TilesPair {
         let (
             &[unpack_a, unpack_b],
-            [Item::I(reset), unit @ Item::Repeat { .. }, Item::I(release_both)],
-        ) = (&self.ub[..], &self.pair_math[..])
+            [Item::I(reset), Item::Repeat { body, .. }, Item::I(_)],
+            Some(last),
+        ) = (&self.ub[..], &self.pair_math[..], self.last)
         else {
             panic!("the tiles order's pair is two unpacks, a reset, its unit and a release")
         };
@@ -65,14 +112,31 @@ impl PairCode {
             let (_, a) = Banks::after_reset().unpack_b(UNPACK);
             a.unpack_a(UNPACK).1
         };
+        let to = |addr_mod| Mvmul { addr_mod, ..last };
+        let (src_a, src_b, phase) = (Step::Zero, Step::Zero, Step::Zero);
+        let end = |dst| AddrMod {
+            src_a,
+            src_b,
+            dst,
+            phase,
+        };
+        let next_tile = end(Step::Up(TILE_DST_ROWS as u16)).words(NEXT_TILE.get());
+        // Its carry register stays at the zero of `reset`.
+        let first_tile = end(Step::PastCarry(0)).words(FIRST_TILE.get());
         TilesPair {
             unpack_a,
             unpack_b,
+            end_mods: [next_tile, first_tile].concat(),
+            // The loop writes the entry's `Dst` word alone.
+            after_sfpu: first_tile[1],
             reset: *reset,
-            unit: unit.clone(),
-            release_b: loaded().release_a().0,
-            release_a: loaded().release_b().0,
-            release_both: *release_both,
+            unit: Item::unrolled(body),
+            // In `PairEnd`'s order. `B` is in `SrcA` and `A` in `SrcB`.
+            ends: [
+                loaded().mvmul_release_a(to(NEXT_TILE)).0,
+                loaded().mvmul_release_b(to(NEXT_TILE)).0,
+                loaded().mvmul_release_both(to(FIRST_TILE)).0,
+            ],
         }
     }
 }
@@ -226,7 +290,12 @@ pub(crate) fn pair_code(
     let whole = order.whole();
     let (b_whole, a_whole) = whole.unwrap_or_default();
     let adc = pair.adc(b_whole, a_whole);
-    let PairOps { ub, math, mods } = match whole {
+    let PairOps {
+        ub,
+        math,
+        mods,
+        last,
+    } = match whole {
         None => pair.faces(order == PairOrder::PhasesOuter),
         Some((true, true)) => pair.both_whole(),
         Some((true, false)) => pair.b_whole(),
@@ -241,6 +310,7 @@ pub(crate) fn pair_code(
         ub,
         pair_math: math,
         math_mods: mods,
+        last,
         adc,
     }
 }
@@ -287,6 +357,7 @@ struct PairOps {
     ub: Vec<Instruction>,
     math: Vec<Item>,
     mods: Vec<Instruction>,
+    last: Option<Mvmul>,
 }
 
 /// What of a pair is computed, and how its `B` lies: what every order works from.
@@ -472,7 +543,12 @@ impl Pair {
         } else {
             Vec::new()
         };
-        PairOps { ub, math, mods }
+        PairOps {
+            ub,
+            math,
+            mods,
+            last: None,
+        }
     }
 }
 
@@ -484,6 +560,10 @@ const NEXT_FI: Bits<3> = Bits::of::<2>();
 const NEXT_FJ: Bits<3> = Bits::of::<3>();
 const NEXT_PHASE: Bits<3> = Bits::of::<4>();
 const NEXT_K: Bits<3> = Bits::of::<5>();
+/// Those of a pair's end ([`PairEnd`]), with `Src`'s counters and the phase to zero: the next tile of `Dst`,
+/// and back to the first.
+const NEXT_TILE: Bits<3> = Bits::of::<6>();
+const FIRST_TILE: Bits<3> = Bits::of::<{ crate::sfpu::ROW_LOOP_ADDR_MOD }>();
 
 /// What an address modifier does to one counter of the math role (`RWCs.md`, `ApplyAddrMod`).
 #[derive(Clone, Copy, Default)]
@@ -631,9 +711,13 @@ impl Pair {
             self.halves_turn(),
         ];
         let mut unit = Vec::new();
-        let loaded = mvmuls(&mut unit, loaded, &nest(&loops, 0, NEXT_K));
+        let muls = nest(&loops, 0, NEXT_K);
+        let loaded = mvmuls(&mut unit, loaded, &muls);
         let (release, _) = loaded.release_both();
-        held_whole(vec![unpack_a, unpack_b], mods, 2, unit, release)
+        PairOps {
+            last: muls.last().copied(),
+            ..held_whole(vec![unpack_a, unpack_b], mods, 2, unit, release)
+        }
     }
 
     /// [`PairOrder::SrcAWhole`]. Its unit, one an `fi`, `Dst` on 32 rows after each: `k'` (a group,
@@ -781,5 +865,6 @@ fn held_whole(
             .zip(mods)
             .flat_map(|(entry, m)| m.words(entry))
             .collect(),
+        last: None,
     }
 }

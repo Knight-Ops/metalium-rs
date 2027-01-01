@@ -493,7 +493,8 @@ hypothesis states its contract, its predicted gain on a named model and its kill
   first plan, `B`'s tiles stepped by an address counter, cannot hold for a BFP `B`, whose exponents a counter a tile on misses. Rewritten
   without draining the unpacker and issued from the replay buffer, the weight stream's kernel goes from 176 to 295 TFLOPS at LoFi
   in L1, bit for bit; the blocked kernel gains 20-22% from the drain alone
-  ([log](performance-log.md#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1)). At HiFi2 the Matrix Unit hides most of it (5-10%).
+  ([log](performance-log.md#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1)). At HiFi2 the Matrix Unit hides most of it (5-10%). It is the code now, and T1's pairs in two
+  words each take the kernel on to 332 ([log](performance-log.md#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1)).
 
 **F27** in code and documents is the probe of bank-local reads (D3). **F1's decode prediction**, that BFP4 weights
 make a batch-1 product 1.5x faster in proportion to their bytes, was refuted (1.09x): the *entries* paced the unit,
