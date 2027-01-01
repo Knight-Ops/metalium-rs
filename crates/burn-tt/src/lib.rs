@@ -43,6 +43,7 @@ mod host_rows;
 mod matmul_mode;
 pub mod mesh_group;
 pub mod mesh_pair;
+mod native;
 mod numerics;
 pub mod opener;
 mod ops;
@@ -68,6 +69,7 @@ mod views;
 pub use error::TtError;
 pub use host_rows::{rows_from_host, rows_to_host, TileRows};
 pub use matmul_mode::MatmulMode;
+pub use native::NativeBackend;
 pub use numerics::{numerics, Numerics};
 #[doc(hidden)]
 pub use ops::attention_fallbacks_named;
@@ -109,7 +111,7 @@ pub use ops::{
 };
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
-pub use probe::{probe_free, probe_free_count};
+pub use probe::{probe_free, probe_free_count, probe_refuse_captures};
 pub use random::Draw;
 pub use report::{
     host_ok, report, report_reset, server_report, server_report_reset, set_strict, strict,

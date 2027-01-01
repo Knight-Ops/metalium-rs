@@ -59,6 +59,7 @@ impl Text {
             tools: tools::normalized(tools).unwrap_or_default(),
             call: String::new(),
             calls: 0,
+            told: false,
         }
     }
 
@@ -78,17 +79,39 @@ impl Text {
             tools: Vec::new(),
             call: String::new(),
             calls: 0,
+            told: false,
         }
     }
 }
 
 /// Text that has come of a reply's latest tokens, by field.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Delta {
     pub content: String,
     pub reasoning: String,
     /// Tool calls, each given out whole.
     pub calls: Vec<ToolCall>,
+    /// The tokens that `content` is of, where a request asks how likely they were.
+    pub tokens: Vec<Said>,
+}
+
+/// A token of a reply's content, and how likely it was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Said {
+    pub token: Spelled,
+    /// The characters of the content before it.
+    pub offset: usize,
+    /// The likeliest in its place, the likeliest first.
+    pub top: Vec<Spelled>,
+}
+
+/// A token as text, and the logarithm of its probability.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spelled {
+    pub text: String,
+    /// What it is of `text` where that is part of a character, which no text can be.
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
 }
 
 impl Delta {
@@ -190,9 +213,17 @@ pub struct Reply<'t> {
     call: String,
     /// The calls read.
     calls: usize,
+    /// [`Self::told`].
+    told: bool,
 }
 
 impl Reply<'_> {
+    /// Whether the last token's text is the content's, given out or held back: not reasoning, a call or
+    /// markup, nor a new line that only parts them.
+    pub fn told(&self) -> bool {
+        self.told
+    }
+
     /// Whether the next token goes on with, or ends, the model's reasoning.
     pub fn in_reasoning(&self) -> bool {
         self.channel == Channel::Reasoning
@@ -260,6 +291,16 @@ impl Reply<'_> {
         Ok(())
     }
 
+    /// The text of `id`, no markup, to the field it is of.
+    fn say(&mut self, id: u32, d: &mut Delta) -> Result<(), TextError> {
+        let s = self.stream.push(self.text, id)?;
+        let parts = !s.is_empty();
+        self.emit(s, d);
+        let dropped = parts && d.content.is_empty();
+        self.told = self.channel == Channel::Content && !dropped;
+        Ok(())
+    }
+
     /// [`Self::push`] for messages with recipients.
     fn push_message(
         &mut self,
@@ -283,14 +324,14 @@ impl Reply<'_> {
                 self.header = Some(h);
             }
         } else {
-            let s = self.stream.push(self.text, id)?;
-            self.emit(s, &mut d);
+            self.say(id, &mut d)?;
         }
         Ok(d)
     }
 
     /// The text `id` adds, by field.
     pub fn push(&mut self, id: u32) -> Result<Delta, TextError> {
+        self.told = false;
         let mut d = Delta::default();
         let c = &self.text.controls;
         if let Some(tokens) = c.header.filter(|_| !self.raw) {
@@ -317,10 +358,7 @@ impl Reply<'_> {
         };
         match to {
             Some(to) => self.switch(to, &mut d)?,
-            None => {
-                let s = self.stream.push(self.text, id)?;
-                self.emit(s, &mut d);
-            }
+            None => self.say(id, &mut d)?,
         }
         Ok(d)
     }

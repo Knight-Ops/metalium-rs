@@ -21,6 +21,7 @@
 //! Negative controls: the two cards' parts differ, so a received tensor that was the card's own
 //! would fail the copy check; rank 0 trained alone ends with other weights than the pair.
 
+use burn::backend::Autodiff;
 use burn::module::Param;
 use burn::nn::Linear;
 use burn::optim::{GradientsParams, Optimizer, SgdConfig};
@@ -29,8 +30,9 @@ use burn::tensor::DType;
 use burn::tensor::{ElementConversion, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::distributed::{all_reduce, all_reduce_many_with, all_reduce_with, ReduceOp};
 use burn_tt::mesh_pair::{exchange, exchange_many, Ethernet};
-use burn_tt::{InputPayload, TtBackend, TtDevice, TtTensor};
+use burn_tt::{InputPayload, Tt, TtBackend, TtDevice, TtTensor};
 use tt_mnist::dp::{self, EthReducer, Exchange, TracedDpMesh, TtReducer};
+use tt_mnist::trace::{primitive_float, primitive_int, tensor_float, tensor_int, TrainingBackend};
 use tt_tests::burn_device::{with_mesh_pair, Config};
 use tt_tests::compare::bits;
 use tt_tests::data::normals;
@@ -249,11 +251,11 @@ fn the_ethernet_all_reduce_is_the_host_fold() {
 
 /// Eager data-parallel training with `reducer`: each step's losses (rank order) and the
 /// replicas' final weights.
-fn eager<R: dp::Reducer<TtBackend>>(
+fn eager<B: TrainingBackend, R: dp::Reducer<B::InnerBackend>>(
     d: [TtDevice; 2],
     reducer: &R,
 ) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
-    let mut replicas = dp::replicate(model(&d[0]), &d);
+    let mut replicas = dp::replicate(model::<B>(&d[0]), &d);
     let mut optims = vec![SgdConfig::new().init(), SgdConfig::new().init()];
     let mut losses = Vec::new();
     for step in 0..STEPS {
@@ -264,7 +266,7 @@ fn eager<R: dp::Reducer<TtBackend>>(
             reducer,
             ReduceOp::Mean,
             |m, r| {
-                let (x, y) = tensors(step, r, &d[r]);
+                let (x, y) = tensors::<B>(step, r, &d[r]);
                 loss_of(m, x, y)
             },
         );
@@ -280,29 +282,38 @@ fn eager<R: dp::Reducer<TtBackend>>(
 
 #[test]
 fn a_data_parallel_step_over_ethernet_is_the_host_staged_one() {
+    over_ethernet_as_host_staged::<Ad>();
+}
+
+#[test]
+fn a_fused_data_parallel_step_over_ethernet_is_the_host_staged_one() {
+    over_ethernet_as_host_staged::<Autodiff<Tt>>();
+}
+
+fn over_ethernet_as_host_staged<B: TrainingBackend>() {
     with_mesh_pair(Config::default(), |d| {
-        let (staged_losses, staged_weights) = eager(d, &TtReducer);
+        let (staged_losses, staged_weights) = eager::<B, _>(d, &TtReducer);
         assert_eq!(
             staged_weights[0], staged_weights[1],
             "host-staged replicas diverged"
         );
 
-        let (eth_losses, eth_weights) = eager(d, &EthReducer);
+        let (eth_losses, eth_weights) = eager::<B, _>(d, &EthReducer);
         assert_eq!(eth_losses, staged_losses, "eager over Ethernet: losses");
         assert_eq!(eth_weights, staged_weights, "eager over Ethernet: weights");
 
         // One trace a card, the gradients exchanged one at a time and bucketed: step 0
         // captured, the rest replayed.
         for exchange in [Exchange::PerGradient, Exchange::Bucketed] {
-            let replicas = dp::replicate(model(&d[0]), &d);
+            let replicas = dp::replicate(model::<B>(&d[0]), &d);
             let mut optims = vec![SgdConfig::new().init(), SgdConfig::new().init()];
             let inputs: Vec<Vec<TtTensor>> = d
                 .iter()
                 .enumerate()
                 .map(|(r, dev)| {
-                    let (x, y) = tensors(0, r, dev);
-                    let x = tt_mnist::trace::primitive_float(x);
-                    let y = tt_mnist::trace::primitive_int(y);
+                    let (x, y) = tensors::<B>(0, r, dev);
+                    let x = primitive_float(x);
+                    let y = primitive_int(y);
                     x.ensure_resident();
                     y.ensure_resident();
                     vec![x, y]
@@ -315,12 +326,11 @@ fn a_data_parallel_step_over_ethernet_is_the_host_staged_one() {
                 LR,
                 &inputs,
                 |m, ins| {
-                    let x = Tensor::<Ad, 2>::from_inner(Tensor::from_primitive(
-                        TensorPrimitive::Float(ins[0].clone()),
-                    ));
-                    let y =
-                        Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
-                    loss_of(m, x, y)
+                    loss_of(
+                        m,
+                        tensor_float::<B, 2>(&ins[0]),
+                        tensor_int::<B, 1>(&ins[1]),
+                    )
                 },
                 exchange,
             )
@@ -354,7 +364,7 @@ fn a_data_parallel_step_over_ethernet_is_the_host_staged_one() {
 
         // Negative control: rank 0 alone, on its own shards.
         let alone = {
-            let mut m = model(&d[0]);
+            let mut m = model::<B>(&d[0]);
             let mut o = SgdConfig::new().init();
             for step in 0..STEPS {
                 let (x, y) = tensors(step, 0, &d[0]);

@@ -5,7 +5,7 @@ use std::time::Duration;
 use burn::backend::Autodiff;
 use burn::tensor::TensorData;
 use burn_flex::{Flex, FlexDevice};
-use burn_tt::{detach, TtBackend};
+use burn_tt::{detach, Tt, TtBackend};
 use tt_mnist::dp::{EthReducer, Fold, Link, TtReducer};
 use tt_mnist::transformer as tf;
 
@@ -38,11 +38,17 @@ pub(super) fn transformer_benchmark(a: &Args) -> Result<(), String> {
     let calls = burn_tt::device_time();
     let (card, report) = if let Training::Traced(_) = a.training {
         println!("training with hardware trace (step 0 capture, subsequent steps replayed):");
-        let r = tf::train_traced(&weights, steps, &device)
-            .map_err(|e| format!("traced transformer training failed: {e}"))?;
-        (r, burn_tt::Report::default())
+        let run = match a.fusion {
+            true => tf::train_traced::<Autodiff<Tt>>(&weights, steps, &device),
+            false => tf::train_traced::<Autodiff<TtBackend>>(&weights, steps, &device),
+        };
+        let run = run.map_err(|e| format!("traced transformer training failed: {e}"))?;
+        (run, burn_tt::Report::default())
     } else {
-        burn_tt::with_report(|| tf::train::<Autodiff<TtBackend>>(&weights, steps, &device))
+        burn_tt::with_report(|| match a.fusion {
+            true => tf::train::<Autodiff<Tt>>(&weights, steps, &device),
+            false => tf::train::<Autodiff<TtBackend>>(&weights, steps, &device),
+        })
     };
     let card_wall: Duration = card.times.iter().sum();
     let moved = burn_tt::tensor_traffic() - before;
@@ -108,8 +114,10 @@ fn transformer_data_parallel(
     type Card = Autodiff<TtBackend>;
     let devices = &cards.devices;
     let card = match (a.training, dp.link) {
-        (Training::Traced(_), link) => tf::train_dp_traced(weights, steps, devices, link)
-            .map_err(|e| format!("traced data-parallel transformer training failed: {e}"))?,
+        (Training::Traced(_), link) => {
+            tf::train_dp_traced::<Card>(weights, steps, devices, link)
+                .map_err(|e| format!("traced data-parallel transformer training failed: {e}"))?
+        }
         (Training::Eager, Link::Ethernet) => {
             tf::train_dp::<Card, _>(weights, steps, devices, &EthReducer)
         }

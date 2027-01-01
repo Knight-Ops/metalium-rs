@@ -256,11 +256,16 @@ fn read(state: &AppState, r: &Request) -> Result<(Vec<u32>, Settings, Responses)
         max_tokens: r.max_output_tokens,
         temperature: r.temperature,
         top_p: r.top_p,
-        top_logprobs: r.top_logprobs.clone().filter(|v| *v != 0),
         ..Common::default()
     };
     let mut settings = common.settings(state, state.watch.limits().reply)?;
     let given = |v: &Option<Value>| v.as_ref().is_some_and(|v| !v.is_null());
+    if given(&r.top_logprobs) && r.top_logprobs != Some(json!(0)) {
+        return Err(ApiError::unsupported(
+            "top_logprobs",
+            "log probabilities are told by Chat Completions and Completions",
+        ));
+    }
     for (name, asked) in [
         ("previous_response_id", given(&r.previous_response_id)),
         ("conversation", given(&r.conversation)),

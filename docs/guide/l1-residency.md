@@ -66,8 +66,8 @@ kernel finds it there or copies it from a neighbour (`READ_L1`). The arithmetic 
 the bits of an unplanned one.
 
 It is on by default for a capture that can run its step twice (`SharedStateTraces::capture`, which every traced
-generator uses). A capture that runs once (`Trace::capture`, `TracedInference::capture`, `TracedTrainingStep`) is not
-planned.
+generator uses; `TracedTrainingStep`, which puts its state back between the runs). A capture that runs once
+(`Trace::capture`, `TracedInference::capture`, a data-parallel step's `capture_training`) is not planned.
 
 1. **Plan pass.** The step is captured plainly. `residency::Graph::from_capture` reads the tensors, their producers
    and their readers off the captured lists. Nothing is annotated by the model.

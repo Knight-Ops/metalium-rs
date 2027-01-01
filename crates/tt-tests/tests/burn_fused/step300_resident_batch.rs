@@ -14,7 +14,7 @@
 
 use burn_tensor::TensorData;
 use burn_tt::resident::ResidentSet;
-use burn_tt::{InputPayload, TracedInference, TtDevice};
+use burn_tt::{InputPayload, NativeBackend, TracedInference, Tt, TtBackend, TtDevice};
 use tt_tests::burn_device::{with_device, Config};
 
 const N: usize = 300;
@@ -35,7 +35,7 @@ fn data() -> (Vec<f32>, Vec<i32>) {
     (x, y)
 }
 
-fn set(d: &TtDevice) -> ResidentSet {
+fn set<B: NativeBackend>(d: &TtDevice) -> ResidentSet<B> {
     let (x, y) = data();
     ResidentSet::upload(
         d,
@@ -71,7 +71,7 @@ fn bits(v: Vec<f32>) -> Vec<u32> {
 #[test]
 fn a_batch_is_the_hosts_rows() {
     with_device(Config::default(), |d| {
-        let s = set(&d);
+        let s = set::<TtBackend>(&d);
         assert_eq!(s.rows(), N);
         for rows in [rows_of(0), vec![5, 5, 299, 0, 17, 5], vec![299]] {
             let idx = s.indices(&rows).unwrap();
@@ -93,18 +93,27 @@ fn a_batch_is_the_hosts_rows() {
 
 #[test]
 fn a_trace_replays_the_rows_its_indices_name() {
+    replays_its_rows::<TtBackend>();
+}
+
+#[test]
+fn a_fused_trace_replays_the_rows_its_indices_name() {
+    replays_its_rows::<Tt>();
+}
+
+fn replays_its_rows<B: NativeBackend>() {
     with_device(Config::default(), |d| {
-        let s = set(&d);
+        let s = set::<B>(&d);
         let idx = s.indices(&rows_of(0)).unwrap();
-        let idx_p = idx.clone().into_primitive();
+        let idx_p = B::int_native(idx.clone().into_primitive());
         let (trace, first) = TracedInference::capture(&[&idx_p], || {
             let mut cols = s.batch(&idx).into_iter();
             let x = cols.next().unwrap().float().unwrap();
             let y = cols.next().unwrap().int().unwrap();
             // The targets as a loss takes them: `[batch]`, reshaped on the card.
             vec![
-                x.into_primitive().tensor(),
-                y.reshape([BATCH]).into_primitive(),
+                B::float_native(x.into_primitive().tensor()),
+                B::int_native(y.reshape([BATCH]).into_primitive()),
             ]
         })
         .unwrap_or_else(|e| panic!("capturing the select: {e}"));
@@ -150,7 +159,7 @@ fn a_set_over_its_budget_is_refused_before_it_uploads() {
     with_device(Config::default(), |d| {
         let (x, y) = data();
         let before = burn_tt::tensor_traffic();
-        let refused = ResidentSet::upload(
+        let refused = <ResidentSet>::upload(
             &d,
             vec![TensorData::new(x, [N, W]), TensorData::new(y, [N])],
             1024,
@@ -163,7 +172,7 @@ fn a_set_over_its_budget_is_refused_before_it_uploads() {
             "nothing uploaded"
         );
         // Mixed leading dimensions and other dtypes are refused too.
-        let mixed = ResidentSet::upload(
+        let mixed = <ResidentSet>::upload(
             &d,
             vec![
                 TensorData::new(vec![0f32; 4], [4, 1]),

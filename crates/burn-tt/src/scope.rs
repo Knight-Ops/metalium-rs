@@ -61,7 +61,7 @@ pub(crate) mod stream {
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::panic::{catch_unwind, resume_unwind};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
     use burn_fusion::stream::StreamId;
@@ -166,9 +166,21 @@ pub(crate) mod stream {
         static RUNS_OPS: Cell<bool> = const { Cell::new(false) };
     }
 
+    /// Whether anything was ever queued: a process that runs `TtBackend` alone waits for no fusion thread.
+    static QUEUES: AtomicBool = AtomicBool::new(false);
+
     /// This thread is a device's fusion thread: burn-fusion made a stream on it.
     pub(crate) fn runs_ops() {
         RUNS_OPS.set(true);
+        QUEUES.store(true, Ordering::Release);
+    }
+
+    /// Run what this thread has queued, if it may have queued anything; nothing on a fusion thread, which is
+    /// running it.
+    pub(crate) fn settle() {
+        if QUEUES.load(Ordering::Acquire) && !RUNS_OPS.get() {
+            run_queued();
+        }
     }
 }
 

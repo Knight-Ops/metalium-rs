@@ -25,6 +25,7 @@ use tt_serve::watch::{Limits, Watch};
 
 mod agents;
 mod completions;
+mod logprobs;
 mod serving;
 mod tools;
 mod wire;

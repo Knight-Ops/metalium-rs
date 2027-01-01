@@ -1,17 +1,14 @@
 //! MNIST as the binary carries it, and what a step takes of it: a batch's labels, or a batch
 //! selected on the card from the training set kept there (`--resident-data`).
 
-use burn::backend::Autodiff;
 use burn::tensor::backend::Backend;
-use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
+use burn::tensor::{Int, Tensor, TensorData};
 use burn_tt::resident::ResidentSet;
-use burn_tt::{InputPayload, TtBackend, TtDevice, TtTensor};
-use tt_mnist::trace::{primitive_float, primitive_int};
+use burn_tt::{InputPayload, TtDevice, TtTensor};
+use tt_mnist::trace::{primitive_float, primitive_int, tensor_float, tensor_int, TrainingBackend};
 
 use crate::cli::Batches;
 use crate::{BATCH, PIXELS};
-
-type Ad = Autodiff<TtBackend>;
 
 pub(super) struct Split {
     pub(super) images: Vec<f32>,
@@ -82,14 +79,14 @@ const RESIDENT_BUDGET: u64 = 512 << 20;
 
 /// Where a traced step's batches come from: what its trace is captured on, and what a replay
 /// writes for another batch.
-pub(super) enum Feed {
+pub(super) enum Feed<B: TrainingBackend> {
     /// The batch itself, written to the card each step.
     Written,
     /// The training set on the card (`burn_tt::resident`), of which a step names its rows.
-    Resident(ResidentSet),
+    Resident(ResidentSet<B::InnerBackend>),
 }
 
-impl Feed {
+impl<B: TrainingBackend> Feed<B> {
     /// A resident set holds the first `samples` training images and their labels, on `device`.
     pub(super) fn new(
         batches: Batches,
@@ -124,29 +121,25 @@ impl Feed {
         match self {
             Self::Written => {
                 let x = train.images[at * PIXELS..(at + BATCH) * PIXELS].to_vec();
-                let x = Tensor::<Ad, 2>::from_data(TensorData::new(x, [BATCH, PIXELS]), device);
-                let y = labels::<Ad>(train, at, BATCH, device);
+                let x = Tensor::<B, 2>::from_data(TensorData::new(x, [BATCH, PIXELS]), device);
+                let y = labels::<B>(train, at, BATCH, device);
                 Ok(vec![primitive_float(x), primitive_int(y)])
             }
             Self::Resident(set) => {
                 let rows = set.indices(&rows_from(at));
                 let rows = rows.map_err(|e| format!("--resident-data: {e}"))?;
-                Ok(vec![rows.into_primitive()])
+                Ok(vec![primitive_int(Tensor::<B, 1, Int>::from_inner(rows))])
             }
         }
     }
 
     /// The images and labels `inputs` stand for, as a step takes them: selected on the card where
     /// they are rows of the resident set.
-    pub(super) fn batch(&self, inputs: &[TtTensor]) -> (Tensor<Ad, 2>, Tensor<Ad, 1, Int>) {
-        let int = |t: &TtTensor| Tensor::<TtBackend, 1, Int>::from_primitive(t.clone());
+    pub(super) fn batch(&self, inputs: &[TtTensor]) -> (Tensor<B, 2>, Tensor<B, 1, Int>) {
         match self {
-            Self::Written => {
-                let x = Tensor::from_primitive(TensorPrimitive::Float(inputs[0].clone()));
-                (Tensor::from_inner(x), Tensor::from_inner(int(&inputs[1])))
-            }
+            Self::Written => (tensor_float(&inputs[0]), tensor_int(&inputs[1])),
             Self::Resident(set) => {
-                let rows = int(&inputs[0]);
+                let rows = tensor_int::<B, 1>(&inputs[0]).inner();
                 let n = rows.dims()[0];
                 let mut columns = set.batch(&rows).into_iter();
                 let x = columns.next().and_then(burn_tt::resident::Column::float);

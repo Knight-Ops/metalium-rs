@@ -13,7 +13,7 @@ and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality g
   support dynamic join/leave mid-batch, but reserve full static caches + trace sets even for short prompts
   ([tt-serve](../../crates/tt-serve/README.md#slots-conversations-and-limits)); SmolLM2 and Qwen3.5 serve 1 slot only
   (`TracedBatch` shares one position).
-- **Serving gaps.** `presence_penalty` (Qwen4 recommends 1.5 without thinking) and `logprobs` return 400.
+- **Serving gaps.** The presence penalty and log probabilities are not yet checked on two cards with guessing.
 - **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md)).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
 
@@ -47,17 +47,11 @@ Files: [kv_cache.rs](../../crates/tt-models/src/kv_cache.rs), `crates/tt-kernels
      cross-sequence bleed and matching standalone greedy outputs.
    - `tt-serve-soak` confirming flat memory under continuous churn and client disconnects.
 
-### Step 3: Serving API parity and Qwen3.5-4B gate
+### Step 3: The presence penalty and log probabilities of the two-card models
 
-Files: `crates/tt-serve/src/{api/request.rs, api/completions.rs, api/responses.rs, api/messages.rs, engine.rs,
-models.rs, models/load.rs}`.
-
-1. **`presence_penalty`.** Apply the standard penalty over tokens already emitted in the sequence (host logits path
-   first, matching where sampling runs for Qwen4 with guessing and Glimmer; card-side path if `--guess off`). Gate with
-   unit tests and a Qwen4 non-thinking check (`presence_penalty = 1.5`).
-2. **`logprobs`.** Support `logprobs` / `top_logprobs` on Chat Completions and Completions by reading back the top-k
-   log-softmax entries on the active step (refuse cleanly only when a backend cannot supply logits).
-3. **Qwen3.5-4B served gate.** Add a `silicon_serve` entry for `qwen3.5-4b` (closing the open roadmap item).
+`presence_penalty` and `logprobs` are served ([tt-serve](../../crates/tt-serve/README.md#what-it-serves)) and checked on
+one card. Run `silicon_serve`'s two-card gates of Qwen4 and Muse Glimmer, whose `penalised` holds a guessed reply to the
+log probabilities told of it.
 
 ### Step 4: Active model refinements
 
@@ -92,6 +86,6 @@ No card time or feature work while the owner hold remains in effect. When un-hel
 
 - [ ] Paged KV cache serves mixed-length dynamic batches across Qwen4 (and SmolLM2/Qwen3.5) with zero cross-sequence
   bleed under `tt-serve-soak`.
-- [ ] `presence_penalty` and `logprobs` work in `tt-serve`, and `silicon_serve` covers `qwen3.5-4b`.
+- [ ] `presence_penalty` and `logprobs` pass `silicon_serve`'s gates of Qwen4 and Muse Glimmer.
 - [ ] Qwen4 prefills 8,192 tokens in **<= 3,000 ms** on two cards (moving the finished items out of
   [prefill.md](prefill.md) and deleting `prefill.md` once Inkling's hold is resolved or split).
