@@ -660,11 +660,10 @@ impl<T: Transport> Session<T> {
     /// `t` with `value`'s row `i` added to its row `indices[i]`, for every `i` in order, the
     /// indices resident (`[1, n]` I32): Burn's `select_add` along rows, an embedding's gradient,
     /// with no index read by the host. One op ([`tensor::select_add_rows_jobs`]) over a copy of
-    /// `t`: each unit takes a group of its tile columns and, index by index, selects the row,
-    /// adds the value's row and writes the sum back, each read after the last write, so a row
-    /// named twice takes its additions in index order (Flex's loop, bit for bit). The indices
-    /// are first laid out as a column (a repack). An index outside `t`'s rows is the row
-    /// select's `DOMAIN` error.
+    /// `t`: each unit takes a group of its tile columns and, 32 indices at a time, selects the
+    /// rows, adds the value's to them and writes the sums back, each read after the last write, so a
+    /// row named twice takes its additions in index order (Flex's loop, bit for bit). An index
+    /// outside `t`'s rows is the row select's `DOMAIN` error.
     pub fn select_add_rows(
         &mut self,
         t: &DramTensor,
@@ -683,21 +682,11 @@ impl<T: Transport> Session<T> {
         if n == 0 {
             return Ok(out);
         }
-        let at: Vec<[usize; 2]> = (0..n).map(|j| [0, j]).collect();
-        let column = self.repack(indices, &at, [n, 1])?;
-        let bits: Vec<u32> = (0..n as u32).collect();
-        let positions = self.metadata(&bits, [n, 1], tensor::Elem::I32)?;
         let units = self.spread_for(t.grid()[1]);
-        // `out` in place: each row selected, added to and written back.
-        let desc = crate::graph::OpDesc::new(
-            "select_add_rows",
-            [&out, &column, &positions, value],
-            [&out],
-        );
-        let done = tensor::select_add_rows_jobs(&out, &column, &positions, value, units)
+        // `out` in place: its rows selected, added to and written back.
+        let desc = crate::graph::OpDesc::new("select_add_rows", [&out, indices, value], [&out]);
+        let done = tensor::select_add_rows_jobs(&out, indices, value, units)
             .and_then(|jobs| self.submit_jobs_on(jobs, desc, units, RESET_BUDGET));
-        self.free(column)?;
-        self.free(positions)?;
         if let Err(e) = done {
             self.free(out)?;
             return Err(e);
