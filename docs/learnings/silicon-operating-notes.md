@@ -745,6 +745,9 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
   (`pack_face_order_from_row_major`), and row-major rows at a pitch from a face-order tile at 1.18x
   (`pack_rows_untilized`). The second is silicon-only (rows 111, 112). In a kernel with no math role T0 sets the `Dst`
   format itself: an op before it may have left `Dst` 16-bit, and T0 runs ahead of T2.
+- **A run of tiles packs from one replayed body** (`pack_tiles_config`, `pack_tile_body`): configured once, the output
+  stepped by a tile at each tile's last `PACR`, a tile costs 33 cycles against 187 for a plain pack, which writes its
+  configuration and drains each time (`step369`'s rate arms, card 1, runs `1798825755`, `1798825756`).
 - A `PACR` mask is relative to `StartRow`, not to its group of four as the page says (row 114). `DstAccessMode` with
   the swizzle and remap bits moves even mode 0's addressing; do not use it (row 113).
 - ReLU (all seven modes) and edge masking, partial columns and -inf fill included, match raw-bit models
