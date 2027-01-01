@@ -32,6 +32,7 @@ mod decoder;
 mod fixed;
 mod host_rows;
 mod kept;
+mod likely;
 pub(crate) mod names;
 mod sampled_choices;
 mod sampler;
@@ -51,12 +52,13 @@ pub(crate) use fixed::generate_fixed_cached;
 pub(crate) use host_rows::host_rows;
 pub use host_rows::rows_waited;
 pub(crate) use kept::{cache_over, keeps, CatchUp, Kept};
+pub use likely::{likely, penalise, Likely, LEAST_LIKELY};
 pub(crate) use sampled_choices::SampledChoices;
-pub(crate) use sampler::{argmax, choose_allowed, choose_among, Choices};
+pub(crate) use sampler::{argmax, rows_left, Choices};
 pub use sampler::{
-    check_sampler, choose, choose_on_host, choose_with, cut_offs, greedy, gumbel_tensor,
-    gumbel_values, sample_layout, Draws, Sampler, SamplerInputs, CUT_HALVINGS, CUT_RESOLUTION,
-    DENSE, REACH,
+    check_sampler, choose, choose_allowed, choose_on_host, choose_with, cut_offs, greedy,
+    gumbel_tensor, gumbel_values, sample_layout, Draws, Sampler, SamplerInputs, CUT_HALVINGS,
+    CUT_RESOLUTION, DENSE, REACH,
 };
 pub(crate) use sequence::{Earlier, History};
 pub(crate) use shapes::{check_request, check_room, check_slot, padded, schedule_from};

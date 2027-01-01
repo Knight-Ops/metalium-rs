@@ -1135,15 +1135,15 @@ data: [DONE]
 
 ### /v1/chat/completions refuses {"logprobs":true}
 400 Bad Request, application/json
-{"error":{"message":"log probabilities are not served yet","type":"invalid_request_error","param":"logprobs","code":"unsupported_parameter"}}
+{"error":{"message":"this model's tokens are chosen where their logits cannot be read","type":"invalid_request_error","param":"logprobs","code":"unsupported_parameter"}}
 
 ### /v1/chat/completions refuses {"top_logprobs":3}
 400 Bad Request, application/json
-{"error":{"message":"log probabilities are not served yet","type":"invalid_request_error","param":"logprobs","code":"unsupported_parameter"}}
+{"error":{"message":"top_logprobs is only with `logprobs` true","type":"invalid_request_error","param":"top_logprobs","code":null}}
 
 ### /v1/chat/completions refuses {"presence_penalty":0.5}
 400 Bad Request, application/json
-{"error":{"message":"presence_penalty of 0.5 is not served: only 0, which changes nothing","type":"invalid_request_error","param":"presence_penalty","code":"unsupported_parameter"}}
+{"error":{"message":"this model's tokens are chosen where their logits cannot be read","type":"invalid_request_error","param":"presence_penalty","code":"unsupported_parameter"}}
 
 ### /v1/chat/completions refuses {"frequency_penalty":1}
 400 Bad Request, application/json
@@ -1283,7 +1283,7 @@ data: [DONE]
 
 ### /v1/responses refuses {"top_logprobs":3}
 400 Bad Request, application/json
-{"error":{"message":"log probabilities are not served yet","type":"invalid_request_error","param":"logprobs","code":"unsupported_parameter"}}
+{"error":{"message":"log probabilities are told by Chat Completions and Completions","type":"invalid_request_error","param":"top_logprobs","code":"unsupported_parameter"}}
 
 ### /v1/responses refuses {"previous_response_id":"resp_1"}
 400 Bad Request, application/json

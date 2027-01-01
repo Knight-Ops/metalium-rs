@@ -319,7 +319,7 @@ impl Running {
                 self.ended = Some(Ended::Failed);
             }
             None => self.ended = Some(Ended::Failed),
-            Some(Event::End(_)) => {}
+            Some(Event::Likely(_) | Event::End(_)) => {}
         }
         event
     }

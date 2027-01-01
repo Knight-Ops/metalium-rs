@@ -13,6 +13,7 @@ use tracing::warn;
 use tt_models::generate::{check_sampler, Sampler};
 
 use super::{ApiError, AppState, Code};
+use crate::engine::OfLogits;
 use crate::grammar::{Choice, Rules};
 use crate::stuck::Circle;
 use crate::text::Suggested;
@@ -56,6 +57,12 @@ pub(super) struct Common {
     pub(super) min_p: Option<f32>,
 }
 
+/// The most tokens whose log probabilities are told in the place of one.
+const MOST_LOGPROBS: u64 = 20;
+
+/// Why what needs the logits is refused.
+const NO_LOGITS: &str = "this model's tokens are chosen where their logits cannot be read";
+
 /// A request's body, or why it could not be read.
 pub(super) type Body = Result<Bytes, BytesRejection>;
 
@@ -84,6 +91,7 @@ pub(super) fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
 pub(super) struct Settings {
     /// As OpenAI's API has it: what is not given is 1.0, or keeps every token.
     pub(super) sampler: Sampler,
+    pub(super) of_logits: OfLogits,
     /// What the request says of the sampler.
     asked: Suggested,
     pub(super) max_tokens: usize,
@@ -105,6 +113,41 @@ pub(super) struct Settings {
 }
 
 impl Common {
+    /// Chat Completions' `logprobs` and `top_logprobs`: how many of the likeliest tokens are told beside each,
+    /// `None` where nothing was asked.
+    pub(super) fn chat_logprobs(&self, state: &AppState) -> Result<Option<usize>, ApiError> {
+        let top = self.top_logprobs.as_ref().filter(|v| !v.is_null());
+        let asked = match &self.logprobs {
+            None | Some(Value::Null | Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err(logprobs_invalid("logprobs", "true or false")),
+        };
+        match (asked, top) {
+            (true, None) => told(state, 0),
+            (true, Some(n)) => told(state, count("top_logprobs", n)?),
+            (false, Some(n)) if count("top_logprobs", n)? > 0 => Err(logprobs_invalid(
+                "top_logprobs",
+                "only with `logprobs` true",
+            )),
+            (false, _) => Ok(None),
+        }
+    }
+
+    /// Completions' `logprobs`, which is the number itself.
+    pub(super) fn text_logprobs(&self, state: &AppState) -> Result<Option<usize>, ApiError> {
+        let none = |v: &Value| matches!(v, Value::Null | Value::Bool(false));
+        if self.top_logprobs.as_ref().is_some_and(|v| !none(v)) {
+            return Err(ApiError::unsupported(
+                "top_logprobs",
+                "top_logprobs is Chat Completions': here `logprobs` is the number",
+            ));
+        }
+        match self.logprobs.as_ref().filter(|v| !none(v)) {
+            None => Ok(None),
+            Some(n) => told(state, count("logprobs", n)?),
+        }
+    }
+
     pub(super) fn settings(
         &self,
         state: &AppState,
@@ -124,20 +167,20 @@ impl Common {
         if self.n.is_some_and(|n| n != 1) {
             return Err(ApiError::unsupported("n", "one choice a request (n = 1)"));
         }
-        if self
-            .logprobs
-            .as_ref()
-            .is_some_and(|v| *v != Value::Bool(false) && !v.is_null())
-            || self.top_logprobs.as_ref().is_some_and(|v| !v.is_null())
-        {
-            return Err(ApiError::unsupported(
-                "logprobs",
-                "log probabilities are not served yet",
-            ));
+        let presence_penalty = self.presence_penalty.unwrap_or(0.0);
+        if !(-2.0..=2.0).contains(&presence_penalty) {
+            return Err(ApiError {
+                param: Some("presence_penalty"),
+                ..ApiError::invalid(format!(
+                    "presence_penalty of {presence_penalty}: from -2 to 2"
+                ))
+            });
+        }
+        if presence_penalty != 0.0 && !state.chooses_again {
+            return Err(ApiError::unsupported("presence_penalty", NO_LOGITS));
         }
         // Clients send these at the value that changes nothing.
         for (name, value, neutral) in [
-            ("presence_penalty", self.presence_penalty, 0.0),
             ("frequency_penalty", self.frequency_penalty, 0.0),
             ("repetition_penalty", self.repetition_penalty, 1.0),
             ("min_p", self.min_p, 0.0),
@@ -180,6 +223,10 @@ impl Common {
         };
         Ok(Settings {
             sampler,
+            of_logits: OfLogits {
+                presence_penalty,
+                logprobs: None,
+            },
             asked,
             max_tokens,
             stops,
@@ -195,6 +242,29 @@ impl Common {
             circle: None,
             raw: false,
         })
+    }
+}
+
+fn logprobs_invalid(param: &'static str, what: &str) -> ApiError {
+    ApiError {
+        param: Some(param),
+        ..ApiError::invalid(format!("{param} is {what}"))
+    }
+}
+
+/// `n` of the likeliest tokens, as `param` asks for them.
+fn count(param: &'static str, n: &Value) -> Result<usize, ApiError> {
+    let n = n.as_u64().filter(|&n| n <= MOST_LOGPROBS);
+    let what = || format!("a number from 0 to {MOST_LOGPROBS}");
+    n.map(|n| n as usize)
+        .ok_or_else(|| logprobs_invalid(param, &what()))
+}
+
+/// That `n` are told, where the engine can.
+fn told(state: &AppState, n: usize) -> Result<Option<usize>, ApiError> {
+    match state.chooses_again {
+        true => Ok(Some(n)),
+        false => Err(ApiError::unsupported("logprobs", NO_LOGITS)),
     }
 }
 
