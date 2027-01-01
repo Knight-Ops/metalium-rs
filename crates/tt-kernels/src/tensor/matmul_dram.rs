@@ -165,15 +165,15 @@ fn check_product(product: Product<'_>, on: &ProductJobs<'_>) -> Result<()> {
     let (Product { a, b, .. }, reads, route) = (product, on.reads, product.how.route);
     (a.tensor).expect("a matmul", Elem::of_operand(route.packed_a()))?;
     (b.tensor).expect("a matmul", Elem::of_operand(route.packed_b()))?;
-    // A transposed packed `B` only where the kernel's unpacker transposes it (BF16): the mover
+    // A transposed packed `B` only where the kernel's unpacker transposes it: the mover
     // transposes FP32 datums alone.
     if route.packed_b().is_some()
         && b.transposed
         && !(reads.unpack_b && route.unpacks_transposed_b())
     {
         return Err(TensorError::Shape(
-            "a packed `B` is read untransposed, but a BF16 one the unpacker transposes: store \
-             its transpose"
+            "a packed `B` is read transposed only by the unpacker, which is off or not on this \
+             route: store its transpose"
                 .into(),
         ));
     }

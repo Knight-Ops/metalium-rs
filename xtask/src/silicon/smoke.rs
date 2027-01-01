@@ -207,6 +207,8 @@ pub const SMOKE: &[&str] = &[
     "step200_row_limited_eltwise::",
     // A matmul's transposed `B` transposed by the unpacker, bit for bit the mover's.
     "step201_unpacker_transposed_b::",
+    // The same of a `B` stored BFP8, BFP4 or BFP2, bit for bit its widened product.
+    "step498_transposed_bfp_b::",
     // A native repack's reads in flight together.
     "step202_repack_reads::",
     // A product's last tile row computes only its rows.

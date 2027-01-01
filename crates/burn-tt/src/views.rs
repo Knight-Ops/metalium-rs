@@ -49,10 +49,12 @@ impl Strided {
     pub(crate) fn of(d: &DramRef, shape: &[usize]) -> Strided {
         let mut strides = plain_strides(shape);
         if d.transposed {
-            // Only a rank-2 view is ever transposed: element `(i, j)` is the
+            // Only a matrix is ever transposed, or a packed one with leading ones: element `(i, j)` is the
             // buffer's `(j, i)`.
-            debug_assert_eq!(shape.len(), 2);
-            strides = vec![[0, 1], [1, 0]];
+            let lead = shape.len() - 2;
+            debug_assert!(shape[..lead].iter().all(|&d| d == 1));
+            strides = vec![[0, 0]; lead];
+            strides.extend([[0, 1], [1, 0]]);
         }
         Strided {
             src: DramRef::of(d.buffer.clone(), false, d.generation),

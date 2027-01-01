@@ -38,9 +38,9 @@ pub(crate) fn bfp_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
 /// `a @ b` for an F32 `a` and a weight `b` stored in any packed format (BF16, BFP8, BFP4, BFP2:
 /// [`crate::storage::StorageFormat`]), read where it lies: `a`'s leading dimensions folded into
 /// rows, one product on the card, bit for bit the product of the values `b` decodes to, in F32
-/// (`Session::matmul_dram`, `SrcRoute::Tf32WithB`: the format is `b`'s edge). A `b` stored BF16 may
-/// be a transposed view, which the kernel's unpacker transposes: a frozen weight in a backward pass.
-/// `None` (the widening path) for anything else: any other transposed `b`, a viewed one, `b` with a
+/// (`Session::matmul_dram`, `SrcRoute::Tf32WithB`: the format is `b`'s edge). `b` may be a
+/// transposed view, which the kernel's unpacker transposes: a frozen weight in a backward pass.
+/// `None` (the widening path) for anything else: a viewed `b`, `b` with a
 /// batch, a host `a`, an engine without GDDR.
 fn packed_weight_matmul(a: &TtTensor, b: &TtTensor) -> Option<TtTensor> {
     packed_weight_matmul_as(a, b, a.dtype())
@@ -70,7 +70,6 @@ pub(crate) fn packed_weight_matmul_into(a: &TtTensor, b: &TtTensor, out: Elem) -
     use crate::storage::StorageFormat;
     if b.storage_format() == StorageFormat::F32
         || a.storage_format() != StorageFormat::F32
-        || (b.is_transposed() && b.storage_format() != StorageFormat::Bf16)
         || b.is_view()
         || !crate::server::supports_dram(a.device)
     {
