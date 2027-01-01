@@ -142,8 +142,8 @@ are updated and exchanged.
 - [ ] **Replace serial per-index `select_add_rows_jobs`** in [select_add.rs](../../crates/tt-kernels/src/tensor/select_add.rs). Today
   it emits three serial steps (gather, ADD kernel, scatter) per token index `j in 0..n` to preserve exact index-order
   accumulation; replace with a grouped/sorted or segmented row accumulation that scales to `batch * seq >= 2,048-8,192`.
-- [ ] **Streamline pooling and the other convolutions.** `avg_pool2d` / `max_pool2d_with_indices` backward
-  ([pool.rs](../../crates/burn-tt/src/ops/pool.rs)), grouped and 3-D convolutions, and pooling where `C % 32 != 0`.
+- [ ] **Port grouped and 3-D convolutions off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs),
+  forward and backward.
 - [ ] **Define and gate a BF16 mixed-precision training contract.** Keep F32 master weights, run activations and
   gradients in BF16 with a derived loss-curve bound against F32 (addressing the current ~6.6x slowdown of
   `tt-mnist --bf16` against 0.80-0.81 ms F32), and support BF16 gradient reduction in [distributed.rs](../../crates/burn-tt/src/distributed.rs).

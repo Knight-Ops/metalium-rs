@@ -18,6 +18,8 @@
 //! valid datum (the same bits, so neither the maximum nor which one is first
 //! changes), and folds the taps' column blocks in window order with exact
 //! compares and selects: the first NaN, else the first maximum, bit for bit.
+pub(super) mod pool;
+
 use super::conv::Geometry;
 use super::*;
 use burn_backend::ops::ConvOptions;
@@ -105,7 +107,7 @@ fn geometry(
     )
 }
 
-/// The tensor of `shape` (stored `dims`, of `dtype`: I32 or Bool) that `values`
+/// The tensor of `shape` (stored `dims`, of `dtype`: I32, Bool or F32) that `values`
 /// makes, which depends on the shapes in `key` alone: made once on the card
 /// (descriptor immediates, `server::metadata`, which a trace replays without
 /// an upload) and kept for the device's attachment -- a convolution's tap
@@ -141,10 +143,10 @@ pub(crate) fn cached_metadata(
     }
     // Outside the lock: a dropped buffer is freed through the server.
     drop(stale);
-    let elem = if matches!(dtype, DType::Bool(_)) {
-        Elem::Bool
-    } else {
-        Elem::I32
+    let elem = match dtype {
+        DType::Bool(_) => Elem::Bool,
+        DType::F32 => Elem::F32,
+        _ => Elem::I32,
     };
     let id = crate::server::metadata(device, values(), dims, elem);
     let t = device_result_shaped(device, id, dims, shape, dtype);
@@ -536,19 +538,7 @@ pub(super) fn max_pool2d(
     let mut best = block(0);
     let mut nan = float::float_is_nan(best.clone(), bools);
     for t in 1..taps {
-        let b = block(t);
-        let b_nan = float::float_is_nan(b.clone(), bools);
-        // The first NaN, else the first maximum: `b` replaces the best so far
-        // only if that is not a NaN and `b` is one or is greater.
-        let take = super::bool::bool_and(
-            super::bool::bool_not(nan.clone()),
-            super::bool::bool_or(
-                float::float_greater(b.clone(), best.clone(), bools),
-                b_nan.clone(),
-            ),
-        );
-        best = float::float_mask_where(best, take, b);
-        nan = super::bool::bool_or(nan, b_nan);
+        (best, nan, _) = pool::first_greatest(best, nan, block(t));
     }
     Some(nhwc_view(&best, [n, c, oh, ow]))
 }
