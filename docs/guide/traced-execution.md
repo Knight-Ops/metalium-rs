@@ -128,8 +128,8 @@ step that is still the captured one.
   ([adding an op](adding-an-op.md#padding-declared)).
 - A training capture keeps nothing derived from a parameter (a kept transpose, relaid convolution weights): a later
   replay writes the parameter and would read the copy stale. A data-parallel step split over several traces uses
-  `capture_training` for the same reason. Its pairs are written back in one operation a card, as is the state
-  that an inference capture returns.
+  `capture_training` for the same reason. Its pairs, and a `GroupTrace`'s, are written back by an operation a tensor,
+  which joins the one that computed it; the state that an inference capture on one card returns, in one operation.
 - A data-parallel step over traces (`capture_training`, `GroupTrace`) notes nothing: a number that changes, or an
   optimizer's state that is not among the pairs it is given, stays what it was in the captured step, and nothing refuses
   it. SGD without momentum at one learning rate is right in it.
