@@ -14,7 +14,7 @@
 
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
-use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, Streamed};
+use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, StepForm, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
@@ -216,6 +216,27 @@ fn weight_stream_products() {
     });
 }
 
+/// `values` as a weight in `format`, laid by column.
+fn weight(
+    s: &mut Session<tt_kmd::Kmd>,
+    format: &str,
+    values: &[f32],
+    k: usize,
+    n: usize,
+) -> DramTensor {
+    if format == "bf16" {
+        let bits: Vec<u16> = values.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        return s.upload_bf16_weight(&bits, k, n).unwrap();
+    }
+    assert_eq!(format, "bfp8", "TT_WS_B: bf16 or bfp8");
+    let w = s.upload(values, k, n).unwrap();
+    let b = s
+        .store_bfp(&w, BfpFormat::of(TileFormat::BFP8).unwrap())
+        .unwrap();
+    s.free(w).unwrap();
+    b
+}
+
 /// An arm of [`what_bounds_a_stream`]: `+` between what it does.
 fn arm(name: &str) -> (Feed, Probe) {
     let (mut feed, mut p) = (Feed::Stream, Probe::default());
@@ -231,6 +252,13 @@ fn arm(name: &str) -> (Feed, Probe) {
             "cut" => p.cut = true,
             "empty" => p.empty += 1,
             "nosetup" => p.no_setup = true,
+            "nostrip" => p.no_strip = true,
+            "onetile" => p.one_tile = true,
+            "norewrite" => p.no_rewrite = true,
+            "pushed" => p.step = StepForm::Pushed,
+            "replayed" => p.step = StepForm::Replayed,
+            // The kernels alone: both operands in L1, unread.
+            "l1" => (feed, p.no_read, p.no_strip) = (Feed::Own, true, true),
             other => panic!("an arm: {other}"),
         }
     }
@@ -242,7 +270,10 @@ fn arm(name: &str) -> (Feed, Probe) {
 /// left out; without its reads or multicasts it must not be (the arm took something out), and only
 /// the time means anything.
 ///
-/// `TT_WS_BOUND`: `m,k,n:rows,kq,parts,groups,ring:<arm>/<arm>...;...`.
+/// `TT_WS_BOUND`: `m,k,n:rows,kq,parts,groups,ring:<arm>/<arm>...;...`. `TT_WS_B` (`bf16` too) and
+/// `TT_WS_FIDELITY` (`hifi4`, `hifi2` or `lofi`) choose the weight's format and the fidelity.
+/// `TT_WS_METER=1` (a `--profile` build) meters each arm in place of timing it, with the hardware
+/// counters that `TT_PROFILE_COUNTERS` names.
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_weight_stream::what_bounds"]
 fn what_bounds_a_stream() {
@@ -264,11 +295,21 @@ fn what_bounds_a_stream() {
         .map(|(shape, arms)| format!("{shape}:{arms}"))
         .join(";")
     });
+    let stored = std::env::var("TT_WS_B").unwrap_or_else(|_| "bfp8".into());
+    let fidelity = match std::env::var("TT_WS_FIDELITY").as_deref() {
+        Ok("hifi4") => Fidelity::HiFi4,
+        Err(_) | Ok("hifi2") => Fidelity::HiFi2,
+        Ok("lofi") => Fidelity::Lo,
+        Ok(other) => panic!("TT_WS_FIDELITY: hifi4, hifi2 or lofi, not {other}"),
+    };
     with_session(TileChoice::All, |s| {
         s.set_batching(true).unwrap();
         s.set_barrier_prune(false);
         s.set_weight_stream(false);
-        println!("MEASURE tiles {:?}", s.tiles());
+        println!(
+            "MEASURE a {stored} weight, {fidelity:?}, tiles {:?}",
+            s.tiles()
+        );
         let mut held: Option<([usize; 3], DramTensor, DramTensor, Vec<f32>)> = None;
         for case in cases.split(';') {
             let parts: Vec<&str> = case.trim().split(':').collect();
@@ -298,15 +339,12 @@ fn what_bounds_a_stream() {
                     .map(|v| (v.to_bits() >> 16) as u16)
                     .collect();
                 let a = DramTensor::from_bf16(s.upload_bf16(&bits, m, k).unwrap(), Pad::Zero);
-                let w = s.upload(&unit_floats(13, k * n), k, n).unwrap();
-                let bfp8 = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
-                let b = s.store_bfp(&w, bfp8).unwrap();
-                s.free(w).unwrap();
+                let b = weight(s, &stored, &unit_floats(13, k * n), k, n);
                 let c = s
                     .matmul_dram_as(
                         &a,
                         &b,
-                        (SrcRoute::Tf32FromFp32, Fidelity::HiFi2),
+                        (SrcRoute::Tf32FromFp32, fidelity),
                         BUDGET,
                         Elem::F32,
                     )
@@ -322,7 +360,7 @@ fn what_bounds_a_stream() {
                     b,
                     shape,
                     feed,
-                    fidelity: Fidelity::HiFi2,
+                    fidelity,
                     out: Elem::F32,
                 };
                 s.matmul_weight_stream(product, BUDGET)
@@ -346,8 +384,28 @@ fn what_bounds_a_stream() {
                     .zip(want)
                     .filter(|(x, y)| x.to_bits() != y.to_bits())
                     .count();
-                let right = !probe.no_read && !probe.no_data;
-                assert_eq!(wrong == 0, right, "{shape:?} {name}: {wrong} values differ");
+                // `TT_WS_METER=1` (a `--profile` build): what the roles did, in place of the time.
+                if std::env::var("TT_WS_METER").as_deref() == Ok("1") {
+                    if way == "there" {
+                        let set = std::env::var("TT_PROFILE_COUNTERS").ok();
+                        let set = set.map(|set| set.parse().unwrap());
+                        tt_tests::pipeline_meter::pipeline_counted(s, name, set, &[], 0, |s| {
+                            run(s, feed).unwrap()
+                        });
+                    }
+                    continue;
+                }
+                let right = !(probe.no_read
+                    || probe.no_data
+                    || probe.no_strip
+                    || probe.one_tile
+                    || probe.no_rewrite);
+                // A strip not read may still lie in L1 from the arm before, and the product be right.
+                let may = right || probe.no_strip;
+                assert!(
+                    if right { wrong == 0 } else { may || wrong > 0 },
+                    "{shape:?} {name}: {wrong} values differ"
+                );
                 let us = trace_slope_us(s, 3, 2, 7, |s| {
                     let c = run(s, feed).unwrap();
                     s.free(c).unwrap();

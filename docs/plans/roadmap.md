@@ -35,12 +35,13 @@ In execution order:
 5. [training.md](training.md) — `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
-   harness, and (if gated by profiles) verified single-dispatch megakernels.
+   harness, and (if gated by profiles) verified single-dispatch megakernels. Its GEMM test's bound clears
+   its lines once T0's loop is fixed; that and its decoder test are open.
 
 ## Prefill
 
 The plan, with its own list, is [prefill.md](prefill.md): Qwen4's hyper-connection reads and its experts' repeated weight
-reads, dense `A` multicast from spare units, and smaller items. Also open:
+reads, dense `A` multicast from spare units (bound cleared, not built), and smaller items. Also open:
 
 - [ ] A limit an op, not one for the whole trace, for tensors kept in L1 that one unit writes and reads
   ([l1-residency.md](../guide/l1-residency.md)). Needs a gate that no peer's write can land there after a pruned
