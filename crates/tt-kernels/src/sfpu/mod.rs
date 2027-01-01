@@ -47,6 +47,7 @@ pub mod ops;
 pub mod reduce;
 pub mod round;
 pub(crate) mod route;
+pub(crate) mod row_division;
 pub mod scan;
 mod scope;
 pub mod select;
@@ -951,6 +952,18 @@ impl Program {
     pub fn for_each_two_row_groups(&mut self, rows: u32, body: impl Fn(&mut Self, u32)) {
         assert!(self.scope.is_whole_tile(), "pairs of a whole tile's");
         self.row_loop(rows, 4, body);
+    }
+
+    /// `body`, once per row group that holds column 0 of the rows this program computes, at the offset it is
+    /// handed: what is one value a row is computed there alone.
+    pub(crate) fn for_each_first_column_group(&mut self, body: impl Fn(&mut Self, u32)) {
+        if self.scope.is_whole_tile() {
+            for face in [0, 32] {
+                self.row_loop(16, 4, |p, o| body(p, face + o));
+            }
+        } else {
+            (self.scope.column_zero().row_groups()).for_each(|o| body(self, o));
+        }
     }
 
     fn row_loop(&mut self, rows: u32, step: u16, body: impl Fn(&mut Self, u32)) {

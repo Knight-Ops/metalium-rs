@@ -217,7 +217,7 @@ fn staged_programs_are_the_body_bit_for_bit() {
         );
         let staged = staged.expand();
         let mut one = Program::new();
-        binary_constants(&mut one, op, [0.0; 2]);
+        super::super::binary::binary_constants(&mut one, op, [0.0; 2]);
         one.for_each_row_group(64, |p, o| {
             binary_body(p, op, A_ROW + o, B_ROW + o, OUT_ROW + o);
         });

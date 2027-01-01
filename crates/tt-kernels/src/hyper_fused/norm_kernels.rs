@@ -12,9 +12,8 @@ use crate::datapath::{pack_dest_units, tile_base_units, unpack_datums_to_dst_gpr
 use crate::memo::{KeptPrograms, Scalar};
 use crate::sfpu::kernel::{bias_row, SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
-use crate::sfpu::op_kind::BinaryOp;
 use crate::sfpu::reduce::{self, Axis, ReduceOp};
-use crate::sfpu::{self, Format, LReg, LoopPolicy, Program};
+use crate::sfpu::{row_division, Format, LReg, LoopPolicy, Program, Scope};
 use crate::sfpu_roles::{Role, SfpuRoles};
 use crate::tensor::{Result, TensorError};
 
@@ -61,27 +60,11 @@ pub(crate) fn finish_rms_math(h_cols: usize, eps: f32, live_rows: u32) -> crate:
     crate::code::Code::plain(ins)
 }
 
-/// Phase 1 math for one tile: `OUT = (A / C) * row_broadcast(B)`, matching
-/// `ops::code_for(DIV, Broadcast::Col)` followed by `ops::code_for(MUL, Broadcast::Row)` bit for bit.
+/// Phase 1 math for one tile: `OUT = (A / statistic) * row_broadcast(B)`, the statistic what
+/// [`row_division::hold`] kept of its column: `ops::code_for(DIV, Broadcast::Col)` followed by
+/// `ops::code_for(MUL, Broadcast::Row)` bit for bit.
 pub(crate) fn norm_scale_math(skip_scale: bool) -> crate::code::Code {
-    let mut div_p = Program::new();
-    sfpu::ops::binary_constants(&mut div_p, BinaryOp::Div, [0.0; 2]);
-    div_p.for_each_row_group(64, |p, o| {
-        p.load(LReg::L0, Format::Fp32, A_ROW + o);
-        p.load(LReg::L1, Format::Fp32, C_ROW + o);
-        sfpu::ops::scale_large_divisor(p, LReg::L0, LReg::L1, LReg::L3, LReg::L4);
-        p.recip(LReg::L1, LReg::L2, LReg::L3, LReg::L4, LReg::L6);
-        sfpu::ops::divide(
-            p,
-            [LReg::L0, LReg::L1],
-            LReg::L2,
-            LReg::L5,
-            [LReg::L3, LReg::L4],
-            LReg::L7,
-        );
-        p.store(LReg::L5, Format::Fp32, OUT_ROW + o);
-    });
-    let code = div_p.finish_code();
+    let code = row_division::by_held(A_ROW, OUT_ROW, Scope::TILE);
     if skip_scale {
         return code;
     }
@@ -281,9 +264,7 @@ impl Phase1 {
 
         let body = norm_scale_math(self.skip_scale);
         roles.computes(None, |math| {
-            let mut bp = Program::with_policy(LoopPolicy::Unrolled);
-            bp.broadcast_col0(C_ROW);
-            math.extend(bp.finish());
+            math.code(&row_division::hold(C_ROW, Scope::TILE));
             math.code(&body);
         });
         roles.computes(rest, |math| math.code(&body));
