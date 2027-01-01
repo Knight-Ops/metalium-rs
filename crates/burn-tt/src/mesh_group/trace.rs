@@ -10,7 +10,7 @@ use crate::server::{
     self, BufferId, BufferName, EngineTrace, InputPayload, OutputKind, OutputPayload,
 };
 use crate::trace::capture::{
-    first_outputs, forgetting_failures, own_buffer, write_back, Step, Updates,
+    first_outputs, forgetting_failures, own_buffer, write_back, Copies, Step, Updates,
 };
 use crate::trace::{Capturing, Donation};
 use crate::{TtDevice, TtTensor};
@@ -200,7 +200,7 @@ impl GroupTrace {
         // In the reverse order: each restores the thread's contract the one before it left.
         while contracts.pop().is_some() {}
         drop(donation);
-        let held = write_back(updates, devices)?;
+        let held = write_back(updates, devices, Copies::Apart)?;
         let out_info = outputs_of(devices, &outs)?;
         let id = capture.end()?;
         drop(guards);

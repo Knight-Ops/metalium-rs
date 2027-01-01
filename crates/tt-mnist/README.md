@@ -93,7 +93,8 @@ trains op by op, and `--tiles` and `--bf16` are refused.
 ## What to expect
 
 - Current times against burn-flex, on one card and two: [performance scoreboard](../../docs/learnings/performance-scoreboard.md).
-  Reproduce the one-card rows with `cargo xtask bench --filter bench_training`, which also checks at least 90% test accuracy
+  Reproduce the two-card rows with `cargo xtask bench --device all --filter bench_data_parallel`, and
+  the one-card rows with `cargo xtask bench --filter bench_training`, which also checks at least 90% test accuracy
   for the MLP after an epoch.
 - Loss curves follow the CPU's closely but not bit for bit: products take TF32 operands and accumulate in F32. The
   bit-exact reference is the golden curve of `step12_mnist`.

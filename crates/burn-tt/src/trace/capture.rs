@@ -55,8 +55,12 @@ pub(crate) fn replacing(new: Vec<TtTensor>, state: &[TtTensor]) -> Result<Update
 }
 
 /// Record the copies of `updates` in the open capture of `devices`, its last ops: every replay then leaves the
-/// state as its step computed it. Each card's are one op. The tensors a trace holds for them.
-pub(crate) fn write_back(updates: Updates, devices: &[TtDevice]) -> Result<Vec<TtTensor>, TtError> {
+/// state as its step computed it. The tensors a trace holds for them.
+pub(crate) fn write_back(
+    updates: Updates,
+    devices: &[TtDevice],
+    copies_as: Copies,
+) -> Result<Vec<TtTensor>, TtError> {
     let mut held = Vec::with_capacity(2 * updates.len());
     let mut copies: Vec<(TtDevice, Vec<WriteBack>)> =
         devices.iter().map(|&d| (d, Vec::new())).collect();
@@ -89,11 +93,31 @@ pub(crate) fn write_back(updates: Updates, devices: &[TtDevice]) -> Result<Vec<T
         held.extend([new, state]);
     }
     for (device, copies) in copies {
-        for together in in_one_op(copies) {
-            server::copy_all_into(device, together)?;
+        match copies_as {
+            Copies::Together => {
+                for together in in_one_op(copies) {
+                    server::copy_all_into(device, together)?;
+                }
+            }
+            Copies::Apart => {
+                for copy in copies {
+                    server::copy_into(device, copy.from.0, copy.to)?;
+                }
+            }
         }
     }
     Ok(held)
+}
+
+/// How [`write_back`] records a card's copies. Which is faster is measured (`docs/learnings/performance-log.md`,
+/// "A trace's state written back in one op").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Copies {
+    /// In as few ops as they can be: a decode step's caches.
+    Together,
+    /// An op a tensor, which joins the op that computed it: the parameters of a training step, each the last of the
+    /// optimizer's sums.
+    Apart,
 }
 
 /// A state tensor's new value, its buffer and the one that buffer is a view of, and the state's buffer.
