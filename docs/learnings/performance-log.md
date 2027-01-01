@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
 | [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
 | [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
 | [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
@@ -381,6 +382,25 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A role's short spans are pushed in runs of four (2027-01-01, card 1)
+
+A role's runner read and pushed sixteen words at a time and what was left one by one (~7.6 cycles a word). A program whose
+loops the replay buffer holds is mostly spans shorter than sixteen. The runner now takes what is left in runs of four, then
+singly. `silicon_perf::role_push_rate`, T1, release; the old arm is the same test binary with main's three role images
+(`TT_FIRMWARE_OVERRIDE`). Each arm ran twice and gave the same cycles both times. Before: `1798828600`, `1798828601`;
+after: `1798825990`, `1798825992`. No numeric contract applies: the words pushed are the same.
+
+| program | words | before, cycles | after |
+|---|--:|--:|--:|
+| `NOP`s | 4,000 | 11,443 | 11,432 |
+| `NOP`s | 12 | 261 | **209** |
+| `NOP`s | 15 | 285 | **258** |
+| matmul 1x8x1 LoFi, unpack / math / pack | 97 / 55 / 70 | 458 / 366 / 412 | 460 / **349** / **395** |
+| matmul 1x8x1 HiFi4, unpack / math / pack | 97 / 93 / 70 | 458 / 604 / 412 | 461 / **556** / **395** |
+
+- Each role image grows by 64 bytes.
+- A model's gain was not measured.
 
 ## Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops (2027-01-01, cards 0 and 1)
 
