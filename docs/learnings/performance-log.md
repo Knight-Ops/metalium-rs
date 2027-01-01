@@ -17570,3 +17570,11 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   784-512-256-10 at a batch of 64, `1798779480`): the replay takes the card 0.58 ms, and 0.59 on `TtBackend`. The fused optimizer saves
   31 us (74.2 -> 43.1). A layer's `relu`, one op with its sum on `TtBackend` and two here because the backward pass reads the
   sum, costs 27.6 us more: 10.8 and 6.3 forward, 5.3 and 5.2 backward. Losses and parameters are equal bit for bit.
+- **A layer's `relu` fused in training on `Autodiff<Tt>`, dropped** (2027-01-01, card 0, reference contract, `tt-mnist --fusion`, 784-512-256-10, medians of
+  three runs each, turn about on a quiet host): six runs an arm 0.845 -> 0.838 ms a step (`1798788081`-`1798788306`), four an arm,
+  from times not rounded to 0.01 ms, 0.843 -> 0.835 (`1798788775`-`1798788918`). The card's replay, profiled: 0.59 -> 0.56 ms (`1798788372`, `1798788571`). The
+  transformer 2.91 -> 2.89, two runs an arm beside other builds (`1798787451`-`1798787555`).
+- **Inference through the shared capture code and the state's one write-back** (2027-01-01, card 0, reference contract, `cargo xtask bench
+  --filter smollm2_decode_traced --filter vit_tiny_forward_traced`, before, after, after, before on a quiet host, `1798788008`-`1798788057`, `ce751074` against `7e4c3d86`): SmolLM2-135M's
+  traced decode step 7.93 and 7.88 ms before, 7.79 and 7.75 after, its replay 7.34 and 7.34 -> 7.19 and 7.19; 392 ops in each. ViT-tiny's forward pass 6.09
+  and 6.04 -> 5.91 and 5.87.

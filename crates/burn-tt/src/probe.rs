@@ -87,7 +87,7 @@ pub fn probe_refuse_captures(n: u32) {
     REFUSE.store(n, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Whether the capture that ends here is one that [`probe_refuse_captures`] asked to have refused.
+/// Whether the capture that ends here is one that `probe_refuse_captures` asked to have refused.
 pub(crate) fn refuses_this_capture() -> bool {
     #[cfg(any(test, feature = "test-probes"))]
     {
