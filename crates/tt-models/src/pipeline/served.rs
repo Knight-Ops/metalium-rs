@@ -1,6 +1,8 @@
 //! A [`TracedPipeline`] as a [`TracedDecoder`], whose slots each have their prompts read into their own
 //! caches.
 
+use std::ops::Range;
+
 use super::{ShardedDecoder, TracedPipeline};
 use crate::generate::{only_slot, GenerateError, Pick, Prompted, TracedBackend, TracedDecoder};
 
@@ -83,6 +85,14 @@ impl<B: TracedBackend, M: ShardedDecoder<B>> TracedDecoder for TracedPipeline<'_
         let fed = tokens.iter().zip(positions).zip(&*picks);
         let fed = fed.map(|((&token, &position), pick)| pick.as_ref().map(|_| (token, position)));
         self.step_slots(&fed.collect::<Vec<_>>(), picks)
+    }
+
+    fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        self.logits_after(slot, positions)
     }
 
     fn choose_again(

@@ -1,6 +1,8 @@
 //! Choosing the next token from logits: the samplers, their choices on the host and
 //! on the card, and their draws.
 
+use std::ops::Range;
+
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{TtBackend, TtTensor};
@@ -98,7 +100,7 @@ fn argmax_of(parts: &[&[f32]]) -> usize {
 }
 
 /// The `k`-th largest number of `parts` (NaNs passed over), `-inf` where they hold fewer than `k`.
-fn kth_of_parts(parts: &[&[f32]], k: usize) -> f32 {
+pub(super) fn kth_of_parts(parts: &[&[f32]], k: usize) -> f32 {
     let (k, mut edge) = (k.max(1), f32::NEG_INFINITY);
     let mut held: Vec<f32> = Vec::new();
     let cut = |held: &mut Vec<f32>| {
@@ -664,35 +666,29 @@ pub fn check_sampler(sampler: &Sampler) -> Result<(), GenerateError> {
     Ok(())
 }
 
-/// `sampler`'s token of those `allowed` from the logits after row `row` of the `rows` that a trace's last
-/// replay left on the card (`logits`), read back: for a caller that refuses the one that was chosen from all of
-/// them. So chosen, the token is as likely as if only those allowed had been there from the first.
-pub(crate) fn choose_among(
+/// The rows `wanted` of the `rows` of logits that a trace's last replay left on the card (`logits`), read
+/// back.
+pub(crate) fn rows_left(
     logits: TtTensor,
-    [row, rows]: [usize; 2],
-    allowed: &dyn Fn(usize) -> bool,
-    sampler: &Sampler,
-    draws: &mut Draws,
-) -> Result<i32, GenerateError> {
+    wanted: Range<usize>,
+    rows: usize,
+) -> Result<Vec<Vec<f32>>, GenerateError> {
     let left = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(logits));
-    let mut all = try_read(left)?;
-    if row >= rows || all.len() % rows != 0 {
+    let all = try_read(left)?;
+    if wanted.end > rows || rows == 0 || all.len() % rows != 0 {
         return Err(GenerateError::Refused(format!(
-            "row {row} of {rows} rows, {} logits",
+            "rows {wanted:?} of {rows} rows, {} logits",
             all.len()
         )));
     }
-    let vocab = all.len() / rows;
-    choose_allowed(
-        &mut all[row * vocab..(row + 1) * vocab],
-        allowed,
-        sampler,
-        draws,
-    )
+    let of = all.chunks(all.len() / rows).map(<[f32]>::to_vec);
+    Ok(of.skip(wanted.start).take(wanted.len()).collect())
 }
 
-/// `sampler`'s token of those `allowed`, from a row of `of` logits: those of the others are gone after.
-pub(crate) fn choose_allowed(
+/// `sampler`'s token of those `allowed`, from a row of `of` logits, a draw of it
+/// ([`choose_on_host`]): those of the others are gone after. For a caller that refuses the one that was chosen
+/// from all of them: so chosen, the token is as likely as if only those allowed had been there from the first.
+pub fn choose_allowed(
     of: &mut [f32],
     allowed: &dyn Fn(usize) -> bool,
     sampler: &Sampler,

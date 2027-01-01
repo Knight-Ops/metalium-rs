@@ -350,9 +350,10 @@ pub const SMOKE: &[&str] = &[
     // The performance contract's model gate (ADR 0006) on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-    // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
+    // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B and Qwen3.5-4B, one card, each streamed
     // greedy reply the traced generator's own.
     "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+    "silicon_serve::qwen3_5_4b_serves_its_own_greedy_reply_on_one_card",
     // A server stopped while its traces are built closes the card, which computes after.
     "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
     // Tensor parallelism (`docs/guide/multi-card.md`): the 1.7B's decode over cards 0

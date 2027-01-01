@@ -4,7 +4,7 @@ use super::*;
 use crate::grammar::Rules;
 
 /// Rules of threes: a token below 20, one below 40 and one above; the end only between two threes.
-fn threes() -> Rules {
+pub(super) fn threes() -> Rules {
     let env = llguidance::toktrie::ApproximateTokEnv::single_byte_env();
     let of = "start: (<[0-19]> <[20-39]> <[40-59]>)*";
     Rules::of(of, &env, vec![STOP])

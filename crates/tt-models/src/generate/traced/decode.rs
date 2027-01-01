@@ -7,7 +7,7 @@ use super::super::decoder::FixedShapeDecoder;
 use super::super::fixed::generate_fixed;
 #[cfg(doc)]
 use super::super::sampler::choose;
-use super::super::sampler::{check_sampler, choose_among, Draws, Sampler};
+use super::super::sampler::{check_sampler, choose_allowed, rows_left, Draws, Sampler};
 #[cfg(doc)]
 use super::super::shapes::Shapes;
 use super::super::shapes::{check_request, check_room};
@@ -87,8 +87,21 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         Ok(next)
     }
 
+    /// The logits after the token at `position`, the last that was fed.
+    pub fn logits_after(&self, position: usize) -> Result<Vec<f32>, GenerateError> {
+        let chose = self.chose.get().filter(|&(_, at)| at == position);
+        let trace = chose.and_then(|(key, _)| match key {
+            Key::Chunk { .. } => self.sets[self.prefill].get(key),
+            _ => self.sets[0].get(key),
+        });
+        let trace = trace.ok_or_else(|| {
+            GenerateError::Refused(format!("the logits after position {position}"))
+        })?;
+        Ok(rows_left(trace.output_tensor(0)?, 0..1, 1)?.remove(0))
+    }
+
     /// Choose again after the token at `position`, the last that was fed, only from those `allowed`
-    /// ([`choose_among`]).
+    /// ([`choose_allowed`]).
     pub fn choose_again(
         &self,
         position: usize,
@@ -97,15 +110,7 @@ impl<'m, B: TracedBackend, M: FixedShapeDecoder<B>> TracedGenerator<'m, M, B> {
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
-        let chose = self.chose.get().filter(|&(_, at)| at == position);
-        let trace = chose.and_then(|(key, _)| match key {
-            Key::Chunk { .. } => self.sets[self.prefill].get(key),
-            _ => self.sets[0].get(key),
-        });
-        let trace = trace.ok_or_else(|| {
-            GenerateError::Refused(format!("another choice after position {position}"))
-        })?;
-        choose_among(trace.output_tensor(0)?, [0, 1], allowed, sampler, draws)
+        choose_allowed(&mut self.logits_after(position)?, allowed, sampler, draws)
     }
 
     /// Feed `tokens` (as many as the model's `held_rows`: the last token chosen, then guesses at those

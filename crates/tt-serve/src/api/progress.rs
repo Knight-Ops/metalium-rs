@@ -1,18 +1,22 @@
 //! A request on its way: queued on the engine, and its reply as that gives it.
 
+use std::collections::VecDeque;
+
 use tokio::sync::mpsc::unbounded_channel;
 use tracing::debug;
+use tt_models::generate::Likely;
 
 use super::request::Settings;
 use super::{ApiError, AppState, Code};
 use crate::engine::{room, Event, Finish, Job};
 use crate::stop::Phase;
-use crate::text::{Delta, Reply, StopStrings};
+use crate::text::{Delta, Reply, Said, Spelled, StopStrings, Text, TextError};
 use crate::watch::{FinishReason, Running};
 
 /// A request's reply as it arrives from the engine: text by field, OpenAI's finish reason, the
 /// tokens counted.
 pub(super) struct Progress<'t> {
+    text: &'t Text,
     reply: Reply<'t>,
     pub(super) stops: StopStrings,
     pub(super) completion_tokens: usize,
@@ -21,6 +25,52 @@ pub(super) struct Progress<'t> {
     one_call: bool,
     /// The reply has called a tool.
     called: bool,
+    likely: Told,
+}
+
+/// How likely the content's tokens were, held until their text is given out: a stop string may cut it off,
+/// and the tokens with it.
+#[derive(Default)]
+struct Told {
+    /// The next token's.
+    next: Option<Likely>,
+    held: VecDeque<Said>,
+    /// The content's characters so far, and those of them given out.
+    written: usize,
+    given: usize,
+}
+
+impl Told {
+    /// The reply's latest token said `content`, or, where it is not `told`, was none of the content's.
+    fn said(&mut self, text: &Text, id: u32, told: bool, content: &str) -> Result<(), TextError> {
+        let offset = self.written;
+        self.written += content.chars().count();
+        let Some(of) = self.next.take().filter(|_| told) else {
+            return Ok(());
+        };
+        let spelled = |id: u32, logprob: f32| {
+            let (text, bytes) = text.token(id)?;
+            Ok(Spelled {
+                text,
+                bytes,
+                logprob,
+            })
+        };
+        let top: Result<_, TextError> = of.top.iter().map(|&(id, p)| spelled(id, p)).collect();
+        self.held.push_back(Said {
+            token: spelled(id, of.token)?,
+            offset,
+            top: top?,
+        });
+        Ok(())
+    }
+
+    /// The tokens whose text begins in the content given out, `content` the last of it.
+    fn given(&mut self, content: &str) -> Vec<Said> {
+        self.given += content.chars().count();
+        let n = self.held.partition_point(|s| s.offset < self.given);
+        self.held.drain(..n).collect()
+    }
 }
 
 pub(super) enum Step {
@@ -41,11 +91,25 @@ impl<'t> Progress<'t> {
             reasoning_tokens: 0,
             one_call: settings.one_call,
             called: false,
+            likely: Told::default(),
+            text: &state.text,
         }
     }
 
     pub(super) fn on(&mut self, event: Option<Event>) -> Step {
+        let mut step = self.step(event);
+        if let Step::More(d) | Step::Done(d, _) = &mut step {
+            d.tokens = self.likely.given(&d.content);
+        }
+        step
+    }
+
+    fn step(&mut self, event: Option<Event>) -> Step {
         match event {
+            Some(Event::Likely(of)) => {
+                self.likely.next = Some(of);
+                Step::More(Delta::default())
+            }
             Some(Event::Token(id)) => {
                 self.completion_tokens += 1;
                 self.reasoning_tokens += usize::from(self.reply.in_reasoning());
@@ -53,6 +117,10 @@ impl<'t> Progress<'t> {
                     Ok(d) => d,
                     Err(e) => return Step::Failed(e.to_string()),
                 };
+                let told = self.reply.told();
+                if let Err(e) = self.likely.said(self.text, id, told, &d.content) {
+                    return Step::Failed(e.to_string());
+                }
                 let (content, hit) = self.stops.push(&d.content);
                 d.content = content;
                 self.called |= !d.calls.is_empty();
@@ -128,10 +196,11 @@ pub(super) fn submit(
         }
     }
     debug!(
-        "a prompt of {} tokens, {} at most in reply, {:?}, {} tools, streamed: {}",
+        "a prompt of {} tokens, {} at most in reply, {:?}, {:?}, {} tools, streamed: {}",
         prompt.len(),
         settings.max_tokens,
         settings.sampler,
+        settings.of_logits,
         settings.tools.len(),
         settings.stream
     );
@@ -145,6 +214,7 @@ pub(super) fn submit(
             prompt: prompt.to_vec(),
             max_tokens: settings.max_tokens,
             sampler: settings.sampler,
+            of_logits: settings.of_logits,
             stops: state.text.stops().to_vec(),
             rules,
             cached: running.told(),

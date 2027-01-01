@@ -6,6 +6,7 @@
 //! server then has to read as it reads the model's.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -167,6 +168,23 @@ impl TracedDecoder for Player {
         let all = held.len();
         tracing::info!("a prompt of {all} tokens, {kept} of them held");
         Ok(Prompted::All(Some(self.played(0))))
+    }
+
+    /// The written token far likelier than any other, which are all as likely.
+    fn logits_after(
+        &self,
+        _slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let row = |position: usize| {
+            let mut row = vec![0.0; self.text.tokens()];
+            let played = self.played(position + 1 - self.prompt.get());
+            if let Some(x) = row.get_mut(played as usize) {
+                *x = 20.0;
+            }
+            row
+        };
+        Ok(positions.map(row).collect())
     }
 
     /// The written reply gone on with from its next token that is allowed: a text before a call that must
