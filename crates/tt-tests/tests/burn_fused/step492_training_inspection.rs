@@ -71,6 +71,8 @@ fn a_profiled_step_is_a_step_with_its_stamps() {
     use crate::traced_training::{checkpoint, eagerly};
     use burn_tt::profile::{profile_mode, ProfileOptions};
     with_device(Config::default(), |d| {
+        // `--profile` begins with the mode on, which takes the stamps itself.
+        let _ = profile_mode(d, None).unwrap();
         let mut eager = Trained::new(net::<Ad>(&d), AdamConfig::new().init());
         let want = eagerly(&mut eager, 0..8, MOVING, &d);
         let start = Trained::new(net::<Ad>(&d), AdamConfig::new().init());
