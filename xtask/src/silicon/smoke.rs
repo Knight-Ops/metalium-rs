@@ -441,7 +441,7 @@ pub const SMOKE: &[&str] = &[
     // A product of a few rows reading them stacked, bit for bit the product of `A`'s own tiles.
     "step406_stacked_rows::",
     "step34_batching::several_lists_per_unit_queued",
-    "step40_burn_trace::transformer_traced_training",
+    "step40_burn_trace::a_traced_transformer_trains_as_the_eager_one",
     // A replay finds the zero padding its operations were recorded with, whatever was written in place since.
     "step40_burn_trace::a_replay_starts_from_the_padding_its_capture_relied_on",
     "step40_burn_trace::values_put_in_a_traced_buffer_bring_no_padding",
