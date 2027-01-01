@@ -68,6 +68,9 @@ impl<T: Transport> Session<T> {
         let how_down = self.arithmetic(route_down, fidelity);
         let units = self.units.len().max(1);
         let how = self.rows_write();
+        let pages = of.page_rows.cols / 32;
+        let tiles = self.reuse_tiles(units);
+        let shared = self.shared_pages(of, &tiles)?;
         let tensor::Work { out: c, jobs, desc } = self.dram_state().and_then(|d| {
             let asked = crate::moe_fused::GroupedMoe {
                 dense_x: dense_x.slots(),
@@ -77,10 +80,10 @@ impl<T: Transport> Session<T> {
                 how_down,
                 h_out,
                 write: how,
+                shared: shared.as_ref().map(|s| (s, &tiles[..])),
             };
             crate::moe_fused::moe_grouped_fused(&mut d.alloc, &asked, units)
         })?;
-        let pages = of.page_rows.cols / 32;
         let rows = pages * 32;
         let cols = of.down.cols;
         self.note_flops(
@@ -94,6 +97,31 @@ impl<T: Transport> Session<T> {
         self.submit_jobs_on(jobs, desc, units.min(pages), RESET_BUDGET)?;
         c.set_pad(tensor::Pad::Undefined);
         crate::index::DenseRows::new(c, rows, cols, tensor::Pad::Zero)
+    }
+
+    /// Which of `of`'s pages take their expert's weights from the page before
+    /// ([`crate::route::jobs::shared_pages`]), where the units at `tiles` may: the pages of a group lie on
+    /// neighbouring units of one round only where the units are whole groups.
+    fn shared_pages(
+        &mut self,
+        of: Experts<'_>,
+        tiles: &[(u8, u8)],
+    ) -> Result<Option<DramTensor>, TensorError> {
+        let (units, pages) = (self.units.len(), of.page_rows.cols / 32);
+        let bound = of.gate.grid()[1] / of.block.max(1);
+        let group = crate::moe_fused::SHARED;
+        // A page that copies names no block to read: only a product that skips such pages takes one.
+        let none = of.skip.filter(|&skip| skip == bound);
+        let whole = tiles.len() == units && units % group == 0 && units <= pages;
+        let Some(none) = none.filter(|_| whole) else {
+            return Ok(None);
+        };
+        let tensor::Work { out, jobs, desc } = self.dram_state().and_then(|d| {
+            crate::route::jobs::shared_pages(&mut d.alloc, of.pid, none as u32, group)
+        })?;
+        self.submit_jobs(jobs, desc, RESET_BUDGET)?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(Some(out))
     }
 
     /// Fused L1-resident hyper-connection write + grouped RMSNorm (`Slice 2`): computes

@@ -15,9 +15,14 @@
 //!    and write dense output rows via [`tensor::dense_row_writes`] into the `DenseRows` table
 //!    consumed unchanged by [`Session::combine_dense`](crate::session::Session::combine_dense).
 //!
+//! Pages of one expert lie on neighbouring units, and all but the first of up to eight copy its weights from the
+//! unit before ([`share`]).
+//!
 //! Zero `tt-isa` or `tt-firmware` changes: every phase runs on existing checked mover records
 //! and role kernels. Where a shape does not fit `crate::l1::arena()`, returns
 //! `Err(TensorError::Shape(_))` so callers fall back cleanly to the unfused path.
+
+mod share;
 
 use std::sync::Arc;
 use tt_isa::backend::Gpr;
@@ -26,6 +31,7 @@ use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 use tt_isa::dm::{fill, record, words, TILE_SLOT};
 use tt_isa::format::TileFormat;
 
+use crate::between_units::At;
 use crate::code::Programs;
 use crate::datapath::tile_base_units;
 use crate::job::{gather_of_block, push_block, read_tile, slot, unread_row, Entry, ListNames};
@@ -41,6 +47,12 @@ use crate::sfpu_roles::{Role, SfpuRoles};
 use crate::tensor::{
     self, DramAlloc, DramTensor, Elem, Job, Result, Routed, RowsWrite, Step, TensorError, Work,
 };
+use share::PageShare;
+
+#[cfg(any(test, feature = "test-probes"))]
+pub use share::probe_page_copies;
+pub use share::CopyFault;
+pub(crate) use share::SHARED;
 
 /// The most tiles `SelectRowsWord::dense` + `op::TILIZE` stages at once in Phase 0 (8 tiles = 32 KiB).
 const TILIZE_WIDTH: usize = 8;
@@ -387,6 +399,9 @@ pub(crate) struct GroupedMoe<'a> {
     /// What `silu(g) * u * wp` is packed as.
     pub(crate) h_out: Out,
     pub(crate) write: RowsWrite,
+    /// Which pages take their weights from the page before ([`crate::route::jobs::shared_pages`]), and the tiles
+    /// of the units, as many as run the op.
+    pub(crate) shared: Option<(&'a DramTensor, &'a [At])>,
 }
 
 impl GroupedMoe<'_> {
@@ -686,9 +701,15 @@ pub(crate) fn moe_grouped_fused(
         out: &c,
     };
     let units = units.max(1).min(pages);
-    let mut jobs: Vec<Job> = vec![Vec::new(); units];
+    // A job a page, where units share: units that wait on each other queue their jobs in rounds.
+    let rounds = match asked.shared {
+        Some(_) => pages.div_ceil(units),
+        None => 1,
+    };
+    let mut jobs: Vec<Job> = vec![Vec::new(); units * rounds];
     for p in 0..pages {
-        stages.push(&mut jobs[page_unit(p, units)], p)?;
+        let round = p / units % rounds;
+        stages.push(&mut jobs[round * units + page_unit(p, units)], p)?;
     }
     let &GroupedMoe {
         dense_x,
@@ -706,7 +727,15 @@ pub(crate) fn moe_grouped_fused(
     } = asked;
     let desc = crate::graph::OpDesc::new(
         "moe_grouped_fused",
-        [dense_x, page_rows, wp, gate, up, down, pid],
+        [
+            dense_x,
+            page_rows,
+            wp,
+            gate,
+            up,
+            down,
+            asked.shared.map_or(pid, |(s, _)| s),
+        ],
         [&c],
     );
     Ok(Work { out: c, jobs, desc })
@@ -726,14 +755,27 @@ struct PageStages<'a> {
 impl PageStages<'_> {
     /// Page `p`'s phases at the end of `job`.
     fn push(&self, job: &mut Job, p: usize) -> Result<()> {
-        job.push(Step::List {
-            what: "moe_fused gather a_page",
-            entries: self.gather_page(p),
-        });
+        let tiles = self.asked.shared.map_or(&[][..], |(_, tiles)| tiles);
+        let mut share = PageShare::of(p, self.asked.pages(), self.weight_blocks(), tiles);
+        let mut lead = self.gather_page(p);
+        if tiles.is_empty() {
+            job.push(Step::List {
+                what: "moe_fused gather a_page",
+                entries: std::mem::take(&mut lead),
+            });
+        }
+        // Linked units' jobs are whole blocks: there the page is gathered with its first weights.
         // `a_page @ gate[e] -> g_page` and `a_page @ up[e] -> u_page`: no GDDR writes.
         for product in [&self.gate, &self.up] {
             for block in &product.blocks {
-                self.push_block(job, product, block, p, Vec::new());
+                self.push_block(
+                    job,
+                    product,
+                    block,
+                    &mut share,
+                    std::mem::take(&mut lead),
+                    Vec::new(),
+                );
             }
         }
         // `swiglu(g_page, u_page) * wp -> h_page`: no GDDR reads or writes.
@@ -745,20 +787,40 @@ impl PageStages<'_> {
             writes: "moe_fused swiglu*wp l1",
         };
         let kernel = Step::kernel(self.swiglu.clone(), init, None);
-        push_block(job, names, Vec::new(), [kernel].into_iter(), Vec::new());
+        let released = share.released().into_iter().collect();
+        push_block(job, names, released, [kernel].into_iter(), Vec::new());
         // `h_page @ down[e] -> the dense table`.
         for block in &self.down.blocks {
             let writes = self.write_down(p, block.0, block.1.cols)?;
-            self.push_block(job, &self.down, block, p, writes);
+            self.push_block(job, &self.down, block, &mut share, Vec::new(), writes);
+        }
+        // The unit's last page: its credit words back to zero.
+        if !tiles.is_empty() && p + tiles.len() >= self.asked.pages() {
+            let Some(Step::List { entries, .. }) = job.last_mut() else {
+                unreachable!("a block ends with its writes");
+            };
+            entries.extend(share.restore(tiles[page_unit(p, tiles.len())]));
         }
         Ok(())
+    }
+
+    /// The blocks of weights a page's products read.
+    fn weight_blocks(&self) -> usize {
+        let of = |product: &Product<'_>| product.blocks.len();
+        of(&self.gate) + of(&self.up) + of(&self.down)
+    }
+
+    /// The tensor that names each page's expert.
+    fn named(&self) -> &DramTensor {
+        self.asked.shared.map_or(self.asked.of.pid, |(s, _)| s)
     }
 
     /// Phase 0: `pid`'s, `wp`'s and `page_rows`' tiles for page `p`, and its 32 rows of `x`, tilized into
     /// `a_page`.
     fn gather_page(&self, p: usize) -> Vec<Entry> {
         let (asked, at, ht) = (self.asked, self.at, self.asked.sizes().ht);
-        let pid_ct = asked.of.pid.grid()[1];
+        let pid = self.named();
+        let pid_ct = pid.grid()[1];
         let mut reads = vec![record::ReadRun {
             first: ((p / 32) * pid_ct) as u32,
             count: 1,
@@ -768,7 +830,7 @@ impl PageStages<'_> {
             rt: 0,
         }
         .encode()];
-        reads.extend(asked.of.pid.tensor_ref().encode());
+        reads.extend(pid.tensor_ref().encode());
         reads.push(read_tile(asked.of.wp.tile(p, 0), at.wp, 0));
         reads.push(read_tile(asked.of.page_rows.tile(0, p), at.row_idx, 1));
         let of_x = asked.dense_x.tensor_ref().encode();
@@ -803,22 +865,24 @@ impl PageStages<'_> {
         reads
     }
 
-    /// One block of a product with the weights of page `p`'s expert, which the card looks up.
+    /// One block of a product with the weights of `share`'s page's expert, which the card looks up, after what
+    /// `lead` reads.
     fn push_block(
         &self,
         job: &mut Job,
         product: &Product<'_>,
         (first, block, (programs, mop)): &(usize, ResidentBlock, BlockKernel),
-        p: usize,
+        share: &mut PageShare,
+        lead: Vec<Entry>,
         writes: Vec<Entry>,
     ) {
-        let (pages, bound) = (self.asked.pages(), self.asked.bound());
+        let (p, pages, bound) = (share.page(), self.asked.pages(), self.asked.bound());
         let skip = (self.asked.of.skip).filter(|&s| p + 1 < pages || s == bound);
         // Where `pid`'s tile holds page `p`'s expert.
         let q = p % 32;
         let expert = self.at.pid + ((q / 16 * 512 + q % 16 * 16) * 4) as u32;
-        let mut reads = gather_of_block(block, *first, product.a, product.weights).to_vec();
-        record::Gather::edit(&mut reads[0], |g| g.op = record::GatherOp::Indexed);
+        let mut gather = gather_of_block(block, *first, product.a, product.weights).to_vec();
+        record::Gather::edit(&mut gather[0], |g| g.op = record::GatherOp::Indexed);
         let by = record::IndexedBy {
             idx_at: expert,
             r: 0,
@@ -830,7 +894,12 @@ impl PageStages<'_> {
             },
             skip: skip.map_or(0, |s| s as u32),
         };
-        reads.push(by.encode());
+        gather.push(by.encode());
+        let mut reads: Vec<Entry> = share.released().into_iter().collect();
+        reads.extend(lead);
+        let ring = (block.kt * block.cols) as u32 * block.route.b_slot();
+        let alone = expert + SLOT_DATA + 4;
+        reads.extend(share.reads(gather, alone, (block.b_at, ring)));
         let kernel = Step::Kernel {
             programs: programs.clone(),
             init: vec![(block.sems.ready, 0, 15), (block.sems.free, 1, 15)],
