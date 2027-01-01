@@ -51,7 +51,7 @@ Conditions: p150a, 120 Tensix tiles, 1350 MHz, reference contract ([performance-
 | MNIST MLP (784-512-256-10, 535k params, B=64, F32) | 0.80-0.81 ms | 1.55-1.81 ms | 3.77-3.83 ms | ~4.7x | On an earlier 1.14 ms F32 step: ~0.18 TFLOPS (0.11% of 165.9 TFLOPS HiFi4 peak), ~9 GB/s (1.7% of 512 GB/s GDDR6); replay issue (~100 us), sync (~122 us), batch PCIe write (~160 us non-resident), small-op barriers |
 | MNIST MLP `--bf16` (B=64) | 5.33 ms | 75.6 ms | — | — | ~6.6x slower than current F32 (0.80-0.81 ms): per-op widening/narrowing casts |
 | MNIST CNN (938 params, B=64, F32) | 31.4 ms | 71.0 ms (154.1 ms 1-tile) | — | — | 32-position-chunked `conv2d` backward and element-wise `avg_pool2d` backward |
-| TinyTransformer (1L, d=64, B=4xS=32, F32) | 2.86-2.87 ms | 9.42 ms (8.52 ms 1-tile) | 3.84-3.85 ms | ~1.3x | ~16/120 tiles active, 128 serial `select_add_rows` iterations, unfused LayerNorm/attention |
+| TinyTransformer (1L, d=64, B=4xS=32, F32) | 2.86-2.87 ms | 9.42 ms (8.52 ms 1-tile) | 3.84-3.85 ms | ~1.3x | ~16/120 tiles active, unfused LayerNorm/attention |
 | 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.62 ms | 5.67 ms (host-staged) | — | 1.29x 1-card | Two-card issue (~244 us) and 2.14 MB gradient exchange |
 | 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 4.25 ms | — | 8.34 ms (host DP) | 1.76x 1-card | Small gradient payload (0.17 MB) amortizes the exchange well |
 
@@ -139,9 +139,6 @@ are updated and exchanged.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
 
-- [ ] **Replace serial per-index `select_add_rows_jobs`** in [select_add.rs](../../crates/tt-kernels/src/tensor/select_add.rs). Today
-  it emits three serial steps (gather, ADD kernel, scatter) per token index `j in 0..n` to preserve exact index-order
-  accumulation; replace with a grouped/sorted or segmented row accumulation that scales to `batch * seq >= 2,048-8,192`.
 - [ ] **Port `conv2d` backward off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs) onto
   chunkless NHWC, and streamline `avg_pool2d` / `max_pool2d_with_indices` backward
   ([pool.rs](../../crates/burn-tt/src/ops/pool.rs)), grouped and 3-D convolutions, and pooling where `C % 32 != 0`.
