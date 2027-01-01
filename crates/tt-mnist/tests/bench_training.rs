@@ -47,32 +47,32 @@ fn report(key: &str, samples: Vec<f64>) {
     );
 }
 
-/// Milliseconds a step from a `937 training steps   1.31s  (1.4 ms/step; first 41ms, then
-/// 1.36 ms/step)` line: the steps after the first, as the transformer's row is (the first builds
-/// programs and, traced, captures and measures its products' blocks). Without a `then`, the total
-/// over the steps, which keeps the digits the binary's rounding drops.
+/// Milliseconds a step from a `937 training steps   787.31ms  (0.8 ms/step; first 41ms, then 0.80 ms/step)`
+/// line: the steps after the first, as the transformer's row is (the first builds programs and, traced,
+/// captures and measures its products' blocks). From the line's times, which keep the digits that its
+/// milliseconds a step are rounded to.
 fn ms_per_step(line: &str) -> f64 {
-    if let Some(then) = line.split("then ").nth(1) {
-        return then
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.parse().ok())
-            .expect("milliseconds a step after the first");
-    }
     let words: Vec<&str> = line.split_whitespace().collect();
     let steps: f64 = words[0].parse().expect("a step count");
-    let total = words[3];
-    let ms = if let Some(ms) = total.strip_suffix("ms") {
-        ms.parse::<f64>().expect("milliseconds")
-    } else {
-        total
-            .strip_suffix('s')
-            .expect("seconds")
-            .parse::<f64>()
-            .expect("seconds")
-            * 1e3
-    };
-    ms / steps
+    let total = ms(words[3]);
+    match line
+        .split("first ")
+        .nth(1)
+        .and_then(|r| r.split(',').next())
+    {
+        Some(first) => (total - ms(first)) / (steps - 1.0),
+        None => total / steps,
+    }
+}
+
+/// A `Duration` as `{:.2?}` prints it, in milliseconds.
+fn ms(printed: &str) -> f64 {
+    let units = [("ms", 1.0), ("µs", 1e-3), ("ns", 1e-6), ("s", 1e3)];
+    let (number, unit) = units
+        .iter()
+        .find_map(|(u, by)| Some((printed.strip_suffix(u)?, by)))
+        .expect("a time with its unit");
+    number.parse::<f64>().expect("a time") * unit
 }
 
 const RUNS: usize = 3;
