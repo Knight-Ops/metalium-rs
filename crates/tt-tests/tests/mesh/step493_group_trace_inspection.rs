@@ -84,6 +84,10 @@ fn a_group_s_trace_tells_of_each_card() {
 fn a_group_s_profiled_replay_is_a_replay_with_each_card_s_stamps() {
     use burn_tt::profile::{profile_mode, ProfileOptions};
     with_mesh_group(Config::default(), 2, |d| {
+        // `--profile` begins with the mode on, which takes the stamps itself.
+        for &d in d {
+            let _ = profile_mode(d, None).unwrap();
+        }
         let trace = captured(d);
         trace.set_name("a pair");
         let inputs = || (0..2).map(|c| vec![InputPayload::F32(values(c + 5))]);

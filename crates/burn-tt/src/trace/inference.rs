@@ -410,7 +410,8 @@ impl TracedInference {
     /// [`TracedInference::run_timed`] with every unit's data mover stamping the replay's
     /// entries (`tt_kernels::profile`): where a replay's device time goes, op by op when
     /// read beside [`TracedInference::ops`]. Each unit's buffer holds 1,024 events, so
-    /// only a small trace fits (a model of one layer). Silicon only; dev-facing.
+    /// only a small trace fits (a model of one layer). Not while the profile mode is on: the mode
+    /// takes the stamps, and the stream comes back empty. Silicon only; dev-facing.
     #[doc(hidden)]
     pub fn run_profiled(
         &self,
