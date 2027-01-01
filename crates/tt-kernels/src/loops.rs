@@ -24,6 +24,9 @@
 //!   bits shifted in, which no gate has measured yet);
 //! * anything else is unrolled.
 //!
+//! Blocks that recur between other work ([`Item::Shared`]) hold slots from the top of the buffer. A loop that
+//! needs those slots takes them, and the block is recorded again at its next use.
+//!
 //! The replay buffer is per-thread state the planner owns while a loop runs:
 //! a program that uses `REPLAY` itself (the SFPU builder's row loops) is
 //! lowered without it, every loop unrolled, since the planner cannot know
@@ -107,8 +110,8 @@ pub enum Unrolled {
     BufferInUse,
     /// One iteration or none: nothing to save.
     Once,
-    /// The replay buffer is full: the shared blocks before it, and a loop's
-    /// body beside them, do not fit its 32 slots together.
+    /// The replay buffer is full: a shared block beside those before it does not fit its 32 slots, or a
+    /// loop beside them saves fewer words than recording them again after it costs.
     BufferFull,
     /// A shared block whose body differs from its key's first occurrence.
     Differs,
@@ -327,6 +330,7 @@ fn lower_flat(items: &[Item], allow_mop: bool) -> Lowered {
                             frontend::record(*slot, body, true, &mut out.words)
                                 .expect("allocated, no REPLAY");
                             recorded.push(*key);
+                            slot0.take_if(|held| held.len() > *slot as usize);
                         }
                         match uses.iter_mut().find(|(k2, ..)| k2 == key) {
                             Some(u) => u.2 += 1,
@@ -383,7 +387,15 @@ fn lower_flat(items: &[Item], allow_mop: bool) -> Lowered {
             write_out(&mut out, Unrolled::TooLong);
             continue;
         }
-        if b.len() > loop_room {
+        // Past the free slots it takes shared blocks', which are recorded again at their next use:
+        // where that costs more words than the loop saves, it is written out.
+        let taken = |slot: u32| (slot as usize) < b.len();
+        let again: usize = shared
+            .iter()
+            .filter(|(_, _, slot)| slot.is_some_and(taken))
+            .map(|(_, body, _)| body.len())
+            .sum();
+        if again >= (times as usize - 1) * (b.len() - 1) && again > 0 {
             write_out(&mut out, Unrolled::BufferFull);
             continue;
         }
@@ -392,6 +404,10 @@ fn lower_flat(items: &[Item], allow_mop: bool) -> Lowered {
         let resident = slot0.as_ref() == Some(&b);
         if !resident {
             frontend::record(0, &b, true, &mut out.words).expect("checked: fits, no REPLAY");
+            recorded.retain(|key| {
+                let held = shared.iter().find(|(k, ..)| k == key);
+                !held.and_then(|(_, _, slot)| *slot).is_some_and(taken)
+            });
             slot0 = Some(b.clone());
         }
         let replay = frontend::replay(0, b.len()).expect("checked: fits");
@@ -650,16 +666,34 @@ mod tests {
             "{:?}",
             l.loops
         );
-        // A loop that would not fit beside the block is written out, and says so.
+        // A loop that does not fit beside the block takes its slots, and the block is recorded again after it.
+        let mut over = items.clone();
+        over.push(Item::Repeat {
+            times: 9,
+            body: body(60..75),
+        });
+        over.extend_from_slice(&items[..4]);
+        let l = holds(&over);
+        assert!(
+            l.loops.contains(&LoopForm::Replayed { times: 9, body: 15 }),
+            "{:?}",
+            l.loops
+        );
+        assert!(
+            l.words.len() < 6 + 2 * 21 + 5 + 11 + 2 + 9 + 16 + 8,
+            "{}",
+            l.words.len()
+        );
+        // Unless that costs more words than the loop saves: it is written out, and says so.
         let mut tight = items.clone();
         tight.pop();
         tight.push(Item::Repeat {
-            times: 3,
+            times: 2,
             body: body(60..75),
         });
         let l = holds(&tight);
         assert!(l.loops.contains(&LoopForm::Unrolled {
-            times: 3,
+            times: 2,
             body: 15,
             why: Unrolled::BufferFull
         }));

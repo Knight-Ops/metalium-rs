@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
 | [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
 | [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
 | [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
@@ -383,6 +384,49 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Large products: T0's drain gone by default, and a pair in two words of T1's (2027-01-01, card 1)
+
+Two changes to both matmul kernels (the weight stream's and the blocked one), bit for bit what was there:
+
+1. **T0** rewrites `B`'s base address without draining its unpackers, and issues a `K` step from the replay buffer (the arm "replayed" of the section below, now the code).
+2. **T1** pushes two words a pair: all of a pair's `MVMUL`s but the last from one recorded body, then the last, which also hands back the source banks and
+   moves `Dst` on through address modifiers 6 and 7. Before, each pair set `Dst`'s offset, reset the counters and
+   handed the banks back in three words of its own, each a cycle the Matrix Unit waits.
+
+**Conditions.** Release, performance contract, BF16 `A`, slopes of traced copies, a quiet host. "Before" is main with the drain.
+
+| Everything in L1, TFLOPS | before | 1 | 1 and 2 |
+|---|--:|--:|--:|
+| `[2048,8192] @ [8192,2048]`, BFP8 LoFi | 176-178 | 293-297 | **328-337** |
+| the same, BFP8 HiFi2 | not run | 182-183 | **195-198** |
+| the same, BF16 HiFi2, 16 `K` tiles a chunk | not run | 170-173 | **182-183** |
+| `[2048,2048] @ [2048,16384]`, BFP8 LoFi | 205-207 | 349-352 | **372-383** |
+| the same, BFP8 HiFi2 | 202 | 213-214 | **229-231** |
+
+1 against 1 and 2: A B B A, `1798831209`-`1798831275`. "Before": the sections below.
+
+**The blocked kernel**, blocks `[4,16,4]`, `[2048,2048] @ [2048,16384]` without any gather, A B B A (`1798830607`, `1798830649`, `1798830681`, `1798830709`): LoFi 321-324 ->
+**343-346** TFLOPS, HiFi2 216-217 -> **230-231**; without its reload as well 363-364 -> 390-393 and 235 -> 252-253. From before to 1 (two A B B A pairs): LoFi 190 -> 321, BFP8
+HiFi2 190 -> 217, BF16 167 -> 217. With real reads it stays at 35: reads bind.
+
+**Muse Glimmer 1.5's chunk products with real reads**, us:
+
+| | before | 1 | 1 and 2 |
+|---|--:|--:|--:|
+| `gate\|up`, `[960,6656] @ [6656,19968]` | 1,211-1,215 | 1,168-1,178 | **1,137-1,150** |
+| the same, without the moves between units | 1,116 | 1,058-1,063 | **990-993** |
+| `down`, `[960,9984] @ [9984,6656]` | 685-689 | 673-677 | **668-671** |
+| the same, without them | not run | 595-603 | **558-560** |
+
+The moves now cost 150 us of `gate|up`'s 1,144, where they cost 97 before: the kernel no longer hides them.
+
+**A model gains nothing from 1.** Qwen4's prefill (2,738.5 ms before) and decode, and Muse Glimmer's round, are within their noise (`1798823850`-`1798823973`, `1798824352`-`1798824391`);
+their products are bound by reads, or HiFi2 and short. 2 has not been run in a model.
+
+**A rounded output takes the address modifier back.** The `SFPU`'s row loop uses modifier 7 for itself, so a subblock whose BF16 tiles are rounded before the pack left the next one's
+pairs at the wrong rows of `Dst`. Two silicon gates caught it (`1798829039`); the host's interpreter of the roles now runs a rounded output too, and fails without the
+word that writes the modifier again. Gates after it: `1798830381`, 22 of 22.
 
 ## Large products: T0's loop starves the Matrix Unit, not the hardware (2027-01-01, card 1)
 

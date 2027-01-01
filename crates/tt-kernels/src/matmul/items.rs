@@ -295,6 +295,7 @@ pub(crate) fn matmul_items_laid(
         pair_math,
         math_mods,
         adc,
+        ..
     } = pair_code((a0, b0), fmts, fidelity, b_transposed, live);
     fn i(v: impl IntoIterator<Item = Instruction>) -> impl Iterator<Item = Item> {
         v.into_iter().map(Item::I)
