@@ -92,7 +92,8 @@ Do not use the cards for these until the hold is lifted.
 
 - [ ] **Dense `A` multicast from spare units.** Below. Its bound is cleared; not built.
 - [ ] **The weight stream for dense products of 2,048 rows** at LoFi with a BFP8 `B` and at HiFi2 with a BF16 one:
-  149 and 105 TFLOPS on `[2048,8192] @ [8192,2048]` as it is, against 68 and 56. `weight_stream::choose` takes neither.
+  149 and 105 TFLOPS on `[2048,8192] @ [8192,2048]` as it is, against 68 and 56. `weight_stream::choose` takes neither. With
+  its `K` step replayed (`StepForm::Replayed`) LoFi gives 156-167.
   Also let the measured choice time it at those formats.
 - [ ] **Products of short chunks.** At 128-256 rows a layer's products use 32-74 of 120 units and read `A` again 23-59
   times. Spreading them over the grid lost. Skipping the repeated reads bounds the gain at 5.8-6.0 ms a chunk on
@@ -110,8 +111,8 @@ Do not use the cards for these until the hold is lifted.
 ### Dense `A` multicast from spare units
 
 [compiled-programs.md](compiled-programs.md) (Phase 1.3, Practical Test A) targets `[2048,8192] @ [8192,2048]` and
-`[2048,2048] @ [2048,16384]` with the same senders. It is not built: at 2,048 rows the kernel binds, not the feed. So
-this multicast would be built here first, for short chunks.
+`[2048,2048] @ [2048,16384]` with the same senders. It is not built. With its `K` step replayed the kernel clears
+that test's lines, so the feed binds at 2,048 rows as well, and the two share this design.
 
 **The problem.** A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks.
 Every unit of a row reads the same strip of `A` from GDDR.

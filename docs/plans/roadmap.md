@@ -34,8 +34,8 @@ In execution order:
 5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
-   harness, and (if gated by profiles) verified single-dispatch megakernels. Its GEMM test is bounded below its LoFi line; its
-   decoder test is open.
+   harness, and (if gated by profiles) verified single-dispatch megakernels. Its GEMM test's bound clears
+   its lines once T0's loop is fixed; that and its decoder test are open.
 
 ## Prefill
 

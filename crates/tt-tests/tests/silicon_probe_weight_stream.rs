@@ -14,7 +14,7 @@
 
 use tt_isa::format::TileFormat;
 use tt_kernels::bfp::BfpFormat;
-use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, Streamed};
+use tt_kernels::matmul::weight_stream::{self, Feed, Probe, Shape, StepForm, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
 use tt_kernels::tensor::{DramTensor, Elem, Pad};
@@ -255,6 +255,8 @@ fn arm(name: &str) -> (Feed, Probe) {
             "nostrip" => p.no_strip = true,
             "onetile" => p.one_tile = true,
             "norewrite" => p.no_rewrite = true,
+            "pushed" => p.step = StepForm::Pushed,
+            "replayed" => p.step = StepForm::Replayed,
             // The kernels alone: both operands in L1, unread.
             "l1" => (feed, p.no_read, p.no_strip) = (Feed::Own, true, true),
             other => panic!("an arm: {other}"),
@@ -270,6 +272,8 @@ fn arm(name: &str) -> (Feed, Probe) {
 ///
 /// `TT_WS_BOUND`: `m,k,n:rows,kq,parts,groups,ring:<arm>/<arm>...;...`. `TT_WS_B` (`bf16` too) and
 /// `TT_WS_FIDELITY` (`hifi4`, `hifi2` or `lofi`) choose the weight's format and the fidelity.
+/// `TT_WS_METER=1` (a `--profile` build) meters each arm in place of timing it, with the hardware
+/// counters that `TT_PROFILE_COUNTERS` names.
 #[test]
 #[ignore = "a probe: cargo xtask bench --filter silicon_probe_weight_stream::what_bounds"]
 fn what_bounds_a_stream() {
@@ -380,6 +384,17 @@ fn what_bounds_a_stream() {
                     .zip(want)
                     .filter(|(x, y)| x.to_bits() != y.to_bits())
                     .count();
+                // `TT_WS_METER=1` (a `--profile` build): what the roles did, in place of the time.
+                if std::env::var("TT_WS_METER").as_deref() == Ok("1") {
+                    if way == "there" {
+                        let set = std::env::var("TT_PROFILE_COUNTERS").ok();
+                        let set = set.map(|set| set.parse().unwrap());
+                        tt_tests::pipeline_meter::pipeline_counted(s, name, set, &[], 0, |s| {
+                            run(s, feed).unwrap()
+                        });
+                    }
+                    continue;
+                }
                 let right = !(probe.no_read
                     || probe.no_data
                     || probe.no_strip

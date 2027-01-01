@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
 | [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
 | [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
 | [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
@@ -380,7 +381,62 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
 
+## Large products: T0's loop starves the Matrix Unit, not the hardware (2027-01-01, card 1)
+
+This corrects the verdict of [the section below](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1):
+176-185 TFLOPS was the limit of our loop. tt-metal's own report (`tech_reports/GEMM_FLOPS`) has 554 TFLOPS at BFP8 LoFi and 282 at BF16 HiFi2 on 130 Blackhole
+cores with every operand in GDDR, on larger products.
+
+**Conditions.** Card 1, release, branch `feat/compiled-programs`, performance contract, BF16 `A`, slopes of traced copies. Arms there and back, within
+2% where everything is in L1. `silicon_probe_weight_stream::what_bounds_a_stream`, 96 units.
+
+**The budget.** A `K` step of a 2x4 subblock is 8 tile pairs: 128 `MVMUL`s at LoFi, one a cycle. T0 issued it as 50 words, each pushed by
+its RISC-V core; the runner's best is 2.8 cycles a word, so 140 cycles before any wait. Three forms of the step (`weight_stream::StepForm`):
+
+| Everything in L1, TFLOPS | `[2048,8192] @ [8192,2048]` LoFi | `[2048,2048] @ [2048,16384]` LoFi | the same, HiFi2 | `[2048,8192]` BF16 HiFi2 | Cycles a `K` step, LoFi |
+|---|--:|--:|--:|--:|--:|
+| 50 words pushed, the unpacker drained before each base (as built) | 176-178 | 205-207 | 202 | 161 | 288 |
+| 32 words pushed, no drain | 224-228 | 265 | 202 | 163 | 210 |
+| the same 32 words from the replay buffer, one pushed a step | **293-298** | **353-354** | 213-214 | 175-177 | **145** |
+
+Runs `1798819536`, `1798819544`, `1798819548`. The cycles are derived from chunks of 32 and 16 `K` tiles at 1.35 GHz, the pack included. A chunk boundary costs
+1.09 us (~1,470 cycles) under the replayed step.
+
+**The hardware counters** (`TT_PROFILE_COUNTERS`, `TT_WS_METER=1`, `[2048,2048] @ [2048,1536]` LoFi, shares of NC's window; `1798819994`-`1798820002`):
+
+| | FPU busy | FPU had operands | Unpacker A busy | T0 held back | us |
+|---|--:|--:|--:|--:|--:|
+| as built | 36.6% | 36.6% | 49.0% | 40.6% | 66 |
+| 32 words pushed | 46.4% | 46.4% | 60.9% | 0.1% | 52 |
+| replayed | 62.5% | 62.5% | 74.4% | 4.4% | 39 |
+
+The FPU's busy cycles are the product's `MVMUL`s (24.3 us). It works whenever it has operands, so what it lacks is T0. With no drain nothing holds T0
+back and it is still late: that part is the push loop.
+
+**With real reads and multicasts** (`1798819819`, `1798819829`) the replayed product is the session's own bit for bit, at both shapes and fidelities. At
+`[2048,8192] @ [8192,2048]` LoFi 149 -> 156-167 TFLOPS as built, 224 with the sender free, 245-249 with each unit its own unread `B`. BF16 HiFi2 stays at 105-106 as
+built: the feed binds there. `[2048,2048] @ [2048,16384]` as built varied by 30% between its two runs and is not used.
+
+**The blocked kernel has the drain too** (every gather left out, LoFi, both runs of an A B C C B A order, runs `1798820106`-`1798820213`; the temporary arms are not in the tree):
+
+| T0's `K` step | words a pair pushed | `[4,16,4]`, `[2048,2048] @ [2048,16384]` | `[6,12,7]` accumulated, `[2048,8192] @ [8192,2048]` |
+|---|--:|--:|--:|
+| as built: 33 words, over the replay buffer's 32 | 8.77 | 205-207 | 185 |
+| no drain between `B`'s tiles, padded to 33 words | 8.77 | 249 | 222-224 |
+| no drain, 30 words, replayed | 1.24 | 251-254 | 222-223 |
+
+- Here **the drain costs 20-22% and the words nothing**: something else binds at 42 cycles a pair, not identified.
+- An earlier test of the drain found under 1% in two models at HiFi2 and HiFi4, where reads or the Matrix Unit bind. This is a gain at LoFi.
+
+**What is left.** Of the 2x4 step's 145 cycles 128 are arithmetic. Then the chunk boundary: each role drains the coprocessor (`corpus::push_body`) and meets the other
+two (`dataflow::Turns::meet`), so the pipeline empties once a chunk, about a quarter of the replayed product at 32 `K` tiles a chunk. Then the feed.
+
+**An address counter cannot step a BFP `B`** (H23's plan): the unpacker finds a datum's exponent at `base + datum / 16`, so a counter a tile on reads the wrong exponents
+(`UNPACR_Regular.md`). The base must be rewritten; tt-metal does it from its replay buffer, without a drain.
+
 ## Large products: the kernel binds below the LoFi line, whatever feeds it (2027-01-01, card 1)
+
+**Its verdict is corrected [above](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1):** the numbers stand, but they are the limit of our T0 loop, and the line is within reach.
 
 The bound that [compiled-programs.md](../plans/compiled-programs.md) 1.3 (Practical Test A) and
 [prefill.md](../plans/prefill.md)'s dense `A` multicast ask for before a generator is built: receivers with their

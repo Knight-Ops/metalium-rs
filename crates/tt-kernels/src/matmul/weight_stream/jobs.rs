@@ -580,6 +580,7 @@ impl Unit<'_> {
             b_by_column: self.of.b_by_column,
             setup: chunk.q == 0 || !probe.no_setup,
             rewrites: !probe.no_rewrite,
+            step: probe.step,
             first: (chunk.q == 0).then_some(match self.p {
                 0 => Start::Zero,
                 _ => Start::Partial(at.partial),
