@@ -28,12 +28,13 @@ use tt_isa::sync::{self, Semaphore, Unit};
 
 use crate::code::{Code, Loop, LoopedRoles, Programs};
 use crate::datapath::{
-    pack_dest_units, pack_tile_from_dst, pack_tile_from_dst_gpr, state_id, tile_base_units,
-    tile_unpack_prelude, unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
+    pack_tile_from_dst, state_id, tile_base_units, tile_unpack_prelude, unpack_datums_to_dst_gpr,
+    unpack_tile_to_dst, TILE_DATUMS,
 };
 use crate::job::{read_run, write_run};
 use crate::l1::{PlanError, Requirements};
 use crate::memo::{KeptPrograms, Scalar};
+use crate::pack_run::PackRun;
 use crate::runtime::SemaphoreInit;
 use crate::sfpu::kernel::{A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::softmax::{self as math, Statistic, MAX_ROW, SUM_ROW};
@@ -192,8 +193,6 @@ fn shape_error(what: impl std::fmt::Display) -> TensorError {
 const X_GPR: Gpr = Gpr::R32;
 const MASK_GPR: Gpr = Gpr::R33;
 const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
-const OUT_GPR: Gpr = Gpr::R37;
-const PACK_STRIDE_GPR: Gpr = Gpr::R39;
 
 /// The role programs of one chunk: `pass` over `tiles` tiles staged in half `h`; `first` the
 /// pass's first chunk (no accumulator to carry in), `last` its last (the statistic folded and
@@ -323,19 +322,12 @@ fn math_role(
 /// the passes after read it, or where the next chunk continues it.
 fn pack_role(l: &Layout, pass: Pass, h: usize, tiles: usize, last: bool) -> Code {
     let s = l.sems;
-    let mut pack = vec![state_id()];
-    let mut loops = Vec::new();
+    let mut role = Code::plain(vec![state_id()]);
     if pass.writes_tiles() {
-        let first = pack_dest_units(l.out[h] + SLOT_DATA);
-        pack.extend(backend::set_gpr(PACK_STRIDE_GPR, stride()));
-        pack.extend(backend::set_gpr(OUT_GPR, first - stride()));
-        let block = pack.len();
-        pack.extend(sync::take(s.computed, Before::PACKER));
-        let step = Some(PACK_STRIDE_GPR);
-        pack.extend(pack_tile_from_dst_gpr(OUT_GPR, step, pass.out_row()));
-        pack.extend(sync::post_after(Unit::Packer, s.free));
-        loops.extend(repeated(block, &pack, tiles));
+        let run = PackRun::slots(l.out[h], tiles, pass.out_row());
+        role.append(&run.handed_over(s.computed, s.free));
     }
+    let pack = &mut role.ins;
     if let Some(of) = pass.statistic() {
         let to = match (last, of) {
             (false, _) => l.acc,
@@ -347,7 +339,7 @@ fn pack_role(l: &Layout, pass: Pass, h: usize, tiles: usize, last: bool) -> Code
         pack.extend(sync::post_after(Unit::Packer, s.free));
     }
     pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    Code { ins: pack, loops }
+    role
 }
 
 /// [`roles`] as a kernel's programs: they name only L1 addresses, so every job of every op with the

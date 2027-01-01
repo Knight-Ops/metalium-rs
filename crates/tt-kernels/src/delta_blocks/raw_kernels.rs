@@ -74,45 +74,44 @@ pub(crate) fn prep_g_beta_code(col: u32, skip_decay: bool) -> crate::code::Code 
         p.transpose4();
         for d in [0u32, 2, 16, 18] {
             p.store(LReg::L0, Format::Int32, G_SCAN_ROW + row + d);
-            p.store(LReg::L0, Format::Int32, OUT_ROW + row + d);
         }
     }
 
-    // 3. Broadcast `G[31]` (lane row 3 of `G_SCAN_ROW + 44`) into every row & col of `C_ROW`.
+    // 3. `G[31]` (lane row 3 of `G_SCAN_ROW + 44`) in every lane, in `C_ROW` where each row's group reads it.
     p.load(LReg::L0, Format::Int32, G_SCAN_ROW + 44);
     p.transpose4();
     p.mov(LReg::L3, LReg::L0);
     p.mov(LReg::L3, LReg::L1);
     p.mov(LReg::L3, LReg::L2);
     p.transpose4();
-    p.for_each_row_group(64, |p, o| {
-        p.store(LReg::L0, Format::Int32, C_ROW + o);
-    });
+    p.for_each_first_column_group(|p, o| p.store(LReg::L0, Format::Int32, C_ROW + o));
 
-    // 4. `SPILL_ROW = C_ROW - G_SCAN_ROW` (`G[31] - G[i]`), or zeroed under `skip_decay`.
-    p.for_each_row_group(64, |p, o| {
-        if skip_decay {
-            p.store(LReg::ZERO, Format::Int32, SPILL_ROW + o);
-        } else {
-            p.load(LReg::L0, Format::Fp32, C_ROW + o);
-            p.load(LReg::L1, Format::Fp32, G_SCAN_ROW + o);
-            p.sub(LReg::L0, LReg::L1, LReg::L0);
-            p.store(LReg::L0, Format::Fp32, SPILL_ROW + o);
+    // 4. Each exponential once: a row's for `grow` and `tail`, stored in all its columns, and the tile's one for
+    //    `gamma`, last, as `tail` reads `G[31]` from its rows. Ones under `skip_decay`.
+    let exp = |p: &mut Program| match skip_decay {
+        true => p.mov(LReg::ONE, LReg::L7),
+        false => crate::sfpu::ops::exp_program(p, LReg::L0, LReg::L7),
+    };
+    let store_row = |p: &mut Program, at: u32| {
+        for columns in [0, 2, 16, 18] {
+            p.store(LReg::L7, Format::Fp32, at + columns);
         }
+    };
+    p.for_each_first_column_group(|p, o| {
+        p.load(LReg::L0, Format::Fp32, G_SCAN_ROW + o);
+        exp(p);
+        store_row(p, OUT_ROW + o);
     });
-
-    // 5. `exp` on `OUT_ROW` (`grow`), `C_ROW` (`gamma`), `SPILL_ROW` (`tail`).
-    for dst in [OUT_ROW, C_ROW, SPILL_ROW] {
-        p.for_each_row_group(64, |p, o| {
-            if skip_decay {
-                p.store(LReg::ONE, Format::Fp32, dst + o);
-            } else {
-                p.load(LReg::L0, Format::Fp32, dst + o);
-                crate::sfpu::ops::exp_program(p, LReg::L0, LReg::L7);
-                p.store(LReg::L7, Format::Fp32, dst + o);
-            }
-        });
-    }
+    p.for_each_first_column_group(|p, o| {
+        p.load(LReg::L0, Format::Fp32, C_ROW + o);
+        p.load(LReg::L1, Format::Fp32, G_SCAN_ROW + o);
+        p.sub(LReg::L0, LReg::L1, LReg::L0);
+        exp(p);
+        store_row(p, SPILL_ROW + o);
+    });
+    p.load(LReg::L0, Format::Fp32, C_ROW);
+    exp(&mut p);
+    p.for_each_row_group(64, |p, o| p.store(LReg::L7, Format::Fp32, C_ROW + o));
     p.finish_code()
 }
 
@@ -182,25 +181,21 @@ pub(crate) fn decay_masks_code(skip_decay: bool) -> crate::code::Code {
         p.store(LReg::ZERO, Format::Int32, C_ROW + o);
     });
 
-    // 3. `exp(diff)` via ONE `REPLAY`-looped row group over all 64 rows, then zero F1 (16..32).
-    //    `F2` (32..48) has all `i > j`; `F0`/`F3` get masked in step 4.
-    p.for_each_row_group(64, |p, o| {
-        if skip_decay {
-            p.store(LReg::ONE, Format::Fp32, OUT_ROW + o);
-            p.store(LReg::ONE, Format::Fp32, C_ROW + o);
-        } else {
-            p.load(LReg::L0, Format::Fp32, SPILL_ROW + o);
-            crate::sfpu::ops::exp_program(p, LReg::L0, LReg::L7);
-            p.store(LReg::L7, Format::Fp32, OUT_ROW + o);
-            p.store(LReg::L7, Format::Fp32, C_ROW + o);
-        }
-    });
-    for r in 0..4u32 {
-        for half in [0u32, 2] {
-            let o = 16 + 4 * r + half;
-            p.store(LReg::ZERO, Format::Int32, OUT_ROW + o);
-            p.store(LReg::ZERO, Format::Int32, C_ROW + o);
-        }
+    // 3. `exp(diff)` in F0 (rows 0..16) and in F2 and F3 (32..64). F1 lies above the diagonal and keeps its
+    //    zeros; F2 has all `i > j`; F0 and F3 get masked in step 4.
+    for (from, rows) in [(0u32, 16), (32, 32)] {
+        p.for_each_row_group(rows, |p, o| {
+            let o = from + o;
+            if skip_decay {
+                p.store(LReg::ONE, Format::Fp32, OUT_ROW + o);
+                p.store(LReg::ONE, Format::Fp32, C_ROW + o);
+            } else {
+                p.load(LReg::L0, Format::Fp32, SPILL_ROW + o);
+                crate::sfpu::ops::exp_program(p, LReg::L0, LReg::L7);
+                p.store(LReg::L7, Format::Fp32, OUT_ROW + o);
+                p.store(LReg::L7, Format::Fp32, C_ROW + o);
+            }
+        });
     }
 
     // 4. Mask upper triangle of F0 (0..16) and F3 (48..64): `strict` zeros `i <= j`, `lower` zeros `i < j`.
@@ -247,7 +242,7 @@ fn prep_g_beta_step(keep: &Keep, at: &RawSlots, col: u32, skip_decay: bool) -> R
         unpack.unpack_tile(RAW_B_GPR, at.beta_tile, sk::B_ROW);
     });
     roles.computes(None, |math| math.code(&prep_g_beta_code(col, skip_decay)));
-    roles.packs(None, |pack| {
+    roles.packs(|pack| {
         for (to, row) in [
             (at.beta_col, sk::B_ROW),
             (at.g_scan, G_SCAN_ROW),
@@ -270,7 +265,7 @@ fn decay_masks_step(keep: &Keep, at: &RawSlots, skip_decay: bool) -> Result<Step
         unpack.unpack_tile(RAW_A_GPR, at.g_scan, sk::A_ROW);
     });
     roles.computes(None, |math| math.code(&decay_masks_code(skip_decay)));
-    roles.packs(None, |pack| {
+    roles.packs(|pack| {
         pack.pack_tile(RAW_OUT_GPR, at.strict, sk::OUT_ROW);
         pack.pack_tile(RAW_OUT_GPR, at.lower, sk::C_ROW);
     });

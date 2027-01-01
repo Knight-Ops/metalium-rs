@@ -429,13 +429,13 @@ pub(crate) fn placed_rms_division(
     out: crate::sfpu::kernel::Out,
 ) -> Result<Step> {
     use crate::datapath::tile_base_units;
+    use crate::pack_run::PackRun;
     use crate::sfpu::kernel::{plan_layout, Formats, Input, Operands, Out, A_ROW, B_ROW, OUT_ROW};
     use crate::sfpu::{row_division, Scope};
     use crate::sfpu_roles::{Role, SfpuRoles};
     use tt_isa::backend::Gpr;
     const A_GPR: Gpr = Gpr::R32;
     const DIVISOR_GPR: Gpr = Gpr::R33;
-    const OUT_GPR: Gpr = Gpr::R34;
     const STRIDE_GPR: Gpr = Gpr::R35;
     static KEPT: KeptPrograms<(u32, RunSlots, Out), SfpuPrograms> =
         KeptPrograms::new("placed divisions by a root mean square");
@@ -473,10 +473,9 @@ pub(crate) fn placed_rms_division(
             math.code(&tile);
         });
         roles.computes(rest, |math| math.code(&tile));
-        roles.pack.set(STRIDE_GPR, stride);
-        roles.pack.write_from(OUT_GPR, slots.out_at, stride);
-        roles.packs(Some(slots.tiles), |packer| {
-            packer.pack(OUT_GPR, Some(STRIDE_GPR), OUT_ROW, pack);
+        roles.packs_run(PackRun {
+            format: pack,
+            ..PackRun::slots(slots.out_at, slots.tiles, OUT_ROW)
         });
         let roles = roles.finish("division by a root mean square");
         let roles = roles.map_err(TensorError::Shape)?;

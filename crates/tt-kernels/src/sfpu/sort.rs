@@ -72,14 +72,14 @@ use tt_isa::backend::{self, Before};
 use tt_isa::dm::record::TensorRef;
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
-use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Unit};
 
 use crate::code::Programs;
-use crate::datapath::{pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_tile_to_dst};
+use crate::datapath::{state_id, tile_unpack_prelude, unpack_tile_to_dst};
 use crate::job::{read_run, slot, write_run, Entry};
 use crate::l1::Requirements;
 use crate::memo::KeptPrograms;
+use crate::pack_run::PackRun;
 use crate::session::Session;
 use crate::tensor::{DramTensor, Elem, Pad, Step, TensorError};
 
@@ -262,12 +262,8 @@ pub fn roles(
     m.extend_from_slice(math);
     m.extend(sync::post_after(Unit::Sfpu, s.computed));
     pack.extend(sync::take(s.computed, Before::PACKER));
-    for t in 0..outputs {
-        pack.extend(pack_tile_from_dst(
-            slot(layout.out_at, t) + SLOT_DATA,
-            TILE_ROWS * t as u32,
-        ));
-    }
+    let run = PackRun::slots(layout.out_at, outputs, 0);
+    pack.extend(run.in_a_row());
     pack.extend(sync::post_after(Unit::Packer, s.free));
     unpack.push(backend::wait_for_unpacker0(Before::EVERYTHING));
     pack.push(backend::wait_for_packer(Before::EVERYTHING));

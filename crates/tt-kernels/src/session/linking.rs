@@ -216,7 +216,15 @@ impl LinkedShape {
         );
         if !summed && !(0..chunks).any(held) {
             let per = (LIST_MAX as usize - LINKED_LIST) / (self.widest + LINKED_CHUNK);
-            return Ok((0..chunks).step_by(per.clamp(1, GROUP_MAX)).collect());
+            let per = per.clamp(1, GROUP_MAX);
+            let mut cuts = vec![0];
+            for c in 1..chunks {
+                let full = cuts.last().is_some_and(|&from| c - from == per);
+                if full || jobs.iter().any(|job| starts_list(job, c)) {
+                    cuts.push(c);
+                }
+            }
+            return Ok(cuts);
         }
         let entries =
             |job: &tensor::Job, c: usize| list_entries(&job[3 * c..3 * c + 3]) + LINKED_CHUNK;
@@ -239,6 +247,16 @@ impl LinkedShape {
         }
         Ok(cuts)
     }
+}
+
+/// Whether chunk `c` of `job` cannot share a list with the chunk before it: one list has one set of semaphores
+/// and one loop configuration ([`execution_groups`]).
+fn starts_list(job: &[Step], c: usize) -> bool {
+    let settings = |c: usize| match job.get(3 * c + 1) {
+        Some(Step::Kernel { init, mop, .. }) => Some((init, mop)),
+        _ => None,
+    };
+    settings(c - 1) != settings(c)
 }
 
 /// Jobs of different chunk counts cannot be cut at the same chunks: only whole, a unit's one job in

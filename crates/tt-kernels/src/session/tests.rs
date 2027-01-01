@@ -1021,3 +1021,35 @@ fn a_wedged_tile_says_what_clears_it() {
         "{text}"
     );
 }
+
+/// A linked op's groups are cut where the kernels' semaphores change: a list has one set of them, and each group is
+/// to make one list.
+#[test]
+fn a_linked_group_ends_where_the_semaphores_change() {
+    use crate::between_units::CreditSlot;
+    use crate::code::Programs;
+    use crate::tensor::{Job, Step};
+    use tt_isa::sync::Semaphore;
+    let programs = Programs::once(Default::default());
+    let waits = vec![CreditSlot::new(0).wait(1)];
+    let job = |starts: [u8; 5]| -> Job {
+        starts
+            .into_iter()
+            .flat_map(|n| {
+                [
+                    Step::list("reads", waits.clone()),
+                    Step::kernel(programs.clone(), vec![(Semaphore::ALL[0], n, 15)], None),
+                    Step::list("writes", Vec::new()),
+                ]
+            })
+            .collect()
+    };
+    let chunks = |starts| -> Vec<usize> {
+        let groups = super::linked_groups(&[job(starts), job(starts)], 2).expect("whole chunks");
+        let groups = groups.expect("units that wait on each other");
+        let steps = groups[1].iter().flatten().map(Vec::len);
+        steps.map(|n| n / 3).collect()
+    };
+    assert_eq!(chunks([0; 5]), [5]);
+    assert_eq!(chunks([0, 0, 1, 0, 0]), [2, 1, 2]);
+}

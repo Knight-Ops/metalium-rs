@@ -50,11 +50,12 @@ use tt_isa::sync::{self, Semaphore, Unit};
 
 use crate::code::{Code, Loop};
 use crate::datapath::{
-    pack_dest_units, pack_tile_from_dst, pack_tile_from_dst_gpr, state_id, tile_base_units,
-    tile_unpack_prelude, unpack_datums_to_dst_gpr, unpack_tile_to_dst, TILE_DATUMS,
+    pack_tile_from_dst, state_id, tile_base_units, tile_unpack_prelude, unpack_datums_to_dst_gpr,
+    unpack_tile_to_dst, TILE_DATUMS,
 };
 use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
+use crate::pack_run::PackRun;
 use crate::runtime::SemaphoreInit;
 
 use super::kernel::{A_ROW, OUT_ROW};
@@ -413,8 +414,6 @@ const FIRST_STRIDE_GPR: Gpr = Gpr::R33;
 const MID_GPR: Gpr = Gpr::R34;
 const GAP_GPR: Gpr = Gpr::R35;
 const SLOT_GPR: Gpr = Gpr::R36;
-const OUT_GPR: Gpr = Gpr::R37;
-const PACK_SLOT_GPR: Gpr = Gpr::R39;
 
 fn roles_looped(
     layout: &Layout,
@@ -434,7 +433,7 @@ fn roles_looped(
     crate::code::looped([
         unpack_outputs(layout, per, strides, repeats, input),
         math_outputs(layout.sems, inputs, finish, repeats),
-        pack_outputs(layout.sems, layout.out_at, repeats),
+        pack_outputs(layout.sems, layout.out_at, outputs),
     ])
     .ok()
 }
@@ -560,23 +559,13 @@ fn math_inputs(math: &mut Code, s: ReduceSemaphores, inputs: &[Vec<Instruction>]
     }
 }
 
-/// The pack role: each output to its slot from `at` on, a slot apart, `repeats` times over.
-fn pack_outputs(s: ReduceSemaphores, at: u32, repeats: Option<usize>) -> Code {
-    let slot = tile_base_units(TILE_SLOT);
-    let mut pack = vec![state_id()];
-    pack.extend(set_gpr(PACK_SLOT_GPR, slot));
-    pack.extend(set_gpr(OUT_GPR, pack_dest_units(at + SLOT_DATA) - slot));
-    let output = pack.len();
-    pack.extend(sync::take(s.computed, Before::PACKER));
-    pack.extend(pack_tile_from_dst_gpr(
-        OUT_GPR,
-        Some(PACK_SLOT_GPR),
-        OUT_ROW,
-    ));
-    pack.extend(sync::post_after(Unit::Packer, s.packed));
-    let loops = Vec::from_iter(repeats.map(|outputs| Loop::since(output, &pack, outputs)));
-    pack.push(backend::wait_for_packer(Before::EVERYTHING));
-    Code { ins: pack, loops }
+/// The pack role: each output to its slot from `at` on, a slot apart.
+fn pack_outputs(s: ReduceSemaphores, at: u32, outputs: usize) -> Code {
+    let run = PackRun::slots(at, outputs, OUT_ROW);
+    let mut pack = Code::plain(vec![state_id()]);
+    pack.append(&run.handed_over(s.computed, s.packed));
+    pack.ins.push(backend::wait_for_packer(Before::EVERYTHING));
+    pack
 }
 
 #[cfg(test)]
