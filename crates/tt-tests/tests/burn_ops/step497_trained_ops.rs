@@ -20,7 +20,7 @@ use burn::tensor::{Bool, Tensor, TensorData};
 use burn_tt::storage::{StorageFormat, TensorStorageExt};
 use burn_tt::{Tt, TtBackend, TtDevice};
 use tt_kernels::sfpu::ops::{EXP_BOUND, RSQRT_BOUND, SIGMOID_BOUND};
-use tt_tests::burn_device::{assert_native_model, with_device, Config};
+use tt_tests::burn_device::{assert_native_model, reported, with_device, Config};
 
 /// One rounding of F32.
 const ROUND: f64 = 1.0 / 16_777_216.0;
@@ -285,11 +285,58 @@ fn products_over_stored_weights_give_exact_gradients() {
     on_each!(B, d => products::<B>(&d));
 }
 
-/// A weight stored BF16 is read transposed where it lies, bit for bit as its widened values are: fractions, whose
-/// product depends on the route, unlike an integer's. **Control**: BF16's own rounding of an F32 weight shows.
-#[cfg(feature = "silicon")]
+/// The activations' gradient through Burn's own linear layer over a frozen stored weight, exactly, with the weight
+/// read where it lies: the layer gives the transposed weight its input's rank.
+fn linear_layer<B: AutodiffBackend>(d: &B::Device)
+where
+    Tensor<B, 2>: TensorStorageExt,
+{
+    let (n, m, k, c) = (2, 33, 64, 40);
+    let (x, w, g) = (
+        integers(1, n * m * k),
+        integers(2, k * c),
+        integers(3, n * m * c),
+    );
+    let exact = |m: Mat| m.at.iter().map(|n| n.v as f32).collect::<Vec<_>>();
+    let (mx, mw, mg) = (Mat::of(&x, k), Mat::of(&w, c), Mat::of(&g, c));
+    let frozen = Tensor::<B, 2>::from_data(TensorData::new(w, [k, c]), d);
+    let formats = [
+        StorageFormat::Bfp8,
+        // ttsim makes no BF16 result (`docs/learnings/ttsim-divergence.md`, row 117).
+        #[cfg(feature = "silicon")]
+        StorageFormat::Bf16,
+    ];
+    for format in formats {
+        let stored = frozen.clone().with_storage(format);
+        let tx = leaf::<B, 3>(&x, [n, m, k], d);
+        // On every thread: a fusion stream runs its ops on its own.
+        let ((out, got), ops) = reported(|| {
+            let out = burn::tensor::module::linear(tx.clone(), stored, None);
+            (host(out.clone()), gradient(&tx, &backward(out, &g)))
+        });
+        assert_eq!(out, exact(mx.matmul(&mw)), "{format:?}");
+        assert_eq!(got, exact(mg.matmul(&mw.t())), "{format:?}");
+        assert!(ops.contains_key("float_matmul"), "the products are seen");
+        let widened = ops.contains_key("with_storage");
+        assert!(!widened, "{format:?}: the weight is widened");
+    }
+}
+
 #[test]
-fn a_transposed_bf16_weight_is_read_as_its_widened_values() {
+fn a_linear_layer_reads_its_frozen_weight_where_it_lies() {
+    on_each!(B, d => linear_layer::<B>(&d));
+}
+
+/// A stored weight is read transposed where it lies, bit for bit as its widened values are: fractions, whose product
+/// depends on the route, unlike an integer's. **Control**: the format's own rounding of an F32 weight shows.
+#[test]
+fn a_transposed_stored_weight_is_read_as_its_widened_values() {
+    // ttsim makes no BF16 result (`docs/learnings/ttsim-divergence.md`, row 117).
+    let formats = [
+        StorageFormat::Bfp8,
+        #[cfg(feature = "silicon")]
+        StorageFormat::Bf16,
+    ];
     with_device(Config::default(), |d| {
         let (m, k, c) = (70, 96, 64);
         let fractions = |seed: usize, n: usize| {
@@ -305,16 +352,19 @@ fn a_transposed_bf16_weight_is_read_as_its_widened_values() {
             of(fractions(20, m * c), [m, c]),
             of(fractions(21, k * c), [k, c]),
         );
-        let stored = w.clone().with_storage(StorageFormat::Bf16);
-        let widened = stored.clone().with_storage(StorageFormat::F32);
         let product = |w: Tensor<TtBackend, 2>| {
             host(burn_tt::matmul_as(&g, &w.transpose(), g.dtype()).expect("the card's product"))
         };
-        let (got, report) = burn_tt::with_report(|| product(stored));
-        assert_native_model(&report);
-        assert!(report.op("with_storage").is_none(), "read where it lies");
-        assert_eq!(got, product(widened));
-        assert_ne!(got, product(w));
+        let unrounded = product(w.clone());
+        for format in formats {
+            let stored = w.clone().with_storage(format);
+            let widened = stored.clone().with_storage(StorageFormat::F32);
+            let (got, report) = burn_tt::with_report(|| product(stored));
+            assert_native_model(&report);
+            assert!(report.op("with_storage").is_none(), "{format:?}: widened");
+            assert_eq!(got, product(widened), "{format:?}");
+            assert_ne!(got, unrounded, "{format:?}");
+        }
     });
 }
 

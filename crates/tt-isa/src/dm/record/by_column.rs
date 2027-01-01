@@ -201,7 +201,7 @@ fn walk_by_column(
         return Err(MoverError::RANGE);
     }
     let down = w.transposed.is_some();
-    // An operand's own slot, read whole: down a column too, where only an FP32 one or a BF16 `B`
+    // An operand's own slot, read whole: down a column too, where only an FP32 one or a `B`
     // the kernel transposes ([`GatherFlags::B_UNPACK_TRANSPOSE`]) goes.
     let slot = w.slot;
     // A tile's slot is `(g * per + r) * slot` on channel `c`: by column, `g` its column group,

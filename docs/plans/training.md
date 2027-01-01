@@ -99,13 +99,11 @@ are updated and exchanged.
 
 LoRA on SmolLM2-1.7B trains on one card ([how](../../crates/tt-models/src/llama/README.md#fine-tuning)), timed by
 `silicon_bench_lora`. Attention, RoPE, the norm, the gated activation and products over stored weights have gradients
-of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers and 1,024 tokens takes the card 0.55 s. The host's
-note of it, 0.26 s, runs while the card is at the step before, so it does not count until the card is twice as fast;
+of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers and 1,024 tokens takes the card 0.48 s, or
+0.44 under the performance contract. The host's note of it, 0.26 s, runs while the card is at the step before, so it does
+not count until the card is 1.7 times as fast;
 two thirds of it writes the lists of tiles that ops move as text, and works them out again. Open:
 
-- [ ] **A transposed BFP8 weight read where it lies.** The backward pass reads every frozen weight transposed, which the
-  card's unpacker does for BF16 alone (`SrcRoute::unpacks_transposed_b`, `GatherWord::b_transpose_refused`): BFP8 is widened
-  first, so the performance contract trains slower than the reference one (1.04 s against 0.81). A firmware change.
 - [ ] **The loss over a vocabulary** (about 50 ms, whatever the layers). Ten passes over `[1024, 49152]`, of which the
   pick of each row's target and its scatter back are 5 ms each. One op, or the head and the loss by chunks of rows,
   which would hold no logits either.

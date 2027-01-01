@@ -115,6 +115,16 @@ impl TtTensor {
                 );
             }
         }
+        // Leading ones on a transposed weight (`float_reshape`) are for a product, which reads it where it lies. What
+        // is made of it here is a matrix's, reshaped.
+        let dims = self.shape().to_vec();
+        if self.is_transposed() && dims.len() > 2 {
+            let shape = self.shape();
+            let slots = self.to_dram().clone();
+            let matrix = burn_backend::Shape::from(dims[dims.len() - 2..].to_vec());
+            let matrix = Self::on_device(slots, matrix, DType::F32, self.device);
+            return crate::ops::float::float_reshape(matrix.with_storage(format), shape);
+        }
         let input = if self.storage_format() != StorageFormat::F32 && format != StorageFormat::F32 {
             self.with_storage(StorageFormat::F32)
         } else {

@@ -110,6 +110,20 @@ pub fn float_permute(tensor: TtTensor, axes: &[usize]) -> TtTensor {
     permute_with(tensor, axes, "float_permute", float_swap_dims)
 }
 
+/// A transposed packed weight given leading ones, or rid of them: the same view of its slots, which a product reads where
+/// they lie (`matmul::packed_weight_matmul`). Burn's linear layer reshapes its weight so for an input of more dimensions,
+/// and the transposed one in its backward pass. `None` for any other tensor or shape.
+fn same_transposed_weight(tensor: &TtTensor, shape: &burn_backend::Shape) -> Option<TtTensor> {
+    let (from, to) = (tensor.shape().to_vec(), shape.to_vec());
+    let a_matrix = |s: &[usize]| s.len() >= 2 && s[..s.len() - 2].iter().all(|&d| d == 1);
+    let same = a_matrix(&from) && a_matrix(&to) && from[from.len() - 2..] == to[to.len() - 2..];
+    let packed = tensor.storage_format() != crate::storage::StorageFormat::F32;
+    (same && packed && tensor.is_transposed()).then(|| {
+        let slots = tensor.to_dram().clone();
+        TtTensor::on_device(slots, shape.clone(), tensor.dtype(), tensor.device)
+    })
+}
+
 /// A view of the same slots when the new shape is stored as the same
 /// matrix (`crate::tensor::stored_dims`: `[1, n]` and `[n]`, `[2, 3, 4]` and
 /// `[6, 4]`), so a reshape of a device tensor costs nothing and keeps it
@@ -122,6 +136,9 @@ pub fn float_reshape(
     // it out: `Llama`'s multi-head `q` folded to `[n, kv, groups t, d]` is its own shape).
     if tensor.shape() == shape {
         return tensor;
+    }
+    if let Some(same) = same_transposed_weight(&tensor, &shape) {
+        return same;
     }
     let tensor = if tensor.storage_format() != crate::storage::StorageFormat::F32
         && (tensor.is_transposed()
