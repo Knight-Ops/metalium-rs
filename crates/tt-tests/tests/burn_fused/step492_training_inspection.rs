@@ -73,6 +73,8 @@ fn a_profiled_step_is_a_step_with_its_stamps() {
     with_device(Config::default(), |d| {
         // `--profile` begins with the mode on, which takes the stamps itself.
         let _ = profile_mode(d, None).unwrap();
+        // A step makes more stamps on one tile than the fixed buffer holds.
+        burn_tt::set_profile_buffer(d, Some(64 << 10)).unwrap();
         let mut eager = Trained::new(net::<Ad>(&d), AdamConfig::new().init());
         let want = eagerly(&mut eager, 0..8, MOVING, &d);
         let start = Trained::new(net::<Ad>(&d), AdamConfig::new().init());
