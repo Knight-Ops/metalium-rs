@@ -25,6 +25,7 @@ use burn_tt::{
 };
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
+use tt_kernels::sfpu::norm::Statistic;
 use tt_kernels::sfpu::reduce::Axis;
 use tt_kernels::sfpu::SfpuOp;
 use tt_kernels::tensor::{Block, Eltwise, Routed};
@@ -277,9 +278,9 @@ impl ReduceOps for Recorder {
         a: BufferId,
         gamma: Option<BufferId>,
         group: usize,
-        eps: f32,
+        stat: Statistic,
     ) -> Made {
-        let args = (a, gamma, group, eps);
+        let args = (a, gamma, group, stat);
         Ok(self.make("rms_norm_grouped", args, self.dims[&a]))
     }
 
@@ -869,6 +870,15 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
         ("rms_norm_grouped", |d| {
             let x = real::<B, 3>(1.0, [1, 40, 128], F, d);
             kept(burn_tt::rms_norm_grouped(
+                &x,
+                &real(2.0, [128], F, d),
+                64,
+                1e-6,
+            ))
+        }),
+        ("rms_norm_grouped_by_reciprocal", |d| {
+            let x = real::<B, 3>(1.0, [1, 1, 128], F, d);
+            kept(burn_tt::rms_norm_grouped_by_reciprocal(
                 &x,
                 &real(2.0, [128], F, d),
                 64,

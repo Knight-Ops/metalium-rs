@@ -1317,3 +1317,96 @@ fn select_add_by_length() {
         }
     });
 }
+
+/// `decode_row/<op>`: what a decode step pays for a norm over groups of one wide row and for a mean over its
+/// streams (Qwen4's hyper-connection read: 4 streams of 2,048), us each, over 16 in a row of one trace, each
+/// reading the one before. Validated outside the timing: every replay equals the capture bit for bit, and the
+/// capture the same ops run eagerly.
+#[test]
+#[ignore = "benchmark"]
+fn ops_over_one_wide_row() {
+    use burn_tt::{InputPayload, TracedInference};
+    const GROUP: usize = 2048;
+    const WIDTH: usize = 4 * GROUP;
+    const IN_A_ROW: usize = 16;
+    const EPS: f64 = 1e-6;
+    type Row = Tensor<TtBackend, 3>;
+    let config = Config {
+        tiles: Some(burn_tt::TileChoice::All),
+        ..Config::default()
+    };
+    with_device(config, |d| {
+        let values = uniform(WIDTH, 7);
+        let x = Row::from_data(TensorData::new(values.clone(), [1, 1, WIDTH]), &d);
+        let scale =
+            Tensor::<TtBackend, 1>::from_data(TensorData::new(uniform(WIDTH, 9), [WIDTH]), &d)
+                .add_scalar(1.5);
+        let input = x.clone().into_primitive().tensor();
+        input.ensure_resident();
+        let by_reciprocal = |x: Row| -> Row {
+            let x = x.reshape([1, 1, WIDTH / GROUP, GROUP]);
+            let mean = (x.clone() * x.clone()).mean_dim(3);
+            let normed = x * mean.add_scalar(EPS).sqrt().recip();
+            normed.reshape([1, 1, WIDTH]) * scale.clone().unsqueeze::<3>()
+        };
+        let divided = |x: Row| -> Row {
+            burn_tt::rms_norm_grouped(&x, &scale, GROUP, EPS).expect("whole tiles a group")
+        };
+        let one_op = |x: Row| -> Row {
+            burn_tt::rms_norm_grouped_by_reciprocal(&x, &scale, GROUP, EPS).expect("whole tiles")
+        };
+        let row = scale.clone().narrow(0, 0, GROUP).unsqueeze::<4>();
+        let weights = scale
+            .clone()
+            .narrow(0, 0, WIDTH / GROUP)
+            .reshape([1, 1, 1, WIDTH / GROUP]);
+        // The product needs the rows that the broadcast left undefined to be zero.
+        let repaired = |x: Row| -> Row {
+            let streams = x.reshape([1, 1, WIDTH / GROUP, GROUP]) + row.clone();
+            (streams.clone() + weights.clone().matmul(streams)).reshape([1, 1, WIDTH])
+        };
+        let mean = |x: Row| -> Row {
+            let streams = x.reshape([1, 1, WIDTH / GROUP, GROUP]);
+            let mean = streams.clone().mean_dim(2);
+            (streams + mean).reshape([1, 1, WIDTH])
+        };
+        let arms: [(&str, &dyn Fn(Row) -> Row); 5] = [
+            ("norm by reciprocal, composed", &by_reciprocal),
+            ("norm by reciprocal", &one_op),
+            ("product of repaired streams", &repaired),
+            ("norm divided", &divided),
+            ("mean of streams and a sum", &mean),
+        ];
+        for (name, op) in arms {
+            let run = || (0..IN_A_ROW).fold(x.clone(), |x, _| op(x));
+            let eager = run().into_data().to_vec::<f32>().unwrap();
+            let (trace, first) =
+                TracedInference::capture(&[&input], || vec![run().into_primitive().tensor()])
+                    .unwrap();
+            let key = format!("decode_row/{name}");
+            assert_eq!(bits(first[0].as_f32().unwrap()), bits(&eager), "{key}");
+            let mut us = Vec::new();
+            for repetition in 0..22 {
+                let run = trace
+                    .run_timed(vec![InputPayload::F32(values.clone())])
+                    .unwrap();
+                assert_eq!(
+                    bits(run.outputs[0].as_f32().unwrap()),
+                    bits(&eager),
+                    "{key}"
+                );
+                if repetition >= 2 {
+                    us.push(run.replay.as_secs_f64() * 1e6 / IN_A_ROW as f64);
+                }
+            }
+            let hash = (eager.iter()).fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+                (h ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3)
+            });
+            report(&key, "us", "host", Stats::of(us));
+            eprintln!(
+                "MEASURE {key}: {} ops a {IN_A_ROW}, bits {hash:016x}",
+                trace.ops().unwrap().len()
+            );
+        }
+    });
+}

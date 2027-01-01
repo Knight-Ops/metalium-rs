@@ -153,6 +153,7 @@ pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub use trace_report::{StoredRegion, TraceCalls};
+pub(crate) use tuning::NORM_TILE_READS;
 pub use tuning::{
     row_stat_apply, row_stat_apply_fits, set_row_stat_apply, PrefetchAnchor, Spread, ARGMAX_UNITS,
     PACKED_A_K_TILES, PREFETCH_UNITS, RESIDENCY_REGION, RMS_DIVIDE_TILES, ROW_STAT_APPLY_TILES,

@@ -5,6 +5,7 @@ use std::fmt::Write;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::sfpu::approx::MathMode;
+use tt_kernels::sfpu::norm::Statistic;
 use tt_kernels::tensor::{Block, BlockMove, Elem, Eltwise};
 
 use super::reads_number;
@@ -409,7 +410,7 @@ noted!(ReduceOps {
     sum_products(w: BufferId, x: BufferId) -> Made;
     rms_norm(a: BufferId, gamma: Option<BufferId>, eps: f32) -> Made;
     rms_norm_grouped(
-        a: BufferId, gamma: Option<BufferId>, group: usize, eps: f32,
+        a: BufferId, gamma: Option<BufferId>, group: usize, stat: Statistic,
     ) -> Made;
     rms_norm_blocks(
         src: BufferId, of: &NormBlocks, gamma: Option<BufferId>,

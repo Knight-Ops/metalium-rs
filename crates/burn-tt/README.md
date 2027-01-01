@@ -109,7 +109,7 @@ instead; the doc comment is the contract.
 
 | Area | Functions |
 |---|---|
-| Norms, rotary embedding | `rms_norm`, `rms_norm_heads`, `rms_norm_grouped`, `sum_norm_add`, `rope` |
+| Norms, rotary embedding | `rms_norm`, `rms_norm_heads`, `rms_norm_grouped`, `rms_norm_grouped_by_reciprocal` (the bits of a norm composed with `recip`), `sum_norm_add`, `rope` |
 | Dynamic filters | `grouped_filter`: two causal taps over blocks of rows, a coefficient a group of 16 columns |
 | Products with a named result dtype | `matmul_as`, `matmul_wide`, `attention_wide`, `silu_mul_as`, `rms_norm_as` |
 | A product's result in a block format | `matmul_stored`, `packs_bfp8` |

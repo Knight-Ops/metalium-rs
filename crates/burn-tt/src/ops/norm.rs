@@ -7,6 +7,7 @@
 use crate::server::Float;
 use burn_backend::DType;
 use burn_tensor::Tensor;
+use tt_kernels::sfpu::norm::Statistic;
 
 use super::card_op::{card_op_always, card_op_or, float as operand, on_card};
 use super::*;
@@ -268,14 +269,14 @@ fn grouped_shape_refusal(cols: usize, group: usize) -> String {
     )
 }
 
-/// [`rms_norm_grouped`] on `TtBackend` as one native call (`Session::rms_norm_grouped_as`), or
+/// [`rms_norm_grouped`] on `TtBackend` as one native call (`Session::normalize_grouped_as`), or
 /// why the session does not run it: it takes F32 `x` and `gamma` stored plainly on a card with
 /// GDDR execution, any number of rows, groups [`grouped_shape_takes`] takes.
 fn rms_norm_grouped_native(
     x: &TtTensor,
     gamma: &TtTensor,
     group: usize,
-    eps: f32,
+    stat: Statistic,
 ) -> Result<TtTensor, String> {
     let shape = x.shape().to_vec();
     let cols = shape.last().copied().unwrap_or(0);
@@ -305,7 +306,7 @@ fn rms_norm_grouped_native(
         return Err("x or gamma is not stored as rows of the tensor's own width".into());
     }
     let (id, dims) =
-        crate::server::rms_norm_grouped(x.device, d.buffer.id, Some(g.buffer.id), group, eps);
+        crate::server::rms_norm_grouped(x.device, d.buffer.id, Some(g.buffer.id), group, stat);
     GROUPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     Ok(device_result_shaped(
         x.device,
@@ -350,10 +351,16 @@ fn refused(shape: &[usize], group: usize, why: &str, here: bool) {
 }
 
 /// The grouped norm composed from Burn's ops on this backend, with the native op's arithmetic
-/// (each group divided by its statistic, then the product by `gamma`): the rows as `[rows,
+/// (each group by its statistic, then the product by `gamma`): the rows as `[rows,
 /// groups, group]`, Burn's five ops of a norm over the last dimension, the rows back, the
 /// product by `gamma` reshaped to `[1, .., 1, cols]`.
-fn rms_norm_grouped_composed(x: TtTensor, gamma: TtTensor, group: usize, eps: f32) -> TtTensor {
+fn rms_norm_grouped_composed(
+    x: TtTensor,
+    gamma: TtTensor,
+    group: usize,
+    form: Form,
+    eps: f32,
+) -> TtTensor {
     use burn_backend::ops::FloatTensorOps;
     let shape = x.shape().to_vec();
     let rank = shape.len();
@@ -364,7 +371,10 @@ fn rms_norm_grouped_composed(x: TtTensor, gamma: TtTensor, group: usize, eps: f3
     let mean = TtBackend::float_mean_dim(squares, 2);
     let shifted = TtBackend::float_add_scalar(mean, f64::from(eps).into());
     let rms = TtBackend::float_sqrt(shifted);
-    let normed = TtBackend::float_div(grouped, rms);
+    let normed = match form {
+        Form::Divided => TtBackend::float_div(grouped, rms),
+        Form::ByReciprocal => TtBackend::float_mul(grouped, TtBackend::float_recip(rms)),
+    };
     let normed = TtBackend::float_reshape(normed, shape.into());
     let mut at = vec![1; rank];
     at[rank - 1] = cols;
@@ -389,22 +399,44 @@ fn grouped_in_place(x: &TtTensor, gamma: &TtTensor, group: usize, eps: f32) -> O
     Some(TtBackend::float_reshape(y, shape.into()))
 }
 
-/// [`grouped_in_place`], else [`rms_norm_grouped_native`], else [`rms_norm_grouped_composed`]:
-/// charged to an op of its own, `rms_norm_grouped`.
+/// How a grouped norm applies each group's `rms = sqrt(mean(g g) + eps)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// `g / rms`, rounded once.
+    Divided,
+    /// `g (1 / rms)`, rounded twice: the bits of a model that composes it so.
+    ByReciprocal,
+}
+
+impl Form {
+    fn statistic(self, eps: f32) -> Statistic {
+        match self {
+            Form::Divided => Statistic::Rms { eps },
+            Form::ByReciprocal => Statistic::InverseRms { eps },
+        }
+    }
+}
+
+/// [`grouped_in_place`] (the division alone), else [`rms_norm_grouped_native`], else
+/// [`rms_norm_grouped_composed`]: charged to an op of its own, `rms_norm_grouped`.
 pub(crate) fn rms_norm_grouped_tt(
     x: TtTensor,
     gamma: TtTensor,
     group: usize,
+    form: Form,
     eps: f32,
 ) -> TtTensor {
     // Columns of a wider buffer (a joined projection's heads): read where they lie, not copied out.
-    if let Some(out) = grouped_in_place(&x, &gamma, group, eps) {
-        return out;
+    if form == Form::Divided {
+        if let Some(out) = grouped_in_place(&x, &gamma, group, eps) {
+            return out;
+        }
     }
     let _op = crate::report::enter("rms_norm_grouped", true);
-    let out = rms_norm_grouped_native(&x, &gamma, group, eps).unwrap_or_else(|why| {
+    let out = rms_norm_grouped_native(&x, &gamma, group, form.statistic(eps));
+    let out = out.unwrap_or_else(|why| {
         refused(&x.shape().to_vec(), group, &why, true);
-        rms_norm_grouped_composed(x, gamma, group, eps)
+        rms_norm_grouped_composed(x, gamma, group, form, eps)
     });
     crate::report::made(true);
     out
@@ -422,11 +454,33 @@ pub(crate) fn rms_norm_grouped_tt(
 ///
 /// Its arithmetic is the division form of the norm, `x / sqrt(mean(x x) + eps) * gamma`, as
 /// [`rms_norm`]'s: a composition that multiplies by the statistic's reciprocal instead rounds
-/// twice where this rounds once, a difference of a few units in the last place.
+/// twice where this rounds once, a difference of a few units in the last place
+/// ([`rms_norm_grouped_by_reciprocal`]).
 pub fn rms_norm_grouped<B: burn_backend::Backend, const D: usize>(
     x: &Tensor<B, D>,
     gamma: &Tensor<B, 1>,
     group: usize,
+    eps: f64,
+) -> Option<Tensor<B, D>> {
+    grouped_as(x, gamma, group, Form::Divided, eps)
+}
+
+/// [`rms_norm_grouped`] as a composition with a reciprocal computes it, `x sqrt(mean(x x) +
+/// eps).recip() * gamma`, bit for bit what those ops give on the card.
+pub fn rms_norm_grouped_by_reciprocal<B: burn_backend::Backend, const D: usize>(
+    x: &Tensor<B, D>,
+    gamma: &Tensor<B, 1>,
+    group: usize,
+    eps: f64,
+) -> Option<Tensor<B, D>> {
+    grouped_as(x, gamma, group, Form::ByReciprocal, eps)
+}
+
+fn grouped_as<B: burn_backend::Backend, const D: usize>(
+    x: &Tensor<B, D>,
+    gamma: &Tensor<B, 1>,
+    group: usize,
+    form: Form,
     eps: f64,
 ) -> Option<Tensor<B, D>> {
     let cols = *x.dims().last()?;
@@ -455,10 +509,10 @@ pub fn rms_norm_grouped<B: burn_backend::Backend, const D: usize>(
     }
     let eps = eps as f32;
     let made = card_op_always(
-        format_args!("tt_rms_norm_grouped:{group}:{:08x}", eps.to_bits()),
+        format_args!("tt_rms_norm_grouped:{group}:{form:?}:{:08x}", eps.to_bits()),
         [operand(x.clone())?, operand(gamma.clone())?],
         [(&x.dims(), DType::F32)],
-        move |[x, gamma]| [rms_norm_grouped_tt(x, gamma, group, eps)],
+        move |[x, gamma]| [rms_norm_grouped_tt(x, gamma, group, form, eps)],
     );
     made.map(|[y]| y.float())
 }
@@ -537,7 +591,7 @@ fn rms_norm_heads_composed(x: TtTensor, gamma: TtTensor, eps: f32) -> TtTensor {
         return rms_norm_tt(x, gamma, eps);
     }
     let rows = TtBackend::float_reshape(x, [n, t, heads * width].into());
-    let y = rms_norm_grouped_tt(rows, gamma, width, eps);
+    let y = rms_norm_grouped_tt(rows, gamma, width, Form::Divided, eps);
     TtBackend::float_reshape(y, shape)
 }
 
