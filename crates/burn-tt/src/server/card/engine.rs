@@ -489,6 +489,14 @@ where
     fn copy_all_into(&mut self, pairs: &[(BufferId, BufferId)]) -> Result<(), TtError> {
         self.buffers.copy_all_into(&mut *self.session, pairs)
     }
+    fn keep_zero_padding(&mut self, id: BufferId) -> Result<(), TtError> {
+        // Asked of a tensor that holds it zero, the answer is one to rely on. A packed tensor makes no such
+        // claim.
+        if let Ok(t) = self.buffers.get(id) {
+            let _ = t.pad();
+        }
+        Ok(())
+    }
     fn rows_to_host(&mut self, groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
         self.buffers.rows_to_host(&mut *self.session, groups)
     }

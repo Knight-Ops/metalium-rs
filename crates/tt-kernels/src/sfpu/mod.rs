@@ -28,6 +28,7 @@
 //! computed, never hand-derived. It is checked instruction by instruction
 //! against ttsim and both cards (`step26_sfpu_isa`).
 
+pub mod add_by_index;
 pub mod approx;
 pub mod candidates;
 pub mod chain;
