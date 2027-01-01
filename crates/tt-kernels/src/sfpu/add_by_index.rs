@@ -27,9 +27,11 @@ fn group_at(base: u32, g: usize, block: usize) -> u32 {
     base + 32 * (g / 4) + 16 * (block / 2) + 4 * (g % 4) + 2 * (block % 2)
 }
 
-/// The math program (see the module documentation).
-pub fn program() -> Vec<Instruction> {
-    adding(0..N)
+/// The math program (see the module documentation) for a tile whose first `count` rows are to be added. The rows past
+/// them hold anything, in all three tiles: none is added, though its index be a row's.
+pub fn program(count: usize) -> Vec<Instruction> {
+    assert!((1..=N).contains(&count), "{count} rows of a tile");
+    adding(0..count)
 }
 
 /// Gate-only negative control of [`program`]: the additions in descending order.
@@ -187,7 +189,7 @@ mod tests {
 
     #[test]
     fn the_last_row_of_an_index_is_the_loops() {
-        let prog = program();
+        let prog = program(N);
         // A tile loop's body, with the few instructions the kernel puts around it.
         assert!(prog.len() + 16 < 1 << tt_isa::mailbox::loops::LEN_BITS);
         // One row over and over, a few, mostly different ones, and the largest indices there are.
@@ -203,6 +205,29 @@ mod tests {
                     assert_eq!(g, w, "{most} rows, ({j}, {col}): {g:#x} {w:#x}");
                 }
             }
+        }
+    }
+
+    /// A tile with fewer rows: those past them are not added, though they name the same row.
+    #[test]
+    fn rows_past_the_count_add_nothing() {
+        for count in 1..N {
+            let (a, mut index, c) = case(7, 1);
+            index.iter_mut().for_each(|i| *i = 0);
+            let got = run(&program(count), &a, &index, &c);
+            // The same with the rows past them named apart.
+            let mut own = index.clone();
+            own[count..].iter_mut().for_each(|i| *i = 1);
+            let want = in_turn(&a, &own, &c);
+            let past = run(&program(N), &a, &index, &c);
+            let row = |tile: &[u32]| {
+                (0..N)
+                    .map(|col| tile[at(count - 1, col)])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(row(&got), row(&want), "{count} rows");
+            // The control: the whole tile's program adds the rest of the last group to it.
+            assert_eq!(row(&past) == row(&want), count % 4 == 0, "{count} rows");
         }
     }
 
