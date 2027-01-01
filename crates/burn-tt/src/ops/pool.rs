@@ -1,4 +1,5 @@
 //! NCHW pooling geometry is host metadata; values and gradients stay resident.
+use super::nhwc::pool::{Axis, Pool, Window};
 use super::*;
 use burn_backend::ops::{MaxPool2dBackward, MaxPool2dWithIndices};
 
@@ -302,6 +303,83 @@ fn mean_forward(x: TtTensor, g: Geometry) -> TtTensor {
     }
 }
 
+/// Whether a mean is fewer operations as a fold of whole taps (a select and an addition each) than staged, 32 windows at
+/// a time (a repack, a sum, a divisor and a division each): a window of many taps over few windows is not.
+fn folds_shorter(pool: &Pool, windows: usize) -> bool {
+    2 * pool.taps() <= 4 * windows.div_ceil(32)
+}
+
+/// The mean of each window by [`Pool::mean`], where it serves `x` in fewer operations.
+fn folded_mean(x: &TtTensor, tables: Option<(Pool, Vec<usize>)>) -> Option<TtTensor> {
+    let (pool, divisors) = tables?;
+    let windows = x.shape()[0] * x.shape()[1] * divisors.len();
+    folds_shorter(&pool, windows).then(|| pool.mean(x, &divisors))
+}
+
+/// The windows of a regular pool as tables serve them, and each window's divisor in one image: `None` as
+/// [`Pool::new`]'s.
+fn tables(
+    x: &TtTensor,
+    windows: [Window; 2],
+    include_pad: bool,
+    ceil: bool,
+) -> Option<(Pool, Vec<usize>)> {
+    let [_, _, h, w] = shape(x);
+    let sizes = [h, w];
+    let valid = |w: &Window| w.taps > 0 && w.stride > 0 && w.dilation > 0;
+    if !windows.iter().all(valid) {
+        return None;
+    }
+    let out = [0, 1].map(|a| {
+        let w = windows[a];
+        pooled_len(sizes[a], w.taps, w.stride, w.padding, w.dilation, ceil)
+    });
+    // Along each axis, the taps of each window that the padded input has, or the input alone.
+    let counted = [0, 1].map(|a| {
+        let (w, end) = (windows[a], sizes[a] + 2 * windows[a].padding);
+        let padded = |y: usize| (0..w.taps).filter(move |t| y * w.stride + t * w.dilation < end);
+        let inside = |y: usize| {
+            let at = move |t: usize| (y * w.stride + t * w.dilation).checked_sub(w.padding);
+            (0..w.taps).filter(move |&t| at(t).is_some_and(|i| i < sizes[a]))
+        };
+        let count = |y| match include_pad {
+            true => padded(y).count(),
+            false => inside(y).count(),
+        };
+        (0..out[a]).map(count).collect::<Vec<_>>()
+    });
+    let divisors = (counted[0].iter()).flat_map(|r| counted[1].iter().map(move |c| r * c));
+    let axes = [0, 1].map(|a| Axis::regular(sizes[a], out[a], windows[a]));
+    Some((Pool::new(x, axes)?, divisors.collect()))
+}
+
+/// [`tables`] of an adaptive pool.
+fn adaptive_tables(x: &TtTensor, out: [usize; 2]) -> Option<(Pool, Vec<usize>)> {
+    let [_, _, h, w] = shape(x);
+    let axes = [Axis::adaptive(h, out[0]), Axis::adaptive(w, out[1])];
+    let lens = [0, 1].map(|a| axes[a].lens());
+    let divisors = lens[0]
+        .iter()
+        .flat_map(|r| lens[1].iter().map(move |c| r * c));
+    let divisors = divisors.collect();
+    Some((Pool::new(x, axes)?, divisors))
+}
+
+/// The two windows of a pool's options, `[height, width]` each.
+fn windows(
+    taps: [usize; 2],
+    stride: [usize; 2],
+    padding: [usize; 2],
+    dilation: [usize; 2],
+) -> [Window; 2] {
+    [0, 1].map(|a| Window {
+        taps: taps[a],
+        stride: stride[a],
+        padding: padding[a],
+        dilation: dilation[a],
+    })
+}
+
 fn backward(x: &TtTensor, grad: TtTensor, indices: Option<TtTensor>, g: Geometry) -> TtTensor {
     if indices.is_none() {
         assert!(
@@ -382,11 +460,24 @@ fn backward(x: &TtTensor, grad: TtTensor, indices: Option<TtTensor>, g: Geometry
 }
 
 pub fn adaptive_avg_pool2d(x: TtTensor, output_size: [usize; 2]) -> TtTensor {
+    assert!(
+        !output_size.contains(&0),
+        "adaptive pooling output must be nonempty"
+    );
+    if let Some(y) = folded_mean(&x, adaptive_tables(&x, output_size)) {
+        return y;
+    }
     let g = adaptive(&x, output_size);
     mean_forward(x, g)
 }
 pub fn adaptive_avg_pool2d_backward(x: TtTensor, grad: TtTensor) -> TtTensor {
     let s = shape(&grad);
+    if grad.dtype() == DType::F32 {
+        if let Some((pool, divisors)) = adaptive_tables(&x, [s[2], s[3]]) {
+            assert_eq!(s[..2], shape(&x)[..2], "pool gradient shape mismatch");
+            return pool.mean_backward(&grad, &divisors);
+        }
+    }
     let g = adaptive(&x, [s[2], s[3]]);
     backward(&x, grad, None, g)
 }
@@ -398,6 +489,10 @@ pub fn avg_pool2d(
     count_include_pad: bool,
     ceil_mode: bool,
 ) -> TtTensor {
+    let taps = windows(kernel_size, stride, padding, [1, 1]);
+    if let Some(y) = folded_mean(&x, tables(&x, taps, count_include_pad, ceil_mode)) {
+        return y;
+    }
     let g = regular(
         &x,
         kernel_size,
@@ -418,6 +513,12 @@ pub fn avg_pool2d_backward(
     count_include_pad: bool,
     ceil_mode: bool,
 ) -> TtTensor {
+    let taps = windows(kernel_size, stride, padding, [1, 1]);
+    if grad.dtype() == DType::F32 {
+        if let Some((pool, divisors)) = tables(&x, taps, count_include_pad, ceil_mode) {
+            return pool.mean_backward(&grad, &divisors);
+        }
+    }
     let g = regular(
         &x,
         kernel_size,
@@ -441,6 +542,10 @@ pub fn max_pool2d(
     {
         return y;
     }
+    let taps = windows(kernel_size, stride, padding, dilation);
+    if let Some((pool, _)) = tables(&x, taps, false, ceil_mode) {
+        return pool.max_with_indices(&x).0;
+    }
     let g = regular(&x, kernel_size, stride, padding, dilation, false, ceil_mode);
     sfpu_forward(&x, &g, PoolKind::Max).0
 }
@@ -452,6 +557,11 @@ pub fn max_pool2d_with_indices(
     dilation: [usize; 2],
     ceil_mode: bool,
 ) -> MaxPool2dWithIndices<TtBackend> {
+    let taps = windows(kernel_size, stride, padding, dilation);
+    if let Some((pool, _)) = tables(&x, taps, false, ceil_mode) {
+        let (output, indices) = pool.max_with_indices(&x);
+        return MaxPool2dWithIndices { output, indices };
+    }
     let g = regular(&x, kernel_size, stride, padding, dilation, false, ceil_mode);
     let (output, indices) = sfpu_forward(&x, &g, PoolKind::MaxWithIndices);
     MaxPool2dWithIndices {
@@ -471,6 +581,13 @@ pub fn max_pool2d_with_indices_backward(
     output_grad: TtTensor,
     indices: TtTensor,
 ) -> MaxPool2dBackward<TtBackend> {
+    let taps = windows(kernel_size, stride, padding, dilation);
+    if output_grad.dtype() == DType::F32 {
+        if let Some((pool, _)) = tables(&x, taps, false, ceil_mode) {
+            let x_grad = pool.max_backward(&output_grad, &indices);
+            return MaxPool2dBackward { x_grad };
+        }
+    }
     let g = regular(&x, kernel_size, stride, padding, dilation, false, ceil_mode);
     MaxPool2dBackward {
         x_grad: backward(&x, output_grad, Some(indices), g),

@@ -33,7 +33,9 @@ fn mnist(key: &str, extra: &[&str]) {
             .and_then(|l| l.split_whitespace().last())
             .and_then(|a| a.trim_end_matches('%').parse().ok())
             .expect("the card's test accuracy");
-        assert!(accuracy >= 90.0, "{key}: test accuracy {accuracy}%\n{out}");
+        // One epoch takes the CNN to 78.7% on burn-flex, and the MLPs past 90%.
+        let floor = if extra.contains(&"cnn") { 75.0 } else { 90.0 };
+        assert!(accuracy >= floor, "{key}: test accuracy {accuracy}%\n{out}");
         assert!(
             out.contains("loss curves agree"),
             "{key}: the loss curves disagree\n{out}"
@@ -53,6 +55,12 @@ fn mnist_784_128_10() {
 #[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
 fn mnist_default() {
     mnist("MNIST 784-512-256-10", &[]);
+}
+
+#[test]
+#[ignore = "a card benchmark: cargo xtask bench --filter bench_training"]
+fn mnist_cnn() {
+    mnist("MNIST CNN", &["--model", "cnn"]);
 }
 
 #[test]

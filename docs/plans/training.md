@@ -50,7 +50,7 @@ Conditions: p150a, 120 Tensix tiles, 1350 MHz, reference contract ([performance-
 |---|--:|--:|--:|--:|---|
 | MNIST MLP (784-512-256-10, 535k params, B=64, F32) | 0.76-0.78 ms | 1.55-1.81 ms | 3.83-3.85 ms | ~5.0x | On an earlier 1.14 ms F32 step: ~0.18 TFLOPS (0.11% of 165.9 TFLOPS HiFi4 peak), ~9 GB/s (1.7% of 512 GB/s GDDR6); replay issue (~100 us), sync (~122 us), batch PCIe write (~160 us non-resident), small-op barriers |
 | MNIST MLP `--bf16` (B=64) | 5.33 ms | 75.6 ms | — | — | ~6.9x slower than current F32 (0.76-0.78 ms): per-op widening/narrowing casts |
-| MNIST CNN (938 params, B=64, F32) | 31.4 ms | 71.0 ms (154.1 ms 1-tile) | — | — | 32-position-chunked `conv2d` backward and element-wise `avg_pool2d` backward |
+| MNIST CNN (938 params, B=64, F32) | 16.4-16.6 ms (before L1 planning) | 71.0 ms (154.1 ms 1-tile) | 1.30-1.31 ms | 0.08x | Not profiled since pooling became selects and sums |
 | TinyTransformer (1L, d=64, B=4xS=32, F32) | 2.42-2.43 ms (before L1 planning) | 9.42 ms (8.52 ms 1-tile) | 3.84-3.85 ms | ~1.6x | ~16/120 tiles active, unfused LayerNorm/attention |
 | 2-card DP MNIST (`TracedDpMesh`, resident, 128 imgs) | 1.42-1.46 ms | 5.67 ms (host-staged) | 7.51-7.73 ms (host DP) | ~5.2x | Two-card issue (~244 us) and 2.14 MB gradient exchange |
 | 2-card DP TinyTransformer (`TracedDpMesh`, 8 seqs) | 3.82-3.89 ms | — | 7.71-7.83 ms (host DP) | ~2.0x | Small gradient payload (0.17 MB) amortizes the exchange well |
@@ -108,9 +108,8 @@ are updated and exchanged.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
 
-- [ ] **Port `conv2d` backward off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs) onto
-  chunkless NHWC, and streamline `avg_pool2d` / `max_pool2d_with_indices` backward
-  ([pool.rs](../../crates/burn-tt/src/ops/pool.rs)), grouped and 3-D convolutions, and pooling where `C % 32 != 0`.
+- [ ] **Port grouped and 3-D convolutions off 32-position chunks** in [conv.rs](../../crates/burn-tt/src/ops/conv.rs),
+  forward and backward.
 - [ ] **Define and gate a BF16 mixed-precision training contract.** Keep F32 master weights, run activations and
   gradients in BF16 with a derived loss-curve bound against F32 (addressing the current ~6.6x slowdown of
   `tt-mnist --bf16` against 0.76-0.78 ms F32), and support BF16 gradient reduction in [distributed.rs](../../crates/burn-tt/src/distributed.rs).

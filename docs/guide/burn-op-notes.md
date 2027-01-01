@@ -125,9 +125,9 @@ An index outside its axis is found by the mover on the card and reported as `DOM
 
 | Operations | Contract and limits |
 |---|---|
-| `conv1d`, `conv2d`, `conv3d`, transposed forms, `unfold4d`, all backwards | Any stride, padding, dilation, groups and output padding. The product is the Matrix Unit's (above). Ungrouped `conv2d` in `Fast` mode runs without chunks over NHWC views; the rest go 32 positions at a time (`step85`, `step154`, `step157`, `step179`). |
-| `max_pool*` | Exact. Without indices and with a channel count divisible by 32 it is one select and a fold (`step179`); otherwise 32 windows at a time. |
-| `avg_pool*`, `adaptive_avg_pool*` | BF16 averages use `GAPOOL`. A window holding only padding is refused (`step78`). |
+| `conv1d`, `conv2d`, `conv3d`, transposed forms, `unfold4d`, all backwards | Any stride, padding, dilation, groups and output padding. The product is the Matrix Unit's (above). Ungrouped `conv2d` and its weight and input gradients in `Fast` mode run without chunks over NHWC views, a select and a product each; the rest go 32 positions at a time (`step85`, `step154`, `step157`, `step179`, `step494`). The input gradient multiplies a zero by the weights of a tap that no position puts on a cell, so an infinite or NaN weight makes NaNs there too. |
+| `max_pool*` | Exact. F32 runs over NHWC tables: without indices and with a channel count divisible by 32 one select and a fold (`step179`), otherwise a select a tap; its gradient is a select for each window that holds a cell (`step495`). BF16 and F16 go 32 windows at a time. |
+| `avg_pool*`, `adaptive_avg_pool*` | F32 gradients, and F32 averages where that is fewer operations than staging 32 windows at a time, run over NHWC tables, a select a tap (`step495`). BF16 averages use `GAPOOL`. A window holding only padding is refused (`step78`). |
 | `layer_norm` | Burn's composition (`step70`). `burn_tt::rms_norm` is a native RMS norm. |
 | `attention` | Scale, softcap, boolean and causal masks, bias; a fully masked row gives zeros (`step83`, `step183`). Faster forms for long caches are functions of their own: [attention.md](attention.md). |
 | `interpolate` | Nearest and bilinear exact, forward and backward; bicubic and Lanczos3 bounded. Lanczos3 backward, which Flex lacks, is the adjoint of forward. At most 2^24 of `taps x N x C x outputs` (`step155`). |
