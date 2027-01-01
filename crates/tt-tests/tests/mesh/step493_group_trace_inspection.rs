@@ -77,7 +77,10 @@ fn a_group_s_trace_tells_of_each_card() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "silicon"), ignore = "the simulator has no timestamps")]
+#[cfg_attr(
+    not(all(feature = "silicon", feature = "profile")),
+    ignore = "stamps: cargo xtask silicon --profile; the simulator has none"
+)]
 fn a_group_s_profiled_replay_is_a_replay_with_each_card_s_stamps() {
     use burn_tt::profile::{profile_mode, ProfileOptions};
     with_mesh_group(Config::default(), 2, |d| {

@@ -63,7 +63,10 @@ fn a_training_step_tells_of_its_capture() {
 }
 
 #[test]
-#[cfg_attr(not(feature = "silicon"), ignore = "the simulator has no timestamps")]
+#[cfg_attr(
+    not(all(feature = "silicon", feature = "profile")),
+    ignore = "stamps: cargo xtask silicon --profile; the simulator has none"
+)]
 fn a_profiled_step_is_a_step_with_its_stamps() {
     use crate::traced_training::{checkpoint, eagerly};
     use burn_tt::profile::{profile_mode, ProfileOptions};
