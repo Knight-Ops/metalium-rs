@@ -6,10 +6,12 @@ use burn::tensor::activation::silu;
 use burn::tensor::backend::Backend;
 use burn::tensor::module::attention;
 use burn::tensor::ops::AttentionModuleOptions;
-use burn::tensor::{DType, Tensor};
+use burn::tensor::{Bool, DType, Tensor, TensorData};
 
 use super::cache::Write;
 use super::config::LlamaConfig;
+use super::train::{LayerLora, LlamaLora};
+use crate::lora::Lora;
 use crate::nn::{linear, project, read_to, repeat_kv, split_columns, write_at, JoinableMlp};
 use crate::rope::Rope;
 
@@ -134,6 +136,35 @@ pub(super) struct Pass<'a, B: Backend> {
     /// The dtype the products of the norms' and the MLP's outputs read them in, where not the
     /// stream's ([`Llama::operand`]).
     pub(super) operand: Option<DType>,
+    /// What is trained beside the projections ([`Llama::logits`]).
+    pub(super) adapters: Option<&'a LlamaLora<B>>,
+}
+
+impl<B: Backend> Pass<'_, B> {
+    /// `t` through the pass's [`ActFn`], under layer `index`'s name for it.
+    fn hooked(&self, index: usize, name: &str, t: Tensor<B, 3>) -> Tensor<B, 3> {
+        match self.act {
+            Some(f) => f(&format!("layers.{index}.{name}"), t),
+            None => t,
+        }
+    }
+
+    fn lora(&self, index: usize) -> Option<&LayerLora<B>> {
+        self.adapters.map(|a| &a.layers[index])
+    }
+}
+
+/// `y`, a projection's product of `x`, with what its adapter adds, where it has one. `x` is kept only for
+/// a layer with adapters (`None` for any other), so that no other pass holds it longer.
+fn adapted<B: Backend>(
+    adapter: Option<&Lora<B>>,
+    x: Option<&Tensor<B, 3>>,
+    y: Tensor<B, 3>,
+) -> Tensor<B, 3> {
+    match (adapter, x) {
+        (Some(adapter), Some(x)) => adapter.add(x.clone(), y),
+        _ => y,
+    }
 }
 
 impl<B: Backend> Layer<B> {
@@ -179,40 +210,10 @@ impl<B: Backend> Layer<B> {
         [cache_k, cache_v]: [&Tensor<B, 4>; 2],
         pass: &Pass<'_, B>,
     ) -> (Tensor<B, 3>, [Tensor<B, 4>; 2]) {
-        let (cfg, rope, operand) = (pass.cfg, pass.rope, pass.operand);
-        let hook = |name: &str, t: Tensor<B, 3>| match pass.act {
-            Some(f) => f(&format!("layers.{index}.{name}"), t),
-            None => t,
-        };
+        let cfg = pass.cfg;
         let (kv_heads, head_dim, groups) = (cfg.kv_heads, cfg.head_dim, cfg.groups());
         let [n, t, _] = x.dims();
-        let stream = x.dtype();
-        let h = hook(
-            "attn_in",
-            normed_as(&self.input_layernorm, x.clone(), operand),
-        );
-        let a = &self.self_attn;
-        let heads =
-            |p: Tensor<B, 3>, count: usize| p.reshape([n, t, count, head_dim]).swap_dims(1, 2);
-        let (qw, kvw) = (cfg.heads * head_dim, kv_heads * head_dim);
-        let [q, k, v] = match &a.qkv {
-            Some(qkv) => split_columns(project_into(h, qkv, stream), [qw, kvw, kvw]),
-            None => [
-                project_into(h.clone(), part(a.q_proj.as_ref()), stream),
-                project_into(h.clone(), part(a.k_proj.as_ref()), stream),
-                project_into(h, part(a.v_proj.as_ref()), stream),
-            ],
-        };
-        let q = rope.apply(heads(q, cfg.heads));
-        // The keys and values in the cache's dtype: rounded once here, after RoPE, where the
-        // cache is narrower than the stream (a BF16 cache, `Llama::for_inference`).
-        let kv_dtype = cache_k.dtype();
-        let in_cache = |t: Tensor<B, 4>| match t.dtype() == kv_dtype {
-            true => t,
-            false => t.cast(kv_dtype),
-        };
-        let k = rope.apply_as(heads(k, kv_heads), kv_dtype);
-        let v = in_cache(heads(v, kv_heads));
+        let [q, k, v] = self.projected(index, &x, cache_k.dtype(), pass);
 
         let (q, new_k, new_v, keys, values, mask, is_causal) = match &pass.write {
             Write::At(start) => {
@@ -246,41 +247,150 @@ impl<B: Backend> Layer<B> {
         } else {
             (keys.cast(q.dtype()), values.cast(q.dtype()))
         };
-        let out = attention(
-            q,
-            keys,
-            values,
-            mask,
-            None,
-            AttentionModuleOptions {
-                scale: None,
-                softcap: None,
-                is_causal,
-            },
-        );
-        // Unfolded (a no-op unless the query heads were folded into rows above).
-        let out = out.reshape([n, cfg.heads, t, head_dim]);
-        let context = hook(
-            "attn_ctx",
-            out.swap_dims(1, 2).reshape([n, t, cfg.heads * head_dim]),
-        );
-        let x = x + project_into(context, &a.o_proj, stream);
+        let out = attention(q, keys, values, mask, None, causal(is_causal));
+        (self.finished(index, x, out, pass), [new_k, new_v])
+    }
 
-        let h = hook(
+    /// The output of layer `index` for a whole sequence `x` from position 0, with no cache. `mask` is
+    /// [`folded_causal_mask`]'s, for a model whose query heads share key/value heads.
+    pub(super) fn whole(
+        &self,
+        index: usize,
+        x: Tensor<B, 3>,
+        mask: Option<&Tensor<B, 4, Bool>>,
+        pass: &Pass<'_, B>,
+    ) -> Tensor<B, 3> {
+        let [q, k, v] = self.projected(index, &x, x.dtype(), pass);
+        let out = match mask {
+            None => burn_tt::attention(q, k, v, None, causal(true)),
+            Some(mask) => {
+                // The query heads of a group folded into the rows, as [`Layer::forward`]'s are.
+                let (n, rows, head_dim) = (q.dims()[0], mask.dims()[2], pass.cfg.head_dim);
+                let q = q.reshape([n, pass.cfg.kv_heads, rows, head_dim]);
+                burn_tt::attention(q, k, v, Some(mask.clone()), causal(false))
+            }
+        };
+        self.finished(index, x, out, pass)
+    }
+
+    /// The queries, keys and values (`[n, heads, t, head_dim]`) of `x`, the first two turned by their
+    /// positions, the last two in `kv_dtype`: rounded once, after RoPE, where a cache is narrower than
+    /// the stream (a BF16 cache, `Llama::for_inference`).
+    fn projected(
+        &self,
+        index: usize,
+        x: &Tensor<B, 3>,
+        kv_dtype: DType,
+        pass: &Pass<'_, B>,
+    ) -> [Tensor<B, 4>; 3] {
+        let (cfg, rope) = (pass.cfg, pass.rope);
+        let (kv_heads, head_dim) = (cfg.kv_heads, cfg.head_dim);
+        let [n, t, _] = x.dims();
+        let stream = x.dtype();
+        let h = pass.hooked(
+            index,
+            "attn_in",
+            normed_as(&self.input_layernorm, x.clone(), pass.operand),
+        );
+        let a = &self.self_attn;
+        let (qw, kvw) = (cfg.heads * head_dim, kv_heads * head_dim);
+        let lora = pass.lora(index);
+        let read = lora.map(|_| h.clone());
+        let [q, k, v] = match &a.qkv {
+            Some(qkv) => split_columns(project_into(h, qkv, stream), [qw, kvw, kvw]),
+            None => [
+                project_into(h.clone(), part(a.q_proj.as_ref()), stream),
+                project_into(h.clone(), part(a.k_proj.as_ref()), stream),
+                project_into(h, part(a.v_proj.as_ref()), stream),
+            ],
+        };
+        let read = read.as_ref();
+        let q = adapted(lora.and_then(|l| l.q_proj.as_ref()), read, q);
+        let k = adapted(lora.and_then(|l| l.k_proj.as_ref()), read, k);
+        let v = adapted(lora.and_then(|l| l.v_proj.as_ref()), read, v);
+        let heads =
+            |p: Tensor<B, 3>, count: usize| p.reshape([n, t, count, head_dim]).swap_dims(1, 2);
+        let q = rope.apply(heads(q, cfg.heads));
+        let k = rope.apply_as(heads(k, kv_heads), kv_dtype);
+        let v = heads(v, kv_heads);
+        let v = match v.dtype() == kv_dtype {
+            true => v,
+            false => v.cast(kv_dtype),
+        };
+        [q, k, v]
+    }
+
+    /// The layer's output: `x` with attention's context `out` and then the MLP's added.
+    fn finished(
+        &self,
+        index: usize,
+        x: Tensor<B, 3>,
+        out: Tensor<B, 4>,
+        pass: &Pass<'_, B>,
+    ) -> Tensor<B, 3> {
+        let (cfg, operand, lora) = (pass.cfg, pass.operand, pass.lora(index));
+        let [n, t, _] = x.dims();
+        let stream = x.dtype();
+        // Unfolded (a no-op unless the query heads were folded into rows).
+        let out = out.reshape([n, cfg.heads, t, cfg.head_dim]);
+        let context = pass.hooked(
+            index,
+            "attn_ctx",
+            out.swap_dims(1, 2)
+                .reshape([n, t, cfg.heads * cfg.head_dim]),
+        );
+        let read = lora.map(|_| context.clone());
+        let y = project_into(context, &self.self_attn.o_proj, stream);
+        let x = x + adapted(lora.and_then(|l| l.o_proj.as_ref()), read.as_ref(), y);
+
+        let h = pass.hooked(
+            index,
             "mlp_in",
             normed_as(&self.post_attention_layernorm, x.clone(), operand),
         );
         let m = &self.mlp;
+        let read = lora.map(|_| h.clone());
         let [gate, up] = m.gate_and_up(h, |x, w| project_into(x, w, stream));
+        let read = read.as_ref();
+        let gate = adapted(lora.and_then(|l| l.gate_proj.as_ref()), read, gate);
+        let up = adapted(lora.and_then(|l| l.up_proj.as_ref()), read, up);
         let hidden = match operand {
             // Rounded once where it is made (`burn_tt::silu_mul_as`): the F32 product then the cast,
             // bit for bit but under the performance contract, whose BF16 one has a shorter exponential.
             Some(dtype) if dtype != gate.dtype() => burn_tt::silu_mul_as(&gate, &up, dtype)
                 .unwrap_or_else(|| (silu(gate) * up).cast(dtype)),
-            _ => silu(gate) * up,
+            // Under gradients one op, which keeps its two operands for them; without, the backend fuses the two.
+            _ => match pass.adapters {
+                Some(_) => burn_tt::silu_mul_as(&gate, &up, gate.dtype()),
+                None => None,
+            }
+            .unwrap_or_else(|| silu(gate) * up),
         };
-        let hidden = hook("mlp_hidden", hidden);
-        let x = x + project_into(hidden, &m.down_proj, stream);
-        (x, [new_k, new_v])
+        let hidden = pass.hooked(index, "mlp_hidden", hidden);
+        let read = lora.map(|_| hidden.clone());
+        let y = project_into(hidden, &m.down_proj, stream);
+        x + adapted(lora.and_then(|l| l.down_proj.as_ref()), read.as_ref(), y)
     }
+}
+
+fn causal(is_causal: bool) -> AttentionModuleOptions {
+    AttentionModuleOptions {
+        scale: None,
+        softcap: None,
+        is_causal,
+    }
+}
+
+/// What row `g t + i` of a key/value head's folded queries may not attend to: the positions after `i`
+/// (`[1, 1, groups t, t]`, `true` where it may not).
+pub(super) fn folded_causal_mask<B: Backend>(
+    groups: usize,
+    t: usize,
+    device: &B::Device,
+) -> Tensor<B, 4, Bool> {
+    let later = (0..groups * t).flat_map(|row| (0..t).map(move |c| c > row % t));
+    Tensor::from_data(
+        TensorData::new(later.collect::<Vec<_>>(), [1, 1, groups * t, t]),
+        device,
+    )
 }

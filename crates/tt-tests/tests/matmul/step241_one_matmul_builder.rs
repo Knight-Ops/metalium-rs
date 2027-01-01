@@ -396,6 +396,48 @@ fn a_skipped_reload_completes_and_is_another_product() {
     });
 }
 
+/// `matmul::probe_accumulate`: chunks added up in L1 by the packer give the product (whole numbers, so
+/// that no sum rounds), and with every chunk added to the half the last one does not write, they
+/// do not. The next product, without it, is right too: no state of the packer stays.
+#[test]
+fn chunks_accumulated_by_the_packer_give_the_product() {
+    let (m, k, n) = (96, 256, 128);
+    let ints = |len: usize, seed: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i * 7 + seed) % 5) as f32 - 2.0)
+            .collect()
+    };
+    // Four chunks: the last is in half 1. Operands of its own each time: the control reads a half it
+    // never wrote, and a card's L1 still holds the product before.
+    for (seed, (half, right)) in [(Some(1), true), (None, true), (Some(0), false)]
+        .into_iter()
+        .enumerate()
+    {
+        let (av, bv) = (ints(m * k, 1 + seed), ints(k * n, 3));
+        with_session(|s| {
+            tt_kernels::matmul::probe_accumulate(half);
+            tt_kernels::matmul::set_dst_subblocks(true);
+            s.set_spread(Spread::Fixed(4));
+            let a = s.upload(&av, m, k).unwrap();
+            let b = s.upload(&bv, k, n).unwrap();
+            s.set_block_stream(BlockStream::Fixed([2, 2, 2]));
+            for again in [false, true] {
+                if again {
+                    tt_kernels::matmul::probe_accumulate(None);
+                }
+                let c = mm(s, &a, &b, Fidelity::HiFi4);
+                let got = s.download(&c).unwrap();
+                let same = (0..m * n).all(|e| {
+                    let (i, j) = (e / n, e % n);
+                    let exact: f32 = (0..k).map(|q| av[i * k + q] * bv[q * n + j]).sum();
+                    got[e] == exact
+                });
+                assert_eq!(same, right || again, "into half {half:?}, again {again}");
+            }
+        });
+    }
+}
+
 /// `vals` rounded to BF16 and uploaded interleaved, as an activation lies
 /// (`Session::upload_bf16`), and the FP32 tensor of its values.
 fn bf16_activation<T: tt_device::Transport>(

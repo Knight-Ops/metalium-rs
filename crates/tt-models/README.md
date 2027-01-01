@@ -40,6 +40,7 @@ one; copy its layout. A new measurement replaces the old one, whose history is i
 | `load` | Strict safetensors loading. `burn-store` alone keeps a random value for a missing tensor and skips a wrong shape; here every missing, misshapen or unused tensor is an error that names it, unless the caller lists it. The file's dtype is kept. `load_mapped_shards` takes files that also hold FP8 tensors |
 | `nn` | What the language models are built of alike: projections, RMS norms, a gated feed-forward, the eager key/value buffers, and the mappers that widen a checkpoint to F32 |
 | `expert_bank` | A checkpoint's experts, packed in the mapped file and dequantised when needed, whatever the file packs them as |
+| `lora` | Low-rank adapters for any frozen weight: `LoraConfig`, `Lora`. The Llama trains with them ([how](src/llama/README.md#fine-tuning)) |
 | `quant`, `fp8` | `Plan`: a storage format for each matrix by a substring of its path, `Plan::for_numerics` for the two contracts ([ADR 0006](../../docs/adr/0006-two-numeric-contracts-reference-and-performance.md)). `Native` stores on the card, `Emulated` rounds on the host for any backend. FP8 decoding |
 | `generate` | `FixedShapeDecoder`, `Shapes`, `TracedGenerator`, `Sampler`; `TracedDecoder`, by which a server drives every traced decoder; `EagerDecoder` for the growing-cache reference; `generate_fixed`, the traced schedule run eagerly |
 | `kv_cache`, `rope`, `short_conv` | A cache whose passes have the same shapes at every position; rotary tables; causal convolutions and their state |

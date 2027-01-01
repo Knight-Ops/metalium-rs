@@ -17,9 +17,11 @@ pub(crate) fn program_settings() -> u32 {
         one_b_column(),
         half_whole_srcb(),
         PROBE_FP32_ROW_STRIDES.on(),
+        accumulated_half().is_some(),
+        accumulated_half() == Some(1),
     ];
     let flags = flags.iter().fold(0, |bits, &on| bits << 1 | u32::from(on));
-    super::pair_order() as u32 | flags << 3 | throttle << 8
+    super::pair_order() as u32 | flags << 3 | throttle << 10
 }
 
 /// A probe only (`silicon_probe_pair_cost`): each unpacker's `Throttle_mode` in a product's
@@ -72,6 +74,22 @@ pub fn probe_skip_reload(on: bool) {
 
 pub(super) fn skip_reload() -> bool {
     PROBE_SKIP_RELOAD.on()
+}
+
+/// A probe only: the subblocked block kernel adds each chunk's results to L1 in the packer
+/// (`Pack_L1_Acc`) in place of reloading the last chunk's into `Dst`. `Some(half)` is the output half
+/// that every chunk adds to: the one a product's last chunk writes. The products are right, but each
+/// chunk's sum is rounded on its own, so their bits are not the reload's. Process-wide.
+static PROBE_ACCUMULATE: Probe<u32> = Probe::unset();
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub fn probe_accumulate(half: Option<u32>) {
+    PROBE_ACCUMULATE.set(half);
+}
+
+pub(super) fn accumulated_half() -> Option<usize> {
+    PROBE_ACCUMULATE.get().map(|half| half as usize % 2)
 }
 
 /// A probe only (`docs/guide/matmul.md`): in the subblocked block kernel

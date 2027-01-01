@@ -1,6 +1,6 @@
 //! The three role programs of one chunk of a streamed product.
 
-use super::{ROWS, WIDTH};
+use super::{StepForm, ROWS, WIDTH};
 use crate::code::{Code, Loop, Programs};
 use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
 use crate::emit;
@@ -57,6 +57,9 @@ pub(super) struct ChunkCode {
     pub(super) b_by_column: bool,
     /// The roles' setup written: not where [`Probe::no_setup`](super::Probe::no_setup) leaves the last kernel's.
     pub(super) setup: bool,
+    /// Each `B` tile unpacked from its own base: not under [`Probe::no_rewrite`](super::Probe::no_rewrite).
+    pub(super) rewrites: bool,
+    pub(super) step: super::StepForm,
     /// The subblock's first chunk: what `Dst` starts from.
     pub(super) first: Option<Start>,
     /// Its last: packed as this at this address.
@@ -196,13 +199,22 @@ impl Chunk<'_> {
             let priors = PriorLoad::new(&self.pair.words, &self.pair.adc, partial);
             p.extend(priors.tiles([PARTIAL, SLOT], self.dst_rows(), self.sems.reload));
         }
-        let step = self.unpack_step();
-        code.loops.push(Loop {
-            start: p.len() as u32,
-            len: step.len() as u32,
-            count: c.count as u32,
-        });
-        p.extend(step);
+        let step = match c.step {
+            StepForm::Drained => self.unpack_step(),
+            StepForm::Pushed | StepForm::Replayed => self.short_step(),
+        };
+        if c.step == StepForm::Replayed {
+            let body = step.into_iter().map(Item::I).collect();
+            let times = c.count as u32;
+            p.extend(crate::loops::lower_with(&[Item::Repeat { times, body }], false).words);
+        } else {
+            code.loops.push(Loop {
+                start: p.len() as u32,
+                len: step.len() as u32,
+                count: c.count as u32,
+            });
+            p.extend(step);
+        }
         p.push(emit::wait_for_unpacker0(Before::EVERYTHING));
         p.push(emit::wait_for_unpacker1(Before::EVERYTHING));
         code
@@ -233,7 +245,7 @@ impl Chunk<'_> {
                 if n == 0 && r > 0 {
                     continue;
                 }
-                if n > 0 {
+                if n > 0 && c.rewrites {
                     step.push(emit::wait_for_unpacker0(Before::CONFIG));
                     step.push(emit::write_word(B_GPR[t], SEC_B));
                     step.extend(base_landed());
@@ -247,6 +259,39 @@ impl Chunk<'_> {
         for &gpr in &A_GPR[..c.rows] {
             step.push(emit::add_gprs(gpr, A_STEP, gpr));
         }
+        step
+    }
+
+    /// [`Chunk::unpack_step`] in words the replay buffer holds: a base is written while the unpack
+    /// before it runs, which took its own as it issued, and a `NOP` lets it land (`WRCFG.md`).
+    fn short_step(&self) -> Vec<Instruction> {
+        let c = self.c;
+        const SEC_A: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC1_REG3_Base_address));
+        const SEC_B: ConfigWord = constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address));
+        let mut step = vec![crate::datapath::gpr_settled()];
+        for (r, &gpr) in A_GPR[..c.rows].iter().enumerate() {
+            // The turn's tile is still in `SrcA`.
+            let mut tiles = columns(r, c.cols).into_iter().skip(usize::from(r > 0));
+            let first = tiles.next();
+            step.push(emit::write_word(gpr, SEC_A));
+            step.extend(first.map(|t| emit::write_word(B_GPR[t], SEC_B)));
+            step.extend([tt_isa::sfpu::nop(), self.tiles.unpack_a]);
+            step.extend(first.map(|_| self.tiles.unpack_b));
+            for t in tiles {
+                step.extend([
+                    emit::write_word(B_GPR[t], SEC_B),
+                    tt_isa::sfpu::nop(),
+                    self.tiles.unpack_b,
+                ]);
+            }
+        }
+        for &gpr in B_GPR[..c.cols].iter().rev() {
+            step.push(emit::add_gprs(gpr, B_STEP, gpr));
+        }
+        for &gpr in &A_GPR[..c.rows] {
+            step.push(emit::add_gprs(gpr, A_STEP, gpr));
+        }
+        assert!(step.len() <= tt_isa::frontend::REPLAY_BUFFER as usize);
         step
     }
 
