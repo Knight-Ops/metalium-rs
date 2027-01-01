@@ -72,8 +72,9 @@ last chunk is padded, and padding must leave no trace in what a later step reads
 (`prefill_token_with`, `decode_token_with`). The card draws with Gumbel noise the host sends, over what top-k and
 top-p keep, without a sort. Ties at a cut-off are kept. The choice is captured as a small trace at the first sampled
 pick after each step trace. `choose_again` picks from the last logits under a mask, which is how a reply is held to a
-grammar. `choose_on_host` draws from logits read back: Muse Glimmer's slots and Qwen4 with guessing use it, and the
-same seed gives other tokens there.
+grammar. `logits_after` reads the last step's logits, a row a position, for a presence penalty (`penalise`) and log
+probabilities (`likely`). `choose_on_host` draws from logits read back: Muse Glimmer's slots and Qwen4 with guessing
+use it, and the same seed gives other tokens there.
 
 **Earlier prompts.** `keep_sequences(bytes)` sets aside card memory for prompts read before. A prompt is kept by whole
 chunks: a *page* holds what a chunk's positions left in the keys and values, and prompts that begin alike share pages.

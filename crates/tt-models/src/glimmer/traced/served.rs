@@ -1,5 +1,7 @@
 //! A [`Traced`] model as a [`TracedDecoder`] whose prompts are read into its staging cache.
 
+use std::ops::Range;
+
 use super::{Pick, Traced};
 use crate::generate::{GenerateError, Prompted, Staging, TracedBackend, TracedDecoder};
 
@@ -59,6 +61,14 @@ impl<B: TracedBackend> TracedDecoder for Traced<'_, B> {
         }
         let next = self.step(tokens, positions, picks)?;
         Ok(next.into_iter().map(|t| vec![t]).collect())
+    }
+
+    fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        self.logits_after(slot, positions)
     }
 
     fn choose_again(

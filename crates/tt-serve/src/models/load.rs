@@ -25,7 +25,7 @@ pub struct Ready {
     /// host's memory.
     pub kept: usize,
     pub kept_host: usize,
-    /// [`TracedDecoder::choose_again`] is served.
+    /// [`TracedDecoder::choose_again`] and [`TracedDecoder::logits_after`] are served.
     pub chooses_again: bool,
     /// A sampled choice is captured at its first use after each decode length; else the host samples,
     /// from logits read back.

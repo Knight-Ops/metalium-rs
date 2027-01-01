@@ -378,6 +378,7 @@ mod tests {
             reasoning: reasoning.into(),
             content: content.into(),
             calls: call.into_iter().collect(),
+            tokens: Vec::new(),
         }
     }
 

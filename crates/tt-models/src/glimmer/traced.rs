@@ -9,6 +9,7 @@ mod steps;
 mod texts;
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 
 use burn::tensor::{DType, Int, Tensor, TensorData, TensorPrimitive};
 use burn_tt::{OutputPayload, TtBackend, TtDevice, TtTensor};
@@ -189,9 +190,48 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         Ok(Some(next))
     }
 
+    /// The logits after the tokens at `positions` that the last pass fed, a row of the whole vocabulary each:
+    /// `slot`'s of a step or a round, or the last of a prompt, whose slot is not known before it is
+    /// committed. They stay on the cards whatever the pass chose from, the short lists too; every slot's are
+    /// read back for one's.
+    pub fn logits_after(
+        &self,
+        slot: usize,
+        positions: Range<usize>,
+    ) -> Result<Vec<Vec<f32>>, GenerateError> {
+        let chose = self.chose.borrow();
+        let of = chose.as_ref().and_then(|of| {
+            let its = match of.key {
+                Key::Chunk { .. } => 0..1,
+                _ => {
+                    let each = of.positions.len() / self.plan.slots;
+                    slot * each..(slot + 1) * each
+                }
+            };
+            let first = its.start
+                + (of.positions.get(its.clone())?.iter()).position(|&p| p == positions.start)?;
+            // A slot's rows are at consecutive positions.
+            (first + positions.len() <= its.end).then_some((of, first..first + positions.len()))
+        });
+        let (of, rows) = of.ok_or_else(|| {
+            GenerateError::Refused(format!(
+                "the logits after positions {positions:?} of slot {slot}"
+            ))
+        })?;
+        let part = self.part();
+        let mut logits = vec![Vec::with_capacity(self.model.config().vocab); rows.len()];
+        for card in left_logits(&self.sets[of.set], of.key)? {
+            if card.len() != of.positions.len() * part {
+                return Err(GenerateError::Refused("a pass's logits".into()));
+            }
+            let of_rows = card.chunks(part).skip(rows.start);
+            (logits.iter_mut().zip(of_rows)).for_each(|(row, of)| row.extend_from_slice(of));
+        }
+        Ok(logits)
+    }
+
     /// Choose again after the token at `position`, only from those `allowed` ([`choose_allowed`]): one that
-    /// the last pass fed, `slot`'s of a step or the last of a prompt, whose slot is not known before it is
-    /// committed. Every row's logits are read back for one's.
+    /// [`Self::logits_after`] has the logits of.
     pub fn choose_again(
         &self,
         slot: usize,
@@ -201,33 +241,8 @@ impl<'m, B: TracedBackend> Traced<'m, B> {
         draws: &mut Draws,
     ) -> Result<i32, GenerateError> {
         check_sampler(sampler)?;
-        let chose = self.chose.borrow();
-        let of = chose.as_ref().and_then(|of| {
-            let rows = match of.key {
-                Key::Chunk { .. } => 0..1,
-                _ => {
-                    let each = of.positions.len() / self.plan.slots;
-                    slot * each..(slot + 1) * each
-                }
-            };
-            let mut rows = rows.into_iter();
-            let row = rows.find(|&r| of.positions.get(r) == Some(&position))?;
-            Some((of, row))
-        });
-        let (of, row) = of.ok_or_else(|| {
-            GenerateError::Refused(format!(
-                "another choice after position {position} of slot {slot}"
-            ))
-        })?;
-        let part = self.model.config().vocab / self.model.shards();
-        let mut logits = Vec::with_capacity(self.model.config().vocab);
-        for card in left_logits(&self.sets[of.set], of.key)? {
-            if card.len() != of.positions.len() * part {
-                return Err(GenerateError::Refused("a pass's logits".into()));
-            }
-            logits.extend_from_slice(&card[row * part..(row + 1) * part]);
-        }
-        choose_allowed(&mut logits, allowed, sampler, draws)
+        let mut row = self.logits_after(slot, position..position + 1)?.remove(0);
+        choose_allowed(&mut row, allowed, sampler, draws)
     }
 
     /// [`Self::chunk`] for its logits after `tokens`, the whole vocabulary's.
