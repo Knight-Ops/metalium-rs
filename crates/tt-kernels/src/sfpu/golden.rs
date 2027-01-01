@@ -15,7 +15,7 @@ use super::ops::{self, kind_sfpu, Broadcast};
 use super::reduce::{self, Axis, ReduceOp};
 use super::Scope;
 use super::{
-    add_by_index, chain, choose, choose_ids, norm, scan, select, softmax, solve, sort, topk,
+    add_by_index, chain, choose, choose_ids, norm, route, scan, select, softmax, solve, sort, topk,
 };
 use crate::code::{Code, Loop, LoopedRoles};
 use crate::kind;
@@ -604,6 +604,14 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
         }
     }
     line("choose".into(), words);
+
+    let mut words = Vec::new();
+    for (k, experts) in [(1, 1), (8, 128), (8, 256)] {
+        words.extend(code_words(&route::count(k, experts)));
+        words.extend(code_words(&route::starts(experts)));
+        words.extend(code_words(&route::slots(k, experts, 8191)));
+    }
+    line("route".into(), words);
 
     let mut words = plain_words(&super::candidates::prologue(5));
     for last in [None, Some(9)] {

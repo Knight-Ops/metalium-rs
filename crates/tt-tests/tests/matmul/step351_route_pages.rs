@@ -5,7 +5,8 @@
 //! The claims, against a plain-Rust counting sort written here (exact integers, compared equal):
 //! - `page_ids`, `page_rows`, `page_picks` and `slot_of` are the model's, word for word, for
 //!   random routings on two cards' halves (`E` 64, ids `E` off the card) and on one card (`E`
-//!   128, no zero block), every on-card pick on one expert, every pick off the card, empty
+//!   128 and 256, no zero block), for experts that are not whole tiles, for more tile rows of tokens than one tile
+//!   holds the counts of, every on-card pick on one expert, every pick off the card, empty
 //!   experts, `t` not a multiple of 4 and `t` 1.
 //! - The capacity's last page is always unused, so the sentinel slot `32 P - 1` is no pick's.
 //! - **It replays**: a captured table, replayed over other ids written in place, is theirs.
@@ -225,6 +226,32 @@ fn random_routings_on_two_cards_and_one() {
             "one card, 64 tokens",
             one_card(64),
             routing(3, 64, 8, 128, &global(128)),
+        ),
+        (
+            "one card, 130 tokens, 256 experts",
+            RouteShape {
+                experts: 256,
+                ..one_card(130)
+            },
+            routing(15, 130, 8, 256, &global(256)),
+        ),
+        (
+            "16 picks of experts that are not whole tiles",
+            RouteShape {
+                k: 16,
+                experts: 40,
+                ..two_cards(70)
+            },
+            routing(16, 70, 16, 40, &global(80)),
+        ),
+        (
+            "more than 32 tile rows of tokens",
+            RouteShape {
+                k: 2,
+                experts: 33,
+                ..two_cards(1_060)
+            },
+            routing(17, 1_060, 2, 33, &global(66)),
         ),
     ]);
 }

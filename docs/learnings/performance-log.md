@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
 | [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
 | [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
 | [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
@@ -379,6 +380,52 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Qwen4-35B-A3B: a prefill under 3 s (2027-01-01, cards 0 and 1)
+
+Performance contract, 8,192 tokens, cache 10,240 in 2,048-row chunks and 9,216 in 1,024-row ones, blocks pinned, host clock, medians.
+Main had become faster since the last whole-model run (3,170.7 ms, 2026-12-23); by which change was not looked into. Before this work
+it took 2,999.5 to 3,003.1 ms (`1798783882`, `1798784378`, `1798791738`).
+
+**The route table in fewer ops over more units.** A pick's slot had come from a table of tokens by experts, 16 timed groups of small ops a
+layer, the longest on 9 and 32 units. Now each tile row of tokens counts its picks of each expert in one job, two sums give each
+expert its first slot, and each tile row deals its own picks their slots in another (`crates/tt-kernels/src/sfpu/route.rs`). Whole
+numbers, the same table bit for bit.
+
+| | Before | After |
+|---|--:|--:|
+| The table, a layer of a 1,024-row chunk, card clock (`1798780317`, `1798786296`) | 0.83 ms | 0.29 ms |
+| Four layers, one card, a chunk of 1,024 rows, card clock (`1798780317`, `1798780704`) | 74.18 ms | 71.95 ms |
+| the same, of 2,048 rows (`1798780430`, `1798780557`) | 130.71 | 127.20 |
+| Four layers, 8,192 tokens in 1,024-row chunks, A B B A (`1798779948`-`1798780075`) | 598.8, 597.8 | 582.9, 582.5 |
+| the same in 2,048-row chunks (`1798779741`-`1798779901`) | 540.7, 542.3 | 532.7, 527.5 |
+| **Forty layers, two cards, 2,048-row chunks** (`1798791738`, `1798791964`) | 2,999.5 | **2,917.3** |
+
+**A BF16 operand for the dense products, dropped.** The DeltaNet's, the attention's and the hyper-connections' products read a BF16
+`A`, rounded once where it is made. The agreement holds: top-1 94.53%, top-5 100%, PCC 0.98997 over 128 positions (`1798782455`;
+floors: top-1 94.09%, top-5 98%, PCC 0.98734). It is not faster: forty layers 3,011.6 ms (`1798784157`) against the two runs above, a
+decode step 51.70 ms against 50.52 and 50.62. On four layers no part of it gained by itself (`1798777575`-`1798777846`).
+
+**Every expert in BFP4, for its speed alone.** Packer's rounding, agreement not measured. Forty layers as served, 1,024-row chunks
+with the guessing layer, one build, both with the route table as it was:
+
+| | BFP8 (`1798784558`) | BFP4 (`1798785078`) | |
+|---|--:|--:|--:|
+| Prefill | 3,030.1 ms | 2,775.8 ms | -8.4% |
+| Greedy round of two guesses | 92.68 | 90.30 | -2.6% |
+| Sampled round | 95.26 | 92.43 | -3.0% |
+| Decode step | 50.15 | 49.60 | -1.1% |
+
+Four layers: 599.3 -> 553.4 ms in 1,024-row chunks, 535.9 -> 510.7 in 2,048 (`1798779487`-`1798779628`).
+
+**The fused experts' blocks held two at a time, dropped.** In 2,048-row chunks 529.9 and 530.5 ms with one, 535.6 and 530.2 with two
+(`1798781684`-`1798781902`). In 1,024-row chunks other work on the host disturbed the runs.
+
+**What an expert's weights read once for two pages could give.** With the weights of every second page not read at all, four layers
+take 550.6 ms (1,024 rows, `1798780225`) and 495.0 (2,048, `1798780114`), 32 ms less either way; with no weights read, 532.4 and 478.7.
+
+**Agreement** with the route table and the mask of the next change, forty layers: top-1 94.53%, top-5 100%, PCC 0.99062
+(`1798789689`). A decode step stays at 50.3-50.6 ms.
 
 ## Switches between models that share the cards (2027-01-01, cards 0 and 1)
 

@@ -45,6 +45,7 @@ pub mod op_kind;
 pub mod ops;
 pub mod reduce;
 pub mod round;
+pub(crate) mod route;
 pub mod scan;
 mod scope;
 pub mod select;
