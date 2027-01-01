@@ -9,7 +9,7 @@ use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, out_format};
 use super::pair_order::{pair_code, pair_order, PairCode, PairOrder, TilesPair};
 use super::prelude::math_prelude;
-use super::probes::{one_b_column, skip_reload, with_throttle_override};
+use super::probes::{accumulated_half, one_b_column, skip_reload, with_throttle_override};
 use super::reload::{no_tiles, PriorLoad};
 use super::retarget::{write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
 use super::src_route::SrcFormats;
@@ -128,7 +128,9 @@ pub(crate) fn block_stream_kernel_subblocked(
         layout,
         plan,
         half,
-        continuing: c > 0,
+        continuing: c > 0 && accumulated_half().is_none(),
+        pack_half: accumulated_half().unwrap_or(half),
+        accumulates: c > 0 && accumulated_half().is_some(),
         rows,
         count,
         fmts,
@@ -163,6 +165,10 @@ struct Subblocked<'a> {
     /// The half its operands and results are in; its priors are in the other.
     half: usize,
     continuing: bool,
+    /// The half its results are packed to, and whether they are added to what it holds
+    /// (`probe_accumulate`): else `half`, overwritten.
+    pack_half: usize,
+    accumulates: bool,
     rows: usize,
     /// Its `K` tiles.
     count: usize,
@@ -457,7 +463,7 @@ impl Subblocked<'_> {
     /// The whole configuration once, then each output's destination and `Dst` rows.
     fn pack(&self) -> Code {
         let slot = units(TILE_SLOT);
-        let first = self.layout.out_slot(self.half, self.plan.cols(), 0, 0) + SLOT_DATA;
+        let first = self.layout.out_slot(self.pack_half, self.plan.cols(), 0, 0) + SLOT_DATA;
         let mut words = ConfigWords::new();
         crate::datapath::pack_config(&mut words, first);
         with_throttle_override(&mut words);
@@ -465,6 +471,9 @@ impl Subblocked<'_> {
             thcon::THCON_SEC0_REG1_Out_data_format,
             out_format(self.form.out),
         ));
+        if self.accumulates {
+            emit::built(words.set(thcon::THCON_SEC0_REG1_Pack_L1_Acc, 1));
+        }
         let mut code = Code::plain(config_program(&words));
         let p = &mut code.ins;
         set(p, SLOT_GPR, slot);

@@ -90,7 +90,10 @@ Do not use the cards for these until the hold is lifted.
 
 ## Any model
 
-- [ ] **Dense `A` multicast from spare units.** Below.
+- [ ] **Dense `A` multicast from spare units.** Below. Its bound is cleared; not built.
+- [ ] **The weight stream for dense products of 2,048 rows** at LoFi with a BFP8 `B` and at HiFi2 with a BF16 one:
+  149 and 105 TFLOPS on `[2048,8192] @ [8192,2048]` as it is, against 68 and 56. `weight_stream::choose` takes neither.
+  Also let the measured choice time it at those formats.
 - [ ] **Products of short chunks.** At 128-256 rows a layer's products use 32-74 of 120 units and read `A` again 23-59
   times. Spreading them over the grid lost. Skipping the repeated reads bounds the gain at 5.8-6.0 ms a chunk on
   SmolLM2-1.7B.
@@ -107,8 +110,8 @@ Do not use the cards for these until the hold is lifted.
 ### Dense `A` multicast from spare units
 
 [compiled-programs.md](compiled-programs.md) (Phase 1.3, Practical Test A) targets `[2048,8192] @ [8192,2048]` and
-`[2048,2048] @ [2048,16384]` using the same dedicated reader/multicast hubs outside compute rectangles via
-`CompiledProgram`. Coordinate with that test so the multicast design and bound are not duplicated.
+`[2048,2048] @ [2048,16384]` with the same senders. It is not built: at 2,048 rows the kernel binds, not the feed. So
+this multicast would be built here first, for short chunks.
 
 **The problem.** A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks.
 Every unit of a row reads the same strip of `A` from GDDR.
@@ -128,8 +131,10 @@ At one tile row (a decoding step) this was built and lost: a free hand-out of `A
 ([failed-approaches.md](../learnings/failed-approaches.md), "A one-row product's `A` read once by idle units"). A chunk
 of 128-256 rows has not been tried.
 
-**Bound first,** with a probe on DeltaNet's input projection at 256 rows: receivers with `A` already in L1, and
-senders alone. Continue only if the product would get at least 25% faster. Then a ttsim gate against the unshared
+**The bound is cleared.** With `A` handed out free, `[m, 2048] @ [2048, 12352]` with a BFP8 `B` at HiFi4 is 1.47x faster at 128 rows
+and 1.30x at 256 with a BF16 `A`, 2.0x and 1.9x with an FP32 one; the line was 25%. The senders' own cost is derived, not measured: one is
+enough at 128 rows, two at 256 ([log](../learnings/performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1)).
+Next, a ttsim gate against the unshared
 product, with one strip swapped as the negative control; then silicon; then a candidate in the measured choice, not a
 default of its own.
 

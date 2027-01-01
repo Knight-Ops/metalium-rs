@@ -57,6 +57,8 @@ pub(super) struct ChunkCode {
     pub(super) b_by_column: bool,
     /// The roles' setup written: not where [`Probe::no_setup`](super::Probe::no_setup) leaves the last kernel's.
     pub(super) setup: bool,
+    /// Each `B` tile unpacked from its own base: not under [`Probe::no_rewrite`](super::Probe::no_rewrite).
+    pub(super) rewrites: bool,
     /// The subblock's first chunk: what `Dst` starts from.
     pub(super) first: Option<Start>,
     /// Its last: packed as this at this address.
@@ -233,7 +235,7 @@ impl Chunk<'_> {
                 if n == 0 && r > 0 {
                     continue;
                 }
-                if n > 0 {
+                if n > 0 && c.rewrites {
                     step.push(emit::wait_for_unpacker0(Before::CONFIG));
                     step.push(emit::write_word(B_GPR[t], SEC_B));
                     step.extend(base_landed());

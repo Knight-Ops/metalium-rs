@@ -46,8 +46,8 @@ Measured gaps from the [scoreboard](../learnings/performance-scoreboard.md) and
 
 | Workload | Ours | Gap / Ceiling | What binds |
 |---|---|---|---|
-| GEMM `[2048,8192] @ [8192,2048]` (BF16 HiFi4 / BF16 HiFi2 / BF16 × BFP8 LoFi) | 55.9 / 56.0 / 68.0 TFLOPS | 2.1–4.6x behind tt-metal (117 / 204 / 315) | reads, gather/reuse layout, partial reload, packs |
-| GEMM `[2048,2048] @ [2048,16384]` (BF16 HiFi2 / BF16 × BFP8 LoFi) | 70.5 / 100.0 TFLOPS | 1.7–1.9x behind tt-metal (122 / 192) | reads, partial reload, packs |
+| GEMM `[2048,8192] @ [8192,2048]` (BF16 HiFi4 / BF16 HiFi2 / BF16 × BFP8 LoFi) | 55.9 / 56.0 / 68.0 TFLOPS | 2.1–4.0x behind tt-metal (117 / 204 / 270) | reads; past them the kernel's unpack (section 1.3) |
+| GEMM `[2048,2048] @ [2048,16384]` (BF16 HiFi2 / BF16 × BFP8 LoFi) | 70.5 / 100.0 TFLOPS | 1.7–1.8x behind tt-metal (122 / 183) | reads, partial reload, packs |
 | Muse Glimmer 1.5 decode round (4 users, 8 drafted, 2 cards, *P*) | 68.0 ms (`1798462886`) | 46% of 31.4 ms memory floor (2.2x ratio) | weight reads and compute run largely serially across ops |
 | SmolLM2-1.7B batch-1 decode (*P*, 1 card) | 7.54–7.58 ms | 2.7 ms in 152 small ops + 1.67 ms in barriers (of 7.66 ms profiled) | op dispatch boundaries and cross-op barriers |
 
@@ -114,12 +114,21 @@ Every compiled-program candidate runs through one standard 4-stage loop:
 
 ### 1.3 Practical Test A — Specialized prefill GEMM micro-compiler
 
+**Bounded, and not built: the kernel cannot reach the LoFi line, whatever feeds it.** With every operand already in L1,
+kernels that compute the product reach 176-180 TFLOPS in BF16 × BFP8 LoFi, against a line of 220, and 160 in BF16 HiFi2, against
+150. Leaving out the base rewrites of `B`'s tiles as well gives 219, with nothing left for a feed
+([log](../learnings/performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1),
+[failed-approaches.md](../learnings/failed-approaches.md)). A multicast generator is worth building for this shape only
+after a kernel that steps `B`'s tiles without those rewrites (H23) reaches ~30 ns a tile pair. The dense `A` multicast of
+short chunks clears its own bound and does not depend on this ([prefill.md](prefill.md)). What follows is the test as designed.
+
+
 - **Targets:** `[2048,8192] @ [8192,2048]` and `[2048,2048] @ [2048,16384]` in BF16 HiFi2 and BF16 × BFP8 LoFi.
 - **Implementation:** A compact (<1,500-line) specialized generator in NEW
   `crates/tt-kernels/src/compiled/gemm_mcast.rs` emitting explicit NoC-row-aligned reader/multicast hubs outside the
   compute rectangles, tuned L1 double-buffered rings, `Dst` subblock half-sync, and optimal `K` blocking via
   `CompiledProgram`.
-- **Gate:** NEW `crates/tt-tests/tests/step_compiled_gemm.rs` (`ttsim` small-shape equivalence + negative controls;
+- **Gate:** NEW `crates/tt-tests/tests/step510_compiled_gemm.rs` (`ttsim` small-shape equivalence + negative controls;
   silicon full-shape equivalence + TFLOPS bench).
 - **Success / kill line:** Bit-exact under *R* / within derived bound under *P*, AND **>= 150 TFLOPS BF16 HiFi2** and
   **>= 220 TFLOPS BF16 × BFP8 LoFi** on `[2048,8192] @ [8192,2048]` (closing >= 50% of the gap to tt-metal). If it
@@ -149,7 +158,7 @@ scales to future, more intelligent coding models without violating ADR 0001 or A
 
 ### 2.1 Architectural contract and crate boundary
 
-- Author NEW `docs/adr/0012-verified-compiled-programs-as-fast-paths.md` codifying the two-tier model:
+- Author NEW `docs/adr/0013-verified-compiled-programs-as-fast-paths.md` codifying the two-tier model:
   - `tt-kernels` and `burn-tt` stay 100% generic (no model names or shapes in core passes, honoring ADR 0001/0003).
   - Model- or shape-specialized micro-compilers live in isolated modules (inside `tt-models` or an opt-in NEW
     `crates/tt-compiled/Cargo.toml` crate classified in `xtask/src/ship.rs`, with `[lints] workspace = true`, ceilings
@@ -263,7 +272,7 @@ Remove the flat-list ceiling on B and NC without permitting unchecked arbitrary 
 | Phase | Required checks |
 |---|---|
 | Every phase | `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo clippy --workspace --all-targets --features tt-tests/silicon -- -D warnings`; `cargo xtask sim`; `cargo test --doc --workspace`; `cargo xtask check-features`; `cargo xtask check-no-sim-in-ship`; `cargo xtask check-no-flex-in-backend`; `cargo xtask check-quality` |
-| Phase 1 | `cargo xtask silicon --release --device 0 --filter step_compiled_gemm`; `cargo xtask bench --release --profile` (A/B/B/A against baseline); Glimmer 4-layer + whole-model transcript/agreement gate |
+| Phase 1 | `cargo xtask silicon --release --device 0 --filter step510_compiled_gemm`; `cargo xtask bench --release --profile` (A/B/B/A against baseline); Glimmer 4-layer + whole-model transcript/agreement gate |
 | Phase 2 | `cargo xtask conformance --release` (if `burn-tt` routing touched); `cargo xtask silicon --release --device 0 --filter step12_mnist`; `cargo xtask synth` end-to-end dry run + multi-thousand-replay soak |
 | Phase 3 | Firmware clippy (`--target riscv32im-unknown-none-elf --bins --lib -- -D warnings`, with and without `--features profile`); `cargo xtask fw-size`; `cargo test -p tt-tests --test step172_encoded_reads --test step173_mover_differential`; `ttinsn` / `megakernel` mutation tests; silicon isolated gates before whole-model runs |
 
@@ -275,14 +284,14 @@ Remove the flat-list ceiling on B and NC without permitting unchecked arbitrary 
 - [ ] `CompiledProgram` and `Session::submit_compiled` landed with full static checks, ARC grid/multicast legality,
       trace capture, `OpDesc`, and profile integration.
 - [ ] Heterogeneous linked-team queuing works without host deadlock (covered by a `ttsim` gate + negative control).
-- [ ] Practical Test A clears its kill line on silicon (>= 150 TFLOPS BF16 HiFi2 / >= 220 TFLOPS BF16 × BFP8 LoFi on
+- [x] (bounded below its LoFi line) Practical Test A clears its kill line on silicon (>= 150 TFLOPS BF16 HiFi2 / >= 220 TFLOPS BF16 × BFP8 LoFi on
       `[2048,8192] @ [8192,2048]`) or records its binding profile in [performance-log.md](../learnings/performance-log.md)
       and [failed-approaches.md](../learnings/failed-approaches.md).
 - [ ] Practical Test B clears its kill line (>= 15% on 4-layer, >= 5% whole-model, agreement preserved) or records its
       bound and outcome.
 
 ### Phase 2
-- [ ] `docs/adr/0012-verified-compiled-programs-as-fast-paths.md` (new) accepted and `CompiledCatalog` active in
+- [ ] `docs/adr/0013-verified-compiled-programs-as-fast-paths.md` (new) accepted and `CompiledCatalog` active in
       `graph.rs` / `session/plan.rs` with mandatory generic-oracle tests.
 - [ ] `cargo xtask synth` automates export -> static checks -> `ttsim` -> silicon edge/agreement -> A/B/B/A bench +
       profile -> soak.

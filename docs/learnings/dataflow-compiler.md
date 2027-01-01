@@ -481,7 +481,8 @@ hypothesis states its contract, its predicted gain on a named model and its kill
   measured under one deal do not hold under another. The plain even deal, prefetching units included, became the
   default: 10.14 -> 9.90 ms on the 1.7B (`TT_EVEN_DEAL=0` off).
 - **H19 The L1 that packer accumulation frees.** **Below its line, not built:** deeper `K` chunks run beside both FP32
-  output sets already, the reload costs about 7% there, and an accumulating pack over 1.35x a plain one loses.
+  output sets already, and the reload costs about 7% there. The accumulation itself works and is nearly free at LoFi
+  ([log](performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1)); it changes the rounding.
 - **H20 T0's and T2's instruction feed.** **Killed:** the words were the reload's and the packs'. Cutting T2's by 38%
   moved nothing.
 - **H21 Retire a job, not a batch.** *The roles' lockstep costs a measurable share.* **At its line, not built:** 2-4%

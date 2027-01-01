@@ -34,12 +34,13 @@ In execution order:
 5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
-   harness, and (if gated by profiles) verified single-dispatch megakernels.
+   harness, and (if gated by profiles) verified single-dispatch megakernels. Its GEMM test is bounded below its LoFi line; its
+   decoder test is open.
 
 ## Prefill
 
 The plan, with its own list, is [prefill.md](prefill.md): Qwen4's route table, its hyper-connection reads and the experts'
-wait for room, dense `A` multicast from spare units, and smaller items. Also open:
+wait for room, dense `A` multicast from spare units (bound cleared, not built), and smaller items. Also open:
 
 - [ ] A limit an op, not one for the whole trace, for tensors kept in L1 that one unit writes and reads
   ([l1-residency.md](../guide/l1-residency.md)). Needs a gate that no peer's write can land there after a pruned

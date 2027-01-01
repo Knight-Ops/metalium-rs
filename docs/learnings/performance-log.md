@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-180 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
 | [The host lays out tiles a face row at a time](#the-host-lays-out-tiles-a-face-row-at-a-time-2026-12-30-card-0) | 2026-12-30 | uploads of up to 1024² 21-34% faster, 8192×1024 5-12%; logits of 12 to 64 rows down 12-46% faster, 16 of 202,048 5.2 -> 2.8 ms; other downloads level |
 | [The mover's files as modules cost no time](#the-movers-files-as-modules-cost-no-time-2026-12-29-cards-0-and-1) | 2026-12-29 | B's functions in another order, `dm_b` 108 bytes smaller: gathers and waits level, a plain read of one tile 290.0 -> 291.0 cycles, SmolLM2-135M's decode step level |
 | [Leases on GDDR cost no time](#leases-on-gddr-cost-no-time-2026-12-28-cards-0-and-1) | 2026-12-28 | trace replay and host time an op level with freeing by hand; a Qwen4 step of four layers 7.17 -> 7.16 ms, the same tokens |
@@ -378,6 +379,77 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Large products: the kernel binds below the LoFi line, whatever feeds it (2027-01-01, card 1)
+
+The bound that [compiled-programs.md](../plans/compiled-programs.md) 1.3 (Practical Test A) and
+[prefill.md](../plans/prefill.md)'s dense `A` multicast ask for before a generator is built: receivers with their
+operands in L1, and senders alone.
+
+**Conditions.** Card 1, release, main `f87f5ed4` with the probes named below, the performance contract, a BF16 `A`. Each time is
+the slope of traced copies. The stream's arms ran there and back, within 2% except at 256 rows. Other lanes built on the host. Lines: 150 TFLOPS at BF16 HiFi2 (458 us) and 220 at BF16 x BFP8 LoFi (312 us), both on
+`[2048,8192] @ [8192,2048]`.
+
+**The weight-stream kernel** (`silicon_probe_weight_stream::what_bounds_a_stream`; TFLOPS; runs `1798777109`, `1798777120`,
+`1798777225`-`1798777240`, and `1798779434` for the cut in 7 parts). "Right" says whether the arm computes the product.
+
+| `[2048,8192] @ [8192,2048]`, 32 strips, `K` in 3 parts, 96 units | Right | BF16 HiFi2 | BF16 x BFP8 LoFi |
+|---|---|--:|--:|
+| as built | yes | 105 | 149 |
+| senders' reads left out | no | 139 | 157 |
+| every unit its own `B`, unread; `A`'s strip read | no | 152 | 162 |
+| everything in L1: the kernels alone | no | **160** | **176** |
+| the same without a base rewrite a `B` tile | no | 162 | 200 |
+| movers alone (one `K` tile a chunk) | no | 106 | 160 |
+
+- It beats the blocked product's 56 and 68 TFLOPS by 1.9x and 2.2x as it stands. `weight_stream::choose` takes
+  only HiFi2 with a packed `B`, so it does not offer it here.
+- `K` in 7 parts on 112 units (`[1024,8192] @ [8192,4096]`, as many pairs a unit as 16 strips of four rows would have here): 102 as built at LoFi, 156 in L1,
+  170 without rewrites. Handing a partial on costs ~1.0 us a subblock.
+- **Cost model**, from `[2048,2048] @ [2048,16384]` at chunks of 32, 22, 16 and 11 `K` tiles (within 1%): LoFi 0.213 us a `K` tile of a 2x4 subblock and
+  0.92 us a chunk; HiFi2 0.223 and 0.87. With the hand-on it gives the cut in 3 parts within 2%. Over every cut that fits L1
+  (either operand kept, strips of two to eight rows, any parts and groups), LoFi reaches 190 TFLOPS with a feed that costs nothing, on 120 units,
+  and 200 if the parts also took the subblocks in turn; 176 and 185 with the 28 us that a strip's load was measured to take.
+
+**The blocked kernel on a grid** (`silicon_probe_performance_contract::prefill_products`, every gather left out, LoFi). A
+multicast needs rectangles, so 12 x 10 units at best: blocks of at least 6 x 7 output tiles, `[6,12,7]` on 110 units.
+
+| | us | TFLOPS | Runs |
+|---|--:|--:|---|
+| partials reloaded, as today | 412 | 167 | `1798781430` |
+| partials accumulated by the packer (`matmul::probe_accumulate`) | 382-383 | 180 | `1798781329` |
+| no reload and nothing in its place (wrong) | 373 | 184 | `1798781430` |
+| accumulated, no base rewrites (wrong) | 299-316, median 313 | 219 | `1798781383`, `1798782357`, `1798782385` |
+| the same, one half of `K` on half the grid (`[6,4,13]`, `[11,4,7]`), before the halves are summed | 303-320 | 215-227 | `1798782283`, `1798782291` |
+
+`[7,12,6]` and, for shapes no 12 x 10 grid holds, `[5,14,8]` and `[4,14,10]`: `1798777408`-`1798777449`. At HiFi2 `[6,8,7]` accumulated
+gives 157 (`1798781371`), against a line of 150.
+
+- **Verdict: the LoFi line is out of reach of these kernels, so no generator was built.** With every move free, kernels that
+  compute the product stop at 176-180 TFLOPS. Taking the base rewrites out as well, which nothing here can do yet, only reaches
+  the line, with nothing left for a feed. The cheapest feed measured at LoFi, each unit reading its own strip once, costs 8%.
+- **What binds** is T0: unpacking a `K` step's `B` tiles and moving their base address. HiFi2 and LoFi differ by little, so the Matrix Unit does not bind.
+- **The hardware is not the limit.** tt-metal runs this shape in these formats at 270 TFLOPS on 11 x 10 units.
+- **Packer L1 accumulation works and is nearly free here.** It gives the exact product on ttsim and the card
+  (`step241::chunks_accumulated_by_the_packer_give_the_product`, `1798782280`) and costs about 2% over leaving the reload out. H19 took an accumulating pack
+  over 1.35x a plain one to lose; that holds where the packs bind, not here. It rounds each chunk's sum on its own, so it is for the performance contract only.
+  The gate's first run on the card (`1798781323`) failed in its control alone: it read a right product that an earlier case had left in L1.
+
+**`A` handed out free to products of 128 and 256 rows** (`[m,2048] @ [2048,12352]`, BFP8 `B`, HiFi4, the performance contract; us; runs
+`1798777257` for the measured choice, `1798781455`-`1798781564` for fixed blocks, `1798777252` and `1798781586` for the stream):
+
+| Rows, `A` | Measured choice today | Best without `A`'s gathers | |
+|---|--:|--:|--:|
+| 128, BF16 | 140 | 95 (`[4,16,4]`, 97 units) | 1.47x |
+| 256, BF16 | 217 | 167 (the same block) | 1.30x |
+| 128, FP32 | 179 | 88 (`[4,16,4]`) | 2.0x |
+| 256, FP32 | 318 | 165 (`[8,8,4]`, 97 units) | 1.9x |
+
+- All four clear the 25% that the plan asks for, before the senders' own cost. At 128 rows one strip of 270 KB (BF16) goes to every unit: 15-33 us at the
+  8-18 GB/s that a stream's sender was seen to deliver, derived, beside the product's 95. At 256 rows 1.1 MB takes one sender 60-135 us, so it wants two.
+- `[4,16,4]` and `[8,8,4]` leave 23 units free for senders.
+- The weight stream at 256 rows: 210-220 as built, 162-166 without its strips' reads, 99 in L1, 208 with the movers alone. Its `B` binds.
+- Left out of the table: the 256-row arm "without any gathers" of `1798777257`, 233 TFLOPS at HiFi4, above what 112 units can compute.
 
 ## The host lays out tiles a face row at a time (2026-12-30, card 0)
 
