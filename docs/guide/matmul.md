@@ -49,6 +49,12 @@ can leave units without work.
 - **Pair order** (`matmul::PairOrder`) is how T1 visits the faces of a pair. `Tiles` holds both whole tiles in the
   source banks and is the fastest. `Auto` uses it where both formats can be unpacked a whole tile at a time
   (`TileFormat::whole_tile_unpack`), else `Faces`. Every order gives the same bits.
+- **A pair is two words of T1's** in the `Tiles` order: its `MVMUL`s but the last from the replay buffer, then the last, which
+  hands back the source banks and steps `Dst` by address modifiers 6 and 7. A word between two pairs is a cycle without an
+  `MVMUL`, and at LoFi a pair is 16 cycles. The SFPU's row loops use modifier 7 too, so a subblock after a rounded
+  output writes it again.
+- **T0 never drains its unpackers between tiles of `B`.** An `UNPACR` takes its base address as it is issued, so the next
+  tile's can be written behind it.
 - **Live rows:** where the last tile row is mostly padding, its pairs compute 8 or 16 rows, and only used rows of `A`
   are read.
 - No product runs under the `MOP` expander. It is no faster on silicon, and it overflows ttsim's instruction FIFO

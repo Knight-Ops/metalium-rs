@@ -62,6 +62,10 @@ impl PriorLoad {
     /// The next tiles from GPR `prior`, which is `slot`'s before the first of them, to `Dst` from each
     /// of `rows` on: once the math role has cleared the rows, and never under its `MVMUL`s
     /// (`silicon-operating-notes.md`).
+    ///
+    /// Taking `cleared` is also what drains the unpackers before `to_dst` changes their format: the math
+    /// role must post it behind its last `MVMUL`, which has consumed the last tile unpacked. Posted
+    /// sooner, the unpack to `Dst` would overtake one to `SrcA` and datums would be lost.
     pub(crate) fn tiles(
         &self,
         [prior, slot]: [Gpr; 2],

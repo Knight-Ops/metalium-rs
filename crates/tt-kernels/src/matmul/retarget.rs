@@ -110,6 +110,15 @@ pub(crate) fn write_bases() -> [Instruction; 4] {
     ]
 }
 
+/// Both bases from their GPRs while the unpackers still run, between tiles of one format. An `UNPACR`
+/// takes its configuration as it leaves the Wait Gate, even one still queued behind others
+/// (`UNPACR_Regular.md`, instruction scheduling), so a write behind it moves only the unpacks after
+/// it; one instruction lets the write land (`WRCFG.md`).
+pub(crate) fn moved_bases() -> [Instruction; 3] {
+    let [a, b, nop, _] = write_bases();
+    [a, b, nop]
+}
+
 /// On to the next tile pair: once both unpackers have drained, each base
 /// plus its stride (`ADDDMAREG`, `step38_gpr_add`), settled and written back. The same
 /// nine words every pair.
@@ -128,9 +137,9 @@ pub(crate) fn gpr_step() -> Vec<Instruction> {
 
 /// Point both unpackers at a new pair of tiles, in the slots at `a_tile` and `b_tile`, between `UNPACR`s.
 ///
-/// `REG3_Base_address` is sampled by the unpacker, so the previous unpack on
-/// each must have drained first, and the next must not start before the write
-/// has landed (`WRCFG` is not visible for two cycles, `ConfigurationUnit.md`).
+/// The next unpack must not start before the write has landed (`WRCFG` is not visible for two
+/// cycles, `ConfigurationUnit.md`). This form also drains both unpackers, which a base alone does
+/// not need ([`moved_bases`]).
 pub(super) fn retarget(fmts: SrcFormats, a_tile: u32, b_tile: u32) -> Vec<Instruction> {
     let mut p = vec![
         emit::wait_for_unpacker0(Before::CONFIG),
