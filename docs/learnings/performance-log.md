@@ -17566,3 +17566,6 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   2.82e-3 (`T`), 3.14e-3 and 4.17e-3 (`A`). `T` matters to the state, and more the more alike the keys: 5.49e-3 to 3.66e-3 with keys alike
   0.95, where merging it from leaves of 8 costs 6.21e-2. The fused op, which solves in F32, gives 2.38e-3 and 2.11e-3, and 1.29e-3 and
   7.63e-4 with the in-order part exact. A refinement step on `T` or blocks of 16 change little.
+- **`conv2d`'s gradients as one select and one product each** (2027-01-01, card 0, `25d9cc6c` against main `f87f5ed4`, reference contract, `cargo xtask bench --filter
+  bench_training::mnist_cnn`, medians of three runs, turn about on a quiet host): the CNN's step 27.97 and 27.98 ms -> 24.53 and 24.51 (12%; `1798788938`, `1798789468` and
+  `1798789043`, `1798789268`), burn-flex 1.18-1.34. No gain was predicted beforehand. The row this replaces had 31.4 ms, of an older build.
