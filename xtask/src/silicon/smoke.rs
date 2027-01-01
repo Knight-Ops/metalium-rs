@@ -447,6 +447,7 @@ pub const SMOKE: &[&str] = &[
     "step40_burn_trace::a_replay_starts_from_the_padding_its_capture_relied_on",
     "step40_burn_trace::values_put_in_a_traced_buffer_bring_no_padding",
     "step24_padding::padding_written_in_place_by_a_replay_reaches_no_product",
+    "step24_padding::padding_rows_are_refilled_from_a_row_of_zeros",
     "step174_trace_footprint::",
     "step59_burn_transformer::",
     "step60_batched_blocks::",

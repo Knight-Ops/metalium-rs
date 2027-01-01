@@ -20,6 +20,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
 | [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
 | [Large products: the kernel binds below the LoFi line](#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1) | 2027-01-01 | with every move free, kernels that compute the product reach 176-185 TFLOPS at LoFi on `[2048,8192] @ [8192,2048]`, line 220; packer accumulation works; `A` handed out free is worth 1.3-2.0x at 128-256 rows |
+| [Qwen4-35B-A3B: a step's stream norms as one op, and padding from a tile of zeros](#qwen4-35b-a3b-a-steps-stream-norms-as-one-op-and-padding-from-a-tile-of-zeros-2027-01-01-card-0) | 2027-01-01 | four layers, a decode step 7.475 -> **6.932 ms**; a mean with its scalar as one op lost |
 | [Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops](#qwen4-35b-a3b-a-prompt-chunks-sparse-mask-in-three-ops-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,917.3 -> **2,738.8 ms**: the blocks each query chose become its mask in one op |
 | [Qwen4-35B-A3B: a prefill under 3 s](#qwen4-35b-a3b-a-prefill-under-3-s-2027-01-01-cards-0-and-1) | 2027-01-01 | 8,192 tokens 2,999.5 -> **2,917.3 ms** by a route table in fewer ops; a BF16 operand for the dense products and double-buffered experts dropped; every expert in BFP4 would take 8.4% off a prefill and 2.6% off a round |
 | [Switches between models that share the cards](#switches-between-models-that-share-the-cards-2027-01-01-cards-0-and-1) | 2027-01-01 | `tt-serve-switch`: to Qwen4 53-71 s, to Muse Glimmer 40-46 s from saved traces, and 455 s before a stopped server finished writing them; two one-card models at once as fast as alone |
@@ -618,6 +619,44 @@ gives 157 (`1798781371`), against a line of 150.
 - `[4,16,4]` and `[8,8,4]` leave 23 units free for senders.
 - The weight stream at 256 rows: 210-220 as built, 162-166 without its strips' reads, 99 in L1, 208 with the movers alone. Its `B` binds.
 - Left out of the table: the 256-row arm "without any gathers" of `1798777257`, 233 TFLOPS at HiFi4, above what 112 units can compute.
+
+## Qwen4-35B-A3B: a step's stream norms as one op, and padding from a tile of zeros (2027-01-01, card 0)
+
+Performance contract, every result bit for bit the one before. Three changes, each with a switch that is not kept, in one build on main
+`9aaa0c31`. Four layers, one card, cache 9,216, `TT_GEN_PREFILLS=3 TT_GEN_SAMPLES=6`, 186 steps a run, host clock, medians. The order was
+old, norm, both, all, all, both, norm, old, each run under its own lock with other agents' host work and card 1 jobs beside it. All eight gave the same tokens.
+
+| Four layers, a decode step | Runs | ms | Against the line above |
+|---|---|--:|--:|
+| Before | `1798844365`, `1798845757` | 7.486, 7.464 | |
+| The norm by its reciprocal as one op (kept) | `1798844873`, `1798845678` | 7.149, 7.113 | -4.6% |
+| and padding rows from a tile of zeros (kept) | `1798845044`, `1798845188` | 6.941, 6.922 | -2.8% |
+| and a mean with its scalar as one op, over live rows (deleted) | `1798845082`, `1798845122` | 7.039, 7.005 | +1.3% |
+
+A prefill of 8,192 tokens, two a run: 527.8 and 507.7 ms before, 507.7 and 509.6 with what is kept: no difference shown.
+Forty layers were not run. By the count of uses the two would save ~5 ms of a step of ~50.5.
+
+**The norm** (`burn_tt::rms_norm_grouped_by_reciprocal`, `Statistic::InverseRms`). `x rsqrt(mean(x x) + eps) gamma` ran as a statistic chain
+on one unit and two products. Composed it takes 108.7 us for four groups of 2,048 in one row; as one op with the deal of the day, 24 jobs a group, 109.
+Every job reads its group whole, so 24 jobs read it 24 times. Jobs a group, us an op (16 in a row of a trace, `decode_row/norm by
+reciprocal`, `1798840338`-`1798840364`; 24 from `1798834561`):
+
+| Jobs a group | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 | 16 | 24 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 2 groups of 128 tiles | 78.2 | 78.2 | 78.5 | 78.5 | 74.9 | 72.5 | **70.3** | 69.4 | 71.9 | 79.0 | |
+| 4 groups of 64 tiles | 63.3 | 53.9 | 49.6 | 47.5 | **47.9** | 49.2 | 50.4 | 54.4 | 59.1 | 68.6 | 92.5 |
+| 8 groups of 32 tiles | 38.8 | 35.8 | **36.6** | 38.2 | 40.7 | 42.8 | 47.7 | 53.1 | 63.9 | 88.4 | |
+
+Reads grow with the jobs and a unit's tiles shrink with them, so the best count is `sqrt(c / groups)` whatever the width; `NORM_TILE_READS` = 144 was
+fitted to four groups and then tried on two and eight. Bold is what the rule takes. The norm that divides has the same deal: 96.6 -> 47.7 us (`1798834540`, `1798834550`).
+
+**The padding** (`fill_pad_rows`). Rows past the live ones were zeroed by the mover's own stores, a tile read, changed and written. Now
+a job reads one tile of zeros and writes the rows from it, and no tile of the tensor is read: 86.0 -> 75.6 us for the ops around one fill of 64 tiles
+(`1798832139`-`1798832147`).
+
+**The mean.** Alone it gained, 51.0 -> 46.1 us (`1798832139`-`1798832147`). In the model the mean no longer joined the product and sigmoid
+after it: a group of ~50 us became two of 12.7 and 42.4 (`1798835144`, `1798835619`, one profiled run each, 265 of 265 and 239 of 239 ops timed).
+That is about half of the loss; the rest was not looked into.
 
 ## Qwen4-35B-A3B: a prompt chunk's sparse mask in three ops (2027-01-01, cards 0 and 1)
 
