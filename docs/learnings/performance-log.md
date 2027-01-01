@@ -426,7 +426,8 @@ their products are bound by reads, or HiFi2 and short. 2 has not been run in a m
 
 **A rounded output takes the address modifier back.** The `SFPU`'s row loop uses modifier 7 for itself, so a subblock whose BF16 tiles are rounded before the pack left the next one's
 pairs at the wrong rows of `Dst`. Two silicon gates caught it (`1798829039`); the host's interpreter of the roles now runs a rounded output too, and fails without the
-word that writes the modifier again. Gates after it: `1798830381`, 22 of 22.
+word that writes the modifier again. Gates after it: `1798830381`, 22 of 22. With main merged in, those and MNIST's golden run, 24 of 24
+(`1798832753`). Qwen4's forty layers over two cards agree with the base model as before to every digit printed: PCC 0.990623, top-1 94.53%, top-5 100% (`1798832837`).
 
 ## Large products: T0's loop starves the Matrix Unit, not the hardware (2027-01-01, card 1)
 
