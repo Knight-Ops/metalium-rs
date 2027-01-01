@@ -109,7 +109,9 @@ Reading eight experts a token makes a long chunk's weight traffic grow with its 
 around: for each expert, the tokens that chose it.
 
 1. **Route table** (`burn_tt::route_pages`). The picks are counting-sorted by expert into pages of up to 32, each page
-   for one expert. It is integer work on the card, with no host read.
+   for one expert. It is integer work on the card, with no host read: each tile row of tokens counts its picks of every
+   expert, sums down the tile rows and over the experts give each expert its first slot, and each tile row then deals
+   its picks their slots, so a tile row of tokens is a job (`crates/tt-kernels/src/sfpu/route.rs`).
 2. **Products** (`burn_tt::matmul_grouped`). A page gathers its tokens' rows of `x` and reads its expert's `gate`, `up`
    and `down` blocks once.
 3. **Combine.** `down` writes one row a pick, and each token's rows are added in ascending expert id.

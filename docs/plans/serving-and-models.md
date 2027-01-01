@@ -16,7 +16,7 @@ and close the remaining Qwen4-35B-A3B and Muse Glimmer 1.5 performance/quality g
 - **Single-model `tt-serve-switch`.** [switch.rs](../../crates/tt-serve/src/switch.rs) assumes one loaded model owns
   all cards, so two 1-card models cannot share a 2-card machine (nor two 2-card models share a 4-card machine).
 - **Serving gaps.** `presence_penalty` (Qwen4 recommends 1.5 without thinking) and `logprobs` return 400.
-- **Active model gaps.** Qwen4 8k prefill is 3,170.7 ms (171 ms above the 3,000 ms target in [prefill.md](prefill.md)).
+- **Active model gaps.** Qwen4 8k prefill is under its 3,000 ms; what is left of it is in [prefill.md](prefill.md).
 - **Inkling 2 Mini remains on hold** (see end of this plan).
 
 ## Implementation steps
@@ -86,15 +86,14 @@ models.rs, models/load.rs}`.
 ### Step 4: Active model refinements
 
 #### Qwen4-35B-A3B
-Follow [prefill.md](prefill.md) to close the remaining **171 ms** on 8,192-token prefill (3,170.7 -> **<= 3,000 ms**):
+The 8,192-token prefill is under **3,000 ms**. [prefill.md](prefill.md) owns what could make it faster still:
 
-1. Spread `route_pages` over > 32 units in fewer ops (0.80 ms/layer vs 0.12 ms floor).
-2. Channel-balance `hyper_read_mix` (one channel currently serves 19.9% vs 12.5% ideal) and fold the element-wise gate
+1. Channel-balance `hyper_read_mix` (one channel currently serves 19.9% vs 12.5% ideal) and fold the element-wise gate
    tail (`div`, `sigmoid`, `mul`) into the op.
-3. Fuse DeltaNet's gate inputs (`softplus(a + bias) * -exp(A_log)` and `sigmoid(b)`) into `delta_blocks`.
-4. Measure the host wait before a chunk's replay without the profiler and on two cards before building any dispatch
+2. Fuse DeltaNet's gate inputs (`softplus(a + bias) * -exp(A_log)` and `sigmoid(b)`) into `delta_blocks`.
+3. Measure the host wait before a chunk's replay without the profiler and on two cards before building any dispatch
    change.
-5. **Quality gates:** Extend agreement verification against HuggingFace past 128 positions and past `dense_limit`
+4. **Quality gates:** Extend agreement verification against HuggingFace past 128 positions and past `dense_limit`
    (2,051 positions); tighten `assert_native_model` to check n-gram upload size and token count, not just count of
    allowed uploads.
 

@@ -407,6 +407,9 @@ pub const SMOKE: &[&str] = &[
     // interleaved weight's bits, and the exact product.
     "step383_grouped_by_column::",
     "step384_grouped_experts_reuse::",
+    // The route table of a chunk's picks: every one on one expert or off the card, and a captured table over other ids.
+    "step351_route_pages::degenerate_routings",
+    "step351_route_pages::a_captured_table",
     // ... and on one card with no zero block: unused pages name a block past the weight's and are
     // skipped, the last page too (`route::Unused::Skipped`).
     "step410_one_card_skipped_pages::",

@@ -25,7 +25,8 @@ never holds a weight twice, and takes no GDDR that grows with the model.
 In execution order:
 
 1. [blackhole-native-ptq.md](blackhole-native-ptq.md) — BFP4 and BFP2 weights by offline quantization
-   ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4 is next.
+   ([`tt-quant`](../../crates/tt-quant/README.md)), done for SmolLM2 and Muse Glimmer; Qwen4's
+   experts wait for the owner's decision.
 2. [serving-and-models.md](serving-and-models.md) — paged KV cache, card-pool `tt-serve-switch`, and Qwen4/Glimmer polish
    (Inkling 2 Mini stays on hold).
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
@@ -38,8 +39,8 @@ In execution order:
 
 ## Prefill
 
-The plan, with its own list, is [prefill.md](prefill.md): Qwen4's route table, its hyper-connection reads and the experts'
-wait for room, dense `A` multicast from spare units, and smaller items. Also open:
+The plan, with its own list, is [prefill.md](prefill.md): Qwen4's hyper-connection reads and its experts' repeated weight
+reads, dense `A` multicast from spare units, and smaller items. Also open:
 
 - [ ] A limit an op, not one for the whole trace, for tensors kept in L1 that one unit writes and reads
   ([l1-residency.md](../guide/l1-residency.md)). Needs a gate that no peer's write can land there after a pruned
