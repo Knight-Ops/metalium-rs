@@ -4,13 +4,14 @@
 //! The claims:
 //! * two models of two cards take turns, each answering every time as it did the first time, and the times
 //!   of a switch are printed (`MEASURE`): the first start of each builds its traces, the later ones put them
-//!   back from disk;
+//!   back from disk, though each was stopped right after its first replies;
 //! * two models of one card, both written for card 0, are there at once on cards 0 and 1, and each answers
 //!   beside the other as it does alone.
 //!
 //! What the switch does without a card, its tests have with scripted servers (`crates/tt-serve/tests/switch.rs`).
 
 use std::future::Future;
+use std::os::unix::fs::DirEntryExt;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -148,6 +149,17 @@ fn dir(name: &str) -> PathBuf {
     dir.canonicalize().unwrap()
 }
 
+/// The saved traces of the servers of `dir`, by name; the number is another where a file was written anew since the
+/// last look.
+fn saved(dir: &Path) -> Vec<(String, u64)> {
+    let all = std::fs::read_dir(dir.join("weights/.trace-snapshots")).unwrap();
+    let all = all.map(|f| f.unwrap());
+    let named = all.map(|f| (f.file_name().into_string().unwrap(), f.ino()));
+    let mut all: Vec<_> = named.filter(|f| f.0.ends_with(".traces")).collect();
+    all.sort();
+    all
+}
+
 const QUESTION: &str = "Name the largest planet of the solar system.";
 
 #[test]
@@ -164,6 +176,7 @@ fn qwen4_and_glimmer_take_turns_on_two_cards() {
         // Each gives way at once.
         let s = Switch::new(&dir, &models, Duration::ZERO);
         let mut first = Vec::new();
+        let mut kept = Vec::new();
         for turn in 0..4 {
             for (i, (model, _)) in models.iter().enumerate() {
                 let (said, tokens, took) = s.ask(*model, QUESTION, 32).await;
@@ -175,6 +188,14 @@ fn qwen4_and_glimmer_take_turns_on_two_cards() {
                 // Asked again, it is there.
                 let (again, _, took) = s.ask(*model, QUESTION, 32).await;
                 println!("MEASURE switch turn {turn}: asked again, {took:.2} s");
+                // Each has given way, right after its first replies: what it built is all there, a file a card of
+                // Qwen4's pipeline and one of Glimmer's pair, and stays as it is.
+                if turn > 0 && i == 0 {
+                    let now = saved(&dir);
+                    assert_eq!(now.len(), 3, "{now:?}");
+                    assert!(turn == 1 || now == kept, "traces built again: {now:?}");
+                    kept = now;
+                }
                 assert_eq!(again, said, "{} twice", model.name());
                 match first.get(i) {
                     Some(first) => assert_eq!(said, *first, "{} after a switch", model.name()),
@@ -183,6 +204,7 @@ fn qwen4_and_glimmer_take_turns_on_two_cards() {
             }
         }
         s.end();
+        assert_eq!(saved(&dir), kept, "a later start built its traces again");
     });
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -171,7 +171,7 @@ api-key-file = "/home/me/.config/tt-serve/key"
 **Stopping.** Ctrl-C or `SIGTERM`. It takes no new request (503), gives the replies under way `--grace` seconds, then
 ends them with an error; a second signal ends them at once. It then closes the cards, which waits for the card call
 under way: a long prompt on a model of one slot is one call, up to minutes. Stopped while it loads, it ends after the
-step under way. **Do not `kill -9` it**, and give a supervisor a timeout that covers this: a process killed with its
+step under way. Soon after a start that built its traces it also finishes writing them, which can take half a minute. **Do not `kill -9` it**, and give a supervisor a timeout that covers this: a process killed with its
 cards open can leave them needing a reset.
 
 **A lost card** ends the server with status 1, after every request it holds has failed. The cards then have to be reset,
