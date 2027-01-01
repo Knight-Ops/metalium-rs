@@ -8,10 +8,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use tt_device::Transport as Bus;
 use tt_kernels::codec::{Reader, Writer};
 use tt_kernels::mesh::{InTurns, Mesh, MeshTrace, Move};
+use tt_kernels::profile::DeviceProfile;
 use tt_kernels::session::Session;
+use tt_kernels::trace::TraceId;
 
 use super::{
-    mesh_err, Begin, EngineSend, GroupConfig, GroupJob, GroupOps, GroupRun, GroupSnapshot, SlotJob,
+    mesh_err, Begin, EngineSend, GroupConfig, GroupJob, GroupOps, GroupRun, GroupSnapshot,
+    PartRecord, SlotJob,
 };
 use crate::error::TtError;
 use crate::server::engine::ProfileOps;
@@ -179,6 +182,105 @@ impl<T: Bus> MeshCard<T> {
             group: &mut self.group,
             turn,
         }
+    }
+}
+
+impl<T: Bus + Send> MeshCard<T> {
+    /// `f` on each card's part of `trace`, in the order of the trace's cards.
+    fn each_part<R>(
+        &mut self,
+        trace: EngineTrace,
+        f: impl Fn(&mut DramBuffers, &mut Session<T>, TraceId) -> Result<R, TtError>,
+    ) -> Result<Vec<R>, TtError> {
+        let all = self.all();
+        let group = &mut *all.group;
+        let t = group.traces.get(&trace);
+        let t = t.ok_or_else(|| TtError::Device(format!("no trace of a group {trace}")))?;
+        let parts = t.cards().iter().zip(t.traces());
+        let parts = parts.map(|(&c, &id)| f(group.buffers.card_mut(c)?, group.mesh.card(c), id));
+        parts.collect()
+    }
+
+    /// [`GroupOps::replay`], and where `profiled` what each card's data movers stamped.
+    fn replayed(
+        &mut self,
+        jobs: &[GroupJob],
+        profiled: bool,
+    ) -> Result<(Vec<GroupRun>, Vec<DeviceProfile>), TtError> {
+        use std::time::Instant;
+        let all = self.all();
+        let group = &mut *all.group;
+        let mut traces = Vec::with_capacity(jobs.len());
+        // Which job each card is in, and its place there.
+        let mut at: Vec<Option<(usize, usize)>> = vec![None; group.mesh.len()];
+        for (j, job) in jobs.iter().enumerate() {
+            let t = group.traces.get(&job.trace);
+            let t =
+                t.ok_or_else(|| TtError::Device(format!("no trace of a group {}", job.trace)))?;
+            for (i, &c) in t.cards().iter().enumerate() {
+                at[c] = Some((j, i));
+            }
+            traces.push(t);
+        }
+        group.mesh.sync().map_err(mesh_err)?;
+        // Each card's inputs written and outputs read on its own thread where the transports
+        // allow it (`Mesh::each_card`): the cards' host work at once. Each call touches
+        // only its own card's buffers.
+        let buffers = group.buffers.split();
+        let writes = group.mesh.each_card(|c, s| {
+            let w = Instant::now();
+            if let Some((j, i)) = at[c] {
+                buffers.with(c, |b| b.write_trace_inputs(s, &jobs[j].inputs[i]))?;
+            }
+            Ok::<_, TtError>(w.elapsed())
+        });
+        let write = each(writes)?;
+        if profiled {
+            group.mesh.sync().map_err(mesh_err)?;
+            each(
+                group
+                    .mesh
+                    .each_card(|_, s| s.profile_start().map_err(TtError::from)),
+            )?;
+        }
+        let t1 = Instant::now();
+        group.mesh.replay_all(&traces).map_err(mesh_err)?;
+        let issue = t1.elapsed();
+        let t2 = Instant::now();
+        group.mesh.sync().map_err(mesh_err)?;
+        let wait = t2.elapsed();
+        let replay = t1.elapsed();
+        let mut profiles = Vec::new();
+        if profiled {
+            let stopped = group
+                .mesh
+                .each_card(|_, s| s.profile_stop().map_err(TtError::from));
+            let mut of: Vec<_> = each(stopped)?.into_iter().map(Some).collect();
+            let cards = traces.iter().flat_map(|t| t.cards());
+            profiles.extend(cards.filter_map(|&c| of[c].take()));
+        }
+        let reads = group.mesh.each_card(|c, s| {
+            let Some((j, i)) = at[c] else {
+                return Ok(None);
+            };
+            let r = Instant::now();
+            let out = buffers.with(c, |b| b.read_trace_outputs(s, &jobs[j].outputs[i]))?;
+            Ok::<_, TtError>(Some(GenericTraceRun {
+                outputs: out,
+                write: write[c],
+                replay,
+                read: r.elapsed(),
+            }))
+        });
+        let mut reads = each(reads)?;
+        let runs = traces.iter().map(|t| GroupRun {
+            runs: (t.cards().iter())
+                .map(|&c| reads[c].take().expect("a run a card"))
+                .collect(),
+            issue,
+            wait,
+        });
+        Ok((runs.collect(), profiles))
     }
 }
 
@@ -365,63 +467,32 @@ impl<T: Bus + Send> GroupOps for MeshCard<T> {
     }
 
     fn replay(&mut self, jobs: &[GroupJob]) -> Result<Vec<GroupRun>, TtError> {
-        use std::time::Instant;
-        let all = self.all();
-        let group = &mut *all.group;
-        let mut traces = Vec::with_capacity(jobs.len());
-        // Which job each card is in, and its place there.
-        let mut at: Vec<Option<(usize, usize)>> = vec![None; group.mesh.len()];
-        for (j, job) in jobs.iter().enumerate() {
-            let t = group.traces.get(&job.trace);
-            let t =
-                t.ok_or_else(|| TtError::Device(format!("no trace of a group {}", job.trace)))?;
-            for (i, &c) in t.cards().iter().enumerate() {
-                at[c] = Some((j, i));
-            }
-            traces.push(t);
-        }
-        group.mesh.sync().map_err(mesh_err)?;
-        // Each card's inputs written and outputs read on its own thread where the transports
-        // allow it (`Mesh::each_card`): the cards' host work at once. Each call touches
-        // only its own card's buffers.
-        let buffers = group.buffers.split();
-        let writes = group.mesh.each_card(|c, s| {
-            let w = Instant::now();
-            if let Some((j, i)) = at[c] {
-                buffers.with(c, |b| b.write_trace_inputs(s, &jobs[j].inputs[i]))?;
-            }
-            Ok::<_, TtError>(w.elapsed())
+        Ok(self.replayed(jobs, false)?.0)
+    }
+
+    fn replay_profiled(
+        &mut self,
+        job: &GroupJob,
+    ) -> Result<(GroupRun, Vec<DeviceProfile>), TtError> {
+        let (mut runs, profiles) = self.replayed(std::slice::from_ref(job), true)?;
+        Ok((runs.pop().expect("a run a trace"), profiles))
+    }
+
+    fn trace_parts(&mut self, trace: EngineTrace) -> Result<Vec<PartRecord>, TtError> {
+        self.each_part(trace, |_, s, id| {
+            Ok(PartRecord {
+                ops: s.trace_ops(id).map_err(TtError::from)?.to_vec(),
+                footprint: s.trace_footprint(id).map_err(TtError::from)?,
+            })
+        })
+    }
+
+    fn set_trace_name(&mut self, trace: EngineTrace, name: &str) -> Result<(), TtError> {
+        let named = self.each_part(trace, |b, _, id| {
+            b.name_trace(id, name.to_string());
+            Ok(())
         });
-        let write = each(writes)?;
-        let t1 = Instant::now();
-        group.mesh.replay_all(&traces).map_err(mesh_err)?;
-        let issue = t1.elapsed();
-        let t2 = Instant::now();
-        group.mesh.sync().map_err(mesh_err)?;
-        let wait = t2.elapsed();
-        let replay = t1.elapsed();
-        let reads = group.mesh.each_card(|c, s| {
-            let Some((j, i)) = at[c] else {
-                return Ok(None);
-            };
-            let r = Instant::now();
-            let out = buffers.with(c, |b| b.read_trace_outputs(s, &jobs[j].outputs[i]))?;
-            Ok::<_, TtError>(Some(GenericTraceRun {
-                outputs: out,
-                write: write[c],
-                replay,
-                read: r.elapsed(),
-            }))
-        });
-        let mut reads = each(reads)?;
-        let runs = traces.iter().map(|t| GroupRun {
-            runs: (t.cards().iter())
-                .map(|&c| reads[c].take().expect("a run a card"))
-                .collect(),
-            issue,
-            wait,
-        });
-        Ok(runs.collect())
+        named.map(|_| ())
     }
 
     fn release(&mut self, trace: EngineTrace) {

@@ -342,7 +342,7 @@ impl Point {
                 match self.devices.len() {
                     2.. => {
                         let devices = t.cards.iter().map(|&c| self.devices[c]).collect();
-                        let trace = GroupTrace::from_parts(devices, id, parts, every)?;
+                        let trace = GroupTrace::from_parts(devices, id, t.numerics, parts, every)?;
                         restored.groups.insert(t.name, trace);
                     }
                     _ => {
@@ -412,7 +412,7 @@ impl Point {
                     let at = |d| self.devices.iter().position(|of| of == d);
                     let cards = t.devices().iter().map(at).collect::<Option<Vec<_>>>();
                     let cards = cards.ok_or("a trace to keep is on another device")?;
-                    (t.id(), Numerics::Reference, cards, t.parts())
+                    (t.id(), t.numerics(), cards, t.parts())
                 }
                 _ => return Err(format!("the trace {name} is not of these cards")),
             };

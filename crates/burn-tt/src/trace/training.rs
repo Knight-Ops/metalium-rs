@@ -43,9 +43,18 @@ use super::Capturing;
 
 use crate::error::TtError;
 use crate::server::note::{self, Answers, Noted, Token};
-use crate::server::{self, BufferName, EngineTrace, InputPayload, OutputKind};
+use crate::server::{
+    self, BufferId, BufferName, Engine, EngineTrace, GenericTraceRun, InputPayload, OutputKind,
+};
 use crate::tensor::{Buffer, DramRef, TtTensor};
 use crate::TtDevice;
+
+/// A replay's inputs to write and outputs to read, as the engine numbers them.
+type Inputs = [(BufferId, InputPayload)];
+type Outputs = [(BufferId, OutputKind)];
+
+/// The reply of a replay: its step's loss and times, and what more it was run for.
+type Replaying<R> = server::Reply<Result<(StepTiming, R), TtError>>;
 
 /// Steps run op by op before the step has to be one that can be captured.
 const EAGER_STEPS: usize = 5;
@@ -77,7 +86,7 @@ pub struct StepTiming {
 /// A training step on its way ([`TracedTrainingStep::start`]).
 #[must_use = "a step that failed says so here"]
 pub struct StartedStep {
-    done: server::Reply<Result<StepTiming, TtError>>,
+    done: server::Reply<Result<(StepTiming, ()), TtError>>,
     kind: StepKind,
     note: Duration,
 }
@@ -85,7 +94,7 @@ pub struct StartedStep {
 impl StartedStep {
     /// Wait for the step: its loss, or why it failed.
     pub fn wait(self) -> Result<StepTiming, TtError> {
-        let timing = self.done.wait()??;
+        let (timing, ()) = self.done.wait()??;
         Ok(StepTiming {
             kind: self.kind,
             note: self.note,
@@ -128,11 +137,15 @@ pub struct TracedTrainingStep<S, F> {
     /// Which of the numbers offered to fused ops ([`Noted::fused`]) have moved from one step to another.
     apart: Arc<[bool]>,
     capture: Option<Captured>,
+    /// What the profile mode calls its captures ([`TracedTrainingStep::set_name`]).
+    name: Option<String>,
 }
 
 /// A captured step.
 struct Captured {
     device: TtDevice,
+    /// The contract it was captured under.
+    numerics: crate::Numerics,
     trace: EngineTrace,
     noted: Arc<Noted>,
     loss: TtTensor,
@@ -188,6 +201,16 @@ impl Captured {
             f32::from_bits(then[i]),
             f32::from_bits(now[i])
         ))
+    }
+}
+
+impl Captured {
+    fn set_name(&self, name: &str) {
+        let (id, name) = (self.trace, name.to_string());
+        let _ = server::run(self.device, move |e, _| {
+            e.set_trace_name(id, name);
+            Ok::<_, TtError>(())
+        });
     }
 }
 
@@ -386,6 +409,7 @@ where
             moved: Vec::new(),
             apart: [].into(),
             capture: None,
+            name: None,
         })
     }
 
@@ -404,6 +428,64 @@ where
         self.eager = 0;
     }
 
+    /// The capture that the next step is replayed from.
+    fn captured_step(&self) -> Result<&Captured, TtError> {
+        let none = || TtError::Device("no step of this training trace is captured yet".into());
+        self.capture.as_ref().ok_or_else(none)
+    }
+
+    /// The ops that a replay runs, in order ([`crate::TracedInference::ops`]). An error before a step is captured.
+    pub fn ops(&self) -> Result<Vec<tt_kernels::trace::OpRecord>, TtError> {
+        let id = self.captured_step()?.trace;
+        server::run(self.device, move |e, _| e.trace_ops(id))
+    }
+
+    /// What the capture costs each unit ([`crate::TracedInference::footprint`]). An error before a step is captured.
+    pub fn footprint(&self) -> Result<Vec<Option<tt_kernels::trace::UnitFootprint>>, TtError> {
+        let id = self.captured_step()?.trace;
+        server::run(self.device, move |e, _| e.trace_footprint(id))
+    }
+
+    /// The numeric contract the step was captured under, which every replay computes by, whatever is in force then.
+    /// `None` before a step is captured.
+    pub fn numerics(&self) -> Option<crate::Numerics> {
+        self.capture.as_ref().map(|c| c.numerics)
+    }
+
+    /// Name the step in the profile mode's report ([`crate::TracedInference::set_name`]), its later captures too.
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if let Some(capture) = &self.capture {
+            capture.set_name(&name);
+        }
+        self.name = Some(name);
+    }
+
+    /// Take one step as a replay whose every entry the data movers stamp
+    /// ([`crate::TracedInference::run_profiled`], whose limits it has). It is a step like any other: the state is one
+    /// on. An error, and no step, before a step is captured. Silicon only; dev-facing.
+    #[doc(hidden)]
+    pub fn run_profiled(
+        &mut self,
+        inputs: Vec<InputPayload>,
+    ) -> Result<(StepTiming, tt_kernels::profile::DeviceProfile), TtError> {
+        self.captured_step()?;
+        let inputs = self.written(inputs)?;
+        let (done, note) = self.replay(inputs, |e, trace, inputs, out| {
+            e.profile_generic_trace(trace, inputs, out)
+        })?;
+        let (timing, profile) = done.wait()??;
+        let kind = StepKind::Replayed;
+        Ok((
+            StepTiming {
+                kind,
+                note,
+                ..timing
+            },
+            profile,
+        ))
+    }
+
     /// Take one step with `inputs`, one for each input, and wait for it.
     ///
     /// A step that is refused ([`TtError::StepChanged`], or one that cannot be traced) has not run, and the state
@@ -415,6 +497,25 @@ where
     /// [`TracedTrainingStep::step`] without the wait: a replay goes on while the host prepares the next step, and
     /// notes it.
     pub fn start(&mut self, inputs: Vec<InputPayload>) -> Result<StartedStep, TtError> {
+        let inputs = self.written(inputs)?;
+        if self.capture.is_none() {
+            return self.first_steps(inputs);
+        }
+        let (done, note) = self.replay(inputs, |e, trace, inputs, out| {
+            Ok((e.run_generic_trace(trace, inputs, out)?, ()))
+        })?;
+        Ok(StartedStep {
+            done,
+            kind: StepKind::Replayed,
+            note,
+        })
+    }
+
+    /// `inputs`, one for each of the step's in order, with the buffers they are written to.
+    fn written(
+        &self,
+        inputs: Vec<InputPayload>,
+    ) -> Result<Vec<(BufferName, InputPayload)>, TtError> {
         if inputs.len() != self.inputs.len() {
             return Err(TtError::Device(format!(
                 "expected {} inputs, got {}",
@@ -423,11 +524,7 @@ where
             )));
         }
         let ids = self.inputs.iter().filter_map(buffer_of);
-        let inputs: Vec<(BufferName, InputPayload)> = ids.zip(inputs).collect();
-        match self.capture.is_some() {
-            true => self.replay(inputs),
-            false => self.first_steps(inputs),
-        }
+        Ok(ids.zip(inputs).collect())
     }
 
     /// Run the step on a copy of the state, on the host alone.
@@ -568,12 +665,13 @@ where
         let done = server::ask(self.device, move |e, ids| {
             ids.healthy()?;
             let read = e.download(ids.get(id)?)?;
-            Ok(StepTiming {
+            let timing = StepTiming {
                 loss: read.first().copied().unwrap_or(f32::NAN),
                 write_inputs,
                 replay: t2.elapsed(),
                 ..StepTiming::default()
-            })
+            };
+            Ok((timing, ()))
         })?;
         Ok(StartedStep { done, kind, note })
     }
@@ -595,8 +693,10 @@ where
         let held = held.map(|(i, b)| Ok((i, server::named_again(&b)?)));
         let changed = held.collect::<Result<Vec<(usize, Arc<Buffer>)>, TtError>>()?;
 
+        let numerics = crate::numerics(device)?;
         let mut step = StepCapture {
             device,
+            numerics,
             noted: &noted.noted,
             apart: &self.apart,
             slots: &slots,
@@ -627,8 +727,9 @@ where
         self.state = noted.state;
         self.taken += 1;
         let (trace, loss) = taken?;
-        self.capture = Some(Captured {
+        let capture = Captured {
             device,
+            numerics,
             trace,
             noted: noted.noted,
             loss: loss.clone(),
@@ -636,12 +737,28 @@ where
             slots,
             numbers,
             changed,
-        });
+        };
+        if let Some(name) = &self.name {
+            capture.set_name(name);
+        }
+        self.capture = Some(capture);
         Ok(loss)
     }
 
-    /// Replay the capture for the next step, if that is still what the step does.
-    fn replay(&mut self, inputs: Vec<(BufferName, InputPayload)>) -> Result<StartedStep, TtError> {
+    /// Replay the capture for the next step as `run` does, if that is still what the step does: the reply, and how
+    /// long the note took.
+    fn replay<R: Send + 'static>(
+        &mut self,
+        inputs: Vec<(BufferName, InputPayload)>,
+        run: impl FnOnce(
+                &mut dyn Engine,
+                EngineTrace,
+                &Inputs,
+                &Outputs,
+            ) -> Result<(GenericTraceRun, R), TtError>
+            + Send
+            + 'static,
+    ) -> Result<(Replaying<R>, Duration), TtError> {
         let t0 = Instant::now();
         let now = self.note()?;
         let Some(capture) = &self.capture else {
@@ -673,32 +790,29 @@ where
             ids.renamed(&names, &old)?;
             let inputs = ids.paired(inputs)?;
             let out = [(ids.get(loss)?, OutputKind::F32)];
-            let mut run = || {
+            let run = || {
                 if let Some(n) = numbers {
                     e.write_numbers(ids.get(n)?, &values)?;
                 }
-                e.run_generic_trace(trace, &inputs, &out)
+                run(e, trace, &inputs, &out)
             };
-            let run = run().map_err(|cause| ids.state_lost(cause))?;
+            let (run, more) = run().map_err(|cause| ids.state_lost(cause))?;
             let loss = run
                 .outputs
                 .first()
                 .and_then(|p| p.as_f32()?.first().copied());
-            Ok(StepTiming {
+            let timing = StepTiming {
                 loss: loss.unwrap_or(f32::NAN),
                 write_inputs: run.write,
                 replay: run.replay,
                 read_loss: run.read,
                 ..StepTiming::default()
-            })
+            };
+            Ok((timing, more))
         })?;
         self.state = now.state;
         self.taken += 1;
-        Ok(StartedStep {
-            done,
-            kind: StepKind::Replayed,
-            note,
-        })
+        Ok((done, note))
     }
 }
 

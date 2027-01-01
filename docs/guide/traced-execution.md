@@ -117,6 +117,9 @@ step that is still the captured one.
 - `start` queues a step without waiting for its loss (`StartedStep::wait`), so the host notes a step while the card runs
   the one before. Noting costs the host about as much as building the step's operations, without planning or queueing
   them; `StepTiming::note` has the time.
+- `ops()`, `footprint()`, `numerics()` and `set_name()` tell of the capture what they tell of an inference trace's, and are
+  refused before there is one (a name is kept for the captures to come). `run_profiled` takes the next step as a replay
+  with every entry stamped.
 - `crates/tt-mnist` is the worked example (`--adam` for changing numbers and moments, `--eager` to turn tracing off).
 - **A replay finds the padding it relies on.** An operation that took a parameter's padding to be zero at the capture
   takes it so in every replay. Where one did, the write-back zeroes the padding of the edge tiles as it copies; so does
@@ -380,6 +383,7 @@ All variables: [configuration](configuration.md). For traces:
 |---|---|
 | `step39_traces`, `step40_burn_trace` | session and Burn traces, training step, refusals, staleness |
 | `step487_traced_training`, `step490_traced_fused_training` | a traced step is the eager one bit for bit, on `TtBackend` and `Tt`: optimizers, moving numbers, refusals, checkpoints |
+| `step492_training_inspection`, `step493_group_trace_inspection` | what a traced step and a trace of several cards tell of themselves; a profiled replay (silicon) |
 | `step187_traced_generation`, `step193_fusion_decode_trace` | generation equals the eager schedule, on `TtBackend` and `Tt` |
 | `step174_trace_footprint`, `step197_trace_bytes` | sizes, bytes moved |
 | `step222_programs_for_traces`, `step226_paged_programs`, `step354_program_segments` | arena, programs put back, segments |
