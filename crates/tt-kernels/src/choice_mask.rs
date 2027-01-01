@@ -17,6 +17,7 @@ use crate::graph::OpDesc;
 use crate::index::DenseRows;
 use crate::job::{read_face_row, read_run, read_tile, slot, write_face_row, write_run};
 use crate::memo::KeptPrograms;
+use crate::pack_run::PackRun;
 use crate::runtime::SemaphoreInit;
 use crate::sfpu::expand::{self, rows};
 use crate::sfpu::kernel::SfpuSemaphores;
@@ -227,13 +228,11 @@ impl Piece {
                 math.code(&expand::word(self.block, self.col + n, n));
             });
             let pack = |pack: &mut crate::sfpu_roles::Role| {
-                for t in 0..self.block {
-                    let to = slot(half.mask, n * self.block + t);
-                    pack.pack_tile(AT_GPR, to, rows::MASK + 64 * t as u32);
-                }
+                let run = PackRun::slots(slot(half.mask, n * self.block), self.block, rows::MASK);
+                pack.extend(run.in_a_row());
             };
             if n + 1 == self.words {
-                roles.packs(None, pack);
+                roles.packs(pack);
             } else {
                 let role = &mut roles.pack;
                 role.extend(sync::take(computed, Before::PACKER));

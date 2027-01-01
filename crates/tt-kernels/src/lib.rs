@@ -74,6 +74,7 @@ mod free_list;
 mod job;
 mod laid;
 mod local_movement;
+mod pack_run;
 mod parallel;
 mod plan_context;
 mod scratch;

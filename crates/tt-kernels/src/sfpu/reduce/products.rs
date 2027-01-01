@@ -109,7 +109,7 @@ pub fn roles_products_lanes(
     crate::code::looped([
         unpack_lanes(layout, &chunk, slots, columns),
         math_lanes(layout.sems, &chunk, runs, finish),
-        pack_outputs(layout.sems, slots, Some(columns)),
+        pack_outputs(layout.sems, slots, columns),
     ])
     .unwrap_or_else(|(t, e)| {
         panic!("role {t} of a products kernel of {columns} columns: {e:?}");
@@ -351,7 +351,7 @@ pub fn roles_products(
     crate::code::looped([
         Code::plain(unpack),
         math_outputs(s, inputs, finish, None),
-        pack_outputs(s, pack_at, None),
+        pack_outputs(s, pack_at, 1),
     ])
     .unwrap_or_else(|(t, e)| panic!("role {t} of a product chunk: {e:?}"))
 }

@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use tt_isa::dm::TILE_SLOT;
-use tt_isa::tile::L1Format;
 
 use super::{
-    read_mix_fault, read_run, write_tiles, ReadMixFault, ReadMixWork, A_GPR, B_GPR, C_GPR, OUT_GPR,
-    PACK_STRIDE_GPR, UNPACK_STRIDE_GPR,
+    read_mix_fault, read_run, write_tiles, ReadMixFault, ReadMixWork, A_GPR, B_GPR, C_GPR,
+    UNPACK_STRIDE_GPR,
 };
 use crate::code::{LoopedRoles, Programs};
 use crate::datapath::tile_base_units;
@@ -18,7 +17,8 @@ use crate::matmul::{
     Arithmetic, BlockKernel, MatmulSemaphores, PackLayout, ResidentBlock, SrcRoute,
 };
 use crate::memo::KeptPrograms;
-use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW, SPILL_ROW};
+use crate::pack_run::PackRun;
+use crate::sfpu::kernel::{SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::{self, Format, LReg, Program};
 use crate::sfpu_roles::SfpuRoles;
 use crate::tensor::{DramAlloc, DramTensor, Elem, Job, Layout, Result, Step, TensorError};
@@ -45,7 +45,7 @@ pub(crate) fn mix_accum_math(
                 p.load(LReg::L1, Format::Fp32, B_ROW + o);
                 p.mul(LReg::L0, LReg::L1, LReg::L2);
             } else {
-                sfpu::ops::sigmoid_program(p, SPILL_ROW + o);
+                sfpu::ops::sigmoid_program(p);
                 p.load(LReg::L1, Format::Fp32, B_ROW + o);
                 p.mul(LReg::L7, LReg::L1, LReg::L2);
             }
@@ -101,11 +101,7 @@ impl Accumulation {
 
         roles.computes(tiles, |math| math.code(&self.math()));
 
-        roles.pack.set(PACK_STRIDE_GPR, stride);
-        roles.pack.write_from(OUT_GPR, self.acc_at, stride);
-        roles.packs(tiles, |pack| {
-            pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
-        });
+        roles.packs_run(PackRun::slots(self.acc_at, self.cols, OUT_ROW));
         roles
             .finish("hyper_read_mix sfpu")
             .map_err(TensorError::Shape)

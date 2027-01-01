@@ -1,20 +1,16 @@
 //! The kernels of the grouped norm: the sum of squares, then the scale.
 
 use tt_isa::dm::TILE_SLOT;
-use tt_isa::l1::SLOT_DATA;
-use tt_isa::tile::L1Format;
 
-use super::{
-    ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, OUT_GPR, PACK_STRIDE_GPR, UNPACK_STRIDE_GPR,
-};
+use super::{ACC_ROW, A_GPR, B_FACE1_GPR, B_GPR, C_GPR, SCALE_STRIDE_GPR, UNPACK_STRIDE_GPR};
 use crate::code::{LoopedRoles, Programs};
-use crate::datapath::{pack_dest_units, tile_base_units, unpack_datums_to_dst_gpr};
+use crate::datapath::{tile_base_units, unpack_datums_to_dst_gpr};
 use crate::memo::{KeptPrograms, Scalar};
+use crate::pack_run::PackRun;
 use crate::sfpu::kernel::{bias_row, SfpuSemaphores, A_ROW, B_ROW, C_ROW, OUT_ROW};
 use crate::sfpu::norm::{self, Statistic};
-use crate::sfpu::op_kind::BinaryOp;
 use crate::sfpu::reduce::{self, Axis, ReduceOp};
-use crate::sfpu::{self, Format, LReg, LoopPolicy, Program};
+use crate::sfpu::{row_division, Format, LReg, LoopPolicy, Program, Scope};
 use crate::sfpu_roles::{Role, SfpuRoles};
 use crate::tensor::{Result, TensorError};
 
@@ -61,27 +57,11 @@ pub(crate) fn finish_rms_math(h_cols: usize, eps: f32, live_rows: u32) -> crate:
     crate::code::Code::plain(ins)
 }
 
-/// Phase 1 math for one tile: `OUT = (A / C) * row_broadcast(B)`, matching
-/// `ops::code_for(DIV, Broadcast::Col)` followed by `ops::code_for(MUL, Broadcast::Row)` bit for bit.
+/// Phase 1 math for one tile: `OUT = (A / statistic) * row_broadcast(B)`, the statistic what
+/// [`row_division::hold`] kept of its column: `ops::code_for(DIV, Broadcast::Col)` followed by
+/// `ops::code_for(MUL, Broadcast::Row)` bit for bit.
 pub(crate) fn norm_scale_math(skip_scale: bool) -> crate::code::Code {
-    let mut div_p = Program::new();
-    sfpu::ops::binary_constants(&mut div_p, BinaryOp::Div, [0.0; 2]);
-    div_p.for_each_row_group(64, |p, o| {
-        p.load(LReg::L0, Format::Fp32, A_ROW + o);
-        p.load(LReg::L1, Format::Fp32, C_ROW + o);
-        sfpu::ops::scale_large_divisor(p, LReg::L0, LReg::L1, LReg::L3, LReg::L4);
-        p.recip(LReg::L1, LReg::L2, LReg::L3, LReg::L4, LReg::L6);
-        sfpu::ops::divide(
-            p,
-            [LReg::L0, LReg::L1],
-            LReg::L2,
-            LReg::L5,
-            [LReg::L3, LReg::L4],
-            LReg::L7,
-        );
-        p.store(LReg::L5, Format::Fp32, OUT_ROW + o);
-    });
-    let code = div_p.finish_code();
+    let code = row_division::by_held(A_ROW, OUT_ROW, Scope::TILE);
     if skip_scale {
         return code;
     }
@@ -202,19 +182,10 @@ impl Phase0 {
         }
 
         if self.inject.is_some() {
-            roles.pack.set(PACK_STRIDE_GPR, stride);
-            roles.pack.write_from(OUT_GPR, self.x_at, stride);
-            roles.packs(Some(self.cols), |pack| {
-                pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
-            });
+            roles.packs_run(PackRun::slots(self.x_at, self.cols, OUT_ROW));
         }
         if self.finalize.is_some() {
-            roles
-                .pack
-                .set(OUT_GPR, pack_dest_units(self.stat_at + SLOT_DATA));
-            roles.packs(None, |pack| {
-                pack.pack(OUT_GPR, None, OUT_ROW, L1Format::Fp32);
-            });
+            roles.packs_run(PackRun::slots(self.stat_at, 1, OUT_ROW));
         }
         roles
             .finish("hyper_write_norm p0")
@@ -234,8 +205,11 @@ impl Phase0 {
 /// `(x / broadcast_col0(stat)) * row_broadcast(scale)` into `out`.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Phase1 {
-    /// Where the strip, the scale, the statistic and the result lie.
+    /// Where the strip, the first tile's row of the scale, the statistic and the result lie.
     pub(super) at: [u32; 4],
+    /// Bytes from a tile's row of the scale to the next one's: a slot, or a face row where they lie packed in one
+    /// tile. Its second half is a face on in both.
+    pub(super) scale_step: u64,
     pub(super) cols: usize,
     pub(super) sems: SfpuSemaphores,
     pub(super) skip_scale: bool,
@@ -257,17 +231,18 @@ impl Phase1 {
 
         roles.unpack.set(UNPACK_STRIDE_GPR, stride);
         roles.unpack.read_from(A_GPR, x_at, stride);
-        roles.unpack.read_from(B_GPR, scale_at, stride);
-        roles
-            .unpack
-            .read_from(B_FACE1_GPR, scale_at + 4 * 256, stride);
+        let scale_step = tile_base_units(self.scale_step);
+        roles.unpack.set(SCALE_STRIDE_GPR, scale_step);
+        for (gpr, face) in [(B_GPR, 0), (B_FACE1_GPR, 4 * 256)] {
+            roles.unpack.read_from(gpr, scale_at + face, scale_step);
+        }
         roles.unpack.read_at(C_GPR, stat_at);
         let next = |unpack: &mut Role| {
             unpack.unpack(A_GPR, Some(UNPACK_STRIDE_GPR), A_ROW);
             // The scale's one row, of each upper face, four times over.
             for (face, gpr) in [(0, B_GPR), (1, B_FACE1_GPR)] {
                 for r in 0..4 {
-                    let step = (r == 0).then_some(UNPACK_STRIDE_GPR);
+                    let step = (r == 0).then_some(SCALE_STRIDE_GPR);
                     let row = B_ROW + 4 * face + r;
                     unpack.extend(unpack_datums_to_dst_gpr(gpr, step, 16, row));
                 }
@@ -281,18 +256,12 @@ impl Phase1 {
 
         let body = norm_scale_math(self.skip_scale);
         roles.computes(None, |math| {
-            let mut bp = Program::with_policy(LoopPolicy::Unrolled);
-            bp.broadcast_col0(C_ROW);
-            math.extend(bp.finish());
+            math.code(&row_division::hold(C_ROW, Scope::TILE));
             math.code(&body);
         });
         roles.computes(rest, |math| math.code(&body));
 
-        roles.pack.set(PACK_STRIDE_GPR, stride);
-        roles.pack.write_from(OUT_GPR, out_at, stride);
-        roles.packs(Some(self.cols), |pack| {
-            pack.pack(OUT_GPR, Some(PACK_STRIDE_GPR), OUT_ROW, L1Format::Fp32);
-        });
+        roles.packs_run(PackRun::slots(out_at, self.cols, OUT_ROW));
         roles
             .finish("hyper_write_norm p1")
             .map_err(TensorError::Shape)

@@ -119,7 +119,7 @@ pub(crate) fn is<B: Backend, C: Backend>() -> bool {
 }
 
 /// `x` as the type it is; `None` if `T` is another. Nothing is allocated.
-fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
+pub(crate) fn cast<F: 'static, T: 'static>(x: F) -> Option<T> {
     let mut slot = Some(x);
     let slot: &mut dyn Any = &mut slot;
     slot.downcast_mut::<Option<T>>()?.take()

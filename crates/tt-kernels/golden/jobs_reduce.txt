@@ -1,268 +1,268 @@
 case Sum Cols [37, 70] units 1 Off then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 716792c3
+  jobs 923c001e
 case Sum Cols [37, 70] units 3 Fresh then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs a86df6e8 2304e560
+  jobs f37a3010 2237bb24
 case Sum Cols [256, 512] units 8 Fresh then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 8e396217 7800a688 51528d46 faf5a81f 43ded640 b48df4af 15830add e3d40719
+  jobs 83d9f911 f891f893 f8481b07 79720aa7 02bd4580 e00430bc 5551e3be be2bec48
 case Sum Cols [256, 512] units 120 Captured then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 8e396217 7800a688 51528d46 faf5a81f 43ded640 b48df4af 15830add e3d40719
+  jobs 83d9f911 f891f893 f8481b07 79720aa7 02bd4580 e00430bc 5551e3be be2bec48
 case Sum Rows [37, 70] units 1 Off then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs c9e8c88f
+  jobs 0331846d
 case Sum Rows [37, 70] units 3 Fresh then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs 15826162 6ad76796 d8661b81
+  jobs 4ad4f10a 46123f7d 2b04c2e0
 case Sum Rows [256, 512] units 8 Fresh then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs c3d3542f 3a8d4fd2 f3a282c5 c6a41519 859b36ac 9a67f6e5 f5951c81 be9cd215
+  jobs f95c11f1 64f755f1 3067d913 5095df16 3c4d8c7a cfa8195b 8dab212c b2e94d42
 case Sum Rows [256, 512] units 120 Captured then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs 65a1926f cad0470f e94cf90a 96d66c44 a7cfef90 4223a11a aa65cdde 78948a8e b4fe3108 09b0f6d0 dbe654ad 1d75f1a8 f3355163 d2729eca 53f7ad73 a875a188
+  jobs e54342b3 472c1619 8382f875 b57d857b e93d4437 79f12279 5caf20f6 30a9ad55 2427cfc8 9f2cab07 1bac2f7d ad2651aa 7dd74f8e 0f1135b7 01e4249a fca1285c
 case Max Cols [37, 70] units 1 Off then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 439b67a7
+  jobs 36031f0d
 case Max Cols [37, 70] units 3 Fresh then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 72ae8179 8e407a41
+  jobs 5fdd5a7a 972e4f43
 case Max Cols [256, 512] units 8 Fresh then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 7525ca5d c74b2f10 5ea3f8ca 38d88db0 12e2e433 eb09ca1b da11dcfa 9719b6c2
+  jobs b52685d6 5be3f0d6 1d172002 9ff92d10 6e580775 5c08282b 6d3ae10b b6ba29eb
 case Max Cols [256, 512] units 120 Captured then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 7525ca5d c74b2f10 5ea3f8ca 38d88db0 12e2e433 eb09ca1b da11dcfa 9719b6c2
+  jobs b52685d6 5be3f0d6 1d172002 9ff92d10 6e580775 5c08282b 6d3ae10b b6ba29eb
 case Max Rows [37, 70] units 1 Off then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 1fd95d8d
+  jobs 039e1f88
 case Max Rows [37, 70] units 3 Fresh then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs 666fe40c f38e5a93 9b5ae75c
+  jobs cb12ab28 6ae123a0 f8d4250a
 case Max Rows [256, 512] units 8 Fresh then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 0493ec64 3b374e8a eaa1879b 872dfda4 c54d1a71 6d8649ac 8c71d71e e2bb237c
+  jobs 29126608 57dfc400 3c4701b6 8e72f567 938b4502 b605312a ac533902 1a74a2d5
 case Max Rows [256, 512] units 120 Captured then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs 0fd553d6 fb56ac88 6bba14fe 26ae24d5 fc7b9f6c efdf5844 d8c68e5d d946e929 1db35a35 38be3c58 dff2430e a5525823 5cc47936 28234071 c11ba30b 2800645c
+  jobs e593acad d6f66df7 ff8534e7 f5c7cfcb 48ecd9cb 7df28a43 baafba50 2a85cc4f 1a012cbe 58ba8d9e d75793ab a8803bc3 940d45f2 beb5e1d7 e6f2b1e1 4ff7ea0c
 case Prod Cols [37, 70] units 1 Off then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs a014418c
+  jobs 36698118
 case Prod Cols [37, 70] units 3 Fresh then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs b2333605 1730cef8
+  jobs bcf53aec f9d77763
 case Prod Cols [256, 512] units 8 Fresh then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 7e75185f 0aa78e72 7c7261f9 103fbcf3 9bc80d8c 238d3e48 d1056055 ff0ef55e
+  jobs ed5451fa 3c8ea0b7 e66fb7b3 887416b3 f635d241 459fe7e5 d3ad8913 454e9cd9
 case Prod Cols [256, 512] units 120 Captured then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 7e75185f 0aa78e72 7c7261f9 103fbcf3 9bc80d8c 238d3e48 d1056055 ff0ef55e
+  jobs ed5451fa 3c8ea0b7 e66fb7b3 887416b3 f635d241 459fe7e5 d3ad8913 454e9cd9
 case Prod Rows [37, 70] units 1 Off then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs b37f83b6
+  jobs b0e7659e
 case Prod Rows [37, 70] units 3 Fresh then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs faa2de7f 6ae758bc caeedb95
+  jobs c85089b1 b20438f1 c93850ea
 case Prod Rows [256, 512] units 8 Fresh then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs d7514826 31cb2ea8 491fc18d 143f9955 b195cfa6 fdf684f6 fd509bb7 c1f6c481
+  jobs 532e4348 3934eaa4 50794df2 46d79a4a 800b1be6 1012d252 a769f83a 135f9db4
 case Prod Rows [256, 512] units 120 Captured then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs b0eaa9a1 46cd42f6 f3a3dad1 be9a72bd 99453fef 4b938549 1d722598 4b6de415 5763262e 3dd70f16 22c65417 005e6ed6 21d14dcf 67ab33ed 209fdfd4 fdc28f9c
+  jobs 8a0b296d e03a4a36 a34c9ec3 531887d0 d2a8264c 89922653 0ef30c43 0241b9bc f3f36650 cd26d9cb 1eab5b1a a4d632a7 5c4c40ff 3bd380b9 2711e9a5 846bf4d9
 case All Cols [37, 70] units 1 Off then None
   out 37x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs d4f4fb4c
+  jobs 81224d41
 case All Cols [37, 70] units 3 Fresh then None
   out 37x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 6a33a7b8 35829a64
+  jobs 67a57668 da2d9ef4
 case All Cols [256, 512] units 8 Fresh then None
   out 256x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs c7ab4307 cccf959e e520988d 891015af 39a300aa c47e7012 642717b9 840f15e0
+  jobs c611e355 bec46af7 c6367abe 31166e75 f58794c6 e8e9061d 342cac90 5eaaf34a
 case All Cols [256, 512] units 120 Captured then None
   out 256x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs c7ab4307 cccf959e e520988d 891015af 39a300aa c47e7012 642717b9 840f15e0
+  jobs c611e355 bec46af7 c6367abe 31166e75 f58794c6 e8e9061d 342cac90 5eaaf34a
 case All Rows [37, 70] units 1 Off then None
   out 1x70 Bool at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 92cb346d
+  jobs 137425a2
 case All Rows [37, 70] units 3 Fresh then None
   out 1x70 Bool at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs 48b935ba c694db3d 35e30666
+  jobs 6e533b90 f90cad3f 1c22a68e
 case All Rows [256, 512] units 8 Fresh then None
   out 1x512 Bool at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs df6c265a 7f82b302 05dc2576 ae1c02d1 e58ade76 4c0ff26e 919a00ae 641102ae
+  jobs 034dc8c8 617261fa 8d785fbc 0f106301 ab990857 24600ef3 84722927 98e8ff58
 case All Rows [256, 512] units 120 Captured then None
   out 1x512 Bool at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs fccf2c6e 37c6de6c 95e12590 5fb6da21 f9278d0a 54013f07 ca71eedb fd209928 bfddcc64 f07b2729 817cc973 d100b363 e67311b1 77de92c4 118105f9 98213a8b
+  jobs 4cb9b7c5 3e8696b4 62400701 66c5c49e d5901bc5 9a3a875f 4958834b 33946dc6 071e83c7 fa7fbce5 ae1f934d dcd988f3 a382e076 638a02b0 f9194978 f2529895
 case Any Cols [37, 70] units 1 Off then None
   out 37x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 62474bd1
+  jobs 44d7b465
 case Any Cols [37, 70] units 3 Fresh then None
   out 37x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 33daecd2 a4bea2ed
+  jobs 5ee5d878 15d2188c
 case Any Cols [256, 512] units 8 Fresh then None
   out 256x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 0e6a6b1c 70f7e69d cc9c847d c1d2cfdd 171e9663 794a96b0 2c557442 1d783df2
+  jobs e6588afa 7dbd67ff f5891b4f a8574e27 aa824f56 0a686f82 ba816470 895b3b3f
 case Any Cols [256, 512] units 120 Captured then None
   out 256x1 Bool at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 0e6a6b1c 70f7e69d cc9c847d c1d2cfdd 171e9663 794a96b0 2c557442 1d783df2
+  jobs e6588afa 7dbd67ff f5891b4f a8574e27 aa824f56 0a686f82 ba816470 895b3b3f
 case Any Rows [37, 70] units 1 Off then None
   out 1x70 Bool at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 60e34873
+  jobs 5066103b
 case Any Rows [37, 70] units 3 Fresh then None
   out 1x70 Bool at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs e38c07dd 93031f3d c4305c22
+  jobs e9ff1bab 7cde289b e6596ed1
 case Any Rows [256, 512] units 8 Fresh then None
   out 1x512 Bool at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 155ca7da 389aa1c2 f8705be8 3c5b9bd3 a9fe2f13 70ad97bb 094ebca5 47312d40
+  jobs 184a3430 df065b30 6e34bc1f 4b65dd8f cfccd4cc f6a25d0c 348a3510 5732d6fb
 case Any Rows [256, 512] units 120 Captured then None
   out 1x512 Bool at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs e43bed6e b4dee28a 05c66a34 c5a17e74 ec44edca f3ff83ff 737537b4 1ec3eecb 4b9cca07 718244a8 b5958d13 17d5012a 2f14b927 0e184b9c f069da43 707e6700
+  jobs 60dd1238 1e095a75 0efc96a3 331a56f7 27f90db5 2090f1c0 6895da8c b86a0c15 0c73a83a 3401b5e8 c2166028 0ec3d1dd 789c8494 ab32a8f3 80821cb1 2f526139
 case BitOr Cols [37, 70] units 1 Off then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 62474bd1
+  jobs 44d7b465
 case BitOr Cols [37, 70] units 3 Fresh then None
   out 37x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 33daecd2 a4bea2ed
+  jobs 5ee5d878 15d2188c
 case BitOr Cols [256, 512] units 8 Fresh then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 0e6a6b1c 70f7e69d cc9c847d c1d2cfdd 171e9663 794a96b0 2c557442 1d783df2
+  jobs e6588afa 7dbd67ff f5891b4f a8574e27 aa824f56 0a686f82 ba816470 895b3b3f
 case BitOr Cols [256, 512] units 120 Captured then None
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 0e6a6b1c 70f7e69d cc9c847d c1d2cfdd 171e9663 794a96b0 2c557442 1d783df2
+  jobs e6588afa 7dbd67ff f5891b4f a8574e27 aa824f56 0a686f82 ba816470 895b3b3f
 case BitOr Rows [37, 70] units 1 Off then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 60e34873
+  jobs 5066103b
 case BitOr Rows [37, 70] units 3 Fresh then None
   out 1x70 F32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs e38c07dd 93031f3d c4305c22
+  jobs e9ff1bab 7cde289b e6596ed1
 case BitOr Rows [256, 512] units 8 Fresh then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 155ca7da 389aa1c2 f8705be8 3c5b9bd3 a9fe2f13 70ad97bb 094ebca5 47312d40
+  jobs 184a3430 df065b30 6e34bc1f 4b65dd8f cfccd4cc f6a25d0c 348a3510 5732d6fb
 case BitOr Rows [256, 512] units 120 Captured then None
   out 1x512 F32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs e43bed6e b4dee28a 05c66a34 c5a17e74 ec44edca f3ff83ff 737537b4 1ec3eecb 4b9cca07 718244a8 b5958d13 17d5012a 2f14b927 0e184b9c f069da43 707e6700
+  jobs 60dd1238 1e095a75 0efc96a3 331a56f7 27f90db5 2090f1c0 6895da8c b86a0c15 0c73a83a 3401b5e8 c2166028 0ec3d1dd 789c8494 ab32a8f3 80821cb1 2f526139
 case SumI32 Cols [37, 70] units 1 Off then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 7e8abb08
+  jobs 550dc810
 case SumI32 Cols [37, 70] units 3 Fresh then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 0f31aaf5 91155741
+  jobs d1fc7d49 c83b5a45
 case SumI32 Cols [256, 512] units 8 Fresh then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 08dc11bc d0ebf342 be47062a f6ddbdd0 a75056e4 fbf22639 0cf20d49 c71a5171
+  jobs 3df2a5d5 d388361a 04d6e63f 9c1074ba 212e3e02 6dba79b4 d6cbac3b 1c446014
 case SumI32 Cols [256, 512] units 120 Captured then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 08dc11bc d0ebf342 be47062a f6ddbdd0 a75056e4 fbf22639 0cf20d49 c71a5171
+  jobs 3df2a5d5 d388361a 04d6e63f 9c1074ba 212e3e02 6dba79b4 d6cbac3b 1c446014
 case SumI32 Rows [37, 70] units 1 Off then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs a439b7cb
+  jobs d1c49027
 case SumI32 Rows [37, 70] units 3 Fresh then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs 9d62040d 2cb7efbd e7823d16
+  jobs 6390f38c 94c3a878 65466b21
 case SumI32 Rows [256, 512] units 8 Fresh then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 13439ab2 5db23833 2520b35a fd6eb088 0999e087 9807d366 dc3a612b 53d616a7
+  jobs 7198bd38 06dacafc df72f17d 462a2c47 291be503 4247d05b d2e444f4 fca6434f
 case SumI32 Rows [256, 512] units 120 Captured then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs 96f6add1 8776d646 2dc018d2 f8320731 dfb6a2b5 29b105bc 791e2794 56b020fe 2b041e36 2e619c32 52d825fd f3d06d0e 1c779287 7024074f 3ba84439 4c50c56f
+  jobs d59e5849 710ff8f8 8e688b1a 3f1912c8 b59b9fe1 c0c38039 025e7059 ef62d8d7 74c866f9 af1ab9de 404b36aa 94c23b86 6ce18160 fce0a70d 06dc3104 7f33ec72
 case ProdI32 Cols [37, 70] units 1 Off then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 245f74fc
+  jobs c102025d
 case ProdI32 Cols [37, 70] units 3 Fresh then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 556b15db a659069d
+  jobs 02c17715 70a4dc1b
 case ProdI32 Cols [256, 512] units 8 Fresh then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 876157c2 02c00b0a 01aa006b a61cd729 daf0fdb0 1e843eae 191b0704 3a623fc2
+  jobs ea1c6665 b3805453 c50c14c9 f3c3720c 40955d8d a986a45e 9cb7ac51 dd785cb0
 case ProdI32 Cols [256, 512] units 120 Captured then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 876157c2 02c00b0a 01aa006b a61cd729 daf0fdb0 1e843eae 191b0704 3a623fc2
+  jobs ea1c6665 b3805453 c50c14c9 f3c3720c 40955d8d a986a45e 9cb7ac51 dd785cb0
 case ProdI32 Rows [37, 70] units 1 Off then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 775be917
+  jobs e9625666
 case ProdI32 Rows [37, 70] units 3 Fresh then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs c55c345b 709c97c9 cb0b65cd
+  jobs ff5f3ae9 5a00fd05 0c5b5fe1
 case ProdI32 Rows [256, 512] units 8 Fresh then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs f0567c02 d628782d 72f14add 0ac16208 6978462e 7bafe0e5 788ac7aa 1817b250
+  jobs d4f76c53 e5a436c5 d523279b df7c9a51 65aba892 b755efd8 77f1b322 6a898687
 case ProdI32 Rows [256, 512] units 120 Captured then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs 58b72186 7ad47b05 9fd5e6f2 a44a01f1 07c1bae3 8b369d79 204de773 4a4fc24f 35365d94 b311deb3 651f5928 7e03aaba a0b1d2ce e8eed2b3 bbe2882b bb1dc7d9
+  jobs 92bbdecd d4a90363 ba089914 641dcda3 1dd99c3b cfef78ff a27359d3 f00a95d9 e6d75af0 6a13a81b 67c3af67 468077ed 704b1a4b 3bfd9793 39b53e64 619d6c73
 case MinI32 Cols [37, 70] units 1 Off then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs a16dc747
+  jobs 080e053c
 case MinI32 Cols [37, 70] units 3 Fresh then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 7f2e64ae f1e02a6a
+  jobs e88f0694 ab4801b7
 case MinI32 Cols [256, 512] units 8 Fresh then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 019cbe04 392a2ec5 dcd1a891 5a16eb70 62c6c14d c691b2a3 e4ab8b31 8d0db16b
+  jobs 119b5ad1 2a1b40a6 ff12476d 0d481f5d d2a0d0a2 4e4f7511 8990b61e 18f02331
 case MinI32 Cols [256, 512] units 120 Captured then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 019cbe04 392a2ec5 dcd1a891 5a16eb70 62c6c14d c691b2a3 e4ab8b31 8d0db16b
+  jobs 119b5ad1 2a1b40a6 ff12476d 0d481f5d d2a0d0a2 4e4f7511 8990b61e 18f02331
 case MinI32 Rows [37, 70] units 1 Off then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs f78e6f7f
+  jobs 2571f536
 case MinI32 Rows [37, 70] units 3 Fresh then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs 62a56492 91b5b699 22cb134b
+  jobs b0d2e999 bcc4891e 359d4a49
 case MinI32 Rows [256, 512] units 8 Fresh then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 5159f7c4 9e882570 5cd1a9e0 a6bdf3fd 57040338 f4a871ff f2289c2c df45db6c
+  jobs 15cce12b 8af63ddd f28ece03 1e22445a 40eb5ee2 8524f8a0 b6a9ee81 d22d9c24
 case MinI32 Rows [256, 512] units 120 Captured then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs ddecd9f9 676a5739 aa62cf22 f997bbdd 9097a7cd 5f42d361 f989a552 e996cd72 88c3934e f669ddf1 f541c8ec c8385026 915e7946 4483f5aa df81a0ed 8c13338f
+  jobs c76ace95 10f5f70e c93d31bb 76241e35 9521d3e1 96319970 a75c9396 80ba873d 534e7664 df565160 733ba105 3d6a6bec e7c85946 65e48984 bb4311fb 7719cf87
 case MaxI32 Cols [37, 70] units 1 Off then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs 702d3af0
+  jobs 5c8e5877
 case MaxI32 Cols [37, 70] units 3 Fresh then None
   out 37x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 2
-  jobs 4867a515 d922c442
+  jobs 02c15ca1 bb5b0964
 case MaxI32 Cols [256, 512] units 8 Fresh then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs dea59a66 dbc77660 ac565e4a 2123129f f16d258d 3248164f ce54213b f9eaff2d
+  jobs c4427953 026d2536 39325e29 d71d49ea 0aaa7938 68236050 7190e09f b51c6d04
 case MaxI32 Cols [256, 512] units 120 Captured then None
   out 256x1 I32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs dea59a66 dbc77660 ac565e4a 2123129f f16d258d 3248164f ce54213b f9eaff2d
+  jobs c4427953 026d2536 39325e29 d71d49ea 0aaa7938 68236050 7190e09f b51c6d04
 case MaxI32 Rows [37, 70] units 1 Off then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 1
-  jobs cc045c1f
+  jobs 0feb4d46
 case MaxI32 Rows [37, 70] units 3 Fresh then None
   out 1x70 I32 at [[8, 1985229328, 0, 3, 0, 0, 0, 0], [4160, 4160, 4160, 4160, 4160, 4160, 4160, 4160]] jobs 3
-  jobs 16885fc2 bd0cff2b 5fde9953
+  jobs c7fa2441 1b4cfa73 399eac7b
 case MaxI32 Rows [256, 512] units 8 Fresh then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs e64e08d8 84eb98d7 b0056fce 813fa2ed c42389ac 240159ee 4b2d7230 6152e6dd
+  jobs 62eba093 d296292f 98237676 521bd789 4c72234f 3326f582 77a4ca62 ecd947ae
 case MaxI32 Rows [256, 512] units 120 Captured then None
   out 1x512 I32 at [[8, 1985229328, 0, 16, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 16
-  jobs 356f9ad5 a708b354 82159a37 99c51efc d87702f1 3fb8c07e 8b0388f1 55c8a2e3 89f291e4 2fe0634f edf252ac 4c6f4294 45447323 a789549a d79f1866 24ff9827
+  jobs da5e3373 27791400 4b3e2136 f9570f08 3093265a 5f6e9089 2795595c 198d1e28 80725837 8dc19a82 1478b459 3e448ecb 5a1e612e 7da15fd1 8b0c21dd 31c366a2
 case Max Cols [256, 512] units 1 Off then Some((269, 4286578687))
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 1
-  jobs 4d8b2cfb
+  jobs 9a1c94f3
 case Max Cols [256, 512] units 8 Captured then Some((269, 4286578687))
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs d685c28d c6b8f288 38917c2b 543b63d2 f4875d2d df06b9e3 8be4e6e7 39ec88d9
+  jobs 53c6eb3e d74709b0 522f124e aa8aa50d 9a525f09 04c3f9cd 990d07f8 d8dd5504
 case Sum Cols [256, 512] units 1 Off then Some((269, 228737632))
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 1
-  jobs d80bab70
+  jobs f95b8502
 case Sum Cols [256, 512] units 8 Captured then Some((269, 228737632))
   out 256x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [66560, 66560, 66560, 66560, 66560, 66560, 66560, 66560]] jobs 8
-  jobs 8ffcb0c7 b372eb2a 4d458b57 06f9eb21 25d5b0fb 357b427b 122fa951 337c142a
+  jobs bac7c8b1 30bf2ea8 60ffa918 d3e96071 937181ce 782694b9 ad7fac22 ce561779
 case Sum Cols [64, 65536] units 1 Fresh then None
   out 64x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920]] jobs 2
-  jobs 30d1406a 9e66f5aa
+  jobs bf477ac9 76497f76
 case Sum Cols [64, 65536] units 8 Fresh then None
   out 64x1 F32 at [[8, 1985229328, 0, 1, 0, 0, 0, 0], [2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920]] jobs 2
-  jobs 30d1406a 9e66f5aa
+  jobs bf477ac9 76497f76
 case Sum Cols [64, 65536] units 1 Fresh then Some((269, 0))
   refused: a reduction too long for one tile's programs takes no finishing kind
 case Sum Rows [65536, 64] units 1 Fresh then None
   out 1x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920]] jobs 2
-  jobs 3788eadd eabd1a46
+  jobs 0b13e897 2a2f0251
 case Sum Rows [65536, 64] units 8 Fresh then None
   out 1x64 F32 at [[8, 1985229328, 0, 2, 0, 0, 0, 0], [2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920, 2129920]] jobs 2
-  jobs 3788eadd eabd1a46
+  jobs 0b13e897 2a2f0251
 case Sum Rows [65536, 64] units 1 Fresh then Some((269, 0))
   refused: a reduction too long for one tile's programs takes no finishing kind

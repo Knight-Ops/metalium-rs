@@ -420,6 +420,70 @@ pub(crate) fn placed_run(
     Ok(Step::kernel(programs, layout.init, None))
 }
 
+/// The run's tiles each divided by its rows' root mean squares, the one column tile it takes
+/// ([`RunSlots::by_column`]): bit for bit [`placed_run`] of `kind_sfpu::DIV` by that column over `rows` rows, the
+/// column read and its reciprocals worked out once for the run ([`row_division`](crate::sfpu::row_division)).
+pub(crate) fn placed_rms_division(
+    rows: u32,
+    slots: RunSlots,
+    out: crate::sfpu::kernel::Out,
+) -> Result<Step> {
+    use crate::datapath::tile_base_units;
+    use crate::pack_run::PackRun;
+    use crate::sfpu::kernel::{plan_layout, Formats, Input, Operands, Out, A_ROW, B_ROW, OUT_ROW};
+    use crate::sfpu::{row_division, Scope};
+    use crate::sfpu_roles::{Role, SfpuRoles};
+    use tt_isa::backend::Gpr;
+    const A_GPR: Gpr = Gpr::R32;
+    const DIVISOR_GPR: Gpr = Gpr::R33;
+    const STRIDE_GPR: Gpr = Gpr::R35;
+    static KEPT: KeptPrograms<(u32, RunSlots, Out), SfpuPrograms> =
+        KeptPrograms::new("placed divisions by a root mean square");
+    let (layout, programs) = KEPT.get_or_try_build((rows, slots, out), (), |keep, k, ()| {
+        let &(rows, slots, out) = k;
+        let divisor = slots.b_at.filter(|_| slots.b_once);
+        let divisor = divisor.expect("one column of divisors for the run");
+        let layout = plan_layout(slots.tiles, Operands::ColBroadcast)
+            .map_err(|e| TensorError::Shape(e.to_string()))?;
+        let scope = Scope::rows(rows);
+        let mut tile = row_division::by_held(A_ROW, OUT_ROW, scope);
+        if out.quantized() {
+            tile = tile.then(crate::bf16::quantize_code(OUT_ROW, scope));
+        }
+        let pack = Formats {
+            input: Input::Fp32,
+            out,
+        }
+        .pack();
+
+        let stride = tile_base_units(TILE_SLOT);
+        // The tiles after the first, which brings the divisors with it.
+        let rest = Some(slots.tiles - 1);
+        let mut roles = SfpuRoles::new(slots.a_at, layout.sems);
+        roles.unpack.set(STRIDE_GPR, stride);
+        roles.unpack.read_from(A_GPR, slots.a_at, stride);
+        let next = |unpack: &mut Role| unpack.unpack(A_GPR, Some(STRIDE_GPR), A_ROW);
+        roles.unpacks(None, |unpack| {
+            unpack.unpack_tile(DIVISOR_GPR, divisor, B_ROW);
+            next(unpack);
+        });
+        roles.unpacks(rest, next);
+        roles.computes(None, |math| {
+            math.code(&row_division::hold(B_ROW, scope));
+            math.code(&tile);
+        });
+        roles.computes(rest, |math| math.code(&tile));
+        roles.packs_run(PackRun {
+            format: pack,
+            ..PackRun::slots(slots.out_at, slots.tiles, OUT_ROW)
+        });
+        let roles = roles.finish("division by a root mean square");
+        let roles = roles.map_err(TensorError::Shape)?;
+        Ok::<_, TensorError>((layout, keep.programs(roles)))
+    })?;
+    Ok(Step::kernel(programs, layout.init, None))
+}
+
 /// One output of `op` over the columns of `per` tiles at `in_at`, the last one's first `valid`
 /// columns, packed at `out_at`: [`placed_run`]'s twin for a reduction.
 pub(crate) fn placed_reduction(

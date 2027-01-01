@@ -55,6 +55,11 @@ pub(crate) mod rows {
     pub(super) const TOKENS: u32 = 4 * TILE;
     pub(super) const TAKEN: u32 = 6 * TILE;
 
+    /// [`super::shared`]'s: each page's expert, the page's before it, and its result.
+    pub(crate) const PAGE: u32 = 0;
+    pub(crate) const PAGE_BEFORE: u32 = TILE;
+    pub(crate) const SHARED: u32 = 2 * TILE;
+
     /// [`super::starts`]': each expert's picks in all, the page past its last, and its first slot plus one.
     pub(crate) const TOTALS: u32 = 0;
     pub(crate) const ENDS: u32 = TILE;
@@ -299,6 +304,30 @@ pub(crate) fn starts(experts: usize) -> Code {
     p.finish_code()
 }
 
+/// From each page's expert at [`rows::PAGE`] and the one before's at [`rows::PAGE_BEFORE`], a row a page in
+/// column 0: at [`rows::SHARED`] in column 0 the expert whose weights it reads, `none` where the page before has
+/// them, and in column 1 whether it has nothing to copy, 1 or 0. A page of `none` reads and copies nothing.
+pub(crate) fn shared(none: u32) -> Code {
+    let (page, before, reads, alone, past) = (LReg::L0, LReg::L1, LReg::L2, LReg::L3, LReg::L4);
+    let mut p = Program::new();
+    for at in [0, 4, 8, 12, 32, 36, 40, 44] {
+        p.load(page, INT, rows::PAGE + at);
+        p.load(before, INT, rows::PAGE_BEFORE + at);
+        p.mov(page, reads);
+        p.loadi_bits(alone, 1);
+        p.xor(page, before);
+        p.if_(Cond::Eq0(before), |p| {
+            p.loadi_bits(reads, none);
+            p.loadi_bits(alone, 0);
+        });
+        p.iadd_imm(page, -(none as i32), past);
+        p.if_(Cond::Gte0(past), |p| p.loadi_bits(alone, 1));
+        p.store(reads, INT, rows::SHARED + at);
+        p.store(alone, INT, rows::SHARED + at + 2);
+    }
+    p.finish_code()
+}
+
 /// Each pick's slot in place of it at [`rows::PICKS`]: its expert's first one (at [`rows::FIRST`], plus one), after
 /// the picks that expert has before this tile row (at [`rows::BEFORE`]) and in the tokens before this one here.
 /// `none` for a pick of no expert of the table.
@@ -489,6 +518,38 @@ mod tests {
                     assert_eq!(got[datum(r, c)], want, "token {r}, pick {c} of {shape:?}");
                 }
             }
+        }
+    }
+
+    /// A page reads its expert's weights unless the page before has the same; an unused one neither reads nor copies.
+    #[test]
+    fn a_page_reads_its_expert_unless_the_page_before_does() {
+        const NONE: u32 = 256;
+        let pages: Vec<u32> = (0..32)
+            .map(|p| [0, 0, 7, 7, 7, 255, NONE, NONE][p / 4])
+            .collect();
+        let before = |p: usize| if p % 4 == 0 { NO_PICK } else { pages[p - 1] };
+        let (mut of, mut above) = (vec![9; 1024], vec![9; 1024]);
+        for p in 0..32 {
+            of[datum(p, 0)] = pages[p];
+            above[datum(p, 0)] = before(p);
+        }
+        // One expert ends inside a group.
+        of[datum(2, 0)] = 3;
+        above[datum(3, 0)] = 3;
+        let mut v = Vector::new();
+        v.put_tile(rows::PAGE as usize, &of);
+        v.put_tile(rows::PAGE_BEFORE as usize, &above);
+        v.run(&shared(NONE).expand()).unwrap();
+        let got = v.tile(rows::SHARED as usize);
+        for p in 0..32 {
+            let (page, before) = (of[datum(p, 0)], above[datum(p, 0)]);
+            let same = page == before;
+            let want = [
+                if same { NONE } else { page },
+                u32::from(!same || page == NONE),
+            ];
+            assert_eq!([got[datum(p, 0)], got[datum(p, 1)]], want, "page {p}");
         }
     }
 

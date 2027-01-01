@@ -99,6 +99,7 @@ pub use ops::rounded::{
 pub use ops::sandwich::{sum_norm_add, sum_norm_add_on, NormScale, StreamSum};
 pub use ops::short_conv::{causal_conv, conv_state_shift, window_rows, ConvEpilogue, WindowRows};
 pub use ops::sigmoid::sigmoid;
+pub use ops::trained_attention::attention;
 pub use ops::{
     attention_bounded, attention_bounded_folded, attention_bounded_on, attention_online,
     attention_online_folded, attention_partials, attention_partials_folded, attention_sinks,

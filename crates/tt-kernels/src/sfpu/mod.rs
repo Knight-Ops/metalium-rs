@@ -47,6 +47,7 @@ pub mod ops;
 pub mod reduce;
 pub mod round;
 pub(crate) mod route;
+pub(crate) mod row_division;
 pub mod scan;
 mod scope;
 pub mod select;
@@ -833,6 +834,12 @@ impl Program {
         self.recip_specials(x, d, t0, t1, max);
     }
 
+    /// A Newton step of `y` towards `1/x`: `y += y (1 - x y)`; `t` scratch.
+    pub(crate) fn recip_step(&mut self, x: LReg, y: LReg, t: LReg) {
+        self.nmad(x, y, LReg::ONE, t);
+        self.mad(t, y, y, y);
+    }
+
     /// [`Program::recip`]'s first stage: the seed and its two steps, scaled where `|x| > 2^100`.
     pub(crate) fn recip_steps(&mut self, x: LReg, d: LReg, t0: LReg, t1: LReg, max: LReg) {
         assert!(d != x && t0 != x && t1 != x && d != t0 && d != t1 && t0 != t1);
@@ -845,19 +852,15 @@ impl Program {
                 p.loadi_bits(max, 0x1f80_0000); // 2^-64
                 p.mul(x, max, t1);
                 p.approx_recip(t1, d);
-                for _ in 0..2 {
-                    p.nmad(t1, d, LReg::ONE, t0);
-                    p.mad(t0, d, d, d);
-                }
+                p.recip_step(t1, d, t0);
+                p.recip_step(t1, d, t0);
                 p.mul(d, max, d);
                 p.loadi_bits(max, f32::MAX.to_bits());
             },
             |p| {
                 p.approx_recip(x, d);
-                for _ in 0..2 {
-                    p.nmad(x, d, LReg::ONE, t0);
-                    p.mad(t0, d, d, d);
-                }
+                p.recip_step(x, d, t0);
+                p.recip_step(x, d, t0);
             },
         );
     }
@@ -949,6 +952,18 @@ impl Program {
     pub fn for_each_two_row_groups(&mut self, rows: u32, body: impl Fn(&mut Self, u32)) {
         assert!(self.scope.is_whole_tile(), "pairs of a whole tile's");
         self.row_loop(rows, 4, body);
+    }
+
+    /// `body`, once per row group that holds column 0 of the rows this program computes, at the offset it is
+    /// handed: what is one value a row is computed there alone.
+    pub(crate) fn for_each_first_column_group(&mut self, body: impl Fn(&mut Self, u32)) {
+        if self.scope.is_whole_tile() {
+            for face in [0, 32] {
+                self.row_loop(16, 4, |p, o| body(p, face + o));
+            }
+        } else {
+            (self.scope.column_zero().row_groups()).for_each(|o| body(self, o));
+        }
     }
 
     fn row_loop(&mut self, rows: u32, step: u16, body: impl Fn(&mut Self, u32)) {

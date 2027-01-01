@@ -237,6 +237,24 @@ impl<T: Transport> Session<T> {
         Ok(Some(packed))
     }
 
+    /// `a`'s packed row ([`tensor::pack_row`]) where one is kept or a capture may keep one: written by the op that made
+    /// `a`, or a constant's ([`Session::constant_twin`]). For an op that reads one row of `a` and takes its tiles whole
+    /// without; noted as the capture's read.
+    pub(super) fn kept_packed_row(
+        &mut self,
+        a: &DramTensor,
+    ) -> Result<Option<DramTensor>, TensorError> {
+        let units = self.spread_for(a.cols / 32).max(1);
+        let twin = match self.packed_twin(a).filter(|t| t.elem == a.elem).cloned() {
+            None => self.constant_twin(a, units, RESET_BUDGET)?,
+            made => made,
+        };
+        if let (Some(twin), true) = (&twin, self.capture.is_some()) {
+            self.twins.note_read(twin);
+        }
+        Ok(twin)
+    }
+
     /// Each constant's twin left stale by an in-place write ([`Session::drop_twin`]) packed again
     /// from its operand's new row, into the same tensor a trace reads, and kept as its twin once
     /// more: queued before a replay or a capture, after the write.

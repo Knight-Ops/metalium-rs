@@ -77,8 +77,7 @@ pub(super) fn exp_poly(p: &mut Program, d: LReg, [magic, t, r, c]: [LReg; 4]) {
 pub(super) fn exp_range(p: &mut Program, x: LReg, d: LReg, [k, t]: [LReg; 2]) {
     // The range: below `ln 2^-126` a zero, above `ln f32::MAX` infinity
     // (which a positive NaN also passes), and a NaN restored.
-    p.loadi_bits(k, 0xc2ae_ac50); // -87.336544
-    p.if_(Cond::Less(x, k), |p| p.mov(LReg::ZERO, d));
+    exp_floor(p, x, d, k);
     if p.scope().exponents_are_nonpositive() {
         return;
     }
@@ -94,6 +93,12 @@ pub(super) fn exp_range(p: &mut Program, x: LReg, d: LReg, [k, t]: [LReg; 2]) {
     p.and(x, k, t);
     p.loadi_bits(k, 0x7f80_0000);
     p.if_(Cond::Less(k, t), |p| p.loadi_bits(d, 0x7fc0_0000));
+}
+
+/// [`exp_range`]'s lower end alone, all that a nonpositive `x` needs: `d` a zero where `e^x` would be denormal.
+pub(super) fn exp_floor(p: &mut Program, x: LReg, d: LReg, k: LReg) {
+    p.loadi_bits(k, 0xc2ae_ac50); // -87.336544
+    p.if_(Cond::Less(x, k), |p| p.mov(LReg::ZERO, d));
 }
 
 /// [`exp_program`]'s derived bound, relative to `e^x`.

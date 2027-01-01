@@ -630,7 +630,8 @@ fn others(line: &mut impl FnMut(String, Vec<u32>)) {
     words.extend(plain_words(&super::candidates::finish()));
     line("candidates".into(), words);
 
-    line("solve".into(), plain_words(&solve::program()));
+    line("solve, held".into(), plain_words(&solve::hold()));
+    line("solve, a tile".into(), plain_words(&solve::tile()));
 
     line(
         "add by index".into(),

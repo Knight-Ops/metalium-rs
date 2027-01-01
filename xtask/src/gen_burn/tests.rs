@@ -7,7 +7,7 @@ const SAMPLE: &str = r#"
 pub trait FloatTensorOps<B: Backend> {
     /// A comment with a { brace.
     fn float_add(lhs: FloatTensor<B>, rhs: FloatTensor<B>) -> FloatTensor<B>;
-    fn float_zeros(shape: Shape, device: &Device<B>, dtype: FloatDType) -> FloatTensor<B> {
+    fn float_full(shape: Shape, device: &Device<B>, dtype: FloatDType) -> FloatTensor<B> {
         let x = "}";
         todo!()
     }
@@ -24,7 +24,7 @@ fn parses_required_and_defaulted_methods_across_lines() {
     let names: Vec<&str> = m.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(
         names,
-        ["float_add", "float_zeros", "float_sort_with_indices"]
+        ["float_add", "float_full", "float_sort_with_indices"]
     );
     assert_eq!(m[1].args[1], ("device".into(), "&Device<B>".into()));
     assert_eq!(m[2].ret.as_deref(), Some("(FloatTensor<B>, IntTensor<B>)"));
@@ -40,7 +40,7 @@ fn unsupported_methods_name_arguments_without_reading_tensor_values() {
     assert!(out.contains("crate::unsupported::fail(\"float_add\""));
     assert!(out.contains("crate::unsupported::context(&lhs)"));
     assert!(out.contains("crate::report::enter(\"float_add\", false)"));
-    assert!(!out.contains("fn float_zeros"));
+    assert!(!out.contains("fn float_full"));
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn a_trait_may_repeat_across_lists_but_a_method_may_not() {
     let traits = [("FloatTensorOps", m)];
     let split = [
         ("FloatTensorOps", &["float_add"][..]),
-        ("FloatTensorOps", &["float_zeros"][..]),
+        ("FloatTensorOps", &["float_full"][..]),
     ];
     assert!(check_overridden(&traits, &split).is_ok());
     let twice = [

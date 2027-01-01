@@ -29,6 +29,7 @@ enum Kernel {
     Count { k: usize, experts: usize },
     Starts { experts: usize },
     Slots { k: usize, experts: usize, none: u32 },
+    Shared { none: u32 },
 }
 
 /// A kernel's tiles in L1 and its programs.
@@ -47,6 +48,7 @@ impl Kernel {
             Kernel::Count { .. } => (&[rows::PICKS], &[rows::COUNTS]),
             Kernel::Starts { .. } => (&[rows::TOTALS], &[rows::ENDS, rows::STARTS]),
             Kernel::Slots { .. } => (&[rows::PICKS, rows::FIRST, rows::BEFORE], &[rows::PICKS]),
+            Kernel::Shared { .. } => (&[rows::PAGE, rows::PAGE_BEFORE], &[rows::SHARED]),
         }
     }
 
@@ -81,6 +83,7 @@ impl Kernel {
                 Kernel::Count { k, experts } => route::count(k, experts),
                 Kernel::Starts { experts } => route::starts(experts),
                 Kernel::Slots { k, experts, none } => route::slots(k, experts, none),
+                Kernel::Shared { none } => route::shared(none),
             };
             let mut roles = SfpuRoles::new(read_at[0], sems);
             roles.unpacks(None, |unpack| {
@@ -89,7 +92,7 @@ impl Kernel {
                 }
             });
             roles.computes(None, |math| math.code(&code));
-            roles.packs(None, |pack| {
+            roles.packs(|pack| {
                 for (&slot, &row) in made_at.iter().zip(makes) {
                     pack.pack_tile(AT_GPR, slot, row);
                 }
@@ -246,6 +249,72 @@ pub(crate) fn starts(
     let jobs = vec![kernel.job(totals.read(kernel.reads[0]), writes)];
     let desc = OpDesc::new("route starts", [picked], [&ends, &first]);
     Ok((Starts { ends, first }, jobs, desc))
+}
+
+/// Which pages of `page_ids` (`[P, 1]`) share the weights of the page before them, groups of `group` pages apart:
+/// I32 `[P, 2]`, the expert whose weights page `p` reads, `none` where the page before has the same, and 1
+/// where it has nothing to copy. A page of `none` reads and copies nothing.
+pub(crate) fn shared_pages(
+    alloc: &mut DramAlloc,
+    page_ids: &DramTensor,
+    none: u32,
+    group: usize,
+) -> Result<Work> {
+    assert!(
+        group > 1 && 16 % group == 0,
+        "groups of {group} across faces"
+    );
+    let kernel = Kernel::Shared { none }.built()?;
+    let out = DramTensor::alloc_elem(alloc, page_ids.rows, 2, Elem::I32)?;
+    let to = out.tensor_ref();
+    let &[pages, before] = &kernel.reads[..] else {
+        unreachable!("two tiles");
+    };
+    // Each page's expert one row down, but none into a group's first: those keep what no expert is.
+    const ROW: u32 = 16 * 4;
+    const FACES_BELOW: u16 = 2 * 256 * 4;
+    let data = before + SLOT_DATA;
+    let fill = words::Fill {
+        op: words::FillOp::Words,
+        value: NO_PICK,
+        valid: fill::param(1, 1),
+        dst: before,
+    };
+    let copy = |src: u32, dst: u32, count: usize, stride: u32, reps: u32, steps| {
+        words::L1Copy {
+            op: words::CopyOp::Words,
+            src,
+            dst,
+            count: count as u32,
+            src_stride: stride,
+            dst_stride: stride,
+            reps,
+            steps,
+        }
+        .encode()
+    };
+    let jobs = (0..out.grid()[0])
+        .map(|r| {
+            let mut reads = vec![
+                read_tile(page_ids.tile(r, 0), pages, r),
+                fill.encode(),
+                // The datum a fill leaves, from the one beside it.
+                copy(data + 4, data, 1, 4, 0, words::RepSteps::NONE),
+            ];
+            let both = words::RepSteps {
+                src: FACES_BELOW,
+                dst: FACES_BELOW,
+            };
+            reads.extend((1..group as u32).map(|i| {
+                let (src, dst) = (pages + SLOT_DATA + (i - 1) * ROW, data + i * ROW);
+                copy(src, dst, 16 / group, group as u32 * ROW, 2, both)
+            }));
+            let writes = write_run(kernel.makes[0], &to, r..r + 1).to_vec();
+            kernel.job(reads, writes)
+        })
+        .collect();
+    let desc = OpDesc::new("shared pages", [page_ids], [&out]);
+    Ok(Work { out, jobs, desc })
 }
 
 /// Each pick's slot: I32 `[t, k]`, [`RouteShape::sentinel`] for a pick not on the card.

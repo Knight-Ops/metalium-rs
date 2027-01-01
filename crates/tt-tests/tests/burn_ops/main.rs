@@ -46,6 +46,7 @@ mod step35_burn_rank_n;
 mod step47_burn_activations;
 mod step494_conv_backward;
 mod step495_pool_tables;
+mod step497_trained_ops;
 mod step61_burn_gather;
 mod step63_burn_full_reduce;
 mod step64_burn_native_broadcast;

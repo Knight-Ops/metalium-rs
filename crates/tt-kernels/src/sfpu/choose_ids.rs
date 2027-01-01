@@ -26,17 +26,15 @@ use tt_isa::compact::Compact;
 use tt_isa::dm::words::{Fill, FillOp};
 use tt_isa::dm::TILE_SLOT;
 use tt_isa::isa::Instruction;
-use tt_isa::l1::SLOT_DATA;
 use tt_isa::sync::{self, Semaphore, Unit};
 
 use super::choose::{self, At, Lay, Order, CUT_ROUNDS, LAST, NONE};
 use super::{Cond, Format, LReg, LoopPolicy, Program};
 use crate::code::Code;
-use crate::datapath::{
-    pack_tile_from_dst, state_id, tile_unpack_prelude, unpack_datums_to_dst, unpack_tile_to_dst,
-};
+use crate::datapath::{state_id, tile_unpack_prelude, unpack_datums_to_dst, unpack_tile_to_dst};
 use crate::job::slot;
 use crate::l1::{PlanError, Requirements};
+use crate::pack_run::PackRun;
 use crate::runtime::SemaphoreInit;
 
 /// Places one job chooses among: what `Dst` holds beside the bisection's state.
@@ -302,9 +300,8 @@ pub fn roles(layout: &Layout, node: Node) -> crate::code::LoopedRoles {
 
     let mut pack = vec![state_id()];
     let tiles_to = |pack: &mut Vec<Instruction>, at: u32| {
-        for t in 0..n {
-            pack.extend(pack_tile_from_dst(slot(at, t) + SLOT_DATA, 64 * t as u32));
-        }
+        let run = PackRun::slots(at, n, 0);
+        pack.extend(run.in_a_row());
     };
     if !node.last {
         pack.extend(sync::take(layout.keyed, Before::PACKER));
