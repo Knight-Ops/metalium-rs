@@ -4,7 +4,9 @@ use burn_backend::TensorMetadata;
 
 use tt_kernels::mesh::Begin;
 
-use super::capture::{first_outputs, forgetting_failures, own_buffer, write_back, Step, Updates};
+use super::capture::{
+    first_outputs, forgetting_failures, own_buffer, write_back, Copies, Step, Updates,
+};
 use super::passes::{capture_planned, Captures};
 use super::{may_build, Capturing, Donation};
 use crate::error::TtError;
@@ -192,7 +194,11 @@ impl TracedInference {
             let kind = OutputKind::of(out);
             out_info.push((d.buffer.id, kind, [d.buffer.rows, d.buffer.cols]));
         }
-        let held_state = write_back(updates, &[device])?;
+        let copies = match step {
+            Step::Inference => Copies::Together,
+            Step::Training => Copies::Apart,
+        };
+        let held_state = write_back(updates, &[device], copies)?;
         guard.open = false;
         let id = server::run(device, |e, _| e.end_trace())?;
         let wanted = out_info.iter().map(|&(id, kind, _)| (id, kind)).collect();

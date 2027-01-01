@@ -17578,3 +17578,9 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   --filter smollm2_decode_traced --filter vit_tiny_forward_traced`, before, after, after, before on a quiet host, `1798788008`-`1798788057`, `ce751074` against `7e4c3d86`): SmolLM2-135M's
   traced decode step 7.93 and 7.88 ms before, 7.79 and 7.75 after, its replay 7.34 and 7.34 -> 7.19 and 7.19; 392 ops in each. ViT-tiny's forward pass 6.09
   and 6.04 -> 5.91 and 5.87.
+- **A trace's state written back in one op** (2027-01-01, reference contract, `cargo xtask bench`, one binary with a switch that is not kept, turn about, medians
+  of three runs in training and nine replays in inference). Against an op a tensor: SmolLM2-135M's traced decode step 7.95, 7.94 and 7.90 -> 7.76, 7.79 and 7.78 ms, its replay 7.35,
+  7.35 and 7.34 -> 7.19, 7.19 and 7.20 (card 0, `1798798338`-`1798798398`); ViT-tiny, which has no state, 5.88-6.05 and 6.02-6.06, so that the entry
+  before this one's 2-3% for it was not the change's. The transformer on two cards 3.85-3.88 -> 3.96-3.98 ms, slower (`1798798046`-`1798798116`), and MNIST on
+  two cards 1.44-1.45 and 1.43-1.45 (`1798797543`-`1798797769`, two builds). One card's training step, which had the one op before: no difference (`1798798479`-`1798798620`).
+  So one card's inference writes its state back in one op, and a training trace of parameters by an op a tensor.
