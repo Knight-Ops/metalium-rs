@@ -105,7 +105,7 @@ usage: tt-mnist [--card N | --cards 0,1 | --data-parallel 0,1] [--tiles T] [--ep
                 as inputs (one device, not --data-parallel)
   --hidden H    hidden layer sizes, comma-separated (default 512,256: 784-512-256-10, 535k params)
   --eager       train op by op instead of with a hardware trace (the trace, which captures one of
-                the first steps and replays the rest, is the default on one card without --fusion)
+                the first steps and replays the rest, is the default on one card)
   --train-trace train with a hardware trace (the default where it applies)
   --fusion      enable Burn kernel fusion on device
   --data-parallel 0,1
@@ -300,10 +300,10 @@ impl Flags {
                 }
             },
         };
-        // Traced unless asked not to, where traced training exists: one card a replica, no fusion.
+        // Traced unless asked not to, where traced training exists: one card a replica.
         // It is the fastest way on every tile.
         let one_card = matches!(topology, Topology::Single { .. });
-        let training = match self.train_trace.unwrap_or(one_card && !self.fusion) {
+        let training = match self.train_trace.unwrap_or(one_card) {
             false => Training::Eager,
             true if self.resident => Training::Traced(Batches::Resident),
             true => Training::Traced(Batches::Written),
@@ -381,7 +381,8 @@ mod tests {
         for (line, training) in [
             ("", written),
             ("--eager", Training::Eager),
-            ("--fusion", Training::Eager),
+            ("--fusion", written),
+            ("--fusion --eager", Training::Eager),
             ("--fusion --train-trace", written),
             ("--cards 0,1", Training::Eager),
             ("--data-parallel 0,1", written),

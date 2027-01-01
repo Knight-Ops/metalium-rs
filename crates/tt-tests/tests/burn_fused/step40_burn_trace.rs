@@ -182,19 +182,29 @@ fn traced_training_step_updates_weights_in_place_and_reduces_loss() {
     not(feature = "silicon"),
     ignore = "model workload, silicon tier: cargo xtask silicon --release --filter step40_burn_trace"
 )]
-fn transformer_traced_training_runs_and_loss_decreases() {
+fn a_traced_transformer_trains_as_the_eager_one() {
+    use burn::backend::Autodiff;
+    use tt_mnist::transformer::{self as tf, Run};
+    const STEPS: usize = 8;
     with_device(Config::default(), |device| {
-        let weights = tt_mnist::transformer::init(59);
-        let run = tt_mnist::transformer::train_traced(&weights, 6, &device)
-            .expect("train_traced should succeed on TinyTransformer");
-        assert_eq!(run.losses.len(), 6);
-        assert!(run.warm < 6, "no step was replayed");
-        assert!(run.losses[0] > 0.0);
-        assert!(
-            run.losses[2] < run.losses[0],
-            "traced transformer loss should decrease: {:?} -> {:?}",
-            run.losses[0],
-            run.losses[2]
+        let weights = tf::init(59);
+        let same = |on: &str, eager: Run, traced: Result<Run, String>| {
+            let traced = traced.unwrap_or_else(|e| panic!("{on}: {e}"));
+            assert!(traced.warm < STEPS, "{on}: no step was replayed");
+            let bits = |run: &Run| run.losses.iter().map(|l| l.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&traced), bits(&eager), "{on}");
+            let l = &traced.losses;
+            assert!(l[2] < l[0], "{on}: {} -> {}", l[0], l[2]);
+        };
+        same(
+            "TtBackend",
+            tf::train::<Autodiff<TtBackend>>(&weights, STEPS, &device),
+            tf::train_traced::<Autodiff<TtBackend>>(&weights, STEPS, &device),
+        );
+        same(
+            "Tt",
+            tf::train::<Autodiff<burn_tt::Tt>>(&weights, STEPS, &device),
+            tf::train_traced::<Autodiff<burn_tt::Tt>>(&weights, STEPS, &device),
         );
     });
 }

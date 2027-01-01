@@ -93,10 +93,20 @@ step that is still the captured one.
   the optimizer computes them. A number that was the same in every step noted is built into the capture. Each of the others
   is written to the card before the replay, all in one transfer, and the operations read it there (`Session::numbers`).
   Only a sum, a product and a quotient with a number can read one. Any other parameter is part of the step.
+- **On `Autodiff<Tt>` the captured operations are fused.** A fused operation has its numbers built in. One that is found to
+  have moved is run by an operation of its own from the next note on, which can read it; the rest of the chain stays fused.
+  This can make the first steps op by op one more. Operations run on the fusion thread under the caller's stream, so the
+  note follows the stream (`crates/burn-tt/src/server/note.rs`), and what the caller had queued runs before the step is noted.
 - **The state is whatever the step carries on** (`StepState`): the parameters, the optimizer's moments, running statistics.
   Every tensor of it that the step changes is written back at the end of the replay, all in one operation, and `state()`
   has the card's own buffers with what the optimizer counts on the host. A record of it is a checkpoint like an eager
   run's.
+- **A step is captured twice, and again where it is refused for room**, as an inference step is: a plan pass for
+  [L1 residency](l1-residency.md), then the planned capture ([what a capture refuses](#what-a-capture-refuses)). Each
+  capture runs the step, and the step must be taken once, so what it changes is first copied on the card and put back
+  before the next capture (`trace/training/step_capture.rs`). Refused for good, the step has not run, and the state is as
+  it was. The copies go once there is a trace. If they would take more than a quarter of the free GDDR there are none, and
+  the step is captured once, unplanned.
 - **A step that a replay would get wrong is refused** before it runs (`TtError::StepChanged`), and the state stays as it
   was: another operation, shape or operand, another value of a number that is built in, a tensor made on the host with other
   values. `capture_again()` drops the capture, and the next step is captured anew, with the numbers that moved read from the
@@ -108,6 +118,9 @@ step that is still the captured one.
 - `start` queues a step without waiting for its loss (`StartedStep::wait`), so the host notes a step while the card runs
   the one before. Noting costs the host about as much as building the step's operations, without planning or queueing
   them; `StepTiming::note` has the time.
+- `ops()`, `footprint()`, `numerics()` and `set_name()` tell of the capture what they tell of an inference trace's, and are
+  refused before there is one (a name is kept for the captures to come). `run_profiled` takes the next step as a replay
+  with every entry stamped.
 - `crates/tt-mnist` is the worked example (`--adam` for changing numbers and moments, `--eager` to turn tracing off).
 - **A replay finds the padding it relies on.** An operation that took a parameter's padding to be zero at the capture
   takes it so in every replay. Where one did, the write-back zeroes the padding of the edge tiles as it copies; so does
@@ -115,7 +128,8 @@ step that is still the captured one.
   ([adding an op](adding-an-op.md#padding-declared)).
 - A training capture keeps nothing derived from a parameter (a kept transpose, relaid convolution weights): a later
   replay writes the parameter and would read the copy stale. A data-parallel step split over several traces uses
-  `capture_training` for the same reason.
+  `capture_training` for the same reason. Its pairs, and a `GroupTrace`'s, are written back by an operation a tensor,
+  which joins the one that computed it; the state that an inference capture on one card returns, in one operation.
 - A data-parallel step over traces (`capture_training`, `GroupTrace`) notes nothing: a number that changes, or an
   optimizer's state that is not among the pairs it is given, stays what it was in the captured step, and nothing refuses
   it. SGD without momentum at one learning rate is right in it.
@@ -203,7 +217,8 @@ Both cost replay time, so a model whose traces fit runs faster. `footprint()` re
 By default a trace keeps every intermediate its capture allocated. With `burn_tt::set_capture_reuse(device, true)` (or
 `TT_CAPTURE_REUSE=1`) a tensor made and freed inside the capture gives its slots to later allocations of the same
 capture. It is safe because every op ends in a barrier that counts the earlier ones; on one unit it does nothing.
-`TracedGenerator` turns it on for prefill chunks (`TT_CHUNK_REUSE=0` off), and `tt-serve` for whole models.
+It holds for training captures too. `TracedGenerator` turns it on for prefill chunks (`TT_CHUNK_REUSE=0` off), and
+`tt-serve` for whole models.
 
 **A session's traces also share this memory with each other** (`Session::set_scratch_sharing`, on for `TracedInference`;
 `TT_SCRATCH_SHARING=0` off). Together they hold the union of what each needs, not the sum, which is what lets two Qwen4
@@ -368,6 +383,9 @@ All variables: [configuration](configuration.md). For traces:
 | Gate (`crates/tt-tests/tests/`) | Covers |
 |---|---|
 | `step39_traces`, `step40_burn_trace` | session and Burn traces, training step, refusals, staleness |
+| `step487_traced_training`, `step490_traced_fused_training` | a traced step is the eager one bit for bit, on `TtBackend` and `Tt`: optimizers, moving numbers, refusals, checkpoints |
+| `step496_training_residency` | a traced step planned for L1 residency is taken once and is the eager one bit for bit |
+| `step492_training_inspection`, `step493_group_trace_inspection` | what a traced step and a trace of several cards tell of themselves; a profiled replay (silicon) |
 | `step187_traced_generation`, `step193_fusion_decode_trace` | generation equals the eager schedule, on `TtBackend` and `Tt` |
 | `step174_trace_footprint`, `step197_trace_bytes` | sizes, bytes moved |
 | `step222_programs_for_traces`, `step226_paged_programs`, `step354_program_segments` | arena, programs put back, segments |

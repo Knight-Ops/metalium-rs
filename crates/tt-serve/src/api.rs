@@ -2,9 +2,10 @@
 //! each streamed as server-sent events when asked.
 //!
 //! What is not served is refused by name (HTTP 400), never ignored: more than one choice (`n`),
-//! log probabilities, penalties and `min_p` other than their neutral values, `echo`, `suffix`,
-//! `best_of`, a prompt of several strings; and, for a model whose replies cannot be held to a
-//! grammar, a `tool_choice` that forces a call and JSON modes.
+//! penalties but `presence_penalty`, and `min_p`, other than their neutral values, `echo`, `suffix`,
+//! `best_of`, a prompt of several strings; for a model whose replies cannot be held to a
+//! grammar, a `tool_choice` that forces a call and JSON modes; and for one whose logits cannot be read,
+//! `presence_penalty` and log probabilities.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -47,7 +48,9 @@ pub struct AppState {
     pub jobs: mpsc::Sender<Job>,
     /// The engine's cache positions: a prompt and its reply fit in them.
     pub max_len: usize,
-    /// The engine can hold a reply to its tools' schemas, or to one of its own ([`Rules`](crate::grammar::Rules)).
+    /// The engine gives the logits a token was chosen from, and can choose again: hold a reply to its tools'
+    /// schemas, or to one of its own ([`Rules`](crate::grammar::Rules)), and do what
+    /// [`OfLogits`](crate::engine::OfLogits) asks.
     pub chooses_again: bool,
     pub created: u64,
     pub watch: Watch,

@@ -579,7 +579,10 @@ fn looped_unpack(
         }
         (Operands::Binary | Operands::ColBroadcast, Some(b)) => set(&mut unpack, B_GPR, b),
         (Operands::Ternary, Some(b)) => {
-            set(&mut unpack, B_GPR, b);
+            match layout.b_once {
+                true => unpack.extend(backend::set_gpr(B_GPR, base(b))),
+                false => set(&mut unpack, B_GPR, b),
+            }
             let c = layout.c_at.expect("a ternary layout has C slots");
             set(&mut unpack, C_GPR, c);
         }
@@ -638,7 +641,8 @@ fn stepped_tiles(layout: &Layout, operands: Operands) -> Vec<Instruction> {
             unpack.extend(unpack_datums_to_dst_gpr(B_GPR, step, TILE_DATUMS, B_ROW));
         }
         Operands::Ternary => {
-            unpack.extend(unpack_datums_to_dst_gpr(B_GPR, step, TILE_DATUMS, B_ROW));
+            let b_step = b_step(layout);
+            unpack.extend(unpack_datums_to_dst_gpr(B_GPR, b_step, TILE_DATUMS, B_ROW));
             unpack.extend(unpack_datums_to_dst_gpr(C_GPR, step, TILE_DATUMS, C_ROW));
         }
         Operands::RowBroadcast => {
@@ -664,7 +668,7 @@ fn stepped_chunks(layout: &Layout, operands: Operands, input: Input) -> Vec<Inst
     let mut tiles = vec![(A_GPR, step)];
     match operands {
         Operands::Binary | Operands::ColBroadcast => tiles.push((B_GPR, b_step(layout))),
-        Operands::Ternary => tiles.extend([(B_GPR, step), (C_GPR, step)]),
+        Operands::Ternary => tiles.extend([(B_GPR, b_step(layout)), (C_GPR, step)]),
         _ => {}
     }
     let mut unpack = Vec::new();
@@ -819,7 +823,7 @@ fn roles_unrolled(
                 (Operands::Binary | Operands::ColBroadcast, Some(b)) => tiles.push(b_slot(b, n)),
                 (Operands::Ternary, Some(b)) => {
                     let c = layout.c_at.expect("a ternary layout has C slots");
-                    tiles.extend([slot(b, n), slot(c, n)]);
+                    tiles.extend([b_slot(b, n), slot(c, n)]);
                 }
                 (Operands::Unary, _) => {}
                 _ => panic!("{operands:?} with no B slots"),
@@ -845,7 +849,7 @@ fn roles_unrolled(
                 unpack.extend(unpack_tile_to_dst(b_slot(b, n), B_ROW));
             }
             (Operands::Ternary, Some(b)) => {
-                unpack.extend(unpack_tile_to_dst(slot(b, n), B_ROW));
+                unpack.extend(unpack_tile_to_dst(b_slot(b, n), B_ROW));
                 let c = layout.c_at.expect("a ternary layout has C slots");
                 unpack.extend(unpack_tile_to_dst(slot(c, n), C_ROW));
             }
@@ -922,6 +926,7 @@ mod tests {
             (Operands::ColBroadcast, false, false),
             (Operands::ColBroadcast, true, false),
             (Operands::Ternary, false, false),
+            (Operands::Ternary, true, false),
         ];
         let bf16 = |out| Formats {
             input: Input::Bf16,

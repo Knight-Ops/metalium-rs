@@ -80,6 +80,10 @@ pub(super) const LONG: &[(&str, u64)] = &[
         "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
         1200,
     ),
+    (
+        "silicon_serve::qwen3_5_4b_serves_its_own_greedy_reply_on_one_card",
+        1800,
+    ),
     // Stopped once its first trace is stored: a load, a trace or two.
     (
         "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",

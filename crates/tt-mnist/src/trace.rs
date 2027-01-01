@@ -1,4 +1,7 @@
-//! Generalized parameter collection and utilities for traced execution in Burn models.
+//! A Burn model and its optimizer as the state of a traced training step, and its tensors as the card's.
+//!
+//! For `Autodiff` over either of burn-tt's backends ([`NativeBackend`]): `TtBackend`, and `Tt`, whose ops are
+//! fused.
 
 use burn::module::{
     AutodiffModule, Module, ModuleMapper, ModuleVisitor, Param, ParamId, Parameter,
@@ -6,8 +9,19 @@ use burn::module::{
 use burn::optim::Optimizer;
 use burn::record::{FullPrecisionSettings, Record};
 use burn::tensor::backend::{AutodiffBackend, Backend};
-use burn::tensor::{Bool, Int, Tensor};
-use burn_tt::{StepState, TtBackend, TtTensor};
+use burn::tensor::{Bool, Int, Tensor, TensorPrimitive};
+use burn_tt::{NativeBackend, StepState, TtDevice, TtTensor};
+
+/// What trains on a card: `Autodiff` over `TtBackend` or over `Tt`.
+pub trait TrainingBackend:
+    AutodiffBackend<InnerBackend: NativeBackend> + Backend<Device = TtDevice>
+{
+}
+
+impl<B> TrainingBackend for B where
+    B: AutodiffBackend<InnerBackend: NativeBackend> + Backend<Device = TtDevice>
+{
+}
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
@@ -99,7 +113,7 @@ fn tensors_of<B: Backend>(record: impl Record<B>) -> Vec<TtTensor> {
 
 impl<B, M, O, R> StepState for Trained<B, M, O>
 where
-    B: AutodiffBackend<InnerBackend = TtBackend>,
+    B: TrainingBackend,
     M: AutodiffModule<B>,
     O: Optimizer<M, B>,
     O::Record: IntoIterator<Item = (ParamId, R)>,
@@ -115,9 +129,7 @@ where
 }
 
 /// Every float parameter's `TtTensor`, by its `ParamId`.
-fn parameters<M: Module<B>, B: AutodiffBackend<InnerBackend = TtBackend>>(
-    model: &M,
-) -> BTreeMap<ParamId, TtTensor> {
+fn parameters<M: Module<B>, B: TrainingBackend>(model: &M) -> BTreeMap<ParamId, TtTensor> {
     let mut collector = ParamCollector {
         params: BTreeMap::new(),
     };
@@ -129,7 +141,7 @@ struct ParamCollector {
     params: BTreeMap<ParamId, TtTensor>,
 }
 
-impl<B: AutodiffBackend<InnerBackend = TtBackend>> ModuleVisitor<B> for ParamCollector {
+impl<B: TrainingBackend> ModuleVisitor<B> for ParamCollector {
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
         self.params.insert(param.id, primitive_float(param.val()));
     }
@@ -140,7 +152,7 @@ impl<B: AutodiffBackend<InnerBackend = TtBackend>> ModuleVisitor<B> for ParamCol
 ///
 /// What a data-parallel step's capture writes back in place (`burn_tt::GroupTrace`): one card's step carries its
 /// state itself ([`Trained`]).
-pub fn collect_parameter_updates<M: Module<B>, B: AutodiffBackend<InnerBackend = TtBackend>>(
+pub fn collect_parameter_updates<M: Module<B>, B: TrainingBackend>(
     old_model: &M,
     new_model: &M,
 ) -> Vec<(TtTensor, TtTensor)> {
@@ -157,22 +169,30 @@ pub fn collect_parameter_updates<M: Module<B>, B: AutodiffBackend<InnerBackend =
 /// Ensure all parameters of a model are uploaded and resident in GDDR on the device.
 ///
 /// Must be called before a capture (`burn_tt::GroupTrace`), so that it records no upload from the host.
-pub fn ensure_resident<M: Module<B>, B: AutodiffBackend<InnerBackend = TtBackend>>(model: &M) {
+pub fn ensure_resident<M: Module<B>, B: TrainingBackend>(model: &M) {
     for prim in parameters(model).values() {
         prim.ensure_resident();
     }
 }
 
-/// Extract underlying `TtTensor` from an autodiff float tensor.
-pub fn primitive_float<B: AutodiffBackend<InnerBackend = TtBackend>, const D: usize>(
-    t: Tensor<B, D>,
-) -> TtTensor {
-    t.inner().into_primitive().tensor()
+/// The device tensor of an autodiff float tensor, without its graph. On `Tt`, what its stream holds has run.
+pub fn primitive_float<B: TrainingBackend, const D: usize>(t: Tensor<B, D>) -> TtTensor {
+    B::InnerBackend::float_native(t.inner().into_primitive().tensor())
 }
 
-/// Extract underlying `TtTensor` from an autodiff int tensor.
-pub fn primitive_int<B: AutodiffBackend<InnerBackend = TtBackend>, const D: usize>(
-    t: Tensor<B, D, Int>,
-) -> TtTensor {
-    t.inner().into_primitive()
+/// [`primitive_float`] of an int tensor.
+pub fn primitive_int<B: TrainingBackend, const D: usize>(t: Tensor<B, D, Int>) -> TtTensor {
+    B::InnerBackend::int_native(t.inner().into_primitive())
+}
+
+/// A device tensor, such as an input of a traced step, as an autodiff tensor: the inverse of [`primitive_float`].
+pub fn tensor_float<B: TrainingBackend, const D: usize>(t: &TtTensor) -> Tensor<B, D> {
+    let t = B::InnerBackend::float_from_native(t.clone());
+    Tensor::from_inner(Tensor::from_primitive(TensorPrimitive::Float(t)))
+}
+
+/// [`tensor_float`] of an int tensor.
+pub fn tensor_int<B: TrainingBackend, const D: usize>(t: &TtTensor) -> Tensor<B, D, Int> {
+    let t = B::InnerBackend::int_from_native(t.clone());
+    Tensor::from_inner(Tensor::from_primitive(t))
 }

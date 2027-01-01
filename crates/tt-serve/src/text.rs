@@ -21,7 +21,7 @@ mod reply;
 mod stop_strings;
 mod template;
 
-pub use reply::{Delta, Reply};
+pub use reply::{Delta, Reply, Said, Spelled};
 pub use stop_strings::StopStrings;
 pub(crate) use template::python_json;
 
@@ -120,6 +120,16 @@ fn read_json(path: &Path) -> Result<Json, TextError> {
     let s = std::fs::read_to_string(path)
         .map_err(|e| err(format!("reading {}: {e}", path.display())))?;
     serde_json::from_str(&s).map_err(|e| err(format!("parsing {}: {e}", path.display())))
+}
+
+/// The byte that `c` stands for in a byte-level tokenizer's vocabulary (GPT-2's, whose every byte is a
+/// character that can be seen): itself where it is one, and the others in their order from U+0100 on.
+fn byte_written(c: char) -> Option<u8> {
+    let seen = |b: &u8| matches!(b, b'!'..=b'~' | 0xa1..=0xac | 0xae..=0xff);
+    match u32::from(c).checked_sub(0x100) {
+        None => u8::try_from(c).ok().filter(seen),
+        Some(n) => (0..=u8::MAX).filter(|b| !seen(b)).nth(n as usize),
+    }
 }
 
 /// The tokenizer in `path` with none of its added tokens: what it makes of text that must not become
@@ -373,7 +383,7 @@ impl Text {
     pub fn suggested(&self, prompt: &[u32]) -> Suggested {
         match self.family {
             // Its model card's, for want of a file that has them. The `presence_penalty` it adds to the
-            // latter is not served.
+            // latter is served where a request asks for it: it reads every token's logits back.
             Family::ThinkLiteral => {
                 let thinks = self.reply(prompt).in_reasoning();
                 let (temperature, top_p) = if thinks { (1.0, 0.95) } else { (0.7, 0.8) };
@@ -579,6 +589,25 @@ impl Text {
             .map_err(|e| err(format!("tokenizing: {e}")))
     }
 
+    /// The tokens of the vocabulary.
+    pub fn tokens(&self) -> usize {
+        self.tokenizer.get_vocab_size(true)
+    }
+
+    /// The token `id` by itself: its text, and its bytes, which are no text where it holds part of a
+    /// character. Empty for an id that is no token.
+    pub fn token(&self, id: u32) -> Result<(String, Vec<u8>), TextError> {
+        let text = self.tokenizer.decode(&[id], false);
+        let text = text.map_err(|e| err(format!("detokenizing: {e}")))?;
+        let written = match text.contains('\u{FFFD}') {
+            true => self.tokenizer.id_to_token(id),
+            false => None,
+        };
+        let bytes = written.and_then(|w| w.chars().map(byte_written).collect());
+        let bytes = bytes.unwrap_or_else(|| text.clone().into_bytes());
+        Ok((text, bytes))
+    }
+
     /// `ids`' text, special tokens left out.
     pub fn decode(&self, ids: &[u32]) -> Result<String, TextError> {
         self.tokenizer
@@ -590,6 +619,21 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_byte_is_written_as_one_character() {
+        let all: Vec<u8> = (0..0x200)
+            .filter_map(char::from_u32)
+            .filter_map(byte_written)
+            .collect();
+        assert_eq!(all.len(), 256);
+        assert!((0..=u8::MAX).all(|b| all.contains(&b)));
+        // As GPT-2's vocabulary has them: a space, a new line, and the three bytes of U+20AC.
+        let of = |s: &str| s.chars().map(byte_written).collect::<Option<Vec<u8>>>();
+        assert_eq!(of("\u{120}a\u{10a}"), Some(b" a\n".to_vec()));
+        assert_eq!(of("\u{e2}\u{124}\u{ac}"), Some("\u{20ac}".into()));
+        assert_eq!(of("\u{4e00}"), None);
+    }
 
     #[test]
     fn an_end_of_sequence_id_past_32_bits_is_no_other_token() {

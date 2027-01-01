@@ -265,6 +265,14 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
   what the model's makers suggest (`generation_config.json`, or Qwen4's model card: 1.0, 0.95, 20 when thinking, 0.7,
   0.8, 20 when not), on every route but `/v1/completions`. The card draws, for ~1-5 ms more than a greedy token. The
   host draws for Muse Glimmer and for Qwen4 with `--guess on`.
+- **Presence penalty:** `presence_penalty`, from -2 to 2, is taken from the logit of each token the reply already holds,
+  its reasoning included, the prompt not. Of guessed tokens, each is weighed by those accepted before it. 0 unless
+  asked for, also for Qwen4, whose card suggests 1.5 without thinking. The host then reads the logits of every step
+  (one row of the vocabulary a token) and chooses, and fewer guesses hold. A seeded reply is the same each time.
+- **Log probabilities:** Chat Completions' `logprobs` and `top_logprobs`, Completions' `logprobs`, up to 20 a token.
+  They are the model's own, before temperature, the cut-offs, the penalty and a grammar, so the chosen token need not
+  be the likeliest. Chat Completions tells the content's tokens only, without reasoning, calls or markup; `bytes`
+  put together are the text. They cost a read of the logits, and the reply is the one it would have been.
 - **Reasoning** comes back in `reasoning_content`, `reasoning` items or `thinking` blocks. The agents' APIs return it
   in the opaque field those clients send again (base64, not encrypted). `reasoning_effort` takes OpenAI's and
   Anthropic's names, `none` to `max`, as the nearest the model has:
@@ -287,8 +295,8 @@ cargo run -p tt-serve --release --bin tt-serve-soak -- --model muse-glimmer-1.5 
   `json_schema` holds the text to it. The schema is not told to the model: say in the prompt what is wanted.
 - **Control tokens written in a message**, a tool's result or a tool are text: a file that holds `<|im_end|>` does not
   end a turn.
-- **Refused by name** (400): `n` > 1, `logprobs`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` and
-  `min_p` other than their neutral values, `tools`, a forced call or a JSON format for SmolLM2, image or audio parts
+- **Refused by name** (400): `n` > 1, `frequency_penalty`, `repetition_penalty` and `min_p` other than their neutral
+  values, a presence penalty or log probabilities where a model's logits cannot be read, `top_logprobs` in Responses, `tools`, a forced call or a JSON format for SmolLM2, image or audio parts
   of a chat message, `echo`, `suffix`, `best_of`, several prompts, a prompt longer than the context, a sampler that
   chooses nothing, an unknown effort, `previous_response_id`, tools the provider runs. Web search that OpenAI would
   run is left out unasked. In Responses and Messages an image or a file becomes a line that says it was not shown, so
@@ -367,15 +375,17 @@ and give it a gate in `silicon_serve`.
 | Where | What |
 |---|---|
 | `tests/http_api/`, the modules' own tests | The APIs and the loop over canned decoders and a clock |
+| `tests/http_api/logprobs.rs` | The presence penalty and log probabilities through the whole server, over the scripted generator of each model (`--features weights`) |
 | `tests/http_api/wire.rs` | Every byte of each API's answers, whole, streamed and refused, against `wire.txt` (`--features weights`; `TT_BLESS=1` writes it anew, for a change that is meant) |
 | `tests/text_against_huggingface.rs`, `tests/grammar.rs` | Prompts to the reference's ids, replies routed; whatever a grammar allows is read as a call (`--features weights`) |
 | `tests/switch.rs`, `tests/signals.rs` | The switch over scripted servers; signals |
 | `tests/clients.rs` | The Codex, Claude Code and opencode installed here, each reading a file through a tool call (`-- --ignored --nocapture`) |
-| `silicon_serve` in `tt-tests` | Each model but Qwen3.5 loaded, traced and asked over the engine, with sampled choices checked against the same choices run eagerly |
+| `silicon_serve` in `tt-tests` | Each model loaded, traced and asked over the engine, with sampled choices checked against the same choices run eagerly, and each token under a presence penalty against the log probabilities told of it |
 
 ```bash
 cargo test -p tt-serve --features weights
 cargo xtask silicon --release --device 0 --filter silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card
+cargo xtask silicon --release --device 0 --filter silicon_serve::qwen3_5_4b_serves_its_own_greedy_reply_on_one_card
 # these open cards 0 and 1 whatever --device says; run them alone on the host
 cargo xtask silicon --release --device 0 --filter silicon_serve::smollm2_serves_on_two_cards
 cargo xtask silicon --release --device 0 --filter silicon_serve::inkling_serves_on_two_cards

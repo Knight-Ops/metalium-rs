@@ -17566,6 +17566,36 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   2.82e-3 (`T`), 3.14e-3 and 4.17e-3 (`A`). `T` matters to the state, and more the more alike the keys: 5.49e-3 to 3.66e-3 with keys alike
   0.95, where merging it from leaves of 8 costs 6.21e-2. The fused op, which solves in F32, gives 2.38e-3 and 2.11e-3, and 1.29e-3 and
   7.63e-4 with the in-order part exact. A refinement step on `T` or blocks of 16 change little.
+- **A traced training step on `Autodiff<Tt>`** (2026-12-31, card 0, `9c3c51a1`, reference contract, one profiled run of `tt-mnist`,
+  784-512-256-10 at a batch of 64, `1798779480`): the replay takes the card 0.58 ms, and 0.59 on `TtBackend`. The fused optimizer saves
+  31 us (74.2 -> 43.1). A layer's `relu`, one op with its sum on `TtBackend` and two here because the backward pass reads the
+  sum, costs 27.6 us more: 10.8 and 6.3 forward, 5.3 and 5.2 backward. Losses and parameters are equal bit for bit.
+- **A layer's `relu` fused in training on `Autodiff<Tt>`, dropped** (2027-01-01, card 0, reference contract, `tt-mnist --fusion`, 784-512-256-10, medians of
+  three runs each, turn about on a quiet host): six runs an arm 0.845 -> 0.838 ms a step (`1798788081`-`1798788306`), four an arm,
+  from times not rounded to 0.01 ms, 0.843 -> 0.835 (`1798788775`-`1798788918`). The card's replay, profiled: 0.59 -> 0.56 ms (`1798788372`, `1798788571`). The
+  transformer 2.91 -> 2.89, two runs an arm beside other builds (`1798787451`-`1798787555`).
+- **Inference through the shared capture code and the state's one write-back** (2027-01-01, card 0, reference contract, `cargo xtask bench
+  --filter smollm2_decode_traced --filter vit_tiny_forward_traced`, before, after, after, before on a quiet host, `1798788008`-`1798788057`, `ce751074` against `7e4c3d86`): SmolLM2-135M's
+  traced decode step 7.93 and 7.88 ms before, 7.79 and 7.75 after, its replay 7.34 and 7.34 -> 7.19 and 7.19; 392 ops in each. ViT-tiny's forward pass 6.09
+  and 6.04 -> 5.91 and 5.87.
+- **A trace's state written back in one op** (2027-01-01, reference contract, `cargo xtask bench`, one binary with a switch that is not kept, turn about, medians
+  of three runs in training and nine replays in inference). Against an op a tensor: SmolLM2-135M's traced decode step 7.95, 7.94 and 7.90 -> 7.76, 7.79 and 7.78 ms, its replay 7.35,
+  7.35 and 7.34 -> 7.19, 7.19 and 7.20 (card 0, `1798798338`-`1798798398`); ViT-tiny, which has no state, 5.88-6.05 and 6.02-6.06, so that the entry
+  before this one's 2-3% for it was not the change's. The transformer on two cards 3.85-3.88 -> 3.96-3.98 ms, slower (`1798798046`-`1798798116`), and MNIST on
+  two cards 1.44-1.45 and 1.43-1.45 (`1798797543`-`1798797769`, two builds). One card's training step, which had the one op before: no difference (`1798798479`-`1798798620`).
+  So one card's inference writes its state back in one op, and a training trace of parameters by an op a tensor.
+- **L1 residency planning in traced training** (2027-01-01, card 0, `821478e0`, reference contract, `cargo xtask bench --filter bench_training`, medians of three
+  runs, `TT_RESIDENCY=0` against the default, turn about). 784-512-256-10: 0.83 and 0.83 ms a step without, 0.76 and 0.78 with (7%); under `--fusion` 0.87 and
+  0.86 -> 0.85 and 0.86. The transformer: 2.87, 2.87 and 2.87 -> 2.65, 2.65 and 2.64 (8%); under `--fusion` 2.89 three times -> 2.65, 2.63 and 2.63. Without:
+  `1798787770` (its first minute beside builds), `1798787955`, `1798789597`; with: `1798787837`, `1798787901`, `1798789610`. Predicted: 5-15% and 3-10%.
+- **Training on two cards, measured again** (2027-01-01, cards 0 and 1, reference contract, `cargo xtask bench --device all --filter bench_data_parallel`, medians of three runs,
+  `1798799529`, `1798799599`, `1798799670`): MNIST's 784-512-256-10 with its data on the cards 1.42-1.46 ms per 128 images, burn-flex 7.51-7.73; the transformer 3.82-3.89 ms per
+  8 sequences, burn-flex 7.71-7.83. The rows this replaces had 1.62 and 4.25 (2026-11-29). L1 planning is off for these traces.
+- **`select_add` along rows, 32 additions a tile** (2027-01-01, card 0, `be8dc466` against main `f87f5ed4`, reference contract, `cargo xtask bench`, before, after,
+  after, before). The transformer's training step: 2.86 and 2.86 ms -> 2.42 and 2.43 (15%; `1798789572`-`1798789591`, a quiet host). Predicted: 25-35%, from a
+  profile in which `select_add` was 1,167 us of 3.05 ms (`1798779814`). `select_add_by_length`, rows added to a `[4096, 256]` table: 128 rows 3,729 -> 2,819 us, 2,048
+  rows 53.43 -> 38.80 ms, 8,192 rows 212.5 -> 154.0 (`1798787402`-`1798787439`, beside builds of another session; the two runs of each arm agree within 0.1%). What is left is mostly
+  the mover's: a select record a row.
 - **`conv2d`'s gradients as one select and one product each** (2027-01-01, card 0, `25d9cc6c` against main `f87f5ed4`, reference contract, `cargo xtask bench --filter
   bench_training::mnist_cnn`, medians of three runs, turn about on a quiet host): the CNN's step 27.97 and 27.98 ms -> 24.53 and 24.51 (12%; `1798788938`, `1798789468` and
   `1798789043`, `1798789268`), burn-flex 1.18-1.34. No gain was predicted beforehand. The row this replaces had 31.4 ms, of an older build.

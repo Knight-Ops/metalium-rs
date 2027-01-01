@@ -16,6 +16,7 @@ const TWO_CARD_BINARIES: &[&str] = &[
     "step296_dp_ethernet",
     "step388_layer_pipeline",
     "step474_pair_snapshot",
+    "step493_group_trace_inspection",
     "silicon_two_cards",
     "silicon_eth_link",
     "silicon_eth_clock",

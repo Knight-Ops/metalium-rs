@@ -112,7 +112,7 @@ All of these move words: NaN payloads, `-0.0` and subnormals survive.
 | `expand`, `flip`, `permute`, `unfold` | Views and native copies (`step125`). |
 | `select` along the rows of a table | One op that reads only the rows it returns; indices resident. Rank 2, or rank N with leading dimensions of 1; F32, I32, Bool, BF16 (`step171`). `embedding` is this. |
 | `select` elsewhere, `gather` | Column picks and row lookups where they fit (`step237`, `step303`). Otherwise staged: **the host names `outputs x axis` addresses**, slow for a large table. |
-| `scatter_add`, `select_add` | Duplicates add in index order (`step86`). An embedding's gradient (rank-2 F32 table, rows) is three ops an index (`step236`). |
+| `scatter_add`, `select_add` | Duplicates add in index order (`step86`). An embedding's gradient (rank-2 F32 table, rows) goes 32 indices at a time: one kernel makes their additions in order (`step236`). |
 | `gather_nd`, `scatter_nd` | Every coordinate is checked against its own axis. `Assign` is one row scatter, last duplicate wins (`step189`, `step273`), which keeps more than 32 rows of a tile column on one unit. Where no row is named twice, as in a KV cache's write, use `burn_tt::write_rows`: the same op, dealt over the units. `Add`, `Mul`, `Min`, `Max` fold duplicates in index order, `Mul`, `Min` and `Max` with one pass an index (`step127`, `step156`). |
 | zero-extent tensors | Built on the host: a device buffer cannot have a zero dimension (`step152`). |
 

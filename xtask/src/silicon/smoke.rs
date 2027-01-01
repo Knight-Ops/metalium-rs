@@ -243,6 +243,11 @@ pub const SMOKE: &[&str] = &[
     "step486_numbers_read::",
     // A replayed training step with its optimizer's moments and changing numbers, bit for bit the eager one.
     "step487_traced_training::",
+    // ... and on `Autodiff<Tt>`, whose ops are fused on another thread than the one that notes them.
+    "step490_traced_fused_training::",
+    "step491_training_captures::",
+    "step492_training_inspection::",
+    "step496_training_residency::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.
@@ -347,9 +352,10 @@ pub const SMOKE: &[&str] = &[
     // The performance contract's model gate (ADR 0006) on its first two prompts
     // (the 1.7B traced under each contract, teacher-forced against HuggingFace).
     "step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke",
-    // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B, card 0, each streamed
+    // Serving (`crates/tt-serve/README.md`): OpenAI's chat API on the 1.7B and Qwen3.5-4B, one card, each streamed
     // greedy reply the traced generator's own.
     "silicon_serve::smollm2_serves_its_own_greedy_reply_on_one_card",
+    "silicon_serve::qwen3_5_4b_serves_its_own_greedy_reply_on_one_card",
     // A server stopped while its traces are built closes the card, which computes after.
     "silicon_serve::a_stop_ends_a_build_and_the_card_is_well_after",
     // Tensor parallelism (`docs/guide/multi-card.md`): the 1.7B's decode over cards 0
@@ -381,6 +387,7 @@ pub const SMOKE: &[&str] = &[
     "step293_dp_all_reduce::",
     "step294_dp_mnist::",
     "step295_dp_traced::",
+    "step493_group_trace_inspection::",
     // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
     "step296_dp_ethernet::",
     // A layer pipeline's hop between the cards, and its stages overlapped (`burn_tt::mesh_pair`).

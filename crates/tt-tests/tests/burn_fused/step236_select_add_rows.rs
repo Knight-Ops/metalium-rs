@@ -4,9 +4,10 @@
 //! Since `6d979e7` (2026-10-06) `float_select_add` kept its indices on the card by running
 //! `scatter_add_native`'s mask loop, about twenty ops an index: 90% of the tt-mnist
 //! transformer's ~2,860 ops a step (92 ms/step on card 1 against 9.2 before). It is now one op
-//! (`tensor::select_add_rows_jobs`): a job a group of tile columns, and in it a block an index
-//! (the row selected, its value row added, the sum scattered back), each block's reads waiting
-//! for the last block's writes.
+//! (`tensor::select_add_rows_jobs`): a job a group of tile columns, and in it a block every 32
+//! indices (the rows selected, the 32 additions made in order by one kernel,
+//! `sfpu::add_by_index`, the sums scattered back), each block's reads waiting for the last block's
+//! writes.
 //!
 //! The claims:
 //! - **Bit for bit the host's sequential `+=`** over rows repeated up to every fifth index,
@@ -48,6 +49,27 @@ fn specials(seed: u64, n: usize) -> Vec<f32> {
             _ => x,
         })
         .collect()
+}
+
+/// A sequence's positions, several sequences on end: whole tile rows, each written in one piece.
+#[test]
+fn rows_added_at_positions_are_the_host_s_sequential_sums() {
+    with_session(|s| {
+        let (vocab, cols, n) = (64usize, 160usize, 200usize);
+        let (t, v) = (values(21, vocab * cols), values(22, n * cols));
+        let idx: Vec<usize> = (0..n).map(|i| i % vocab).collect();
+        let (dt, dv, di) = (
+            s.upload(&t, vocab, cols).unwrap(),
+            s.upload(&v, n, cols).unwrap(),
+            index_row(s, &idx),
+        );
+        let got = s.select_add_rows(&dt, &di, &dv).unwrap();
+        assert_same_bits(
+            &s.download(&got).unwrap(),
+            &sequential(&t, &v, &idx, cols),
+            "200 positions of 64",
+        );
+    });
 }
 
 /// Small indices repeat: row 3 appears every fifth index.
