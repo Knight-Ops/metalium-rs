@@ -19,7 +19,8 @@ USAGE:
   tt-serve-switch --models <dir> [options]
 
 A request's `model` says which it is for. If that one is not there it is loaded, which takes minutes, on
-cards that are free, or else on those of the models that have been idle long enough to be stopped for it; the request waits.
+cards that are free, or else on those of models that have been idle long enough to be stopped for it; the
+request waits.
 
 OPTIONS:
   --models <dir>       a file for each model, *.toml, as tt-serve takes with --config
