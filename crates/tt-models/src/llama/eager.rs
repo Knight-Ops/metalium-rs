@@ -69,6 +69,7 @@ impl<B: Backend> Llama<B> {
             write: Write::At(start),
             act: act.as_ref(),
             operand: self.operand,
+            adapters: None,
         };
         for (index, (layer, c)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
             (x, [c.k, c.v]) = layer.forward(index, x, [&c.k, &c.v], &pass);
@@ -97,6 +98,7 @@ impl<B: Backend> Llama<B> {
             write: Write::At(0),
             act,
             operand: self.operand,
+            adapters: None,
         };
         self.layers[index]
             .forward(index, x, [&empty, &empty], &pass)

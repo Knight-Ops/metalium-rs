@@ -481,18 +481,20 @@ hypothesis states its contract, its predicted gain on a named model and its kill
   measured under one deal do not hold under another. The plain even deal, prefetching units included, became the
   default: 10.14 -> 9.90 ms on the 1.7B (`TT_EVEN_DEAL=0` off).
 - **H19 The L1 that packer accumulation frees.** **Below its line, not built:** deeper `K` chunks run beside both FP32
-  output sets already, the reload costs about 7% there, and an accumulating pack over 1.35x a plain one loses.
+  output sets already, and the reload costs about 7% there. The accumulation itself works and is nearly free at LoFi
+  ([log](performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1)); it changes the rounding.
 - **H20 T0's and T2's instruction feed.** **Killed:** the words were the reload's and the packs'. Cutting T2's by 38%
   moved nothing.
 - **H21 Retire a job, not a batch.** *The roles' lockstep costs a measurable share.* **At its line, not built:** 2-4%
   of a batch in the spin, about 1% in drains.
 - **H22 The reload's switch by configuration bank.** *Removes most of the reload's instruction words under either
   contract.* **Never bounded or built.** Like H19, it would pay in a model only with cheaper reads.
-- **H23 T0 rewrites its base address for each `B` tile.** **Clears its line, open:** without the rewrite the kernel's
-  ceiling rises 20-24% at `[4,16,4]` and 11% at `[8,4,9]`. The build is a subblock's `B` tiles stepped by the
-  unpacker's address counter. It pays in a model only once those blocks' gathers stop binding. Leaving out only the
-  rewrite's wait for the unpacker is bit-exact and gains under 1% there ([failed-approaches.md](failed-approaches.md)).
-  In a streamed product it gains nothing ([log](performance-log.md#what-bounds-a-streamed-product-its-sender-and-its-chunks-not-its-base-rewrites-2026-12-26-card-0)).
+- **H23 T0 rewrites its base address for each `B` tile.** **The rewrite stays, its drain and its pushing go; open:** the
+  first plan, `B`'s tiles stepped by an address counter, cannot hold for a BFP `B`, whose exponents a counter a tile on misses. Rewritten
+  without draining the unpacker and issued from the replay buffer, the weight stream's kernel goes from 176 to 295 TFLOPS at LoFi
+  in L1, bit for bit; the blocked kernel gains 20-22% from the drain alone
+  ([log](performance-log.md#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1)). At HiFi2 the Matrix Unit hides most of it (5-10%). It is the code now, and T1's pairs in two
+  words each take the kernel on to 332 ([log](performance-log.md#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1)).
 
 **F27** in code and documents is the probe of bank-local reads (D3). **F1's decode prediction**, that BFP4 weights
 make a batch-1 product 1.5x faster in proportion to their bytes, was refuted (1.09x): the *entries* paced the unit,

@@ -454,6 +454,9 @@ impl Machine {
                 (mode, wide) => panic!("ZEROACC mode {mode} (UseDst32b {wide}) is not modelled"),
             },
             "STALLWAIT" | "SEMWAIT" | "SEMPOST" | "SEMGET" | "SEMINIT" | "NOP" | "SFPNOP" => {}
+            // What the SFPU does to `Dst`'s values is not followed, only to the counters.
+            "SFPLOAD" | "SFPSTORE" => self.addr_mod(op(i, "AddrMod")),
+            sfpu if sfpu.starts_with("SFP") => {}
             other => panic!("the math role's {other} is not modelled"),
         }
         true
@@ -1139,7 +1142,7 @@ mod tests {
         tiles: [usize; 3],
         route: SrcRoute,
         fidelity: Fidelity,
-        b_transposed: bool,
+        form: KernelForm,
         plan: Option<&crate::tile_op::dst::RowPlan>,
     ) -> ([Vec<Instruction>; 3], Vec<crate::runtime::SemaphoreInit>) {
         let (code, loops) = match plan {
@@ -1148,24 +1151,14 @@ mod tests {
                 c,
                 tiles,
                 Arithmetic { route, fidelity },
-                KernelForm {
-                    b_transposed,
-                    ..KernelForm::PLAIN
-                },
+                form,
                 plan,
             )
             .expect("fits"),
-            None => block_stream_kernel_looped(
-                layout,
-                c,
-                tiles,
-                Arithmetic { route, fidelity },
-                KernelForm {
-                    b_transposed,
-                    ..KernelForm::PLAIN
-                },
-            )
-            .expect("fits"),
+            None => {
+                block_stream_kernel_looped(layout, c, tiles, Arithmetic { route, fidelity }, form)
+                    .expect("fits")
+            }
         };
         let stream = |t: usize| {
             let c = crate::code::Code {
@@ -1222,6 +1215,32 @@ mod tests {
         subblocked_kernel_packs_the_canonical_order();
     }
 
+    /// A subblock whose tiles the SFPU rounds before they are packed leaves the next one's pairs as they
+    /// are: its row loop takes an address modifier for itself (`sfpu::ROW_LOOP_ADDR_MOD`).
+    #[test]
+    fn a_rounded_subblock_leaves_the_next_its_order() {
+        let _order = own(&ORDER_HERE, PairOrder::Auto);
+        let form = KernelForm {
+            out: crate::matmul::Out::Bf16,
+            ..KernelForm::PLAIN
+        };
+        let route = SrcRoute::Tf32FromFp32;
+        for tiles in SUBBLOCK_SHAPES {
+            let layout = block_stream_layout(tiles, route.slots()).unwrap();
+            let half = crate::tile_op::dst::DstPlan::HALF;
+            let plan = crate::tile_op::dst::RowPlan::choose(tiles[2], half);
+            for (fidelity, c) in FIDELITIES.into_iter().flat_map(|f| [(f, 0), (f, 1)]) {
+                let ([u, m, p], init) =
+                    block_roles(&layout, c, tiles, route, fidelity, form, Some(&plan));
+                assert_eq!(
+                    interpret_roles(&u, &m, &p, &init),
+                    want(&layout, c, tiles, fidelity.phases(), false),
+                    "{tiles:?} {fidelity:?} chunk {c}"
+                );
+            }
+        }
+    }
+
     fn subblocked_kernel_packs_the_canonical_order() {
         for tiles in SUBBLOCK_SHAPES {
             for fidelity in FIDELITIES {
@@ -1233,28 +1252,25 @@ mod tests {
                             tiles[2],
                             crate::tile_op::dst::DstPlan::HALF,
                         );
+                        let form = KernelForm {
+                            b_transposed,
+                            ..KernelForm::PLAIN
+                        };
                         for c in [0, 1, 2] {
                             let what = format!(
                                 "{tiles:?} {fidelity:?} {route:?} bt {b_transposed} by column \
                                  {b_by_column} chunk {c}"
                             );
                             let want = want(&layout, c, tiles, fidelity.phases(), b_transposed);
-                            let ([u, m, p], init) = block_roles(
-                                &layout,
-                                c,
-                                tiles,
-                                route,
-                                fidelity,
-                                b_transposed,
-                                Some(&plan),
-                            );
+                            let ([u, m, p], init) =
+                                block_roles(&layout, c, tiles, route, fidelity, form, Some(&plan));
                             assert_eq!(
                                 interpret_roles(&u, &m, &p, &init),
                                 want,
                                 "subblocked, {what}"
                             );
                             let ([u, m, p], init) =
-                                block_roles(&layout, c, tiles, route, fidelity, b_transposed, None);
+                                block_roles(&layout, c, tiles, route, fidelity, form, None);
                             assert_eq!(interpret_roles(&u, &m, &p, &init), want, "looped, {what}");
                         }
                     }
@@ -1281,7 +1297,7 @@ mod tests {
                 let want = want(&by_column, c, tiles, fidelity.phases(), false);
                 for plan in [Some(&plan), None] {
                     let ([u, m, p], init) =
-                        block_roles(&rows, c, tiles, route, fidelity, false, plan);
+                        block_roles(&rows, c, tiles, route, fidelity, KernelForm::PLAIN, plan);
                     assert_ne!(
                         interpret_roles(&u, &m, &p, &init),
                         want,
@@ -1315,7 +1331,15 @@ mod tests {
                 for mutation in [DstMutation::ClearBoth, DstMutation::Overlap] {
                     let ([u, m, p], init) = {
                         let _mutated = own(&MUTATION_HERE, mutation);
-                        block_roles(&layout, c, tiles, route, fidelity, false, Some(&plan))
+                        block_roles(
+                            &layout,
+                            c,
+                            tiles,
+                            route,
+                            fidelity,
+                            KernelForm::PLAIN,
+                            Some(&plan),
+                        )
                     };
                     // What the packer read, not a refusal: the mutation runs, and reads wrong.
                     assert_ne!(
@@ -1325,7 +1349,7 @@ mod tests {
                     );
                 }
                 let ([u, m, p], init) =
-                    block_roles(&layout, c, tiles, route, fidelity, false, None);
+                    block_roles(&layout, c, tiles, route, fidelity, KernelForm::PLAIN, None);
                 let two = subblock_init(&init, layout.sems, crate::tile_op::dst::DstPlan::HALF);
                 assert_ne!(
                     interpret_roles(&u, &m, &p, &two),
@@ -1337,7 +1361,7 @@ mod tests {
     }
 
     /// The subblocked kernel's math role has its fused `.ttinsn` form for every shape, and every
-    /// role's program fits its slot.
+    /// role's program fits its slot, whatever its output's format.
     #[test]
     fn the_subblocked_kernel_keeps_the_fused_form() {
         let _order = own(&ORDER_HERE, PairOrder::Auto);
@@ -1354,20 +1378,29 @@ mod tests {
                     tiles[2],
                     crate::tile_op::dst::DstPlan::HALF,
                 );
-                for c in [0, 1] {
+                let cases = [Fidelity::Lo, Fidelity::HiFi2, Fidelity::HiFi4]
+                    .into_iter()
+                    .flat_map(|f| {
+                        [crate::matmul::Out::Fp32, crate::matmul::Out::Bf16].map(|out| (f, out))
+                    })
+                    .flat_map(|(f, out)| [0, 1].map(|c| (f, out, c)));
+                for (fidelity, out, c) in cases {
                     let (code, loops) = block_stream_kernel_subblocked(
                         &layout,
                         c,
                         tiles,
                         Arithmetic {
                             route,
-                            fidelity: Fidelity::HiFi4,
+                            fidelity,
                         },
-                        KernelForm::PLAIN,
+                        KernelForm {
+                            out,
+                            ..KernelForm::PLAIN
+                        },
                         &plan,
                     )
                     .unwrap_or_else(|| {
-                        panic!("{tiles:?} {route:?} chunk {c}: no subblocked programs")
+                        panic!("{tiles:?} {route:?} {fidelity:?} {out:?} chunk {c}: no subblocked programs")
                     });
                     let math = crate::code::Code {
                         ins: code[1].clone(),
@@ -1375,12 +1408,12 @@ mod tests {
                     };
                     assert!(
                         math.fused().is_ok(),
-                        "{tiles:?} {route:?} chunk {c}: {:?}",
+                        "{tiles:?} {route:?} {fidelity:?} {out:?} chunk {c}: {:?}",
                         math.fused().err()
                     );
                     let sizes: Vec<usize> = code.iter().map(Vec::len).collect();
                     println!(
-                        "{tiles:?} {route:?} chunk {c}: words stored {sizes:?}, pushed {}",
+                        "{tiles:?} {route:?} {fidelity:?} {out:?} chunk {c}: words stored {sizes:?}, pushed {}",
                         math.expand().len()
                     );
                 }

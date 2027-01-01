@@ -7,11 +7,11 @@ use super::block_stream::{
 };
 use super::form::{Arithmetic, KernelForm};
 use super::items::{finish_output, out_format};
-use super::pair_order::{pair_code, pair_order, PairCode, PairOrder, TilesPair};
+use super::pair_order::{pair_code, pair_order, PairCode, PairEnd, PairOrder, TilesPair};
 use super::prelude::math_prelude;
-use super::probes::{one_b_column, skip_reload, with_throttle_override};
+use super::probes::{accumulated_half, skip_reload, with_throttle_override};
 use super::reload::{no_tiles, PriorLoad};
-use super::retarget::{write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
+use super::retarget::{moved_bases, write_bases, A_BASE_GPR, A_STRIDE_GPR, B_BASE_GPR};
 use super::src_route::SrcFormats;
 use super::{MatmulSemaphores, TILE_DST_ROWS};
 use crate::choice::Choice;
@@ -128,7 +128,9 @@ pub(crate) fn block_stream_kernel_subblocked(
         layout,
         plan,
         half,
-        continuing: c > 0,
+        continuing: c > 0 && accumulated_half().is_none(),
+        pack_half: accumulated_half().unwrap_or(half),
+        accumulates: c > 0 && accumulated_half().is_some(),
         rows,
         count,
         fmts,
@@ -163,6 +165,10 @@ struct Subblocked<'a> {
     /// The half its operands and results are in; its priors are in the other.
     half: usize,
     continuing: bool,
+    /// The half its results are packed to, and whether they are added to what it holds
+    /// (`probe_accumulate`): else `half`, overwritten.
+    pack_half: usize,
+    accumulates: bool,
     rows: usize,
     /// Its `K` tiles.
     count: usize,
@@ -329,29 +335,25 @@ impl Subblocked<'_> {
     }
 
     /// A subblock's `K` steps, each `A`'s tile, then `B`'s `w`, `B`'s base a slot on between them;
-    /// then both bases on to the next step, `B`'s by `kstep`.
+    /// then both bases on to the next step, `B`'s by `kstep`. Nothing waits for an unpacker here: that would
+    /// keep the next tile out of the `Src` bank the last one leaves free ([`moved_bases`]). A reload behind
+    /// the last step is held by [`PriorLoad::tiles`]' handshake instead.
     fn k_steps(&self, w: usize, kstep: Gpr) -> Vec<Item> {
         let mut tiles = vec![self.tiles.unpack_b];
         for _ in 1..w {
-            if !one_b_column() {
-                tiles.extend([
-                    emit::wait_for_unpacker0(Before::CONFIG),
-                    emit::add_gprs(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR),
-                    // The `WRCFG` reads the sum, not the GPR's old value (card 0,
-                    // `step246`, 1793338787: the next tile unpacked from this one's base).
-                    crate::datapath::gpr_settled(),
-                    emit::write_word(
-                        B_BASE_GPR,
-                        constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
-                    ),
-                    tt_isa::sfpu::nop(),
-                    emit::wait_for_config(Before::UNPACKER),
-                ]);
-            }
-            tiles.push(self.tiles.unpack_b);
+            tiles.extend([
+                emit::add_gprs(B_BASE_GPR, B_SLOT_GPR, B_BASE_GPR),
+                // The `WRCFG` reads the sum, not the GPR's old value (card 0,
+                // `step246`, 1793338787: the next tile unpacked from this one's base).
+                crate::datapath::gpr_settled(),
+                emit::write_word(
+                    B_BASE_GPR,
+                    constant!(ConfigWord::of(thcon::THCON_SEC0_REG3_Base_address)),
+                ),
+                tt_isa::sfpu::nop(),
+                self.tiles.unpack_b,
+            ]);
         }
-        tiles.push(emit::wait_for_unpacker0(Before::CONFIG));
-        tiles.push(emit::wait_for_unpacker1(Before::CONFIG));
         let mut on = if self.layout.b_by_column {
             // Both read the `K` row's first column: neither waits on the other's sum.
             vec![
@@ -362,7 +364,7 @@ impl Subblocked<'_> {
             vec![emit::add_gprs(B_BASE_GPR, kstep, B_BASE_GPR)]
         };
         on.push(crate::datapath::gpr_settled());
-        on.extend(write_bases());
+        on.extend(moved_bases());
         let unpack_a = Item::I(self.tiles.unpack_a);
         let a_on = |q: usize| Item::I(emit::add_gprs(A_BASE_GPR, self.a_step(q), A_BASE_GPR));
         if self.layout.a_stacked.is_some() {
@@ -389,6 +391,7 @@ impl Subblocked<'_> {
     fn math(&self) -> Code {
         let mut code = Code::plain(math_prelude());
         code.ins.extend(&self.pair.math_mods);
+        code.ins.extend(&self.tiles.end_mods);
         // A period's subblocks lowered together: the tiles order's unit is recorded once a period and
         // replayed for every pair after.
         block_rows(&mut code, self.rows, self.plan.rows_a_period(), |rows| {
@@ -427,21 +430,19 @@ impl Subblocked<'_> {
             head.extend(sync::take(self.layout.reload.loaded, Before::MATRIX));
         }
         let mut p: Vec<Item> = head.into_iter().map(Item::I).collect();
-        let mut step = Vec::new();
-        for (t, row) in self.rows_of(section, w).enumerate() {
-            step.push(Item::I(math_offset(row)));
-            step.push(Item::I(self.tiles.reset));
-            step.push(self.tiles.unit.clone());
-            // `A`'s tile stays for the subblock's next.
-            step.push(Item::I(if t + 1 < w {
-                self.tiles.release_b
-            } else {
-                self.tiles.release_both
-            }));
+        // The subblock's tiles are one after another from the section's first, and `A`'s stays for all.
+        let first = self
+            .rows_of(section, w)
+            .next()
+            .expect("a subblock has a tile");
+        p.extend([math_offset(first), self.tiles.reset].map(Item::I));
+        if self.form.out.quantized() {
+            p.push(Item::I(self.tiles.after_sfpu));
         }
+        let ends = (1..=w).map(|t| if t < w { PairEnd::KeepA } else { PairEnd::Step });
         p.push(Item::Repeat {
             times: self.count as u32,
-            body: step,
+            body: self.tiles.pairs(ends),
         });
         let out = self.form.out;
         if out.quantized() {
@@ -457,7 +458,7 @@ impl Subblocked<'_> {
     /// The whole configuration once, then each output's destination and `Dst` rows.
     fn pack(&self) -> Code {
         let slot = units(TILE_SLOT);
-        let first = self.layout.out_slot(self.half, self.plan.cols(), 0, 0) + SLOT_DATA;
+        let first = self.layout.out_slot(self.pack_half, self.plan.cols(), 0, 0) + SLOT_DATA;
         let mut words = ConfigWords::new();
         crate::datapath::pack_config(&mut words, first);
         with_throttle_override(&mut words);
@@ -465,6 +466,9 @@ impl Subblocked<'_> {
             thcon::THCON_SEC0_REG1_Out_data_format,
             out_format(self.form.out),
         ));
+        if self.accumulates {
+            emit::built(words.set(thcon::THCON_SEC0_REG1_Pack_L1_Acc, 1));
+        }
         let mut code = Code::plain(config_program(&words));
         let p = &mut code.ins;
         set(p, SLOT_GPR, slot);
