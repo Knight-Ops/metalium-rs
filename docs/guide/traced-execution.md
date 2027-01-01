@@ -101,11 +101,12 @@ step that is still the captured one.
   Every tensor of it that the step changes is written back at the end of the replay, all in one operation, and `state()`
   has the card's own buffers with what the optimizer counts on the host. A record of it is a checkpoint like an eager
   run's.
-- **A capture that is refused for room is taken again**, as an inference capture is ([what a capture
-  refuses](#what-a-capture-refuses)). Each capture runs the step, and the step must be taken once, so what it changes is
-  first copied on the card and put back before the next capture (`trace/training/step_capture.rs`). Refused for good, the
-  step has not run, and the state is as it was. The copies go once there is a trace. If they would take more than a
-  quarter of the free GDDR there are none, and the step is captured once.
+- **A step is captured twice, and again where it is refused for room**, as an inference step is: a plan pass for
+  [L1 residency](l1-residency.md), then the planned capture ([what a capture refuses](#what-a-capture-refuses)). Each
+  capture runs the step, and the step must be taken once, so what it changes is first copied on the card and put back
+  before the next capture (`trace/training/step_capture.rs`). Refused for good, the step has not run, and the state is as
+  it was. The copies go once there is a trace. If they would take more than a quarter of the free GDDR there are none, and
+  the step is captured once, unplanned.
 - **A step that a replay would get wrong is refused** before it runs (`TtError::StepChanged`), and the state stays as it
   was: another operation, shape or operand, another value of a number that is built in, a tensor made on the host with other
   values. `capture_again()` drops the capture, and the next step is captured anew, with the numbers that moved read from the
@@ -383,6 +384,7 @@ All variables: [configuration](configuration.md). For traces:
 |---|---|
 | `step39_traces`, `step40_burn_trace` | session and Burn traces, training step, refusals, staleness |
 | `step487_traced_training`, `step490_traced_fused_training` | a traced step is the eager one bit for bit, on `TtBackend` and `Tt`: optimizers, moving numbers, refusals, checkpoints |
+| `step496_training_residency` | a traced step planned for L1 residency is taken once and is the eager one bit for bit |
 | `step492_training_inspection`, `step493_group_trace_inspection` | what a traced step and a trace of several cards tell of themselves; a profiled replay (silicon) |
 | `step187_traced_generation`, `step193_fusion_decode_trace` | generation equals the eager schedule, on `TtBackend` and `Tt` |
 | `step174_trace_footprint`, `step197_trace_bytes` | sizes, bytes moved |

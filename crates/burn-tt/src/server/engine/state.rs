@@ -34,6 +34,11 @@ pub trait StateOps {
     fn copy_all_into(&mut self, pairs: &[(BufferId, BufferId)]) -> Result<(), TtError> {
         pairs.iter().try_for_each(|&(s, d)| self.copy_into(s, d))
     }
+    /// Have later writes in place keep the padding of `id` zero, where it is zero now: an op that a trace
+    /// records may then take it to be.
+    fn keep_zero_padding(&mut self, _id: BufferId) -> Result<(), TtError> {
+        Ok(())
+    }
     /// Each group's rows `(buffer, first, rows)`, as their tiles lie ([`crate::rows_to_host`]).
     fn rows_to_host(&mut self, _groups: &[RowGroup]) -> Result<Vec<Vec<u8>>, TtError> {
         Err(unsupported())

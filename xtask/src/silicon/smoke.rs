@@ -245,6 +245,7 @@ pub const SMOKE: &[&str] = &[
     "step490_traced_fused_training::",
     "step491_training_captures::",
     "step492_training_inspection::",
+    "step496_training_residency::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.

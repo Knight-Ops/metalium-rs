@@ -1,5 +1,6 @@
 //! The captures of a training step ([`StepCapture`]), as a decoder's step is captured
-//! ([`crate::trace::passes`]): taken again where one is refused for a reason that another can mend.
+//! ([`crate::trace::passes`]): twice where the card plans captures for L1 residency, the second under the first's
+//! plan, and again where one is refused for a reason that another can mend.
 //!
 //! **A capture runs the step, and a training step must run once.** A decoder's step writes the same cache row
 //! however often it runs; a training step that runs twice has taken two steps. So what the step changes is copied
@@ -19,7 +20,7 @@ use crate::server::note::{self, Noted};
 use crate::server::{self, BufferName, EngineTrace};
 use crate::tensor::{Buffer, TtTensor};
 use crate::trace::capture::forgetting_failures;
-use crate::trace::passes::{capture_plain, Captures};
+use crate::trace::passes::{capture_planned, Captures};
 use crate::trace::{gddr_free_bytes, may_build, Capturing};
 use crate::TtDevice;
 
@@ -34,8 +35,12 @@ pub(super) struct Before {
 }
 
 impl Before {
-    /// Copies of the tensors `changed` of `state`. `None` where there is no room for them, or the card makes no
-    /// tensor stored as one of them is.
+    /// Copies of the tensors `changed` of `state`, which holds its padding at zero from here on. `None` where there is
+    /// no room for them, or the card makes no tensor stored as one of them is.
+    ///
+    /// A capture's write-backs leave the padding of a tensor undefined for good, unless an op took it to be zero: the
+    /// ops of the next capture would repair it where the first one's did not, and no plan would be theirs. So it is
+    /// zero before the first: the copies, made with theirs zero, keep it so, and are put back at once.
     pub(super) fn of(
         state: &[TtTensor],
         changed: &[(usize, Arc<Buffer>)],
@@ -61,8 +66,14 @@ impl Before {
         let Some(before) = copies.map(|copies| Before { device, copies }) else {
             return Ok(None);
         };
-        let pairs = before.pairs().map(|(copy, held)| (held, copy)).collect();
-        let made = forgetting_failures(&[device], || server::copy_all_into(device, pairs));
+        let pairs: Vec<_> = before.pairs().map(|(copy, held)| (held, copy)).collect();
+        let (held, copies) = pairs.iter().copied().unzip();
+        let made = forgetting_failures(&[device], || {
+            server::keep_zero_padding(device, copies)?;
+            server::copy_all_into(device, pairs)?;
+            before.put_back()?;
+            server::keep_zero_padding(device, held)
+        });
         match made {
             Ok(()) => Ok(Some(before)),
             Err(e) if matches!(e.root(), TtError::OutOfMemory { .. }) => Ok(None),
@@ -124,7 +135,7 @@ impl<F: FnMut() -> (TtTensor, Vec<TtTensor>)> StepCapture<'_, F> {
         if self.before.is_none() {
             return once(self);
         }
-        let taken = capture_plain(self, key);
+        let taken = capture_planned(self, key);
         let Err(e) = &taken else { return taken };
         self.put_back()?;
         match e.root() {
@@ -186,6 +197,10 @@ impl<F: FnMut() -> (TtTensor, Vec<TtTensor>)> Captures for StepCapture<'_, F> {
 
     fn device(&self) -> TtDevice {
         self.device
+    }
+    /// Never: the eager steps before a capture, and after a refused replay, run beside the trace.
+    fn share_scratch(&self, _on: bool) -> Result<(), TtError> {
+        Ok(())
     }
     fn take(&mut self, begin: Begin) -> Result<Option<Taken>, TtError> {
         may_build()?;
