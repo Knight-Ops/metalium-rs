@@ -31,7 +31,7 @@ In execution order:
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
    reads under the work before them, bounded before anything is built.
-5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
+5. [training.md](training.md) — `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
    harness, and (if gated by profiles) verified single-dispatch megakernels.
