@@ -62,7 +62,8 @@ blocks, offers each op to every fuser, and runs the ready match with the highest
 - **Every intermediate must die inside the match** (last read, or dropped). Only the result is registered, so an
   intermediate read later would have no handle. A result that must survive goes in `Pattern::keep`. Autodiff keeps
   the inputs of many ops for the backward pass: `relu(x @ w + b)` fuses in inference, and in training runs as its
-  `add`, `lower_equal_elem` and `mask_fill`.
+  `add`, `lower_equal_elem` and `mask_fill`: fusing them gains under 1% of a step
+  ([failed approaches](../learnings/failed-approaches.md#training)).
 - **Scalars are unknown while matching.** They arrive as ids and are bound at execution, because a plan is cached and
   reused with other values. A match records what each must be (`Expect::Exact`) or that it reads it (`Expect::Bind`),
   and checks before running.
@@ -162,7 +163,7 @@ itself. It is never in a shippable build; its gate is `probe_ttinsn_push`. The m
 | `step285_element_wise_chains`, `step308_moe_glue_chain` | graphs of element-wise ops |
 | `step193_fusion_decode_trace` | a traced decode step on `Tt` equals `TtBackend`'s |
 | `step12_mnist` | `add` then `relu` in the forward pass |
-| `step161_fusion_scalar_guard`, `step484_fusion_training` | a `relu` whose scalars are not zero; a `relu` whose input or mask is read again, and training steps on `Autodiff<Tt>` |
+| `step161_fusion_scalar_guard`, `step484_fusion_training`, `step490_traced_fused_training` | a `relu` whose scalars are not zero; a `relu` whose input or mask is read again, and training steps on `Autodiff<Tt>`; the same from a trace |
 | `step231_ttinsn_push` | fused against pushed bits, a mutated control, a reused address |
 
 Unit tests beside the code cover near misses, `emit` / `validate` / `execute`, and the rows links may touch.

@@ -99,21 +99,40 @@ pub fn resolve_int_tensor(tensor: &burn_fusion::FusionTensor<TtFusionRuntime>) -
 pub fn register_float_tensor(
     native: crate::TtTensor,
 ) -> burn_fusion::FusionTensor<TtFusionRuntime> {
+    use burn_fusion::Client;
+    registered(native, Client::change_client_float::<TtBackend>)
+}
+
+/// [`register_float_tensor`] for an int tensor: the inverse of [`resolve_int_tensor`].
+pub(crate) fn register_int_tensor(
+    native: crate::TtTensor,
+) -> burn_fusion::FusionTensor<TtFusionRuntime> {
+    use burn_fusion::Client;
+    registered(native, Client::change_client_int::<TtBackend>)
+}
+
+/// `native` put in the handles, and taken by `change` into this thread's stream.
+fn registered(
+    native: crate::TtTensor,
+    change: impl FnOnce(
+        TensorIr,
+        burn_fusion::Client<TtFusionRuntime>,
+        burn_fusion::Client<TtFusionRuntime>,
+        burn_fusion::stream::StreamId,
+    ) -> burn_fusion::FusionTensor<TtFusionRuntime>,
+) -> burn_fusion::FusionTensor<TtFusionRuntime> {
     use burn_backend::TensorMetadata;
     let client = burn_fusion::get_client::<TtBackend>(&native.device);
     let (shape, dtype) = (native.shape(), native.dtype());
     let id = client.register_tensor_handle(crate::TtHandle::Tensor(native));
-    burn_fusion::Client::change_client_float::<TtBackend>(
-        burn_ir::TensorIr {
-            id,
-            shape,
-            dtype,
-            status: burn_ir::TensorStatus::ReadWrite,
-        },
-        client.clone(),
-        client,
-        burn_fusion::stream::StreamId::current(),
-    )
+    let tensor = TensorIr {
+        id,
+        shape,
+        dtype,
+        status: burn_ir::TensorStatus::ReadWrite,
+    };
+    let stream = burn_fusion::stream::StreamId::current();
+    change(tensor, client.clone(), client, stream)
 }
 
 /// A fused pattern. `zeros` are the runtime scalars (relative ids) the match took to be `+0.0`:

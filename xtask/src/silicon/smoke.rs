@@ -241,6 +241,11 @@ pub const SMOKE: &[&str] = &[
     "step486_numbers_read::",
     // A replayed training step with its optimizer's moments and changing numbers, bit for bit the eager one.
     "step487_traced_training::",
+    // ... and on `Autodiff<Tt>`, whose ops are fused on another thread than the one that notes them.
+    "step490_traced_fused_training::",
+    "step491_training_captures::",
+    "step492_training_inspection::",
+    "step496_training_residency::",
     // A captured graph's L1 residency plan, reported only.
     "step217_residency_plan::",
     // NC writing another tile's L1.
@@ -379,6 +384,7 @@ pub const SMOKE: &[&str] = &[
     "step293_dp_all_reduce::",
     "step294_dp_mnist::",
     "step295_dp_traced::",
+    "step493_group_trace_inspection::",
     // ... and over the cards' Ethernet, one trace a card (`burn_tt::mesh_pair`).
     "step296_dp_ethernet::",
     // A layer pipeline's hop between the cards, and its stages overlapped (`burn_tt::mesh_pair`).

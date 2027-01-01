@@ -23,6 +23,9 @@ use burn::optim::{GradientsParams, Optimizer, SgdConfig};
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::{ElementConversion, Int, Tensor, TensorData};
 use burn_flex::{Flex, FlexDevice};
+use burn_tt::TtDevice;
+
+use crate::trace::TrainingBackend;
 
 pub const VOCAB: usize = 64;
 pub const D_MODEL: usize = 64;
@@ -170,23 +173,26 @@ pub fn train<B: AutodiffBackend>(weights: &[TensorData], steps: usize, device: &
 
 /// Train `steps` steps from `weights`, replayed from a trace once the step is captured
 /// (`burn_tt::TracedTrainingStep`): the first steps run op by op.
-pub fn train_traced(
+pub fn train_traced<B>(
     weights: &[TensorData],
     steps: usize,
-    device: &burn_tt::TtDevice,
-) -> Result<Run, String> {
-    use crate::trace::{primitive_float, primitive_int, Trained};
-    use burn::backend::Autodiff;
-    use burn_tt::{InputPayload, StepKind, TracedTrainingStep, TtBackend};
-    type Ad = Autodiff<TtBackend>;
+    device: &TtDevice,
+) -> Result<Run, String>
+where
+    B: TrainingBackend,
+{
+    use crate::trace::{primitive_float, primitive_int, tensor_int, Trained};
+    use burn_tt::{InputPayload, StepKind, TracedTrainingStep};
 
-    let state = Trained::new(load::<Ad>(weights, device), SgdConfig::new().init());
+    let state = Trained::new(load::<B>(weights, device), SgdConfig::new().init());
     let loss_fn = CrossEntropyLossConfig::new().init(device);
-    let (x, y) = batch::<Ad>(0, device);
+    let (x, y) = batch::<B>(0, device);
     let inputs = [primitive_int(x), primitive_int(y)];
     let mut traced = TracedTrainingStep::new(&[&inputs[0], &inputs[1]], state, |s, inputs, _| {
-        let x = Tensor::<Ad, 2, Int>::from_inner(Tensor::from_primitive(inputs[0].clone()));
-        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(inputs[1].clone()));
+        let (x, y) = (
+            tensor_int::<B, 2>(&inputs[0]),
+            tensor_int::<B, 1>(&inputs[1]),
+        );
         let loss = loss_fn.forward(s.model.forward(x), y);
         let grads = GradientsParams::from_grads(loss.backward(), &s.model);
         s.model = s.optim.step(LR, s.model.clone(), grads);
@@ -260,29 +266,30 @@ pub fn train_dp<B: AutodiffBackend, R: crate::dp::Reducer<B::InnerBackend>>(
 
 /// [`train_dp`] on the cards as [`TracedReplicas`](crate::dp::TracedReplicas) over `link`: step 0
 /// captured, the steps after it replayed.
-pub fn train_dp_traced(
+pub fn train_dp_traced<B>(
     weights: &[TensorData],
     steps: usize,
-    devices: &[burn_tt::TtDevice],
+    devices: &[TtDevice],
     link: crate::dp::Link,
-) -> Result<Run, String> {
+) -> Result<Run, String>
+where
+    B: TrainingBackend,
+{
     use crate::dp::TracedReplicas;
-    use crate::trace::primitive_int;
-    use burn::backend::Autodiff;
-    use burn_tt::{InputPayload, TtBackend};
-    type Ad = Autodiff<TtBackend>;
+    use crate::trace::{primitive_int, tensor_int};
+    use burn_tt::InputPayload;
     let n = devices.len();
     let mut run = Run::of(steps);
     if steps == 0 {
         return Ok(run);
     }
-    let replicas = crate::dp::replicate(load::<Ad>(weights, &devices[0]), devices);
+    let replicas = crate::dp::replicate(load::<B>(weights, &devices[0]), devices);
     let mut optims: Vec<_> = devices.iter().map(|_| SgdConfig::new().init()).collect();
     let inputs: Vec<Vec<burn_tt::TtTensor>> = devices
         .iter()
         .enumerate()
         .map(|(r, d)| {
-            let (x, y) = batch::<Ad>(r, d);
+            let (x, y) = batch::<B>(r, d);
             let (x, y) = (primitive_int(x), primitive_int(y));
             x.ensure_resident();
             y.ensure_resident();
@@ -290,9 +297,8 @@ pub fn train_dp_traced(
         })
         .collect();
     let t0 = Instant::now();
-    let loss = |m: &TinyTransformer<Ad>, ins: &[burn_tt::TtTensor]| {
-        let x = Tensor::<Ad, 2, Int>::from_inner(Tensor::from_primitive(ins[0].clone()));
-        let y = Tensor::<Ad, 1, Int>::from_inner(Tensor::from_primitive(ins[1].clone()));
+    let loss = |m: &TinyTransformer<B>, ins: &[burn_tt::TtTensor]| {
+        let (x, y) = (tensor_int::<B, 2>(&ins[0]), tensor_int::<B, 1>(&ins[1]));
         let device = x.device();
         CrossEntropyLossConfig::new()
             .init(&device)

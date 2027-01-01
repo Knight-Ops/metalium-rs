@@ -31,7 +31,7 @@ In execution order:
 3. [prefill.md](prefill.md) — the 8,192-token prompt in 3 s or less.
 4. [glimmer-read-overlap.md](glimmer-read-overlap.md) — Muse Glimmer's round is at 2.2 times its memory floor: weight
    reads under the work before them, bounded before anything is built.
-5. [training.md](training.md) — `Autodiff<Tt>` fusion fix, `TracedTrainingStep` parity, stateful data-parallel steps, LLM
+5. [training.md](training.md) — `TracedTrainingStep` parity, stateful data-parallel steps, LLM
    `Autodiff` ops, and LoRA fine-tuning.
 6. [compiled-programs.md](compiled-programs.md) — direct L2/L3 compiled programs, automated synthesis/verification
    harness, and (if gated by profiles) verified single-dispatch megakernels.
@@ -181,7 +181,6 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] Paths that still run in small pieces: convolution's backward, `max_pool2d_with_indices`, average pooling,
   grouped and 3-D convolutions, pooling where `C % 32 != 0`.
 - [ ] A BF16 training contract with a loss-curve bound against F32; BF16 gradients in data-parallel training.
-- [ ] Parameters updated in place in a traced step (estimated 2-5%; measure the copies first, drop it under 3%).
 - [ ] The tiny transformer's eager step is ~10% slower on every tile than on one.
 
 ## Burn backend and conformance
