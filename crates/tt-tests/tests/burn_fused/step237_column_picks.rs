@@ -10,7 +10,7 @@
 //! gather; for the scatter-add one addition at the indexed datum, the device's element-wise `ADD`
 //! of the same operands -- subnormals flushed as the SFPU's add flushes them -- and every other
 //! datum the input's):
-//! - **Bit for bit** at 1, 31, 32, 33 and 70 rows and 1, 10, 37 and 100 columns, rank 2 and 3,
+//! - **Bit for bit** at 1, 31, 32, 33 and 70 rows and 1, 10, 37, 100, 8,192 and 8,200 columns, rank 2 and 3,
 //!   over signed zeros, subnormals, infinities, NaN payloads and `f32::MAX` in both operands,
 //!   every column chosen somewhere; the datums the scatter-add does not index are kept to the bit.
 //! - **The ops it names ran:** one `pick_columns` for the gather; the scatter-add's
@@ -111,12 +111,21 @@ fn ints<const D: usize>(
 #[test]
 fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
     with_device(Config::default(), |d| {
-        for (rows, cols) in [(1, 10), (31, 37), (32, 1), (33, 100), (70, 10)] {
+        for (rows, cols) in [
+            (1, 10),
+            (31, 37),
+            (32, 1),
+            (33, 100),
+            (70, 10),
+            (1, 8192),
+            (33, 8200),
+        ] {
             let what = format!("[{rows}, {cols}]");
             let x = floats((rows * 100 + cols) as u64, rows * cols, true);
             let v = floats((rows + cols) as u64, rows, true);
             let idx = picks(rows, cols);
             let (gathers, picks_before) = (jobs_run("gather_indexed"), jobs_run("pick_columns"));
+            let lookups = jobs_run("select_tile_rows");
             let got = values_of(
                 tensor(x.clone(), [rows, cols], &d).gather(1, ints(idx.clone(), [rows, 1], &d)),
             );
@@ -135,6 +144,9 @@ fn one_index_a_row_is_the_host_s_indexing_bit_for_bit() {
                 gathers,
                 "{what}: no staged gather"
             );
+            // A wide row's pick is from its target's tile.
+            let lookups = jobs_run("select_tile_rows") - lookups;
+            assert_eq!(lookups, u64::from(cols >= 8192), "{what}");
             let got = values_of(tensor(x.clone(), [rows, cols], &d).scatter(
                 1,
                 ints(idx.clone(), [rows, 1], &d),
@@ -299,19 +311,20 @@ fn several_indices_a_row_are_the_host_s_indexing_bit_for_bit() {
 
 #[test]
 fn an_index_outside_the_row_is_domain() {
-    for bad in [10, -1] {
+    // A wide row's padding lies in the tiles that its picks are read from: column 8,200 is the first of it.
+    for (cols, bad) in [(10, 10), (10, -1), (8200, 8200), (8200, 8224), (8200, -1)] {
         with_device(Config::default(), |d| {
-            let x = tensor(floats(3, 4 * 10, false), [4, 10], &d);
+            let x = tensor(floats(3, 4 * cols, false), [4, cols], &d);
             let idx = ints(vec![1, bad, 2, 3], [4, 1], &d);
             let err = x
                 .gather(1, idx)
                 .try_into_data()
                 .expect_err("a gather past the row")
                 .to_string();
-            assert!(err.contains("code 11"), "gather at {bad}: {err}");
+            assert!(err.contains("code 11"), "gather at {bad} of {cols}: {err}");
         });
         with_device(Config::default(), |d| {
-            let x = tensor(floats(3, 4 * 10, false), [4, 10], &d);
+            let x = tensor(floats(3, 4 * cols, false), [4, cols], &d);
             let idx = ints(vec![1, bad, 2, 3], [4, 1], &d);
             let err = x
                 .scatter(
@@ -323,8 +336,13 @@ fn an_index_outside_the_row_is_domain() {
                 .try_into_data()
                 .expect_err("a scatter-add past the row")
                 .to_string();
-            assert!(err.contains("code 11"), "scatter-add at {bad}: {err}");
+            assert!(
+                err.contains("code 11"),
+                "scatter-add at {bad} of {cols}: {err}"
+            );
         });
+    }
+    for bad in [10, -1] {
         // Several indices a row: a bad one in any column, any row.
         for at in [0, 5, 13] {
             with_device(Config::default(), |d| {
@@ -398,13 +416,22 @@ fn a_trace_replays_several_indices_a_row_it_finds() {
 /// The indices the card finds (an argmax), captured once and replayed over other inputs.
 #[test]
 fn a_trace_replays_both_with_the_indices_it_finds() {
+    replays_both([40, 10]);
+}
+
+/// The same of a row whose pick is from its target's tile.
+#[test]
+fn a_trace_replays_the_picks_of_a_wide_row() {
+    replays_both([3, 8200]);
+}
+
+fn replays_both([rows, cols]: [usize; 2]) {
     with_device(
         Config {
             tiles: Some(burn_tt::TileChoice::Count(2)),
             ..Config::default()
         },
         |d| {
-            let (rows, cols) = (40, 10);
             let table = floats(5, rows * cols, false);
             let w = tensor(table.clone(), [rows, cols], &d);
             let v = floats(6, rows, false);

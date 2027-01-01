@@ -39,6 +39,11 @@ fn pick_columns_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor
     {
         return None;
     }
+    if k == 1 && cols >= FAR_COLUMNS {
+        if let Some((near, column)) = target_tiles(tensor, &table, indices, [rows, cols]) {
+            return pick_columns_native(&near, &column).map(|p| reshaped(p, picked.into()));
+        }
+    }
     let (id, dims) = crate::server::pick_columns(tensor.device, table.buffer.id, index.buffer.id);
     Some(device_result_shaped(
         tensor.device,
@@ -47,6 +52,61 @@ fn pick_columns_native(tensor: &TtTensor, indices: &TtTensor) -> Option<TtTensor
         picked.into(),
         tensor.dtype(),
     ))
+}
+
+/// From this many columns on, one pick a row goes through the picked tiles' rows ([`target_tiles`]), about 0.6 ms
+/// whatever the width. The mover's pick reads every tile of a tile row, about 3.3 us each: as long at 6,000 columns.
+const FAR_COLUMNS: usize = 8192;
+
+/// For one pick a row of a wide `table`, `[rows, cols]`: the rows of 32 datums the picks lie in, `[rows, 32]`, and
+/// each one's column there. The table's tiles are read as one column of them (`DramTensor::tile_column`), where
+/// column `c` of row `r` lies in row `32 (r / 32 tile_cols + c / 32) + r % 32`: the indices' high bits, plus a number that
+/// is the geometry's. So a pick reads 32 datums, whatever the table's width.
+fn target_tiles(
+    tensor: &TtTensor,
+    table: &crate::tensor::DramRef,
+    indices: &TtTensor,
+    [rows, cols]: [usize; 2],
+) -> Option<(TtTensor, TtTensor)> {
+    let (device, tile_cols) = (tensor.device, cols.div_ceil(32));
+    if rows.div_ceil(32) * tile_cols * 32 > i32::MAX as usize {
+        return None;
+    }
+    let index = index::restack(indices, vec![rows]);
+    // An index outside the row is refused by its own lookup, as in `gather_flat`: it would name another row's tile.
+    drop(select_rows_native(&positions(device, cols), &index)?);
+    let base = nhwc::cached_metadata(
+        device,
+        "pick: a row's place in its tile row",
+        vec![rows, tile_cols],
+        [1, rows],
+        burn_backend::Shape::new([rows]),
+        DType::I32,
+        || {
+            (0..rows)
+                .map(|r| (r / 32 * tile_cols * 32 + r % 32) as u32)
+                .collect()
+        },
+    );
+    let at = int::int_add(base, int::bitwise_and_scalar(index, (!31i32).into()));
+    let (id, dims) =
+        crate::server::select_tile_rows(device, table.buffer.id, at.to_dram().buffer.id, rows);
+    let near = device_result_shaped(device, id, dims, vec![rows, 32].into(), tensor.dtype());
+    let column = int::bitwise_and_scalar(index::restack(indices, vec![rows, 1]), 31i32.into());
+    Some((near, column))
+}
+
+/// The numbers `0..extent`, one a row: what an index along an axis is checked against.
+fn positions(device: TtDevice, extent: usize) -> TtTensor {
+    nhwc::cached_metadata(
+        device,
+        "gather: an axis's positions",
+        vec![extent],
+        [extent, 1],
+        burn_backend::Shape::new([extent, 1]),
+        DType::I32,
+        || (0..extent as u32).collect(),
+    )
 }
 
 /// `tensor` with `value` added at `indices` along its last dimension, one index a row (`indices`
@@ -148,16 +208,7 @@ fn gather_flat(dim: usize, tensor: &TtTensor, indices: &TtTensor) -> Option<TtTe
     let device = tensor.device;
     let index = index::restack(indices, vec![n]);
     // The check: `0..extent` looked up by every index (its result is the index itself).
-    let column = nhwc::cached_metadata(
-        device,
-        "gather: an axis's positions",
-        vec![extent],
-        [extent, 1],
-        burn_backend::Shape::new([extent, 1]),
-        DType::I32,
-        || (0..extent as u32).collect(),
-    );
-    let checked = select_rows_native(&column, &index)?;
+    let checked = select_rows_native(&positions(device, extent), &index)?;
     drop(checked);
     // Each output's offset from its coordinates off the axis, in the table's row-major order.
     let mut strides = vec![1usize; shape.len()];

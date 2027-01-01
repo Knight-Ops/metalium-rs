@@ -17948,6 +17948,11 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Training with everything in** (2027-01-01, the same build, reference contract, medians of three runs): the CNN 16.5 ms a step, 784-512-256-10 0.77 (card 0, `1798820175`). On cards 0 and 1,
   `--filter bench_data_parallel`, two runs, a host build beside the end of each (`1798823679`, `1798823778`): MNIST 1.41-1.43 ms per 128 images, the transformer 2.97-2.99 ms per 8 sequences, 3.82-3.89
   before `select_add` took 32 rows a kernel.
+- **One pick a row of a wide table, through its target's tile** (2027-01-01, card 0, reference contract, `cargo xtask bench --release --filter silicon_bench_lora`, two layers of SmolLM2-1.7B, 4 x 256 tokens, before, after, after,
+  before). The step in a loop 76.52 and 76.42 ms -> 67.74 and 67.77 (11%; `1798840039`, `1798840284` and `1798840076`, `1798840250`). Predicted: 9.5 ms less. It is cross-entropy's pick of 1,024 targets
+  from `[1024, 49152]` and the check of its gradient's scatter, 5.0 ms each before. The same at any depth: 1.6% of the step of 24 layers (550 ms, `1798839155`). At 8,192 columns and more; the two ways cost the same
+  at about 6,000, worked out from these numbers and not measured.
+
 - **Qwen4-35B-A3B: an expert's weights read once for up to eight of its pages, kept** (2027-01-01, card 0, performance contract, four layers, `TT_BLOCK_CHOICES`
   pinned, one binary with a switch that is not kept, old, new, new, old; medians of 7 prefills of 8,192 tokens, host clock). 1,024-row chunks, cache 9,216: 559.4 and
   560.0 -> 550.1 and 548.6 ms (-1.8%; `1798835260`, `1798835385` and `1798835303`, `1798835346`). 2,048-row chunks, cache 10,240: 498.7 and 499.3 -> 491.1 and 491.3
