@@ -17591,3 +17591,8 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Training on two cards, measured again** (2027-01-01, cards 0 and 1, reference contract, `cargo xtask bench --device all --filter bench_data_parallel`, medians of three runs,
   `1798799529`, `1798799599`, `1798799670`): MNIST's 784-512-256-10 with its data on the cards 1.42-1.46 ms per 128 images, burn-flex 7.51-7.73; the transformer 3.82-3.89 ms per
   8 sequences, burn-flex 7.71-7.83. The rows this replaces had 1.62 and 4.25 (2026-11-29). L1 planning is off for these traces.
+- **`select_add` along rows, 32 additions a tile** (2027-01-01, card 0, `be8dc466` against main `f87f5ed4`, reference contract, `cargo xtask bench`, before, after,
+  after, before). The transformer's training step: 2.86 and 2.86 ms -> 2.42 and 2.43 (15%; `1798789572`-`1798789591`, a quiet host). Predicted: 25-35%, from a
+  profile in which `select_add` was 1,167 us of 3.05 ms (`1798779814`). `select_add_by_length`, rows added to a `[4096, 256]` table: 128 rows 3,729 -> 2,819 us, 2,048
+  rows 53.43 -> 38.80 ms, 8,192 rows 212.5 -> 154.0 (`1798787402`-`1798787439`, beside builds of another session; the two runs of each arm agree within 0.1%). What is left is mostly
+  the mover's: a select record a row.
