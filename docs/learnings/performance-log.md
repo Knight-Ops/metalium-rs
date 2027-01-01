@@ -17566,3 +17566,8 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   2.82e-3 (`T`), 3.14e-3 and 4.17e-3 (`A`). `T` matters to the state, and more the more alike the keys: 5.49e-3 to 3.66e-3 with keys alike
   0.95, where merging it from leaves of 8 costs 6.21e-2. The fused op, which solves in F32, gives 2.38e-3 and 2.11e-3, and 1.29e-3 and
   7.63e-4 with the in-order part exact. A refinement step on `T` or blocks of 16 change little.
+- **`select_add` along rows, 32 additions a tile** (2027-01-01, card 0, `be8dc466` against main `f87f5ed4`, reference contract, `cargo xtask bench`, before, after,
+  after, before). The transformer's training step: 2.86 and 2.86 ms -> 2.42 and 2.43 (15%; `1798789572`-`1798789591`, a quiet host). Predicted: 25-35%, from a
+  profile in which `select_add` was 1,167 us of 3.05 ms (`1798779814`). `select_add_by_length`, rows added to a `[4096, 256]` table: 128 rows 3,729 -> 2,819 us, 2,048
+  rows 53.43 -> 38.80 ms, 8,192 rows 212.5 -> 154.0 (`1798787402`-`1798787439`, beside builds of another session; the two runs of each arm agree within 0.1%). What is left is mostly
+  the mover's: a select record a row.
