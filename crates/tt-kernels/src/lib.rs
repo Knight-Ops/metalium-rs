@@ -25,6 +25,7 @@ pub mod bfp;
 pub mod block_cache;
 pub mod cache;
 pub mod causal_conv;
+pub mod choice_mask;
 pub mod chosen_attention;
 #[doc(hidden)]
 pub mod codec;

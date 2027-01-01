@@ -33,7 +33,7 @@ use crate::trace::{Composition, KeptSection, SectionKey, Trace, TraceId, UnitTra
 
 /// The format of what [`Session::take_snapshot`] gives: raise it whenever its bytes, or what they
 /// mean, change.
-pub const SNAPSHOT_VERSION: u32 = 6;
+pub const SNAPSHOT_VERSION: u32 = 7;
 
 /// What a build added to a session, as [`Session::put_snapshot`] takes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

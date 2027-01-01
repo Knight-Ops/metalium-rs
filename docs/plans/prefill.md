@@ -13,14 +13,14 @@ What was tried and lost: [failed-approaches.md](../learnings/failed-approaches.m
 
 | Model | 8,192 tokens | Conditions |
 |---|--:|---|
-| Qwen4-35B-A3B | 3,170.7 ms (`1798066413`) | 40 layers, `LayerPipeline`, `Tt`, 2,048-row chunks, without the guessing layer |
-| the same | 3,195.8 ms (`1798065436`) | 1,024-row chunks |
-| the same, as served | 3,215.6 ms (`1798229050`) | 1,024-row chunks, with the guessing layer, its state kept for the next turn |
+| Qwen4-35B-A3B | 2,738.8 ms (`1798792185`) | 40 layers, `LayerPipeline`, `Tt`, 2,048-row chunks, without the guessing layer |
+| the same | 2,775.3 ms (`1798791379`) | 1,024-row chunks |
+| the same, as served | 2,810.3 ms (`1798791534`) | 1,024-row chunks, with the guessing layer |
 | Inkling 2 Mini | 42.34 s | tensor parallel, 128-row chunks; **its card work is on hold** |
 
-Qwen4 needs 171 ms more at 2,048 rows, 196 ms at 1,024. Two cards take turns, so `n` equal chunks cost `n + 1` slots of
-a card's 20 layers. **The target is therefore 34 ms a slot at 2,048 rows (5 slots of ~619 ms), 1.7 ms a layer; or 22 ms
-at 1,024 (9 of ~349), 1.1 ms a layer.** Other orders or mixes of chunk sizes do not help
+Qwen4 is under its 3 s. Two cards take turns, so `n` equal chunks cost `n + 1` slots of a card's 20 layers: **a ms a layer
+is worth 100 ms of a prefill in 2,048-row chunks (5 slots), 180 in 1,024-row ones (9).** Other orders or mixes of chunk
+sizes do not help
 ([failed-approaches](../learnings/failed-approaches.md#model-scale-ideas-rejected-on-arithmetic)).
 
 With the guessing layer of multi-token prediction a prefill takes about 1% longer. The first prefill of a process takes
@@ -35,39 +35,40 @@ With the guessing layer of multi-token prediction a prefill takes about 1% longe
 
 ## Qwen4: open items
 
-Times are from a 1,024-row chunk of four layers (77.55 ms), card clock, performance contract, card 1 (`1798097493`; it
-timed 199 of 299 ops). "Floor" is the least time the op's bytes and reads allow. The time above it bounds the gain; it
-is not a forecast.
+Times are from a 1,024-row chunk of four layers (68.98 ms, 257 ops), card clock, performance contract, card 1 (`1798786296`; it
+timed 221 ops, 59.24 ms of it). One layer in four is an attention layer. "Floor" is the least time the op's bytes and reads allow. The
+time above it bounds the gain; it is not a forecast.
 
 | Op | Time | Floor | What stands out |
 |---|--:|--:|---|
-| Route table (`route_pages`), a layer | 0.80 ms | 0.12 | more than half of it on 32 units or fewer |
-| Fused experts (`moe_grouped_fused`), a layer | 4.65 ms | 4.07 | 16% of unit time idle |
-| Hyper-connection read and its gate, each | 0.81 ms | 0.36 | one channel serves 19.9% of the bytes, 12.5% if even |
-| DeltaNet's convolution and gate inputs, a layer | 0.53 ms | 0.15 | 11 kernels in a row, through GDDR |
-| `combine_dense` and two products, each | 0.48 ms | 0.32 | 47% of unit time idle |
-| The opening `float_select`, once a chunk | 0.53 ms | 0.19 | 131,072 reads of 64 bytes, each row read 11 times |
+| Online attention, its attention layer | 10.03 ms | 5.58 | 2.83 GB read, of 75 MB |
+| Fused experts (`moe_grouped_fused`), a layer | 4.49 ms | 3.87 | 1.85 GB read; an expert's weights once for each of its pages |
+| Hyper-connection read and the inject product, each | 0.77 ms | 0.28 | units 0-31 run a job of both ops |
+| DeltaNet's gate and its output product, a layer | 0.81 ms | 0.55 | 18% of unit time idle |
+| DeltaNet's convolution and gate inputs, a layer | 0.52 ms | 0.15 | 11 kernels in a row, through GDDR |
+| `combine_dense` and two products, a layer | 0.49 ms | 0.32 | 48% of unit time idle |
+| The opening `float_select`, once a chunk | 0.48 ms | 0.19 | 131,424 reads, each row read 11 times |
+| The dispatch's `float_select`, a layer | 0.22 ms | 0.05 | 34,834 reads, most of one row of a tile |
 
-- [ ] **The route table over more units, in fewer ops** (`crates/tt-kernels/src/route.rs`). Each layer runs 16 timed
-  groups of small ops. The two longest take 208 us on 9 units and 142 us on 32.
-- [ ] **The hyper-connection read and its gate** (`crates/tt-kernels/src/hyper_fused/read_mix.rs`, product, `div`,
-  `sigmoid`, `mul`). Spread the bytes over the channels, then fold the element-wise tail into the op.
-- [ ] **The fused experts' wait for room in L1** (`crates/tt-kernels/src/moe_fused.rs`). On the slowest unit the mover
-  waits 1.72 of 4.69 ms for a free slot. Find out first whether reading further ahead, or freeing slots earlier between
-  `gate`, `up` and `down`, would shorten the op: its bytes alone take 4.07 ms.
+- [ ] **The inject product inside the hyper-connection read** (`crates/tt-kernels/src/hyper_fused/read_mix.rs`). `xn @ W_inj` runs on units
+  0-31 beside the read, which gives every unit as much: those units take 805 us, the middle one 573. The read's jobs hold `xn`
+  already. Two reads a layer.
+- [ ] **An expert's weights read once for two of its pages** (`crates/tt-kernels/src/moe_fused.rs`). With the weights of every second page
+  left out, four layers prefill 8,192 tokens 32-33 ms sooner, of 583 and 530 (`1798780114`, `1798780225`): that is the bound. Two pages'
+  `A` are 532 KB of a unit's 896.
 - [ ] **DeltaNet's gate inputs as one op** (`softplus(a + bias) * -exp(A_log)` and `sigmoid(b)`), or inside the delta
   rule's first stage (`crates/tt-kernels/src/delta_blocks.rs`). The convolution already ends in its `silu`.
 - [ ] **`combine_dense`'s deal** (`crates/tt-kernels/src/tensor/combine_dense.rs`). The slowest unit takes 485 us, the
   median 192.
 - [ ] **The dispatch without its select** of `x` by expert (`crates/tt-models/src/qwen4/experts.rs`): the fused experts
-  would gather rows by index and tilize them on the unit. The select is 3.81 ms of a 144.6 ms four-layer chunk.
+  would gather rows by index and tilize them on the unit.
 - [ ] **Unused expert pages skipped earlier.** They read no weights, but still cost entries and launches. Probes bound
   the gain at 1.2-2.6%. `SKIP_IF` cannot do it as it is: it refuses a list with `PAIR_CALL`, and a `TILIZE` cannot be
   skipped. If that bound does not justify extending flat-list `SKIP_IF`,
   [compiled-programs.md](compiled-programs.md) covers conditional skipping across `PAIR_CALL` and `TILIZE` inside a
   verified control-flow target.
 - [ ] **The wait before a chunk's replay.** A trace of several program segments that follows itself waits for the host
-  to queue its first segment again: 6.8 ms (median) in profile mode. Not measured without the profiler, or on two cards.
+  to queue its first segment again: 4.1 ms (median) in profile mode. Not measured without the profiler, or on two cards.
   Measure that first.
 
 Not worth starting: computing masks and position grids once a chunk (0.35% on Qwen4), and runtime arguments for
@@ -135,7 +136,7 @@ default of its own.
 
 ## Done when
 
-- [ ] Qwen4 prefills 8,192 tokens in 3,000 ms or less, whole model, two cards, medians of a release run.
+- [x] Qwen4 prefills 8,192 tokens in 3,000 ms or less, whole model, two cards, medians of a release run.
 - [ ] Inkling does too, once its hold is lifted.
 - [ ] The scoreboard has both rows, and what was tried and lost has its rows in failed-approaches.
 

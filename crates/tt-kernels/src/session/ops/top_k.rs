@@ -124,25 +124,34 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
-    /// The columns each row of the F32 `scores` (`[rows, cols]`, whole tiles) leaves out when it
-    /// keeps its `k` best among its first `limits[r]` (I32 `[rows, 1]`), of equals the earliest, as
-    /// a Bool `[rows, cols]` ([`tensor::leave_out_rows`], `crate::sfpu::choose`): three ops, the
-    /// rows packed, a job a row, and its result's rows put back.
-    pub fn leave_out(
+    /// The Bool mask `[rows, cols block]` of an attention whose row `r` keeps the `k` best of its `scores` (F32
+    /// `[rows, cols]`, whole tiles, each at least 0 or a NaN), a score a block of `block` positions, among the blocks
+    /// whole in its first `visible[r]` positions (I32 `[rows, 1]`): true where a whole block is not among them, of
+    /// equals the earliest kept, and from `visible[r]` on ([`crate::choice_mask`]).
+    pub fn unselected_positions(
         &mut self,
         scores: &DramTensor,
-        limits: &DramTensor,
-        k: usize,
+        visible: &DramTensor,
+        choice: crate::choice_mask::Choice,
     ) -> Result<DramTensor, TensorError> {
-        let packed = self.leave_out_rows(scores, limits, k)?;
-        let units = self.units.len();
-        let [rows, cols] = [scores.rows, scores.cols];
-        let work = self
+        use crate::choice_mask::{choose, expand};
+        let lines = self.dense_rows(scores)?;
+        let words = self
             .dram_state()
-            .and_then(|d| tensor::unpack_rows(&mut d.alloc, &packed, rows, cols, units));
-        let out = work.and_then(|work| self.execute_on(work, units, RESET_BUDGET));
-        self.free(packed)?;
-        out
+            .and_then(|d| choose(&mut d.alloc, &lines, visible, choice))
+            .and_then(|work| {
+                let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
+                self.execute_on(work, units, RESET_BUDGET)
+            });
+        self.free_dense(lines)?;
+        let words = words?;
+        let units = self.spread_for(words.rows.div_ceil(32) * words.cols);
+        let mask = self
+            .dram_state()
+            .and_then(|d| expand(&mut d.alloc, &words, visible, choice.block, units))
+            .and_then(|work| self.execute_on(work, units, RESET_BUDGET));
+        self.free(words)?;
+        mask
     }
 
     /// The ids of each row's `k` largest scores ([`crate::wide_top_k`]), of equals the earliest,
@@ -158,7 +167,7 @@ impl<T: Transport> Session<T> {
         k: usize,
         fill: u32,
     ) -> Result<DramTensor, TensorError> {
-        let mut dense = self.leave_out_packed(scores)?;
+        let mut dense = self.packed_scores(scores)?;
         let (mut places, mut limits) = (scores.cols, Some(limits));
         loop {
             let from = crate::wide_top_k::Level {
@@ -185,40 +194,11 @@ impl<T: Transport> Session<T> {
         }
     }
 
-    /// [`Session::leave_out`]'s result in the packed rows' form: its first two ops.
-    pub fn leave_out_rows(
-        &mut self,
-        scores: &DramTensor,
-        limits: &DramTensor,
-        k: usize,
-    ) -> Result<DramTensor, TensorError> {
-        let dense = self.leave_out_packed(scores)?;
-        let out = self.leave_out_dense(&dense, scores.cols, limits, k);
-        self.free(dense)?;
-        out
-    }
-
-    /// [`Session::leave_out_rows`]' first op: `scores`' rows packed dense ([`tensor::pack_rows`]).
-    pub fn leave_out_packed(&mut self, scores: &DramTensor) -> Result<DramTensor, TensorError> {
+    /// A wide choice's scores, their rows packed dense ([`tensor::pack_rows`]).
+    fn packed_scores(&mut self, scores: &DramTensor) -> Result<DramTensor, TensorError> {
         let units = self.units.len();
         let work = tensor::pack_rows(&mut self.dram_state()?.alloc, scores, units)?;
         self.execute_on(work, units, RESET_BUDGET)
-    }
-
-    /// [`Session::leave_out_rows`]' second op, of rows already packed.
-    pub fn leave_out_dense(
-        &mut self,
-        dense: &DramTensor,
-        cols: usize,
-        limits: &DramTensor,
-        k: usize,
-    ) -> Result<DramTensor, TensorError> {
-        let alloc = &mut self.dram_state()?.alloc;
-        let work = tensor::leave_out_rows(alloc, dense, cols, limits, k)?;
-        let units = self.spread_for(work.jobs.len()).clamp(1, work.jobs.len());
-        let out = self.execute_on(work, units, RESET_BUDGET)?;
-        out.set_pad(tensor::Pad::Undefined);
-        Ok(out)
     }
 
     /// The indices of each row's `k` largest elements of the F32 `a` (`[rows, cols]`), ascending, as

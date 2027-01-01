@@ -47,7 +47,7 @@ mod step380_attention_fallback_named;
 mod step384_grouped_experts_reuse;
 mod step385_flash_any_length;
 mod step389_split_reductions;
-mod step391_leave_out;
+mod step391_unselected_positions;
 mod step393_causal_conv;
 mod step397_attention_bounded;
 mod step401_delta_wy;

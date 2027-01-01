@@ -17,53 +17,82 @@ use tt_serve::switch::{switch, Config, KeeperError};
 
 const QWEN: &str = "qwen4-35b-a3b";
 const INKLING: &str = "inkling-2-mini";
+const SMOLLM: &str = "smollm2-1.7b-instruct";
 const BROKEN: &str = "muse-glimmer-1.5";
 
 struct Setup {
     dir: PathBuf,
     inner: SocketAddr,
+    cards: u16,
     app: Router,
     end: tokio::sync::watch::Sender<Phase>,
     keeper: std::thread::JoinHandle<Result<(), KeeperError>>,
 }
 
+/// Three models of the one card there is, so that one is there at a time.
 fn setup(name: &str, hold: f64, load: f64) -> Setup {
+    let all = [QWEN, INKLING, BROKEN].map(|m| (m, "0"));
+    pool(name, hold, load, 1, &all)
+}
+
+/// `cards` cards, and models each in the layout beside it.
+fn pool(name: &str, hold: f64, load: f64, cards: u16, models: &[(&str, &str)]) -> Setup {
     let dir = std::env::temp_dir().join(format!("tt-switch-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // `slow` is a reply of some seconds.
     let long = "word ".repeat(150);
     let script = json!([{"when": ["slow"], "content": long}, {"when": [], "content": "Here."}]);
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
-    for model in [QWEN, INKLING, BROKEN] {
-        let script = match model {
+    for (model, layout) in models {
+        let script = match *model {
             BROKEN => "none.json",
             _ => "script.json",
         };
         let script = dir.join(script);
-        let options =
-            format!("model = {model:?}\nscript = {script:?}\nload = {load:?}\nwrite = 50\n");
+        let options = format!(
+            "model = {model:?}\nlayout = {layout:?}\nscript = {script:?}\nload = {load:?}\nwrite = 50\n"
+        );
         std::fs::write(dir.join(format!("{model}.toml")), options).unwrap();
     }
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let inner = free.local_addr().unwrap();
-    drop(free);
+    let inner = ports(cards);
+    // Who is there as the cards are reset: nobody may be. The pattern is not in its own command line.
+    let at = dir.display();
+    let reset = format!("pgrep -f -- '--confi[g] {at}/' >> {at}/there; echo reset >> {at}/resets");
     let config = Config {
         models: Config::models(&dir).unwrap(),
+        cards: (0..cards).collect(),
         server: env!("CARGO_BIN_EXE_tt-serve-scripted").into(),
         inner,
         hold: Duration::from_secs_f64(hold),
         silence: Duration::from_millis(300),
-        reset: Some(format!("echo reset >> {}", dir.join("resets").display())),
+        reset: Some(reset),
     };
     let (end, stop) = Stop::channel();
     let (app, keeper) = switch(config, stop).unwrap();
     Setup {
         dir,
         inner,
+        cards,
         app,
         end,
         keeper,
     }
+}
+
+/// The first of `n` ports in a row that nobody listens at.
+fn ports(n: u16) -> SocketAddr {
+    for _ in 0..100 {
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = first.local_addr().unwrap();
+        let rest = (1..n).map(|i| first.port().checked_add(i));
+        if rest
+            .into_iter()
+            .all(|p| p.is_some_and(|p| TcpListener::bind((first.ip(), p)).is_ok()))
+        {
+            return first;
+        }
+    }
+    panic!("no {n} ports in a row");
 }
 
 impl Setup {
@@ -85,17 +114,45 @@ impl Setup {
         self.ask("/v1/chat/completions", model, say, false).await
     }
 
-    async fn loaded(&self) -> Vec<String> {
+    /// The models that are there, by name, and the cards each has.
+    async fn placed(&self) -> Vec<(String, Vec<u64>)> {
         let r = Request::get("/v1/models").body(Body::empty()).unwrap();
         let r = self.app.clone().oneshot(r).await.unwrap();
         let v: Value =
             serde_json::from_slice(&to_bytes(r.into_body(), 9999).await.unwrap()).unwrap();
         let there = v["data"].as_array().unwrap().iter();
-        let there = there.filter(|m| m["loaded"] == true);
-        there.map(|m| m["id"].as_str().unwrap().into()).collect()
+        let there = there.filter(|m| m["loaded"] == true).map(|m| {
+            let cards = m["cards"].as_array().unwrap().iter();
+            let cards = cards.map(|c| c.as_u64().unwrap()).collect();
+            (m["id"].as_str().unwrap().to_owned(), cards)
+        });
+        there.collect()
     }
 
-    /// Stop it: the servers' keeper ends, and nothing listens where its server did.
+    async fn loaded(&self) -> Vec<String> {
+        self.placed().await.into_iter().map(|(m, _)| m).collect()
+    }
+
+    /// How often the cards were reset, never with a server there.
+    fn resets(&self) -> usize {
+        let lines = |name: &str| {
+            let log = std::fs::read_to_string(self.dir.join(name));
+            log.map_or(0, |l| l.lines().count())
+        };
+        assert_eq!(lines("there"), 0, "a server was there at a reset");
+        lines("resets")
+    }
+
+    /// Kill `model`'s server.
+    fn kill(&self, model: &str) {
+        let file = self.dir.join(format!("{model}.toml"));
+        let killed = std::process::Command::new("pkill")
+            .args(["-KILL", "-f", file.to_str().unwrap()])
+            .status();
+        assert!(killed.unwrap().success());
+    }
+
+    /// Stop it: the servers' keeper ends, and nothing listens where its servers did.
     async fn end(self) {
         self.end.send_replace(Phase::Stopping);
         let begun = Instant::now();
@@ -104,7 +161,10 @@ impl Setup {
             sleep(Duration::from_millis(20)).await;
         }
         self.keeper.join().unwrap().unwrap();
-        TcpListener::bind(self.inner).expect("the server is gone");
+        for i in 0..self.cards {
+            let at = (self.inner.ip(), self.inner.port() + i);
+            TcpListener::bind(at).expect("the server is gone");
+        }
         std::fs::remove_dir_all(&self.dir).unwrap();
     }
 }
@@ -241,27 +301,123 @@ async fn a_client_that_leaves_loads_nothing_and_a_stop_ends_a_load() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cards_are_reset_after_a_server_that_failed_and_no_other() {
     let s = setup("reset", 0.0, 0.0);
-    let resets = || {
-        let log = std::fs::read_to_string(s.dir.join("resets"));
-        log.map_or(0, |l| l.lines().count())
-    };
     assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
     assert_eq!(s.chat(INKLING, "Hi").await.0, 200);
-    assert_eq!((s.loaded().await, resets()), (vec![INKLING.into()], 0));
-    let file = s.dir.join(format!("{INKLING}.toml"));
-    let killed = std::process::Command::new("pkill")
-        .args(["-KILL", "-f", file.to_str().unwrap()])
-        .status();
-    assert!(killed.unwrap().success());
+    assert_eq!((s.loaded().await, s.resets()), (vec![INKLING.into()], 0));
+    s.kill(INKLING);
     let begun = Instant::now();
-    while resets() == 0 {
+    while s.resets() == 0 {
         assert!(begun.elapsed().as_secs() < 30, "no reset after a kill");
         sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
-    assert_eq!(resets(), 1);
+    assert_eq!(s.resets(), 1);
     assert_eq!(s.chat(BROKEN, "Hi").await.0, 503);
     assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
-    assert_eq!(resets(), 2);
+    assert_eq!(s.resets(), 2);
+    s.end().await;
+}
+
+fn on(model: &str, cards: &[u64]) -> (String, Vec<u64>) {
+    (model.into(), cards.into())
+}
+
+/// Two models written for card 0 on two cards: both load and answer at once, and a stop waits for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_models_of_one_card_share_two_cards() {
+    let s = pool("two", 600.0, 0.5, 2, &[(QWEN, "0"), (INKLING, "0")]);
+    let begun = Instant::now();
+    let (a, b) = tokio::join!(s.chat(QWEN, "slow"), s.chat(INKLING, "slow"));
+    assert_eq!((a.0, b.0), (200, 200));
+    assert!(a.1.contains(QWEN) && b.1.contains(INKLING));
+    // Each is some 3 s long; the hold is 600 s.
+    assert!(begun.elapsed().as_secs() < 30, "one after the other");
+    let placed = s.placed().await;
+    let cards: Vec<&[u64]> = placed.iter().map(|(_, c)| &c[..]).collect();
+    assert!(cards == [[0], [1]] || cards == [[1], [0]], "{placed:?}");
+    let r = Request::get("/metrics").body(Body::empty()).unwrap();
+    let r = s.app.clone().oneshot(r).await.unwrap();
+    let said = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let said = String::from_utf8(said.to_vec()).unwrap();
+    for model in [QWEN, INKLING] {
+        let one = format!("tt_serve_requests_total{{model=\"{model}\",end=\"stop\"}} 1\n");
+        assert!(said.contains(&one), "{said}");
+    }
+    assert_eq!(
+        said.matches("# TYPE tt_serve_requests_total").count(),
+        1,
+        "{said}"
+    );
+    // Stopped within two replies, which are whole.
+    let stops = async {
+        sleep(Duration::from_millis(700)).await;
+        s.end.send_replace(Phase::Stopping);
+    };
+    let (a, b, ()) = tokio::join!(s.chat(QWEN, "slow"), s.chat(INKLING, "slow"), stops);
+    for (status, said) in [a, b] {
+        assert_eq!(status, 200);
+        assert_eq!(said.matches("word").count(), 150, "{said}");
+    }
+    assert_eq!(s.resets(), 0);
+    s.end().await;
+}
+
+/// Four cards: two models of two cards side by side, and a third model that takes the cards of the one
+/// that is idle, while the other goes on with its reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_as_many_models_give_way_as_have_to() {
+    let models = [(QWEN, "pipeline:0,1"), (INKLING, "tp:0,1"), (SMOLLM, "0")];
+    let s = pool("four", 1.0, 0.0, 4, &models);
+    assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
+    assert_eq!(s.chat(INKLING, "Hi").await.0, 200);
+    let both = [on(INKLING, &[2, 3]), on(QWEN, &[0, 1])];
+    assert_eq!(s.placed().await, both);
+    let begun = Instant::now();
+    let busy = async {
+        let r = s.chat(QWEN, "slow").await;
+        (r, begun.elapsed())
+    };
+    let third = async {
+        sleep(Duration::from_millis(200)).await;
+        let r = s.chat(SMOLLM, "Hi").await;
+        (r, begun.elapsed(), s.placed().await)
+    };
+    let (((status, said), replied), (r, came, placed)) = tokio::join!(busy, third);
+    assert!(r.0 == 200 && came < replied, "{r:?} {came:?} {replied:?}");
+    // The cards it was written for are those of the one that answers.
+    assert_eq!(placed, [on(QWEN, &[0, 1]), on(SMOLLM, &[2])]);
+    assert_eq!(status, 200);
+    assert_eq!(said.matches("word").count(), 150, "{said}");
+    // Two cards again: they are had from the one of one card, or from the other, never from both.
+    assert_eq!(s.chat(INKLING, "Hi").await.0, 200);
+    let left = s.placed().await;
+    assert_eq!(left.len(), 2, "{left:?}");
+    s.end().await;
+}
+
+/// A reset is of every card: it waits for the model on the others, which goes on until it would have given
+/// way to a request for its own cards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_waits_for_the_models_on_other_cards() {
+    let s = pool("apart", 2.0, 0.0, 2, &[(QWEN, "0"), (INKLING, "1")]);
+    assert_eq!(s.chat(QWEN, "Hi").await.0, 200);
+    assert_eq!(s.chat(INKLING, "Hi").await.0, 200);
+    s.kill(QWEN);
+    // Long after the hold the other is still there, and answers.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(s.chat(INKLING, "Hi").await.0, 200);
+    assert_eq!((s.placed().await, s.resets()), (vec![on(INKLING, &[1])], 0));
+    // The one that failed is asked for while the other answers: after that reply, and the reset or not, it
+    // is there.
+    let (slow, back) = tokio::join!(s.chat(INKLING, "slow"), async {
+        sleep(Duration::from_millis(300)).await;
+        s.chat(QWEN, "Hi").await
+    });
+    assert_eq!((slow.0, back.0), (200, 200));
+    assert_eq!(slow.1.matches("word").count(), 150, "{}", slow.1);
+    assert_eq!(s.resets(), 1);
+    assert_eq!(s.chat(INKLING, "Hi").await.0, 200);
+    let both = [on(INKLING, &[1]), on(QWEN, &[0])];
+    assert_eq!((s.placed().await, s.resets()), (both.into(), 1));
     s.end().await;
 }

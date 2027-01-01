@@ -53,13 +53,13 @@ pub trait TopKOps {
     fn top_k_candidates(&mut self, _a: BufferId) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// The columns each row of `a` leaves out keeping its `k` best of its first `limits[r]`, a Bool
-    /// `[rows, cols]` left on the device (`tt_kernels::session::Session::leave_out`).
-    fn leave_out(
+    /// The mask of each row's `k` best blocks of positions, a Bool `[rows, cols block]` left on the device
+    /// (`tt_kernels::session::Session::unselected_positions`).
+    fn unselected_positions(
         &mut self,
-        _a: BufferId,
-        _limits: BufferId,
-        _k: usize,
+        _scores: BufferId,
+        _visible: BufferId,
+        _choice: tt_kernels::choice_mask::Choice,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -127,14 +127,14 @@ impl<E: SessionBacked> TopKOps for E {
         let (bufs, session) = self.resident();
         bufs.top_k_candidates(session, a)
     }
-    fn leave_out(
+    fn unselected_positions(
         &mut self,
-        a: BufferId,
-        limits: BufferId,
-        k: usize,
+        scores: BufferId,
+        visible: BufferId,
+        choice: tt_kernels::choice_mask::Choice,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.leave_out(session, a, limits, k)
+        bufs.unselected_positions(session, scores, visible, choice)
     }
     fn wide_top_k_ids(
         &mut self,

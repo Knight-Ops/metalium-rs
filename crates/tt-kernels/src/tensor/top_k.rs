@@ -1,7 +1,7 @@
 //! The indices of each row's largest `k` values, and the ops that take them.
 
-use tt_isa::dm::{record, words, TILE_SLOT};
-use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
+use tt_isa::dm::{record, words};
+use tt_isa::l1::SLOT_BYTES;
 
 use super::alloc::DramAlloc;
 use super::error::{Result, TensorError};
@@ -10,7 +10,7 @@ use super::pick_normalize::{pick_normalize_fits, pick_normalize_jobs, PICK_NORMA
 use super::work::{runs, share_semaphore_init, Job, Step, Work};
 use super::{DramTensor, Elem};
 use crate::code::Programs;
-use crate::job::{face_row, read_face_row, read_run, slot, write_part, write_run};
+use crate::job::{face_row, read_run, slot, write_part, write_run};
 use crate::memo::KeptPrograms;
 use crate::sfpu::reduce::{Layout, LayoutKey};
 
@@ -221,87 +221,6 @@ pub fn top_k_ids(alloc: &mut DramAlloc, a: &DramTensor, k: usize) -> Result<Work
     };
     let jobs = choice.jobs(&runs(ct, 1, ct))?;
     let desc = crate::graph::OpDesc::new("top-k ids", [a], [&out]);
-    Ok(Work { out, jobs, desc })
-}
-
-/// The columns each row leaves out when it keeps its `k` best ([`crate::sfpu::choose`]): `dense` is
-/// [`pack_rows`](super::pack_rows)' result for rows of `cols` whole-tile F32 scores, `limits` an I32 `[rows, 1]`, row
-/// `r`'s complete columns its first `limits[r]`. The result is a Bool in `dense`'s form, 1 where a
-/// complete column is left out, its padding undefined. One job a row.
-pub fn leave_out_rows(
-    alloc: &mut DramAlloc,
-    dense: &DramTensor,
-    cols: usize,
-    limits: &DramTensor,
-    k: usize,
-) -> Result<Work> {
-    use crate::sfpu::choose;
-    dense.expect("a choice's scores", Elem::F32)?;
-    limits.expect("a choice's limits", Elem::I32)?;
-    let (rows, n) = (limits.rows, choose::tiles(cols));
-    if cols == 0
-        || n > choose::MAX_TILES
-        || !(1..2048).contains(&k)
-        || rows == 0
-        || limits.cols != 1
-        || dense.grid() != [rows * n, 1]
-    {
-        return Err(TensorError::Shape(format!(
-            "the {k} best of {cols} columns a row: dense scores [{}, {}] and limits [{}, {}]; 1 to \
-             2,047 of at most {} columns",
-            dense.rows,
-            dense.cols,
-            limits.rows,
-            limits.cols,
-            1024 * choose::MAX_TILES
-        )));
-    }
-    let layout = choose::plan_layout_in(n, crate::l1::arena())
-        .map_err(|e| TensorError::Shape(e.to_string()))?;
-    static KEPT: KeptPrograms<(usize, usize), Programs> = KeptPrograms::new("choice programs");
-    let programs = KEPT.get_or_build((cols, k), &layout, |keep, &(cols, k), layout| {
-        keep.programs(choose::roles(layout, cols, k))
-    });
-    let placement = alloc.alloc_slots(rows * n, TILE_SLOT)?;
-    let dims = [dense.rows, dense.cols];
-    let out = DramTensor::over(placement, dims, Elem::Bool, Pad::Undefined);
-    let marks = out.tensor_ref().encode();
-    let jobs = (0..rows)
-        .map(|r| {
-            let mut gather =
-                read_run(&dense.tensor_ref(), r * n..(r + 1) * n, 1, layout.in_at).to_vec();
-            // The face row that holds row `r`'s limit, to the slot's first.
-            let limit = limits.tile(r / 32, 0);
-            gather.push(read_face_row(
-                limit,
-                [r % 32, 0],
-                r,
-                layout.limit_at + SLOT_DATA,
-            ));
-            vec![
-                Step::List {
-                    what: "choice gather",
-                    entries: gather,
-                },
-                Step::kernel(programs.clone(), layout.init.clone(), None),
-                Step::List {
-                    what: "choice write",
-                    entries: vec![
-                        record::WriteRun {
-                            first: (r * n) as u32,
-                            count: n as u32,
-                            at: layout.out_at,
-                            ct: 1,
-                        }
-                        .encode(),
-                        marks[0],
-                        marks[1],
-                    ],
-                },
-            ]
-        })
-        .collect();
-    let desc = crate::graph::OpDesc::new("leave out", [dense, limits], [&out]);
     Ok(Work { out, jobs, desc })
 }
 

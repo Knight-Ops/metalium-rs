@@ -34,6 +34,7 @@ pub mod candidates;
 pub mod chain;
 pub mod choose;
 pub mod choose_ids;
+pub(crate) mod expand;
 #[cfg(test)]
 mod golden;
 pub mod integer;
@@ -45,6 +46,7 @@ pub mod op_kind;
 pub mod ops;
 pub mod reduce;
 pub mod round;
+pub(crate) mod route;
 pub mod scan;
 mod scope;
 pub mod select;

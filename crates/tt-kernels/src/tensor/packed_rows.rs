@@ -67,49 +67,6 @@ pub fn pack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result<
     pack_rows_to(Some(alloc), t, None, units)
 }
 
-/// [`pack_rows`] undone: `dense`'s `rows` packed rows of `cols` (whole tiles) datums as a
-/// `[rows, cols]` tensor of the same element type, its rows past the last undefined. Data movement
-/// only, bit for bit.
-pub fn unpack_rows(
-    alloc: &mut DramAlloc,
-    dense: &DramTensor,
-    rows: usize,
-    cols: usize,
-    units: usize,
-) -> Result<Work> {
-    let row_bytes = face_row_bytes(dense, UNPACK_ROWS)?;
-    let face = 16 * row_bytes;
-    let (kt, s) = (cols / 32, cols.div_ceil(1024));
-    if rows == 0 || cols == 0 || cols % 32 != 0 || dense.grid() != [rows * s, 1] {
-        return Err(TensorError::Shape(format!(
-            "[{}, {}] is not {rows} packed rows of {cols} (whole tiles)",
-            dense.rows, dense.cols
-        )));
-    }
-    let out = DramTensor::alloc_elem(alloc, rows, cols, dense.elem)?;
-    let jobs = face_row_jobs(
-        dense,
-        rows * kt,
-        |item| (item / kt * s * 32 + item % kt, 0),
-        |item, half| {
-            let (r, kk) = (item / kt, item % kt);
-            let in_tile = (r % 32) as u32;
-            let f = 2 * (in_tile / 16) + half;
-            Some((
-                out.tile(r / 32, kk),
-                SLOT_DATA + f * face + (in_tile % 16) * row_bytes,
-            ))
-        },
-        None,
-        units,
-        UNPACK_ROWS,
-    );
-    let jobs = jobs?;
-    out.set_pad(Pad::Undefined);
-    let desc = crate::graph::OpDesc::new("unpack_rows", [dense], [&out]);
-    Ok(Work { out, jobs, desc })
-}
-
 /// [`pack_row`] of `t` into `out`, a packed row already made for it ([`packed_row_tensor`] of
 /// `t`'s tiles and element type): a constant's packed twin refreshed after it was written in
 /// place (`Session::replay`). The same jobs, so the same bytes.
@@ -180,7 +137,7 @@ fn pack_rows_to(
 fn face_row_bytes(t: &DramTensor, what: &str) -> Result<u32> {
     let ok = match t.elem {
         Elem::F32 | Elem::BF16 => true,
-        Elem::I32 | Elem::Bool => [SPLIT_ROW, UNPACK_ROWS].contains(&what),
+        Elem::I32 | Elem::Bool => what == SPLIT_ROW,
         Elem::Packed(_) => false,
     };
     if !ok {
@@ -317,7 +274,6 @@ pub fn stack_rows(alloc: &mut DramAlloc, t: &DramTensor, units: usize) -> Result
 }
 
 const SPLIT_ROW: &str = "split row";
-const UNPACK_ROWS: &str = "unpacked rows";
 
 /// Where a face row half goes ([`face_row_jobs`]'s `dst`): a slot's range and the byte offset
 /// inside it.
