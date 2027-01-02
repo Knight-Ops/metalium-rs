@@ -607,6 +607,10 @@ fn prefix<T: tt_device::Transport>(s: &mut Session<T>, x: &DramTensor) {
     }
 }
 
+/// The bytes a gate's cut cache has over its largest candidate's programs: room for the programs of the
+/// capture that is measured in, beside the product chosen, and less than the largest candidate takes.
+const BESIDE_LARGEST: u64 = 1536;
+
 /// What the trace `id`'s fullest unit keeps in its cache, bytes.
 fn program_bytes<T: tt_device::Transport>(s: &Session<T>, id: tt_kernels::trace::TraceId) -> u64 {
     let feet = s.trace_footprint(id).unwrap();
@@ -711,7 +715,7 @@ fn a_measurement_in_a_full_cache_times_every_candidate() {
         s.release_trace(id).unwrap();
         let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
         let largest = largest_candidate(s, (&a, &b), &listed);
-        let cache = (largest + 1024).next_multiple_of(16);
+        let cache = (largest + BESIDE_LARGEST).next_multiple_of(16);
         eprintln!(
             "the prefix holds {filled} bytes, the largest candidate {largest}; cache {cache}"
         );
@@ -795,7 +799,7 @@ fn a_measurement_in_a_segmented_capture_times_every_candidate() {
         let want = s.download(&z).unwrap();
         s.free(z).unwrap();
         let (_, listed) = measuring(s, &a, &b).expect("a blocked product");
-        let cache = (largest_candidate(s, (&a, &b), &listed) + 1024).next_multiple_of(16);
+        let cache = (largest_candidate(s, (&a, &b), &listed) + BESIDE_LARGEST).next_multiple_of(16);
         s.limit_program_cache(cache).unwrap();
 
         // A segmented trace of its own (in the block the measurement will choose), replayed until
