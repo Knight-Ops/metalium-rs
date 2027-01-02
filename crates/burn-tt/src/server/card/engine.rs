@@ -22,7 +22,7 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::ElementwiseMode;
 use tt_kernels::session::{BatchedLayout, Session};
 use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{Block, Elem};
+use tt_kernels::tensor::{Block, ResultAs};
 
 impl<S, T> SessionBacked for CardEngine<S>
 where
@@ -149,7 +149,7 @@ where
         &mut self,
         a: MatmulArg,
         b: MatmulArg,
-        out: Elem,
+        out: ResultAs,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul_as(
             &mut *self.session,

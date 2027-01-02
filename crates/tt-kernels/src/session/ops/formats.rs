@@ -7,8 +7,6 @@ use crate::session::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, TensorError};
 
 impl<T: Transport> Session<T> {
-    /// `t` converted to `to` (F32 <-> BF16) over runs of tiles on the product's units
-    /// (`tile_op::cast`).
     /// A block of a tensor converted between F32 and BF16 ([`crate::tile_op::cast`]): a new
     /// tensor of the block's dims, bit for bit [`Session::bf16_from_f32`]'s conversion of those
     /// elements. Its tiles are dealt as any block op's over the block's own tiles, so a reader
@@ -26,10 +24,12 @@ impl<T: Transport> Session<T> {
         self.execute_on(work, units, RESET_BUDGET)
     }
 
+    /// `t` converted to `to` (F32 <-> BF16) over runs of tiles on the product's units
+    /// (`tile_op::cast`).
     pub(in crate::session) fn cast_runs(
         &mut self,
         t: &DramTensor,
-        to: tensor::Elem,
+        to: impl Into<tensor::ResultAs>,
     ) -> Result<DramTensor, TensorError> {
         let units = self.spread_for(tiles_of(t));
         let overlap = self.overlap();

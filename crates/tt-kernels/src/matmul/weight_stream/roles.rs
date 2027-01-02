@@ -5,7 +5,7 @@ use crate::code::{Code, Loop, Programs};
 use crate::datapath::{config_program, pack_dest_units, tile_base_units as units};
 use crate::emit;
 use crate::loops::Item;
-use crate::matmul::items::{finish_output, out_format, out_tile};
+use crate::matmul::items::{finish_output, out_tile, pack_as};
 use crate::matmul::pair_order::{pair_code, PairCode, PairEnd, TilesPair};
 use crate::matmul::subblocked::{math_offset, pack_row_word, PACK_ROW};
 use crate::matmul::{
@@ -343,7 +343,7 @@ pub(in crate::matmul) fn family(fmts: SrcFormats) -> u16 {
 fn pack_words(out: Out, first: u32) -> ConfigWords {
     let mut words = ConfigWords::new();
     crate::datapath::pack_config(&mut words, first);
-    emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
+    pack_as(&mut words, out);
     if out == Out::Bfp8 {
         // As `bfp::compress` packs a tile.
         let exponents = TileFormat::BFP8.image().exponent_section_bytes();
@@ -403,7 +403,7 @@ mod tests {
             let fmts = route.src_formats();
             assert!(families.insert(family(fmts)), "{a:?} {b:?}");
             let pair = pair_code((0x10_0000, 0x12_0000), fmts, Fidelity::HiFi2, false, LIVE);
-            for out in [Out::Fp32, Out::Bf16, Out::Bfp8] {
+            for out in [Out::Fp32, Out::Bf16, Out::Bf16TiesAway, Out::Bfp8] {
                 for &(at, value) in pack_words(out, 0x14_0010).words() {
                     let other = pair.words.words().iter().find(|w| w.0 == at);
                     if let Some(&(_, unpack)) = other {

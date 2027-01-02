@@ -166,7 +166,7 @@ impl SwigluMulCol {
         roles.computes(rest, |math| math.code(&body));
 
         let format = match self.out {
-            Out::Bf16 | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
+            Out::Bf16 | Out::Bf16TiesAway | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
             Out::Bfp8 => tt_isa::tile::L1Format::Bfp8,
             Out::Fp32 | Out::Bf16AsFp32 => tt_isa::tile::L1Format::Fp32,
         };
@@ -405,7 +405,7 @@ pub(crate) struct GroupedMoe<'a> {
 impl GroupedMoe<'_> {
     fn h_elem(&self) -> Elem {
         match self.h_out {
-            Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
+            Out::Bf16 | Out::Bf16TiesAway | Out::Bf16Unrounded => Elem::BF16,
             Out::Bfp8 => Elem::BFP8,
             Out::Fp32 | Out::Bf16AsFp32 => Elem::F32,
         }

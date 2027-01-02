@@ -19,8 +19,10 @@
 //!   whose bytes are moved more than they are read -- bit for bit the F32 product stored so.
 //!
 //! Each is exact against its composition, so a schedule's choice (ADR 0005), not a numeric one:
-//! the rounding is the one the composition's cast makes, done in `Dst` before the pack. `None` on
-//! a backend other than `TtBackend` and `Tt`: the caller runs the composition.
+//! the rounding is the one the composition's cast makes, done in `Dst` before the pack. One differs:
+//! the packer rounds a product's BF16 result under the performance contract, and takes ties away
+//! from zero (`docs/guide/storage-formats.md`, "Where conversions happen"). `None` on a backend other
+//! than `TtBackend` and `Tt`: the caller runs the composition.
 
 use burn_backend::{DType, TensorMetadata};
 use burn_tensor::Tensor;
@@ -247,7 +249,8 @@ pub fn silu_mul_as<B: burn_backend::Backend, const D: usize>(
 }
 
 /// `x @ w` (`x` `[.., m, k]`, `w` `[k, n]`, a linear layer's weight) as the product of `x`'s values
-/// in `w`'s dtype, its result `dtype`: bit for bit `x.cast(w.dtype()).matmul(w).cast(dtype)`. A
+/// in `w`'s dtype, its result `dtype`: bit for bit `x.cast(w.dtype()).matmul(w).cast(dtype)`, but
+/// for a BF16 result's ties under the performance contract (the module's documentation). A
 /// BF16 `x` against a logical F32 weight stored packed, with an F32 result, is one product that
 /// reads `x` as it lies. `None` on any other backend, and for a `w` of another rank or `k`.
 pub fn matmul_as<B: burn_backend::Backend, const D: usize>(

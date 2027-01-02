@@ -24,6 +24,7 @@ mod step369_pack_rows;
 mod step36_mop;
 mod step37_loops;
 mod step38_gpr_add;
+mod step513_packer_rounding;
 mod step73_fpu_transpose;
 mod step74_bf16_storage;
 mod step81_hardware_rounding;

@@ -7,7 +7,7 @@ use crate::server::queue::{submit, timed_run};
 use crate::server::{BufferName, Float, MatmulArg};
 use crate::TtDevice;
 use tt_kernels::session::BatchedLayout;
-use tt_kernels::tensor::{Block, Elem};
+use tt_kernels::tensor::{Bf16Rounding, Block, Elem, ResultAs};
 
 /// `A[m, k] @ B[k, n]` on `device`, panicking on a device error.
 pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Vec<f32> {
@@ -48,7 +48,9 @@ pub(crate) fn matmul_dram(
 }
 
 /// [`matmul_dram`] with a BF16 result or a BFP8 one (`MatmulOps::matmul_dram_as`), without
-/// waiting. At a fidelity override, the product at it narrowed once, which the native one is.
+/// waiting. A BF16 one is rounded with ties to even under the reference contract, and by the packer,
+/// ties away from zero, under the performance contract. At a fidelity override, the product at it
+/// narrowed once, ties to even.
 pub(crate) fn matmul_dram_as(
     device: TtDevice,
     a: MatmulArg<BufferName>,
@@ -62,10 +64,21 @@ pub(crate) fn matmul_dram_as(
         move || format!("matmul, a {out:?} result"),
         {
             let fidelity = crate::matmul_mode::fidelity_override();
+            let rounding = match crate::numerics::reorders(device) {
+                true => Bf16Rounding::TiesAway,
+                false => Bf16Rounding::TiesEven,
+            };
             move |engine, ids| {
                 let (a, b) = (ids.operand(a)?, ids.operand(b)?);
                 match fidelity {
-                    None => engine.matmul_dram_as(a, b, out),
+                    None => engine.matmul_dram_as(
+                        a,
+                        b,
+                        ResultAs {
+                            elem: out,
+                            rounding,
+                        },
+                    ),
                     Some(f) => {
                         let (c, _) = engine.matmul_dram_at(a, b, f)?;
                         let out = match out {

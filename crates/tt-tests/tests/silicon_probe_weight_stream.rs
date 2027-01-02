@@ -161,7 +161,7 @@ fn weight_stream_products() {
                         shape,
                         feed: f,
                         fidelity: Fidelity::HiFi2,
-                        out: Elem::F32,
+                        out: Elem::F32.into(),
                     };
                     s.matmul_weight_stream(product, BUDGET)
                 };
@@ -361,7 +361,7 @@ fn what_bounds_a_stream() {
                     shape,
                     feed,
                     fidelity,
-                    out: Elem::F32,
+                    out: Elem::F32.into(),
                 };
                 s.matmul_weight_stream(product, BUDGET)
             };

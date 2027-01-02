@@ -6,15 +6,15 @@ use tt_device::Transport;
 use crate::matmul::weight_stream::Streamed;
 use crate::matmul::{Fidelity, SrcRoute};
 use crate::session::Session;
-use crate::tensor::{self, Arithmetic, DramTensor, Operand, Product, TensorError};
+use crate::tensor::{self, Arithmetic, DramTensor, Operand, Product, ResultAs, TensorError};
 
 mod product;
 
 /// Where a product's result goes ([`Session::product`]).
 #[derive(Clone, Copy)]
 struct Destination<'a> {
-    /// The result's element.
-    elem: tensor::Elem,
+    /// What the result is.
+    of: ResultAs,
     /// The tensor it is written into, in place of a new one.
     into: Option<&'a DramTensor>,
     /// Where the product's tile columns go instead of `into`'s, then a stand-in of its shape
@@ -25,10 +25,10 @@ struct Destination<'a> {
 }
 
 impl Destination<'_> {
-    /// A new tensor of `elem`.
-    fn fresh(elem: tensor::Elem) -> Self {
+    /// A new tensor `of` what the product makes.
+    fn fresh(of: ResultAs) -> Self {
         Destination {
-            elem,
+            of,
             into: None,
             runs: None,
             dense: None,
@@ -59,26 +59,26 @@ impl<T: Transport> Session<T> {
         self.product(
             Product::new(a, b, how),
             budget,
-            Destination::fresh(tensor::Elem::F32),
+            Destination::fresh(tensor::Elem::F32.into()),
         )
     }
 
-    /// [`Session::matmul_dram`] with a result of `out`: F32, or BF16 (roadmap W1, native BF16
-    /// arithmetic) -- each output tile rounded once its `K` chain is done, by the compress's
-    /// quantize, and packed as BF16, bit for bit `bf16_from_f32` of the F32 product
-    /// (`tile_op::matmul::TileProduct`). A BF16 result has no K-blocked schedule and no packed twin.
+    /// [`Session::matmul_dram`] with a result of `out`: F32, or BF16, each output tile rounded once its
+    /// `K` chain is done and packed as BF16 (`tile_op::matmul::TileProduct`). An element alone asks for
+    /// ties to even ([`tensor::Bf16Rounding`]): bit for bit `bf16_from_f32` of the F32 product. A BF16
+    /// result has no K-blocked schedule and no packed twin.
     pub fn matmul_dram_as<'a>(
         &mut self,
         a: impl Into<Operand<'a>>,
         b: impl Into<Operand<'a>>,
         how: impl Into<Arithmetic>,
         budget: u64,
-        out_elem: tensor::Elem,
+        out: impl Into<ResultAs>,
     ) -> Result<DramTensor, TensorError> {
         self.product(
             Product::new(a, b, how),
             budget,
-            Destination::fresh(out_elem),
+            Destination::fresh(out.into()),
         )
     }
 
@@ -141,7 +141,7 @@ impl<T: Transport> Session<T> {
         let to = Destination {
             into: Some(into),
             dense,
-            ..Destination::fresh(into.elem)
+            ..Destination::fresh(into.elem.into())
         };
         let out = self.product(product, budget, to)?;
         into.set_pad(out.claimed_pad());
@@ -215,7 +215,7 @@ impl<T: Transport> Session<T> {
         let to = Destination {
             into: Some(&stand_in),
             runs: Some((into, &tile_runs)),
-            ..Destination::fresh(into.elem)
+            ..Destination::fresh(into.elem.into())
         };
         self.product(product, budget, to)?;
         into.set_pad(tensor::Pad::Undefined);

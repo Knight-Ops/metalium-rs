@@ -6,7 +6,7 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::BatchedLayout;
 use tt_kernels::sfpu::approx::MathMode;
 use tt_kernels::sfpu::norm::Statistic;
-use tt_kernels::tensor::{Block, BlockMove, Elem, Eltwise};
+use tt_kernels::tensor::{Block, BlockMove, Elem, Eltwise, ResultAs};
 
 use super::reads_number;
 use crate::error::TtError;
@@ -321,7 +321,7 @@ noted!(PlacementOps {
 noted!(MatmulOps {
     matmul_dram(a: MatmulArg, b: MatmulArg) -> Made;
     matmul_dram_as(
-        a: MatmulArg, b: MatmulArg, out: Elem,
+        a: MatmulArg, b: MatmulArg, out: ResultAs,
     ) -> Made;
     matmul_dram_at(
         a: MatmulArg, b: MatmulArg, fidelity: Fidelity,

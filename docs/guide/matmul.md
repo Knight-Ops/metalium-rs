@@ -214,7 +214,9 @@ much would pass. No check knows a wrong address from a right one inside the decl
   Blocks, sharing, pair order and the number of units do not change a bit. `step158` holds the bound of a group's
   rounding.
 - Packed operands are read in their own format. The result is bit for bit the F32 product of the decoded values.
-- A BF16 result (`matmul_dram_as`) is rounded once, at the end of its `K` chain.
+- A BF16 result (`matmul_dram_as`) is rounded once, at the end of its `K` chain: with ties to even by the SFPU, or with
+  ties away from zero by the packer, which costs nothing (`Bf16Rounding`). `burn-tt` asks for the second under the
+  performance contract ([storage-formats.md](storage-formats.md#where-conversions-happen)).
 - **Fidelity** is `TtConfig::fidelity`, `HiFi4` by default under both contracts. The performance contract changes
   formats and allows other orders ([storage-formats.md](storage-formats.md)); it does not lower the fidelity. Muse
   Glimmer asks for `HiFi2` itself (`glimmer::traced::FIDELITY`). `TT_DERIVED_FIDELITY=1` runs only the phases that the
@@ -280,6 +282,7 @@ flight, balanced deals and other layouts have been measured.
 | `step190_thin_matmul`, `step204_packed_thin_a`, `step198_resident_activation` | one-tile-row products |
 | `step205_weight_prefetch`, `step216_busy_prefetch`, `step268_column_weights` | reads ahead; weights by column |
 | `step239_packed_weight_products`, `step269_performance_contract`, `step270_native_bf16` | packed formats and BF16 results |
+| `step514_packer_rounded_products` | BF16 results rounded by the packer, on every schedule; `rates` times them |
 | `step60_batched_blocks`, `step184_ragged_batched_matmul`, `step324_route` | batched products; row products |
 
 After any change here also run `step12_mnist` on card 0, and `cargo xtask conformance --release`.
