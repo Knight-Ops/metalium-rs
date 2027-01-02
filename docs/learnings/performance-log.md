@@ -18103,17 +18103,20 @@ and one sends those back. Both arms are one build; a switch that is not kept cho
 | A sampled token | 34.03, 33.75 | 27.82, 27.84 |
 | A step without guessing | 45.23, 45.11 | 37.94, 37.95 |
 
-- **Prefill of 8,192 tokens**, 2,048-row chunks, cache 10,240, without the guessing layer, medians of five: 2,511.1 ms before (`1798867028`), 2,513.4 after
-  (`1798867327`). A chunk of 32 rows or more does not run the op.
-  Both arms of this pair and the next read wrong keys: since #420 a row that keeps more than 2,048 chosen keys packs its last ones in the wrong place.
-  They compare the two arms' time and say nothing of the output.
-  Four layers on one card in 1,024-row chunks, A B B A: 507.7 and 505.4 ms before (`1798869556`, `1798869984`), 508.5 and 507.3 after (`1798869732`, `1798869905`).
+- **Prefill of 8,192 tokens**, 2,048-row chunks, cache 10,240, without the guessing layer, medians of five, a quiet host: 2,512.8 ms before (`1798882052`), 2,514.6 after
+  (`1798882351`). A chunk of 32 rows or more does not run the op. Both have the packer's long runs mended
+  ([operating notes](silicon-operating-notes.md)). On the commit above, where a row that keeps more than 2,048 chosen keys was read wrong, the same pair took 2,511.1 and 2,513.4
+  (`1798867028`, `1798867327`), and four layers on one card in 1,024-row chunks, A B B A, 507.7 and 505.4 before (`1798869556`, `1798869984`), 508.5 and 507.3 after (`1798869732`,
+  `1798869905`): times only, their output was wrong.
+- **With that mended**, a greedy round takes 64.09 ms and a token 25.98 (`1798882641`).
 - **Four layers, one card**, A B B A: a round of three rows 9.52 and 9.49 ms before (`1798865144`, `1798865231`), 8.38 and 8.36 after
   (`1798865175`, `1798865204`); a step 7.11 and 6.87, then 6.35 and 6.36. Profiled (`1798865259`), 199 ops a round against 272, and six boundaries of 77 to 81 us: the layer with the n-gram part writes
   the streams itself, so its read stands alone.
 - **Agreement**, forty layers, 128 teacher-forced positions: top-1 95.31% and top-5 100% in every run. Mean PCC 0.99159 in rounds of three rows all kept, 0.99219 with one to three kept
   (`1798867623`), and 0.99165 in steps of one row (`1798868729`). The floors are 94.09%, 98% and 0.98734.
   The prompts are 19 to 27 tokens long, so every query reads every key.
+- **A long prompt**, forty layers, 6,144 tokens of a real text and then 2,048 positions scored (`1798881279`): mean negative log-likelihood 2.24262 nats with the prompt read by chosen blocks,
+  2.24455 under a mask, inside the line of 0.01.
 - **Profiled** with `TT_SECTIONS=1` (`1798872819`): 1,622 ops and 67.9 ms a round against 2,576 and 85.2. It is the profile in the model's
   [benchmarks](../../crates/tt-models/src/qwen4/benchmarks/README.md).
 - **What is left, bounded** (four layers, card 0, a round of three rows, one run an arm, timing only, other builds on the host): as it is 8.41 and 8.53 ms, first and last
