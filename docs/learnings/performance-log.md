@@ -410,6 +410,7 @@ tiles (`step510`, `1798915450`).
 |---|--:|--:|--:|---|
 | `[1024,2048] @ [2048,8192]`, 88 tiles a unit, HiFi4 | 568.1 us | **362.0** | 1.57x | `1798915454` |
 | the same, `B` transposed | 625.5 | **367.4** | 1.70x | `1798915484` |
+| the same two with an FP32 result, as training makes them | 560.9; 625.3 | **364.6; 370.1** | 1.54x; 1.69x | `1798918786`, `1798918801` |
 | the same, LoFi | 519.4 | **220.3, 156 TFLOPS** | 2.36x | `1798915516` |
 | the same, LoFi, `B` transposed | 603.2 | **232.1** | 2.60x | `1798915566` |
 | `[2048,2048] @ [2048,8192]`, 154 tiles a unit | 907.6-1,070.8 | refused: no room in L1 | | the same four |
