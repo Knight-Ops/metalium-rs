@@ -27,6 +27,8 @@ const PLAIN: super::Reads<'static> = super::Reads {
 #[test]
 fn matmul_records_expand_to_the_old_lists() {
     use crate::matmul::{Fidelity, SrcRoute};
+    // The old builders left a transposed `A` to the mover.
+    let _mover = crate::choice::own(&crate::matmul::TURN_HERE, false);
     let cases = [
         ([64, 784], false, [784, 128], false),
         ([64, 128], false, [128, 10], false),

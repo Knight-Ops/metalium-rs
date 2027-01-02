@@ -149,6 +149,13 @@ impl SrcRoute {
         self == SrcRoute::Tf32FromFp32 || self.packed_b().is_some()
     }
 
+    /// Whether the kernel can turn this route's `A` in its slots ([`super::turned()`]): an FP32 one
+    /// that reaches `SrcB` as TF32, as the turn's own way through `SrcA` cuts it to the same bits.
+    pub(crate) fn kernel_transposes_a(self) -> bool {
+        let fmts = self.src_formats();
+        fmts.a == L1Format::Fp32 && fmts.a_out == TF32_CODE
+    }
+
     /// `A`'s format where it is packed ([`SrcRoute::Edges`]).
     pub const fn packed_a(self) -> Option<TileFormat> {
         match self {

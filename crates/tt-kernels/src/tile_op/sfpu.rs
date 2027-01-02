@@ -422,6 +422,7 @@ impl Microkernel for Sfpu {
             mop: [None; 3],
             init: layout.init,
             programs,
+            turning: None,
         })
     }
 }
@@ -549,6 +550,7 @@ impl Microkernel for Cast {
             mop: [None; 3],
             init: layout.init,
             programs,
+            turning: None,
         })
     }
 }

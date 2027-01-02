@@ -35,6 +35,7 @@ mod step381_skipped_pages;
 mod step383_grouped_by_column;
 mod step410_one_card_skipped_pages;
 mod step498_transposed_bfp_b;
+mod step499_kernel_transposed_a;
 mod step68_k_block_matmul;
 mod step77_bf16_matmul;
 mod step87_src_transpose;
