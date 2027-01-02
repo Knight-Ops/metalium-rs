@@ -108,11 +108,9 @@ Do not use the cards for these until the hold is lifted.
 
 ## Any model
 
-- [ ] **Dense `A` multicast from spare units.** Below. Its bound is cleared; not built.
-- [ ] **The weight stream for dense products of 2,048 rows** at LoFi with a BFP8 `B` and at HiFi2 with a BF16 one:
-  156-167 and 106 TFLOPS on `[2048,8192] @ [8192,2048]`, against 68 and 56 for the other schedules. `weight_stream::choose`
-  takes neither.
-  Also let the measured choice time it at those formats.
+- [ ] **Dense `A` multicast from spare units.** Built as `compiled::Gemm`; below, what it gives a chunk's products.
+- [ ] **Compiled products for 1,024 rows and more.** `compiled::Gemm` runs them 1.6-2x faster than the session's schedules where `B` is BF16 or the fidelity LoFi, and level with a BFP8 `B` at HiFi2
+  ([log](../learnings/performance-log.md#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1)). Nothing chooses them yet: the measured choice should time them.
 - [ ] **Products of short chunks.** At 128-256 rows a layer's products use 32-74 of 120 units and read `A` again 23-59
   times. Spreading them over the grid lost. Skipping the repeated reads bounds the gain at 5.8-6.0 ms a chunk on
   SmolLM2-1.7B.
@@ -128,34 +126,16 @@ Do not use the cards for these until the hold is lifted.
 
 ### Dense `A` multicast from spare units
 
-[compiled-programs.md](compiled-programs.md) (Phase 1.3, Practical Test A) targets `[2048,8192] @ [8192,2048]` and
-`[2048,2048] @ [2048,16384]` with the same senders. It is not built. With its `K` step replayed the kernel clears
-that test's lines, so the feed binds at 2,048 rows as well, and the two share this design.
+A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks, and every unit of a row reads the same strip of `A` from GDDR. In `compiled::Gemm` units that compute nothing
+read and multicast for those that do. On `[·,2048] @ [2048,12352]`:
 
-**The problem.** A dense product of a chunk with fewer rows than units want has many column blocks and few row blocks.
-Every unit of a row reads the same strip of `A` from GDDR.
+| Rows | `B` BF16, HiFi2 | BFP8, HiFi2 | BFP8, HiFi4 |
+|---|--:|--:|--:|
+| 256 | 25% faster | 4-5% faster | 40% slower |
+| 128 | 6% faster | 20% slower | 14% slower |
 
-**The design.** Units that compute nothing read the strips of `A` and multicast them to the units that compute. The
-existing multicast (`TT_OPERAND_REUSE=mcast`) loses because its senders also gather `B` and multiply, so their reads
-are the critical path. A sender here does nothing else.
-
-- The number of senders is the rate the product consumes `A` at, over what one unit can read and send (take 6.5 GB/s
-  until measured), rounded up.
-- Receivers are a full rectangle, as `op::WRITE_L1_MCAST` needs. A sender lies outside it.
-- Credits go both ways, and all linked programs are placed before any list is queued (`Session::place_linked` in
-  `crates/tt-kernels/src/session/unit_queue.rs`), as for pull.
-- Bits do not change.
-
-At one tile row (a decoding step) this was built and lost: a free hand-out of `A` is worth 3% there
-([failed-approaches.md](../learnings/failed-approaches.md), "A one-row product's `A` read once by idle units"). A chunk
-of 128-256 rows has not been tried.
-
-**The bound is cleared.** With `A` handed out free, `[m, 2048] @ [2048, 12352]` with a BFP8 `B` at HiFi4 is 1.47x faster at 128 rows
-and 1.30x at 256 with a BF16 `A`, 2.0x and 1.9x with an FP32 one; the line was 25%. The senders' own cost is derived, not measured: one is
-enough at 128 rows, two at 256 ([log](../learnings/performance-log.md#large-products-the-kernel-binds-below-the-lofi-line-whatever-feeds-it-2027-01-01-card-1)).
-Next, a ttsim gate against the unshared
-product, with one strip swapped as the negative control; then silicon; then a candidate in the measured choice, not a
-default of its own.
+- A model's weights are BFP8 here, so a chunk of 128-256 rows gains nothing worth its choice. Its bound, `A` handed out free, was 1.3-1.5x at HiFi4: a stream also hands out `B`, on fewer units, and that costs more than `A`'s reads.
+- What is left is `A` alone, multicast to blocks that read `B` themselves as today.
 
 ## Done when
 
