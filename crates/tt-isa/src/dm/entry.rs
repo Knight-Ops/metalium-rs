@@ -82,6 +82,8 @@ pub enum Entry {
         len: u32,
         /// Its acknowledgements left to the next entry ([`MCAST_RUN_ACKS`]).
         run: bool,
+        /// The credit word of this tile raised by one and set on those once the bytes have landed, if any.
+        tell: Option<core::num::NonZeroU32>,
     },
     /// [`op::WRITE_L1`]: `len` bytes of this tile's L1 at `from` to `to` in the L1 of `(x, y)`.
     L1Write {
@@ -366,7 +368,6 @@ impl Entry {
         } = L1Multicast::corners(&w);
         if len == 0
             || len > MCAST_LEN_MAX
-            || w[2] != 0
             || L1Multicast::run(&w) & !MCAST_RUN_ACKS != 0
             || w[7] != 0
         {
@@ -394,7 +395,11 @@ impl Entry {
         };
         let listed = crate::l1::LISTED.contains(u64::from(from), u64::from(len))
             && crate::l1::LISTED.contains(u64::from(to), u64::from(len));
-        if from % 16 != to % 16 || !(listed || (len == 16 && credit(from) && credit(to))) {
+        let tell = L1Multicast::tell(&w);
+        if from % 16 != to % 16
+            || !(listed || (len == 16 && credit(from) && credit(to)))
+            || !(tell == 0 || credit(tell))
+        {
             return Err(MoverError::ALIGNMENT);
         }
         Ok(Entry::L1Multicast {
@@ -404,6 +409,7 @@ impl Entry {
             from,
             len,
             run: L1Multicast::run(&w) == MCAST_RUN_ACKS,
+            tell: core::num::NonZeroU32::new(tell),
         })
     }
 
