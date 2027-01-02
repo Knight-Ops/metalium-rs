@@ -129,16 +129,17 @@ pub use server::{
 };
 #[doc(hidden)]
 pub use server::{
-    one_card_unused, AttentionOperands, BoundedAttention, DeltaJobs, Float, GroupedFilter,
-    GroupedMoe, GroupedProduct, HalfCast, HyperBoundary, IndexShape, NormBlocks, OnlineAttention,
-    PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
+    one_card_unused, AttentionGradient, AttentionOperands, BoundedAttention, DeltaJobs, Float,
+    GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, HyperBoundary, IndexShape, NormBlocks,
+    OnlineAttention, PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention,
+    Update, Zeros,
 };
 #[doc(hidden)]
 pub use switches::{
     causal_conv_on, conv_one_op, delta_rule_one_op, kv_write_fused, pick_normalize, route_joined,
-    set_argmax_row, set_attention_rows, set_causal_conv, set_conv_one_op, set_delta_rule_one_op,
-    set_kv_write_fused, set_pick_normalize, set_route_joined, set_softmax_rows,
-    set_softmax_rows_auto, set_softmax_short, set_split_row, set_state_in_place,
+    set_argmax_row, set_attention_gradient, set_attention_rows, set_causal_conv, set_conv_one_op,
+    set_delta_rule_one_op, set_kv_write_fused, set_pick_normalize, set_route_joined,
+    set_softmax_rows, set_softmax_rows_auto, set_softmax_short, set_split_row, set_state_in_place,
 };
 pub use tensor::kept_made;
 #[cfg(feature = "fusion")]

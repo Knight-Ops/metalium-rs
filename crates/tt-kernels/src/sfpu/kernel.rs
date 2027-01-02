@@ -96,7 +96,7 @@ impl Formats {
     /// The format the packer writes.
     pub fn pack(&self) -> tt_isa::tile::L1Format {
         match self.out {
-            Out::Bf16 | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
+            Out::Bf16 | Out::Bf16TiesAway | Out::Bf16Unrounded => tt_isa::tile::L1Format::Bf16,
             Out::Bfp8 => tt_isa::tile::L1Format::Bfp8,
             Out::Fp32 | Out::Bf16AsFp32 => tt_isa::tile::L1Format::Fp32,
         }
@@ -153,8 +153,12 @@ pub enum Out {
     /// Rounded to BF16 and packed as FP32, the BF16 bits in each datum's high half: the
     /// simulator gate's form of [`Out::Bf16`], whose pack ttsim refuses (`PACR` mode 0x105).
     Bf16AsFp32,
-    /// Packed as BF16 without the rounding, which the packer then truncates: a gate's negative
-    /// control only (`tensor::probe_bf16_result`), never a result.
+    /// Packed as BF16, rounded by the packer as it reads `Dst`: to nearest, a tie away from zero. No
+    /// SFPU work, and other bits than [`Out::Bf16`] at a tie. A product's only: what the packer makes of a
+    /// NaN (infinity), a subnormal and `-0` (zero) no result of the Matrix Unit is.
+    Bf16TiesAway,
+    /// Packed as BF16 without a rounding, which the packer then truncates: for a program that has rounded
+    /// in its own way (`tile_op::cast`), and a gate's negative control (`tensor::probe_bf16_result`).
     Bf16Unrounded,
     /// Packed as BFP8 from the FP32 datums, as `bfp::compress` packs a weight: each group of sixteen
     /// shares an exponent (`tt_layout::bfp`, the packer bit for bit). A weight stream's result only
@@ -163,7 +167,7 @@ pub enum Out {
 }
 
 impl Out {
-    /// Whether the result is rounded to BF16 before its pack.
+    /// Whether the result is rounded to BF16 in `Dst`, before its pack.
     pub fn quantized(self) -> bool {
         matches!(self, Out::Bf16 | Out::Bf16AsFp32)
     }

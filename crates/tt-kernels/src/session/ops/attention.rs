@@ -83,6 +83,29 @@ impl<T: Transport> Session<T> {
         Ok(out)
     }
 
+    /// Attention's backward pass up to its last two products, as one op over runs of the heads' tile rows
+    /// ([`crate::attention::attention_gradient`]).
+    pub fn attention_gradient(
+        &mut self,
+        asked: &crate::attention::Gradient<'_>,
+        budget: u64,
+    ) -> Result<crate::attention::Gradients, TensorError> {
+        let pairs = asked.pairs();
+        let tile_rows = asked.heads.len() * asked.dims[0] / 32;
+        let units = self.spread_for(pairs).min(tile_rows).max(1);
+        let unpack_b = self.settings.unpack_transposed_b;
+        let (work, [probabilities, scores]) = self.dram_state().and_then(|s| {
+            crate::attention::attention_gradient(&mut s.alloc, asked, units, unpack_b)
+        })?;
+        self.note_flops(pairs as u64 * 2 * 32 * 32 * 32, Some(asked.how.fidelity));
+        let queries = self.execute_on(work, units, budget)?;
+        Ok(crate::attention::Gradients {
+            probabilities,
+            scores,
+            queries,
+        })
+    }
+
     /// Attention of rows that each chose their keys ([`crate::chosen_attention::attention_chosen`]).
     pub fn attention_chosen(
         &mut self,

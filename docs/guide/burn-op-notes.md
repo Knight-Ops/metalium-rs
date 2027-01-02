@@ -15,11 +15,12 @@ and `ops/`; each function's doc comment is the detailed contract. Ids such as S4
   layouts. The host builds addresses and constants from *shapes*; it never computes on tensor values. A read back is
   allowed only where the result's shape depends on the data, and then the smallest one: `bool_argwhere` reads a 4-byte
   count.
-- **Half precision (BF16, F16) computes in F32 and rounds once**, at the operation's output, ties to even. Rounding
-  every step of a composition instead is what makes a half-type result miss its tolerance, so a composed Burn default
-  that loses precision is overridden (`grid_sample_2d`, `ctc_loss`). Element-wise arithmetic and the `NATIVE_BF16`
-  list in `xtask/src/gen_burn.rs` read BF16 operands as they lie, with the same bits. Subnormals flush to a signed
-  zero. Operands of one operation share a dtype.
+- **Half precision (BF16, F16) computes in F32 and rounds once**, at the operation's output, ties to even (a BF16
+  product under the performance contract: ties away from zero). Rounding every step of a composition instead is what
+  makes a half-type result miss its tolerance, so a composed Burn default that loses precision is overridden
+  (`grid_sample_2d`, `ctc_loss`). Element-wise arithmetic and the `NATIVE_BF16` list in `xtask/src/gen_burn.rs` read
+  BF16 operands as they lie, with the same bits. Subnormals flush to a signed zero. Operands of one operation share a
+  dtype.
 - **Precision classes.** *Exact*: bit for bit Flex's, NaN payloads, signed zeros and infinities included where the
   text says "moves words". *Bounded*: bit for bit the program's own interpreter, and within a bound derived beside the
   gate of the true function. The Matrix Unit's matmul is neither ([below](#matmul)).

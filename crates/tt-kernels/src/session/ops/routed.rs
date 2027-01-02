@@ -52,7 +52,7 @@ impl<T: Transport> Session<T> {
         let b = *bs
             .first()
             .ok_or_else(|| TensorError::Shape("a routed op of no products".into()))?;
-        let out = tensor::product_out(out_elem, "a routed matmul's result")?;
+        let out = tensor::product_out(out_elem.into(), "a routed matmul's result")?;
         let route = SrcRoute::edges(a.format(), b.format()).ok_or_else(|| {
             TensorError::Shape(format!(
                 "a routed product of {:?} and {:?} operands: no gather reads them",
@@ -214,7 +214,7 @@ impl<T: Transport> Session<T> {
         out_elem: tensor::Elem,
         dense: Option<tensor::RowsWrite>,
     ) -> Result<(tensor::Work, usize, u32), TensorError> {
-        let out = tensor::product_out(out_elem, "a grouped matmul's result")?;
+        let out = tensor::product_out(out_elem.into(), "a grouped matmul's result")?;
         let route = SrcRoute::edges(of.a.format(), of.b.format()).ok_or_else(|| {
             TensorError::Shape(format!(
                 "a grouped product of {:?} and {:?} operands: no gather reads them",

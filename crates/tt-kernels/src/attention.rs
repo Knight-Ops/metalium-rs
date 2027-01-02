@@ -31,6 +31,7 @@
 use crate::matmul::Arithmetic;
 use crate::tensor::{DramTensor, TensorError};
 
+mod gradient;
 mod kernels;
 mod online;
 mod partials;
@@ -38,6 +39,7 @@ mod plan;
 mod probe;
 mod rows;
 
+pub use gradient::{attention_gradient, gradient_fits, Gradient, GradientHead, Gradients};
 pub use online::{
     attention_online, attention_online_merge, online_fits, online_merges, online_partial_cols,
     OnlineChain, OnlineHeads, OnlineMerge, TrimFault,
@@ -190,6 +192,10 @@ pub enum Softmax {
     /// `c = exp(m_b - M')`, `O' = O a + o_b c`, `L' = L a + l_b c`; after the last block
     /// `O / max(L, f32::MIN_POSITIVE)`. `row_mask`: each row its own mask row, else one row for all.
     Online { row_mask: bool },
+    /// The backward pass's ([`attention_gradient`]): `g` tile rows of positions of one head, which share
+    /// its keys and values. `p` is [`Softmax::Clamped`]'s, of a mask row a row; then, with `g` the
+    /// result's gradient, `a = g V^T`, `s = (p (a - sum(p a))) scale` and `q' = s K`.
+    Gradient,
 }
 
 /// A [`Softmax::BiasSink`] job's extra operands, row for row with the queries: `bias` the

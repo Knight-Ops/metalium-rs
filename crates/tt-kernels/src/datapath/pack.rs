@@ -1,6 +1,6 @@
 //! The packer's configuration and `PACR`s for flat rows of FP32 `Dst`, and its optional stages.
 
-use super::{fp32_code, state_id, thread_entry};
+use super::{bf16_code, fp32_code, state_id, thread_entry};
 use crate::emit;
 use tt_isa::adc::{self, Coordinates, Targets};
 use tt_isa::backend::ConfigWords;
@@ -81,6 +81,28 @@ pub fn pack_config(words: &mut ConfigWords, l1_dest: impl Into<u64>) {
     // `Dst` is read as FP32 by the packer too; `ALU_ACC_CTRL_Fp32_enabled` is what
     // tells the rest of the backend that.
     emit::built(words.set(alu::ALU_ACC_CTRL_Fp32_enabled, 1));
+}
+
+/// `words`, a configuration over [`pack_config`]'s, with the packer rounding FP32 `Dst` to BF16 as it reads
+/// it: to nearest, ties away from zero (`Packers/FormatConversion.md`, `RoundExp8`, which also makes a NaN
+/// an infinity, and a subnormal and `-0` a `+0`). It rounds to the format that it reads `Dst` in, and only
+/// cuts to the one that it writes. The strides over `Dst` are then of two-byte datums
+/// (`Packers/InputAddressGenerator.md`), though each is read whole.
+pub fn round_to_bf16(words: &mut ConfigWords) {
+    for stride in [
+        pack0::PCK0_ADDR_CTRL_XY_REG_0_Ystride,
+        pack0::PCK0_ADDR_CTRL_ZW_REG_0_Zstride,
+    ] {
+        let mut set = words.words().iter();
+        let word = set.find(|&&(at, _)| at == stride.addr32());
+        let &(_, word) = word.expect("`pack_config` sets the strides");
+        emit::built(words.set(stride, stride.extract(word) / 2));
+    }
+    emit::built(words.set_all(&[
+        (thcon::THCON_SEC0_REG1_In_data_format, bf16_code()),
+        (thcon::THCON_SEC0_REG1_Out_data_format, bf16_code()),
+        (alu::ALU_ROUNDING_MODE_Gasket_srnd_en, 0),
+    ]));
 }
 
 /// `SETADCXX` for the packer channels (`PK`), which set the `Dst` datum range.

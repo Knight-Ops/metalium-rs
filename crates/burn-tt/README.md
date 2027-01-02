@@ -56,7 +56,7 @@ at fault, set `TT_BATCH=0`, which waits after each.
 | Dtype | Support |
 |---|---|
 | F32 | every native operation |
-| BF16, F16 | the same, computed in F32 and rounded once at the operation's output, ties to even |
+| BF16, F16 | the same, computed in F32 and rounded once at the operation's output, ties to even; a BF16 product's away from zero under the performance contract |
 | I32 | wrapping arithmetic, bit operations, comparisons, reductions, scans, sorting, indexing |
 | Bool | logic, reductions, masks, indexing |
 | F64, other integers, quantized tensors | refused |
@@ -121,9 +121,9 @@ instead; the doc comment is the contract.
 
 **On `Autodiff`** over `TtBackend` or `Tt` the first row's run as they do without it, and `ops/differentiated.rs` records
 their backward pass. It keeps what the wanted gradients read and no more: a frozen weight's product keeps no
-activations, and attention keeps its queries, keys and values but none of its scores, which it computes again. An
-op may also keep what its forward pass made (`Made::kept`), as `cross_entropy` keeps its exponentials and their sums. The
-others return `None` there. To give another op gradients, implement `Differentiated` for it.
+activations, and attention keeps its queries, keys and values but none of its scores, which it computes again, in one op
+where it fits ([guide](../../docs/guide/attention.md#the-forms)). An op may also keep what its forward pass made
+(`Made::kept`), as `cross_entropy` keeps its exponentials and their sums. The others return `None` there. To give another op gradients, implement `Differentiated` for it.
 
 ## Seeing what ran
 

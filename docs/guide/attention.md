@@ -5,7 +5,7 @@ to a long or a sparse context.
 
 Code: `burn_tt::ops::module::attention` (Burn's operation), `burn_tt::attention_*` (forms a model calls by name),
 `tt-kernels/src/{attention,attention_bounded,chosen_attention,softmax,block_cache}.rs` (the card's ops; the first two
-with a folder of parts each: `attention/{plan,kernels,rows,partials,online}.rs`,
+with a folder of parts each: `attention/{plan,kernels,rows,partials,online,gradient}.rs`,
 `attention_bounded/{shape,exp,roles,share,merge}.rs`; the lists around their kernels: `job.rs`; products and
 element-wise steps over a job's own slots: `laid.rs`),
 `tt_models::{kv_cache, attention_sinks, chosen_keys}` (what models use). The contracts are
@@ -57,6 +57,14 @@ caller answers for the bound**, and for every row seeing at least one key. A mas
 before the scale, which needs a scale of at least 1/4. Ask `attention_bounded_on` before making the biases.
 Where every block of keys has a unit to itself, blocks are no longer than leaves the next product room to read its first
 chunk of weights ([matmul.md](matmul.md), "Prefetch").
+
+**The backward pass** (`burn_tt::attention` on `Autodiff`). It keeps the queries, keys and values and computes the
+scores again. One op (`Session::attention_gradient`) makes the probabilities `P`, the scores' gradient `S` and the
+queries' gradient; the keys' and values' gradients are then two products, `S^T Q` and `P^T G`. A job is a run of a head's
+tile rows that share its keys and values in L1. Under a causal mask each run reads and computes only the keys it can
+see, and the runs are dealt so that the longest unit ends first. It takes one mask for all heads, or the causal one, and
+heads of whole tiles whose keys and values fit L1 beside one tile row of scores: up to 960 positions at `head_dim` 64.
+Anything else is composed, bit for bit the same.
 
 **Biases and sinks** (`tt_models::attention_sinks`). `attention_sinks_by_length` attends up to 512 positions as one
 softmax and cuts longer keys in blocks of 256 (`FLASH_BLOCK`), or the largest power of two that divides the length. A

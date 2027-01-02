@@ -19,6 +19,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: a hyper-connection's boundary as one op](#qwen4-35b-a3b-a-hyper-connections-boundary-as-one-op-2027-01-02-cards-0-and-1) | 2027-01-02 | a greedy round on two cards 78.8 -> **64.1 ms**, a token 31.8 -> 26.1; prefill the same |
 | [Qwen4-35B-A3B: a decode round after the few-row norm](#qwen4-35b-a3b-a-decode-round-after-the-few-row-norm-2027-01-02-cards-0-and-1) | 2027-01-02 | the baseline at `2109ed4f`, 78.8-79.7 ms a round; the kernels for many rows do not help at three |
 | [Sums over the units of one op](#sums-over-the-units-of-one-op-2027-01-02-card-0) | 2027-01-02 | 13 sums of 32 parts in two rounds: 54.5 -> 39.3 us with one multicast a rectangle a round |
+| [A product's BF16 result rounded by the packer](#a-products-bf16-result-rounded-by-the-packer-2027-01-02-card-1) | 2027-01-02 | performance contract: products of several rows 4-24% faster, as fast as with no rounding at all, `[2240,8192] @ [8192,2304]` HiFi2 569 -> **498 us**, one row level; four layers of Muse Glimmer gain about 1% on a chunk of 128 and nothing that shows on a chunk of 960, a step or a round |
 | [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
 | [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
 | [How much of `gate\|up`'s read-ahead fits in L1 under attention](#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1) | 2027-01-01 | room for 1.3 chunks of 22 MB, worth ~2.6 ms of Muse Glimmer's 68 ms round, under the 3 ms line; not built |
@@ -394,6 +395,58 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A product's BF16 result rounded by the packer (2027-01-02, card 1)
+
+A product's BF16 result was rounded by the SFPU in `Dst`, ties to even, and then packed. Under the performance contract the packer now rounds it as it reads `Dst`, ties away
+from zero, with no instruction (`Bf16Rounding::TiesAway`). The reference contract keeps the SFPU's rounding and its bits.
+
+**Products alone** (`step514_packer_rounded_products::rates`, `1798870045`; the first two columns also in `1798863119`, within 4% of these but for the last row). Release, BF16 `A`, slopes of traced
+copies on 120 units, the arms in turn and twice in one process, all on the block or weight stream that the session chose, other sessions not asked to hold their builds. The third arm
+cuts the sums and rounds nowhere.
+
+| us | ties to even, SFPU | ties away, packer | no rounding | |
+|---|--:|--:|--:|--:|
+| `[2240,8192] @ [8192,2304]`, BFP8 `B`, LoFi | 800.1, 806.1 | **751.0, 757.7** | 763.2, 757.9 | -6% |
+| the same, HiFi2 | 570.9, 567.2 | **499.3, 497.3** | 497.5, 499.6 | -12% |
+| `[2048,8192] @ [8192,2048]`, BF16 `B`, HiFi2 | 956.7, 946.8 | **915.4, 918.1** | 917.1, 914.8 | -4% |
+| the same, HiFi4 | 997.7, 1,003.9 | **963.0, 964.8** | 965.5, 963.9 | -4% |
+| `[512,1024] @ [1024,2048]`, BFP8 `B`, HiFi2 | 79.5, 79.2 | **60.5, 59.8** | 60.6, 60.8 | -24% |
+| the same, HiFi4 | 74.1, 74.3 | **63.0, 63.0** | 63.1, 63.0 | -15% |
+| `[32,2048] @ [2048,6144]`, BFP8 `B`, HiFi4 | 48.3, 47.1 | 46.2, 44.9 | 43.2, 46.4 | within the noise |
+
+- **The packer's rounding costs nothing that shows**: with no rounding anywhere the products of several rows take the same time within 2%, so another
+  way to round has nothing left to gain in this tree.
+- **A probe of `SFPSTOCHRND` in another tree read 467-470 us for the second row** (`1798861679`, `1798861724`; 563 with ties to even, `1798861711`), 30 us under what no rounding
+  takes here. Rounding cannot explain that. That product streams its weight, and that tree (`perf/gemm-two-nocs`) also changes how a stream's chunks are sent, which is the
+  likely cause; the two roundings were not timed in one tree. The probe's other products agree with this table: 750-751, 919-920 and 64 us against 751-758, 915-918 and 60-61.
+
+**Muse Glimmer**, the model whose products ask for BF16 results: one card's half of four layers, four slots of 8,192 positions (`silicon_bench_glimmer::glimmer_half_layers`,
+performance contract, HiFi2). Third arm: the norms' and `silu_mul`'s results not rounded either, which bounds what the packer's rounding could give there. Its values are not
+a model's. Medians, in the order run:
+
+| ms | to even | packer, products | and no rounding in the SFPU ops |
+|---|--:|--:|--:|
+| chunk of 960 | 22.02, 21.76 | 21.69, 21.70 | 21.59, 21.47 |
+| chunk of 128 | 10.95, 10.64 | 10.52, 10.53 | 10.50, 10.45 |
+| decode step | 5.97, 5.93 | 5.96, 5.94 | 5.98, 5.93 |
+| round of 8, its draft with it | 18.42 | 18.37 | |
+
+- Runs, in order: `1798863784`, `1798864230`, `1798864568`, `1798864863`, `1798864876`, `1798864888`, and the rounds `1798864901`, `1798865304`.
+- The first run also timed the block choices and is the slowest in both chunks. Against the second run the chunk of 128 gains 1.0%, and the chunk of 960 0.3%. Its
+  large products' parts are packed in BFP8 and are not rounded so.
+- **The norms and `silu_mul` keep the SFPU's rounding.** At most 0.5-1.1% of a chunk of 960 is there to gain, and the packer makes a NaN an infinity, which their results can
+  hold and a product's cannot.
+- SmolLM2, Qwen4 and Inkling ask their products for F32 results, so nothing of theirs is rounded so (read from their code; for SmolLM2-1.7B the
+  agreement below bears it out).
+
+**Agreement** (teacher-forced, performance contract). Before is an earlier run of the same gate, on an older tree for Muse Glimmer:
+
+| | floor | before | now |
+|---|---|---|---|
+| Muse Glimmer, two cards, a token a step, 116 positions (`step398_glimmer::four_sequences`) | top-1 and top-5 98%, PCC 0.995 | 100%, 100%, 0.999685 (`1798363889`) | 100%, 100%, 0.999690 (`1798870781`) |
+| the same, checked eight at a time | the same | 100%, 100%, 0.999691 | 100%, 100%, 0.999704 |
+| SmolLM2-1.7B, one card, 40 positions (`step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke`) | the reference contract's less 2 points and 0.005: 98%, 98%, 0.994998 | 100%, 100%, 0.999737 (`1798836792`) | 100%, 100%, 0.999737 (`1798869419`) |
 
 ## A dense product whose operands go round the grid (2027-01-02, card 1)
 
@@ -18250,6 +18303,14 @@ results are checked bit for bit by the gate beside it, not in the timed run.
   (`1798853194`, `1798853431`; `1798853018`, `1798853669`). Dropped; the patches are in `target/worktree-archive/bf16-lora-probe/` of the main checkout.
 - **A LoRA layer, forward and backward** (the same F32 profile, `1798848959`, its second layer): forward 5.7 ms (attention with its projections 3.2, the feed-forward part 2.5), backward 12.7 (8.4 and 4.2).
 - **A product's transposed `A` turned in L1 by its kernel** (2027-01-02, card 0, `matmul::turned` against main `2109ed4f`, `cargo xtask bench --release`, bit for bit: `step499`, ttsim and card 0 `1798857080`). The mover transposed such a tile a value at a time, about 7.7 us; now it reads the
-  tile as it lies and the kernel turns it. The LoRA step of SmolLM2-1.7B, 4 x 256 tokens, in a loop: 24 layers 454.0 -> 394.5 ms under the reference contract (13%), 419.8 -> 359.1 under the performance one (14%; `1798855395`, `1798855898`, one run each); two layers 53.2 -> 48.6 (`1798854981`,
+  tile as it lies and the kernel turns it. The LoRA step of SmolLM2-1.7B, 4 x 256 tokens, in a loop: 24 layers 454.0 -> 394.5 ms under the reference contract (13%), 419.8 -> 359.1 under the performance one (14%; `1798855395`, `1798855898`, one run each; the reference one again on a quiet host 393.7, the host's note 258 ms as before, `1798858653`); two layers 53.2 -> 48.6 (`1798854981`,
   `1798855178`). Predicted: 14%. `bench_training`, before, after, after, before, beside other sessions' builds: the transformer 1.73, 1.51, 1.51 and 1.72 ms (13%), 784-512-256-10 0.773, 0.730, 0.732 and 0.780 (6%; `1798857228`, `1798857417`, `1798857565`, `1798857749`). The CNN and the `--fusion`
   steps are lost in the builds' noise.
+- **Attention's backward pass as one op** (2027-01-02, card 0, `Session::attention_gradient` on `f92276dd`, `cargo xtask bench --release --filter silicon_bench_lora`, 4 x 256 tokens, medians of steps in a loop, one run an arm; bit for bit the composition: `step497`, ttsim and card 0 `1798872094`).
+  24 layers: reference 393.7 -> 343.7 ms (12.7%), performance 359.1 -> 310.5 (13.5%; `1798858653`, `1798855898` -> `1798872209`); two layers 48.9 -> 44.4 (`1798863603` -> `1798872116`). Predicted: 336, then 345 for the last form. A middle layer's backward pass by the profile:
+  9.96 -> 7.92 ms (`1798870132`, `1798868937`, `TT_PROFILE_FROM`): the seventeen ops of attention's part, 3.30 ms, became four, 1.30 (the new one 0.68).
+  Two forms on the way, both right and slower. A unit with runs of several shapes held up to four sets of kernels, and the two-layer trace read programs again in every replay (`1798861765`). With a shape a unit, but 27 to 42 KB of kernels each, 24 layers took 355.3 and 322.5 ms (`1798862630`): the planned capture did
+  not fit the program cache, by a few KB on some units, and the trace was captured without its plan, which costs about 10 ms. The reductions in loops (21 to 27 KB) let it fit. A trace without its plan shows as `plain` in `burn_tt::startup::report()`, and its refused captures in the run's output.
+  The same training: with seeded adapters (the bench now seeds them) the thirteen losses printed are equal in every digit under each contract, new, old, new (`1798877188`, `1798877802`, `1798878511`). Those runs shared the host with other builds, and two of their times are not the card's: 435.4 ms (reference, `1798877188`) and
+  464.5 (performance, `1798878511`), where noting a step took the host 486 ms instead of 250 and a replay its usual 346.5 and 312.9. The new op's other two are 344.1 and 310.4. A loop step is the longer of the two, so the host's 250 ms is now the next limit after the card's 310.
+  The composition's reference run there took 406.2 ms, on the card: its planned capture was refused by the program cache too (2,416 bytes wanted with 242,848 of 245,760 held), with other measured blocks than in `1798858653`. A trace this deep can win or lose its plan by the blocks a run picks.

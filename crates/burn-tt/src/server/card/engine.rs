@@ -9,10 +9,11 @@ use crate::server::engine::{
 #[cfg(doc)]
 use crate::server::Engine;
 use crate::server::{
-    AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment, BufferId, CardEngine,
-    DeltaJobs, DramBuffers, EngineSnapshot, EngineTrace, Float, GenericTraceRun, HalfCast,
-    InputPayload, MatmulArg, OnlineAttention, OutputKind, PartialsAttention, PartialsOperands,
-    Rounding, RowGroup, RowsAttention, SessionSlot, TraceRun, Update,
+    AttentionGradient, AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment,
+    BufferId, CardEngine, DeltaJobs, DramBuffers, EngineSnapshot, EngineTrace, Float,
+    GenericTraceRun, HalfCast, InputPayload, MatmulArg, OnlineAttention, OutputKind,
+    PartialsAttention, PartialsOperands, Rounding, RowGroup, RowsAttention, SessionSlot, TraceRun,
+    Update,
 };
 use crate::MatmulMode;
 use std::ops::DerefMut;
@@ -21,7 +22,7 @@ use tt_kernels::matmul::Fidelity;
 use tt_kernels::matrix_eltwise::ElementwiseMode;
 use tt_kernels::session::{BatchedLayout, Session};
 use tt_kernels::sfpu::SfpuOp;
-use tt_kernels::tensor::{Block, Elem};
+use tt_kernels::tensor::{Block, ResultAs};
 
 impl<S, T> SessionBacked for CardEngine<S>
 where
@@ -151,7 +152,7 @@ where
         &mut self,
         a: MatmulArg,
         b: MatmulArg,
-        out: Elem,
+        out: ResultAs,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.buffers.matmul_as(
             &mut *self.session,
@@ -298,6 +299,16 @@ where
         let (fidelity, budget) = (self.fidelity, self.budget);
         self.buffers
             .attention_bounded(&mut *self.session, q, segments, asked, fidelity, budget)
+    }
+    fn attention_gradient(
+        &mut self,
+        of: AttentionOperands,
+        grad: BufferId,
+        asked: &AttentionGradient,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let how = (self.route, self.fidelity).into();
+        self.buffers
+            .attention_gradient(&mut *self.session, of, grad, asked, how, self.budget)
     }
     fn attention_partials(
         &mut self,

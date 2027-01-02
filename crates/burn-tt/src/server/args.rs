@@ -5,8 +5,8 @@ mod choices;
 mod moe;
 
 pub use attention::{
-    AttentionOperands, BoundedAttention, DeltaJobs, OnlineAttention, PartialsAttention,
-    PartialsOperands, RowsAttention,
+    AttentionGradient, AttentionOperands, BoundedAttention, DeltaJobs, OnlineAttention,
+    PartialsAttention, PartialsOperands, RowsAttention,
 };
 
 pub use choices::{Float, HalfCast, IndexShape, Rounding, Update};

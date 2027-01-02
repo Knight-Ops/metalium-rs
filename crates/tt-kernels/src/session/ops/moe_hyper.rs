@@ -41,7 +41,7 @@ impl<T: Transport> Session<T> {
         fidelity: Fidelity,
         h_elem: tensor::Elem,
     ) -> Result<crate::index::DenseRows, TensorError> {
-        let h_out = tensor::product_out(h_elem, "moe_grouped_fused h_elem")?;
+        let h_out = tensor::product_out(h_elem.into(), "moe_grouped_fused h_elem")?;
         let route_gu = SrcRoute::edges(tt_isa::format::TileFormat::FP32, of.gate.format())
             .ok_or_else(|| {
                 TensorError::Shape(format!(
@@ -50,9 +50,9 @@ impl<T: Transport> Session<T> {
                 ))
             })?;
         let down_a_fmt = match h_out {
-            crate::matmul::Out::Bf16 | crate::matmul::Out::Bf16Unrounded => {
-                tt_isa::format::TileFormat::BF16
-            }
+            crate::matmul::Out::Bf16
+            | crate::matmul::Out::Bf16TiesAway
+            | crate::matmul::Out::Bf16Unrounded => tt_isa::format::TileFormat::BF16,
             crate::matmul::Out::Bfp8 => tt_isa::format::TileFormat::BFP8,
             crate::matmul::Out::Fp32 | crate::matmul::Out::Bf16AsFp32 => {
                 tt_isa::format::TileFormat::FP32

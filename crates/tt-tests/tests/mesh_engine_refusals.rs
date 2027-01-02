@@ -185,7 +185,7 @@ fn a_mesh_answers_the_rest_without_its_first_card() {
     let before = products(e);
     for out in [Elem::F32, Elem::BF16] {
         let (made, _) = e
-            .matmul_dram_as(a.into(), a.into(), out)
+            .matmul_dram_as(a.into(), a.into(), out.into())
             .expect("the mesh's product, then a cast");
         e.free(made);
     }
