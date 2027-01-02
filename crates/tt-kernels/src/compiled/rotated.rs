@@ -178,6 +178,15 @@ impl Rotated<'_> {
         if mt < high || nt < wide || kt < high {
             return refused(format!("[{mt}, {kt}, {nt}] tiles on {high} x {wide} units"));
         }
+        let (block, most) = (
+            mt.div_ceil(high) * nt.div_ceil(wide),
+            crate::datapath::pack_run_tiles(SLOT_BYTES),
+        );
+        if block > most {
+            return refused(format!(
+                "blocks of {block} tiles, where the packer walks {most}"
+            ));
+        }
         let rects: Vec<Vec<Rect>> = rows
             .iter()
             .map(|row| crate::residency::rectangles(row))

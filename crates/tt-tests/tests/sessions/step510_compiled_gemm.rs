@@ -147,6 +147,8 @@ fn a_rotated_product_is_exact() {
             ([7, 14, 23], true, None, Out::Fp32),
             ([4, 11, 10], false, Some(2), Out::Fp32),
             ([3, 61, 9], true, Some(9), Out::Fp32),
+            // Blocks of 64 tiles, as far as the packer's counters reach.
+            ([24, 7, 32], true, None, Out::Fp32),
             ([7, 14, 23], true, None, bf16),
             ([3, 61, 9], true, Some(9), bf16),
         ] {

@@ -178,7 +178,9 @@ pub(crate) fn accumulating_kernel(
 ) -> Option<(crate::code::LoopedRoles, u16)> {
     let [rows, count, cols] = chunk.tiles;
     let fmts = how.route.src_formats();
-    if pair_order().resolve(fmts) != PairOrder::Tiles {
+    // The packer walks the whole block from one configuration.
+    let walked = rows * cols <= crate::datapath::pack_run_tiles(TILE_SLOT as u32);
+    if pair_order().resolve(fmts) != PairOrder::Tiles || !walked {
         return None;
     }
     let layout = BlockStreamLayout {

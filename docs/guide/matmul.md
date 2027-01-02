@@ -163,7 +163,8 @@ multiplies, and keeps the sums of its own block of the product in L1, where the 
 - **The result** leaves as FP32, all at the end.
 
 No step waits for what the step before it sets off, and a chunk's kernel starts while the one before still packs. It needs
-three rows of units, and its blocks, strips and chunks have to fit in L1: `compile_rotated` says so where they do not.
+three rows of units, blocks of at most 64 tiles of the product a unit (as far as the packer's counters reach), and room in
+L1 for blocks, strips and chunks: `compile_rotated` says so where it does not have them.
 On ttsim and a card it is exact wherever its sums are.
 
 ### The checks
