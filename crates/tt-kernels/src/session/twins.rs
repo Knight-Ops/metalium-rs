@@ -353,6 +353,12 @@ impl<T: Transport> Session<T> {
         }
     }
 
+    /// How many units an op may have whose units read and write each other's L1: none where they may not.
+    #[must_use]
+    pub fn linked_units(&self) -> usize {
+        self.reuse_tiles(self.units.len()).len()
+    }
+
     /// The tiles of a product's first `units` units, where it shares its reads
     /// ([`Session::set_operand_reuse`]) and the movers may copy from each other's arena; empty
     /// otherwise.

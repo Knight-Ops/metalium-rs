@@ -172,7 +172,8 @@ impl<B: Backend> HyperConnection<B> {
 
     /// Fuse the previous block's residual [`write()`] with this block's [`Self::read`]: returns
     /// `(x_next, mixed, w_next)`, keeping `x_next` wholly in L1 between write and norm when
-    /// `burn_tt::hyper_write_norm` takes it.
+    /// `burn_tt::hyper_write_norm` takes it. Fewer rows are one op where `burn_tt::hyper_boundary` takes
+    /// them.
     pub fn write_and_read(
         &self,
         x: Tensor<B, 3>,
@@ -188,10 +189,36 @@ impl<B: Backend> HyperConnection<B> {
                 let (mixed, w_next) = self.read_from_normed(xn);
                 return (x_next, mixed, w_next);
             }
+        } else if let Some((x_next, mixed, w_next)) = self.few_rows(&x, &y, &w_prev) {
+            return (x_next, mixed, Some(w_next));
         }
         let x_next = write(x, y, w_prev);
         let (mixed, w_next) = self.read(x_next.clone());
         (x_next, mixed, w_next)
+    }
+
+    /// [`Self::write_and_read`] of fewer than [`SLICED_ROWS`] rows as one op; `None` where the backend
+    /// has none for them, and for a read without weights for a next block.
+    fn few_rows(
+        &self,
+        x: &Tensor<B, 3>,
+        y: &Tensor<B, 3>,
+        w: &Tensor<B, 3>,
+    ) -> Option<(Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>)> {
+        let (down, up) = (&self.input_mix_weight_down, &self.input_mix_weight_up);
+        let inject = self.block_inject_weight.as_ref()?;
+        if [down, up, inject].iter().any(|l| l.bias.is_some()) {
+            return None;
+        }
+        let float = |t: &Tensor<B, 3>| t.clone().cast(DType::F32);
+        let read = burn_tt::HyperRead {
+            scale: &self.hc_norm.scale(),
+            eps: self.hc_norm.eps(),
+            down: &down.weight.val(),
+            up: &up.weight.val(),
+            inject: &inject.weight.val(),
+        };
+        burn_tt::hyper_boundary(&float(x), &float(y), &float(w), read).map(Into::into)
     }
 }
 

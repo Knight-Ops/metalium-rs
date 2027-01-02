@@ -59,6 +59,7 @@ op](../../docs/guide/adding-an-op.md).
 | `attention`, `attention_bounded`, `chosen_attention`, `choice_mask`, `softmax` | attention as one op, for steps, chunks and chosen keys; the mask of each query's best blocks; long softmax rows |
 | `delta_rule`, `delta_blocks`, `causal_conv`, `grouped_filter` | Gated DeltaNet's recurrence and convolution; a two-tap filter with coefficients a group of columns |
 | `moe_fused`, `hyper_fused`, `sandwich`, `wide_top_k` | fused stages of mixture-of-experts and residual blocks; wide top-k |
+| `hub_sums` | sums over the units of one op while it runs: parts to a hub a sum, the sums back to every part |
 | `fpu`, `matrix_eltwise`, `prng` | opt-in reduced-precision pooling and element-wise ops; seeded random numbers |
 
 **Traces and startup**

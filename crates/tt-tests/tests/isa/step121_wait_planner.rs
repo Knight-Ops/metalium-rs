@@ -448,9 +448,9 @@ fn the_block_table_is_the_specification_s() {
 // ---------------------------------------------------------------------------
 // Negative controls: remove a required wait from a real program.
 
-fn sfpu_unary_roles() -> [Vec<Instruction>; 3] {
+fn sfpu_unary_roles(tiles: usize) -> [Vec<Instruction>; 3] {
     let (operands, code) = ops::code_for(kind_sfpu::RECIP, [0.5, 2.0], Broadcast::None).unwrap();
-    let layout = kernel::plan_layout(2, operands).unwrap();
+    let layout = kernel::plan_layout(tiles, operands).unwrap();
     sfpu_roles(&layout, operands, &code)
 }
 
@@ -482,7 +482,7 @@ fn is_wait(i: &Instruction, before: Before, until: Until) -> bool {
 
 #[test]
 fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
-    let [unpack, math, pack] = sfpu_unary_roles();
+    let [unpack, math, pack] = sfpu_unary_roles(2);
     for (name, p) in [("unpack", &unpack), ("math", &math), ("pack", &pack)] {
         assert!(misses(p).is_empty(), "{name} unmodified: {:?}", misses(p));
     }
@@ -515,18 +515,18 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
     );
 
     // 3. The packer's config rewrite must land before the PACR: drop the
-    // `STALLWAIT(PACKER | CONFIG, CONFIG_BUSY)` of `pack_tile_from_dst_gpr` alone
-    // leaves the separating `SFPNOP` (the documented separation, one instruction),
-    // which suffices; dropping the wait and the `SFPNOP` both is the miss.
+    // `STALLWAIT(PACKER | CONFIG, CONFIG_BUSY)` of `pack_with_config` alone
+    // leaves the separating `NOP` (the documented separation, one instruction),
+    // which suffices; dropping the wait and the `NOP` both is the miss.
     let wait = |i: &Instruction| is_wait(i, Before::PACKER | Before::CONFIG, Until::CONFIG_BUSY);
     let m = remove_first(&pack, wait);
     assert!(
         misses(&m).is_empty(),
-        "the SFPNOP alone is the documented rule"
+        "the NOP alone is the documented rule"
     );
     let at = pack.iter().position(wait).unwrap();
-    assert_eq!(pack[at - 1].def().mnemonic(), "SFPNOP");
-    // Everything between the last `WRCFG` and the first `PACR` (the `SFPNOP`, the
+    assert_eq!(pack[at - 1].def().mnemonic(), "NOP");
+    // Everything between the last `WRCFG` and the first `PACR` (the `NOP`, the
     // wait, `SETC16`s and ADC setup, all of which also separate them) goes, so
     // the `PACR` follows the write directly.
     let first_pacr = at
@@ -541,11 +541,18 @@ fn the_unmodified_sfpu_kernel_passes_and_each_removed_wait_is_flagged() {
         "pack config landing"
     );
 
-    // 4. The packer must be drained before its config is rewritten again: the
-    // second tile's `wait_for_packer(CONFIG)` is redundant after the first
-    // tile's `post_after` (which drains with every bit), so the control removes
-    // both -- every packer drain but the closing one.
-    let mut m = pack.clone();
+    // 4. The packer must be drained before its config is rewritten again: a run
+    // one tile longer than the packer's counters reach is configured twice. The
+    // second `wait_for_packer(CONFIG)` is redundant after the tile before's
+    // `post_after` (which drains with every bit), so the control removes both --
+    // every packer drain but the closing one.
+    let reach = tt_kernels::datapath::pack_run_tiles(tt_isa::l1::SLOT_BYTES);
+    let [_, _, mut m] = sfpu_unary_roles(reach + 1);
+    assert!(
+        misses(&m).is_empty(),
+        "two runs unmodified: {:?}",
+        misses(&m)
+    );
     let last = m.len() - 1;
     let mut at = 0;
     m.retain(|i| {

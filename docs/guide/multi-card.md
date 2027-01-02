@@ -102,7 +102,7 @@ the results (`Engine::sum_cards`, whole F32 tiles). It has no 32-row limit.
 | Variable | Default | Effect |
 |---|---|---|
 | `TT_TOPOLOGY` | unset | `0`, `0,1` (a mesh of cards) or `tp:0,1` |
-| `TT_ROW_PARALLEL` | `chain` | `halves`: one card sums `o` and `down` in the two-card order. It is the oracle of the two-card run, slower on one card |
+| `TT_ROW_PARALLEL` | `chain` | `halves`: one card sums `o` and `down` in the two-card order and runs `hyper_boundary` as its separate ops. It is the oracle of the two-card run, slower on one card |
 | `TT_TP_RESERVE_TILES` | 1,024 | tiles the exchange reserve grows by, per card and element type |
 | `TT_TP_EXCHANGES` | `all` | `none` skips the data of every exchange but the pick's: a meter, with **wrong results** |
 
@@ -217,7 +217,7 @@ Rules for a training loop:
 | An exchange, a hop, a column-split product, `Topology::Cards` | one card, bit for bit (copies; each output's `K` sum stays on one unit in one-card order) |
 | Tensor parallel with `o` and `down` by rows, or dealt experts | one card run with `TT_ROW_PARALLEL=halves`, bit for bit on `TtBackend`; **not** one card's default order |
 | The same under `burn_tt::Tt` | the model's agreement thresholds: burn-fusion may run a sigmoid natively or composed depending on the ops around it, which changes bits |
-| Pipeline against one card | bit for bit where one card can hold the layers; overlapped chunks equal chunks one at a time |
+| Pipeline against one card | the same stages one after the other on one card, bit for bit; **not** the layers as one model under the performance contract, where a cut takes `hyper_boundary` apart. Overlapped chunks equal chunks one at a time |
 | Data parallel | the same fold on the host for normal values, bit for bit; within a derived bound of one card's step on the whole batch |
 
 - With two ranks the fold's order does not matter; from three it does, and it is part of the contract.

@@ -1,26 +1,30 @@
 # Qwen4-35B-A3B: what could make a round faster
 
-Candidates read from [the profile](README.md). **None is built or scheduled.** Times are ms of a round's 102 with the
+Candidates read from [the profile](README.md). Times are ms of a round's 68 with the
 profiler on, both cards' passes. "At stake" is what the part costs today, not what a change would save. The items
 overlap (a fused op also needs fewer reads), so do not add them.
 
 | # | Candidate | At stake | Where |
 |--:|---|--:|---|
-| 1 | Fused hyper-connections for a few rows | 35.2, best 7.7 | `tt-kernels`, `burn-tt`, `hyper.rs` |
-| 2 | Work that one unit holds up | about 12: slowest less median unit | `tt-kernels` |
-| 3 | Products on more than eight units | 18.5, in 505 ops on 1-8 units | `tt-kernels` |
-| 4 | Fewer, larger reads | 32 issuing requests | layouts, `tt-kernels` |
-| 5 | A cheaper reader | the same 32; about 5.5 by count, not tested | `tt-firmware` |
-| 6 | Values kept in L1 | 1.08 of card 0's 4.50 GB is read back | `tt-kernels`, `burn-tt` |
-| 7 | BFP4 experts | 15.1, best 6.9 | `tt-quant` |
+| 1 | The experts' block in fewer, wider ops | 22.5, best 7.7 | `tt-kernels`, `burn-tt` |
+| 2 | Work that one unit holds up | 15.9 over all ops: slowest less mean unit | `tt-kernels` |
+| 3 | Products on more than eight units | 7.8, in 274 ops on 1-8 units | `tt-kernels` |
+| 4 | Fewer, larger reads | about 20 issuing requests | layouts, `tt-kernels` |
+| 5 | A cheaper reader | the same 20 | `tt-firmware` |
+| 6 | Values kept in L1 | 0.71 of card 0's 4.22 GB was read back at `2109ed4f` | `tt-kernels`, `burn-tt` |
+| 7 | BFP4 experts | 14.2, best 6.5 | `tt-quant` |
 
-1. **Fused hyper-connections.** `hyper_write_norm` and `hyper_read_mix` exist and run from 32 rows (`SLICED_ROWS` in
-   [`hyper.rs`](../hyper.rs)); a round has three. *First step:* let them take three rows, four layers on one card
-   against today's. They were built for many rows and may need a form for few.
-2. **One unit holds the op up.** The hyper-connection norm's statistic, the router's top-k, the DeltaNet's masks and its
-   convolution always wait for unit 0, the expert products mostly for unit 3. *First step:* read how each deals its rows
-   to units. Item 1 would replace the norm's.
-3. **Narrow products.** *First step:* time the hyper-connection products on more units. More units can also each read
+1. **The experts' block.** In each of the 40 layers, us: the router's product 35 and its choice 67; the experts' first product 150,
+   then `silu * up`, the weights of the choices and the rearranging between the products 70, the second product 132; the
+   shared expert 110, of which 47 are one product on one unit. The second product's slowest unit takes 1.7 times the
+   mean. Without `silu * up`, every multiplication and every reshape, four layers take 8.11 ms a round against 8.41 and 8.53
+   ([log](../../../../../docs/learnings/performance-log.md#qwen4-35b-a3b-a-hyper-connections-boundary-as-one-op-2027-01-02-cards-0-and-1)):
+   at most 4%, attention's own multiplications included. More has to come from the products themselves.
+2. **One unit holds the op up.** The DeltaNet's convolution (1.2 ms of both cards) and its masks (1.1) always wait for
+   unit 0, the expert products (2.2) mostly for units 2 and 3. The router's choice (2.4) waits for unit 0 too, but not for its rows: one row takes
+   64.7 us and three take 67.2, so a unit a row would save 0.1 ms a round. It would take the 256 scores of a row over several
+   units.
+3. **Narrow products.** *First step:* time the router's product (eight units) and the shared expert's last (one) on more units. More units can also each read
    the same operand again, which lost on Muse Glimmer's few-row products
    ([failed approaches](../../../../../docs/learnings/failed-approaches.md#decode-products-of-a-few-rows)).
 4. **Larger reads.** A request costs the mover about the same at 64 bytes and at 4 KiB, and one can carry 16 KiB. On each
@@ -55,7 +59,7 @@ that B expands into reads. Cycles a read:
   Qwen3.5-4B, and a read the card has not checked can hang the NoC and the host
   ([log](../../../../../docs/learnings/performance-log.md#d2-the-shipped-read-mode-safe-against-fast-reads-against-the-guard-2026-11-27-card-0)).
   It never covered records or a trace's lists, which are what a round runs, so that result does not settle this case.
-- **Estimate for a round:** all 72,684 gathered reads on the busiest units at 99 cycles in place of 201 would save 5.5 ms,
+- **Estimate for a round, at `010ca284`:** all 72,684 gathered reads on the busiest units at 99 cycles in place of 201 would save 5.5 ms,
   5%, if every one is waited for. It needs the address checks kept, an entry a read in every trace, and the lists fetched
   from GDDR.
 - **No test of free reads covers a round yet.** One skipped the reads of the products' first operand, `A`, in a one-row step

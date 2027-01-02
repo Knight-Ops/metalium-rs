@@ -24,7 +24,8 @@ static HALVES: Mutex<Option<bool>> = Mutex::new(None);
 /// every product over it is the two halves' partials, each from zero in the product's own order,
 /// added in F32 (the first half first) and rounded once at the pack to the product's element
 /// (`Session::matmul_dram_halves_as`): the arithmetic two cards run in the Megatron layout, bit for
-/// bit. Off (the default), one card's products are one `K` chain, as always. Overrides
+/// bit. An op that two cards do not run as one, [`crate::hyper_boundary`], is its separate ops here too.
+/// Off (the default), one card's products are one `K` chain, as always. Overrides
 /// `TT_ROW_PARALLEL` (`halves`, or `chain`, the default). Process-wide; read when a weight is
 /// placed (a model's load), so set it before.
 pub fn set_row_parallel_halves(on: bool) {

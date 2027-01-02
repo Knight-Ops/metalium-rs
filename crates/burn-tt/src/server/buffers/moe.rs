@@ -4,8 +4,9 @@ use crate::error::TtError;
 #[cfg(doc)]
 use crate::server::engine::MoeOps;
 use crate::server::{
-    BufferId, DramBuffers, GroupedFilter, GroupedMoe, GroupedProduct, RoutedProduct,
+    BufferId, DramBuffers, GroupedFilter, GroupedMoe, GroupedProduct, HyperBoundary, RoutedProduct,
 };
+use tt_kernels::hyper_fused::{ReadWeights, Streams};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::moe_fused::Experts;
 use tt_kernels::session::Session;
@@ -274,6 +275,33 @@ impl DramBuffers {
             .hyper_read_mix(&tm, &tw, &tx, streams, fidelity)
             .map_err(TtError::from)?;
         Ok(self.insert(out))
+    }
+
+    pub fn hyper_boundary<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        of: HyperBoundary,
+        fidelity: Fidelity,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let t = of.renamed(|id| self.operand(id))?;
+        let streams = Streams {
+            x: &t.x,
+            y: &t.y,
+            w: &t.w,
+            count: t.streams,
+        };
+        let weights = ReadWeights {
+            scale: &t.scale,
+            eps: t.eps,
+            down: &t.down,
+            up: &t.up,
+            inject: &t.inject,
+        };
+        let made = s.hyper_boundary(streams, weights, fidelity)?;
+        let made = made.ok_or_else(|| {
+            TtError::Device("a hyper-connection's boundary its caller has not checked".into())
+        })?;
+        Ok(made.map(|t| self.insert(t)).to_vec())
     }
 
     pub fn select_dense<T: tt_device::Transport>(

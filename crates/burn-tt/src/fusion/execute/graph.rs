@@ -265,17 +265,31 @@ impl Values<'_> {
         }
     }
 
-    /// A run of several links as one op, if it takes the operands. `to`: [`chain_op`]'s.
+    /// A run as one op, if it takes the operands: several links, or one that reads column blocks.
+    /// `to`: [`chain_op`]'s.
     fn fused(&self, segment: &Segment, to: Option<DType>) -> Option<TtTensor> {
-        let kind = segment.chain?;
         let out = Shape::from(self.shapes.links[segment.links.end - 1].clone());
         let args = self.all(&segment.args);
         let mut blocks = (0..args.len()).filter(|&p| self.is_block(&segment.args[p]));
         match (blocks.next(), blocks.next()) {
-            (None, _) => chain_op(kind, &args, out, to, &self.rows),
-            (Some(p), None) => chain_spread_op(kind, &args, p, self.shapes.block, out, &self.rows),
+            (None, _) => chain_op(segment.chain?, &args, out, to, &self.rows),
+            (Some(p), None) => {
+                let kind = segment.chain.or_else(|| self.alone(segment))?;
+                chain_spread_op(kind, &args, p, self.shapes.block, out, &self.rows)
+            }
             _ => None,
         }
+    }
+
+    /// The chain of `segment`'s one link, which the planner leaves as the link's own op. That op has no
+    /// column-block operand, and as reshapes and a broadcast it would copy the matrix twice.
+    fn alone(&self, segment: &Segment) -> Option<SfpuOp> {
+        let [link] = &self.graph.links[segment.links.clone()] else {
+            return None;
+        };
+        let args = (0..link.args.len()).map(Src::Input).collect();
+        let chain = Chain::new(link.args.len(), vec![Link { op: link.op, args }]);
+        sfpu_chain::intern(chain.ok()?)
     }
 
     fn one_by_one(&mut self, links: Range<usize>) {

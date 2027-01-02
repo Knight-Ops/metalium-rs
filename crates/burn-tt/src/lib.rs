@@ -104,12 +104,12 @@ pub use ops::trained_attention::attention;
 pub use ops::{
     attention_bounded, attention_bounded_folded, attention_bounded_on, attention_online,
     attention_online_folded, attention_partials, attention_partials_folded, attention_sinks,
-    attention_sinks_folded, combine_dense, fold_row, hyper_read_mix, hyper_write_norm,
-    matmul_grouped, matmul_grouped_dense, matmul_routed, matmul_routed_pair, moe_grouped_fused,
-    route_pages, routed_rows_max, row_products, select_dense, set_accurate_matmul_slicing,
-    set_exact_matmul_chunk_products, sum_cards, top_k_ids, top_k_pick_normalize,
-    unselected_positions, BoundedBias, BoundedKeys, DenseRows, Pages, PartialAttention,
-    ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
+    attention_sinks_folded, combine_dense, fold_row, hyper_boundary, hyper_read_mix,
+    hyper_write_norm, matmul_grouped, matmul_grouped_dense, matmul_routed, matmul_routed_pair,
+    moe_grouped_fused, route_pages, routed_rows_max, row_products, select_dense,
+    set_accurate_matmul_slicing, set_exact_matmul_chunk_products, sum_cards, top_k_ids,
+    top_k_pick_normalize, unselected_positions, BoundedBias, BoundedKeys, DenseRows, HyperRead,
+    Pages, PartialAttention, ATTENTION_COMPOSED, ATTENTION_MAX_BLOCKS, BOUNDED_MASKED,
 };
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
@@ -130,8 +130,9 @@ pub use server::{
 #[doc(hidden)]
 pub use server::{
     one_card_unused, AttentionGradient, AttentionOperands, BoundedAttention, DeltaJobs, Float,
-    GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape, NormBlocks, OnlineAttention,
-    PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention, Update, Zeros,
+    GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, HyperBoundary, IndexShape, NormBlocks,
+    OnlineAttention, PartialsAttention, PartialsOperands, Rounding, RoutedProduct, RowsAttention,
+    Update, Zeros,
 };
 #[doc(hidden)]
 pub use switches::{
