@@ -19,6 +19,17 @@ pub fn probe_skip_a_reads(on: bool) {
     PROBE_SKIP_A.set(on);
 }
 
+/// [`PROBE_SKIP_A`]'s twin for `B`: every GDDR matmul block is gathered
+/// [`record::GatherFlags::B_RESIDENT`], reading only `A`. **The products are wrong**.
+static PROBE_SKIP_B: Switch = Switch::off();
+
+/// Turn [`PROBE_SKIP_B`] on or off, process-wide. Dev-facing: a timing bound, never a result.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub fn probe_skip_b_reads(on: bool) {
+    PROBE_SKIP_B.set(on);
+}
+
 /// A development probe (`docs/guide/matmul.md`, `silicon_probe_pair_cost`): a
 /// blocked product's chunks gather nothing (a `WAIT` stands in), so its kernels compute on whatever
 /// the slots hold. What is left is the kernels and their handshakes. A routed or grouped product's
@@ -87,7 +98,7 @@ pub fn probe_skip_batched_b_reads(on: bool) {
 }
 
 pub(crate) fn probing_skip_batched_b() -> bool {
-    PROBE_SKIP_BATCHED_B.on() && LOWERING_BATCHED.with(std::cell::Cell::get)
+    PROBE_SKIP_B.on() || PROBE_SKIP_BATCHED_B.on() && LOWERING_BATCHED.with(std::cell::Cell::get)
 }
 
 pub(crate) fn probing_skip_a() -> bool {

@@ -64,22 +64,29 @@ impl CreditSlot {
     pub(crate) fn show(self, rect: Rect) -> Entry {
         multicast(rect, self.address(), self.address(), 16)
     }
+
+    /// [`multicast`], then one more in this unit's word and [`CreditSlot::show`], as one entry: the count
+    /// says that the bytes have landed. No other unit may count in the word meanwhile.
+    pub(crate) fn tell_after(self, rect: Rect, from: u32, to: u32, bytes: u32) -> Entry {
+        send(rect, from, to, bytes, 0, self.address())
+    }
 }
 
 /// `bytes` at `from` in this unit's L1 written to `to` on every tile of `rect`.
 pub(crate) fn multicast(rect: Rect, from: u32, to: u32, bytes: u32) -> Entry {
-    send(rect, from, to, bytes, 0)
+    send(rect, from, to, bytes, 0, 0)
 }
 
 /// [`multicast`] whose acknowledgements the entry after it waits for: one of a run.
 pub(crate) fn multicast_in_run(rect: Rect, from: u32, to: u32, bytes: u32) -> Entry {
-    send(rect, from, to, bytes, MCAST_RUN_ACKS)
+    send(rect, from, to, bytes, MCAST_RUN_ACKS, 0)
 }
 
-fn send((start, end): Rect, from: u32, to: u32, len: u32, run: u32) -> Entry {
+fn send((start, end): Rect, from: u32, to: u32, len: u32, run: u32, tell: u32) -> Entry {
     let corners = words::Corners { start, end };
     words::L1Multicast {
         corners,
+        tell,
         to,
         from,
         len,

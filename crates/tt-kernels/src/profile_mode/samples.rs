@@ -311,7 +311,9 @@ impl TraceSamples {
                     op.streams.dropped += n;
                 }
             }
-            for (k, since, arrive, batches, nc) in found.ops {
+            for ((k, since, arrive, batches, nc), nc_log) in
+                found.ops.into_iter().zip(found.nc_logs)
+            {
                 let Some(op) = self.by_op.get_mut(k) else {
                     continue;
                 };
@@ -321,6 +323,7 @@ impl TraceSamples {
                     arrive,
                     batches,
                     nc,
+                    nc_log,
                 };
                 let (sample, units) = by_op.entry(k).or_default();
                 op.streams.add(sample, &unit);

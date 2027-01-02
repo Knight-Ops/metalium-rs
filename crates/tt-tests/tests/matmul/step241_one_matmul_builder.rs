@@ -409,12 +409,12 @@ fn chunks_accumulated_by_the_packer_give_the_product() {
     };
     // Four chunks: the last is in half 1. Operands of its own each time: the control reads a half it
     // never wrote, and a card's L1 still holds the product before.
-    for (seed, (half, right)) in [(Some(1), true), (None, true), (Some(0), false)]
-        .into_iter()
-        .enumerate()
-    {
+    let halves = [(Some(1), true), (None, true), (Some(0), false)];
+    let arms = [false, true].map(|replayed| halves.map(|(half, right)| (replayed, half, right)));
+    for (seed, (replayed, half, right)) in arms.into_iter().flatten().enumerate() {
         let (av, bv) = (ints(m * k, 1 + seed), ints(k * n, 3));
         with_session(|s| {
+            tt_kernels::matmul::probe_pack_replayed(replayed);
             tt_kernels::matmul::probe_accumulate(half);
             tt_kernels::matmul::set_dst_subblocks(true);
             s.set_spread(Spread::Fixed(4));

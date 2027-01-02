@@ -431,8 +431,10 @@ Small moves are bound by the mover's software for each request, not by bytes. Ap
 - NC streams out at most about 34 GB/s. Settling a run of multicasts once, not a request at a time
   (`dm::MCAST_RUN_ACKS`), took 40% less time, but is no longer done ([a multicast that never
   ends](#a-multicast-that-never-ends)): an entry's own requests are linked instead.
-- Large multicasts from several senders serialise even into disjoint rectangles (512 KiB: 18.6 us from one sender,
-  153.8 from eight). One 64-byte multicast a row from each of 64 units cost 250 us where GDDR took 14.
+- **Multicasts serialise where their trees meet, not otherwise.** Eight senders inside the grid took 153.8 us for what one
+  sends in 18.6. Four senders, each beside its own 4x8 rectangle, keep 55 GB/s each, against 56-59 for one alone
+  (`probe_l1_region::p3b_`, 256 KiB an entry; 64 GB/s into one tile, and 14-18 in entries of 16 KiB). So seat a sender in line with its rectangle, with no
+  other's tiles between. One 64-byte multicast a row from each of 64 units cost 250 us where GDDR took 14.
 - **A few holders beat a multicast of many small pieces.** Producers unicast to 2-4 holders and readers pull the whole
   row: as cheap as GDDR when idle, 2-3x cheaper under a stream (`Tensor::grouped_rows` holds rows a group).
 
@@ -753,6 +755,10 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
 - **A run of tiles packs from one replayed body** (`pack_tiles_config`, `pack_tile_body`): configured once, the output
   stepped by a tile at each tile's last `PACR`, a tile costs 33 cycles against 187 for a plain pack, which writes its
   configuration and drains each time (`step369`'s rate arms, card 1, runs `1798825755`, `1798825756`).
+- **The packer's output counters reach 2^18 bytes from `L1_Dest_addr`.** Counter times stride wraps there, with no error:
+  of a run of slots, the 65th tile on lands 262,144 bytes before its place; of rows 9,216 bytes apart, rows 29 to 31 do
+  (`1798878953`). The documentation's model does not say so, and ttsim does not wrap (row 132). `pack_tiles_config` and
+  the row layouts refuse what starts further, and `pack_run::PackRun` configures a longer run again.
 - A `PACR` mask is relative to `StartRow`, not to its group of four as the page says (row 114). `DstAccessMode` with
   the swizzle and remap bits moves even mode 0's addressing; do not use it (row 113).
 - ReLU (all seven modes) and edge masking, partial columns and -inf fill included, match raw-bit models

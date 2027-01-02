@@ -3,24 +3,27 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::roles::{chunk_programs, ChunkCode, Sems, Start};
 use super::{even, Feed, Probe, Shape, BUILT, HELD, MISROUTE, PARTS, PROBE, ROWS, WIDTH};
-use crate::between_units::{copy_to, multicast, At, CreditSlot, Rect};
+use crate::between_units::{copy_to, At, CreditSlot, Rect};
 use crate::code::Programs;
 use crate::job::{gather_formats, push_chunk, slot, Entry, ListNames, IDLE};
-use crate::l1::{Buf, Plan, Requirements, Sem};
+use crate::l1::{Buf, Placed, Plan, Requirements, Sem};
 use crate::matmul::items::out_tile;
 use crate::matmul::{
     pair_order, Fidelity, MatmulSemaphores, Out, PairOrder, ReloadSemaphores, Slots, SrcRoute,
 };
 use crate::runtime::SemaphoreInit;
-use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, TensorError, Work};
+use crate::tensor::{
+    self, DramAlloc, DramTensor, Elem, Job, Step, TensorError, TransferBatch, Work,
+};
 use crate::tile_op::matmul::result_elem;
 use crate::tile_op::multicast::transfer;
 use tt_isa::dataflow::Action;
 use tt_isa::dm::record::{GatherFlags, GatherWord, TensorRef};
-use tt_isa::dm::{record, words, TILE_SLOT};
+use tt_isa::dm::{record, words, MCAST_LEN_MAX, TILE_SLOT};
 use tt_isa::l1::{SLOT_BYTES, SLOT_DATA};
 
 /// The credit words of a partial handed on: how many the second part's unit has been sent, and how
@@ -42,30 +45,59 @@ pub(super) const fn freed(n: u32) -> CreditSlot {
     CreditSlot::new(FIRST_FREED + n)
 }
 
-/// `units` in the order [`Streamed::work`] seats groups of `strips` on them: bands of tile rows, each by
-/// columns, so that a group is one rectangle or two.
-fn seats(tiles: &[At], strips: usize) -> Vec<usize> {
+/// The units at `tiles` in the orders [`Streamed::work`] may seat groups of `strips` on them: bands of tile rows, each by
+/// columns, so that a group is one rectangle or two; the order of the fewest rectangles over the first
+/// `seated` first. For senders `beside` the rectangles, bands with a row left free after each too, its units last.
+fn orders(tiles: &[At], strips: usize, seated: usize, beside: bool) -> Vec<Vec<usize>> {
     let mut ys: Vec<u8> = tiles.iter().map(|t| t.1).collect();
     ys.sort_unstable();
     ys.dedup();
-    let row = |y: u8| ys.binary_search(&y).expect("one of them");
-    let cost = |band: usize| {
+    let row = |y: u8| ys.partition_point(|&other| other < y);
+    let cost = |(free, band): (usize, usize)| {
         let mut order: Vec<usize> = (0..tiles.len()).collect();
-        order.sort_by_key(|&u| (row(tiles[u].1) / band, tiles[u].0, tiles[u].1));
-        let rects: usize = order
-            .chunks_exact(strips)
-            .map(|g| {
-                let at: Vec<At> = g.iter().map(|&u| tiles[u]).collect();
-                crate::residency::rectangles(&at).len()
-            })
+        order.sort_by_key(|&u| {
+            let (x, y) = tiles[u];
+            let (n, at) = (row(y) / (band + free), row(y) % (band + free));
+            (at >= band, n, x, y)
+        });
+        let rects: usize = (order[..seated.min(order.len())].chunks_exact(strips))
+            .map(|group| rectangles(tiles, group).len())
             .sum();
         (rects, order)
     };
-    (1..=ys.len())
-        .map(cost)
-        .min_by_key(|c| c.0)
-        .expect("a band")
-        .1
+    let bands = (0..=usize::from(beside)).flat_map(|free| (1..=ys.len()).map(move |b| (free, b)));
+    let mut costed: Vec<(usize, Vec<usize>)> = bands.map(cost).collect();
+    costed.sort_by_key(|c| c.0);
+    costed.into_iter().map(|c| c.1).collect()
+}
+
+/// The rectangles that hold the units of `group`.
+fn rectangles(tiles: &[At], group: &[usize]) -> Vec<Rect> {
+    let at: Vec<At> = group.iter().map(|&u| tiles[u]).collect();
+    crate::residency::rectangles(&at)
+}
+
+/// Each rectangle's sender of its own ([`Feed::Spare`]), if `seats` leaves one for every rectangle: the unit
+/// next to its last corner in column or row, with no seat. NoC #1 comes into the rectangle from there, so
+/// a sender's tree holds no router but its own and the rectangle's, and no two senders' trees meet
+/// (`docs/learnings/silicon-operating-notes.md`, "A multicast that never ends").
+fn spares(tiles: &[At], seats: &[usize], cut: &Cut) -> Option<HashMap<Rect, usize>> {
+    let (seated, idle) = seats.split_at(cut.strips * cut.shape.parts * cut.shape.groups);
+    let mut of: HashMap<Rect, usize> = HashMap::new();
+    for rect in seated
+        .chunks_exact(cut.strips)
+        .flat_map(|group| rectangles(tiles, group))
+    {
+        let (x, y) = rect.1;
+        let above = tiles.iter().filter(|t| t.0 == x && t.1 > y).min();
+        let beside = tiles.iter().filter(|t| t.1 == y && t.0 > x).min();
+        let sender = [above, beside].into_iter().flatten().find_map(|next| {
+            let u = idle.iter().find(|&&u| tiles[u] == *next)?;
+            (!of.values().any(|taken| taken == u)).then_some(*u)
+        })?;
+        of.insert(rect, sender);
+    }
+    Some(of)
 }
 
 fn refused<T>(why: impl std::fmt::Display) -> tensor::Result<T> {
@@ -104,6 +136,7 @@ fn column_reads(b: &DramTensor, chunk: &Chunk, at: u32, slot: u32) -> Vec<Entry>
 
 /// A unit's L1 ([`place`]).
 pub(super) struct Place {
+    req: Arc<Requirements>,
     plan: Plan,
     a: Buf,
     ring: Buf,
@@ -158,6 +191,7 @@ pub(super) fn place(s: Shape, k_part: usize, slots: Slots) -> tensor::Result<Pla
         .plan(crate::l1::arena())
         .or_else(|e| refused(format!("{s:?} over {k_part} K tiles: {e}")))?;
     Ok(Place {
+        req: Arc::new(req),
         plan,
         a,
         ring,
@@ -191,15 +225,37 @@ impl Streamed<'_> {
         tiles: &[At],
         into: Option<&DramTensor>,
     ) -> tensor::Result<Work> {
+        self.placed_work(alloc, tiles, into).map(|(work, _)| work)
+    }
+
+    /// Whether the product can be cut so on the units at `tiles`: nothing is built.
+    pub(crate) fn fits(&self, tiles: &[At]) -> bool {
+        self.cut(tiles).is_ok_and(|(_, cut)| {
+            crate::l1::unnoted(|| place(self.shape, cut.k_part, cut.slots)).is_ok()
+                && self.seated(tiles, &cut).is_some()
+        })
+    }
+
+    /// [`Streamed::work`], and where it lies in its units' L1.
+    pub(crate) fn placed_work(
+        self,
+        alloc: &mut DramAlloc,
+        tiles: &[At],
+        into: Option<&DramTensor>,
+    ) -> tensor::Result<(Work, Placed)> {
         let out = tensor::dense_product_out(self.out, "a weight-stream product")?;
         let (route, cut) = self.cut(tiles)?;
         let place = place(self.shape, cut.k_part, cut.slots)?;
         let c = self.result(alloc, result_elem(out), into)?;
+        let Some((seats, spares)) = self.seated(tiles, &cut) else {
+            return refused("no idle unit beside each rectangle to send to it");
+        };
         let lists = Lists {
             product: self,
             out,
             cut,
-            seats: seats(tiles, cut.strips),
+            seats,
+            spares,
             tiles,
             at: Addresses::of(&place),
             formats: gather_formats(route),
@@ -222,12 +278,32 @@ impl Streamed<'_> {
                 for r in 0..cut.strips {
                     let unit = lists.unit(g, p, r);
                     unit.push_chunks(&mut kernels, &mut jobs[lists.seat(g, p, r)]);
+                    if let Some(sender) = unit.sender_of_its_own() {
+                        jobs[lists.spares[&unit.rect]].push(sender.sends_alone());
+                    }
                 }
             }
         }
         BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let desc = crate::graph::OpDesc::new("weight-stream matmul", [self.a, self.b], [&c]);
-        Ok(Work { out: c, jobs, desc })
+        let l1 = Placed::new(place.req, place.plan, 0);
+        Ok((Work { out: c, jobs, desc }, l1))
+    }
+
+    /// The units at `tiles` in the order the product's strips, parts and groups take them, and each
+    /// rectangle's sender of its own, if it has any.
+    fn seated(&self, tiles: &[At], cut: &Cut) -> Option<(Vec<usize>, HashMap<Rect, usize>)> {
+        let Shape { parts, groups, .. } = self.shape;
+        let (seated, beside) = (cut.strips * parts * groups, self.feed == Feed::Spare);
+        orders(tiles, cut.strips, seated, beside)
+            .into_iter()
+            .find_map(|seats| {
+                let spares = match self.feed {
+                    Feed::Spare => spares(tiles, &seats, cut)?,
+                    Feed::Own | Feed::Stream => HashMap::new(),
+                };
+                Some((seats, spares))
+            })
     }
 
     /// How the operands reach `Src`, and the numbers its shape comes to. Refused where a unit's chunks
@@ -254,8 +330,12 @@ impl Streamed<'_> {
         }
         let strips = mt.div_ceil(s.rows);
         let units = strips * s.parts * s.groups;
-        if self.feed == Feed::Stream && !(3..=RING).contains(&s.ring) {
+        if self.feed != Feed::Own && !(3..=RING).contains(&s.ring) {
             return refused(format!("{strips} strips over a ring of {} chunks", s.ring));
+        }
+        let chunk = (s.kq * WIDTH) as u64 * u64::from(route.slots().b);
+        if self.feed != Feed::Own && chunk > u64::from(MCAST_LEN_MAX) {
+            return refused(format!("chunks of {chunk} bytes, past one multicast's"));
         }
         if units > tiles.len() {
             return refused(format!("{units} units of {}", tiles.len()));
@@ -416,8 +496,10 @@ struct Lists<'a> {
     /// What the last kernel of a subblock packs.
     out: Out,
     cut: Cut,
-    /// The units in the order [`seats`] has them, and each one's tile.
+    /// The units in the order of [`orders`] they are seated in, and each one's tile.
     seats: Vec<usize>,
+    /// The unit that sends to each rectangle and computes nothing ([`Feed::Spare`]).
+    spares: HashMap<Rect, usize>,
     tiles: &'a [At],
     at: Addresses,
     /// The formats of a gather's operands.
@@ -445,6 +527,11 @@ impl Lists<'_> {
             .find(holds)
             .expect("the group's rectangles hold its units");
         let (first, last) = rect;
+        let within = (last.0 - first.0 + 1) as usize * (last.1 - first.1 + 1) as usize;
+        let (sender, readers) = match self.spares.get(&rect) {
+            Some(&spare) => (self.tiles[spare], within),
+            None => (last, within - 1),
+        };
         let i0 = r * self.cut.shape.rows;
         Unit {
             of: self,
@@ -454,7 +541,8 @@ impl Lists<'_> {
             rows: i0..(i0 + self.cut.shape.rows).min(self.cut.grid[0]),
             me,
             rect,
-            readers: (last.0 - first.0 + 1) as usize * (last.1 - first.1 + 1) as usize - 1,
+            sender,
+            readers,
         }
     }
 
@@ -474,10 +562,12 @@ struct Unit<'l> {
     /// Its strip's tile rows.
     rows: Range<usize>,
     me: At,
-    /// The rectangle of its group it is in. Each has its own sender, at its last corner. NoC #1 moves
-    /// data to lower columns and rows, so a multicast from there stays in its rectangle; from any other
-    /// tile it goes round the grid through the other groups' and waits for theirs.
+    /// The rectangle of its group it is in. Each has its own sender, at its last corner or beyond it
+    /// ([`spares`]). NoC #1 moves data to lower columns and rows, so a multicast from there stays in its
+    /// rectangle; from any other tile it goes round the grid through the other groups' and waits for
+    /// theirs.
     rect: Rect,
+    sender: At,
     /// How many units its rectangle's sender sends to.
     readers: usize,
 }
@@ -517,7 +607,35 @@ impl Unit<'_> {
     }
 
     fn sends(&self) -> bool {
-        self.of.product.feed == Feed::Stream && self.me == self.rect.1
+        self.of.product.feed != Feed::Own && self.me == self.sender
+    }
+
+    /// The spare unit that sends to this one's rectangle, from the rectangle's last corner.
+    fn sender_of_its_own(&self) -> Option<Unit<'_>> {
+        let spare = self.of.product.feed == Feed::Spare && self.me == self.rect.1;
+        spare.then(|| Unit {
+            me: self.sender,
+            rows: self.rows.clone(),
+            ..*self
+        })
+    }
+
+    /// All a spare sender does: every chunk read, then sent, the next read meanwhile.
+    fn sends_alone(&self) -> Step {
+        let batch = |c| {
+            let chunk = self.chunk(c);
+            let mut write = self.spread(&chunk);
+            if c + 1 == self.total() {
+                self.clear_sent(&mut write);
+            }
+            let read = self.fetch(&chunk, self.strip_at(&chunk));
+            TransferBatch { read, write }
+        };
+        Step::Transfer {
+            what: "weight-stream send",
+            depth: 2,
+            batches: (0..self.total()).map(batch).collect(),
+        }
     }
 
     /// Whether its result is the product's, not a partial for the unit of the next part.
@@ -630,16 +748,16 @@ impl Unit<'_> {
                 let own = self.gather(GatherFlags::A_RESIDENT, chunk, a_at);
                 moves.read.extend(own);
             }
-            Feed::Stream if self.sends() => {
+            Feed::Stream | Feed::Spare if self.sends() => {
                 for c in self.opened(chunk) {
                     self.send(&self.chunk(c), a_at, &mut moves);
                 }
             }
-            Feed::Stream => {
+            Feed::Stream | Feed::Spare => {
                 // The first ones too: a unit may come to the op after its sender does.
                 let freed = self
                     .opened(chunk)
-                    .map(|c| self.freed(c).add(self.rect.1, 1));
+                    .map(|c| self.freed(c).add(self.sender, 1));
                 moves.read.extend(freed);
                 moves.read.push(READY.wait(chunk.c as u32 + 1));
             }
@@ -701,38 +819,48 @@ impl Unit<'_> {
     /// The sender's part of `chunk`: read into its ring slot, and sent from the head of the same chunk's
     /// writes, which run a chunk ahead of the kernel's. `a_at` is what its gather names and never reads.
     fn send(&self, chunk: &Chunk, a_at: u32, moves: &mut Moves) {
-        let Lists { product, probe, .. } = self.of;
-        let (slot, bytes_a_tile) = (self.of.ring_slot(chunk.c), self.of.cut.slots.b);
         moves.read.push(transfer(Action::Reserve));
-        if !probe.skips(probe.no_read, chunk.c) {
-            if self.of.b_by_column {
-                let reads = column_reads(product.b, chunk, slot, bytes_a_tile);
-                moves.read.extend(reads);
-            } else {
-                let reads = self.gather(GatherFlags::A_RESIDENT, chunk, a_at);
-                moves.read.extend(reads);
-            }
-        }
+        moves.read.extend(self.fetch(chunk, a_at));
         moves.read.push(transfer(Action::Push));
+        moves.write.push(transfer(Action::Wait));
+        moves.write.extend(self.spread(chunk));
+        moves.write.push(transfer(Action::Pop));
+    }
 
-        let write = &mut moves.write;
-        write.push(transfer(Action::Wait));
+    /// `chunk` from GDDR into its ring slot here.
+    fn fetch(&self, chunk: &Chunk, a_at: u32) -> Vec<Entry> {
+        let Lists { product, probe, .. } = self.of;
+        if probe.skips(probe.no_read, chunk.c) {
+            Vec::new()
+        } else if self.of.b_by_column {
+            let slot = self.of.ring_slot(chunk.c);
+            column_reads(product.b, chunk, slot, self.of.cut.slots.b)
+        } else {
+            self.gather(GatherFlags::A_RESIDENT, chunk, a_at).to_vec()
+        }
+    }
+
+    /// `chunk` from its ring slot here to the rectangle's, once every reader has freed that, and the
+    /// count that says so.
+    fn spread(&self, chunk: &Chunk) -> Vec<Entry> {
+        let (probe, bytes_a_tile) = (self.of.probe, self.of.cut.slots.b);
+        let slot = self.of.ring_slot(chunk.c);
         let frees = (chunk.c / self.of.cut.shape.ring + 1) * self.readers;
-        write.push(self.freed(chunk.c).wait(frees as u32));
+        let mut write = vec![self.freed(chunk.c).wait(frees as u32)];
         // Its own tile alone is no multicast.
         let alone = self.readers == 0;
         if !alone && !probe.skips(probe.no_data, chunk.c) {
             let bytes = (chunk.cols * chunk.count) as u32 * bytes_a_tile;
             let misrouted = MISROUTE.on();
             let to = slot + u32::from(misrouted) * bytes_a_tile;
-            write.push(multicast(self.rect, slot, to, bytes));
+            write.push(READY.tell_after(self.rect, slot, to, bytes));
+            return write;
         }
-        // The credit settles the multicasts first: the count follows the data.
         write.push(READY.add(self.me, 1));
         if !alone {
             write.push(READY.show(self.rect));
         }
-        write.push(transfer(Action::Pop));
+        write
     }
 
     /// The reads' part of a partial handed on by the unit of the part before: its slots are free as the op
@@ -794,7 +922,6 @@ impl Unit<'_> {
 
     /// The credit words it counted in back to zero.
     fn clear_words(&self, write: &mut Vec<Entry>) {
-        let (total, ring) = (self.total(), self.of.cut.shape.ring);
         let mut counts = Vec::new();
         if self.p > 0 {
             counts.push((SENT, self.of.cut.subblocks));
@@ -802,13 +929,30 @@ impl Unit<'_> {
         if !self.makes_the_product() {
             counts.push((TAKEN, self.of.cut.subblocks));
         }
-        if self.of.product.feed == Feed::Stream {
-            counts.push((READY, total));
+        if self.of.product.feed != Feed::Own {
+            counts.push((READY, self.total()));
         }
-        if self.sends() && self.readers > 0 {
-            let chunks = |slot: usize| (total + ring - 1 - slot) / ring;
-            counts.extend((0..ring).map(|k| (self.freed(k), chunks(k) * self.readers)));
+        self.take_all(counts, write);
+        if self.sends() {
+            self.clear_frees(write);
         }
+    }
+
+    /// A spare sender's words back to zero.
+    fn clear_sent(&self, write: &mut Vec<Entry>) {
+        self.take_all(vec![(READY, self.total())], write);
+        self.clear_frees(write);
+    }
+
+    /// The frees a sender counted back to zero.
+    fn clear_frees(&self, write: &mut Vec<Entry>) {
+        let ring = self.of.cut.shape.ring;
+        let chunks = |slot: usize| (self.total() + ring - 1 - slot) / ring;
+        let frees = (0..ring).map(|k| (self.freed(k), chunks(k) * self.readers));
+        self.take_all(frees.collect(), write);
+    }
+
+    fn take_all(&self, counts: Vec<(CreditSlot, usize)>, write: &mut Vec<Entry>) {
         let counted = counts.into_iter().filter(|c| c.1 > 0);
         write.extend(counted.map(|(word, n)| word.take(self.me, n as u32)));
     }

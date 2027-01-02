@@ -8,7 +8,8 @@
 use tt_device::Transport;
 use tt_isa::noc::{Noc0, NocCoord};
 use tt_kernels::profile_mode::{
-    CounterSet, CounterTable, Detail, NcStats, PipeStats, ProfileOptions, TraceSamples,
+    Batch, CounterSet, CounterTable, Detail, NcStats, PipeStats, ProfileOptions, TraceSamples,
+    UnitBatches,
 };
 use tt_kernels::session::Session;
 use tt_kernels::tensor::DramTensor;
@@ -46,6 +47,9 @@ pub fn pipeline_counted<T: Transport>(
     s.profile_mode(Some(options))
         .expect("the profile mode changes between steps");
     s.begin_trace().expect("a capture starts");
+    // A replay starts its units one after another, so its first op begins a hundred microseconds later on the last
+    // unit than on the first: a copy before the one that is read puts a barrier between.
+    let before = op(s);
     let out = op(s);
     let id = s.end_trace().expect("the capture is a trace");
     s.profile_mode(None)
@@ -61,17 +65,26 @@ pub fn pipeline_counted<T: Transport>(
         .expect("the profile mode changes between steps")
         .expect("the mode was on");
     s.release_trace(id).expect("the trace is alive");
-    s.free(out).expect("the tensor is alive");
+    for made in [before, out] {
+        s.free(made).expect("the tensor is alive");
+    }
     let us = |c: u64| c as f64 / report.ticks_per_us;
     for t in report.traces.values() {
         println!(
             "MEASURE pipeline {what}: dropped {:?}, overflowed {}",
             t.pipe_dropped, t.overflowed
         );
+        let by_op = &t.by_op[t.by_op.len() / 2..];
+        if by_op.iter().all(|op| op.streams.first.is_empty()) {
+            println!(
+                "MEASURE pipeline {what}: no batch was told; an op of more stamps than the card's buffer \
+                 holds is timed whole: meter a shorter one"
+            );
+        }
         let line = |name: &str, p: &PipeStats, n: u64| {
             print_stats(what, name, p, n, &us);
         };
-        for streams in t.by_op.iter().map(|op| &op.streams) {
+        for streams in by_op.iter().map(|op| &op.streams) {
             if let Some(table) = counters.filter(|_| streams.counts.cycles > 0) {
                 let c = &streams.counts;
                 let shares = table.names().iter().zip(&c.deltas).skip(1);
@@ -127,10 +140,14 @@ pub fn pipeline_counted<T: Transport>(
                 );
             }
         }
-        for b in t.by_op.iter().flat_map(|op| &op.streams.first) {
+        for b in by_op.iter().flat_map(|op| &op.streams.first) {
             if picked.contains(&usize::from(b.unit)) {
                 line(&format!("unit {}", b.unit), &b.stats(), 1);
             }
+        }
+        for op in by_op {
+            print_steps(what, &op.streams.first, &tiles, &us);
+            print_writers(what, &op.streams.first, &us);
         }
         if ranked > 0 {
             print_ranked(what, ranked, &tiles, t, &us);
@@ -216,6 +233,172 @@ fn print_stats(what: &str, name: &str, p: &PipeStats, n: u64, us: &impl Fn(u64) 
     }
 }
 
+/// Prints what the writer cores of the units that `TT_PIPELINE_NC` names did, a line an entry, from the barrier
+/// before the op.
+fn print_writers(what: &str, units: &[UnitBatches], us: &impl Fn(u64) -> f64) {
+    use tt_isa::dm::nc_log as l;
+    let named = units_named("TT_PIPELINE_NC");
+    for u in units
+        .iter()
+        .filter(|u| named.contains(&usize::from(u.unit)))
+    {
+        for w in u.nc_log.windows(2) {
+            let ((tag, at), (_, next)) = (w[0], w[1]);
+            let name = match l::kind(tag) {
+                l::ANCHOR => "list",
+                l::CB => "stream",
+                l::WAIT_CREDIT => "wait for credit",
+                l::CREDIT => "credit",
+                l::MCAST => "multicast",
+                l::SETTLE => "settle",
+                l::WRITE => "write",
+                l::END => "end",
+                _ => "other",
+            };
+            println!(
+                "MEASURE pipeline {what} writer of unit {}: {:.2} us {name} {}, {:.2} us",
+                u.unit,
+                us(at.saturating_sub(u.since)),
+                l::arg(tag),
+                us(next.saturating_sub(at)),
+            );
+        }
+    }
+}
+
+/// A batch on a unit: when its kernel starts and is done, in microseconds from the barrier before the op.
+struct Started<'a> {
+    unit: u16,
+    starts: f64,
+    done: f64,
+    batch: &'a Batch,
+}
+
+/// Prints each batch over all units, from the barrier before the op: when its kernel starts on the first unit,
+/// on the mean one and on the last, which that is, and how long the kernel takes and waits for its operands.
+fn print_steps(
+    what: &str,
+    units: &[UnitBatches],
+    tiles: &[NocCoord<Noc0>],
+    us: &impl Fn(u64) -> f64,
+) {
+    let mut rows: std::collections::BTreeMap<u8, Vec<&UnitBatches>> = Default::default();
+    for u in units {
+        if let Some(tile) = tiles.get(usize::from(u.unit)) {
+            rows.entry(tile.y()).or_default().push(u);
+        }
+    }
+    let first = units.iter().map(|u| u.since).min().unwrap_or(0);
+    for (name, of) in [
+        ("begins", (|u| u.since) as fn(&UnitBatches) -> u64),
+        ("ends", |u| u.arrive),
+    ] {
+        let cells: Vec<String> = rows
+            .values()
+            .map(|row| {
+                let at: Vec<f64> = row
+                    .iter()
+                    .map(|u| us(of(u).saturating_sub(first)))
+                    .collect();
+                let (lo, hi) = at
+                    .iter()
+                    .fold((f64::MAX, 0f64), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+                format!("{lo:.0}-{hi:.0}")
+            })
+            .collect();
+        println!(
+            "MEASURE pipeline {what} {name} by row, by each unit's own clock: {}",
+            cells.join(" ")
+        );
+    }
+    for (y, row) in &rows {
+        let mean = |f: &dyn Fn(&NcStats) -> u64| {
+            row.iter().map(|u| us(f(&u.nc))).sum::<f64>() / row.len() as f64
+        };
+        println!(
+            "MEASURE pipeline {what} NC of row {y}: transfer wait {:.0}, credit wait {:.0}, credit {:.0}, \
+             multicast {:.0}, copy {:.0}, settle {:.0}, write {:.0}",
+            mean(&|n| n.transfer_wait),
+            mean(&|n| n.credit_wait),
+            mean(&|n| n.credit),
+            mean(&|n| n.multicast),
+            mean(&|n| n.copy),
+            mean(&|n| n.settle),
+            mean(&|n| n.write),
+        );
+    }
+    let most = units.iter().map(|u| u.batches.len()).max().unwrap_or(0);
+    for b in 0..most {
+        let of = units
+            .iter()
+            .filter_map(|u| Some((u, u.batches.get(b)?)))
+            .map(|(u, batch)| {
+                let at = |t: u64| us(t.saturating_sub(u.since));
+                Started {
+                    unit: u.unit,
+                    starts: at(batch.t0[1]),
+                    done: at(batch.t2[2]),
+                    batch,
+                }
+            });
+        let of: Vec<_> = of.collect();
+        let mean = |f: &dyn Fn(&Started<'_>) -> f64| {
+            of.iter().map(f).sum::<f64>() / of.len().max(1) as f64
+        };
+        let starts = |u: &Started<'_>| u.starts;
+        let Some(last) = of.iter().max_by(|x, y| x.starts.total_cmp(&y.starts)) else {
+            continue;
+        };
+        let first = of.iter().map(starts).fold(f64::MAX, f64::min);
+        let tile = tiles.get(usize::from(last.unit)).map(|t| (t.x(), t.y()));
+        println!(
+            "MEASURE pipeline {what} batch {b}: starts {first:.1} / {:.1} / {:.1} us (unit {} at \
+             {tile:?}), kernel {:.1}, waited {:.1}, done {:.1}; B: slot {:.1}, credits {:.1}",
+            mean(&starts),
+            last.starts,
+            last.unit,
+            mean(&|u| u.done - u.starts),
+            mean(&|u| us(u.batch.t0[1].saturating_sub(u.batch.t0[0]))),
+            mean(&|u| u.done),
+            mean(&|u| us(u.batch.granted.saturating_sub(u.batch.reserve))),
+            mean(&|u| us(u.batch.credit_wait)),
+        );
+        let waits: Vec<String> = (0..last.batch.credit_waits.len())
+            .map(|w| {
+                (
+                    w,
+                    mean(&|u| us(u.batch.credit_waits[w])),
+                    us(last.batch.credit_waits[w]),
+                )
+            })
+            .filter(|w| w.1 > 0.1)
+            .map(|(w, mean, last)| format!("word {w} {mean:.1} (the last unit {last:.1})"))
+            .collect();
+        println!(
+            "MEASURE pipeline {what} batch {b} waited for credits: {}",
+            waits.join(", ")
+        );
+        let by = |name: &str, key: &dyn Fn(&NocCoord<Noc0>) -> u8| {
+            let mut lines: std::collections::BTreeMap<u8, Vec<f64>> = Default::default();
+            for u in &of {
+                if let Some(tile) = tiles.get(usize::from(u.unit)) {
+                    lines.entry(key(tile)).or_default().push(u.starts);
+                }
+            }
+            let cells: Vec<String> = lines
+                .values()
+                .map(|v| format!("{:.0}", v.iter().sum::<f64>() / v.len() as f64))
+                .collect();
+            println!(
+                "MEASURE pipeline {what} batch {b} starts by {name}: {}",
+                cells.join(" ")
+            );
+        };
+        by("row", &|t| t.y());
+        by("column", &|t| t.x());
+    }
+}
+
 /// Prints each op's units ranked by how long their reads took to issue ([`ranked_units`]).
 fn print_ranked(
     what: &str,
@@ -224,7 +407,8 @@ fn print_ranked(
     t: &TraceSamples,
     us: &impl Fn(u64) -> f64,
 ) {
-    for (k, op) in t.by_op.iter().map(|op| &op.streams).enumerate() {
+    let ops = t.by_op.iter().map(|op| &op.streams).enumerate();
+    for (k, op) in ops.skip(t.by_op.len() / 2) {
         let Some(info) = t.ops.get(k) else {
             continue;
         };

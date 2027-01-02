@@ -365,9 +365,9 @@ where
             mb,
             program as u32,
             program_len,
-            paramed,
-            looped,
+            Form { paramed, looped },
             push_window,
+            None,
             &mut totals,
         )
         .is_err()
@@ -424,10 +424,19 @@ where
         until_drain: push_window,
         pushed: 0,
         patches: &[],
+        behind: None,
         _p: core::marker::PhantomData,
     };
     push.span(push.start(words), words, &[]);
     totals.counted(push.pushed);
+}
+
+/// What a program's words hold besides instructions: runtime parameters (`mailbox::params`), block repeats
+/// (`mailbox::loops`).
+#[derive(Clone, Copy)]
+struct Form {
+    paramed: bool,
+    looped: bool,
 }
 
 #[cold]
@@ -436,9 +445,9 @@ fn push_parsed<Riscv, Thread>(
     mb: Mailbox,
     program: u32,
     program_len: u32,
-    paramed: bool,
-    looped: bool,
+    Form { paramed, looped }: Form,
     push_window: u32,
+    behind: Option<Semaphore>,
     totals: &mut Totals,
 ) -> Result<(), ()>
 where
@@ -467,6 +476,7 @@ where
         until_drain: push_window,
         pushed: 0,
         patches: &patches[..np],
+        behind,
         _p: core::marker::PhantomData,
     };
     push.span(push.start(code_len), code_len, &loops[..n]);
@@ -552,8 +562,16 @@ where
     let since = totals.now();
     if !paramed && !looped {
         push_plain::<Riscv, Thread>(address, words, push_window, totals);
-    } else if push_parsed::<Riscv, Thread>(mb, address, words, paramed, looped, push_window, totals)
-        .is_err()
+    } else if push_parsed::<Riscv, Thread>(
+        mb,
+        address,
+        words,
+        Form { paramed, looped },
+        push_window,
+        after.post,
+        totals,
+    )
+    .is_err()
     {
         return Err(MoverError::PROGRAM);
     }

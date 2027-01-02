@@ -79,7 +79,7 @@ pub const WRITE: u32 = 2;
 /// Response-marked, so the drain at a list's end waits for it: a unit's writes have landed
 /// before it reports done and arrives at its barrier. NC's only. Only in a list entry.
 pub const WRITE_L1: u32 = 0x24;
-/// L1 -> the L1 of every tile of a rectangle: `[WRITE_L1_MCAST, corners, 0, to, from, len, 0,
+/// L1 -> the L1 of every tile of a rectangle: `[WRITE_L1_MCAST, corners, tell, to, from, len, 0,
 /// 0]`, [`WRITE_L1`] to each of the tiles `x0..=x1` by `y0..=y1`, `corners` `x0 | y0 << 8 |
 /// x1 << 16 | y1 << 24` ([`super::words::Corners`]). One response-marked, path-reserved
 /// multicast (`crate::noc::multicast::registers_to`) through NoC #1, which NC's writes must go
@@ -102,6 +102,12 @@ pub const WRITE_L1: u32 = 0x24;
 /// `crate::noc::niu::MAX_REQUEST_BYTES`, back to back, each counted with the rest, the range
 /// checked whole here. A request costs NC ~0.47 us as an entry of its own and far less in the
 /// loop (`silicon-operating-notes.md`, "Moving L1 between tiles"), so a strip is one entry a rectangle.
+///
+/// `tell`, if not 0, is one of this tile's op-level credit words, which no other agent writes meanwhile: once
+/// every acknowledgement of the bytes is in, it is raised by one here and its 16 bytes are multicast to
+/// the same word of every tile of the rectangle, a second multicast of its own. So the count never
+/// passes what it counts, with no order assumed of two writes (`NoC/Ordering.md`), and the sender saves
+/// the [`CREDIT`] to itself and the entry that would show it.
 ///
 /// Word 6 may be [`super::MCAST_RUN_ACKS`]: a multicast so marked does not wait for its own
 /// acknowledgements; the next entry does, or the list's end (`docs/guide/l1-residency.md`).

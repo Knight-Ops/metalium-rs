@@ -331,6 +331,10 @@ enum Skip {
     /// Every gather reads no `A`: under multicast no `A` strip is sent either (a reader that reads
     /// no `A` waits for none), so it is `A`'s traffic that goes, not only its reads.
     A,
+    /// Every gather reads no `B`, and no `B` strip is sent.
+    B,
+    /// [`Skip::B`] and [`Skip::ASenders`]: `A`'s multicasts alone.
+    AMulticasts,
     /// Under multicast only: `A`'s senders read none of their strips from GDDR and still multicast
     /// them, credits and all (`multicast::probe_skip_sender_reads`).
     ASenders,
@@ -346,7 +350,9 @@ impl Skip {
         use tt_kernels::tile_op::multicast::probe_skip_sender_reads;
         use tt_kernels::tile_op::reuse::Operand;
         let senders = self == Skip::Senders;
-        probe_skip_sender_reads(Operand::A, self == Skip::ASenders || senders);
+        let multicasts = self == Skip::AMulticasts;
+        tt_kernels::tensor::probe_skip_b_reads(self == Skip::B || multicasts);
+        probe_skip_sender_reads(Operand::A, self == Skip::ASenders || senders || multicasts);
         probe_skip_sender_reads(Operand::B, senders);
         tt_kernels::tensor::probe_skip_block_gathers(self == Skip::All);
     }
@@ -705,6 +711,8 @@ fn prefill(skip_reload: bool) {
                     &[
                         (Skip::None, Elem::F32, ""),
                         (Skip::A, Elem::F32, ", without A's traffic"),
+                        (Skip::B, Elem::F32, ", without B's traffic"),
+                        (Skip::AMulticasts, Elem::F32, ", A's multicasts alone"),
                         (Skip::ASenders, Elem::F32, ", without A senders' reads"),
                         (Skip::Senders, Elem::F32, ", without any sender's reads"),
                         (Skip::All, Elem::F32, ", without any gathers"),

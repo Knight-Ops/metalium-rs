@@ -701,6 +701,98 @@ fn p3_big_multicasts() {
     });
 }
 
+/// A corner and the one opposite it.
+type Span = ((u8, u8), (u8, u8));
+/// A sender's tile, and the rectangle it sends to.
+type Sender = ((u8, u8), Span);
+
+/// One sender's rate by where it stands and how many it sends to, then several at once whose trees
+/// share no router: P3's senders cross each other's.
+#[test]
+#[cfg_attr(feature = "silicon", ignore = "probe: run with --include-ignored")]
+fn p3b_multicasts_from_beside_their_rectangles() {
+    const ROUNDS: u32 = if ON_SILICON { 16 } else { 1 };
+    let whole: Span = ((1, 2), (4, 9));
+    let four: [Sender; 4] = [
+        ((4, 10), whole),
+        ((7, 10), ((5, 2), (7, 9))),
+        ((12, 10), ((10, 2), (12, 9))),
+        ((14, 10), ((13, 2), (14, 9))),
+    ];
+    let cases: [(&str, Vec<Sender>); 9] = [
+        ("one tile", vec![((4, 10), ((4, 9), (4, 9)))]),
+        ("two tiles of a column", vec![((4, 10), ((4, 8), (4, 9)))]),
+        ("a column of 8", vec![((4, 10), ((4, 2), (4, 9)))]),
+        ("a row of 4", vec![((4, 10), ((1, 9), (4, 9)))]),
+        ("4 x 8 from above", vec![((4, 10), whole)]),
+        ("4 x 8 from beside", vec![((5, 9), whole)]),
+        ("4 x 8 from its corner", vec![((4, 9), whole)]),
+        ("two of four", four[..2].to_vec()),
+        ("four of four", four.to_vec()),
+    ];
+    in_device(|d| {
+        twelve_columns(d);
+        let w = d.alloc_window(WindowKind::TwoMib).unwrap();
+        let to = mcast_window().start as u32;
+        for (name, senders) in cases {
+            let mut movers = Vec::new();
+            for &(at, rect) in &senders {
+                for (x, y) in rect_tiles(rect) {
+                    tile(d, x, y);
+                }
+                let mut nc = start(d, &w, at, Mover::NC);
+                nc.set_l1_writes(L1Writes {
+                    tiles: rect_tiles(rect),
+                    window: mcast_window(),
+                    ..Default::default()
+                })
+                .unwrap();
+                nc.set_write_noc(d, &w, Niu::Noc1).unwrap();
+                movers.push(nc);
+            }
+            for len in [mcast_len(), mcast_len() / 2, mcast_len() / 16] {
+                let entries = ROUNDS * (mcast_len() / len);
+                let sent: Vec<Vec<u8>> = (0..senders.len())
+                    .map(|s| pattern(len as usize, 0x7100 + s as u32))
+                    .collect();
+                for (nc, src) in movers.iter().zip(&sent) {
+                    d.l1_write(&w, nc.tile(), u64::from(SRC), src).unwrap();
+                }
+                let mut samples = Vec::new();
+                for rep in 0..=reps() {
+                    let lists = movers.iter_mut().zip(&senders).map(|(m, &(_, rect))| {
+                        let (start, end) = rect;
+                        let corners = Corners { start, end }.bits();
+                        let entry = [op::WRITE_L1_MCAST, corners, 0, to, SRC, len, 0, 0];
+                        (m, vec![entry; entries as usize])
+                    });
+                    let t = timed(d, &w, lists.collect());
+                    if rep > 0 || !ON_SILICON {
+                        samples.push(us(t));
+                    }
+                }
+                for (&(at, rect), src) in senders.iter().zip(&sent) {
+                    for tile in rect_tiles(rect).into_iter().filter(|&t| t != at) {
+                        assert!(
+                            read_back(d, &w, tile, to, len as usize) == *src,
+                            "{name}: {tile:?}"
+                        );
+                    }
+                }
+                let median = Stats::of(samples).median;
+                let bytes = f64::from(len) * f64::from(entries);
+                println!(
+                    "MEASURE multicast {name}, {len} bytes an entry: {median:.1} us, {:.1} GB/s a sender",
+                    bytes / median / 1e3
+                );
+            }
+            for m in movers {
+                m.stop(d, &w).unwrap();
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // P4: a row's handoffs.
 
