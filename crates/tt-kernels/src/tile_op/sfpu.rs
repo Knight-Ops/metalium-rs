@@ -439,7 +439,9 @@ impl Microkernel for Sfpu {
 /// payload can carry into its sign.
 pub fn cast(a: BlockOperand<'_>, to: impl Into<ResultAs>) -> Result<TileOp> {
     use crate::sfpu::kernel::{Formats, Out};
-    let ResultAs { elem: to, rounding } = to.into();
+    let ResultAs {
+        elem: to, rounding, ..
+    } = to.into();
     let from = a.tensor.elem;
     let formats = match (from, to) {
         (Elem::BF16, Elem::F32) => Formats {

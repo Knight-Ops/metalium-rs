@@ -14,7 +14,8 @@
 //!   (`docs/learnings/silicon-operating-notes.md`, "A multicast that never ends"). The row's other units
 //!   read the strip, an equal piece each, and write it into the senders' L1. A sender's writes are its multicasts alone.
 //!
-//! Every operand tile is read once.
+//! Every operand tile is read once. A transposed `B` is read as it lies, its tile `(j, k)` to where tile `(k, j)`
+//! belongs, and the unpacker turns each: nothing between units knows of it.
 //!
 //! No step waits for what the one before it sets off: a strip lands in one of [`LANDINGS`] places while two are
 //! under the kernels, and its pieces reach the senders a step before that. A command list holds some fifteen
@@ -42,7 +43,7 @@ use crate::matmul::{
 };
 use crate::memo::KeptPrograms;
 use crate::runtime::SemaphoreInit;
-use crate::tensor::{DramAlloc, DramTensor, Job, Layout, Pad, TensorError};
+use crate::tensor::{DramAlloc, DramTensor, Job, Layout, Operand, Pad, TensorError};
 use crate::tile_op::dst::DstPlan;
 use crate::tile_op::matmul::result_elem;
 use crate::tile_op::multicast::transfer;
@@ -87,6 +88,8 @@ pub struct Without {
     pub more_lists: usize,
     /// A step's kernel starting before the one before it is done.
     pub overlap: bool,
+    /// The turn of each tile of a transposed `B`: a gate's negative control.
+    pub turn: bool,
 }
 
 static WITHOUT: crate::probe::Probe<Without> = crate::probe::Probe::unset();
@@ -101,13 +104,13 @@ fn without() -> Without {
     WITHOUT.get().unwrap_or_default()
 }
 
-/// `a @ b` with its operands passed round the grid, to be compiled ([`Session::compile_rotated`]).
+/// `a @ op(b)` with its operands passed round the grid, to be compiled ([`Session::compile_rotated`]).
 ///
 /// [`Session::compile_rotated`]: crate::session::Session::compile_rotated
 #[derive(Clone, Copy)]
 pub struct Rotated<'a> {
     pub a: &'a DramTensor,
-    pub b: &'a DramTensor,
+    pub b: Operand<'a>,
     pub fidelity: Fidelity,
     /// What the product is packed as. Its sums are FP32 until the last chunk.
     pub out: Out,
@@ -149,6 +152,7 @@ struct Lists<'a> {
     lists: usize,
     slots: Slots,
     formats: GatherWord,
+    /// Where tile `(k, j)` of a unit's chunk of `op(B)` lies in its slots: behind `(k - 1, j)`, or behind `(k, j - 1)`.
     by_column: bool,
     at: Addresses,
     /// The grid's rows of units, top first, and each row's rectangles.
@@ -156,17 +160,28 @@ struct Lists<'a> {
     rects: Vec<Vec<Rect>>,
 }
 
+/// The fewest rows, and the least work in pairs of tiles, of a product that is quicker passed round the grid than in
+/// blocks.
+const PAYS: (usize, usize) = (512, 32 * 64 * 64);
+
 impl Rotated<'_> {
+    /// Whether it is large enough to be quicker than the session's blocks.
+    pub(crate) fn pays(&self) -> bool {
+        let ([mt, kt], nt) = (self.a.grid(), self.b.dims()[1].div_ceil(32));
+        self.a.rows >= PAYS.0 && mt * kt * nt >= PAYS.1
+    }
+
     pub(crate) fn compile(
         &self,
         alloc: &mut DramAlloc,
         units: &[At],
     ) -> Result<CompiledProgram, TensorError> {
-        let ([mt, kt], [kb, nt]) = (self.a.grid(), self.b.grid());
-        if kt != kb || self.a.cols != self.b.rows {
+        let [inner, cols] = self.b.dims();
+        let ([mt, kt], nt) = (self.a.grid(), cols.div_ceil(32));
+        if self.a.cols != inner {
             return refused("its operands do not match");
         }
-        let Some(route) = SrcRoute::edges(self.a.format(), self.b.format()) else {
+        let Some(route) = SrcRoute::edges(self.a.format(), self.b.tensor.format()) else {
             return refused("no route for its formats");
         };
         let rows = rows_of(units)?;
@@ -206,11 +221,13 @@ impl Rotated<'_> {
         };
         let most = self.groups.unwrap_or(kt / high);
         let least = self.groups.unwrap_or(1);
-        let found = (least..=most).find_map(|groups| Some((groups, places(groups).ok()?)));
-        let Some((groups, placed)) = found else {
+        // What the cuts tried would take is not the op's to note: the one taken is laid out again.
+        let fits = |&groups: &usize| places(groups).is_ok();
+        let Some(groups) = crate::l1::unnoted(|| (least..=most).find(fits)) else {
             return refused(format!("[{mt}, {kt}, {nt}] tiles do not fit its units' L1"));
         };
-        let c = DramTensor::alloc_elem(alloc, self.a.rows, self.b.cols, result_elem(self.out))?;
+        let placed = places(groups)?;
+        let c = DramTensor::alloc_elem(alloc, self.a.rows, cols, result_elem(self.out))?;
         let mut lists = Lists {
             product: *self,
             c: &c,
@@ -219,7 +236,7 @@ impl Rotated<'_> {
             lists: 1,
             slots,
             formats: gather_formats(route),
-            by_column: self.b.placement.layout() == Layout::ByColumn,
+            by_column: !self.b.transposed && self.b.tensor.placement.layout() == Layout::ByColumn,
             at: placed.at,
             rows,
             rects,
@@ -243,8 +260,8 @@ impl Rotated<'_> {
         lists.lists += without().more_lists;
         let job = |&tile: &At| lists.unit(tile).job(&kernels);
         let jobs = units.iter().map(job).collect::<Result<Vec<Job>, _>>()?;
-        let desc = crate::graph::OpDesc::new("rotated matmul", [self.a, self.b], [&c]);
-        let flops = 2 * self.a.rows as u64 * self.a.cols as u64 * self.b.cols as u64;
+        let desc = crate::graph::OpDesc::new("rotated matmul", [self.a, self.b.tensor], [&c]);
+        let flops = 2 * self.a.rows as u64 * self.a.cols as u64 * cols as u64;
         Ok(CompiledProgram {
             tiles: units.to_vec(),
             work: crate::tensor::Work { out: c, jobs, desc },
@@ -562,6 +579,7 @@ impl Unit<'_> {
             sums_at: self.of.at.sums,
             slots: self.of.slots,
             b_by_column: self.of.by_column,
+            b_transposed: self.of.product.b.transposed && !without().turn,
             first: t == 0,
             setup,
             result: Some(self.of.product.out)
@@ -680,24 +698,41 @@ impl Unit<'_> {
             return Vec::new();
         }
         let (inner, columns) = (self.of.inner(self.chunk(group * high)), self.columns());
-        let (b, nt, at) = (self.of.product.b, self.of.grid[2], self.of.at.own);
+        let Operand {
+            tensor: b,
+            transposed,
+        } = self.of.product.b;
+        let (nt, at) = (self.of.grid[2], self.of.at.own);
         let (slot, count) = (self.of.slots.b, inner.len());
-        if self.of.by_column {
-            let most = (tt_isa::noc::niu::MAX_REQUEST_BYTES / slot) as usize;
-            let runs: Vec<(usize, usize)> = (0..columns.len())
-                .flat_map(|j| (0..count).step_by(most).map(move |k| (j, k)))
+        if transposed || self.of.by_column {
+            // In L1 a line of tiles behind another, `op(B)`'s rows or, as `by_column` says, its columns: each a tile column
+            // of `B` as it is stored, one run in GDDR where `B` is laid so.
+            let (lines, long) = match transposed {
+                true => (count, columns.len()),
+                false => (columns.len(), count),
+            };
+            let stored = |line: usize, n: usize| match transposed {
+                true => (columns.start + n) * self.of.grid[1] + inner.start + line,
+                false => (inner.start + n) * nt + columns.start + line,
+            };
+            let most = match b.placement.layout() {
+                Layout::ByColumn => (tt_isa::noc::niu::MAX_REQUEST_BYTES / slot) as usize,
+                Layout::Interleaved => 1,
+            };
+            let runs: Vec<(usize, usize)> = (0..lines)
+                .flat_map(|line| (0..long).step_by(most).map(move |n| (line, n)))
                 .collect();
             return runs[part(runs.len(), slices, slice)]
                 .iter()
-                .map(|&(j, k)| {
-                    let from = b.placement.slot((inner.start + k) * nt + columns.start + j);
+                .map(|&(line, n)| {
+                    let from = b.placement.slot(stored(line, n));
                     tt_isa::dm::words::Move {
                         op: tt_isa::dm::words::MoveOp::Read,
                         channel: u32::from(from.channel().index()),
-                        port: ((j + k / most + self.i) % 2) as u32,
+                        port: ((line + n / most + self.i) % 2) as u32,
                         offset: from.offset32(),
-                        l1: at + (j * count + k) as u32 * slot,
-                        len: most.min(count - k) as u32 * slot,
+                        l1: at + (line * long + n) as u32 * slot,
+                        len: most.min(long - n) as u32 * slot,
                     }
                     .encode()
                 })
@@ -707,10 +742,7 @@ impl Unit<'_> {
         if some.is_empty() {
             return Vec::new();
         }
-        let (a, mut from) = (
-            self.of.product.a.tensor_ref().encode(),
-            self.of.product.b.tensor_ref(),
-        );
+        let (a, mut from) = (self.of.product.a.tensor_ref().encode(), b.tensor_ref());
         from.first += ((inner.start + some.start) * nt) as u32;
         let from = from.encode();
         let word = self.of.formats.with(GatherFlags::A_RESIDENT);

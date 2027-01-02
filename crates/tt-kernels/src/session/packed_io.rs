@@ -26,8 +26,11 @@ impl<T: Transport> Session<T> {
         rounding: tensor::Bf16Rounding,
     ) -> Result<DramTensor, TensorError> {
         sums.expect("BF16 conversion", tensor::Elem::F32)?;
-        let elem = tensor::Elem::BF16;
-        self.cast_runs(sums, tensor::ResultAs { elem, rounding })
+        let to = tensor::ResultAs {
+            rounding,
+            ..tensor::Elem::BF16.into()
+        };
+        self.cast_runs(sums, to)
     }
 
     /// [`Session::bf16_from_f32`] into a tensor laid as `layout` says.
