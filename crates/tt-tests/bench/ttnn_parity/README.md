@@ -31,6 +31,13 @@ op hangs silently) and again before going back to the gates. Mesh gates need bot
 | `prefill_mm.py`, `prefill_2d.py` | prefill products: ttnn's own configuration, and swept 2-D multicast ones |
 | `all_bf16_*.json` | `tt_transformers` precision overrides for an all-BF16 model |
 
+**`lora_step.py`** is a LoRA training step of SmolLM2-1.7B through tt-train, on `silicon_bench_lora`'s tokens, batch and rank. It
+needs a tree built with `--build-tt-train`, a virtual environment of the same Python as the build's, and `.pth` files there for
+`tt-train/sources/ttml` and `build/tt-train/sources/ttml` (tt-train's own installation guide says how).
+
+**Importing `ttnn` or `ttml` opens both cards**, before a script asks for a device. So even a check of a script's imports runs
+under the lock of both cards, with a reset of both before it and after it.
+
 `decode_*` and `prefill_*` take `--only`, `--modes` and `--out`. An op's time is the slope between two traces that
 repeat it a different number of times, so the replay's fixed cost drops out.
 

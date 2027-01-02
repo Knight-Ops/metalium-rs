@@ -104,7 +104,11 @@ gradients of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers
 not count until the card is 1.6 times as fast; two thirds of it writes the lists of tiles that ops move as text, and works
 them out again. Open:
 
-- [ ] **Time it against `tt-train`** where available, and on an 8B-class model.
+- [ ] **Half of `tt-train`'s speed.** It takes the same step in 222 ms, with the same losses
+  ([log](../learnings/performance-log.md)): 8.6 ms a layer, forward and backward, for our 18. It computes in BF16, where our
+  activations and gradients are F32, twice the bytes to read. Find how much of the gap that is by training in BF16 (Phase
+  5's contract), then what its products and fused kernels save.
+- [ ] **An 8B-class model**, which has to fit one card.
 - [ ] **Adapter-only data parallel** over two cards' Ethernet, via `TracedDpMesh`.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
