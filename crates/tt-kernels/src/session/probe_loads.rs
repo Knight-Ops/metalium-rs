@@ -336,6 +336,7 @@ impl<T: Transport> Session<T> {
                                 match s == e {
                                     true => unicast(s),
                                     false => words::L1Multicast {
+                                        tell: 0,
                                         corners: words::Corners { start: s, end: e },
                                         to,
                                         from,
@@ -400,6 +401,7 @@ impl<T: Transport> Session<T> {
                         }
                         .encode(),
                         false => words::L1Multicast {
+                            tell: 0,
                             corners: words::Corners { start: s, end: e },
                             to: a,
                             from: a,

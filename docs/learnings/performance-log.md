@@ -16,6 +16,8 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
+| [How much of `gate\|up`'s read-ahead fits in L1 under attention](#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1) | 2027-01-01 | room for 1.3 chunks of 22 MB, worth ~2.6 ms of Muse Glimmer's 68 ms round, under the 3 ms line; not built |
 | [A stream's chunk starts while the one before still runs](#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1) | 2027-01-01 | no drain and no meeting of the roles between chunks: the weight stream's kernel in L1 5-6% faster at LoFi, 4% at HiFi2; Muse Glimmer's `gate\|up` 1,172 -> **1,161 us** |
 | [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
 | [Less SFPU work a tile, and runs of tiles packed from one replayed body](#less-sfpu-work-a-tile-and-runs-of-tiles-packed-from-one-replayed-body-2027-01-01-card-0) | 2027-01-01 | the same bits: four Qwen4 layers read 8,192 tokens in 562.2 -> **517.7 ms**; grouped norms 22-29% faster, the delta rule 16-23%; an element-wise op alone on 120 units gains nothing from the pack |
@@ -388,6 +390,62 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Dense products compiled whole, fed by units of their own (2027-01-01, card 1)
+
+Test A of [compiled-programs.md](../plans/compiled-programs.md): `Session::compile_gemm`, a product as one checked program, the weight stream's kernel with units that
+only read and multicast (`compiled/gemm_mcast.rs`), against the session's own product.
+
+**Conditions.** Release, card 1, performance contract, BF16 `A`, operands and result in GDDR, slopes of traced copies, both ways of a product in one process, arms there and back, other sessions'
+builds held. Each product equal to the session's within the gate's bound (`step510`, 12 of 12 with `step445`, `1798843291`, `1798844465`; merged with `main`, `1798862858`, `1798862860`). Runs `1798843520`, `1798843561`, `1798843600`, `1798843604`, `1798843637`, `1798843668`,
+`1798844670`, `1798844706`, `1798844747`, `1798844752`, `1798844794`.
+
+| Product, `B` and fidelity | Session, us | Compiled, us | TFLOPS |
+|---|--:|--:|--:|
+| `[2048,8192] @ [8192,2048]`, BFP8 LoFi | 683 | **379-383** | 101 -> 181 |
+| the same, BF16 HiFi2 | 950-960 | **544-546** | 72 -> 126 |
+| the same, BFP8 HiFi2 | 494-508 | 495-498 | 138 |
+| `[2048,2048] @ [2048,16384]`, BFP8 LoFi | 1,295-1,303 | **678-682** | 106 -> 202 |
+| the same, BF16 HiFi2 | 1,906 | **954-958** | 72 -> 144 |
+| the same, BFP8 HiFi2 | 904-914 | 894-900 | 153 |
+| `[1024,2048] @ [2048,8192]`, BF16 HiFi2 | 488-490 | **293-296** | 70 -> 117 |
+| the same, BFP8 HiFi2 | 281 | 280-285 | 122 |
+| `[256,2048] @ [2048,12352]`, BF16 HiFi2 | 319 | **239** | 41 -> 54 |
+| the same, BFP8 HiFi2 / HiFi4 | 230-233 / 236-240 | 221 / 328-336 | |
+| `[128,2048] @ [2048,12352]`, BF16 HiFi2 | 207 | 195 | 31 -> 33 |
+| the same, BFP8 HiFi2 / HiFi4 | 164 / 173 | 196 / 198 | |
+
+- **Test A's lines, 220 TFLOPS at LoFi and 150 at BF16 HiFi2, are missed.** Two things bind. No subblock can finish before its unit's whole strip of `A` has come, 60-73 us in front of everything
+  else: with the strips free the product reaches 239 and 147 (`1798836778`, `1798836782`, `1798836786`). And a sender takes ~5.6 us for a chunk of ~140 KB: 2.1 of bytes at 66 GB/s, 1.5 of counts, 1.7 of reads,
+  one after another. The feed alone takes 272 us at BFP8 and 444 at BF16. With everything in L1 the kernels reach 340 and 202.
+- 24 of 120 units only send, which alone holds the product to 80% of the card.
+- **Two repairs lost.** Rings of two with longer chunks: LoFi 390-454 against 379, BF16 575-627 against 545. The later strips of `A` read while their units wait: 371-378 and 533-536, under 3%, for a second
+  schedule of reads.
+- **Prefill's products.** 256 rows of BF16 gain a quarter. With a BFP8 `B` the gain is 4-5% at HiFi2 and a loss at HiFi4, and at 128 rows a loss: the session's blocks already share those reads, and a stream's senders
+  cost units that compute.
+- The generator's time model is within ~25% on large products and almost twice too fast on short, wide ones.
+- The BFP8 HiFi2 product took 411-414 us in the probe that led to this (`1798834600`), on the same cut, against 495-498 here. The cause is not known.
+
+## How much of `gate|up`'s read-ahead fits in L1 under attention (2027-01-01, cards 0 and 1)
+
+What [glimmer-read-overlap.md](../plans/glimmer-read-overlap.md) asked before any code: what could reading `gate|up`'s later chunks under attention save, given the L1
+that attention leaves free.
+
+**Conditions.** Muse Glimmer, both cards, performance contract, rounds of 8 drafted tokens, four users, greedy, `ad3c0379`. A probe left the first chunks' reads of
+`gate|up` out, as if they had come for free (the tokens are then wrong; only the time means anything). Arms there and back, other sessions' builds held.
+
+| ms a round, chunks free | 0 | 2 | 3 | 4 |
+|---|--:|--:|--:|--:|
+| 4 layers | 19.27, 19.60 | 19.27, 19.07 | 18.84, 18.77 | 18.35, 18.57 |
+| runs | `1798843711`, `1798843885` | `1798843735`, `1798843860` | `1798843760`, `1798843835` | `1798843785`, `1798843810` |
+| 12 layers | 27.80, 27.64 | 26.93, 26.76 | 26.40, 26.55 | 25.68, 25.69 |
+| runs | `1798843909`, `1798844145` | `1798843943`, `1798844111` | `1798843977`, `1798844077` | `1798844010`, `1798844044` |
+
+- Scaled to 52 layers by the difference between 4 and 12: two chunks free save ~4.0 ms, a third 0-1.6 more, a fourth ~3 more.
+- **Room.** Attention's plan takes 541 KiB of a unit's 896, so 355 KiB are free; on 120 units, less the first chunk of `o` that is already read there (~283 KiB on each of 52 units), ~28.5 MB.
+  A chunk of `gate|up` is 22 MB over its 90 units, so 1.3 of them fit.
+- **Bound: about 2.6 ms a round** (two thirds of what two free chunks save), before the cost of bringing the bytes from the units that hold them to those that multiply them. The
+  line is 3 ms, so it was not built.
 
 ## A stream's chunk starts while the one before still runs (2027-01-01, card 1)
 

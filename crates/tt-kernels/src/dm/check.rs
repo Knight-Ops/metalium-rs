@@ -288,11 +288,14 @@ impl L1Writes {
                 end: (x1, y1),
                 to,
                 len,
+                tell,
                 ..
             } => {
+                let told = tell.is_none_or(|word| within(&CREDIT_WORDS, word.get(), 16));
                 let credit = len == 16 && to % 16 == 0 && within(&CREDIT_WORDS, to, len);
                 let whole = x0 <= x1 && y0 <= y1;
                 whole
+                    && told
                     && (y0..=y1).all(|y| (x0..=x1).all(|x| ours(x, y)))
                     && (credit || window(to, len))
             }

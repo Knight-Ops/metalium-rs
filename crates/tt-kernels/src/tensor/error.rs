@@ -29,6 +29,8 @@ pub enum TensorError {
     NarrowKBlocks(String),
     /// A trace refused (`crate::trace`).
     Trace(crate::trace::TraceError),
+    /// A compiled program refused before any of it ran (`crate::compiled`).
+    Compiled(crate::compiled::CompiledError),
     /// An op given a tensor of an element type it does not compute on: a
     /// matmul of booleans, a sum of integers -- refused, never computed on
     /// the bits as if they were FP32.
@@ -42,6 +44,12 @@ pub enum TensorError {
 impl From<crate::trace::TraceError> for TensorError {
     fn from(e: crate::trace::TraceError) -> Self {
         TensorError::Trace(e)
+    }
+}
+
+impl From<crate::compiled::CompiledError> for TensorError {
+    fn from(e: crate::compiled::CompiledError) -> Self {
+        TensorError::Compiled(e)
     }
 }
 
@@ -80,6 +88,7 @@ impl std::fmt::Display for TensorError {
                 write!(f, "{s}")
             }
             TensorError::Trace(e) => write!(f, "{e}"),
+            TensorError::Compiled(e) => write!(f, "{e}"),
             TensorError::Elem { op, got, wants } => write!(
                 f,
                 "{op} takes {wants:?} tensors, not {got:?}: the device does not compute it on \

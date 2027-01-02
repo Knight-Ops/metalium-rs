@@ -209,6 +209,7 @@ impl Ring {
                     let (start, end) = self.rectangle();
                     let corners = words::Corners { start, end };
                     words::L1Multicast {
+                        tell: 0,
                         corners,
                         to,
                         from,

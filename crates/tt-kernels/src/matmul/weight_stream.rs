@@ -119,6 +119,8 @@ pub enum Feed {
     Own,
     /// Read by one unit of each rectangle of a group and multicast to its rest.
     Stream,
+    /// Read for each rectangle of a group by a unit that computes nothing, and multicast to all of it.
+    Spare,
 }
 
 /// What `[m, k, n]` tiles cut as `s` take on a card, us: a fit to cuts of Muse Glimmer 1.5's four

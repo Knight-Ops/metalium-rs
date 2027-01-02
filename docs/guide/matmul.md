@@ -126,6 +126,49 @@ A stale or different choice costs speed, never bits: every schedule keeps the sa
 - A linked product's programs are placed on every unit before any mover list is queued (`Session::place_linked`). A
   unit that waited for a credit from a unit whose program did not fit would wait for ever.
 
+## A weight stream
+
+`matmul::weight_stream` is a form of its own, outside `tile_op`. Each unit keeps a strip of `A`, two tile rows of a part
+of `K`, in L1. The columns of `B` pass by in chunks, each read from GDDR once and multicast. A unit's partial sums stay in `Dst` for
+all of its `K`, so nothing is reloaded.
+
+- **Parts.** Where a strip does not fit, `K` is cut over up to four units. Each hands its FP32 partial to the unit of the
+  next part, so every sum takes its tiles in the same order as in one unit, and the bits do not change.
+- **All of `A` is read before the first columns are done.** Every unit needs its whole strip for its first subblock. Where
+  `A` is large beside `B`, its reads stand in front of the product and GDDR has little to do after them.
+- **Who sends** (`Feed`). `Stream`: one of the units that compute. `Spare`: a unit beside them that does nothing else.
+  A sender's rectangle and its tree pass no other sender's: two multicasts that meet can jam the NoC
+  ([operating notes](../learnings/silicon-operating-notes.md)).
+- **A chunk costs the slower of its kernel and its sender.** A sender takes about 5.6 us for a chunk of 140 KB, so a kernel
+  of fewer cycles than that waits for it: LoFi products, and HiFi2 ones of a BF16 `B`, whose chunks hold fewer tiles.
+
+A capture chooses `Stream` for HiFi2 products of a BF16 `A` and a block-float `B` (`weight_stream::choose`).
+
+## Compiled programs
+
+`tt_kernels::compiled` holds programs written whole: every unit's job laid out together, where an op's builder lays out
+one job and deals copies of it. `Session::compile_gemm` makes the one there is, a large dense product whose `B` is
+sent by spare units (`compiled::Gemm`), cut as its time model says or as asked. `Session::submit_compiled` runs it.
+Nothing in a model calls it yet.
+
+Before a tile is touched, `submit_compiled` checks the lists that it would send:
+
+| Check | Refuses |
+|---|---|
+| tiles | jobs laid out for other tiles than the session's, which the card's ARC lists |
+| L1 | a plan that overlaps, or that leaves the arena (`l1::check`) |
+| entries | what the mover would not decode, an address outside the arena, a tile with no part in the program |
+| multicasts | two units' trees that share a router |
+| GDDR | a read or a write outside the tensors it declares |
+| credits | a program that would wait for ever, or leave a credit word that is not zero |
+
+The credits are checked by running all units' lists on the host, in the tightest order a card could fall into
+(`compiled/flow.rs`). That is the program itself, not a description of it that could differ. A kernel's code needs no check here:
+only `code::Code` makes it, and it has validated what it fused.
+
+No check knows a wrong address from a right one inside the declared tensors. Two forgeries in
+`step510_compiled_gemm` show that the product does.
+
 ## Reads
 
 - **Weights are laid by column** ([storage-formats.md](storage-formats.md)), so a job that reads whole columns asks
@@ -214,6 +257,7 @@ flight, balanced deals and other layouts have been measured.
 | `step229_block_stream_product` | block streams and pair orders, with chunks in reverse as the negative control |
 | `step246_dst_subblocks`, `step203_live_rows` | subblocks; trimmed last rows |
 | `step244_operand_reuse`, `step274_operand_multicast` | pull and multicast |
+| `step445_weight_stream`, `step510_compiled_gemm` | weight streams; compiled programs, refused ones included |
 | `step190_thin_matmul`, `step204_packed_thin_a`, `step198_resident_activation` | one-tile-row products |
 | `step205_weight_prefetch`, `step216_busy_prefetch`, `step268_column_weights` | reads ahead; weights by column |
 | `step239_packed_weight_products`, `step269_performance_contract`, `step270_native_bf16` | packed formats and BF16 results |

@@ -64,12 +64,13 @@ fn all() -> Vec<Spelled> {
         L1Write { x: 1, y: 2, to: 3, from: 4, len: 5 } => [op::WRITE_L1, 1, 2, 3, 4, 5, 0, 0],
         L1Read { x: 1, y: 2, from: 3, to: 4, len: 5 } => [op::READ_L1, 1, 2, 3, 4, 5, 0, 0],
         L1Multicast {
+            tell: 7,
             corners: Corners { start: (1, 2), end: (3, 4) },
             to: 3,
             from: 4,
             len: 5,
             run: 6,
-        } => [op::WRITE_L1_MCAST, 0x0403_0201, 0, 3, 4, 5, 6, 0],
+        } => [op::WRITE_L1_MCAST, 0x0403_0201, 7, 3, 4, 5, 6, 0],
         Credit { x: 1, y: 2, addr: 3, value: 4 } => [op::CREDIT, 1, 2, 3, 4, 0, 0, 0],
         WaitCredit { addr: 1, target: 2 } => [op::WAIT_CREDIT, 1, 2, 0, 0, 0, 0, 0],
         L1Copy {
@@ -307,7 +308,9 @@ fn spelled_again(entry: Entry, w: &[u32; 8]) -> [u32; 8] {
             from,
             len,
             run,
+            tell,
         } => L1Multicast {
+            tell: tell.map_or(0, core::num::NonZeroU32::get),
             corners: Corners { start, end },
             to,
             from,
@@ -571,6 +574,7 @@ fn valid() -> Vec<[u32; 8]> {
         }
         .encode(),
         L1Multicast {
+            tell: 0,
             corners: Corners {
                 start: (1, 2),
                 end: (3, 4),
