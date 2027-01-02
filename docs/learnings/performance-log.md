@@ -16,7 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
-| [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103 |
+| [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103; each chunk of `K` costs 2.6 us whatever its size |
 | [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
 | [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
 | [How much of `gate\|up`'s read-ahead fits in L1 under attention](#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1) | 2027-01-01 | room for 1.3 chunks of 22 MB, worth ~2.6 ms of Muse Glimmer's 68 ms round, under the 3 ms line; not built |
@@ -420,6 +420,26 @@ Exact on integers whose sums need the rounding, ties among them (`step510`, `179
 | HiFi2 | 304.7 | 597.6 | 864.0 | 1133.6 | 1678.1 | 275 | 255 |
 
 - **LoFi's 296 us**: 127 of pairs, 30 more inside the kernels, 36 between programs and command lists, and 103 of reads, hand-offs and the result. One program for several chunks could save the 36 at most.
+
+**What sets its pace: the number of chunks.** The same products with the BF16 result, `K` cut in more chunks than L1 asks for (`1798884302`-`1798884362`, one run an arm, the first twice), us:
+
+| chunks | 30 | 40 | 50 | 60 | 80 | a chunk more |
+|---|--:|--:|--:|--:|--:|--:|
+| `[2240,8192] @ [8192,2304]` LoFi | does not fit | 282.0, 284.4 | 309.9 | 329.1 | 386.9 | **2.6** |
+| the same, HiFi2 | does not fit | 350.9, 347.1 | 363.8 | 384.6 | 428.2 | 2.0 |
+| `[2048,8192] @ [8192,2048]` LoFi | does not fit | 272.0 | 291.2 | 320.6 | 372.7 | 2.5 |
+| `[2048,8192] @ [8192,1920]` LoFi | 258.9 | 270.4 | 295.8 | | | 1.8 |
+| `[1920,8192] @ [8192,1920]` LoFi | 238.3 | 262.0 | | | | 2.4 |
+
+- Some 104 of LoFi's 283 us are paid by the chunk, whatever its size. The line meets no chunks at all at about 180. Larger chunks need the L1 that four strips of `A` and four chunks of `B` hold beside the sums.
+
+**What is left out, with the BF16 result**, `[2240,8192] @ [8192,2304]` LoFi, mean of four runs (`1798883749`, `1798883759`, `1798884257`, `1798884269`; 281.6 us with everything), us saved: reads 11, the result 18, all bytes between units 32, reads and those 55,
+reads and the result 28, those bytes and the result 53, everything 77. A command list more costs 7 (three are the fewest), a kernel that waits for the one before it nothing.
+
+**Two hand-offs that lost**, on the same product:
+
+- **Credits that wait for nothing.** B spends 19 of 82 us in them (`1798878553`, `K` of 2,560): each waits for all of its core's reads, then for its own response. Without the second wait 282.4 and 279.3 us at LoFi, without either 281.8 and 277.8, as it is 279.4 to 286.0 (`1798883213`-`1798883698`); HiFi2 alike. The time moves to the next wait.
+- **A strip passed to the next unit of the row, as `B`'s chunks are**, for the pieces and the multicasts: the same bytes one hop on NoC #1, a unit at a time, in the place of the multicast, 294.6 and 297.7 us against 277.9 and 286.2, one of its lists more (`1798884257`, `1798884269`).
 
 ## A dense product whose operands go round the grid (2027-01-02, card 1)
 

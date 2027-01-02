@@ -98,6 +98,8 @@ session's product, and misses both lines, 150 and 220
 - **`K` outermost meets both.** `compiled::Rotated` ([matmul.md](../guide/matmul.md#a-product-that-goes-round-the-grid)) keeps every unit's sums in L1 and reads nothing in front of the product: 179 TFLOPS in
   BF16 HiFi2 and 242 in BF16 × BFP8 LoFi ([log](../learnings/performance-log.md#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1)).
 - **Target:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s. With full blocks and a BF16 result it is at 45% of the Matrix Unit at LoFi, 73% at HiFi2 and 84% at HiFi4.
+- [ ] **Fewer, larger chunks.** Each costs 2.6 us at LoFi whatever its size, 104 of 283 us at 40 of them. L1 holds four strips of `A` and four chunks of `B` beside the sums; with fewer of them 20 or 30 chunks fit, which the line puts at about 231 and 257 us
+  ([log](../learnings/performance-log.md#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1)).
 - [ ] **Programs and command lists**, 36 us in all, and 30 more inside the kernels ([log](../learnings/performance-log.md#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1)).
 - [ ] **The traffic**, 103 of LoFi's 296 us, the result among it: the packer's BF16 takes 13 of them off.
 - [ ] **The measured choice** times it against the session's products, and a model uses it.

@@ -314,7 +314,7 @@ fn each_forgery<T: tt_device::Transport>(
 
 /// What `TT_GEMM_WITHOUT=1` leaves out of a rotated product's traffic, a case at a time.
 #[cfg(feature = "silicon")]
-fn arms() -> [(&'static str, tt_kernels::compiled::Without); 17] {
+fn arms() -> [(&'static str, tt_kernels::compiled::Without); 21] {
     let none = tt_kernels::compiled::Without::default();
     let all = tt_kernels::compiled::Without {
         a_reads: true,
@@ -429,6 +429,38 @@ fn arms() -> [(&'static str, tt_kernels::compiled::Without); 17] {
             "nothing, four lists more",
             tt_kernels::compiled::Without {
                 more_lists: 4,
+                ..none
+            },
+        ),
+        (
+            "reads, nor bytes between units",
+            tt_kernels::compiled::Without {
+                result: false,
+                ..all
+            },
+        ),
+        (
+            "reads, nor the result",
+            tt_kernels::compiled::Without {
+                a_reads: true,
+                b_reads: true,
+                result: true,
+                ..none
+            },
+        ),
+        (
+            "bytes between units, nor the result",
+            tt_kernels::compiled::Without {
+                a_reads: false,
+                b_reads: false,
+                ..all
+            },
+        ),
+        (
+            "pieces and multicasts",
+            tt_kernels::compiled::Without {
+                pieces: true,
+                multicasts: true,
                 ..none
             },
         ),
