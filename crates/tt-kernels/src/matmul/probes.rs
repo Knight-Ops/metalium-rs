@@ -18,6 +18,7 @@ pub(crate) fn program_settings() -> u32 {
         PROBE_FP32_ROW_STRIDES.on(),
         accumulated_half().is_some(),
         accumulated_half() == Some(1),
+        pack_is_replayed(),
     ];
     let flags = flags.iter().fold(0, |bits, &on| bits << 1 | u32::from(on));
     super::pair_order() as u32 | flags << 3 | throttle << 10
@@ -89,6 +90,19 @@ pub fn probe_accumulate(half: Option<u32>) {
 
 pub(super) fn accumulated_half() -> Option<usize> {
     PROBE_ACCUMULATE.get().map(|half| half as usize % 2)
+}
+
+/// A probe: the subblocked block kernel packs its tiles from one replayed body. Process-wide.
+static PROBE_PACK_REPLAYED: Switch = Switch::off();
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub fn probe_pack_replayed(on: bool) {
+    PROBE_PACK_REPLAYED.set(on);
+}
+
+pub(super) fn pack_is_replayed() -> bool {
+    PROBE_PACK_REPLAYED.on()
 }
 
 /// A negative control only (`step241::a_half_whole_srcb_unpack_is_another_product`, roadmap W1):

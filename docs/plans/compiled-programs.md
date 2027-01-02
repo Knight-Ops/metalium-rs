@@ -46,7 +46,7 @@ Measured gaps from the [scoreboard](../learnings/performance-scoreboard.md) and
 
 | Workload | Ours | Gap / Ceiling | What binds |
 |---|---|---|---|
-| GEMM `[2048,8192] @ [8192,2048]` (BF16 HiFi4 / BF16 HiFi2 / BF16 × BFP8 LoFi) | 55.9 / 72 / 101 TFLOPS; compiled - / 126 / 181 | 1.5–2.1x behind tt-metal (117 / 204 / 270) | `A`'s strips read in front; the senders' cycle (section 1.3) |
+| GEMM `[2048,8192] @ [8192,2048]` (BF16 HiFi4 / BF16 HiFi2 / BF16 × BFP8 LoFi) | 69 / 72 / 101 TFLOPS; compiled 115 / 179 / 242 | level to 1.15x behind tt-metal (117 / 204 / 270) | the gap between kernels; the result (section 1.3) |
 | GEMM `[2048,2048] @ [2048,16384]` (BF16 HiFi2 / BF16 × BFP8 LoFi) | 72 / 106 TFLOPS; compiled 144 / 202 | ahead of tt-metal (122 / 183) when compiled | the senders' cycle |
 | Muse Glimmer 1.5 decode round (4 users, 8 drafted, 2 cards, *P*) | 68.0 ms (`1798462886`) | 46% of 31.4 ms memory floor (2.2x ratio) | weight reads and compute run largely serially across ops |
 | SmolLM2-1.7B batch-1 decode (*P*, 1 card) | 7.54–7.58 ms | 2.7 ms in 152 small ops + 1.67 ms in barriers (of 7.66 ms profiled) | op dispatch boundaries and cross-op barriers |
@@ -95,9 +95,12 @@ session's product, and misses both lines, 150 and 220
 ([log](../learnings/performance-log.md#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1)).
 
 - **What binds.** A unit's whole strip of `A` has to arrive before its first subblock is done, and a sender takes 5.6 us a chunk where the bytes take 2.1. Neither is the kernel (202 and 340 in L1) or GDDR.
-- **Target for the next design:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s, with 75% as the first step. On this shape that is about 250 and 300 TFLOPS in BF16 HiFi2.
-- [ ] **`K` outermost.** Every unit holds its block of results in L1, the packer adds to it, and both operands come a few `K` tiles at a time, so nothing is read in front of the product and every unit
-  computes. `A` goes along the grid's rows on NoC #1 and `B` down its columns on NoC #0, so that no two multicasts meet.
+- **`K` outermost meets both.** `compiled::Rotated` ([matmul.md](../guide/matmul.md#a-product-that-goes-round-the-grid)) keeps every unit's sums in L1 and reads nothing in front of the product: 179 TFLOPS in
+  BF16 HiFi2 and 242 in BF16 × BFP8 LoFi ([log](../learnings/performance-log.md#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1)).
+- **Target:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s. With full blocks it is at 43% of the Matrix Unit at LoFi, 69% at HiFi2 and 83% at HiFi4.
+- [ ] **The gap between two kernels**, 1.0-1.2 us a chunk: a quarter of a LoFi chunk.
+- [ ] **The result**, 27-43 us in which nothing multiplies. Half the bytes as BF16, once the packer's rounding is accepted for the performance contract.
+- [ ] **The measured choice** times it against the session's products, and a model uses it.
 
 ### 1.4 Practical Test B — Multi-op decoder subgraph (Muse Glimmer or SmolLM2-1.7B)
 

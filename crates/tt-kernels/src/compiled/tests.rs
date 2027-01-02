@@ -49,16 +49,27 @@ const CUT: Shape = Shape {
 #[test]
 fn a_program_passes_and_each_broken_one_is_refused_by_its_own_check() {
     let tiles = units(4);
-    let made = || program([7, 14, 23], &tiles, Some(CUT));
-    made().check(&card(&tiles)).unwrap();
+    let gemm = || program([7, 14, 23], &tiles, Some(CUT));
+    let turned = || rotated([7, 14, 23], &tiles, Elem::BF16).unwrap();
+    // What only the product shows: the gate on the device holds these to it.
+    each_forgery(
+        &tiles,
+        &gemm,
+        &[Forgery::SwappedStrips, Forgery::WrongStride],
+    );
+    each_forgery(&tiles, &turned, &[Forgery::WrongStride]);
+}
+
+fn each_forgery(tiles: &[At], made: &dyn Fn() -> CompiledProgram, unseen: &[Forgery]) {
+    made().check(&card(tiles)).unwrap();
     let broken = |how| {
         let mut program = made();
         assert!(program.forge(how), "{how:?}: nothing to break");
-        program.check(&card(&tiles))
+        program.check(&card(tiles))
     };
-    // What only the product shows: the gate on the device holds these two to it.
-    assert_eq!(broken(Forgery::SwappedStrips), Ok(()));
-    assert_eq!(broken(Forgery::WrongStride), Ok(()));
+    for &how in unseen {
+        assert_eq!(broken(how), Ok(()));
+    }
     let refused = |how| broken(how).unwrap_err();
     assert!(matches!(
         refused(Forgery::DroppedCredit),
@@ -76,6 +87,47 @@ fn a_program_passes_and_each_broken_one_is_refused_by_its_own_check() {
         refused(Forgery::UndeclaredResult),
         CompiledError::Undeclared { writes: true, .. }
     ));
+}
+
+/// Not only the first: whichever of a rotated product's credits is lost, the check says so.
+#[test]
+fn a_rotated_product_needs_each_of_its_credits() {
+    use crate::tensor::Step;
+    use tt_isa::dm::words::Credit;
+    let tiles = units(3);
+    let made = || rotated([4, 31, 13], &tiles, Elem::BF16).unwrap();
+    /// Idles the `n`th credit, if there are so many.
+    fn lose(program: &mut CompiledProgram, n: usize) -> bool {
+        let steps = program.work.jobs.iter_mut().flatten();
+        let lists = steps.flat_map(|step| match step {
+            Step::List { entries, .. } => vec![entries],
+            Step::Transfer { batches, .. } => batches
+                .iter_mut()
+                .flat_map(|b| [&mut b.read, &mut b.write])
+                .collect(),
+            Step::Kernel { .. } => Vec::new(),
+        });
+        let credit = lists.flatten().filter(|e| Credit::of(e).is_some()).nth(n);
+        credit.map(|e| *e = crate::job::IDLE).is_some()
+    }
+    // A prime apart, so that they are of every kind, batch and unit.
+    let (mut n, mut lost) = (0, 0);
+    loop {
+        let mut program = made();
+        if !lose(&mut program, n) {
+            break;
+        }
+        let refused = program.check(&card(&tiles));
+        assert!(
+            matches!(
+                refused,
+                Err(CompiledError::Stalls { .. } | CompiledError::Uncleared { .. })
+            ),
+            "credit {n}: {refused:?}"
+        );
+        (n, lost) = (n + 7, lost + 1);
+    }
+    assert!(lost > 50, "only {lost} credits");
 }
 
 /// Jobs laid out for tiles the card does not have in that order, one of them fused off.
@@ -159,4 +211,52 @@ fn the_cuts_chosen_pass() {
     };
     let none = gemm.compile(&mut alloc, &tiles[..1]);
     assert!(matches!(none, Err(TensorError::Shape(_))));
+}
+
+/// `[m, k, n]` tiles passed round a card's units at `tiles`.
+fn rotated(
+    [m, k, n]: [usize; 3],
+    tiles: &[At],
+    elem: Elem,
+) -> Result<CompiledProgram, TensorError> {
+    let mut alloc = DramAlloc::new(&Dram::FULL);
+    let mut tensor =
+        |r: usize, c: usize| DramTensor::alloc_elem(&mut alloc, r * 32, c * 32, elem).unwrap();
+    let (a, b) = (tensor(m, k), tensor(k, n));
+    let product = Rotated {
+        a: &a,
+        b: &b,
+        fidelity: Fidelity::HiFi2,
+        out: crate::matmul::Out::Bf16,
+        groups: None,
+    };
+    product.compile(&mut alloc, tiles)
+}
+
+/// The packer's output counters reach 64 slots (`datapath::pack_run_tiles`), and a block is one run.
+#[test]
+fn a_block_past_the_packers_reach_is_refused() {
+    let tiles = units(10);
+    assert!(rotated([80, 20, 96], &tiles, Elem::BF16).is_ok());
+    let past = rotated([81, 20, 96], &tiles, Elem::BF16);
+    assert!(matches!(past, Err(TensorError::Shape(why)) if why.contains("72 tiles")));
+}
+
+#[test]
+fn a_rotated_product_passes_every_check() {
+    for (rows, shape) in [
+        (3, [5, 13, 27]),
+        (4, [7, 31, 30]),
+        (10, [64, 256, 64]),
+        (10, [70, 256, 72]),
+    ] {
+        let tiles = units(rows);
+        for elem in [Elem::BF16, Elem::F32] {
+            let program = rotated(shape, &tiles, elem).unwrap();
+            assert_eq!(program.units(), tiles.len());
+            if let Err(why) = program.check(&card(&tiles)) {
+                panic!("{shape:?} {elem:?}: {why}");
+            }
+        }
+    }
 }

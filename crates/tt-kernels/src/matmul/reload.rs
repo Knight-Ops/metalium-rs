@@ -19,13 +19,13 @@ impl ReloadSemaphores {
     const CLEARED: &str = "matmul cleared";
     const LOADED: &str = "matmul loaded";
 
-    pub(super) fn declare(req: &mut Requirements) {
+    pub(crate) fn declare(req: &mut Requirements) {
         req.semaphore(Self::CLEARED, 0, 0..1);
         req.semaphore(Self::LOADED, 0, 0..1);
     }
 
     /// The semaphores that a plan gave what [`Self::declare`] asked for.
-    pub(super) fn placed(l1: &Placed) -> Self {
+    pub(crate) fn placed(l1: &Placed) -> Self {
         ReloadSemaphores {
             cleared: l1.semaphore(Self::CLEARED),
             loaded: l1.semaphore(Self::LOADED),

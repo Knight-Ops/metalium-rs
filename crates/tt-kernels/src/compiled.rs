@@ -15,6 +15,7 @@ mod flow;
 #[cfg(any(test, feature = "test-probes"))]
 mod forge;
 mod gemm_mcast;
+mod rotated;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,9 @@ pub(crate) use checks::Card;
 #[cfg(any(test, feature = "test-probes"))]
 pub use forge::Forgery;
 pub use gemm_mcast::Gemm;
+pub use rotated::Rotated;
+#[cfg(any(test, feature = "test-probes"))]
+pub use rotated::{probe_without, Without};
 
 /// A program for units of one session, and the tensor it writes.
 pub struct CompiledProgram {

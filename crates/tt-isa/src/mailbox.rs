@@ -211,7 +211,8 @@ const _: () = assert!(BATCH_TIMES + BATCH_TIMES_BYTES <= DUMP);
 /// ([`PROGRAM_LEN`], a `KERNEL` entry's), the program's first word is how
 /// many entries follow ([`loops::entry`], at most [`loops::MAX`]), and the
 /// code after them; the runner pushes each `[start, start + len)` of the code
-/// `count` times where it is stored once -- how an SFPU row loop too long for
+/// `count` times where it is stored once (never a loop over all of the
+/// code, which it would push once) -- how an SFPU row loop too long for
 /// the replay buffer (`frontend::REPLAY_BUFFER`) runs without being unrolled
 /// into the program slot. Metadata stored with the program, not instructions,
 /// and not a descriptor word: it travels with the program through the

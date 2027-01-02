@@ -139,9 +139,9 @@ pub(crate) use matmul_dram::probes::{
 #[cfg(any(test, feature = "test-probes"))]
 pub use matmul_dram::probes::{
     probe_channel_runs_unpermuted, probe_column_shift, probe_contiguous_b,
-    probe_contiguous_b_bytes, probe_reverse_chunks, probe_skip_a_reads, probe_skip_batched_a_reads,
-    probe_skip_batched_a_rereads, probe_skip_batched_b_reads, probe_skip_block_gathers,
-    probe_skip_weight_reads, probe_unnamed_slot,
+    probe_contiguous_b_bytes, probe_reverse_chunks, probe_skip_a_reads, probe_skip_b_reads,
+    probe_skip_batched_a_reads, probe_skip_batched_a_rereads, probe_skip_batched_b_reads,
+    probe_skip_block_gathers, probe_skip_weight_reads, probe_unnamed_slot,
 };
 pub(crate) use matmul_dram::reads::Reads;
 pub use matmul_dram::reads::{thin_rows, BlockStream, Reuse};

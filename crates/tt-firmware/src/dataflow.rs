@@ -221,6 +221,18 @@ pub fn credit_with(
     }
 }
 
+/// T0's, in a run of overlapped batches: an input slot handed on for each `done` its thread has posted. It
+/// counts on from the word itself, which nobody else writes; [`Turns::settle`] takes its own count up again.
+#[inline(never)]
+pub fn hand_on(done: Semaphore) {
+    while crate::tensix::semaphore(done) != 0 {
+        crate::tensix::get_semaphore(done);
+        publish();
+        let consumed = dataflow::INPUT + 4;
+        write(consumed, u32::from((read(consumed) as u16).wrapping_add(1)));
+    }
+}
+
 /// A role's turns at its batches (`corpus::run_stream`): T0 takes input slots, T2 fills output
 /// ones, T1 only keeps step. The roles share configuration and semaphores, so a batch starts only
 /// once all three have retired the one before.
@@ -327,7 +339,8 @@ impl Turns {
         let [taken, packed] = self.began.map(|at| at.wrapping_add(batch as u16));
         let mut poll = Poll::new();
         let started = loop {
-            self.hand_on(done);
+            hand_on(done);
+            publish();
             let received = read(dataflow::INPUT) as u16;
             let written = read(dataflow::OUTPUT + 4) as u16;
             // The abort word last, and whether or not the slots are there: what follows is a kernel.
@@ -390,16 +403,6 @@ impl Turns {
         }
         self.own = self.began[0].wrapping_add(batch as u16);
         self.end();
-    }
-
-    /// T0's: a credit of the input for each `done` its thread has posted.
-    #[inline(always)]
-    fn hand_on(&mut self, done: Semaphore) {
-        while crate::tensix::semaphore(done) != 0 {
-            crate::tensix::get_semaphore(done);
-            self.end();
-        }
-        publish();
     }
 
     /// Hand the batch's slot on. The coprocessor has drained; the fence keeps this store after it.

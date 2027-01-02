@@ -18,6 +18,7 @@
 
 mod jobs;
 mod roles;
+pub(in crate::matmul) use roles::family;
 
 use crate::matmul::{Fidelity, Slots, SrcRoute};
 use crate::probe::Switch;
