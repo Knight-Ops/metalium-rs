@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
 | [Less SFPU work a tile, and runs of tiles packed from one replayed body](#less-sfpu-work-a-tile-and-runs-of-tiles-packed-from-one-replayed-body-2027-01-01-card-0) | 2027-01-01 | the same bits: four Qwen4 layers read 8,192 tokens in 562.2 -> **517.7 ms**; grouped norms 22-29% faster, the delta rule 16-23%; an element-wise op alone on 120 units gains nothing from the pack |
 | [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
 | [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
@@ -385,6 +386,25 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A role's short spans are pushed in runs of four (2027-01-01, card 1)
+
+A role's runner read and pushed sixteen words at a time and what was left one by one (~7.6 cycles a word). A program whose
+loops the replay buffer holds is mostly spans shorter than sixteen. The runner now takes what is left in runs of four, then
+singly. `silicon_perf::role_push_rate`, T1, release; the old arm is the same test binary with main's three role images
+(`TT_FIRMWARE_OVERRIDE`). Each arm ran twice and gave the same cycles both times. Before: `1798828600`, `1798828601`;
+after: `1798825990`, `1798825992`. No numeric contract applies: the words pushed are the same.
+
+| program | words | before, cycles | after |
+|---|--:|--:|--:|
+| `NOP`s | 4,000 | 11,443 | 11,432 |
+| `NOP`s | 12 | 261 | **209** |
+| `NOP`s | 15 | 285 | **258** |
+| matmul 1x8x1 LoFi, unpack / math / pack | 97 / 55 / 70 | 458 / 366 / 412 | 460 / **349** / **395** |
+| matmul 1x8x1 HiFi4, unpack / math / pack | 97 / 93 / 70 | 458 / 604 / 412 | 461 / **556** / **395** |
+
+- Each role image grows by 64 bytes.
+- A model's gain was not measured.
 
 ## Less SFPU work a tile, and runs of tiles packed from one replayed body (2027-01-01, card 0)
 

@@ -750,23 +750,24 @@ fn role_push_rate() {
         out.map(|[s, p, r]| (p.saturating_sub(s), r.saturating_sub(p)))
     };
     tt_tests::harness::in_device(|dev| {
-        let nops = vec![tt_isa::sfpu::nop(); 4000];
-        let out = tt_tests::harness::run(
-            dev,
-            &tt_tests::harness::Run::roles(tt_tests::harness::Roles {
+        // A long program is pushed in runs of sixteen; the short ones are the spans a program of replayed
+        // loops is made of.
+        for words in [4000, 12, 15] {
+            let nops = vec![tt_isa::sfpu::nop(); words];
+            let roles = tt_tests::harness::Roles {
                 unpack: &[],
                 math: &nops,
                 pack: &[],
-            })
-            .dump_rows(0)
-            .traced(),
-        );
-        let (push, retire) = spans(&out.trace)[1];
-        println!(
-            "MEASURE role_push nops: {} words, push {push} cycles ({:.2}/word), retire +{retire}",
-            nops.len(),
-            push as f64 / nops.len() as f64
-        );
+            };
+            let run = tt_tests::harness::Run::roles(roles).dump_rows(0).traced();
+            // The first run of a program finds the runner's own code cold.
+            tt_tests::harness::run(dev, &run);
+            let (push, retire) = spans(&tt_tests::harness::run(dev, &run).trace)[1];
+            println!(
+                "MEASURE role_push nops: {words} words, push {push} cycles ({:.2}/word), retire +{retire}",
+                push as f64 / words as f64
+            );
+        }
         let tile = tt_tests::harness::tensix_tile();
         for (name, fidelity) in [("LoFi", Fidelity::Lo), ("HiFi4", Fidelity::HiFi4)] {
             let kt = 8;
