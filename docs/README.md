@@ -76,3 +76,4 @@ listed in [tt-models](../crates/tt-models/README.md), and its profiles go in a `
 - [compiled-programs.md](plans/compiled-programs.md): direct L2/L3 compiled programs, specialized fast-path synthesis, and verified single-dispatch megakernels.
 - [inkling-attention-tp.md](proposals/inkling-attention-tp.md): Inkling's attention split by head over two cards.
 - [x280-on-card-dispatch.md](proposals/x280-on-card-dispatch.md): dispatch from the card's own Linux-capable cores.
+- [nvme-kv-staging.md](proposals/nvme-kv-staging.md): cold KV pages on NVMe, staged through pinned host memory into GDDR while Tensix computes. The cache side (`mflashkv-rs`: 4 KiB blocks, LRU, io_uring + `O_DIRECT`) is built and tested; Blackhole cannot drive the NVMe queue itself, so the path is host-staged, and the open pieces are a GDDR KV ring and one measurement of the two hops.
