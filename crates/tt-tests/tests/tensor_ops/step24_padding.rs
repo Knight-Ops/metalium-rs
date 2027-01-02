@@ -14,6 +14,8 @@
 //! - what each output's `pad()` claims is what its raw tiles hold;
 //! - a view, which shares its parent's slots, is filled through a copy: the
 //!   parent's padding is left as it was;
+//! - a tensor ragged in its rows alone is refilled from a row of zeros, its live rows untouched, for
+//!   any count of them; from a row of ones the products are wrong (the control);
 //! - a trace that writes its state in place from a tensor with garbage in its padding leaves none for
 //!   a product to accumulate, neither its own at the next replay nor an eager one between two.
 //!
@@ -28,6 +30,7 @@ use tt_kernels::tensor::Operand;
 use tt_kernels::tensor::{DramTensor, Elem, Eltwise, Pad};
 use tt_tests::backend::{with_gate_tile, Sess};
 use tt_tests::compare::{flex, values_of};
+use tt_tests::ops::leave_nan;
 use tt_tests::padding::{datums, is_honest};
 
 fn ints(seed: usize, n: usize) -> Vec<f32> {
@@ -246,6 +249,99 @@ fn a_view_is_filled_through_a_copy() {
         assert_eq!(datums(s, &xb), before, "and so are its tiles");
         for t in [x, b, y0, d, y, p, xb] {
             s.free(t).unwrap();
+        }
+    });
+}
+
+/// A tensor ragged in its rows alone, its padding garbage, met by the consumers that need it zero:
+/// a product with its rows as `K`, and the sum down them after, are Flex's, its own live rows and
+/// those of a view's parent keep their bits, and its padding is zero after. Every live count that
+/// ends in another face or on a face's edge. Control: repaired from ones, the products differ.
+#[test]
+fn padding_rows_are_refilled_from_a_row_of_zeros() {
+    use tt_kernels::session::probe_repair_with_ones;
+    // A product of one row adds the padding's zeros to its own, and Flex's does not.
+    let unsigned = |v: Vec<f32>| -> Vec<f32> { v.into_iter().map(|x| x + 0.0).collect() };
+    with_session(|s| {
+        let c = 96;
+        for (r, ones) in [1, 4, 15, 16, 17, 31, 36, 52]
+            .map(|r| (r, false))
+            .into_iter()
+            .chain([(4, true), (20, true)])
+        {
+            let what = format!("[{r}, {c}]{}", if ones { " from ones" } else { "" });
+            let (xv, bv, yv) = (ints(r, r * c), ints(6, c), ints(7, r * 64));
+            let x = s.upload(&xv, r, c).unwrap();
+            let b = s.upload(&bv, 1, c).unwrap();
+            let y0 = s.upload(&yv, r, 64).unwrap();
+            let d = s.upload(&ints(8, 64), 1, 64).unwrap();
+            let add_row = Eltwise {
+                scalar2: 0.0,
+                kind: kind::ADD_ROW,
+                scalar: 0.0,
+            };
+            let dirty = |s: &mut Session<_>, x: &DramTensor, b: &DramTensor| {
+                leave_nan(s, c);
+                let xb = s.eltwise(add_row, x, Some(b)).unwrap();
+                assert_eq!(xb.pad(), Pad::Undefined, "{what}");
+                let garbage = datums(s, &xb).iter().any(|&(_, _, v)| v != 0.0);
+                assert!(garbage, "{what}: the padding holds something");
+                xb
+            };
+            let fxb = flex(&xv, r, c) + flex(&bv, 1, c);
+            let live = values_of(fxb.clone());
+            probe_repair_with_ones(ones);
+            // In place: the tensor owns its slots.
+            let (xb, y) = (dirty(s, &x, &b), dirty(s, &y0, &d));
+            let p0 = mm(s, &xb, true, &y, false);
+            let whole = unsigned(s.download(&p0).unwrap());
+            let sum = s.sum_rows(&xb).unwrap();
+            let sums = s.download(&sum).unwrap();
+            assert_same(
+                &s.download(&xb).unwrap(),
+                &live,
+                &format!("{what}: live rows"),
+            );
+            // The same product of the last tile row of a parent read through a view.
+            let (parent, other) = (dirty(s, &x, &b), dirty(s, &y0, &d));
+            let before = (s.download_bits(&parent).unwrap(), datums(s, &parent));
+            let first = (r - 1) / 32 * 32;
+            let view = parent.rows_view(first, r - first).unwrap();
+            let yt = other.rows_view(first, r - first).unwrap();
+            let p = mm(s, &view, true, &yt, false);
+            let product = unsigned(s.download(&p).unwrap());
+            probe_repair_with_ones(false);
+            assert!(
+                before.0 == s.download_bits(&parent).unwrap(),
+                "{what}: the parent"
+            );
+            if r > 32 {
+                // A view of part of it is repaired in a copy.
+                let after = datums(s, &parent);
+                assert!(before
+                    .1
+                    .iter()
+                    .zip(&after)
+                    .all(|(a, b)| a.2.to_bits() == b.2.to_bits()));
+            }
+            let fy = flex(&yv, r, 64) + flex(&ints(8, 64), 1, 64);
+            let want_whole = unsigned(values_of(fxb.clone().transpose().matmul(fy.clone())));
+            let want_sum = values_of(fxb.clone().sum_dim(0));
+            let (fxb, fy) = (fxb.slice([first..r, 0..c]), fy.slice([first..r, 0..64]));
+            let want = unsigned(values_of(fxb.transpose().matmul(fy)));
+            if ones {
+                assert_ne!(whole, want_whole, "{what}: the product");
+                assert_ne!(product, want, "{what}: the view's product");
+            } else {
+                assert_same(&whole, &want_whole, &format!("{what}: the product"));
+                assert_same(&sums, &want_sum, &format!("{what}: the sums"));
+                assert_same(&product, &want, &format!("{what}: the view's product"));
+                is_honest(s, &xb, &what);
+                assert_eq!(xb.pad(), Pad::Zero, "{what}: repaired");
+            }
+            for t in [x, b, y0, d, y, sum, xb, p0, p, parent, other] {
+                s.free(t).unwrap();
+            }
         }
     });
 }

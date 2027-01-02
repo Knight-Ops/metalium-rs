@@ -4,6 +4,7 @@ use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many, timed_run};
 use crate::server::{BufferName, Float, NormBlocks, SortedBuffers};
 use crate::TtDevice;
+use tt_kernels::sfpu::norm::Statistic;
 
 /// A sort of `a`'s planes on the device, without waiting: the keys'
 /// and, if `spec.indices`, the indices' buffers are named now, both `dims`.
@@ -281,19 +282,19 @@ pub(crate) fn rms_norm_grouped(
     a: BufferName,
     gamma: Option<BufferName>,
     group: usize,
-    eps: f32,
+    stat: Statistic,
 ) -> (BufferName, [usize; 2]) {
     submit(
         "rms_norm_grouped",
         device,
         dims_of(a),
-        move || format!("group {group}, eps {eps:e}, scaled {}", gamma.is_some()),
+        move || format!("group {group}, {stat:?}, scaled {}", gamma.is_some()),
         move |engine, ids| {
             let gamma = match gamma {
                 Some(g) => Some(ids.get(g)?),
                 None => None,
             };
-            engine.rms_norm_grouped(ids.get(a)?, gamma, group, eps)
+            engine.rms_norm_grouped(ids.get(a)?, gamma, group, stat)
         },
     )
 }

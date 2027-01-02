@@ -7,6 +7,7 @@ use crate::tp::run::Map;
 use crate::tp::{Placed, TpEngine};
 use tt_device::Transport;
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::norm::Statistic;
 use tt_kernels::tensor::Elem;
 
 impl<T: Transport> ReduceOps for TpEngine<T>
@@ -107,10 +108,10 @@ where
         a: BufferId,
         gamma: Option<BufferId>,
         group: usize,
-        eps: f32,
+        stat: Statistic,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         self.rep_op("rms_norm_grouped", |bf, s, m| {
-            bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, eps, Elem::F32)
+            bf.rms_norm_grouped(s, m.id(a)?, m.opt(gamma)?, group, stat, Elem::F32)
         })
     }
     fn rms_norm_blocks(

@@ -89,6 +89,16 @@ pub(crate) fn probing_row_stat() -> RowStatProbe {
     PROBE_ROW_STAT.get().unwrap_or(RowStatProbe::Off)
 }
 
+pub(super) static REPAIR_WITH_ONES: Switch = Switch::off();
+
+/// The negative control of a repair from a row of zeros (`step24_padding`): with it on, the row
+/// [`tensor::fill_pad_rows`] writes padding from holds ones. Process-wide; a gate's control.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub fn probe_repair_with_ones(on: bool) {
+    REPAIR_WITH_ONES.set(on);
+}
+
 pub(super) static REPAIR_VIEWS_IN_PLACE: Switch = Switch::off();
 
 /// The negative control of copy on repair (`step312_split_row`): with it on, a view whose

@@ -325,6 +325,7 @@ reduce squares and rows 57767b7ac7c1564d
 reduce products 53efea67ffaeb759
 softmax e526154ff1bf51b9
 norm eeb5a2af1c2a5a03
+norm by reciprocal 31771b1df62a543c
 scan Sum 6c95bc0828e32591
 scan Prod b4a12fef6eaddab1
 scan Min b092acd68798d659

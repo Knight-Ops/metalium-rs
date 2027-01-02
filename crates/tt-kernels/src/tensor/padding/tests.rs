@@ -78,6 +78,29 @@ fn every_zero_claim_holds_for_the_program() {
     assert!(checked > 100 && kinds > 40, "{checked} of {kinds} kinds");
 }
 
+/// The rows past any live count are two runs of bytes, each datum of them in one and no other's.
+#[test]
+fn the_rows_past_the_live_ones_are_two_runs_of_bytes() {
+    for live in 1..32 {
+        let runs = super::rows_past(live);
+        let mut in_runs = vec![0; 1024];
+        for run in runs {
+            assert!(
+                run.start < run.end && run.start % 16 == 0,
+                "{live}: {run:?}"
+            );
+            (run.start..run.end)
+                .step_by(4)
+                .for_each(|byte| in_runs[byte as usize / 4] += 1);
+        }
+        for (r, c) in (0..32).flat_map(|r| (0..32).map(move |c| (r, c))) {
+            let past = i32::from(r as u32 >= live);
+            let at = tt_isa::dm::face_index(r, c);
+            assert_eq!(in_runs[at], past, "{live} live rows, ({r}, {c})");
+        }
+    }
+}
+
 /// A fill touches exactly the edge tiles, each once, with the valid region
 /// of the tile it is: the corner both edges', the rest one edge's.
 #[test]

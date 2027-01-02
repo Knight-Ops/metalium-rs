@@ -138,10 +138,10 @@ pub use probes::{
 pub use probes::{
     probe_background_stream, probe_busy_ignore_tops, probe_corrupt_program_store,
     probe_flip_staged_store, probe_norm_tail, probe_norm_tail_count, probe_pause_unrebased,
-    probe_profiled_measurement, probe_repair_views_in_place, probe_row_misroute,
-    probe_row_stat_apply, probe_share_outputs, probe_skip_restore, probe_skip_stream_restore,
-    probe_space_report, probe_stale_b, probe_unfenced_store, probe_unrepaired, probe_verify_aside,
-    probe_wrong_replay_records,
+    probe_profiled_measurement, probe_repair_views_in_place, probe_repair_with_ones,
+    probe_row_misroute, probe_row_stat_apply, probe_share_outputs, probe_skip_restore,
+    probe_skip_stream_restore, probe_space_report, probe_stale_b, probe_unfenced_store,
+    probe_unrepaired, probe_verify_aside, probe_wrong_replay_records,
 };
 pub(crate) use program_bytes::ProgramMeters;
 pub use programs::{fused_placements, rebuilt_programs, FUSE_MIN_WORDS};
@@ -153,6 +153,7 @@ pub use snapshot::{ReadSnapshot, Snapshot, SNAPSHOT_VERSION};
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub use trace_report::{StoredRegion, TraceCalls};
+pub(crate) use tuning::NORM_TILE_READS;
 pub use tuning::{
     row_stat_apply, row_stat_apply_fits, set_row_stat_apply, PrefetchAnchor, Spread, ARGMAX_UNITS,
     PACKED_A_K_TILES, PREFETCH_UNITS, RESIDENCY_REGION, RMS_DIVIDE_TILES, ROW_STAT_APPLY_TILES,

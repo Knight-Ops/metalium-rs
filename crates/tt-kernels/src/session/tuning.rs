@@ -43,6 +43,15 @@ pub enum Spread {
 /// [`Session::rms_norm`]: super::Session::rms_norm
 pub const RMS_DIVIDE_TILES: usize = 2;
 
+/// Tile reads the card's GDDR makes while a unit divides, scales and writes one tile of a grouped
+/// norm, as the deal of [`Session::normalize_grouped_as`] weighs them. Fits four groups of 64 tiles
+/// of one row (`decode_row/norm by reciprocal`): 63.3 us an op with 2 jobs a group, 49.6 with 4,
+/// 47.9 with 6, 50.3 with 8, 68.0 with 16 and 92.5 with 24. Two groups of 128 tiles and eight of 32
+/// take 2.3% more at most than with the best number of jobs.
+///
+/// [`Session::normalize_grouped_as`]: super::Session::normalize_grouped_as
+pub(crate) const NORM_TILE_READS: usize = 144;
+
 /// The most units [`Session::argmax_row`]'s partials run on: the choice reads one partial a unit,
 /// in order, on one unit.
 ///

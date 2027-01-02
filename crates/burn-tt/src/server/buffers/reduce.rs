@@ -5,6 +5,7 @@ use crate::error::TtError;
 use crate::server::engine::TopKOps;
 use crate::server::{BufferId, DramBuffers, NormBlocks, SortedBuffers};
 use tt_kernels::session::Session;
+use tt_kernels::sfpu::norm::Statistic;
 use tt_kernels::tensor::Elem;
 
 impl DramBuffers {
@@ -172,14 +173,14 @@ impl DramBuffers {
         Ok(self.insert_any(c))
     }
 
-    /// A grouped RMSNorm (`Session::rms_norm_grouped_as`).
+    /// A grouped RMSNorm (`Session::normalize_grouped_as`).
     pub fn rms_norm_grouped<T: tt_device::Transport>(
         &mut self,
         s: &mut Session<T>,
         a: BufferId,
         gamma: Option<BufferId>,
         group: usize,
-        eps: f32,
+        stat: Statistic,
         out: Elem,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let ta = self.get(a)?.clone();
@@ -188,7 +189,7 @@ impl DramBuffers {
             None => None,
         };
         let c = s
-            .rms_norm_grouped_as(&ta, tg.as_ref(), group, eps, out)
+            .normalize_grouped_as(&ta, tg.as_ref(), group, stat, out)
             .map_err(TtError::from)?;
         Ok(self.insert_any(c))
     }
