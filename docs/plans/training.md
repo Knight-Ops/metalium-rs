@@ -69,7 +69,7 @@ are updated and exchanged.
 | GDDR capture reuse (`set_capture_reuse`) | On for chunks and served models | Off by default; `set_capture_reuse` or `TT_CAPTURE_REUSE=1` turns it on |
 | Cross-trace scratch sharing (`TT_SCRATCH_SHARING`) | On by default | Off |
 | Burn fusion (`Tt`) | Default in `TracedGenerator` | `tt-mnist --fusion`, traced or not; off by default, and the transformer's step is the host's there: noting it takes 2.0-2.7 ms, where the replay takes 1.65 (0.8 and 1.69 without fusion) |
-| Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Return `None` under `Autodiff`; no `attention_backward` override |
+| Custom LLM ops (`rms_norm`, `rope`, `silu_mul_as`, `matmul_as`, `attention_*`, ...) | Dispatched on `TtBackend` and `Tt` | Run under `Autodiff` too, where the op has a gradient (`burn-tt`, `ops/differentiated.rs`); the others return `None` |
 | Stateful optimizers, learning-rate schedules | N/A | On one card; data parallel (`GroupTrace`, `capture_training`) takes SGD without momentum at one learning rate only ([traced execution](../guide/traced-execution.md#training)) |
 
 ## Implementation steps
@@ -99,17 +99,15 @@ are updated and exchanged.
 
 LoRA on SmolLM2-1.7B trains on one card ([how](../../crates/tt-models/src/llama/README.md#fine-tuning)), timed by
 `silicon_bench_lora`. Attention, RoPE, the norm, the gated activation, the loss and products over stored weights have
-gradients of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers and 1,024 tokens takes the card 0.39 s, or
-0.36 under the performance contract. The host's note of it, 0.26 s, runs while the card is at the step before, so it does
-not count until the card is 1.4 times as fast; two thirds of it writes the lists of tiles that ops move as text, and works
+gradients of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers and 1,024 tokens takes the card 0.34 s, or
+0.31 under the performance contract. The host's note of it, 0.25 s, runs while the card is at the step before, so it does
+not count until the card is 1.2 times as fast; two thirds of it writes the lists of tiles that ops move as text, and works
 them out again. Open:
 
 - [ ] **`tt-train`'s speed.** It takes the same step in 222 ms, with the same losses
-  ([log](../learnings/performance-log.md)): 8.6 ms a layer, forward and backward, for our 16. BF16 into the products alone
-  gains nothing. In order:
-  1. Attention's backward pass as one op, a head on a unit: it computes the scores again and runs as some thirty ops, each
-     reading and writing tensors of the scores' size.
-  2. The feed-forward part's, 4.2 ms for 2.5: its products read a weight up to five times over.
+  ([log](../learnings/performance-log.md)): 8.6 ms a layer, forward and backward, for our 14. BF16 into the products alone
+  gains nothing. Next the feed-forward part's backward pass, 4.2 ms where its forward pass takes 2.5: its products read a
+  weight up to five times over.
 - [ ] **A plain BF16 matrix read transposed where it lies**, as a stored one is. Its backward product copies it first, bit
   by bit: 4.9 ms for a feed-forward matrix, about 39 of the 87.5 ms of an all-BF16 step of two layers. Without the copies that
   step is an estimated 48 ms, for 53 in F32. Needed before Phase 5's BF16 contract can be judged.

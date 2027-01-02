@@ -219,6 +219,11 @@ fn causal_mask(device: TtDevice, qs: &[usize], ks: &[usize]) -> TtTensor {
     causal_blocks(device, count, [sq, sk], sq, shape.into())
 }
 
+/// [`causal_mask`]'s one block, `[1, 1, sq, sk]`.
+pub(super) fn causal_block(device: TtDevice, [sq, sk]: [usize; 2]) -> TtTensor {
+    causal_blocks(device, 1, [sq, sk], sq, [1, 1, sq, sk].into())
+}
+
 /// `count` causal `[sq, sk]` blocks, each from a row `stride` past the
 /// last (rows past `sq` in a block unmasked), as a tensor of `shape`, kept
 /// for the attachment.

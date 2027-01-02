@@ -141,6 +141,8 @@ fn fine_tune(numerics: Numerics, name: &str) {
     let [n, t] = shape();
     let config =
         SMOLLM2_1_7B_INSTRUCT.with_layers(var("TT_LORA_LAYERS", SMOLLM2_1_7B_INSTRUCT.layers));
+    // The same adapters in every run: two runs' losses can be compared bit for bit.
+    Flex::seed(&FlexDevice, 1);
     let start = LlamaLora::<Flex>::new(&config, LORA, &TARGETS, &FlexDevice);
     let start = recorder().record(start.into_record(), ()).unwrap();
     let host = on_the_host(&config, &start, var("TT_LORA_HOST_STEPS", 0));
