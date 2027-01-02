@@ -17,7 +17,9 @@ overlap (a fused op also needs fewer reads), so do not add them.
 1. **The experts' block.** In each of the 40 layers, us: the router's product 35 and its choice 67; the experts' first product 150,
    then `silu * up`, the weights of the choices and the rearranging between the products 70, the second product 132; the
    shared expert 110, of which 47 are one product on one unit. The second product's slowest unit takes 1.7 times the
-   mean. *First step:* leave out the ops between the products (`TT_PROBE_FREE_OPS`), four layers on one card.
+   mean. Without `silu * up`, every multiplication and every reshape, four layers take 8.11 ms a round against 8.41 and 8.53
+   ([log](../../../../../docs/learnings/performance-log.md#qwen4-35b-a3b-a-hyper-connections-boundary-as-one-op-2027-01-02-cards-0-and-1)):
+   at most 4%, attention's own multiplications included. More has to come from the products themselves.
 2. **One unit holds the op up.** The DeltaNet's convolution (1.2 ms of both cards) and its masks (1.1) always wait for
    unit 0, the expert products (2.2) mostly for units 2 and 3. The router's choice (2.4) waits for unit 0 too, but not for its rows: one row takes
    64.7 us and three take 67.2, so a unit a row would save 0.1 ms a round. It would take the 256 scores of a row over several

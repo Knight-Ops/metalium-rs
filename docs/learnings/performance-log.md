@@ -18116,6 +18116,9 @@ and one sends those back. Both arms are one build; a switch that is not kept cho
   The prompts are 19 to 27 tokens long, so every query reads every key.
 - **Profiled** with `TT_SECTIONS=1` (`1798872819`): 1,622 ops and 67.9 ms a round against 2,576 and 85.2. It is the profile in the model's
   [benchmarks](../../crates/tt-models/src/qwen4/benchmarks/README.md).
+- **What is left, bounded** (four layers, card 0, a round of three rows, one run an arm, timing only, other builds on the host): as it is 8.41 and 8.53 ms, first and last
+  (`1798879304`, `1798879395`). Without `tt_silu_mul`, `float_mul` and `float_reshape` 8.11 (`1798879334`, 154 ops left out at capture). Without `float_mask_fill`, the DeltaNet's masks,
+  8.37 (`1798879364`), inside the spread of the two runs as it is.
 
 ## Sums over the units of one op (2027-01-02, card 0)
 
