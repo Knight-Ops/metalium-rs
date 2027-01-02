@@ -244,6 +244,8 @@ struct Link {
     terms_at: u32,
     /// The slots hold them already.
     resident: bool,
+    /// They are read as they lie, and the kernel turns them in their slots ([`RunCode::turning`]).
+    turns: bool,
 }
 
 impl<'a> Contracted<'a> {
@@ -322,13 +324,14 @@ impl<'a> Contracted<'a> {
             let mut gather = self.gather(block, &link)?;
             self.read_ahead(block, &link, &mut gather, &mut steps);
             let scatter = self.scatter(block, &link);
+            let turning = link.code.turning.filter(|_| link.turns);
             steps.extend([
                 Step::List {
                     what: gather_what,
                     entries: gather,
                 },
                 Step::Kernel {
-                    programs: link.code.programs,
+                    programs: turning.unwrap_or(link.code.programs),
                     init: link.code.init,
                     mop: Box::new(link.code.mop),
                     half: link.half,
@@ -375,6 +378,13 @@ impl<'a> Contracted<'a> {
         let resident = (self.skips_a(block) && self.combine == Combine::InDst)
             || (holds && held.as_ref() == Some(&now));
         *held = Some(now);
+        // A unit copies a shared strip from its holder's slots, where a turn would race with it.
+        let turns = code.turning.is_some()
+            && self.pair.transposed[0]
+            && matches!(self.a_from, FirstOperand::Tiles)
+            && self.op.share.is_none()
+            && !resident
+            && !self.skips_a(block);
         Ok(Link {
             c,
             k0,
@@ -386,6 +396,7 @@ impl<'a> Contracted<'a> {
             terms,
             terms_at,
             resident,
+            turns,
         })
     }
 
@@ -420,6 +431,17 @@ impl<'a> Contracted<'a> {
                 let (lo, end) = (link.k0 / terms, (link.k0 + link.count).div_ceil(terms));
                 read(lo..end, stack, stack.ct);
             }
+            FirstOperand::Tiles if link.turns => {
+                let first = self.a.first + (link.terms.start * self.a.ct as usize) as u32;
+                let a = TensorRef { first, ..self.a };
+                let rows = block.rows.clone();
+                gather.extend(crate::job::read_turned(
+                    &a,
+                    rows,
+                    link.terms.len(),
+                    link.terms_at,
+                ));
+            }
             FirstOperand::Packed(_) | FirstOperand::Tiles => {}
         }
         let mut gather =
@@ -448,13 +470,13 @@ impl<'a> Contracted<'a> {
             0
         };
         let mut flags = GatherFlags::empty();
-        flags.set(GatherFlags::A_TRANSPOSED, ta);
+        flags.set(GatherFlags::A_TRANSPOSED, ta && !link.turns);
         flags.set(GatherFlags::B_TRANSPOSED, tb);
         flags.set(GatherFlags::B_UNPACK_TRANSPOSE, self.unpacks_b);
         flags.set(GatherFlags::STREAM, self.packed());
         flags.set(
             GatherFlags::A_RESIDENT,
-            !tiled || link.resident || self.skips_a(block),
+            !tiled || link.resident || link.turns || self.skips_a(block),
         );
         flags.set(
             GatherFlags::B_RESIDENT,

@@ -753,6 +753,10 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
 - **A run of tiles packs from one replayed body** (`pack_tiles_config`, `pack_tile_body`): configured once, the output
   stepped by a tile at each tile's last `PACR`, a tile costs 33 cycles against 187 for a plain pack, which writes its
   configuration and drains each time (`step369`'s rate arms, card 1, runs `1798825755`, `1798825756`).
+- **The packer's output counters reach 2^18 bytes from `L1_Dest_addr`.** Counter times stride wraps there, with no error:
+  of a run of slots, the 65th tile on lands 262,144 bytes before its place; of rows 9,216 bytes apart, rows 29 to 31 do
+  (`1798878953`). The documentation's model does not say so, and ttsim does not wrap (row 132). `pack_tiles_config` and
+  the row layouts refuse what starts further, and `pack_run::PackRun` configures a longer run again.
 - A `PACR` mask is relative to `StartRow`, not to its group of four as the page says (row 114). `DstAccessMode` with
   the swizzle and remap bits moves even mode 0's addressing; do not use it (row 113).
 - ReLU (all seven modes) and edge masking, partial columns and -inf fill included, match raw-bit models

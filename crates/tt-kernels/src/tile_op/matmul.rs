@@ -19,6 +19,7 @@ use super::{
     allocate, Access, At, Blocks, Chunk, Cols, Combine, Dim, Iter, Layout, Microkernel,
     ReductionContract, RunCode, TileMap, TileOp,
 };
+use crate::code::Programs;
 use crate::l1::{Placed, Requirements};
 use crate::matmul::{
     self, Arithmetic, BlockStreamLayout, Fidelity, LiveRows, Slots, SrcRoute, Staging, StreamLayout,
@@ -169,6 +170,7 @@ impl TileProduct {
                 route,
                 fidelity,
                 unpack_b: unpack_b && b.transposed,
+                turn_a: a.transposed && route.kernel_transposes_a() && matmul::turns_a(),
                 packed: packed.is_some(),
                 b_by_column: !b.transposed
                     && b.at.col_tiles != 0
@@ -302,6 +304,8 @@ struct Mma {
     route: SrcRoute,
     fidelity: Fidelity,
     unpack_b: bool,
+    /// A transposed `A` may be read as it lies and turned in its slots ([`matmul::turned`]).
+    turn_a: bool,
     /// `A` read from its packed row (`matmul::packed_a_pairs`).
     packed: bool,
     /// A one-row product's or a grouped one's `B` laid by column (`tensor::Layout::ByColumn`),
@@ -459,10 +463,27 @@ impl Mma {
             out,
             stride: SLOT_BYTES,
             resident: None,
+            turning: self.turning(&programs, a_at, tiles, sems, &init, l1),
             init,
             programs,
             mop,
         })
+    }
+
+    /// [`RunCode::turning`] of a run of `programs`, `A`'s slots from `a_at`.
+    fn turning(
+        &self,
+        programs: &Programs,
+        a_at: u32,
+        [rows, count, _]: [usize; 3],
+        sems: matmul::MatmulSemaphores,
+        init: &[crate::runtime::SemaphoreInit],
+        l1: &Placed,
+    ) -> Option<Programs> {
+        let turn = || matmul::Turn::new(a_at, rows * count, sems, init, l1);
+        self.turn_a
+            .then(|| matmul::turned(programs, turn()))
+            .flatten()
     }
 }
 
@@ -481,7 +502,8 @@ impl Microkernel for Mma {
     }
 
     fn needs(&self, at: &At<'_>) -> Result<Arc<Requirements>> {
-        static MEMO: allocate::Declared<Shape> = allocate::Declared::new("matmul requirements");
+        static MEMO: allocate::Declared<(Shape, bool)> =
+            allocate::Declared::new("matmul requirements");
         let At::Block(chunk) = at else {
             return Err(at.refused());
         };
@@ -501,8 +523,8 @@ impl Microkernel for Mma {
                 Shape::Stream(*kq, tensor::packed_a_slots(self.kt), self.route.b_slot())
             }
         };
-        Ok(MEMO.get_or_build(shape, || {
-            Arc::new(match shape {
+        Ok(MEMO.get_or_build((shape, self.turn_a), || {
+            let mut req = match shape {
                 Shape::BlockStream(tiles, slots, b_top) => {
                     matmul::block_stream_requirements(tiles, slots, b_top)
                 }
@@ -515,7 +537,11 @@ impl Microkernel for Mma {
                 Shape::Stream(kq, a_slots, b_slot) => {
                     matmul::k_stream_requirements(kq, a_slots, b_slot)
                 }
-            })
+            };
+            if self.turn_a {
+                matmul::declare_turn(&mut req);
+            }
+            Arc::new(req)
         }))
     }
 
@@ -544,7 +570,9 @@ impl Microkernel for Mma {
             live,
             out,
         };
-        let code = |a_at, b_at, out, init, programs, prior, resident| RunCode {
+        type Start = (matmul::MatmulSemaphores, Vec<crate::runtime::SemaphoreInit>);
+        let code = |a_at, b_at, out, (sems, init): Start, programs, prior, resident| RunCode {
+            turning: self.turning(&programs, a_at, tiles, sems, &init, l1),
             operands: [Some(a_at), Some(b_at), None],
             prior,
             out,
@@ -575,7 +603,7 @@ impl Microkernel for Mma {
                     chunk.a_at,
                     chunk.b_at,
                     layout.out_slot(c % 2, cols, 0, 0) + SLOT_DATA,
-                    init,
+                    (layout.sems, init),
                     programs,
                     None,
                     None,
@@ -607,7 +635,7 @@ impl Microkernel for Mma {
                     layout.a_at,
                     layout.b_at,
                     layout.outputs[0].out,
-                    layout.init,
+                    (sems, layout.init),
                     programs,
                     Some(reload.prior),
                     None,
@@ -627,7 +655,7 @@ impl Microkernel for Mma {
                     chunk.a_at,
                     chunk.b_at,
                     chunk.outputs[0].out,
-                    chunk.init.clone(),
+                    (sems, chunk.init.clone()),
                     programs,
                     None,
                     // The packed `A` holds every term, read once a unit.

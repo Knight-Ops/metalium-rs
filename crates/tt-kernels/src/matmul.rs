@@ -23,6 +23,7 @@ mod retarget;
 mod src_route;
 mod staging;
 mod subblocked;
+mod turned;
 pub mod weight_stream;
 
 use crate::code::Programs;
@@ -94,6 +95,12 @@ pub use staging::{
 pub use subblocked::probe_dst_mutation;
 pub(crate) use subblocked::{dst_row_plan, dst_tile_blocks, subblock_init};
 pub use subblocked::{dst_subblocks, set_dst_subblocks, subblocked_built, DstMutation};
+#[cfg(any(test, feature = "test-probes"))]
+pub use turned::probe_turn_keeps_faces;
+pub use turned::set_turn_a;
+#[cfg(test)]
+pub(crate) use turned::TURN_HERE;
+pub(crate) use turned::{declare as declare_turn, turned, turns_a, Turn};
 
 /// The matmul's names for the two semaphores its math and pack roles hand
 /// `Dst` over with, as its plan assigned them. The semaphores themselves are
