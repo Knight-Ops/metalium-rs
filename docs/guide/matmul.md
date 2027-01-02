@@ -163,6 +163,9 @@ multiplies, and keeps the sums of its own block of the product in L1, where the 
 - **The result** leaves all at the end, as FP32 or as BF16. Under the performance contract the packer rounds it
   (`Out::Bf16TiesAway`), which is the fastest; `Out::Bf16` rounds ties to even on the SFPU and costs more than its bytes save.
 
+`A` may be FP32, BF16 or BFP8. The smaller its tiles, the fewer chunks `K` is cut in, and the less goes over the NoC: at LoFi a BFP8 `A` is
+a fifth faster than a BF16 one.
+
 No step waits for what the step before it sets off, and a chunk's kernel starts while the one before still packs. It needs
 three rows of units, and its blocks, strips and chunks have to fit in L1: `compile_rotated` says so where they do not.
 On ttsim and a card it is exact wherever its sums are.

@@ -16,7 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
-| [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103; each chunk of `K` costs 2.6 us whatever its size |
+| [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103; with `A` in BFP8 LoFi takes 224 us, 377 TFLOPS |
 | [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
 | [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
 | [How much of `gate\|up`'s read-ahead fits in L1 under attention](#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1) | 2027-01-01 | room for 1.3 chunks of 22 MB, worth ~2.6 ms of Muse Glimmer's 68 ms round, under the 3 ms line; not built |
@@ -431,10 +431,40 @@ Exact on integers whose sums need the rounding, ties among them (`step510`, `179
 | `[2048,8192] @ [8192,1920]` LoFi | 258.9 | 270.4 | 295.8 | | | 1.8 |
 | `[1920,8192] @ [8192,1920]` LoFi | 238.3 | 262.0 | | | | 2.4 |
 
-- Some 104 of LoFi's 283 us are paid by the chunk, whatever its size. The line meets no chunks at all at about 180. Larger chunks need the L1 that four strips of `A` and four chunks of `B` hold beside the sums.
+- The line does not go on below 40 chunks. With every strip landing in one place and every chunk of `B` in another (wrong sums, the same traffic, any size of chunk fits; `1798884788`, `1798884800`), LoFi takes 259.6 and 259.9 us in 20 chunks, 267.1 and 274.6 in 30, 280.0 and 283.8 in 40, 331.9 and 333.3 in 60,
+  389.7 and 391.7 in 80. HiFi2 (`1798884795`, one run): 340.4, 349.2 and 349.5 in 20, 30 and 40.
+- Against the same with nothing read, sent or written, the traffic costs LoFi 75 to 86 us at every one of them: it goes by the bytes, not by the hand-offs.
 
 **What is left out, with the BF16 result**, `[2240,8192] @ [8192,2304]` LoFi, mean of four runs (`1798883749`, `1798883759`, `1798884257`, `1798884269`; 281.6 us with everything), us saved: reads 11, the result 18, all bytes between units 32, reads and those 55,
 reads and the result 28, those bytes and the result 53, everything 77. A command list more costs 7 (three are the fewest), a kernel that waits for the one before it nothing.
+
+**`A` in BFP8**, half its bytes, so that 20 chunks fit: `B` BFP8, a BF16 result, us and TFLOPS (`1798885263`-`1798885317`, two runs an arm; `1798885614`-`1798885706`, one run with the session's product, whose result is BF16 too):
+
+| product | `A` BF16 | `A` BFP8 | the session's, BF16 / BFP8 |
+|---|--:|--:|--:|
+| `[2240,8192] @ [8192,2304]` LoFi | 279.9, 302 | **222.8, 224.3, 225.3: 377, 57% of the Matrix Unit** | 790.1 / 676.8 |
+| the same, HiFi2 | 354.2, 239 | 330.6, 335.9, 335.1: 253, 76% | 562.6 / 681.8 |
+| the same, HiFi4 | 600.6, 141 | 593.0: 143, 86% | 856.1 / 740.7 |
+| `[2048,8192] @ [8192,2048]` LoFi | 272.5, 272.3 (arm A of the credits below) | 209.4, 209.6: 328 | |
+| the same, HiFi2 | | 325.6, 324.3: 211 | |
+
+- By chunks, the first product at LoFi: 20 take 224, 30 take 245, 40 take 258. So of the 58 us, about 24 are `A`'s bytes at 40 chunks, and 34 the larger chunks.
+- With nothing read, sent or written it takes 173 us in 20 chunks.
+- What BFP8 does to a model's answers is not measured: these products check its sums only against the session's on the same operands.
+
+**The waits, one kind left out at a time** (each count waited for at the end instead, all traffic as ever, wrong sums; `1798885178`, `1798885186`, `1798885282`, `1798885310`, two runs an arm, the first product at LoFi, us):
+
+| left out | BF16 `A`, 40 chunks | BFP8 `A`, 20 chunks |
+|---|--:|--:|
+| nothing | 278.2, 281.8 | 225.1, 222.4 |
+| for a place to send a strip to | 259.4, 263.3 | 225.8, 223.2 |
+| for a strip's pieces | 263.2, 264.2 | 222.3, 222.3 |
+| for `B`'s chunk from above, and its copy | 284.9, 283.8 | 224.9, 224.4 |
+| a kernel's for its strip | 277.9, 277.5 | 227.3, 226.6 |
+| all of them | 252.8, 248.2 | 215.8, 220.4 |
+| all traffic | 206.9, 203.7 | 174.2, 172.2 |
+
+- Hand-offs that cost nothing would take 11% off a BF16 `A` and 3% off a BFP8 one. At HiFi2 (`1798885194`, one run) 2%. What is left of the traffic, 45 us, nothing waits for.
 
 **Two hand-offs that lost**, on the same product:
 

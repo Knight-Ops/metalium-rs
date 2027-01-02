@@ -135,7 +135,7 @@ fn ties_away(v: f32) -> f32 {
     f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000)
 }
 
-/// The product passed round the grid: every sum exact, over ragged strips, chunks and columns, `A` of both
+/// The product passed round the grid: every sum exact, over ragged strips, chunks and columns, `A` of its three
 /// formats, `B` of its own column layouts, and as many lists as K needs; replayed too.
 #[test]
 fn a_rotated_product_is_exact() {
@@ -162,7 +162,11 @@ fn a_rotated_product_is_exact() {
         }
         // The sums that the two roundings take to different values.
         let mut ties = 0;
-        for ([m, k, n], packed, groups, out) in cases {
+        // Also with `A` in BFP8.
+        let cases = cases.into_iter().map(|case| (case, false));
+        let bfp8_a = [7, 14, 23];
+        let cases = cases.chain([((bfp8_a, true, None, Out::Fp32), true)]);
+        for (([m, k, n], packed, groups, out), a_bfp8) in cases {
             let (rows, inner, cols) = (m * 32, k * 32, n * 32);
             let (mut av, bv) = (integers(rows * inner, 1), integers(inner * cols, 2));
             if out != Out::Fp32 {
@@ -173,10 +177,14 @@ fn a_rotated_product_is_exact() {
                 |v: &[f32]| -> Vec<u16> { v.iter().map(|v| (v.to_bits() >> 16) as u16).collect() };
             let (a, b) = match packed {
                 true => {
-                    let a = s.upload_bf16(&bf16(&av), rows, inner).unwrap();
                     let format = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
-                    let b = s.upload_bfp(&bv, inner, cols, format).unwrap();
-                    (DramTensor::from_bf16(a, Pad::Zero), b)
+                    let a = if a_bfp8 {
+                        s.upload_bfp(&av, rows, inner, format).unwrap()
+                    } else {
+                        let a = s.upload_bf16(&bf16(&av), rows, inner).unwrap();
+                        DramTensor::from_bf16(a, Pad::Zero)
+                    };
+                    (a, s.upload_bfp(&bv, inner, cols, format).unwrap())
                 }
                 false => (
                     s.upload(&av, rows, inner).unwrap(),
@@ -471,7 +479,7 @@ fn arms() -> [(&'static str, tt_kernels::compiled::Without); 21] {
 /// chooses: the same bits, a replay's too, and both times.
 ///
 /// `TT_GEMM`: `m,k,n:<auto|rotated[,groups]|rows,kq,parts,groups,ring>[/...];...`, `m,k,n` in elements.
-/// `TT_GEMM_B`: `bf16` or `bfp8`; `TT_GEMM_FIDELITY`: `lofi`, `hifi2` or `hifi4`.
+/// `TT_GEMM_A`, `TT_GEMM_B`: `bf16` or `bfp8`; `TT_GEMM_FIDELITY`: `lofi`, `hifi2` or `hifi4`.
 /// `TT_GEMM_OUT`: `fp32` or `bf16`, what a rotated product is written as.
 /// `TT_GEMM_BASE=0` leaves the session's own out of the times.
 #[cfg(feature = "silicon")]
@@ -504,8 +512,18 @@ fn the_products_of_the_plan() {
             let bf16 = |v: Vec<f32>| -> Vec<u16> {
                 v.iter().map(|v| (v.to_bits() >> 16) as u16).collect()
             };
-            let a = s.upload_bf16(&bf16(unit_floats(11, m * k)), m, k).unwrap();
-            let a = DramTensor::from_bf16(a, Pad::Zero);
+            let values = unit_floats(11, m * k);
+            let a_stored = env("TT_GEMM_A", "bf16");
+            let a = match &a_stored[..] {
+                "bfp8" => {
+                    let format = BfpFormat::of(TileFormat::BFP8).unwrap();
+                    s.upload_bfp(&values, m, k, format).unwrap()
+                }
+                "bf16" => {
+                    DramTensor::from_bf16(s.upload_bf16(&bf16(values), m, k).unwrap(), Pad::Zero)
+                }
+                other => panic!("TT_GEMM_A: bf16 or bfp8, not {other}"),
+            };
             let weight = unit_floats(13, k * n);
             let b = match BfpFormat::of(TileFormat::BFP8).filter(|_| stored == "bfp8") {
                 Some(format) => s.upload_bfp(&weight, k, n, format).unwrap(),
@@ -513,7 +531,7 @@ fn the_products_of_the_plan() {
             };
             let report = |what: &str, us: f64| {
                 let tflops = 2.0 * (m * k * n) as f64 / us / 1e6;
-                println!("MEASURE gemm [{m},{k}]@[{k},{n}] BF16 x {stored} {fidelity:?} {what}: {us:.1} us, {tflops:.1} TFLOPS");
+                println!("MEASURE gemm [{m},{k}]@[{k},{n}] {a_stored} x {stored} {fidelity:?} {what}: {us:.1} us, {tflops:.1} TFLOPS");
             };
             let chosen = |s: &mut Session<tt_kmd::Kmd>| {
                 let route = (SrcRoute::Tf32FromFp32, fidelity);
