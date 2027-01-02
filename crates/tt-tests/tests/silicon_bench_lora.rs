@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use burn::backend::Autodiff;
 use burn::module::{AutodiffModule, Module};
-use burn::nn::loss::CrossEntropyLossConfig;
 use burn::optim::{AdamWConfig, GradientsParams, Optimizer};
 use burn::record::{BinBytesRecorder, FullPrecisionSettings, Recorder};
 use burn::tensor::backend::{AutodiffBackend, Backend};
@@ -86,9 +85,7 @@ fn loss<B: Backend>(
 ) -> Tensor<B, 1> {
     let logits = model.logits(tokens, Some(adapters));
     let [n, t, vocab] = logits.dims();
-    CrossEntropyLossConfig::new()
-        .init(&logits.device())
-        .forward(logits.reshape([n * t, vocab]), next)
+    burn_tt::cross_entropy(logits.reshape([n * t, vocab]), next).mean()
 }
 
 /// A step of the adapters: the loss before it, and the adapters after.

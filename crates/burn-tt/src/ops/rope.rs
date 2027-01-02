@@ -9,7 +9,7 @@ use burn_backend::DType;
 use burn_tensor::Tensor;
 
 use super::card_op::{card_op_always, float, on_card};
-use super::differentiated::{differentiated, primitive, tensor, Differentiated};
+use super::differentiated::{differentiated, primitive, tensor, Differentiated, Made};
 use super::*;
 use crate::server::BlockArg;
 use crate::TtTensor;
@@ -219,12 +219,9 @@ struct Turned {
 }
 
 impl Differentiated<3> for Turned {
-    fn forward<B: burn_backend::Backend>(
-        &self,
-        inputs: [FloatTensor<B>; 3],
-    ) -> Option<FloatTensor<B>> {
+    fn forward<B: burn_backend::Backend>(&self, inputs: [FloatTensor<B>; 3]) -> Option<Made<B>> {
         let [x, cos, sin] = inputs.map(tensor::<B, 4>);
-        rope_as(&x, &cos, &sin, self.out).map(primitive)
+        rope_as(&x, &cos, &sin, self.out).map(|t| Made::of(primitive(t)))
     }
 
     fn gives(&self, [_, cos, sin]: [bool; 3]) -> bool {
@@ -238,6 +235,7 @@ impl Differentiated<3> for Turned {
     fn backward<B: burn_backend::Backend>(
         &self,
         inputs: [Option<FloatTensor<B>>; 3],
+        _kept: Vec<FloatTensor<B>>,
         grad: FloatTensor<B>,
         _wanted: [bool; 3],
     ) -> [Option<FloatTensor<B>>; 3] {

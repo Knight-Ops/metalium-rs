@@ -78,7 +78,7 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 | MNIST training, 784-512-256-10, batch 64, traced (`tt-mnist`) | **0.76-0.78 ms** a step (card 0, `1798787837`, `1798787901`, 2027-01-01) | 3.83-3.85 ms | a replay's start |
 | MNIST CNN training (`tt-mnist --model cnn`), batch 64, traced | **16.5 ms** a step (card 0, `1798820175`, 2027-01-01) | 1.31 ms | |
 | Transformer training (`tt-mnist --model transformer`), traced | **1.74-1.75 ms** a step (card 0, `1798820126`, `1798820143`, 2027-01-01) | 3.83-3.87 ms | |
-| LoRA on SmolLM2-1.7B, 24 layers, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW, traced (`silicon_bench_lora`) | **477 ms** *R*, 2,145 tokens/s, and **444 ms** *P*, 2,309 tokens/s, a step in a loop; 736 and 702 alone (card 0, `1798840606`, 2027-01-01) | 7,300-7,730 ms for two layers, where the card takes 72 | the products' reads |
+| LoRA on SmolLM2-1.7B, 24 layers, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW, traced (`silicon_bench_lora`) | **453 ms** *R*, 2,260 tokens/s, and **419 ms** *P*, 2,442 tokens/s, a step in a loop; 707 and 674 alone (card 0, `1798847589`, 2027-01-01) | 7,300-7,730 ms for two layers, where the card takes 53 | the products' reads |
 | Data-parallel training over two cards' Ethernet, resident data | MNIST **1.41-1.43 ms** per 128 images; transformer **2.97-2.99 ms** per 8 sequences (cards 0 and 1, `1798823679`, `1798823778`, 2027-01-01) | 7.71-7.88 ms; 7.71-7.75 ms | the replay start and the exchange |
 
 ### Memory, NoC and Ethernet

@@ -58,7 +58,9 @@ let logits = model.logits(tokens, Some(&adapters));     // [n, t, vocab], every 
   ([traced execution](../../../../docs/guide/traced-execution.md#training)). Call `burn_tt::set_capture_reuse(device, true)`
   first: without it a capture keeps every intermediate of the step, and 24 layers do not fit.
 - **Weights** are stored as the contract says, unfused. The backward pass reads each one transposed, where it lies. On
-  SmolLM2-1.7B a step takes 477 ms under the reference contract and 444 ms under the performance contract.
+  SmolLM2-1.7B a step takes 453 ms under the reference contract and 419 ms under the performance contract.
+- **The loss** is `burn_tt::cross_entropy(logits, targets).mean()`, a loss a row: Burn's `CrossEntropyLoss` bit for bit,
+  and 9 ms a step faster, because its gradient is its own.
 - **A record** holds the adapters alone. `merged` gives the model with them added to its weights, for inference.
 
 The whole step is in `crates/tt-tests/tests/silicon_bench_lora.rs`.

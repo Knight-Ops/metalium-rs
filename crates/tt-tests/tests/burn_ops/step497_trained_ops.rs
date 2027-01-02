@@ -1,6 +1,6 @@
 //! The gradients of `burn_tt`'s own ops on `Autodiff` over each of the card's backends, with and without
 //! checkpointing: `matmul_as` and `matmul_wide` (a weight stored BF16 or BFP8 read where it lies), `rope`, `rms_norm`,
-//! `silu_mul_as` and `attention`.
+//! `silu_mul_as`, `attention` and `cross_entropy`.
 //!
 //! - The oracle is the chain rule written out in `f64`, each number with a bound of what the card's arithmetic may add
 //!   to it ([`Num`]): a term of a product loses less than `2^-10` of each operand in the Matrix Unit's registers, an
@@ -16,7 +16,7 @@ use burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing;
 use burn::backend::Autodiff;
 use burn::tensor::backend::{AutodiffBackend, Backend};
 use burn::tensor::ops::AttentionModuleOptions;
-use burn::tensor::{Bool, Tensor, TensorData};
+use burn::tensor::{Bool, Int, Tensor, TensorData};
 use burn_tt::storage::{StorageFormat, TensorStorageExt};
 use burn_tt::{Tt, TtBackend, TtDevice};
 use tt_kernels::sfpu::ops::{EXP_BOUND, RSQRT_BOUND, SIGMOID_BOUND};
@@ -122,6 +122,14 @@ impl Mat {
     fn make(rows: usize, cols: usize, f: impl Fn(usize, usize) -> Num) -> Self {
         let at = (0..rows * cols).map(|i| f(i / cols, i % cols)).collect();
         Self { at, cols }
+    }
+
+    /// Each row through `f`.
+    fn rows_mapped(&self, f: impl Fn(&[Num]) -> Vec<Num>) -> Self {
+        Self {
+            at: self.at.chunks(self.cols).flat_map(f).collect(),
+            cols: self.cols,
+        }
     }
 
     fn get(&self, r: usize, c: usize) -> Num {
@@ -610,6 +618,55 @@ fn attentions_gradients_lie_within_their_bounds() {
 
 /// Attention's backward pass runs on the card, and its graph keeps its three operands alone: the composition's keeps
 /// the scores as well.
+/// Rows of logits, a class for each and a gradient for each: the losses are Burn's composition's bit for bit, and the
+/// logits' gradient is `g (softmax - onehot)`.
+fn loss<B: AutodiffBackend>(rows: usize, classes: usize, d: &B::Device) {
+    let (z, g) = (values(21, rows * classes, 4.0), values(22, rows, 2.0));
+    let of: Vec<usize> = (0..rows).map(|r| (r * 37 + 5) % classes).collect();
+    let ids = of.iter().map(|&t| t as i32).collect();
+    let targets = Tensor::<B, 1, Int>::from_data(TensorData::new(ids, [rows]), d);
+    let logits = leaf::<B, 2>(&z, [rows, classes], d);
+    let out = burn_tt::cross_entropy(logits.clone(), targets.clone());
+    let plain = burn::tensor::activation::log_softmax(logits.clone().inner(), 1)
+        .gather(1, targets.inner().reshape([rows, 1]));
+    assert_eq!(host(out.clone()), host(plain.neg()), "{rows}x{classes}");
+    let made = backward(out, &g);
+
+    let mz = Mat::of(&z, classes);
+    // `temper` is one for the op's own gradient; the control's softmax is of other logits.
+    let want = |temper: f64, hot: bool| {
+        let exp = mz.rows_mapped(|row| {
+            let max = row.iter().fold(f64::MIN, |m, n| m.max(n.v));
+            let shifted = row.iter().map(|&n| n + Num::of(-max as f32));
+            let exp = |n: Num| n.through(|v| (temper * v).exp(), n.v.exp() * 1.001, EXP_BOUND);
+            shifted.map(exp).collect()
+        });
+        Mat::make(rows, classes, |r, c| {
+            let total = sum((0..classes).map(|c| exp.get(r, c)));
+            let all = exp.get(r, c) * (Num::of(g[r]) * total.recip());
+            let taken = if hot && of[r] == c { -g[r] } else { 0.0 };
+            all + Num::of(taken)
+        })
+    };
+    let (right, got) = (want(1.0, true), gradient(&logits, &made));
+    held("logits", &got, &right, &want(0.99, true));
+    // The targets are one number a row, too few for that control: without their share each is another.
+    let bare = want(1.0, false);
+    for (r, &t) in of.iter().enumerate().filter(|&(r, _)| g[r] != 0.0) {
+        assert!(!bare.get(r, t).holds(got[r * classes + t]), "row {r}");
+    }
+}
+
+#[test]
+fn cross_entropy_is_burns_and_its_gradient_lies_within_its_bounds() {
+    on_each!(B, d => {
+        loss::<B>(33, 70, &d);
+        loss::<B>(1, 32, &d);
+        // Past the width from which a pick reads its target's tile alone (`burn_tt`, `FAR_COLUMNS`).
+        loss::<B>(3, 8_200, &d);
+    });
+}
+
 #[test]
 fn the_wrappers_run_natively() {
     with_device(Config::default(), |d| {

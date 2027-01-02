@@ -10,7 +10,7 @@ use burn_backend::{Backend, DType};
 use burn_tensor::{module, Bool, Tensor};
 
 use super::card_op::cast;
-use super::differentiated::{differentiated, primitive, tensor, Differentiated};
+use super::differentiated::{differentiated, primitive, tensor, Differentiated, Made};
 use super::rounded::to;
 
 /// Burn's attention of `[batch, heads, _, _]` operands (`burn::tensor::module::attention`), bit for bit, on any
@@ -82,17 +82,17 @@ impl<M: Clone + std::fmt::Debug + Send + 'static> Attention<M> {
 }
 
 impl<M: Clone + std::fmt::Debug + Send + 'static> Differentiated<3> for Attention<M> {
-    fn forward<B: Backend>(&self, inputs: [FloatTensor<B>; 3]) -> Option<FloatTensor<B>> {
+    fn forward<B: Backend>(&self, inputs: [FloatTensor<B>; 3]) -> Option<Made<B>> {
         let [q, k, v] = inputs.map(tensor::<B, 4>);
         let options = self.options;
-        Some(primitive(module::attention(
+        Some(Made::of(primitive(module::attention(
             q,
             k,
             v,
             self.mask::<B>(),
             None,
             options,
-        )))
+        ))))
     }
 
     fn reads(&self, [q, k, _]: [bool; 3]) -> [bool; 3] {
@@ -105,6 +105,7 @@ impl<M: Clone + std::fmt::Debug + Send + 'static> Differentiated<3> for Attentio
     fn backward<B: Backend>(
         &self,
         inputs: [Option<FloatTensor<B>>; 3],
+        _kept: Vec<FloatTensor<B>>,
         grad: FloatTensor<B>,
         [dq, dk, dv]: [bool; 3],
     ) -> [Option<FloatTensor<B>>; 3] {

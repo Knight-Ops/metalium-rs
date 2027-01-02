@@ -83,6 +83,7 @@ pub use ops::chosen::{
     block_rows, select_blocks, top_k_candidates, top_k_of_pairs, top_k_pairs, wide_top_k_ids,
     TOP_PAIRS,
 };
+pub use ops::cross_entropy::cross_entropy;
 pub use ops::delta_rule::{delta_rule, delta_wy, delta_wy_raw, delta_wy_raw_from, DeltaWy};
 pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
 pub use ops::index::write_rows;

@@ -30,6 +30,7 @@ pub(crate) mod card_op;
 pub(crate) mod chosen;
 mod conv;
 mod cross;
+pub(crate) mod cross_entropy;
 mod ctc;
 mod deform_conv;
 pub(crate) mod delta_rule;
