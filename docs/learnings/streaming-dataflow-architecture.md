@@ -39,6 +39,12 @@ host --one PAIR packet--> B:  GDDR reads (NoC #0) -> input buffer
   record is safe but slower until `l1_footprint` knows it. `Session::dataflow_stats` counts both waits.
 - **The three roles join between batches.** They share configuration and semaphore state in the coprocessor; removing
   the join needs a proof about who owns that state. A region's last batch skips it, since `KERNEL_WAIT` joins them.
+- **A kernel that gives the proof overlaps the one before** (`dataflow::overlap`; the weight stream's chunks do). T0 alone
+  starts such a batch for all three roles, once its operand is there and the output has room, and says so in
+  `dataflow::COMMITTED`. T0's and T1's cores do not drain: T0's thread posts a semaphore behind its unpackers' last reads, and its
+  core hands the input slot on for each post. T2 still drains, since its slot is the writer's at once. The word a batch carries names the
+  semaphore and a **family**: kernels of one family write the same to the configuration words that units share, and a batch of another meets
+  and drains as any does.
 - **Overlap** is a choice of speed, never of bits. An element-wise op or reduction takes depth two from 48 + 180
   (units - 1) tiles a unit when fresh, and from 32 when captured, because a replay pays no host time for the extra
   runs (`tile_op::distribute::pipeline_share`). Products use `tensor::pipelining_pays`. `TT_PIPELINE=0` serialises
@@ -96,6 +102,8 @@ with `PAIR_CALL`.
 - **Starting a kernel is a wait that nothing cancels.** A role whose peers have refused stays in the coprocessor, and only a
   board reset frees the tile. So a role validates every batch of its run, runs the peer check once, and only then starts
   the first kernel. Before each later one it reads the abort word where it meets the other roles (`dataflow::Turns::meet`).
+  In a run of overlapped batches T0 alone reads it and T1 and T2 do as T0 says: each reading for itself, one could leave while
+  another starts a kernel that waits for it (`step445`'s cancellation gate).
 - A failing B aborts the region and waits, bounded (about 60 ms), for NC to stop before it reports: NC reads its
   entries out of B's ring. The host then resets the tile. Storage is reused only after execution has stopped.
 - **A refusal on one unit of several** leaves the others waiting at the barrier. So a drain whose queue has stood

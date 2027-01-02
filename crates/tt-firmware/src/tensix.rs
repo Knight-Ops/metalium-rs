@@ -1,6 +1,7 @@
 //! Pushing Tensix instructions from a baby RISC-V core.
 
 use tt_isa::sfpu::Instruction;
+use tt_isa::sync::Semaphore;
 use tt_isa::tensix::{self, PushesTo, TensixThread};
 
 /// Push one Tensix instruction into this core's Tensix thread.
@@ -111,6 +112,30 @@ pub fn wait_for_coprocessor() {
             options(nostack),
         );
     }
+}
+
+/// One load of Tensix semaphore `i`, its result consumed (`andi`) before the
+/// function returns, so no later load starts while this one is outstanding
+/// (`ManualTTSync.md`: loads in `PC_BUF_BASE..+0xFFFF` must not overlap).
+pub(crate) fn semaphore_load(i: u64) -> u32 {
+    // SAFETY: the documented semaphore window of this core; a load reads the
+    // value and has no side effect.
+    let mut v = unsafe { crate::l1_read32(tensix::SEMAPHORE_ACCESS + 4 * i) };
+    // SAFETY: an ALU instruction on a register.
+    unsafe { core::arch::asm!("andi {v}, {v}, 15", v = inout(reg) v, options(nomem, nostack)) };
+    v
+}
+
+/// What `sem` is at.
+pub(crate) fn semaphore(sem: Semaphore) -> u32 {
+    semaphore_load(u64::from(sem.index()))
+}
+
+/// Take one from `sem`, which must not be zero, as a `SEMGET` does. The next [`semaphore`] sees it: a load
+/// is not answered while this core's store waits (`SyncUnit.md`, "RISCV access to semaphores").
+pub(crate) fn get_semaphore(sem: Semaphore) {
+    // SAFETY: the same window; a store with bit 0 set takes one.
+    unsafe { crate::l1_write32(tensix::SEMAPHORE_ACCESS + 4 * u64::from(sem.index()), 1) };
 }
 
 /// Block until this thread's MOP Expander has no `MOP` queued or in

@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A stream's chunk starts while the one before still runs](#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1) | 2027-01-01 | no drain and no meeting of the roles between chunks: the weight stream's kernel in L1 5-6% faster at LoFi, 4% at HiFi2; Muse Glimmer's `gate\|up` 1,172 -> **1,161 us** |
 | [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
 | [Less SFPU work a tile, and runs of tiles packed from one replayed body](#less-sfpu-work-a-tile-and-runs-of-tiles-packed-from-one-replayed-body-2027-01-01-card-0) | 2027-01-01 | the same bits: four Qwen4 layers read 8,192 tokens in 562.2 -> **517.7 ms**; grouped norms 22-29% faster, the delta rule 16-23%; an element-wise op alone on 120 units gains nothing from the pack |
 | [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
@@ -386,6 +387,30 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A stream's chunk starts while the one before still runs (2027-01-01, card 1)
+
+Between two chunks of a weight stream all three roles drained the coprocessor and met, so that the pipeline emptied: 1.09 us a chunk. Now T0 starts a
+chunk for all three, T0's and T1's cores do not drain, and T0's thread says by a semaphore when its unpackers have read a slot (`dataflow::overlap`). A change of the role
+firmware and of the stream's kernels; the same bits.
+
+**Conditions.** Release, performance contract, BF16 `A`, BFP8 `B`, slopes of traced copies, A B B A, other sessions not asked to hold their builds. A: `ad3c0379`
+(`1798832311`-`1798832321`, `1798832359`-`1798832369`). B: `1798832330`-`1798832355`.
+
+| us | drained and met | overlapped |
+|---|--:|--:|
+| `[2048,8192] @ [8192,2048]` in L1, LoFi | 231-235 | **216-221** |
+| the same, HiFi2 | 377-380 | **358-367** |
+| `[2048,2048] @ [2048,16384]` in L1, LoFi | 379-390 | **375-382** |
+| the same, HiFi2 | 643-646 | **618-619** |
+| Muse Glimmer's `gate\|up`, real reads | 1,171-1,174 | **1,158-1,165** |
+| the same, without the moves between units | 1,058-1,065 | **1,020-1,025** |
+| Muse Glimmer's `down`, real reads | 672-679 | 666-675 |
+| the same, without them | 592-599 | **570-576** |
+
+- It saves 0.3 us of a boundary's 1.09 us. T2 still drains at each chunk, and each chunk still sets its roles up.
+- **Cancelled at any moment** (`1798832290`): a product cancelled 1 us later each round, 205 of 210 rounds before it was done. No role stayed in a kernel, and the product
+  after each round had the right bits.
 
 ## A role's short spans are pushed in runs of four (2027-01-01, card 1)
 
