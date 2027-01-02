@@ -145,7 +145,7 @@ differ, tt-metal's published numbers and how to run the comparison again:
 | decode, batch 32 | **17.2-17.4 ms**, 1,842-1,861 tokens/s | 24.82 ms, 1,289 tokens/s | 1.43x ahead after 32 tokens; 0.87x after 256, measured before streamed blocks |
 | prefill, ~128 tokens | 4,832 tokens/s | ~6,600 tokens/s (first token after 18.3 ms) | 1.4x behind |
 | LoRA step of SmolLM2-1.7B, 4 x 256 tokens, rank 16 (tt-train `a11d86c19d3`, card 0, 2027-01-02) | 344 ms *R*, **279** *P* (`1798910115`), F32 activations | **222 ms**, all BF16 HiFi4, 110 tiles | 1.26x behind *P*, 1.55x *R* |
-| GEMM `2048x8192x2048`, BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 69 / 72 / 101 TFLOPS; compiled **115 / 179 / 242** | 117 / 204 / 270 (315 with a BFP8 `A`) | 1.0-1.15x behind when compiled |
+| GEMM `2048x8192x2048`, BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 69 / 72 / 101 TFLOPS; compiled, BF16 result **116 / 186 / 253** | 117 / 204 / 270 (315 with a BFP8 `A`) | 1.0-1.15x behind when compiled |
 | GEMM `2048x2048x16384`, BF16 HiFi2 / BF16 x BFP8 LoFi | 72 / 106 TFLOPS; compiled 144 / 202 | 122 / 183 (192 with a BFP8 `A`) | 1.1-1.2x ahead |
 | Decode products, 24 layers and head, 32 rows, derived sums | 10.67 ms BF16 x BFP8 HiFi2, 10.68 LoFi (`1794332034`, before streamed blocks) | 6.41 BFP8 HiFi2, 4.22 BFP8 LoFi | 1.7-2.5x behind |
 | Decode products, one row | 6.99 ms BF16 x BFP8 HiFi2 (`1794348097`) | not measured | |

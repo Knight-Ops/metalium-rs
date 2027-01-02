@@ -160,11 +160,16 @@ multiplies, and keeps the sums of its own block of the product in L1, where the 
   unit above, over NoC #0, after that one has used it.
 - **`A`.** All units of a row work on one chunk. Those at the row's ends multicast its strip on NoC #1; the others read it
   from GDDR, a piece each, and write the pieces to them. A strip lands in one of three places, two of them under the kernels.
-- **The result** leaves as FP32, all at the end.
+- **The result** leaves all at the end, as FP32 or as BF16. Under the performance contract the packer rounds it
+  (`Out::Bf16TiesAway`), which is the fastest; `Out::Bf16` rounds ties to even on the SFPU and costs more than its bytes save.
+
+`A` may be FP32, BF16 or BFP8. The smaller its tiles, the fewer chunks `K` is cut in, and the less goes over the NoC: at LoFi a BFP8 `A` is
+a fifth faster than a BF16 one.
 
 No step waits for what the step before it sets off, and a chunk's kernel starts while the one before still packs. It needs
-three rows of units, blocks of at most 64 tiles of the product a unit (as far as the packer's counters reach), and room in
-L1 for blocks, strips and chunks: `compile_rotated` says so where it does not have them.
+three rows of units, blocks at most 64 tiles wide, and room in L1 for blocks, strips and chunks: `compile_rotated` says so
+where it does not have them. The packer's counters reach 64 tiles. In a larger block it starts again at the address of the
+block row that it has come to.
 On ttsim and a card it is exact wherever its sums are.
 
 - **A transposed `B`** is read as it lies, its tile `(j, k)` to where tile `(k, j)` belongs, and the unpacker turns each. A

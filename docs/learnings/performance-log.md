@@ -19,6 +19,8 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: a hyper-connection's boundary as one op](#qwen4-35b-a3b-a-hyper-connections-boundary-as-one-op-2027-01-02-cards-0-and-1) | 2027-01-02 | a greedy round on two cards 78.8 -> **64.1 ms**, a token 31.8 -> 26.1; prefill the same |
 | [Qwen4-35B-A3B: a decode round after the few-row norm](#qwen4-35b-a3b-a-decode-round-after-the-few-row-norm-2027-01-02-cards-0-and-1) | 2027-01-02 | the baseline at `2109ed4f`, 78.8-79.7 ms a round; the kernels for many rows do not help at three |
 | [Sums over the units of one op](#sums-over-the-units-of-one-op-2027-01-02-card-0) | 2027-01-02 | 13 sums of 32 parts in two rounds: 54.5 -> 39.3 us with one multicast a rectangle a round |
+| [Wide rotated products, and what rotated products give a prompt](#wide-rotated-products-and-what-rotated-products-give-a-prompt-2027-01-02-card-1) | 2027-01-02 | blocks past 64 tiles: `[1024,2048] @ [2048,8192]` HiFi4 568 -> **362 us**, LoFi 519 -> **220**; but a prompt of SmolLM2-1.7B gains 2%, of Qwen4 under 1% |
+| [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103; with `A` in BFP8 LoFi takes 224 us, 377 TFLOPS |
 | [A product's BF16 result rounded by the packer](#a-products-bf16-result-rounded-by-the-packer-2027-01-02-card-1) | 2027-01-02 | performance contract: products of several rows 4-24% faster, as fast as with no rounding at all, `[2240,8192] @ [8192,2304]` HiFi2 569 -> **498 us**, one row level; four layers of Muse Glimmer gain about 1% on a chunk of 128 and nothing that shows on a chunk of 960, a step or a round |
 | [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
 | [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
@@ -395,6 +397,114 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Wide rotated products, and what rotated products give a prompt (2027-01-02, card 1)
+
+**Conditions.** Release, card 1, performance contract, one run an arm, other sessions on the host and on card 0. First table: BFP8 `B`, BF16 result rounded by the packer, slopes of traced
+copies, `73fd9dc3`. Second: `eb4a072f` with what became `6c3571c7`, whose test-only `TT_PROBE_ROTATED` sends every traced product that fits to `compiled::Rotated`.
+
+The packer's counters reach 64 tiles, so a product with larger blocks was refused. Now the packer starts again at the block row it has come to. Exact on integers with blocks of 88 and 136
+tiles (`step510`, `1798915450`).
+
+| Product, `A` F32 | The session's | Rotated | | runs |
+|---|--:|--:|--:|---|
+| `[1024,2048] @ [2048,8192]`, 88 tiles a unit, HiFi4 | 568.1 us | **362.0** | 1.57x | `1798915454` |
+| the same, `B` transposed | 625.5 | **367.4** | 1.70x | `1798915484` |
+| the same two with an FP32 result, as training makes them | 560.9; 625.3 | **364.6; 370.1** | 1.54x; 1.69x | `1798918786`, `1798918801` |
+| the same, LoFi | 519.4 | **220.3, 156 TFLOPS** | 2.36x | `1798915516` |
+| the same, LoFi, `B` transposed | 603.2 | **232.1** | 2.60x | `1798915566` |
+| `[2048,2048] @ [2048,8192]`, 154 tiles a unit | 907.6-1,070.8 | refused: no room in L1 | | the same four |
+
+**A prompt gains little**, whatever its products run as:
+
+| Prompt | The session's products | Rotated where they fit | runs |
+|---|--:|--:|---|
+| SmolLM2-1.7B, 2,048 tokens in chunks of 1,024, HiFi4 | 805.0 ms (804.5-812.1) | 788.8 (788.8-797.9), -2.0% | `1798909911`, `1798910149` |
+| Qwen4, first 4 layers, 8,192 tokens in chunks of 2,048, HiFi4 | 447.4 (441.4-449.6) | 444.1 (443.8-447.2), within the spread | `1798910343`, `1798910550` |
+| the same, LoFi for every product | 439.7 (432.1-440.5) | 436.7 (429.4-438.6) | `1798910706`, `1798910918` |
+
+- **SmolLM2.** Three of a layer's four products fitted; the joined `gate|up`, 172 tiles a unit, did not. A chunk takes 400.9 ms on the card, 393.4 with them (profiles `1798911141`,
+  `1798911672`, 4% of a chunk timed: the first layer up to its feed-forward). That layer's attention takes 13.7 ms of the 16.7 that a layer has on average: `softmax` 7.8 in four ops,
+  `scale` 2.8, `qk` 1.8, `pv` 1.3, most of it reads and units that finish late.
+- **Qwen4.** The wide products (154 to 231 tiles a unit) and the hyper-connections' (8 tiles across, for 12 columns of units) were refused, and the experts are not dense products.
+  LoFi itself is worth 1.7%: products do not bind this prompt.
+
+## A rotated product's result rounded by the packer, and what its kernels take alone (2027-01-02, card 1)
+
+`Out::Bf16TiesAway` for `compiled::Rotated`'s result: half the bytes, and no instruction to round them
+([below](#a-products-bf16-result-rounded-by-the-packer-2027-01-02-card-1)). Lost before, with the SFPU's rounding.
+
+**Conditions.** Release, card 1, performance contract, `A` BF16, operands and result in GDDR, slopes of traced copies, FP32 BF16 BF16 FP32 on one build, card 0 and the host in use by others. Mean of two runs an arm.
+Exact on integers whose sums need the rounding, ties among them (`step510`, `1798878155`).
+
+| Product | FP32 | BF16 | | runs |
+|---|--:|--:|--:|---|
+| `[2240,8192] @ [8192,2304]`, BFP8 LoFi | 296.2 us | **283.3, 299 TFLOPS** | -4.4% | `1798877236`-`1798877276` |
+| the same, HiFi2 | 366.0 | **349.6, 242** | -4.5% | `1798877239`-`1798877279` |
+| the same, HiFi4 | 616.8 | **603.1, 140** | -2.2%, runs 595-611 and 614-620 | `1798878003`-`1798878047` |
+| `[2048,8192] @ [8192,2048]`, BFP8 LoFi | 286.8 | **271.7, 253** | -5.3% | `1798877246`-`1798877286` |
+| the same, BFP8 HiFi2 | 342.5 | **336.9, 204** | -1.6%, runs 332-342 and 339-346 | `1798878013`-`1798878057` |
+| the same, BF16 HiFi2 | 377.5 | **369.9, 186** | -2.0% | `1798877242`-`1798877283` |
+| the same, BF16 HiFi4 | 599.6 | **594.2, 116** | -0.9%, no more than the runs differ | `1798878008`-`1798878052` |
+
+**What the kernels take alone.** `[2240,8192] @ [8192,2304]` with no byte moved, each step's program running its kernel 1, 2, 3, 4 and 6 times (`1798872643` LoFi, `1798872653` HiFi2), us:
+
+| | 1 | 2 | 3 | 4 | 6 | a kernel more | the pairs |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| LoFi | 192.9 | 360.7 | 517.7 | 660.3 | 976.8 | 157 | 127 |
+| HiFi2 | 304.7 | 597.6 | 864.0 | 1133.6 | 1678.1 | 275 | 255 |
+
+- **LoFi's 296 us**: 127 of pairs, 30 more inside the kernels, 36 between programs and command lists, and 103 of reads, hand-offs and the result. One program for several chunks could save the 36 at most.
+
+**What sets its pace: the number of chunks.** The same products with the BF16 result, `K` cut in more chunks than L1 asks for (`1798884302`-`1798884362`, one run an arm, the first twice), us:
+
+| chunks | 30 | 40 | 50 | 60 | 80 | a chunk more |
+|---|--:|--:|--:|--:|--:|--:|
+| `[2240,8192] @ [8192,2304]` LoFi | does not fit | 282.0, 284.4 | 309.9 | 329.1 | 386.9 | **2.6** |
+| the same, HiFi2 | does not fit | 350.9, 347.1 | 363.8 | 384.6 | 428.2 | 2.0 |
+| `[2048,8192] @ [8192,2048]` LoFi | does not fit | 272.0 | 291.2 | 320.6 | 372.7 | 2.5 |
+| `[2048,8192] @ [8192,1920]` LoFi | 258.9 | 270.4 | 295.8 | | | 1.8 |
+| `[1920,8192] @ [8192,1920]` LoFi | 238.3 | 262.0 | | | | 2.4 |
+
+- The line does not go on below 40 chunks. With every strip landing in one place and every chunk of `B` in another (wrong sums, the same traffic, any size of chunk fits; `1798884788`, `1798884800`), LoFi takes 259.6 and 259.9 us in 20 chunks, 267.1 and 274.6 in 30, 280.0 and 283.8 in 40, 331.9 and 333.3 in 60,
+  389.7 and 391.7 in 80. HiFi2 (`1798884795`, one run): 340.4, 349.2 and 349.5 in 20, 30 and 40.
+- Against the same with nothing read, sent or written, the traffic costs LoFi 75 to 86 us at every one of them: it goes by the bytes, not by the hand-offs.
+
+**What is left out, with the BF16 result**, `[2240,8192] @ [8192,2304]` LoFi, mean of four runs (`1798883749`, `1798883759`, `1798884257`, `1798884269`; 281.6 us with everything), us saved: reads 11, the result 18, all bytes between units 32, reads and those 55,
+reads and the result 28, those bytes and the result 53, everything 77. A command list more costs 7 (three are the fewest), a kernel that waits for the one before it nothing.
+
+**`A` in BFP8**, half its bytes, so that 20 chunks fit: `B` BFP8, a BF16 result, us and TFLOPS (`1798885263`-`1798885317`, two runs an arm; `1798885614`-`1798885706`, one run with the session's product, whose result is BF16 too):
+
+| product | `A` BF16 | `A` BFP8 | the session's, BF16 / BFP8 |
+|---|--:|--:|--:|
+| `[2240,8192] @ [8192,2304]` LoFi | 279.9, 302 | **222.8, 224.3, 225.3: 377, 57% of the Matrix Unit** | 790.1 / 676.8 |
+| the same, HiFi2 | 354.2, 239 | 330.6, 335.9, 335.1: 253, 76% | 562.6 / 681.8 |
+| the same, HiFi4 | 600.6, 141 | 593.0: 143, 86% | 856.1 / 740.7 |
+| `[2048,8192] @ [8192,2048]` LoFi | 272.5, 272.3 (arm A of the credits below) | 209.4, 209.6: 328 | |
+| the same, HiFi2 | | 325.6, 324.3: 211 | |
+
+- By chunks, the first product at LoFi: 20 take 224, 30 take 245, 40 take 258. So of the 58 us, about 24 are `A`'s bytes at 40 chunks, and 34 the larger chunks.
+- With nothing read, sent or written it takes 173 us in 20 chunks.
+- What BFP8 does to a model's answers is not measured: these products check its sums only against the session's on the same operands.
+
+**The waits, one kind left out at a time** (each count waited for at the end instead, all traffic as ever, wrong sums; `1798885178`, `1798885186`, `1798885282`, `1798885310`, two runs an arm, the first product at LoFi, us):
+
+| left out | BF16 `A`, 40 chunks | BFP8 `A`, 20 chunks |
+|---|--:|--:|
+| nothing | 278.2, 281.8 | 225.1, 222.4 |
+| for a place to send a strip to | 259.4, 263.3 | 225.8, 223.2 |
+| for a strip's pieces | 263.2, 264.2 | 222.3, 222.3 |
+| for `B`'s chunk from above, and its copy | 284.9, 283.8 | 224.9, 224.4 |
+| a kernel's for its strip | 277.9, 277.5 | 227.3, 226.6 |
+| all of them | 252.8, 248.2 | 215.8, 220.4 |
+| all traffic | 206.9, 203.7 | 174.2, 172.2 |
+
+- Hand-offs that cost nothing would take 11% off a BF16 `A` and 3% off a BFP8 one. At HiFi2 (`1798885194`, one run) 2%. What is left of the traffic, 45 us, nothing waits for.
+
+**Two hand-offs that lost**, on the same product:
+
+- **Credits that wait for nothing.** B spends 19 of 82 us in them (`1798878553`, `K` of 2,560): each waits for all of its core's reads, then for its own response. Without the second wait 282.4 and 279.3 us at LoFi, without either 281.8 and 277.8, as it is 279.4 to 286.0 (`1798883213`-`1798883698`); HiFi2 alike. The time moves to the next wait.
+- **A strip passed to the next unit of the row, as `B`'s chunks are**, for the pieces and the multicasts: the same bytes one hop on NoC #1, a unit at a time, in the place of the multicast, 294.6 and 297.7 us against 277.9 and 286.2, one of its lists more (`1798884257`, `1798884269`).
 
 ## A product's BF16 result rounded by the packer (2027-01-02, card 1)
 

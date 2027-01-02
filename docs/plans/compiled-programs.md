@@ -97,10 +97,12 @@ session's product, and misses both lines, 150 and 220
 - **What binds.** A unit's whole strip of `A` has to arrive before its first subblock is done, and a sender takes 5.6 us a chunk where the bytes take 2.1. Neither is the kernel (202 and 340 in L1) or GDDR.
 - **`K` outermost meets both.** `compiled::Rotated` ([matmul.md](../guide/matmul.md#a-product-that-goes-round-the-grid)) keeps every unit's sums in L1 and reads nothing in front of the product: 179 TFLOPS in
   BF16 HiFi2 and 242 in BF16 × BFP8 LoFi ([log](../learnings/performance-log.md#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1)).
-- **Target:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s. With full blocks it is at 43% of the Matrix Unit at LoFi, 69% at HiFi2 and 83% at HiFi4.
-- [ ] **The gap between two kernels**, 1.0-1.2 us a chunk: a quarter of a LoFi chunk.
-- [ ] **The result**, 27-43 us in which nothing multiplies. Half the bytes as BF16, once the packer's rounding is accepted for the performance contract.
-- [ ] **The measured choice** times it against the session's products, and a model uses it.
+- **Target:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s. With full blocks, a BF16 `A` and a BF16 result it is at 45% of the Matrix Unit at LoFi, 73% at HiFi2 and 84% at HiFi4.
+- [ ] **`A` in BFP8** halves `A`'s bytes and lets 20 chunks fit where 40 did: 57% at LoFi, 76% at HiFi2, 86% at HiFi4 ([log](../learnings/performance-log.md#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1)). Needed first: what it does to a model's answers, and who packs such an `A`.
+- [ ] **Programs and command lists**, and what a chunk costs inside the kernels: with nothing read, sent or written LoFi still takes 173 us of its 224, for 127 of pairs ([log](../learnings/performance-log.md#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1)).
+- [ ] **The traffic**, the result among it: 50 us of the 224, of which the waits are 6 at most.
+- [ ] **Inference traces do not use it.** Training captures do (`Rotated::pays`). In a prompt it is worth 2% on SmolLM2-1.7B and under 1% on Qwen4's
+  first four layers ([log](../learnings/performance-log.md#wide-rotated-products-and-what-rotated-products-give-a-prompt-2027-01-02-card-1)): their time goes to attention's reads and to the experts.
 
 ### 1.4 Practical Test B — Multi-op decoder subgraph (Muse Glimmer or SmolLM2-1.7B)
 

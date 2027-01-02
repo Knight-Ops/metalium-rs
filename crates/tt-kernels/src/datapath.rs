@@ -48,6 +48,7 @@ pub use packed_formats::{
 #[cfg(any(test, feature = "test-probes"))]
 pub use reset::{empty_flag_stack, vector_unit_registers};
 pub use reset::{release_semaphores, src_feeder, thread_state_reset, vector_unit_reset};
+pub(crate) use row_pack::pack_adcs_from_zero;
 pub use row_pack::{
     pack_face_order_body, pack_face_order_config, pack_face_order_config_as,
     pack_rows_untilized_body, pack_rows_untilized_config, pack_run_tiles, pack_tile_body,

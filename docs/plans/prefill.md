@@ -110,7 +110,8 @@ Do not use the cards for these until the hold is lifted.
 
 - [ ] **Dense `A` multicast from spare units.** Built as `compiled::Gemm`; below, what it gives a chunk's products.
 - [ ] **Compiled products for 1,024 rows and more.** `compiled::Gemm` runs them 1.6-2x faster than the session's schedules where `B` is BF16 or the fidelity LoFi, and level with a BFP8 `B` at HiFi2
-  ([log](../learnings/performance-log.md#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1)). Nothing chooses them yet: the measured choice should time them.
+  ([log](../learnings/performance-log.md#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1)). Nothing chooses them in an inference trace, and `compiled::Rotated`,
+  faster still, gives a whole prompt 2% at most ([log](../learnings/performance-log.md#wide-rotated-products-and-what-rotated-products-give-a-prompt-2027-01-02-card-1)).
 - [ ] **Products of short chunks.** At 128-256 rows a layer's products use 32-74 of 120 units and read `A` again 23-59
   times. Spreading them over the grid lost. Skipping the repeated reads bounds the gain at 5.8-6.0 ms a chunk on
   SmolLM2-1.7B.
