@@ -833,6 +833,7 @@ fn a_streamed_pairs_batches_keep_the_credit_protocols_order() {
             arrive,
             batches: b,
             nc,
+            nc_log: _,
         } in &units
         {
             let at = |i: usize| format!("{what}: unit {u} batch {i} of {}", b.len());

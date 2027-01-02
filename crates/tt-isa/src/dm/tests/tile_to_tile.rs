@@ -141,6 +141,7 @@ fn a_multicast_sets_a_credit_word_only_whole_and_only_from_one() {
             from: w0,
             len: 16,
             run: false,
+            tell: None,
         })
     );
     assert_eq!(mc(w3, w0, 16).map(|_| ()), Ok(()));
@@ -152,6 +153,40 @@ fn a_multicast_sets_a_credit_word_only_whole_and_only_from_one() {
     assert_eq!(mc(0x4_0000, w0, 16), Err(MoverError::ALIGNMENT));
     let past = credit_word(CREDIT_WORDS - 1) + 16;
     assert_eq!(mc(past, past, 16), Err(MoverError::ALIGNMENT));
+}
+
+/// A multicast may tell its tiles of itself in one of its tile's credit words, and at no other address.
+#[test]
+fn a_multicast_tells_in_a_credit_word_and_nowhere_else() {
+    use super::*;
+    let base = crate::l1::LISTED.base as u32;
+    let mc = |tell: u32| {
+        let corners = Corners {
+            start: (1, 2),
+            end: (3, 2),
+        };
+        let e = [
+            op::WRITE_L1_MCAST,
+            corners.bits(),
+            tell,
+            base,
+            base,
+            64,
+            0,
+            0,
+        ];
+        Entry::decode(0xFF, e)
+    };
+    let word = credit_word(2);
+    assert!(matches!(mc(0), Ok(Entry::L1Multicast { tell: None, .. })));
+    assert!(matches!(
+        mc(word),
+        Ok(Entry::L1Multicast { tell: Some(at), .. }) if at.get() == word
+    ));
+    let past = credit_word(CREDIT_WORDS - 1) + 16;
+    for bad in [word + 4, base, past, credit_word(0) - 16, 1] {
+        assert_eq!(mc(bad), Err(MoverError::ALIGNMENT), "{bad:#x}");
+    }
 }
 
 /// A multicast entry may move a strip of up to [`MCAST_LEN_MAX`] bytes (NC issues it as
@@ -226,6 +261,7 @@ fn a_multicast_decodes_only_over_tensix_columns() {
             from: 0x4_0000,
             len: 64,
             run: false,
+            tell: None,
         })
     );
     assert_eq!(mc((10, 2), (14, 11), 4096).map(|_| ()), Ok(()));

@@ -175,12 +175,13 @@ pub(super) fn exec(me: (u8, u8), usable: u32, w: [u32; 8]) -> Result<(), MoverEr
             from,
             len,
             run,
+            tell,
         } => {
             if !IS_NC {
                 return Err(MoverError::DIRECTION);
             }
             let since = nc_clock();
-            multicast_l1(me, start, end, [to, from, len], run)?;
+            multicast_l1(me, start, end, [to, from, len], run, tell)?;
             nc_waited(tt_isa::dataflow::NcWait::Issue, since);
         }
         Entry::Kernel {

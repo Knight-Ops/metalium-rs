@@ -194,6 +194,9 @@ pub enum LoopError {
     /// program.
     #[error("block repeat {0:?} does not fit the runner's table")]
     Field(Loop),
+    /// A loop over the whole program, which the runner would push once.
+    #[error("block repeat {0:?} leaves no word of its program outside")]
+    Whole(Loop),
     /// Two loops overlap without one holding the other, or one is three deep.
     #[error("block repeats {0:?} and {1:?} neither disjoint nor nested once")]
     Nesting(Loop, Loop),
@@ -355,7 +358,7 @@ pub enum FuseError {
     Differs,
 }
 
-/// The runner's rules: at most `MAX` loops, inside the program, any two
+/// The runner's rules: at most `MAX` loops, inside the program and none of them all of it, any two
 /// disjoint or one inside the other, at most two deep.
 pub fn check(ls: &[Loop], len: u32) -> Result<(), LoopError> {
     if ls.len() > loops::MAX {
@@ -364,6 +367,9 @@ pub fn check(ls: &[Loop], len: u32) -> Result<(), LoopError> {
     for &l in ls {
         if l.end() > len || loops::entry(l.start, l.len, l.count).is_none() {
             return Err(LoopError::Field(l));
+        }
+        if (l.start, l.end()) == (0, len) && l.count > 1 {
+            return Err(LoopError::Whole(l));
         }
     }
     for &a in ls {
@@ -546,6 +552,23 @@ mod tests {
 
     fn imm(v: &[Instruction]) -> Vec<u32> {
         v.iter().map(|i| i.operand("Imm16").unwrap()).collect()
+    }
+
+    /// The runner takes a loop as long as the span it walks for that span itself.
+    #[test]
+    fn a_loop_over_the_whole_program_is_refused() {
+        let all = Loop {
+            start: 0,
+            len: 4,
+            count: 2,
+        };
+        let code = |words, l| Code {
+            ins: ins(words),
+            loops: vec![l],
+        };
+        assert_eq!(code(4, all).stored(), Err(LoopError::Whole(all)));
+        assert!(code(5, all).stored().is_ok());
+        assert!(code(4, Loop { count: 1, ..all }).stored().is_ok());
     }
 
     #[test]

@@ -66,6 +66,7 @@ mod capture;
 mod capture_end;
 mod claim;
 mod clears;
+mod compiled;
 mod counters;
 mod dataflow;
 mod deferred;

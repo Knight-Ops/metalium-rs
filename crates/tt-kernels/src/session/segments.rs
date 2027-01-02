@@ -363,7 +363,9 @@ fn l1_footprint(entries: &[[u32; 8]], gather: bool) -> Option<Vec<std::ops::Rang
                 // A stream's credit touches its counters, no slot; a multicast sender's writes
                 // read its own slots (`tile_op::multicast`).
                 Entry::Buffer { .. } => {}
-                Entry::L1Multicast { from, len, .. } if !gather => {
+                Entry::L1Write { from, len, .. } | Entry::L1Multicast { from, len, .. }
+                    if !gather =>
+                {
                     ranges.push(u64::from(from)..u64::from(from) + u64::from(len));
                 }
                 _ => return None,

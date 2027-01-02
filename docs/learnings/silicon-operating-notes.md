@@ -431,8 +431,10 @@ Small moves are bound by the mover's software for each request, not by bytes. Ap
 - NC streams out at most about 34 GB/s. Settling a run of multicasts once, not a request at a time
   (`dm::MCAST_RUN_ACKS`), took 40% less time, but is no longer done ([a multicast that never
   ends](#a-multicast-that-never-ends)): an entry's own requests are linked instead.
-- Large multicasts from several senders serialise even into disjoint rectangles (512 KiB: 18.6 us from one sender,
-  153.8 from eight). One 64-byte multicast a row from each of 64 units cost 250 us where GDDR took 14.
+- **Multicasts serialise where their trees meet, not otherwise.** Eight senders inside the grid took 153.8 us for what one
+  sends in 18.6. Four senders, each beside its own 4x8 rectangle, keep 55 GB/s each, against 56-59 for one alone
+  (`probe_l1_region::p3b_`, 256 KiB an entry; 64 GB/s into one tile, and 14-18 in entries of 16 KiB). So seat a sender in line with its rectangle, with no
+  other's tiles between. One 64-byte multicast a row from each of 64 units cost 250 us where GDDR took 14.
 - **A few holders beat a multicast of many small pieces.** Producers unicast to 2-4 holders and readers pull the whole
   row: as cheap as GDDR when idle, 2-3x cheaper under a stream (`Tensor::grouped_rows` holds rows a group).
 

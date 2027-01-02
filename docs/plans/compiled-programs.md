@@ -46,8 +46,8 @@ Measured gaps from the [scoreboard](../learnings/performance-scoreboard.md) and
 
 | Workload | Ours | Gap / Ceiling | What binds |
 |---|---|---|---|
-| GEMM `[2048,8192] @ [8192,2048]` (BF16 HiFi4 / BF16 HiFi2 / BF16 × BFP8 LoFi) | 55.9 / 56.0 / 68.0 TFLOPS | 2.1–4.0x behind tt-metal (117 / 204 / 270) | reads; past them T0's loop (section 1.3) |
-| GEMM `[2048,2048] @ [2048,16384]` (BF16 HiFi2 / BF16 × BFP8 LoFi) | 70.5 / 100.0 TFLOPS | 1.7–1.8x behind tt-metal (122 / 183) | reads, partial reload, packs |
+| GEMM `[2048,8192] @ [8192,2048]` (BF16 HiFi4 / BF16 HiFi2 / BF16 × BFP8 LoFi) | 69 / 72 / 101 TFLOPS; compiled 115 / 179 / 242 | level to 1.15x behind tt-metal (117 / 204 / 270) | the gap between kernels; the result (section 1.3) |
+| GEMM `[2048,2048] @ [2048,16384]` (BF16 HiFi2 / BF16 × BFP8 LoFi) | 72 / 106 TFLOPS; compiled 144 / 202 | ahead of tt-metal (122 / 183) when compiled | the senders' cycle |
 | Muse Glimmer 1.5 decode round (4 users, 8 drafted, 2 cards, *P*) | 68.0 ms (`1798462886`) | 46% of 31.4 ms memory floor (2.2x ratio) | weight reads and compute run largely serially across ops |
 | SmolLM2-1.7B batch-1 decode (*P*, 1 card) | 7.54–7.58 ms | 2.7 ms in 152 small ops + 1.67 ms in barriers (of 7.66 ms profiled) | op dispatch boundaries and cross-op barriers |
 
@@ -68,43 +68,19 @@ Three concrete architectural ceilings produce these gaps today:
 **Goal.** Prove with silicon numbers that a small, agent-synthesized Rust micro-compiler emitting checked L2/L3
 artifacts directly into `Session` beats the generic path while preserving 100% of existing safety guarantees.
 
-### 1.1 Direct L2/L3 submission API
+### 1.1 Direct L2/L3 submission API: built
 
-**Visibility and quality constraints.** In `crates/tt-kernels/src/lib.rs`, `barriers`, `channel`, `code`, `datapath`,
-`graph`, `l1`, `loops`, `residency`, `shortlist`, and `tile_op` are crate-private in shipped builds (exposed only under
-`#[cfg(any(test, feature = "test-probes"))]`), `code::Programs::new` is `pub(crate)`, and `Numerics` lives in `burn-tt`
-(`crates/burn-tt/src/numerics.rs`), not `tt-kernels`. `CompiledProgram` must expose a minimal, checked public façade
-or builder in `tt_kernels::compiled` (or deliberately promote only the minimal checked descriptor types) while keeping
-`burn_tt::Numerics` at the `burn-tt` / `CompiledCatalog` boundary. Follow `xtask/quality-ratchet.toml` (`unwraps = 0`,
-`panics = 0`, `expects = 0`, `undocumented_unsafe = 0`, and all `TT_*` env reads in `config.rs`), narrow addresses and
-lengths via `l1::address` / `DramRange::len32`, and propagate typed `tt_isa::dm::MoverError` from `dm::check_pair`.
+`tt_kernels::compiled::CompiledProgram` and `Session::submit_compiled` ([matmul.md](../guide/matmul.md#compiled-programs)). Before any tile is touched, a program's L1 plans, mover lists, role programs,
+tiles and multicast trees are checked, and its credits are run to the end on the host over the lists themselves: a program declares no channel graph beside them, so the two
+cannot disagree. Units with different jobs, some of them without a kernel, queue as one op. `step510`'s forged programs are its negative controls.
 
-- Add NEW `crates/tt-kernels/src/compiled.rs` defining `CompiledProgram`:
-  - Declared tensor inputs/outputs (`graph::Declared`) and padding contract (`tensor::OpPadding` in
-    `crates/tt-kernels/src/tensor/padding.rs`).
-  - Per-unit `l1::Requirements` plans (never raw unchecked addresses).
-  - Explicit `channel::Graph` describing local streams, cross-unit credit rings, and multicast rectangles.
-  - Per-unit mover lists (`dm_b` / `dm_nc` records), `code::Programs`, semaphore initializers, and contract tag
-    (`burn_tt::Numerics` mapped at the `burn-tt` layer).
-- Add `Session::submit_compiled` in NEW `crates/tt-kernels/src/session/compiled.rs` (wired through
-  `crates/tt-kernels/src/session/submit.rs`) that unconditionally enforces before touching any tile:
-  - `l1::check` (`crates/tt-kernels/src/l1.rs`) and `tt_isa::l1::{LISTED, TRACE_ARENA}` bounds on every unit;
-  - `channel::Graph::check` (rate balance and deadlock freedom);
-  - `dm::check_pair` (returning `Result<(), tt_isa::dm::MoverError>`) on every mover list and `tt_isa::ttinsn::validate` + `execute` on any fused T1 code;
-  - live ARC grid legality for every unit coordinate and multicast rectangle (zero harvested-tile accesses; no
-    overlapping multicast trees on one NoC);
-  - full integration with trace capture (`crates/tt-kernels/src/session/capture.rs`), `OpDesc` recording
-    (`crates/tt-kernels/src/graph.rs`), and `cargo xtask profile`.
-- Extend `crates/tt-kernels/src/session/linking.rs` (or add a dedicated heterogeneous-team queuing path in
-  NEW `crates/tt-kernels/src/session/compiled.rs`) so linked heterogeneous core teams—e.g., dedicated reader/multicast
-  hubs with no compute chunks paired with compute rectangles—queue without host-side deadlock, proven safe by
-  `channel::Graph::check`.
+Left for Phase 2: declared padding of a result, and a contract tag in `burn-tt`.
 
 ### 1.2 Tight verification and profiling harness for synthesis
 
 Every compiled-program candidate runs through one standard 4-stage loop:
 
-1. **Host static checks** (milliseconds): `l1::check`, `channel::Graph::check`, `dm::check_pair`, `ttinsn::validate`.
+1. **Host static checks** (milliseconds): those of 1.1.
 2. **`ttsim` equivalence gate** (seconds): compare against the generic `Session` / Burn oracle, plus planted negative
    controls (dropped credit, swapped strip, wrong stride).
 3. **Silicon equivalence + A/B/B/A timing:** `cargo xtask bench --release` (median after warmup) plus
@@ -114,22 +90,17 @@ Every compiled-program candidate runs through one standard 4-stage loop:
 
 ### 1.3 Practical Test A — Specialized prefill GEMM micro-compiler
 
-**The bound clears both lines; not built.** With every operand in L1 the weight stream's kernel reaches 332 TFLOPS in BF16 × BFP8 LoFi (line
-220) and 182 in BF16 HiFi2 (line 150)
-([log](../learnings/performance-log.md#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1)). With today's feed it
-gives 156-167 and 106, so the feed binds next, then the chunk boundary, where all three roles drain and meet.
+`compiled::Gemm` cuts a product over units that compute and units that only read and multicast. On `[2048,8192] @ [8192,2048]` it reaches 126 TFLOPS in BF16 HiFi2 and 181 in BF16 × BFP8 LoFi, 1.75-1.8x the
+session's product, and misses both lines, 150 and 220
+([log](../learnings/performance-log.md#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1)).
 
-- **Targets:** `[2048,8192] @ [8192,2048]` and `[2048,2048] @ [2048,16384]` in BF16 HiFi2 and BF16 × BFP8 LoFi.
-- **Implementation:** A compact (<1,500-line) specialized generator in NEW
-  `crates/tt-kernels/src/compiled/gemm_mcast.rs` emitting explicit NoC-row-aligned reader/multicast hubs outside the
-  compute rectangles, tuned L1 double-buffered rings, `Dst` subblock half-sync, and optimal `K` blocking via
-  `CompiledProgram`.
-- **Gate:** NEW `crates/tt-tests/tests/step510_compiled_gemm.rs` (`ttsim` small-shape equivalence + negative controls;
-  silicon full-shape equivalence + TFLOPS bench).
-- **Success / kill line:** Bit-exact under *R* / within derived bound under *P*, AND **>= 150 TFLOPS BF16 HiFi2** and
-  **>= 220 TFLOPS BF16 × BFP8 LoFi** on `[2048,8192] @ [8192,2048]` (closing >= 50% of the gap to tt-metal). If it
-  misses, profile whether B's record overhead, T0/T2 push rate, or partial reloads bind—feeding directly into Phase 3's
-  entry decision.
+- **What binds.** A unit's whole strip of `A` has to arrive before its first subblock is done, and a sender takes 5.6 us a chunk where the bytes take 2.1. Neither is the kernel (202 and 340 in L1) or GDDR.
+- **`K` outermost meets both.** `compiled::Rotated` ([matmul.md](../guide/matmul.md#a-product-that-goes-round-the-grid)) keeps every unit's sums in L1 and reads nothing in front of the product: 179 TFLOPS in
+  BF16 HiFi2 and 242 in BF16 × BFP8 LoFi ([log](../learnings/performance-log.md#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1)).
+- **Target:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s. With full blocks it is at 43% of the Matrix Unit at LoFi, 69% at HiFi2 and 83% at HiFi4.
+- [ ] **The gap between two kernels**, 1.0-1.2 us a chunk: a quarter of a LoFi chunk.
+- [ ] **The result**, 27-43 us in which nothing multiplies. Half the bytes as BF16, once the packer's rounding is accepted for the performance contract.
+- [ ] **The measured choice** times it against the session's products, and a model uses it.
 
 ### 1.4 Practical Test B — Multi-op decoder subgraph (Muse Glimmer or SmolLM2-1.7B)
 

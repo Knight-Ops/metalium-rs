@@ -2,7 +2,7 @@
 
 use crate::code::Programs;
 use crate::runtime;
-use crate::tensor::{self, Step, TensorError};
+use crate::tensor::{self, Step, TensorError, TransferBatch};
 
 /// [`crate::program_cache::admitted`], for a cache of `cache` bytes.
 pub(super) fn admitted(words: usize, cache: u64) -> bool {
@@ -56,8 +56,8 @@ pub(crate) type LinkedGroups = Vec<Vec<Option<Vec<Step>>>>;
 /// unit sits a round out ([`crate::tile_op::distribute::Shared`]), a segment waits only on the
 /// same round's or earlier.
 ///
-/// A job is a block a chunk (a gather list, a kernel, a scatter list); every job of the op has
-/// as many chunks, and a group is as many chunks as the longest unit's fit one list. Jobs of
+/// A job is a block a chunk (a gather list, a kernel, a scatter list), or, on a unit that only hands
+/// data on, one [`Step::Transfer`] of a batch a chunk; every job of the op has as many chunks, and a group is as many chunks as the longest unit's fit one list. Jobs of
 /// different chunk counts are taken only where each unit has one, and it is one list. A unit's first
 /// job may lead with a list read ahead ([`tensor::BUSY_PREFETCH`]), which waits on no unit: where any
 /// does, those lists are a round of their own before the first, a hole on a unit without one.
@@ -91,7 +91,7 @@ pub(crate) fn linked_groups(
         }
         unit.extend(
             cuts.windows(2)
-                .map(|w| Some(job[3 * w[0]..3 * w[1]].to_vec())),
+                .map(|w| Some(chunks_between(job, w[0]..w[1]))),
         );
     }
     // Trailing holes stand for nothing.
@@ -128,6 +128,62 @@ fn split_lead(job: &[Step]) -> (&[Step], &[Step]) {
     let leads =
         matches!(job.first(), Some(Step::List { what, .. }) if *what == tensor::BUSY_PREFETCH);
     job.split_at(usize::from(leads))
+}
+
+/// The batches of a job that only hands data on, a chunk each ([`linked_groups`]).
+fn sent_alone(job: &[Step]) -> Option<&[TransferBatch]> {
+    match job {
+        [Step::Transfer { batches, .. }] => Some(batches),
+        _ => None,
+    }
+}
+
+/// How many chunks a job has, its list read ahead aside. Refused where it is not whole ones.
+fn chunks_of(job: &[Step]) -> Result<usize, TensorError> {
+    if let Some(batches) = sent_alone(job) {
+        return Ok(batches.len());
+    }
+    let blocks = job.chunks_exact(3);
+    if !blocks.remainder().is_empty() {
+        return Err(refused_link("a job is not whole chunks"));
+    }
+    let chunks = blocks.len();
+    let whole = |block: &[Step]| {
+        matches!(
+            block,
+            [Step::List { .. }, Step::Kernel { .. }, Step::List { .. }]
+        )
+    };
+    match blocks.into_iter().all(whole) {
+        true => Ok(chunks),
+        false => Err(refused_link(
+            "a chunk is not a gather, a kernel and a scatter",
+        )),
+    }
+}
+
+/// The mover entries of `job`'s chunk `c`.
+fn chunk_entries(job: &[Step], c: usize) -> usize {
+    match sent_alone(job) {
+        Some(batches) => batches[c].read.len() + batches[c].write.len(),
+        None => list_entries(&job[3 * c..3 * c + 3]),
+    }
+}
+
+/// `job`'s chunks `range`, as a job.
+fn chunks_between(job: &[Step], range: std::ops::Range<usize>) -> Vec<Step> {
+    match job {
+        [Step::Transfer {
+            what,
+            depth,
+            batches,
+        }] => vec![Step::Transfer {
+            what,
+            depth: *depth,
+            batches: batches[range].to_vec(),
+        }],
+        _ => job[3 * range.start..3 * range.end].to_vec(),
+    }
 }
 
 /// The mover entries of `steps`' lists.
@@ -172,23 +228,10 @@ impl LinkedShape {
                 }
                 leads = true;
             }
-            if job.len() % 3 != 0 {
-                return Err(refused_link("a job is not whole chunks"));
-            }
-            uneven |= *chunks.get_or_insert(job.len() / 3) != job.len() / 3;
-            for block in job.chunks(3) {
-                let (
-                    Step::List { entries: g, .. },
-                    Step::Kernel { .. },
-                    Step::List { entries: s, .. },
-                ) = (&block[0], &block[1], &block[2])
-                else {
-                    return Err(refused_link(
-                        "a chunk is not a gather, a kernel and a scatter",
-                    ));
-                };
-                widest = widest.max(g.len() + s.len());
-            }
+            let of_job = chunks_of(job)?;
+            uneven |= *chunks.get_or_insert(of_job) != of_job;
+            let entries = (0..of_job).map(|c| chunk_entries(job, c));
+            widest = entries.fold(widest, usize::max);
         }
         Ok(chunks.map(|chunks| Self {
             chunks,
@@ -226,8 +269,7 @@ impl LinkedShape {
             }
             return Ok(cuts);
         }
-        let entries =
-            |job: &tensor::Job, c: usize| list_entries(&job[3 * c..3 * c + 3]) + LINKED_CHUNK;
+        let entries = |job: &tensor::Job, c: usize| chunk_entries(job, c) + LINKED_CHUNK;
         let starts: Vec<usize> = (0..chunks).filter(|&c| !held(c)).chain([chunks]).collect();
         let fits = |a: usize, b: usize| {
             let whole = |job: &tensor::Job| {
@@ -267,9 +309,11 @@ fn whole_jobs(
     leads: bool,
 ) -> Result<LinkedGroups, TensorError> {
     let whole = |job: &tensor::Job| {
-        let chunks = job.len() / 3;
-        let entries = list_entries(job) + chunks * LINKED_CHUNK + LINKED_LIST;
-        entries <= tt_isa::dm::LIST_MAX as usize && chunks <= GROUP_MAX
+        let of_chunk = |c| chunk_entries(job, c) + LINKED_CHUNK;
+        chunks_of(job).is_ok_and(|chunks| {
+            let entries = (0..chunks).map(of_chunk).sum::<usize>() + LINKED_LIST;
+            entries <= tt_isa::dm::LIST_MAX as usize && chunks <= GROUP_MAX
+        })
     };
     if leads || jobs.len() > units || !jobs.iter().all(whole) {
         return Err(refused_link(

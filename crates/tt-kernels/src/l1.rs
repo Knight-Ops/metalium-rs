@@ -749,6 +749,11 @@ impl Placed {
         self.plan.addr(self.req.buf(name)) + self.by
     }
 
+    /// [`check`] of the plan, as it was made, against its requirements and `arena`.
+    pub(crate) fn check(&self, arena: Region) -> Result<(), String> {
+        check(&self.req, &self.plan, arena)
+    }
+
     /// The semaphore declared as `name`.
     pub fn semaphore(&self, name: &str) -> Semaphore {
         self.plan.semaphore(self.req.sem(name))

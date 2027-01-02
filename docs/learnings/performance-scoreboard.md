@@ -127,8 +127,9 @@ Slope-timed on the card's session unless named; 120 tiles, card 0. TFLOPS:
 |---|--:|
 | `[2048,2048] @ [2048,16384]`, BF16 x BF16 HiFi2 | **70.5** (`1795725862`, 2026-11-26); 2-D multicast `[7,8,7]`, opt-in, 82.7 (`1795726139`) |
 | the same, BF16 x BFP8 LoFi | **100.0** (`1795725862`); 2-D multicast 89.4, or 96.2 at `[8,4,9]` (`1794757949`) |
-| `[2048,8192] @ [8192,2048]`, F32 x BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 49.3 / 56.0 / 68.0 (`1794330574`, 2026-11-10) |
-| the same, in the weight-stream kernel, which the chooser does not offer here: BF16 HiFi2 / BF16 x BFP8 LoFi | 105 / 149 (`1798777109`, `1798777120`, card 1, 2027-01-01) |
+| `[2048,8192] @ [8192,2048]`, F32 x BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 49.3 (`1794330574`, 2026-11-10) / 72 / 101 (`1798843520`, card 1, 2027-01-01) |
+| the same, compiled (`Session::compile_gemm`, which nothing chooses by itself): BF16 HiFi2 / BF16 x BFP8 LoFi | **126 / 181** (`1798844670`, card 1, 2027-01-01) |
+| `[2048,2048] @ [2048,16384]`, compiled: BF16 HiFi2 / BF16 x BFP8 LoFi | **144 / 202** (`1798843561`, card 1, 2027-01-01) |
 | Through Burn with an F32 `B`, *R* (`matmul_throughput`): the two shapes above | 30.4 / 14.5 (`1793388902`, 2026-10-30) |
 
 ## Parity with tt-metal, same card
@@ -144,8 +145,8 @@ differ, tt-metal's published numbers and how to run the comparison again:
 | decode, batch 32 | **17.2-17.4 ms**, 1,842-1,861 tokens/s | 24.82 ms, 1,289 tokens/s | 1.43x ahead after 32 tokens; 0.87x after 256, measured before streamed blocks |
 | prefill, ~128 tokens | 4,832 tokens/s | ~6,600 tokens/s (first token after 18.3 ms) | 1.4x behind |
 | LoRA step of SmolLM2-1.7B, 4 x 256 tokens, rank 16 (tt-train `a11d86c19d3`, card 0, 2027-01-02) | 394 ms *R*, 359 *P*, F32 activations | **222 ms**, all BF16 HiFi4, 110 tiles | 1.6-1.8x behind |
-| GEMM `2048x8192x2048`, BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 55.9 / 56.0 / 68.0 TFLOPS | 117 / 204 / 270 (315 with a BFP8 `A`) | 2.1-4.0x behind |
-| GEMM `2048x2048x16384`, BF16 HiFi2 / BF16 x BFP8 LoFi | 70.5 / 100.0 TFLOPS | 122 / 183 (192 with a BFP8 `A`) | 1.7-1.8x behind |
+| GEMM `2048x8192x2048`, BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 69 / 72 / 101 TFLOPS; compiled **115 / 179 / 242** | 117 / 204 / 270 (315 with a BFP8 `A`) | 1.0-1.15x behind when compiled |
+| GEMM `2048x2048x16384`, BF16 HiFi2 / BF16 x BFP8 LoFi | 72 / 106 TFLOPS; compiled 144 / 202 | 122 / 183 (192 with a BFP8 `A`) | 1.1-1.2x ahead |
 | Decode products, 24 layers and head, 32 rows, derived sums | 10.67 ms BF16 x BFP8 HiFi2, 10.68 LoFi (`1794332034`, before streamed blocks) | 6.41 BFP8 HiFi2, 4.22 BFP8 LoFi | 1.7-2.5x behind |
 | Decode products, one row | 6.99 ms BF16 x BFP8 HiFi2 (`1794348097`) | not measured | |
 | Qwen3.5-4B decode, batch 1 | **26.61 ms**, host | 38.0 ms on the card, 44-46 host | 0.70x its card time |
