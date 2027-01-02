@@ -87,6 +87,8 @@ pub struct Without {
     pub more_lists: usize,
     /// A step's kernel starting before the one before it is done.
     pub overlap: bool,
+    /// How many times more a step's program runs its kernel: what a kernel costs, apart from its program.
+    pub repeats: u32,
 }
 
 static WITHOUT: crate::probe::Probe<Without> = crate::probe::Probe::unset();
@@ -336,24 +338,34 @@ impl Kernels {
             Arithmetic,
             (MatmulSemaphores, ReloadSemaphores, Semaphore),
             bool,
+            u32,
         );
         static KEPT: KeptPrograms<Key, Option<Programs>> =
             KeptPrograms::new("rotated matmul programs");
-        let apart = without().overlap;
-        let made = KEPT.get_or_build((chunk, self.how, self.sems, apart), (), |keep, key, ()| {
-            let (chunk, how, (pack, reload, done), apart) = key;
-            match chunk {
-                Some(chunk) => {
-                    let made = accumulating_kernel(chunk, *how, (*pack, *reload));
-                    // A result's kernel reads the sums that the one before it packs.
-                    made.map(|(roles, family)| match *apart || chunk.result.is_some() {
-                        true => keep.programs(roles),
-                        false => keep.programs(roles).overlapped(keep, *done, family),
-                    })
+        let Without {
+            overlap: apart,
+            repeats,
+            ..
+        } = without();
+        let made = KEPT.get_or_build(
+            (chunk, self.how, self.sems, apart, repeats),
+            (),
+            |keep, key, ()| {
+                let (chunk, how, (pack, reload, done), apart, repeats) = key;
+                match chunk {
+                    Some(chunk) => {
+                        let made = accumulating_kernel(chunk, *how, (*pack, *reload));
+                        // A result's kernel reads the sums that the one before it packs.
+                        let made = made.map(|(roles, family)| (repeated(roles, *repeats), family));
+                        made.map(|(roles, family)| match *apart || chunk.result.is_some() {
+                            true => keep.programs(roles),
+                            false => keep.programs(roles).overlapped(keep, *done, family),
+                        })
+                    }
+                    None => Some(keep.programs(Default::default())),
                 }
-                None => Some(keep.programs(Default::default())),
-            }
-        });
+            },
+        );
         made.ok_or_else(|| {
             TensorError::Shape(format!(
                 "a rotated product: no kernel for {chunk:?} in {:?}",
@@ -361,6 +373,29 @@ impl Kernels {
             ))
         })
     }
+}
+
+/// `roles` run `1 + more` times, each behind a word that no loop holds.
+fn repeated((ins, loops): crate::code::LoopedRoles, more: u32) -> crate::code::LoopedRoles {
+    use crate::code::Loop;
+    if more == 0 {
+        return (ins, loops);
+    }
+    let count = more + 1;
+    let loops = [0, 1, 2].map(|t| {
+        let all = Loop {
+            start: 1,
+            len: ins[t].len() as u32,
+            count,
+        };
+        let inner = loops[t].iter().map(|l| Loop {
+            start: l.start + 1,
+            ..*l
+        });
+        std::iter::once(all).chain(inner).collect()
+    });
+    let ins = ins.map(|ins| std::iter::once(tt_isa::sfpu::nop()).chain(ins).collect());
+    (ins, loops)
 }
 
 impl Lists<'_> {

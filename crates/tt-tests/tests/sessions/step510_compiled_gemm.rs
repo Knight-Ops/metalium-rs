@@ -293,7 +293,7 @@ fn each_forgery<T: tt_device::Transport>(
 
 /// What `TT_GEMM_WITHOUT=1` leaves out of a rotated product's traffic, a case at a time.
 #[cfg(feature = "silicon")]
-fn arms() -> [(&'static str, tt_kernels::compiled::Without); 13] {
+fn arms() -> [(&'static str, tt_kernels::compiled::Without); 17] {
     let none = tt_kernels::compiled::Without::default();
     let all = tt_kernels::compiled::Without {
         a_reads: true,
@@ -304,6 +304,7 @@ fn arms() -> [(&'static str, tt_kernels::compiled::Without); 13] {
         result: true,
         more_lists: 0,
         overlap: false,
+        repeats: 0,
     };
     [
         (
@@ -372,6 +373,22 @@ fn arms() -> [(&'static str, tt_kernels::compiled::Without); 13] {
                 overlap: true,
                 ..none
             },
+        ),
+        (
+            "anything, 2 times",
+            tt_kernels::compiled::Without { repeats: 1, ..all },
+        ),
+        (
+            "anything, 3 times",
+            tt_kernels::compiled::Without { repeats: 2, ..all },
+        ),
+        (
+            "anything, 4 times",
+            tt_kernels::compiled::Without { repeats: 3, ..all },
+        ),
+        (
+            "anything, 6 times",
+            tt_kernels::compiled::Without { repeats: 5, ..all },
         ),
         (
             "anything, nor overlap",
