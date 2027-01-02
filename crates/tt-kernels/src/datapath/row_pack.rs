@@ -50,6 +50,11 @@ const _: () = assert!(MAX_PACK_OUT_STRIDE_BYTES == 65_520);
 const _: () =
     assert!(pack0::PCK0_ADDR_CTRL_ZW_REG_1_Zstride.max_value() & !15 == MAX_PACK_OUT_STRIDE_BYTES);
 
+/// What the packer's output counters reach: their sum of counter times stride wraps here, 18 bits of bytes, so a
+/// tile or a row that far on or further lands this much before its place (`step369_pack_rows`,
+/// `the_output_counters_wrap_at_eighteen_bits`).
+pub const PACK_OUT_REACH_BYTES: u32 = 1 << 18;
+
 /// Why a row pack was refused, before any configuration word was written.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum PackRowsError {
@@ -67,6 +72,8 @@ pub enum PackRowsError {
     Dst { row: u32, tiles: u32 },
     /// The output runs past the end of L1.
     BeyondL1 { end: u64 },
+    /// The last tile or row starts this far from the first, past [`PACK_OUT_REACH_BYTES`].
+    BeyondCounter { offset: u64 },
 }
 
 fn pack_out_stride(bytes: u32) -> Result<(), PackRowsError> {
@@ -87,15 +94,24 @@ fn pack_dst_rows(row: u32, tiles: u32) -> Result<(), PackRowsError> {
     Ok(())
 }
 
-fn pack_out_span(l1: u64, bytes: u64) -> Result<(), PackRowsError> {
+/// The output from `l1` on, whose last tile or row, of `bytes`, starts `offset` after it by the counters.
+fn pack_out_span(l1: u64, offset: u64, bytes: u32) -> Result<(), PackRowsError> {
     if l1 < 16 || l1 % 16 != 0 {
         return Err(PackRowsError::NotAligned { l1 });
     }
-    let end = l1 + bytes;
+    let end = l1 + offset + u64::from(bytes);
     if end > tt_isa::tensix::L1_SIZE {
         return Err(PackRowsError::BeyondL1 { end });
     }
+    if offset >= PACK_OUT_REACH_BYTES.into() {
+        return Err(PackRowsError::BeyondCounter { offset });
+    }
     Ok(())
+}
+
+/// The most tiles `stride` bytes apart that one configuration packs ([`PACK_OUT_REACH_BYTES`]).
+pub fn pack_run_tiles(stride: u32) -> usize {
+    PACK_OUT_REACH_BYTES.div_ceil(stride.max(1)) as usize
 }
 
 /// The four pack address modifiers' increments and clears; every other field of an
@@ -168,7 +184,8 @@ fn pack_adcs_from_zero() -> [Instruction; 3] {
 }
 
 /// The packer configured once for a run of [`pack_tile_body`]s: FP32 tiles from `Dst` row `dst_row` on,
-/// the first to `l1_dest`, each next one `tile_stride_bytes` on, written as `out` ([`pack_out_code`]).
+/// the first to `l1_dest`, each next one `tile_stride_bytes` on, written as `out` ([`pack_out_code`]). At most
+/// [`pack_run_tiles`] of them.
 pub fn pack_tiles_config(
     words: &mut ConfigWords,
     l1_dest: u64,
@@ -189,7 +206,7 @@ pub fn pack_tiles_config(
         });
     }
     let before = u64::from(tiles.max(1) - 1) * u64::from(tile_stride_bytes);
-    pack_out_span(l1_dest, before + u64::from(bytes))?;
+    pack_out_span(l1_dest, before, bytes)?;
     pack_config(words, l1_dest);
     emit::built(words.set_all(&[
         (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
@@ -301,10 +318,8 @@ pub fn pack_face_order_config_as(
             needs: bytes,
         });
     }
-    pack_out_span(
-        l1_dest,
-        u64::from(tiles - 1) * u64::from(tile_stride_bytes) + u64::from(bytes),
-    )?;
+    let before = u64::from(tiles - 1) * u64::from(tile_stride_bytes);
+    pack_out_span(l1_dest, before, bytes)?;
     pack_config(words, l1_dest);
     emit::built(words.set_all(&[
         (thcon::THCON_SEC0_REG1_Out_data_format, pack_out_code(out)),
@@ -424,9 +439,11 @@ pub fn pack_rows_untilized_config(
             needs: TILE_ROW_BYTES * tiles,
         });
     }
+    let across = TILE_ROW_BYTES * (tiles - 1);
     pack_out_span(
         l1_first_row,
-        31 * u64::from(row_pitch_bytes) + u64::from(TILE_ROW_BYTES * tiles),
+        31 * u64::from(row_pitch_bytes) + u64::from(across),
+        TILE_ROW_BYTES,
     )?;
     pack_config(words, l1_first_row);
     emit::built(words.set_all(&[

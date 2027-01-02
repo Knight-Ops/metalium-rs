@@ -1,6 +1,7 @@
 //! Runs of tiles packed from `Dst`: the packer is configured at the first one, and a tile after it is
 //! one replayed body ([`crate::datapath::pack_tile_body`]), with nothing written or drained between
-//! two. A single tile, or tiles with no one distance between them in L1 and in `Dst`, are
+//! two. A run longer than the packer's counters reach is configured again where they end
+//! ([`pack_run_tiles`]: 64 slots). A single tile, or tiles with no one distance between them in L1 and in `Dst`, are
 //! [`crate::datapath::pack_tile_from_dst`]'s.
 
 use tt_isa::backend::{Before, ConfigWords};
@@ -12,8 +13,8 @@ use tt_isa::tile::L1Format;
 
 use crate::code::{Code, Loop};
 use crate::datapath::{
-    pack_tile_body, pack_tile_from_dst_as, pack_tiles_config, pack_tiles_from_first_row,
-    pack_tiles_setup, pack_with_config,
+    pack_run_tiles, pack_tile_body, pack_tile_from_dst_as, pack_tiles_config,
+    pack_tiles_from_first_row, pack_tiles_setup, pack_with_config, TILE_DST_ROWS,
 };
 use crate::emit;
 
@@ -43,13 +44,30 @@ impl PackRun {
         }
     }
 
+    /// The run in parts that one configuration packs each; `dst_rows` from a tile to the next in `Dst`.
+    fn parts(self, dst_rows: u32) -> impl Iterator<Item = PackRun> {
+        let most = pack_run_tiles(self.stride);
+        (0..self.tiles).step_by(most).map(move |first| PackRun {
+            to: self.to + first as u32 * self.stride,
+            row: self.row + first as u32 * dst_rows,
+            tiles: most.min(self.tiles - first),
+            ..self
+        })
+    }
+
     /// Each tile from the one place in `Dst`, once `computed` is posted, with `free` posted after it.
-    /// The packer is configured under the first tile's `computed`: no other role writes `Config` then.
+    /// The packer is configured under a part's first tile's `computed`: no other role writes `Config` then.
     pub(crate) fn handed_over(&self, computed: Semaphore, free: Semaphore) -> Code {
         let mut code = Code::default();
-        if self.tiles == 0 {
-            return code;
+        for part in self.parts(0) {
+            code.append(&part.part_handed_over(computed, free));
         }
+        code
+    }
+
+    /// [`Self::handed_over`] of a part.
+    fn part_handed_over(&self, computed: Semaphore, free: Semaphore) -> Code {
+        let mut code = Code::default();
         let pack = &mut code.ins;
         pack.extend(sync::take(computed, Before::PACKER));
         if self.tiles == 1 {
@@ -72,10 +90,14 @@ impl PackRun {
 
     /// The tiles of `Dst` from [`Self::row`] on, one after another.
     pub(crate) fn in_a_row(&self) -> Vec<Instruction> {
+        let parts = self.parts(TILE_DST_ROWS);
+        parts.flat_map(|part| part.part_in_a_row()).collect()
+    }
+
+    /// [`Self::in_a_row`] of a part.
+    fn part_in_a_row(&self) -> Vec<Instruction> {
         if self.tiles < 2 {
-            let one =
-                (0..self.tiles).map(|_| pack_tile_from_dst_as(self.to, self.row, self.format));
-            return one.flatten().collect();
+            return pack_tile_from_dst_as(self.to, self.row, self.format);
         }
         let tile = pack_tile_body();
         let mut pack = self.first(&tile);
@@ -133,7 +155,8 @@ mod tests {
             each
         };
         for format in [L1Format::Fp32, L1Format::Bf16] {
-            for tiles in [1, 2, 3, 33] {
+            // 64 slots are all that the packer's counters reach, 65 and 130 are not.
+            for tiles in [0, 1, 2, 3, 33, 64, 65, 130] {
                 let run = run(tiles, format);
                 let handed: Vec<_> = (whole(run, 0).into_iter())
                     .flat_map(|tile| {
