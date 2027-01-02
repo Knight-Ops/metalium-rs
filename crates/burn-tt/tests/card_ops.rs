@@ -19,9 +19,9 @@ use burn_tt::engine::*;
 use burn_tt::{
     attach, with_numerics, AttentionOperands, BlockArg, BlockMove, BoundedAttention, BoundedBias,
     BoundedKeys, BoundedSegment, BufferId, ConvEpilogue, DeltaJobs, DenseRows, Elem, Float,
-    GroupedFilter, GroupedMoe, GroupedProduct, IndexShape, MatmulArg, NormBlocks, NormScale,
-    Numerics, OnlineAttention, PartialsAttention, PartialsOperands, RoutedProduct, RowsAttention,
-    Tt, TtBackend, TtDevice, TtError, Update, WindowRows, Zeros,
+    GroupedFilter, GroupedMoe, GroupedProduct, HyperBoundary, IndexShape, MatmulArg, NormBlocks,
+    NormScale, Numerics, OnlineAttention, PartialsAttention, PartialsOperands, RoutedProduct,
+    RowsAttention, Tt, TtBackend, TtDevice, TtError, Update, WindowRows, Zeros,
 };
 use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::Fidelity;
@@ -78,6 +78,10 @@ impl StagedOps for Recorder {
 }
 
 impl EngineInfo for Recorder {
+    fn linked_units(&self) -> usize {
+        64
+    }
+
     fn supports_dram(&self) -> bool {
         true
     }
@@ -573,6 +577,11 @@ impl MoeOps for Recorder {
         Ok(self.make("hyper_read_mix", (m, w, xn, streams, fidelity), dims))
     }
 
+    fn hyper_boundary(&mut self, of: HyperBoundary, fidelity: Option<Fidelity>) -> Made2 {
+        let dims = [of.x, of.y, of.w].map(|id| self.dims[&id]);
+        Ok(self.makes("hyper_boundary", (of, fidelity), &dims))
+    }
+
     fn sum_norm_add(&mut self, ids: &[BufferId], eps: [f32; 2], then: Option<Elem>) -> Made2 {
         let dims = vec![self.dims[&ids[2]]; 1 + usize::from(then.is_some())];
         Ok(self.makes("sum_norm_add", (ids, eps, then), &dims))
@@ -850,6 +859,25 @@ fn cases<B: Backend<Device = TtDevice>>() -> Vec<Case> {
             let r = |x, c| real::<B, 3>(x, [1, 37, c], F, d);
             let w = real::<B, 2>(2.0, [64, 128], F, d);
             kept(burn_tt::hyper_read_mix(&r(1.0, 64), &w, &r(3.0, 128), 2))
+        }),
+        ("hyper_boundary", |d| {
+            let r = |x, c| real::<B, 3>(x, [1, 3, c], F, d);
+            let weight = |x, dims| real::<B, 2>(x, dims, F, d);
+            let read = burn_tt::HyperRead {
+                scale: &real(4.0, [128], F, d),
+                eps: 1e-6,
+                down: &weight(5.0, [128, 32]),
+                up: &weight(6.0, [32, 128]),
+                inject: &weight(7.0, [128, 2]),
+            };
+            burn_tt::with_numerics(burn_tt::Numerics::Performance, || {
+                kept(burn_tt::hyper_boundary(
+                    &r(1.0, 128),
+                    &r(2.0, 64),
+                    &r(3.0, 2),
+                    read,
+                ))
+            })
         }),
         ("rms_norm of one row", |d| {
             let x = real::<B, 3>(1.0, [1, 1, 128], F, d);

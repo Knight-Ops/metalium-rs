@@ -81,6 +81,19 @@ pub(crate) fn supports_batched_layout(device: TtDevice) -> bool {
     *known.get_or_init(|| run(device, |engine, _| engine.supports_batched_layout()))
 }
 
+/// How many units an op on `device` may have whose units read and write each other's L1
+/// ([`EngineInfo::linked_units`]). Asked once an attachment.
+pub(crate) fn linked_units(device: TtDevice) -> usize {
+    ensure_attached(device).unwrap_or_else(|e| panic!("{e}"));
+    let known = with_attached(|a| {
+        a.get(&device)
+            .filter(|d| d.live())
+            .map(|d| d.linked_units.clone())
+    })
+    .unwrap_or_else(|| panic!("{}", TtError::NotAttached { device }));
+    *known.get_or_init(|| run(device, |engine, _| engine.linked_units()))
+}
+
 /// Whether `device` is several cards that compute as one ([`mesh_execution`]), which waits for nothing but the first
 /// time it is asked an attachment.
 pub(crate) fn on_a_mesh(device: TtDevice) -> bool {

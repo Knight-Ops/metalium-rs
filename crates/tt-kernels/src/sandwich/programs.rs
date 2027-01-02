@@ -123,16 +123,11 @@ fn with_reciprocal(mut fin: Vec<Instruction>, rows: u32) -> Vec<Instruction> {
 
 /// Tensor rows of half a tile, its two faces side by side, and their bytes.
 pub(crate) const HALF_ROWS: u32 = 16;
-pub(super) const HALF_BYTES: u32 = 2048;
+pub(crate) const HALF_BYTES: u32 = 2048;
 
-/// [`inverse_code`] of `rows` rows, [`HALF_ROWS`] at most, whose parts' sums lie two a tile, the
-/// second part's in the tile's lower half: the same additions in the same order, so its bits.
-pub(crate) fn inverse_code_halves(
-    parts: usize,
-    cols: usize,
-    eps: f32,
-    rows: u32,
-) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
+/// The sums of `parts` parts of `rows` rows, [`HALF_ROWS`] at most, that lie two a tile, the second in
+/// the tile's lower half: a program a tile, each part added to those before it, the sum in `OUT`.
+pub(crate) fn sums_of_halves(parts: usize, rows: u32) -> Vec<Vec<Instruction>> {
     assert!(rows <= HALF_ROWS, "{rows} rows of half a tile");
     let add = |tile: usize| {
         let both = 2 * tile + 1 < parts;
@@ -150,7 +145,16 @@ pub(crate) fn inverse_code_halves(
         });
         code.expand()
     };
-    let sums = (0..parts.div_ceil(2)).map(add).collect();
+    (0..parts.div_ceil(2)).map(add).collect()
+}
+
+/// [`inverse_code`] of [`sums_of_halves`]: the same additions in the same order, so its bits.
+pub(crate) fn inverse_code_halves(
+    parts: usize,
+    cols: usize,
+    eps: f32,
+    rows: u32,
+) -> (Vec<Vec<Instruction>>, Vec<Instruction>) {
     let (_, fin) = norm::math_of_parts(0, cols, Statistic::Rms { eps }, rows);
-    (sums, with_reciprocal(fin, rows))
+    (sums_of_halves(parts, rows), with_reciprocal(fin, rows))
 }

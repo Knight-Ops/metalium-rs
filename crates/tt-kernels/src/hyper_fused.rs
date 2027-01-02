@@ -28,12 +28,17 @@ use crate::job::{slot, write_part};
 use crate::probe::Probe;
 use crate::tensor::{DramTensor, Job};
 
+mod boundary;
 mod norm_kernels;
 mod read_mix;
 mod stream_norm;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "test-probes"))]
+pub use boundary::probe_boundary_drop_part;
+pub use boundary::BoundaryShape;
+pub(crate) use boundary::{boundary, Boundary, BoundaryWork};
 pub(crate) use read_mix::hyper_read_mix;
 use read_mix::{mix_bytes, mix_widest};
 use stream_norm::strip_width;
@@ -56,6 +61,27 @@ const B_FACE1_GPR: Gpr = Gpr::R34;
 const C_GPR: Gpr = Gpr::R35;
 const UNPACK_STRIDE_GPR: Gpr = Gpr::R36;
 const SCALE_STRIDE_GPR: Gpr = Gpr::R39;
+
+/// The streams a boundary writes a block's output to: `x` (`[t, count h]`), the output `y` (`[t, h]`) and
+/// its weights `w` (`[t, count]`).
+#[derive(Clone, Copy)]
+pub struct Streams<'a> {
+    pub x: &'a DramTensor,
+    pub y: &'a DramTensor,
+    pub w: &'a DramTensor,
+    pub count: usize,
+}
+
+/// What the next block reads the streams with: the norm's scale (`[1, count h]`) and epsilon, and the
+/// three products' weights (`[count h, r]`, `[r, count h]`, `[count h, count]`).
+#[derive(Clone, Copy)]
+pub struct ReadWeights<'a> {
+    pub scale: &'a DramTensor,
+    pub eps: f32,
+    pub down: &'a DramTensor,
+    pub up: &'a DramTensor,
+    pub inject: &'a DramTensor,
+}
 
 /// What a gate leaves out of [`hyper_write_norm`], which must show in its **results**
 /// (`probe_hyper_write_norm`).

@@ -10,7 +10,7 @@ pub use attention::{
 };
 
 pub use choices::{Float, HalfCast, IndexShape, Rounding, Update};
-pub use moe::{GroupedMoe, GroupedProduct, RoutedProduct};
+pub use moe::{GroupedMoe, GroupedProduct, HyperBoundary, RoutedProduct};
 
 #[cfg(doc)]
 use crate::server::engine::{EltwiseOps, TopKOps};

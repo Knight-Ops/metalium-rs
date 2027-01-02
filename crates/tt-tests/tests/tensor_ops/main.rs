@@ -48,6 +48,7 @@ mod step45_exp_family;
 mod step46_trig;
 mod step472_vector_unit_reset;
 mod step473_eight_bit_formats;
+mod step520_hub_sums;
 mod step55_pipeline_sfpu;
 mod step62_gather_rows;
 mod step75_fpu_pooling;

@@ -114,3 +114,41 @@ impl<B> GroupedMoe<B> {
         })
     }
 }
+
+/// A hyper-connection's boundary of a few rows as one op
+/// (`tt_kernels::session::Session::hyper_boundary`): a block's output written to the streams, and the
+/// next block's input and weights read from them.
+#[derive(Copy, Clone, Debug)]
+pub struct HyperBoundary<B = BufferId> {
+    /// The streams side by side, the block's output and its weight a stream.
+    pub x: B,
+    pub y: B,
+    pub w: B,
+    /// The norm's scale a column, and its epsilon.
+    pub scale: B,
+    pub eps: f32,
+    pub down: B,
+    pub up: B,
+    pub inject: B,
+    pub streams: usize,
+}
+
+impl<B> HyperBoundary<B> {
+    /// Each buffer as `by` names it.
+    pub(crate) fn renamed<C, E>(
+        self,
+        mut by: impl FnMut(B) -> Result<C, E>,
+    ) -> Result<HyperBoundary<C>, E> {
+        Ok(HyperBoundary {
+            x: by(self.x)?,
+            y: by(self.y)?,
+            w: by(self.w)?,
+            scale: by(self.scale)?,
+            eps: self.eps,
+            down: by(self.down)?,
+            up: by(self.up)?,
+            inject: by(self.inject)?,
+            streams: self.streams,
+        })
+    }
+}
