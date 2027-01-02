@@ -555,9 +555,10 @@ fn attention_oracle(
     ]
 }
 
-fn attend<B: AutodiffBackend>(causal: bool, d: &B::Device) {
+/// Attention's gradients over heads of `t` positions, in their bounds.
+fn attend<B: AutodiffBackend>(causal: bool, t: usize, d: &B::Device) {
     // Two rows of queries a position, as a model that shares key/value heads folds them, where the mask is given.
-    let (n, h, t, c) = (2, 2, 32, 64);
+    let (n, h, c) = (2, 2, 64);
     let rows = if causal { t } else { 2 * t };
     let (q, k) = (
         values(14, n * h * rows * c, 0.5),
@@ -611,8 +612,75 @@ fn attend<B: AutodiffBackend>(causal: bool, d: &B::Device) {
 #[test]
 fn attentions_gradients_lie_within_their_bounds() {
     on_each!(B, d => {
-        attend::<B>(true, &d);
-        attend::<B>(false, &d);
+        attend::<B>(true, 32, &d);
+        attend::<B>(false, 32, &d);
+        // Tile rows that see different keys; and heads of no whole tiles, which are composed.
+        attend::<B>(true, 96, &d);
+        attend::<B>(true, 40, &d);
+    });
+}
+
+/// The gradients of `q`, `k` and `v` of heads that lie beside one another, as a projection leaves them.
+fn heads_gradients<B: AutodiffBackend>(
+    [n, h, t, l]: [usize; 4],
+    [c, cv]: [usize; 2],
+    (masked, scale): (bool, Option<f64>),
+    d: &B::Device,
+) -> [Vec<f32>; 3] {
+    let of = |seed, rows, width, most| {
+        let v = values(seed, n * rows * h * width, most);
+        leaf::<B, 4>(&v, [n, rows, h, width], d)
+    };
+    let (q, k, v) = (of(21, t, c, 0.5), of(22, l, c, 0.5), of(23, l, cv, 3.0));
+    let g = values(24, n * h * t * cv, 2.0);
+    let mask = masked.then(|| {
+        // Every third key of a query is hidden, from another one on in each row, and one row sees none.
+        let hidden = |i: usize| (i / l + i % l) % 3 == 0 || i / l == 5;
+        let all = (0..t * l).map(hidden).collect::<Vec<_>>();
+        Tensor::<B, 4, Bool>::from_data(TensorData::new(all, [1, 1, t, l]), d)
+    });
+    let options = AttentionModuleOptions {
+        scale,
+        softcap: None,
+        is_causal: !masked,
+    };
+    let of_head = |x: &Tensor<B, 4>| x.clone().swap_dims(1, 2);
+    let out = burn_tt::attention(of_head(&q), of_head(&k), of_head(&v), mask, options);
+    let made = backward(out, &g);
+    [&q, &k, &v].map(|x| gradient(x, &made))
+}
+
+/// The backward pass as one op and two products is the composed one's bit for bit, over heads dealt to fewer units than
+/// there are and to more, with a causal mask and a given one. **Control**: another scale's are not.
+#[test]
+fn attentions_gradient_as_one_op_is_the_composition() {
+    const OP: &str = "attention/gradient";
+    with_device(Config::default(), |d: TtDevice| {
+        type B = Autodiff<TtBackend>;
+        for (shape, widths, masked) in [
+            ([1, 3, 96, 96], [64, 32], false),
+            ([2, 2, 64, 128], [32, 64], false),
+            ([2, 2, 64, 96], [64, 64], true),
+            ([1, 2, 256, 256], [64, 64], false),
+        ] {
+            let what = format!("{shape:?} of {widths:?}, a given mask {masked}");
+            let run = |one_op: bool, scale| {
+                burn_tt::set_attention_gradient(one_op);
+                let (made, ops) =
+                    reported(|| heads_gradients::<B>(shape, widths, (masked, scale), &d));
+                burn_tt::set_attention_gradient(true);
+                let jobs = ops.get(OP).map_or(0, |&(_, jobs)| jobs);
+                assert_eq!(jobs > 0, one_op, "{what}: {jobs} jobs of {OP}");
+                made
+            };
+            let (got, want, other) = (run(true, None), run(false, None), run(true, Some(0.13)));
+            for (i, ((got, want), other)) in got.iter().zip(&want).zip(&other).enumerate() {
+                let differ = |x: &[f32]| x.iter().zip(want).filter(|(x, w)| x != w).count();
+                assert!(want.iter().all(|w| w.is_finite()), "{what}: operand {i}");
+                assert_eq!(differ(got), 0, "{what}: operand {i} of {}", want.len());
+                assert!(differ(other) * 2 > want.len(), "{what}: the control, {i}");
+            }
+        }
     });
 }
 

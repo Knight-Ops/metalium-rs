@@ -3,8 +3,8 @@
 use crate::error::TtError;
 use crate::server::engine::AttentionOps;
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, OnlineAttention,
-    PartialsAttention, PartialsOperands, RowsAttention, Update,
+    AttentionGradient, AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs,
+    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use crate::tp::{Placed, TpEngine};
 use tt_device::Transport;
@@ -103,6 +103,20 @@ where
         self.rep_op("online attention", |bf, s, m| {
             bf.attention_online(s, of.renamed(|id| m.id(id))?, asked, fidelity, budget)
         })
+    }
+    fn attention_gradient(
+        &mut self,
+        of: AttentionOperands,
+        grad: BufferId,
+        asked: &AttentionGradient,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        // Replicated, as the attention it is the gradient of.
+        let (how, budget) = ((self.route, self.fidelity).into(), self.budget);
+        let made = self.each("attention_gradient", |bf, s, m| {
+            let of = of.renamed(|id| m.id(id))?;
+            bf.attention_gradient(s, of, m.id(grad)?, asked, how, budget)
+        })?;
+        self.rule_made(made)
     }
     fn attention_partials(
         &mut self,

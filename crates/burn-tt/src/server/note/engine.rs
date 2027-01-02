@@ -15,10 +15,10 @@ use crate::server::engine::{
     ReduceOps, RoundedOps, RowOps, RowWriteOps, StagedOps, TopKOps,
 };
 use crate::server::{
-    unsupported, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment, BufferId,
-    DeltaJobs, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast, IndexShape,
-    MatmulArg, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands, PowArg, Rounding,
-    RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
+    unsupported, AttentionGradient, AttentionOperands, BlockArg, BoundedAttention, BoundedSegment,
+    BufferId, DeltaJobs, Engine, Float, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast,
+    IndexShape, MatmulArg, NormBlocks, OnlineAttention, PartialsAttention, PartialsOperands,
+    PowArg, Rounding, RoutedProduct, RowsAttention, SortedBuffers, Update, Zeros,
 };
 
 /// A buffer an op made, with its `[rows, cols]`.
@@ -348,6 +348,9 @@ noted!(AttentionOps {
     attention_rows(
         of: AttentionOperands, sinks: Option<[BufferId; 2]>, asked: &RowsAttention,
     ) -> Made;
+    attention_gradient(
+        of: AttentionOperands, grad: BufferId, asked: &AttentionGradient,
+    ) -> Vec<Made>;
     attention_online(of: AttentionOperands, asked: &OnlineAttention) -> Made;
     attention_bounded(q: BufferId, segments: &[BoundedSegment], asked: &BoundedAttention) -> Made;
     attention_partials(of: PartialsOperands, asked: &PartialsAttention) -> Made;

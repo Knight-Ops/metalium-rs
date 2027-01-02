@@ -179,6 +179,27 @@ pub(crate) fn read_tiles(
     Ok(read_run(&block, 0..rows * cols, cols, to))
 }
 
+/// Every datum of a slot zero. A fill leaves a datum at least: the one beside it is copied there.
+pub(crate) fn slot_of_zeros(dst: u32) -> [Entry; 2] {
+    let fill = words::Fill {
+        op: words::FillOp::Words,
+        value: 0,
+        valid: tt_isa::dm::fill::param(1, 1),
+        dst,
+    };
+    let first = words::L1Copy {
+        op: words::CopyOp::Words,
+        src: dst + SLOT_DATA + 4,
+        dst: dst + SLOT_DATA,
+        count: 1,
+        src_stride: 4,
+        dst_stride: 4,
+        reps: 0,
+        steps: words::RepSteps::NONE,
+    };
+    [fill.encode(), first.encode()]
+}
+
 /// Consecutive slots from `from` written to the tiles of the block of `extent` at `at` of `t`: one tile
 /// row, or whole tile rows as wide as `t`. A write names no width, so a block of several tile rows
 /// narrower than `t` is a run a tile row.

@@ -233,6 +233,15 @@ fn rotated(
     product.compile(&mut alloc, tiles)
 }
 
+/// The packer's output counters reach 64 slots (`datapath::pack_run_tiles`), and a block is one run.
+#[test]
+fn a_block_past_the_packers_reach_is_refused() {
+    let tiles = units(10);
+    assert!(rotated([80, 20, 96], &tiles, Elem::BF16).is_ok());
+    let past = rotated([81, 20, 96], &tiles, Elem::BF16);
+    assert!(matches!(past, Err(TensorError::Shape(why)) if why.contains("72 tiles")));
+}
+
 #[test]
 fn a_rotated_product_passes_every_check() {
     for (rows, shape) in [

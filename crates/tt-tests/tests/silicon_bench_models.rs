@@ -39,7 +39,11 @@ use tt_tests::data::argmax;
 const WARMUPS: usize = 2;
 const SAMPLES: usize = 9;
 
+/// `TT_PROBE_ROTATED=1`: the traces' products by `compiled::Rotated` wherever it takes them.
 fn conditions(card: usize) {
+    let rotated = std::env::var("TT_PROBE_ROTATED").is_ok_and(|v| v == "1");
+    tt_kernels::session::probe_rotated_products(rotated);
+    println!("rotated products: {rotated}");
     println!(
         "BENCH {{\"kind\":\"conditions\",\"git\":\"{}\",\"release\":{},\"card\":{card},\"warmups\":{WARMUPS},\"samples\":{SAMPLES},\"timing\":\"host dispatch through final readback; validation outside timing\",\"model_inputs\":\"cats.jpg, pretrained weights, batch 1\",\"column_weights\":{},\"even_deal\":{},\"deal_probe\":\"{}\"}}",
         git_sha(),
@@ -52,12 +56,18 @@ fn conditions(card: usize) {
 
 /// The device a model benchmark attaches: every tile of the card, as burn-tt opens one by default
 /// (`TtConfig`'s default), unless `TT_TILES` says otherwise. The gate tile alone
-/// cannot hold a 1.7B step's programs: a capture overflows its program cache.
+/// cannot hold a 1.7B step's programs: a capture overflows its program cache. `TT_PROBE_FIDELITY`: of every product.
 fn bench_config() -> Config {
     Config {
         tiles: std::env::var("TT_TILES")
             .is_err()
             .then_some(burn_tt::TileChoice::All),
+        fidelity: match std::env::var("TT_PROBE_FIDELITY").as_deref() {
+            Ok("lofi") => burn_tt::Fidelity::Lo,
+            Ok("hifi2") => burn_tt::Fidelity::HiFi2,
+            Ok(other) => panic!("TT_PROBE_FIDELITY={other}: lofi or hifi2"),
+            Err(_) => Config::default().fidelity,
+        },
         ..Config::default()
     }
 }

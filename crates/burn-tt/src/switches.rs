@@ -56,6 +56,20 @@ pub fn set_argmax_row(on: bool) {
     ARGMAX_ROW.set(on);
 }
 
+static ATTENTION_GRADIENT: Switch = Switch::on();
+
+/// Whether attention's backward pass is one op and two products (`Session::attention_gradient`).
+pub(crate) fn attention_gradient() -> bool {
+    ATTENTION_GRADIENT.is_on()
+}
+
+/// Turn attention's backward pass as one op off (or back on), process-wide: off, it is composed of Burn's
+/// operations, bit for bit the same for finite operands.
+#[doc(hidden)]
+pub fn set_attention_gradient(on: bool) {
+    ATTENTION_GRADIENT.set(on);
+}
+
 static ATTENTION_ROWS: Switch = Switch::on();
 
 /// Whether attention for a few query rows a key/value head is one op (`Session::attention_rows`).

@@ -8,7 +8,7 @@ use tt_isa::format::TileFormat;
 use super::Destination;
 use crate::matmul::weight_stream::{self, Feed, Shape, Streamed};
 use crate::matmul::{Out, SrcRoute};
-use crate::session::probes::probing_stale_b;
+use crate::session::probes::{probing_rotated, probing_stale_b};
 use crate::session::read_ahead::BusyAnchors;
 use crate::session::{HostStage, PrefetchAnchor, Session, PACKED_A_K_TILES, THIN_STREAM_K_TILES};
 use crate::tensor::{self, DramTensor, OpPadding, Operand, Product, TensorError};
@@ -118,6 +118,9 @@ impl<T: Transport> Session<T> {
             units: self.product_units(product),
             budget,
         };
+        if let Some(c) = self.probed_rotated(&run)? {
+            return Ok(c);
+        }
         let streamed = self.weight_stream_shape(&run);
         // Only a stream of whole tile rows packs BFP8 itself.
         if out == Out::Bfp8 && (streamed.is_none() || a.rows % 32 != 0) {
@@ -205,6 +208,49 @@ impl<T: Transport> Session<T> {
         // Every mantissa bit in the phases the edge formats need ([`Session::set_derived_fidelity`]).
         let how = self.arithmetic(route, product.how.fidelity);
         Ok(Product { how, ..product })
+    }
+
+    /// The product made by [`crate::compiled::Rotated`], where the probe asks for it and it takes the product.
+    fn probed_rotated(&mut self, run: &Run<'_>) -> Result<Option<DramTensor>, TensorError> {
+        let Run {
+            product, to, out, ..
+        } = *run;
+        let [m, k, n] = product.mkn();
+        if !probing_rotated() || self.capture.is_none() || m < 32 {
+            return Ok(None);
+        }
+        let plain = product.transposed() == [false; 2]
+            && to.into.is_none()
+            && to.runs.is_none()
+            && to.dense.is_none()
+            && out != Out::Bfp8;
+        let (a, b, fidelity) = (product.a.tensor, product.b.tensor, product.how.fidelity);
+        let what = format!(
+            "[{m}, {k}] @ [{k}, {n}], {:?} x {:?}, {fidelity:?}",
+            a.format(),
+            b.format()
+        );
+        if !plain || [m, k, n].iter().any(|d| d % 32 != 0) {
+            println!("ROTATED no: {what}: transposed, in place, or ragged");
+            return Ok(None);
+        }
+        let rotated = crate::compiled::Rotated {
+            a,
+            b,
+            fidelity,
+            out,
+            groups: None,
+        };
+        match self.compile_rotated(&rotated) {
+            Ok(program) => {
+                println!("ROTATED yes: {what}");
+                self.submit_compiled(program, run.budget).map(Some)
+            }
+            Err(why) => {
+                println!("ROTATED no: {what}: {why}");
+                Ok(None)
+            }
+        }
     }
 
     /// The units `product`'s own jobs are dealt over.

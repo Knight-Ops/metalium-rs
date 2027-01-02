@@ -135,6 +135,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 129 | `LaneConfig`'s `DISABLE_BACKDOOR_LOAD`; `SFPPUSHC` onto a full flag stack | refused; refused | Both work on silicon as the pages say. `datapath::empty_flag_stack` needs them, so `step472_vector_unit_reset` runs it on silicon only; `vector_unit_registers`, the rest of the reset, runs here too. |
 | 130 | `Config` words 203 to 208, the instruction prefetchers' limits and enables | a write is refused (`tensix_cfg_wr32: reg=203`) | Writes and reads back as `InstructionCache.md` says (`1798271930`). Nothing of ours sets them but the thread reset, to 0. |
 | 131 | **BF16 early rounding**: a pack from 32-bit `Dst` read as BF16 | needs `ALU_FORMAT_SPEC_REG2_Dstacc` to be BF16 too, then rounds as silicon does | Silicon ignores that field (`step513`). It is in a word that the unpack role writes as well, so products rounded so (`Out::Bf16TiesAway`) are silicon-only (`step514`). |
+| 132 | The packer's output offset, channel 1's counters times their strides | does not wrap | Wraps at 2^18 bytes: what starts 262,144 or more after `L1_Dest_addr` lands that much too low (`step369`). `pack_tiles_config` and the row layouts refuse it (`PACK_OUT_REACH_BYTES`), and a longer `PackRun` is configured again. |
 
 ## Behaviour worth knowing
 

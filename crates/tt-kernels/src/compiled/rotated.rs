@@ -180,6 +180,15 @@ impl Rotated<'_> {
         if mt < high || nt < wide || kt < high {
             return refused(format!("[{mt}, {kt}, {nt}] tiles on {high} x {wide} units"));
         }
+        let (block, most) = (
+            mt.div_ceil(high) * nt.div_ceil(wide),
+            crate::datapath::pack_run_tiles(SLOT_BYTES),
+        );
+        if block > most {
+            return refused(format!(
+                "blocks of {block} tiles, where the packer walks {most}"
+            ));
+        }
         let rects: Vec<Vec<Rect>> = rows
             .iter()
             .map(|row| crate::residency::rectangles(row))
@@ -199,10 +208,12 @@ impl Rotated<'_> {
         };
         let most = self.groups.unwrap_or(kt / high);
         let least = self.groups.unwrap_or(1);
-        let found = (least..=most).find_map(|groups| Some((groups, places(groups).ok()?)));
-        let Some((groups, placed)) = found else {
+        // What the cuts tried would take is not the op's to note: the one taken is laid out again.
+        let fits = |&groups: &usize| places(groups).is_ok();
+        let Some(groups) = crate::l1::unnoted(|| (least..=most).find(fits)) else {
             return refused(format!("[{mt}, {kt}, {nt}] tiles do not fit its units' L1"));
         };
+        let placed = places(groups)?;
         let c = DramTensor::alloc_elem(alloc, self.a.rows, self.b.cols, result_elem(self.out))?;
         let mut lists = Lists {
             product: *self,
