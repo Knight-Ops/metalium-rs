@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103 |
 | [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
 | [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
 | [How much of `gate\|up`'s read-ahead fits in L1 under attention](#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1) | 2027-01-01 | room for 1.3 chunks of 22 MB, worth ~2.6 ms of Muse Glimmer's 68 ms round, under the 3 ms line; not built |
@@ -392,6 +393,33 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A rotated product's result rounded by the packer, and what its kernels take alone (2027-01-02, card 1)
+
+`Out::Bf16TiesAway` for `compiled::Rotated`'s result: half the bytes, and no instruction to round them
+([below](#a-products-bf16-result-rounded-by-the-packer-2027-01-02-card-1)). Lost before, with the SFPU's rounding.
+
+**Conditions.** Release, card 1, performance contract, `A` BF16, operands and result in GDDR, slopes of traced copies, FP32 BF16 BF16 FP32 on one build, card 0 and the host in use by others. Mean of two runs an arm.
+Exact on integers whose sums need the rounding, ties among them (`step510`, `1798878155`).
+
+| Product | FP32 | BF16 | | runs |
+|---|--:|--:|--:|---|
+| `[2240,8192] @ [8192,2304]`, BFP8 LoFi | 296.2 us | **283.3, 299 TFLOPS** | -4.4% | `1798877236`-`1798877276` |
+| the same, HiFi2 | 366.0 | **349.6, 242** | -4.5% | `1798877239`-`1798877279` |
+| the same, HiFi4 | 616.8 | **603.1, 140** | -2.2%, runs 595-611 and 614-620 | `1798878003`-`1798878047` |
+| `[2048,8192] @ [8192,2048]`, BFP8 LoFi | 286.8 | **271.7, 253** | -5.3% | `1798877246`-`1798877286` |
+| the same, BFP8 HiFi2 | 342.5 | **336.9, 204** | -1.6%, runs 332-342 and 339-346 | `1798878013`-`1798878057` |
+| the same, BF16 HiFi2 | 377.5 | **369.9, 186** | -2.0% | `1798877242`-`1798877283` |
+| the same, BF16 HiFi4 | 599.6 | **594.2, 116** | -0.9%, no more than the runs differ | `1798878008`-`1798878052` |
+
+**What the kernels take alone.** `[2240,8192] @ [8192,2304]` with no byte moved, each step's program running its kernel 1, 2, 3, 4 and 6 times (`1798872643` LoFi, `1798872653` HiFi2), us:
+
+| | 1 | 2 | 3 | 4 | 6 | a kernel more | the pairs |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| LoFi | 192.9 | 360.7 | 517.7 | 660.3 | 976.8 | 157 | 127 |
+| HiFi2 | 304.7 | 597.6 | 864.0 | 1133.6 | 1678.1 | 275 | 255 |
+
+- **LoFi's 296 us**: 127 of pairs, 30 more inside the kernels, 36 between programs and command lists, and 103 of reads, hand-offs and the result. One program for several chunks could save the 36 at most.
 
 ## A dense product whose operands go round the grid (2027-01-02, card 1)
 

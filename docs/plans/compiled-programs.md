@@ -97,9 +97,9 @@ session's product, and misses both lines, 150 and 220
 - **What binds.** A unit's whole strip of `A` has to arrive before its first subblock is done, and a sender takes 5.6 us a chunk where the bytes take 2.1. Neither is the kernel (202 and 340 in L1) or GDDR.
 - **`K` outermost meets both.** `compiled::Rotated` ([matmul.md](../guide/matmul.md#a-product-that-goes-round-the-grid)) keeps every unit's sums in L1 and reads nothing in front of the product: 179 TFLOPS in
   BF16 HiFi2 and 242 in BF16 × BFP8 LoFi ([log](../learnings/performance-log.md#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1)).
-- **Target:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s. With full blocks it is at 43% of the Matrix Unit at LoFi, 69% at HiFi2 and 83% at HiFi4.
-- [ ] **The gap between two kernels**, 1.0-1.2 us a chunk: a quarter of a LoFi chunk.
-- [ ] **The result**, 27-43 us in which nothing multiplies. Half the bytes as BF16, once the packer's rounding is accepted for the performance contract.
+- **Target:** 90% of what binds first, the Matrix Unit on all 120 units or GDDR at 512 GB/s. With full blocks and a BF16 result it is at 45% of the Matrix Unit at LoFi, 73% at HiFi2 and 84% at HiFi4.
+- [ ] **Programs and command lists**, 36 us in all, and 30 more inside the kernels ([log](../learnings/performance-log.md#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1)).
+- [ ] **The traffic**, 103 of LoFi's 296 us, the result among it: the packer's BF16 takes 13 of them off.
 - [ ] **The measured choice** times it against the session's products, and a model uses it.
 
 ### 1.4 Practical Test B — Multi-op decoder subgraph (Muse Glimmer or SmolLM2-1.7B)

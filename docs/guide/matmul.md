@@ -160,7 +160,8 @@ multiplies, and keeps the sums of its own block of the product in L1, where the 
   unit above, over NoC #0, after that one has used it.
 - **`A`.** All units of a row work on one chunk. Those at the row's ends multicast its strip on NoC #1; the others read it
   from GDDR, a piece each, and write the pieces to them. A strip lands in one of three places, two of them under the kernels.
-- **The result** leaves as FP32, all at the end.
+- **The result** leaves all at the end, as FP32 or as BF16. Under the performance contract the packer rounds it
+  (`Out::Bf16TiesAway`), which is the fastest; `Out::Bf16` rounds ties to even on the SFPU and costs more than its bytes save.
 
 No step waits for what the step before it sets off, and a chunk's kernel starts while the one before still packs. It needs
 three rows of units, and its blocks, strips and chunks have to fit in L1: `compile_rotated` says so where they do not.

@@ -130,6 +130,11 @@ fn integers(n: usize, seed: usize) -> Vec<f32> {
     (0..n).map(of).collect()
 }
 
+/// A sum as the packer rounds it to BF16: to nearest, ties away from zero.
+fn ties_away(v: f32) -> f32 {
+    f32::from_bits((v.to_bits() + 0x8000) & 0xffff_0000)
+}
+
 /// The product passed round the grid: every sum exact, over ragged strips, chunks and columns, `A` of both
 /// formats, `B` of its own column layouts, and as many lists as K needs; replayed too.
 #[test]
@@ -143,13 +148,21 @@ fn a_rotated_product_is_exact() {
             true => Out::Bf16,
             false => Out::Bf16AsFp32,
         };
-        for ([m, k, n], packed, groups, out) in [
+        let mut cases = vec![
             ([7, 14, 23], true, None, Out::Fp32),
             ([4, 11, 10], false, Some(2), Out::Fp32),
             ([3, 61, 9], true, Some(9), Out::Fp32),
             ([7, 14, 23], true, None, bf16),
             ([3, 61, 9], true, Some(9), bf16),
-        ] {
+        ];
+        if cfg!(feature = "silicon") {
+            // The packer's own rounding, which ttsim refuses (`ttsim-divergence.md`).
+            cases.push(([7, 14, 23], true, None, Out::Bf16TiesAway));
+            cases.push(([3, 61, 9], true, Some(9), Out::Bf16TiesAway));
+        }
+        // The sums that the two roundings take to different values.
+        let mut ties = 0;
+        for ([m, k, n], packed, groups, out) in cases {
             let (rows, inner, cols) = (m * 32, k * 32, n * 32);
             let (mut av, bv) = (integers(rows * inner, 1), integers(inner * cols, 2));
             if out != Out::Fp32 {
@@ -180,9 +193,16 @@ fn a_rotated_product_is_exact() {
                 // The sums are exact until their one rounding, and many of them are not BF16.
                 let rounded: Vec<f32> = want
                     .iter()
-                    .map(|&v| tt_tests::tp::bf16_rounded(v))
+                    .map(|&v| match out {
+                        Out::Bf16TiesAway => ties_away(v),
+                        _ => tt_tests::tp::bf16_rounded(v),
+                    })
                     .collect();
                 assert!(differ(&rounded, &want) > 0);
+                let other = want.iter().filter(|&&v| {
+                    ties_away(v).to_bits() != tt_tests::tp::bf16_rounded(v).to_bits()
+                });
+                ties += other.count();
                 want = rounded;
             }
             let product = Rotated {
@@ -215,6 +235,7 @@ fn a_rotated_product_is_exact() {
                 s.free(t).unwrap();
             }
         }
+        assert!(ties > 0, "no sum tells the two roundings apart");
     });
 }
 
