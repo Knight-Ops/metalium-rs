@@ -75,10 +75,10 @@ Qwen4's quality against HuggingFace, 128 teacher-forced positions: top-1 95.31%,
 | ResNet-18 forward, 224x224, batch 1, *R*, traced | **12.90 ms** (card 1, `1793119618`, 2026-10-27) | 155.5 ms | |
 | ViT-Tiny forward, 224x224, batch 1, *R*, traced | **7.89 ms** (the same run) | 106-107 ms | |
 | the two run eagerly, `TT_SPREAD=work:64:4` | 145.9 and 116.2 ms (`1793119700`) | as above | host submission |
-| MNIST training, 784-512-256-10, batch 64, traced (`tt-mnist`) | **0.76-0.78 ms** a step (card 0, `1798787837`, `1798787901`, 2027-01-01) | 3.83-3.85 ms | a replay's start |
+| MNIST training, 784-512-256-10, batch 64, traced (`tt-mnist`) | **0.73 ms** a step (card 0, `1798857417`, `1798857565`, 2027-01-02) | 3.83-3.85 ms | a replay's start |
 | MNIST CNN training (`tt-mnist --model cnn`), batch 64, traced | **16.5 ms** a step (card 0, `1798820175`, 2027-01-01) | 1.31 ms | |
-| Transformer training (`tt-mnist --model transformer`), traced | **1.74-1.75 ms** a step (card 0, `1798820126`, `1798820143`, 2027-01-01) | 3.83-3.87 ms | |
-| LoRA on SmolLM2-1.7B, 24 layers, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW, traced (`silicon_bench_lora`) | **453 ms** *R*, 2,260 tokens/s, and **419 ms** *P*, 2,442 tokens/s, a step in a loop; 707 and 674 alone (card 0, `1798847589`, 2027-01-01) | 7,300-7,730 ms for two layers, where the card takes 53 | the products' reads |
+| Transformer training (`tt-mnist --model transformer`), traced | **1.51 ms** a step (card 0, `1798857417`, `1798857565`, 2027-01-02) | 3.83-3.87 ms | |
+| LoRA on SmolLM2-1.7B, 24 layers, 4 x 256 tokens, rank 16 on `q` and `v`, AdamW, traced (`silicon_bench_lora`) | **394 ms** *R*, 2,596 tokens/s, and **359 ms** *P*, 2,852 tokens/s, a step in a loop (card 0, `1798855898`, 2027-01-02) | 7,300-7,730 ms for two layers, where the card takes 53 | the products' reads |
 | Data-parallel training over two cards' Ethernet, resident data | MNIST **1.41-1.43 ms** per 128 images; transformer **2.97-2.99 ms** per 8 sequences (cards 0 and 1, `1798823679`, `1798823778`, 2027-01-01) | 7.71-7.88 ms; 7.71-7.75 ms | the replay start and the exchange |
 
 ### Memory, NoC and Ethernet
@@ -143,7 +143,7 @@ differ, tt-metal's published numbers and how to run the comparison again:
 | SmolLM2-1.7B decode, batch 1 | **7.54-7.58 ms** *P*, 9.90 *R* | 10.55 ms performance (BFP4/BFP8), 11.3 all BF16, 12.24 accuracy (~128-token prompts) | 0.72x its time |
 | decode, batch 32 | **17.2-17.4 ms**, 1,842-1,861 tokens/s | 24.82 ms, 1,289 tokens/s | 1.43x ahead after 32 tokens; 0.87x after 256, measured before streamed blocks |
 | prefill, ~128 tokens | 4,832 tokens/s | ~6,600 tokens/s (first token after 18.3 ms) | 1.4x behind |
-| LoRA step of SmolLM2-1.7B, 4 x 256 tokens, rank 16 (tt-train `a11d86c19d3`, card 0, 2027-01-02) | 453 ms *R*, 419 *P*, F32 activations | **222 ms**, all BF16 HiFi4, 110 tiles | 1.9-2.0x behind |
+| LoRA step of SmolLM2-1.7B, 4 x 256 tokens, rank 16 (tt-train `a11d86c19d3`, card 0, 2027-01-02) | 394 ms *R*, 359 *P*, F32 activations | **222 ms**, all BF16 HiFi4, 110 tiles | 1.6-1.8x behind |
 | GEMM `2048x8192x2048`, BF16 HiFi4 / BF16 HiFi2 / BF16 x BFP8 LoFi | 55.9 / 56.0 / 68.0 TFLOPS | 117 / 204 / 270 (315 with a BFP8 `A`) | 2.1-4.0x behind |
 | GEMM `2048x2048x16384`, BF16 HiFi2 / BF16 x BFP8 LoFi | 70.5 / 100.0 TFLOPS | 122 / 183 (192 with a BFP8 `A`) | 1.7-1.8x behind |
 | Decode products, 24 layers and head, 32 rows, derived sums | 10.67 ms BF16 x BFP8 HiFi2, 10.68 LoFi (`1794332034`, before streamed blocks) | 6.41 BFP8 HiFi2, 4.22 BFP8 LoFi | 1.7-2.5x behind |

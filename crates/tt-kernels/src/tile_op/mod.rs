@@ -268,6 +268,9 @@ pub struct RunCode {
     pub mop: [Option<MopConfig>; 3],
     pub init: Vec<SemaphoreInit>,
     pub programs: Programs,
+    /// `programs` behind a transpose of the first operand in its slots, for a run whose gather reads
+    /// that operand's tiles as they lie ([`crate::matmul::turned`]). `None` where the body has none.
+    pub turning: Option<Programs>,
 }
 
 /// What the passes ask a body for, one run at a time.

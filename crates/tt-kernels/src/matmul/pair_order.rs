@@ -379,6 +379,12 @@ fn from_face(u: Unpacker, face: u32) -> Instruction {
     emit::built(z.encode())
 }
 
+/// `u`'s ranges for an unpack of a whole tile.
+pub(super) fn whole_tile(u: Unpacker) -> [Instruction; 2] {
+    let last = 4 * FACE_DATUMS - 1;
+    [crate::datapath::set_adc_x(u, 0, last), from_face(u, 0)]
+}
+
 /// One loop of a [`nest`]: how many turns it takes, how far each is from the one before in rows of
 /// `Dst`, and the address modifier that takes the `Src` counters on to the next.
 #[derive(Clone, Copy)]

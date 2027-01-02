@@ -55,6 +55,10 @@ can leave units without work.
   output writes it again.
 - **T0 never drains its unpackers between tiles of `B`.** An `UNPACR` takes its base address as it is issued, so the next
   tile's can be written behind it.
+- **A transposed operand is read as it lies.** `B` is transposed by its unpacker on the way into `SrcA`. `A` goes to
+  `SrcB`, whose unpacker cannot, so the kernel turns `A`'s tiles in their L1 slots before the product
+  (`matmul::turned`): through `SrcA`, `Dst` and back, once for as long as the unit holds them. That is for an F32 `A` that
+  no unit shares. Any other transposed `A` is transposed by the mover, a value at a time, about 7.7 us a tile.
 - **Live rows:** where the last tile row is mostly padding, its pairs compute 8 or 16 rows, and only used rows of `A`
   are read.
 - No product runs under the `MOP` expander. It is no faster on silicon, and it overflows ttsim's instruction FIFO

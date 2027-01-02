@@ -168,6 +168,7 @@ impl Reduce {
             mop: [None; 3],
             init: layout.init,
             programs,
+            turning: None,
         })
     }
 
@@ -194,6 +195,7 @@ impl Reduce {
             mop: [None; 3],
             init: c.layout.init.clone(),
             programs,
+            turning: None,
         }
     }
 }
