@@ -225,7 +225,7 @@ fn rotated(
     let (a, b) = (tensor(m, k), tensor(k, n));
     let product = Rotated {
         a: &a,
-        b: &b,
+        b: (&b).into(),
         fidelity: Fidelity::HiFi2,
         out: crate::matmul::Out::Bf16,
         groups: None,

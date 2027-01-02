@@ -16,20 +16,33 @@ pub enum Bf16Rounding {
     TiesAway,
 }
 
-/// What a product's result is: its element, and how one narrower than its sums is rounded.
+/// In which order a product may add along `K`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SumOrder {
+    /// `K` ascending, every schedule to the same bits.
+    #[default]
+    Ascending,
+    /// As the schedule likes, the same way each time: a schedule may round partial sums and add those
+    /// ([`crate::compiled::Rotated`]). Leave to, not an order to: a session may still add in order.
+    Any,
+}
+
+/// What a product's result is: its element, how one narrower than its sums is rounded, and how those are added.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ResultAs {
     pub elem: Elem,
     /// A BF16 result's.
     pub rounding: Bf16Rounding,
+    pub sums: SumOrder,
 }
 
-/// Ties to even where it is BF16.
+/// Ties to even where it is BF16, its sums added in order.
 impl From<Elem> for ResultAs {
     fn from(elem: Elem) -> Self {
         ResultAs {
             elem,
             rounding: Bf16Rounding::default(),
+            sums: SumOrder::default(),
         }
     }
 }

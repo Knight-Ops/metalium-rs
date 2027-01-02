@@ -158,10 +158,12 @@ pub(crate) struct Accumulated {
     pub slots: super::Slots,
     /// [`BlockStreamLayout::b_by_column`].
     pub b_by_column: bool,
+    /// [`KernelForm::b_transposed`]: each tile of `B` is turned by the unpacker.
+    pub b_transposed: bool,
     /// Whether the block starts with this chunk, which writes its sums over what lies there.
     pub first: bool,
     /// Whether its unpack and math roles configure their units. The kernel before one that does not has to be another
-    /// chunk of the same route, fidelity and shape of operands.
+    /// chunk of the same route, fidelity and shape of operands, and `B` turned alike.
     pub setup: bool,
     /// For a block's last chunk, whose sums go back to `Dst` and are packed as the result over their own slots: what
     /// it packs. It may not start before the chunk ahead of it has packed.
@@ -197,6 +199,7 @@ pub(crate) fn accumulating_kernel(
     };
     let plan = RowPlan::choose(cols, DstPlan::HALF);
     let form = KernelForm {
+        b_transposed: chunk.b_transposed,
         out: chunk.result.unwrap_or(Out::Fp32),
         ..KernelForm::PLAIN
     };

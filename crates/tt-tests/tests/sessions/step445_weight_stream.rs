@@ -478,6 +478,7 @@ fn a_captured_product_of_a_narrower_weight_streams_and_replays_bit_for_bit() {
 const BY_THE_PACKER: ResultAs = ResultAs {
     elem: Elem::BF16,
     rounding: Bf16Rounding::TiesAway,
+    sums: tt_kernels::tensor::SumOrder::Ascending,
 };
 
 #[cfg(feature = "silicon")]
