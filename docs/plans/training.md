@@ -98,15 +98,12 @@ are updated and exchanged.
 ### Phase 4: Autodiff for LLM primitives and LoRA fine-tuning
 
 LoRA on SmolLM2-1.7B trains on one card ([how](../../crates/tt-models/src/llama/README.md#fine-tuning)), timed by
-`silicon_bench_lora`. Attention, RoPE, the norm, the gated activation and products over stored weights have gradients
-of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers and 1,024 tokens takes the card 0.48 s, or
-0.44 under the performance contract. The host's note of it, 0.26 s, runs while the card is at the step before, so it does
-not count until the card is 1.7 times as fast;
-two thirds of it writes the lists of tiles that ops move as text, and works them out again. Open:
+`silicon_bench_lora`. Attention, RoPE, the norm, the gated activation, the loss and products over stored weights have
+gradients of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers and 1,024 tokens takes the card 0.45 s, or
+0.42 under the performance contract. The host's note of it, 0.26 s, runs while the card is at the step before, so it does
+not count until the card is 1.6 times as fast; two thirds of it writes the lists of tiles that ops move as text, and works
+them out again. Open:
 
-- [ ] **The loss over a vocabulary** (about 50 ms, whatever the layers). Ten passes over `[1024, 49152]`, of which the
-  pick of each row's target and its scatter back are 5 ms each. One op, or the head and the loss by chunks of rows,
-  which would hold no logits either.
 - [ ] **Time it against `tt-train`** where available, and on an 8B-class model.
 - [ ] **Adapter-only data parallel** over two cards' Ethernet, via `TracedDpMesh`.
 

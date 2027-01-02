@@ -23,10 +23,24 @@ use super::card_op::{cast, is};
 use crate::Tt;
 use crate::TtBackend;
 
+/// An op's result, and what its forward pass made that its gradients read.
+pub(crate) struct Made<B: Backend> {
+    pub(crate) out: FloatTensor<B>,
+    pub(crate) kept: Vec<FloatTensor<B>>,
+}
+
+impl<B: Backend> Made<B> {
+    /// A result whose gradients read the inputs alone.
+    pub(crate) fn of(out: FloatTensor<B>) -> Self {
+        let kept = Vec::new();
+        Self { out, kept }
+    }
+}
+
 /// An op of `N` float tensors and one float result, and its gradients.
 pub(crate) trait Differentiated<const N: usize>: Clone + Debug + Send + 'static {
     /// The op on a backend without gradients. `None` where it is refused.
-    fn forward<B: Backend>(&self, inputs: [FloatTensor<B>; N]) -> Option<FloatTensor<B>>;
+    fn forward<B: Backend>(&self, inputs: [FloatTensor<B>; N]) -> Option<Made<B>>;
 
     /// Whether there is a gradient for each of the `wanted` inputs. Where there is not, the op is refused, and its
     /// caller composes it.
@@ -37,10 +51,12 @@ pub(crate) trait Differentiated<const N: usize>: Clone + Debug + Send + 'static 
     /// Which inputs the gradients of the `wanted` ones read.
     fn reads(&self, wanted: [bool; N]) -> [bool; N];
 
-    /// The gradients of the `wanted` inputs, from the result's `grad` and the inputs that [`Self::reads`] named.
+    /// The gradients of the `wanted` inputs, from the result's `grad`, the inputs that [`Self::reads`] named and
+    /// what the forward pass `kept`.
     fn backward<B: Backend>(
         &self,
         inputs: [Option<FloatTensor<B>>; N],
+        kept: Vec<FloatTensor<B>>,
         grad: FloatTensor<B>,
         wanted: [bool; N],
     ) -> [Option<FloatTensor<B>>; N];
@@ -82,14 +98,15 @@ fn recorded<B: Backend, C: CheckpointStrategy, const N: usize>(
     if !op.gives(wanted) {
         return None;
     }
-    let out = op.forward::<B>(inputs.each_ref().map(|x| x.primitive.clone()))?;
+    let Made { out, kept: made } =
+        op.forward::<B>(inputs.each_ref().map(|x| x.primitive.clone()))?;
     let nodes = inputs.each_ref().map(|x| x.node.clone());
     let prepared = Backward::<B, N>::prepare::<C>(Step(op.clone()), nodes);
     Some(match prepared.compute_bound().stateful() {
         OpsKind::Tracked(mut step) => {
             let reads = op.reads(wanted);
             let kept = std::array::from_fn(|i| reads[i].then(|| step.checkpoint(&inputs[i])));
-            step.finish(kept, out)
+            step.finish((kept, made), out)
         }
         OpsKind::UnTracked(step) => step.finish(out),
     })
@@ -99,7 +116,7 @@ fn recorded<B: Backend, C: CheckpointStrategy, const N: usize>(
 struct Step<O>(O);
 
 impl<B: Backend, O: Differentiated<N>, const N: usize> Backward<B, N> for Step<O> {
-    type State = [Option<NodeId>; N];
+    type State = ([Option<NodeId>; N], Vec<FloatTensor<B>>);
 
     fn backward(
         self,
@@ -108,11 +125,11 @@ impl<B: Backend, O: Differentiated<N>, const N: usize> Backward<B, N> for Step<O
         checkpointer: &mut Checkpointer,
     ) {
         let grad = grads.consume::<B>(&ops.node);
-        let inputs = ops
-            .state
+        let (inputs, made) = ops.state;
+        let inputs = inputs
             .map(|kept| kept.map(|id| checkpointer.retrieve_node_output::<FloatTensor<B>>(id)));
         let wanted = ops.parents.each_ref().map(Option::is_some);
-        let made = self.0.backward::<B>(inputs, grad, wanted);
+        let made = self.0.backward::<B>(inputs, made, grad, wanted);
         for (parent, made) in ops.parents.into_iter().zip(made) {
             if let Some(parent) = parent {
                 let made = made.expect("a gradient for each input that wants one");

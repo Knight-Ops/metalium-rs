@@ -153,8 +153,8 @@ impl<T: Transport> Session<T> {
             && !(self.settings.unpack_transposed_b && route.unpacks_transposed_b())
         {
             return Err(TensorError::Shape(
-                "a batched product's packed `B` is read transposed only where the unpacker \
-                 transposes it (BF16)"
+                "a batched product's packed `B` is read transposed only by the unpacker, which is \
+                 off or not on this route"
                     .into(),
             ));
         }

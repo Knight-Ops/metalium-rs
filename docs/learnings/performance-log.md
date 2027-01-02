@@ -18061,3 +18061,7 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   as it does a BF16 one (by itself 765.5, no gain), and a transposed packed weight keeps its slots when it is given leading ones. Burn's linear layer does that in its backward pass, and the backend
   widened the whole weight for it, each step.
 - **Corrects the entry above:** it lays the performance contract's 767 ms to BFP8 weights being widened "to be read transposed", as if BF16 ones were not. Both contracts widened every projection's weight in the backward pass.
+- **Cross-entropy as one op with its own gradient** (2027-01-01, card 0, the LoRA step of SmolLM2-1.7B with 4 x 256 tokens, `cargo xtask bench --release --filter silicon_bench_lora`, `burn_tt::cross_entropy` against Burn's `CrossEntropyLoss`, medians of steps
+  in a loop). Two layers, before, after, after, before: reference 61.76, 52.77, 52.79, 61.76 ms; performance 59.13, 50.18, 50.14, 59.14 (`1798846389`, `1798846683`, `1798846981`, `1798847038`). 24 layers, one run an arm: reference 462.5 -> 453.0 (2.1%),
+  performance 428.4 -> 419.4 (2.1%; `1798847099`, `1798847589`). Predicted: 13 ms less; got 9. Burn's composition made 18 passes of the `[1024, 49152]` logits, 18.8 ms of the step (`1798845222`).
+  The op makes the exponentials and their row sums once and keeps them for the gradient.

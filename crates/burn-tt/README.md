@@ -109,7 +109,7 @@ instead; the doc comment is the contract.
 
 | Area | Functions |
 |---|---|
-| With gradients of their own on `Autodiff` | `attention`, `rope`, `rms_norm`, `rms_norm_as`, `silu_mul_as`, `matmul_as`, `matmul_stored`, `matmul_wide` |
+| With gradients of their own on `Autodiff` | `attention`, `cross_entropy`, `rope`, `rms_norm`, `rms_norm_as`, `silu_mul_as`, `matmul_as`, `matmul_stored`, `matmul_wide` |
 | Norms, rotary embedding | `rms_norm`, `rms_norm_heads`, `rms_norm_grouped`, `rms_norm_grouped_by_reciprocal` (the bits of a norm composed with `recip`), `sum_norm_add`, `rope` |
 | Dynamic filters | `grouped_filter`: two causal taps over blocks of rows, a coefficient a group of 16 columns |
 | Products with a named result dtype | `matmul_as`, `matmul_wide`, `attention_wide`, `silu_mul_as`, `rms_norm_as` |
@@ -121,7 +121,8 @@ instead; the doc comment is the contract.
 
 **On `Autodiff`** over `TtBackend` or `Tt` the first row's run as they do without it, and `ops/differentiated.rs` records
 their backward pass. It keeps what the wanted gradients read and no more: a frozen weight's product keeps no
-activations, and attention keeps its queries, keys and values but none of its scores, which it computes again. The
+activations, and attention keeps its queries, keys and values but none of its scores, which it computes again. An
+op may also keep what its forward pass made (`Made::kept`), as `cross_entropy` keeps its exponentials and their sums. The
 others return `None` there. To give another op gradients, implement `Differentiated` for it.
 
 ## Seeing what ran

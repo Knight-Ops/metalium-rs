@@ -9,7 +9,7 @@ use burn_backend::{Backend, DType};
 use burn_tensor::{activation, Tensor};
 
 use super::{matmul_as, matmul_wide, rounded, Kind};
-use crate::ops::differentiated::{differentiated, primitive, tensor, Differentiated};
+use crate::ops::differentiated::{differentiated, primitive, tensor, Differentiated, Made};
 
 /// [`rounded()`]'s op and its gradients.
 #[derive(Clone, Copy, Debug)]
@@ -50,9 +50,9 @@ pub(crate) fn tracked_norm<A: Backend, const D: usize>(
 }
 
 impl<const D: usize, const E: usize> Differentiated<2> for Rounded<D, E> {
-    fn forward<B: Backend>(&self, [a, b]: [FloatTensor<B>; 2]) -> Option<FloatTensor<B>> {
+    fn forward<B: Backend>(&self, [a, b]: [FloatTensor<B>; 2]) -> Option<Made<B>> {
         let (a, b) = (tensor::<B, D>(a), tensor::<B, E>(b));
-        rounded(self.kind, &a, &b, self.dims, self.out).map(primitive)
+        rounded(self.kind, &a, &b, self.dims, self.out).map(|t| Made::of(primitive(t)))
     }
 
     fn reads(&self, [a, b]: [bool; 2]) -> [bool; 2] {
@@ -67,6 +67,7 @@ impl<const D: usize, const E: usize> Differentiated<2> for Rounded<D, E> {
     fn backward<B: Backend>(
         &self,
         [a, b]: [Option<FloatTensor<B>>; 2],
+        _kept: Vec<FloatTensor<B>>,
         grad: FloatTensor<B>,
         [_, second]: [bool; 2],
     ) -> [Option<FloatTensor<B>>; 2] {
