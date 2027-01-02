@@ -48,6 +48,11 @@ pub(super) struct Slots {
     pub(super) mm: [u32; 2],
     pub(super) x1: u32,
     pub(super) y1: u32,
+    /// [`Softmax::Gradient`] only (else 0): the result's gradient, `g dvt` tiles. Its mask is `g nt`
+    /// tiles, free once the scores are masked, and its `o` the queries' gradient, `g kt`.
+    pub(super) grad: u32,
+    /// A tile that no kernel touches, for the zeros of what a causal mask hides.
+    pub(super) zeros: u32,
 }
 
 /// The L1 bytes a job of `g` heads of `[kt, nt, dvt]` tiles takes: each head's `q` tile row,
@@ -66,6 +71,10 @@ pub(super) fn bytes_needed(
             // `O`, `L` and `M`, `M < m_b`, `a`, `c` and two scratch columns; one mask run and one
             // block of keys and values for every head.
             return (g * (kt + 2 * nt + 3 * dvt + 11) + nt) as u64 * TILE_SLOT
+                + (kt * nt + nt * dvt) as u64 * u64::from(kv_slot);
+        }
+        Softmax::Gradient => {
+            return (g * (2 * kt + 3 * nt + 2 + dvt) + 1) as u64 * TILE_SLOT
                 + (kt * nt + nt * dvt) as u64 * u64::from(kv_slot);
         }
         Softmax::Clamped => 0,
@@ -91,12 +100,14 @@ pub(super) fn plan_slots(
     let [kt, nt, dvt] = tiles;
     let arena = crate::l1::arena();
     let online = matches!(softmax, Softmax::Online { .. });
-    let sinks = softmax != Softmax::Clamped && !online;
+    let gradient = softmax == Softmax::Gradient;
+    let sinks = softmax != Softmax::Clamped && !online && !gradient;
     if g == 0 || (sinks && g != 1) || bytes_needed(tiles, g, kv_slot, softmax) > arena.len() {
         return None;
     }
-    // Every head of an online job reads one block of keys and values, a head of the others its own.
-    let kv_heads = if online { 1 } else { g };
+    // Every head of an online job reads one block of keys and values, and every tile row of a gradient's;
+    // a head of the others its own.
+    let kv_heads = if online || gradient { 1 } else { g };
     // The slots end in the arena, by the check above.
     let mut at = crate::l1::address(arena.base);
     let mut take = |n: usize, slot: u32| {
@@ -105,7 +116,7 @@ pub(super) fn plan_slots(
         here
     };
     let mut slots = Slots {
-        mask: take(nt, SLOT_BYTES),
+        mask: take(if gradient { g * nt } else { nt }, SLOT_BYTES),
         q: take(g * kt, SLOT_BYTES),
         k: take(kv_heads * kt * nt, kv_slot),
         s: take(g * nt, SLOT_BYTES),
@@ -113,7 +124,7 @@ pub(super) fn plan_slots(
         max: take(g, SLOT_BYTES),
         sum: take(g, SLOT_BYTES),
         v: take(kv_heads * nt * dvt, kv_slot),
-        o: take(g * dvt, SLOT_BYTES),
+        o: take(g * if gradient { kt } else { dvt }, SLOT_BYTES),
         bias: 0,
         sink: 0,
         lt: 0,
@@ -124,6 +135,8 @@ pub(super) fn plan_slots(
         mm: [0; 2],
         x1: 0,
         y1: 0,
+        grad: 0,
+        zeros: 0,
     };
     let mut take = |n: usize| take(n, SLOT_BYTES);
     if online {
@@ -132,6 +145,9 @@ pub(super) fn plan_slots(
         slots.mm = [take(g), take(g)];
         [slots.lt, slots.top, slots.se] = [take(g), take(g), take(g)];
         [slots.x1, slots.y1] = [take(g), take(g)];
+    } else if gradient {
+        slots.grad = take(g * dvt);
+        slots.zeros = take(1);
     } else if sinks {
         slots.bias = take(nt);
         slots.sink = take(1);

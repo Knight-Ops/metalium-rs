@@ -175,29 +175,6 @@ fn read_picks(ids: &DramTensor, r: usize, slot: u32) -> Vec<Entry> {
     ]
 }
 
-/// A slot of zeros.
-fn zeros(slot: u32) -> Vec<Entry> {
-    let data = slot + SLOT_DATA;
-    // A fill leaves a datum at least: the one beside it copied there.
-    let fill = words::Fill {
-        op: words::FillOp::Words,
-        value: 0,
-        valid: fill::param(1, 1),
-        dst: slot,
-    };
-    let first = words::L1Copy {
-        op: words::CopyOp::Words,
-        src: data + 4,
-        dst: data,
-        count: 1,
-        src_stride: 4,
-        dst_stride: 4,
-        reps: 0,
-        steps: words::RepSteps::NONE,
-    };
-    vec![fill.encode(), first.encode()]
-}
-
 /// Each tile row's picks of every expert: I32 `[tile rows, w]`, the columns past the experts 0.
 pub(crate) fn counts(alloc: &mut DramAlloc, ids: &DramTensor, shape: RouteShape) -> Result<Work> {
     let kernel = Kernel::Count {
@@ -346,7 +323,7 @@ pub(crate) fn slots(
             reads.extend(row.read(firsts));
             reads.extend(match r.checked_sub(1) {
                 Some(row) => TableRow { table: picked, row }.read(before),
-                None => zeros(before),
+                None => crate::job::slot_of_zeros(before).to_vec(),
             });
             let writes = write_run(kernel.makes[0], &to, r..r + 1).to_vec();
             kernel.job(reads, writes)

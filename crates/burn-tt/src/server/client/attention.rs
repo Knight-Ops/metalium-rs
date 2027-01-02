@@ -7,8 +7,8 @@ use crate::server::donation::{is_state, next_generation};
 use crate::server::ids::dims_of;
 use crate::server::queue::{submit, submit_many};
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferName, DeltaJobs, OnlineAttention,
-    PartialsAttention, PartialsOperands, RowsAttention, Update,
+    AttentionGradient, AttentionOperands, BoundedAttention, BoundedSegment, BufferName, DeltaJobs,
+    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use crate::TtDevice;
 
@@ -76,6 +76,29 @@ pub(crate) fn attention_rows(
             engine.attention_rows(of, sinks, &asked)
         },
     )
+}
+
+/// Attention's backward pass up to its last two products (`AttentionOps::attention_gradient`), without waiting: the
+/// probabilities, the scores' gradient and the queries'.
+pub(crate) fn attention_gradient(
+    device: TtDevice,
+    of: AttentionOperands<BufferName>,
+    grad: BufferName,
+    asked: AttentionGradient,
+) -> [(BufferName, [usize; 2]); 3] {
+    let [t, d, l, _] = asked.dims;
+    let rows = asked.heads.len() * t;
+    let made = submit_many(
+        "attention_gradient",
+        device,
+        vec![[rows, l], [rows, l], [rows, d]],
+        || "an attention's gradient".to_string(),
+        move |engine, ids| {
+            let of = of.renamed(|name| ids.get(name))?;
+            engine.attention_gradient(of, ids.get(grad)?, &asked)
+        },
+    );
+    [made[0], made[1], made[2]]
 }
 
 /// The Gated DeltaNet's delta rule for one token as one op (`AttentionOps::delta_rule`), without

@@ -1,5 +1,6 @@
 //! Burn's neural-network module ops.
 
+mod attention_gradient;
 mod attention_parts;
 mod biased_attention;
 mod dot_product_attention;
@@ -24,6 +25,7 @@ use burn_backend::Shape;
 use attention_parts::{is_plain, kv_elem, result_dram, result_view};
 pub use dot_product_attention::attention;
 
+pub(crate) use attention_gradient::{attention_gradient, Hidden};
 pub(crate) use attention_parts::has_attention_kernels;
 pub(crate) use biased_attention::{
     attention_bounded_rows, attention_online_rows, attention_partials_rows, attention_sinks_rows,

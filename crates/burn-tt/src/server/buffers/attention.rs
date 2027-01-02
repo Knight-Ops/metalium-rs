@@ -2,8 +2,8 @@
 
 use crate::error::TtError;
 use crate::server::{
-    AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs, DramBuffers,
-    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
+    AttentionGradient, AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs,
+    DramBuffers, OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 use tt_kernels::attention::{OnlineHeads, Operands, Partials, Rows, Sinks};
 use tt_kernels::matmul::{Arithmetic, Fidelity};
@@ -126,6 +126,33 @@ impl DramBuffers {
         };
         let c = s.attention_rows(&asked, budget).map_err(TtError::from)?;
         Ok(self.insert(c))
+    }
+
+    pub fn attention_gradient<T: tt_device::Transport>(
+        &mut self,
+        s: &mut Session<T>,
+        of: AttentionOperands,
+        grad: BufferId,
+        asked: &AttentionGradient,
+        how: Arithmetic,
+        budget: u64,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let of = self.attended(of)?;
+        let grad = self.get(grad)?.clone();
+        let asked = tt_kernels::attention::Gradient {
+            of: tensors(&of),
+            grad: &grad,
+            heads: &asked.heads,
+            dims: asked.dims,
+            causal: asked.causal,
+            scale: asked.scale,
+            how,
+        };
+        let made = s
+            .attention_gradient(&asked, budget)
+            .map_err(TtError::from)?;
+        let made = [made.probabilities, made.scores, made.queries];
+        Ok(made.map(|t| self.insert(t)).into())
     }
 
     /// The tensors an attention reads: BF16 keys and values (a BF16 KV cache) as they lie.

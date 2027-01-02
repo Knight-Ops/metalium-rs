@@ -121,9 +121,9 @@ instead; the doc comment is the contract.
 
 **On `Autodiff`** over `TtBackend` or `Tt` the first row's run as they do without it, and `ops/differentiated.rs` records
 their backward pass. It keeps what the wanted gradients read and no more: a frozen weight's product keeps no
-activations, and attention keeps its queries, keys and values but none of its scores, which it computes again. An
-op may also keep what its forward pass made (`Made::kept`), as `cross_entropy` keeps its exponentials and their sums. The
-others return `None` there. To give another op gradients, implement `Differentiated` for it.
+activations, and attention keeps its queries, keys and values but none of its scores, which it computes again, in one op
+where it fits ([guide](../../docs/guide/attention.md#the-forms)). An op may also keep what its forward pass made
+(`Made::kept`), as `cross_entropy` keeps its exponentials and their sums. The others return `None` there. To give another op gradients, implement `Differentiated` for it.
 
 ## Seeing what ran
 
