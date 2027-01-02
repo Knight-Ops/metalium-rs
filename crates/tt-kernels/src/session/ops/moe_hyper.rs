@@ -222,4 +222,94 @@ impl<T: Transport> Session<T> {
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
     }
+
+    /// A hyper-connection's boundary of a few rows as one op: `x_next = x + w_s y`, its grouped RMSNorm
+    /// `xn` (`scale`, `eps`), `mixed = mean_s(sigmoid(silu(xn down / S) up) xn)` and the next weights
+    /// `2 sigmoid(xn inject / S)`. `None` where it does not take the shapes or the units
+    /// (`hyper_fused::boundary`). Its bits are not those of the ops it stands for (ADR 0008).
+    pub fn hyper_boundary(
+        &mut self,
+        streams: crate::hyper_fused::Streams<'_>,
+        weights: crate::hyper_fused::ReadWeights<'_>,
+        fidelity: Fidelity,
+    ) -> Result<Option<[DramTensor; 3]>, TensorError> {
+        use crate::hyper_fused::{
+            boundary, Boundary, BoundaryWork, ReadWeights, Residual, Streams,
+        };
+        let Streams { x, y, w, count } = streams;
+        let ReadWeights {
+            scale,
+            eps,
+            down,
+            up,
+            inject,
+        } = weights;
+        let tiles = self.reuse_tiles(self.units.len());
+        let route = |t: &DramTensor| {
+            SrcRoute::edges(tt_isa::format::TileFormat::FP32, t.format())
+                .map(|route| self.arithmetic(route, fidelity))
+        };
+        let (Some(narrow), Some(wide)) = (route(down), route(up)) else {
+            return Ok(None);
+        };
+        if tiles.is_empty() || inject.format() != down.format() {
+            return Ok(None);
+        }
+        let asked = Boundary {
+            x,
+            write: Residual { y, w },
+            scale: (scale, eps),
+            down,
+            up,
+            inject,
+            streams: count,
+            how: [narrow, wide],
+        };
+        let Some(BoundaryWork {
+            x_next,
+            mixed,
+            w_next,
+            jobs,
+            desc,
+        }) = boundary(&mut self.dram_state()?.alloc, &asked, &tiles)?
+        else {
+            return Ok(None);
+        };
+        let units = jobs.len();
+        self.writing_arena(|s| s.submit_jobs_on(jobs, desc, units, RESET_BUDGET))?;
+        for (by, how) in [(down.cols + inject.cols, narrow), (up.rows, wide)] {
+            let products = 2 * (x.rows * x.cols * by) as u64;
+            self.note_flops(products, Some(how.fidelity));
+        }
+        let made = [x_next, mixed, w_next];
+        for t in &made {
+            t.set_pad(tensor::Pad::Undefined);
+        }
+        Ok(Some(made))
+    }
+
+    /// One round of sums over units and nothing else (`crate::hub_sums`): for its gate and its time.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
+    pub fn probe_hub_sums(
+        &mut self,
+        parts: &DramTensor,
+        sums: usize,
+        round: crate::HubRound,
+    ) -> Result<DramTensor, TensorError> {
+        let tiles = self.reuse_tiles(self.units.len());
+        let (work, units) = self.dram_state().and_then(|d| {
+            crate::hub_sums::meter::round(&mut d.alloc, parts, sums, &tiles, round)
+        })?;
+        let out = self.writing_arena(|s| s.execute_on(work, units, RESET_BUDGET))?;
+        out.set_pad(tensor::Pad::Undefined);
+        Ok(out)
+    }
+
+    /// Whether [`Session::probe_hub_sums`]'s sums land where their readers do not take them.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-probes"))]
+    pub fn probe_hub_misroute(on: bool) {
+        crate::hub_sums::probe_misroute(on);
+    }
 }

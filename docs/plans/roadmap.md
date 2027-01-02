@@ -87,7 +87,7 @@ reads, dense `A` multicast from spare units (bound cleared, not built), and smal
 **Qwen4-35B-A3B** ([README](../../crates/tt-models/src/qwen4/README.md))
 
 - [ ] A faster decode round: candidates and what each has at stake are in the model's
-  [improvements.md](../../crates/tt-models/src/qwen4/benchmarks/improvements.md); none is started.
+  [improvements.md](../../crates/tt-models/src/qwen4/benchmarks/improvements.md).
 - [ ] Agreement with the base model on longer prompts, and past the range where attention is dense. Today: 128 positions
   after prompts of 19-27 tokens.
 - [ ] `assert_native_model` counts the n-gram rows' upload by size and token, not only as one allowed upload.

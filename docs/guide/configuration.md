@@ -148,7 +148,7 @@ settings to ship with, and one whose question is closed is deleted
 
 | Variable | Default | Values |
 |---|---|---|
-| `TT_ROW_PARALLEL` † | `chain` | `chain`, or `halves` (two `K` halves added in F32). Changes the bits. |
+| `TT_ROW_PARALLEL` † | `chain` | `chain`, or `halves` (two `K` halves added in F32, and `hyper_boundary` as its separate ops: what two cards run). Changes the bits. |
 | `TT_TP_RESERVE_TILES` † | 1024 | Tiles reserved for landing exchanges. |
 | `TT_TP_EXCHANGES` † | `all` | `none` skips the exchanges to meter them. **The results are wrong.** |
 

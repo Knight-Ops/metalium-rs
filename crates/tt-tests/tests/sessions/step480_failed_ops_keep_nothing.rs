@@ -190,6 +190,44 @@ fn a_norm_that_does_not_fit_keeps_nothing() {
     });
 }
 
+/// A hyper-connection's boundary, whose units share their L1: three results, each refused once.
+#[test]
+fn a_boundary_that_does_not_fit_keeps_nothing() {
+    use tt_kernels::hyper_fused::{BoundaryShape, ReadWeights, Streams};
+    let shape = BoundaryShape {
+        rows: 3,
+        streams: 2,
+        hidden: 64,
+        low: 32,
+    };
+    let units = shape.units().expect("a shape it takes");
+    with_tiles(units, |s| {
+        let mut up = |seed, r: usize, c: usize| s.upload(&values(r * c, seed), r, c).unwrap();
+        let (x, y, w) = (up(1, 3, 128), up(2, 3, 64), up(3, 3, 2));
+        let (scale, down) = (up(4, 1, 128), up(5, 128, 32));
+        let (over, inject) = (up(6, 32, 128), up(7, 128, 2));
+        let refused = refused_at_each_room(s, "a boundary", |s| {
+            let streams = Streams {
+                x: &x,
+                y: &y,
+                w: &w,
+                count: shape.streams,
+            };
+            let weights = ReadWeights {
+                scale: &scale,
+                eps: 1e-5,
+                down: &down,
+                up: &over,
+                inject: &inject,
+            };
+            let made = s.hyper_boundary(streams, weights, Fidelity::HiFi4)?;
+            Ok(made.expect("a shape it takes").to_vec())
+        });
+        println!("a boundary: refused at {refused} rooms");
+        assert!(refused >= 3, "three results, a slot a channel each");
+    });
+}
+
 /// Ops that allocate more than their result, each refused at every room it does not fit. Freeing by hand
 /// at each exit, rows added and random normals kept 33,280 bytes a failure.
 #[test]

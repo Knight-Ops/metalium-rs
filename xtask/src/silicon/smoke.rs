@@ -188,6 +188,9 @@ pub const SMOKE: &[&str] = &[
     "step426_moe_fused::",
     // Fused L1-resident hyper-connection residual boundaries.
     "step427_hyper_fused::",
+    // The same for a few rows as one op over linked units, and the sums over an op's units it is made with.
+    "step520_hub_sums::",
+    "step521_hyper_boundary::",
     "step428_delta_wy_raw::",
     // Firmware primitives: 2-D repeated copies, chunk-local LOOP, role runtime args.
     "step429_repeated_copies::",

@@ -76,6 +76,9 @@ where
     fn supports_batched_layout(&self) -> bool {
         true
     }
+    fn linked_units(&self) -> usize {
+        self.session.linked_units()
+    }
     fn reads_numbers(&self) -> bool {
         self.buffers.elementwise_mode() == ElementwiseMode::Sfpu
     }

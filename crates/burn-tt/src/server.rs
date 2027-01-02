@@ -31,9 +31,9 @@ mod serve;
 pub use args::{
     one_card_unused, AttentionOperands, Batch, BlockArg, BoundedAttention, BoundedSegment,
     DeltaJobs, Float, GenericTraceRun, GroupedFilter, GroupedMoe, GroupedProduct, HalfCast,
-    IndexShape, InputPayload, MatmulArg, NormBlocks, OnlineAttention, OutputKind, OutputPayload,
-    PartialsAttention, PartialsOperands, PowArg, Rounding, RoutedProduct, RowGroup, RowsAttention,
-    SortedBuffers, TraceRun, Update, Zeros,
+    HyperBoundary, IndexShape, InputPayload, MatmulArg, NormBlocks, OnlineAttention, OutputKind,
+    OutputPayload, PartialsAttention, PartialsOperands, PowArg, Rounding, RoutedProduct, RowGroup,
+    RowsAttention, SortedBuffers, TraceRun, Update, Zeros,
 };
 pub use attachments::{attach, attach_together, AttachGuard};
 pub use buffers::{DramBuffers, EngineSnapshot};
@@ -60,8 +60,8 @@ pub(crate) use ids::{name_buffer, resolved};
 pub use ids::{BufferId, BufferName, EngineTrace};
 pub(crate) use mesh::kmd_mesh_engine;
 pub(crate) use query::{
-    attachable, cards, elementwise_mode, matmul_mode, numerics, on_a_mesh, supports_batched_layout,
-    supports_dram, supports_exact_matmul,
+    attachable, cards, elementwise_mode, linked_units, matmul_mode, numerics, on_a_mesh,
+    supports_batched_layout, supports_dram, supports_exact_matmul,
 };
 pub(crate) use queue::{ask, keep_past_capture, run, run_if_attached, try_run, try_sync, Reply};
 

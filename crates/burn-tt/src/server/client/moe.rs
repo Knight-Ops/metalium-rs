@@ -3,7 +3,9 @@
 use crate::server::ids::dims_of;
 use crate::server::query::cards;
 use crate::server::queue::{submit, submit_many};
-use crate::server::{BufferName, GroupedFilter, GroupedMoe, GroupedProduct, RoutedProduct, Zeros};
+use crate::server::{
+    BufferName, GroupedFilter, GroupedMoe, GroupedProduct, HyperBoundary, RoutedProduct, Zeros,
+};
 use crate::TtDevice;
 use tt_kernels::tensor::Elem;
 
@@ -213,6 +215,21 @@ pub(crate) fn hyper_read_mix(
                 engine.hyper_read_mix(i.get(m_low)?, i.get(w_up)?, i.get(xn)?, streams, fidelity)
             }
         },
+    )
+}
+
+/// A hyper-connection's boundary of a few rows (`MoeOps::hyper_boundary`), without waiting.
+pub(crate) fn hyper_boundary(
+    device: TtDevice,
+    of: HyperBoundary<BufferName>,
+) -> Vec<(BufferName, [usize; 2])> {
+    let fidelity = crate::matmul_mode::fidelity_override();
+    submit_many(
+        "hyper_boundary",
+        device,
+        vec![dims_of(of.x), dims_of(of.y), dims_of(of.w)],
+        || "a hyper-connection's boundary".into(),
+        move |engine, i| engine.hyper_boundary(of.renamed(|name| i.get(name))?, fidelity),
     )
 }
 

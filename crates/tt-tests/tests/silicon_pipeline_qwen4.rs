@@ -2,8 +2,11 @@
 //! `docs/guide/multi-card.md`): each card holds its own layers whole, a prompt's chunks overlap on
 //! the two, and a decode step is the two stages in turn.
 //!
-//! The first four layers, two a card, give the logits one card holding all four gives, bit for bit:
-//! the same products over the same values, the streams copied between the cards unchanged. The test
+//! The first four layers, two a card, give the logits one card gives that runs the same two stages one
+//! after the other ([`OneAfterAnother`]), bit for bit: the same products over the same values, the
+//! streams copied between the cards unchanged. One card that holds the four as one model gives others
+//! under the performance contract: between two layers it writes and reads the streams as one op
+//! (`burn_tt::hyper_boundary`), which a cut takes apart. The test
 //! first prints what each slot took ([`SlotTime`]): the two replays, how much they overlapped, how
 //! long the shorter one's card waited for the other's, and the hop, both cards idle.
 //!
@@ -18,9 +21,12 @@
 
 mod ladder_support;
 
+use burn::tensor::{Int, Tensor};
 use burn_tt::TtBackend;
-use tt_models::generate::{Generation, Shapes, TracedGenerator};
-use tt_models::pipeline::{Schedule, SlotTime, TracedPipeline};
+use tt_models::generate::{
+    FixedShapeCache, FixedShapeDecoder, Generation, Shapes, TracedGenerator,
+};
+use tt_models::pipeline::{Enter, Schedule, SlotTime, StagedDecoder, TracedPipeline};
 use tt_models::qwen4::model::{Qwen4, BLOCKS_FROM};
 use tt_models::qwen4::{QWEN4_35B_A3B, QWEN4_35B_A3B_FILES, QWEN4_35B_A3B_MODEL};
 use tt_tests::burn_device::{with_device, with_mesh_pair, Config};
@@ -80,6 +86,128 @@ fn stages(layers: usize, d: [burn_tt::TtDevice; 2]) -> [Qwen4<TtBackend>; 2] {
     })
 }
 
+type Qwen4Cache = <Qwen4<TtBackend> as FixedShapeDecoder<TtBackend>>::Cache;
+type Passed = (Tensor<TtBackend, 2>, Vec<Tensor<TtBackend, 4>>);
+
+/// Two stages on one card as one decoder: what a pipeline of them computes, without the hop.
+struct OneAfterAnother([Qwen4<TtBackend>; 2]);
+
+struct BothCaches([Qwen4Cache; 2]);
+
+impl FixedShapeCache<TtBackend> for BothCaches {
+    fn max_len(&self) -> usize {
+        self.0[0].max_len()
+    }
+
+    fn state(&self) -> Vec<Tensor<TtBackend, 4>> {
+        self.0.iter().flat_map(FixedShapeCache::state).collect()
+    }
+
+    fn set_state(&mut self, mut state: Vec<Tensor<TtBackend, 4>>) {
+        let second = state.split_off(self.0[0].state().len());
+        self.0[0].set_state(state);
+        self.0[1].set_state(second);
+    }
+
+    fn running(&self) -> Vec<usize> {
+        let first = self.0[0].state().len();
+        let second = self.0[1].running().into_iter().map(|i| first + i);
+        self.0[0].running().into_iter().chain(second).collect()
+    }
+}
+
+impl OneAfterAnother {
+    /// `first`'s streams into `second`, and both stages' new state.
+    fn through(first: Passed, second: impl FnOnce(Enter<TtBackend>) -> Passed) -> Passed {
+        let (streams, mut state) = first;
+        let (logits, more) = second(Enter::Streams(streams));
+        state.extend(more);
+        (logits, state)
+    }
+}
+
+impl FixedShapeDecoder<TtBackend> for OneAfterAnother {
+    type Cache = BothCaches;
+
+    fn numerics(&self) -> Option<burn_tt::Numerics> {
+        self.0[0].numerics()
+    }
+
+    fn snapshot_identity(&self) -> Option<burn_tt::snapshot::Identity> {
+        None
+    }
+
+    fn new_cache(&self, max_len: usize, device: &burn_tt::TtDevice) -> BothCaches {
+        BothCaches(self.0.each_ref().map(|m| m.new_cache(max_len, device)))
+    }
+
+    fn length_block(&self, len: usize) -> usize {
+        self.0[0].length_block(len)
+    }
+
+    fn host_rows(&self) -> usize {
+        self.0[0].host_rows()
+    }
+
+    fn host_input(&self, history: &[i32], tokens: &[i32]) -> Vec<f32> {
+        self.0[0].host_input(history, tokens)
+    }
+
+    fn chunk(
+        &self,
+        tokens: Tensor<TtBackend, 2, Int>,
+        start: Tensor<TtBackend, 1, Int>,
+        last: Tensor<TtBackend, 1, Int>,
+        len: usize,
+        cache: &BothCaches,
+    ) -> Passed {
+        self.chunk_with(tokens, start, last, None, len, cache)
+    }
+
+    fn step(
+        &self,
+        token: Tensor<TtBackend, 2, Int>,
+        position: Tensor<TtBackend, 1, Int>,
+        len: usize,
+        cache: &BothCaches,
+    ) -> Passed {
+        self.step_with(token, position, None, len, cache)
+    }
+
+    fn chunk_with(
+        &self,
+        tokens: Tensor<TtBackend, 2, Int>,
+        start: Tensor<TtBackend, 1, Int>,
+        last: Tensor<TtBackend, 1, Int>,
+        rows: Option<Tensor<TtBackend, 3>>,
+        len: usize,
+        cache: &BothCaches,
+    ) -> Passed {
+        let ([a, b], [of_a, of_b]) = (&self.0, &cache.0);
+        let enter = Enter::Tokens(tokens);
+        Self::through(
+            a.chunk_from(enter, start.clone(), last.clone(), rows, len, of_a),
+            |enter| b.chunk_from(enter, start, last, None, len, of_b),
+        )
+    }
+
+    fn step_with(
+        &self,
+        token: Tensor<TtBackend, 2, Int>,
+        position: Tensor<TtBackend, 1, Int>,
+        rows: Option<Tensor<TtBackend, 3>>,
+        len: usize,
+        cache: &BothCaches,
+    ) -> Passed {
+        let ([a, b], [of_a, of_b]) = (&self.0, &cache.0);
+        let enter = Enter::Tokens(token);
+        Self::through(
+            a.step_from(enter, position.clone(), rows, len, of_a),
+            |enter| b.step_from(enter, position, None, len, of_b),
+        )
+    }
+}
+
 #[test]
 #[cfg_attr(
     not(feature = "silicon"),
@@ -115,14 +243,7 @@ fn four_layers_in_two_stages_are_one_cards_bit_for_bit() {
         .collect();
     let _ = std::fs::remove_file(&saved);
     with_device(config(), |d| {
-        burn_tt::set_capture_reuse(d, true).unwrap();
-        let (model, _) = Qwen4::<TtBackend>::qwen4_35b_a3b_for_inference(
-            LAYERS,
-            burn_tt::Numerics::Performance,
-            false,
-            &d,
-        )
-        .unwrap();
+        let model = OneAfterAnother(stages(LAYERS, [d, d]));
         let g = TracedGenerator::<_, TtBackend>::new(&model, &shapes(), &d).unwrap();
         let mut want = Vec::new();
         for p in &prompts() {
@@ -135,7 +256,7 @@ fn four_layers_in_two_stages_are_one_cards_bit_for_bit() {
         assert_eq!(
             off,
             0,
-            "of {} logits, two stages against one card",
+            "of {} logits, two stages on two cards against the same on one",
             want.len()
         );
     });
@@ -187,10 +308,15 @@ fn rounds_choose_as_when_given(
         // logits', bit for bit, so neither a guess nor what a round before refused is in them.
         let given = |p: &[i32], got: &[i32], rounds: &[(usize, usize)], sampler: &Sampler| {
             let mut draws = Draws::new(11);
-            let mut choose = |logits: &[f32]| match sampler {
-                Sampler::Greedy => tt_tests::data::argmax(logits) as i32,
-                Sampler::Sample { .. } => {
-                    choose_on_host(&[logits], sampler, draws.uniform()) as i32
+            // Both sides choose alike from logits that are not finite, so those are refused first.
+            let mut choose = |logits: &[f32]| {
+                let broken = logits.iter().filter(|v| !v.is_finite()).count();
+                assert_eq!(broken, 0, "logits that are not finite, prompt {}", p.len());
+                match sampler {
+                    Sampler::Greedy => tt_tests::data::argmax(logits) as i32,
+                    Sampler::Sample { .. } => {
+                        choose_on_host(&[logits], sampler, draws.uniform()) as i32
+                    }
                 }
             };
             let (all, vocab) = ([p, got].concat(), cfg.mixer.vocab as i32);
