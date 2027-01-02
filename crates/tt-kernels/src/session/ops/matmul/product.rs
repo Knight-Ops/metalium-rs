@@ -80,7 +80,7 @@ impl<T: Transport> Session<T> {
         budget: u64,
         to: Destination<'_>,
     ) -> Result<DramTensor, TensorError> {
-        let out = tensor::dense_product_out(to.elem, "a matmul's result")?;
+        let out = tensor::dense_product_out(to.of, "a matmul's result")?;
         let product = self.routed(product)?;
         let (a, b) = (product.a.tensor, product.b.tensor);
         // A single-face TF32 operand has a validated Src transpose route.
@@ -257,7 +257,7 @@ impl<T: Transport> Session<T> {
                 "a BFP8 result into a tensor, or of picked rows, is not made".into(),
             ));
         }
-        let f32 = Destination::fresh(tensor::Elem::F32);
+        let f32 = Destination::fresh(tensor::Elem::F32.into());
         let wide = self.product(run.product, run.budget, f32)?;
         let narrow = self.bfp_from_f32(&wide, crate::bfp::BfpFormat::Bfp8);
         self.free(wide)?;
@@ -449,7 +449,7 @@ impl<T: Transport> Session<T> {
             shape,
             feed: Feed::Stream,
             fidelity: run.product.how.fidelity,
-            out: run.to.elem,
+            out: run.to.of,
         };
         let work = product.work(&mut self.dram_state()?.alloc, &tiles, run.to.into)?;
         self.stage(HostStage::Build, built);

@@ -13,7 +13,10 @@ use crate::sfpu::kernel::Formats;
 use crate::sfpu::kernel::Operands;
 use crate::sfpu::ops::Broadcast;
 use crate::sfpu::SfpuOp;
-use crate::tensor::{self, BlockOperand, DramTensor, Elem, Eltwise, Number, Result, TensorError};
+use crate::tensor::{
+    self, Bf16Rounding, BlockOperand, DramTensor, Elem, Eltwise, Number, Result, ResultAs,
+    TensorError,
+};
 
 /// `a (op) b` -- or `a (op) scalar`, or a ternary op's `c` -- over blocks of resident tensors
 /// ([`BlockOperand`]: each operand's tiles read where they lie, at its parent's row stride), the
@@ -432,9 +435,11 @@ impl Microkernel for Sfpu {
 /// one read as it is), its datums moved untouched (`Int32` loads and stores), and -- to BF16 --
 /// rounded by the compress's quantize before a BF16 pack. Bit for bit `bf16::expand` and
 /// `bf16::compress`, over runs of tiles a job, where those take a job a tile. `to` is F32 for a
-/// BF16 `a`, BF16 for an F32 one.
-pub fn cast(a: BlockOperand<'_>, to: Elem) -> Result<TileOp> {
+/// BF16 `a`, BF16 for an F32 one. [`Bf16Rounding::TiesAway`] is for a product's sums alone: a NaN's
+/// payload can carry into its sign.
+pub fn cast(a: BlockOperand<'_>, to: impl Into<ResultAs>) -> Result<TileOp> {
     use crate::sfpu::kernel::{Formats, Out};
+    let ResultAs { elem: to, rounding } = to.into();
     let from = a.tensor.elem;
     let formats = match (from, to) {
         (Elem::BF16, Elem::F32) => Formats {
@@ -443,7 +448,11 @@ pub fn cast(a: BlockOperand<'_>, to: Elem) -> Result<TileOp> {
         },
         (Elem::F32, Elem::BF16) => Formats {
             input: crate::sfpu::kernel::Input::Fp32,
-            out: Out::Bf16,
+            out: match rounding {
+                Bf16Rounding::TiesEven => Out::Bf16,
+                // Rounded by the math below.
+                Bf16Rounding::TiesAway => Out::Bf16Unrounded,
+            },
         },
         _ => {
             return Err(TensorError::Shape(format!(
@@ -468,7 +477,8 @@ pub fn cast(a: BlockOperand<'_>, to: Elem) -> Result<TileOp> {
 }
 
 /// [`cast`]'s run of tiles: the SFPU kernel's roles over a raw copy of each tile, `A` to the
-/// result's rows, then the quantize where the result is BF16.
+/// result's rows, rounded where the result is BF16: to even by the quantize, or away from zero by the
+/// half added to the bits that the pack then cuts.
 struct Cast {
     formats: crate::sfpu::kernel::Formats,
 }
@@ -476,11 +486,18 @@ struct Cast {
 impl Cast {
     /// The math of one tile: every row group's bits moved from `A`'s rows to the result's.
     fn math(&self) -> crate::code::Code {
-        use crate::sfpu::kernel::{A_ROW, OUT_ROW};
+        use crate::sfpu::kernel::{Out, A_ROW, OUT_ROW};
         use crate::sfpu::{Format, LReg, Program};
+        let half = self.formats.out == Out::Bf16Unrounded;
         let mut p = Program::new();
+        if half {
+            p.loadi_bits(LReg::L1, 0x8000);
+        }
         p.for_each_row_group(64, |p, o| {
             p.load(LReg::L0, Format::Int32, A_ROW + o);
+            if half {
+                p.iadd(LReg::L1, LReg::L0);
+            }
             p.store(LReg::L0, Format::Int32, OUT_ROW + o);
         });
         let copy = p.finish_code();

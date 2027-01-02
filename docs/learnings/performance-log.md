@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A product's BF16 result rounded by the packer](#a-products-bf16-result-rounded-by-the-packer-2027-01-02-card-1) | 2027-01-02 | performance contract: products of several rows 4-24% faster, as fast as with no rounding at all, `[2240,8192] @ [8192,2304]` HiFi2 569 -> **498 us**, one row level; four layers of Muse Glimmer gain about 1% on a chunk of 128 and nothing that shows on a chunk of 960, a step or a round |
 | [A stream's chunk starts while the one before still runs](#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1) | 2027-01-01 | no drain and no meeting of the roles between chunks: the weight stream's kernel in L1 5-6% faster at LoFi, 4% at HiFi2; Muse Glimmer's `gate\|up` 1,172 -> **1,161 us** |
 | [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
 | [Less SFPU work a tile, and runs of tiles packed from one replayed body](#less-sfpu-work-a-tile-and-runs-of-tiles-packed-from-one-replayed-body-2027-01-01-card-0) | 2027-01-01 | the same bits: four Qwen4 layers read 8,192 tokens in 562.2 -> **517.7 ms**; grouped norms 22-29% faster, the delta rule 16-23%; an element-wise op alone on 120 units gains nothing from the pack |
@@ -388,6 +389,58 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A product's BF16 result rounded by the packer (2027-01-02, card 1)
+
+A product's BF16 result was rounded by the SFPU in `Dst`, ties to even, and then packed. Under the performance contract the packer now rounds it as it reads `Dst`, ties away
+from zero, with no instruction (`Bf16Rounding::TiesAway`). The reference contract keeps the SFPU's rounding and its bits.
+
+**Products alone** (`step514_packer_rounded_products::rates`, `1798870045`; the first two columns also in `1798863119`, within 4% of these but for the last row). Release, BF16 `A`, slopes of traced
+copies on 120 units, the arms in turn and twice in one process, all on the block or weight stream that the session chose, other sessions not asked to hold their builds. The third arm
+cuts the sums and rounds nowhere.
+
+| us | ties to even, SFPU | ties away, packer | no rounding | |
+|---|--:|--:|--:|--:|
+| `[2240,8192] @ [8192,2304]`, BFP8 `B`, LoFi | 800.1, 806.1 | **751.0, 757.7** | 763.2, 757.9 | -6% |
+| the same, HiFi2 | 570.9, 567.2 | **499.3, 497.3** | 497.5, 499.6 | -12% |
+| `[2048,8192] @ [8192,2048]`, BF16 `B`, HiFi2 | 956.7, 946.8 | **915.4, 918.1** | 917.1, 914.8 | -4% |
+| the same, HiFi4 | 997.7, 1,003.9 | **963.0, 964.8** | 965.5, 963.9 | -4% |
+| `[512,1024] @ [1024,2048]`, BFP8 `B`, HiFi2 | 79.5, 79.2 | **60.5, 59.8** | 60.6, 60.8 | -24% |
+| the same, HiFi4 | 74.1, 74.3 | **63.0, 63.0** | 63.1, 63.0 | -15% |
+| `[32,2048] @ [2048,6144]`, BFP8 `B`, HiFi4 | 48.3, 47.1 | 46.2, 44.9 | 43.2, 46.4 | within the noise |
+
+- **The packer's rounding costs nothing that shows**: with no rounding anywhere the products of several rows take the same time within 2%, so another
+  way to round has nothing left to gain in this tree.
+- **A probe of `SFPSTOCHRND` in another tree read 467-470 us for the second row** (`1798861679`, `1798861724`; 563 with ties to even, `1798861711`), 30 us under what no rounding
+  takes here. Rounding cannot explain that. That product streams its weight, and that tree (`perf/gemm-two-nocs`) also changes how a stream's chunks are sent, which is the
+  likely cause; the two roundings were not timed in one tree. The probe's other products agree with this table: 750-751, 919-920 and 64 us against 751-758, 915-918 and 60-61.
+
+**Muse Glimmer**, the model whose products ask for BF16 results: one card's half of four layers, four slots of 8,192 positions (`silicon_bench_glimmer::glimmer_half_layers`,
+performance contract, HiFi2). Third arm: the norms' and `silu_mul`'s results not rounded either, which bounds what the packer's rounding could give there. Its values are not
+a model's. Medians, in the order run:
+
+| ms | to even | packer, products | and no rounding in the SFPU ops |
+|---|--:|--:|--:|
+| chunk of 960 | 22.02, 21.76 | 21.69, 21.70 | 21.59, 21.47 |
+| chunk of 128 | 10.95, 10.64 | 10.52, 10.53 | 10.50, 10.45 |
+| decode step | 5.97, 5.93 | 5.96, 5.94 | 5.98, 5.93 |
+| round of 8, its draft with it | 18.42 | 18.37 | |
+
+- Runs, in order: `1798863784`, `1798864230`, `1798864568`, `1798864863`, `1798864876`, `1798864888`, and the rounds `1798864901`, `1798865304`.
+- The first run also timed the block choices and is the slowest in both chunks. Against the second run the chunk of 128 gains 1.0%, and the chunk of 960 0.3%. Its
+  large products' parts are packed in BFP8 and are not rounded so.
+- **The norms and `silu_mul` keep the SFPU's rounding.** At most 0.5-1.1% of a chunk of 960 is there to gain, and the packer makes a NaN an infinity, which their results can
+  hold and a product's cannot.
+- SmolLM2, Qwen4 and Inkling ask their products for F32 results, so nothing of theirs is rounded so (read from their code; for SmolLM2-1.7B the
+  agreement below bears it out).
+
+**Agreement** (teacher-forced, performance contract). Before is an earlier run of the same gate, on an older tree for Muse Glimmer:
+
+| | floor | before | now |
+|---|---|---|---|
+| Muse Glimmer, two cards, a token a step, 116 positions (`step398_glimmer::four_sequences`) | top-1 and top-5 98%, PCC 0.995 | 100%, 100%, 0.999685 (`1798363889`) | 100%, 100%, 0.999690 (`1798870781`) |
+| the same, checked eight at a time | the same | 100%, 100%, 0.999691 | 100%, 100%, 0.999704 |
+| SmolLM2-1.7B, one card, 40 positions (`step269_performance_contract::smollm2_1_7b_agrees_with_huggingface_smoke`) | the reference contract's less 2 points and 0.005: 98%, 98%, 0.994998 | 100%, 100%, 0.999737 (`1798836792`) | 100%, 100%, 0.999737 (`1798869419`) |
 
 ## A stream's chunk starts while the one before still runs (2027-01-01, card 1)
 

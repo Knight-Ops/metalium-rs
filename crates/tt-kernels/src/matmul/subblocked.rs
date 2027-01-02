@@ -6,7 +6,7 @@ use super::block_stream::{
     SLOT_GPR, ZERO_GPR,
 };
 use super::form::{Arithmetic, KernelForm};
-use super::items::{finish_output, out_format};
+use super::items::{finish_output, pack_as};
 use super::pair_order::{pair_code, pair_order, PairCode, PairEnd, PairOrder, TilesPair};
 use super::prelude::math_prelude;
 use super::probes::{accumulated_half, skip_reload, with_throttle_override};
@@ -462,10 +462,7 @@ impl Subblocked<'_> {
         let mut words = ConfigWords::new();
         crate::datapath::pack_config(&mut words, first);
         with_throttle_override(&mut words);
-        emit::built(words.set(
-            thcon::THCON_SEC0_REG1_Out_data_format,
-            out_format(self.form.out),
-        ));
+        pack_as(&mut words, self.form.out);
         if self.accumulates {
             emit::built(words.set(thcon::THCON_SEC0_REG1_Pack_L1_Acc, 1));
         }

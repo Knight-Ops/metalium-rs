@@ -321,6 +321,10 @@ pub const SMOKE: &[&str] = &[
     // BF16 tensors in their own slots; element-wise ops on BF16 operands are their widened op
     // rounded once, bit for bit, and without the quantize differ.
     "step270_native_bf16::",
+    // A product's BF16 result rounded by the packer: every BF16 value times factors of few bits, and
+    // every schedule, ties away from zero bit for bit; by numeric contract in `burn-tt`, eager and traced.
+    "step514_packer_rounded_products::every_",
+    "step515_contract_rounding::",
     // `expand` of a trailing axis of one past the 65,536 column tiles a
     // record names (3.1M rows) goes in chunks, every element its source's.
     "step271_wide_expand::",
@@ -474,6 +478,8 @@ pub const SMOKE: &[&str] = &[
     "step79_extremum_scans::",
     "step80_integer_reductions::",
     "step81_hardware_rounding::",
+    // The packer's rounding of FP32 `Dst` to BF16 by itself, special values included.
+    "step513_packer_rounding::",
     "step82_integer_division::",
     "step83_attention::",
     "step84_slice_assignment::",

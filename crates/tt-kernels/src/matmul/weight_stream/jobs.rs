@@ -15,7 +15,7 @@ use crate::matmul::{
     pair_order, Fidelity, MatmulSemaphores, Out, PairOrder, ReloadSemaphores, Slots, SrcRoute,
 };
 use crate::runtime::SemaphoreInit;
-use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, TensorError, Work};
+use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, ResultAs, TensorError, Work};
 use crate::tile_op::matmul::result_elem;
 use crate::tile_op::multicast::transfer;
 use tt_isa::dataflow::Action;
@@ -178,8 +178,8 @@ pub struct Streamed<'a> {
     pub shape: Shape,
     pub feed: Feed,
     pub fidelity: Fidelity,
-    /// The result's element: F32, BF16 or BFP8.
-    pub out: Elem,
+    /// The result's element, F32, BF16 or BFP8, and how a BF16 one is rounded.
+    pub out: ResultAs,
 }
 
 impl Streamed<'_> {

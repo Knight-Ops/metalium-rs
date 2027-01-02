@@ -212,11 +212,20 @@ pub(crate) fn bf16_result() -> crate::sfpu::kernel::Out {
     out.unwrap_or(crate::sfpu::kernel::Out::Bf16)
 }
 
+/// [`bf16_result`] of a product whose result the packer rounds.
+pub(crate) fn bf16_result_by_packer() -> crate::sfpu::kernel::Out {
+    use crate::sfpu::kernel::Out;
+    match bf16_result() {
+        Out::Bf16 => Out::Bf16TiesAway,
+        probed => probed,
+    }
+}
+
 /// The element type of `kind`'s result held as `formats` says.
 pub(crate) fn result_elem(kind: SfpuOp, formats: crate::sfpu::kernel::Formats) -> Elem {
     use crate::sfpu::kernel::Out;
     match formats.out {
-        Out::Bf16 | Out::Bf16Unrounded => Elem::BF16,
+        Out::Bf16 | Out::Bf16TiesAway | Out::Bf16Unrounded => Elem::BF16,
         Out::Bfp8 => Elem::BFP8,
         Out::Fp32 | Out::Bf16AsFp32 => output_elem(kind),
     }
@@ -248,7 +257,10 @@ pub(crate) fn probing_tile_casts() -> bool {
 #[cfg(any(test, feature = "test-probes"))]
 pub fn probe_bf16_result(out: crate::sfpu::kernel::Out) {
     use crate::sfpu::kernel::Out;
-    assert_ne!(out, Out::Bfp8, "no way to make a BF16 result");
+    assert!(
+        !matches!(out, Out::Bfp8 | Out::Bf16TiesAway),
+        "{out:?} is no way to make any op's BF16 result"
+    );
     PROBE_BF16_RESULT.set(out);
 }
 

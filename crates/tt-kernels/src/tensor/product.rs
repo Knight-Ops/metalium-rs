@@ -1,15 +1,47 @@
 //! What a product is asked for: its operands, how its arithmetic runs, and what its result is made of.
 
-use super::eltwise::bf16_result;
+use super::eltwise::{bf16_result, bf16_result_by_packer};
 use super::error::{Result, TensorError};
 use super::{DramTensor, Elem};
 use crate::matmul::{Arithmetic, Out};
 
-/// How a product packs a result of `elem`, F32 or BF16; `what` is refused another.
-pub(crate) fn product_out(elem: Elem, what: &str) -> Result<Out> {
-    match elem {
+/// How a product's BF16 result is rounded from its F32 sums, each to the nearest BF16 value: the two
+/// differ where a sum lies halfway between two.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Bf16Rounding {
+    /// To the even one, by the SFPU in `Dst`: bit for bit `Session::bf16_from_f32` of the F32 product.
+    #[default]
+    TiesEven,
+    /// To the one of larger magnitude, by the packer as it reads `Dst`, which takes no instruction.
+    TiesAway,
+}
+
+/// What a product's result is: its element, and how one narrower than its sums is rounded.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ResultAs {
+    pub elem: Elem,
+    /// A BF16 result's.
+    pub rounding: Bf16Rounding,
+}
+
+/// Ties to even where it is BF16.
+impl From<Elem> for ResultAs {
+    fn from(elem: Elem) -> Self {
+        ResultAs {
+            elem,
+            rounding: Bf16Rounding::default(),
+        }
+    }
+}
+
+/// How a product packs a result `of` F32 or BF16; `what` is refused another.
+pub(crate) fn product_out(of: ResultAs, what: &str) -> Result<Out> {
+    match of.elem {
         Elem::F32 => Ok(Out::Fp32),
-        Elem::BF16 => Ok(bf16_result()),
+        Elem::BF16 => Ok(match of.rounding {
+            Bf16Rounding::TiesEven => bf16_result(),
+            Bf16Rounding::TiesAway => bf16_result_by_packer(),
+        }),
         got => Err(TensorError::Elem {
             op: what.into(),
             got,
@@ -19,10 +51,10 @@ pub(crate) fn product_out(elem: Elem, what: &str) -> Result<Out> {
 }
 
 /// [`product_out`] of a product whose result may be BFP8 too.
-pub(crate) fn dense_product_out(elem: Elem, what: &str) -> Result<Out> {
-    match elem {
+pub(crate) fn dense_product_out(of: ResultAs, what: &str) -> Result<Out> {
+    match of.elem {
         Elem::BFP8 => Ok(Out::Bfp8),
-        elem => product_out(elem, what),
+        _ => product_out(of, what),
     }
 }
 

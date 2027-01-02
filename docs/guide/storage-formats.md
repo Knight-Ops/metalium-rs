@@ -60,6 +60,12 @@ whole matrix.
   logical F32 tensor held in BFP8, for values that are moved more than they are read, such as a shard's part of a sum. A
   product streamed over its weight packs it as it is made (`packs_bfp8` says from how many rows); any other makes F32
   and converts it.
+- **Which unit rounds.** An op's BF16 result is rounded to even by the SFPU in `Dst`, some forty instructions for
+  every 32 values (`bf16::quantize_code`), and then packed. Under the performance contract the packer rounds a
+  **product's** as it reads `Dst` (`Bf16Rounding::TiesAway`), which takes no instruction. It is also to nearest, half
+  a unit in the last place at most, and differs at ties only. What the packer makes of a NaN (infinity), a subnormal
+  and `-0` (zero) never shows there, because the Matrix Unit leaves none of them. A norm's or an activation's result
+  can hold them, and keeps the SFPU's rounding.
 - **Everywhere else, widened first.** An op that is not a product reads a packed tensor through a widened copy. The
   exceptions are `sum_norm_add` and `grouped_filter`, which read two BFP8 parts where they lie.
 
@@ -92,6 +98,7 @@ single-program mesh; a tensor-parallel device stores each card's part.
 |---|---|
 | F32 values that are BF16 values, stored BF16 (a BF16 checkpoint) | yes |
 | any other F32 to BF16 | rounded once, ties to even; subnormals become signed zero, NaNs are quieted |
+| a product's sums to a BF16 result | rounded once: ties to even under the reference contract, away from zero under the performance contract |
 | any storage back to F32 | yes |
 | F32 or BF16 to BFP | rounded to the block's quantum: `bfp_round_trip` in `quant.rs` is the oracle |
 
@@ -112,6 +119,7 @@ asks for another part way panics.
 | Activations into products | F32 | BF16, rounded once where a norm or the MLP makes them |
 | Residual stream, op arithmetic | F32 | F32 |
 | KV cache | F32 | BF16 |
+| A product's BF16 result | ties to even | ties away from zero |
 | Sums | order fixed by the definition | an op may reorder them, by its shape and never by the grid |
 | Held to | bits of the specification models | agreement with the base model, and the same bits every run |
 
@@ -221,6 +229,7 @@ FP16 is a checkpoint's format and a dtype, not a weight storage: BF16 takes the 
 | BFP weights | `step239_packed_weight_products`, `step240_bfp_weight_storage` |
 | Every pair of formats | `step241_one_matmul_builder` |
 | Named result dtypes, BF16 activations and cache | `step270_native_bf16`, `step273_bf16_kv_cache` |
+| The packer's rounding: alone, in every schedule of a product, by contract | `step513_packer_rounding`, `step514_packer_rounded_products`, `step515_contract_rounding` |
 | Weights by column | `step268_column_weights` |
 | The performance contract on a model | `step269_performance_contract` |
 | Dense rows | `step361_rows_combine`, `step368_dense_select`, `step369_pack_rows`, `step413_combine_dense` |

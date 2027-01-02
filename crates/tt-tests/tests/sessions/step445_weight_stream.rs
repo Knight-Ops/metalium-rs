@@ -20,6 +20,8 @@ use tt_kernels::bfp::BfpFormat;
 use tt_kernels::matmul::weight_stream::{self, Feed, Shape, Streamed};
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
+#[cfg(feature = "silicon")]
+use tt_kernels::tensor::{Bf16Rounding, ResultAs};
 use tt_kernels::tensor::{DramTensor, Elem};
 use tt_tests::backend::with_session;
 use tt_tests::harness::BUDGET;
@@ -179,7 +181,7 @@ fn check<T: tt_device::Transport>(
             shape,
             feed,
             fidelity,
-            out,
+            out: out.into(),
         };
         s.matmul_weight_stream(product, BUDGET * 40)
             .unwrap_or_else(|e| panic!("{what} {tiles:?} {shape:?} {feed:?}: {e}"))
@@ -298,7 +300,7 @@ fn a_misrouted_chunk_changes_the_product() {
                 shape,
                 feed,
                 fidelity: Fidelity::HiFi2,
-                out: Elem::F32,
+                out: Elem::F32.into(),
             };
             let c = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
             weight_stream::probe_misroute(false);
@@ -351,7 +353,7 @@ fn a_product_cancelled_at_any_moment_leaves_no_role_in_a_kernel() {
             },
             feed: Feed::Own,
             fidelity: Fidelity::HiFi2,
-            out: Elem::F32,
+            out: Elem::F32.into(),
         };
         let want = s.matmul_weight_stream(product, BUDGET * 40).unwrap();
         let want = s.download(&want).unwrap();
@@ -429,10 +431,12 @@ fn a_product_cancelled_at_any_moment_leaves_no_role_in_a_kernel() {
 #[test]
 fn a_captured_chunk_product_streams_and_replays_bit_for_bit() {
     captured(&[
-        ([30, 64, 208], Elem::BF16, TileFormat::BFP8),
-        ([30, 64, 208], Elem::F32, TileFormat::BFP8),
-        ([30, 312, 208], Elem::BF16, TileFormat::BFP8),
-        ([29, 208, 136], Elem::BF16, TileFormat::BFP8),
+        ([30, 64, 208], Elem::BF16.into(), TileFormat::BFP8),
+        ([30, 64, 208], Elem::F32.into(), TileFormat::BFP8),
+        ([30, 312, 208], Elem::BF16.into(), TileFormat::BFP8),
+        ([29, 208, 136], Elem::BF16.into(), TileFormat::BFP8),
+        ([30, 64, 208], BY_THE_PACKER, TileFormat::BFP8),
+        ([29, 208, 136], BY_THE_PACKER, TileFormat::BFP8),
     ]);
 }
 
@@ -441,14 +445,20 @@ fn a_captured_chunk_product_streams_and_replays_bit_for_bit() {
 #[test]
 fn a_captured_product_of_a_narrower_weight_streams_and_replays_bit_for_bit() {
     captured(&[
-        ([30, 64, 208], Elem::BF16, TileFormat::BFP4),
-        ([30, 312, 208], Elem::BF16, TileFormat::BFP4),
-        ([29, 208, 136], Elem::BF16, TileFormat::BFP2),
+        ([30, 64, 208], Elem::BF16.into(), TileFormat::BFP4),
+        ([30, 312, 208], Elem::BF16.into(), TileFormat::BFP4),
+        ([29, 208, 136], Elem::BF16.into(), TileFormat::BFP2),
     ]);
 }
 
 #[cfg(feature = "silicon")]
-fn captured(cases: &[([usize; 3], Elem, TileFormat)]) {
+const BY_THE_PACKER: ResultAs = ResultAs {
+    elem: Elem::BF16,
+    rounding: Bf16Rounding::TiesAway,
+};
+
+#[cfg(feature = "silicon")]
+fn captured(cases: &[([usize; 3], ResultAs, TileFormat)]) {
     with_session(TileChoice::All, |s| {
         // Every replay of the trace reads and writes the same slots again.
         const REPLAYS: usize = 20;
@@ -478,7 +488,7 @@ fn captured(cases: &[([usize; 3], Elem, TileFormat)]) {
                     s.replay(id).unwrap();
                 }
                 s.sync().unwrap();
-                let v = match out {
+                let v = match out.elem {
                     Elem::F32 => s.download(&c).unwrap(),
                     _ => {
                         let f = s.bf16_to_f32(&c.as_bf16().unwrap()).unwrap();
@@ -752,7 +762,7 @@ fn a_stream_with_work_left_out_still_ends() {
                     shape,
                     feed,
                     fidelity: Fidelity::HiFi2,
-                    out: Elem::F32,
+                    out: Elem::F32.into(),
                 };
                 let c = s
                     .matmul_weight_stream(product, BUDGET * 40)

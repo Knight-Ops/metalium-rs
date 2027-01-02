@@ -7,7 +7,7 @@ use crate::tp::TpEngine;
 use tt_device::Transport;
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::{BatchedLayout, Session};
-use tt_kernels::tensor::{Block, Elem};
+use tt_kernels::tensor::{Block, Elem, ResultAs};
 
 impl<T: Transport> MatmulOps for TpEngine<T>
 where
@@ -24,10 +24,10 @@ where
         &mut self,
         a: MatmulArg,
         b: MatmulArg,
-        out: Elem,
+        out: ResultAs,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
-        if out != Elem::BFP8 {
-            return self.product(a, b, self.fidelity, out);
+        if out.elem != Elem::BFP8 {
+            return self.product(a, b, self.fidelity, out.elem);
         }
         // A split weight's parts gather in F32 or BF16: stored once whole.
         let (c, _) = self.product(a, b, self.fidelity, Elem::F32)?;

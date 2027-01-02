@@ -38,7 +38,7 @@ fn built([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> tensor::Result<Built> {
         shape: s,
         feed,
         fidelity: Fidelity::HiFi2,
-        out: Elem::F32,
+        out: Elem::F32.into(),
     };
     let work = product.work(&mut alloc, &tiles, None)?;
     Ok((work.jobs, tiles))
@@ -372,7 +372,7 @@ fn a_chosen_cut_builds_and_its_lists_are_cut() {
             shape: s,
             feed: Feed::Stream,
             fidelity,
-            out: Elem::BF16,
+            out: Elem::BF16.into(),
         };
         let work = product.work(&mut alloc, &tiles, None);
         let work = work.unwrap_or_else(|e| panic!("[{m}, {k}, {n}] {s:?}: {e}"));
