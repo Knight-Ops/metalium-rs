@@ -39,11 +39,16 @@ pub struct Batch {
     /// B's credit waits (`WAIT_CREDIT`) inside the batch, in cycles: a reader waiting for the
     /// strips its senders multicast.
     pub credit_wait: u64,
+    /// `credit_wait` by the word waited on (`tt_isa::dm::credit_index`), the last one for a word elsewhere.
+    pub credit_waits: [u64; CREDIT_WAITS],
     /// B's credits (`CREDIT`) inside the batch, in cycles: a reader freeing its half for a sender.
     pub credit: u64,
     /// The run's role totals, on its last batch only ([`RoleTotals`]); zero on the others.
     pub roles: RoleTotals,
 }
+
+/// The words [`Batch::credit_waits`] tells apart, and one for the rest.
+pub const CREDIT_WAITS: usize = tt_isa::dm::CREDIT_WORDS as usize + 1;
 
 /// One streamed run's totals for each role, T0, T1 and T2 (`tt_isa::mailbox::ROLE_TOTAL_WORDS`,
 /// from B's batch log record), in cycles, to within 64. What tells a role's feed from the
@@ -111,6 +116,13 @@ impl Batch {
     /// The batch's kernel: from T0 seeing it to T2 pushing it.
     pub fn kernel(&self) -> (u64, u64) {
         (self.t0[1], self.t2[2])
+    }
+
+    /// Whether the batch ran no kernel: T0 popped it as soon as it saw it and T2 had nothing to pack, so T2's push
+    /// need not wait for the data.
+    fn without_a_kernel(&self) -> bool {
+        let took = |t: [u64; 3]| t[2].saturating_sub(t[1]);
+        took(self.t0) <= NO_KERNEL_CYCLES && took(self.t2) <= NO_KERNEL_CYCLES
     }
 
     /// Whether B handed the batch's reads to its NC to send on ([`Batch::transfer`]).
@@ -273,8 +285,9 @@ pub struct UnitBatches {
     /// Its arrival at the op's barrier.
     pub arrive: u64,
     pub batches: Vec<Batch>,
-    /// Its NC's log.
+    /// Its NC's log: the sums, and its records, `(tag, time)` (`tt_isa::dm::nc_log`).
     pub nc: NcStats,
+    pub nc_log: Vec<(u32, u64)>,
 }
 
 impl UnitBatches {
@@ -329,9 +342,12 @@ pub const DROP_REASONS: [&str; 7] = [
     "disordered",
 ];
 
+/// The most cycles a role takes over a batch that has no kernel, from its wait's end to its pop or push.
+const NO_KERNEL_CYCLES: u64 = 256;
+
 /// Whether a pair's joined batches keep the credit protocol's order, which they always do if the
 /// join is right ([`CROSS_CORE_SLACK`] across cores): each core's own steps in turn; a batch
-/// landed before T0 saw it, and T0 saw it before T2 pushed it; each batch's T0 and T2 began after
+/// landed before T0 saw it, and T0 saw it before T2 pushed it, if there was anything to push; each batch's T0 and T2 began after
 /// they finished the one before (every role retires a batch before the next).
 pub fn in_protocol_order(batches: &[Batch]) -> bool {
     let slack = CROSS_CORE_SLACK;
@@ -344,7 +360,7 @@ pub fn in_protocol_order(batches: &[Batch]) -> bool {
             && b.t2[0] <= b.t2[1]
             && b.t2[1] <= b.t2[2]
             && b.landed <= b.t0[1] + slack
-            && b.t0[1] <= b.t2[2] + slack
+            && (b.t0[1] <= b.t2[2] + slack || b.without_a_kernel())
             && (!b.sent()
                 || (b.granted <= b.transfer[0]
                     && b.transfer.windows(2).all(|w| w[0] <= w[1])
@@ -360,6 +376,8 @@ pub fn in_protocol_order(batches: &[Batch]) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnitPipes {
     pub ops: Vec<(usize, u64, u64, Vec<Batch>, NcStats)>,
+    /// The records of its NC's log for each of `ops`.
+    pub nc_logs: Vec<Vec<(u32, u64)>>,
     /// Pairs told: their batches are in `ops`.
     pub told: u32,
     /// Bases the timestamper repeated ([`splice_batch_log`]), not pairs.
@@ -391,8 +409,8 @@ struct PairCredits {
     inside: Vec<Batch>,
     /// The `CB` entry begun and not ended, `(arg, begin)`.
     open_cb: Option<(u32, u64)>,
-    /// The `WAIT_CREDIT` or `CREDIT` entry begun and not ended, `(op, begin)`.
-    open_wait: Option<(u32, u64)>,
+    /// The `WAIT_CREDIT` or `CREDIT` entry begun and not ended, `(op, word, begin)`.
+    open_wait: Option<(u32, u32, u64)>,
 }
 
 impl PairCredits {
@@ -438,13 +456,14 @@ impl PairCredits {
 
     /// The open `WAIT_CREDIT` or `CREDIT` entry ended at `t`.
     fn end_wait(&mut self, t: u64) {
-        let Some((o, b)) = self.open_wait.take() else {
+        let Some((o, word, b)) = self.open_wait.take() else {
             return;
         };
         if let Some(x) = self.batch() {
             let took = t.saturating_sub(b);
             if o == op::WAIT_CREDIT {
                 x.credit_wait += took;
+                x.credit_waits[(word as usize).min(CREDIT_WAITS - 1)] += took;
             } else {
                 x.credit += took;
             }
@@ -496,14 +515,14 @@ impl NcLog {
     }
 
     /// What it logged, and an empty log for the next op. A sample still being read goes on.
-    fn take(&mut self) -> NcStats {
+    fn take(&mut self) -> (NcStats, Vec<(u32, u64)>) {
         let mut stats = NcStats::of(&self.records, self.lost);
         stats.counters = NcCounts::of(&self.samples, &self.starts, &self.writer_ends);
-        *self = NcLog {
+        let next = NcLog {
             sample_left: self.sample_left,
             ..NcLog::default()
         };
-        stats
+        (stats, std::mem::replace(self, next).records)
     }
 }
 
@@ -529,6 +548,7 @@ struct Work {
     batches: Vec<Batch>,
     drops: u32,
     nc: NcStats,
+    nc_log: Vec<(u32, u64)>,
 }
 
 /// A unit's replay as [`unit_pipes`] reads it, stamp by stamp.
@@ -579,18 +599,20 @@ impl UnitLog {
             (op::LAUNCH, true) => self.credits.clear(),
             (op::CB, true) => self.credits.open_cb = Some((arg, t)),
             (op::CB, false) => self.credits.end_cb(t),
-            (op::WAIT_CREDIT | op::CREDIT, true) => self.credits.open_wait = Some((op, t)),
+            (op::WAIT_CREDIT | op::CREDIT, true) => self.credits.open_wait = Some((op, arg, t)),
             (op::WAIT_CREDIT | op::CREDIT, false) => self.credits.end_wait(t),
             (_, false) if marked == trace_mode::WRITER_WAIT => self.nc.writer_ends.push(t),
             (_, true) if marked == trace_mode::PAIR_START => self.nc.starts.push(t),
             (op::BARRIER, true) => {
                 self.totals = None;
+                let (nc, nc_log) = self.nc.take();
                 self.open = Some(Work {
                     arrive: t,
                     release: t,
                     batches: std::mem::take(&mut self.batches),
                     drops: std::mem::take(&mut self.drops),
-                    nc: self.nc.take(),
+                    nc,
+                    nc_log,
                 });
             }
             (op::BARRIER, false) => {
@@ -737,6 +759,7 @@ impl UnitLog {
                     let logged = work.nc.records > 0 || work.nc.counters != NcCounts::default();
                     if !work.batches.is_empty() || logged {
                         out.ops.push((k, since, work.arrive, work.batches, work.nc));
+                        out.nc_logs.push(work.nc_log);
                     }
                     if work.drops > 0 {
                         out.dropped_ops.push((k, work.drops));

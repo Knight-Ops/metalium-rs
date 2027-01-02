@@ -147,9 +147,26 @@ A capture chooses `Stream` for HiFi2 products of a BF16 `A` and a block-float `B
 ## Compiled programs
 
 `tt_kernels::compiled` holds programs written whole: every unit's job laid out together, where an op's builder lays out
-one job and deals copies of it. `Session::compile_gemm` makes the one there is, a large dense product whose `B` is
+one job and deals copies of it. `Session::compile_gemm` makes a large dense product whose `B` is
 sent by spare units (`compiled::Gemm`), cut as its time model says or as asked. `Session::submit_compiled` runs it.
-Nothing in a model calls it yet.
+Nothing in a model calls them yet.
+
+### A product that goes round the grid
+
+`Session::compile_rotated` makes the faster one, for products whose every side is large (`compiled/rotated.rs`). Every unit
+multiplies, and keeps the sums of its own block of the product in L1, where the packer adds to them. `K` passes by in chunks:
+
+- **`B`.** A unit reads one chunk of its columns in each group of ten from GDDR. Every other one it copies out of the L1 of the
+  unit above, over NoC #0, after that one has used it.
+- **`A`.** All units of a row work on one chunk. Those at the row's ends multicast its strip on NoC #1; the others read it
+  from GDDR, a piece each, and write the pieces to them. A strip lands in one of three places, two of them under the kernels.
+- **The result** leaves as FP32, all at the end.
+
+No step waits for what the step before it sets off, and a chunk's kernel starts while the one before still packs. It needs
+three rows of units, and its blocks, strips and chunks have to fit in L1: `compile_rotated` says so where they do not.
+On ttsim and a card it is exact wherever its sums are.
+
+### The checks
 
 Before a tile is touched, `submit_compiled` checks the lists that it would send:
 
@@ -166,7 +183,8 @@ The credits are checked by running all units' lists on the host, in the tightest
 (`compiled/flow.rs`). That is the program itself, not a description of it that could differ. A kernel's code needs no check here:
 only `code::Code` makes it, and it has validated what it fused.
 
-No check knows a wrong address from a right one inside the declared tensors. Two forgeries in
+That shows that every wait ends, not that a slot is free when it is written again: a credit that is there but counts too
+much would pass. No check knows a wrong address from a right one inside the declared tensors. Two forgeries in
 `step510_compiled_gemm` show that the product does.
 
 ## Reads

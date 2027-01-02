@@ -16,6 +16,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
 | [Dense products compiled whole, fed by units of their own](#dense-products-compiled-whole-fed-by-units-of-their-own-2027-01-01-card-1) | 2027-01-01 | `[2048,8192] @ [8192,2048]`: LoFi 101 -> **181 TFLOPS**, BF16 HiFi2 72 -> **126**; lines 220 and 150 missed: `A`'s reads stand in front of the product and a sender takes 5.6 us a chunk; 256 BF16 rows 25% faster, BFP8 at 128 rows slower |
 | [How much of `gate\|up`'s read-ahead fits in L1 under attention](#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1) | 2027-01-01 | room for 1.3 chunks of 22 MB, worth ~2.6 ms of Muse Glimmer's 68 ms round, under the 3 ms line; not built |
 | [A stream's chunk starts while the one before still runs](#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1) | 2027-01-01 | no drain and no meeting of the roles between chunks: the weight stream's kernel in L1 5-6% faster at LoFi, 4% at HiFi2; Muse Glimmer's `gate\|up` 1,172 -> **1,161 us** |
@@ -390,6 +391,52 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## A dense product whose operands go round the grid (2027-01-02, card 1)
+
+`compiled::Rotated` ([matmul.md](../guide/matmul.md#a-product-that-goes-round-the-grid)): every unit multiplies and keeps its block of sums in L1 while `K` passes by a chunk at a time.
+
+**Conditions.** Release, card 1, performance contract, operands and an FP32 result in GDDR, slopes of traced copies, one run an arm; other sessions' builds held for the first table's "before" only. S is
+`[2048,8192] @ [8192,2048]`, E `[2240,8192] @ [8192,2304]`, whose blocks fill every unit. Every product exact on small integers at ragged shapes (`step510`, `1798863315`), and within 1.7e-3 of the session's here.
+
+| Product | The session's | Units that only send | First hand-offs | Three landings |
+|---|--:|--:|--:|--:|
+| S, BF16 x BFP8 LoFi | 683 us, 101 TFLOPS | 379, 181 | 317, 217 | **284.5, 242** (`1798863343`) |
+| S, BF16 x BFP8 HiFi2 | 494-508, 137 | 495-498, 138 | 349-351, 196 | **341.7, 201** (`1798863347`) |
+| S, BF16 HiFi2 | 950-960, 72 | 545, 126 | 393-401, 173 | **383.8, 179** (`1798863350`) |
+| S, BF16 HiFi4 | 992.5, 69 | - | - | **595.9, 115** (`1798863354`) |
+| E, BF16 x BFP8 LoFi | - | - | 327.4, 258 | **294.3, 287** (`1798863317`) |
+| E, BF16 x BFP8 HiFi2 | - | - | 362.7-370.6, 231 | 366.9, 230 (`1798863325`) |
+| E, BF16 x BFP8 HiFi4 | - | - | - | **616.8, 137** (`1798863334`) |
+
+All 120 units at full rate would be 664, 332 and 166 TFLOPS at LoFi, HiFi2 and HiFi4, so E runs at 43%, 69% and 83% of the Matrix Unit. Its bytes, 77.5 MB with the result, take 151 us at 512 GB/s.
+
+**What E spends**, us, with parts of its traffic left out (the same runs):
+
+| Left out | LoFi | HiFi2 | HiFi4 |
+|---|--:|--:|--:|
+| nothing | 294.3 | 366.9 | 616.8 |
+| the reads of `A`, of `B`, of both | 292.7, 292.9, 292.3 | 357.3, 364.6, 355.9 | 604.8, 607.8, 599.3 |
+| the strips' pieces, the multicasts, `B`'s chunks between units | 276.8, 271.9, 287.7 | 359.3, 364.3, 360.7 | 618.8, 612.0, 601.9 |
+| all bytes between units | 268.5 | 361.7 | 612.6 |
+| the result | 267.1 | 323.8 | 576.7 |
+| everything: kernels and credits | 196.8 | 305.9 | 561.6 |
+| ideal | 127 | 255 | 510 |
+
+- **A chunk's kernel costs 1.0-1.2 us more than its pairs**, whatever its rows, columns, `K` tiles or fidelity (`1798857869`-`1798857882`, `1798858334`-`1798858344`): 5.2 against 4.0 us at LoFi, 9.0 against
+  8.0 at HiFi2, 17.0 against 15.9 at HiFi4. That is 35 of LoFi's 70 us over the ideal.
+- **The first hand-offs took 5.3 us a step with no bytes at all**, more than a LoFi kernel: a strip's pieces, its multicast and its landing waited for each other in one chain, and `B`'s chunks went through the same
+  NC. Three landings, pieces a step sooner, and `B`'s chunks copied by the reader's own B over NoC #0 cut the chain: LoFi 327 to 294 us, 317 to 284.
+- **The result** is 20.8 MB as FP32, 41 us at 512 GB/s, and nothing else runs under it.
+- **The role that unpacks hands its slot on inside the kernel that follows** (firmware, `dataflow::hand_on`): E HiFi2 388.6 to 370.6 us, S HiFi2 369.3 to 350.5, LoFi within 1% (`1798860313`-`1798860346`). It changes nothing for a weight stream: Muse Glimmer's `gate|up` 1,130-1,143 us without and 1,132-1,150 with it,
+  `down` 667-671 and 667-670, `[2048,8192] @ [8192,2048]` in L1 197-198 and 195-199 at LoFi (A B B A, `1798866395`-`1798866451`).
+- **Neither the packer's setup, nor its drain, nor a late start of the next batch is that microsecond.** All three were taken out together: the packer configured only where a chunk changes it, no drain behind a chunk whose
+  writes hold nothing, the next batch started from inside the last one's pushes. Kernels and credits alone took 196.8 us as before, E 299.5, 366.0 and 611.6 us at LoFi, HiFi2 and HiFi4, S LoFi 287.9 and BF16 HiFi2 384.6
+  (`1798870421`-`1798870446`; gates `1798870199`).
+- **Two chunks' kernels do not overlap.** With that change and all traffic left out, `[2240,2560] @ [2560,2304]` at LoFi, profiled (`1798870516`): a step every 5.1 us, 4.9 of
+  it from a kernel's first unpack to its last pack, and the next one's first unpack right after. One step of the ten took 9.3 us, where a command list probably ends (not measured apart).
+- **Lost**: that change, the credits behind a batch's bytes, the result packed as BF16, and a block's rows and columns multicast on two NoCs at once
+  ([failed-approaches.md](failed-approaches.md#products-blocks-sharing-and-fidelity)).
 
 ## Dense products compiled whole, fed by units of their own (2027-01-01, card 1)
 

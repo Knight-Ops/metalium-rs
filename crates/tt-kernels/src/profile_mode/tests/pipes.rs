@@ -611,11 +611,9 @@ fn a_batch_table_that_does_not_join_is_dropped() {
         dropped(pair_of_two(2 | ev::BATCH_TRUNCATED, &ROLE_TIMES)),
         Some("truncated")
     );
-    // A join out of the protocol's order: T2 pushing batch 0 (at 40) before T0 saw it (192),
-    // further apart than the stamps' resolution (`CROSS_CORE_SLACK`).
+    // A join out of the protocol's order: T2 pushing batch 0 before its wait for it ended.
     let mut early = ROLE_TIMES;
-    early[3..6].copy_from_slice(&[16, 32, 40]);
-    const { assert!(40 + CROSS_CORE_SLACK < 192) };
+    early[3..6].copy_from_slice(&[128, 256, 160]);
     assert_eq!(dropped(pair_of_two(2, &early)), Some("disordered"));
     // Three batches' tables against the pair's two batches of credits.
     let three: Vec<u64> = ROLE_TIMES.iter().chain(&ROLE_TIMES[..6]).copied().collect();
@@ -623,6 +621,24 @@ fn a_batch_table_that_does_not_join_is_dropped() {
     // And barriers that do not line up with the stream refuse the replay.
     let two = [seq[0], seq[0]];
     assert_eq!(unit_pipes(&pair_of_two(2, &ROLE_TIMES), &two, 0, 0), None);
+}
+
+/// T2 packs nothing of a batch that T0 has not seen; of a batch without a kernel there is nothing to pack.
+#[test]
+fn only_a_batch_without_a_kernel_may_be_pushed_before_it_is_seen() {
+    let batch = |t0, t2| Batch {
+        t0,
+        t2,
+        ..Batch::default()
+    };
+    let kernel = [5_000, 6_000, 12_000];
+    assert!(in_protocol_order(&[batch(kernel, [5_000, 7_000, 13_000])]));
+    assert!(!in_protocol_order(&[batch(kernel, [100, 200, 5_000])]));
+    assert!(!in_protocol_order(&[batch(kernel, [100, 200, 300])]));
+    assert!(in_protocol_order(&[batch(
+        [5_000, 6_000, 6_100],
+        [100, 200, 300]
+    )]));
 }
 
 /// The pipeline detail stamps as `Ops` does, one base more after each kernel's wait, and B's
