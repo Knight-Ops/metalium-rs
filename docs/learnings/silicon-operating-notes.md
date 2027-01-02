@@ -746,8 +746,13 @@ it; exact integers with a wide spread do: one 1024 and seven 0.5s give 1031, not
 
 ## Packers and formats
 
-- **A plain BF16 pack from 32-bit `Dst` keeps each datum's high half**: it truncates, subnormals and NaN payloads
-  included. Ties-even rounding is the SFPU's work first (`bf16::quantize_code`, `step270_native_bf16`).
+- **A BF16 pack from 32-bit `Dst` that reads `Dst` as FP32 keeps each datum's high half**: it truncates, a NaN's payload
+  included, and a subnormal becomes a zero of its sign. Ties-even rounding is the SFPU's work first
+  (`bf16::quantize_code`, `step270_native_bf16`).
+- **One that reads `Dst` as BF16 rounds**, to nearest with ties away from zero, in no time
+  (`THCON_SEC0_REG1_In_data_format`; `datapath::round_to_bf16`, `step513_packer_rounding`). The strides over `Dst` are then
+  of two-byte datums. A NaN becomes an infinity; a subnormal that does not round up to a normal value, and `-0`, become
+  `+0`. `ALU_FORMAT_SPEC_REG2_Dstacc` does nothing to it.
 - **Row orders the packer can write** (`step369_pack_rows`): face order from a row-major block at 0.59x a plain pack
   (`pack_face_order_from_row_major`), and row-major rows at a pitch from a face-order tile at 1.18x
   (`pack_rows_untilized`). The second is silicon-only (rows 111, 112). In a kernel with no math role T0 sets the `Dst`

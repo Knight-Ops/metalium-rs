@@ -18,6 +18,18 @@ impl<T: Transport> Session<T> {
         self.bf16_from_f32_laid(input, tensor::Layout::Interleaved)
     }
 
+    /// A product's F32 result rounded to BF16 as the product itself would have been
+    /// ([`Session::matmul_dram_as`]), for one whose schedule makes no BF16 result.
+    pub fn bf16_from_sums(
+        &mut self,
+        sums: &DramTensor,
+        rounding: tensor::Bf16Rounding,
+    ) -> Result<DramTensor, TensorError> {
+        sums.expect("BF16 conversion", tensor::Elem::F32)?;
+        let elem = tensor::Elem::BF16;
+        self.cast_runs(sums, tensor::ResultAs { elem, rounding })
+    }
+
     /// [`Session::bf16_from_f32`] into a tensor laid as `layout` says.
     fn bf16_from_f32_laid(
         &mut self,

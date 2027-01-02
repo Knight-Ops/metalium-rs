@@ -47,6 +47,8 @@ mod step47_burn_activations;
 mod step494_conv_backward;
 mod step495_pool_tables;
 mod step497_trained_ops;
+#[cfg(feature = "silicon")]
+mod step515_contract_rounding;
 mod step61_burn_gather;
 mod step63_burn_full_reduce;
 mod step64_burn_native_broadcast;

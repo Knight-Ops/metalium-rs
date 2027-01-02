@@ -5,7 +5,7 @@ use crate::server::engine::{BufferOps, PlacementOps};
 use crate::server::{unsupported, BufferId, Float, MatmulArg};
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::session::BatchedLayout;
-use tt_kernels::tensor::{Block, Elem};
+use tt_kernels::tensor::{Block, Elem, ResultAs};
 
 /// Products of resident matrices.
 pub trait MatmulOps: BufferOps + PlacementOps {
@@ -20,17 +20,18 @@ pub trait MatmulOps: BufferOps + PlacementOps {
         Err(unsupported())
     }
     /// [`MatmulOps::matmul_dram`] with a result of `out`: BF16 (native BF16 arithmetic),
-    /// the F32 product narrowed once, ties-even (`Session::bf16_from_f32`'s rounding), or BFP8, the
-    /// F32 product stored so (`Session::bfp_from_f32`'s). An engine with its own native product
-    /// (`Session::matmul_dram_as`, bit for bit this) takes it; the default runs the composition.
+    /// the F32 product rounded once as `out` says, or BFP8, the F32 product stored so
+    /// (`Session::bfp_from_f32`'s). An engine with its own native product (`Session::matmul_dram_as`)
+    /// takes it. The default runs the composition, whose cast to BF16 takes ties to even whichever
+    /// rounding is asked for.
     fn matmul_dram_as(
         &mut self,
         a: MatmulArg,
         b: MatmulArg,
-        out: Elem,
+        out: ResultAs,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (c, dims) = self.matmul_dram(a, b)?;
-        let out = match out {
+        let out = match out.elem {
             Elem::F32 => return Ok((c, dims)),
             Elem::BFP8 => self.cast_bfp(c, Some(tt_kernels::bfp::BfpFormat::Bfp8)),
             _ => self.cast_float(c, Float::Bf16),

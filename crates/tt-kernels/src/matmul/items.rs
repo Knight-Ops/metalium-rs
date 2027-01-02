@@ -46,16 +46,21 @@ pub(super) fn finish_output(out: Out, rows: &[u32], live: LiveRows, ready: Semap
 /// The format `out`'s tiles are packed in.
 pub(super) const fn out_tile(out: Out) -> TileFormat {
     match out {
-        Out::Bf16 | Out::Bf16Unrounded => TileFormat::BF16,
+        Out::Bf16 | Out::Bf16TiesAway | Out::Bf16Unrounded => TileFormat::BF16,
         Out::Bfp8 => TileFormat::BFP8,
         Out::Fp32 | Out::Bf16AsFp32 => TileFormat::FP32,
     }
 }
 
-/// `THCON_SEC0_REG1_Out_data_format` for `out`'s pack from 32-bit `Dst`.
-pub(super) fn out_format(out: Out) -> u32 {
+/// `words`, a configuration over [`pack_config`](crate::datapath::pack_config)'s, for a pack of `out`.
+pub(super) fn pack_as(words: &mut ConfigWords, out: Out) {
+    use tt_isa::cfg::generated::thcon;
     let code = out_tile(out).l1().code();
-    code.expect("FP32's, BF16's and BFP8's codes are measured")
+    let code = code.expect("FP32's, BF16's and BFP8's codes are measured");
+    emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, code));
+    if out == Out::Bf16TiesAway {
+        crate::datapath::round_to_bf16(words);
+    }
 }
 
 /// Key of the matmul's shared block (`crate::loops::Item::Shared`): one tile
@@ -190,8 +195,7 @@ fn tiled_output(at: u32, first: bool, out: Out) -> (ConfigWords, Vec<Item>) {
     if first {
         crate::datapath::pack_config(&mut words, at);
         with_throttle_override(&mut words);
-        let format = out_format(out);
-        emit::built(words.set(thcon::THCON_SEC0_REG1_Out_data_format, format));
+        pack_as(&mut words, out);
     } else {
         let to = crate::datapath::pack_dest_units(at);
         emit::built(words.set(thcon::THCON_SEC0_REG1_L1_Dest_addr, to));
@@ -210,10 +214,7 @@ fn untilized_output(first: u32, o: usize, n: usize, out: Out) -> (ConfigWords, V
         crate::datapath::pack_rows_untilized_config(&mut pw, at.into(), pitch, 0, 1)
             .expect("a row block the builder checked ([`untilized_fits`])");
         with_throttle_override(&mut pw);
-        emit::built(pw.set(
-            tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_Out_data_format,
-            out_format(out),
-        ));
+        pack_as(&mut pw, out);
     } else {
         emit::built(pw.set(
             tt_isa::cfg::generated::thcon::THCON_SEC0_REG1_L1_Dest_addr,

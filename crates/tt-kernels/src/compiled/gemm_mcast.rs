@@ -61,7 +61,7 @@ impl Gemm<'_> {
             shape,
             feed: Feed::Spare,
             fidelity: self.fidelity,
-            out: self.out,
+            out: self.out.into(),
         }
     }
 

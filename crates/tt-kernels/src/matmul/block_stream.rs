@@ -2,7 +2,7 @@
 //! looped, and the choice among them, cached.
 
 use super::form::{Arithmetic, KernelForm};
-use super::items::{finish_output, matmul_items_continuing, out_format, Continuation};
+use super::items::{finish_output, matmul_items_continuing, pack_as, Continuation};
 use super::layout::{Layout, Slots};
 use super::pair_order::{pair_code, PairCode};
 use super::prelude::math_prelude;
@@ -442,7 +442,7 @@ fn looped_pack(
     let mut pw = ConfigWords::new();
     crate::datapath::pack_config(&mut pw, out0);
     with_throttle_override(&mut pw);
-    emit::built(pw.set(thcon::THCON_SEC0_REG1_Out_data_format, out_format(out)));
+    pack_as(&mut pw, out);
     let mut pack = config_program(&pw);
     pack.extend(emit::set_gpr(SLOT_GPR, slot));
     let first = crate::datapath::pack_dest_units(out0);

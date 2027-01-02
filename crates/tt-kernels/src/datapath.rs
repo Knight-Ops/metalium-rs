@@ -40,7 +40,7 @@ pub use dst_tile::{
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-probes"))]
 pub use gates::*;
-pub use pack::{pack_config, pack_rows, pack_rows_items};
+pub use pack::{pack_config, pack_rows, pack_rows_items, round_to_bf16};
 pub use packed_formats::{
     bf16_chunk_config, bf16_code, bfp8_tile_config, unpack_src_chunk, unpack_src_chunk_gpr,
     BF16_CHUNK_DATUMS,

@@ -388,7 +388,7 @@ where
                     id: mp.id(b)?,
                     transposed: tb,
                 };
-                bf.matmul_as(s, a, b, (route, fidelity).into(), budget, out)
+                bf.matmul_as(s, a, b, (route, fidelity).into(), budget, out.into())
             })?;
             return self.rep(r);
         };

@@ -56,7 +56,7 @@ at fault, set `TT_BATCH=0`, which waits after each.
 | Dtype | Support |
 |---|---|
 | F32 | every native operation |
-| BF16, F16 | the same, computed in F32 and rounded once at the operation's output, ties to even |
+| BF16, F16 | the same, computed in F32 and rounded once at the operation's output, ties to even; a BF16 product's away from zero under the performance contract |
 | I32 | wrapping arithmetic, bit operations, comparisons, reductions, scans, sorting, indexing |
 | Bool | logic, reductions, masks, indexing |
 | F64, other integers, quantized tensors | refused |

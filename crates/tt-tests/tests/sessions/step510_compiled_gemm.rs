@@ -496,6 +496,7 @@ fn the_products_of_the_plan() {
                         out: match &env("TT_GEMM_OUT", "fp32")[..] {
                             "fp32" => tt_kernels::matmul::Out::Fp32,
                             "bf16" => tt_kernels::matmul::Out::Bf16,
+                            "bf16away" => tt_kernels::matmul::Out::Bf16TiesAway,
                             other => panic!("TT_GEMM_OUT: fp32 or bf16, not {other}"),
                         },
                         groups,

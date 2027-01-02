@@ -134,6 +134,7 @@ small `fork_scope` probe that asserts the refusal beside a surviving control, an
 | 128 | The five hardware counter banks, the L1 mux register, NIU counters 3, 5, 8, 50, 51 | refused; the wall clock and NIU counters 1, 2, 16-31 answer | Silicon-only (`probe_counters`). |
 | 129 | `LaneConfig`'s `DISABLE_BACKDOOR_LOAD`; `SFPPUSHC` onto a full flag stack | refused; refused | Both work on silicon as the pages say. `datapath::empty_flag_stack` needs them, so `step472_vector_unit_reset` runs it on silicon only; `vector_unit_registers`, the rest of the reset, runs here too. |
 | 130 | `Config` words 203 to 208, the instruction prefetchers' limits and enables | a write is refused (`tensix_cfg_wr32: reg=203`) | Writes and reads back as `InstructionCache.md` says (`1798271930`). Nothing of ours sets them but the thread reset, to 0. |
+| 131 | **BF16 early rounding**: a pack from 32-bit `Dst` read as BF16 | needs `ALU_FORMAT_SPEC_REG2_Dstacc` to be BF16 too, then rounds as silicon does | Silicon ignores that field (`step513`). It is in a word that the unpack role writes as well, so products rounded so (`Out::Bf16TiesAway`) are silicon-only (`step514`). |
 
 ## Behaviour worth knowing
 
