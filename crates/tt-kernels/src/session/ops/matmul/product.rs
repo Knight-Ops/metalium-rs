@@ -6,9 +6,10 @@ use tt_device::Transport;
 use tt_isa::format::TileFormat;
 
 use super::Destination;
+use crate::compiled::Rotated;
 use crate::matmul::weight_stream::{self, Feed, Shape, Streamed};
 use crate::matmul::{Out, SrcRoute};
-use crate::session::probes::{probing_rotated, probing_stale_b};
+use crate::session::probes::probing_stale_b;
 use crate::session::read_ahead::BusyAnchors;
 use crate::session::{HostStage, PrefetchAnchor, Session, PACKED_A_K_TILES, THIN_STREAM_K_TILES};
 use crate::tensor::{self, DramTensor, OpPadding, Operand, Product, TensorError};
@@ -118,7 +119,12 @@ impl<T: Transport> Session<T> {
             units: self.product_units(product),
             budget,
         };
-        if let Some(c) = self.probed_rotated(&run)? {
+        let dirty = (off_k[0] && a.pad() != tensor::Pad::Zero)
+            || (off_k[1] && b.pad() != tensor::Pad::Zero);
+        if let Some(c) = self.rotated_product(&run, [&zeroed_a, &zeroed_b])? {
+            if dirty {
+                c.set_pad(tensor::Pad::Undefined);
+            }
             return Ok(c);
         }
         let streamed = self.weight_stream_shape(&run);
@@ -157,10 +163,7 @@ impl<T: Transport> Session<T> {
         // An operand used with its padding off `K` as it was leaves that padding's
         // image in the output's; a thin read of `A` leaves whatever its L1 slots
         // held past the rows it read.
-        let dirty = (off_k[0] && a.pad() != tensor::Pad::Zero)
-            || (off_k[1] && b.pad() != tensor::Pad::Zero)
-            || forms.thin
-            || forms.packed_a.is_some();
+        let dirty = dirty || forms.thin || forms.packed_a.is_some();
         c.set_pad(match dirty {
             true => tensor::Pad::Undefined,
             false => need.produces(&[a, b]),
@@ -210,49 +213,6 @@ impl<T: Transport> Session<T> {
         Ok(Product { how, ..product })
     }
 
-    /// The product made by [`crate::compiled::Rotated`], where the probe asks for it and it takes the product.
-    fn probed_rotated(&mut self, run: &Run<'_>) -> Result<Option<DramTensor>, TensorError> {
-        let Run {
-            product, to, out, ..
-        } = *run;
-        let [m, k, n] = product.mkn();
-        if !probing_rotated() || self.capture.is_none() || m < 32 {
-            return Ok(None);
-        }
-        let plain = product.transposed() == [false; 2]
-            && to.into.is_none()
-            && to.runs.is_none()
-            && to.dense.is_none()
-            && out != Out::Bfp8;
-        let (a, b, fidelity) = (product.a.tensor, product.b.tensor, product.how.fidelity);
-        let what = format!(
-            "[{m}, {k}] @ [{k}, {n}], {:?} x {:?}, {fidelity:?}",
-            a.format(),
-            b.format()
-        );
-        if !plain || [m, k, n].iter().any(|d| d % 32 != 0) {
-            println!("ROTATED no: {what}: transposed, in place, or ragged");
-            return Ok(None);
-        }
-        let rotated = crate::compiled::Rotated {
-            a,
-            b,
-            fidelity,
-            out,
-            groups: None,
-        };
-        match self.compile_rotated(&rotated) {
-            Ok(program) => {
-                println!("ROTATED yes: {what}");
-                self.submit_compiled(program, run.budget).map(Some)
-            }
-            Err(why) => {
-                println!("ROTATED no: {what}: {why}");
-                Ok(None)
-            }
-        }
-    }
-
     /// The units `product`'s own jobs are dealt over.
     fn product_units(&self, product: Product<'_>) -> usize {
         let [mt, kt, nt] = product.mkn().map(|d| d.div_ceil(32));
@@ -291,6 +251,45 @@ impl<T: Transport> Session<T> {
         }
         let fidelity = product.how.fidelity;
         weight_stream::choose(product.a.tensor, product.b.tensor, fidelity, run.units)
+    }
+
+    /// The product passed round the grid ([`crate::compiled::Rotated`]), where its sums may be added so and that is
+    /// quicker than its blocks ([`Rotated::pays`]): in a capture, as the blocks are chosen
+    /// ([`Session::measures_blocks`]). `zeroed` are the copies of `A` and `B` that [`Session::meet`] made.
+    fn rotated_product(
+        &mut self,
+        run: &Run<'_>,
+        zeroed: [&Option<DramTensor>; 2],
+    ) -> Result<Option<DramTensor>, TensorError> {
+        let Run { product, to, .. } = *run;
+        let plain = !product.a.transposed
+            && run.out != Out::Bfp8
+            && to.into.is_none()
+            && to.runs.is_none()
+            && to.dense.is_none();
+        let free = to.of.sums == tensor::SumOrder::Any;
+        if !(free && plain && self.settings.pipeline && self.runs_measured_blocks()) {
+            return Ok(None);
+        }
+        let rotated = Rotated {
+            a: zeroed[0].as_ref().unwrap_or(product.a.tensor),
+            b: Operand::new(
+                zeroed[1].as_ref().unwrap_or(product.b.tensor),
+                product.b.transposed,
+            ),
+            fidelity: product.how.fidelity,
+            out: run.out,
+            groups: None,
+        };
+        if !rotated.pays() {
+            return Ok(None);
+        }
+        // One that cannot be cut so, for its size or its units, runs in blocks.
+        match self.compile_rotated(&rotated) {
+            Ok(program) => self.submit_compiled(program, run.budget).map(Some),
+            Err(TensorError::Shape(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The product made in F32 and converted to BFP8, the packer's work either way and so the same bits.

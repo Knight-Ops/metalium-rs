@@ -43,9 +43,11 @@ use boundary::deal;
 pub use boundary::linked_ops;
 #[cfg(any(test, feature = "test-probes"))]
 pub use boundary::probe_misroute;
-pub(crate) use boundary::{linked, Linked, Stream};
+pub(crate) use boundary::{linked, one_list, Linked, Stream};
 use programs::{add_code, hold_code, scale_code, squares_code, sum_code};
-pub(crate) use programs::{inverse_code, inverse_code_halves, HALF_ROWS};
+pub(crate) use programs::{
+    inverse_code, inverse_code_halves, sums_of_halves, HALF_BYTES, HALF_ROWS,
+};
 
 /// `Dst` rows of a run's sum of squares and of the tile it keeps: no operand is unpacked there.
 const SQUARES: u32 = 320;

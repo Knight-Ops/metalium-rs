@@ -16,6 +16,9 @@ plan's name now goes to the document that took over its subject; the plan itself
 |---|---|---|
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
+| [Qwen4-35B-A3B: a hyper-connection's boundary as one op](#qwen4-35b-a3b-a-hyper-connections-boundary-as-one-op-2027-01-02-cards-0-and-1) | 2027-01-02 | a greedy round on two cards 78.8 -> **64.1 ms**, a token 31.8 -> 26.1; prefill the same |
+| [Qwen4-35B-A3B: a decode round after the few-row norm](#qwen4-35b-a3b-a-decode-round-after-the-few-row-norm-2027-01-02-cards-0-and-1) | 2027-01-02 | the baseline at `2109ed4f`, 78.8-79.7 ms a round; the kernels for many rows do not help at three |
+| [Sums over the units of one op](#sums-over-the-units-of-one-op-2027-01-02-card-0) | 2027-01-02 | 13 sums of 32 parts in two rounds: 54.5 -> 39.3 us with one multicast a rectangle a round |
 | [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103; with `A` in BFP8 LoFi takes 224 us, 377 TFLOPS |
 | [A product's BF16 result rounded by the packer](#a-products-bf16-result-rounded-by-the-packer-2027-01-02-card-1) | 2027-01-02 | performance contract: products of several rows 4-24% faster, as fast as with no rounding at all, `[2240,8192] @ [8192,2304]` HiFi2 569 -> **498 us**, one row level; four layers of Muse Glimmer gain about 1% on a chunk of 128 and nothing that shows on a chunk of 960, a step or a round |
 | [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
@@ -18301,6 +18304,71 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   in a loop). Two layers, before, after, after, before: reference 61.76, 52.77, 52.79, 61.76 ms; performance 59.13, 50.18, 50.14, 59.14 (`1798846389`, `1798846683`, `1798846981`, `1798847038`). 24 layers, one run an arm: reference 462.5 -> 453.0 (2.1%),
   performance 428.4 -> 419.4 (2.1%; `1798847099`, `1798847589`). Predicted: 13 ms less; got 9. Burn's composition made 18 passes of the `[1024, 49152]` logits, 18.8 ms of the step (`1798845222`).
   The op makes the exponentials and their row sums once and keeps them for the gradient.
+
+## Qwen4-35B-A3B: a decode round after the few-row norm (2027-01-02, cards 0 and 1)
+
+Commit `2109ed4f`, release, performance contract, `cargo xtask bench`, BFP8 experts, 4,096 positions, chunks of 64, `TT_BLOCK_CHOICES` pinned.
+
+- **Forty layers on two cards** (`qwen4_pipeline_generation_on_cards`, two tokens guessed a round, medians of 157 greedy and 163 sampled rounds, both cards reset together before, a quiet
+  host; `1798858999`, `1798859454`): a greedy round 79.70 and 78.77 ms (guesses 9.04 and 8.98, card 0 35.33 and 34.58, card 1 35.30 and 35.21), a greedy token 32.22 and 31.76, a sampled
+  round 81.70 and 81.39, a step without guessing 45.37 and 45.26. The same tokens in both. Before (`010ca284`, `1798392827`, `1798396884`): 95.76 and 94.77 a round. Profiled with
+  `TT_SECTIONS=1` (`1798859564`): 2,576 ops, 85.2 ms, against 3,015 and 102.2.
+- **Hyper-connections at three rows, a screen** (`qwen4_traced_generation`, four layers, card 0, 200 rounds of three rows, one run an arm, a probe that is not kept, other builds on the host).
+  As it is 9.50 and 9.58 ms, first and last (`1798854118`, `1798854264`). `hyper_write_norm` in place of its five ops 9.67 (`1798854204`), `hyper_read_mix` in place of its own 9.72
+  (`1798854234`). Left out, timing only: the two narrow products 8.37 (`1798854174`), seven of nine boundaries whole 7.70 (`1798854145`), so 264 us each. Profiled, as it is and with both
+  kernels (`1798854292`, `1798854516`): `hyper_write_norm` 112 us on 4 units against 97 for the ops it replaces, `hyper_read_mix` 104 on 96 against 82, 272 ops against 207.
+
+## Qwen4-35B-A3B: a hyper-connection's boundary as one op (2027-01-02, cards 0 and 1)
+
+Performance contract, release, BFP8 experts, blocks pinned. Between two blocks the streams were written, normed and read in 11 to 12 ops.
+For up to 16 rows they are now one (`Session::hyper_boundary`, `crates/tt-kernels/src/hyper_fused/boundary.rs`): 32 units each hold the same
+columns of every stream, 13 more add up the sums that run over all of them, in two rounds ([below](#sums-over-the-units-of-one-op-2027-01-02-card-0)),
+and one sends those back. Both arms are one build; a switch that is not kept chose the ops it stands for.
+
+- **The op alone**, 4 streams of 2,048 through 256, BFP8 by column, the slope of a trace of 20 against one (`1798863600`, card 0): 74.8 us for one row, 74.6 for
+  three, 77.4 for five. The ops it stands for take 264 in a round.
+
+| Forty layers, two cards, 4,096 positions, A B B A, a quiet host | Before (`1798866570`, `1798866917`) | After (`1798866692`, `1798866810`) |
+|---|--:|--:|
+| **A greedy round** | 79.02, 78.60 ms | **64.09, 64.15 ms** |
+| - the guesses | 9.08, 8.94 | 8.84, 8.84 |
+| - card 0's layers | 34.62, 34.47 | 27.40, 27.48 |
+| - card 1's layers and head | 35.31, 35.17 | 27.80, 27.82 |
+| A greedy token | 31.88, 31.72 | 26.11, 26.02 |
+| A sampled round | 81.77, 81.42 | 67.07, 67.11 |
+| A sampled token | 34.03, 33.75 | 27.82, 27.84 |
+| A step without guessing | 45.23, 45.11 | 37.94, 37.95 |
+
+- **Prefill of 8,192 tokens**, 2,048-row chunks, cache 10,240, without the guessing layer, medians of five, a quiet host: 2,512.8 ms before (`1798882052`), 2,514.6 after
+  (`1798882351`). A chunk of 32 rows or more does not run the op. Both have the packer's long runs mended
+  ([operating notes](silicon-operating-notes.md)). On the commit above, where a row that keeps more than 2,048 chosen keys was read wrong, the same pair took 2,511.1 and 2,513.4
+  (`1798867028`, `1798867327`), and four layers on one card in 1,024-row chunks, A B B A, 507.7 and 505.4 before (`1798869556`, `1798869984`), 508.5 and 507.3 after (`1798869732`,
+  `1798869905`): times only, their output was wrong.
+- **With that mended**, a greedy round takes 64.09 ms and a token 25.98 (`1798882641`).
+- **Four layers, one card**, A B B A: a round of three rows 9.52 and 9.49 ms before (`1798865144`, `1798865231`), 8.38 and 8.36 after
+  (`1798865175`, `1798865204`); a step 7.11 and 6.87, then 6.35 and 6.36. Profiled (`1798865259`), 199 ops a round against 272, and six boundaries of 77 to 81 us: the layer with the n-gram part writes
+  the streams itself, so its read stands alone.
+- **Agreement**, forty layers, 128 teacher-forced positions: top-1 95.31% and top-5 100% in every run. Mean PCC 0.99159 in rounds of three rows all kept, 0.99219 with one to three kept
+  (`1798867623`), and 0.99165 in steps of one row (`1798868729`). The floors are 94.09%, 98% and 0.98734.
+  The prompts are 19 to 27 tokens long, so every query reads every key.
+- **A long prompt**, forty layers, 6,144 tokens of a real text and then 2,048 positions scored (`1798881279`): mean negative log-likelihood 2.24262 nats with the prompt read by chosen blocks,
+  2.24455 under a mask, inside the line of 0.01.
+- **Profiled** with `TT_SECTIONS=1` (`1798872819`): 1,622 ops and 67.9 ms a round against 2,576 and 85.2. It is the profile in the model's
+  [benchmarks](../../crates/tt-models/src/qwen4/benchmarks/README.md).
+- **What is left, bounded** (four layers, card 0, a round of three rows, one run an arm, timing only, other builds on the host): as it is 8.41 and 8.53 ms, first and last
+  (`1798879304`, `1798879395`). Without `tt_silu_mul`, `float_mul` and `float_reshape` 8.11 (`1798879334`, 154 ops left out at capture). Without `float_mask_fill`, the DeltaNet's masks,
+  8.37 (`1798879364`), inside the spread of the two runs as it is.
+
+## Sums over the units of one op (2027-01-02, card 0)
+
+Branch `perf/qwen4-decode-slices` on `2109ed4f`, release, `step520_hub_sums::a_round_s_time`: each part's unit sends three rows of F32 to a hub a sum, a root gathers the sums and multicasts
+them to every part. The slope of a trace of 20 ops against one, medians of 31, each arm twice in A B B A order; both spreads under 1.5 us. An exchange is the op less the same op without it. The
+results are checked bit for bit by the gate beside it, not in the timed run.
+
+- **One round, a multicast a sum** (`1798861142`): 9 sums of 32 parts 46.1 us against 11.3 without, 4 sums 28.0 against 7.4. About 13 us for the first sum and 2.7 a further one.
+- **Two rounds, 4 sums and then 9** (what a hyper-connection boundary needs), a multicast a sum (`1798862012`): 32 parts 67.8 us against 13.3, so 54.5; 64 parts 86.2 against 16.7.
+- **The same with one multicast a rectangle a round** (`1798862301`): 32 parts 52.5 against 13.2, so 39.3. Up to three sums a hub 58.9 (45.7), up to five 68.0 (54.8). The run then stopped at 64 parts
+  with five sums a hub, which L1 does not hold.
 - **tt-train's LoRA step beside ours** (2027-01-02, card 0, one run each of `crates/tt-tests/bench/ttnn_parity/lora_step.py`, tt-metal `a11d86c19d3`, both cards reset before and after, host clock, medians). SmolLM2-1.7B's checkpoint, `silicon_bench_lora`'s tokens, 4 x 256,
   rank 16, AdamW, no dropout, nothing recomputed. tt-train: 24 layers 222.1 ms alone (216-224) and 221.8 in a loop; two layers 32.5 and 32.0. Ours in a loop (`1798847589`, `1798846981`): 453.0 and 52.8 under the reference contract, 419.4 and 50.1 under the performance one.
   So a layer costs 8.6 ms there and 18.2 or 16.8 here, and what is outside the layers 15 and 16. The losses agree: 1.758, 1.742, 1.234, 1.305, 0.992 for our 1.757, 1.740, 1.283, 1.324, 1.016, from adapters drawn apart. What differs: tt-train holds weights, activations, gradients and
@@ -18324,3 +18392,18 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   The same training: with seeded adapters (the bench now seeds them) the thirteen losses printed are equal in every digit under each contract, new, old, new (`1798877188`, `1798877802`, `1798878511`). Those runs shared the host with other builds, and two of their times are not the card's: 435.4 ms (reference, `1798877188`) and
   464.5 (performance, `1798878511`), where noting a step took the host 486 ms instead of 250 and a replay its usual 346.5 and 312.9. The new op's other two are 344.1 and 310.4. A loop step is the longer of the two, so the host's 250 ms is now the next limit after the card's 310.
   The composition's reference run there took 406.2 ms, on the card: its planned capture was refused by the program cache too (2,416 bytes wanted with 242,848 of 245,760 held), with other measured blocks than in `1798858653`. A trace this deep can win or lose its plan by the blocks a run picks.
+- **Training's large products go round the grid** (2027-01-02, card 0, branch `perf/rotated-training`, `0f8ab750`, against main `bf0c4804`; `cargo xtask bench --release --filter silicon_bench_lora`, SmolLM2-1.7B, 24 layers, 4 x 256 tokens, performance contract: F32 activations, BFP8 weights, HiFi4).
+  `compiled::Rotated` now reads its `B` transposed, and a training capture under the performance contract takes it. A replay, new, old, new, old: 279.2, 309.8, 279.2, 322.4 ms (`1798910115`, `1798910335`, `1798910637`, `1798910856`), so 9.9% less than main's better run. Predicted: about 270.
+  Main's two runs are one build. In the slower one the first capture was refused for room in the program cache, and the trace was taken again in cleared caches, 1,682 ops for 1,658; an earlier run of main `31360af8` went the same way, 322.5 (`1798908757`). Both of the new runs were refused once too (1,735 ops).
+  The losses: thirteen of each run, equal in every digit between runs of one build; new and old differ by at most 1.5e-4, while the two contracts differ by up to 8.6e-3. The reference contract's thirteen are those of `1798877188` in every digit (`1798911170`). Its step took 355.2 ms, its first capture refused as well; main's was not run beside it.
+  Single products, F32 x BFP8 HiFi4, the session's -> round the grid, us (the weight transposed; then as it is; `1798908263`, `1798908294`, `1798909993`, `1798910054`):
+
+  | Product | Transposed | As it is |
+  |---|---|---|
+  | `[1024,8192] @ [8192,2048]` | 709.9 -> 347.4 | 638.7 -> 353.9 |
+  | `[1024,2048] @ [2048,2048]` | 225.2 -> 100.2 | 201.4 -> 106.4 |
+  | `[512,8192] @ [8192,2048]` | 557.7 -> 195.2 | 428.1 -> 199.8 |
+  | `[512,4096] @ [4096,2048]` | 302.8 -> 110.2 | 231.3 -> 109.8 |
+  | `[512,2048] @ [2048,2048]` | 164.0 -> 68.9 | 136.1 -> 70.3 |
+  | `[1024,1024] @ [1024,2048]` | 142.6 -> 76.1 | 127.5 -> 70.8 |
+  | `[1024,2048] @ [2048,1024]` | 155.3 -> 70.9 | 132.9 -> 70.6 |

@@ -175,7 +175,7 @@ fn pack_addr_mod(entry: usize, m: PackAddrMod) -> Instruction {
 
 /// Both packer ADC channels' X range for whole 16-datum rows, and Y, Z and W of both
 /// channels back to zero (`SETADCXX`, `SETADCXY`, `SETADCZW`; each sets the `_Cr` copy too).
-fn pack_adcs_from_zero() -> [Instruction; 3] {
+pub(crate) fn pack_adcs_from_zero() -> [Instruction; 3] {
     [
         set_adc_x_pack(0, 15),
         adc::zero(Targets::PACKERS, Coordinates::ROWS),

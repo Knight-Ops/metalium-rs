@@ -12,7 +12,7 @@ use tt_kernels::compiled::{CompiledError, CompiledProgram, Forgery, Gemm, Rotate
 use tt_kernels::matmul::weight_stream::Shape;
 use tt_kernels::matmul::{Fidelity, SrcRoute};
 use tt_kernels::session::{Session, TileChoice};
-use tt_kernels::tensor::{DramTensor, Elem, TensorError};
+use tt_kernels::tensor::{DramTensor, Elem, Operand, TensorError};
 use tt_tests::backend::with_session;
 use tt_tests::harness::BUDGET;
 use tt_tests::kept::runs_again;
@@ -136,7 +136,7 @@ fn ties_away(v: f32) -> f32 {
 }
 
 /// The product passed round the grid: every sum exact, over ragged strips, chunks and columns, `A` of its three
-/// formats, `B` of its own column layouts, and as many lists as K needs; replayed too.
+/// formats, `B` of its own column layouts and as it lies or transposed, and as many lists as K needs; replayed too.
 #[test]
 fn a_rotated_product_is_exact() {
     use tt_kernels::bfp::BfpFormat;
@@ -149,27 +149,36 @@ fn a_rotated_product_is_exact() {
             false => Out::Bf16AsFp32,
         };
         let mut cases = vec![
-            ([7, 14, 23], true, None, Out::Fp32),
-            ([4, 11, 10], false, Some(2), Out::Fp32),
-            ([3, 61, 9], true, Some(9), Out::Fp32),
-            // Blocks of 64 tiles, as far as the packer's counters reach.
-            ([24, 7, 32], true, None, Out::Fp32),
-            ([7, 14, 23], true, None, bf16),
-            ([3, 61, 9], true, Some(9), bf16),
+            ([7, 14, 23], true, false, 0, None, Out::Fp32),
+            ([4, 11, 10], false, false, 0, Some(2), Out::Fp32),
+            ([3, 61, 9], true, false, 0, Some(9), Out::Fp32),
+            // Blocks of 64 tiles, as far as the packer's counters reach, then of 88 and 136.
+            ([24, 7, 32], true, false, 0, None, Out::Fp32),
+            ([33, 7, 32], true, false, 0, None, Out::Fp32),
+            ([51, 3, 30], true, false, 0, None, bf16),
+            ([7, 14, 23], true, false, 0, None, bf16),
+            ([3, 61, 9], true, false, 0, Some(9), bf16),
+            // By column, as a weight of a whole number of channels' columns is laid, and interleaved.
+            ([7, 16, 23], true, true, 0, None, Out::Fp32),
+            ([7, 14, 23], true, true, 9, None, bf16),
+            ([4, 11, 10], false, true, 5, Some(2), Out::Fp32),
+            ([3, 61, 9], true, true, 0, Some(9), Out::Fp32),
+            // Ten columns: the integers of nine repeat from tile to tile along K, and the control would not show.
+            ([3, 64, 10], true, true, 0, Some(9), bf16),
         ];
         if cfg!(feature = "silicon") {
             // The packer's own rounding, which ttsim refuses (`ttsim-divergence.md`).
-            cases.push(([7, 14, 23], true, None, Out::Bf16TiesAway));
-            cases.push(([3, 61, 9], true, Some(9), Out::Bf16TiesAway));
+            cases.push(([7, 14, 23], true, false, 0, None, Out::Bf16TiesAway));
+            cases.push(([3, 61, 9], true, false, 0, Some(9), Out::Bf16TiesAway));
         }
         // The sums that the two roundings take to different values.
         let mut ties = 0;
         // Also with `A` in BFP8.
         let cases = cases.into_iter().map(|case| (case, false));
-        let bfp8_a = [7, 14, 23];
-        let cases = cases.chain([((bfp8_a, true, None, Out::Fp32), true)]);
-        for (([m, k, n], packed, groups, out), a_bfp8) in cases {
-            let (rows, inner, cols) = (m * 32, k * 32, n * 32);
+        let cases = cases.chain([(([7, 14, 23], true, false, 0, None, Out::Fp32), true)]);
+        // `short` datums off each side: a dimension ragged within its last tile.
+        for (([m, k, n], packed, transposed, short, groups, out), a_bfp8) in cases {
+            let [rows, inner, cols] = [m, k, n].map(|d| d * 32 - short);
             let (mut av, bv) = (integers(rows * inner, 1), integers(inner * cols, 2));
             if out != Out::Fp32 {
                 // Still exact in six bits, and the sums of its products past BF16's eight.
@@ -177,6 +186,15 @@ fn a_rotated_product_is_exact() {
             }
             let bf16 =
                 |v: &[f32]| -> Vec<u16> { v.iter().map(|v| (v.to_bits() >> 16) as u16).collect() };
+            // `B` as it is stored: its transpose where the product reads it so.
+            let (stored, side) = match transposed {
+                true => {
+                    let turned = (0..cols).flat_map(|j| (0..inner).map(move |k| k * cols + j));
+                    let turned: Vec<f32> = turned.map(|at| bv[at]).collect();
+                    (turned, [cols, inner])
+                }
+                false => (bv.clone(), [inner, cols]),
+            };
             let (a, b) = match packed {
                 true => {
                     let format = BfpFormat::of(tt_isa::format::TileFormat::BFP8).unwrap();
@@ -186,11 +204,11 @@ fn a_rotated_product_is_exact() {
                         let a = s.upload_bf16(&bf16(&av), rows, inner).unwrap();
                         DramTensor::from_bf16(a, Pad::Zero)
                     };
-                    (a, s.upload_bfp(&bv, inner, cols, format).unwrap())
+                    (a, s.upload_bfp(&stored, side[0], side[1], format).unwrap())
                 }
                 false => (
                     s.upload(&av, rows, inner).unwrap(),
-                    s.upload(&bv, inner, cols).unwrap(),
+                    s.upload(&stored, side[0], side[1]).unwrap(),
                 ),
             };
             let mut want = vec![0f32; rows * cols];
@@ -217,7 +235,7 @@ fn a_rotated_product_is_exact() {
             }
             let product = Rotated {
                 a: &a,
-                b: &b,
+                b: Operand::new(&b, transposed),
                 fidelity: Fidelity::HiFi2,
                 out,
                 groups,
@@ -230,8 +248,25 @@ fn a_rotated_product_is_exact() {
             assert_eq!(
                 differ(&values, &want),
                 0,
-                "[{m}, {k}, {n}] {groups:?} {out:?}"
+                "[{m}, {k}, {n}] {groups:?} {out:?}, transposed {transposed}"
             );
+            if transposed {
+                // The control: its tiles where they belong, each as it is stored.
+                let without = tt_kernels::compiled::Without {
+                    turn: true,
+                    ..Default::default()
+                };
+                tt_kernels::compiled::probe_without(without);
+                let program = s.compile_rotated(&product).unwrap();
+                tt_kernels::compiled::probe_without(Default::default());
+                let wrong = s.submit_compiled(program, BUDGET * 40).unwrap();
+                let values = downloaded(s, &wrong);
+                assert!(
+                    differ(&values, &want) > 0,
+                    "[{m}, {k}, {n}]: right without the turn"
+                );
+                s.free(wrong).unwrap();
+            }
             // The control: a slice of `B` read to another's place.
             let mut program = s.compile_rotated(&product).unwrap();
             assert!(program.forge(Forgery::WrongStride));
@@ -269,7 +304,7 @@ fn a_program_made_wrong_is_refused_or_changes_the_product() {
             let (out, groups) = (tt_kernels::matmul::Out::Fp32, None);
             s.compile_rotated(&Rotated {
                 a,
-                b,
+                b: b.into(),
                 fidelity,
                 out,
                 groups,
@@ -333,9 +368,7 @@ fn arms() -> [(&'static str, tt_kernels::compiled::Without); 21] {
         multicasts: true,
         passes: true,
         result: true,
-        more_lists: 0,
-        overlap: false,
-        repeats: 0,
+        ..none
     };
     [
         (
@@ -481,7 +514,8 @@ fn arms() -> [(&'static str, tt_kernels::compiled::Without); 21] {
 /// chooses: the same bits, a replay's too, and both times.
 ///
 /// `TT_GEMM`: `m,k,n:<auto|rotated[,groups]|rows,kq,parts,groups,ring>[/...];...`, `m,k,n` in elements.
-/// `TT_GEMM_A`, `TT_GEMM_B`: `bf16` or `bfp8`; `TT_GEMM_FIDELITY`: `lofi`, `hifi2` or `hifi4`.
+/// `TT_GEMM_A`: `bf16`, `bfp8` or `fp32`; `TT_GEMM_B`: `bf16` or `bfp8`, and with `TT_GEMM_TURNED=1` the product reads it
+/// transposed (rotated cuts only); `TT_GEMM_FIDELITY`: `lofi`, `hifi2` or `hifi4`.
 /// `TT_GEMM_OUT`: `fp32` or `bf16`, what a rotated product is written as.
 /// `TT_GEMM_BASE=0` leaves the session's own out of the times.
 #[cfg(feature = "silicon")]
@@ -495,7 +529,8 @@ fn the_products_of_the_plan() {
     let env = |name, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
     let numbers = |v: &str| -> Vec<usize> { v.split(',').map(|x| x.parse().unwrap()).collect() };
     let cases = env("TT_GEMM", "2048,8192,2048:auto;2048,2048,16384:auto");
-    let stored = env("TT_GEMM_B", "bfp8");
+    let (a_format, stored) = (env("TT_GEMM_A", "bf16"), env("TT_GEMM_B", "bfp8"));
+    let turned = env("TT_GEMM_TURNED", "0") == "1";
     let fidelity = match &env("TT_GEMM_FIDELITY", "lofi")[..] {
         "lofi" => Fidelity::Lo,
         "hifi2" => Fidelity::HiFi2,
@@ -515,8 +550,7 @@ fn the_products_of_the_plan() {
                 v.iter().map(|v| (v.to_bits() >> 16) as u16).collect()
             };
             let values = unit_floats(11, m * k);
-            let a_stored = env("TT_GEMM_A", "bf16");
-            let a = match &a_stored[..] {
+            let a = match &a_format[..] {
                 "bfp8" => {
                     let format = BfpFormat::of(TileFormat::BFP8).unwrap();
                     s.upload_bfp(&values, m, k, format).unwrap()
@@ -524,20 +558,24 @@ fn the_products_of_the_plan() {
                 "bf16" => {
                     DramTensor::from_bf16(s.upload_bf16(&bf16(values), m, k).unwrap(), Pad::Zero)
                 }
-                other => panic!("TT_GEMM_A: bf16 or bfp8, not {other}"),
+                "fp32" => s.upload(&values, m, k).unwrap(),
+                other => panic!("TT_GEMM_A: bf16, bfp8 or fp32, not {other}"),
             };
             let weight = unit_floats(13, k * n);
+            let (rows, cols) = if turned { (n, k) } else { (k, n) };
             let b = match BfpFormat::of(TileFormat::BFP8).filter(|_| stored == "bfp8") {
-                Some(format) => s.upload_bfp(&weight, k, n, format).unwrap(),
-                None => s.upload_bf16_weight(&bf16(weight), k, n).unwrap(),
+                Some(format) => s.upload_bfp(&weight, rows, cols, format).unwrap(),
+                None => s.upload_bf16_weight(&bf16(weight), rows, cols).unwrap(),
             };
             let report = |what: &str, us: f64| {
                 let tflops = 2.0 * (m * k * n) as f64 / us / 1e6;
-                println!("MEASURE gemm [{m},{k}]@[{k},{n}] {a_stored} x {stored} {fidelity:?} {what}: {us:.1} us, {tflops:.1} TFLOPS");
+                let turn = if turned { " turned" } else { "" };
+                println!("MEASURE gemm [{m},{k}]@[{k},{n}] {a_format} x {stored}{turn} {fidelity:?} {what}: {us:.1} us, {tflops:.1} TFLOPS");
             };
             let chosen = |s: &mut Session<tt_kmd::Kmd>| {
                 let route = (SrcRoute::Tf32FromFp32, fidelity);
-                s.matmul_dram_as(&a, &b, route, BUDGET, Elem::BF16).unwrap()
+                let b = Operand::new(&b, turned);
+                s.matmul_dram_as(&a, b, route, BUDGET, Elem::BF16).unwrap()
             };
             let c = chosen(s);
             let want = downloaded(s, &c);
@@ -564,7 +602,7 @@ fn the_products_of_the_plan() {
                     let groups = groups.strip_prefix(',').map(|g| g.parse().unwrap());
                     let product = Rotated {
                         a: &a,
-                        b: &b,
+                        b: Operand::new(&b, turned),
                         fidelity,
                         out: match &env("TT_GEMM_OUT", "fp32")[..] {
                             "fp32" => tt_kernels::matmul::Out::Fp32,

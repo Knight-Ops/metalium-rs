@@ -158,10 +158,12 @@ pub(crate) struct Accumulated {
     pub slots: super::Slots,
     /// [`BlockStreamLayout::b_by_column`].
     pub b_by_column: bool,
+    /// [`KernelForm::b_transposed`]: each tile of `B` is turned by the unpacker.
+    pub b_transposed: bool,
     /// Whether the block starts with this chunk, which writes its sums over what lies there.
     pub first: bool,
     /// Whether its unpack and math roles configure their units. The kernel before one that does not has to be another
-    /// chunk of the same route, fidelity and shape of operands.
+    /// chunk of the same route, fidelity and shape of operands, and `B` turned alike.
     pub setup: bool,
     /// For a block's last chunk, whose sums go back to `Dst` and are packed as the result over their own slots: what
     /// it packs. It may not start before the chunk ahead of it has packed.
@@ -178,8 +180,8 @@ pub(crate) fn accumulating_kernel(
 ) -> Option<(crate::code::LoopedRoles, u16)> {
     let [rows, count, cols] = chunk.tiles;
     let fmts = how.route.src_formats();
-    // The packer walks the whole block from one configuration.
-    let walked = rows * cols <= crate::datapath::pack_run_tiles(TILE_SLOT as u32);
+    // The packer walks whole block rows from one address.
+    let walked = cols <= crate::datapath::pack_run_tiles(TILE_SLOT as u32);
     if pair_order().resolve(fmts) != PairOrder::Tiles || !walked {
         return None;
     }
@@ -197,6 +199,7 @@ pub(crate) fn accumulating_kernel(
     };
     let plan = RowPlan::choose(cols, DstPlan::HALF);
     let form = KernelForm {
+        b_transposed: chunk.b_transposed,
         out: chunk.result.unwrap_or(Out::Fp32),
         ..KernelForm::PLAIN
     };
@@ -604,11 +607,14 @@ impl Subblocked<'_> {
     }
 
     /// [`Subblocked::pack`] with its tiles from one replayed body (`datapath::pack_tile_body`): the packer's own
-    /// counters go from tile to tile, and only a subblock's half of `Dst` is set.
+    /// counters go from tile to tile, and only a subblock's half of `Dst` is set. Where the counters reach no further
+    /// they start again, from the address of the block row they have come to.
     fn pack_replayed(&self) -> Code {
         use crate::datapath::{pack_tile_body, pack_tiles_from_first_row, pack_tiles_setup};
         let first = self.layout.out_slot(self.pack_half, self.plan.cols(), 0, 0) + SLOT_DATA;
-        let words = replayed_words(first, self.rows * self.plan.cols(), self.accumulates);
+        let cols = self.plan.cols();
+        let reach = crate::datapath::pack_run_tiles(TILE_SLOT as u32) / cols;
+        let words = replayed_words(first, self.rows.min(reach) * cols, self.accumulates);
         let mut code = Code::plain(config_program(&words));
         code.ins.extend(pack_tiles_setup());
         let gpr = |section: usize| {
@@ -621,7 +627,7 @@ impl Subblocked<'_> {
                 pack_row_word(&words, self.row_of(section, 0)),
             );
         }
-        block_rows(&mut code, self.rows, self.plan.rows_a_period(), |rows| {
+        let pack_rows = |rows: Range<usize>| {
             let mut items = Vec::new();
             for (_, Subblock { w, .. }, section) in rows.flat_map(|r| self.plan.row(r)) {
                 items.extend(sync::take(self.layout.sems.ready, Before::PACKER).map(Item::I));
@@ -646,7 +652,26 @@ impl Subblocked<'_> {
                 );
             }
             lowered(items)
-        });
+        };
+        for start in (0..self.rows).step_by(reach) {
+            if start > 0 {
+                let at = self.layout.out_slot(self.pack_half, cols, start, 0) + SLOT_DATA;
+                code.ins.push(emit::wait_for_packer(Before::CONFIG));
+                set(&mut code.ins, OUT_GPR, pack_dest_units(at));
+                code.ins.extend([
+                    crate::datapath::gpr_settled(),
+                    emit::write_word(
+                        OUT_GPR,
+                        constant!(ConfigWord::of(thcon::THCON_SEC0_REG1_L1_Dest_addr)),
+                    ),
+                ]);
+                code.ins.extend(crate::datapath::pack_adcs_from_zero());
+            }
+            let rows = reach.min(self.rows - start);
+            block_rows(&mut code, rows, self.plan.rows_a_period(), |rows| {
+                pack_rows(start + rows.start..start + rows.end)
+            });
+        }
         // Later packs read `Dst` from row 0 (as `pack_config` writes it).
         code.ins.push(emit::wait_for_packer(Before::CONFIG));
         set(&mut code.ins, PACK_ROW_GPR, pack_row_word(&words, 0));
@@ -814,6 +839,66 @@ mod tests {
     use super::*;
     use crate::matmul::{Fidelity, SrcRoute};
     use tt_isa::format::TileFormat;
+
+    /// The packer's counters, started again at the block rows they do not reach, put every tile where a pack that sets
+    /// each tile's own address does. **Negative control:** a block a row shorter.
+    #[test]
+    fn a_replayed_pack_puts_each_tile_where_its_own_address_is() {
+        let fmts = SrcRoute::edges(TileFormat::BF16, TileFormat::BFP8)
+            .unwrap()
+            .src_formats();
+        let pair = || {
+            let at = (0x10_0000, 0x12_0000);
+            pair_code(at, fmts, Fidelity::HiFi2, false, KernelForm::PLAIN.live)
+        };
+        let sems = sync::Semaphore::ALL;
+        for (rows, cols) in [(8, 8), (11, 8), (4, 22), (7, 22), (17, 8), (3, 33), (2, 64)] {
+            let layout = BlockStreamLayout {
+                tiles: [rows, 1, cols],
+                a_at: [0x10_0000; 2],
+                b_at: [0x12_0000; 2],
+                slots: super::super::Slots { a: 4096, b: 4096 },
+                out: [0x2_0000; 2],
+                sems: MatmulSemaphores {
+                    ready: sems[0],
+                    free: sems[1],
+                },
+                reload: super::super::ReloadSemaphores {
+                    cleared: sems[2],
+                    loaded: sems[3],
+                },
+                init: Vec::new(),
+                b_by_column: true,
+                a_stacked: None,
+            };
+            let plan = RowPlan::choose(cols, DstPlan::HALF);
+            let mut widths: Vec<usize> = plan.subblocks.iter().map(|s| s.w).collect();
+            widths.dedup();
+            let of = |rows: usize, replayed: bool| {
+                let kernel = Subblocked {
+                    layout: &layout,
+                    plan: &plan,
+                    half: 0,
+                    continuing: false,
+                    pack_half: 0,
+                    accumulates: true,
+                    replayed,
+                    setup: true,
+                    rows,
+                    count: 1,
+                    fmts,
+                    form: KernelForm::PLAIN,
+                    mutation: DstMutation::None,
+                    widths: widths.clone(),
+                    tiles: pair().tiles(),
+                    pair: pair(),
+                };
+                crate::code::transfers(&kernel.pack().expand()).0
+            };
+            assert_eq!(of(rows, true), of(rows, false), "[{rows}, {cols}]");
+            assert_ne!(of(rows - 1, true), of(rows, false), "[{rows}, {cols}]");
+        }
+    }
 
     /// As `weight_stream`'s `what_the_roles_write_of_shared_words_agrees`, for the kernels that start while the one
     /// before still runs: a configuration word that the unpack and the pack role both write is the same from either.

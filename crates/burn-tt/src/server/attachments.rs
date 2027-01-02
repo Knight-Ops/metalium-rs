@@ -33,6 +33,8 @@ pub(super) struct Attached {
     pub(super) supports_dram: Arc<OnceLock<bool>>,
     /// Whether the engine takes `MatmulOps::matmul_dram_batched_layout`, asked once.
     pub(super) supports_layout: Arc<OnceLock<bool>>,
+    /// `EngineInfo::linked_units`, asked once.
+    pub(super) linked_units: Arc<OnceLock<usize>>,
     pub(super) on_a_mesh: Arc<OnceLock<bool>>,
     /// This attachment's number, unique in the process: what a cache of
     /// device buffers made for it ([`attachment`]) is keyed by, so a later
@@ -67,6 +69,7 @@ impl Attached {
             epoch,
             supports_dram: Arc::default(),
             supports_layout: Arc::default(),
+            linked_units: Arc::default(),
             on_a_mesh: Arc::default(),
             serial: SERIAL.fetch_add(1, Ordering::Relaxed),
         };

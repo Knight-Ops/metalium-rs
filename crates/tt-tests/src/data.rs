@@ -461,9 +461,10 @@ pub fn host_matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f3
     c
 }
 
-/// The index of the greatest value; of equal ones the last.
+/// The index of the greatest value; of equal ones the first, as the card and the models' samplers choose.
 pub fn argmax(v: &[f32]) -> usize {
     (0..v.len())
+        .rev()
         .max_by(|&a, &b| v[a].total_cmp(&v[b]))
         .expect("a value at least")
 }

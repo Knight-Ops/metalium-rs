@@ -335,6 +335,103 @@ fn a_linear_layer_reads_its_frozen_weight_where_it_lies() {
     on_each!(B, d => linear_layer::<B>(&d));
 }
 
+/// `a @ b` of small integers, whose sums an F32 holds exactly in any order.
+#[cfg(feature = "silicon")]
+fn integer_product(a: &[f32], b: &[f32], [k, n]: [usize; 2]) -> Vec<f32> {
+    let row = |a: &[f32]| {
+        let mut out = vec![0f32; n];
+        for (a, b) in a.iter().zip(b.chunks_exact(n)) {
+            out.iter_mut().zip(b).for_each(|(out, b)| *out += a * b);
+        }
+        out
+    };
+    a.chunks_exact(k).flat_map(row).collect()
+}
+
+/// A captured training step passes its large products round the grid (`tt_kernels::compiled::Rotated`), forward and
+/// backward, the latter over its frozen weight transposed: exactly, over ragged rows. **Controls**: under the
+/// reference contract no product of the same step goes so, and under the performance contract none of an
+/// inference trace does.
+#[test]
+#[cfg(feature = "silicon")]
+fn a_training_steps_large_products_go_round_the_grid() {
+    use burn::tensor::TensorPrimitive;
+    use burn_tt::{InputPayload, Numerics, StepKind, TracedInference, TracedTrainingStep};
+    const ROUND_THE_GRID: &str = "rotated matmul";
+    type Ad = Autodiff<TtBackend>;
+    let (m, k, n) = (1000, 2048, 2048);
+    let (x, w, g) = (integers(1, m * k), integers(2, k * n), integers(3, m * n));
+    let turned: Vec<f32> = (0..n * k).map(|i| w[i % k * n + i / k]).collect();
+    let want = [
+        integer_product(&x, &w, [k, n]),
+        integer_product(&g, &turned, [n, k]),
+    ];
+    let rounds = |ops: Vec<tt_kernels::trace::OpRecord>| {
+        let so = ops.iter().filter(|op| op.desc.name == ROUND_THE_GRID);
+        so.count()
+    };
+    for (numerics, trained) in [(Numerics::Performance, 2), (Numerics::Reference, 0)] {
+        let config = Config {
+            numerics: Some(numerics),
+            tiles: Some(burn_tt::TileChoice::All),
+            ..Config::default()
+        };
+        with_device(config, |d| {
+            let of = |v: &[f32], dims: [usize; 2]| {
+                Tensor::<TtBackend, 2>::from_data(TensorData::new(v.to_vec(), dims), &d)
+            };
+            let primitive = |t: Tensor<TtBackend, 2>| t.into_primitive().tensor();
+            let (weight, g) = (
+                of(&w, [k, n]).with_storage(StorageFormat::Bfp8),
+                of(&g, [m, n]),
+            );
+            let input = primitive(of(&x, [m, k]));
+            input.ensure_resident();
+            let held =
+                [[m, n], [m, k]].map(|dims| primitive(of(&vec![0.0; dims[0] * dims[1]], dims)));
+            let mut run = TracedTrainingStep::new(&[&input], held.to_vec(), |state, inputs, _| {
+                let x = Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(
+                    inputs[0].clone(),
+                ));
+                let x = Tensor::<Ad, 2>::from_inner(x).require_grad();
+                let weight = Tensor::<Ad, 2>::from_inner(weight.clone());
+                let out = burn_tt::matmul_as(&x, &weight, x.dtype()).expect("the card's product");
+                let loss = (out.clone() * Tensor::from_inner(g.clone())).sum();
+                let made = loss.backward();
+                *state = vec![
+                    primitive(out.inner()),
+                    primitive(x.grad(&made).expect("a gradient")),
+                ];
+                loss.inner().into_primitive().tensor()
+            })
+            .unwrap();
+            let mut last = StepKind::Eager;
+            for _ in 0..4 {
+                last = run.step(vec![InputPayload::F32(x.clone())]).unwrap().kind;
+            }
+            assert_eq!(last, StepKind::Replayed, "{numerics:?}");
+            assert_eq!(rounds(run.ops().unwrap()), trained, "{numerics:?}");
+            for (state, want) in run.state().iter().zip(&want) {
+                let held = state.download_device().to_vec::<f32>().unwrap();
+                let wrong = held.iter().zip(want).filter(|(a, b)| a != b).count();
+                assert_eq!(wrong, 0, "{numerics:?}: of {} values", want.len());
+            }
+            let (inferred, _) = TracedInference::capture(&[&input], || {
+                let x =
+                    Tensor::<TtBackend, 2>::from_primitive(TensorPrimitive::Float(input.clone()));
+                let out = burn_tt::matmul_as(&x, &weight, x.dtype()).expect("the card's product");
+                vec![primitive(out)]
+            })
+            .unwrap();
+            assert_eq!(
+                rounds(inferred.ops().unwrap()),
+                0,
+                "{numerics:?}: inference"
+            );
+        });
+    }
+}
+
 /// A stored weight is read transposed where it lies, bit for bit as its widened values are: fractions, whose product
 /// depends on the route, unlike an integer's. **Control**: the format's own rounding of an F32 weight shows.
 #[test]

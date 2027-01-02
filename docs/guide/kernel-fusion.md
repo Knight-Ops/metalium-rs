@@ -100,7 +100,7 @@ ops fast too, since anything can break a match.
 Some shapes cannot be recovered from the stream: a `Reshape` starts a block of its own, and an op no fuser takes can
 split one. For these burn-tt has explicit ops, called by the model: `rms_norm_as`, `silu_mul_as`, `matmul_as`,
 `matmul_stored`, `rope_as`, `sum_norm_add`, `grouped_filter`, the attention ops, the grouped and routed products, `moe_grouped_fused`, `hyper_read_mix`,
-`hyper_write_norm` and others (`crates/burn-tt/src/lib.rs` re-exports them).
+`hyper_write_norm`, `hyper_boundary` and others (`crates/burn-tt/src/lib.rs` re-exports them).
 
 Each is one implementation over `TtBackend`'s tensors, handed to `ops::card_op::card_op` (or `card_op_or`, which also
 takes the composition the stream falls back to, or `card_op_always`): it runs there as it is called, and on `Tt` as a

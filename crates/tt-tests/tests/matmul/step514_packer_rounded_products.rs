@@ -31,6 +31,7 @@ use tt_tests::data::lcg_word;
 const PACKER: ResultAs = ResultAs {
     elem: Elem::BF16,
     rounding: Bf16Rounding::TiesAway,
+    sums: tt_kernels::tensor::SumOrder::Ascending,
 };
 
 const BUDGET: u64 = 1 << 40;

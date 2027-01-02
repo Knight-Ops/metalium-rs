@@ -225,7 +225,7 @@ fn rotated(
     let (a, b) = (tensor(m, k), tensor(k, n));
     let product = Rotated {
         a: &a,
-        b: &b,
+        b: (&b).into(),
         fidelity: Fidelity::HiFi2,
         out: crate::matmul::Out::Bf16,
         groups: None,
@@ -233,13 +233,13 @@ fn rotated(
     product.compile(&mut alloc, tiles)
 }
 
-/// The packer's output counters reach 64 slots (`datapath::pack_run_tiles`), and a block is one run.
+/// The packer's output counters reach 64 slots (`datapath::pack_run_tiles`), and a block row is one run.
 #[test]
-fn a_block_past_the_packers_reach_is_refused() {
+fn a_block_row_past_the_packers_reach_is_refused() {
     let tiles = units(10);
-    assert!(rotated([80, 20, 96], &tiles, Elem::BF16).is_ok());
-    let past = rotated([81, 20, 96], &tiles, Elem::BF16);
-    assert!(matches!(past, Err(TensorError::Shape(why)) if why.contains("72 tiles")));
+    assert!(rotated([10, 20, 768], &tiles, Elem::BF16).is_ok());
+    let past = rotated([10, 20, 769], &tiles, Elem::BF16);
+    assert!(matches!(past, Err(TensorError::Shape(why)) if why.contains("65 tiles across")));
 }
 
 #[test]
@@ -259,4 +259,8 @@ fn a_rotated_product_passes_every_check() {
             }
         }
     }
+    // Blocks of 88 tiles, which an FP32 `B` leaves no room for.
+    let tiles = units(10);
+    let program = rotated([32, 64, 256], &tiles, Elem::BF16).unwrap();
+    program.check(&card(&tiles)).unwrap();
 }

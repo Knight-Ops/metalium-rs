@@ -844,7 +844,7 @@ impl Unit<'_> {
 
 /// Whether `job` is one list whatever a planned capture makes of it, as jobs of different chunk
 /// counts must be (`session::linked_groups`): a run whose tensor is resident an entry a tile.
-fn one_list(job: &Job) -> bool {
+pub(crate) fn one_list(job: &Job) -> bool {
     let mut most = crate::session::LINKED_LIST + job.len() / 3 * crate::session::LINKED_CHUNK;
     for step in job {
         let Step::List { entries, .. } = step else {

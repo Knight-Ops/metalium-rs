@@ -72,6 +72,10 @@ mod choice;
 mod config;
 mod emit;
 mod free_list;
+mod hub_sums;
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-probes"))]
+pub use hub_sums::meter::Round as HubRound;
 mod job;
 mod laid;
 mod local_movement;

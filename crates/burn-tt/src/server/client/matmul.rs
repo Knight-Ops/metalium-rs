@@ -7,7 +7,7 @@ use crate::server::queue::{submit, timed_run};
 use crate::server::{BufferName, Float, MatmulArg};
 use crate::TtDevice;
 use tt_kernels::session::BatchedLayout;
-use tt_kernels::tensor::{Bf16Rounding, Block, Elem, ResultAs};
+use tt_kernels::tensor::{Bf16Rounding, Block, Elem, ResultAs, SumOrder};
 
 /// `A[m, k] @ B[k, n]` on `device`, panicking on a device error.
 pub(crate) fn matmul(device: TtDevice, a: &[f32], b: &[f32], mkn: [usize; 3]) -> Vec<f32> {
@@ -25,6 +25,15 @@ fn product_dims(a: MatmulArg<BufferName>, b: MatmulArg<BufferName>) -> [usize; 2
     [dims_of(a.id)[at], dims_of(b.id)[1 - bt]]
 }
 
+/// In which order a product built now may be added: in any, in a training step under the performance contract
+/// (ADR 0008). An inference trace adds in order under either.
+fn sum_order(device: TtDevice) -> SumOrder {
+    match crate::trace::capturing_training(device) && crate::numerics::reorders(device) {
+        true => SumOrder::Any,
+        false => SumOrder::Ascending,
+    }
+}
+
 /// `op(A) @ op(B)` on the device, without waiting.
 pub(crate) fn matmul_dram(
     device: TtDevice,
@@ -39,7 +48,15 @@ pub(crate) fn matmul_dram(
         {
             // Frozen at submit time, as the matmul mode is: the closure runs on the server thread.
             let fidelity = crate::matmul_mode::fidelity_override();
+            let sums = sum_order(device);
             move |engine, ids| match fidelity {
+                None if sums == SumOrder::Any => {
+                    let out = ResultAs {
+                        sums,
+                        ..Elem::F32.into()
+                    };
+                    engine.matmul_dram_as(ids.operand(a)?, ids.operand(b)?, out)
+                }
                 None => engine.matmul_dram(ids.operand(a)?, ids.operand(b)?),
                 Some(f) => engine.matmul_dram_at(ids.operand(a)?, ids.operand(b)?, f),
             }
@@ -68,6 +85,7 @@ pub(crate) fn matmul_dram_as(
                 true => Bf16Rounding::TiesAway,
                 false => Bf16Rounding::TiesEven,
             };
+            let sums = sum_order(device);
             move |engine, ids| {
                 let (a, b) = (ids.operand(a)?, ids.operand(b)?);
                 match fidelity {
@@ -77,6 +95,7 @@ pub(crate) fn matmul_dram_as(
                         ResultAs {
                             elem: out,
                             rounding,
+                            sums,
                         },
                     ),
                     Some(f) => {

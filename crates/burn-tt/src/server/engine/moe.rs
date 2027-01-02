@@ -3,7 +3,7 @@
 use crate::error::TtError;
 use crate::server::{
     one_card_unused, unsupported, BufferId, GroupedFilter, GroupedMoe, GroupedProduct,
-    RoutedProduct, SessionBacked, Zeros,
+    HyperBoundary, RoutedProduct, SessionBacked, Zeros,
 };
 use tt_kernels::matmul::Fidelity;
 use tt_kernels::tensor::Elem;
@@ -137,6 +137,15 @@ pub trait MoeOps {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// A hyper-connection's boundary of a few rows (`Session::hyper_boundary`):
+    /// `[x_next, mixed, w_next]`.
+    fn hyper_boundary(
+        &mut self,
+        _of: HyperBoundary,
+        _fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        Err(unsupported())
+    }
     /// A chunk's route table (`tt_kernels::session::Session::route_pages`): `ids`
     /// (`[t, k]` I32, each row's experts distinct) counting-sorted by expert into pages of up to
     /// 32 picks, over `experts` experts laid out as `halves` says (two halves each
@@ -267,6 +276,15 @@ impl<E: SessionBacked> MoeOps for E {
         let f = fidelity.unwrap_or_else(|| self.fidelity());
         let (bufs, session) = self.resident();
         bufs.hyper_read_mix(session, m_low, w_up, xn, streams, f)
+    }
+    fn hyper_boundary(
+        &mut self,
+        of: HyperBoundary,
+        fidelity: Option<Fidelity>,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
+        let f = fidelity.unwrap_or_else(|| self.fidelity());
+        let (bufs, session) = self.resident();
+        bufs.hyper_boundary(session, of, f)
     }
     fn route_pages(
         &mut self,

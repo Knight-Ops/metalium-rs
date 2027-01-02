@@ -173,20 +173,6 @@ pub(super) fn probing_stale_b() -> bool {
     PROBE_STALE_B.on()
 }
 
-static PROBE_ROTATED: Switch = Switch::off();
-
-/// With it on, a product in a capture runs as [`crate::compiled::Rotated`] wherever that takes it, and says which it
-/// took and why it refused the others: what the whole of a model gains by it. Process-wide; dev-facing.
-#[doc(hidden)]
-#[cfg(any(test, feature = "test-probes"))]
-pub fn probe_rotated_products(on: bool) {
-    PROBE_ROTATED.set(on);
-}
-
-pub(super) fn probing_rotated() -> bool {
-    PROBE_ROTATED.on()
-}
-
 pub(super) static PROBE_BUSY_TOPS: Switch = Switch::off();
 
 /// A negative control (as `probe_stale_b`): with it on, a `BUSY_PREFETCH` list moves all the way

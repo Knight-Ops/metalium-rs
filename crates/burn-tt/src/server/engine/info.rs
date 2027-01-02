@@ -78,6 +78,11 @@ pub trait EngineInfo {
     fn supports_batched_layout(&self) -> bool {
         false
     }
+    /// How many units an op may have whose units read and write each other's L1
+    /// (`Session::linked_units`); 0 where the engine does not run such ops. Asked once an attachment.
+    fn linked_units(&self) -> usize {
+        0
+    }
     /// Everything the engine's device has moved across its transport so far
     /// (`tt_device::Device::traffic`): tensors, descriptors, programs and
     /// polls alike. `None` if the engine has no single device to ask.

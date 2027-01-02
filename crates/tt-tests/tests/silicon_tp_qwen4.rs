@@ -96,6 +96,7 @@ fn four_layers_on_two_cards_are_the_one_card_oracles_bit_for_bit() {
     if let Err(e) = tt_ttsim::fork_scope(|| {
         // Two cards first: a refusal there shows before the oracle's load and build.
         let two = greedy(two_cards(), 4, STEPS, "two cards");
+        burn_tt::tp::set_row_parallel_halves(true);
         let oracle = greedy(one_card(), 4, STEPS, "one card, the oracle");
         ladder_support::assert_same(&two, &oracle, "two cards against the one-card oracle");
         println!(

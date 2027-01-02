@@ -17,6 +17,7 @@ const DIMS: [usize; 2] = [32, 32];
 const ANSWERS: Answers = Answers {
     math: tt_kernels::sfpu::approx::MathMode::Precise,
     batched_layout: false,
+    linked_units: 0,
     reads_numbers: true,
 };
 

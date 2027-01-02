@@ -82,7 +82,7 @@ pub use expert_combine::{combine_dense, select_dense, sum_cards};
 pub use grouped_matmul::{
     matmul_grouped, matmul_grouped_dense, moe_grouped_fused, route_pages, DenseRows, Pages,
 };
-pub use hyper_connections::{hyper_read_mix, hyper_write_norm};
+pub use hyper_connections::{hyper_boundary, hyper_read_mix, hyper_write_norm, HyperRead};
 pub use routed_matmul::{matmul_routed, matmul_routed_pair, routed_rows_max};
 pub use router::{row_products, top_k_pick_normalize};
 pub use sink_attention::{
