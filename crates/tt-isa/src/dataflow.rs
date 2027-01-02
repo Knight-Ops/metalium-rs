@@ -1,7 +1,7 @@
 //! Shared B-reader / role-stream / NC-writer ownership protocol.
 //!
 //! A streamed program is `[VERSION, batches, capacity, role]` followed by
-//! `[body_address, body_length, gate_at, bound]` per batch (a gate, [`gate`], or `0, 0`). Body lengths retain the
+//! `[body_address, body_length, 0, overlap]` per batch ([`overlap`], or 0). Body lengths retain the
 //! existing loop flag but cannot themselves name streamed programs. Credits
 //! represent contiguous compute-sized batches, with one producer and consumer.
 //! Counter pairs are received/consumed pages, wrapping modulo 2^16; capacities
@@ -13,6 +13,7 @@
 //! batches has no `LAUNCH` and no `KERNEL_WAIT`.
 
 use crate::dm::words::Pair;
+use crate::sync::Semaphore;
 use crate::{
     dm::{self, MoverError},
     l1, mailbox,
@@ -50,7 +51,12 @@ pub const ROLE_PROGRESS: u64 = ABORT + 4;
 pub const WAIT_REASON: u64 = ROLE_PROGRESS + 12;
 /// The transfer channel's received and consumed counters.
 pub const TRANSFER: u64 = WAIT_REASON + 20;
-pub const END: u64 = TRANSFER + 8;
+/// T0 to T1 and T2, in a run of overlapped batches ([`overlap`]): how many of the run's batches T0 has
+/// started, or [`REFUSED`].
+pub const COMMITTED: u64 = TRANSFER + 8;
+/// [`COMMITTED`] once T0 will start no more: the roles that wait for it leave with the abort word's error.
+pub const REFUSED: u32 = u32::MAX;
+pub const END: u64 = COMMITTED + 4;
 /// NC -> host, in an image built with the profile feature only: the tile cycles NC has spent
 /// waiting, summed (wrapping) until the host zeroes them, a word each in [`NcWait`] order.
 pub const NC_WAITS: u64 = END;
@@ -105,6 +111,9 @@ pub const fn release_wait(which: Release) -> u32 {
 
 /// A role's wait reason ([`WAIT_REASON`]) while it waits for the other two to retire a batch.
 pub const RETIRE_WAIT: u32 = 32;
+
+/// T1's or T2's wait reason ([`WAIT_REASON`]) while it waits for T0 to start a batch ([`COMMITTED`]).
+pub const COMMIT_WAIT: u32 = 33;
 
 /// A mover's wait reason ([`WAIT_REASON`]) while it waits on a cross-core channel's credit word
 /// (`dm::op::WAIT_CREDIT`).
@@ -306,6 +315,32 @@ pub fn packet_length(header: [u32; 8]) -> Result<usize, MoverError> {
     Ok(length as usize)
 }
 
+const OVERLAP: u32 = 1 << 8;
+
+/// A streamed step's word 3 in a batch that may start while the one before it still runs, which has to
+/// have the same word. T0 starts such a batch for all three roles ([`COMMITTED`]) and its thread posts
+/// `done`, which starts at zero, once its unpackers have read the operands: T0's core makes that the
+/// input's credit, so neither T0 nor T1 drains, and the roles do not meet.
+///
+/// A kernel may be given it if
+/// - its unpack program ends in waits for both unpackers, which block every unit;
+/// - its math program touches `Dst` only behind what its pack program posts, and its unpack program
+///   writes `Dst`, or reads what the pack program wrote, only behind a hand-shake with that role;
+/// - its semaphores end as they start, and every kernel of its `family` writes the same to the
+///   configuration words that the units share.
+pub const fn overlap(done: Semaphore, family: u16) -> u32 {
+    (family as u32) << 16 | OVERLAP | done.index() as u32
+}
+
+/// The semaphore of an [`overlap`] word; `None` if it is none.
+pub const fn overlapped(word: u32) -> Option<Semaphore> {
+    if word & 0xff00 == OVERLAP {
+        Semaphore::new(word as u8)
+    } else {
+        None
+    }
+}
+
 /// A gated batch is dead when the word read is at least its bound, unsigned: B's
 /// [`dm::op::SKIP_IF`] and a role's gated step ([`gate`]) take the same test.
 pub const fn dead(value: u32, bound: u32) -> bool {
@@ -410,6 +445,18 @@ mod tests {
                 assert!(a.abs_diff(*b) >= 8);
             }
             assert!(*a >= INPUT && *a + 8 <= END);
+        }
+    }
+    #[test]
+    fn an_overlap_word_names_its_semaphore() {
+        for sem in Semaphore::ALL {
+            for family in [0, 1, u16::MAX] {
+                assert_eq!(overlapped(overlap(sem, family)), Some(sem));
+            }
+            assert_ne!(overlap(sem, 1), overlap(sem, 2));
+        }
+        for word in [0, 1, OVERLAP + 8, OVERLAP << 1, 1 << 16] {
+            assert_eq!(overlapped(word), None, "{word:#x}");
         }
     }
     #[test]

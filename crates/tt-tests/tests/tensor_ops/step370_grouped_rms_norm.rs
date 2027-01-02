@@ -22,6 +22,9 @@
 //!   (`RowStatProbe::FirstGroup`), the statistic of the first row group alone
 //!   (`RowStatProbe::FirstRows`) and `gamma` left out (`RowStatProbe::SkipGamma`) each differ; and the
 //!   grouped norm differs from the norm over the whole row.
+//! - **By the reciprocal:** the norm as `x sqrt(mean(x x) + eps).recip() gamma`
+//!   (`Statistic::InverseRms`) is bit for bit its seven ops run apart on the session, and on `Tt` the
+//!   composition a model writes over `[groups, group]` rows; the divided form differs from it.
 //! - **Refused:** a group that is not whole tiles, one that does not divide the row, one wider than a
 //!   statistic job, and a BF16 input.
 //! - **On `burn_tt::Tt`:** `burn_tt::rms_norm_grouped` runs as one op (its count moves) and agrees with
@@ -33,12 +36,13 @@ use burn_tt::{Tt, TtTensor};
 use tt_kernels::kind;
 use tt_kernels::session::{self as session, RowStatProbe, Session};
 use tt_kernels::sfpu::kernel::Out;
+use tt_kernels::sfpu::norm::Statistic;
 use tt_kernels::sfpu::ops::kind_sfpu;
 use tt_kernels::sfpu::reduce::{Axis, ReduceOp};
 use tt_kernels::tensor::{self, DramTensor, Elem, Pad};
 use tt_tests::backend::{with_tiles, Sess};
 use tt_tests::burn_device::{with_device, Config};
-use tt_tests::compare::first_differing;
+use tt_tests::compare::{bits_of, first_differing};
 use tt_tests::data::{row_of_class, scales_of_every_class};
 use tt_tests::ops::{download_words, leave_nan, op};
 
@@ -214,6 +218,92 @@ fn the_grouped_norm_is_the_composition_group_by_group_bit_for_bit() {
         check(s, 17, 256, 64, true, Elem::BF16);
         // Qwen4's stream norms' shape: four groups of 2,048 columns, a ragged second tile row.
         check(s, 33, 8192, 2048, true, Elem::F32);
+    });
+}
+
+/// One group's columns normed by the seven ops of the composition with a reciprocal, run apart:
+/// `kind::MUL` of the row by itself, the sum over columns, `MUL_SCALAR(1/n)`, `ADD_SCALAR(eps)`,
+/// `SQRT`, `RECIP`, then the products by it and by `gamma`.
+fn by_reciprocal_composed<T: tt_device::Transport>(
+    s: &mut Session<T>,
+    x: &[f32],
+    gamma: &[f32],
+    rows: usize,
+) -> Vec<u32> {
+    let group = gamma.len();
+    let xg = s.upload(x, rows, group).unwrap();
+    let g = s.upload(gamma, 1, group).unwrap();
+    let with = |kind, scalar| tensor::Eltwise { scalar, ..op(kind) };
+    let squares = s.eltwise(op(kind::MUL), &xg, Some(&xg)).unwrap();
+    leave_nan(s, group);
+    let mut stat = s.reduce(&squares, ReduceOp::Sum, Axis::Cols).unwrap();
+    s.free(squares).unwrap();
+    for next in [
+        with(kind::MUL_SCALAR, 1.0 / group as f32),
+        with(kind::ADD_SCALAR, EPS),
+        op(kind_sfpu::SQRT),
+        op(kind_sfpu::RECIP),
+    ] {
+        let made = s.eltwise(next, &stat, None).unwrap();
+        s.free(std::mem::replace(&mut stat, made)).unwrap();
+    }
+    let normed = s.eltwise(op(kind::MUL), &xg, Some(&stat)).unwrap();
+    let scaled = s.eltwise(op(kind::MUL), &normed, Some(&g)).unwrap();
+    let bits = s.download_bits(&scaled).unwrap();
+    for t in [xg, g, stat, normed, scaled] {
+        s.free(t).unwrap();
+    }
+    bits
+}
+
+#[test]
+fn the_norm_by_its_reciprocal_is_its_seven_ops_bit_for_bit() {
+    with_session(|s| {
+        let mut moved = 0;
+        for (rows, cols, group) in [
+            (1usize, 128usize, 64usize),
+            (3, 256, 64),
+            (17, 384, 128),
+            (40, 128, 32),
+            // Qwen4's stream norms in a decode step.
+            (1, 8192, 2048),
+        ] {
+            // Every class of row meets the statistic: one row's pattern follows `first`.
+            for first in (0..8).step_by(rows.min(8)) {
+                let what = format!("[{rows}, {cols}] in groups of {group}, pattern {first}");
+                let seed = (rows * 1000 + cols + first) as u64;
+                let xv = matrix(rows, cols, group, first, seed);
+                let gv = scales_of_every_class(cols, seed);
+                let mut want = vec![0u32; rows * cols];
+                for g in 0..cols / group {
+                    let at = g * group..(g + 1) * group;
+                    let part = columns(&xv, cols, at.start, group);
+                    let made = by_reciprocal_composed(s, &part, &gv[at.clone()], rows);
+                    for (to, from) in want.chunks_mut(cols).zip(made.chunks(group)) {
+                        to[at.clone()].copy_from_slice(from);
+                    }
+                }
+                let x = s.upload(&xv, rows, cols).unwrap();
+                let g = s.upload(&gv, 1, cols).unwrap();
+                leave_nan(s, cols);
+                let stat = Statistic::InverseRms { eps: EPS };
+                let y = s
+                    .normalize_grouped_as(&x, Some(&g), group, stat, Elem::F32)
+                    .unwrap();
+                let got = s.download_bits(&y).unwrap();
+                if let Some(d) = first_differing(&got, &want, cols) {
+                    panic!("{what}: the one op against its seven: {d}");
+                }
+                assert_eq!(y.pad(), Pad::Undefined, "{what}: the claim");
+                // The control: the division rounds once where this rounds twice.
+                let (divided, _) = grouped(s, &x, Some(&g), group, Elem::F32);
+                moved += usize::from(s.download_bits(&divided).unwrap() != want);
+                for t in [x, g, y, divided] {
+                    s.free(t).unwrap();
+                }
+            }
+        }
+        assert!(moved > 0, "the divided form has these bits too");
     });
 }
 
@@ -594,6 +684,31 @@ fn on_tt(n: usize, t: usize, group: usize, streams: usize) {
             "worst relative difference {worst:e}, bound {:e}",
             dev + host
         );
+    });
+}
+
+/// On `Tt` the norm by its reciprocal is one native call, with the bits of the composition a model
+/// writes over `[groups, group]` rows (Qwen4's `GroupedNorm::forward` under 32 rows).
+#[test]
+fn on_tt_the_norm_by_its_reciprocal_is_the_composition_bit_for_bit() {
+    let (t, cols, group) = (3usize, 256usize, 64usize);
+    let xv = matrix(t, cols, group, 1, 21);
+    let gv = scales_of_every_class(cols, 22);
+    with_device(tt_config(), |d| {
+        let x = Tensor::<Tt, 3>::from_data(TensorData::new(xv, [1, t, cols]), &d);
+        let g = Tensor::<Tt, 1>::from_data(TensorData::new(gv, [cols]), &d);
+        native(x.clone()).ensure_resident();
+        native(g.clone()).ensure_resident();
+        let eps = f64::from(EPS);
+        let rows = x.clone().reshape([1, t, cols / group, group]);
+        let mean = (rows.clone() * rows.clone()).mean_dim(3);
+        let normed = rows * mean.add_scalar(eps).sqrt().recip();
+        let want = bits_of(normed.reshape([1, t, cols]) * g.clone().unsqueeze::<3>());
+        let before = burn_tt::rms_norm_grouped_count();
+        let y = burn_tt::rms_norm_grouped_by_reciprocal(&x, &g, group, eps).expect("Tt runs it");
+        let got = bits_of(y);
+        assert_eq!(burn_tt::rms_norm_grouped_count() - before, 1, "one call");
+        assert_eq!(first_differing(&got, &want, cols), None);
     });
 }
 

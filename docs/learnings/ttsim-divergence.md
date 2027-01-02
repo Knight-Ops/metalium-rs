@@ -176,7 +176,7 @@ Facts no Blackhole document states, or that disagree with one.
 | P | `LReg[8]` holds `0x3f56594b`; NaN payloads cross `Dst`, `SFPLOAD`, `SFPSTORE` and the packer intact | `step26_sfpu_isa` |
 | T | **A host write to GDDR is not visible through another port of the channel until read back through that port** | Stale batches in training; `Device::dram_write` reads back, whatever its length, through every one NoC #0 owns. `step34_batching` guards the path and does not reproduce the race. |
 | AA | **A host write to a tile's L1 is posted and unordered against other writers**; only a read back through the same path says it landed | `silicon_eth_link`: 6 failures in 60 with one end fenced, 0 with both |
-| AB | The role runner pushes a word in 2.8-3.5 cycles in batches, 7.6 one at a time; the busiest role's words set a kernel's pace until the backend binds | `silicon_perf::role_push_rate` |
+| AB | The role runner pushes a word in 2.8 cycles in runs of sixteen and ~7.6 one at a time, with runs of four for what is left; the busiest role's words set a kernel's pace until the backend binds | `silicon_perf::role_push_rate` |
 | AE | A matmul gains nothing from the `MOP`: it is bound by the backend | [failed-approaches.md](failed-approaches.md) |
 | AF | RISCV B's per-entry cost moves with code layout | `silicon_perf::mover_read_shapes`; [placement](silicon-operating-notes.md#riscv-bs-code-placement) |
 | AH | A Matrix Unit instruction starved of `Src` survives the backend pulse; four `UNPACR`s free it | `step41_unwedge`; `session::unwedge_tile` |

@@ -5,10 +5,25 @@ use tt_device::Transport;
 use crate::session::probes::{NORM_TAILS_FREED, PROBE_NORM_TAIL};
 use crate::session::submit::tiles_of;
 use crate::session::{
-    probing_row_stat, row_stat_apply, row_stat_apply_fits, RowStatProbe, Session, PACKED_A_K_TILES,
-    RESET_BUDGET, RMS_DIVIDE_TILES,
+    probing_row_stat, row_stat_apply, row_stat_apply_fits, RowStatProbe, Session, NORM_TILE_READS,
+    PACKED_A_K_TILES, RESET_BUDGET, RMS_DIVIDE_TILES,
 };
+use crate::sfpu::norm::Statistic;
 use crate::tensor::{self, DramTensor, TensorError};
+
+/// The jobs each of `groups` groups of `tiles` tiles is dealt to, of `units` units: at least
+/// [`RMS_DIVIDE_TILES`] tiles a job, and no more jobs than their reads pay for. Every job reads its
+/// group whole, so `p` jobs a group take the card `p groups tiles` tile reads, and a unit
+/// `tiles / p` tiles to normalise: the sum is least at `p^2 = `[`NORM_TILE_READS`]` / groups`,
+/// whatever the group's width. Never under two for the reads' sake: one job a group is another
+/// schedule (`hyper_fused::grouped_norm`).
+fn jobs_a_group(units: usize, groups: usize, tiles: usize) -> usize {
+    let reads_pay = (NORM_TILE_READS / groups).isqrt().max(2);
+    (units / groups)
+        .min(tiles.div_ceil(RMS_DIVIDE_TILES))
+        .min(reads_pay)
+        .max(1)
+}
 
 impl<T: Transport> Session<T> {
     /// Each row's L2 clip factor, `min(scale / (sqrt(sum(a a)) + eps), cap)` over its columns,
@@ -147,11 +162,32 @@ impl<T: Transport> Session<T> {
         eps: f32,
         out: tensor::Elem,
     ) -> Result<DramTensor, TensorError> {
-        if group == a.cols {
-            return self.rms_norm_as(a, gamma, eps, out);
-        }
-        let div = tensor::Eltwise {
-            kind: crate::sfpu::ops::kind_sfpu::DIV,
+        self.normalize_grouped_as(a, gamma, group, Statistic::Rms { eps }, out)
+    }
+
+    /// [`Session::rms_norm_grouped_as`] with any [`Statistic`]: each group divided by it
+    /// (`Statistic::Rms`), or multiplied by it. `Statistic::InverseRms` is the norm as a model
+    /// composes it with a reciprocal, `x rsqrt(mean(x x) + eps)`: bit for bit that composition,
+    /// which rounds once more than the division.
+    pub fn normalize_grouped_as(
+        &mut self,
+        a: &DramTensor,
+        gamma: Option<&DramTensor>,
+        group: usize,
+        stat: Statistic,
+        out: tensor::Elem,
+    ) -> Result<DramTensor, TensorError> {
+        let kind = match stat {
+            Statistic::Rms { eps } if group == a.cols => {
+                return self.rms_norm_as(a, gamma, eps, out);
+            }
+            Statistic::Rms { .. } => crate::sfpu::ops::kind_sfpu::DIV,
+            Statistic::InverseRms { .. } | Statistic::L2Clip { .. } => {
+                crate::sfpu::ops::kind_sfpu::RECIP
+            }
+        };
+        let exact = tensor::Eltwise {
+            kind,
             scalar: 0.0,
             scalar2: 0.0,
         };
@@ -162,23 +198,21 @@ impl<T: Transport> Session<T> {
                 a.cols
             )));
         }
-        if div.in_mode(self.settings.math).kind != div.kind {
-            return Err(TensorError::Shape(
-                "a grouped RMSNorm divides by its statistic: not in this math mode".into(),
-            ));
+        if exact.in_mode(self.settings.math).kind != exact.kind {
+            return Err(TensorError::Shape(format!(
+                "a grouped norm's statistic takes the exact {kind:?}: not in this math mode"
+            )));
         }
         let groups = a.cols / group;
         let tpg = group / 32;
         // Each group's runs from the units the tensor's tiles spread over, at least
         // [`RMS_DIVIDE_TILES`] a job: every job of a group reads the group's tiles whole.
         let jobs = a.grid()[0] * groups;
-        let per_group = (self.spread_for(tiles_of(a)) / jobs)
-            .min(tpg.div_ceil(RMS_DIVIDE_TILES))
-            .max(1);
+        let per_group = jobs_a_group(self.spread_for(tiles_of(a)), jobs, tpg);
         // Whole wide groups a job: streamed, and where they do not divide evenly over the units,
         // their ends dealt over all.
-        if let (Some(g), tensor::Elem::F32, 1, RowStatProbe::Off) =
-            (gamma, out, per_group, probing_row_stat())
+        if let (Statistic::Rms { eps }, Some(g), tensor::Elem::F32, 1, RowStatProbe::Off) =
+            (stat, gamma, out, per_group, probing_row_stat())
         {
             let units = self.spread_for(jobs).max(1);
             if g.elem == tensor::Elem::F32
@@ -197,7 +231,7 @@ impl<T: Transport> Session<T> {
         let work = tensor::row_statistic_apply_grouped(
             &mut self.dram_state()?.alloc,
             a,
-            crate::sfpu::norm::Statistic::Rms { eps },
+            stat,
             gamma,
             groups,
             per_group,
@@ -243,9 +277,7 @@ impl<T: Transport> Session<T> {
         let tpg = width / 32;
         let jobs = rows.div_ceil(32) * groups;
         let tiles = rows.div_ceil(32) * tpg * groups;
-        let per_group = (self.spread_for(tiles) / jobs)
-            .min(tpg.div_ceil(RMS_DIVIDE_TILES))
-            .max(1);
+        let per_group = jobs_a_group(self.spread_for(tiles), jobs, tpg);
         let source = tensor::RowSource::Blocks {
             tensor: src,
             rows,
@@ -370,5 +402,23 @@ impl<T: Transport> Session<T> {
         self.keep_twin(&out, twin);
         out.set_pad(tensor::Pad::Undefined);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jobs_a_group;
+
+    #[test]
+    fn a_wide_groups_jobs_are_as_many_as_their_reads_pay_for() {
+        // Four groups of 64 tiles on 96 units: 24 jobs a group read 25 MB for 1 MB of rows.
+        assert_eq!(jobs_a_group(96, 4, 64), 6);
+        // Few tiles or few units: as dealt.
+        assert_eq!(jobs_a_group(96, 4, 4), 2);
+        assert_eq!(jobs_a_group(8, 4, 64), 2);
+        // One job a group only where the units give no more.
+        assert_eq!(jobs_a_group(120, 50, 64), 2);
+        assert_eq!(jobs_a_group(120, 100, 64), 1);
+        assert_eq!(jobs_a_group(1, 4, 64), 1);
     }
 }

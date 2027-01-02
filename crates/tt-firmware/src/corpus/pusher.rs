@@ -84,40 +84,42 @@ where
         }
     }
 
+    /// Whether a runtime parameter replaces a word of `[lo, hi)`.
+    fn patched(&self, lo: u32, hi: u32) -> bool {
+        self.patches.iter().any(|&(at, _)| at >= lo && at < hi)
+    }
+
+    /// Words from `i` on, `N` read and then `N` pushed, for as long as `N` are left before `hi`; the first
+    /// not pushed.
+    #[inline(always)]
+    fn runs<const N: usize>(&self, mut i: u32, hi: u32) -> u32 {
+        while i + N as u32 <= hi {
+            let at = self.program + u64::from(i) * 4;
+            // SAFETY: `N` words inside the staged program, whose length was checked by the caller.
+            let words: [u32; N] = core::array::from_fn(|k| unsafe { l1_read32(at + 4 * k as u64) });
+            for word in words {
+                // SAFETY: as `linear`'s own push.
+                unsafe { push_word::<Riscv, Thread>(word) }
+            }
+            i += N as u32;
+        }
+        i
+    }
+
     /// Words `[lo, hi)` as they are.
     fn linear(&mut self, lo: u32, hi: u32) {
         if cfg!(feature = "profile") {
             self.pushed = self.pushed.wrapping_add(hi.saturating_sub(lo));
         }
         let mut i = lo;
-        // Silicon (no push window): sixteen words read, then sixteen pushed, so
-        // the loads overlap rather than each push waiting on its own load. One
-        // word at a time took ~7.6 cycles a word, eight at a time 3.5, sixteen
-        // 2.8 (`silicon_perf::role_push_rate`, card 0) -- and a matmul's unpack
-        // and math roles push as fast as their runner can. Sixteen is what fits
-        // the registers.
-        if self.push_window == 0 {
-            let mut clean = true;
-            for &(idx, _) in self.patches {
-                if idx >= lo && idx < hi {
-                    clean = false;
-                    break;
-                }
-            }
-            if clean {
-                while i + 16 <= hi {
-                    let at = self.program + u64::from(i) * 4;
-                    // SAFETY: sixteen words inside the staged program, whose length
-                    // was checked by the caller.
-                    let w: [u32; 16] =
-                        core::array::from_fn(|k| unsafe { l1_read32(at + 4 * k as u64) });
-                    for word in w {
-                        // SAFETY: as the loop below.
-                        unsafe { push_word::<Riscv, Thread>(word) }
-                    }
-                    i += 16;
-                }
-            }
+        // Silicon (no push window): words read a run at a time, then pushed, so the loads overlap rather
+        // than each push waiting on its own load. One word at a time took ~7.6 cycles a word, eight at a
+        // time 3.5, sixteen 2.8 (`silicon_perf::role_push_rate`, card 0) -- and a matmul's unpack and math
+        // roles push as fast as their runner can. Sixteen is what fits the registers; the runs of four
+        // take a short span, which is most of a program whose loops the replay buffer holds.
+        if self.push_window == 0 && !self.patched(lo, hi) {
+            i = self.runs::<16>(i, hi);
+            i = self.runs::<4>(i, hi);
         }
         while i < hi {
             // SAFETY: the word is inside the staged program, whose length was

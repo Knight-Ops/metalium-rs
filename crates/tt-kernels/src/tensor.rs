@@ -170,7 +170,7 @@ pub(crate) use packed_rows::{
 #[cfg(any(test, feature = "test-probes"))]
 pub use packed_rows::{probe_split_row, probe_stack_shift};
 pub use padding::{
-    fill_pad, matmul_padding_off_k, MatmulPadding, OpPadding, Pad, PadNeed, SumRows,
+    fill_pad, fill_pad_rows, matmul_padding_off_k, MatmulPadding, OpPadding, Pad, PadNeed, SumRows,
 };
 #[cfg(any(test, feature = "test-probes"))]
 pub use pick_normalize::probe_pick_normalize_scale_first;

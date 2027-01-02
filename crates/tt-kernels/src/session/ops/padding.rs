@@ -3,7 +3,7 @@
 use tt_device::Transport;
 
 use super::movement::fill_pad_desc;
-use crate::session::probes::REPAIR_VIEWS_IN_PLACE;
+use crate::session::probes::{REPAIR_VIEWS_IN_PLACE, REPAIR_WITH_ONES};
 use crate::session::submit::tiles_of;
 use crate::session::{Session, RESET_BUDGET};
 use crate::tensor::{self, DramTensor, TensorError};
@@ -35,21 +35,39 @@ impl<T: Transport> Session<T> {
         if owned && !t.placement.padding().is_spoiled() {
             // A write in place like any other: a packed twin is dropped.
             self.drop_twin(t)?;
-            let jobs = tensor::fill_pad(t, 0.0, units)?;
-            let desc = fill_pad_desc(t);
-            self.submit_jobs_on(jobs, desc, units, RESET_BUDGET)?;
+            self.zero_padding(t, units)?;
             t.set_pad(Pad::Zero);
             return Ok(None);
         }
         let copy = self.copy(t)?;
-        let filled = tensor::fill_pad(&copy, 0.0, units)
-            .and_then(|jobs| self.submit_jobs_on(jobs, fill_pad_desc(&copy), units, RESET_BUDGET));
-        if let Err(e) = filled {
+        if let Err(e) = self.zero_padding(&copy, units) {
             let _ = self.free(copy);
             return Err(e);
         }
         copy.set_pad(Pad::Zero);
         Ok(Some(copy))
+    }
+
+    /// Zeros written over `t`'s padding, in place: from a row of zeros where `t` is ragged in its
+    /// rows alone ([`tensor::fill_pad_rows`]), else its edge tiles read, filled and written back
+    /// ([`tensor::fill_pad`]).
+    fn zero_padding(&mut self, t: &DramTensor, units: usize) -> Result<(), TensorError> {
+        if t.rows % 32 != 0 && t.cols % 32 == 0 {
+            let zero = match REPAIR_WITH_ONES.on() {
+                true => self.metadata(
+                    &vec![1f32.to_bits(); 32 * t.cols],
+                    [32, t.cols],
+                    tensor::Elem::F32,
+                )?,
+                false => self.zero_row_uncaptured(t.cols, tensor::Elem::F32)?,
+            };
+            if let Some(jobs) = tensor::fill_pad_rows(t, &zero, units)? {
+                let desc = crate::graph::OpDesc::new("fill_pad_rows", [&zero], [t]);
+                return self.submit_jobs_on(jobs, desc, units, RESET_BUDGET);
+            }
+        }
+        let jobs = tensor::fill_pad(t, 0.0, units)?;
+        self.submit_jobs_on(jobs, fill_pad_desc(t), units, RESET_BUDGET)
     }
 
     /// What `dst`'s padding comes to when rows of `src` are written over rows of it in place, `src`'s

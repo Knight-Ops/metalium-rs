@@ -1,13 +1,19 @@
 //! What a tensor's padding holds, what each op needs of it and leaves in it, and the fill that
 //! repairs it.
 
-use tt_isa::dm::record;
+use std::ops::Range;
+
+use tt_isa::dm::{record, words};
+use tt_isa::l1::SLOT_DATA;
 
 use super::eltwise::Eltwise;
 use super::error::Result;
 use super::product::Operand;
-use super::work::{arena_group, runs, staging, Job, Step, TransferBatch};
-use super::DramTensor;
+use super::work::{
+    arena_group, runs, scratch, staging, Job, Step, TransferBatch, TRANSFER_SIDE_MAX,
+};
+use super::{DramTensor, Elem};
+use crate::matmul::FACE_DATUMS;
 use crate::sfpu::op_kind::{ApproxOp, BinaryOp, ExactOp, SfpuOp};
 
 #[cfg(test)]
@@ -288,6 +294,64 @@ pub(super) fn edge_tiles(
         rt: t.grid()[0] as u32,
     }
     .encode()
+}
+
+/// The bytes of a tile's 32-bit datums that its rows from `live` on take, in two runs (rows are
+/// cut in two by the faces, left and right).
+fn rows_past(live: u32) -> [Range<u32>; 2] {
+    let (face, row) = (4 * FACE_DATUMS, 64);
+    match live {
+        // The left face's rows; the right face's, and both faces below.
+        0..16 => [row * live..face, face + row * live..4 * face],
+        _ => [2, 3].map(|f| f * face + row * (live - 16)..(f + 1) * face),
+    }
+}
+
+/// [`fill_pad`] with zeros of a tensor ragged in its rows alone, or `None` for any other: each job
+/// reads one tile of `zero` (tiles of zeros, a row of them as wide as `t`, so the jobs' reads are
+/// spread over the channels) and writes it over the padding rows of its edge tiles. No tile of `t`
+/// is read: the mover of a [`record::FILL_PAD`] stores each datum itself, several us a tile.
+pub fn fill_pad_rows(t: &DramTensor, zero: &DramTensor, units: usize) -> Result<Option<Vec<Job>>> {
+    let (live, ct) = ((t.rows % 32) as u32, t.grid()[1]);
+    let wide = !matches!(t.elem, Elem::Packed(_));
+    if live == 0 || t.cols % 32 != 0 || !wide || zero.cols != t.cols {
+        return Ok(None);
+    }
+    let [stage] = scratch(crate::l1::arena(), [("fill-pad zeros", 1)])?;
+    let last = t.grid()[0] - 1;
+    let job = |run: Range<usize>| {
+        let from = zero.tile(0, run.start);
+        let read = words::Move {
+            op: words::MoveOp::Read,
+            channel: u32::from(from.channel().index()),
+            port: 0,
+            offset: from.offset32(),
+            l1: stage,
+            len: from.len32(),
+        };
+        let write = run.flat_map(|j| {
+            let to = t.tile(last, j);
+            rows_past(live).map(|bytes| {
+                words::Move {
+                    op: words::MoveOp::Write,
+                    channel: u32::from(to.channel().index()),
+                    port: 0,
+                    offset: to.offset32() + SLOT_DATA + bytes.start,
+                    l1: stage + SLOT_DATA + bytes.start,
+                    len: bytes.end - bytes.start,
+                }
+                .encode()
+            })
+        });
+        let write: Vec<_> = write.collect();
+        vec![Step::transfer("fill-pad zeros", vec![read.encode()], write)]
+    };
+    Ok(Some(
+        runs(ct, units, TRANSFER_SIDE_MAX / 2)
+            .into_iter()
+            .map(job)
+            .collect(),
+    ))
 }
 
 /// Set `t`'s padding to `value` in place: a [`record::FILL_PAD`] over its edge

@@ -58,6 +58,9 @@ pub fn splits(cols: usize) -> bool {
 pub enum Statistic {
     /// `sqrt(s (1/n) + eps)`: RMSNorm's (`MUL_SCALAR(1/n)`, `ADD_SCALAR(eps)`, `SQRT`).
     Rms { eps: f32 },
+    /// `1 / sqrt(s (1/n) + eps)`: what an RMSNorm written as a product multiplies its row by
+    /// ([`Statistic::Rms`]'s ops, then `RECIP`).
+    InverseRms { eps: f32 },
     /// `min(scale / (sqrt(s) + eps), cap)`: an L2 clip's factor (`x min(t / (|x| + eps), 1)`,
     /// Inkling's `Inkling2LoopL2Clip`), as Burn composes it on `Tt` -- `SQRT`, `ADD_SCALAR(eps)`,
     /// `RECIP`, `MUL_SCALAR(scale)`, and `clamp_max(cap)` as burn-fusion lowers it, `GT_S(cap)`
@@ -71,6 +74,9 @@ pub(crate) enum StatisticKey {
     Rms {
         eps: Scalar,
     },
+    InverseRms {
+        eps: Scalar,
+    },
     L2Clip {
         eps: Scalar,
         scale: Scalar,
@@ -82,6 +88,7 @@ impl From<Statistic> for StatisticKey {
     fn from(stat: Statistic) -> Self {
         match stat {
             Statistic::Rms { eps } => StatisticKey::Rms { eps: eps.into() },
+            Statistic::InverseRms { eps } => StatisticKey::InverseRms { eps: eps.into() },
             Statistic::L2Clip { eps, scale, cap } => StatisticKey::L2Clip {
                 eps: eps.into(),
                 scale: scale.into(),
@@ -95,6 +102,7 @@ impl StatisticKey {
     pub(crate) fn get(self) -> Statistic {
         match self {
             StatisticKey::Rms { eps } => Statistic::Rms { eps: eps.get() },
+            StatisticKey::InverseRms { eps } => Statistic::InverseRms { eps: eps.get() },
             StatisticKey::L2Clip { eps, scale, cap } => Statistic::L2Clip {
                 eps: eps.get(),
                 scale: scale.get(),
@@ -115,8 +123,9 @@ pub fn statistic(n: usize, eps: f32, rows: u32) -> Vec<Instruction> {
 pub fn statistic_of(n: usize, stat: Statistic, rows: u32) -> Vec<Instruction> {
     let (l0, l2, l3, l7) = (LReg::L0, LReg::L2, LReg::L3, LReg::L7);
     let mut p = Program::with_policy(LoopPolicy::Unrolled);
-    let eps = match stat {
-        Statistic::Rms { eps } => eps,
+    let (eps, inverse) = match stat {
+        Statistic::Rms { eps } => (eps, false),
+        Statistic::InverseRms { eps } => (eps, true),
         Statistic::L2Clip { eps, scale, cap } => {
             for lower in [0, 32] {
                 for g in 0..4 {
@@ -170,8 +179,18 @@ pub fn statistic_of(n: usize, stat: Statistic, rows: u32) -> Vec<Instruction> {
             p.add(l0, l3, l2);
             p.mov(l2, l0);
             sqrt_program(&mut p, l0, l7, Root::Square);
+            let made = match inverse {
+                false => l7,
+                true => {
+                    // `RECIP` (`kind_sfpu::RECIP`'s body).
+                    p.mov(l7, l0);
+                    p.loadi_bits(LReg::L6, f32::MAX.to_bits());
+                    p.recip(l0, l2, l3, LReg::L4, LReg::L6);
+                    l2
+                }
+            };
             for a in [left, left | 2, right, right | 2] {
-                p.store(l7, Format::Fp32, OUT_ROW + a);
+                p.store(made, Format::Fp32, OUT_ROW + a);
             }
         }
     }

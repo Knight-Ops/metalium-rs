@@ -89,8 +89,8 @@ pub use ops::grouped_filter::{grouped_filter, grouped_filter_on, FILTER_GROUP};
 pub use ops::index::write_rows;
 #[doc(hidden)]
 pub use ops::norm::{
-    rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_count, rms_norm_grouped_refusals,
-    rms_norm_heads, rms_norm_heads_count,
+    rms_norm, rms_norm_count, rms_norm_grouped, rms_norm_grouped_by_reciprocal,
+    rms_norm_grouped_count, rms_norm_grouped_refusals, rms_norm_heads, rms_norm_heads_count,
 };
 #[doc(hidden)]
 pub use ops::rope::{rope, rope_as, rope_count};

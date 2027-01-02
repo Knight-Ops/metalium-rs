@@ -60,6 +60,11 @@ impl<B: Backend> GroupedNorm<B> {
         let x = x.cast(DType::F32);
         let scale = self.weight.val().cast(DType::F32).add_scalar(1.0);
         if n * t < SLICED_ROWS {
+            // One op with these bits where the backend runs it.
+            let (group, eps) = (self.group, self.eps);
+            if let Some(y) = burn_tt::rms_norm_grouped_by_reciprocal(&x, &scale, group, eps) {
+                return y;
+            }
             let normed = rms(x.reshape([n, t, width / self.group, self.group]), self.eps);
             return normed.reshape([n, t, width]) * scale.unsqueeze::<3>();
         }

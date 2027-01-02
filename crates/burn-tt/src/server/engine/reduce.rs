@@ -2,6 +2,7 @@
 
 use crate::error::TtError;
 use crate::server::{unsupported, BufferId, NormBlocks, SessionBacked};
+use tt_kernels::sfpu::norm::Statistic;
 use tt_kernels::tensor::Elem;
 
 /// Reductions, and the norms and softmaxes built on them.
@@ -95,15 +96,15 @@ pub trait ReduceOps {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
-    /// A grouped RMSNorm (`tt_kernels::session::Session::rms_norm_grouped_as`): each row's
-    /// columns in groups of `group`, each divided by its own `sqrt(mean(g g) + eps)`, then times
-    /// `gamma` (`[1, cols]`) if given.
+    /// A grouped RMSNorm (`tt_kernels::session::Session::normalize_grouped_as`): each row's
+    /// columns in groups of `group`, each divided by its own `sqrt(mean(g g) + eps)` or multiplied
+    /// by its inverse, as `stat` says, then times `gamma` (`[1, cols]`) if given.
     fn rms_norm_grouped(
         &mut self,
         _a: BufferId,
         _gamma: Option<BufferId>,
         _group: usize,
-        _eps: f32,
+        _stat: Statistic,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
@@ -209,10 +210,10 @@ impl<E: SessionBacked> ReduceOps for E {
         a: BufferId,
         gamma: Option<BufferId>,
         group: usize,
-        eps: f32,
+        stat: Statistic,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
-        bufs.rms_norm_grouped(session, a, gamma, group, eps, Elem::F32)
+        bufs.rms_norm_grouped(session, a, gamma, group, stat, Elem::F32)
     }
     fn rms_norm_blocks(
         &mut self,
