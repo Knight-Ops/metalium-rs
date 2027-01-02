@@ -20,7 +20,7 @@ tt-metal: it is a reference and a measuring stick.
 | Numerics | A bit-exact reference contract and a deterministic performance contract ([ADR 0006](../adr/0006-two-numeric-contracts-reference-and-performance.md)) | BFP8/BFP4 weights, HiFi2/LoFi, packer L1 accumulation; top-k and PCC thresholds | Different aims |
 | Attention | Streams blocks of keys; a fast one-op form | Flash decode: 512-position chunks, up to 16 cores a head, a tree reduction | Same principle; the reduction order changes the bits, so it is the performance contract's |
 | Serving | [`tt-serve`](../../crates/tt-serve/README.md) | vLLM plugin, paged attention, 32 users | Theirs is broader |
-| Training | Burn's autodiff, traced steps, two-card data parallelism | tt-train: fused forward and backward kernels, AdamW with F32 master weights, LoRA, GRPO, DDP | Theirs is broader |
+| Training | Burn's autodiff, traced steps, two-card data parallelism | tt-train: fused forward and backward kernels, AdamW with F32 master weights, LoRA, GRPO, DDP | Theirs is broader, and a LoRA step twice as fast |
 | Multi-card | Two cards: tensor parallel, layer pipeline, data parallel ([guide](../guide/multi-card.md)) | Fabric routing, collectives, Galaxy | Theirs is broader |
 
 ## tt-metal's published numbers, one Blackhole card

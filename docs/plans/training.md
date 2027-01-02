@@ -104,7 +104,16 @@ gradients of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers
 not count until the card is 1.6 times as fast; two thirds of it writes the lists of tiles that ops move as text, and works
 them out again. Open:
 
-- [ ] **Time it against `tt-train`** where available, and on an 8B-class model.
+- [ ] **Half of `tt-train`'s speed.** It takes the same step in 222 ms, with the same losses
+  ([log](../learnings/performance-log.md)): 8.6 ms a layer, forward and backward, for our 18. Ours is 5.7 ms forward and 12.7
+  backward in a middle layer of the profile, and BF16 into the products alone gains nothing. In order:
+  1. Attention's backward pass with its projections and adapters, 8.4 ms for 3.2 forward: it computes the scores again and
+     runs as some thirty ops. Two of its groups of products take over 1.1 ms each and read under 100 MB.
+  2. The feed-forward part's, 4.2 ms for 2.5: its products read a weight up to five times over.
+- [ ] **A plain BF16 matrix read transposed where it lies**, as a stored one is. Its backward product copies it first, bit
+  by bit: 4.9 ms for a feed-forward matrix, about 39 of the 87.5 ms of an all-BF16 step of two layers. Without the copies that
+  step is an estimated 48 ms, for 53 in F32. Needed before Phase 5's BF16 contract can be judged.
+- [ ] **An 8B-class model**, which has to fit one card.
 - [ ] **Adapter-only data parallel** over two cards' Ethernet, via `TracedDpMesh`.
 
 ### Phase 5: Scaling backward kernels and mixed-precision training contract
