@@ -101,7 +101,8 @@ session's product, and misses both lines, 150 and 220
 - [ ] **`A` in BFP8** halves `A`'s bytes and lets 20 chunks fit where 40 did: 57% at LoFi, 76% at HiFi2, 86% at HiFi4 ([log](../learnings/performance-log.md#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1)). Needed first: what it does to a model's answers, and who packs such an `A`.
 - [ ] **Programs and command lists**, and what a chunk costs inside the kernels: with nothing read, sent or written LoFi still takes 173 us of its 224, for 127 of pairs ([log](../learnings/performance-log.md#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1)).
 - [ ] **The traffic**, the result among it: 50 us of the 224, of which the waits are 6 at most.
-- [ ] **The measured choice** times it against the session's products, and a model uses it.
+- [ ] **Inference traces do not use it.** Training captures do (`Rotated::pays`). In a prompt it is worth 2% on SmolLM2-1.7B and under 1% on Qwen4's
+  first four layers ([log](../learnings/performance-log.md#wide-rotated-products-and-what-rotated-products-give-a-prompt-2027-01-02-card-1)): their time goes to attention's reads and to the experts.
 
 ### 1.4 Practical Test B — Multi-op decoder subgraph (Muse Glimmer or SmolLM2-1.7B)
 

@@ -19,6 +19,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Qwen4-35B-A3B: a hyper-connection's boundary as one op](#qwen4-35b-a3b-a-hyper-connections-boundary-as-one-op-2027-01-02-cards-0-and-1) | 2027-01-02 | a greedy round on two cards 78.8 -> **64.1 ms**, a token 31.8 -> 26.1; prefill the same |
 | [Qwen4-35B-A3B: a decode round after the few-row norm](#qwen4-35b-a3b-a-decode-round-after-the-few-row-norm-2027-01-02-cards-0-and-1) | 2027-01-02 | the baseline at `2109ed4f`, 78.8-79.7 ms a round; the kernels for many rows do not help at three |
 | [Sums over the units of one op](#sums-over-the-units-of-one-op-2027-01-02-card-0) | 2027-01-02 | 13 sums of 32 parts in two rounds: 54.5 -> 39.3 us with one multicast a rectangle a round |
+| [Wide rotated products, and what rotated products give a prompt](#wide-rotated-products-and-what-rotated-products-give-a-prompt-2027-01-02-card-1) | 2027-01-02 | blocks past 64 tiles: `[1024,2048] @ [2048,8192]` HiFi4 568 -> **362 us**, LoFi 519 -> **220**; but a prompt of SmolLM2-1.7B gains 2%, of Qwen4 under 1% |
 | [A rotated product's result rounded by the packer, and what its kernels take alone](#a-rotated-products-result-rounded-by-the-packer-and-what-its-kernels-take-alone-2027-01-02-card-1) | 2027-01-02 | BF16 for FP32 results: `[2240,8192] @ [8192,2304]` LoFi 296 -> **283 us, 299 TFLOPS**, HiFi2 366 -> **350, 242**; of LoFi's 296 us the pairs are 127, the kernels' own cost 30, programs and lists 36, traffic 103; with `A` in BFP8 LoFi takes 224 us, 377 TFLOPS |
 | [A product's BF16 result rounded by the packer](#a-products-bf16-result-rounded-by-the-packer-2027-01-02-card-1) | 2027-01-02 | performance contract: products of several rows 4-24% faster, as fast as with no rounding at all, `[2240,8192] @ [8192,2304]` HiFi2 569 -> **498 us**, one row level; four layers of Muse Glimmer gain about 1% on a chunk of 128 and nothing that shows on a chunk of 960, a step or a round |
 | [A dense product whose operands go round the grid](#a-dense-product-whose-operands-go-round-the-grid-2027-01-02-card-1) | 2027-01-02 | `[2048,8192] @ [8192,2048]`: LoFi **242 TFLOPS**, BF16 HiFi2 **179**, BF16 HiFi4 69 -> **115**; `[2240,8192] @ [8192,2304]` 287 / 230 / 137 at LoFi / HiFi2 / HiFi4; lines 220 and 150 met |
@@ -396,6 +397,36 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Core path: B → T0/T1/T2](#core-path-b--t0t1t2) | pre-streaming | undated heading |
 | [Ethernet and 800G](#ethernet-and-800g) | pre-streaming | undated heading |
 | [Reader / writer specialisation](#reader--writer-specialisation-2026-10-03) | 2026-10-03 | refers back to the GDDR6 section above it |
+
+## Wide rotated products, and what rotated products give a prompt (2027-01-02, card 1)
+
+**Conditions.** Release, card 1, performance contract, one run an arm, other sessions on the host and on card 0. First table: BFP8 `B`, BF16 result rounded by the packer, slopes of traced
+copies, `73fd9dc3`. Second: `eb4a072f` with what became `6c3571c7`, whose test-only `TT_PROBE_ROTATED` sends every traced product that fits to `compiled::Rotated`.
+
+The packer's counters reach 64 tiles, so a product with larger blocks was refused. Now the packer starts again at the block row it has come to. Exact on integers with blocks of 88 and 136
+tiles (`step510`, `1798915450`).
+
+| Product, `A` F32 | The session's | Rotated | | runs |
+|---|--:|--:|--:|---|
+| `[1024,2048] @ [2048,8192]`, 88 tiles a unit, HiFi4 | 568.1 us | **362.0** | 1.57x | `1798915454` |
+| the same, `B` transposed | 625.5 | **367.4** | 1.70x | `1798915484` |
+| the same, LoFi | 519.4 | **220.3, 156 TFLOPS** | 2.36x | `1798915516` |
+| the same, LoFi, `B` transposed | 603.2 | **232.1** | 2.60x | `1798915566` |
+| `[2048,2048] @ [2048,8192]`, 154 tiles a unit | 907.6-1,070.8 | refused: no room in L1 | | the same four |
+
+**A prompt gains little**, whatever its products run as:
+
+| Prompt | The session's products | Rotated where they fit | runs |
+|---|--:|--:|---|
+| SmolLM2-1.7B, 2,048 tokens in chunks of 1,024, HiFi4 | 805.0 ms (804.5-812.1) | 788.8 (788.8-797.9), -2.0% | `1798909911`, `1798910149` |
+| Qwen4, first 4 layers, 8,192 tokens in chunks of 2,048, HiFi4 | 447.4 (441.4-449.6) | 444.1 (443.8-447.2), within the spread | `1798910343`, `1798910550` |
+| the same, LoFi for every product | 439.7 (432.1-440.5) | 436.7 (429.4-438.6) | `1798910706`, `1798910918` |
+
+- **SmolLM2.** Three of a layer's four products fitted; the joined `gate|up`, 172 tiles a unit, did not. A chunk takes 400.9 ms on the card, 393.4 with them (profiles `1798911141`,
+  `1798911672`, 4% of a chunk timed: the first layer up to its feed-forward). That layer's attention takes 13.7 ms of the 16.7 that a layer has on average: `softmax` 7.8 in four ops,
+  `scale` 2.8, `qk` 1.8, `pv` 1.3, most of it reads and units that finish late.
+- **Qwen4.** The wide products (154 to 231 tiles a unit) and the hyper-connections' (8 tiles across, for 12 columns of units) were refused, and the experts are not dense products.
+  LoFi itself is worth 1.7%: products do not bind this prompt.
 
 ## A rotated product's result rounded by the packer, and what its kernels take alone (2027-01-02, card 1)
 
