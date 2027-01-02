@@ -100,14 +100,16 @@ are updated and exchanged.
 LoRA on SmolLM2-1.7B trains on one card ([how](../../crates/tt-models/src/llama/README.md#fine-tuning)), timed by
 `silicon_bench_lora`. Attention, RoPE, the norm, the gated activation, the loss and products over stored weights have
 gradients of their own (`burn-tt`, `ops/differentiated.rs`). A step of 24 layers and 1,024 tokens takes the card 0.34 s, or
-0.31 under the performance contract. The host's note of it, 0.25 s, runs while the card is at the step before, so it does
-not count until the card is 1.2 times as fast; two thirds of it writes the lists of tiles that ops move as text, and works
+0.28 under the performance contract. The host's note of it, 0.25 s, runs while the card is at the step before, so it does
+not count until the card is 1.1 times as fast; two thirds of it writes the lists of tiles that ops move as text, and works
 them out again. Open:
 
 - [ ] **`tt-train`'s speed.** It takes the same step in 222 ms, with the same losses
-  ([log](../learnings/performance-log.md)): 8.6 ms a layer, forward and backward, for our 14. BF16 into the products alone
-  gains nothing. Next the feed-forward part's backward pass, 4.2 ms where its forward pass takes 2.5: its products read a
-  weight up to five times over.
+  ([log](../learnings/performance-log.md)): 8.6 ms a layer, forward and backward. BF16 into the products alone gains nothing. Under
+  the performance contract the large products go [round the grid](../guide/matmul.md#a-product-that-goes-round-the-grid),
+  each weight read once. Open: the widest one, `[1024,2048] @ [2048,8192]`, whose blocks pass the packer's 64 tiles; and
+  the program cache, which the 24-layer trace overfills at first. Captured again in parts, the same build took 322 ms for its 310.
+  The reference contract still reads a weight up to five times over.
 - [ ] **A plain BF16 matrix read transposed where it lies**, as a stored one is. Its backward product copies it first, bit
   by bit: 4.9 ms for a feed-forward matrix, about 39 of the 87.5 ms of an all-BF16 step of two layers. Without the copies that
   step is an estimated 48 ms, for 53 in F32. Needed before Phase 5's BF16 contract can be judged.

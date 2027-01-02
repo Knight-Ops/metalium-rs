@@ -148,8 +148,8 @@ A capture chooses `Stream` for HiFi2 products of a BF16 `A` and a block-float `B
 
 `tt_kernels::compiled` holds programs written whole: every unit's job laid out together, where an op's builder lays out
 one job and deals copies of it. `Session::compile_gemm` makes a large dense product whose `B` is
-sent by spare units (`compiled::Gemm`), cut as its time model says or as asked. `Session::submit_compiled` runs it.
-Nothing in a model calls them yet.
+sent by spare units (`compiled::Gemm`), cut as its time model says or as asked. `Session::submit_compiled` runs it. No
+model calls it yet; training calls the product below.
 
 ### A product that goes round the grid
 
@@ -166,6 +166,14 @@ No step waits for what the step before it sets off, and a chunk's kernel starts 
 three rows of units, blocks of at most 64 tiles of the product a unit (as far as the packer's counters reach), and room in
 L1 for blocks, strips and chunks: `compile_rotated` says so where it does not have them.
 On ttsim and a card it is exact wherever its sums are.
+
+- **A transposed `B`** is read as it lies, its tile `(j, k)` to where tile `(k, j)` belongs, and the unpacker turns each. A
+  weight laid by column is read in whole runs then too.
+- **Who uses it.** Its partial sums are rounded a chunk at a time, so a caller has to allow any order of adding
+  (`ResultAs::sums`, `SumOrder::Any`). `burn-tt` does that for the products of a training capture under the performance
+  contract, and for no others: not under the reference contract, and not in an inference trace. The session
+  then uses it in a capture with measured blocks for a product of 512 rows or more that is large enough
+  (`Rotated::pays`), and the blocks wherever it cannot be cut so.
 
 ### The checks
 
@@ -210,8 +218,8 @@ much would pass. No check knows a wrong address from a right one inside the decl
 
 ## Numerics
 
-- The order of a sum is fixed: `K` ascending in groups of eight products (`MatmulMode::Fast`), partials in F32.
-  Blocks, sharing, pair order and the number of units do not change a bit. `step158` holds the bound of a group's
+- The order of a sum is fixed: `K` ascending in groups of eight products (`MatmulMode::Fast`), partials in F32. Only a
+  [product that goes round the grid](#a-product-that-goes-round-the-grid) adds in another. Blocks, sharing, pair order and the number of units do not change a bit. `step158` holds the bound of a group's
   rounding.
 - Packed operands are read in their own format. The result is bit for bit the F32 product of the decoded values.
 - A BF16 result (`matmul_dram_as`) is rounded once, at the end of its `K` chain: with ties to even by the SFPU, or with
@@ -222,8 +230,8 @@ much would pass. No check knows a wrong address from a right one inside the decl
   Glimmer asks for `HiFi2` itself (`glimmer::traced::FIDELITY`). `TT_DERIVED_FIDELITY=1` runs only the phases that the
   operands' formats can affect; the bits then differ where a product overflows F32.
 - Lower fidelity speeds up only products bound by compute. At one row it moves nothing.
-- Packer L1 accumulation is not used. It gives other bits, and reloads are a small part of a product with deep blocks
-  ([failed-approaches.md](../learnings/failed-approaches.md)).
+- Packer L1 accumulation is used only by a product that goes round the grid. It gives other bits, and in blocks the
+  reloads that it saves are a small part of a deep product ([failed-approaches.md](../learnings/failed-approaches.md)).
 
 ## Other products
 

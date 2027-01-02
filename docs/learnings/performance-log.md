@@ -18314,3 +18314,18 @@ results are checked bit for bit by the gate beside it, not in the timed run.
   The same training: with seeded adapters (the bench now seeds them) the thirteen losses printed are equal in every digit under each contract, new, old, new (`1798877188`, `1798877802`, `1798878511`). Those runs shared the host with other builds, and two of their times are not the card's: 435.4 ms (reference, `1798877188`) and
   464.5 (performance, `1798878511`), where noting a step took the host 486 ms instead of 250 and a replay its usual 346.5 and 312.9. The new op's other two are 344.1 and 310.4. A loop step is the longer of the two, so the host's 250 ms is now the next limit after the card's 310.
   The composition's reference run there took 406.2 ms, on the card: its planned capture was refused by the program cache too (2,416 bytes wanted with 242,848 of 245,760 held), with other measured blocks than in `1798858653`. A trace this deep can win or lose its plan by the blocks a run picks.
+- **Training's large products go round the grid** (2027-01-02, card 0, branch `perf/rotated-training`, `0f8ab750`, against main `bf0c4804`; `cargo xtask bench --release --filter silicon_bench_lora`, SmolLM2-1.7B, 24 layers, 4 x 256 tokens, performance contract: F32 activations, BFP8 weights, HiFi4).
+  `compiled::Rotated` now reads its `B` transposed, and a training capture under the performance contract takes it. A replay, new, old, new, old: 279.2, 309.8, 279.2, 322.4 ms (`1798910115`, `1798910335`, `1798910637`, `1798910856`), so 9.9% less than main's better run. Predicted: about 270.
+  Main's two runs are one build. In the slower one the first capture was refused for room in the program cache, and the trace was taken again in cleared caches, 1,682 ops for 1,658; an earlier run of main `31360af8` went the same way, 322.5 (`1798908757`). Both of the new runs were refused once too (1,735 ops).
+  The losses: thirteen of each run, equal in every digit between runs of one build; new and old differ by at most 1.5e-4, while the two contracts differ by up to 8.6e-3. The reference contract's thirteen are those of `1798877188` in every digit (`1798911170`). Its step took 355.2 ms, its first capture refused as well; main's was not run beside it.
+  Single products, F32 x BFP8 HiFi4, the session's -> round the grid, us (the weight transposed; then as it is; `1798908263`, `1798908294`, `1798909993`, `1798910054`):
+
+  | Product | Transposed | As it is |
+  |---|---|---|
+  | `[1024,8192] @ [8192,2048]` | 709.9 -> 347.4 | 638.7 -> 353.9 |
+  | `[1024,2048] @ [2048,2048]` | 225.2 -> 100.2 | 201.4 -> 106.4 |
+  | `[512,8192] @ [8192,2048]` | 557.7 -> 195.2 | 428.1 -> 199.8 |
+  | `[512,4096] @ [4096,2048]` | 302.8 -> 110.2 | 231.3 -> 109.8 |
+  | `[512,2048] @ [2048,2048]` | 164.0 -> 68.9 | 136.1 -> 70.3 |
+  | `[1024,1024] @ [1024,2048]` | 142.6 -> 76.1 | 127.5 -> 70.8 |
+  | `[1024,2048] @ [2048,1024]` | 155.3 -> 70.9 | 132.9 -> 70.6 |

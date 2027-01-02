@@ -160,9 +160,10 @@ struct Lists<'a> {
     rects: Vec<Vec<Rect>>,
 }
 
-/// The fewest rows, and the least work in pairs of tiles, of a product that is quicker passed round the grid than in
-/// blocks.
-const PAYS: (usize, usize) = (512, 32 * 64 * 64);
+/// The fewest rows, and the least work in pairs of tiles, for which a product was seen to be quicker passed round the
+/// grid than in blocks: twice as fast at 16 x 64 x 64 tiles, 32 x 32 x 64 and 32 x 64 x 32, and nothing smaller was
+/// timed (`1798909993`, `1798910054`).
+const PAYS: (usize, usize) = (512, 16 * 64 * 64);
 
 impl Rotated<'_> {
     /// Whether it is large enough to be quicker than the session's blocks.

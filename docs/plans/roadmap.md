@@ -176,7 +176,7 @@ The plan, with ordered phases and acceptance gates, is [training.md](training.md
 - [ ] An optimizer with moments, or a learning-rate schedule, in a data-parallel traced step: neither is carried from one
   replay to the next there ([traced execution](../guide/traced-execution.md#training)). Then a fused AdamW with F32 master
   weights.
-- [ ] LoRA on the generic Llama loader: tt-train's step is 1.5 times as fast; an 8B-class model; then
+- [ ] LoRA on the generic Llama loader: tt-train's step is 1.3 times as fast; an 8B-class model; then
   data parallel over the adapters only ([plan](training.md)).
 - [ ] Fused forward and backward kernels: LayerNorm, cross-entropy, attention, SwiGLU.
 - [ ] Paths that still run in small pieces: grouped and 3-D convolutions, pooling in BF16 and F16.
