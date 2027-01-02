@@ -634,7 +634,8 @@ old, norm, both, all, all, both, norm, old, each run under its own lock with oth
 | and a mean with its scalar as one op, over live rows (deleted) | `1798845082`, `1798845122` | 7.039, 7.005 | +1.3% |
 
 A prefill of 8,192 tokens, two a run: 527.8 and 507.7 ms before, 507.7 and 509.6 with what is kept: no difference shown.
-Forty layers were not run. By the count of uses the two would save ~5 ms of a step of ~50.5.
+The final code, without the switches, takes 6.946 ms (`1798848410`). The line before already had the new deal for the norms that divide, whose share is
+not measured. Forty layers were not run. By the count of uses the two would save ~5 ms of a step of ~50.5.
 
 **The norm** (`burn_tt::rms_norm_grouped_by_reciprocal`, `Statistic::InverseRms`). `x rsqrt(mean(x x) + eps) gamma` ran as a statistic chain
 on one unit and two products. Composed it takes 108.7 us for four groups of 2,048 in one row; as one op with the deal of the day, 24 jobs a group, 109.
