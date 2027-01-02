@@ -100,6 +100,16 @@ pub struct PartialsAttention {
     pub scale: f32,
 }
 
+/// Attention's backward pass (`tt_kernels::attention::Gradient`).
+#[derive(Clone, Debug)]
+pub struct AttentionGradient {
+    pub heads: Vec<tt_kernels::attention::GradientHead>,
+    /// `[t, d, l, dv]`.
+    pub dims: [usize; 4],
+    pub causal: bool,
+    pub scale: f32,
+}
+
 /// A delta rule's jobs, one a value head.
 #[derive(Clone, Debug)]
 pub struct DeltaJobs<Item> {

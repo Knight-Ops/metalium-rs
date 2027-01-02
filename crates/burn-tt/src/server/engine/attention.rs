@@ -2,8 +2,8 @@
 
 use crate::error::TtError;
 use crate::server::{
-    unsupported, AttentionOperands, BoundedAttention, BoundedSegment, BufferId, DeltaJobs,
-    OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
+    unsupported, AttentionGradient, AttentionOperands, BoundedAttention, BoundedSegment, BufferId,
+    DeltaJobs, OnlineAttention, PartialsAttention, PartialsOperands, RowsAttention, Update,
 };
 
 /// Attention and the Gated DeltaNet's delta rule, each as one op.
@@ -48,6 +48,16 @@ pub trait AttentionOps {
         _sinks: Option<[BufferId; 2]>,
         _asked: &RowsAttention,
     ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
+    /// Attention's backward pass up to its last two products (`Session::attention_gradient`), for the gradient
+    /// `grad` of its result: the probabilities, the scores' gradient and the queries'.
+    fn attention_gradient(
+        &mut self,
+        _of: AttentionOperands,
+        _grad: BufferId,
+        _asked: &AttentionGradient,
+    ) -> Result<Vec<(BufferId, [usize; 2])>, TtError> {
         Err(unsupported())
     }
     /// A flash-style attention's whole rows (`Session::attention_online`).

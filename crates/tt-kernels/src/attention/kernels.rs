@@ -62,6 +62,7 @@ fn build_kernels(keep: &Keep, job: &JobOf, trim: OnlineTrim) -> Result<Vec<Step>
         Softmax::BiasSink => of.with_sinks(),
         Softmax::BiasPartials { row_mask, .. } => of.partials(mask_rows(row_mask)),
         Softmax::Online { row_mask } => of.online(mask_rows(row_mask), trim),
+        Softmax::Gradient => of.gradient(),
     }
 }
 
@@ -107,7 +108,7 @@ impl Builder<'_> {
     /// block of them.
     fn kv_from(&self, i: usize, tiles: usize) -> usize {
         match self.job.softmax {
-            Softmax::Online { .. } => 0,
+            Softmax::Online { .. } | Softmax::Gradient => 0,
             _ => i * tiles,
         }
     }
@@ -156,6 +157,75 @@ impl Builder<'_> {
             }));
         }
         self.product(outputs, [1, nt, g * dvt], false)
+    }
+
+    /// The product at `to` of the `inner` tiles a tile row at `a` with a matrix of `cols` tile columns, whose tile
+    /// `(kk, j)` is in the slot `b` gives.
+    fn rows_by(
+        &self,
+        a: u32,
+        [inner, cols]: [usize; 2],
+        b: impl Fn(usize, usize) -> u32,
+        b_transposed: bool,
+        to: u32,
+    ) -> Result<Step> {
+        let g = self.job.heads;
+        let tile = |i: usize, j: usize| OutputTile {
+            pairs: (0..inner)
+                .map(|kk| (slot(a, i * inner + kk), b(kk, j)))
+                .collect(),
+            out: slot(to, i * cols + j) + SLOT_DATA,
+        };
+        let outputs = (0..g)
+            .flat_map(|i| (0..cols).map(move |j| (i, j)))
+            .map(|(i, j)| tile(i, j))
+            .collect();
+        self.product(outputs, [1, inner, g * cols], b_transposed)
+    }
+
+    /// [`Softmax::Gradient`]'s, each step the op `burn_tt::attention`'s backward pass composes, on the same
+    /// values in the same order. The keys and values lie as `K^T` and `V^T` are read, a tile's own data
+    /// untransposed: so the last product reads the keys from the same slots.
+    fn gradient(&self) -> Result<Vec<Step>> {
+        let (at, [kt, nt, dvt]) = (&self.at, self.job.tiles);
+        let tiles = self.job.heads * nt;
+        let kv_slot = self.job.how.route.b_slot();
+        let (rows, none, col) = (self.rows(), Broadcast::None, Broadcast::Col);
+        let scale = self.job.scale.get();
+        let scale_mask = (kind_sfpu::SCALE_MASK_FILL, [scale, f32::NEG_INFINITY]);
+        let plain = |kind| (kind, NO_SCALARS);
+        let key = |kk: usize, j: usize| at.k + (kk * nt + j) as u32 * kv_slot;
+        let value = |kk: usize, j: usize| at.v + (kk * nt + j) as u32 * kv_slot;
+        // `P a` takes the mask's slots, free by then, and its sums the maxima's.
+        let (along, weighed, mean) = (at.s, at.mask, at.max);
+        let by_column = |kind, from, out| self.each_head(rows, plain(kind), col, nt, from, out);
+        Ok(vec![
+            self.rows_by(at.q, [kt, nt], key, true, at.s)?,
+            self.each(scale_mask, none, tiles, &[at.s, at.mask], at.t)?,
+            self.reduce(ReduceOp::Max, Some(-f32::MAX), at.t, at.max)?,
+            by_column(kind_sfpu::SUB_EXP, [at.t, at.max], at.s)?,
+            self.reduce(ReduceOp::Sum, Some(f32::MIN_POSITIVE), at.s, at.sum)?,
+            by_column(kind_sfpu::DIV, [at.s, at.sum], at.t)?,
+            self.rows_by(at.grad, [dvt, nt], value, true, along)?,
+            self.each(
+                plain(crate::kind::MUL),
+                none,
+                tiles,
+                &[at.t, along],
+                weighed,
+            )?,
+            self.reduce(ReduceOp::Sum, None, weighed, mean)?,
+            by_column(crate::kind::SUB, [along, mean], at.s)?,
+            self.each(plain(crate::kind::MUL), none, tiles, &[at.t, at.s], at.s)?,
+            self.each(
+                (crate::kind::MUL_SCALAR, [scale, 0.0]),
+                none,
+                tiles,
+                &[at.s],
+                at.s,
+            )?,
+            self.rows_by(at.s, [nt, kt], |j, kk| key(kk, j), false, at.o)?,
+        ])
     }
 
     /// `code` over `tiles` tiles: of one to three operands, `from` their first slots.
@@ -233,7 +303,14 @@ impl Builder<'_> {
             .ok_or_else(|| shape_error("a reduction's clamp is no exact kind"))?;
             fin.extend(clamp);
         }
-        let programs = self.keep.plain(reduce::roles(&layout, &inputs, &fin));
+        // A gradient's in loops: a training step's trace holds its kernels beside hundreds of others, and with
+        // 42 KB a unit for 27 its plan did not fit the program cache (24 layers of SmolLM2-1.7B, `1798865354`).
+        let programs = match self.job.softmax {
+            Softmax::Gradient => self
+                .keep
+                .programs(reduce::roles_code(&layout, &inputs, &fin)),
+            _ => self.keep.plain(reduce::roles(&layout, &inputs, &fin)),
+        };
         Ok(Step::kernel(programs, layout.init, None))
     }
 
