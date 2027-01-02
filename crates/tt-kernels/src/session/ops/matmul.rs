@@ -103,7 +103,7 @@ impl<T: Transport> Session<T> {
     }
 
     /// The tiles of units `0..units`.
-    fn unit_tiles(&self, units: usize) -> Vec<(u8, u8)> {
+    pub(in crate::session) fn unit_tiles(&self, units: usize) -> Vec<(u8, u8)> {
         self.units[..units]
             .iter()
             .map(|u| (u.tile.x(), u.tile.y()))

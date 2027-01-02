@@ -167,7 +167,12 @@ fn access(w: [u32; 8], units: &[(u8, u8)], out: &mut Vec<Access>) {
             write: true,
         });
         let reached = units.iter().filter(|&&at| m.corners.contains(at));
-        out.extend(reached.map(|&(x, y)| of_l1((x.into(), y.into()), m.to, m.len, true)));
+        for &(x, y) in reached {
+            out.push(of_l1((x.into(), y.into()), m.to, m.len, true));
+            if m.tell != 0 {
+                out.push(of_l1((x.into(), y.into()), m.tell, 16, true));
+            }
+        }
     } else if !local(w[0]) {
         out.push(Access::Unknown);
     }

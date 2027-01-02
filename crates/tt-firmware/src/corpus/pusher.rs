@@ -3,6 +3,7 @@
 use crate::tensix::{push_word, wait_for_coprocessor};
 use crate::{l1_read32, publish};
 use tt_isa::cfg::ConfigBank;
+use tt_isa::sync::Semaphore;
 use tt_isa::tensix::{PushesTo, TensixThread};
 
 /// Pushes ranges of a staged program, its block repeats expanded.
@@ -16,6 +17,9 @@ pub(super) struct Pusher<'a, Riscv, Thread> {
     pub(super) pushed: u32,
     /// Read-only runtime word substitutions (`mailbox::params::PARAMED`).
     pub(super) patches: &'a [(u32, u32)],
+    /// T0's, while it pushes a kernel behind one that may still run (`dataflow::Turns::commit`): what its thread
+    /// posts once that one has been read.
+    pub(super) behind: Option<Semaphore>,
     pub(super) _p: core::marker::PhantomData<(Riscv, Thread)>,
 }
 
@@ -79,6 +83,10 @@ where
             self.linear(at, start);
             for _ in 0..count {
                 self.span(start, start + len, loops);
+                // The reader waits for that slot: not only at the next batch's start, a whole kernel later.
+                if let Some(done) = self.behind {
+                    crate::dataflow::hand_on(done);
+                }
             }
             at = start + len;
         }

@@ -29,17 +29,18 @@ tokens takes 69.3 (`1798473536`). The measurements: [tiles without padding](../l
 
 ## Work, in order
 
-- [ ] **Decide on overlap.** `gate|up`'s read-ahead under attention, behind `o`'s, on more units than its own 90 or in a
-  larger ring. An upper bound first, from the L1 that attention and the ops around it leave free. Go on only if it could gain at least 3 ms of the round; otherwise record the bound in `failed-approaches.md`.
-- [ ] **A short design, signed off by the owner before code:** under which ops a product's later chunks may be read, where they
-  land in L1, and what proves that nothing in use is overwritten.
-- [ ] **Build it in `tt-kernels`** (`busy_start` and `early_start` in `crates/tt-kernels/src/session/read_ahead.rs`,
-  `PrefetchAnchor` in `crates/tt-kernels/src/session/tuning.rs`), with a simulator gate
+- **Overlap is bounded below its line of 3 ms a round.** Under attention a unit has 355 KiB of L1 free, which over 120 units, less `o`'s first
+  chunk, is room for 1.3 chunks of `gate|up`: about 2.6 ms, before what it costs to bring them to the units that multiply them
+  ([measured](../learnings/performance-log.md#how-much-of-gateups-read-ahead-fits-in-l1-under-attention-2027-01-01-cards-0-and-1)).
+  Chunks read for free save ~4 ms for two and 7-9 for four, so it takes more room, not an earlier start: weights in fewer bits, or an attention that holds
+  less than its 541 KiB a unit.
+- [ ] **If the owner wants it all the same:** a short design signed off before code (under which ops a product's later chunks may be read, where they
+  land in L1, and what proves that nothing in use is overwritten), then `busy_start` and `early_start` in
+  `crates/tt-kernels/src/session/read_ahead.rs` and `PrefetchAnchor` in `crates/tt-kernels/src/session/tuning.rs`, with a simulator gate
   whose control overwrites a live buffer. Screen on four layers, then the whole model, then a Qwen4 step.
 
 [compiled-programs.md](compiled-programs.md) (Phase 1.4, Practical Test B) targets the same Muse Glimmer 1.5
-single-layer weight-stream overlap via a compiled fast path; share the initial L1-room upper bound before committing
-to either implementation.
+single-layer weight-stream overlap via a compiled fast path; the same room in L1 bounds it.
 
 ## How to measure
 

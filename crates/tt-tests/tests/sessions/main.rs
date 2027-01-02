@@ -44,6 +44,7 @@ mod step481_leases;
 mod step482_shared_sections;
 mod step485_kept_programs;
 mod step486_numbers_read;
+mod step510_compiled_gemm;
 mod step54_pipeline;
 mod step56_scatter_on_nc;
 mod step58_tile_layout;

@@ -29,6 +29,7 @@ pub mod choice_mask;
 pub mod chosen_attention;
 #[doc(hidden)]
 pub mod codec;
+pub mod compiled;
 pub mod delta_blocks;
 pub mod delta_rule;
 pub mod dm;

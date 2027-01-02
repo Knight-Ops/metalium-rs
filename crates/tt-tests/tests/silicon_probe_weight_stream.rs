@@ -27,6 +27,7 @@ fn feed(name: &str) -> Feed {
     match name {
         "own" => Feed::Own,
         "stream" => Feed::Stream,
+        "spare" => Feed::Spare,
         other => panic!("a feed: own or stream, not {other}"),
     }
 }
@@ -249,6 +250,8 @@ fn arm(name: &str) -> (Feed, Probe) {
             "half" => (p.no_read, p.no_data, p.alternate) = (true, true, true),
             // No unit waits for another's chunks: each has its own `B`, not read.
             "alone" => (feed, p.no_read) = (Feed::Own, true),
+            // Each rectangle's sender a unit that computes nothing.
+            "spare" => feed = Feed::Spare,
             "cut" => p.cut = true,
             "empty" => p.empty += 1,
             "nosetup" => p.no_setup = true,

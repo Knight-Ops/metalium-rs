@@ -1,6 +1,7 @@
 //! Host models of a streamed product's lists, interleaved at random.
 
 use super::jobs::{freed, Streamed, SENT};
+use crate::between_units::At;
 use crate::job::Entry;
 use crate::matmul::Fidelity;
 use crate::tensor::{self, DramAlloc, DramTensor, Elem, Job, Step};
@@ -12,6 +13,7 @@ use tt_isa::format::TileFormat;
 use super::*;
 use crate::tile_op::multicast::writer_list;
 use std::collections::HashMap;
+use std::ops::Range;
 use tt_isa::dataflow::{Action, Stream};
 use tt_isa::dm::CREDIT_WORDS;
 use tt_isa::dram::Dram;
@@ -28,19 +30,40 @@ fn built([m, k, n]: [usize; 3], s: Shape, feed: Feed) -> tensor::Result<Built> {
     let mut alloc = DramAlloc::new(&Dram::FULL);
     let a = DramTensor::alloc_elem(&mut alloc, m * 32, k * 32, Elem::F32).unwrap();
     let b = DramTensor::alloc_elem(&mut alloc, k * 32, n * 32, Elem::F32).unwrap();
+    built_of(&mut alloc, [&a, &b], s, feed)
+}
+
+/// `B` of `[k, n]` tiles, block floating point.
+fn packed_b(alloc: &mut DramAlloc, [k, n]: [usize; 2], stored: TileFormat) -> DramTensor {
+    let bfp = crate::bfp::BfpFormat::of(stored).unwrap();
+    let laid = alloc.alloc_laid([k, n], bfp.slot_bytes(), tensor::Layout::ByColumn);
+    DramTensor::from_bfp(crate::bfp::BfpTensor::from_parts(
+        k * 32,
+        n * 32,
+        bfp,
+        laid.unwrap(),
+    ))
+}
+
+fn built_of(
+    alloc: &mut DramAlloc,
+    [a, b]: [&DramTensor; 2],
+    s: Shape,
+    feed: Feed,
+) -> tensor::Result<Built> {
     let columns = (1..=7).chain(10..=14);
     let tiles: Vec<(u8, u8)> = (2..12)
         .flat_map(|y| columns.clone().map(move |x| (x, y)))
         .collect();
     let product = Streamed {
-        a: &a,
-        b: &b,
+        a,
+        b,
         shape: s,
         feed,
         fidelity: Fidelity::HiFi2,
         out: Elem::F32.into(),
     };
-    let work = product.work(&mut alloc, &tiles, None)?;
+    let work = product.work(alloc, &tiles, None)?;
     Ok((work.jobs, tiles))
 }
 
@@ -95,6 +118,18 @@ fn units(own: &[Job], streamed: &[Job]) -> Vec<Unit> {
             kernels: Vec::new(),
             nc: Vec::new(),
         };
+        // A spare sender has no kernel: its batches, a read and a send each.
+        if let [Step::Transfer { batches, .. }] = &job[..] {
+            for batch in batches {
+                unit.b.push(cb(Stream::Transfer, Action::Reserve));
+                unit.b.extend(&batch.read);
+                unit.b.push(cb(Stream::Transfer, Action::Push));
+                unit.nc.push(cb(Stream::Transfer, Action::Wait));
+                unit.nc.extend(&batch.write);
+                unit.nc.push(cb(Stream::Transfer, Action::Pop));
+            }
+            return unit;
+        }
         let (mut sections, mut subblock) = (Vec::new(), 0);
         for ((r0, w0), (r, w)) in lists(own).into_iter().zip(lists(job)) {
             unit.b.push(cb(Stream::Input, Action::Reserve));
@@ -243,11 +278,17 @@ fn run(units: &[Unit], tiles: &[(u8, u8)], seed: u64) -> std::result::Result<(),
             op::WRITE_L1_MCAST => {
                 let m = L1Multicast::of(&e).unwrap();
                 let ((x0, y0), (x1, y1)) = (m.corners.start, m.corners.end);
+                if let Some(w) = word(m.tell) {
+                    words[u][w] = words[u][w].wrapping_add(1);
+                }
                 for (y, x) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (y, x))) {
                     let t = at(u32::from(x), u32::from(y));
                     // The NIU leaves the sender out.
                     if t == u {
                         continue;
+                    }
+                    if let Some(w) = word(m.tell) {
+                        words[t][w] = words[u][w];
                     }
                     match word(m.to) {
                         Some(w) => words[t][w] = words[u][w],
@@ -336,18 +377,40 @@ const CASES: [([usize; 3], Shape); 4] = [
     ),
 ];
 
+/// `tiles` cut as `s` with a unit's own reads, and by each feed that seats its units alike, as [`run`] takes them.
+fn fed(tiles: [usize; 3], s: Shape) -> Vec<(Feed, Vec<Unit>, Vec<At>)> {
+    let (own, _) = product(tiles, s, Feed::Own);
+    let sends = |job: &Job| matches!(job[..], [Step::Transfer { .. }]);
+    let mut feeds = Vec::new();
+    for feed in [Feed::Stream, Feed::Spare] {
+        let (streamed, at) = product(tiles, s, feed);
+        let mut pairs = own.iter().zip(&streamed);
+        // Senders want a free tile beside a rectangle, which may take another order of seats.
+        if pairs.all(|(own, job)| own.is_empty() == (job.is_empty() || sends(job))) {
+            feeds.push((feed, units(&own, &streamed), at));
+        }
+    }
+    feeds
+}
+
+/// The interleavings tried. A free counted one short shows in one of twenty.
+const SEEDS: Range<u64> = 0..100;
+
 /// Every chunk a unit's kernel takes, and every partial, is there under any interleaving of the
 /// units, some far slower than others: what ttsim, whose requests complete in order, cannot show.
 #[test]
 fn a_stream_lands_what_each_unit_would_have_read_under_any_interleaving() {
+    let mut spare = 0;
     for (tiles, s) in CASES {
-        let (own, _) = product(tiles, s, Feed::Own);
-        let (streamed, at) = product(tiles, s, Feed::Stream);
-        let units = units(&own, &streamed);
-        for seed in 0..40 {
-            run(&units, &at, seed).unwrap_or_else(|e| panic!("{tiles:?} {s:?} seed {seed}: {e}"));
+        for (feed, units, at) in fed(tiles, s) {
+            spare += usize::from(feed == Feed::Spare);
+            for seed in SEEDS {
+                run(&units, &at, seed)
+                    .unwrap_or_else(|e| panic!("{tiles:?} {s:?} {feed:?} seed {seed}: {e}"));
+            }
         }
     }
+    assert!(spare >= 3, "{spare} cases with spare senders");
 }
 
 /// What [`choose`] cuts: Muse Glimmer 1.5's chunk products as they were timed fastest, or
@@ -359,12 +422,9 @@ fn a_chosen_cut_builds_and_its_lists_are_cut() {
         .flat_map(|y| (1..=7).chain(10..=14).map(move |x| (x, y)))
         .collect();
     let cut = |[m, k, n]: [usize; 3], stored: TileFormat, fidelity: Fidelity| {
-        let bfp = crate::bfp::BfpFormat::of(stored).unwrap();
         let mut alloc = DramAlloc::new(&Dram::FULL);
         let a = DramTensor::alloc_elem(&mut alloc, m * 32, k * 32, Elem::BF16).unwrap();
-        let laid = alloc.alloc_laid([k, n], bfp.slot_bytes(), tensor::Layout::ByColumn);
-        let b = crate::bfp::BfpTensor::from_parts(k * 32, n * 32, bfp, laid.unwrap());
-        let b = DramTensor::from_bfp(b);
+        let b = packed_b(&mut alloc, [k, n], stored);
         let s = choose(&a, &b, fidelity, tiles.len())?;
         let product = Streamed {
             a: &a,
@@ -443,19 +503,83 @@ fn several_subblocks_of_one_chunk_each_are_refused() {
 #[test]
 fn a_sender_short_of_one_free_is_caught() {
     for (tiles, s) in CASES {
-        let (own, _) = product(tiles, s, Feed::Own);
-        let (streamed, at) = product(tiles, s, Feed::Stream);
-        let mut units = units(&own, &streamed);
-        for e in units.iter_mut().flat_map(|u| &mut u.nc) {
-            WaitCredit::edit(e, |w| {
-                if w.addr >= freed(0).address() {
-                    w.target = w.target.saturating_sub(1);
-                }
-            });
+        for (feed, mut units, at) in fed(tiles, s) {
+            for e in units.iter_mut().flat_map(|u| &mut u.nc) {
+                WaitCredit::edit(e, |w| {
+                    if w.addr >= freed(0).address() {
+                        w.target = w.target.saturating_sub(1);
+                    }
+                });
+            }
+            assert!(
+                SEEDS
+                    .into_iter()
+                    .any(|seed| run(&units, &at, seed).is_err()),
+                "{tiles:?} {s:?} {feed:?}: no interleaving shows it"
+            );
         }
-        assert!(
-            (0..40).any(|seed| run(&units, &at, seed).is_err()),
-            "{tiles:?} {s:?}: no interleaving shows it"
-        );
+    }
+}
+
+/// Each spare sender computes nothing and has its own rectangle, and what it sends passes no other unit.
+#[test]
+fn a_spare_senders_tree_meets_no_others() {
+    let cut = Shape {
+        rows: 2,
+        kq: 32,
+        parts: 3,
+        groups: 1,
+        ring: 3,
+    };
+    let mut alloc = DramAlloc::new(&Dram::FULL);
+    let a = DramTensor::alloc_elem(&mut alloc, 64 * 32, 256 * 32, Elem::BF16).unwrap();
+    let b = packed_b(&mut alloc, [256, 64], TileFormat::BFP8);
+    let (jobs, tiles) = built_of(&mut alloc, [&a, &b], cut, Feed::Spare).unwrap();
+    let sends = |job: &Job| matches!(job[..], [Step::Transfer { .. }]);
+    let computes: Vec<At> = (jobs.iter().zip(&tiles))
+        .filter(|(job, _)| !job.is_empty() && !sends(job))
+        .map(|(_, &at)| at)
+        .collect();
+    assert_eq!(computes.len(), 96);
+    let senders: Vec<At> = (jobs.iter().zip(&tiles))
+        .filter(|(job, _)| sends(job))
+        .map(|(_, &at)| at)
+        .collect();
+    let mut sent_to: Vec<At> = Vec::new();
+    for (job, &(x, y)) in jobs.iter().zip(&tiles).filter(|(job, _)| sends(job)) {
+        let [Step::Transfer { batches, .. }] = &job[..] else {
+            unreachable!("filtered")
+        };
+        let to = L1Multicast::of(&batches[0].write[1]).unwrap().corners;
+        let (last, between) = (to.end, |t: &At| {
+            (t.0 == x && (to.end.1 + 1..y).contains(&t.1))
+                || (t.1 == y && (to.end.0 + 1..x).contains(&t.0))
+        });
+        assert!(last.0 == x && last.1 < y || last.1 == y && last.0 < x);
+        assert!(!tiles.iter().any(between), "({x}, {y}) sends past a unit");
+        let held =
+            |t: &&At| (to.start.0..=last.0).contains(&t.0) && (to.start.1..=last.1).contains(&t.1);
+        assert!(!senders.iter().any(|t| held(&t)));
+        sent_to.extend(computes.iter().filter(held));
+    }
+    sent_to.sort_unstable();
+    let mut all = computes.clone();
+    all.sort_unstable();
+    assert_eq!(sent_to, all, "every unit has one sender");
+    // A sender's batches are cut with its readers' chunks.
+    let groups = crate::session::linked_groups(&jobs, tiles.len()).unwrap();
+    let groups = groups.expect("the units wait on each other");
+    let rounds = groups.iter().map(Vec::len).max().unwrap();
+    for (job, groups) in jobs.iter().zip(&groups).filter(|(job, _)| !job.is_empty()) {
+        assert_eq!(groups.len(), rounds);
+        if let [Step::Transfer { batches, .. }] = &job[..] {
+            let cut: usize = (groups.iter().flatten().flatten())
+                .map(|step| match step {
+                    Step::Transfer { batches, .. } => batches.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(cut, batches.len());
+        }
     }
 }

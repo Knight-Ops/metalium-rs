@@ -244,6 +244,7 @@ fn a_dependency_of_each_kind_keeps_its_barrier() {
         end: c[1],
     };
     let mcast = words::L1Multicast {
+        tell: 0,
         corners,
         to: 0x8000,
         from: 0x1000,
@@ -295,6 +296,7 @@ fn a_dependency_of_each_kind_keeps_its_barrier() {
             end: (to, 2),
         };
         Some(vec![words::L1Multicast {
+            tell: 0,
             corners,
             to: 0x8000,
             from: 0x1000,

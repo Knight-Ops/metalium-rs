@@ -350,6 +350,7 @@ impl Applied {
                     write(s, to)
                 } else {
                     words::L1Multicast {
+                        tell: 0,
                         corners: words::Corners { start: s, end: e },
                         to,
                         from,

@@ -218,7 +218,8 @@ pub(super) fn credit(me: (u8, u8), at: (u8, u8), addr: u32, value: u32) -> Resul
 /// not wait for them; the run's first still waits for NC's earlier writes, and a later one waits
 /// for the one before it ([`settle_multicasts`], as before any other entry): a reservation refused
 /// by an earlier multicast's can jam the NoC (`noc::multicast`, `PATH_RESERVE`), so no tile has two
-/// in flight that are not linked.
+/// in flight that are not linked. `tell` ([`op::WRITE_L1_MCAST`]) goes out once those before it are
+/// counted.
 #[link_section = ".text.warm"]
 #[inline(never)]
 pub(super) fn multicast_l1(
@@ -227,6 +228,7 @@ pub(super) fn multicast_l1(
     end: (u8, u8),
     [to, from, len]: [u32; 3],
     run: bool,
+    tell: Option<core::num::NonZeroU32>,
 ) -> Result<(), MoverError> {
     use tt_isa::noc::multicast::{corners_hi, registers_to};
     const MCAST_TXN: TxnId = noc::txn(dm::TXN_NC_MCAST);
@@ -257,11 +259,8 @@ pub(super) fn multicast_l1(
     let McastRun { acks: owed, .. } = MCAST_RUN.get();
     let before = noc::wr_acks_on(Niu::Noc1);
     MCAST_RUN.set(McastRun { before, acks: owed });
-    let mut off = 0;
-    while off < len {
-        let piece = (len - off).min(max);
-        let more = off + piece < len;
-        if let Ok(regs) = registers_to(from + off, to + off, piece, hi, w.me1, MCAST_TXN, more) {
+    let issue = |from: u32, to: u32, len: u32, more: bool| {
+        if let Ok(regs) = registers_to(from, to, len, hi, w.me1, MCAST_TXN, more) {
             noc::issue_multicast_on(Niu::Noc1, &regs);
             let so_far = MCAST_RUN.get();
             MCAST_RUN.set(McastRun {
@@ -269,7 +268,24 @@ pub(super) fn multicast_l1(
                 ..so_far
             });
         }
+    };
+    let mut off = 0;
+    while off < len {
+        let piece = (len - off).min(max);
+        issue(from + off, to + off, piece, off + piece < len);
         off += piece;
+    }
+    // Checked as it was decoded: a credit word, aligned.
+    if let Some(word) = tell {
+        settle_multicasts()?;
+        let at = u64::from(word.get());
+        // The op before gave the word back to zero over the NoC: past the cache.
+        publish();
+        wr(at, rd(at).wrapping_add(1));
+        publish();
+        let before = noc::wr_acks_on(Niu::Noc1);
+        MCAST_RUN.set(McastRun { before, acks: 0 });
+        issue(word.get(), word.get(), 16, false);
     }
     if !run {
         settle_multicasts()?;

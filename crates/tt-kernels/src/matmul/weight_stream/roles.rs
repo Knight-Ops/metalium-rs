@@ -331,7 +331,7 @@ impl Chunk<'_> {
 /// What sets the configuration words a chunk's unpack and pack roles share with the Matrix Unit: the
 /// operands' formats, and nothing of the chunk or its result
 /// (`what_the_roles_write_of_shared_words_agrees`).
-fn family(fmts: SrcFormats) -> u16 {
+pub(in crate::matmul) fn family(fmts: SrcFormats) -> u16 {
     let code = |format: tt_isa::tile::L1Format| {
         let code = format.code();
         code.expect("the format of an operand that is unpacked") as u16

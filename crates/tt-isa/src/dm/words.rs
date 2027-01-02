@@ -261,6 +261,9 @@ words! {
     /// Bytes from this tile's L1 to every tile of a rectangle.
     pub struct L1Multicast: op::WRITE_L1_MCAST {
         1 => corners: Corners,
+        /// A credit word of this tile, raised by one and set on those tiles once the bytes have landed;
+        /// 0 for none.
+        2 => tell: u32,
         /// In the L1 of each tile of the rectangle.
         3 => to: u32,
         /// In this tile's L1.

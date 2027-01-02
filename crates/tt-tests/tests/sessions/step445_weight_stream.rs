@@ -283,11 +283,34 @@ fn the_partials_kept_in_dst_give_the_blocked_products_bits() {
     });
 }
 
+/// Each rectangle's `B` sent by a unit that computes nothing, over products whose units leave a row of tiles
+/// free beside their rectangles.
+#[test]
+fn spare_senders_give_the_blocked_products_bits() {
+    with_session(TileChoice::Rect { rows: 3, cols: 4 }, |s| {
+        for ([m, k, n], shape, _) in [CASES[5], CASES[7]] {
+            let a = values(m * k * 1024, 3, true);
+            let b = values(k * n * 1024, 5, true);
+            let a = s.upload(&a, m * 32, k * 32).unwrap();
+            let b = s.upload(&b, k * 32, n * 32).unwrap();
+            let spare = ([m, k, n], shape, Feed::Spare);
+            check(s, &a, &b, spare, Fidelity::HiFi2, Elem::F32, "F32");
+            s.free(a).unwrap();
+            s.free(b).unwrap();
+        }
+    });
+}
+
 #[test]
 fn a_misrouted_chunk_changes_the_product() {
-    with_session(TileChoice::Rect { rows: 2, cols: 4 }, |s| {
-        let ([m, k, n], shape, feed) = CASES[4];
-        assert_eq!(feed, Feed::Stream);
+    misrouted(TileChoice::Rect { rows: 2, cols: 4 }, CASES[4]);
+    let (tiles, shape, _) = CASES[5];
+    let spare = (tiles, shape, Feed::Spare);
+    misrouted(TileChoice::Rect { rows: 3, cols: 4 }, spare);
+}
+
+fn misrouted(units: TileChoice, ([m, k, n], shape, feed): Case) {
+    with_session(units, |s| {
         let a = values(m * k * 1024, 3, false);
         let b = values(k * n * 1024, 5, false);
         let a = s.upload(&a, m * 32, k * 32).unwrap();

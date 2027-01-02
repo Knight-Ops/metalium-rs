@@ -589,6 +589,7 @@ fn a_sender_s_refill_waits_for_its_send_and_not_for_that_batch_s_results() {
                 let at = slot(s);
                 scatter.push(
                     words::L1Multicast {
+                        tell: 0,
                         corners,
                         to: at,
                         from: at,
@@ -672,6 +673,7 @@ fn a_reserve_guards_only_the_sends_popped_before_it() {
     let scatter = vec![
         transfer(Action::Wait),
         words::L1Multicast {
+            tell: 0,
             corners,
             to: 0x2_0000,
             from: 0x2_0000,
