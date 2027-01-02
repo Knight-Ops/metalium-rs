@@ -100,11 +100,12 @@ use tt_isa::isa::Instruction;
 use tt_isa::tile::L1Format;
 use tt_kernels::datapath::{
     config_program, pack_face_order_config, pack_face_order_from_row_major, pack_rows_untilized,
-    pack_rows_untilized_body, pack_rows_untilized_config, pack_tile_body, pack_tile_from_dst,
-    pack_tiles_config, pack_tiles_from_first_row, pack_tiles_setup, pack_with_config, state_id,
-    thread_config, tile_unpack_config, unpack_tile_to_dst, unpack_tileize_block_config,
-    unpack_tileize_block_to_dst, PackRowsError, TileizeInto, MAX_PACK_OUT_STRIDE_BYTES,
-    PACK_CHUNK_MAX_TILES, TILEIZE_BLOCK_DATUMS, TILE_BYTES, TILE_ROW_BYTES,
+    pack_rows_untilized_body, pack_rows_untilized_config, pack_run_tiles, pack_tile_body,
+    pack_tile_from_dst, pack_tiles_config, pack_tiles_from_first_row, pack_tiles_setup,
+    pack_with_config, state_id, thread_config, tile_unpack_config, unpack_tile_to_dst,
+    unpack_tileize_block_config, unpack_tileize_block_to_dst, PackRowsError, TileizeInto,
+    MAX_PACK_OUT_STRIDE_BYTES, PACK_CHUNK_MAX_TILES, PACK_OUT_REACH_BYTES, TILEIZE_BLOCK_DATUMS,
+    TILE_BYTES, TILE_ROW_BYTES,
 };
 #[cfg(not(feature = "silicon"))]
 use tt_kernels::datapath::{pack_config, set_adc_x_pack, thread_entry};
@@ -587,6 +588,8 @@ fn builders_refuse_bad_arguments_before_any_word() {
         (256, 2, 448, ROWS_OUT, Dst { row: 448, tiles: 2 }),
         (256, 1, 0, 0, NotAligned { l1: 0 }),
         (256, 1, 0, ROWS_OUT + 8, NotAligned { l1: ROWS_OUT + 8 }),
+        // Row 31 of the widest pitch that the output's counters reach starts at 261,888.
+        (8_464, 1, 0, ROWS_OUT, BeyondCounter { offset: 262_384 }),
         (
             MAX_PACK_OUT_STRIDE_BYTES,
             1,
@@ -639,14 +642,13 @@ fn builders_refuse_bad_arguments_before_any_word() {
             Err(want)
         );
     }
-    // From L1's first 16-byte unit, so the largest pitch whose 32 rows fit L1 (49,984 B:
-    // `16 + 31 * 49_984 + 128` <= 1,536 KiB) is taken too.
+    // The widest pitch whose last row the output's counters reach (8,448 B: `31 * 8_448` < 2^18) is taken too.
     for (pitch, tiles) in [
         (128, 1),
         (256, 2),
         (8_192, 1),
         (8_192, PACK_CHUNK_MAX_TILES),
-        (49_984, 1),
+        (8_448, 1),
     ] {
         let mut words = ConfigWords::new();
         pack_rows_untilized_config(&mut words, 16, pitch, 0, tiles)
@@ -902,6 +904,56 @@ fn a_run_of_tiles_packs_from_one_replayed_body() {
             let wrong = got.iter().zip(&want).position(|(g, w)| g != w);
             assert_eq!(wrong, None, "{what}: first wrong byte");
         });
+    }
+}
+
+/// Counter times stride wraps at [`PACK_OUT_REACH_BYTES`] on a card: of sixteen tiles 20,480 bytes apart, the
+/// fourteenth on land that much before their places, between the first ones. ttsim's do not wrap (divergence
+/// row 132). So [`pack_tiles_config`] takes no run that long.
+#[test]
+fn the_output_counters_wrap_at_eighteen_bits() {
+    const STRIDE: usize = 20_480;
+    const CHUNKS: usize = 2;
+    let tiles = PACK_CHUNK_MAX_TILES as usize;
+    let m = rows_f32(32, 32 * tiles);
+    let (unpack, images) = (tiles_unpack(tiles, 0), tile_images(&m, 32 * tiles, tiles));
+    let slot = tt_isa::dm::TILE_SLOT;
+    let pack = replayed_pack(ROWS_OUT, CHUNKS as u32, slot as u32, Some(STRIDE as u32));
+    let bytes = TILE_BYTES as usize;
+    let place = |reach: usize| {
+        let mut out = vec![SENTINEL; CHUNKS * tiles * STRIDE];
+        for k in 0..CHUNKS * tiles {
+            let from = k % tiles * slot as usize + 16;
+            out[k * STRIDE % reach..][..bytes].copy_from_slice(&images[from..][..bytes]);
+        }
+        out
+    };
+    let (wrapped, straight) = (place(PACK_OUT_REACH_BYTES as usize), place(usize::MAX));
+    assert_ne!(wrapped, straight, "the run does not reach the wrap");
+    let want = match cfg!(feature = "silicon") {
+        true => wrapped,
+        false => straight,
+    };
+    harness::in_device(|dev| {
+        let got = run_pack(dev, &unpack, &pack, &images, ROWS_OUT, want.len());
+        let wrong = got.iter().zip(&want).position(|(g, w)| g != w);
+        assert_eq!(wrong, None, "first wrong byte");
+    });
+    // The longest run of slots is taken, and one tile more is refused.
+    let most = pack_run_tiles(slot as u32) as u32;
+    assert_eq!(most, 64);
+    for (tiles, want) in [
+        (most, Ok(())),
+        (
+            most + 1,
+            Err(PackRowsError::BeyondCounter {
+                offset: u64::from(most) * slot,
+            }),
+        ),
+    ] {
+        let mut words = ConfigWords::new();
+        let got = pack_tiles_config(&mut words, ROWS_OUT, 0, tiles, slot as u32, L1Format::Fp32);
+        assert_eq!(got, want, "{tiles} tiles");
     }
 }
 
