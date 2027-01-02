@@ -524,7 +524,7 @@ impl PackWalk {
         for (word, by) in [
             (
                 thcon::THCON_SEC0_REG1_L1_Dest_addr.addr32().into(),
-                self.output * bytes / 16,
+                self.output * bytes % crate::datapath::PACK_OUT_REACH_BYTES / 16,
             ),
             (
                 global::DEST_TARGET_REG_CFG_PACK_SEC0_Offset.addr32().into(),
