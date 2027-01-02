@@ -17,6 +17,7 @@ plan's name now goes to the document that took over its subject; the plan itself
 | [Change log](#change-log) | 2026-10-02 to 2026-10-10 | table newest first, then dated `###` subsections (2026-10-04, 2026-10-06) |
 | [Results moved from retired plans](#results-moved-from-retired-plans-2026-12-25) | 2026-09-30 to 2026-12-23 | measurements that only the retired plans, proposals and older learnings held, by area |
 | [A stream's chunk starts while the one before still runs](#a-streams-chunk-starts-while-the-one-before-still-runs-2027-01-01-card-1) | 2027-01-01 | no drain and no meeting of the roles between chunks: the weight stream's kernel in L1 5-6% faster at LoFi, 4% at HiFi2; Muse Glimmer's `gate\|up` 1,172 -> **1,161 us** |
+| [A role's short spans are pushed in runs of four](#a-roles-short-spans-are-pushed-in-runs-of-four-2027-01-01-card-1) | 2027-01-01 | 12 words 261 -> **209 cycles**; a small matmul's math and pack roles push 4-8% faster, its unpack role the same; +64 bytes a role image |
 | [Less SFPU work a tile, and runs of tiles packed from one replayed body](#less-sfpu-work-a-tile-and-runs-of-tiles-packed-from-one-replayed-body-2027-01-01-card-0) | 2027-01-01 | the same bits: four Qwen4 layers read 8,192 tokens in 562.2 -> **517.7 ms**; grouped norms 22-29% faster, the delta rule 16-23%; an element-wise op alone on 120 units gains nothing from the pack |
 | [Large products: T0's drain gone by default, and a pair in two words of T1's](#large-products-t0s-drain-gone-by-default-and-a-pair-in-two-words-of-t1s-2027-01-01-card-1) | 2027-01-01 | both matmul kernels: everything in L1, LoFi 176 -> 294 -> **332** TFLOPS, HiFi2 BFP8 182 -> 196; Muse Glimmer's `gate\|up` 1,213 -> 1,172 -> **1,144 us**; no model gain from the first step |
 | [Large products: T0's loop starves the Matrix Unit](#large-products-t0s-loop-starves-the-matrix-unit-not-the-hardware-2027-01-01-card-1) | 2027-01-01 | the `K` step replayed by hardware, not pushed: the stream's kernel 176 -> 295 TFLOPS at LoFi in L1, the FPU's busy share 37% -> 63%; corrects the row below |
@@ -410,6 +411,25 @@ firmware and of the stream's kernels; the same bits.
 - It saves 0.3 us of a boundary's 1.09 us. T2 still drains at each chunk, and each chunk still sets its roles up.
 - **Cancelled at any moment** (`1798832290`): a product cancelled 1 us later each round, 205 of 210 rounds before it was done. No role stayed in a kernel, and the product
   after each round had the right bits.
+
+## A role's short spans are pushed in runs of four (2027-01-01, card 1)
+
+A role's runner read and pushed sixteen words at a time and what was left one by one (~7.6 cycles a word). A program whose
+loops the replay buffer holds is mostly spans shorter than sixteen. The runner now takes what is left in runs of four, then
+singly. `silicon_perf::role_push_rate`, T1, release; the old arm is the same test binary with main's three role images
+(`TT_FIRMWARE_OVERRIDE`). Each arm ran twice and gave the same cycles both times. Before: `1798828600`, `1798828601`;
+after: `1798825990`, `1798825992`. No numeric contract applies: the words pushed are the same.
+
+| program | words | before, cycles | after |
+|---|--:|--:|--:|
+| `NOP`s | 4,000 | 11,443 | 11,432 |
+| `NOP`s | 12 | 261 | **209** |
+| `NOP`s | 15 | 285 | **258** |
+| matmul 1x8x1 LoFi, unpack / math / pack | 97 / 55 / 70 | 458 / 366 / 412 | 460 / **349** / **395** |
+| matmul 1x8x1 HiFi4, unpack / math / pack | 97 / 93 / 70 | 458 / 604 / 412 | 461 / **556** / **395** |
+
+- Each role image grows by 64 bytes.
+- A model's gain was not measured.
 
 ## Less SFPU work a tile, and runs of tiles packed from one replayed body (2027-01-01, card 0)
 
@@ -17973,6 +17993,11 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
 - **Training with everything in** (2027-01-01, the same build, reference contract, medians of three runs): the CNN 16.5 ms a step, 784-512-256-10 0.77 (card 0, `1798820175`). On cards 0 and 1,
   `--filter bench_data_parallel`, two runs, a host build beside the end of each (`1798823679`, `1798823778`): MNIST 1.41-1.43 ms per 128 images, the transformer 2.97-2.99 ms per 8 sequences, 3.82-3.89
   before `select_add` took 32 rows a kernel.
+- **One pick a row of a wide table, through its target's tile** (2027-01-01, card 0, reference contract, `cargo xtask bench --release --filter silicon_bench_lora`, two layers of SmolLM2-1.7B, 4 x 256 tokens, before, after, after,
+  before). The step in a loop 76.52 and 76.42 ms -> 67.74 and 67.77 (11%; `1798840039`, `1798840284` and `1798840076`, `1798840250`). Predicted: 9.5 ms less. It is cross-entropy's pick of 1,024 targets
+  from `[1024, 49152]` and the check of its gradient's scatter, 5.0 ms each before. The same at any depth: 1.6% of the step of 24 layers (550 ms, `1798839155`). At 8,192 columns and more; the two ways cost the same
+  at about 6,000, worked out from these numbers and not measured.
+
 - **Qwen4-35B-A3B: an expert's weights read once for up to eight of its pages, kept** (2027-01-01, card 0, performance contract, four layers, `TT_BLOCK_CHOICES`
   pinned, one binary with a switch that is not kept, old, new, new, old; medians of 7 prefills of 8,192 tokens, host clock). 1,024-row chunks, cache 9,216: 559.4 and
   560.0 -> 550.1 and 548.6 ms (-1.8%; `1798835260`, `1798835385` and `1798835303`, `1798835346`). 2,048-row chunks, cache 10,240: 498.7 and 499.3 -> 491.1 and 491.3
@@ -17990,3 +18015,9 @@ KV cache 7.84 at short context, 18.89 at 2K and 38.67 at 8K (2026-11-12).
   own gradients 808 = 257 + 549 (`1798831090`; predicted 5% of the replay, got 2.3%). Without reuse 24 layers do not fit the card (`1798829677`). Performance contract 1,041 = 274 + 767
   (`1798831261`): BFP8 weights are widened to be read transposed. In a loop, each step started while the card is at the one before (`TracedTrainingStep::start`), eight steps a run: two layers
   79.5 (`1798835768`, alone 100.4), 24 layers 583 (`1798835951`, alone 817). That is the replay and an eighth of the note, since the first step's note overlaps with nothing; predicted 555. First losses at two layers 31.896 against burn-flex's 31.924.
+- **Frozen weights read transposed where they lie, in Burn's linear layer and in every packed format** (2027-01-01, card 0, the LoRA step of the entry above, `cargo xtask bench --release --filter silicon_bench_lora`, one run an
+  arm, medians of steps in a loop). 24 layers: reference 549.9 -> 477.4 ms (13%), performance 765.7 -> 443.5 (42%), `1798839155` -> `1798840606`. Two layers: reference 76.5 -> 72.1 (`1798840039` -> `1798840419`), performance
+  92.8 -> 68.5. Ops a step at 24 layers 2,253 -> 2,048 and 2,185 -> 2,007. Predicted for the reference contract: 505. Two changes, neither of use to the performance contract alone: the unpacker transposes a BFP8, BFP4 or BFP2 `B`
+  as it does a BF16 one (by itself 765.5, no gain), and a transposed packed weight keeps its slots when it is given leading ones. Burn's linear layer does that in its backward pass, and the backend
+  widened the whole weight for it, each step.
+- **Corrects the entry above:** it lays the performance contract's 767 ms to BFP8 weights being widened "to be read transposed", as if BF16 ones were not. Both contracts widened every projection's weight in the backward pass.

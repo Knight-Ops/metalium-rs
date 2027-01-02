@@ -644,8 +644,8 @@ number, so arm it with `Bank::own_mode`. Banks can be read while they count, abo
   bits of the decoded FP32 product (`step232_mixed_src_formats`, `step241_one_matmul_builder`). Input and output codes
   of one unpack must match, apart from FP32's conversions.
 - **`Haloize_mode` transposes within each 16x16 face on the way into `SrcA`**: a transposed operand's face `(k, f)` is
-  the slot's face `(f, k)`. Bit for bit the plain product for FP32 and BF16 (`step201`, `step272`); not claimed for
-  BFP.
+  the slot's face `(f, k)`. Bit for bit the plain product for FP32, BF16, BFP8, BFP4 and BFP2 (`step201`, `step272`,
+  `step498`): the datums are decoded first, so a block's shared exponents do not matter.
 - **`Src` is not a raw path.** It flushes -0 and subnormals to +0 and cuts to 19 bits. Payload-preserving moves go
   through `UnpackToDst`, the movers or `XMOV`. `TRNSPSRCB` through a flat 512-datum unpack works on the same terms
   (`step87`).

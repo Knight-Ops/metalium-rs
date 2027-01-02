@@ -199,6 +199,22 @@ pub(crate) fn select_rows(
     )
 }
 
+/// Rows of `table`'s tiles seen as one column of them, chosen by `indices` (a resident `[1, n]` I32 buffer): `[n, 32]`.
+pub(crate) fn select_tile_rows(
+    device: TtDevice,
+    table: BufferName,
+    indices: BufferName,
+    n: usize,
+) -> (BufferName, [usize; 2]) {
+    submit(
+        "select_tile_rows",
+        device,
+        [n, 32],
+        || "checked resident tile row select".into(),
+        move |engine, ids| engine.select_tile_rows(ids.get(table)?, ids.get(indices)?),
+    )
+}
+
 /// `table`'s rows for each tap of `indices` (a resident `[taps, n]` I32
 /// buffer), side by side: `dims` is `[n, tt_kernels::index::select_taps_cols(..)]`.
 pub(crate) fn select_taps(

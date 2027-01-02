@@ -60,6 +60,27 @@ impl DramTensor {
         Ok(v)
     }
 
+    /// Every tile of this tensor, padding and all, in the order they are stored, as one column of tiles: `[32 tiles, 32]`,
+    /// a view of the same slots. Datum `(r, c)` is the view's `(32 (r / 32 * tile_cols + c / 32) + r % 32, c % 32)`, so a
+    /// row lookup in the view reads any tile's row by a number computed on the card. The tensor must be interleaved.
+    /// Freeing the view frees nothing; the caller keeps this tensor alive meanwhile.
+    pub fn tile_column(&self) -> Result<Self> {
+        if self.placement.by_column.is_some() {
+            return Err(TensorError::Shape(
+                "one column of the tiles of a tensor laid by column: its tiles are named by its own grid".into(),
+            ));
+        }
+        let [rt, ct] = self.grid();
+        let tiles = rt * ct;
+        // Whole tiles: the view has no padding, and what is padding here is data there.
+        Ok(DramTensor::over(
+            self.placement.borrowed_tiles(0, tiles),
+            [tiles * 32, 32],
+            self.elem,
+            Pad::Zero,
+        ))
+    }
+
     /// Columns `[first_col, first_col + cols)` of a one-tile-row tensor (at most 32 rows), all
     /// rows, as a view of the same slots: a run of consecutive tiles from a first-tile offset, as
     /// [`DramTensor::rows_view`] is for rows; nothing is copied. A tensor split along `N` over

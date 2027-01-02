@@ -38,6 +38,11 @@ fn write(p: &mut Vec<Instruction>, gpr: u32, addr: u16, value: u32) {
     ));
     p.push(backend::nop());
 }
+/// Hold the Configuration Unit until the Scalar Unit has written its result: a `WRCFG` right behind the
+/// operation stores the register's old value.
+fn gpr_settled() -> Instruction {
+    backend::stallwait(backend::Before::CONFIG, backend::Until::SCALAR_OUTSTANDING)
+}
 fn debug(dev: &mut Dev<'_>, addr: u16, bank: u16) -> u32 {
     let w = dev
         .alloc_window(tt_device::tlb::WindowKind::TwoMib)
@@ -254,6 +259,7 @@ fn scalar_register_and_immediate_semantics() {
                             )
                             .unwrap(),
                         );
+                        p.push(gpr_settled());
                         p.push(backend::write_word(
                             Gpr::new(result).unwrap(),
                             ConfigWord::new(BASES[1]).unwrap(),
@@ -491,6 +497,7 @@ fn deterministic_negative_controls() {
                 )
                 .unwrap(),
             );
+            p.push(gpr_settled());
             p.push(backend::write_word(
                 Gpr::R31,
                 ConfigWord::new(SLOTS[2]).unwrap(),

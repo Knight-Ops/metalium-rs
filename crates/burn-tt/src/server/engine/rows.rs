@@ -42,6 +42,14 @@ pub trait RowOps {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         Err(unsupported())
     }
+    /// Rows of `table`'s tiles seen as one column of them (`tt_kernels::tensor::DramTensor::tile_column`).
+    fn select_tile_rows(
+        &mut self,
+        _table: BufferId,
+        _indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        Err(unsupported())
+    }
     /// Rows of `table` for each of the `[taps, n]` resident indices' taps, side
     /// by side (`Session::select_taps`): an im2col with no host address.
     fn select_taps(
@@ -163,6 +171,14 @@ impl<E: SessionBacked> RowOps for E {
     ) -> Result<(BufferId, [usize; 2]), TtError> {
         let (bufs, session) = self.resident();
         bufs.select_rows(session, table, indices, block)
+    }
+    fn select_tile_rows(
+        &mut self,
+        table: BufferId,
+        indices: BufferId,
+    ) -> Result<(BufferId, [usize; 2]), TtError> {
+        let (bufs, session) = self.resident();
+        bufs.select_tile_rows(session, table, indices)
     }
     fn select_taps(
         &mut self,

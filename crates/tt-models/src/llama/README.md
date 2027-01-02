@@ -57,8 +57,8 @@ let logits = model.logits(tokens, Some(&adapters));     // [n, t, vocab], every 
 - **The step** is `TracedTrainingStep` over the adapters and their optimizer's state
   ([traced execution](../../../../docs/guide/traced-execution.md#training)). Call `burn_tt::set_capture_reuse(device, true)`
   first: without it a capture keeps every intermediate of the step, and 24 layers do not fit.
-- **Weights** are stored as the contract says, unfused. The backward pass reads each one transposed: BF16 where it lies,
-  BFP8 widened first. So train under the reference contract, which is the faster one here.
+- **Weights** are stored as the contract says, unfused. The backward pass reads each one transposed, where it lies. On
+  SmolLM2-1.7B a step takes 477 ms under the reference contract and 444 ms under the performance contract.
 - **A record** holds the adapters alone. `merged` gives the model with them added to its weights, for inference.
 
 The whole step is in `crates/tt-tests/tests/silicon_bench_lora.rs`.

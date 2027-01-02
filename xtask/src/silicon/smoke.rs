@@ -207,6 +207,8 @@ pub const SMOKE: &[&str] = &[
     "step200_row_limited_eltwise::",
     // A matmul's transposed `B` transposed by the unpacker, bit for bit the mover's.
     "step201_unpacker_transposed_b::",
+    // The same of a `B` stored BFP8, BFP4 or BFP2, bit for bit its widened product.
+    "step498_transposed_bfp_b::",
     // A native repack's reads in flight together.
     "step202_repack_reads::",
     // A product's last tile row computes only its rows.
@@ -442,7 +444,7 @@ pub const SMOKE: &[&str] = &[
     // A product of a few rows reading them stacked, bit for bit the product of `A`'s own tiles.
     "step406_stacked_rows::",
     "step34_batching::several_lists_per_unit_queued",
-    "step40_burn_trace::transformer_traced_training",
+    "step40_burn_trace::a_traced_transformer_trains_as_the_eager_one",
     // A replay finds the zero padding its operations were recorded with, whatever was written in place since.
     "step40_burn_trace::a_replay_starts_from_the_padding_its_capture_relied_on",
     "step40_burn_trace::values_put_in_a_traced_buffer_bring_no_padding",
